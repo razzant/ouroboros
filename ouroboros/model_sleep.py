@@ -264,19 +264,28 @@ HOLD_NOTICE = "held_dependency_notice"  # tool-result meta flag: the result show
 
 
 def unshown_holds(ctx: Any, rows: Dict[str, Any]) -> list:
-    """The current stops of selected unsettled tasks (``rows``: id -> effective result) this actor has not
-    been shown at their present identity, then any a call of this tool batch returned and the batch has not
-    delivered yet (``from_earlier_call``). Read only where a wait is chosen and at its park: never a wake source,
-    so a re-armed wait is never woken by a stop it already saw, and a stop that begins after the park wakes nothing."""
+    """The current stops of selected unsettled tasks (``rows``: id -> effective result) this actor has not been
+    shown as they are now, each with the Project hold beside it that promises no start by itself (a fact apart,
+    ``HOLD_LABELS``; alone where no stop stands; none once its ending is recorded), then any a call of this tool
+    batch returned and the batch has not delivered yet (``from_earlier_call``). A stop keeps its own ``identity``; a
+    row a hold is in also carries the key it is deduplicated by (``observation_key``). Read only where a wait is
+    chosen and at its park: never a wake source, so a re-armed wait is never woken by a stop it already saw, and one
+    that begins after the park wakes nothing."""
+    from ouroboros.project_admission import HOLD_LABELS, hold_after_resume
     from ouroboros.task_status import SETTLED_STATUSES
     from ouroboros.work_stop import stop_for_reader
 
     seen, reader, shown = getattr(ctx, "_held_dependencies_seen", None) or {}, str(getattr(ctx, "task_id", "") or ""), {}
     for task_id, data in rows.items():
-        stop = data.get("current_stop") if isinstance(data, dict) else None
-        if (isinstance(stop, dict) and stop and str(data.get("status") or "").lower() not in SETTLED_STATUSES
-                and seen.get(task_id) != stop.get("identity")):
-            shown[task_id] = {"task_id": task_id, **stop_for_reader(stop, data, reader)}
+        stop, hold = (data.get(key) if isinstance(data, dict) and isinstance(data.get(key), dict) else {}
+                      for key in ("current_stop", "project_admission_hold"))
+        hold = ({**hold, "explanation": hold_after_resume(hold).strip()}
+                if hold.get("reason") in HOLD_LABELS and "ending" not in hold else {})  # an ending is its result's
+        key = "|".join(filter(None, (str(stop.get("identity") or ""), hold and "project:" + hold["reason"] + (
+            ":stale" if hold.get("queue_freshness") else ""))))
+        if key and str(data.get("status") or "").lower() not in SETTLED_STATUSES and seen.get(task_id) != key:
+            shown[task_id] = {"task_id": task_id, **stop_for_reader(stop, data, reader),
+                              **({"project_admission_hold": hold, "observation_key": key} if hold else {})}
     for row in getattr(ctx, "_held_dependencies_pending", None) or ():
         shown.setdefault(str(row.get("task_id") or ""), {**row, "from_earlier_call": True})
     return [row for task_id, row in shown.items() if task_id]
@@ -330,10 +339,10 @@ def _record_holds(ctx: Any, rows: Any, order: int | None = None) -> None:
     order = _next_order(ctx) if order is None else order
     seen = dict(getattr(ctx, "_held_dependencies_seen", None) or {})
     places = dict(getattr(ctx, "_held_dependencies_order", None) or {})
-    for row in rows or ():
-        if (isinstance(row, dict) and row.get("task_id") and row.get("identity")
-                and _place(places.get(str(row["task_id"]))) <= order):
-            seen[str(row["task_id"])], places[str(row["task_id"])] = str(row["identity"]), order
+    for row in rows or ():  # a stop's own identity, or the key of a row a Project hold is in (``unshown_holds``)
+        key = isinstance(row, dict) and str(row.get("observation_key") or row.get("identity") or "")
+        if key and row.get("task_id") and _place(places.get(str(row["task_id"]))) <= order:
+            seen[str(row["task_id"])], places[str(row["task_id"])] = key, order
     ctx._held_dependencies_seen, ctx._held_dependencies_order = seen, places
 
 
@@ -417,14 +426,18 @@ def withdraw_for_new_holds(ctx: Any, messages: list) -> bool:
     _withdraw_sleep(ctx)
     messages.append({"role": "user", "content": (
         f"[SYSTEM NOTICE]\nYour {sleep.get('mode') or MODE_WARM} sleep was not taken: since it was armed, a current "
-        "stop holds a task it waits for.\n[HELD_DEPENDENCY]\n" + json.dumps(holds, ensure_ascii=False, indent=2)
+        "stop or a Project hold holds a task it waits for.\n[HELD_DEPENDENCY]\n"
+        + json.dumps(holds, ensure_ascii=False, indent=2)
         + "\n[/HELD_DEPENDENCY]\n" + HOLD_NOTE)})
     _record_holds(ctx, holds)
     return True
 
 
-HOLD_NOTE = ("A task this wait depends on is held by a current stop, or its control could not be read; it is "
-             "shown here once and reaches no terminal state while that stop stands. Waiting for its release stays "
+HOLD_NOTE = ("A task this wait depends on is held by a current stop, or its control could not be read, or a lasting "
+             "Project hold keeps it from starting by itself (its project_admission_hold explains how to go on; one read "
+             "from an old queue snapshot says so and asks nothing). A Project only unreadable for now is checked again "
+             "by itself and is never shown here. What is shown is shown once and reaches no terminal state while that "
+             "stop or hold stands. Waiting for its release stays "
              "your choice: the same request waits, or arms its sleep, while what is shown stays the same. Nothing "
              "was resumed or acknowledged. A door named here is a request that the supervisor still checks.")
 IN_SLOT_HOLD_NOTE = ("An earlier call of this batch returned a held dependency that has not reached you yet, so this "
@@ -784,7 +797,9 @@ def request_default_sleep(ctx: Any, chosen: Dict[str, Any]) -> Dict[str, Any]:
     from ouroboros.task_carrier import LANE_CONVERSATION, execution_owner
 
     kept: List[Dict[str, str]] = []
-    if not chosen.get("services") and execution_owner(ctx).get("lane") != LANE_CONVERSATION:
+    if getattr(ctx, "_child_resumes_before_sleep", None):
+        kept = [{"kind": "child Resume", "detail": "selection answers are still held by this process"}]
+    elif not chosen.get("services") and execution_owner(ctx).get("lane") != LANE_CONVERSATION:
         try:
             return request_sleep(ctx, chosen, MODE_COLD)
         except ColdSleepBlocked as exc:
@@ -963,38 +978,37 @@ def wake_notice(chosen: Dict[str, Any], outcome: str, slept: float | None, by: A
 
 
 def enter_cold_sleep(limit_ctx: Any) -> None:
-    """The round boundary after a COLD sleep was armed (``model_sleep``).
+    """At an armed cold sleep, save the loop on the exact-pause carrier; only its chosen sources wake it.
 
-    The loop's own continuation is saved and the process parks under the same
-    exact-pause carrier; nothing wakes it but its selected sources through the
-    supervisor's sleep-wake policy. Bound external work needs the body's exact
-    acceptance before release. Other writers and local services refuse the park:
-    the model is told the blockers and stays awake — never a killed helper.
+    Observe the original child choices before writing a newer park. Bound runs
+    need exact body acceptance; other writers/services block the park without
+    ending any helper. Report the blockers and keep the model awake.
     """
     from ouroboros.budget_pause import request_pause, RAIL_MODEL_SLEEP
     from ouroboros.model_detach import is_detach, pool_available
-
+    from ouroboros.tools.control_events import child_resume_sleep_gaps
     ctx = getattr(getattr(limit_ctx, "tools", None), "_ctx", None)
-    sleep = getattr(ctx, "_model_sleep", None) if ctx is not None else None
-    if not isinstance(sleep, dict) or sleep.get("mode") != "cold":
+    sleep = getattr(ctx, "_model_sleep", None)
+    if not isinstance(sleep, dict) or sleep.get("mode") != MODE_COLD:
         return
     blockers = cold_blockers(ctx, allow_transfer=True)
-    if is_detach(sleep) and not pool_available().get("available"):
+    detach = is_detach(sleep)
+    if detach and not pool_available().get("available"):
         blockers.append({"kind": "worker_pool_unavailable"})
+    if gaps := ([] if blockers or detach else child_resume_sleep_gaps(ctx)):
+        blockers = [{"kind": "child Resume", "detail": "; ".join(gaps)}]
     if blockers:
         if getattr(ctx, "_owner_wait_requested", "") == "sleep:" + str(sleep.get("sleep_id") or ""):
             ctx._owner_wait_requested, ctx._owner_wait_deadline_at = "", ""
         ctx._model_sleep = None
         limit_ctx.messages.append({"role": "user", "content": (
-            "[SYSTEM NOTICE]\nYour cold sleep was not taken: this task still runs "
+            "[SYSTEM NOTICE]\nYour cold sleep was not taken: " + ("" if gaps else "this task still runs ")
             + "; ".join(f"{b['kind']} {b.get('run_id') or b.get('name') or b.get('detail') or ''}" for b in blockers)
-            + ". Sleep warm, wait for it, or stop it first.")})
+            + ("." if gaps else ". Sleep warm, wait for it, or stop it first."))})
         return
     if withdraw_for_new_holds(ctx, limit_ctx.messages):
-        return  # a stop begun since arming reaches the mind before the park; the same request then sleeps
+        return  # a newly seen hold reaches the mind before the park
     request_pause(limit_ctx, rail=RAIL_MODEL_SLEEP, scope="task", reason_text="The model chose a cold sleep.")
     if getattr(ctx, "_owner_wait_requested", "") == "sleep:" + str(sleep.get("sleep_id") or ""):
         ctx._owner_wait_requested, ctx._owner_wait_deadline_at = "", ""
     ctx._model_sleep = None  # no continuation owner: the ordinary loop continues awake
-
-

@@ -1,9 +1,6 @@
 // Activity dashboard subtab (P4): a single observability + minimal-control view for
 // cron/scheduled tasks, what is running/queued now, background consciousness and the services
-// tasks kept running. Management is DIRECT mechanical control via existing APIs (cancel a task, enable/
-// disable/delete/restore schedules, start/stop background consciousness, stop one kept service). Every
-// lifecycle button NAMES its action to the one audited server seam, so the owner's
-// buttons and the agent's tool mean exactly the same thing.
+// tasks kept running. Controls act directly through existing APIs; each schedule button names its audited action.
 
 import { fetchJson, isStoreMigrating, readStateJson } from './api_client.js';
 import { setInlineStatus } from './ui_helpers.js';
@@ -14,7 +11,7 @@ import { taskCancelPending } from './log_events.js';
 import { waitingModel } from './project_activity.js';
 import {
     confirmedHelperAttemptInQueue, confirmedPausedHelperAttempt, deadlineExpiredState, indexCloseOffers, indexDeadlineExpired,
-    memberState, openWorkControls, resumeTargets, workCloseOffer, workControls, workLine, workMenuActions,
+    lineReason, memberState, openWorkControls, resumeTargets, workCloseOffer, workControls, workLine, workMenuActions,
     workMenuTargetGuard, workOfEpisode, workRowView,
 } from './work_status.js';
 import { censusTaskFacts, censusTaskPhase, paintTaskPhase } from './task_phase_chip.js';
@@ -27,10 +24,9 @@ import { markView, statusMarkHtml } from './status_mark.js';
 import { openTaskReference, taskReferenceHtml } from './task_reference.js';
 import { whenLabel } from './storage_format.js';
 import { showToast } from './toast.js';
-import { normalizeConsciousness } from './consciousness_api.js';
+import { activityConsciousnessHtml } from './consciousness_status.js';
 import { switchActionWords, switchReadingWords, turnConsciousness } from './consciousness_switch.js';
-import { autonomyOf } from './consciousness_autonomy.js';
-import { allowanceText } from './consciousness_words.js';
+import { waitForConsciousnessPosition } from './consciousness_api.js';
 import { continuedRunName as runName } from './task_episodes.js';
 
 const esc = escapeHtml;
@@ -280,21 +276,26 @@ export function scheduleRowHtml(s, expanded = false, viewerZone = viewerTimeZone
     const once = String(trigger.type || 'cron') === 'once';
     const zone = String(s.timezone || '').trim();
     const timeZone = zone || undefined;
-    // One zone per row: a cron runs in its record's zone (the server's when none is stored), its cadence and times
-    // are said there, and that zone is named on the row only when it is not this viewer's. Its code goes to Details.
+    // Times use the schedule's zone; name it on the row only if it differs from the viewer's.
     const cadence = once ? `Once on ${scheduleInstantHtml(trigger.run_at, { timeZone })}` : esc(s.cadence || trigger.expr || s.cron || '');
     const timing = `${cadence}${zone && zone !== viewerZone ? ` (${esc(zone)})` : ''}`;
     const note = ['note', 'notify'].includes(s.kind);
     const next = s.next_run_at ? scheduleInstantHtml(s.next_run_at, { timeZone }) : '';
-    const runs = ['active', 'waiting'].includes(scheduleStatus(s));  // a switched-off or withdrawn row has no next run
     const status = scheduleStatus(s);
-    const enabled = status === 'active';
+    const runs = ['active', 'waiting'].includes(status);  // a switched-off or withdrawn row has no next run
+    const own = s.author === 'own';
+    const followupWait = s.waiting_detail?.followup_wait || s.followup_wait;
+    const ownWait = status === 'waiting' && !followupWait
+        && ['off', 'panic', 'unknown'].includes(s.own_time_wait) ? s.own_time_wait : '';
+    const enabled = s.enabled ?? (status === 'active' || Boolean(ownWait));
     const consumed = status === 'consumed';
     const pendingDelete = status === 'delete_pending';
     const id = esc(s.id || '');
     // A due occurrence that waits (capacity, a missing folder, an unknown fact) says why.
     const wait = s.waiting_detail ?? s.hold ?? s.waiting;
-    const waitText = typeof wait === 'string' ? wait : [wait?.reason, wait?.detail].filter(Boolean).join(': ');
+    const waitText = wait?.reason === 'own_time_off' && s.occurrence?.task_id ? tr('schedule.assignment.earlier_hold', 'Earlier accepted run is held by its own Consciousness rule')
+        : ownWait && wait?.reason === 'own_time_off' ? ''  // said once, by the own-time words below
+        : typeof wait === 'string' ? wait : [wait?.reason, wait?.detail].filter(Boolean).join(': ');
     const waiting = waitText ? ` · <span class="activity-tag">waiting: ${esc(waitText)}</span>` : '';
     const relation = String(s.relation || 'unknown');
     const hold = s.followup_hold || {};
@@ -306,7 +307,6 @@ export function scheduleRowHtml(s, expanded = false, viewerZone = viewerTimeZone
         followup_authority_unavailable: 'Original work details unavailable', work_deadline_passed: 'Original hard deadline passed',
         pending_binding_unavailable: 'Fired task awaits verified work binding',
     };
-    const followupWait = s.waiting_detail?.followup_wait || s.followup_wait;
     const withdrawal = s.withdrawal;
     const statusLabel = !pendingDelete ? status : withdrawal?.work_in_flight === true
         ? 'deletion pending · work in flight' : withdrawal?.restorable === true
@@ -314,7 +314,11 @@ export function scheduleRowHtml(s, expanded = false, viewerZone = viewerTimeZone
     const destination = s.destination || s.task || {};
     const address = `${destination.project_id ? ` · project ${esc(destination.project_id)}` : ''}${destination.chat_id != null ? ` · chat ${esc(destination.chat_id)}` : ''}`;
     // The main line: what kind, when, its next run, its state and what holds it; the codes and ids are its Details.
-    const sub = `${note ? 'Reminder · ' : s.kind === 'task' ? 'Task · ' : ''}${timing}${next && runs ? ` · next ${next}` : ''} · ${esc(statusLabel)}${hold.reason ? ` · ${esc(explanations[hold.reason] || hold.reason)}${hold.detail ? `: ${esc(hold.detail)}` : ''}` : ''}${followupWait ? ` · ${esc(explanations[followupWait] || followupWait)}` : ''}${waiting}`;
+    const kindLabel = note ? (own ? "Ouroboros's reminder · " : 'Reminder · ') : s.kind === 'task' ? (own ? "Ouroboros's task · " : 'Task · ') : '';
+    const due = ownWait && next && new Date(s.next_run_at).getTime() <= Date.now();  // kept due, not a future run
+    const ownWaitText = { panic: ' · held by Panic', off: ' · until Consciousness is on',
+        unknown: ' · Consciousness state unavailable' }[ownWait] || '';
+    const sub = `${kindLabel}${timing}${next && runs ? ` · ${due ? 'due' : 'next'} ${next}` : ''} · ${esc(statusLabel)}${ownWaitText}${hold.reason ? ` · ${esc(explanations[hold.reason] || hold.reason)}${hold.detail ? `: ${esc(hold.detail)}` : ''}` : ''}${followupWait ? ` · ${esc(explanations[followupWait] || followupWait)}` : ''}${waiting}`;
     const withdrawalDetail = withdrawal ? [
         withdrawal.at ? `withdrawn ${scheduleInstantHtml(withdrawal.at, { timeZone, includeYear: true })}` : '',
         withdrawal.by ? `by ${esc(withdrawal.by)}` : '',
@@ -322,39 +326,34 @@ export function scheduleRowHtml(s, expanded = false, viewerZone = viewerTimeZone
     ].filter(Boolean).join(' · ') : '';
     const facts = [
         once ? '' : `cron ${esc(trigger.expr || s.cron || '')}`, zone ? `time zone ${esc(zone)}` : once ? '' : 'server time zone',
+        own ? 'Ouroboros’s assignment' : s.author === 'owner' ? 'Your assignment'
+            : s.author === 'peer' ? 'Assignment from a linked Ouroboros' : 'Assignment author unknown',
+        s.requires_consciousness === true ? 'Runs only while Consciousness is on' : '',
         `relation ${esc(relation)}${binding}${address}`,
         s.deadline_at ? `deadline ${scheduleInstantHtml(s.deadline_at, { timeZone, includeYear: true })}` : '',
         s.completed_at ? 'already fired' : '', s.skill ? `from skill ${esc(s.skill)}` : '', withdrawalDetail,
     ].filter(Boolean).join(' · ');
-    // The exact hold release stays available wherever a hold exists, including on a
-    // deleted row whose accepted task still needs it; it never re-enables the row.
-    // Each lifecycle button carries the past tense of its own word for the outcome it reports.
-    const holdControl = !hold.hold_id ? ''
-        : relation === 'unknown'
+    // Each lifecycle button carries its own outcome word; Enable sends restore but reports enabled.
+    const toggle = (label, action, done, holdId = '') => `<button type="button" class="btn btn-sm btn-default" data-done="${done}" data-act="schedule-toggle" data-id="${id}" data-action="${action}"${holdId ? ` data-hold-id="${esc(holdId)}"` : ''}>${label}</button>`;
+    const lifecycle = (() => {
+        if (status === 'waiting' && !ownWait && followupWait) return '<span class="activity-tag">waiting for existing control</span>';
+        // Exact hold release is separate, even on withdrawn rows: it never enables the schedule.
+        if (hold.hold_id) return relation === 'unknown'
             ? '<span class="activity-tag">resolve relationship in conversation</span>'
-            : !s.hold_persisted
-                ? '<span class="activity-tag">hold persistence pending</span>'
-                : `<button type="button" class="btn btn-sm btn-default" data-done="restored" data-act="schedule-toggle" data-id="${id}" data-action="restore" data-hold-id="${esc(hold.hold_id || '')}">Restore hold</button>`;
-    // Restore cancels a withdrawal the server calls restorable (not fired, not held);
-    // exact hold release is a separate action.
-    const canRestore = !hold.hold_id && (withdrawal ? withdrawal.restorable === true : !(once && s.completed_at));
-    const restoreWithdrawal = canRestore
-        ? `<button type="button" class="btn btn-sm btn-default" data-done="restored" data-act="schedule-toggle" data-id="${id}" data-action="restore">Restore</button>` : '';
-    const lifecycle = pendingDelete
-        ? `${holdControl}${restoreWithdrawal}`
-        : status === 'waiting'
-            ? '<span class="activity-tag">waiting for existing control</span>'
-            : hold.hold_id
-                ? holdControl
-                : consumed
-                    ? '<span class="activity-tag">consumed once · history</span>'
-                    : `<button type="button" class="btn btn-sm btn-default" data-done="${enabled ? 'disabled' : 'enabled'}" data-act="schedule-toggle" data-id="${id}" data-action="${enabled ? 'disable' : 'restore'}">${enabled ? 'Disable' : 'Enable'}</button>`;
+            : !s.hold_persisted ? '<span class="activity-tag">hold persistence pending</span>'
+                : toggle('Restore hold', 'restore', 'restored', hold.hold_id);
+        // Restore follows the server's withdrawal offer; the legacy fallback excludes fired one-shots.
+        if (pendingDelete) return (withdrawal ? withdrawal.restorable === true : !(once && s.completed_at)) ? toggle('Restore', 'restore', 'restored') : '';
+        if (consumed) return '<span class="activity-tag">consumed once · history</span>';
+        return enabled ? toggle('Disable', 'disable', 'disabled') : toggle('Enable', 'restore', 'enabled');
+    })();
     const text = (note ? s.notification?.text : s.task?.text || s.task?.objective) || s.description || s.objective_preview || '';
     const title = s.display_name || s.name || s.id || 'schedule';
     return `<div class="ui-row activity-row activity-schedule">
         <span class="ui-row-title activity-name" data-i18n-authored>${esc(title)}</span>
         <div class="ui-row-meta activity-lines"><span class="activity-sub">${sub}</span>${scheduleRunHtml(s, timeZone)}</div>
         <div class="ui-row-actions activity-row-actions">${lifecycle}
+           ${s.assignment_revision ? `<button type="button" class="btn btn-sm btn-default" data-act="schedule-assign" data-id="${id}" data-name="${esc(title)}" data-revision="${esc(s.assignment_revision)}" data-own-time="${s.requires_consciousness === true ? '1' : '0'}" data-peer="${s.author === 'peer' ? '1' : '0'}" data-note="${note ? '1' : ''}">Make it my assignment</button>` : ''}
            <button type="button" class="btn btn-sm btn-danger" data-act="schedule-delete" data-id="${id}" data-note="${note ? '1' : ''}">Delete</button></div>
         ${rowDetailsHtml({ key: `schedule:${s.id || ''}`, open: expanded, text, title, facts, scheduleId: String(s.id || '') })}
     </div>`;
@@ -382,8 +381,8 @@ export function scheduleOutcomeToast(action, outcome, { word = action, done: don
     if (outcome.status === 'delete_deferred') return [`Schedule deletion is pending: ${detail}`, 'info'];
     if (outcome.ok !== true) return [`Schedule ${word} changed, but did not finish successfully: ${detail}`, 'warn'];
     const done = outcome.status === 'withdrawn' ? 'withdrawn' : doneWord || `${action}d`;
-    // Lifecycle actions govern FUTURE dispatch; a run already admitted keeps
-    // going. Silence here would let the owner read the button as a stop.
+    if (action === 'make_owner') return [`Schedule ${done} for future runs. Earlier runs keep their assignment.`, 'info'];
+    // Silence could make a future-only lifecycle action read as a stop.
     if (outcome.running_or_queued === true) {
         return [`Schedule ${done}. A task it already admitted is queued or running and was not cancelled.`, 'info'];
     }
@@ -463,6 +462,7 @@ export function initActivity({ mount, ws, openDashboardTab = null } = {}) {
     let busy = false;
     // The switch's preview is being read (seconds on a large install): a repaint meanwhile keeps saying so.
     let switchReading = false;
+    const switchReads = new AbortController();
     let refreshRevision = 0;
     let migrationTimer = null, destroyed = false;
     // Remembered across re-renders: whether each disclosure (a group, a row's Details) is open, by its key. A refresh
@@ -565,7 +565,11 @@ export function initActivity({ mount, ws, openDashboardTab = null } = {}) {
                 && waiting?.reason === 'continuation_writer_unsettled' && !waiting.selected ? heldWorkFacts(waiting.blockers) : '';
             const meta = `${outcome ? phaseSlot(outcome) : `${stateMark(view)}${esc(kindLabel)}`}${secondary ? ` · ${esc(secondary)}` : ''}${heldFacts ? ` · ${esc(heldFacts)}` : ''}${q.type && q.type !== 'task' ? ` · ${esc(q.type)}` : ''}${rt}`;
             const hold = hideQueueFacts ? null : t.project_admission_hold;
-            const projectWait = hold?.label ? ` · ${esc(hold.label)}: ${esc(hold.detail || hold.reason)}` : '';
+            const holdDetail = hold?.detail || hold?.reason || '';
+            const said = secondary ? lineReason(shown) : null;  // the one reason its line says, as workLine chose it
+            const labelShown = said?.code === 'project_admission' && said.text === hold?.label;
+            const projectWait = hold?.label && (!labelShown || holdDetail)
+                ? ` · ${esc([labelShown ? '' : hold.label, holdDetail].filter(Boolean).join(': '))}` : '';
             // The trigger says what the press offers: a root's work controls, else the card-state set (click handler).
             const root = phases.has(ownId) || isRootTaskRow(t, ownId);
             const work = root ? ownWork : null;
@@ -635,28 +639,6 @@ export function initActivity({ mount, ws, openDashboardTab = null } = {}) {
             expired.length ? groupHtml('expired', `${deadlineExpiredWord()} (${expired.length})`, expired, { open: true }) : ''].join('');
     }
 
-    function renderBg(stateData, kept) {
-        if (typeof stateData?.bg_consciousness_enabled !== 'boolean') throw new Error('Background state unavailable');
-        const enabled = stateData.bg_consciousness_enabled;
-        const bg = (stateData && stateData.bg_consciousness_state) || {};
-        const detail = esc(String(bg.detail || '').replace(/\.$/, ''));
-        const facts = [
-            enabled && bg.level ? esc(autonomyOf(bg.level)?.label || bg.level) : '',
-            bg.last_wake_at ? `last wake ${esc(whenLabel(bg.last_wake_at))}${bg.last_wake_outcome ? ` (${esc(bg.last_wake_outcome)})` : ''}` : '',
-            // The money line in the Consciousness tab's own words ("≥ $1.50 of $15.00 in the last 24 hours").
-            esc(allowanceText(normalizeConsciousness(bg, { enabled }))),
-            Number.isFinite(Number(bg.max_tasks)) ? esc(fmt('own tasks {running}/{max}', { running: Number(bg.tasks_running || 0), max: Number(bg.max_tasks) })) : '',
-        ].filter(Boolean).join(' · ');
-        return `<div class="ui-row activity-row">
-            <span class="ui-row-title activity-name">Consciousness</span>
-            <span class="ui-row-meta activity-sub">${esc(bg.position || (enabled ? 'enabled' : 'disabled'))}${detail ? ` · ${detail}` : ''}${facts ? ` · ${facts}` : ''}</span>
-            <div class="ui-row-actions activity-row-actions">
-                <button type="button" class="btn btn-sm btn-default" data-act="bg-toggle" data-enabled="${enabled ? '1' : '0'}"${ws && !switchReading ? '' : ' disabled'}>${esc(switchReading ? switchReadingWords() : switchActionWords(enabled))}</button>
-                <button type="button" class="btn btn-sm btn-ghost" data-act="bg-open" aria-label="Open Dashboard › Consciousness"${openDashboardTab ? '' : ' hidden'}>Details</button>
-            </div>
-        </div>${keptServicesHtml(kept)}`;
-    }
-
     // The standing promises first: what will run, then what waits or is held, then what is withdrawn or switched off.
     const SCHEDULE_RANKS = { active: 0, waiting: 1, held: 1, delete_pending: 2 };
 
@@ -705,11 +687,13 @@ export function initActivity({ mount, ws, openDashboardTab = null } = {}) {
     // Background's state with the kept services, the schedules' list.
     const renderers = [
         ({ rows, census }) => renderQueue(rows?.queue, census),
-        ({ state, kept }) => renderBg(state, kept),
+        ({ state, kept }) => activityConsciousnessHtml(state, {
+            canTurn: Boolean(ws?.send), canOpen: Boolean(openDashboardTab), reading: switchReading,
+        }) + keptServicesHtml(kept),
         renderSchedules,
     ];
 
-    async function refresh() {
+    async function refresh({ confirmedState } = {}) {
         if (destroyed) return;
         clearTimeout(migrationTimer); migrationTimer = null;
         const revision = ++refreshRevision;
@@ -724,7 +708,7 @@ export function initActivity({ mount, ws, openDashboardTab = null } = {}) {
         // and the accepted state, Background from the state and the kept services, Scheduled from its list — so no
         // section waits for a read it does not consume: a slow schedules or kept read never holds the queue's rows
         // (and the control rights their buttons carry) for state a Resume has already accepted.
-        stateRead = readStateJson();
+        stateRead = confirmedState ? Promise.resolve(confirmedState) : readStateJson();
         // This view renders only the queue; queue_only skips the whole task-results scan server-side (v6.9x P2).
         const queueRead = getJson('/api/tasks?queue_only=1');
         // Apply accepted queue/state immediately so work controls, the per-census Close index and expired-helper Stop
@@ -764,6 +748,9 @@ export function initActivity({ mount, ws, openDashboardTab = null } = {}) {
                 section.loaded = true;
                 setInlineStatus(status, '');
             } catch (error) {
+                // Last-known Background details may still help; an unread current switch provides no next action.
+                const staleSwitch = content.querySelector?.('[data-act="bg-toggle"]');
+                if (staleSwitch) staleSwitch.disabled = true;
                 if (isStoreMigrating(error)) {
                     setInlineStatus(status, 'Saved tasks are being upgraded…');
                     migrationTimer ??= setTimeout(refresh, 700);
@@ -799,13 +786,12 @@ export function initActivity({ mount, ws, openDashboardTab = null } = {}) {
 
     // One seam for every lifecycle button: the owner NAMES the action and why.
     // The server applies and audits it; nothing here infers a command from text.
-    // Delete goes through here too — reading the outcome is not optional for one
-    // button and skipped for another, or a refused delete reads as a silent no-op.
+    // Delete goes through here too — skipping its outcome would present a refused delete as a silent no-op.
     async function scheduleAction(id, action, reason, expectedHoldId = '', words = {}) {
         const outcome = await fetchJson(`/api/schedules/${encodeURIComponent(id)}/action`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ action, reason, expected_hold_id: expectedHoldId }),
+            body: JSON.stringify({ action, reason, expected_hold_id: expectedHoldId, expected_assignment_revision: words.revision }),
         });
         const toast = scheduleOutcomeToast(action, outcome, words);
         if (toast) showToast(...toast);
@@ -819,6 +805,7 @@ export function initActivity({ mount, ws, openDashboardTab = null } = {}) {
         const act = btn.dataset.act;
         const id = btn.dataset.id || '';
         if (act === 'bg-open') { openDashboardTab?.('consciousness'); return; }
+        if (act === 'bg-toggle' && btn.disabled) return;
         if (act === 'close-expired') {
             const current = lastCloseOffers.get(id) || '';
             if (current && current === btn.dataset.closeExpired) await closeExpiredAction(id, current, { settle: resumeSettled });
@@ -912,22 +899,28 @@ export function initActivity({ mount, ws, openDashboardTab = null } = {}) {
         }
         busy = true;
         btn.disabled = true;
+        let confirmedState;
         try {
-            if (act === 'schedule-delete') {
+            if (act === 'schedule-delete' || act === 'schedule-assign') {
+                const taking = act === 'schedule-assign', waits = btn.dataset.ownTime === '1';
                 const noun = btn.dataset.note === '1' ? 'reminder' : 'schedule';
-                const confirmedDelete = await openConfirmDialog({
-                    title: `Delete ${noun}`,
-                    body: `Delete this ${noun}? It stays restorable for a while and is removed after the retention window once its work has settled. This does not cancel work already started.`,
-                    confirmLabel: 'Delete',
-                    danger: true,
+                const label = taking ? 'Make it my assignment' : 'Delete', revision = btn.dataset.revision;
+                const body = !taking ? `Delete this ${noun}? It stays restorable for a while and is removed after the retention window once its work has settled. This does not cancel work already started.`
+                    : noun === 'reminder' && waits ? 'Future reminders from “{name}” become your assignment and no longer wait for Consciousness to be on. It stays a reminder and starts no task. Its other settings and any hold on it stay as they are.'
+                    : noun === 'reminder' ? 'Future reminders from “{name}” become your assignment. It stays a reminder and starts no task. Its other settings and any hold on it stay as they are.'
+                    : btn.dataset.peer === '1' ? 'Future runs of “{name}” become your assignment. The linked letter, its limits and the existing Safety checks for Ouroboros’s own life stay in place. Other holds and runs already admitted stay as they are.' : waits ? 'Future runs of “{name}” become your assignment. They no longer wait for Consciousness to be on or use its autonomy setting and daily allowance. Future runs follow your Safety settings for assigned work. Other holds, saved work limits and runs already admitted stay as they are.'
+                    : 'Future runs of “{name}” become your assignment and follow your Safety settings for assigned work. Other holds, saved work limits and runs already admitted stay as they are.';
+                if (!await openConfirmDialog({
+                    title: taking ? label : `Delete ${noun}`, body,
+                    bodyParams: taking ? { name: btn.dataset.name } : null, confirmLabel: label, danger: !taking,
+                })) return;
+                await scheduleAction(id, taking ? 'make_owner' : 'delete', `owner confirmed ${label} from Activity`, '', {
+                    word: taking ? 'assignment' : 'delete', done: taking ? 'is now your assignment' : '', revision,
                 });
-                if (!confirmedDelete) return;
-                await scheduleAction(id, 'delete', 'owner deleted the schedule from Activity');
             } else if (act === 'schedule-toggle') {
-                // The button already carries the action it means; no full-record
-                // round trip, so a stale read can never overwrite runtime fields.
+                // The button carries the action it means; a stale row cannot overwrite runtime fields.
+                // The outcome speaks the pressed word (Enable sends `restore` and says "enabled").
                 const action = btn.dataset.action === 'disable' ? 'disable' : 'restore';
-                // The outcome speaks the pressed button's word (Enable sends `restore` and says "enabled").
                 await scheduleAction(id, action, `owner chose ${action} from Activity`, btn.dataset.holdId || '',
                     { word: btn.textContent.trim().toLowerCase() || action, done: btn.dataset.done || '' });
             } else if (act === 'kept-stop') {
@@ -950,15 +943,20 @@ export function initActivity({ mount, ws, openDashboardTab = null } = {}) {
                 showToast(...keptStopToast(receipt, name));
             } else if (act === 'bg-toggle') {
                 // The one switch (consciousness_switch.js): it names what changes, then sends the Dashboard's /bg.
-                switchReading = true;  // the preview read can take seconds on a large install; a repaint keeps it
+                switchReading = true;
                 btn.textContent = switchReadingWords();
                 const done = () => {
                     switchReading = false;
                     const current = mount.querySelector('[data-act="bg-toggle"]');
                     if (current) current.textContent = switchActionWords(current.dataset.enabled === '1');
                 };
-                if (await turnConsciousness(btn.dataset.enabled === '1' ? 'off' : 'on', { ws, onRead: done })) {
-                    await new Promise((resolve) => setTimeout(resolve, 400));
+                const enable = btn.dataset.enabled !== '1';
+                if (await turnConsciousness(enable ? 'on' : 'off', { ws, onRead: done }) && !destroyed) {
+                    try {
+                        confirmedState = await waitForConsciousnessPosition(enable, { signal: switchReads.signal });
+                    } catch {
+                        if (!destroyed) showToast(tr('consciousness.switch.unconfirmed', 'Could not confirm the new Consciousness setting.'), 'warning');
+                    }
                 }
             }
         } catch (exc) {
@@ -972,7 +970,7 @@ export function initActivity({ mount, ws, openDashboardTab = null } = {}) {
             busy = false;
             switchReading = false;
             btn.disabled = false;
-            await refresh();
+            await refresh({ confirmedState });
         }
     });
 
@@ -990,6 +988,7 @@ export function initActivity({ mount, ws, openDashboardTab = null } = {}) {
 
     return { refresh, destroy() {
         destroyed = true;
+        switchReads.abort();
         lastQueue = null;
         lastCensus = lastHelperCensus = null;
         lastCloseOffers = new Map();

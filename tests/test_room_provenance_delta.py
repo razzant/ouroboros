@@ -113,7 +113,12 @@ def test_actual_main_context_names_every_room_by_its_registry_label(tmp_path):
     assert "] UNKNOWN" not in block, block  # a row this room holds is not repeated among the others
     assert "PROJECT" not in changing  # an unsigned outgoing row is a task fact there: counted, with its reader
     assert "task facts 1, ~7 chars; no page of that room yet; memory_read(room_id='1500', rows=true)" in block
-    assert "HIDDEN" not in changing and "A2A EXCLUDED" not in changing
+    # The hidden partition is not Main's: its row never enters this room. A standalone host System row stays visible to
+    # every integrating focus in its own room among the other conversations (DESIGN.md, ``host_notice``), once.
+    assert "HIDDEN" not in room and "A2A EXCLUDED" not in changing
+    hidden = block.split("### Hidden [chat_id=0]\n", 1)[1].split("\n\n", 1)[0]
+    assert "host notices 1, task facts 0" in hidden and changing.count("[host; row:0@") == 1
+    assert hidden.splitlines()[-1].endswith("] HIDDEN") and changing.count("HIDDEN") == 1
     reader = SimpleNamespace(drive_root=root)
     directory = _memory_read(reader, room_id="*", start=0)
     assert directory.startswith("Open rooms: 4 in 4 conversations")  # the directory has no focus: Main too
@@ -147,7 +152,7 @@ def test_project_room_and_explicit_history_keep_the_row_author_and_its_body(tmp_
     label = "Ambiguous room [chat_id=1500]" if ambiguous else "Project Alpha [chat_id=1500]"
     room = section(_view(tmp_path, 1500), f"## This room ({label})")
     # Label uncertainty never widens the room: only its own row, its author with the transport fact.
-    assert "; Alex [provider=mail]; row:1500@2026-01-01T00:01:00Z#" in room
+    assert "[Alex [provider=mail]; row:1500@2026-01-01T00:01:00Z#" in room
     assert "] project\n  second line" in room
     assert "] main" not in room and "sibling" not in room and "a2a" not in room
     memory = Memory(root)

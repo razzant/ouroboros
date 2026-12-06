@@ -750,6 +750,17 @@ CURRENT_PRODUCER_CONTRACTS = {"WORLD_SIZE_NOTICE": (False, "ok"),  # the map's s
     # #3981 control_storage._read_refusal: a task outside what the caller may read is refused before anything is read
     # or proposed. The bare line is a policy denial like every ACCESS_BLOCKED publication; the retired pair never saw it.
     "ACCESS_BLOCKED": (True, "blocked"),
+    # Settings files: the legacy text classifier uses the marker; native replies use the code.
+    # A cleanup warning alone is an error. As a suffix it preserves the process's own result.
+    "SECRET_FILES_INCOMPATIBLE": (False, "ok"),
+    "native:TOOL_ARG_ERROR:SECRET_FILES_INCOMPATIBLE": (True, "argument_error"),
+    "SECRET_FILES_UNAVAILABLE": (True, "unavailable"),
+    "native:CAPABILITY_UNAVAILABLE:SECRET_FILES_UNAVAILABLE": (True, "unavailable"),
+    "SECRET_FILES_INVALID": (False, "ok"),
+    "native:TOOL_ARG_ERROR:SECRET_FILES_INVALID": (True, "argument_error"),
+    "SECRET_FILES_PREPARATION_FAILED": (True, "error"),
+    "native:TOOL_ERROR:SECRET_FILES_PREPARATION_FAILED": (True, "error"),
+    "SECRET_FILE_CLEANUP_FAILED": (True, "error"),
 }
 
 

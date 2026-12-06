@@ -207,10 +207,14 @@ def test_restart_refusal_keeps_the_prior_launch_and_says_why_with_or_without_a_r
     assert (json.loads(tail)["stop_failed"] is True) if held == "unconfirmed" else tail == ""  # the stop's facts ride along
     assert launched == [] and services._SERVICES[key] is record and log.read_text(encoding="utf-8") == "previous start\n"
     if result is not None:
-        assert (result.status, result.code, dict(result.meta)) == ("blocked", "LEGACY_BLOCKED", {"process_not_started": True})
+        from ouroboros.task_finalization import _prior_tool_allows_quota_continue
+
+        meta = {"process_not_started": True, "operation_outcome": "unknown"}
+        assert (result.status, result.code, dict(result.meta)) == ("blocked", "LEGACY_BLOCKED", meta)
         typed, replay = _consumers("start_service", result)
         assert typed.failed is True and typed.facts["status"] == "blocked" and typed.facts["tool_result_code"] == "LEGACY_BLOCKED"
-        assert typed.facts["tool_result_meta"] == {"process_not_started": True}  # the retire may have signalled: no no-effect claim
+        assert typed.facts["tool_result_meta"] == meta
+        assert not _prior_tool_allows_quota_continue({"tool": "start_service", **typed.facts})
         assert typed.buckets == {"policy_denials": 1}  # a refusal, not execution-health degradation
         assert replay.failed is typed.failed and replay.buckets == typed.buckets  # the stored text is read the same way
         assert (replay.facts["status"], replay.facts["tool_result_code"]) == (
@@ -222,6 +226,7 @@ def test_restart_proceeds_once_the_prior_launch_is_confirmed_ended_even_if_its_o
         invoke, monkeypatch, tmp_path, output_failure):
     """Over-refusal control: the stop's own error status is not the unconfirmed-end fact. A confirmed stop whose
     declared outputs could not be registered frees the name, and the new start goes ahead."""
+    from ouroboros.task_finalization import _prior_tool_allows_quota_continue
     from ouroboros.tools import shell
 
     services, key, record, log, launched = _restart(invoke, monkeypatch, tmp_path, measured=True,
@@ -234,6 +239,8 @@ def test_restart_proceeds_once_the_prior_launch_is_confirmed_ended_even_if_its_o
 
     assert launched == ["demo"] and not log.exists() and key not in services._SERVICES
     assert (result.status, result.code) == ("ok", "OK") and json.loads(result.text)["state"] == "running"
+    typed, _ = _consumers("start_service", result)
+    assert _prior_tool_allows_quota_continue({"tool": "start_service", **typed.facts})
 
 
 @pytest.mark.parametrize(("executor_answer", "route"), [
@@ -262,7 +269,7 @@ def test_restart_follows_the_stops_own_answer_when_another_stop_retired_the_reco
         assert cause.startswith("⚠️ SERVICE_ALREADY_RUNNING: demo: processes of its previous start are not confirmed ended")
         assert json.loads(tail)["stop_failed"] is True and launched == []
         assert result is None or (result.status, result.code, dict(result.meta)) == (
-            "blocked", "LEGACY_BLOCKED", {"process_not_started": True})
+            "blocked", "LEGACY_BLOCKED", {"process_not_started": True, "operation_outcome": "unknown"})
     else:
         assert launched == ["demo"] and json.loads(text)["state"] == "running"
         assert result is None or (result.status, result.code) == ("ok", "OK")

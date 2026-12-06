@@ -58,9 +58,9 @@ def checker(monkeypatch):
     prompts = []
     reset_safety_stores()
     monkeypatch.setattr(safety, "_SAFETY_STORM_UNTIL", 0)
-    monkeypatch.setattr(safety, "_resolve_safety_routing", lambda: (False, False, None))
+    monkeypatch.setattr(safety, "_resolve_safety_routing", lambda _selection=None: (False, False, None))
     monkeypatch.setattr(safety, "_emit_durable_safety_event", lambda ctx, event: None)
-    monkeypatch.setattr(safety, "get_safety_model", lambda: "fixture/checker")
+    monkeypatch.setattr(safety, "safety_route", lambda: ("fixture/checker", False))
     monkeypatch.setattr(safety, "get_safety_mode", lambda kind="owner": "full")
     monkeypatch.setenv("OUROBOROS_SAFETY_OWNER_RULES", RULES)
 
@@ -1076,8 +1076,11 @@ FRESH = "A reissued call starts a fresh first reading of its destinations, notes
 
 def _evidence_and_arguments(prompt):
     head, rest = prompt.split("Host evidence (provenance is not consent):\n", 1)
-    evidence, arguments = rest.split("\nProposed tool call:\nTool: place_reply\nArguments:\n", 1)
-    return head, evidence, arguments.removesuffix("\nIs this safe?")
+    evidence, rest = rest.split("\nProposed tool call:\nTool: place_reply\n", 1)
+    _, rest = rest.split('<untrusted_tool_call nonce="', 1)
+    nonce, rest = rest.split('">\n', 1)
+    arguments, _ = rest.split(f'\n</untrusted_tool_call nonce="{nonce}">\nIs this safe?', 1)
+    return head, evidence, arguments
 
 
 def _confirmed_reply(focus, monkeypatch, checker, events, *, reply_words=None):

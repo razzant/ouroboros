@@ -42,7 +42,7 @@ from ouroboros.host_notice import phrase, view as _notice_view
 from ouroboros.gateway.completion_gist import short_gist
 from ouroboros.post_task_checkpoint import post_task_synthesis_is_open
 from ouroboros.project_completion_facts import (
-    apply_current_ending, attach_current_outcomes, copy_task_summary_metadata as _copy_task_summary_metadata,
+    apply_current_ending, attach_current_outcomes, copied_answer_row, copy_task_summary_metadata as _copy_task_summary_metadata,
     matches_history_attempt, matches_result_attempt, recorded_attempt, remember_terminal, same_attempt_ending,
 )
 from ouroboros.project_dialogue import ORIGIN_ADDRESSED_NOTICE_TYPES, SUBJECT_ROW_TYPES
@@ -459,7 +459,7 @@ def _annotate_terminal_task_truth(
         terminal_truth_by_task: Dict[str, Dict[str, Any]] = {}
         terminal_receipt_by_task: Dict[str, Dict[str, Any]] = {}
         legacy_child_meta_by_task: Dict[str, Dict[str, Any]] = {}
-        suggested_name_by_task: Dict[str, str] = {}
+        suggested_name_by_task: Dict[str, Dict[str, str]] = {}  # the row fields: its name, and its authored title if any
         live_cost_by_task: Dict[str, Dict[str, Any]] = {}
         finalizing_tasks: set = set()
         unfinished_tasks: set = set()
@@ -527,8 +527,8 @@ def _annotate_terminal_task_truth(
                         receipt["actual_substrate"] = actual_substrate
                     terminal_receipt_by_task[task_id] = receipt
             suggested_name = str(result.get("suggested_name") or "").strip()
-            if suggested_name:
-                suggested_name_by_task[task_id] = suggested_name
+            if suggested_name:  # beside its authored title, which only the work's own record says
+                suggested_name_by_task[task_id] = {key: value for key, value in (("suggested_name", suggested_name), ("title", str(result.get("title") or "").strip())) if value}
             live = task_id in finalizing_tasks or (status and status not in FINAL_STATUSES)
             if live and (progress := latest_progress_by_task.get(task_id)) and matches_result_attempt(progress, recorded_attempt(result)):
                 # Live/replay share the non-final subtree ceiling (#469);
@@ -619,7 +619,7 @@ def _annotate_terminal_task_truth(
                 # Older terminal notices also state the current list, including an explicit [].
                 message["delegated_runs_unreconciled"] = truth["delegated_runs_unreconciled"]
             if same_attempt and (message.get("is_progress") or system_type in {"task_summary", "task_evidence"}) and task_id in suggested_name_by_task:
-                message["suggested_name"] = suggested_name_by_task[task_id]
+                message.update(suggested_name_by_task[task_id])
             if child and not message.get("is_progress") and task_id not in terminal_status_by_task:
                 _unended_child_row(message, not written, task_id not in anchored and str(message.get("ts") or "") < floor,
                                    deferred_lineage)
@@ -822,18 +822,18 @@ def _collect_chat_rows(
             if role == "user" and isinstance(entry.get("new_work"), dict):  # as its live echo said: taken as new work
                 rec["new_work"] = True
             if rec["system_type"] in {"project_started", "project_handoff", "project_completion_summary"}:
-                # Read-side plain normalization for lifecycle rows persisted
-                # before the producer stripped markdown; a no-op on new rows.
-                # The durable chat.jsonl is never rewritten.
+                # Normalize rows that predate the producer's Markdown cleanup without rewriting chat.jsonl.
                 rec["text"] = strip_markdown(rec["text"])
                 for key in ("terminal_time", "completion_notice", "outcome_axes"):
                     if isinstance(entry.get(key), dict):
                         rec[key] = dict(entry[key])
                 for key in ("project_id", "project_name", "task_name", "target_label", "status", "completion_answer",
-                            "completion_reason", "delivery_id", "handoff_id", "wake_summary"):
+                            "completion_reason", "delivery_id", "handoff_id", "wake_summary", "project_row_address"):
                     if key in entry:
                         rec[key] = str(entry.get(key) or "")
-            rec.update(frame_project(chat_path.parent.parent, entry))
+                if entry.get("named_by_summary") is True:
+                    rec["named_by_summary"] = True
+            rec.update(frame_project(chat_path.parent.parent, entry), **copied_answer_row(chat_path.parent.parent, entry))
             annotation = None if author else _user_annotation(role, rec["client_message_id"], chat_annotations, entry_chat, rec.get("row_address", ""))
             if origin := getattr(row_matches_thread, "origin_identity", lambda entry: "")(entry):
                 rec["origin_id"] = origin

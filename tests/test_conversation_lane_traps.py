@@ -66,6 +66,29 @@ def test_every_child_is_told_the_spawners_transport_policy(monkeypatch):
     assert captured[0][-1] is True
 
 
+def test_only_a_preparatory_start_tells_its_child_to_warm_its_code():
+    """#2988: a child of the start an assisted update owns is told the clean base it expects, to check before it
+    imports its own code ahead of its ``worker_ready``; every other child starts exactly as before, with the same
+    eight arguments and nothing more."""
+    from supervisor import worker_process
+
+    started = []
+
+    class Ctx:
+        def get_start_method(self):
+            return "spawn"
+
+        def Process(self, **kwargs):
+            started.append(kwargs)
+            return _FakeProcess()
+
+    worker_process.spawn_worker_process(Ctx(), 0, None, None, "/repo", "/data")
+    worker_process.spawn_worker_process(Ctx(), 1, None, None, "/repo", "/data", preload_base="b" * 40)
+    assert [sorted(kwargs) for kwargs in started] == [["args", "target"], ["args", "kwargs", "target"]]
+    assert started[0]["target"] is started[1]["target"] is worker_process.worker_main
+    assert len(started[1]["args"]) == 8 and started[1]["kwargs"] == {"preload_base": "b" * 40}
+
+
 def _policy_entry(*args):
     """The real ``worker_main`` in a real child with only the agent replaced: its task reports the child's policy."""
     from ouroboros import agent, extension_loader
@@ -127,6 +150,65 @@ def test_a_spawned_or_forkserver_carrier_keeps_the_servers_proxy_policy(tmp_path
                 channel.close()
                 channel.cancel_join_thread()
             stop_socket_sharer()
+
+
+def _warm_entry(*args, **kwargs):
+    """The real ``worker_main`` in a real child (as ``_policy_entry``), its agent, extension reload, base check and
+    first-party walk replaced: the walk answers, as what it could not import, the steps this child took before it."""
+    from ouroboros import agent, extension_loader
+    from supervisor import worker_chat_lane, worker_process
+
+    seen, authority = [], worker_process._prepare_worker_task_runtime
+    agent.make_agent = lambda **_: SimpleNamespace()
+    extension_loader.reload_all = lambda *_a, **_k: None
+    worker_process._prepare_worker_task_runtime = lambda: seen.append("authority") or authority()
+    worker_process._clean_base_refusal = lambda base: seen.append(f"check:{base}") or ""
+    worker_chat_lane.preload_first_party_code = lambda: [*seen, "walk"]
+    worker_process.worker_main(*args, **kwargs)
+
+
+def test_a_told_child_checks_its_base_then_warms_before_its_worker_ready(tmp_path, monkeypatch):
+    """#2988 in a real spawned child, never this process (its environment, buses and ``sys`` stay the test's): a
+    child told its base loads the update authority, checks that base, walks its own code and only then writes its
+    ``worker_ready``, which says it warmed and carries the check and the walk as the birth's sections."""
+    import json
+    import multiprocessing
+    import queue as stdqueue
+    import time
+
+    from supervisor import worker_process
+    from tests._shared import stop_socket_sharer
+
+    monkeypatch.setattr(worker_process, "worker_main", _warm_entry)
+    ctx = multiprocessing.get_context("spawn")
+    incoming, outgoing = ctx.Queue(), ctx.Queue()
+    proc = worker_process.spawn_worker_process(ctx, 1, incoming, outgoing, tmp_path, tmp_path, preload_base="b" * 40)
+    events, row = tmp_path / "logs" / "events.jsonl", None
+    try:
+        deadline = time.monotonic() + 180  # a cold child imports the worker stack on a loaded machine
+        while row is None and time.monotonic() < deadline:
+            try:
+                outgoing.get(timeout=1)  # its frames keep flowing while it boots
+            except stdqueue.Empty:
+                assert proc.is_alive(), ("the child ended before its worker_ready", proc.exitcode)
+            lines = (events.read_text(encoding="utf-8") if events.exists() else "").split("\n")[:-1]
+            row = next((r for r in map(json.loads, filter(None, lines)) if r.get("type") == "worker_ready"), None)
+    finally:
+        try:
+            incoming.put(None)  # the worker loop's own end
+            proc.join(timeout=15)
+            if proc.is_alive():
+                proc.kill()
+                proc.join(timeout=5)
+        finally:
+            worker_process.close_worker_stop_channel(proc)
+            for channel in (incoming, outgoing):
+                channel.close()
+                channel.cancel_join_thread()
+            stop_socket_sharer()
+    assert row is not None, "no worker_ready within the deadline"
+    assert row["preload"] is True and row["preload_failed"] == ["authority", "check:" + "b" * 40, "walk"]
+    assert {"preload_check", "preload"} <= set(row["sections_ms"])
 
 
 def test_presence_post_task_reads_the_admission_fact_not_the_process():

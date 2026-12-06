@@ -257,6 +257,12 @@ def test_a_large_ignored_output_keeps_a_bounded_typed_transfer_and_its_receipt(t
         meta = dict(result.meta)
         assert (result.status, meta["target_files_changed"], meta["disposition_recorded"]) == (
             ("ok", True, True) if recorded else ("blocked", True, False)), result.text
+        from ouroboros.loop_tool_execution import _typed_result_metadata
+        from ouroboros.task_finalization import _prior_tool_allows_quota_continue
+
+        name = "integrate_delegated_patch"
+        call = {"tool": name, **_typed_result_metadata(name, result.text, not recorded, result)}
+        assert _prior_tool_allows_quota_continue(call)  # disposition and observed file effects are separate
         assert (meta["files_changed"], meta["unindexed_count"]) == (301, 300) and "(301 file(s), 1 staged)" in result.text
         assert Path(meta["target_root"]).resolve() == target.resolve() and "target_root_omitted" not in meta
         assert meta["unindexed"] == names[:len(meta["unindexed"])] and 0 < len(meta["unindexed"]) <= 20
@@ -301,6 +307,15 @@ def test_an_unreversed_staging_failure_says_what_is_known_and_what_was_recorded(
         assert "INTEGRATE_APPLIED_UNSTAGED" in text and "over 2 path(s)" in text and "is not known" in text, text
         assert (meta["target_files_changed"], meta["files_attempted"], meta["files_changed"], meta["disposition_recorded"]
                 ) == (True, 2, None, recorded) and "unindexed" not in meta  # an attempt; what remains is unknown
+        from ouroboros.loop_tool_execution import _typed_result_metadata
+        from ouroboros.task_finalization import _prior_tool_allows_quota_continue
+
+        name = "integrate_delegated_patch"
+        assert result.meta["operation_outcome"] == "unknown"
+        call = {"tool": name, **_typed_result_metadata(name, result.text, True, result)}
+        assert not _prior_tool_allows_quota_continue(call)
+        call["tool_result_meta"].pop("operation_outcome")  # resume of an older typed trace
+        assert not _prior_tool_allows_quota_continue(call)
         assert ("The run is recorded as applied" in text) == recorded, text
         assert ("could NOT be recorded" in text) == (not recorded), text
         again = _integrate_delegated_patch(ctx, entry.run_id, "apply", "")

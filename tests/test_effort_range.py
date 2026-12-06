@@ -878,10 +878,13 @@ def test_the_generic_save_accepts_a_tier_per_key_and_refuses_anything_else(monke
     assert effort_range(stored) == {"min": "low", "recommended": "ultra", "max": "high"}
 
 
-def test_the_endpoint_is_indexed_mirrored_and_owner_only_for_the_browser():
+def test_the_endpoint_is_indexed_mirrored_and_owner_only_for_the_browser(monkeypatch):
     from types import SimpleNamespace
 
-    from ouroboros.browser_policy import _is_effort_range_owner_post
+    from ouroboros import browser_policy
+    from ouroboros.browser_policy import browser_request_block_reason
+
+    monkeypatch.setattr(browser_policy, "runtime_service_kind", lambda *a: "main")  # the live gate at our endpoint
     from ouroboros.gateway.contracts import EffortRange, OwnerEffortRangeResponse, StateResponse
     from ouroboros.gateway.endpoint_index import HTTP_ENDPOINTS
 
@@ -891,9 +894,15 @@ def test_the_endpoint_is_indexed_mirrored_and_owner_only_for_the_browser():
     assert set(EffortRange.__annotations__) == {"min", "recommended", "max"}
     assert get_type_hints(OwnerEffortRangeResponse)["effort_range"] is EffortRange
     assert get_type_hints(StateResponse)["effort_range"] is EffortRange
-    assert _is_effort_range_owner_post(SimpleNamespace(method="POST", url="http://127.0.0.1:8765/api/owner/effort-range"))
-    assert _is_effort_range_owner_post(SimpleNamespace(method="POST", url="http://127.0.0.1:8765/api/owner/effort%2Drange/"))
-    assert not _is_effort_range_owner_post(SimpleNamespace(method="GET", url="http://127.0.0.1:8765/api/owner/effort-range"))
+
+    def blocked(method, url):
+        request = SimpleNamespace(method=method, url=url, post_data="")
+        return "BROWSER_OWNER_CONTROL_BLOCKED" in browser_request_block_reason(
+            request, None, restricted=False, runtime_mode="advanced")
+
+    assert blocked("POST", "http://127.0.0.1:8765/api/owner/effort-range")
+    assert blocked("POST", "http://127.0.0.1:8765/api/owner/effort%2Drange/")
+    assert not blocked("GET", "http://127.0.0.1:8765/api/owner/effort-range")
 
 
 @pytest.mark.parametrize(("mode", "role"), [("pro", "consciousness"), ("cyber_pro", "evolution")])

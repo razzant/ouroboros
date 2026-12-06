@@ -333,6 +333,38 @@ def test_resolve_credentialed_model_parses_fallbacks_chain(monkeypatch, tmp_path
     assert resolve_credentialed_model("gigachat::GigaChat") == "anthropic/claude-sonnet-4.6"
 
 
+def test_a_service_call_borrows_only_a_slot_that_runs_on_the_network(monkeypatch, tmp_path):
+    """The slot a keyless Light borrows is read on its own box: a chain entry on this computer's runtime lends no key
+    route, and a network one lends its whole id, also when that ends in the words a local model is shown with."""
+    from ouroboros.provider_models import resolve_credentialed_model
+    from ouroboros.ui_translation import _light_route
+
+    keyless = "gigachat::GigaChat"
+    for key in ("GIGACHAT_CREDENTIALS", "GIGACHAT_USER", "GIGACHAT_PASSWORD", "OPENROUTER_API_KEY", "ANTHROPIC_API_KEY"):
+        monkeypatch.delenv(key, raising=False)
+    for spare in ("openai::fixture", "openai::fixture (local)"):
+        for box, model in ((False, spare), (True, keyless)):
+            saved_settings(monkeypatch, tmp_path, OPENAI_API_KEY="fixture", OUROBOROS_MODEL=keyless, OUROBOROS_MODEL_LIGHT="",
+                           OUROBOROS_MODEL_FALLBACKS=spare, USE_LOCAL_FALLBACK=box)
+            assert resolve_credentialed_model(keyless) == model, (spare, box)
+            assert _light_route() == (model, False, not box), (spare, box)
+
+
+def test_a_local_only_install_translates_on_the_subscription_light_it_set(monkeypatch, tmp_path):
+    """Beside a local Main with no API connection the interface translation follows a Light that can serve without a
+    key (a subscription), as consolidation's Light lane does; one that cannot serve there runs on the local runtime."""
+    from ouroboros import provider_models
+    from ouroboros.ui_translation import _light_route
+
+    monkeypatch.setattr(provider_models, "any_api_connection_configured", lambda settings=None: False)
+    for light, local in (("claudexor::codex=gpt-6", False), ("claudexor@unconnected::codex=gpt-6", True)):
+        saved_settings(monkeypatch, tmp_path, OUROBOROS_MODEL="qwen3", USE_LOCAL_MAIN=True, OUROBOROS_MODEL_FALLBACKS="",
+                       OUROBOROS_MODEL_LIGHT=light, USE_LOCAL_LIGHT=False)
+        assert provider_models.local_only_review_route_env() is True
+        assert _light_route() == (light, local, True), light
+        assert subagents.resolve_subagent_lane("light").use_local_model is False
+
+
 def test_empty_light_slot_inherits_main_routing_even_when_models_match(monkeypatch, tmp_path):
     """SLOT PRESENCE decides the inherit-from-Main case, not string equality. A
     local-only install whose Main happens to equal the shipped Light default must

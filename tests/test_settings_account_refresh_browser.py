@@ -155,9 +155,10 @@ def test_legacy_30_second_cadence_loads_as_valid_settings_form(subscription_ui, 
     # an unrelated row now writes only its own key instead of authoring the whole form.
     assert ui["settings"]["OUROBOROS_BG_WAKEUP_MIN"] == 60
     assert ui["settings"]["OUROBOROS_BG_WAKEUP_MAX"] == 7200
-    open_settings(page, "accounts")
-    assert "Saved" in commit_row(page, "GITHUB_REPO", "owner/unrelated-edit")
+    listing = open_settings(page, "accounts")
+    listing.locator('[data-setting-row="GITHUB_TOKEN"] [data-secret-open]').click()
+    assert "Saved" in commit_row(page, "GITHUB_TOKEN", "synthetic-unrelated-edit")
     saved = [body for url, body in ui["posts"] if url == "/api/settings"][-1]
-    assert saved == {"GITHUB_REPO": "owner/unrelated-edit"}
+    assert saved == {"GITHUB_TOKEN": "synthetic-unrelated-edit"}
     assert path.read_bytes() == before
     capture(page, "settings-legacy-cadence")

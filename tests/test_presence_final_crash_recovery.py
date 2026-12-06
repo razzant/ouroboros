@@ -41,6 +41,7 @@ def test_a_death_before_the_result_store_keeps_the_conversations_own_delivery(ro
     finish owes nothing: nothing is adopted, heard or kept in any room."""
     from ouroboros.presence_runner import _cached_result
     from ouroboros.projects_registry import create_project
+    from ouroboros.terminal_outbox import read_emitted_answer
     from ouroboros.working_checkpoint import adopt_registered_answer
     from supervisor import terminal_delivery as td
     from tests._cancel_intents_shared import _CaptureQueue
@@ -53,26 +54,41 @@ def test_a_death_before_the_result_store_keeps_the_conversations_own_delivery(ro
         return finish(answer=answer)
 
     final = {"held": pause_then_finish, "silent": finish(silent=True, answer=NOTE)}.get(case, finish(answer=answer))
-    root = promoted_root(room, monkeypatch, [final], chat_id=project["chat_id"], project=project, crash=True)
+    root = promoted_root(room, monkeypatch, [final], chat_id=project["chat_id"], project=project, crash=True,
+                         physical_attempt=1)
     result = next(event for event in root.pending if event.get("type") == "presence_result")
     spoken = ("message", answer) if case in {"speech", "paused_since"} else ("silent", "")
     assert (result["outcome"], result["text"]) == spoken and bool(result["output_ref"]) == (spoken[0] == "message")
     assert root.stored["status"] == "running" and "presence_outcome" not in root.stored["metadata"]  # died first
+    attempt = root.stored["execution_owner"]["task_attempt"]
+    assert attempt == root.stored["task_attempt"] == 1  # ordinary worker's first physical attempt
     owed = [row for row in td.pending_deliveries(room.data, strict=True) if row.get("task_id") == root.id]
     if case == "silent":
-        assert owed == [] and adopt_registered_answer(room.data, dict(root.stored), root.id, attempt=1,
+        assert owed == [] and adopt_registered_answer(room.data, dict(root.stored), root.id, attempt=attempt,
                                                       cause="worker_crash") is None
         assert _silent_after_death(room, root.id, project["chat_id"], before=room.transport.texts())
         return
-    assert [(row["chat_id"], row["text"]) for row in owed] == [(project["chat_id"], answer)]
+    (event,) = owed
+    assert (event["task_attempt"], event["chat_id"], event["text"]) == (attempt, project["chat_id"], answer)
     if basis == "delivered":  # the live copy left before the death and its receipt was retained
         supervise(room.data, monkeypatch, [event for event in root.pending if event.get("type") == "send_message"])
     elif basis == "exhausted":
         td._retire_exhausted(room.data, owed)
-    assert td.terminal_answer_receipts(room.data, root.id)["state"] == basis
-    adopt_registered_answer(room.data, dict(root.stored), root.id, attempt=1, cause="worker_crash")
+    receipts = td.terminal_answer_receipts(room.data, root.id)
+    assert receipts["state"] == basis
+    if basis == "delivered":
+        (receipt,) = receipts["delivered"]
+        emitted = read_emitted_answer(room.data, root.id, receipt)
+        assert receipt["task_attempt"] == emitted["task_attempt"] == attempt
+        assert receipt["chat_id"] == receipt["resolved_chat_id"] == emitted["chat_id"] == project["chat_id"]
+        assert emitted["presence_delivery"] == event["presence_delivery"]
+    else:
+        assert receipts["delivered"] == []
+    adopt_registered_answer(room.data, dict(root.stored), root.id, attempt=attempt, cause="worker_crash")
     stored = load_task_result(room.data, root.id)
     assert (stored["status"], stored["result"], stored["finalization_recovery"]["answer"]) == ("failed", answer, basis)
+    assert stored["terminal_origin"] == "model_final"
+    assert stored["finalization_recovery"]["delivery_bound"] is (basis == "delivered")
     assert ({key: stored["metadata"].get(key, "absent") for key in ("presence_outcome", "presence_result_text")}
             == dict(zip(("presence_outcome", "presence_result_text"), spoken)))
     assert stored["metadata"].get("presence_output_ref", "") == result["output_ref"]
@@ -95,6 +111,44 @@ def test_a_death_before_the_result_store_keeps_the_conversations_own_delivery(ro
         supervise(room.data, monkeypatch, bus.events)
     assert room_speech(room.data, project["chat_id"], root.id) == ([] if basis == "exhausted" else [answer])
     assert answer not in room_speech(room.data, 1, root.id)
+
+
+@pytest.mark.parametrize("basis", ["owed", "exhausted", "delivered"])
+def test_a_legacy_project_final_without_its_attempt_keeps_bytes_but_not_authorship(room, monkeypatch, basis):
+    """Older output can be intact (even sent at the correct room) without proof of who wrote it for this attempt."""
+    from ouroboros.projects_registry import create_project
+    from ouroboros.terminal_outbox import read_emitted_answer
+    from ouroboros.terminal_projection import current_answer_delivery
+    from ouroboros.working_checkpoint import adopt_registered_answer, final_answer_registered
+    from supervisor import terminal_delivery as td
+
+    project = create_project(room.data, "legacy-report")
+    root = promoted_root(room, monkeypatch, [finish(answer=FINAL)], chat_id=project["chat_id"],
+                         project=project, crash=True)  # same pipeline; the old producer supplied no attempt
+    (event,) = (row for row in td.pending_deliveries(room.data, strict=True) if row["task_id"] == root.id)
+    assert event["text"] == FINAL and "task_attempt" not in event
+    assert event["presence_delivery"]["presence_result_text"] == FINAL
+    if basis == "delivered":
+        supervise(room.data, monkeypatch, root.pending)
+    elif basis == "exhausted":
+        td._retire_exhausted(room.data, [event])
+
+    stored = adopt_registered_answer(room.data, root.stored, root.id, attempt=1, cause="worker_crash")
+    recovery = stored["finalization_recovery"]
+    assert (recovery["answer"], recovery["delivery_bound"]) == (basis, False)
+    assert stored["result"] == stored["terminal_host_notice"] and not stored.get("terminal_origin")
+    assert stored["metadata"]["presence_outcome"] == "silent" and stored["metadata"]["presence_result_text"] == ""
+    assert current_answer_delivery(room.data, stored).get("state") != "delivered"
+    assert final_answer_registered(room.data, root.id)  # no regenerated model request
+    receipts = td.terminal_answer_receipts(room.data, root.id)
+    (source,) = receipts[basis]
+    if basis == "delivered":
+        assert "task_attempt" not in source
+        source = read_emitted_answer(room.data, root.id, source)
+        assert source["chat_id"] == source["resolved_chat_id"] == project["chat_id"]
+    else:
+        assert receipts["delivered"] == []
+    assert source["text"] == FINAL and source["presence_delivery"] == event["presence_delivery"]
 
 
 def _silent_after_death(room, task_id, project_chat, *, before):
@@ -163,12 +217,16 @@ def test_an_inline_turn_that_dies_before_its_result_store_keeps_its_conversation
     assert (result["outcome"], result["text"]) == spoken and bool(result["output_ref"]) == (spoken[0] == "message")
     stored = load_task_result(room.data, tid)
     assert stored["status"] == "running" and "presence_outcome" not in stored["metadata"]  # died first
+    attempt = stored["execution_owner"]["task_attempt"]
+    assert attempt == stored["task_attempt"] == 0  # inline birth is physical 0, even if a queue exposes ordinal 1
     owed = [row for row in td.pending_deliveries(room.data, strict=True) if row.get("task_id") == tid]
     if case == "silent":
-        assert owed == [] and adopt_registered_answer(room.data, dict(stored), tid, attempt=1, cause="worker_crash") is None
+        assert owed == [] and adopt_registered_answer(room.data, dict(stored), tid, attempt=attempt,
+                                                      cause="worker_crash") is None
         assert _silent_after_death(room, tid, project["chat_id"], before=[])
         return
-    assert [(row["chat_id"], row["text"]) for row in owed] == [(project["chat_id"], FINAL)]
+    (event,) = owed
+    assert (event["task_attempt"], event["chat_id"], event["text"]) == (attempt, project["chat_id"], FINAL)
     if basis == "delivered":
         live = [event for event in iter(lambda: bus.get_nowait() if not bus.empty() else None, None)
                 if event.get("type") == "send_message" and event.get("task_id") == tid]
@@ -177,9 +235,11 @@ def test_an_inline_turn_that_dies_before_its_result_store_keeps_its_conversation
     elif basis == "exhausted":
         td._retire_exhausted(room.data, owed)
     assert td.terminal_answer_receipts(room.data, tid)["state"] == basis
-    adopt_registered_answer(room.data, dict(stored), tid, attempt=1, cause="worker_crash")
+    adopt_registered_answer(room.data, dict(stored), tid, attempt=attempt, cause="worker_crash")
     stored = load_task_result(room.data, tid)
     assert (stored["status"], stored["result"], stored["finalization_recovery"]["answer"]) == ("failed", FINAL, basis)
+    assert stored["terminal_origin"] == "model_final"
+    assert stored["finalization_recovery"]["delivery_bound"] is (basis == "delivered")
     keys = ("presence_outcome", "presence_result_text", "presence_output_ref", "presence_reply_anchor")
     assert {key: stored["metadata"].get(key, "absent") for key in keys} == {
         "presence_outcome": result["outcome"], "presence_result_text": result["text"],

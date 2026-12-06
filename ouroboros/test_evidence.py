@@ -18,10 +18,10 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from ouroboros.git_observation import unhide_live_entries
+from ouroboros.test_environment import EVIDENCE_POINTER
 from ouroboros.utils import write_bytes_atomic
 
 EVIDENCE_ENV = "OUROBOROS_TEST_EVIDENCE_ROOT"
-EVIDENCE_POINTER = "OUROBOROS_TEST_EVIDENCE.txt"
 # The owner's persisted durations table (tests/ci_verdicts.py spells the same key, stdlib-only): every session
 # an owner starts reads it for its weights and folds its files' seconds into it at its end.
 TEST_DURATIONS_ENV = "OUROBOROS_TEST_DURATIONS"

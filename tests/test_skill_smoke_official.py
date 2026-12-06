@@ -624,11 +624,9 @@ def test_review_grants_and_enable(slug, review_secret, install_skill, tmp_path):
     review = evidence["review"]
     assert review.get("content_hash") == loaded.content_hash
     models = list(review.get("reviewer_models") or [])
+    # The label names the reply's own model (#4896); run_author_review already decided
+    # "one configured reviewer, no drift" from the waves' ledger rows (assert_review_evidence).
     assert len(models) == 1, models
-    # Reviewer identity may carry the stable slot attribution suffix introduced
-    # by the shared review substrate, while the model id remains the contract.
-    model_id = models[0].split(" [", 1)[0].rsplit("#", 1)[0]
-    assert model_id == _REVIEW_MODEL.replace("::", "/"), models
     # The official_hub reduced-noise profile is retired: Official is the trusted
     # source row's install basis now, so an explicit review is an ordinary one.
     assert review.get("review_profile") in (None, ""), review.get("review_profile")

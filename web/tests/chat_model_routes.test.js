@@ -5,8 +5,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
-    buildModelIndex, compareNewerFirst, describeRoute, normalizeChoice, routeKey, routeSource, sameRoute, searchModels,
-    shortName, sourceUnlisted, typedRoute, windowWords,
+    buildModelIndex, compareNewerFirst, describeRoute, normalizeChoice, routeKey, routeNoteInto, routeSource, sameRoute,
+    searchModels, shortName, sourceUnlisted, typedRoute, windowWords,
 } from '../modules/chat_model_routes.js';
 import { mergeModelCatalog } from '../modules/settings_catalog.js';
 
@@ -284,4 +284,35 @@ test('published locality, not the suffix, determines whether a route has API pri
         ['OpenRouter (no key)', 'openrouter', '$4 in / $20 out', 'Cache write: $6.40 per 1M tokens.']);
     const local = describeRoute(index, { model: suffixed.value, use_local: true }, { tier: 'standard' });
     assert.deepEqual([local.sourceLabel, local.kind, local.price, local.cacheWrite], ['Local', '', '', '']);
+});
+
+test('the line about a route\'s chat template says the fact, its date and only the step its kind of server has', () => {
+    const said = (route_notes) => { const element = { textContent: 'stale', dataset: {} }; routeNoteInto(element, { route_notes }); return element; };
+    const seen = '2026-12-03T10:00:00+00:00';
+    const rebuilt = (path) => said([{ fact: 'turns', path, seen }]).textContent;
+    // What was seen and what a template could avoid, never a promised result of changing it (S5 r2, Astra 12).
+    for (const path of ['server', 'ollama', 'built_in']) {
+        assert.equal(rebuilt(path), 'Ouroboros rebuilt a request this template refused (seen 3 Dec). A template that '
+            + 'accepts the ordinary turn order can avoid this extra request.');
+    }
+    const tools = said([{ fact: 'tools', path: 'ollama', seen, source: 'refusal' }]);
+    // The observation first, then what it usually means, then the step (council S5, round 1).
+    assert.match(tools.textContent, /^A tool call and its result were refused in every form Ouroboros can send \(seen 3 Dec\)\. Usually the chat template has no tool support, so here the model can only converse\. For tools on this route, choose an Ollama model or tag that lists tool support\.$/);
+    assert.equal(tools.dataset.i18nFmt, 'route note');  // composed through fmt: the overlay leaves it alone
+    // A statement or a measurement says what was stated or measured, never "usually" and never what was sent (S5 A).
+    const stated = (path, source) => said([{ fact: 'tools', path, seen, source }]).textContent;
+    assert.equal(stated('server', 'server'), 'The server reports that this chat template does not include tool definitions '
+        + '(seen 3 Dec). Expect conversation only with this setup. For tools, use a model or build whose chat template supports them.');
+    assert.equal(stated('ollama', 'ollama'), 'Ollama reports that this model supports chat without tools (seen 3 Dec). '
+        + 'For tools on this route, choose an Ollama model or tag that lists tool support.');
+    assert.equal(stated('built_in', 'count'), 'Adding tools did not change the prompt for the request Ouroboros checked with '
+        + 'this model file (seen 3 Dec). For tasks that need tools, choose a file with a tool-capable chat template.');
+    for (const source of ['server', 'ollama', 'count']) {
+        assert.ok(!/usually|sends|sent|\/props|supports_|capabilities/.test(stated('server', source)), source);
+    }
+    // Evidence the words do not know, an unreadable date and no facts say nothing at all.
+    assert.equal(said([{ fact: 'tools', path: 'server', seen, source: 'something new' }]).textContent, '');
+    assert.equal(said([{ fact: 'turns', path: 'server', seen: 'not a date' }]).textContent, '');
+    assert.equal(said([]).textContent, '');
+    assert.equal(said(undefined).textContent, '');
 });

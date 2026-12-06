@@ -1152,6 +1152,7 @@ def test_a_write_without_an_exact_mode_writes_nothing(tmp_path):
                 "number": "mode=1 is not text", "list": "mode=['append'] is not text",
                 "object": "mode={'op': 'append'} is not text", "boolean": "mode=True is not text"}
     before = _files(drive / "memory")
+    admitted = registry.get_schema_by_name("knowledge_write")["function"]["parameters"]
     for name, mode in shapes.items():
         for call in ({"topic": "people/polina", "scope": "global", "content": news, "expected_revision": held.revision},
                      {"topic": "people/polina", "scope": "global", "version": first.revision}):
@@ -1162,7 +1163,16 @@ def test_a_write_without_an_exact_mode_writes_nothing(tmp_path):
             assert reply.startswith(f"⚠️ TOOL_ARG_ERROR: {received[name]}. knowledge_write has no default operation: "
                                     "pass mode as exactly one of overwrite"), (name, reply)
             assert reply.splitlines()[0].endswith(" Nothing was written."), (name, reply)
-            assert reply.splitlines()[1:] == ["This situation's names: room:1 (Main)"], (name, reply)
+            # #4818: an argument error of a tool not resident in this loop carries its call schema after the text.
+            refusal, _, appendix = reply.partition("\n\n")
+            assert refusal.splitlines()[1:] == ["This situation's names: room:1 (Main)"], (name, reply)
+            assert appendix.startswith("✅ Call schemas") and "\n## knowledge_write\n" in appendix, (name, reply)
+            # The appended schema is the registry's admitted entry, read here apart from the appender.
+            block = appendix.partition("\n## knowledge_write\n")[2]
+            shown = json.loads(next(line for line in block.splitlines() if line.startswith("parameters: "))
+                               .removeprefix("parameters: "))
+            assert set(shown.get("properties") or {}) == set(admitted["properties"]) and "mode" in (shown.get("properties") or {}), shown
+            assert shown.get("required") == admitted.get("required") and shown == admitted, shown
     assert ("revert (puts back the earlier version named by version)" in reply
             and "expected_revision is the current revision a replacing write checks" in reply), reply
     assert _files(drive / "memory") == before  # the note, its history journal and the index, byte for byte

@@ -428,12 +428,12 @@ def current_outcome(row: Mapping[str, Any], delivery: Optional[Mapping[str, Any]
     from ouroboros.outcomes import _merge_objective_warning
     from ouroboros.project_completion_facts import recorded_attempt
     from ouroboros.project_dialogue import outcome_phase  # D15->D17 is lazy-only
-    from ouroboros.task_finalization import quiet_finish
+    from ouroboros.task_finalization import quiet_finish, resource_refusal_cause
     from ouroboros.terminal_projection import provider_completion_fields
     from ouroboros.terminal_time import terminal_time_fact
 
     delivery = {key: value for key, value in (delivery or {}).items()
-                if key in ("state", "delivery_id", "chat_id", "preserved_path", "scope")}
+                if key in ("state", "delivery_id", "chat_id", "preserved_path", "scope", "registry")}
     if delivery.get("state") in ("exhausted", "unknown"):
         stored = dict(row.get("outcome_axes") or {}) if isinstance(row.get("outcome_axes"), dict) else {}
         objective = dict(stored.get("objective") or {}) if isinstance(stored.get("objective"), dict) else {}
@@ -450,6 +450,8 @@ def current_outcome(row: Mapping[str, Any], delivery: Optional[Mapping[str, Any]
     # source label beside an attempt that moved on, or a time no observer recorded, leaves it unknown.
     ended = terminal_time_fact(dict(row))
     return {**{key: row[key] for key in _CARD_FACTS if row.get(key) not in (None, "")},
+            **({"card_quota_refusal": True} if resource_refusal_cause(row, "resource_refusal_no_resend")
+               == "subscription_window_exhausted" else {}),
             **provider_completion_fields({**row, "terminal_delivery": delivery}),
             **({"task_attempt": attempt} if (attempt := recorded_attempt(row)) is not None else {}),
             **({"terminal_time": ended} if ended["source"] != "unknown" else {}),
@@ -480,7 +482,7 @@ def current_card_outcome(drive_root, row, recorded_delivery=None):
 
     try:
         delivery = current_answer_delivery(drive_root, row, recorded_delivery or row.get("terminal_delivery"))
-    except Exception:  # an unreadable delivery registry is unknown, as the ending row reads it
+    except Exception:  # the projection failed; only the registry reader can identify an unreadable registry
         delivery = {"state": "unknown"}
     return current_outcome(row, delivery)
 

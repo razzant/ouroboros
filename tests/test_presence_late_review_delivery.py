@@ -17,7 +17,6 @@ import json
 import os
 import re
 import subprocess
-import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -34,6 +33,7 @@ from ouroboros.tools import review_result
 from ouroboros.tools.chronicle import _memory_read
 from ouroboros.tools.registry import ToolContext
 from tests._memory_view_context import room_text
+from tests._shared import suite_python
 from tests._store_shared import as_install
 from tests.test_presence_contact_wait import start as start_focus
 from tests.test_presence_continuation import ANSWER, NEW_WORDS, author, deliver, parked, review, wait_for
@@ -513,7 +513,7 @@ def test_a_process_that_dies_before_the_checkpoint_keeps_the_duty_and_its_mark(t
             "die(pathlib.Path(sys.argv[1]))")
     env = isolated_environment(tmp_path, repo)
     assert Path(env["OUROBOROS_DATA_DIR"]) == data
-    done = subprocess.run([sys.executable, "-c", code, str(data)], cwd=repo, env=env, capture_output=True, text=True, timeout=240)
+    done = subprocess.run([suite_python(), "-c", code, str(data)], cwd=repo, env=env, capture_output=True, text=True, timeout=240)
     (tmp_path / "child.log").write_text(done.stdout + done.stderr, encoding="utf-8")
     assert done.returncode == 137, done.stdout[-2000:] + done.stderr[-2000:]
     died = json.loads((tmp_path / "died.json").read_text(encoding="utf-8"))

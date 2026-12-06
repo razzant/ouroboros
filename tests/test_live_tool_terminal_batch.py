@@ -251,9 +251,10 @@ def test_a_typed_refusal_the_registry_returned_stays_its_answer_in_both_loops(ho
     live, = trace['tool_calls']
     pacing = host.ctx._accumulated_usage['_pacing_tool_activity']['write_file']
     assert (pacing['calls'], pacing['error_calls']) == (1, 1)
-    ordinary, = ordinary_batch(host, [invocation('again', 'write_file', path='s', content='not written')])
+    assert ordinary_batch(host, [invocation('again', 'write_file', path='s', content='not written')]) == 1
+    ordinary, = (row for row in host.trace['tool_calls'] if row['tool_call_id'] == 'again')
     keys = ('is_error', 'status', 'tool_result_code', 'tool_result_meta')
-    assert {key: live[key] for key in keys} == {key: {**ordinary, **ordinary['result_meta']}[key] for key in keys}
+    assert {key: live[key] for key in keys} == {key: ordinary[key] for key in keys}
     assert (live['is_error'], live['status'], live['tool_result_code']) == (True, 'blocked', 'OWNER_PAUSE_NOT_STARTED')
     assert {key: live['tool_result_meta'].get(key) for key in ('owner_pause_not_started', 'control_reason')} == {
         'owner_pause_not_started': True, 'control_reason': 'owner_pause'}
@@ -581,9 +582,9 @@ def test_a_real_pool_lets_running_siblings_finish_and_records_them(host_world, m
 
 
 def ordinary_batch(host, calls):
-    from ouroboros.loop_tool_execution import execute_tool_calls
-    return execute_tool_calls(calls, host.tools.copy_for(host.ctx), host.ctx.drive_root / 'logs', host.ctx.task_id,
-                              host.executor, host.trace)
+    from ouroboros.loop_tool_execution import handle_tool_calls
+    return handle_tool_calls(calls, host.tools.copy_for(host.ctx), host.ctx.drive_root / 'logs', host.ctx.task_id,
+                             host.executor, [], host.trace, lambda _: None)
 
 
 def test_the_ordinary_sequential_loop_still_raises_at_once_and_starts_nothing_after(host_world, monkeypatch):
@@ -609,7 +610,7 @@ def test_the_ordinary_parallel_loop_still_raises_after_joining_its_siblings(host
     assert raised.value is control and pool.shutdowns == [(True, True)]
 
 
-def test_an_ordinary_parallel_batch_without_control_returns_results_in_request_order(host_world, monkeypatch):
+def test_a_parallel_batch_without_control_returns_results_in_request_order(host_world, monkeypatch):
     host = host_world.host
     execution = parallel(monkeypatch)
 
@@ -620,8 +621,9 @@ def test_an_ordinary_parallel_batch_without_control_returns_results_in_request_o
     original = execution._execute_with_timeout
     monkeypatch.setattr(execution, '_execute_with_timeout', broken)
     effects(monkeypatch, {'read_file': completed('First.'), 'search_code': completed('Second.')})
-    results = ordinary_batch(host, [invocation('first', 'read_file', path='s'), invocation('broken', 'search_code', query='s'),
-                                    invocation('second', 'search_code', query='t')])
+    results, control = batch_of(host, [invocation('first', 'read_file', path='s'), invocation('broken', 'search_code', query='s'),
+                                       invocation('second', 'search_code', query='t')])
+    assert control is None
     assert [row['tool_call_id'] for row in results] == ['first', 'broken', 'second']
     assert results[0]['result'] == 'First.' and results[2]['result'] == 'Second.'
     assert results[1]['is_error'] and results[1]['tool_result'].code == 'EXECUTOR_ERROR'

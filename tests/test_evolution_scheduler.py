@@ -430,9 +430,14 @@ def test_definite_evolution_receipt_failure_reuses_same_claim(refused_evolution,
 
 
 def test_unknown_evolution_receipt_readback_retains_custody(refused_evolution, monkeypatch):
-    from supervisor import evolution_lifecycle as evo, queue, task_admission
+    from supervisor import evolution_lifecycle as evo, queue, state, task_admission
 
     refused_evolution.heal()
+    def cycle_marks():
+        live = state.load_state()
+        return {key: live[key] for key in ("evolution_cycle", "last_evolution_task_at") if key in live}
+
+    marks_before = cycle_marks()
     def unreadable(*args, **kwargs):
         raise OSError("unreadable receipt")
     monkeypatch.setattr(task_admission, "write_task_result", lambda *a, **k: None)
@@ -441,14 +446,125 @@ def test_unknown_evolution_receipt_readback_retains_custody(refused_evolution, m
     assert len(queue.PENDING) == 1
     tx = evo._read_evolution_campaign()["active_transaction"]
     assert "admission_refused" not in tx
+    # #2799: neither admitted nor refused, the attempt keeps exactly its transaction's id, held, and is not counted.
+    assert (tx["transaction_id"], tx["task_id"]) == (refused_evolution.tx["transaction_id"], queue.PENDING[0]["id"])
+    assert queue.PENDING[0]["id"] == refused_evolution.tx["task_id"]
+    assert queue.PENDING[0].get(task_admission.ADMISSION_RECEIPT_HOLD), "held: no worker takes it, no restart names it"
+    assert cycle_marks() == marks_before
     before = list(refused_evolution.git["calls"])
     queue.enqueue_evolution_task_if_needed()
     assert len(queue.PENDING) == 1 and refused_evolution.git["calls"] == before
+    # Out of the queue while its withdrawal is being saved or a Stop that took its row still decides that id, it holds
+    # the next pass all the same: no second task and no transaction moved.
+    from ouroboros import cancel_intents
+
+    held, active = queue.PENDING.pop(), evo._read_evolution_campaign()["active_transaction"]
+    claimed = {held["id"]: {"state": "claimed"}}  # the active intent of a Stop that took its row
+    for deciding_fact in ("withdrawal", "stop"):
+        with monkeypatch.context() as deciding:
+            if deciding_fact == "withdrawal":
+                deciding.setitem(queue.WITHDRAWING, held["id"], held[task_admission.ADMISSION_RECEIPT_HOLD])
+            else:
+                deciding.setattr(cancel_intents, "active_intents", lambda root, **kw: dict(claimed))
+            queue.enqueue_evolution_task_if_needed()
+        assert not queue.PENDING and evo._read_evolution_campaign()["active_transaction"] == active
+        assert refused_evolution.git["calls"] == before and cycle_marks() == marks_before
     # Lost queue state does not turn unknown custody into a reusable claim.
     queue.PENDING.clear()
     queue.enqueue_evolution_task_if_needed()
     assert queue.PENDING[0]["id"] != refused_evolution.tx["task_id"]
     assert evo._read_evolution_campaign()["transaction_history"][-1]["abandoned_reason"] == "dispatch_not_persisted"
+
+
+def test_evolution_status_reads_unknown_while_its_receipt_is_written(refused_evolution, monkeypatch):
+    """#2799: from the moment the new Evolution row is in the queue until its receipt is proved, the real status reader
+    (off Q, from another thread, while the receipt write is in progress) names the allocated id as ``state_unknown``,
+    never ``queued``; only the proved acceptance reads ``queued``. The reader waits neither for Q nor for the disk."""
+    import threading
+
+    from supervisor import queue, task_admission
+
+    refused_evolution.heal()
+    write, hold, seen = task_admission.write_task_result, task_admission.ADMISSION_RECEIPT_HOLD, []
+
+    def read_status_during_write(*args, **kwargs):
+        if not seen:  # the receipt's own write: Q is held by the admitting thread
+            reader = threading.Thread(target=lambda: seen.append((
+                queue.get_evolution_status_snapshot(), [dict(row) for row in queue.PENDING])))
+            reader.start()
+            reader.join(timeout=10)
+            assert not reader.is_alive(), "the status reader waited for the admission"
+        return write(*args, **kwargs)
+
+    monkeypatch.setattr(task_admission, "write_task_result", read_status_during_write)
+    queue.enqueue_evolution_task_if_needed()
+    [(during, rows)] = seen
+    [row] = queue.PENDING
+    assert row["id"] == refused_evolution.tx["task_id"] and [entry["id"] for entry in rows] == [row["id"]]
+    assert (during["status"], during["queued_task_id"]) == ("state_unknown", row["id"]), during
+    assert rows[0].get(hold), "held from its append"
+    after = queue.get_evolution_status_snapshot()
+    assert hold not in row and (after["status"], after["queued_task_id"]) == ("queued", row["id"]), after
+
+
+def test_an_unread_evolution_receipt_counts_its_cycle_once_it_reads_accepted(refused_evolution, monkeypatch):
+    """#2799: an Evolution admission whose receipt landed while its answer and readback failed counts no cycle and
+    retries nothing; read back unknown again it still counts none. Its kept row is marked like any host producer's
+    (``evolution_task_enqueued``): under the live loop the mark only moves the revision, and the loop's next ordinary
+    tick saves the held id before its receipt reads. Once its own receipt reads accepted
+    (``queue.release_read_receipts``), its transaction's cycle and time are counted as an ordinary admission counts
+    them, once, and no second task starts. Until then Evolution's status is ``state_unknown`` naming that row, never
+    ``queued``: no worker takes it."""
+    from ouroboros import task_results
+    from supervisor import evolution_lifecycle as evo, queue, queue_publication, state, task_admission
+
+    refused_evolution.heal()
+    write, hold = task_admission.write_task_result, task_admission.ADMISSION_RECEIPT_HOLD
+
+    def saved():  # the last written queue: its pending ids and the transition it published
+        path = queue.QUEUE_SNAPSHOT_PATH
+        document = json.loads(path.read_text()) if path.exists() else {"pending": [], "reason": ""}
+        return [entry["id"] for entry in document["pending"]], document["reason"]
+
+    def landed_unanswered(*args, **kwargs):
+        write(*args, **kwargs)
+        raise OSError("the receipt write's answer was lost")
+
+    def unreadable(*args, **kwargs):
+        raise OSError("receipt unreadable")
+
+    def cycle_marks():
+        live = state.load_state()
+        return {key: live[key] for key in ("evolution_cycle", "last_evolution_task_at") if key in live}
+
+    marks_before = cycle_marks()
+    with monkeypatch.context() as admission:
+        admission.setattr(task_admission, "write_task_result", landed_unanswered)
+        admission.setattr(task_admission, "load_task_result", unreadable)
+        admission.setattr(queue_publication, "tick_publisher_alive", lambda: True)  # the loop publishes marks
+        queue.enqueue_evolution_task_if_needed()
+    [row] = queue.PENDING
+    tx = row["metadata"]["evolution_transaction"]
+    assert row.get(hold) and list(queue.UNREAD_RECEIPTS.values()) == [row["id"]] and cycle_marks() == marks_before
+    status = queue.get_evolution_status_snapshot()
+    assert (status["status"], status["queued_task_id"]) == ("state_unknown", row["id"]), status
+    assert saved()[0] == [], "under the live loop the mark only moved the revision"
+    with monkeypatch.context() as reading:
+        reading.setattr(task_results, "load_task_result", unreadable)
+        assert queue.release_read_receipts() == []
+        assert queue_publication.publish_queue_changes() is True  # the loop's next ordinary tick, its receipt unread
+    assert saved() == ([row["id"]], "evolution_task_enqueued"), "the held id is saved by its own mark"
+    assert row.get(hold) and cycle_marks() == marks_before, "unknown counts nothing"
+    git_calls = list(refused_evolution.git["calls"])
+    assert queue.release_read_receipts() == [row["id"]] and hold not in row
+    assert queue.get_evolution_status_snapshot()["status"] == "queued", "confirmed: an ordinary queued cycle"
+    counted = cycle_marks()
+    assert counted["evolution_cycle"] == tx["cycle"] == int(marks_before.get("evolution_cycle") or 0) + 1
+    assert counted["last_evolution_task_at"] != marks_before.get("last_evolution_task_at")
+    assert queue.release_read_receipts() == [] and cycle_marks() == counted, "counted once"
+    queue.enqueue_evolution_task_if_needed()
+    assert queue.PENDING == [row] and refused_evolution.git["calls"] == git_calls, "no second task"
+    assert evo._read_evolution_campaign()["active_transaction"]["task_id"] == row["id"]
 
 
 @pytest.mark.parametrize("control", ["stop", "budget", "paused"])

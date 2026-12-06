@@ -1,0 +1,25 @@
+{
+  "about": "On a phone an unopened Project is not read through the drawer. Its opening shows its saved reply, but pressing ↓ after later owner messages have buried an unread arrival does not read that arrival. Still unread after leaving, through the final frame.",
+  "viewport": [390, 844],
+  "phone": true,
+  "rooms": {
+    "main": {"rows": [{"count": 6, "words": [20, 40]}]},
+    "a": {"name": "Unread project", "unread": true, "rows": [
+      {"count": 17, "words": [20, 40]},
+      {"count": 1, "words": [40, 40]}
+    ]},
+    "b": {"name": "Another project", "rows": [{"count": 7, "words": [20, 40]}]}
+  },
+  "events": [
+    {"open": "main"},
+    {"open": "a", "hold_open_history": true, "reply_in_view": true},
+    {"wheel": -1300, "expect": "reading"},
+    {"arrive": "a", "words": 32, "reply_in_view": false},
+    {"arrive": "a", "words": 140, "role": "owner"},
+    {"arrive": "a", "words": 141, "role": "owner"},
+    {"arrive": "a", "words": 142, "role": "owner"},
+    {"latest": true, "reply_in_view": false, "buried_unread": true},
+    {"open": "b"},
+    {"arrive": "a", "words": 43}
+  ]
+}

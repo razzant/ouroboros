@@ -352,9 +352,15 @@ export function resumeAttemptWords(attempt) {
 const PAUSE_ATTRIBUTION = new Set(['paused_by_owner', 'paused_by_mind', 'paused_unattributed', 'saved_on_stop',
     'after_restart', 'after_panic', 'spending_limit', 'technical_pause']);
 
+/** The one reason a work's line says (`workLine`), else undefined: its first, or past its deadline its first that
+ *  attributes the Pause. A caller asking whether the line already says a reason asks this, never the whole list. */
+export function lineReason(work = {}) {
+    const reasons = list(work?.because).filter((reason) => reason?.code !== 'deadline_expired');
+    return deadlineExpiredState(work) ? reasons.find((reason) => PAUSE_ATTRIBUTION.has(reason?.code)) : reasons[0];
+}
+
 export function workLine(work = {}, word = activityWord(work)) {
-    const reasons = list(work.because).filter((reason) => reason?.code !== 'deadline_expired');
-    const first = deadlineExpiredState(work) ? reasons.find((reason) => PAUSE_ATTRIBUTION.has(reason?.code)) : reasons[0];
+    const first = lineReason(work);
     const said = first?.code === 'owner_answer' && word === chipWord('ownerWait') ? '' : reasonText(first);
     const sentence = said === word ? '' : said;
     const pressed = sentence && first.code === 'paused_by_owner' ? clock(first.since) : '';

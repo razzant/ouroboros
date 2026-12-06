@@ -430,7 +430,7 @@ export function modelTariffText(row, catalog = {}, processingPreference = '', { 
  * for a row not saved yet that its price is. */
 export function reviewMoneyLine(row, cost, tariff) {
     const measured = reviewCostText(row, cost);
-    if (cost && cost.basis !== 'unknown') return measured;
+    if (cost && (cost.basis !== 'unknown' || cost.skill_review)) return measured;
     return tariff && tariff !== translateString(PRICE_UNKNOWN) ? tariff : measured || tariff;
 }
 
@@ -441,16 +441,25 @@ export function reviewCostText(row, cost = null) {
     if (agentShowsEngine(row?.route)) return 'uses a session seat and time';
     if (!cost) return '';
     if (cost.basis === 'local_route') return 'no API cost per review';
+    if (cost.skill_review) {
+        return measuredReviewCost(cost, 'commit review') + ' · ' + measuredReviewCost(cost.skill_review, 'skill review');
+    }
+    return measuredReviewCost(cost, 'review');
+}
+
+function measuredReviewCost(cost, unit) {
     const usd = cost.usd_per_review;
-    if (cost.basis !== 'observed_reviews' || typeof usd !== 'number' || !Number.isFinite(usd)) return 'cost unknown';
+    if (cost.basis !== 'observed_reviews' || typeof usd !== 'number' || !Number.isFinite(usd)) {
+        return unit === 'review' ? 'cost unknown' : `${unit} cost unknown`;
+    }
     const high = Number(cost.high);
-    if (usd === 0 && !(high > 0)) return 'no API cost per review';
+    if (usd === 0 && !(high > 0)) return `no API cost per ${unit}`;
     // A charge below the printed precision is never a proven zero.
     const money = (value) => (value > 0 && value < 0.00005 ? '<$0.0001' : `$${value < 0.01 ? value.toFixed(4) : value.toFixed(2)}`);
     const about = usd > 0 && usd < 0.00005 ? '' : '≈';
     const reviews = Number(cost.reviews) || 0;
-    return reviews < 2 ? `${about}${money(usd)} per review (1 measured)`
-        : `${about}${money(usd)} per review (median of ${reviews} measured, ${money(Number(cost.low))}–${money(high)})`;
+    return reviews < 2 ? `${about}${money(usd)} per ${unit} (1 measured)`
+        : `${about}${money(usd)} per ${unit} (median of ${reviews} measured, ${money(Number(cost.low))}–${money(high)})`;
 }
 
 /** What actually ran the last time this row reviewed, with its review record (the card's "Last review"). */

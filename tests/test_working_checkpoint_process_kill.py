@@ -16,7 +16,6 @@ import json
 import os
 import signal
 import subprocess
-import sys
 import time
 from pathlib import Path
 
@@ -28,6 +27,7 @@ from ouroboros.task_results import STATUS_RUNNING, write_task_result
 from ouroboros.test_environment import isolated_environment
 from supervisor.events_budget import HOLD_SAVED_WORK, budget_hold_fact
 from tests._budget_pause_exact_helpers import _install_queue
+from tests._shared import suite_python
 from tests.working_checkpoint_kill_host import (
     BATCHES,
     FIRST_MAIL,
@@ -47,7 +47,7 @@ def _kill_at(base: Path, scenario: str) -> dict:
     log_path = base / f"gen1-{scenario}.log"
     with log_path.open("w") as log:
         proc = subprocess.Popen(
-            [sys.executable, "-m", "tests.working_checkpoint_kill_host", str(base), scenario],
+            [suite_python(), "-m", "tests.working_checkpoint_kill_host", str(base), scenario],
             cwd=ROOT, env=isolated_environment(base / "env", ROOT), stdout=log, stderr=subprocess.STDOUT,
             start_new_session=True)
         try:

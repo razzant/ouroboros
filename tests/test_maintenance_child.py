@@ -368,7 +368,7 @@ def _setup_job(name, data, monkeypatch):
         moved.mkdir(parents=True)
         (moved / "result.json").write_text("{}", encoding="utf-8")
     elif name == "temp_sweep":
-        orphan = data / "state" / ".state.json.tmp.1.2.abc"
+        orphan = data / "state" / ".state.json.tmp.1.2.abcdef12"
         orphan.parent.mkdir(parents=True, exist_ok=True)
         orphan.write_text("x", encoding="utf-8")
         os.utime(orphan, (time.time() - 7200,) * 2)
@@ -806,9 +806,10 @@ def test_the_arrival_publication_never_waits_for_a_busy_store_and_lands_on_a_fre
 
 
 def test_the_lanes_partition_the_jobs_and_a_lane_child_runs_only_its_own(data, monkeypatch):
-    assert maintenance.OWN_LANES == {"trash": ("custody_trash",), "checkpoint": ("wal_checkpoint",)}
+    assert maintenance.OWN_LANES == {"trash": ("custody_trash",), "checkpoint": ("wal_checkpoint",),
+                                     "packing": ("evidence_packing",)}
     assert [maintenance.lane_jobs(lane) for lane in maintenance.OWN_LANES] == list(maintenance.OWN_LANES.values())
-    assert not {"custody_trash", "wal_checkpoint"} & set(maintenance.lane_jobs("ordinary"))
+    assert not {"custody_trash", "wal_checkpoint", "evidence_packing"} & set(maintenance.lane_jobs("ordinary"))
     assert sorted(job for lane in maintenance.LANES for job in maintenance.lane_jobs(lane)) == sorted(maintenance.JOB_NAMES)
     assert maintenance.lane_jobs() == maintenance.JOB_NAMES
     with pytest.raises(ValueError):
@@ -836,8 +837,7 @@ def test_the_lanes_partition_the_jobs_and_a_lane_child_runs_only_its_own(data, m
 
 
 def test_a_busy_ordinary_lane_never_holds_a_lane_of_its_own_and_each_lane_is_one_child(data, monkeypatch):
-    """Packing or an import keeps the ordinary child busy for many minutes on a large install: a moved drive's
-    deletion and the WAL checkpoint (a log backlog stands in for its due fact) spawn meanwhile, one child per lane."""
+    """A blocked ordinary child cannot prevent the three existing independent duties from being dispatched."""
     import threading
 
     from tests.test_evidence_packs import REPO, _FakeChild
@@ -858,16 +858,17 @@ def test_a_busy_ordinary_lane_never_holds_a_lane_of_its_own_and_each_lane_is_one
             assert release.wait(10)
         return _FakeChild(quiet)
 
+    monkeypatch.setitem(maintenance.JOBS, "evidence_packing", (lambda *_: True, maintenance._packing_run))
     monkeypatch.setattr(maintenance, "spawn_maintenance_job", spawn)
     unit = maintenance.MaintenanceChildren()
     assert unit.tick(data, REPO) and entered.wait(10)
-    for lane in (unit.trash, unit.checkpoint):
+    for lane in (unit.trash, unit.checkpoint, unit.packing):
         lane._thread.join(10)
         assert not lane._thread.is_alive() and lane._lane in spawns, f"the busy ordinary lane held the {lane._lane} lane"
     assert not unit.ordinary.tick(data, REPO), "one child per lane"
     release.set()
     unit.ordinary._thread.join(10)
-    assert sorted(spawns) == ["checkpoint", "ordinary", "trash"] and unit.live_children() == []
+    assert sorted(spawns) == ["checkpoint", "ordinary", "packing", "trash"] and unit.live_children() == []
 
 
 @pytest.mark.parametrize("report,looks,spawned,rows", [

@@ -225,6 +225,98 @@ test('a quote that cannot land says why; only a read that may answer differently
     ]);
 });
 
+test('a link to a saved row in Ouroboros\'s words opens that row like a quote, by pointer or Enter, and says its own miss', async t => {
+    const env = installDomDouble();
+    t.after(() => env.restore());
+    const feed = env.el('div'), input = env.el('textarea');
+    const address = 'row:7@2025-01-02T03:04:05+00:00#0123456789ab';
+    // chat_markdown.js draws `[the full post](row:…)` so: its words inside a link that names the row.
+    const words = env.el('strong', { text: 'the full post' });
+    const link = env.el('a', { className: 'md-link md-row-link', dataset: { rowLink: address }, attrs: { role: 'link' } }, words);
+    const bubble = env.el('div', { className: 'chat-bubble assistant' }, env.el('div', { className: 'message' }, link));
+    const elsewhere = env.el('a', { dataset: { rowLink: address } });
+    env.doc.body.append(feed, input, elsewhere); feed.append(bubble);
+    const reads = [], moves = [];
+    let answer = { state: 'moved', chat_id: 9 };
+    const navigate = async (where, chatId, _current, _locate, continues) => { moves.push([where, chatId, continues]); return { state: 'found' }; };
+    const replies = createChatReplies({ feed, input, reading: () => ({ cancel() {}, scroll() {}, remember() {}, stick: false }),
+        history: () => ({ exact: () => null, async reference(where) { reads.push(where); return answer; } }), navigate });
+    const settle = () => new Promise(resolve => setImmediate(resolve));
+    const toast = () => env.doc.body.querySelectorAll('.toast').at(-1)?.textContent;
+
+    // A press on its words reads its exact address; the host names the row's room, where it opens.
+    words.click();
+    await settle();
+    assert.deepEqual([reads, moves, toast()], [[address], [[address, 9, null]], undefined], 'no door\'s claim to continue');
+    // The keyboard follows a link with Enter; another key passes by.
+    assert.equal(link.emit('keydown', { key: 'Tab' }).defaultPrevented, undefined);
+    answer = { state: 'absent' };
+    assert.equal(link.emit('keydown', { key: 'Enter' }).defaultPrevented, true);
+    await settle();
+    assert.deepEqual([reads.length, toast()], [2, 'The linked message was not found in saved history.']);
+    answer = { state: 'unknown' };
+    link.click();
+    await settle();
+    assert.deepEqual([reads.length, toast()], [3, 'Could not load the linked message. Try again.']);
+    // A door's landing (app.js) follows a moved row on as the door's own jump, by its claim; a link's press has none.
+    answer = { state: 'moved', chat_id: 9 };
+    const claim = { navigation: 1, layer: 'page-return-1' };
+    await replies.reveal(address, undefined, null, { continues: claim });
+    assert.deepEqual(moves, [[address, 9, null], [address, 9, claim]]);
+    // A press is a navigation of its own, begun at the click (app.js `navigate.claim(true)`), which its follow continues.
+    let generation = 3;
+    navigate.claim = (press) => ({ navigation: press ? ++generation : generation, layer: null });
+    navigate.current = (claim) => claim.navigation === generation;
+    words.click();
+    assert.equal(generation, 4, 'minted at the press, before any read');
+    await settle();
+    assert.deepEqual(moves.at(-1), [address, 9, { navigation: 4, layer: null }]);
+    // A row link outside this room's feed is not its control; a room that is gone follows nothing.
+    elsewhere.click();
+    replies.destroy();
+    link.click();
+    await settle();
+    assert.equal(reads.length, 5);
+});
+
+// The last press decides: a link's read still on its way when a door is pressed
+// (app.js openProjectPanel begins a navigation) lands nowhere and says nothing, whether it finds its row, misses it or
+// fails, and follows no moved row. The live edge it took is the reader's own and comes back.
+test('a link pressed before a door lands nowhere and says nothing once the door is pressed', async t => {
+    const env = installDomDouble();
+    t.after(() => env.restore());
+    const feed = env.el('div'), input = env.el('textarea');
+    const address = 'row:7@2025-01-02T03:04:05+00:00#0123456789ab';
+    const link = env.el('a', { className: 'md-link md-row-link', dataset: { rowLink: address }, attrs: { role: 'link' }, text: 'the post' });
+    const row = env.el('div', { className: 'chat-bubble assistant', dataset: { rowAddress: address } });
+    env.doc.body.append(feed, input); feed.append(env.el('div', { className: 'chat-bubble assistant' }, link), row);
+    let generation = 0, release = null, scrolls = 0;
+    const moves = [];
+    const navigate = async (where, chatId) => { moves.push([where, chatId]); return { state: 'found' }; };
+    navigate.claim = (press) => ({ navigation: press ? ++generation : generation, layer: null });
+    navigate.current = (claim) => claim.navigation === generation;
+    const position = { cancel() {}, scroll() { scrolls += 1; }, remember() {}, stick: true };
+    const replies = createChatReplies({ feed, input, reading: () => position, navigate,
+        history: () => ({ exact: () => null, reference: () => new Promise((resolve, reject) => { release = { resolve, reject }; }) }) });
+    t.after(() => replies.destroy());
+    const settle = () => new Promise(resolve => setImmediate(resolve));
+    const toasts = () => env.doc.body.querySelectorAll('.toast').length;
+    for (const outcome of [{ state: 'found', target: row }, { state: 'absent' }, new Error('offline'), { state: 'moved', chat_id: 9 }]) {
+        position.stick = true;
+        link.click();
+        generation += 1;  // a door pressed while the read awaits (app.js openProjectPanel)
+        if (outcome instanceof Error) release.reject(outcome); else release.resolve(outcome);
+        await settle();
+        assert.deepEqual([scrolls, row.classList.contains('is-quote-target'), toasts(), moves], [0, false, 0, []], String(outcome.state));
+        assert.equal(position.stick, true, 'the live edge it took comes back');
+    }
+    // Unsuperseded, the same read lands.
+    link.click();
+    release.resolve({ state: 'found', target: row });
+    await settle();
+    assert.deepEqual([scrolls, row.classList.contains('is-quote-target')], [1, true]);
+});
+
 test('a derived question quote that names another room is read at its address, never landed on the copy drawn under it', async t => {
     t.mock.timers.enable({ apis: ['setTimeout'] });
     const env = installDomDouble();
@@ -276,6 +368,40 @@ test('a derived question quote that names another room is read at its address, n
     copy.classList.remove('is-quote-target');
     assert.deepEqual(await press('ordinary'), [2, 1, 'The quoted message was not found in saved history.']);
     assert.deepEqual(ringed(), [copy]);
+});
+
+test('a row link to a Project question Main draws only as its pointer copy opens it where it lives; a real row lands at once', async t => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const env = installDomDouble();
+    t.after(() => env.restore());
+    const feed = env.el('div'), input = env.el('textarea');
+    // Main draws a Project's question as a pointer copy under the card's own address, beside a row of its own.
+    const copy = env.el('div', { className: 'chat-bubble assistant project-question', dataset: { rowAddress: 'row:1@q#1' } });
+    const real = env.el('div', { className: 'chat-bubble assistant', dataset: { rowAddress: 'row:1@r#2' } });
+    const link = (address, words) => env.el('a', { className: 'md-link md-row-link', dataset: { rowLink: address },
+        attrs: { role: 'link' } }, env.el('span', { text: words }));
+    const toQuestion = link('row:1@q#1', 'the question'), toReal = link('row:1@r#2', 'the plan');
+    env.doc.body.append(feed, input);
+    feed.append(real, copy, env.el('div', { className: 'chat-bubble assistant' }, env.el('div', { className: 'message' }, toQuestion, toReal)));
+    const reads = [], moves = [];
+    const replies = createChatReplies({ feed, input, reading: () => ({ cancel() {}, scroll() {}, remember() {}, stick: false }),
+        history: () => ({ exact: (address) => feed.children.find((node) => node.dataset.rowAddress === address) || null,
+            async reference(address) { reads.push(address); return { state: 'moved', chat_id: 7 }; } }),
+        navigate: async (address, chatId) => { moves.push([address, chatId]); return { state: 'found' }; } });
+    t.after(() => replies.destroy());
+    const settle = () => new Promise((resolve) => setImmediate(resolve));
+    const ringed = () => feed.children.filter((node) => node.classList.contains('is-quote-target'));
+
+    // A real row of this room lands here at once: nothing is read, it is ringed.
+    toReal.click();
+    await settle();
+    assert.deepEqual([reads, moves, ringed()], [[], [], [real]]);
+    real.classList.remove('is-quote-target');
+    // The question's copy is only its pointer: the read of the address names the Project, which opens the question.
+    toQuestion.click();
+    await settle();
+    assert.deepEqual([reads, moves, ringed()], [['row:1@q#1'], [['row:1@q#1', 7]], []]);
+    assert.notEqual(env.doc.activeElement, copy);
 });
 
 test('a saved row gets Reply beside Copy; a row without an address (an unsaved echo, an older host) stays as today', () => {

@@ -56,6 +56,7 @@ import hashlib
 import json
 import logging
 import pathlib
+import re
 import uuid
 from typing import Any, Callable, Dict, List, Optional
 
@@ -96,9 +97,28 @@ def contention(error: Optional[BaseException]) -> bool:
     return False
 
 
-def fingerprint(record: Dict[str, Any]) -> str:
-    """What the owner/agent authored for this row; an edit changes it."""
-    body = {key: record.get(key) for key in _FINGERPRINT_FIELDS}
+def unanswered_read(error: Optional[BaseException]) -> bool:
+    """A read that gave no answer yet (I/O, a busy store, contention), also when a reader wrapped it; bytes read as
+    missing, corrupt or refused are an answer."""
+    from gzip import BadGzipFile
+    from ouroboros.evidence_packs import SidecarCorrupt
+    from ouroboros.store import StoreBusy
+
+    seen = set()
+    while error is not None and id(error) not in seen:
+        seen.add(id(error))
+        if contention(error) or isinstance(error, StoreBusy) or (
+                isinstance(error, OSError) and not isinstance(error, (FileNotFoundError, BadGzipFile, SidecarCorrupt))):
+            return True
+        error = error.__cause__
+    return False
+
+
+def fingerprint(record: Dict[str, Any], *, extra_fields: tuple[str, ...] = ()) -> str:
+    """What the owner/agent authored for this row; extra fields bind a separate use without changing claim hashes."""
+    body = {key: record.get(key) for key in (*_FINGERPRINT_FIELDS, *extra_fields)}
+    if record.get("assignment_writer_recorded") is True:
+        body["assignment_writer_recorded"] = True  # legacy fingerprints keep their exact meaning
     return hashlib.sha256(json.dumps(body, sort_keys=True, default=str).encode("utf-8")).hexdigest()[:16]
 
 
@@ -134,13 +154,23 @@ def set_hold(record: Dict[str, Any], reason: str, detail: str = "", *, retry_sec
 
 def claim(record: Dict[str, Any], due_at: str) -> Dict[str, Any]:
     """A new occurrence for a due row: one token, one task id, kept across retries."""
+    from ouroboros.consciousness_authority import schedule_requires_own_time
     from ouroboros.task_results import new_task_id
 
     record.pop("previous_run_open", None)
     record["occurrence"] = {"token": uuid.uuid4().hex[:16], "task_id": new_task_id(),
                             "due_at": str(due_at), "phase": "claimed", "claimed_at": utc_now_iso(),
                             "fingerprint": fingerprint(record)}
+    if schedule_requires_own_time(record):
+        record["occurrence"]["own_time"] = True
     return view(record)
+
+
+def _accepted_own(occurrence: dict, task: dict) -> bool:
+    """Keep the frozen gate, including accepted legacy tasks the worker already holds."""
+    from ouroboros.consciousness_authority import is_own_work
+
+    return occurrence.get("own_time") is True or is_own_work(task.get("metadata"))
 
 
 def view(record: Dict[str, Any], stored_task: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
@@ -484,13 +514,72 @@ def _prepare(claimed: Dict[str, Any]) -> Dict[str, Any]:
             previous=(copy.deepcopy(outcome) if outcome.get("task_id") == previous_id
                       else {"task_id": previous_id, "state": "pending_observation"}),
         )
-    try:
-        hold, basis = resolve_resource(task, record)
+    from ouroboros.dialogue_provenance import presence_metadata_binding, presence_metadata_relation
+
+    recipient, source = (task.get("chat_id"), task.get("project_id")), str(task.get("project_id") or "")
+    place = presence_metadata_binding(task["metadata"]) is not None  # resolve_resource read no room for it
+    # The owner's related work already carrying its relation reads its room from its lineage in resolve_resource:
+    # that room (never one its explicit folder implies, ``_bind``) is read again at admission like a converted one's.
+    related, owner_room = {} if place or not presence_metadata_relation(task["metadata"]) else {"source": source}, None
+    try:  # confirmed contention reading the origin or its room: the claim waits a pass, unforked and never held
+        relation = _origin_relation(task, record, fresh=True)  # read before any fork
+        try:
+            hold, basis = resolve_resource(task, record, **({"lineage_room": related} if related else {}))
+        except Exception as exc:
+            if related and contention(exc):
+                raise  # its lineage's room went unread: a pass's wait (below), never a hold
+            hold, basis = ("resource_resolution_failed", f"{type(exc).__name__}: {exc}"), None
+        _adopt_relation(task, relation)  # after the resource decision its saved row recorded
+        if relation and place and hold is None:
+            hold = _owner_work_room(task)  # a place's row: its resource decision forked nothing
+            owner_room = None if hold else {"source": source, "chosen": str(task.get("project_id") or "")}
+        elif hold is None and "chosen" in related:
+            owner_room = related
     except Exception as exc:
-        hold, basis = ("resource_resolution_failed", f"{type(exc).__name__}: {exc}"), None
-    _adopt_relation(task, _origin_relation(task, record))  # after the resource decision its saved row recorded
+        if contention(exc):
+            return {**claimed, "task": task, "busy": f"{type(exc).__name__}: {exc}"}
+        hold, basis = ("resource_resolution_failed", f"{type(exc).__name__}: {exc}"), None  # held, never retried
+    if (task.get("chat_id"), task.get("project_id")) != recipient:
+        from supervisor.schedule_lifecycle import materialize_assignment_history
+
+        # Earlier owner sources answer to the recipient resolution settled, read again from this same claimed row.
+        materialize_assignment_history(record, task, drive_root=_queue().DRIVE_ROOT)
     return {**claimed, "task": task, "hold": hold, "binding_basis": basis,
-            "project_admission": task.get("_project_admission")}
+            "project_admission": task.get("_project_admission"), **({"owner_room": owner_room} if owner_room else {})}
+
+
+def _room_moved(item: Dict[str, Any]) -> Any:
+    """A new owner-related claim's room (``_owner_work_room``, or its lineage's in ``resolve_resource``) read again
+    from its true source, its lineage's bindings in the read its admission takes after ``origin_claim_lock``: never
+    from the room this preparation chose. True when that room is not the one chosen, or its read meets contention:
+    the claim is prepared again next pass. A read that fails otherwise is the hold ``_owner_work_room`` gives it
+    (its reason, retried later as any hold), never a probe repeated each pass without one."""
+    from ouroboros.project_admission import task_project_membership
+
+    room = item["owner_room"]
+    try:
+        now, _known = task_project_membership(_queue().DRIVE_ROOT, {**item["task"], "project_id": room["source"]})
+    except Exception as exc:
+        return True if contention(exc) else (getattr(exc, "reason", "registry_unreadable"), str(exc))
+    return now != room["chosen"]
+
+
+def _owner_work_room(task: Dict[str, Any]) -> Optional[tuple]:
+    """A place's follow-up just proven the owner's related work (``_adopt_relation``) joins the room its birth facts
+    name, read here off Q and frozen as any admission keeps it; its folder stays the one its place chose."""
+    from ouroboros.projects_registry import project_admission_view, task_project_membership
+
+    try:
+        project_id, known_room = task_project_membership(_queue().DRIVE_ROOT, task)
+        if project_id:
+            task["project_id"] = project_id
+            task["_project_admission"] = project_admission_view(
+                _queue().DRIVE_ROOT, project_id, allow_unregistered=not known_room, frozen=True)
+    except Exception as exc:
+        if contention(exc):
+            raise  # read again next pass (``_prepare``), never held
+        return getattr(exc, "reason", "registry_unreadable"), str(exc)
+    return None
 
 
 def _handed_relation(task_id: str) -> tuple[Dict[str, Any], Dict[str, Any]]:
@@ -504,7 +593,7 @@ def _handed_relation(task_id: str) -> tuple[Dict[str, Any], Dict[str, Any]]:
     return result, {} if presence_root_carrier(source, task_contract=result.get("task_contract")) else presence_root_relation(source)
 
 
-def _origin_relation(task: Dict[str, Any], record: Dict[str, Any]) -> Dict[str, Any]:
+def _origin_relation(task: Dict[str, Any], record: Dict[str, Any], *, fresh: bool = False) -> Dict[str, Any]:
     """The relation new work of a follow-up recorded before it existed (#2482) proves, else ``{}``. Off Q.
 
     Its template, and a receipt accepted then, keep the binding authority the scheduling work held. An occurrence, or a
@@ -514,7 +603,7 @@ def _origin_relation(task: Dict[str, Any], record: Dict[str, Any]) -> Dict[str, 
     the origin its own host facts retained is read next, under the same checks (``recorded_origin``), until a record hands
     the relation or stops the proof: missing, unreadable, foreign, a child, a speaker, under a ceiling, with no host
     source, or an id already read (a corrupt cycle ends there, unread). The binding alone proves nothing, and a queued
-    occurrence reads again.
+    occurrence reads again; a ``fresh`` claim's confirmed contention raises (it waits a pass, ``_prepare``).
 
     Cost, off Q and no O(1): one effective-record read per unresolved generation. What proves carries the relation by
     value, so its later generations read one record or none. A chain that never proves, like a place's own acting
@@ -542,8 +631,9 @@ def _origin_relation(task: Dict[str, Any], record: Dict[str, Any]) -> Dict[str, 
             stops = ("presence" in (result.get("metadata") or {}) or "capability_ceiling" in (result.get("task_contract") or {})
                      or not presence_related_work(binding, result))
             origin = "" if stops else recorded_origin(result)
-    except Exception:
-        pass  # unread proves nothing either way
+    except Exception as exc:  # unread proves nothing either way
+        if fresh and contention(exc):
+            raise
     return {}
 
 
@@ -596,16 +686,46 @@ def _origin_intent(template: Dict[str, Any], record: Dict[str, Any]) -> Optional
     return None  # Main addressing and missing workspace never establish resource intent.
 
 
-def resolve_resource(task: Dict[str, Any], record: Dict[str, Any]) -> tuple[Optional[tuple], Optional[str]]:
-    """Bind the occurrence's resource from its producer-stamped INTENT.
+_MINTED_FOLLOWUP_ID = re.compile(r"followup-.+-[0-9a-f]{6}")  # the follow-up writer's only id: task id, 6 hex
+
+
+def _owner_door_intent(template: Dict[str, Any], record: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """The owner's Schedules door stamped no intent through v7.5.1; such a row takes that door's rule.
+    Proof is the stored row itself: the task template that door always wrote, and ``source=owner`` or no
+    source and ``legacy_unrecorded``, with no other producer's origin, skill or continuation, no template
+    source but ``owner`` and no id a follow-up (``followup-<task>-<6 hex>``) or skill (``skill-``) writer
+    minted. That door kept any id and template metadata it was sent, so the owner's own name proves nothing.
+    Stricter than ``relation_kind`` on purpose: a relationship does not establish a resource. A row another
+    producer could have left (a stripped follow-up) waits visibly instead of running in a guessed folder.
+    A chat address or a later writer proves nothing."""
+    from ouroboros.schedule_contract import owner_door_intent
+    from supervisor.followup_policy import legacy_unrecorded
+
+    meta = template.get("metadata") if isinstance(template.get("metadata"), dict) else {}
+    source, schedule_id = record.get("source"), str(record.get("id") or "")
+    if not template or not (source == "owner" or (not source and legacy_unrecorded(record))):
+        return None
+    if (any(record.get(key) for key in ("followup_origin", "origin_task_id", "skill", "continuation_of"))
+            or any(meta.get(key) for key in ("origin_task_id", "origin_root_task_id"))
+            or meta.get("source") not in (None, "", "owner")
+            or _MINTED_FOLLOWUP_ID.fullmatch(schedule_id) or schedule_id.startswith("skill-")):
+        return None
+    return {**owner_door_intent(template.get("project_id")), "recovered_from": "owner_door"}
+
+
+def resolve_resource(task: Dict[str, Any], record: Dict[str, Any], *,
+                     lineage_room: Optional[Dict[str, Any]] = None) -> tuple[Optional[tuple], Optional[str]]:
+    """Bind the occurrence's resource from its producer-stamped INTENT, else one recovered from the
+    origin's record or the owner door's rule; recovered intent rides this task, never the row.
 
     ``room_default``: the room's CURRENT folder (a folderless room stays folderless:
     task scratch is only its default cwd). ``explicit_resource``: the recorded folder,
     revalidated. A known folder that is merely absent now is still bound: the ordinary
     occurrence starts with that address and its availability fact (#1799, owner choice
     A), so another folder is never substituted; a broken or forbidden address waits.
-    ``explicit_none``: folderless even if the room has a folder now. ``system_repo``
-    and owner/skill templates: unchanged. Returns ``(hold, binding_basis)``."""
+    ``explicit_none``: folderless even if the room has a folder now. ``system_repo``:
+    unchanged. Returns ``(hold, binding_basis)``. ``lineage_room`` receives the room the lineage named
+    (``chosen``), before an explicit folder may name one for a task with none (``_bind``)."""
     from ouroboros.dialogue_provenance import presence_metadata_binding
     from ouroboros.workspace_admission import resolve_room_workspace, unavailable_workspace_address
     from supervisor import workers
@@ -622,22 +742,27 @@ def resolve_resource(task: Dict[str, Any], record: Dict[str, Any]) -> tuple[Opti
     if presence_metadata_binding(meta) is not None:
         return None, None  # Presence keeps its frozen binding (queue_schedules)
     intent = template.get("metadata", {}).get("resource_intent") if isinstance(template.get("metadata"), dict) else None
-    intent = dict(intent) if isinstance(intent, dict) and intent.get("kind") else _origin_intent(template, record)
+    intent = (dict(intent) if isinstance(intent, dict) and intent.get("kind")
+              else _origin_intent(template, record) or _owner_door_intent(template, record))
     if intent is None:
-        return ("resource_intent_unknown", "the follow-up carries no recorded resource intent and its "
-                "origin record does not prove one; reschedule it from the work it continues"), None
+        return ("resource_intent_unknown", "this schedule does not record which folder it runs in; create it "
+                "again, or for a follow-up, ask its task to schedule it again"), None
     meta["resource_intent"] = intent
     kind = str(intent.get("kind") or "")
     from ouroboros.projects_registry import project_admission_view, task_project_membership
 
     try:
         project_id, known_room = task_project_membership(_queue().DRIVE_ROOT, task)
+        if lineage_room is not None:
+            lineage_room["chosen"] = project_id
         if project_id:
             task["project_id"] = project_id
             task["_project_admission"] = project_admission_view(
                 _queue().DRIVE_ROOT, project_id, allow_unregistered=not known_room,
                 frozen=kind != "room_default")
     except Exception as exc:
+        if lineage_room is not None and contention(exc):
+            raise  # the owner's related work reads its room again next pass (``_prepare``)
         return (getattr(exc, "reason", "registry_unreadable"), str(exc)), None
     if kind == "room_default":
         if not project_id:
@@ -720,14 +845,15 @@ def admit(prepared: List[Dict[str, Any]], *, stop: Optional[Callable[[], bool]] 
     no hold, keeping a fresh claim's preparation for the next pass."""
     q = _queue()
     from supervisor.queue_schedules import (
-        ScheduleStoreUnreadable, _write_scheduled_tasks, load_schedule_store, schedule_transaction,
+        ScheduleStoreUnreadable, _schedule_phase, _write_scheduled_tasks, automatic, load_schedule_store,
+        schedule_transaction,
     )
 
     if stop is not None and stop():
         return
     windows, billing = {}, {}
     for p in prepared:
-        if not p.get("hold"):
+        if not p.get("hold") and not p.get("busy"):  # a busy preparation is deferred below, unbilled
             windows[p["schedule_id"]] = _window(p["task"])
             try:
                 billing[p["schedule_id"]] = q.prepare_root_billing(p["task"])
@@ -739,10 +865,40 @@ def admit(prepared: List[Dict[str, Any]], *, stop: Optional[Callable[[], bool]] 
     reads = prepare_receipts([p["record"] for p in prepared], drive_root=q.DRIVE_ROOT)
 
     def defer(item: Dict[str, Any]) -> None:
-        if not item.get("stored_task") and not item.get("hold"):
+        # A preparation that forked nothing is not kept; a fork its folder made is lent once, to the same folder and
+        # Project only (``_bind``), so a claim whose room moved never reuses another room's fork.
+        if not item.get("stored_task") and not item.get("hold") and (
+                not item.get("owner_room") or item["task"].get("drive_root")):
             _DEFERRED[_occurrence_key(item)] = item
 
+    # A new owner-related claim took its room off every lock (``_owner_work_room``, or its lineage's in
+    # ``resolve_resource``): its admission is ordered with a placement by the lock a move binds under, then reads the
+    # bindings after it, then takes Q. A held lock never stalls an automatic pass, and a room read anew as another
+    # one (or met by contention) sends the claim to be prepared again: either way it waits a pass with no receipt and
+    # no second row, keeping only a fork its folder made (``defer``). Any other failure of that read holds it.
+    owner_rooms = [p for p in prepared if p.get("owner_room") and p["schedule_id"] in billing]
+    again: set = set()
     with contextlib.ExitStack() as locked:
+        if owner_rooms:
+            from ouroboros.projects_registry import origin_claim_lock
+
+            claim_lock = origin_claim_lock()
+            if claim_lock.acquire(blocking=not automatic()):
+                locked.callback(claim_lock.release)
+            else:
+                again = {id(p) for p in owner_rooms}
+        if billing:  # only prepared admissions can reach enqueue_task
+            from ouroboros.store import acquisition_budget
+
+            # Prime the shared read before Q, keeping the automatic pass's no-wait probe.
+            with acquisition_budget(0) if automatic() else contextlib.nullcontext():
+                locked.enter_context(q.bindings_before_q(q.DRIVE_ROOT, fresh=bool(owner_rooms) and not again))
+            for p in owner_rooms:
+                moved = id(p) not in again and _room_moved(p)
+                if moved is True:
+                    again.add(id(p))
+                elif moved:
+                    p["hold"] = moved  # set on its row below, as a hold its preparation found
         try:
             locked.enter_context(schedule_transaction(q.DRIVE_ROOT))
         except Exception as exc:
@@ -767,6 +923,9 @@ def admit(prepared: List[Dict[str, Any]], *, stop: Optional[Callable[[], bool]] 
                 continue  # deleted, or another pass already moved this row on
             if _admission_closed(stop):
                 break
+            if id(item) in again:
+                defer(item)  # prepared again next pass from its row as it stands (``owner_rooms`` above)
+                continue
             if not item.get("hold") and item["schedule_id"] not in billing:
                 defer(item)
                 continue
@@ -816,17 +975,21 @@ def admit(prepared: List[Dict[str, Any]], *, stop: Optional[Callable[[], bool]] 
                         continue
                     if policy.get("hold") or policy["wait"] or record.get("followup_hold"):
                         continue
-                    # Declared own work waits while own time is off, judged on what this occurrence froze if it has
+                    # Own work waits while own time is off, judged on what this occurrence froze if it has
                     # a receipt: a fresh claim is dropped (the row stays due), an accepted one waits on a hold.
                     frozen = item.get("stored_task")
-                    if own_time_waits({"writer_origin": (frozen.get("metadata") or {})} if frozen else record, q.DRIVE_ROOT):
+                    if own_time_waits(record, q.DRIVE_ROOT,
+                                      accepted_own=_accepted_own(current, frozen) if frozen else None):
                         if fresh_claim:
                             discard_claim(record)
                         else:
-                            set_hold(record, "own_time_off", "declared own work waits while own time is off")
+                            set_hold(record, "own_time_off", "own work waits while own time is off")
                         continue
                     current.pop("admission", None)  # retire the legacy refusal witness
-                    with q.prepared_root_billing(prepared_task, resolved=billing[item["schedule_id"]]):
+                    # An accepted receipt is immutable: its republication keeps the scope it froze, absence too.
+                    with q.prepared_root_billing(prepared_task, resolved=billing[item["schedule_id"]]), (
+                            q.host_readmission(occ["task_id"], "accepted_republish") if frozen
+                            else contextlib.nullcontext()):
                         outcome = q.enqueue_task(prepared_task, consciousness_window=windows.get(item["schedule_id"]),
                                                  project_admission=item.get("project_admission"),
                                                  continuation=bool((frozen or {}).get("_consciousness_continuation") if frozen
@@ -866,9 +1029,13 @@ def admit(prepared: List[Dict[str, Any]], *, stop: Optional[Callable[[], bool]] 
             _unqueue(admitted)  # the receipts stand; the rows' claims reconcile next pass
             log.error("Scheduled task store write failed after admission; admitted tasks withdrawn", exc_info=True)
             return
-        if admitted and q.publish_queue_snapshot(reason="scheduled_tasks") is not True:  # durable or withdrawn
-            _unqueue(admitted)  # not durable in the queue: republished from their receipts next pass
-            log.error("Queue snapshot failed after scheduled admission; %d task(s) withdrawn", len(admitted))
+        if admitted:
+            published = None
+            with _schedule_phase("queue_snapshot_publish", failed_return=lambda: published is not True):
+                published = q.publish_queue_snapshot(reason="scheduled_tasks")
+            if published is not True:
+                _unqueue(admitted)  # republished from their receipts next pass
+                log.error("Queue snapshot failed after scheduled admission; %d task(s) withdrawn", len(admitted))
 
 
 def _refused(record: Dict[str, Any], block: str, outcome: Dict[str, Any]) -> None:
@@ -1103,10 +1270,10 @@ def dispatch_projection(task: Dict[str, Any], *, row: str = "") -> Optional[Any]
 def occurrence_row(task: Dict[str, Any]) -> str:
     """Before the mark, under the caller's table hold: ``ours`` (the row still names this
     occurrence), ``absent`` (deleted: the frozen receipt alone suffices) or ``other``."""
-    from supervisor.queue_schedules import load_schedule_store, schedule_transaction
+    from supervisor.queue_schedules import load_schedule_store, schedule_table_transaction
 
     occ = _occurrence_of(task) or {}
-    with schedule_transaction(_queue().DRIVE_ROOT):
+    with schedule_table_transaction(_queue().DRIVE_ROOT):
         rows = load_schedule_store(_queue().DRIVE_ROOT).get("tasks") or []
     row = next((r for r in rows if r.get("id") == occ.get("schedule_id")), None)
     if row is None:
@@ -1150,9 +1317,22 @@ def restore_allowed(task: Dict[str, Any]) -> bool:
     return restore_verdict(task) == "replay"
 
 
-def restore_verdict(task: Dict[str, Any]) -> str:
-    """Snapshot restore's reading of one schedule-born pending row (``_restore_reading``)."""
-    return _restore_reading(task)[0]
+def own_receipt(task: Dict[str, Any], existing: Any) -> Dict[str, Any]:
+    """The schedule receipt ``existing`` (this row's stored result, already read) holds for exactly this row's
+    occurrence: its token, schedule and frozen row id; ``{}`` when missing or foreign. Pure: nothing is read."""
+    occ = _occurrence_of(task) or {}
+    admission = existing.get("schedule_admission") if isinstance(existing, dict) else None
+    admission = admission if isinstance(admission, dict) else {}
+    frozen = admission.get("task")
+    return admission if (occ.get("token") and admission.get("token") == occ["token"]
+                         and admission.get("schedule_id") == occ.get("schedule_id")
+                         and isinstance(frozen, dict) and frozen.get("id") == task.get("id")) else {}
+
+
+def restore_verdict(task: Dict[str, Any], *, waits_on: Any = None) -> str:
+    """Snapshot restore's reading of one schedule-born pending row (``_restore_reading``). ``waits_on`` names the read
+    failures that answer ``busy`` (read again) rather than ``unknown``; the archive duty adds unanswered I/O."""
+    return _restore_reading(task, waits_on)[0]
 
 
 def schedule_refusal_basis(verdict: str) -> str:
@@ -1161,7 +1341,7 @@ def schedule_refusal_basis(verdict: str) -> str:
             "busy": "schedule_receipt_busy"}.get(verdict, "schedule_receipt_unverified")
 
 
-def _restore_reading(task: Dict[str, Any]) -> tuple[str, Dict[str, Any]]:
+def _restore_reading(task: Dict[str, Any], waits_on: Any = None) -> tuple[str, Dict[str, Any]]:
     """``replay``: the receipt is readable, ours, still ``scheduled`` and never marked
     dispatchable. ``possible``: the receipt or row positively says a handoff may have
     happened and the task has not settled — restore holds it visibly, never replays
@@ -1170,6 +1350,7 @@ def _restore_reading(task: Dict[str, Any]) -> tuple[str, Dict[str, Any]]:
     ``settled`` (it ran) and ``unknown`` (missing, unreadable, foreign) are not
     replayed: custody owns a started run, and the scheduler's reconcile holds an
     unprovable one. A row without an occurrence replays unless it names a schedule."""
+    waits_on = waits_on or contention
     occ = _occurrence_of(task)
     if occ is None:
         return ("unknown" if (task.get("metadata") or {}).get("schedule_id") else "replay"), {}
@@ -1178,14 +1359,11 @@ def _restore_reading(task: Dict[str, Any]) -> tuple[str, Dict[str, Any]]:
     try:
         existing = load_task_result(_queue().DRIVE_ROOT, str(task.get("id") or ""), strict=True) or {}
     except Exception as exc:
-        return ("busy" if contention(exc) else "unknown"), {}
-    admission = existing.get("schedule_admission") if isinstance(existing.get("schedule_admission"), dict) else {}
-    if (not occ.get("token") or admission.get("token") != occ.get("token")
-            or admission.get("schedule_id") != occ.get("schedule_id")):
+        return ("busy" if waits_on(exc) else "unknown"), {}
+    admission = own_receipt(task, existing)
+    if not admission:
         return "unknown", existing
-    frozen = admission.get("task")
-    if not isinstance(frozen, dict) or frozen.get("id") != task.get("id"):
-        return "unknown", existing
+    frozen = admission["task"]
     for key in ("_owner_hold", "_consciousness_continuation"):
         if key in existing or key in frozen:
             task[key] = copy.deepcopy(existing.get(key, frozen.get(key)))
@@ -1198,7 +1376,7 @@ def _restore_reading(task: Dict[str, Any]) -> tuple[str, Dict[str, Any]]:
 
         rows = load_schedule_store(_queue().DRIVE_ROOT).get("tasks") or []
     except Exception as exc:
-        return ("busy" if contention(exc) else "unknown"), existing
+        return ("busy" if waits_on(exc) else "unknown"), existing
     if any((r.get("occurrence") or {}).get("token") == occ.get("token") and
            (r.get("occurrence") or {}).get("dispatch") == "possible" for r in rows):
         return "possible", existing

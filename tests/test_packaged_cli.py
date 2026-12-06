@@ -307,6 +307,45 @@ def test_packaged_cli_inner_env_ignores_inherited_repo_and_data(tmp_path, monkey
     assert env["PYTHONPYCACHEPREFIX"] == str(runtime.data_dir / "state" / "pycache.noindex")
 
 
+_ENTRY_POLICY_PROBE = """
+import json, os, runpy, sys
+import ouroboros.launcher_windows_runtime as runtime
+import ouroboros.packaged_cli as cli
+import ouroboros.packaged_cli_install  # imported unpatched first, as an importer would; a run's dataclass needs it
+seen = []
+def first_work(*_args, **_kwargs):
+    seen.append((sys.dont_write_bytecode, os.environ.get("PYTHONDONTWRITEBYTECODE")))
+    raise SystemExit(75)
+runtime.refuse_while_setup_changes = cli.resolve_packaged_runtime = first_work
+sys.argv = ["install-ouroboros-cli", "--dry-run"]
+for module in ("ouroboros.packaged_cli", "ouroboros.packaged_cli_install"):
+    sys.dont_write_bytecode = False
+    os.environ.pop("PYTHONDONTWRITEBYTECODE", None)
+    runpy.run_module(module, run_name=module)  # its code as an import runs it: no first work, no policy
+    seen.append((sys.dont_write_bytecode, os.environ.get("PYTHONDONTWRITEBYTECODE")))
+    try:
+        runpy.run_module(module, run_name="__main__")
+    except SystemExit:
+        pass
+print(json.dumps(seen))
+"""
+
+
+def test_only_the_cli_entries_stop_bytecode_and_an_import_changes_no_policy(tmp_path):
+    """WA6: ``python -m ouroboros.packaged_cli`` and ``python -m ouroboros.packaged_cli_install`` stop bytecode
+    writes before their first project import (their wrappers set the variable too). Their code run as an import
+    (the installer imports the CLI, a worker's first-party walk imports both) leaves the importer's policy and its
+    children's environment as they were. Probed in an interpreter of its own: this session keeps its own policy."""
+    import json
+
+    env = {key: value for key, value in os.environ.items() if key != "PYTHONDONTWRITEBYTECODE"}
+    env["PYTHONPYCACHEPREFIX"] = str(tmp_path / "pycache")  # whatever it writes stays out of the source tree
+    done = subprocess.run([sys.executable, "-B", "-c", _ENTRY_POLICY_PROBE], env=env, capture_output=True,
+                          text=True, timeout=120, cwd=pathlib.Path(__file__).resolve().parents[1])
+    assert done.returncode == 0, done.stderr
+    assert json.loads(done.stdout.splitlines()[-1]) == [[False, None], [True, "1"]] * 2
+
+
 def test_installer_plan_chooses_user_local_path_dir(tmp_path, monkeypatch):
     from ouroboros.packaged_cli_install import plan_posix_install
 

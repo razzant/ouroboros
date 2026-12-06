@@ -8,6 +8,7 @@ from typing import Any, Dict, List, Optional, Union
 
 from ouroboros.gateway.claudexor_contracts import ClaudexorStatusResponse
 from ouroboros.gateway.reference_contracts import ReplyExcerpt
+from ouroboros.gateway.skill_mcp_contracts import SkillMcpServerFact
 from ouroboros.gateway.widgets import ExtensionLiveSnapshot
 from ouroboros.gateway.contributions import UiContributionsResponse
 
@@ -23,20 +24,6 @@ class ExtensionHealthChangedOutbound(TypedDict):
     """Invalidates the Skills listing; the frame carries no health data."""
 
     type: Literal["extension_health_changed"]
-
-
-class SkillMcpServerFact(TypedDict):
-    """One declared server's passive state in an installed skill's ``mcp_servers`` list."""
-
-    id: str
-    title: str
-    conflict: bool
-    bound: bool  # the saved row belongs to this skill, even when off
-    configured: bool  # bound and both the row and MCP are on
-    tool_count: int
-    listed: bool
-    error: str  # skill refusal or failed listing
-    notes: str  # diagnostics from a successful listing
 
 
 class InstalledSkill(TypedDict, total=False):
@@ -77,7 +64,11 @@ class InstalledSkill(TypedDict, total=False):
     health_regressed: bool
     last_known_good: Optional[Dict[str, Any]]
     health_observations: Dict[str, Any]
+    tool_count: int  # live registered extension tools for this skill (0 when none or not live)
     dispatch_live: bool
+    schemas_at_start: bool  # extension skills only: whether OUROBOROS_STANDING_TOOLS pins its schemas from task start (Low/Max)
+    standing_pin_token: str  # extension skills only: canonical unambiguous ext_<slug> pin token for OUROBOROS_STANDING_TOOLS
+    standing_name_collides: bool  # extension skills only: true when skill name matches a built-in tool or reserved namespace
     review_findings: List[Dict[str, Any]]
     skill_review: Dict[str, Any]  # {} or {current, history, history_omitted}; history_omitted counts unprojected records
     # Declared secret fields (manifest ``secret_fields``) and whether each holds a value now, never the value:
@@ -297,12 +288,24 @@ class SkillReviewResponse(TypedDict, total=False):
     """``POST /api/skills/{skill}/review`` (200 once the review ran, which takes minutes) and
     ``POST /api/owner/skills/{skill}/attest-review`` (200 when ``ok``, else 409). A missing skill or
     a review already running for the same revision answers ``status: "pending"`` with ``error``; for
-    a running review ``job_id`` names it. ``GET /api/skills/{skill}/review-history/{job_id}`` reads a
-    finished one."""
+    a running review ``job_id`` names it. A conflicting revision or continuation record returns 409 with
+    ``busy_content_hash``. ``GET /api/skills/{skill}/review-history/{job_id}`` reads a finished review."""
 
     skill: Required[str]
     status: Required[str]  # clean | warnings | blockers | pending
     content_hash: str
+    busy_content_hash: str
+    panel: Dict[str, Any]
+    turn_on_when_ready: str
+    dispatch_refusal_code: str
+    code: str
+    awaiting_checkpoint: bool
+    started_at: str
+    progress: Dict[str, Any]  # running: rounds, total_tokens and total_usd of the calls settled so far; priced_usd beside a null total_usd
+    total_usd: Optional[float]  # finished: the wave's complete bill; running: progress.total_usd; null when unknown, never the upper bound
+    total_tokens: Optional[int]
+    other_author: bool
+    rejoin_record: bool
     error: str
     ok: bool  # attest only
     status_code: int  # attest refusal only
@@ -334,6 +337,7 @@ class SkillReviewResponse(TypedDict, total=False):
     seats: List[Dict[str, Any]]
     governance: Dict[str, Any]
     continuable_seats: List[Dict[str, Any]]  # this review's stopped seats its own author may continue
+    continuation_unavailable: List[Dict[str, Any]]  # checked gaps (seat, operation, run, reason, message)
     job_id: str
     job_status: str
     group_id: str
@@ -1060,7 +1064,7 @@ class McpServerStatus(TypedDict, total=False):
     cwd: str
     env_from_settings: Any
     configuration_warnings: List[str]
-    schemas_at_start: bool  # the owner's pin: call schemas in every request from task start
+    schemas_at_start: bool  # the owner's pin: ask for call schemas from task start (Low/Max); grants and model limits apply
     task_session: bool  # stdio: one task loop's calls share one session (listings stay per call)
     browser_policy: bool  # that session's process may ask the host's browser policy per request
     skill: str  # owning skill name, or "" for a server configured directly
@@ -1483,11 +1487,14 @@ class CostBreakdownResponse(TypedDict, total=False):
     # ``?period=24h|7d|30d`` only (``gateway/cost_period.cost_period``): ``{available, period, since, until,
     # tariff_observed_at, models: [{model, calls, cost (null: no recorded price), priced_rows, open_rows, unpriced_rows,
     # unshared_cost, unshared_calls, uncounted_calls, uncounted_input_tokens, tokens (all calls), tokens_shared (the
-    # calls in by_class: a money line's tokens), by_class, write_price_in_reads, write_price_lifetime}], cache_writes:
-    # [{class, detail, calls, write_tokens, write_cost, unshared_calls, shared_write_tokens (the tokens write_cost is
-    # of)}]}``, or ``{available: false, period, error_code}`` (``unknown_period`` adds ``periods``).
+    # calls in by_class: a money line's tokens), by_class, by_upstream (emitted when >1 upstream served: [{provider,
+    # calls, cost, prompt_tokens, cached_tokens, completion_tokens, effective_usd_per_m (all-in per M priced prompt
+    # tokens), cache_hit_rate (0..1)}]), write_price_in_reads, write_price_lifetime}], cache_writes: [...],
+    # uncached_input: [{class, detail, calls, uncached_tokens}]}``, or ``{available: false, period, error_code}``
+    # (``unknown_period`` adds ``periods``).
     period: Dict[str, Any]
     project_days: Union[ProjectDaysView, ProjectDaysUnavailable]  # ``?project_days=<selector>&days=7|30`` only
+    route_preferences: List[Dict[str, Any]]  # saved per-route provider preferences (even on zero-spend/offline routes)
 
 
 class CostProjectDaysResponse(TypedDict):
@@ -1510,7 +1517,32 @@ class CostBreakdownUnavailableResponse(TypedDict):
 
     error: str  # "Physical-attempt accounting unavailable"
     accounting: CostAccountingUnavailable
+    route_preferences: NotRequired[List[Dict[str, Any]]]
     project_days: NotRequired[ProjectDaysUnavailable]
+
+
+class RouteObservationResponse(TypedDict, total=False):
+    """``GET /api/route-observation``: bounded cross-lane route awareness snapshot (same backend as ``inspect_route``)."""
+
+    ok: Required[bool]
+    inspected_at: str
+    target: Dict[str, Any]
+    controls: Dict[str, Any]
+    catalog_claims: Dict[str, Any]
+    empirical: Dict[str, Any]
+    configured: Dict[str, Any]
+    start: Dict[str, Any]
+    measurements: Dict[str, Any]
+
+
+class RoutePreferencesClearResponse(TypedDict):
+    """``DELETE /api/route-preferences``: clears Ouroboros's saved per-route serving preferences without touching Settings."""
+
+    ok: bool
+    cleared: bool
+    route: str
+    route_preferences: List[Dict[str, Any]]
+    note: str
 
 
 __all__ = [
@@ -1543,4 +1575,5 @@ __all__ = [
     "GitRollbackRequest", "GitRollbackResponse", "GitPromoteResponse",
     "ResetRequest", "ResetResponse", "CostBreakdownResponse", "CostAccountingUnavailable", "CostBreakdownUnavailableResponse",
     "CostProjectDaysResponse", "ProjectDayCost", "ProjectDaysView", "ProjectDaysUnavailable",
+    "RouteObservationResponse", "RoutePreferencesClearResponse",
 ]

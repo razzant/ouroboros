@@ -14,7 +14,7 @@ import json
 import logging
 from typing import Any, Dict, List, Optional, Tuple
 
-from ouroboros._usage_response import preserve_round_finish, sdk_choice_has_finish_reason
+from ouroboros._usage_response import _bounded_response_metadata_label, preserve_round_finish, sdk_choice_has_finish_reason
 from ouroboros.deadline_utils import physical_dispatch_timeout
 from ouroboros.model_concurrency import limit_physical_send
 
@@ -437,6 +437,8 @@ class _GigaChatLaneMixin:
         }
         # The provider's cut marker survives normalization: consolidation refuses
         # a clipped correction by usage.response_finish_reason on every lane.
+        if (reported := _bounded_response_metadata_label(getattr(completion, "model", None))) is not None:
+            usage["reported_model"] = reported
         finish_reason = getattr(first, "finish_reason", None) if first is not None else None
         if isinstance(finish_reason, str) and finish_reason.strip():
             usage["response_finish_reason"] = finish_reason.strip()[:64]

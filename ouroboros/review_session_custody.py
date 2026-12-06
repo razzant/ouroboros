@@ -236,7 +236,7 @@ def exact_recovery_join(executor: Any, custody_root: Any, retry_state: Optional[
 
 
 def validate_producer_invocation(root: Any, token: str, expected: dict, payload: dict,
-                                outcome: dict, *, error_source: bool) -> None:
+                                outcome: dict, *, error_source: bool, retry_unavailable: bool = False) -> None:
     """Session-specific proof behind a complete, already-bound producer outcome.
 
     Only positive preparation provenance needs no START_REQUESTED row. An absent
@@ -260,12 +260,12 @@ def validate_producer_invocation(root: Any, token: str, expected: dict, payload:
         raise ValueError("completed producer has no exact delegated invocation")
     run_id = str(usage.get("delegated_run_id") or "")
     if run_id and run_id != str(invocation.get("run_id") or ""):
-        if not review_continuation_descends_from(root, run_id, invocation):
+        if not review_continuation_descends_from(root, run_id, invocation, retry_unavailable=retry_unavailable):
             raise ValueError("completed producer delegated run mismatch")
 
 
-def review_continuation_descends_from(root: Any, run_id: str, anchor: dict) -> bool:
-    """Prove that a collected successor belongs to the slot's original invocation."""
+def review_continuation_descends_from(root: Any, run_id: str, anchor: dict, *, retry_unavailable: bool = False) -> bool:
+    """Prove the successor's lineage; a retention caller retries an otherwise exact but unreadable request."""
     from ouroboros import delegate_custody as custody
 
     seen = set()
@@ -280,6 +280,8 @@ def review_continuation_descends_from(root: Any, run_id: str, anchor: dict) -> b
         if not record or any(record.get(k) != anchor.get(k)
                              for k in ("task_id", "root_task_id", "surface", "slot_id", "operation_id")):
             return False
+        if retry_unavailable and record.get("request") is None:
+            raise OSError("retained review continuation request unavailable")
         if record.get("request") != {"continueFrom": entry.continuation_of}:
             return False
         run_id = entry.continuation_of

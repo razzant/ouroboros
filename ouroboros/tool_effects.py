@@ -9,10 +9,10 @@ uses, never from the mutable skill folder; the loader's descriptor carries it
 from its handler's own registry read (``bound_declaration``), and the call's
 result keeps it (``retained_declaration``), so a later publication never
 redescribes a bound or executed call. An MCP tool is a declared read
-when the configured server's catalog marks it ``readOnlyHint: true``;
-otherwise it is ``write`` with ``declared=False``. Two widenings follow and
-are disclosed: a server that lies about a write runs it unchecked, and
-Advises may call such tools. A mixed tool (one tool that reads or writes
+when the configured server's catalog marks it ``readOnlyHint: true`` (a server
+annotation the host trusts, not a review); otherwise it is ``write`` with
+``declared=False``. Two widenings follow and are disclosed: a server that lies
+about a write runs it unchecked, and Advises may call such tools. A mixed tool (one tool that reads or writes
 depending on its arguments) is ``write``, unless its row declares which of its
 calls deliver words: ``sends: {when: {<selector>: <value or values>}, target,
 conversation, thread}`` makes a call whose selected arguments all hold a listed
@@ -114,7 +114,8 @@ _MCP_LOCK = threading.Lock()
 
 
 def record_mcp_annotations(server_id: str, tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Replace one server's discovery hints; ``readOnlyHint: true`` makes its tool a declared read.
+    """Replace one server's discovery hints; ``readOnlyHint: true`` makes its tool a declared read
+    (the server's own annotation, trusted as configured). ``destructiveHint`` describes writes only.
 
     One small entry per tool, replaced on catalog adoption; process exit removes
     the cache. Only the four protocol booleans are retained. The adopter ignores
@@ -325,8 +326,11 @@ def effect_of(name: str, *, ext_tool: Any = None, is_mcp: bool = False, ctx: Any
     if is_mcp or name.startswith("mcp_"):
         with _MCP_LOCK:
             hints = next((dict(rows[name]) for rows in _MCP_ANNOTATIONS.values() if name in rows), {})
-        read = hints.get("readOnlyHint") is True
-        return ToolEffect(effect=EFFECT_READ if read else EFFECT_WRITE, declared=read, source="mcp", annotations=hints)
+        # MCP 2025-11-25 ToolAnnotations: readOnlyHint=true declares a read; destructiveHint is
+        # meaningful only when readOnlyHint is false, so a contradictory pair never makes a read a check.
+        if hints.get("readOnlyHint") is True:
+            return ToolEffect(effect=EFFECT_READ, source="mcp", declared=True, annotations=hints)
+        return ToolEffect(effect=EFFECT_WRITE, source="mcp", annotations=hints)
     if ext_tool is None and not parse_extension_surface_name(name):
         return BUILTIN
     row, plugin_api = _published_declaration(name, ext_tool)

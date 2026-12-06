@@ -34,6 +34,7 @@ from ouroboros.settings_defaults import (
     RETIRED_SETTING_SUCCESSORS, REVIEW_POOL_MIGRATED_SETTING_KEYS, REVIEW_POOL_MIGRATION_CLASS_LINE,  # noqa: F401
     retired_setting_keys_notice,  # noqa: F401
     SETTINGS_DEFAULTS,  # noqa: F401
+    GITHUB_LOCAL_REVISION, legacy_github_blank,
     SAVED_CHOICE_SETTINGS, SETTINGS_KEYS_NOT_EXPORTED_TO_ENV, unauthored_saved_choices,  # noqa: F401
     SUPERVISOR_LIVENESS_DEADLINE_DEFAULT_SEC,  # noqa: F401
     _DISK_AUTHORED_SETTINGS,  # noqa: F401
@@ -84,6 +85,7 @@ from ouroboros.runtime_limits import (
     GIT_READ_CAPTURE_TIMEOUT_SEC,  # noqa: F401
     WORKER_READY_WINDOW_SEC,  # noqa: F401
     WORKER_READY_MAX_ATTEMPTS, WORKER_READY_CEILING_SEC,  # noqa: F401
+    CHILD_RESUME_CONFIRM_WAIT_SEC,  # noqa: F401
     SUPERVISOR_EVENT_BATCH_MAX_EVENTS, SUPERVISOR_EVENT_BATCH_MAX_SEC, BUDGET_PROJECTION_RETRY_SEC,  # noqa: F401
     EXTENSION_STREAM_CHUNK_BYTES,  # noqa: F401
     EXTENSION_CHILD_CLEANUP_GRACE_SEC, LAUNCHER_STOP_GRACE_SEC, SERVER_GRACEFUL_SHUTDOWN_TIMEOUT_SEC,  # noqa: F401
@@ -527,6 +529,12 @@ def prepare_settings_for_persist(settings: dict, *, authored_keys: Sequence[str]
             and (carry_fresh_low or "OUROBOROS_CONTEXT_MODE" in authored or _settings_file_value("OUROBOROS_CONTEXT_MODE", ""))
         )
         and str(v) == str(doc_defaults.get(k, "")))}
+    if GITHUB_LOCAL_REVISION not in authored:
+        prepared.pop(GITHUB_LOCAL_REVISION, None)
+        if stored and GITHUB_LOCAL_REVISION in stored:
+            prepared[GITHUB_LOCAL_REVISION] = stored[GITHUB_LOCAL_REVISION]
+            if "GITHUB_REPO" not in authored and not stored.get("GITHUB_REPO"):
+                prepared["GITHUB_REPO"] = ""
     _guard_context_mode_lowering(prepared, allow_context_lowering=allow_context_lowering)
     _guard_safety_mode_lowering(prepared, allow_safety_lowering=allow_safety_lowering)
     from ouroboros import remote_recipients  # what goes to a server engine needs the owner's answer on this write
@@ -739,6 +747,8 @@ def _coerce_setting_value(key: str, value, *, fallback: Any = None):
             return default if fallback is None else fallback
     if fallback is not None and key in EFFORT_RANGE_KEYS and str(value or "").strip().lower() not in EFFORT_SCALE:
         return fallback  # its range reads an unknown tier as the default (``settings_scales.effort_range``)
+    if key == "OUROBOROS_STANDING_TOOLS" and isinstance(value, (list, tuple)):
+        return ", ".join(str(item or "").strip() for item in value if str(item or "").strip())
     return str(value or "")
 
 
@@ -808,6 +818,8 @@ def normalize_settings_raw(raw: dict) -> dict:
     from ouroboros.retention import LEGACY_RETENTION_KEYS, pick_legacy_retention_seed
 
     loaded = normalize_consciousness_safety(coerce_settings_raw(unchosen_saved_document(raw)))  # a saved shipped 10 or 3 reads blank
+    if legacy_github_blank(loaded):
+        loaded.pop("GITHUB_REPO")
     # Prefer a CUSTOMIZED legacy retention value so a rename never orphans it; an
     # all-defaults file collapses to the unified default.
     if "OUROBOROS_GC_RETENTION_DAYS" not in loaded:
@@ -905,10 +917,11 @@ def settings_of_document(raw: Any, *, present: bool = True, sources_out: Optiona
     type (no fallback stood in: ``_coerce_setting_value``), mapped to the value it read, normalized and before the
     deployment policy's overlay, which is a constraint on the operator's choice and never the choice itself."""
     from ouroboros.review_pool_migration import apply_at_read_seam, environment_overridable_keys
-    from ouroboros.server_runtime import SAVED_MODEL_ROLE_KEYS, authored_model_slots, propose_unauthored_model_slots
+    from ouroboros.server_runtime import SAVED_MODEL_ROLE_KEYS, authored_model_slots, local_fallback_only, propose_unauthored_model_slots
     loaded = normalize_settings_raw(raw) if isinstance(raw, dict) else {}
     settings = defaults_for_settings_document(present)
     settings.update(loaded)
+    settings.pop(GITHUB_LOCAL_REVISION, None)  # metadata of the saved choice, never a control or receipt row
     env_wins = environment_overridable_keys(raw)  # a seam default for an ABSENT key is not the owner's value
     env_authored, echo = set(), _settings_integrity.projected_proposals(environ := _settings_integrity.read_environ())
     # Without a readable *existing* document, keep the caps in force in the environment, mirrors included.
@@ -935,8 +948,9 @@ def settings_of_document(raw: Any, *, present: bool = True, sources_out: Optiona
             sources_out[key] = None  # its normalized value follows, read before the policy's overlay
     settings.update(normalize_effort_document({EFFORT_FORMAT_KEY: loaded.get(EFFORT_FORMAT_KEY),
         **{key: settings[key] for key in EFFORT_RANGE_KEYS if key in loaded or key in env_authored}}))
-    # Unauthored slots and the never-configured catalog follow the configured access.
+    # Unauthored slots and the never-configured catalog follow the configured access; a local-only Fallback names its lane.
     propose_unauthored_model_slots(settings, authored_model_slots(loaded) | env_authored)
+    settings.update(local_fallback_only(loaded, settings))
     apply_at_read_seam(settings, merged=True)
     if sources_out is not None:
         sources_out.update({key: settings.get(key) for key in sources_out})

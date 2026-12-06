@@ -1514,11 +1514,16 @@ def test_ui_smoke_direct_mode_nests_subagent_child_cards(direct_server_with_data
 
     url = direct_server_with_data["url"]
     data_dir = direct_server_with_data["data_dir"]
+    # The child's acceptance card as a current writer saves it (`compact_review_projection`, #4896): its actor's
+    # `model` is the one the reply named, `requested_model` the request. A card saved before #4896 (no
+    # `models_from_receipts`) reads its API label as unproven and shows `model=unknown` instead
+    # (tests/test_review_record_card_projection.py::test_legacy_nested_acceptance_keeps_only_witnessed_models).
     child_review_projection = {
         "panels": [{
             "panel_id": "panel_child_review",
             "surface": "task_acceptance",
             "authority": "host_root",
+            "models_from_receipts": True,
             "aggregate_signal": "DEGRADED",
             "transport_status": "success",
             "parse_status": "valid",
@@ -1530,6 +1535,7 @@ def test_ui_smoke_direct_mode_nests_subagent_child_cards(direct_server_with_data
                 "actor_role": "task acceptance",
                 "provider": "openrouter",
                 "model": "anthropic/claude-fable-5",
+                "requested_model": "anthropic/claude-fable-5",
                 "transport_status": "success",
                 "parse_status": "valid",
                 "semantic_verdict": "DEGRADED",
@@ -1762,7 +1768,8 @@ def test_ui_smoke_direct_mode_nests_subagent_child_cards(direct_server_with_data
                 child_disclosure.click()
                 _open_review_checkpoint(child, open_card=False)
                 assert "panel_child_review" in child.inner_text()
-                assert "claude-fable-5" in child.inner_text()
+                # The model the reply named, not only the request beside a `not reported`.
+                assert "model=anthropic/claude-fable-5 ·" in child.inner_text()
                 assert "verdict=DEGRADED" in child.inner_text()
                 progress_line = child.locator(".chat-live-line", has_text="Searching evidence").first
                 progress_toggle = progress_line.locator(".chat-live-line-toggle")

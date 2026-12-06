@@ -20,13 +20,21 @@ export function sameHistoryChain(head, span) {
 }
 
 /** Coverage is byte delivery, never chronology, shared row identity or EOF.
- * The recent read supplies the horizon. A clean overlapping re-read can heal
- * a failed span; evicted bodies cannot certify bytes. Completeness and gaps are
+ * The recent read supplies the horizon; when every page left is of one changed view (its read took over the rows on
+ * screen, `certifies`) read after it (`replaced`, the pager's), that view's newest read supplies its own. Pages of
+ * another view read before it are fragments under its horizon: a gap the present continues from (`horizonGap`).
+ * A clean overlapping re-read can heal a failed span; evicted bodies cannot certify bytes. Completeness and gaps are
  * the conversation's (the chat stream): narration (progress) pages alongside it
  * but never decides coverage; an unreadable or failed narration span on the
  * recent read is still a gap.
  */
-export function historyCoverage(recent, pages = []) {
+export function historyCoverage(recent, pages = [], replaced = false) {
+    const changed = recent?.v === 1 && pages.length > 0
+        && pages.every(value => value?.v === 1 && value.view === pages[0].view && value.view !== recent.view);
+    if (changed && replaced) {
+        recent = pages.reduce((newest, value) => (value.upper?.chat ?? -1) > (newest.upper?.chat ?? -1) ? value : newest);
+        pages = pages.filter(value => value !== recent);
+    }
     const horizon = recent?.upper?.chat, head = recent?.spans?.chat, narration = recent?.spans?.progress;
     if (recent?.v !== 1 || !Number.isSafeInteger(horizon) || !head) return { complete: false, gaps: true, horizonGap: false };
     let gaps = pages.some(value => value?.v !== 1 || value.view !== recent.view)
@@ -65,7 +73,7 @@ export function historyCoverage(recent, pages = []) {
     const oldEnds = pages.filter(value => value?.view === recent.view)
         .map(value => value?.spans?.chat).filter(span => sameChain(span) || knownEmpty(span))
         .map(span => span.to);
-    const horizonGap = oldEnds.length > 0 && head.from > Math.max(...oldEnds);
+    const horizonGap = (changed && !replaced) || (oldEnds.length > 0 && head.from > Math.max(...oldEnds));
     return { complete: start === 0 && end === horizon && !gaps, gaps, horizonGap };
 }
 
@@ -108,6 +116,8 @@ export function createChatHistoryPager({
     newestRead = () => [0, 0],  // [requested, applied] newest versions (chat.js)
     catchingUp = () => null,  // a reconnect's whole read still to come (room_retire.js createCatchUp)
     isPageProtected = () => false,
+    mountedIds = () => null,  // the history ids the window mounts (chat.js): an older chain's page counts by its own
+    edgeRows = () => [],  // the saved addresses of the window's topmost rows, oldest first (`reanchor`)
     onState = () => {},
     isAlive = () => true,
     maxPages = 3,
@@ -121,10 +131,14 @@ export function createChatHistoryPager({
     let focus = 0;
     let pending = null;
     let failure = null;
+    let anchoring = false;  // an `edge('older')` still re-anchoring: a view refusal it met reads as loading
+    let moves = 0;  // the reader's ↓ and navigations to one place: a re-anchoring they find under way ends (`reanchor`)
     let destroyed = false, visit = 0;
     // Where the next read of new arrivals starts, the newest read's row count and the
     // rows read since; the read in flight and at most one queued behind it.
     let after = null, windowRows = 0, arrived = 0, arrival = null, queued = null, landedArrivals = 0, lastDrawError = null;
+    // When the newest read of the present and the read that began the chain were asked for (`readOrder`, api_client.js).
+    let presentOrder = 0, chainOrder = 0;
     const alive = () => !destroyed && isAlive();
     const rowCount = rows => (Array.isArray(rows) ? rows.filter(row => !isReplayEvidenceRow(row)).length : 0);
     // Every newest read (the page, ↓, a recent read applied by chat) restarts the arrivals.
@@ -132,6 +146,7 @@ export function createChatHistoryPager({
         after = typeof data?.after_cursor === 'string' && data.after_cursor ? data.after_cursor : null;
         windowRows = rowCount(data?.messages);
         arrived = 0;
+        presentOrder = Math.max(presentOrder, Number(data?.readOrder) || 0);
     }
 
     // Protected pages can remain as islands while the ordinary reading window
@@ -148,18 +163,48 @@ export function createChatHistoryPager({
         return { first, last };
     }
 
+    // Coverage is of what the window shows. A read of a changed view, in a new chain, takes over the rows on screen; an
+    // older chain's page they keep (`prune`) then mounts none the current chain does not hold: it certifies no byte and
+    // names no gap. A mounted row of its own (a place the reader still sees, a row of an older view) counts it.
+    function certifies() {
+        let mounted, current;
+        return entry => {
+            if (entry.page.chain === chain) return true;
+            if (current === undefined) {
+                mounted = mountedIds();
+                current = new Set([...cache.values()].filter(other => other.page.chain === chain)
+                    .flatMap(other => [...(other.rows || [])]));
+            }
+            return !mounted || [...(entry.rows || [])].some(id => mounted.has(id) && !current.has(id));
+        };
+    }
+    // A chain read after the present answers for the window (`historyCoverage`) while every history row mounted is a
+    // cached page's. One the room alone keeps (its newest read's rows, chat.js) is still the older view's: the views mix.
+    function replacedPresent() {
+        const mounted = chainOrder > presentOrder && mountedIds();
+        if (!mounted) return chainOrder > presentOrder;
+        const held = new Set([...cache.values()].flatMap(entry => [...(entry.rows || [])]));
+        return [...mounted].every(id => held.has(id));
+    }
+
     function getState() {
         const { first, last } = bounds();
         const initialized = pages.length > 0;
         const canOlder = initialized && (last + 1 < pages.length || pages[last].hasMore);
         const canNewer = initialized && first > 0;
+        // A refusal its gesture re-anchors (`reanchor`; the walk to a first unread reads the present instead, chat.js) is no
+        // failure of its own: it loads while that gesture lasts and is nothing once the reader dropped it. One the
+        // gesture could not recover (`told`), or no row to anchor, is told.
+        const quiet = refusedView() && !failure.told;
+        const kept = quiet ? null : failure;
         return {
             initialized, destroyed,
-            loading: pending?.direction || '',
-            error: failure?.error || null,
-            retryDirection: failure?.direction || '',
-            retryReturn: Boolean(failure?.returning),  // the failed read was ↓'s own, its Retry a fresh ↓
-            retryCursor: failure?.cursor ?? null,
+            loading: pending?.direction || (quiet && anchoring ? 'older' : ''),
+            error: kept?.error || null,
+            retryDirection: kept?.direction || '',
+            retryReturn: Boolean(kept?.returning),  // the failed read was ↓'s own, its Retry a fresh ↓
+            retryCursor: kept?.cursor ?? null,
+            reanchors: Boolean(kept) && refusedView(),  // its Retry re-anchors where the reader is (`reanchor`)
             canOlder, canNewer,
             // The chain does not show the present: newer pages of it, or a navigation began it.
             away: initialized && (first > 0 || jumped),
@@ -169,9 +214,10 @@ export function createChatHistoryPager({
             firstPage: initialized ? pages[first] : null,
             lastPage: initialized ? pages[last] : null,
             cachedPages: [...cache.values()].map(entry => entry.page),
-            coverage: [...new Map([...cache.values()].map(entry => [entry.page.id, entry.page])
+            coverage: [...new Map([...cache.values()].filter(certifies()).map(entry => [entry.page.id, entry.page])
                 .concat(pages.filter(page => page.rows === 0 && page.loaded).map(page => [page.id, page])))
                 .values()].map(page => page.coverage),
+            get replaced() { return replacedPresent(); },  // read where coverage is judged: it asks what the window mounts
         };
     }
     const publish = () => { if (alive()) onState(getState()); };
@@ -269,22 +315,54 @@ export function createChatHistoryPager({
         // Only a read of the present restarts the arrivals; a page around one place is not the present.
         if (newChain) {
             chain = nextChain; pages = [page]; pageRows.clear(); failure = null; jumped = navigates(direction);
+            chainOrder = Number(data.readOrder) || 0;
             if (direction === 'latest') newest(data);
         }
         else pages[index] = page;
         pageRows.set(page.id, new Set(data.messages.flatMap(historyRowIds)));
-        cache.set(page.id, { page });
+        cache.set(page.id, { page, rows: pageRows.get(page.id) });
         // An empty page is never a reading position: it would make the window
         // rewind one request per click for content nobody can see.
         if (newChain || messageCount > 0) focus = index;
         const releasedPageIds = prune();
-        return { status: 'applied', page, releasedPageIds, messageCount, anchor: data.anchor ?? null };
+        // A page around one row also says how many of its messages stand above that row (`reanchor`).
+        const at = data.anchor ? data.messages.findIndex(row => historyRowIds(row).includes(data.anchor.history_id)) : -1;
+        return { status: 'applied', page, releasedPageIds, messageCount, anchor: data.anchor ?? null,
+            ...(data.anchor && { above: at > 0 ? rowCount(data.messages.slice(0, at)) : 0 }) };
+    }
+
+    // The window's older read the room's changed view refused (409 history_view_changed): its cursor named a view
+    // that is gone, so reading it again cannot succeed. `anchorless`: no row shown anchored the new view, whose refusal
+    // it tells again (its way on is the present). `changed`: its re-anchoring read failed, whose own error it now tells
+    // beside that refusal (`refused`), and its Retry still re-anchors.
+    function refusedView() {
+        return failure?.direction === 'older' && !failure.anchorless
+            && (failure.changed === true || failure.error?.body?.reason_code === 'history_view_changed');
+    }
+    // Load more goes on in the new view from where the reader is: the page around the window's topmost saved row (the
+    // next one down, each asked once, while a row is no longer this room's) lands as a new chain, in place, under the
+    // same gesture. A room left, ↓ or a navigation drops it (the next Load more re-anchors); a read that fails is told in
+    // the refusal's place, and its Retry re-anchors again. When no row shown is this room's now, the present is the way back (Refresh history, chat.js).
+    async function reanchor(current, tags) {
+        const refusal = failure, refused = refusal.refused || refusal.error, began = moves;
+        const wanted = () => moves === began && current();
+        let result = { status: 'anchor' };
+        for (const address of edgeRows().filter(address => String(address).startsWith('row:'))) {
+            if (!wanted() || !alive()) return { status: 'superseded' };
+            result = await request('around', 0, null, true, { query: { around: address }, stillWanted: wanted,
+                tags: { ...tags, decision: 'view_changed' } });
+            if (result.status === 'error' && failure === refusal) failure = { ...refusal, error: result.error, refused, told: true, changed: true };
+            if (result.status !== 'anchor') return result;  // landed, failed, or dropped: no other row reads otherwise
+        }
+        if (failure === refusal) failure = { ...refusal, error: refused, anchorless: true };
+        return result;
     }
 
     // The reader returns to the present (↓): a page still loading for older history, or a navigation to one place,
     // yields before it is drawn, so it can neither move the window's focus nor release the present under that reader.
     // A read of the present stays; the arrivals and the room's newest read are not the pager's to stop.
     function toPresent() {
+        moves += 1;
         if (!pending || pending.direction === 'latest' || pending.direction === 'recent') return;
         pending.abort.abort();
         pending = null;
@@ -494,6 +572,9 @@ export function createChatHistoryPager({
         },
         older(tags = null) {
             if (!pages.length) return Promise.resolve({ status: 'unavailable' });
+            // A cursor the changed view refused is never read again: a re-anchor (`edge`) or the present goes on from there.
+            const refused = failure?.direction === 'older' && (failure.refused || failure.error);
+            if (refused?.body?.reason_code === 'history_view_changed') return Promise.resolve({ status: 'error', error: refused, cursor: null });
             const index = bounds().last + 1;
             const cursor = pages[index]?.requestCursor ?? pages[index - 1].nextCursor;
             if (index === pages.length && !pages[index - 1].hasMore) {
@@ -519,11 +600,22 @@ export function createChatHistoryPager({
                 const rebased = await pager.latest(null, { ...tags, decision: 'horizon_gap' });
                 if (destroyed || rebased.status !== 'applied') return rebased;
             }
-            let result;
-            do {
-                result = current() ? await pager[direction](tags) : {};
-            } while (!destroyed && result.status === 'applied' && result.messageCount === 0
-                && getState()[direction === 'older' ? 'canOlder' : 'canNewer']);
+            // A refused view re-anchors once per call (`reanchor`); a refusal after that is told, once, as its Retry.
+            let result, anchoredFrom = null;
+            anchoring = direction === 'older';
+            try {
+                do {
+                    const anchor = anchoring && refusedView();
+                    if (anchor) anchoredFrom = failure;
+                    result = !current() ? {} : anchor ? await reanchor(current, tags) : await pager[direction](tags);
+                    if (anchor) { anchoring = false; publish(); }
+                } while (!destroyed && current() && ((anchoring && refusedView())
+                    || (result.status === 'applied' && !(result.above ?? result.messageCount)
+                        && getState()[direction === 'older' ? 'canOlder' : 'canNewer'])));
+            } finally {
+                if (anchoring) { anchoring = false; publish(); }
+            }
+            if (!destroyed && anchoredFrom && refusedView() && failure !== anchoredFrom) { failure.told = true; publish(); }
             return result;
         },
         toPresent,
@@ -531,14 +623,15 @@ export function createChatHistoryPager({
         // (`task:<id>`, DESIGN "Room work status"), or a page the reader left read again by its
         // `page_cursor` (`revisit`). Dropped before it applies once `stillWanted()` says no.
         // app may have read the destination before switching rooms, so a failed read leaves the old view intact.
-        around: (address, stillWanted, prepared = null) => request('around', 0, null, true,
-            { query: { around: address }, stillWanted, prepared }),
-        revisit: (cursor, stillWanted) => request('revisit', 0, cursor, true, { stillWanted }),
+        around: (address, stillWanted, prepared = null) => (moves += 1, request('around', 0, null, true,
+            { query: { around: address }, stillWanted, prepared })),
+        revisit: (cursor, stillWanted) => (moves += 1, request('revisit', 0, cursor, true, { stillWanted })),
         // The `page_cursor` of this chain's page that holds a row, if one does: where a return reads it again.
         pageOf: id => pages.find(page => pageRows.get(page.id)?.has(id))?.requestCursor ?? null,
         whenIdle: () => pending?.promise || Promise.resolve(),
         retry() {
             if (!failure) return Promise.resolve({ status: 'unavailable' });
+            if (refusedView()) return pager.edge('older', { tags: { ...failure.tags, reason: 'retry' } });
             const { direction, index, cursor, newChain, tags } = failure;
             return request(direction, index, cursor, newChain, { tags: { ...tags, reason: 'retry' } });
         },

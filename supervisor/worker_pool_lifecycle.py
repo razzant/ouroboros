@@ -693,9 +693,9 @@ def _open_ready_slot(
                     (f"worker_drift:{uuid.uuid4().hex[:12]}", utc_now_iso(), phrase, details_text),
                 )
         if should_send:
-            from ouroboros.host_notice import fields
+            from ouroboros.host_notice import notice
 
-            meta = {**fields("worker_checkout_drift", step="restart", details=frozen_details),
+            meta = {"notice": notice("worker_checkout_drift", step="restart", details=frozen_details),
                     "delivery_id": delivery_id}
             try:
                 sent = _pool().send_with_budget(  # static translatable phrase + step; full operands/Git reason in Details (DESIGN principle 7)
@@ -1275,13 +1275,18 @@ def _spawn_worker_slot(wid: int, old: Any = None, *, ready_attempt: int = 1, lan
     if marker_window_closed():  # respawn, replacement and growth alike: the window forbids every child
         raise SpawnRefusedInMarkerWindow(
             f"worker {wid} not started: a child started now would import the tree's conflict markers")
+    # #2988: the replacement of a child of an update-owned start that never reported ready keeps that start's
+    # request (each child still checks its base in Git); a slot once ready, growth and a new generation start untold.
+    told = ({"preload_base": old.preload_base} if old is not None and getattr(old, "preload_base", "")
+            and getattr(old, "ready_identity", None) is None else {})
     ctx = _pool()._get_ctx()
     in_q = ctx.Queue()
     events_cursor, spawned_at = events_log_cursor(), time.time()
     from supervisor.worker_process import close_worker_stop_channel, spawn_worker_process
 
     try:
-        proc = spawn_worker_process(ctx, wid, in_q, _pool().get_event_q(), _pool().REPO_DIR, _pool().DRIVE_ROOT)
+        proc = spawn_worker_process(ctx, wid, in_q, _pool().get_event_q(), _pool().REPO_DIR, _pool().DRIVE_ROOT,
+                                    **told)
     except Exception:
         in_q.close()
         in_q.cancel_join_thread()
@@ -1293,7 +1298,7 @@ def _spawn_worker_slot(wid: int, old: Any = None, *, ready_attempt: int = 1, lan
         if (_pool().WORKERS.get(wid) is old
                 and not (_pool()._WORKER_POOL_DISABLED_REASON and lane == LANE_PROJECT)):
             fresh = _pool().Worker(wid=wid, proc=proc, in_q=in_q, busy_task_id=None, reaping=True, booting=True,
-                                   lane=lane)
+                                   lane=lane, **told)
             _pool().WORKERS[wid] = fresh
             installed = True
     if not installed:

@@ -26,6 +26,7 @@ import httpx
 import pytest
 
 from ouroboros.test_environment import isolated_environment
+from tests._shared import suite_python
 from tests._store_shared import as_install, read_result, result_exists
 
 
@@ -121,7 +122,7 @@ class Host:
         env = isolated_environment(root, ROOT)
         self.log = (root / f"host-{generation}.log").open("w")
         self.proc = subprocess.Popen(
-            [sys.executable, "-m", "tests.presence_lifecycle_host", str(root), str(generation), mode, scenario,
+            [suite_python(), "-m", "tests.presence_lifecycle_host", str(root), str(generation), mode, scenario,
              *(["--fixture-event-bus"] if with_event_bus else [])],
             cwd=ROOT, env=env, stdout=self.log, stderr=subprocess.STDOUT, start_new_session=True,
         )
@@ -275,7 +276,7 @@ finally:
     forkserver._forkserver._stop()
     resource_tracker._resource_tracker._stop()
 '''
-    result = subprocess.run([sys.executable, "-c", script, str(tmp_path), method],
+    result = subprocess.run([suite_python(), "-c", script, str(tmp_path), method],
                             cwd=ROOT, env=isolated_environment(tmp_path, ROOT),
                             capture_output=True, text=True, timeout=30)
     assert result.returncode == 0, result.stdout + result.stderr

@@ -88,6 +88,39 @@ def test_a_stop_before_the_queue_restore_keeps_every_saved_pause_for_resume(tmp_
     assert queue.persist_queue_snapshot(reason="test") is True and saved_ids() == []
 
 
+@pytest.mark.parametrize("door", ["kill_workers", "publication"])
+def test_a_stop_before_the_restore_keeps_a_snapshot_whose_only_debt_is_park_activity(tmp_path, monkeypatch, door):
+    """A task can settle while its park's unwritten Activity is all its saved snapshot still owes: a generation that
+    stops before its restore keeps that snapshot too, and the generation that restores it writes the event once."""
+    from ouroboros.utils import iter_jsonl_objects
+    from supervisor import queue_publication
+
+    queue, _state, workers = _install_queue(tmp_path, monkeypatch)
+    event = {"ts": "2026-12-03T00:00:00Z", "type": "budget_scope_paused", "task_id": "settled-park",
+             "pause_id": "pause-1", "pause_source": "worker_event", "park_grant_id": "", "park_state": "paused",
+             "chat_id": 0, "event_id": "budget_scope_paused:settled-park:pause-1::worker_event"}
+    with queue._queue_lock:
+        queue_publication.stage_park_activity(event, "")
+    assert queue.persist_queue_snapshot(reason="test") is True
+
+    def saved():
+        return json.loads(queue.QUEUE_SNAPSHOT_PATH.read_text())
+
+    assert saved()["pending"] == [] and [receipt["event"] for receipt in saved()["park_activity"]] == [event]
+    queue.init(tmp_path)  # generation B: nothing restored, nothing of its own
+    if door == "kill_workers":
+        workers.kill_workers(force=True, terminal_status="cancelled", result_reason="Server shutdown.",
+                             stop_source="server_shutdown", retain_saved_work=True, preserve_pending=True)
+    else:
+        assert queue.persist_queue_snapshot(reason="pre_restart_exit") is None
+    assert [receipt["event"] for receipt in saved()["park_activity"]] == [event], "an unrestored stop keeps the debt"
+    queue.init(tmp_path)  # generation C restores it
+    assert queue.restore_pending_from_snapshot() == 0
+    assert [e for e in iter_jsonl_objects(tmp_path / "logs" / "events.jsonl")
+            if e.get("event_id") == event["event_id"]] == [event]
+    assert queue.persist_queue_snapshot(reason="test") is True and "park_activity" not in saved()
+
+
 @pytest.mark.parametrize("boundary", ["stopped_during_the_restore", "snapshot_unreadable_at_the_restore"])
 def test_a_restore_that_did_not_finish_grants_no_custody_of_the_saved_queue(tmp_path, monkeypatch, boundary):
     """The saved queue passes into this process's custody only when a restore read it and decided every
@@ -227,3 +260,60 @@ def test_a_continue_before_the_restore_waits_and_the_saved_queue_survives(tmp_pa
     admitted = admit_continuation("pred-1", action_nonce=NONCE)
     assert admitted.get("ok") is True, admitted
     assert queue.resume_budget_paused_task("saved-root")["ok"] is True
+
+
+def test_a_continue_before_the_restore_keeps_a_snapshot_whose_only_debt_is_park_activity(tmp_path, monkeypatch):
+    """A Continue would publish its successor over a saved snapshot whose only debt is an unwritten park event. It
+    waits for the restore like any other press, while readiness still reads that snapshot as holding no live work;
+    the restore writes the event once and the same press is admitted."""
+    from ouroboros.utils import iter_jsonl_objects
+    from supervisor import queue_publication
+    from supervisor.continuation_admission import admit_continuation
+    from supervisor.queue_snapshot import saved_queue_unowned
+    from tests.test_owner_continue import NONCE, _interrupted
+
+    queue, state, workers = _install_queue(tmp_path, monkeypatch)
+    monkeypatch.setattr(state, "budget_remaining", lambda _st, **_k: 5.0)
+    event = {"ts": "2026-12-03T00:00:00Z", "type": "budget_scope_paused", "task_id": "settled-park",
+             "pause_id": "pause-1", "pause_source": "worker_event", "park_grant_id": "", "park_state": "paused",
+             "chat_id": 0, "event_id": "budget_scope_paused:settled-park:pause-1::worker_event"}
+    with queue._queue_lock:
+        queue_publication.stage_park_activity(event, "")
+    assert queue.persist_queue_snapshot(reason="test") is True
+    saved = queue.QUEUE_SNAPSHOT_PATH.read_bytes()
+    queue.init(tmp_path)  # the next generation serves its UI before its restore
+    _interrupted(tmp_path, "pred-1")
+    assert saved_queue_unowned() is False  # no live work: readiness and the other readers are unchanged
+    assert admit_continuation("pred-1", action_nonce=NONCE) == {"ok": False, "error": "queue_not_restored"}
+    assert not workers.PENDING and queue.QUEUE_SNAPSHOT_PATH.read_bytes() == saved
+    assert queue.restore_pending_from_snapshot() == 0
+    assert [e for e in iter_jsonl_objects(tmp_path / "logs" / "events.jsonl")
+            if e.get("event_id") == event["event_id"]] == [event]
+    admitted = admit_continuation("pred-1", action_nonce=NONCE)
+    assert admitted.get("ok") is True, admitted
+
+
+def test_a_ticket_minted_for_a_saved_pausing_row_names_the_grant_it_observed(tmp_path, monkeypatch):
+    """A RUNNING row whose PAUSING checkpoint landed before its park event is parked with a source-only ticket. Like
+    a live ticket, it names the grant of the row it observed, the empty one here, and the snapshot keeps that
+    identity: a grant recorded later never becomes this park's (an older ticket without it still reads the row)."""
+    from ouroboros import budget_pause
+    from ouroboros.queue_observation import load_queue_document
+    from supervisor.restart_retention import park_saved_pause
+    from tests._budget_pause_exact_helpers import _pause
+
+    queue, _state, workers = _install_queue(tmp_path, monkeypatch)
+    _pause(tmp_path, monkeypatch, task_id="minted")
+    budget_pause.end_dispatch_fence("minted")
+    row = budget_pause.budget_pause_row(tmp_path, "minted")
+    assert row["state"] == budget_pause.STATE_PAUSING and not (row.get("grant") or {}).get("grant_id")
+    task = {"id": "minted", "type": "task", "chat_id": 0, "root_task_id": "minted",
+            "_park_confirmation_grant": "named-by-an-older-carrier"}
+    parked = park_saved_pause(task, 1, tmp_path, pause_source="kill_workers")
+    assert isinstance(parked["_park_confirmation"], str) and parked["_park_confirmation"]
+    assert parked["_park_confirmation_grant"] == ""
+    workers.PENDING.append(parked)
+    assert queue.persist_queue_snapshot(reason="test") is True
+    (saved,) = load_queue_document(tmp_path, fresh=True)["pending"]
+    assert (saved["task"]["_park_confirmation"], saved["task"]["_park_confirmation_grant"]) == (
+        parked["_park_confirmation"], "")

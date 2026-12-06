@@ -213,7 +213,8 @@ def test_a_start_the_early_bound_refuses_reaches_the_call_as_its_notice(direct_c
         env, memory = scale.env_on(drive)
         context.build_context_fit_plan(env, memory, {**task, "_is_direct_chat": True}, preferred_mode="nano",
                                        tool_schemas=scale.tools(),
-                                       route_resolver=lambda _task, *, allow_fetch: ({"provider": "synthetic"}, route))
+                                       route_resolver=lambda _task, *, allow_fetch: (
+                                           {"provider": "synthetic", "model": direct_call.turn.model}, route))
         pytest.fail("the early bound admitted the start")
 
     monkeypatch.setattr(context, "_capture_memory_view", lambda *_a, **_kw: pytest.fail("the memory capture ran"))

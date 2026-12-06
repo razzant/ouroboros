@@ -377,7 +377,7 @@ def test_an_unconfirmed_stop_source_names_no_panic(tmp_path, monkeypatch):
     import supervisor.state as state_module
     from ouroboros import presence_admission
 
-    monkeypatch.setattr("ouroboros.consciousness.panic_blocks_wake", lambda _root: False)
+    monkeypatch.setattr("ouroboros.consciousness.panic_blocks_wake", lambda _root, *, strict=False: False)
     projections = {
         "confirmed": {"bg_consciousness_enabled": False, "bg_consciousness_stop_source": "panic"},
         "unconfirmed": {"bg_consciousness_enabled": False, "bg_consciousness_stop_source": "panic",
@@ -387,6 +387,77 @@ def test_an_unconfirmed_stop_source_names_no_panic(tmp_path, monkeypatch):
         monkeypatch.setattr(state_module, "read_state",
                             lambda _root, p=projections[name]: SimpleNamespace(projection=lambda: dict(p)))
         assert presence_admission.switch_cause(tmp_path) == expected, name
+
+
+def test_places_respect_the_live_clock_when_the_saved_switch_is_unchanged(tmp_path, monkeypatch):
+    from ouroboros import presence_admission
+    from supervisor import panic_choice, state
+
+    monkeypatch.delenv("OUROBOROS_IN_WORKER", raising=False)
+    monkeypatch.setattr("ouroboros.consciousness.panic_blocks_wake", lambda _root, *, strict=False: False)
+    saved = {"bg_consciousness_enabled": True}
+    held = False
+    monkeypatch.setattr(state, "read_state", lambda _root: SimpleNamespace(projection=lambda: dict(saved)))
+    monkeypatch.setattr(panic_choice, "bound_clock", lambda: SimpleNamespace(
+        stopped_here=lambda root: root == tmp_path and held, running_here=lambda root: root == tmp_path and not held))
+    assert presence_admission.switch_cause(tmp_path) == "on"
+    assert presence_admission.focus_enabled(tmp_path) is True
+    held = True
+    assert presence_admission.focus_enabled(tmp_path) is False
+    assert presence_admission.switch_causes(tmp_path, include_channel=True) == ("off", "unknown")
+    assert presence_admission.switch_cause(tmp_path / "other-profile") == "unknown"
+    assert presence_admission.focus_enabled(tmp_path / "other-profile") is True
+    with monkeypatch.context() as worker:
+        worker.setenv("OUROBOROS_IN_WORKER", "1")
+        assert presence_admission.switch_causes(tmp_path, include_channel=True) == ("unknown", "unknown")
+    saved.update(bg_consciousness_enabled=False, bg_consciousness_stop_source="owner")
+    assert presence_admission.switch_causes(tmp_path, include_channel=True) == ("off", "off")
+
+
+def test_state_publication_refreshes_the_local_stop_without_a_saved_write(tmp_path, monkeypatch):
+    import json
+
+    from ouroboros.gateway import state_publication as P
+    from supervisor import panic_choice
+
+    monkeypatch.delenv("OUROBOROS_IN_WORKER", raising=False)
+    held = False
+    monkeypatch.setattr(panic_choice, "bound_clock", lambda: SimpleNamespace(stopped_here=lambda _root: held))
+    # Isolate source observations: the only varying input is the bound clock, not the disk or a queue.
+    for name in ("_queue_revision", "_store_revision", "_usage_revision", "_dialogue_revision",
+                 "_bindings_revision", "_file_stamps", "_post_task_owners", "_presence_authors"):
+        monkeypatch.setattr(P, name, lambda *_args: None)
+    monkeypatch.setattr(P, "_direct_turns_source", lambda: ([], True))
+    monkeypatch.setattr(P, "checkout_identities", lambda _directory: ((), None))
+    monkeypatch.setattr(P, "_service_files", lambda: [])
+    monkeypatch.setattr(P, "_place_files", lambda _root: [])
+    pub = P.Publisher(str(tmp_path))
+    snap = dict.fromkeys(("pending_count", "running_count", "subagents_mode", "subagents_availability",
+                          "main_route", "github_token_configured", "projects", "project_chat_ids",
+                          "evolution_state", "task_bindings_revision", "breakdown", "spent"))
+    snap.update(st={"bg_consciousness_enabled": True}, runtime_identity=("", ""), limit=0,
+                accounting_available=False, accounting={})
+
+    def produce(_direct, _checkout):
+        view = V.describe_consciousness_state({"enabled": not held, "stop_held_here": held}, True)
+        return {"fields": P.produced_fields({**snap, "bg_state": view}), "task_bindings": {}}
+
+    first = pub.refresh(produce)
+    assert json.loads(first.body)["bg_consciousness_enabled"] is True
+    held = True
+    second = pub.refresh(produce)
+    state = json.loads(second.body)
+    assert second.generation == first.generation + 1
+    assert state["bg_consciousness_enabled"] is state["bg_consciousness_state"]["enabled"] is False
+    assert "saved switch still says on" in state["bg_consciousness_state"]["detail"]
+    assert pub.refresh(produce) is second
+    unread = V.describe_consciousness_state({"stop_held_here": True}, None)
+    assert unread["enabled"] is False and "could not be confirmed" in unread["detail"]
+    assert P.produced_fields({**snap, "bg_state": {"enabled": None}})["bg_consciousness_enabled"] is None
+    fallback = P.produced_fields(snap)
+    assert fallback["bg_consciousness_enabled"] is fallback["bg_consciousness_state"]["enabled"] is None
+    assert fallback["bg_consciousness_state"]["saved_enabled"] is True
+    assert fallback["bg_consciousness_state"]["status"] == "starting"
 
 
 def test_building_context_never_runs_the_place_import(tmp_path):
@@ -437,7 +508,7 @@ def test_a_saved_panic_stays_named_after_a_restart(tmp_path, monkeypatch):
     saved.pop("bg_consciousness_stop_source")
     assert clock._saved_stop_source() == "agent_tool"
     saved["bg_consciousness_stop_source"] = "owner"  # a Panic waiting to be saved outranks an older saved stop (review r4)
-    monkeypatch.setattr("ouroboros.consciousness.panic_blocks_wake", lambda _root: True)
+    monkeypatch.setattr("ouroboros.consciousness.panic_blocks_wake", lambda _root, *, strict=False: True)
     assert clock._saved_stop_source() == "panic"
 
 
@@ -453,7 +524,7 @@ def test_the_receipt_names_no_wake_while_the_window_is_spent():
 def test_the_endpoint_index_names_the_switch_query():
     from ouroboros.gateway.endpoint_index import HTTP_SHAPES
 
-    assert HTTP_SHAPES["GET /api/consciousness"].query == "switch"
+    assert HTTP_SHAPES["GET /api/consciousness"].query.split() == ["switch", "localized"]
 
 
 

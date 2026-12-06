@@ -177,6 +177,7 @@ class SetupInitialState(TypedDict):
     processingPreference: str
     modelProcessingPreferences: Dict[str, Any]  # Role tiers; only `.main` may also be `ultrafast`.
     automaticModels: List[str]  # model-slot stateKeys neither the document nor an operator's variable sets
+    localFallbackOnly: bool  # fallbackModel is the local-only choice's label: name it in propose_models while unedited
 
 
 class SetupConsciousnessOffer(TypedDict):
@@ -972,10 +973,11 @@ class ScheduleActionRequest(TypedDict):
     """``POST /api/schedules/{schedule_id}/action``: a lifecycle action governs future runs and
     never stops a run already admitted."""
 
-    action: Literal["disable", "delete", "restore"]
+    action: Literal["disable", "delete", "restore", "make_owner"]
     reason: str
     expected_hold_id: NotRequired[str]
     relation: NotRequired[str]
+    expected_assignment_revision: NotRequired[str]  # required for make_owner; echo the listed definition's revision
 
 
 # `accept_unknown` returns the opaque IDs of the refusal's `acceptable_unknown`, never reconstructed ones;
@@ -983,7 +985,9 @@ class ScheduleActionRequest(TypedDict):
 # `expected_panic_hold_id` comes from `panic_recovery[].panic_hold_id`; a changed or used stop answers 409
 # `panic_selection_changed`.
 class TaskResumeRequest(TypedDict, total=False):
-    """Resume one saved task. A Panic group selection sends only the observed hold ID."""
+    """Resume one saved task. A Panic group selection sends only the observed hold ID.
+    Every field must have its declared type; a malformed body (e.g. a non-string ``reason``) answers 400
+    naming the field before any attempt."""
 
     accept_unknown: List[str]
     reason: str
@@ -995,7 +999,9 @@ class TaskResumeResponse(TypedDict, total=False):
     resume path ran (``same_generation``, ``owner_pause_released``, ``never_started``, ``warm``,
     ``grant_id``, ``held_siblings``, ``snapshot_persisted``, ``exact_continuation``,
     ``grant_generation``, ``paused_duration_sec``, ``eligible_descendants``, ``late_phase``).
-    Not idempotent: a repeat is refused (409 or 404); read the task to learn what happened."""
+    Not idempotent; read the task after an unclear answer. Refusals use ``ErrorResponse``:
+    proven exhaustion is 409, while ``root_accounting_unavailable`` is 503 marked
+    ``resume_refused: true``. An unmarked 503 is unconfirmed."""
 
     ok: Required[bool]
     task_id: Required[str]
@@ -1021,6 +1027,9 @@ class TaskResumeResponse(TypedDict, total=False):
     # The still-closed Pause's census settled without these unreadable rows nothing ties to the task:
     # {"rows": [{"task_id", "reason"}] (at most 20), "count"}; ``message`` words them.
     membership_gaps: Dict[str, Any]
+    # The Project hold it left or that keeps it queued (``project_hold_fact``) with ``explanation``, its whole
+    # sentence; ``message`` says it (``work_stop.resume_outcome``).
+    project_admission_hold: Dict[str, Any]
     message: str
 
 

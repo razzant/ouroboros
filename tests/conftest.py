@@ -70,6 +70,11 @@ if os.environ.get("OUROBOROS_ALLOW_LIVE_DATA_TESTS") != "1":
     # beneath) each worker's own sibling root. Fence their common parent: the
     # launcher's root under safe_test, the invoking temp directory otherwise.
     _PYTEST_DEFAULTS["GIT_CEILING_DIRECTORIES"] = str(_PYTEST_ROOT.parent)
+    # A commit gate's process already reads that run's verified copy of the managed packages as its user site
+    # (ouroboros/preflight_packages.py): its children keep that one, whatever PYTHONPATH they set, and no other.
+    if _managed_base := _environment["active_managed_user_base"](sys.modules.get("site")):
+        _PYTEST_DEFAULTS["PYTHONUSERBASE"] = _managed_base
+        del _PYTEST_DEFAULTS["PYTHONNOUSERSITE"]
     os.environ.update(_PYTEST_DEFAULTS)
     # Run identities, never lane controls: launcher authority, the isolated review's run cap /
     # attach-only engine selection (no test reaches a host engine) and the host's chosen Git.
@@ -462,6 +467,9 @@ _SERIAL_RESOURCES = {
     # under -n the replace-family no-side-effect pins (replace_env["calls"] == []) intermittently
     # observe git calls leaked by co-located modules: it needs no live sibling.
     "test_update_apply_routing.py": "exclusive",
+    # Wall-clock assertions over a real-time, rate-limited socket (the microphone's largest gap, its lateness
+    # returning to baseline between pictures): a loaded sibling stretches every gap: it needs no live sibling.
+    "test_live_upload_weak_line.py": "exclusive",
 }
 EXCLUSIVE = "exclusive"
 
@@ -908,6 +916,8 @@ def _isolate_restart_generation(monkeypatch):
         monkeypatch.setattr(launcher, "_quit", launcher_server_reaper.QuitEngineStop())
     monkeypatch.setattr(delegate_recovery, "_restart_parent", None)
     monkeypatch.setattr(queue, "RETURNS_NAMED", {})
+    monkeypatch.setattr(queue, "UNREAD_RECEIPTS", {})  # a host admission's unread receipts and withdrawals: this test's
+    monkeypatch.setattr(queue, "WITHDRAWING", {})
     monkeypatch.setattr(schedule_occurrence, "_DEFERRED", {})
     monkeypatch.setattr(worker_assignment, "_COMMITTED_UNSENT", {})
     monkeypatch.setattr(dispatch_choice, "_ADMITTED", {})
@@ -953,6 +963,15 @@ def _reset_display_projection_memory_between_tests(monkeypatch):
         monkeypatch.setattr(projections, "_CLOSED", threading.Event())
     if (facts := sys.modules.get("ouroboros.update_generation_facts")) is not None:
         monkeypatch.setattr(facts, "_pending", False)
+
+
+@pytest.fixture(autouse=True)
+def _reset_local_role_order_records_between_tests(monkeypatch):
+    """A strict route's record (``local_role_order._records``) belongs to the test whose sends wrote it: left
+    behind, it makes another test's first copy on the same route the alternating one. Read from ``sys.modules``,
+    as above: a test that never imported it has nothing to reset."""
+    if (order := sys.modules.get("ouroboros.local_role_order")) is not None:
+        monkeypatch.setattr(order, "_records", {})
 
 
 @pytest.fixture(autouse=True)
@@ -1558,19 +1577,20 @@ def _isolate_repo_writer_gate():
     the production contract that a restart clears it — but the pytest process
     never restarts, so the latch leaks into whatever test xdist schedules next
     (e.g. the emergency-cleanup shutdown test then sees ``preserve_pending``).
+    The readiness proof's marker-window hold names that latch's reason and goes with it.
     Snapshot → run → restore, same pattern as the service-registry isolation."""
     try:
-        from supervisor import workers
+        from supervisor import worker_chat_lane, workers
     except Exception:
         yield
         return
     with workers._repo_writer_gate_lock:
-        saved = workers._repo_writer_gate_reason
+        saved = workers._repo_writer_gate_reason, worker_chat_lane._PROOF_HOLD[0]
     try:
         yield
     finally:
         with workers._repo_writer_gate_lock:
-            workers._repo_writer_gate_reason = saved
+            workers._repo_writer_gate_reason, worker_chat_lane._PROOF_HOLD[0] = saved
 
 
 @pytest.hookimpl(hookwrapper=True)

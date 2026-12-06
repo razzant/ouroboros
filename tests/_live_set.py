@@ -20,7 +20,7 @@ behind it (the driver spawns no worker), as in the turn law's breadth step (test
 
 The six companions the duty table once named as not built (``companions``) are here too, because each of them needs
 what only a live set has: a fence, a saved cold request, a held Continue, a due schedule, an owed notice, an owed
-synthesis.
+synthesis; so does the archive recovery's, a returned successor still owed its archive read.
 """
 
 from __future__ import annotations
@@ -623,6 +623,35 @@ def companions(root: pathlib.Path) -> Dict[str, Callable[[], str]]:
                                                  "post_task_synthesis": "pending_once"})
         return "a root synthesis owed with no live owner"
 
+    def owed_archive_read() -> str:
+        """A Restart's returned successor whose shared rolling checkpoint its archive could not answer at boot: it
+        waits under that file's exact digest; the pass expands its part and freezes the whole state once (the
+        write-once source, the witnessed replace)."""
+        import gzip
+        import hashlib
+        import json
+
+        from ouroboros.shared_values import token
+        from ouroboros.working_checkpoint import WORKING_SHARED_FORMAT, checkpoint_path
+
+        task_id = "cur-archive-owed"
+        write_task_result(root, task_id, "running", chat_id=MAIN, text="returned after an unanswered archive read",
+                          root_task_id=task_id)
+        part = json.dumps({"role": "user", "content": "the saved conversation part"}).encode("utf-8")
+        digest = hashlib.sha256(part).hexdigest()
+        blob = root / "observability" / "blobs" / f"{digest}.json.gz"
+        blob.parent.mkdir(parents=True, exist_ok=True)
+        blob.write_bytes(gzip.compress(part))
+        data = json.dumps({"format": WORKING_SHARED_FORMAT, "state": {
+            "task_id": task_id, "task_attempt": 1, "messages": [token(digest)],
+            "working": {"boundary": "post_batch", "seq": 1, "saved_at": ""}}}).encode("utf-8")
+        checkpoint_path(root, task_id, 1, create=True).write_bytes(data)
+        with queue._queue_lock:
+            queue.PENDING.append(_task(task_id, _attempt=2, _working_recovery={
+                "source_kind": "working", "source_task_id": task_id, "from_attempt": 1, "cause": "restart",
+                "pending_rolling_sha256": hashlib.sha256(data).hexdigest()}))
+        return "a returned successor still owed its rolling checkpoint's archive read"
+
     return {"owner_pause_settlement": fence, "cold-custody": cold_request, "schedule-admission": due_schedule,
             "held_continuation_recheck": held_continue, "pause_notice_replay": owed_notice,
-            "post_task_synthesis_recovery": owed_synthesis}
+            "post_task_synthesis_recovery": owed_synthesis, "archive_recovery": owed_archive_read}

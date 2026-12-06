@@ -59,6 +59,37 @@ def test_no_name_runs_the_main_model(door):
     assert door.notices[0]["details"] == f"task {tid}; requested as owner:/review"
 
 
+def test_a_named_review_keeps_its_reviewer_in_the_saved_queue(door, monkeypatch):
+    """A /review saved for Restart keeps the row it named (``_PENDING_FIELDS``): the restored task runs that reviewer,
+    never the Main model."""
+    from supervisor import queue_publication, queue_snapshot
+
+    _roster(monkeypatch)
+    door.queue.queue_deep_self_review_task("owner:/review", force=True, chat_id=7, reviewer="api-scout")
+    with door.queue._queue_lock:
+        [row] = queue_publication._capture("probe")["pending"]
+    assert queue_snapshot._saved_pending_task(row)["reviewer"] == "api-scout"
+
+
+def test_an_unconfirmed_admission_names_its_task_and_advises_nothing(door, monkeypatch):
+    """#2799: a review neither confirmed nor refused is neither queued nor refused in words: one row says so with its
+    task id and its reviewer in the words themselves (Telegram sends no details), and no step. The row keeps the
+    reviewer it was asked for, and its ordinary mark rides its admission (``mark``), never a write after it."""
+    _roster(monkeypatch)
+    asked = []
+    monkeypatch.setattr(door.queue, "enqueue_with_admission_receipt", lambda task, **kw: asked.append((task, kw)) or {
+        **task, "_admission_uncertain": "its scheduled receipt could not be read back"})
+    assert door.queue.queue_deep_self_review_task("owner:/review", force=True, chat_id=7, reviewer="api-scout") is None
+    [(task, kwargs)] = asked
+    assert (task["reviewer"], kwargs.get("mark")) == ("api-scout", "deep_self_review_enqueued")
+    said = "Could not confirm that the deep self-review was queued (task {task_id}); reviewer: {reviewer}."
+    values = {"task_id": task["id"], "reviewer": "api-scout"}
+    assert door.sent == [(7, said.format(**values), "task_start_unconfirmed")]
+    assert door.notices == [{"code": "deep_self_review_unconfirmed",
+                             "details": "its scheduled receipt could not be read back",
+                             "template": said, "values": values}]
+
+
 @pytest.mark.parametrize("enabled, name", [(False, "api-scout"), (True, "nobody")])
 def test_a_row_that_is_not_enabled_is_refused_in_the_asking_chat(door, monkeypatch, enabled, name):
     _roster(monkeypatch, enabled=enabled)

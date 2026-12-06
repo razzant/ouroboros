@@ -1,0 +1,98 @@
+"""Install and undo exact Resume carriers, and project installed grants."""
+from __future__ import annotations
+
+import logging
+
+from ouroboros.budget_pause import STATE_RESUME_GRANTED
+from ouroboros.owner_pause import recovered_start_over_latch
+from ouroboros.work_stop import SELECTION_KEY
+
+log = logging.getLogger(__name__)
+
+
+def apply_handoff(q, task, handoff, grant, prior_pause, lift, *, actor, observed_fence, park_rows=()):
+    """Under Q: install selection, lift its latch, and keep the synchronous publication undo.
+
+    The projection ticket leaves with its pause; undo restores both. Any outstanding Activity receipt belongs to
+    the queue publication, independently of this task and its grant, and therefore rides the synchronous snapshot;
+    so does the receipt of a park ``park_rows`` (read, recorded) confirm, or the notice of one it supersedes before
+    its confirmation, whose ticket this grant retires."""
+    from ouroboros.presence_carrier import lift_allowance
+    from supervisor.events_budget import BUDGET_HOLD_KEY, hold_root_resume_descendants
+    from supervisor.park_confirmation import retire_park_ticket
+
+    task_id = task["id"]
+    root_id = str(task.get("root_task_id") or task_id)
+    old_clock = task.get("budget_resumed_at")
+    old_handoff = task.get("_budget_pause_resume")
+    ticket = retire_park_ticket(task, *park_rows, grant_id=grant["grant_id"])  # first: it reads the park as it stood
+    task.pop("_budget_pause", None)
+    task["_budget_pause_resume"] = handoff
+    task["budget_resumed_at"] = grant["granted_at"]
+    lifted_from = lift_allowance(task, lift)
+    released_hold = task.pop(BUDGET_HOLD_KEY, None)
+    prior_selection = task.pop(SELECTION_KEY, None)
+    owner_fence_id = grant.get("owner_pause_fence_id")
+    fence = q.BUDGET_ROOT_FENCES.get(root_id)
+    held, markers, rebound = [], {}, {}
+    release = actor and isinstance(fence, dict) and (
+        str(fence.get("fence_id") or "") == str(owner_fence_id or prior_pause.get("fence_id") or fence.get("fence_id"))
+        or recovered_start_over_latch(observed_fence, fence))
+    if release:
+        q.BUDGET_ROOT_FENCES.pop(root_id)
+        held, markers, rebound = hold_root_resume_descendants(q, root_id, fence, grant, actor_id=task_id)
+    elif actor and owner_fence_id and fence is None:
+        held, markers, rebound = hold_root_resume_descendants(
+            q, root_id, {"fence_id": owner_fence_id, "cause": "owner_pause"}, grant, actor_id=task_id)
+
+    def undo():  # only the synchronous barrier calls this, without ever releasing Q
+        if old_handoff:
+            task["_budget_pause_resume"] = old_handoff
+        else:
+            task.pop("_budget_pause_resume", None)
+        task.update(lifted_from, **ticket, _budget_pause=prior_pause)
+        if ticket.withdraw is not None:
+            ticket.withdraw()  # the restored park is the writer's again: no supersession was published
+        if old_clock is None:
+            task.pop("budget_resumed_at", None)
+        else:
+            task["budget_resumed_at"] = old_clock
+        if released_hold is not None:
+            task[BUDGET_HOLD_KEY] = released_hold
+        if prior_selection is not None:
+            task[SELECTION_KEY] = prior_selection
+        if release:
+            q.BUDGET_ROOT_FENCES[root_id] = fence
+        new_holds = set(held)
+        for member in q.PENDING:
+            member_id = str(member.get("id") or "")
+            if member_id in new_holds:
+                member.pop(BUDGET_HOLD_KEY, None)
+                if member_id in markers:
+                    member["_budget_pause"] = markers[member_id]
+            elif member_id in rebound:
+                member[BUDGET_HOLD_KEY] = rebound[member_id]
+
+    return held, rebound, released_hold, undo
+
+
+def project_resume(root, task, prior_owner, handoff, grant, automatic):
+    """Project a queued grant only while its durable row still belongs to this Resume."""
+    from ouroboros.task_results import STATUS_RUNNING, STATUS_SCHEDULED, _TRULY_TERMINAL_STATUSES, write_task_result
+
+    def project(current, fields):
+        pause = current.get("budget_pause") or {}
+        if (current.get("status") in _TRULY_TERMINAL_STATUSES or pause.get("state") != STATE_RESUME_GRANTED
+                or pause.get("pause_id") != grant["pause_id"]
+                or (pause.get("grant") or {}).get("grant_id") != grant["grant_id"]):
+            return None
+        if automatic and current.get("status") == STATUS_RUNNING and task.get("_execution_owner") is not prior_owner:
+            return None  # this wake's carrier has already taken the turn
+        return fields
+
+    try:
+        write_task_result(root, task["id"], STATUS_SCHEDULED, reason_code="", _field_projector=project,
+                          resource_limit={**handoff["pause"], "status": "resume_granted", "resumed_at": grant["granted_at"],
+                                          "grant_id": grant["grant_id"], "auto_resume": automatic})
+    except Exception:
+        log.warning("Failed to project installed Resume for %s", task["id"], exc_info=True)

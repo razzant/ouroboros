@@ -17,7 +17,6 @@ money admission prices the whole wave before the first paid call.
 """
 from __future__ import annotations
 
-import concurrent.futures as _cf
 import contextvars
 import copy
 import hashlib
@@ -215,9 +214,14 @@ def _describe_review_wave(prepared, *, started_ts, retry_key, wave_refusal, exit
     from ouroboros.reviewer_slot_config import row_plan_retrieves
 
     prepared = prepared or {}
-    plan = dict(prepared.get("row_plan") or {})
+    dispatched = prepared.get("row_plan") or {}
+    plan = prepared.get("assigned_plan") or dispatched
     prompt = str(prepared.get("prompt") or "")
     prompt_sha = hashlib.sha256(prompt.encode("utf-8")).hexdigest() if prompt else ""
+    shas = dict(zip(dispatched.get("slot_ids") or [], dispatched.get("brief_shas") or []))
+    packet_shas = {sid: prompt_sha for i, sid in enumerate(dispatched.get("slot_ids") or [])
+                   if not row_plan_retrieves(dispatched, i)}
+    shas.update(packet_shas)
     brief_texts = {str(k): str(v or "") for k, v in dict(prepared.get("brief_texts") or {}).items()}
     if prompt_sha:
         brief_texts[prompt_sha] = prompt
@@ -236,12 +240,13 @@ def _describe_review_wave(prepared, *, started_ts, retry_key, wave_refusal, exit
             "effort": _at("efforts", i), "session_target": _at("session_targets", i),
             "session_profile": _at("session_profiles", i), "subagent_id": _at("subagent_ids", i),
             "retrieves": retrieves, "parts": parts, "additional": bool(_at("additional", i, False)),
-            "brief_sha": str(_at("brief_shas", i) or "") if retrieves else prompt_sha,
+            "brief_sha": shas.get(_at("slot_ids", i), ""),
         })
     coupling_shas = sorted({r["brief_sha"] for r in rows if "coupling" in r["parts"] and r["brief_sha"]})
     assigned = [r for r in rows if not r["additional"]]
     return {
         "started_ts": started_ts, "retry_key": retry_key, "wave_refusal": str(wave_refusal or ""),
+        **({"dispatch_refusal": prepared["dispatch_refusal"]} if prepared.get("dispatch_refusal") else {}),
         "rows": rows, "quorum": adaptive_quorum(len(assigned)) if assigned else 0,
         "brief": {"change_prompt_sha": prompt_sha, "coupling_brief_sha": coupling_shas[0] if len(coupling_shas) == 1 else "",
                   "coupling_brief_shas": coupling_shas},
@@ -418,18 +423,15 @@ def run_parallel_review(
                 try:
                     from ouroboros.review_wave import review_wave_scope
 
-                    with review_wave_scope(), _cf.ThreadPoolExecutor(max_workers=1) as pool:
-                        # The wave runs under a COPY of the admitting context
-                        # (contextvars.copy_context, the loop_tool_execution and
-                        # plan_review precedent): the usage scope the wave was
-                        # admitted with — its bound root fence included — is the
-                        # one every seat's reserve_attempt binds, so admission and
-                        # reservation share one fence even after a mid-turn
-                        # settings reload changed the environment's number.
-                        future = pool.submit(contextvars.copy_context().run, _dispatch_unified_review,
-                                             ctx, commit_message, prepared)
+                    with review_wave_scope():
+                        # In the caller's own thread, under a COPY of the admitting context: every
+                        # seat's reserve_attempt binds the usage scope this wave was admitted with,
+                        # and nothing the dispatch sets leaks back. The paid stamp and roster stay on
+                        # this ctx until the caller's finally reconciles them; only seat workers, a held
+                        # answer's save retry and a run its caller left (detach_review_call) outlive it.
                         try:
-                            review_err = future.result()
+                            review_err = contextvars.copy_context().run(
+                                _dispatch_unified_review, ctx, commit_message, prepared)
                         except Exception as e:
                             log.warning("Review dispatch raised unexpected exception: %s", e)
                             review_err = f"⚠️ REVIEW_BLOCKED: Review dispatch crashed — {e}\nFix the issue and retry."

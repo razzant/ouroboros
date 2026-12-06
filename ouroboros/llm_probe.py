@@ -540,11 +540,11 @@ def upstream_transport_reachable(llm: Any, model: str, *, timeout: float, use_lo
                 return {"kind": "local_model_server", "program": "llama-cpp-python",
                         "model": "local-model", "observed_at": utc_now_iso()}
             return {}
-        if provider_for_model(model) == "claudexor":
+        if provider_for_model(model, use_local=False) == "claudexor":
             from ouroboros.llm_claudexor import catalog_admits_model, model_catalog
             from ouroboros.model_slots import MODEL_ACCOUNTS_KEY, model_role_option
             source, native_model = parse_claudexor_model(model)
-            account = (model_role_option(MODEL_ACCOUNTS_KEY, model_role, model=model)
+            account = (model_role_option(MODEL_ACCOUNTS_KEY, model_role, model=model, use_local=False)
                        if account_override is None else account_override)
             effective = expected_route or {}
             effective_profile = effective.get("credentialProfileId")

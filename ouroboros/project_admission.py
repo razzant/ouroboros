@@ -38,7 +38,8 @@ def fresh_seed_unscoped(task: dict) -> bool:
 
     No binding can name an id this new, so the membership owner reads only what the
     seed carries. A room, a resource intent's room or a carried lineage stays
-    uncertain: it is never attested absent here, and nothing is read from disk.
+    uncertain: it is never attested absent here, and nothing is read from disk. A
+    Presence place's own seed reads no intent's room (``task_project_membership``).
     """
     metadata = task.get("metadata") if isinstance(task.get("metadata"), dict) else {}
     if "_project_admission" in task or any(
@@ -115,14 +116,66 @@ def hold_unreadable_result(task: dict) -> bool:
     return bool(task.get("_project_admission_restore_hold"))
 
 
+# A held row whose original Project nothing on record proves: no reread releases it (``revalidate_project_holds``),
+# its deadline or the owner's Stop ends it (``pending_deadline_expirable``). The labelled holds are the ones that
+# promise no start by themselves (an unconfirmed earlier run is the other); a failed lookup is checked again.
+ASSIGNMENT_UNPROVEN = "project_assignment_unproven"
+HOLD_LABELS = {"project_dispatch_unconfirmed": "Waiting: previous run unconfirmed",
+               ASSIGNMENT_UNPROVEN: "Held: original Project not recorded"}
+ENDING_LABEL = "Ending: its outcome is being recorded"
+
+
 def project_hold_fact(task: dict) -> dict:
-    """Read-only waiting fact; no new task phase or owner-action claim."""
+    """Read-only waiting fact; no new task phase or owner-action claim.
+
+    Its label tells the waits apart: an authority reread until it answers, a previous run not confirmed
+    unsent, and an original assignment nothing on record proves, which does not start by itself. A row whose
+    failure or cancellation its host is already recording (``_terminalization_retry``) is checked no more: it
+    says that ending (``ending``: the status recorded), never the wait it was held for."""
     hold = task.get("_project_admission_restore_hold")
-    label = "Waiting for task scope verification" if host_unscoped(task) else "Waiting for Project verification"
-    if isinstance(hold, dict) and hold.get("reason") == "project_dispatch_unconfirmed":
-        label = "Waiting: previous run unconfirmed"
-    return ({**hold, "label": label}
-            if isinstance(hold, dict) and hold else {})
+    if not isinstance(hold, dict) or not hold:
+        return {}
+    ending = task.get("_terminalization_retry")
+    if isinstance(ending, dict) and ending:
+        return {**hold, "label": ENDING_LABEL, "ending": str(ending.get("status") or "")}
+    reason = hold.get("reason")
+    return {**hold, "label": isinstance(reason, str) and HOLD_LABELS.get(reason) or (
+        "Waiting for task scope verification" if host_unscoped(task) else "Waiting for Project verification")}
+
+
+def hold_after_resume(fact: Any) -> str:
+    """What a Resume leaves holding its row (``project_hold_fact``), for its answer: its label, then what follows:
+    an ending whose record is still being written gets no new start and no further Project check (only its record
+    is retried; nothing is said about what an earlier attempt did), a read that failed is checked again by itself
+    (no start is promised: other holds may remain), an unproven or invalid assignment never starts by itself and
+    says what ends it and how to go on with only its unfinished part, and an unconfirmed previous run is promised
+    nothing (it may have run). A hold read from a stale queue snapshot (``queue_freshness``) says only that, and
+    asks for no stop or new order: the row may have changed since."""
+    if not isinstance(fact, dict) or not fact.get("label"):
+        return ""
+    reason = fact.get("reason")
+    if fact.get("queue_freshness") == "unknown":
+        return f" {fact['label']}. The age of this queue reading is unknown; check the current status before acting."
+    if fact.get("queue_freshness") == "stale":
+        return f" {fact['label']}. This is an old queue reading: the row may have changed since, so read it again."
+    return f" {fact['label']}." + (
+        " Ouroboros is still recording its outcome; it gets no new start and no further Project check."
+        if fact.get("ending")
+        else "" if reason == "project_dispatch_unconfirmed"
+        else " Nothing on record proves its original Project, so it does not start by itself: it waits until you"
+             " stop it or its deadline passes. To go on, stop it and give again only what it has not finished."
+        if reason == ASSIGNMENT_UNPROVEN else " Ouroboros checks it again by itself.")
+
+
+def holds_for_reader(data: Any, reader: str = "") -> dict:
+    """What holds a task now, as one reader may act on it: its ``current_stop`` (``work_stop.stop_for_reader``) and,
+    a fact apart and never in its place, the Project hold an effective result carries (``project_hold_fact``)."""
+    from ouroboros.work_stop import stop_for_reader
+
+    data = data if isinstance(data, dict) else {}
+    stop, hold = stop_for_reader(data.get("current_stop") or {}, data, reader), data.get("project_admission_hold")
+    return {**({"current_stop": stop} if stop else {}),
+            **({"project_admission_hold": dict(hold)} if isinstance(hold, dict) and hold else {})}
 
 
 def _registry_snapshot(drive_root: Any, *, allow_missing: bool = False,
@@ -280,23 +333,47 @@ def validate_project_admission(view: Any) -> dict:
     return view
 
 
+def lineage_project(drive_root: Any, identities: Any, *, bindings_snapshot: Optional[dict] = None) -> str:
+    """The room the nearest bound identity of a lineage names now, else ``""``.
+
+    A move binds the moved root alone (``project_placement``); its running rows and workers keep
+    the room they were admitted with. New work its tree schedules reads its room here, once,
+    before anything is prepared for it, and its queue admission reads it again from the map read
+    before Q (``bindings_snapshot``). Strict: an unreadable store or damaged row raises.
+    """
+    from ouroboros.projects_registry import project_binding_for_task
+    from ouroboros.store_bindings import projection
+
+    bindings = projection(drive_root) if bindings_snapshot is None else bindings_snapshot
+    rows = (project_binding_for_task(drive_root, str(i or ""), strict=True, bindings_snapshot=bindings)
+            for i in identities)
+    return next((row["project_id"] for row in rows if row), "")
+
+
 def task_project_membership(drive_root: Any, task: dict, *, bindings_snapshot: Optional[dict] = None) -> tuple[str, bool]:
     """Recover positive room evidence from host lineage before any scope-only permit.
 
     One strict bindings snapshot; no registry lock. The task's own, retry-attempt,
     ancestor and launching-task bindings are authority; a shared origin message is not.
-    Explicit scopes remain valid without any room binding.
+    Explicit scopes remain valid without any room binding. A root acting for a Presence
+    binding (its place's own turn, promoted root or follow-up) keeps the scope its place
+    chose without a room: its own lineage, never an inherited intent's, root's or launching
+    task's room. Its children and the owner's related work read their lineage like any work.
     """
+    from ouroboros.dialogue_provenance import presence_metadata_binding, presence_record_metadata
     from ouroboros.store_bindings import projection
 
     metadata = task.get("metadata") if isinstance(task.get("metadata"), dict) else {}
     intent = metadata.get("resource_intent")
     intent = intent if isinstance(intent, dict) else {}
-    pid = str(task.get("project_id") or intent.get("project_id") or "").strip()
+    carried = presence_record_metadata(task)
+    place = not str(carried.get("parent_task_id") or "").strip() and presence_metadata_binding(carried) is not None
+    pid = str(task.get("project_id") or ("" if place else intent.get("project_id")) or "").strip()
     bindings = projection(drive_root) if bindings_snapshot is None else bindings_snapshot
-    identities = [task.get(k) for k in ("id", "original_task_id", "timeout_retry_from", "root_task_id", "parent_task_id")]
-    identities += [metadata.get(k) for k in ("origin_task_id", "origin_root_task_id")]
-    known = intent.get("kind") == "room_default"
+    identities = [task.get(k) for k in ("id", "original_task_id", "timeout_retry_from")]
+    identities += [] if place else [*(task.get(k) for k in ("root_task_id", "parent_task_id")),
+                                    *(metadata.get(k) for k in ("origin_task_id", "origin_root_task_id"))]
+    known = intent.get("kind") == "room_default" and (not place or intent.get("project_id") == pid != "")
     for identity in identities:
         if not identity or identity not in bindings:
             continue
@@ -308,6 +385,17 @@ def task_project_membership(drive_root: Any, task: dict, *, bindings_snapshot: O
             pid = bound
         known = known or bound == pid
     return pid, known
+
+
+def own_room(task: dict, bindings_snapshot: dict) -> tuple[str, bool]:
+    """The room a row names as its own, as ``task_project_membership``: its ``project_id``, else a binding of its own
+    id or retry attempt, ``("", False)`` when none.
+
+    A restored row without a basis or attested absence keeps this, its own earlier record, and only this: an
+    ancestor's, launcher's or inherited intent's room (a move may have bound it since) is never its own, even when
+    its own names another (``ASSIGNMENT_UNPROVEN``)."""
+    own = {key: task.get(key) for key in ("id", "original_task_id", "timeout_retry_from", "project_id")}
+    return task_project_membership(None, own, bindings_snapshot=bindings_snapshot)
 
 
 def project_admission_basis(project_id: str, project: Optional[dict], *, frozen: bool = False) -> dict:

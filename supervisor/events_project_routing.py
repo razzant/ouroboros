@@ -509,6 +509,7 @@ def _prepare_promote_source_off_loop(evt: Dict[str, Any], ctx: Any) -> None:
             str(evt.get("source") or ""),
             str(evt.get("project_id") or ""),
             project_name=str(evt.get("project_name") or ""), admission_basis_out=source_basis,
+            initial_choice=(evt.get("metadata") or {}).get("room_choice"),
         )
         if source_basis:
             continuation["_project_admission"] = source_basis

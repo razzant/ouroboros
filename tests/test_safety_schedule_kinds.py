@@ -18,15 +18,21 @@ def row():
 
 
 def test_writer_overrides_payload_and_accepted_occurrence_freezes(q):
+    from supervisor import state
     from supervisor.queue_schedules import _task_from_schedule
+    state.update_state(lambda st: st.update(bg_consciousness_enabled=True), confirm=("bg_consciousness_enabled",))
     record = q.queue.upsert_scheduled_task(row(), drive_root=q.root, writer_kind="owner", actor="owner:gateway")
     assert record["writer_kind"] == "owner"
     assert "work_kind" not in record["task"]["metadata"]
     assert _task_from_schedule(record)["metadata"]["work_kind"] == "owner"
-    # Agent editing the same record owns its new occasion; payload cannot retain owner-kind.
-    record = q.queue.upsert_scheduled_task(row(), drive_root=q.root, writer_kind="consciousness", actor="agent",
-        writer_metadata={"initiator": "consciousness", "consciousness_autonomy": "act", "origin_wake_task_id": "wake"})
-    assert record["writer_kind"] == "consciousness"
+    writer = {"initiator": "consciousness", "consciousness_autonomy": "act", "origin_wake_task_id": "wake"}
+    repost = q.queue.upsert_scheduled_task(row(), drive_root=q.root, writer_kind="consciousness", actor="agent",
+                                          writer_metadata=writer)
+    assert repost["writer_kind"] == "owner"  # the same work stays the owner's even with a new editor
+    record = q.queue.patch_scheduled_task("schedule", {"objective": "Investigate a separate idea"},
+        reason="new assignment", actor="agent", drive_root=q.root, writer_kind="consciousness",
+        writer_metadata=writer, agent=True)
+    assert record["writer_kind"] == "consciousness" and record["author_changed"]
     q.queue.check_scheduled_tasks()
     [accepted] = q.pending
     assert accepted["metadata"]["work_kind"] == "consciousness"
@@ -64,18 +70,18 @@ def test_a_template_cannot_declare_own_work_only_the_writer_can(q):
     legacy["task"]["metadata"].update(initiator="consciousness", own_declared=True)
     assert "own_declared" not in _task_from_schedule(legacy)["metadata"]
     declared = declared_own_origin({"owner_ingress": True, "task_id": "turn-1"})
-    record = q.queue.upsert_scheduled_task(row(), drive_root=q.root, writer_kind="consciousness", actor="agent",
-                                           writer_metadata=declared, declare=True)
+    record = q.queue.upsert_scheduled_task({**row(), "id": "declared"}, drive_root=q.root,
+                                           writer_kind="consciousness", actor="agent", writer_metadata=declared, declare=True)
     assert _task_from_schedule(record)["metadata"]["own_declared"] is True
 
 
-def test_schedule_lifecycle_edit_changes_writer(q):
+def test_schedule_lifecycle_edits_keep_the_assignment_writer(q):
     q.queue.upsert_scheduled_task(row(), drive_root=q.root, writer_kind="owner", actor="owner:gateway")
     outcome = q.queue.mutate_scheduled_task("disable", "schedule", reason="later", actor="agent", drive_root=q.root,
                                           writer_kind="consciousness")
     assert outcome["changed"]
     [stored] = q.queue.list_scheduled_tasks(q.root)["tasks"]
-    assert stored["writer_kind"] == "consciousness"
+    assert stored["writer_kind"] == "owner"
     q.queue.mutate_scheduled_task("restore", "schedule", reason="resume", actor="owner:gateway", drive_root=q.root,
                                   writer_kind="owner")
     [stored] = q.queue.list_scheduled_tasks(q.root)["tasks"]
@@ -224,10 +230,8 @@ def test_lifecycle_edits_use_host_relationship_and_ignore_payload_origin(q):
             assert result["changed"]
             record = next(r for r in q.queue.list_scheduled_tasks(q.root)["tasks"] if r["id"] == record["id"])
             fired = _task_from_schedule(record)["metadata"]
-            expected = "owner" if relation == "independent" and cited else "consciousness"
-            assert record["writer_kind"] == fired["work_kind"] == expected
-            if expected == "consciousness":
-                assert fired["consciousness_cause"] == ("started" if relation == "independent" else "place:p")
+            assert record["writer_kind"] == fired["work_kind"] == "consciousness"
+            assert fired["consciousness_cause"] == ("started" if relation == "independent" else "place:p")
 
 
 def _stored(q, schedule_id):
@@ -236,21 +240,23 @@ def _stored(q, schedule_id):
 
 def test_a_pause_or_restore_keeps_the_cite_a_schedule_runs_on(q):
     """Review R1 MINOR-1 and Astra finding 1: «Напомни мне каждый день…» created on my human's cited words stays theirs
-    when a later place turn pauses, restores or re-times it without a cite (the cite lives on the schedule's next
-    occurrence); an owner-kind record that stores no cite is re-stamped from the writer, as before. The host carries
-    no old declaration onto new work: an uncited rewrite of the objective is the writer's own, and a rewrite that
-    passes a verified cite is my human's on that cite."""
+    when a later place turn pauses, restores or re-times it. An uncited owner assignment is preserved too. The
+    host carries no previous assignment words onto new work: a fresh verified cite can make the new work theirs."""
     from ouroboros.tools.followup import _update_schedule
+    from supervisor.consciousness_carriers import cited_owner_schedules
     from supervisor.queue_schedules import _task_from_schedule
     cited = _register_origin(q, _focus_origin(cited=True), "independent", door="followup")
     assert cited["writer_kind"] == "owner" and CITE in cited["task"]["metadata"]["owner_corpus"]
     main = _register_origin(q, {"work_kind": "owner", "task_id": "main-author"}, "independent")
     assert main["writer_kind"] == "owner" and not any(row.get("basis") == "cited" for row in main["task"]["metadata"].get("owner_corpus") or [])
-    writer = SimpleNamespace(task_id="focus-author", task_metadata=_focus_origin(cited=False), task_contract={})
+    writer = SimpleNamespace(task_id="focus-author", task_metadata=_focus_origin(cited=False), task_contract={},
+                             drive_root=q.root)
+    timing_cite = {**CITE, "content": "Move the report to next week", "cited": "next week"}
     for action in ("disable", "restore", "retime"):
-        for record, expected in ((cited, "owner"), (main, "consciousness")):
-            if action == "retime":  # a timing-only edit: the same work, moved
-                _update_schedule(writer, q.root, record["id"], "Move it", {"run_at": "2099-01-01T12:00:00+00:00"})
+        for record in (cited, main):
+            if action == "retime":  # a timing-only cite does not become the reason the report is the owner's
+                _update_schedule(writer, q.root, record["id"], "Move it", {"run_at": "2099-01-01T12:00:00+00:00"},
+                                 owner_basis=timing_cite)
                 assert _stored(q, record["id"])["trigger"] == {"type": "once", "run_at": "2099-01-01T12:00:00+00:00"}
             else:
                 result = q.queue.mutate_scheduled_task(action, record["id"], drive_root=q.root, actor="agent",
@@ -258,33 +264,41 @@ def test_a_pause_or_restore_keeps_the_cite_a_schedule_runs_on(q):
                 assert result["changed"], (action, record["id"], result)
             stored = _stored(q, record["id"])
             fired = _task_from_schedule(stored)["metadata"]
-            assert stored["writer_kind"] == fired["work_kind"] == expected, (action, record["id"])
-            assert ("consciousness_cause" in fired) is (expected == "consciousness")
+            assert stored["writer_kind"] == fired["work_kind"] == "owner", (action, record["id"])
+            assert fired.get("owner_corpus", []) == ([CITE] if record is cited else [])
+    assert dict(cited_owner_schedules(q.root)) == {cited["id"]: "Report tomorrow"}
     # An uncited replacement of the assignment is the writer's own work; the old cite minted nothing new.
-    _update_schedule(writer, q.root, cited["id"], "Replace it with my own investigation",
-                     {"objective": "Investigate my independent optimization idea"})
+    import json
+
+    changed = json.loads(_update_schedule(writer, q.root, cited["id"], "Replace it with my own investigation",
+                                          {"objective": "Investigate my independent optimization idea"}))
+    assert "your own work" in changed["author_changed"]
     stored = _stored(q, cited["id"])
     assert stored["task"]["text"] == "Investigate my independent optimization idea"
-    assert stored["writer_kind"] == _task_from_schedule(stored)["metadata"]["work_kind"] == "consciousness"
+    fired = _task_from_schedule(stored)["metadata"]
+    assert stored["writer_kind"] == fired["work_kind"] == "consciousness"
+    assert CITE in stored["prior_owner_corpus"] and "owner_corpus" not in fired
     # A replacement that passes a verified cite is my human's work on that cite, stored where Off and the lifecycle read.
     again = {**CITE, "content": "Report tomorrow, and the margins too", "cited": "the margins too"}
-    _update_schedule(writer, q.root, cited["id"], "They asked for the margins", {"objective": "Report the margins"}, owner_basis=again)
+    changed = json.loads(_update_schedule(writer, q.root, cited["id"], "They asked for the margins",
+                                         {"objective": "Report the margins"}, owner_basis=again))
+    assert "your human's work" in changed["author_changed"]
     stored = _stored(q, cited["id"])
-    assert stored["task"]["text"] == "Report the margins" and again in stored["task"]["metadata"]["owner_corpus"]
-    assert stored["writer_kind"] == _task_from_schedule(stored)["metadata"]["work_kind"] == "owner"
+    assert stored["task"]["text"] == "Report the margins" and CITE in stored["prior_owner_corpus"]
+    fired = _task_from_schedule(stored)["metadata"]
+    assert stored["writer_kind"] == fired["work_kind"] == "owner" and fired["owner_corpus"] == [again]
+    assert dict(cited_owner_schedules(q.root)) == {cited["id"]: "the margins too"}
 
 
 @pytest.mark.parametrize("door", ["notification", "time_only_update"])
 def test_every_cited_producer_stores_the_cite_where_off_and_the_lifecycle_read(q, door):
-    """Astra finding 2: a notify=true reminder and a timing-only update that pass a verified cite store it on the
-    record's next occurrence (the one home), so Off names the schedule and a pause or restore keeps owner kind; the
-    same doors without a cite leave the writer's own work, unlisted."""
+    """A cite at creation belongs to the new reminder; a cite for moving an existing schedule does not."""
     from ouroboros.tools.followup import _register_note, _update_schedule
     from supervisor.consciousness_carriers import cited_owner_schedules
     from supervisor.queue_schedules import _task_from_schedule
     ids = {}
     for label, basis in (("cited", CITE), ("own", None)):
-        ctx = SimpleNamespace(task_id="focus-author", task_metadata=_focus_origin(), task_contract={})
+        ctx = SimpleNamespace(task_id="focus-author", task_metadata=_focus_origin(), task_contract={}, drive_root=q.root)
         if door == "notification":
             result = _register_note(ctx, ctx.task_id, q.root, "Report tomorrow",
                                     {"type": "once", "run_at": "2099-01-01T12:00:00+00:00"}, "", "", "",
@@ -294,7 +308,8 @@ def test_every_cited_producer_stores_the_cite_where_off_and_the_lifecycle_read(q
         else:
             ids[label] = _register_origin(q, _focus_origin(), door="followup")["id"]
             _update_schedule(ctx, q.root, ids[label], "Move it as requested", {"run_at": "2099-01-01T12:00:00+00:00"}, owner_basis=basis)
-    for label, expected in (("cited", "owner"), ("own", "consciousness")):
+    for label in ids:
+        expected = "owner" if door == "notification" and label == "cited" else "consciousness"
         stored = _stored(q, ids[label])
         assert stored["writer_kind"] == expected and (CITE in (stored["task"]["metadata"].get("owner_corpus") or [])) is (expected == "owner"), (door, label)
         assert (ids[label] in dict(cited_owner_schedules(q.root))) is (expected == "owner"), (door, label)
@@ -306,11 +321,11 @@ def test_every_cited_producer_stores_the_cite_where_off_and_the_lifecycle_read(q
             assert stored["writer_kind"] == expected, (door, label, action)
             if door != "notification":  # a note fires as a System reminder, never as a task
                 assert _task_from_schedule(stored)["metadata"]["work_kind"] == expected, (door, label, action)
-    assert dict(cited_owner_schedules(q.root)).get(ids["cited"]) == "Report tomorrow"
+    assert dict(cited_owner_schedules(q.root)).get(ids["cited"]) == ("Report tomorrow" if door == "notification" else None)
 
 
 @pytest.mark.parametrize("cited", [False, True])
-def test_hold_restore_stamps_origin_after_resolving_relationship(world, cited):
+def test_hold_restore_keeps_writer_while_resolving_relationship(world, cited):
     from tests.test_g1_followup_policy import ORIGIN, row as stored_row, stop, restore
     from supervisor import queue
     from supervisor.queue_schedules import _task_from_schedule
@@ -328,10 +343,8 @@ def test_hold_restore_stamps_origin_after_resolving_relationship(world, cited):
         assert result["status"] == "hold_released", result
         record = stored_row(root, relation)
         fired = _task_from_schedule(record)["metadata"]
-        expected = "owner" if relation == "independent" and cited else "consciousness"
-        assert record["writer_kind"] == fired["work_kind"] == expected
-        if expected == "consciousness":
-            assert fired["consciousness_cause"] == ("started" if relation == "independent" else "place:p")
+        assert record["writer_kind"] == fired["work_kind"] == "consciousness"
+        assert fired["consciousness_cause"] == "place:p"  # resolving binding is not writing a new assignment
 
 
 def test_legacy_form_dates_are_data_not_verbatim_words():

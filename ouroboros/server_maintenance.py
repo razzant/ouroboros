@@ -1,5 +1,5 @@
-"""Generation startup and periodic upkeep: custody, delegated runs, cancel intents, owed deliveries,
-orphaned results, held Continues, post-task synthesis and the subscription census. History-sized work runs
+"""Generation startup and upkeep: custody, delegated runs, cancel intents, owed deliveries, orphaned results,
+held Continues, owed checkpoint reads, post-task synthesis and subscription census. History-sized work runs
 off-loop; delegated-snapshot GC fails closed on an unreadable log."""
 
 from __future__ import annotations
@@ -48,6 +48,7 @@ _SYNTHESIS_SWEEP_LOCK = threading.Lock()
 _WAL_CHECKPOINT_LOOK_LOCK = threading.Lock()  # the checkpoint lane's look (``store_checkpoint``)
 _OWNER_PAUSE_SWEEP_LOCK = threading.Lock()
 _CONTINUATION_SWEEP_LOCK = threading.Lock()
+_ARCHIVE_RECOVERY_SWEEP_LOCK = threading.Lock()  # one pass across generations (``queue_snapshot.settle_archive_recovery``)
 _COLD_CUSTODY_SWEEP_LOCK = threading.Lock()
 _LAST_COLD_CUSTODY_SWEEP = [0.0]
 _CUSTODY_SWEEP_LOCK = threading.Lock()
@@ -206,6 +207,10 @@ def _run_terminal_duty(drive_root: pathlib.Path, step: str, latch: Any,
             released = recheck_held_continuations(stop_requested=lambda: _stop_requested(stop_event))
             if released:
                 log.info("Held Continue re-check released: %s", released)
+        elif step == "archive_recovery":
+            from supervisor import queue
+            from supervisor.queue_snapshot import settle_archive_recovery
+            settle_archive_recovery(queue, stop_requested=lambda: _stop_requested(stop_event))
         elif step == "post_task_synthesis_recovery":
             from ouroboros.agent_task_pipeline import recover_pending_root_post_task_synthesis
             from ouroboros.config import REPO_DIR
@@ -330,7 +335,8 @@ def _periodic_supervisor_maintenance(
     A tick starts the schedule duty when a pass is due (``schedule_time.pass_due``)
     and its previous pass ended; the 20 s cadence independently starts cancel, delivery,
     question, notice, usage and synthesis duties and the WAL checkpoint lane's look, plus the
-    held-Continue re-check while a pending Continue waits under its writer hold, and owes the
+    held-Continue re-check while a pending Continue waits under its writer hold and the archive
+    recovery while a queued row's archive read is owed, and owes the
     owner-Pause look (started by the tick that finds it owed, or that a member transition marked); every 600 s
     the custody block (reaping, delegated runs, the engine's route-health facts, then the working copies'
     retirers); every 300 s the reconcile
@@ -364,6 +370,9 @@ def _periodic_supervisor_maintenance(
         # A writer hold installs no root fence: the held row itself is the cheap
         # scheduling hint, and the off-loop pass re-reads the queue under its lock.
         held = (host_duty("held_continuation_recheck"),) if held_continuation_predecessors(queue.PENDING) else ()
+        from supervisor.queue_snapshot import archive_recovery_owed
+        # Rolling-checkpoint reads PENDING still owes (a returned successor's exact digest, a settling pause): this cadence.
+        owed = (host_duty("archive_recovery"),) if archive_recovery_owed(queue) else ()
         # A remote run's end has no transition: its tree is due on this cadence, not on every tick. A pass
         # still running is this cadence's look (never back to back): its stall is journaled like any duty's.
         from supervisor.owner_pause_control import request_settlement_look
@@ -372,7 +381,7 @@ def _periodic_supervisor_maintenance(
             _duty_busy(_OWNER_PAUSE_SWEEP_LOCK, BODY_MAINTENANCE_INTERVAL_SEC)
         else:
             request_settlement_look()
-        for duty in (*TWENTY_SECOND_DUTIES, *held):  # the one 20 s group of HOST_DUTIES, dispatched together
+        for duty in (*TWENTY_SECOND_DUTIES, *held, *owed):  # the one 20 s group of HOST_DUTIES, dispatched together
             if duty.latch.acquire(blocking=False):
                 _start_maintenance_thread(duty.latch, duty.name, duty.run,
                                           (pathlib.Path(DATA_DIR), duty.name, duty.latch, stop_event))
@@ -1149,7 +1158,7 @@ def _run_periodic_reconcile_sweep(marker: list, stop_event: Any = None, latch: A
             raise
         if not _stop_requested(stop_event):  # history-sized named jobs: the maintenance children, never here
             from ouroboros.maintenance import child
-            child.request(retry=True)  # both lanes owe a look; trash retries unchanged entries atomically
+            child.request(retry=True)  # the lanes owe a look; trash retries unchanged entries atomically
             _tick_maintenance_child()
         _step_recovered("reconcile_sweep")
     except Exception:
@@ -1197,6 +1206,7 @@ HOST_DUTIES: Tuple[HostDuty, ...] = (
     HostDuty("post_task_synthesis_recovery", _SYNTHESIS_SWEEP_LOCK, _run_terminal_duty),
     HostDuty("wal_checkpoint_look", _WAL_CHECKPOINT_LOOK_LOCK, _run_terminal_duty),
     HostDuty("held_continuation_recheck", _CONTINUATION_SWEEP_LOCK, _run_terminal_duty),
+    HostDuty("archive_recovery", _ARCHIVE_RECOVERY_SWEEP_LOCK, _run_terminal_duty),
     HostDuty("owner_pause_settlement", _OWNER_PAUSE_SWEEP_LOCK, _run_terminal_duty),
     HostDuty("cold-custody", _COLD_CUSTODY_SWEEP_LOCK, _run_cold_custody),
     HostDuty("custody-maintenance", _CUSTODY_SWEEP_LOCK, _run_periodic_custody_sweep),

@@ -78,7 +78,8 @@ def _skill_tool_identity_mapping() -> Dict[str, str]:
 
 
 def note_enabled_skill_digests(ctx: Any, skills: Any) -> None:
-    """Keep the first enabled digests and changes seen on later catalog reads in this ToolContext, not across workers."""
+    """Keep the first enabled digests and changes seen on later catalog reads in this ToolContext. Across workers only a
+    start sent again after a sleep brings its own (``start_lease``)."""
     if ctx is None or not isinstance(skills, list):
         return
     start = getattr(ctx, "_skill_digests_at_start", None)

@@ -120,7 +120,7 @@ SETTINGS_DEFAULTS = {**UPDATE_SETTINGS_DEFAULTS,
     "OUROBOROS_MODEL_CONTEXT_WINDOWS": "{}",
     "OUROBOROS_PROCESSING_PREFERENCE": "",
     "OUROBOROS_MODEL_PROCESSING_PREFERENCES": "{}",
-    # The Main chat's own model and tier for new work there, which a new room copies once (composer_cognition).
+    # The Main chat's own model and tier for new work there, which a new room starts on once (composer_cognition).
     # Blank follows Main / is Default. Never a role's key: no role's model, account, window or tier moves with them.
     "OUROBOROS_MAIN_CHAT_MODEL": "",
     "OUROBOROS_MAIN_CHAT_PROCESSING": "",
@@ -280,6 +280,9 @@ SETTINGS_DEFAULTS = {**UPDATE_SETTINGS_DEFAULTS,
     # It never sizes or routes context and no runtime writer may set it true.  An explicit
     # false still distinguishes owner-authored Low from a bare forwarded env Low for P3.
     "OUROBOROS_CONTEXT_MODE_AUTO_LOW": "false",
+    # Optional comma-separated built-in tool names or skill names whose call schemas are loaded
+    # from task start in Low/Max (effective next task start; Nano keeps its compact seed).
+    "OUROBOROS_STANDING_TOOLS": "",
     # Optional extra user-managed skills checkout; Ouroboros never clones/pulls it.
     "OUROBOROS_SKILLS_REPO_PATH": "",
     "OUROBOROS_CLAWHUB_REGISTRY_URL": "https://clawhub.ai/api/v1",
@@ -598,19 +601,28 @@ SETTINGS_KEYS_NOT_EXPORTED_TO_ENV = frozenset({
     "OUROBOROS_UI_DIR",
 }) | ENDPOINT_AUTHORED_SETTINGS  # disk-only in BOTH directions (never read from env, never exported to it)
 
+GITHUB_LOCAL_REVISION = "_github_local_revision"  # a new decision even when automatic pushes are already off
+
 # A SAVED value of these keys, blank included, is the owner's choice and wins over the environment; an
 # ABSENT key leaves the choice to the environment (a deployment's OUROBOROS_UI_DIR=none). A merged write
 # carries every key the read produced, so it must not author an absent key with the value the environment
 # or the default gave it: one unrelated Settings save would otherwise freeze the operator's choice on disk.
-SAVED_CHOICE_SETTINGS = frozenset({"OUROBOROS_UI_DIR", "OUROBOROS_MAX_WORKERS", "OUROBOROS_MODEL_MAX_CONCURRENCY",
+SAVED_CHOICE_SETTINGS = frozenset({"GITHUB_REPO", "OUROBOROS_UI_DIR", "OUROBOROS_MAX_WORKERS", "OUROBOROS_MODEL_MAX_CONCURRENCY",
                                    "OUROBOROS_MAX_ACTIVE_SUBAGENTS_PER_ROOT"})
+
+
+def legacy_github_blank(document: dict) -> bool:
+    """Older whole-form saves wrote the shipped blank without asking about a code copy."""
+    return ("GITHUB_REPO" in document and not str(document["GITHUB_REPO"] or "").strip()
+            and not document.get(GITHUB_LOCAL_REVISION))
 
 
 def unauthored_saved_choices(prepared, stored, authored=()) -> frozenset:
     """Only the writer's explicit authorship can create a saved choice. Merged reads may contain defaults
     or environment values; equality with either is not evidence of intent. Existing saved values survive."""
     stored = stored if isinstance(stored, dict) else {}
-    return frozenset(key for key in SAVED_CHOICE_SETTINGS - set(authored) if key in prepared and key not in stored)
+    return frozenset(key for key in SAVED_CHOICE_SETTINGS - set(authored) if key in prepared
+                     and (key not in stored or key == "GITHUB_REPO" and legacy_github_blank(stored)))
 
 
 def settings_env_keys() -> list:

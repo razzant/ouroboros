@@ -779,7 +779,7 @@ def _resume_in_new_process(wake, monkeypatch, wait):
     resumed.owner_wait_callback = lambda *_: None
     resumed.context_fit_plan = _plan(window=500_000, known=True)
     monkeypatch.setattr(context, "_context_fit_route", lambda task, **_: (
-        {"model": task["model"], "provider": "openai", "use_local": False},
+        {"model": task["model"], "provider": "openrouter", "use_local": False},
         SimpleNamespace(status="confirmed", stale=False, window_tokens=500_000, route_fp="route-a")))
     wake.registry, wake.ctx = fresh, resumed
 
@@ -1015,7 +1015,7 @@ def test_provider_death_after_refused_quiet_selection_keeps_words_internal(wake,
 
     evidence = SimpleNamespace(status="confirmed", stale=False, window_tokens=500_000, route_fp="wake-route")
     def route(task, **_kw):
-        return {"model": task.get("model", "test-model"), "provider": "openai", "use_local": False}, evidence
+        return {"model": task.get("model", "test-model"), "provider": "openrouter", "use_local": False}, evidence
     monkeypatch.setattr(context, "_context_fit_route", route)
     core = cf.ContextCore(base_prompt="Wake system.", bible_md="", body_map="", development_md="",
         semi_stable_text="", dynamic_text="", user_content_json=json.dumps("Wake: no one has asked for a task."))

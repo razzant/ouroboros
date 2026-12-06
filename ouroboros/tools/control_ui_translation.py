@@ -24,9 +24,12 @@ dictionary. Only the server process holds them, so a turn hands the frame to its
 the way ``update_focus`` hands over its focus: on its event queue (a pooled worker's
 and a direct turn's alike), where ``supervisor/events_worker_reports.py`` broadcasts it.
 A caller without a queue broadcasts to a running server loop in its own process, or to
-no one. The receipt's ``window_refresh`` names that handoff (``queued_for_host``,
-``handed_to_server_loop`` or ``not_sent``), never a delivery: no window acknowledges a
-frame. The write stands either way.
+no one. Either hop goes through ``ui_translation.announce``, so a frame the loop took
+settles a panel's quiet write it covers, a queued one settles nothing yet, and a revision
+a taken frame already told of (this one or a later one) is not sent again. The receipt's
+``window_refresh`` names that handoff (``queued_for_host``, ``handed_to_server_loop`` or
+``not_sent``, whose note says when an earlier signal already covered the pin), never a
+delivery: no window acknowledges a frame. The write stands either way.
 """
 
 from __future__ import annotations
@@ -120,7 +123,8 @@ def _catalog() -> Dict[str, Dict[str, Any]]:
 
 
 def _queued(drive_root: Any, tag: str) -> Dict[str, Dict[str, Any]]:
-    """Strings a window or a host seam reported untranslated, waiting for the generator."""
+    """Strings a window, a host seam or a Telegram panel reported untranslated; the generator buys a panel's own row
+    only at that panel's next press (``i18n_memory.ordinary_row``)."""
     items = (read_json_dict(memory.pending_path(drive_root, tag)) or {}).get("items")
     return {key: facts for key, facts in items.items() if isinstance(facts, dict)} if isinstance(items, dict) else {}
 
@@ -169,7 +173,8 @@ def _rows(doc: Dict[str, Any], catalog: Dict[str, Any], queued: Dict[str, Any]) 
             row["place"] = {k: v for k, v in context.items() if k != "source"}
         if not entry:
             row["note"] = ("the generator gave up on it" if key in refused else
-                           "queued for the generator" if key in queued else "not translated yet")
+                           "queued for the generator" if key in queued and memory.ordinary_row(key, facts)
+                           else "not translated yet")
         haystack = [english or text, *_texts(row.get("wording")),
                     *_texts((row.get("under_pin") or {}).get("wording")), key if memory.is_code_key(key) else ""]
         rows.append((row, [_fold(item) for item in haystack if item]))
@@ -309,8 +314,13 @@ def _pin_ui_translation(ctx: ToolContext, action: str = "", key: str = "", scope
             "English shows until the generator translates it again after a window shows it; "
             "that wording need not match any earlier one.")
     shown = tag == memory.current_language()
-    receipt["window_refresh"] = _hand_on_refresh(ctx, tag, written["revision"]) if shown else "not_sent"
-    if receipt["window_refresh"] == "not_sent":
+    handed = _hand_on_refresh(ctx, root, tag, written["revision"]) if shown else "not_sent"
+    receipt["window_refresh"] = "not_sent" if handed == "covered" else handed
+    if handed == "covered":
+        receipt["window_refresh_note"] = (
+            f"no new refresh signal was handed on: this process's server loop already took one for revision "
+            f"{written['revision']} or a later one, which covers this pin. No window confirms a re-read.")
+    elif receipt["window_refresh"] == "not_sent":
         receipt["window_refresh_note"] = (
             "no refresh signal was handed on: this call reached neither its host's event queue nor a running "
             "server loop. Open windows show the saved wording at their next dictionary read: a reconnect or a reload."
@@ -318,19 +328,23 @@ def _pin_ui_translation(ctx: ToolContext, action: str = "", key: str = "", scope
     return _reply(ctx, receipt, effect=True)
 
 
-def _hand_on_refresh(ctx: ToolContext, tag: str, revision: int) -> str:
+def _hand_on_refresh(ctx: ToolContext, root: Any, tag: str, revision: int) -> str:
     """Hand ``ui_i18n_updated`` on for open windows and name the handoff: ``queued_for_host`` (the
-    turn's event queue; the supervisor broadcasts it as it drains), ``handed_to_server_loop`` (no
-    queue, a running server loop here took it) or ``not_sent``. None confirms a window re-read."""
+    turn's event queue; the supervisor announces it as it drains), ``handed_to_server_loop`` (no
+    queue, a running server loop here took it through ``announce``), ``covered`` (that loop already
+    took a frame of this revision or a later one; nothing is sent, the receipt says ``not_sent``)
+    or ``not_sent``. None confirms a window re-read."""
     event_queue = getattr(ctx, "event_queue", None)
     try:
         if event_queue is not None:
             event_queue.put_nowait({"type": "ui_i18n_updated", "language": tag, "revision": revision})
             return "queued_for_host"
         from ouroboros.gateway.ws import broadcast_ws_sync
+        from ouroboros.ui_translation import announce
 
-        if broadcast_ws_sync({"type": "ui_i18n_updated", "language": tag, "revision": revision}):
-            return "handed_to_server_loop"
+        handed = announce(root, tag, revision, send=broadcast_ws_sync)
+        if handed != "not_taken":
+            return "handed_to_server_loop" if handed == "taken" else "covered"
     except Exception:
         log.debug("ui_i18n_updated not handed on", exc_info=True)
     return "not_sent"

@@ -179,15 +179,16 @@ def tell_owner_over_flag(ctx, tool_name, arguments, subject, verdicts, level) ->
     through the terminal outbox, signed as the Supervisor's, one per work and destination: the declared words' places
     and every recipient, else the exact call (``delivery_id``, so reworded words to the same place, a restart or a later
     finding there add none). The call, the flag's reason and its quote pass the shared secret list
-    (``redaction.redact_projection``) before the row shows them. A first mark a failed second check left
-    unconfirmed tells nobody. ``subject`` resolves what the call says and where (``safety._exit_subject``), read only
-    for a marked flag. Never in the tool's result, never changing what the call does; claims no delivery."""
+    (``redaction.redact_call_projection``, the call with its tool's own field rules on its original keys) before the
+    row shows them. A first mark a failed second check left unconfirmed tells nobody. ``subject`` resolves what the
+    call says and where (``safety._exit_subject``), read only for a marked flag. Never in the tool's result, never
+    changing what the call does; claims no delivery."""
     final = verdicts[-1] if verdicts else {}
     if final.get("owner") is not True or final.get("owner_unconfirmed"):  # a failed second check confirmed nothing
         return
     try:
         import hashlib
-        from ouroboros.redaction import redact_projection
+        from ouroboros.redaction import redact_call_projection
         from ouroboros.safety import _render_subject_json
         from ouroboros.tool_access_paths import canonical_data_root
         from supervisor.schedule_notes import owner_chat_id
@@ -198,11 +199,13 @@ def tell_owner_over_flag(ctx, tool_name, arguments, subject, verdicts, level) ->
             return
 
         def masked(text) -> str:
-            return " ".join(str(redact_projection(str(text or "")).value).split())
+            return " ".join(str(redact_call_projection(str(text or "")).value).split())
 
         said, destinations, exact, _labels = subject()
         if exact:  # any call that declares no words and place: the exact call is its destination
-            shown = " ".join(_render_subject_json(redact_projection(arguments or {}).value).split())
+            shown = " ".join(
+                _render_subject_json(redact_call_projection(arguments or {}, tool=tool_name).value, tool_name=tool_name).split()
+            )
             call, identity = (f"Call: {tool_name} {shown[:240]}{'…' if len(shown) > 240 else ''}",
                               json.dumps(["call", said], ensure_ascii=False))
         else:

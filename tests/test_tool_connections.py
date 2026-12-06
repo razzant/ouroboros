@@ -120,7 +120,9 @@ def test_a_stdio_header_names_the_process_lifetime_its_configuration_gives(regis
         assert ("on demand; calls in a task share one process; a call timeout, a Settings change or a server exit "
                 "starts a new one; callable as mcp_browser__<name>") in text
         assert "on demand; callable as mcp_gitlab__<name>" in text  # remote: no lifetime words
-    assert full.count("process") == helper.count("process") == 2  # nor on the pinned remote slack
+    mcp_full = full[full.index("\n### mcp_"):]
+    mcp_helper = helper[helper.index("\n- mcp_"):]
+    assert mcp_full.count("process") == mcp_helper.count("process") == 2  # nor on the pinned remote slack
 
 
 @pytest.mark.parametrize("disabled", [(), ("enable_tools",), ("list_available_tools",), ("enable_tools", "list_available_tools")])
@@ -176,8 +178,8 @@ def test_main_shows_mcp_schemas_for_the_gateway_and_its_request_tools_keep_their
     loop_module._setup_dynamic_tools(registry, resident, [], gateway=True)
     before = _names(resident)
     receipt = registry.execute("enable_tools", {"tools": "mcp_gitlab"})
-    assert "call_mcp_tool" in before and _names(resident) == before
-    assert "Call schemas for call_mcp_tool(name, arguments): mcp_gitlab (all 2 tools)" in receipt
+    assert "call_tool" in before and "call_mcp_tool" not in before and _names(resident) == before
+    assert "Call schemas for call_tool(name, arguments): mcp_gitlab (all 2 tools)" in receipt
     assert '"description": "Issue title"' in receipt and "[not read-only]" in receipt
     assert registry.execute_result("enable_tools", {"tools": "mcp_nowhere"}).code == "UNKNOWN_TOOL"
     checked, sent = [], []
@@ -191,10 +193,11 @@ def test_main_shows_mcp_schemas_for_the_gateway_and_its_request_tools_keep_their
     monkeypatch.setattr(safety, "check_safety", checked_safety)
     monkeypatch.setattr(mcp_client, "_call_mcp_tool_result", lambda name, args, _ctx=None: sent.append(
         (name, dict(args))) or ToolResult(status="ok", code="OK", text="issue created"))
-    created = registry.execute_result("call_mcp_tool", {"name": "mcp_gitlab__create_issue", "arguments": {"title": "T"}})
+    created = registry.execute_result("call_tool", {"name": "mcp_gitlab__create_issue", "arguments": {"title": "T"}})
     assert "issue created" in created.text and sent == checked == [("mcp_gitlab__create_issue", {"title": "T"})]
-    refused = registry.execute_result("call_mcp_tool", {"name": "mcp_gitlab__get_merge_request", "arguments": "{}"})
+    refused = registry.execute_result("call_tool", {"name": "mcp_gitlab__get_merge_request", "arguments": "{}"})
     assert refused.code == "SAFETY_RETURNED" and len(sent) == 1
+    # Legacy call_mcp_tool stays strictly MCP-only (refuses built-in write_file).
     assert registry.execute_result("call_mcp_tool", {"name": "write_file"}).code == "TOOL_ARG_ERROR" and len(sent) == 1
 
 
@@ -220,8 +223,12 @@ def test_a_gateway_envelope_runs_as_its_mcp_call_and_a_typed_error_carries_the_s
         assert resolve_gateway_call(kept) is kept
     failed = with_gateway_schema(registry, "mcp_gitlab__create_issue",
                                  ToolResult(status="error", code="MCP_ERROR", text="bad call"))
-    assert failed.text.startswith("bad call") and "Call schemas for call_mcp_tool" in failed.text
+    assert failed.text.startswith("bad call") and "Call schemas for call_tool" in failed.text
     assert '"description": "Issue title"' in failed.text
+    failed_legacy = with_gateway_schema(registry, "mcp_gitlab__create_issue",
+                                        ToolResult(status="error", code="MCP_ERROR", text="bad call"),
+                                        via="call_mcp_tool")
+    assert "Call schemas for call_mcp_tool" in failed_legacy.text
     done = ToolResult(status="ok", code="OK", text="done")
     assert with_gateway_schema(registry, "mcp_gitlab__create_issue", done) is done
 
@@ -351,13 +358,13 @@ def test_a_call_whose_own_arguments_nest_past_the_decoder_is_refused_beside_a_ru
 
 
 def test_enable_tools_loads_a_whole_server_and_says_what_the_next_request_carries(registry):
-    """A voice-style binding loads schemas into the request even if call_mcp_tool is resident."""
+    """A voice-style binding (gateway=False) loads schemas into the request even if call_tool is resident."""
     from ouroboros import loop as loop_module
 
     _servers()
     resident = initial_tool_schemas(registry)
-    loop_module._setup_dynamic_tools(registry, resident, [])
-    assert "call_mcp_tool" in _names(resident)
+    loop_module._setup_dynamic_tools(registry, resident, [], gateway=False)
+    assert "call_tool" in _names(resident)
     receipt = registry.execute("enable_tools", {"tools": "mcp_gitlab"})
     assert "Call schemas loaded (≈" in receipt and "mcp_gitlab (all 2 tools)" in receipt
     assert {"mcp_gitlab__create_issue", "mcp_gitlab__get_merge_request"} <= set(_names(resident))
@@ -373,14 +380,15 @@ def test_a_load_goes_first_under_a_route_ceiling_after_selectors_and_history(reg
     from ouroboros import loop as loop_module, provider_models
 
     _servers()
-    from ouroboros.tool_capabilities import CORE_TOOL_NAMES, META_TOOL_NAMES, ROUTE_TAIL_TOOL_NAMES
+    from ouroboros.tool_capabilities import CORE_TOOL_NAMES, META_TOOL_NAMES
 
-    # Without the route tail, which a ceiling leaves out first (tests/test_route_tool_schema_limit.py).
-    resident = [schema for schema in initial_tool_schemas(registry)
-                if schema["function"]["name"] not in ROUTE_TAIL_TOOL_NAMES | {"call_mcp_tool"}]
-    loop_module._setup_dynamic_tools(registry, resident, [])
+    # Voice-style binding (gateway=False) with full catalog to exercise route-ceiling load precedence.
+    resident = [schema for schema in registry.schemas()
+                if schema["function"]["name"] not in {"call_tool", "call_mcp_tool"}
+                and not schema["function"]["name"].startswith("mcp_gitlab__")]
+    loop_module._setup_dynamic_tools(registry, resident, [], gateway=False)
     registry._ctx.active_model, registry._ctx.active_use_local = "openai::gpt-fixture", False
-    # The last ordinary built-in: a plain fit would leave it out, so only the history rank keeps it.
+    # The last non-standing built-in: a plain fit would leave it out, so only the history rank keeps it.
     called = [name for name in _names(resident) if name not in CORE_TOOL_NAMES | META_TOOL_NAMES
               and not name.startswith("mcp_")][-1]
     registry._ctx.messages = [{"role": "assistant", "tool_calls": [{"function": {"name": called}}]}]
@@ -483,13 +491,13 @@ def test_a_namespace_listing_is_complete_with_the_server_facts(registry):
     assert " ".join(GITLAB[2]["description"].split()) in listing  # uncut
     overview = registry.execute("list_available_tools", {})
     assert "- mcp_gitlab: 2 tools, 0 loaded" in overview
-    # Built-in purposes stay bounded there: their complete text arrives with the loaded schema.
+    # Built-in namespace listings also carry complete unclipped descriptions (4B).
     from ouroboros.tool_policy import BUILTIN_NAMESPACE, tool_namespace
 
     builtin = registry.execute("list_available_tools", {"namespace": "builtin"})
     long = max((" ".join(str(s["function"].get("description") or "").split()) for s in registry.schemas()
                 if tool_namespace(s["function"]["name"]) == BUILTIN_NAMESPACE), key=len)
-    assert len(long) > 400 and long[:100] in builtin and long[200:300] not in builtin
+    assert len(long) > 400 and long in builtin
 
 
 @pytest.mark.parametrize("profile", ["local_readonly_subagent", "acting_subagent"])
@@ -546,7 +554,7 @@ def test_a_text_child_can_inspect_and_call_an_allowed_mcp_without_adding_its_sch
     registry = _child_registry(tmp_path, monkeypatch, profile=profile, mode=mode, grants=(lookup,))
     resident = initial_tool_schemas(registry, context_mode=mode)
     loop_module._setup_dynamic_tools(registry, resident, [], context_mode=mode, gateway=True)
-    assert "call_mcp_tool" in _names(resident) and lookup not in _names(resident)
+    assert "call_tool" in _names(resident) and "call_mcp_tool" not in _names(resident) and lookup not in _names(resident)
     before = json.dumps(resident)
     shown = registry.execute("enable_tools", {"tools": "mcp_gitlab"})
     assert f"## {lookup}" in shown and "parameters: " in shown
@@ -569,22 +577,22 @@ def test_a_text_child_can_inspect_and_call_an_allowed_mcp_without_adding_its_sch
     monkeypatch.setattr(manager, "_async_call_tool", transport)
     monkeypatch.setattr(safety, "check_safety", check)
     call = {"name": lookup, "arguments": {}}
-    assert "fixture record" in registry.execute_result("call_mcp_tool", call).text
-    assert registry.execute_result("call_mcp_tool", call).code == "SAFETY_RETURNED"
+    assert "fixture record" in registry.execute_result("call_tool", call).text
+    assert registry.execute_result("call_tool", call).code == "SAFETY_RETURNED"
     assert sent == [("get_merge_request", {})] and checked == [lookup, lookup]
     if profile == "acting":
         missing = "mcp_slack__history"  # a second, ungranted, synthetic read
         direct = registry.execute_result(missing, {})
-        via = registry.execute_result("call_mcp_tool", {"name": missing})
+        via = registry.execute_result("call_tool", {"name": missing})
         assert direct.code == via.code == "ACCESS_BLOCKED" and via.text == direct.text
         assert len(sent) == 1
 
 
-def test_a_child_gateway_takes_only_mcp_names_and_a_nano_child_keeps_loading_physically(tmp_path, monkeypatch):
-    """An extension left out by a route limit loads physically; so does MCP on a default Nano child."""
-    from ouroboros import extension_loader, provider_models
+def test_a_text_child_shows_all_schemas_in_text_including_nano_without_mutating_tools(tmp_path, monkeypatch):
+    """In text loops (Low, Max, Nano) call_tool is standing and enable_tools shows full schemas for MCP,
+    extensions, and cold built-ins in text without mutating resident tools[]."""
+    from ouroboros import extension_loader
     from ouroboros import loop as loop_module
-    from ouroboros.tool_policy import route_tool_limit_notice, usable_selectors
 
     _servers()
     registry = _child_registry(tmp_path, monkeypatch, profile="readonly")
@@ -595,42 +603,27 @@ def test_a_child_gateway_takes_only_mcp_names_and_a_nano_child_keeps_loading_phy
             "schema": {"type": "object", "properties": {}}, "timeout_sec": 5, "skill": "weather",
         })
     monkeypatch.setattr(extension_loader, "is_extension_live", lambda *_a, **_k: True)
-    from ouroboros.tool_capabilities import ROUTE_TAIL_TOOL_NAMES
 
-    # Without the route tail, which a ceiling leaves out first (tests/test_route_tool_schema_limit.py).
-    initial = [schema for schema in initial_tool_schemas(registry)
-               if schema["function"]["name"] not in ROUTE_TAIL_TOOL_NAMES]
-    pinned = "mcp_slack__history"
-    initial.sort(key=lambda schema: schema["function"]["name"] == pinned)  # the schema to displace
-    limit = len(initial) - 1
-    registry._ctx.active_model = "openai::gpt-fixture"
-    monkeypatch.setitem(provider_models.PROVIDER_TOOL_SCHEMA_LIMITS, "openai", limit)
-    resident, omitted = fit_tool_schemas_to_limit(initial, limit, keep=set(_names(initial)) - {ext})
-    assert omitted == (ext,) and "call_mcp_tool" in _names(resident)
+    resident = initial_tool_schemas(registry)
+    assert "call_tool" in _names(resident) and ext not in _names(resident)
     loop_module._setup_dynamic_tools(registry, resident, [], gateway=True)
+    before = json.dumps(resident)
     lookup = "mcp_gitlab__get_merge_request"
     receipt = registry.execute("enable_tools", {"tools": f"{lookup}, {ext}"})
-    assert f"Call schemas for call_mcp_tool(name, arguments): {lookup}" in receipt
-    assert "These MCP schemas are not added" in receipt
-    assert "Call schemas loaded" in receipt and f"{ext}. The next request carries" in receipt
-    assert len(resident) == limit and ext in _names(resident) and lookup not in _names(resident)
-    assert f"leaves out:\n- {pinned}: 'Channel history.'" in receipt
-    notice = route_tool_limit_notice(registry._ctx.active_model, limit, len(initial), [pinned],
-                                     selectors=usable_selectors(registry, resident), schemas=initial)
-    assert "shows an MCP schema" in notice and pinned in notice
-    before = json.dumps(resident)
-    shown = registry.execute("enable_tools", {"tools": pinned})
-    assert f"## {pinned}" in shown and "Channel history." in shown
-    assert pinned not in _names(resident) and json.dumps(resident) == before
-    assert "shows an MCP schema for a resident text gateway without taking a slot" in receipt
+    assert "Call schemas for call_tool(name, arguments):" in receipt
+    assert f"## {lookup}" in receipt and f"## {ext}" in receipt
+    assert "The request's tools array was not changed." in receipt
+    assert json.dumps(resident) == before
 
+    # Nano child ALSO carries call_tool and keeps tools[] frozen when enable_tools runs in a text loop.
     nano = _child_registry(tmp_path, monkeypatch, profile="readonly", mode="nano")
     nano_resident = initial_tool_schemas(nano, context_mode="nano")
-    assert "call_mcp_tool" not in _names(nano_resident)  # Nano's standing set is unchanged
+    assert "call_tool" in _names(nano_resident)
     loop_module._setup_dynamic_tools(nano, nano_resident, [], context_mode="nano", gateway=True)
+    nano_before = json.dumps(nano_resident)
     receipt = nano.execute("enable_tools", {"tools": "mcp_gitlab"})
-    assert "Call schemas loaded (≈" in receipt and "mcp_gitlab (all 2 tools)" in receipt
-    assert {"mcp_gitlab__create_issue", "mcp_gitlab__get_merge_request"} <= set(_names(nano_resident))
+    assert "Call schemas for call_tool(name, arguments): mcp_gitlab (all 2 tools)" in receipt
+    assert json.dumps(nano_resident) == nano_before
 
 
 def test_status_reports_the_pin_instructions_and_catalog_potential():
@@ -718,18 +711,20 @@ def test_a_shared_opening_in_any_script_goes_to_the_header_and_each_row_keeps_it
 
 
 def test_settings_weighs_the_map_an_integrating_focus_reads(registry):
-    from ouroboros.tool_connections import catalog_weights
+    from ouroboros.tool_connections import _MCP_INTRO, _MCP_READER, _UNIFIED_LOADER, catalog_weights
     from ouroboros.utils import estimate_tokens
 
     _servers()
     full, _ = connection_views(registry, helper=False)
-    intro, *chunks = full.split("\n\n", 1)[1].split("\n\n### ")
-    sections = {chunk.split(" ", 1)[0][4:]: "\n### " + chunk for chunk in chunks}
+    chunks = full.split("\n\n", 1)[1].split("\n\n### ")[1:]
+    sections = {chunk.split(" ", 1)[0][4:]: "\n### " + chunk
+                for chunk in chunks if chunk.startswith("mcp_")}
     weights = catalog_weights()
     assert "It returns every field" not in sections["gitlab"]
     assert {server: row["map_tokens"] for server, row in weights["servers"].items()} == {
         server: estimate_tokens(text) for server, text in sections.items()}
-    assert weights["totals"]["map_tokens"] == estimate_tokens(intro) + sum(map(estimate_tokens, sections.values()))
+    assert weights["totals"]["map_tokens"] == estimate_tokens(_MCP_INTRO + _UNIFIED_LOADER + _MCP_READER) + sum(
+        map(estimate_tokens, sections.values()))
 
 
 def test_the_schema_weight_shown_is_the_weight_loaded(registry):
@@ -743,18 +738,18 @@ def test_the_schema_weight_shown_is_the_weight_loaded(registry):
 # multi-line, quoted instructions), recorded from the code of origin/ouroboros 4fe3767cf: (Low/Max, Nano) per actor.
 # Nano and Low/Max carry every server's instructions; only a reviewed change of the map renews them.
 BASE_MAPS = {
-    "main": ("0ce5d9ce2720fa8edd72f1c37a12fd2b608bfb9295eeb41bb7e64efb4cc14ec3",
-             "9bb5353d77ee63d27272f85ae7dc120b240cf38cf8fa583b4ca5c677b0ed424a"),
-    "helper": ("074690c70289ff33ec5ccec5993c912b76490a36bf409cd4fa07be8ab6710322",
-               "9bb5353d77ee63d27272f85ae7dc120b240cf38cf8fa583b4ca5c677b0ed424a"),
-    "main without list_available_tools": ("736e5f68b13c83ba613b8344b17c3d8b8ceee450699a758cbb201b9a59674bfa",
-                                          "1342a4ac838fcd97e50cf408e3e59e317c701d53cdfd7bf3132efe75a1d3ee6c"),
-    "helper without list_available_tools": ("309f90aef1c60c55966ee12049d1391392e87c8e0863b6c22230493c035df664",
-                                            "1342a4ac838fcd97e50cf408e3e59e317c701d53cdfd7bf3132efe75a1d3ee6c"),
-    "main without enable_tools": ("832153e17d97d7c2e129fa3b8f3ba38ac4bf2030ff71aa52258e97aaf696bb94",
-                                  "d77935f1034f31afc3e7306b83b29cbba2b3ccc519e42fb23640fd56b788cee6"),
-    "helper without enable_tools": ("e10c13c10791a6f5dc10ce6d4118bb4c821dcb38667918a72164109cf890806f",
-                                    "d77935f1034f31afc3e7306b83b29cbba2b3ccc519e42fb23640fd56b788cee6"),
+    "main": ("8d5676ca437b70551a047749e6ee7b8a9984a9c3b25a16d2ce76c7b18d25df6d",
+             "dacdfb2a34ffd4d8e29717c25a331382c8fa0c94d3319025bf4a1fb02064367f"),
+    "helper": ("86ba1dfdd35cd315b4211953772201ff9b05167fc12a3dda9aaf446965d38c56",
+               "dacdfb2a34ffd4d8e29717c25a331382c8fa0c94d3319025bf4a1fb02064367f"),
+    "main without list_available_tools": ("b0d90f553118aea10fff2279807145291768783d8b72cde4cd4d53a9ef69236f",
+                                          "69adc6ef7529ff845c314779b565c6b3fbf4497186d45dd6904064c8a6138804"),
+    "helper without list_available_tools": ("fcff18815931bd24895be8d9ea8c127b00978971cefb534085ce34a6aad20e3e",
+                                            "69adc6ef7529ff845c314779b565c6b3fbf4497186d45dd6904064c8a6138804"),
+    "main without enable_tools": ("b17bdf646b24c35c5da43fb342374068df243e23243a1efb1491e6987081c669",
+                                  "732e66624fd7f8c05ecfbf4f8b3098f90ba9bb70491ebba71f4753f81c411776"),
+    "helper without enable_tools": ("35f2952d3df441e3e8751135afa34c1742db7031b02d3fc5c66524df52193750",
+                                    "732e66624fd7f8c05ecfbf4f8b3098f90ba9bb70491ebba71f4753f81c411776"),
 }
 
 

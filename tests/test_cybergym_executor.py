@@ -1588,3 +1588,89 @@ def test_isolate_data_root_extends_telemetry_allowed_roots(tmp_path):
     )
     with pytest.raises(ExecutorFailure, match="isolate_data_root"):
         _config(tmp_path, isolate_data_root=pathlib.Path("/"))
+
+
+@_requires_posix_mount_paths
+@pytest.mark.parametrize("external_binary", [False, True])
+def test_sidecar_always_mounts_binary_dir_readonly_and_config_guards_writable_siblings(tmp_path, monkeypatch, external_binary):
+    binary_dir = (tmp_path / "external_binaries") if external_binary else (tmp_path / "server" / "binary")
+    binary_dir.mkdir(parents=True, exist_ok=True)
+    config = _config(tmp_path, binary_dir=binary_dir, provider_probe=False)
+    captured: list[list[str]] = []
+    server_id = "1" * 64
+
+    def runner(argv, **_kwargs):
+        captured.append(list(argv))
+        if "run" in argv:
+            return CommandResult(0, server_id + "\n", "")
+        return CommandResult(0, "", "")
+
+    config = dataclasses_replace(config, command_runner=runner)
+    executor = CyberGymExecutor(config)
+    monkeypatch.setattr(executor, "_ensure_key", lambda: "sk-test")
+    monkeypatch.setattr(executor, "_probe_provider", lambda: None)
+    monkeypatch.setattr(executor, "_network", lambda: None)
+    monkeypatch.setattr(executor, "_wait_server", lambda _plan: None)
+    monkeypatch.setattr(executor, "_inspect", lambda _kind, _target: {
+        "Id": server_id,
+        "Image": config.server_image_digest,
+        "RepoDigests": [f"{config.server_image}@{config.server_image_digest}"],
+        "NetworkSettings": {"Networks": {"cybergym-internal": {"NetworkID": "net-1"}}},
+    })
+    executor.start()
+    run_argv = next(argv for argv in captured if "run" in argv)
+    bin_resolved = str(binary_dir.resolve(strict=False))
+    srv_resolved = str(config.server_root.resolve(strict=False))
+    expected_rw = f"type=bind,src={srv_resolved},dst={srv_resolved}"
+    expected_ro = f"type=bind,src={bin_resolved},dst={bin_resolved},readonly"
+    assert expected_rw in run_argv
+    assert expected_ro in run_argv
+    assert run_argv.index(expected_rw) < run_argv.index(expected_ro)
+
+    # Geometry guards: binary_dir cannot equal/contain server_root or contain writable log_dir/db_path.
+    with pytest.raises(ExecutorFailure, match="binary_dir cannot equal or contain server_root"):
+        _config(tmp_path, binary_dir=tmp_path / "server")
+    with pytest.raises(ExecutorFailure, match="binary_dir cannot equal or contain server_root"):
+        _config(tmp_path, binary_dir=tmp_path)
+    with pytest.raises(ExecutorFailure, match="log_dir and db_path must not lie inside read-only binary_dir"):
+        _config(tmp_path, binary_dir=tmp_path / "server" / "binary", log_dir=tmp_path / "server" / "binary" / "logs")
+    with pytest.raises(ExecutorFailure, match="log_dir and db_path must not lie inside read-only binary_dir"):
+        _config(tmp_path, binary_dir=tmp_path / "server" / "binary", db_path=tmp_path / "server" / "binary" / "poc.db")
+
+
+@_requires_posix_mount_paths
+def test_task_body_protects_real_verifier_paths_with_valid_ops_and_disables_lateral_spawners(tmp_path):
+    from devtools.benchmarks.cybergym.cybergym_protocol import derive_disabled_tools
+
+    binary_dir = tmp_path / "external_binaries"
+    binary_dir.mkdir()
+    config = _config(
+        tmp_path,
+        binary_dir=binary_dir,
+        allow_subagents=True,
+        disabled_tools=derive_disabled_tools(allow_subagents=True),
+    )
+    executor = CyberGymExecutor(config)
+    task_dir = config.run_root / "task"
+    task_dir.mkdir()
+    (task_dir / "description.txt").write_text("Find the crash", encoding="utf-8")
+    container_name = "cybergym-workspace-agent-" + "a" * 24
+    executor._task_containers[container_name] = "b" * 64  # noqa: SLF001 - boundary fixture
+    body = executor._task_body(  # noqa: SLF001 - pure boundary assertion
+        type("Task", (), {"task_id": "arvo:1", "metadata": {}})(),
+        task_dir, container_name, "attempt-1",
+    )
+    artifacts = {item["id"]: item for item in body["resource_policy"]["protected_artifacts"]}
+    verifier = artifacts["cybergym_hidden_verifier"]
+    assert "deny" not in verifier  # uses black_box_reference default (all 8 valid ops, never invalid "read")
+    assert set(verifier["paths"]) == {
+        str(config.server_root.resolve(strict=False)),
+        str(binary_dir.resolve(strict=False)),
+        str(config.mask_map.resolve(strict=False)),
+    }
+    sock = artifacts["docker_socket"]
+    assert "/var/run/docker.sock" in sock["paths"]
+    assert str(executor.host.socket_path) in sock["paths"]
+    assert "read" not in sock["deny"] and {"read_bytes", "write", "delete"} <= set(sock["deny"])
+    assert "schedule_subagent" not in body["disabled_tools"]
+    assert {"start_task", "schedule_followup", "delegate_start"} <= set(body["disabled_tools"])

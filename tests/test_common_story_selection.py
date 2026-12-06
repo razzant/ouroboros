@@ -259,7 +259,7 @@ def test_a_later_page_of_a_proposal_whose_state_changed_is_refused_never_joined(
     _pages, again = _proposal(tmp_path, **proposal)
     assert f"acting selection now: {chosen['node_id']} (shown=True, replaces 2)" in again
     assert _memory_read(ctx, node_id=g, fingerprint=fingerprint).startswith(
-        "⚠️ TOOL_ARG_ERROR: fingerprint continues a proposed_selection read")
+        "⚠️ TOOL_ARG_ERROR: fingerprint continues a row window, a proposed_selection read")
 
 
 def test_a_complete_first_proposal_still_names_the_fingerprint_an_explicit_later_range_needs(tmp_path, monkeypatch):
@@ -695,7 +695,7 @@ def test_an_edge_whose_cited_revision_the_journal_lost_cites_nothing_so_later_co
 def test_the_proposal_fits_the_next_start_now_and_with_it_in_this_tasks_frame_and_the_real_start_agrees(
         tmp_path, monkeypatch):
     """The proposal read refits my story now and with the selection as the next start of this task's one captured
-    frame (``memory_floor.counterfactual_starts``): a long Main page an account would tell keeps Max out now and lets
+    frame (``memory_counterfactual.counterfactual_starts``): a long Main page an account would tell keeps Max out now and lets
     it in with the selection. The read writes nothing, and the production start fit agrees with both arms: the
     captured view starts in Low, temporarily, for the window, and after the real selection a fresh capture in the
     same frame starts Max with the whole books."""

@@ -49,6 +49,61 @@ def _binding(evidence):
             "accountFingerprint": evidence.account_fingerprint}
 
 
+@pytest.mark.parametrize("role_window", [128_000, 184_000, 200_000])
+def test_role_window_keeps_independent_catalog_evidence_for_max(tmp_path, catalog, role_window):
+    from types import SimpleNamespace
+    from ouroboros.context_window import resolve_window
+    from ouroboros.llm_substitution import account_bounded_window, plan_account
+
+    catalog["value"]["models"][0].update(contextWindow=184_000, maxContextWindow=184_000)
+    evidence = _probe(tmp_path)
+    ordinary = resolve_window(ce.with_role_window(evidence, role_window), 16_000, root=tmp_path)
+    assert ordinary.usable == role_window - 16_000  # the ordinary role declaration stays in force
+    assert (ordinary.contradicted_by is None) == (role_window == 184_000)  # equality still carries a separate proof
+    target = {"connection": "", "source": "test-source", "resolved_model": "exact-model"}
+    plan = SimpleNamespace(model=MODEL, model_role="main", provider="claudexor", model_route=_binding(evidence),
+                           window_record=ordinary, status="asserted", stale=False, window_witness_bound=True)
+    assert plan_account(plan, target, "main") == _binding(evidence)
+    assert not plan_account(plan, target, "main", require_window_proof=False)  # no new ordinary Auto preference
+    assert account_bounded_window(ordinary, ordinary.route_fp).usable == min(role_window, 184_000) - 16_000
+
+
+@pytest.mark.parametrize("gap", ["missing", "expired", "wrong-account", "wrong-fingerprint", "pool-after-restore"])
+def test_a_claim_without_fresh_exact_account_evidence_cannot_offer_max(tmp_path, catalog, monkeypatch, gap):
+    from datetime import timedelta
+    from types import SimpleNamespace
+    from ouroboros.context_window import resolve_window
+    from ouroboros.llm import LLMClient
+    from ouroboros.llm_substitution import plan_account
+
+    evidence = _probe(tmp_path)
+    carried = _binding(evidence)
+    if gap == "pool-after-restore":
+        carried.update(credentialProfileId="account-not-in-catalog", accountFingerprint="unproven")
+        monkeypatch.setattr(LLMClient, "claudexor_model_catalog", staticmethod(
+            lambda *_a, **_kw: (_ for _ in ()).throw(TimeoutError("synthetic catalog failure"))))
+        _, restored = _resolve(monkeypatch, tmp_path, model_route=carried, preferred=True)
+        assert restored.source == "pool" and restored.account_window is None  # the pool's only member was another account
+        evidence = restored
+    record = resolve_window(ce.with_role_window(evidence, 872_000), 16_000, root=tmp_path)
+    if gap == "missing":
+        record = replace(record, account_window=None)
+    elif gap == "expired":  # a once-fresh view is now resumed, no new catalog attestation
+        later = ce.utc_now() + timedelta(hours=25)
+        monkeypatch.setattr(ce, "utc_now", lambda: later)
+    elif gap in {"wrong-account", "wrong-fingerprint"}:
+        if gap == "wrong-account":
+            carried.update(credentialProfileId="account-b")
+        carried.update(accountFingerprint="identity-new")
+        # Even a re-keyed frame does not rewrite where its proof came from.
+        new = ce.route_fingerprint(provider="claudexor", model=MODEL, options={"source_id": carried["source"],
+            "credential_profile_id": carried["credentialProfileId"], "account_fingerprint": carried["accountFingerprint"]})
+        record = replace(record, route_fp=new)
+    plan = SimpleNamespace(model=MODEL, model_role="main", provider="claudexor", model_route=carried,
+                           window_record=record, status="asserted", stale=False, window_witness_bound=True)
+    assert not plan_account(plan, {"connection": "", "source": "test-source", "resolved_model": "exact-model"}, "main")
+
+
 @pytest.mark.parametrize("changed", [
     {"source_id": "other-source"},
     {"credential_profile_id": "account-b"},
@@ -301,37 +356,53 @@ def test_a_receipt_rebind_reads_the_account_that_served_and_settles_on_it(tmp_pa
     assert evidence.window_tokens == (872_000 if record == "fresh" else 1_000_000)
 
 
-def test_the_rebind_after_tool_reconciliation_reuses_the_first_answer(tmp_path, monkeypatch, catalog):
-    """A restore rebinds twice when its tools changed. The first binds the conversation's account (account-a, no record
-    here, so the route's own question is asked, and the engine answers account-b); the second binds that first answer,
-    so it reads account-b's record instead of asking again."""
+@pytest.mark.parametrize("slept", [False, True], ids=["changed tools", "a sleep whose start does not fit this route"])
+def test_a_restore_asks_the_route_once(tmp_path, monkeypatch, catalog, slept):
+    """A restore reconciles its tools before its one rebind, which binds the conversation's account (account-a, no record
+    here, so the route's own question is asked, and the engine answers account-b): changed tools add no second question.
+    Neither does a sleep's answered start that the fit refuses: the new start is fitted to the route that has answered.
+    That start's list went out as its sender put it then (the route's record of its sends, ``sender``)."""
     from types import SimpleNamespace
-    from ouroboros import continuation_tools, loop, owner_wait
+    from ouroboros import continuation_tools, loop, owner_wait, start_lease, transcript_prefix
     from ouroboros.window_learning import RouteSchemas
 
     catalog["value"] = _catalog("account-b", "identity-b")
     conversation = {"source": "test-source", "model": "exact-model", "credentialProfileId": "account-a",
                     "accountFingerprint": "identity-a"}
-    calls = []
+    calls, plans = [], []
 
     def rebind(plan, _tools, _messages, **route):
         calls.append(route["model_route"])
-        assert route["route_is_preference"] is True  # both restore rebinds bind an account a send will prefer
+        plans.append(plan)
+        assert route["route_is_preference"] is True  # a restore binds an account a send will prefer
         evidence = _resolve(monkeypatch, tmp_path, model_route=route["model_route"], preferred=True)[1]
-        return SimpleNamespace(model_route=_binding(evidence) if evidence.account_fingerprint else {}), "max"
+        return (SimpleNamespace(model_route=_binding(evidence) if evidence.account_fingerprint else {}),
+                "low" if plan == "the answered start" else "max")
 
     monkeypatch.setattr(loop, "_rebind_context_fit_plan", rebind)
-    replacement = continuation_tools.RestoredTools(RouteSchemas([{"function": {"name": "new"}}], []))
+    if slept:
+        monkeypatch.setattr(start_lease, "broken_by", lambda *_a, **_kw: "")
+        monkeypatch.setattr(start_lease, "return_changes", lambda *_a: [])
+        monkeypatch.setattr(start_lease, "_as_sent", lambda *_a: "the answered start")
+        monkeypatch.setattr(transcript_prefix, "sender_identity", lambda *_a: "as its sender put it")
+    replacement = continuation_tools.RestoredTools(RouteSchemas([{"function": {"name": "new"}}], []), same=slept)
     monkeypatch.setattr(continuation_tools, "reconcile_restored_tools", lambda *_a, **_kw: replacement)
     monkeypatch.setattr(owner_wait, "get_context_mode", lambda: "max", raising=False)
     monkeypatch.setattr(loop, "get_context_mode", lambda: "max")
     monkeypatch.setattr("ouroboros.loop_model_call.publish_rebound_view", lambda *_a, **_kw: None)
     monkeypatch.setattr(owner_wait, "sanction_rewrite", lambda *_a, **_kw: None)
     ctx = SimpleNamespace(context_fit_plan=None, active_model=MODEL, active_use_local=False, task_metadata={},
-                          model_wait_context=None, active_context_mode="max")
-    owner_wait.rebind_restored_route(SimpleNamespace(_ctx=ctx), {"tool_schemas": []}, _answered(conversation))
-    assert calls[0] == conversation and calls[1]["accountFingerprint"] == "identity-b"
-    assert catalog["calls"] == [("test-source", None, "exact-model")]  # once (Auto, no hidden pin), not twice
+                          model_wait_context=None, active_context_mode="max",
+                          **{transcript_prefix.ROUTE_SENDS_ATTR: {transcript_prefix.route_key(MODEL, False): {
+                              "sender": "as its sender put it"}}})
+    state = {"tool_schemas": [], start_lease.LEASE_KEY: {"memory_facts": {}, "reports": {}}}
+    if slept:  # the capture only lends its core here: the row of the return's changes is stubbed
+        monkeypatch.setattr("ouroboros.context_sections.refresh_runtime_for_resume",
+                            lambda *_a: (SimpleNamespace(core=None), None))
+    owner_wait.rebind_restored_route(SimpleNamespace(_ctx=ctx), state, _answered(conversation))
+    assert catalog["calls"] == [("test-source", None, "exact-model")]  # once (Auto, no hidden pin)
+    answered = {**conversation, "credentialProfileId": "account-b", "accountFingerprint": "identity-b"}
+    assert (calls, plans[0] == "the answered start") == ([conversation, answered] if slept else [conversation], slept)
 
 
 @pytest.mark.parametrize("preference", [True, False])

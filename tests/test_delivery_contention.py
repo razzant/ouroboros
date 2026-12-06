@@ -108,6 +108,32 @@ def test_registry_lock_keeps_sent_debt_and_replay_only_registers_receipt(tmp_pat
     assert td.terminal_answer_receipts(tmp_path, "turn")["state"] == "delivered"
 
 
+def test_remembered_final_attests_only_the_first_send(tmp_path, monkeypatch, sender):
+    seed(tmp_path, monkeypatch)
+    ctx, frames, bus = sender
+    event = {"type": "send_message", "chat_id": 1, "task_id": "remembered",
+             "text": "original final", "delivery_id": td.delivery_id_for("remembered", "original final"),
+             "terminal_origin": "model_final", "task_attempt": 7}
+    assert td.register_pending_delivery(tmp_path, event)
+    with store.name_lock(tmp_path, "terminal_deliveries.json.lock", timeout_sec=0):
+        assert not delivery._handle_send_message(event, ctx)
+    pending, = td.pending_deliveries(tmp_path)
+    assert len(frames) == 1 and not pending.get("emitted")
+
+    # Neither the replay's text nor the pending view agrees with the first send.
+    with monkeypatch.context() as changed:
+        changed.setattr(td, "pending_deliveries", lambda *_a, **_kw: [{**pending, "text": "different bytes"}])
+        assert td.replay_pending_deliveries(tmp_path, event_queue=bus) == []
+    assert len(frames) == 1 and not td.already_delivered(tmp_path, event["delivery_id"])
+
+    # An exact buffered copy is safe to use for text, but its routing and attempt are not evidence.
+    assert delivery._handle_send_message({**event, "chat_id": 0, "task_attempt": 9}, ctx)
+    receipt, = td.terminal_answer_receipts(tmp_path, "remembered")["delivered"]
+    assert (receipt["chat_id"], receipt["task_attempt"]) == (1, 7)
+    assert receipt["text_sha256"] == hashlib.sha256(event["text"].encode()).hexdigest()
+    assert len(frames) == 1 and td.pending_deliveries(tmp_path) == [] and bus.empty()
+
+
 def test_capture_wait_uses_the_slice_and_a_restart_replays_only_its_receipt(tmp_path, monkeypatch, sender):
     from ouroboros import platform_layer
 

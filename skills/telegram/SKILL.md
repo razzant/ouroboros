@@ -1,7 +1,7 @@
 ---
 name: telegram
 description: Owner-only Telegram text bridge and Mini App gateway for the existing Ouroboros interface.
-version: 1.6.2
+version: 1.6.6
 type: extension
 entry: plugin.py
 plugin_api: "2.4"
@@ -48,7 +48,9 @@ companion_processes:
 One owner-only Telegram integration provides both the established bot bridge
 and the optional Mini App. Its card in the setup wizard shows a QR of a one-time link to the bot: while that link
 waits, only its own Start binds the owner chat and the bot answers Connected; where no link was shown, the first
-positive private Telegram chat binds as the sole owner. /panic from that chat stops Ouroboros in every command
+positive private Telegram chat binds as the sole owner. While the setup's record of that link exists but cannot be
+read, nobody binds, not even with a posted code: the bot answers that it waits, a chat already bound stays, and the
+owner chat can still be saved in the skill's settings. /panic from that chat stops Ouroboros in every command
 mode from its first message. Text, photos and files (documents, video, audio and voice notes) can be sent
 to Ouroboros, with or without a caption. The bridge checks the complete download against any size Telegram announced.
 A file over this integration's 10 MiB cap or one that failed to download still delivers its caption and why it is missing, as one
@@ -80,6 +82,16 @@ their previous outcome is unknown. This assumes aligned clocks: a host ahead rej
 until Telegram reaches that second; a host behind can accept retained commands. Dates in the
 boundary second are accepted. Other slash commands keep their command-mode rules even in replies; quote a literal command
 as code or include it inside an explanation to send it as a quiz answer.
+
+The native Consciousness panel opens on published Dashboard status and reads the switch
+preview at the press. Its UI words, fixed state lines and ordinary preview sentences use the
+install language; older previews and composed state details relay as written. Long place names may
+show an ellipsis. The consequences and controls fit together in one text message; if the full
+consequences still do not fit, the bot points to Dashboard › Consciousness without offering confirmation.
+If you tap before Telegram confirms which message holds the buttons, the bot asks you to tap again;
+that early tap makes no change. Read a slow preview in Dashboard › Consciousness. A fresh state read
+confirms the position or leaves it unconfirmed.
+A plain Start from Telegram does not hand over Panic-stopped tasks.
 
 A Project's mirrored messages lead with its name in italics; named work of its own
 in Main leads with that work's name. Direct replies in Main, completion and refusal notices
@@ -291,7 +303,15 @@ The bridge speaks the install's interface language (Settings → Appearance → 
 one writer, and the bridge's own menu, buttons, card hints and notifications are
 English source read through the install's translation memory (a line it lacks is
 generated like a browser miss), so the bot ships no dictionary and follows any
-chosen language. A host notice arrives as the host's one line (`ouroboros/host_notice.py`): its
+chosen language. Status & Metrics and its Refresh count works by state in the window's own
+words; Tasks says each work's state and first reason. A name, a time or a count is put back here
+and never sent for translation. Until every word of a reason is translated, the whole English
+sentence shows, unless Telegram's limit cuts the line before every word still missing: then
+it says the translated start. Someone's own words about a Pause stay in the app. A panel asks the install's
+translator only for the words its sent page lacked; unbought words wait for its next press. An
+open window is not refreshed by the press itself; a later request can reuse the existing
+translation when the language, key and English agree.
+A host notice arrives as the host's one line (`ouroboros/host_notice.py`): its
 phrase and its next step, each translated before they are joined; its raw details stay behind
 Details in the web. A notice's one-line instruction (the Git command that puts kept local
 changes back after an update) comes under the line, after a blank line, as plain text; the

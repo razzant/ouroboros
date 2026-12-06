@@ -62,6 +62,9 @@ def authority_fingerprint_from_task(task: Mapping[str, Any]) -> str:
         text = str(value or "").strip()
         return str(pathlib.Path(text).resolve(strict=False)) if text else ""
 
+    meta = task.get("metadata") if isinstance(task.get("metadata"), dict) else {}
+    executor_ref = (task.get("executor_ref") if isinstance(task.get("executor_ref"), dict) and task.get("executor_ref")
+                    else meta.get("executor_ref") if isinstance(meta.get("executor_ref"), dict) else {})
     return _canonical_hash({
         "task_id": str(task.get("id") or ""),
         "workspace_root": _root(task.get("workspace_root")),
@@ -69,7 +72,7 @@ def authority_fingerprint_from_task(task: Mapping[str, Any]) -> str:
         "drive_root": _root(task.get("drive_root")),
         "task_constraint": constraint,
         "task_contract": contract,
-        "executor_ref": task.get("executor_ref") if isinstance(task.get("executor_ref"), dict) else {},
+        "executor_ref": executor_ref,
     })
 
 

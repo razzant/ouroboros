@@ -1,6 +1,7 @@
 """The existing compact tool pins an observed view and applies after its own pair."""
 
 import copy
+import hashlib
 import json
 import re
 from types import SimpleNamespace
@@ -8,6 +9,7 @@ from types import SimpleNamespace
 import pytest
 
 from ouroboros.tools.compact_context import _compact_context, record_context_view
+from tests._tool_result_delivery_shared import read_menu_json
 from ouroboros.loop_round_limits import _CompactionRoundContext, _run_round_compaction
 
 
@@ -356,6 +358,67 @@ def test_a_request_restored_after_a_pause_without_replace_note_ids_names_no_note
     assert resumed._context_view_receipt["status"] == "applied"
     assert not any(m.get("tool_call_id") == "read" for m in result)
     assert other in result and (note in result) is (saved == "before_replace_note_ids")
+
+
+@pytest.mark.parametrize("case, expected", [
+    ("acknowledged", "applied"), ("missing", "selection_not_exposed"),
+    ("duplicate", "selection_not_exposed"), ("typed-error", "selection_not_exposed"),
+    ("edited-prefix", "binding_mismatch"),
+])
+def test_legacy_keep_choice_survives_a_resealed_prefix(tmp_path, monkeypatch, case, expected):
+    from ouroboros.context_compaction import context_units
+    from ouroboros.context_fit import seal_task_transcript
+    from ouroboros.owner_wait import continuation_state, restore_continuation_state
+    from ouroboros.tool_result_record import TOOL_RESULT_RECORD_KEY, make_tool_result_record
+
+    view = [*_source(), {"role": "assistant", "content": "The checked room has one opening."}]
+    seal_task_transcript(view, min_prefix_tokens=0)
+    ctx = SimpleNamespace(task_id="paused-view", drive_root=tmp_path, budget_drive_root=tmp_path,
+                          active_context_mode="low")
+    _, prose = context_units(view, scope="dialogue")
+    record_context_view(ctx, view, [], physical_capture=None)
+    # Model a receipt with only the prose exposed. Explicit keep can fold it, but a tail fold cannot
+    # fold unexposed tool bodies in part. The old checkpoint's keep list alone is ambiguous here.
+    ctx._last_context_observation["exposed_units"] = [{"unit_id": prose.unit_id, "raw_sha256": prose.raw_sha256}]
+    args = {"working_note": "The opening is already recorded.", "keep_unit_ids": []}
+    queued = _compact_context(ctx, **args)
+    assert queued.startswith("Working view requested.")
+    pending = ctx._pending_compaction
+    assert pending["keep_unit_ids"] == ()
+    del pending["required_exposed_unit_ids"]
+    current = copy.deepcopy(view)
+    current.append({"role": "assistant", "tool_calls": [{"id": "compact", "type": "function",
+        "function": {"name": "compact_context", "arguments": json.dumps(args)}}]})
+    ack = {"role": "tool", "tool_call_id": "compact", "content": queued}
+    if case == "typed-error":
+        ack[TOOL_RESULT_RECORD_KEY] = make_tool_result_record(
+            {"invocation_id": "failed-compact", "tool_call_id": "compact"}, queued,
+            facts={"status": "error", "is_error": True})
+    if case != "missing":
+        current.append(ack)
+    if case == "duplicate":
+        current.append(copy.deepcopy(ack))
+    if case == "edited-prefix":
+        current[3]["content"] += " Replaced evidence."
+    seal_task_transcript(current, min_prefix_tokens=0)
+    assert "cache_control" in view[3]
+    if case != "missing":
+        assert "cache_control" not in current[3] and "cache_control" in current[-1]
+
+    state = json.loads(json.dumps(continuation_state(ctx, current, {}, {}, 1, [], set())))
+    resumed = SimpleNamespace(task_id=ctx.task_id, drive_root=tmp_path, budget_drive_root=tmp_path,
+                              active_context_mode="low")
+    restored = []
+    restore_continuation_state(SimpleNamespace(_ctx=resumed), state, restored, {}, {}, set())
+    assert restored == current
+    result = _run_round_compaction(restored, _context(tmp_path, resumed, [], monkeypatch))
+    receipt = resumed._context_view_receipt
+    assert receipt["status"] == expected
+    if case == "acknowledged":
+        assert list(receipt["selected_unit_ids"]) == [prose.unit_id]
+        assert view[4] not in result and current[3] in result
+    else:
+        assert view[4] in result and not receipt["selected_unit_ids"]
 
 
 @pytest.mark.parametrize("saved", ["with_its_write_time", "before_notes_carried_one"])
@@ -1134,3 +1197,586 @@ def test_an_inspection_page_stays_within_its_result_limit_or_says_what_it_could_
     assert len(text) <= 6000 or first.get("limitation")
     following = json.loads(_compact_context(ctx, inspect=True, offset=first["next_offset"]))
     assert following["view_revision"] == first["view_revision"] and following["units"]
+
+
+def _review_row(text, family="plan"):
+    import hashlib
+    return {"role": "user", "content": text, "_review_context_index": {
+        "family": family, "sha256": "a" * 64, "repo_root": "/fictional/repo",
+        "visible_sha256": hashlib.sha256(text.encode("utf-8")).hexdigest()}}
+
+
+def _origin_schemas():
+    return [{"type": "function", "function": {"name": "read_file", "description": "Reads one file.",
+            "parameters": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}}}]
+
+
+def test_inspect_origin_totals_name_review_decisions_assignment_and_schemas(tmp_path):
+    from ouroboros.context_measurement import estimate_context_prompt_tokens, tool_schema_tokens
+    ctx = SimpleNamespace(active_context_mode="low", accumulated_usage={})
+    messages = [{"role": "system", "content": [{"type": "text", "text": "## My story\nidentity"}]},
+                {"role": "user", "content": "Owner assignment"},
+                _review_row("Current review decisions " * 50),
+                {"role": "assistant", "tool_calls": [{"id": "read", "function": {"name": "read_file", "arguments": "{}"}}]},
+                {"role": "tool", "tool_call_id": "read", "content": "evidence " * 100}]
+    schemas = _origin_schemas()
+    record_context_view(ctx, messages, schemas)
+    seen = json.loads(_compact_context(ctx, inspect=True))
+    kinds = {kind: (tokens, rows) for kind, tokens, rows in seen["origin_totals"]["kinds"]}
+    assert kinds["review decisions"][1] == 1  # #4470: the resident decision rows, invisible to the unit page
+    assert 0 < kinds["review decisions"][0] < estimate_context_prompt_tokens([messages[2]])
+    assert kinds["assignment"][1] == 1 and 0 < kinds["assignment"][0] < estimate_context_prompt_tokens([messages[1]])
+    assert kinds["tool schemas"][0] == tool_schema_tokens(schemas)
+    assert seen["origin_totals"]["total"] == sum(tokens for tokens, _rows in kinds.values()) == (
+        estimate_context_prompt_tokens(messages, schemas))
+    assert "review decisions" not in seen["inventory"]["by_kind"]  # the unit page keeps its own vocabulary and prices
+    assert "system block (origin unrecorded)" in kinds  # this fixture has no witness
+
+
+def test_inspect_later_pages_read_the_pinned_capture_not_the_histories(tmp_path, monkeypatch):
+    import ouroboros.review_history_view as history
+    from ouroboros.review_history_view import _sha, body_binding, resolve_observed_review_notes
+    ctx = SimpleNamespace(active_context_mode="low", accumulated_usage={}, task_id="view-task",
+                          drive_root=tmp_path, budget_drive_root=tmp_path, repo_dir=None)
+    messages = [{"role": "system", "content": "core"}, {"role": "user", "content": "Owner assignment"},
+                {"role": "assistant", "tool_calls": [{"id": "read", "function": {"name": "read_file", "arguments": "{}"}}]},
+                {"role": "tool", "tool_call_id": "read", "content": "evidence " * 100},
+                {"role": "assistant", "content": "My own reply."}]
+    calls = {"notes": 0, "transfers": 0}
+    monkeypatch.setattr(history, "review_note_options",
+                        lambda _ctx: (calls.update(notes=calls["notes"] + 1)
+                                      or {"preserved_fields": [], "entries": [], "rule": "fictional"}))
+    monkeypatch.setattr(history, "attachment_transfer_options",
+                        lambda _ctx: (calls.update(transfers=calls["transfers"] + 1)
+                                      or {"operative_spec_sha256": "0" * 64, "decision_ids": ["d1"],
+                                          "sources": [], "rule": "fictional"}))
+    record_context_view(ctx, messages, [])
+    first = json.loads(_compact_context(ctx, inspect=True))
+    assert calls == {"notes": 1, "transfers": 1}
+    assert first["review_decisions"]["rule"] == "fictional"  # the old page-one displays stay
+    assert first["review_attachment_transfer"]["decision_ids"] == ["d1"]
+    second = json.loads(_compact_context(ctx, inspect=True, offset=1))
+    assert calls == {"notes": 1, "transfers": 1}  # a later page re-reads no review history
+    assert "origin_totals" not in second and "review_decisions" not in second
+    assert second["offset"] == 1 and second["units"] and "view_revision" in second
+    observed = ctx._last_context_observation
+    binding = body_binding({"kind": "legacy_wave", "root": "r", "path": "p", "size": 1, "sha256": "0" * 64},
+                           "decision:plan_finding", {"id": "d1"})
+    observed["review_decisions"] = {"preserved_fields": [], "entries": [{"bound_decision": binding,
+        "decision_ref": "decision:" + _sha(binding), "groupable": False, "reason": "not_selected"}], "rule": "pinned"}
+    again = json.loads(_compact_context(ctx, inspect=True))
+    assert calls["notes"] == 1  # page one shows the observation's pinned capture, not a fresh menu
+    assert again["review_decisions"]["entries"][0]["bound_decision"] == binding
+    resolved = resolve_observed_review_notes(
+        [{"bound_decision": "decision:" + _sha(binding), "remark": "m", "reason": "r"}], observed)
+    assert resolved[0]["bound_decision"] == binding  # every selector stays addressable from the capture
+
+
+@pytest.mark.parametrize("split_engine", [False, True])
+@pytest.mark.parametrize("declared", [False, True], ids=["room", "declared"])
+def test_inspect_system_origins_follow_build_not_room_text(tmp_path, split_engine, declared):
+    from ouroboros.context_fit import ContextCore, ContextFitProjection, _governance_blocks
+    from ouroboros.llm_messages import HOST_CONTEXT_NOTICE_BEFORE_TASK, project_declared_system_prefix, project_wire_messages
+    from ouroboros.section_floor import HostSection, capture_system_projection, projection_fields
+
+    quote = "An earlier message contains this quotation:\n## My story\nA remark from the room."
+    room = "" if declared else quote
+    story = "" if declared else "## My story\nGenuine story"
+    core = ContextCore(base_prompt="Guide", bible_md="Constitution", body_map="Map",
+                       development_md="Development handbook", development_required=True, delegated_focus=declared,
+                       semi_stable_text="Shared rules" if declared else "Identity",
+                       semi_stable_sections=() if declared else (HostSection("identity", "Identity"),),
+                       dynamic_text="Declared input receipt\nRuntime" if declared else "Runtime",
+                       user_content_json=json.dumps("Go"))
+    blocks, facts = capture_system_projection(core, _governance_blocks(None, core, mode="low"),
+        story, room, "low", {}, (), True, shown=None, facts={})
+    assert blocks[-1]["text"] == (core.dynamic_text if declared else room + "\n\nRuntime")
+    projection = ContextFitProjection("low", json.dumps(blocks), 0, 0, 1.0, **projection_fields(blocks, facts))
+    rows = [projection.system_message(), {"role": "user", "content": "Go"}, {"role": "assistant", "content": quote}]
+    route = {}
+    prepared = project_wire_messages(project_declared_system_prefix(route, rows) if split_engine else rows)
+    assert "producer_kind" not in json.dumps(prepared)
+    if split_engine:  # Claudexor's own request shaper moves the changing block to a separate notice
+        assert route["wire_layout"] == {"system_prefix_split": True, "moved_blocks": 1}
+        assert [row["role"] for row in prepared] == ["system", "system", "system", "user", "user", "assistant"]
+        notice = str(prepared[3]["content"])
+        assert HOST_CONTEXT_NOTICE_BEFORE_TASK in notice and (quote in notice) is (not declared)
+        assert core.dynamic_text in notice
+    else:
+        assert [block["text"] for block in prepared[0]["content"]] == [block["text"] for block in blocks]
+    ctx = SimpleNamespace(active_context_mode="low", context_fit_plan=SimpleNamespace(projection=lambda _: projection))
+    record_context_view(ctx, rows, [])  # just as Main, record canonical rows, not the provider's split copy
+    ctx.context_fit_plan = None  # no read of a later plan can give a pinned observation its origins
+    page = json.loads(_compact_context(ctx, inspect=True))
+    totals = page["origin_totals"]
+    kinds = {kind: (tokens, count) for kind, tokens, count in totals["kinds"]}
+    from ouroboros.context_measurement import estimate_context_prompt_tokens
+
+    expected = ("core and body map", "development book", "shared context" if declared else "my story and identity",
+                "changing system context")
+    visible = project_wire_messages(rows)  # inspect observed the canonical request, not the split copy
+    assert len(visible[0]["content"]) == len(expected)
+    for kind, block in zip(expected, visible[0]["content"]):
+        chars = len(json.dumps(block, ensure_ascii=False, separators=(",", ":")))
+        tokens, count = kinds[kind]
+        assert count == 1 and chars // 4 <= tokens <= (chars + 3) // 4  # rounding a share of one envelope
+    assert totals["total"] == estimate_context_prompt_tokens(rows, []) == sum(tokens for tokens, _ in kinds.values())
+    frame, owners = kinds["request framing and unattributed projection"]
+    assert frame > 0 and owners == 0 and "system block (origin unrecorded)" not in kinds
+    reply = next(unit for unit in page["units"] if unit["kind"] == "assistant")
+    assert reply["tokens"] == estimate_context_prompt_tokens([rows[-1]]) > kinds["my replies"][0]
+
+
+def test_origin_totals_count_each_system_row_once_whatever_its_blocks(tmp_path):
+    """The walk the facts row and page one's origin totals share counts transcript rows, not blocks:
+    a system row split over several blocks is one row of each kind its blocks name, and the tool
+    schemas are one part with no rows (#4470)."""
+    from ouroboros.context_measurement import tool_schema_tokens
+
+    ctx = SimpleNamespace(active_context_mode="low", accumulated_usage={})
+    messages = [{"role": "system", "content": [{"type": "text", "text": "## My story\none"},
+                                                {"type": "text", "text": "## This room\ntwo"}]},
+                {"role": "user", "content": "Owner assignment"},
+                {"role": "system", "content": [{"type": "text", "text": "plain one"},
+                                                {"type": "text", "text": "plain two"}]},
+                {"role": "assistant", "content": "My own reply."}]
+    schemas = _origin_schemas()
+    record_context_view(ctx, messages, schemas)
+    seen = json.loads(_compact_context(ctx, inspect=True))
+    kinds = {kind: (tokens, rows) for kind, tokens, rows in seen["origin_totals"]["kinds"]}
+    assert kinds["system block (origin unrecorded)"][1] == 2  # two rows over four blocks, not a title parser
+    assert "my story and identity" not in kinds and "core and body map" not in kinds
+    assert kinds["tool schemas"] == (tool_schema_tokens(schemas), 0)  # one part, no rows
+    assert seen["origin_totals"]["total"] == sum(tokens for tokens, _rows in kinds.values())
+
+
+def test_page_two_of_a_new_observation_builds_no_menu_and_counts_no_totals(tmp_path, monkeypatch):
+    """The menu and the totals are page one's price: call one inspects at offset 0, the next round's
+    send (a fresh record_context_view) is paged at offset>0 with zero builder calls (#4470)."""
+    import ouroboros.tools.compact_context as cc
+    import ouroboros.review_history_view as history
+
+    calls = {"notes": 0, "transfers": 0, "totals": 0}
+    monkeypatch.setattr(history, "review_note_options",
+                        lambda _ctx: calls.update(notes=calls["notes"] + 1)
+                                      or {"entries": [], "rule": "fictional"})
+    monkeypatch.setattr(history, "attachment_transfer_options",
+                        lambda _ctx: calls.update(transfers=calls["transfers"] + 1)
+                                      or {"decision_ids": [], "rule": "fictional"})
+    real_totals = cc._origin_totals
+    monkeypatch.setattr(cc, "_origin_totals",
+                        lambda observed, units: calls.update(totals=calls["totals"] + 1) or real_totals(observed, units))
+    ctx = SimpleNamespace(active_context_mode="low", accumulated_usage={}, task_id="view-task",
+                          drive_root=tmp_path, budget_drive_root=tmp_path, repo_dir=None)
+    messages = [{"role": "system", "content": "core"}, {"role": "user", "content": "Owner assignment"},
+                {"role": "assistant", "content": "My own reply."}]
+    record_context_view(ctx, messages, [])
+    first = json.loads(_compact_context(ctx, inspect=True))
+    assert calls == {"notes": 1, "transfers": 1, "totals": 1}
+    assert "origin_totals" in first and "review_decisions" in first
+    record_context_view(ctx, [*messages, {"role": "user", "content": "The owner wrote again"}], [])
+    second = json.loads(_compact_context(ctx, inspect=True, offset=1))
+    assert calls == {"notes": 1, "transfers": 1, "totals": 1}  # the new observation's later page builds nothing
+    assert second["view_revision"] != first["view_revision"]
+    assert "origin_totals" not in second and "review_decisions" not in second and second["units"]
+
+
+def test_big_review_menu_is_bounded_and_every_entry_stays_addressable(tmp_path, monkeypatch):
+    """A consumer only needs page one's reader, including for decisions absent from its preview."""
+    import ouroboros.review_history_view as history
+    from ouroboros.review_history_view import _sha, resolve_observed_review_notes
+    from ouroboros.tools.tool_context import ToolContext
+
+    def entry(n):
+        binding = {"kind": "review_history_body", "root": "/fictional/repo", "path": f"r{n}.json",
+                   "field": "findings", "content_sha256": f"{n:064d}"[:64],
+                   "source_ref": {"path": f"r{n}.json", "size": 10, "sha256": "a" * 64}}
+        return {"bound_decision": binding, "decision_ref": "decision:" + _sha(binding),
+                "decision_kind": "change_finding" if n % 2 else "plan_objection",
+                "groupable": False, "representation": "full",
+                "history_role": "current" if n % 3 == 0 else ("historical" if n % 3 == 1 else "open"),
+                "status": {"verdict": "x"}, "note": {"text": f"Проверка №{n} 🗂️\x85a\u2028b\u2029c"},
+                "reason": "not_selected" if n % 2 else "selected",
+                "source": {"path": f"r{n}.json", "sha256": "a" * 64}}
+
+    entries = [entry(n) for n in range(122)]
+    fields = [f"history.{n}." + "a" * 2048 for n in range(8)]
+    decisions = {"preserved_fields": fields, "entries": entries, "rule": "fictional"}
+    monkeypatch.setattr(history, "review_note_options", lambda _ctx: decisions)
+    monkeypatch.setattr(history, "attachment_transfer_options", lambda _ctx: {})
+    ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, budget_drive_root=str(tmp_path),
+                      task_id="view-task", active_context_mode="low")
+    messages = [{"role": "system", "content": "core"}, {"role": "user", "content": "Owner assignment"},
+                {"role": "assistant", "content": "My own reply."}]
+    record_context_view(ctx, messages, [])
+    first = json.loads(_compact_context(ctx, inspect=True))
+    menu = first["review_decisions"]
+    assert menu["counts"]["total"] == 122
+    assert menu["counts"]["by_decision_kind"] == {"change_finding": 61, "plan_objection": 61}
+    assert menu["counts"]["by_reason"] == {"not_selected": 61, "selected": 61}
+    assert menu["counts"]["by_history_role"] == {"current": 41, "historical": 41, "open": 40}
+    assert "preserved_fields" not in menu and "preserved field names are listed in the source (8 in total)" in menu["rule"]
+    assert 0 < len(menu["entries"]) < 101
+    assert menu["remaining_entries"] == 122 - len(menu["entries"])
+    assert all("bound_decision" not in e and "status" not in e and e["decision_ref"] for e in menu["entries"])
+    assert menu["source_status"] == "retained" and menu["source"]["read"]["tool"] == "read_file"
+    assert "page" not in menu
+    captured = read_menu_json(ctx, menu["source"], multipage=True)
+    assert captured == decisions
+    found = captured["entries"]
+    assert getattr(ctx, "_pending_compaction", None) is None
+    resolved = resolve_observed_review_notes(
+        [{"bound_decision": found[-1]["decision_ref"], "remark": "m", "reason": "r"}],
+        ctx._last_context_observation)
+    assert resolved[0]["bound_decision"] == entries[-1]["bound_decision"]  # the full last element, by its old selector
+
+    small_options = {"entries": [entry(0)], "rule": "fictional", "preserved_fields": ["rule"]}
+    monkeypatch.setattr(history, "review_note_options", lambda _ctx: small_options)
+    ctx2 = SimpleNamespace(active_context_mode="low", accumulated_usage={}, task_id="view-task",
+                           drive_root=tmp_path, budget_drive_root=tmp_path, repo_dir=None)
+    record_context_view(ctx2, messages, [])
+    small = json.loads(_compact_context(ctx2, inspect=True))["review_decisions"]
+    assert small == small_options
+
+
+@pytest.mark.parametrize("source_status", ["reader_unavailable", "unavailable", "retained"])
+def test_large_review_menu_selects_a_middle_decision_from_the_delivered_rows(tmp_path, monkeypatch, source_status):
+    from ouroboros import artifacts, review_history_view, review_ledger
+    from ouroboros.context_measurement import estimate_context_prompt_tokens
+    from ouroboros.loop_tool_execution import process_tool_results
+    from ouroboros.tool_capabilities import tool_result_limit
+    from ouroboros.tools.tool_context import ToolContext
+    from tests._tool_result_delivery_shared import measured_fit
+    from ouroboros.context import _task_authority_projection
+    from ouroboros.loop_round_limits import _run_authored_context_view
+
+    ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path / "data", task_id="view-task", active_context_mode="low")
+    if source_status == "reader_unavailable":
+        ctx.task_contract = {"disabled_tools": ["read_file"]}
+    contract = copy.deepcopy(ctx.task_contract)
+    store = artifacts.store_actor_source_bytes
+    menu_writes = []
+
+    def write(*args, **kwargs):
+        if kwargs.get("source_id") == "review-menu":
+            menu_writes.append(kwargs["source_id"])
+            if source_status == "unavailable":
+                raise OSError("synthetic menu write failure")
+        return store(*args, **kwargs)
+
+    monkeypatch.setattr(artifacts, "store_actor_source_bytes", write)
+    finding = {"item": "export", "verdict": "FAIL", "severity": "critical", "reason": "The export loses its return code."}
+    passed = {"change": {"status": "responded", "verdict": "PASS", "coverage": "n/a"},
+              "coupling": {"status": "responded", "verdict": "PASS", "coverage": "complete"}}
+    middle = {"change": {"status": "responded", "verdict": "FAIL", "findings": [finding], "critical": 1},
+              "coupling": {"status": "unanswered", "error": "Export dependencies are unverified.",
+                           "test_evidence": "The export log is incomplete."}}
+    seats, plans = [], []
+    brief = "Review the export and its dependencies."
+    brief_sha = hashlib.sha256(brief.encode()).hexdigest()
+    for i in range(61):
+        slot = f"seat-{i:02d}"
+        answers = middle if i == 30 else passed
+        plans.append({"slot_id": slot, "model": "fixture", "route": "api_chat", "retrieves": True,
+                      "parts": ["change", "coupling"], "brief_sha": brief_sha})
+        seats.append({"slot_id": slot, "model_id": "fixture", "status": "responded",
+                      "parts": ["change", "coupling"], "answers": answers, "raw_text": json.dumps(answers)})
+    facts = {"task_id": ctx.task_id, "root_task_id": ctx.task_id, "repo_dir": str(ctx.repo_dir),
+             "binding": {"tree_sha": "a" * 40, "parents": ["b" * 40], "diff_sha256": "c" * 64},
+             "review_wave_id": "wave-1", "enforcement": "advisory", "triad_raw": seats,
+             "structured": {"rows": plans, "brief_texts": {brief_sha: brief}}}
+    record = review_ledger.build_commit_gate_record(facts, drive_root=ctx.drive_root)
+    canonical = review_ledger.write_record(ctx.drive_root, record)
+    runtime = _task_authority_projection(ctx, {"id": ctx.task_id})
+    prefix, tail = review_history_view.capture_review_history_messages(
+        runtime, task_id=ctx.task_id, drive_root=ctx.drive_root)
+    messages = [{"role": "system", "content": json.dumps(prefix)},
+                {"role": "user", "content": "Review the export."}, *tail]
+    inspect = {"inspect": True, "offset": 0}
+    baseline = estimate_context_prompt_tokens([*messages, _own_call("inspect", inspect)], [])
+    fit = measured_fit(window=baseline + 8_000, target=baseline + 1_200, reserve=512)
+    frame = _context(ctx.drive_root, ctx, [], monkeypatch, fit=fit)
+
+    def submit(call_id, args):
+        assert ctx.active_context_mode == "low" and ctx.task_contract == contract
+        ctx.messages = messages
+        record_context_view(ctx, messages, [])
+        result = _compact_context(ctx, **args)
+        messages.append(_own_call(call_id, args))
+        execution = {"fn_name": "compact_context", "tool_call_id": call_id, "is_error": False, "result": result,
+                     "tool_args": args, "args_for_log": args, "trace_ref": {}}
+        trace = {"tool_calls": []}
+        process_tool_results([execution], messages, trace, lambda _: None, frame.tools,
+                             fit_candidate=fit, tool_schemas=[])
+        return result, trace
+
+    result, trace = submit("inspect", inspect)
+    assert len(result) <= tool_result_limit("compact_context")
+    assert estimate_context_prompt_tokens(messages, []) + 512 <= baseline + 8_000
+    assert not trace["tool_calls"][-1].get("result_partial")
+    delivered = next(m["content"] for m in messages if m.get("tool_call_id") == "inspect")
+    assert delivered == result
+    menu = json.loads(delivered)["review_decisions"]
+    assert menu["source_status"] == source_status and "page" not in menu
+    assert menu_writes == ([] if source_status == "reader_unavailable" else ["review-menu"])
+    assert 0 < len(menu["entries"]) < menu["counts"]["total"] == 122
+    assert menu["remaining_entries"] == 122 - len(menu["entries"])
+    assert "preserved_fields" not in menu and "preserved field" in menu["rule"]
+    if source_status == "retained":
+        exact = read_menu_json(ctx, menu["source"], multipage=True)
+        assert exact == review_history_view.review_note_options(ctx)
+        assert any(field["path"][-1] == "test_evidence" for field in exact["preserved_fields"])
+        assert review_ledger.load_record(ctx.drive_root, record.record_id) == canonical
+        return
+    assert "source" not in menu and "[Current review decisions]" in menu["rule"]
+    assert "preserved field names are omitted here" in menu["rule"]
+
+    def visible_indexes(transcript):
+        return [json.loads(row["content"].split("\n", 1)[1])["current"] for row in transcript
+                if review_history_view.REVIEW_CONTEXT_INDEX_KEY in row]
+
+    (current,) = [part for part in visible_indexes(messages) if part.get("review_record")]
+    rows = current["decision_rows"]
+    (failed,) = [row for row in rows if row["status"]["recorded_verdict"] == "FAIL"]
+    (unanswered,) = [row for row in rows if row["status"]["response_status"] == "unanswered"]
+    assert len(rows) // 3 < rows.index(failed) < 2 * len(rows) // 3
+    ref = failed["decision_ref"]
+    assert ref not in {entry["decision_ref"] for entry in menu["entries"]}
+    remark, reason = "Fix the export.", "Preserve the return code."
+    assert ref != unanswered["decision_ref"]
+    annotation = {
+        "working_note": "I will fix the export and check its dependencies.", "keep_unit_ids": [],
+        "review_notes": [
+            {"bound_decision": ref, "remark": remark, "reason": reason},
+            {"bound_decisions": [ref, unanswered["decision_ref"]], "remark": "Group exports.", "reason": "Related checks."},
+        ],
+    }
+    response, _ = submit("annotate", annotation)
+    assert "requested" in response, response
+    after = _run_authored_context_view(messages, frame, ctx._pending_compaction, None)
+    assert ctx.active_context_mode == "low" and ctx.task_contract == contract
+    receipt = ctx._context_view_receipt
+    assert receipt["status"] == "applied", receipt
+    (note,) = receipt["review_notes"]["applied"]
+    assert any(gap["reason"] == "current_or_unresolved_decision_stays_explicit"
+               for gap in receipt["review_notes"]["unshortened"])
+    latest = next(part for part in reversed(visible_indexes(after))
+                  if part.get("review_record") == current["review_record"])
+    assert latest["review_record"]["aggregate"] == canonical["verdict"]["aggregate"] == "FAIL"
+    by_ref = {row["decision_ref"]: row for row in latest["decision_rows"]}
+    shown = by_ref[ref]
+    assert (shown["remark"], shown["reason"]) == (remark, reason)
+    assert shown["authored_view"]["authorship"] == "actor"
+    assert shown["authored_view"]["bound_decision"] == note["bound_decision"]
+    assert shown["status"] == failed["status"] and shown["history_role"] == failed["history_role"] == "current"
+    still_open = by_ref[unanswered["decision_ref"]]
+    assert still_open["history_role"] == "open" and "authored_view" not in still_open
+    assert still_open["status"] == unanswered["status"] and still_open["reason"] == unanswered["reason"]
+    assert review_ledger.load_record(ctx.drive_root, latest["review_record"]["review_record_id"]) == canonical
+
+
+@pytest.mark.parametrize("case", ["bound_usage", "physical", "different_route", "unknown_effort", "unbound",
+                                 "unknown_openai_api", "unknown_compatible_layout"])
+def test_origin_totals_basis_names_raw_estimate_or_measured_density(tmp_path, monkeypatch, case):
+    """The actual ToolContext's usable attempt supplies a witness, or the estimator names the gap."""
+    from ouroboros.physical_attempt_context import PhysicalAttemptContext
+    from ouroboros.tools.tool_context import ToolContext
+    from ouroboros.usage_accounting import PhysicalAttemptCapture
+
+    messages = [{"role": "system", "content": "core"}, {"role": "user", "content": "Owner assignment"},
+                {"role": "assistant", "content": "My own reply."}]
+    ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, active_context_mode="low")
+    ctx._accumulated_usage = {
+        "_last_llm_call_meta": {"round_id": "r7", "usable_solve_response": True},
+        "_context_route_fp": "other-route" if case in {"physical", "different_route"} else "current-route",
+        "_context_measurement_basis": "fresh_route_usage", "_context_measurement_density": 1.4,
+    }
+    physical = PhysicalAttemptContext(
+        profile="owner_low", rendered_mode="low", measurement_basis="fresh_route_usage", route_fp="current-route",
+        round_id="r7", target_total_tokens=100000, capacity_total_tokens=120000, context_target_miss=False,
+        automatic_pass_used=False, measurement_density=1.2 if case == "physical" else None,
+    )
+    provider = {"unknown_openai_api": "openai", "unknown_compatible_layout": "openai-compatible"}.get(case, "anthropic")
+    capture = PhysicalAttemptCapture(
+        attempt_id="a7", model="fictional", provider=provider, state="settled",
+        candidate_measurement_kind="opaque", physical_context=physical,
+        effort=None if case == "unknown_effort" else {"requested": "high"},
+    )
+    record_context_view(ctx, messages, _origin_schemas(), physical_capture=None if case == "unbound" else capture)
+    ctx._accumulated_usage["_context_measurement_density"] = 9.9  # later read cannot relabel a pinned observation
+    from math import ceil
+    from ouroboros import context_compaction
+
+    unit_walks, original = [], context_compaction.context_units
+
+    def measure(*args, **kwargs):
+        unit_walks.append(kwargs.get("measurement_density", 1.0))
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(context_compaction, "context_units", measure)
+    page = json.loads(_compact_context(ctx, inspect=True))
+    totals = page["origin_totals"]
+    expected_density = {"bound_usage": 1.4, "physical": 1.2}.get(case)
+    assert totals["estimator"]["density"] == expected_density
+    assert unit_walks == [1.0]  # one raw unit walk powers both views
+    reply_tokens = next(tokens for kind, tokens, _ in totals["kinds"] if kind == "my replies")
+    raw_tokens = next(unit["tokens"] for unit in page["units"] if unit["kind"] == "assistant")
+    from ouroboros.context_measurement import estimate_context_prompt_tokens
+
+    assert raw_tokens == estimate_context_prompt_tokens([messages[-1]])  # independent unit/reclaim cost
+    assert 0 < reply_tokens < ceil(raw_tokens * (expected_density or 1.0))
+    assert totals["total"] == ceil(estimate_context_prompt_tokens(messages, _origin_schemas()) * (expected_density or 1.0))
+    if expected_density:
+        assert f"calibrated estimate (fresh_route_usage, density {expected_density})" in totals["basis"]
+    else:
+        assert "raw estimate, no bound calibration" in totals["basis"]
+    if case in {"unbound", "unknown_effort", "unknown_openai_api"}:
+        assert "generic schema estimate" in totals["basis"]
+    elif case == "unknown_compatible_layout":
+        assert "endpoint system layout unknown; generic message shape" in totals["basis"]
+    else:
+        assert "schema estimate uses provider anthropic, requested effort high" in totals["basis"]
+
+
+@pytest.mark.parametrize("surface", ["chat.completions", "responses", None], ids=["chat", "responses", "legacy"])
+def test_origin_totals_keep_the_attempt_api_surface_after_plan_change(tmp_path, surface):
+    from contextvars import Context
+    from dataclasses import replace
+    from tests._context_fit_fixtures import _plan
+
+    from ouroboros import usage_accounting as ua
+    from ouroboros.artifacts import read_actor_source_bytes
+    from ouroboros.context_measurement import estimate_context_prompt_tokens, tool_schema_tokens
+    from ouroboros.llm_attempt import _attempt_request
+    from ouroboros.openai_chat_custom import project_function_tools_to_openai_custom
+    from ouroboros.openai_responses import responses_payload
+    from ouroboros.owner_wait import continuation_state, restore_continuation_state, store_continuation_source
+    from ouroboros.physical_attempt_context import PhysicalAttemptContext
+
+    messages = [{"role": "user", "content": "Read the sample."}]
+    schemas = _origin_schemas()
+    chat, responses, effort = "chat.completions", "responses", "high"
+    prices = {api: tool_schema_tokens(schemas, provider="openai", reasoning_effort=effort, api_surface=api)
+              for api in (chat, responses)}
+    generic = tool_schema_tokens(schemas)
+    assert prices[chat] > prices[responses] == generic  # Chat's custom declaration includes the grammar.
+    target = {"provider": "openai", "base_url": "https://api.openai.com/v1", "api_surface": surface or chat,
+              "resolved_model": "fixture-model", "requested_reasoning_effort": effort}
+    if surface is not None:
+        target["api_key"] = "synthetic-key-only"  # selects the receipt binding; no SDK/client/send is used
+    if surface == responses:
+        payload = responses_payload(target, messages, effort=effort, max_tokens=256, tool_choice="auto",
+                                    temperature=None, tools=schemas, response_format=None, cache_identity="", stream=False)
+    else:
+        payload = {"model": target["resolved_model"], "messages": messages, "reasoning_effort": effort,
+                   "tools": project_function_tools_to_openai_custom(schemas).wire_tools()}
+    physical = PhysicalAttemptContext(
+        profile="owner_low", rendered_mode="low", measurement_basis="cold_estimate", route_fp="fixture-route",
+        round_id="fixture-round", target_total_tokens=100000, capacity_total_tokens=120000,
+        context_target_miss=False, automatic_pass_used=False,
+    )
+    with ua.bind_physical_attempt_context(physical):
+        request = _attempt_request(target, payload, source="test")
+    reservation = ua.AttemptReservation("fixture-attempt", tmp_path, request.model, request.provider, None)
+    capture = Context().run(ua._record_attempt_capture, reservation, request, "settled")
+    assert capture.api_surface == (surface or "")
+
+    ctx = SimpleNamespace(task_id="schema-view", drive_root=tmp_path, budget_drive_root=tmp_path, repo_dir=None,
+                          active_context_mode="low",
+                          context_fit_plan=SimpleNamespace(provider="anthropic", route_api_surface="messages"))
+    record_context_view(ctx, messages, schemas, physical_capture=capture)
+    state = continuation_state(ctx, messages, {}, {}, 1, schemas, set())
+    if surface is None:
+        state["context_observations"]["_last_context_observation"]["origin_estimator"].pop("api_surface", None)
+    ref = store_continuation_source(ctx, state, "schema-surface")
+    saved = json.loads(read_actor_source_bytes(tmp_path, ctx.task_id, ref))
+    resumed = SimpleNamespace(task_id=ctx.task_id, drive_root=tmp_path, budget_drive_root=tmp_path, repo_dir=None)
+    restore_continuation_state(SimpleNamespace(_ctx=resumed), saved, [], {}, {}, set())
+    resumed.active_context_mode, resumed.active_effort = "low", effort
+    resumed.context_fit_plan = replace(_plan(), route_fp="replacement-route", route_api_surface=responses if surface == chat else chat)
+    page = json.loads(_compact_context(resumed, inspect=True))
+    assert page["fit_measurement"]["route_fp"] == "replacement-route"
+    totals = page["origin_totals"]
+    assert totals["estimator"]["provider"] == "openai"
+    assert totals["estimator"]["requested_effort"] == effort
+    assert totals["estimator"]["api_surface"] == surface
+    assert next(tokens for kind, tokens, _ in totals["kinds"] if kind == "tool schemas") == prices.get(surface, generic)
+    assert totals["total"] == estimate_context_prompt_tokens(
+        messages, schemas, provider="openai" if surface else "", reasoning_effort=effort, api_surface=surface or "")
+    if surface is None:
+        assert "generic schema estimate" in totals["basis"] and "API surface unknown" in totals["basis"]
+    else:
+        assert f"API {surface}" in totals["basis"] and "generic schema estimate" not in totals["basis"]
+
+
+def test_inspect_origin_totals_without_review_data_or_task(tmp_path):
+    ctx = SimpleNamespace(active_context_mode="low", accumulated_usage={})
+    messages = [{"role": "system", "content": "core"}, {"role": "user", "content": "Owner assignment"},
+                {"role": "assistant", "content": "My own reply."}]
+    record_context_view(ctx, messages, [])
+    seen = json.loads(_compact_context(ctx, inspect=True))
+    kinds = {kind for kind, _tokens, _rows in seen["origin_totals"]["kinds"]}
+    assert "review decisions" not in kinds and "assignment" in kinds and "tool schemas" in kinds
+    assert "my replies" in kinds and "system block (origin unrecorded)" in kinds
+    assert "review_decisions" not in seen and "review_attachment_transfer" not in seen
+    assert seen["origin_totals"]["total"] > 0
+
+
+@pytest.mark.parametrize("density", [None, 1.37], ids=["raw", "calibrated"])
+def test_origin_totals_conserve_one_request_with_small_rows_and_system_blocks(tmp_path, density):
+    from math import ceil
+
+    from ouroboros.context_measurement import estimate_context_prompt_tokens
+
+    ctx = SimpleNamespace(active_context_mode="low", accumulated_usage={})
+    messages = [
+        {"role": "system", "content": [{"type": "text", "text": 'я\n"core"'}, {"type": "text", "text": "map\\path"}]},
+        {"role": "user", "content": "Assignment"},
+        *({"role": "assistant", "content": "x"} for _ in range(101)),
+    ]
+    schemas = _origin_schemas()
+    record_context_view(ctx, messages, schemas)
+    ctx._last_context_observation["origin_estimator"] = {
+        "provider": "anthropic", "requested_effort": "high", "density": density,
+        "calibration_basis": "fresh_route_usage" if density else None,
+    }
+    # A retained page predating the fix must discard its inconsistent totals, without rebuilding raw unit prices.
+    ctx._last_context_observation["origin_totals"] = {"total": -1, "estimator": {"api_surface": None}}
+    page = json.loads(_compact_context(ctx, inspect=True))
+    totals = page["origin_totals"]
+    kinds = {kind: (tokens, rows) for kind, tokens, rows in totals["kinds"]}
+    whole = ceil(estimate_context_prompt_tokens(messages, schemas) * (density or 1.0))
+    assert totals["total"] == whole == sum(value for value, _rows in kinds.values())
+    assert kinds["my replies"][1] == 101
+    assert kinds["system block (origin unrecorded)"][1] == 1
+    assert kinds["tool schemas"][0] > 0 and kinds["tool schemas"][1] == 0
+    assert kinds["request framing and unattributed projection"][0] > 0
+    reply = next(unit for unit in page["units"] if unit["kind"] == "assistant")
+    standalone = estimate_context_prompt_tokens([messages[-1]])
+    assert reply["tokens"] == standalone
+    assert kinds["my replies"][0] < ceil(101 * standalone * (density or 1.0))
+
+
+@pytest.mark.parametrize("padding", [3, 2000], ids=["route-expands", "route-contracts"])
+def test_origin_totals_take_schemas_from_winning_whole_shape(monkeypatch, padding):
+    from ouroboros import context_compaction, context_measurement as cm
+    from ouroboros.tools.compact_context import _origin_totals
+
+    messages = [{"role": "user", "content": "a" * padding}]
+    larger_catalog = [{"description": "schema " * 20}]
+    selected_catalog = [{"description": "selected"}]
+    monkeypatch.setattr(cm, "_request_shapes", lambda *_a, **_kw: (
+        ([{"role": "user", "content": "narrow"}], larger_catalog),
+        ([{"role": "user", "content": "projected " * 40}], selected_catalog),
+    ))
+    units = context_compaction.context_units(messages, scope="dialogue")
+    totals = _origin_totals({"messages": messages, "tool_schemas": []}, units)
+    kinds = {kind: (tokens, rows) for kind, tokens, rows in totals["kinds"]}
+    schema_chars = len(json.dumps(selected_catalog, separators=(",", ":")))
+    assert kinds["tool schemas"] == ((schema_chars + 3) // 4, 0)
+    assert totals["total"] == cm.estimate_context_prompt_tokens(messages, [])
+    assert all(tokens >= 0 for tokens, _rows in kinds.values())
+    if padding == 3:
+        assert kinds["request framing and unattributed projection"][0] > kinds["assignment"][0]
+    else:
+        assert kinds["assignment"][0] < (padding + 3) // 4

@@ -262,17 +262,64 @@ def test_dispatch_obligation_moves_exactly_once_and_recovery_lists_only_the_pend
 # ---- addressed reads -------------------------------------------------------------------------
 
 def _room_fixture(root, foreign_rooms, rows_per_room=40):
-    """Room 100 (20 own rows, 2 bound tasks) then ``foreign_rooms`` rooms' newer rows."""
-    for n in range(20):
-        ds.append(root, "chat", chat("", f"own {n}", direction="out", chat_id=100, ts=f"2026-10-17T00:00:{n:02d}+00:00"))
-    ds.append(root, "chat", chat("", "task row", direction="out", chat_id=1, task_id="t-bound"))
-    ds.append(root, "chat", chat("", "child row", direction="out", chat_id=1, task_id="t-child", parent_task_id="t-bound", root_task_id="t-bound"))
-    ds.append(root, "chat", chat("origin-1", "owner", chat_id=1))
-    ds.append(root, "chat", chat("", "started", direction="out", chat_id=1, origin_message_ref={"chat_id": 1, "client_message_id": "origin-1"}))
-    for room in range(foreign_rooms):
-        for n in range(rows_per_room):
-            ds.append(root, "chat", chat("", f"foreign {room}-{n}", direction="out", chat_id=1000 + room))
-            ds.append(root, "progress", progress(f"ft-{room}", chat_id=1000 + room))
+    """Room 100 (20 own rows, 2 bound tasks) then ``foreign_rooms`` rooms' newer rows.
+
+    Each row is the writer's own append, one transaction as in the product. Only the flush to disk is skipped
+    (``synchronous = OFF`` on the connections this seeding opens, closed before it returns or raises): with thirty
+    rooms it was some 2,400 flushed commits, and no read below depends on one (#4863)."""
+    real = store.connect
+
+    def unflushed(*args, **kwargs):
+        conn = real(*args, **kwargs)
+        conn.execute("PRAGMA synchronous = OFF")
+        return conn
+
+    store.close_connections()
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(store, "connect", unflushed)
+        try:
+            for n in range(20):
+                ds.append(root, "chat", chat("", f"own {n}", direction="out", chat_id=100, ts=f"2026-10-17T00:00:{n:02d}+00:00"))
+            ds.append(root, "chat", chat("", "task row", direction="out", chat_id=1, task_id="t-bound"))
+            ds.append(root, "chat", chat("", "child row", direction="out", chat_id=1, task_id="t-child", parent_task_id="t-bound", root_task_id="t-bound"))
+            ds.append(root, "chat", chat("origin-1", "owner", chat_id=1))
+            ds.append(root, "chat", chat("", "started", direction="out", chat_id=1, origin_message_ref={"chat_id": 1, "client_message_id": "origin-1"}))
+            for room in range(foreign_rooms):
+                for n in range(rows_per_room):
+                    ds.append(root, "chat", chat("", f"foreign {room}-{n}", direction="out", chat_id=1000 + room))
+                    ds.append(root, "progress", progress(f"ft-{room}", chat_id=1000 + room))
+        finally:
+            store.close_connections()  # no unflushed connection outlives the seeding, also when an append raised
+
+
+def test_the_room_seeding_hands_its_root_back_full_with_its_rows_whether_it_returns_or_raises(tmp_path, monkeypatch):
+    """The seeding writes unflushed: the lease that follows its first append is ``synchronous = OFF``, the flush it
+    skips. Right after ``_room_fixture`` returns or an append inside it raises, before anything else closes a handle,
+    the readers' next lease on its root is ``synchronous = FULL`` as the product opens it (an idle seeding handle
+    would be that lease) and the store holds exactly the rows the seeding appended until then (#4863)."""
+    real, appended, unflushed = ds.append, [], []
+
+    def synchronous(root):
+        with ds.transaction(root, write=False) as conn:
+            return conn.execute("PRAGMA synchronous").fetchone()[0]
+
+    def append(root, stream, row, **kwargs):
+        if root.name == "cut" and len(appended) == 30:
+            raise RuntimeError("seeding interrupted")
+        appended.append((stream, real(root, stream, row, **kwargs).seq))
+        if len(appended) == 1:
+            unflushed.append(synchronous(root))
+
+    def handed_back(root):
+        return synchronous(root), [(stream, row.seq) for stream in ds.STREAMS for row in ds.iter_rows(root, stream)]
+
+    monkeypatch.setattr(ds, "append", append)
+    _room_fixture(tmp_path / "whole", 1)
+    assert handed_back(tmp_path / "whole") == (2, sorted(appended)) and len(appended) == 104 and unflushed == [0]
+    appended.clear()
+    with pytest.raises(RuntimeError, match="seeding interrupted"):
+        _room_fixture(tmp_path / "cut", 1)
+    assert handed_back(tmp_path / "cut") == (2, sorted(appended)) and len(appended) == 30 and unflushed == [0, 0]
 
 
 def test_room_candidates_are_the_rooms_own_rows_its_tasks_and_its_origins(tmp_path):

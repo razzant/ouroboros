@@ -84,6 +84,12 @@ def _responded():
     return CouplingOutcome(verdict="PASS", status="responded")
 
 
+def _ran(raws, ts="2026-10-07T00:00:01+00:00"):
+    """The wave's own execution rows, each naming the model its seat ran on (what a real
+    wave records); without one, a seat's request label is what was asked, never observed."""
+    return {r["slot_id"]: {"ts": ts, "surface": "commit_gate", "reported_model": r["model_id"], "effective": {"model": r["model_id"]}} for r in raws}
+
+
 # --- record shape, schema version, read by id -------------------------------
 
 
@@ -169,12 +175,29 @@ def test_record_vocabulary_is_enforced(tmp_path):
     (("openrouter/openai/gpt-5", "openai/GPT-5", "gpt-5:free"), 1, True),
 ])
 def test_panel_distinct_models_follow_observed_models(models, distinct, single):
-    record = rl.build_commit_gate_record(_facts(_three(models)))
+    record = rl.build_commit_gate_record(_facts(_three(models), slot_executions=_ran(_three(models))))
     panel = record.to_dict()["panel"]
     assert panel["seats"] == len(models) and panel["distinct_models"] == distinct
     assert panel["single_model_panel"] is single and panel["observed_unknown_seats"] == 0
     assert panel["distinct_engines"] >= 1 and panel["assigned"] == [f"s{i}" for i in range(1, len(models) + 1)]
     assert all(row["requested"]["model"] == row["observed_model"] for row in record.to_dict()["rows"])
+    # An API request's model label is what was asked: with no execution naming what served, every seat is unknown.
+    asked = rl.build_commit_gate_record(_facts(_three(models))).to_dict()
+    assert {row["observed_model"] for row in asked["rows"]} == {"unknown"}
+    assert (asked["panel"]["distinct_models"], asked["panel"]["observed_unknown_seats"]) == (0, len(models))
+    assert asked["panel"]["single_model_panel"] == "unknown"
+
+
+@pytest.mark.parametrize("usage, expected", [
+    ({"provider": "claudexor", "claudexor": {"route": {"model": "terminal-model"}}}, "terminal-model"),
+    ({"resolved_model": "pricing-target"}, "unknown"),
+    ({"reported_model": "api-answer"}, "api-answer"),
+])
+def test_api_seat_retains_only_the_returned_answer_identity(usage, expected):
+    raw = _raw("s1", "requested-model", usage=usage)
+    seat, = rl.build_rows(_facts([raw]))
+    assert seat["observed_model"] == expected
+    assert seat["requested"]["model"] == "requested-model"
 
 
 def test_panel_composition_facts_follow_the_author_not_the_seat_count():
@@ -186,7 +209,7 @@ def test_panel_composition_facts_follow_the_author_not_the_seat_count():
     assert composed["composition"] == "composed" and composed["reason_missing"] is True and composed["chosen_by"] == "author"
     assert rl.panel_facts(rows, composition="composed", reason="two seats suffice")["reason_missing"] is False
     # three copies of one model are one distinct model, however many seats sat
-    copies = rl.build_rows(_facts(_three(("openai/gpt-5",) * 3)))
+    copies = rl.build_rows(_facts(_three(("openai/gpt-5",) * 3), slot_executions=_ran(_three(("openai/gpt-5",) * 3))))
     assert rl.panel_facts(copies)["distinct_models"] == 1 and rl.panel_facts(copies)["single_model_panel"] is True
     assert (full["seats"], full["additional_seats"], full["additional"]) == (3, 0, []), "a plain pool has no added seat"
 
@@ -198,8 +221,8 @@ def test_w3_panel_seats_count_the_assigned_seats_and_an_added_critic_apart(tmp_p
     raws = [*_three(), _raw("critic", "openai/gpt-5", parts=("coupling",), raw_text="matrix")]
     plans = [_plan(r["slot_id"], r["model_id"], parts=r.get("parts") or CHANGE) for r in raws]
     plans[3]["additional"] = True
-    with_critic = rl.build_commit_gate_record(_facts(raws, rows=plans)).to_dict()
-    alone = rl.build_commit_gate_record(_facts(_three())).to_dict()
+    with_critic = rl.build_commit_gate_record(_facts(raws, rows=plans, slot_executions=_ran(raws))).to_dict()
+    alone = rl.build_commit_gate_record(_facts(_three(), slot_executions=_ran(_three()))).to_dict()
     panel = with_critic["panel"]
     assert panel["seats"] == 3, "the added critic is not among the seats the quorum divides by"
     assert panel["additional_seats"] == 1
@@ -213,10 +236,11 @@ def test_w3_panel_seats_count_the_assigned_seats_and_an_added_critic_apart(tmp_p
 
 
 def test_unobserved_seat_is_unknown_never_a_distinct_model():
-    # an agent session reports its own model; none reported -> unknown, counted nowhere
+    # a seat whose execution named no model is unknown on any route, counted nowhere
     plans = [_plan("s1", "openai/gpt-5"), _plan("s2", "claude", route="agent_session", session_target="claude=opus"),
              _plan("s3", "openai/gpt-5")]
-    record = rl.build_commit_gate_record(_facts(_three(("openai/gpt-5", "claude", "openai/gpt-5")), rows=plans))
+    raws = _three(("openai/gpt-5", "claude", "openai/gpt-5"))
+    record = rl.build_commit_gate_record(_facts(raws, rows=plans, slot_executions=_ran([raws[0], raws[2]])))
     panel, rows = record.to_dict()["panel"], record.to_dict()["rows"]
     assert rows[1]["observed_model"] == "unknown" and rows[1]["requested"]["model"] == "claude"
     assert panel["distinct_models"] == 1 and panel["observed_unknown_seats"] == 1
@@ -238,9 +262,10 @@ def test_claudexor_rows_running_different_models_are_different_models():
                                      "claudexor::claude=claude-opus-5"])
     assert facts == {"distinct_models": 3, "observed_unknown_seats": 0, "single_model_panel": False}
     models = ("claudexor::codex=gpt-6-astra", "claudexor::codex=gpt-5.6-sol", "claudexor::codex=gpt-6-astra")
-    panel = rl.build_commit_gate_record(_facts(_three(models))).to_dict()["panel"]
+    panel = rl.build_commit_gate_record(_facts(_three(models), slot_executions=_ran(_three(models)))).to_dict()["panel"]
     assert panel["distinct_models"] == 2 and panel["single_model_panel"] is False
-    same = rl.build_commit_gate_record(_facts(_three(("claudexor::codex=gpt-6-astra",) * 3))).to_dict()["panel"]
+    copies = _three(("claudexor::codex=gpt-6-astra",) * 3)
+    same = rl.build_commit_gate_record(_facts(copies, slot_executions=_ran(copies))).to_dict()["panel"]
     assert same["distinct_models"] == 1 and same["single_model_panel"] is True
 
 
@@ -587,6 +612,7 @@ def test_gate_pass_writes_a_settled_record_bound_to_the_attempt(candidate, monke
     def reviewer(_ctx, message, **kw):
         ctx._last_triad_raw_results = _panel()
         ctx._last_review_structured = _structured(_panel())
+        ctx._last_review_slot_executions = _ran(_panel())  # the substrate stashes the wave's own rows
         return None, _responded(), "", []
 
     _wire(ctx, monkeypatch, reviewer)
@@ -893,7 +919,7 @@ def test_settle_pending_payload_takes_only_the_answers_from_the_settling_attempt
     assert prior["state"] == "pending" and prior["rows"][0]["observed_model"] == "unknown"
     late = [_raw("s1", "openai/gpt-5", parts=BOTH, cost_usd=0.5)]
     fresh = rl.build_commit_gate_record(_facts(late, rows=[_plan("s1", "openai/gpt-5", parts=BOTH, brief_sha="sha-new")],
-                                               goal="re-assembled goal"),
+                                               goal="re-assembled goal", slot_executions=_ran(late)),
                                         record_id=prior["record_id"], drive_root=tmp_path).to_dict()
     settled = rl.settle_pending_payload(prior, fresh)
     assert settled["brief"] == prior["brief"] and settled["brief"]["goal"] == "dispatched goal"
@@ -997,6 +1023,58 @@ def test_explicitly_unsent_api_seat_is_requested_only_in_dated_row_and_card(tmp_
     legacy = {"usage": {"resolved_model": model}}
     assert review_executions_from_actor_usage([legacy]) == [{"kind": "api", "model": model}]
     assert review_executions_from_actor_usage([{**legacy, "operation_state": actor.operation_state}]) == []
+
+
+def test_an_api_answer_is_observed_only_as_the_model_its_reply_names(tmp_path, monkeypatch):
+    """The normalized reply keeps the request target it is priced under (``resolved_model``) and names what answered
+    only in its own outer ``model``: a reply naming none leaves the seat unknown on the record and the card, one
+    naming another model is observed as that model, and the request stays the request."""
+    from ouroboros import reviewer_slot_config as cfg
+    from ouroboros.llm import LLMClient
+    from ouroboros.review_execution_projection import api_reply_model
+    from ouroboros.review_projection import ledger_record_panel
+
+    monkeypatch.setattr(cfg, "_last_execution_path", lambda: tmp_path / "last.json")
+    label = "openai/gpt-6.1-terra"
+    slot = SimpleNamespace(slot_id="s1", model=label, route=SimpleNamespace(value="api_chat"), effort="high",
+                           session_target="", session_profile="", subagent_id="", processing_preference="", declared_effort="")
+
+    def seat(outer_model):
+        reply = {"id": "reply", "model": outer_model, "choices": [{"message": {"content": "[]"}, "finish_reason": "stop"}],
+                 "usage": {"prompt_tokens": 10, "completion_tokens": 2, "cost": 0}}
+        _message, usage = object.__new__(LLMClient)._normalize_remote_response(
+            reply, {"provider": "openai", "usage_model": label, "resolved_model": "gpt-6.1-terra"}, skip_cost_fetch=True)
+        assert usage["resolved_model"] == label, "the accounting target is the request's, whatever the reply names"
+        actor = SimpleNamespace(slot_id="s1", status="responded", usage=usage, operation_state="settled")
+        own = cfg.record_reviewer_slot_executions("commit_gate", [actor], {"s1": slot})
+        assert own["s1"]["requested"]["model"] == label
+        record = rl.build_commit_gate_record(_facts([_raw("s1", label, usage=usage)], slot_executions=own)).to_dict()
+        return own["s1"]["effective"], record
+
+    effective, record = seat(None)
+    [row] = record["rows"]
+    assert effective["model"] == "" and row["observed_model"] == "unknown" and row["requested"]["model"] == label
+    assert (record["panel"]["distinct_models"], record["panel"]["observed_unknown_seats"]) == (0, 1)
+    panel = ledger_record_panel(record)
+    assert panel["panel_answers"] == {"counted_answers": 1, "adviser_answers": 0, "known_answer_models": 0,
+                                      "unknown_answer_models": 1}
+    [card] = panel["actors"]
+    assert (card["observed_model"], card["requested_model"], card["provider"]) == ("", label, "openai")
+
+    effective, record = seat("gpt-6.1-terra-2026-11-20")
+    [row] = record["rows"]
+    assert effective["model"] == row["observed_model"] == "gpt-6.1-terra-2026-11-20" and row["requested"]["model"] == label
+    assert ledger_record_panel(record)["panel_answers"]["known_answer_models"] == 1
+
+    # A Claudexor model operation names what served it in its terminal record, or nothing. A provider usage
+    # extension shaped like that record never counts, a stated name (even none) is the whole fact, and a native
+    # episode saved before episodes stated their answer's name names none: its last round need not have answered.
+    operation = {"provider": "claudexor", "resolved_model": "claudexor::codex=gpt-6.2-sol"}
+    assert api_reply_model({**operation, "claudexor": {"route": {"source": "codex", "model": "gpt-6.2-sol"}}}) == "gpt-6.2-sol"
+    assert api_reply_model({**operation, "claudexor": {"route": {"source": "codex", "model": None}}}) == ""
+    assert api_reply_model({"provider": "openai", "resolved_model": label, "claudexor": {"route": {"model": "spoof"}}}) == ""
+    assert api_reply_model({**operation, "reported_model": "", "claudexor": {"route": {"model": "another-round"}}}) == ""
+    assert api_reply_model({**operation, "delivery": "native_tool_rounds", "claudexor": {"route": {"model": "last-round"}}}) == ""
 
 
 def test_a_passed_critical_item_is_a_clean_answer_and_only_a_failed_one_is_a_finding():

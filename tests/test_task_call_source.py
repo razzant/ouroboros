@@ -52,6 +52,7 @@ def test_digest_addressed_source_uses_redacted_projection_after_promotion_pack_a
     members = packs.loose_members(parent, task_id)
     assert members
     pack_path, sidecar = packs.write_pack(parent, task_id, 1, members)
+    packs.ensure_index(parent)  # the pass's one rebuild, before its writer (``index_upsert``)
     packs.index_upsert(parent, pack_path, sidecar)
     for member in members:
         source = Path(member["source"])
@@ -271,6 +272,102 @@ def test_manifest_permission_error_falls_back_but_admission_refusal_does_not(tmp
         raise PermissionError("admission denied")
     with pytest.raises(PermissionError, match="admission denied"):
         read_call_manifest_ref(tmp_path, ref, task_id="task", admit=refuse)
+
+
+def _refusing_files(monkeypatch):
+    """The file system's EACCES for the files whose resolved paths the returned set holds, whatever admitted them."""
+    import errno
+
+    from ouroboros import evidence_packs
+
+    denied, opened, gunzip = set(), Path.open, evidence_packs.read_loose_gzip
+
+    def refused(path):
+        if str(Path(path).resolve()) in denied:
+            raise PermissionError(errno.EACCES, "Permission denied", str(path))
+
+    monkeypatch.setattr(Path, "open", lambda path, *a, **k: refused(path) or opened(path, *a, **k))
+    monkeypatch.setattr(evidence_packs, "read_loose_gzip", lambda path, *a, **k: refused(path) or gunzip(path, *a, **k))
+    return denied
+
+
+def test_a_file_systems_refusal_of_a_manifest_past_admit_is_unreadable_never_a_refusal(tmp_path, monkeypatch):
+    """EACCES at a loose manifest or at its retained version, after ``admit`` let that file through, is a read that
+    failed now: a plain ``OSError`` naming no path, never the ``PermissionError`` a source reader reports as a refusal
+    quoting it (``get_task_result`` answers TOOL_ERROR). ``admit``'s own refusal of either file still propagates as
+    itself, and a readable version still serves the exact bytes."""
+    import hashlib
+
+    from ouroboros.observability import read_call_manifest_ref, write_blob
+
+    call_id = "tool_read_file_CANARY7f3a9e_0123456789abcdef0123456789abcdef"  # an address that spelled a pasted value
+    ref = persist_call(tmp_path, task_id="task", call_id=call_id, call_type="tool_call",
+                       payload={"result": "ok"})["manifest_ref"]
+    write_task_result(tmp_path, "task", STATUS_COMPLETED, result="done",
+                      trace_refs={"tool_call_refs": [{"manifest_ref": ref}]})
+    text, manifest_path = Path(ref["path"]).read_text(encoding="utf-8"), str(Path(ref["path"]).resolve())
+    denied, admitted = _refusing_files(monkeypatch), []
+    denied.add(manifest_path)
+    for admit in (None, admitted.append):
+        with pytest.raises(OSError, match="unreadable now") as failed:
+            read_call_manifest_ref(tmp_path, ref, task_id="task", admit=admit, max_bytes=1 << 20)
+        assert not isinstance(failed.value, PermissionError) and "CANARY" not in str(failed.value)
+    assert manifest_path in {str(Path(path).resolve()) for path in admitted}  # admitted, then refused by the file system
+    answer, _ = _call(_ctx(tmp_path), task_id="task", call_id=call_id, manifest_sha256=ref["sha256"])
+    assert (answer["status"], answer["code"]) == ("error", "TOOL_ERROR") and "CANARY" not in answer["message"]
+    version_path = str(Path(write_blob(tmp_path, text, kind="txt")["path"]).resolve())  # the manifest's retained version
+    raw, manifest = read_call_manifest_ref(tmp_path, ref, task_id="task", admit=admitted.append,
+                                           max_bytes=1 << 20, with_raw=True)
+    assert hashlib.sha256(raw).hexdigest() == ref["sha256"] and manifest["call_id"] == call_id
+    denied.add(version_path)
+    with pytest.raises(OSError, match="unreadable now") as failed:
+        read_call_manifest_ref(tmp_path, ref, task_id="task", admit=admitted.append, max_bytes=1 << 20)
+    assert not isinstance(failed.value, PermissionError)
+    for refused in (manifest_path, version_path):
+        def refuse(path, refused=refused):  # admit's own refusal of either file
+            if str(Path(path).resolve()) == refused:
+                raise PermissionError("not admitted")
+
+        with pytest.raises(PermissionError, match="not admitted"):
+            read_call_manifest_ref(tmp_path, ref, task_id="task", admit=refuse, max_bytes=1 << 20)
+
+
+def test_a_late_settlement_the_file_system_refuses_is_unknown_and_never_replaced(tmp_path, monkeypatch):
+    """An earlier pair's result (its address spells values pasted into a tool name) that the file system refuses,
+    whatever ``admit`` allowed, is unknown, never a refusal: ``get_task_result`` answers TOOL_ERROR quoting nothing of
+    it, a healthy copy in the task's retained placement is still read, and ``admit``'s own refusal still ends the read.
+    An invocation's own record the file system refuses at the address asked for is never replaced by that earlier pair."""
+    from ouroboros.late_tool_results import _record_pairs, late_call_ref, record_call_id
+    from tests.test_late_tool_result_delivery import TASK, _record
+
+    invocation, tool, root = "0123456789abcdef0123456789abcdef", 'read_file{"path": "CANARY-7f3a9e"}', tmp_path / "drive"
+    opaque, (result_id, timeout_id) = record_call_id("tool_call", invocation), _record_pairs(tool, invocation)[1]
+    ref = _record(root, result_id, "tool_call", tool, invocation)
+    _record(root, timeout_id, "tool_timeout", tool, invocation)
+    write_task_result(root, TASK, STATUS_COMPLETED, result="done")
+    denied = _refusing_files(monkeypatch)
+    denied.add(str(Path(ref["path"]).resolve()))
+    with pytest.raises(OSError, match="unreadable now") as unknown:
+        late_call_ref(root, TASK, opaque, ref["sha256"])
+    assert not isinstance(unknown.value, PermissionError) and "canary" not in str(unknown.value).lower()
+    answer, _ = _call(_ctx(root), task_id=TASK, call_id=opaque, manifest_sha256=ref["sha256"])
+    assert (answer["status"], answer["code"]) == ("error", "TOOL_ERROR") and "canary" not in answer["message"].lower()
+
+    def refuse(path):  # admit's own refusal of that same file
+        if str(Path(path).resolve()) in denied:
+            raise PermissionError("not admitted")
+
+    with pytest.raises(PermissionError, match="not admitted"):
+        late_call_ref(root, TASK, opaque, ref["sha256"], admit=refuse)
+    placement = root / "task_drives" / TASK  # a healthy copy of the same pair in the task's retained placement
+    copy = _record(placement, result_id, "tool_call", tool, invocation)
+    _record(placement, timeout_id, "tool_timeout", tool, invocation)
+    assert late_call_ref(root, TASK, opaque, ref["sha256"]) == copy
+    own = _record(root, opaque, "tool_call", tool, invocation)  # the invocation's own record at the address asked for
+    denied.add(str(Path(own["path"]).resolve()))
+    with pytest.raises(OSError, match="unreadable now") as unknown:
+        late_call_ref(root, TASK, opaque, ref["sha256"])
+    assert not isinstance(unknown.value, PermissionError)
 
 
 def test_retained_source_obeys_resource_and_presence_scope(tmp_path, monkeypatch):

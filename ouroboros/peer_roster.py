@@ -273,6 +273,38 @@ def _queue_hold_facts(task: Dict[str, Any], stored: Dict[str, Any], waiting: Lis
     return [fact]
 
 
+def _roster_stop_record(task: dict, stored: dict, attempt: Any) -> dict:
+    """The roster lists current holds, not the old pause now queued to continue.
+
+    Only a row that offers a Resume door can carry a false one: a sleep (and an
+    unsettled writer hold) is ``release: none`` — it never asks the owner for a
+    Resume, and a sleep stays the sleep until its own grant is consumed, so
+    hiding its row here would hide a real wait instead of a false request.
+    """
+    from ouroboros.owner_wait import governing_continuation
+    from ouroboros.work_stop import reason_policy
+    from supervisor.task_admission import _exact_resume_granted
+
+    pause = stored.get("budget_pause")
+    if (not isinstance(pause, dict) or type(attempt) is not int or attempt < 1
+            or not pause.get("pause_id")
+            or governing_continuation(task) != "exact_pause" or not _exact_resume_granted(task, None, existing=stored)):
+        return stored
+    if reason_policy(_recorded_reason(pause)).get("release") == "none":
+        return stored  # a true wait (a sleep, an unsettled writer): no Resume door, no false request
+    handoff, grant = task["_budget_pause_resume"], pause["grant"]
+    # The one-shot IDs bind older handoffs too. Any recorded attempt or generation must agree.
+    for record, key in ((task, "_attempt"), (stored, "task_attempt"), (pause, "task_attempt"), (handoff, "task_attempt")):
+        if key in record and (type(record[key]) is not int or record[key] != attempt):
+            return stored
+    for record, key, stamp in ((pause, "pause_generation", "pause_generation"), (grant, "generation", "grant_generation")):
+        if key in record and stamp in handoff and record[key] != handoff[stamp]:
+            return stored
+    if "source_ref" in handoff and "source_ref" in pause and handoff["source_ref"] != pause["source_ref"]:
+        return stored
+    return {key: value for key, value in stored.items() if key != "budget_pause"}
+
+
 def _live_trees(root: pathlib.Path, snapshot: Dict[str, Any], gaps: Optional[List[str]] = None,
                 ) -> Dict[str, Dict[str, Any]]:
     """What each task tree holds beyond its root, by the tree's root id: the queue's helper rows, its live
@@ -478,11 +510,13 @@ def _compact_root(task_id: str, task: Dict[str, Any], *, status: str,
     if "unavailable" in present:
         row.setdefault("unavailable", {}).update(present.pop("unavailable"))
     row.update(present)
+    attempt = queue_row.get("attempt") or task.get("_attempt")
+    stop_record = _roster_stop_record(task, stored, attempt) if status == "pending" else stored
     from ouroboros.work_stop import stop_presentation
-    view = stop_presentation({**stored, **task}, {"owner": stored.get("owner_pause") or {}})
-    waiting = [] if settled else _waiting_facts(stored, queue_row.get("attempt") or task.get("_attempt"))
+    view = stop_presentation({**stop_record, **task}, {"owner": stored.get("owner_pause") or {}})
+    waiting = [] if settled else _waiting_facts(stop_record, attempt)
     if not settled:
-        waiting += _queue_hold_facts(task, stored, waiting, view=view)
+        waiting += _queue_hold_facts(task, stop_record, waiting, view=view)
     # Who keeps its lane, as the queue published it beside the row (the chooser's own gates decided it is the cause).
     if not settled and isinstance(queue_row.get("lane_wait"), dict):
         row["lane_wait"] = dict(queue_row["lane_wait"])

@@ -8,13 +8,14 @@ roots are added.
 """
 from __future__ import annotations
 
+import copy
 import json
 import pathlib
 import posixpath
 import subprocess
 import uuid
 from dataclasses import dataclass, replace
-from typing import Any
+from typing import Any, Mapping
 
 from ouroboros.tool_access import path_is_relative_to
 
@@ -33,11 +34,17 @@ class BackendPathNoMatch(ValueError):
     a plain ``ValueError`` and must be refused.
     """
 
-class ManagedPathRefused(ValueError):
-    """A managed deployment's execution domain (``execution_domain``) does not map this path: nothing starts, and
-    nothing runs on the trusted service instead. A ``ValueError``, so every mapping caller keeps its handling."""
+
+class ExecutorPathRefused(ValueError):
+    """A strict executor (managed execution domain or Docker executor) does not map this path:
+    nothing starts, and nothing runs on the host instead."""
 
     process_not_started = True
+
+
+class ManagedPathRefused(ExecutorPathRefused):
+    """A managed deployment's execution domain (``execution_domain``) does not map this path: nothing starts, and
+    nothing runs on the trusted service instead. A ``ValueError``, so every mapping caller keeps its handling."""
 
 
 @dataclass(frozen=True)
@@ -48,6 +55,11 @@ class ExecutorRef:
     mappings: tuple[PathMapping, ...]
     container_name: str = ""
     managed: bool = False  # the deployment's pinned executor: an unmapped path refuses, never runs locally
+
+    @property
+    def forbids_host_fallback(self) -> bool:
+        """Whether an unmapped process cwd must refuse instead of running on the host."""
+        return self.managed or self.kind == "docker_exec"
 
 def normalize_executor_ref(raw: dict[str, Any]) -> ExecutorRef | None:
     if not raw:
@@ -131,7 +143,184 @@ def map_host_path(executor: ExecutorRef, path: pathlib.Path) -> str:
     if executor.managed:
         raise ManagedPathRefused(f"{host} is outside this deployment's execution domain, which maps only its work "
                                  "paths; nothing was started, and nothing runs on the service instead")
+    if executor.kind == "docker_exec":
+        raise ExecutorPathRefused(f"{host} is outside this task's Docker executor mappings; "
+                                  "nothing was started, and nothing runs on the host instead")
     raise ValueError(f"path is outside executor mappings: {host}")
+
+
+def validate_raw_executor_ref(raw: Any) -> dict[str, Any]:
+    """Validate an optional wire executor_ref dict and preserve its raw representation."""
+    if raw is None or raw == {}:
+        return {}
+    if not isinstance(raw, dict):
+        raise ValueError("executor_ref must be an object")
+    normalize_executor_ref(raw)
+    return copy.deepcopy(raw)
+
+
+def _executor_ref_identity(raw: dict[str, Any]) -> tuple[Any, ...]:
+    ref = normalize_executor_ref(raw)
+    assert ref is not None
+    explicit_id = str(raw.get("id") or "").strip()
+    return (ref.kind, ref.network, ref.container_name, ref.mappings, explicit_id)
+
+
+def extract_event_executor_ref(evt: Mapping[str, Any]) -> dict[str, Any]:
+    """Extract and validate an executor_ref from event top-level and/or metadata."""
+    meta = evt.get("metadata")
+    has_top = "executor_ref" in evt and evt.get("executor_ref") not in (None, {})
+    has_meta = isinstance(meta, Mapping) and "executor_ref" in meta and meta.get("executor_ref") not in (None, {})
+    if not has_top and not has_meta:
+        return {}
+    top_raw = validate_raw_executor_ref(evt.get("executor_ref")) if has_top else {}
+    meta_raw = validate_raw_executor_ref(meta.get("executor_ref")) if has_meta else {}
+    if top_raw and meta_raw and _executor_ref_identity(top_raw) != _executor_ref_identity(meta_raw):
+        raise ValueError("conflicting executor_ref between event and metadata")
+    return top_raw or meta_raw
+
+
+def map_executor_backend_folder(executor: ExecutorRef | None, value: Any) -> str:
+    """Translate a Docker backend folder spelling (e.g. '/workspace/sub') to its mapped host path."""
+    text = str(value or "").strip()
+    if not text or executor is None or executor.kind != "docker_exec":
+        return text
+    if text.replace("\\", "/").startswith("/"):
+        host_candidate = pathlib.Path(text).expanduser().resolve(strict=False)
+        if any(path_is_relative_to(host_candidate, mapping.host_path) for mapping in executor.mappings):
+            return text
+        try:
+            return str(map_backend_path(executor, text))
+        except BackendPathNoMatch:
+            return text
+    return text
+
+
+def docker_acting_target_refusal(executor: ExecutorRef | None, *, surface: str, write_root: str = "") -> str:
+    """Refuse an acting subagent surface whose target lies outside a Docker executor's mappings."""
+    if executor is None or executor.kind != "docker_exec":
+        return ""
+    norm_surface = str(surface or "").strip().lower()
+    if not norm_surface or norm_surface == "read_only":
+        return ""
+    target = str(write_root or "").strip()
+    if norm_surface in {"self_worktree", "genesis"}:
+        if target:
+            try:
+                map_host_path(executor, pathlib.Path(target))
+                return ""
+            except ValueError:
+                pass
+        return (f"write_surface={norm_surface!r} provisions a host directory outside this task's Docker executor "
+                "mappings; use write_surface='external_workspace' inside a mapped workspace path or omit "
+                "write_surface for a read-only subagent.")
+    if norm_surface == "external_workspace":
+        if not target:
+            return ("write_surface='external_workspace' under a Docker executor requires a write_root inside the "
+                    "container's mapped workspace; pass a mapped write_root or omit write_surface for a read-only "
+                    "subagent.")
+        try:
+            map_host_path(executor, pathlib.Path(target))
+            return ""
+        except ValueError:
+            return (f"write_root {target!r} is outside this task's Docker executor mappings; use a path inside the "
+                    "mapped workspace or omit write_surface for a read-only subagent.")
+    return ""
+
+
+def resolve_docker_shell_operand(executor: ExecutorRef, backend_cwd: str, text: str) -> tuple[pathlib.Path | None, str | None]:
+    """Classify one shell operand under Docker as a mapped host path or an unmapped container POSIX path."""
+    from ouroboros.shell_parse import is_absolute_path_text, slash_normalize_path_text
+
+    norm = slash_normalize_path_text(text)
+    container_path = posixpath.normpath(norm if is_absolute_path_text(text) else posixpath.join(backend_cwd or "/", norm))
+    try:
+        return map_backend_path(executor, container_path), None
+    except BackendPathNoMatch:
+        if is_absolute_path_text(text):
+            try:
+                host_candidate = pathlib.Path(text).expanduser().resolve(strict=False)
+                map_host_path(executor, host_candidate)
+                return host_candidate, None
+            except Exception:
+                pass
+        return None, container_path
+    except Exception:
+        return None, container_path
+
+
+def _advance_docker_backend_cwd(executor: ExecutorRef, current_backend: str, operand: str) -> str:
+    from ouroboros.shell_parse import is_absolute_path_text, slash_normalize_path_text
+
+    norm = slash_normalize_path_text(operand)
+    container_path = posixpath.normpath(norm if is_absolute_path_text(operand) else posixpath.join(current_backend or "/", norm))
+    try:
+        lexical = map_backend_path_lexical(executor, container_path)
+        resolved = lexical.resolve(strict=False)
+    except BackendPathNoMatch:
+        if is_absolute_path_text(operand):
+            try:
+                return posixpath.normpath(map_host_path(executor, pathlib.Path(operand).expanduser().resolve(strict=False)))
+            except Exception:
+                return container_path
+        return container_path
+    except Exception:
+        return container_path
+    if resolved == lexical:
+        return container_path  # Preserve the exact container mount alias when no symlink redirected it.
+    for mapping in sorted(executor.mappings, key=lambda item: len(item.backend_path.rstrip("/")), reverse=True):
+        base = mapping.backend_path.rstrip("/")
+        if (container_path == base or container_path.startswith(base + "/")) and path_is_relative_to(resolved, mapping.host_path):
+            rel = resolved.relative_to(mapping.host_path).as_posix()
+            return base if not rel or rel == "." else f"{base}/{rel}"
+    try:
+        return posixpath.normpath(map_host_path(executor, resolved))
+    except ValueError:  # Workspace symlink whose target lives only in container space (e.g. /usr/include, /workspace/src).
+        return posixpath.normpath("/" + "/".join(resolved.parts[1:])) if resolved.root else container_path
+
+
+def sequential_docker_cwds(target_rows: list, initial_backend_cwd: str, executor: ExecutorRef) -> list[tuple[pathlib.Path, str]]:
+    """Track per-segment cwds in container POSIX space, mapping covered directories back to their host paths."""
+    current = posixpath.normpath(initial_backend_cwd)
+    result: list[tuple[pathlib.Path, str]] = []
+    for argv, _reads, _writes, _syntax in target_rows:
+        try:
+            host_cwd = map_backend_path(executor, current)
+        except Exception:
+            host_cwd = pathlib.Path(current)
+        result.append((host_cwd, current))
+        head = pathlib.PurePath(str(argv[0])).name.lower() if argv else ""
+        if head not in {"cd", "pushd"}:
+            continue
+        operand = next((str(item) for item in argv[1:] if str(item) and not str(item).startswith("-")), "")
+        if operand and not any(ch in operand for ch in "$`~"):
+            current = _advance_docker_backend_cwd(executor, current, operand)
+    return result
+
+
+def docker_git_work_dir(
+    executor: ExecutorRef, argv: list[str], backend_cwd: str, global_options_with_value: frozenset[str],
+) -> tuple[pathlib.Path, str]:
+    """Advance ``git -C <dir>`` in container POSIX space and map covered directories back to host paths."""
+    current, idx = backend_cwd, 1
+    while idx < len(argv):
+        token = str(argv[idx] or "")
+        if token == "--":
+            idx += 1
+        elif token == "-C" and idx + 1 < len(argv):
+            current, idx = _advance_docker_backend_cwd(executor, current, str(argv[idx + 1] or "")), idx + 2
+        elif token.startswith("-C") and len(token) > 2:
+            current, idx = _advance_docker_backend_cwd(executor, current, token[2:]), idx + 1
+        elif token in global_options_with_value:
+            idx += 2
+        elif token.startswith("-"):
+            idx += 1
+        else:
+            break
+    try:
+        return map_backend_path(executor, current), current
+    except Exception:
+        return pathlib.Path(current), current
 
 
 def map_backend_path(executor: ExecutorRef, path_text: str) -> pathlib.Path:
@@ -346,7 +535,7 @@ def prepare_docker_outputs(executor: ExecutorRef | None, work_dir: pathlib.Path,
     try:
         cwd = map_host_path(executor, work_dir)
     except ValueError:
-        return None  # The process consumer selects its ordinary host route too.
+        return None  # The process consumer refuses unmapped Docker cwds before spawning.
     executor, mounts = _output_container(executor)
     paths = {}
     for item in outputs:

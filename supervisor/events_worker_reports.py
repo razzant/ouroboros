@@ -211,11 +211,20 @@ def _handle_task_focus_updated(evt: Dict[str, Any], ctx: Any) -> None:
 def _handle_ui_i18n_updated(evt: Dict[str, Any], ctx: Any) -> None:
     """A turn wrote the translation memory (``pin_ui_translation``); this process holds the
     windows, so it tells them to read the memory again. The file is the truth: the frame
-    carries only which revision now exists."""
+    carries only which revision now exists. It goes through ``ui_translation.announce`` with the
+    bridge as its seam, so only a frame the bridge's loop took settles a quiet panel write, and a
+    pin that waited in the queue behind a newer taken frame is not sent again."""
     language, revision = evt.get("language"), evt.get("revision")
     if not isinstance(language, str) or not language.strip() or type(revision) is not int or revision < 0:
         return
-    ctx.bridge.broadcast({"type": "ui_i18n_updated", "language": language.strip(), "revision": revision})
+    frame = {"type": "ui_i18n_updated", "language": language.strip(), "revision": revision}
+    try:
+        from ouroboros.ui_translation import announce
+    except Exception:
+        log.debug("ui translation generator unavailable; frame relayed alone", exc_info=True)
+        ctx.bridge.broadcast(frame)
+        return
+    announce(getattr(ctx, "DRIVE_ROOT", None), frame["language"], revision, send=ctx.bridge.broadcast)
 
 
 def _handle_mcp_signed_in(evt: Dict[str, Any], ctx: Any) -> None:
@@ -244,6 +253,13 @@ def _handle_update_progress_changed(evt: Dict[str, Any], ctx: Any) -> None:
     holds the windows, so it asks them to read the update status again. The record is the
     truth: the frame carries nothing else."""
     ctx.bridge.broadcast({"type": "update_progress_changed"})
+
+
+def _handle_ui_preferences_changed(evt: Dict[str, Any], ctx: Any) -> None:
+    """A worker saved or cleared a standing preference; broadcast ``ui_preferences_changed`` to open windows."""
+    raw_keys = evt.get("keys")
+    keys = [str(k) for k in raw_keys if isinstance(k, str) and k] if isinstance(raw_keys, list) else ["route_preferences"]
+    ctx.bridge.broadcast({"type": "ui_preferences_changed", "keys": keys})
 
 
 def _handle_task_metrics(evt: Dict[str, Any], ctx: Any) -> None:

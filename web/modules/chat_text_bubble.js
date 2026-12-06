@@ -18,7 +18,7 @@ import { adoptsRetainedCopy, captionRevisionKey, rowAddressStem, stampHistoryNod
 import { nextRevisionOrder } from './chat_timeline_order.js';
 import { decorateContactSource } from './chat_media.js';
 import { recordAnswerWords } from './message_actions.js';
-import { PROJECT_ROW_TYPES, decorateProjectRow, syncSavedProjectContext } from './project_answer.js';
+import { PROJECT_ROW_TYPES, decorateProjectRow, openAnswerAt, syncSavedProjectContext } from './project_answer.js';
 import { markSwarmLabel } from './swarm_presentation.js';
 
 /**
@@ -48,7 +48,7 @@ export function bubbleWords(text, role, { markdown = false, systemType = '', sou
             ? renderSkillReviewDisclosure(text, review || null)
             : role === 'system' && markdown !== true
                 ? escapeHtml(painted)
-                : renderChatMarkdown(painted, { onPlain: () => { unparsed = true; } });
+                : renderChatMarkdown(painted, { rowLinks: true, onPlain: () => { unparsed = true; } });
     return { rendered, rich, shown, skillReview, unparsed };
 }
 
@@ -256,7 +256,9 @@ export function createTextBubbles({ chatMedia, replies, feed, isMain = false, ow
         const adopted = adopt && adoptsRetainedCopy(node, opts) && replies.adopt(opts.reply, node);
         const quoted = replies.syncDerivedQuestion(node, opts.reply, { authoritative: true });
         const origin = syncSavedProjectContext(node, opts.originProjected, opts.originId);
-        return revised || adopted || quoted || origin;
+        // A completion copy drawn before its answer's row was known (a legacy copy has no delivery id) learns it here.
+        const named = openAnswerAt(node, opts.projectRowAddress);
+        return revised || adopted || quoted || origin || named;
     };
     return draw;
 }

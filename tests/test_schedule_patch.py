@@ -26,9 +26,8 @@ def test_patch_changes_only_supplied_fields_and_audits_names(root):
     before = _rows(root)[0]
     reply = patch(root, {"name": "New label"})
     row = _rows(root)[0]
-    # The host stamps who wrote the change; an unattributed caller is not the owner.
-    assert row == {**before, "name": "New label", "updated_at": row["updated_at"],
-                   "writer_kind": "consciousness", "writer_origin": row["writer_origin"]}
+    # The audit names the editor; renaming a legacy row supplies no assignment provenance.
+    assert row == {**before, "name": "New label", "updated_at": row["updated_at"]}
     assert reply["status"] == "updated" and reply["changed_fields"] == ["name"]
     assert not reply["reconsidered_claim"] and reply["audit"] == "recorded"
     events = _events(root)
@@ -142,14 +141,14 @@ def test_corrupt_store_and_lock_timeout_are_typed(root, monkeypatch):
     path.write_text("{torn")
     assert patch(root, {})["status"] == "store_unreadable" and path.read_text(encoding="utf-8") == "{torn"
     path.write_bytes(valid)
-    transaction = lifecycle.schedule_transaction
+    transaction = lifecycle.schedule_table_transaction
     @contextmanager
     def busy(*a):
         raise store.ScheduleLockTimeout("busy")
         yield
-    monkeypatch.setattr(lifecycle, "schedule_transaction", busy)
+    monkeypatch.setattr(lifecycle, "schedule_table_transaction", busy)
     assert patch(root, {})["status"] == "lock_timeout" and path.read_bytes() == valid
-    monkeypatch.setattr(lifecycle, "schedule_transaction", transaction)
+    monkeypatch.setattr(lifecycle, "schedule_table_transaction", transaction)
     assert patch(root, {"name": "Changed"})["status"] == "updated"
 
 

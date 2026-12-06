@@ -6,13 +6,11 @@ invalid-interval gaps, a room's appearance gaps, the frozen consolidation cursor
 (``memory.chat_history_filter``; A2A traffic never); each is re-checked by the one predicate
 (``dialogue_words``) on its typed fields, an alternative inside one field.
 
-Two paths give the same answer. A read of every room takes its candidates from the word postings
-(``dialogue_word_index``) when they are sound: posting hits, edited rows and every row not yet posted, their
-coordinates in one short read and their bodies in pages, each its own short read (as the scan reads 500 rows a
-transaction). When the candidates outnumber ``RECHECK_BOUND`` the read is handed to the scan, which answers
-completely and says why. Otherwise too (a room read, no FTS5, postings not built or bypassed) the scan
-re-checks every row it reads, as the legacy substring search reads every row, so a default call returns the
-newest matches whatever the store's size. The header names the path that answered.
+Two paths recheck the same predicate. Sound word postings (``dialogue_word_index``) supply posting hits,
+edited rows and rows not yet posted, intersected with the room's probes and opening rows when scoped.
+Their bodies are fetched in short pages. Without usable postings or past ``RECHECK_BOUND``, the reader
+scans the captured stream or the scoped room's indexed candidates, not a recent sample. The header names
+which path answered; coverage gaps limit what either path can claim.
 
 Order. Hits are ordered by recorded time (``ts`` parsed as ISO-8601), ties by stored sequence; a row
 whose time cannot be read stands at the oldest end, by stored sequence. ``order`` is the caller's direction:
@@ -28,9 +26,10 @@ matched rows keep their previous field rules and speakers. A row stamped by the 
 (``client_surface.channel == "api_command"``) says that its sender is not recorded; any other row claims
 nothing about its route.
 
-The snapshot binds the capture's upper bound, ``meta.chat_text_revision`` (an in-place edit refuses a
-shifted page), the durable gap blocks and the query. Residual, named: the room registry and the owner's
-confirmed place accounts have no cheap revision, so a task rebinding between two pages can shift a page.
+The snapshot binds the capture's upper bound, ``meta.chat_text_revision``, durable gap blocks and query.
+Selection by room, visibility or owner speech also binds the final ordered row positions, so a late binding
+or changed account classification cannot shift a continuation. Incomplete room selection returns proven
+hits without a snapshot; a gap limited to labels of returned rows does not shift the selection.
 """
 from __future__ import annotations
 
@@ -124,7 +123,8 @@ def capture_coverage(memory: Any, *, upper: int, imported: Mapping[str, Any], ma
     if shown:
         from ouroboros.room_appearances import GAP_DETAILS
 
-        gaps.extend({"kind": kind, "detail": GAP_DETAILS[kind]} for kind in sorted(shown))
+        details = {**GAP_DETAILS, **chat_chain.ROOM_RULE_GAPS}
+        gaps.extend({"kind": kind, "detail": details[kind]} for kind in sorted(shown))
     coverage = {
         "generations": ([{"path": str(ds.path(memory.drive_root)), "first_line_sha256": "dialogue:chat",
                           "size": upper, "rows": matched}] if upper else []),
@@ -161,9 +161,9 @@ def _text_revision(root: pathlib.Path) -> int:
     return int(ds.meta(root, "chat_text_revision") or 0)
 
 
-def _scan(memory: Any, room: Optional[int], keep: Callable[[Dict[str, Any]], bool]) -> Dict[str, Any]:
-    """Every row of the capture (one room's by the room rule, else every room's) that ``keep`` admits, with
-    its stored sequence: the scan path, which re-checks every row it reads."""
+def _scan(memory: Any, room: Optional[int], keep: Callable[[Dict[str, Any]], bool], *, resolver=None,
+          query: Optional[WordQuery] = None) -> Dict[str, Any]:
+    """Recheck a capture against the room rule and exact predicate; use bounded postings when they cover it."""
     from ouroboros import chat_chain, dialogue_store as ds
     from ouroboros.contracts.chat_id_policy import is_a2a_chat_id
 
@@ -171,26 +171,51 @@ def _scan(memory: Any, room: Optional[int], keep: Callable[[Dict[str, Any]], boo
     upper = ds.stream_end(root, "chat")
     imported = ds.range_coverage(root, "chat", upper=upper)
     shown: set = set()
-    source = (ds.iter_rows(root, "chat", upper=upper) if room is None else
-              chat_chain.room_rows(root, room, upper=upper, gaps=shown))
-    pairs = [(entry.seq, entry.row) for entry in source
-             if not is_a2a_chat_id(entry.row.get("chat_id")) and keep(entry.row)]
+    source, admits = ds.iter_rows(root, "chat", upper=upper), None
+    if room is not None:
+        from heapq import merge
+
+        if isinstance(resolver, _UnavailableWorkRooms):
+            keys, admits = resolver.partial_scope(room)
+            openings = {}  # no bindings to supply a founding row
+        else:
+            keys, openings, admits, _ = chat_chain.room_keys(root, room, upper=upper, gaps=shown,
+                                                             strict=True, resolver=resolver)
+        if query is not None:
+            indexed = _posted(memory, query, scope=(keys, openings), upper=upper)
+            if indexed is not None and not indexed.get("handover"):
+                pairs = [(seq, row) for seq, row in indexed["pairs"]
+                         if not is_a2a_chat_id(row.get("chat_id")) and keep(row) and admits(row)]
+                return {"pairs": pairs, "path": indexed["path"], "coverage": capture_coverage(
+                    memory, upper=upper, imported=imported, matched=len(pairs), shown=shown)}
+        source = merge(ds.iter_probes(root, "chat", keys, upper=upper), sorted(openings.values(), key=lambda r: r.seq),
+                       key=lambda r: r.seq)
+    pairs, previous = [], None
+    for entry in source:
+        if entry.seq != previous and not is_a2a_chat_id(entry.row.get("chat_id")) and keep(entry.row) and (
+                admits is None or admits(entry.row)):
+            pairs.append((entry.seq, entry.row))
+        previous = entry.seq
     coverage = capture_coverage(memory, upper=upper, imported=imported, matched=len(pairs), shown=shown)
     return {"pairs": pairs, "coverage": coverage,
             "path": "scan of every row" if room is None else f"scan of room {room}"}
 
 
-def _posted(memory: Any, query: WordQuery) -> Optional[Dict[str, Any]]:
-    """The postings path for a read of every room: the candidates below a frozen upper bound in one short read,
+def _posted(memory: Any, query: WordQuery, *, scope=None, upper: Optional[int] = None) -> Optional[Dict[str, Any]]:
+    """Candidate coordinates of one capture, optionally intersected with the room's probes and opening rows,
     then their original rows in pages, each its own short read. ``None``: no sound postings here; ``{"handover":
     True}``: more candidates than ``RECHECK_BOUND``. In both cases the caller scans."""
     from ouroboros import dialogue_store as ds, dialogue_word_index as dwi
 
     root = pathlib.Path(memory.drive_root)
-    upper = ds.stream_end(root, "chat")
-    imported = ds.range_coverage(root, "chat", upper=upper)
+    upper = ds.stream_end(root, "chat") if upper is None else upper
+    imported = ds.range_coverage(root, "chat", upper=upper) if scope is None else None
     with ds.transaction(root, write=False) as conn:
         found = dwi.candidates(conn, query, upper=upper, limit=RECHECK_BOUND)
+        if scope is not None and found and not found.more and found.seqs:
+            keys, openings = scope
+            matching_probes = ds._probe_seqs(conn, "chat", keys, before=upper, only=found.seqs)
+            found = found._replace(seqs=[seq for seq in found.seqs if seq in matching_probes or seq in openings])
     if found is None:
         return None
     if found.more:  # collection stopped past the bound: the scan answers whole
@@ -201,19 +226,27 @@ def _posted(memory: Any, query: WordQuery) -> Optional[Dict[str, Any]]:
         with ds.transaction(root, write=False) as conn:  # a page a read: never one transaction for the fetch
             page = ds._page(conn, f"WHERE stream='chat' AND seq IN ({','.join('?' * len(chunk))})", tuple(chunk))
         pairs += [(entry.seq, entry.row) for entry in (ds._row(record) for record in ds._decoded(page))]
-    coverage = capture_coverage(memory, upper=upper, imported=imported, matched=len(pairs))
+    coverage = (capture_coverage(memory, upper=upper, imported=imported, matched=len(pairs))
+                if imported is not None else None)
     return {"pairs": pairs, "coverage": coverage,
             "path": f"postings ({found.posted} posted, {found.dirty} edited, {found.uncovered} not yet posted)"}
 
 
-def _snapshot(coverage: Mapping[str, Any], query: Mapping[str, Any]) -> str:
-    """One generation, the normalized query and its field projection (v3 scopes owner voice to the recorded words)."""
+def _snapshot(coverage: Mapping[str, Any], query: Mapping[str, Any],
+              selected: Optional[List[Tuple[int, Dict[str, Any]]]]) -> str:
+    """Bind the generation, v3 owner field rules, query and ordered hits for selection beyond the stream."""
     payload = {"schema_version": 3, "reader": "words", "query": dict(query),
                "generations": [{"name": pathlib.Path(str(row.get("path") or "")).name,
                                 "first_line_sha256": str(row.get("first_line_sha256") or ""),
                                 "size": int(row.get("size") or 0)}
                                for row in coverage.get("generations") or [] if isinstance(row, Mapping)],
                "durable_gap_ids": [str(value) for value in coverage.get("durable_gap_ids") or []]}
+    if selected is not None:
+        # Stream positions identify the chosen copies; the text revision binds in-place edits.
+        digest = hashlib.sha256()
+        for seq, _row in selected:
+            digest.update(f"{seq}\n".encode("ascii"))
+        payload["ordered_hits_sha256"] = digest.hexdigest()
     encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
 
@@ -262,91 +295,151 @@ def _seals(root: pathlib.Path, wanted: List[Tuple[int, str]]) -> Tuple[Dict[Tupl
     return found, ""
 
 
-def room_rule_sources(root: pathlib.Path) -> Dict[str, Dict[str, Any]]:
-    """The Project reservations by id, read strictly once, after the task bindings store is proved readable; raises
-    when either cannot be read (a missing registry beside its commit witness included)."""
-    from ouroboros.projects_registry import all_task_project_bindings, list_reserved_projects
+def _room_reservations(root: pathlib.Path) -> dict:
+    from ouroboros.projects_registry import list_reserved_projects
 
-    registry = {str(row["id"]): row for row in list_reserved_projects(root, strict=True)}
-    all_task_project_bindings(root, strict=True)
-    return registry
+    return {str(row["id"]): row for row in list_reserved_projects(root, strict=True)}
 
 
-def _unread(memory: Any, room: int) -> Dict[str, Any]:
-    """A room read that did not happen: its rule's sources could not be read, so no row of it is a known absence."""
-    from ouroboros import dialogue_store as ds
+def room_rule_sources(root: pathlib.Path):
+    """Capture reservations and bindings independently; either can prove facts without the other."""
+    from ouroboros.project_admission import ProjectAdmissionError
+    from ouroboros.projects_registry import RoomResolver
+    from ouroboros.store import StoreError
 
-    root = pathlib.Path(memory.drive_root)
-    upper = ds.stream_end(root, "chat")
-    coverage = capture_coverage(memory, upper=upper, imported=ds.range_coverage(root, "chat", upper=upper), matched=0)
-    return {"pairs": [], "coverage": coverage, "path": f"no read of room {room}"}
+    failures = []
+
+    def capture(source, read):
+        try:
+            return read()
+        except (OSError, ProjectAdmissionError, StoreError, ValueError) as exc:
+            failures.append((source, type(exc).__name__))
+            return None
+
+    registry = capture("project reservations", lambda: _room_reservations(root))
+    resolver = RoomResolver(root, strict=True, reserved=registry)
+    bindings = capture("task bindings", lambda: resolver.bindings)
+    if not failures:
+        return resolver
+    sources, errors = zip(*failures)
+    return _UnavailableWorkRooms(root, registry, bindings, f"rooms_unreadable ({', '.join(errors)}): "
+                                 f"{' and '.join(sources)} could not be read; only confirmed memberships are shown")
+
+
+class _UnavailableWorkRooms:
+    """A failed source is not a map of unbound work, and is not retried for each hit."""
+
+    def __init__(self, root: pathlib.Path, reserved, bindings, gap: str):
+        self.root, self.reserved, self._bindings, self.gap = root, reserved, bindings, gap
+
+    def partial_scope(self, room):
+        from ouroboros import chat_chain, dialogue_store as ds
+        from ouroboros.room_membership import row_rooms
+
+        projects = None if self.reserved is None else {r["chat_id"] for r in self.reserved.values()}
+        keys = (chat_chain.main_chat_probes(ds.rooms(self.root), projects) if room == 1 else
+                [("chat_id", room), ("appearance", f"room:{room}")])
+
+        def admits(row):
+            # A matching probe alone establishes nothing. The source gap is already recorded.
+            return room in row_rooms(chat_chain._row_chat_id(row), row, projects, self, on_unreadable=lambda _: None)
+
+        return keys, admits
+
+    @property
+    def bindings(self):
+        if self._bindings is not None:
+            return self._bindings  # direct binding absence can confirm a recorded Main stamp
+        from ouroboros.store import StoreError
+
+        raise StoreError("Task bindings are unavailable")
+
+    def __call__(self, task_id, *_lineage):
+        if str(task_id or "").strip():
+            from ouroboros.store import StoreError
+
+            raise StoreError("Task placement requires both reservations and bindings")
+        return 0
 
 
 class Showing:
-    """The rooms that show the given rows now: the store's own projection (``memory_inventory.rooms_of_row``:
-    the room rule plus a Project's founding owner message), built for exactly these rows and nothing else, and
-    used for admission, labels, seals and reopen alike. Its sources, each read strictly here (``sources``):
+    """Read the canonical room rule and matching founding references for these rows only.
 
-    - the Project reservations (``state/projects.json``): ``reserved_project_chat_ids(strict=True)``;
-    - the task bindings (``state/current.sqlite``, ``store_bindings``): ``all_task_project_bindings(strict=True)``,
-      then the same parse for their founding references;
-    - the task lineage the room rule walks to a binding (the task store): ``RoomResolver(strict=True)``;
-    - the founding references of the Projects, only those whose identity is one of these rows' source keys,
-      resolved together (``project_dialogue.physical_origin_refs``); a reference of the older room-and-checksum
-      form still walks its room to prove one original, which only the founding message itself can cause.
-
-    No rows, no reads. Any source unreadable is ``gap`` (one, whichever failed; the caller counts it, so the total
-    is unknown) and each row then names the chat it was written in."""
+    A checked reservation and bindings capture is shared with scoped selection. An unavailable
+    whole source stays unavailable for this read; a failed individual fact leaves the other proofs
+    intact. A certified requested room stays certified. A storage address is never a substitute."""
 
     sources = ("project reservations", "task bindings", "task lineage", "founding references")
 
-    def __init__(self, root: pathlib.Path, rows: List[Mapping[str, Any]]):
-        from ouroboros.chat_chain import row_address, source_row_id
-
+    def __init__(self, root: pathlib.Path, rows: List[Mapping[str, Any]], *, resolver=None, certified_room=None):
         self.gap = ""
-        self._known: Dict[str, List[int]] = {}
-        if not rows:
-            return
-        try:
-            self._known = self._project(root, rows)
-        except Exception as exc:  # one gap, whichever source failed
-            self.gap = f"rooms_unreadable ({type(exc).__name__}): each row names the chat it was written in"
-            self._known = {source_row_id(dict(row)): [int(row_address(row)["chat_id"])] for row in rows}
+        self._certified_room = certified_room
+        self._known = self._project(root, rows, resolver=resolver) if rows else {}
 
-    @staticmethod
-    def _project(root: pathlib.Path, rows: List[Mapping[str, Any]]) -> Dict[str, List[int]]:
+    def _unreadable(self, exc: Exception, detail: str = "some room facts could not be read") -> None:
+        if not self.gap:
+            self.gap = (f"rooms_unreadable ({type(exc).__name__}): {detail}; "
+                        "only confirmed memberships are shown")
+
+    def _project(self, root: pathlib.Path, rows: List[Mapping[str, Any]], *, resolver=None) -> Dict[str, List[int]]:
         from ouroboros.chat_chain import source_row_id
-        from ouroboros.memory_inventory import MembershipFacts, rooms_of_row, row_meta
-        from ouroboros.project_dialogue import _source_ref_identity, physical_origin_refs
-        from ouroboros.projects_registry import RoomResolver, project_task_bindings
+        from ouroboros.dialogue_provenance import declared_author
+        from ouroboros.memory_inventory import MembershipFacts, rooms_of_row
+        from ouroboros.project_dialogue import _entry_source_identities
+        resolver = resolver if resolver is not None else room_rule_sources(root)
+        registry = resolver.reserved
+        projects = (None if registry is None else
+                    frozenset(int(row["chat_id"]) for row in registry.values() if row.get("chat_id")) - {0})
+        if isinstance(resolver, _UnavailableWorkRooms):
+            self.gap = resolver.gap
+            bindings = {}
+        else:
+            bindings = resolver.bindings
+        # Membership reads the original placement stamps. Only the founding identities are derived;
+        # do not substitute a reduced inventory projection for the row the exact reader can see.
+        metas = {source_row_id(dict(row)): {**row, "source_keys": () if declared_author(row) else _entry_source_identities(row)}
+                 for row in rows}
+        origins = self._origin_rooms(root, metas, projects, resolver, bindings)
+        facts = MembershipFacts(projects, {}, origins, resolver)
+        return {key: sorted(int(room) for room in rooms_of_row(meta, facts, on_unreadable=self._unreadable))
+                for key, meta in metas.items()}
 
-        registry = room_rule_sources(root)
-        projects = frozenset(int(row["chat_id"]) for row in registry.values() if row.get("chat_id")) - {0}
-        bindings = project_task_bindings(root)  # the parse the strict read just proved, with founding references
-        resolver = RoomResolver(root, strict=True, reserved=registry)  # one registry read for every bound task
-        metas = {source_row_id(dict(row)): row_meta(row) for row in rows}
+    def _origin_rooms(self, root, metas, projects, resolver, bindings):
+        from ouroboros.project_dialogue import _source_ref_identity, physical_origin_refs
+        from ouroboros.room_membership import read_room_fact
+
         keys = {tuple(key) for meta in metas.values() for key in meta.get("source_keys") or ()}
-        bound = []
+        if not keys or not projects:
+            return {}
+        exact, partial = [], []
         for binding in bindings.values():
-            ref = binding.get("source_ref") if isinstance(binding.get("source_ref"), dict) else None
-            try:
-                chat = int(binding.get("project_chat_id") or 0)
-            except (TypeError, ValueError):
+            if not isinstance(binding, dict) or binding.get("source_projectable", True) is not True:
                 continue
-            if chat in projects and ref is not None and _source_ref_identity(ref) in keys:
-                bound.append((chat, binding))
+            ref = binding.get("source_ref")
+            if isinstance(ref, dict) and _source_ref_identity(ref) in keys:
+                chat = read_room_fact(resolver.opening_chat, binding, on_unreadable=self._unreadable)
+                if chat in projects:
+                    (exact if "row_sha256" in ref else partial).append((chat, binding))
         by_key: Dict[Tuple[Any, ...], set] = {}
-        for (chat, _binding), ref in zip(bound, physical_origin_refs(root, [binding for _chat, binding in bound])):
-            key = _source_ref_identity(ref) if ref else None
-            if key is not None:
-                by_key.setdefault(key, set()).add(chat)
-        facts = MembershipFacts(projects, {}, {key: frozenset(chats) for key, chats in by_key.items()}, resolver)
-        return {key: sorted(int(room) for room in rooms_of_row(meta, facts)) for key, meta in metas.items()}
+        for group in (exact, partial):  # exact proofs need no legacy-room walk
+            if not group:
+                continue
+            refs = read_room_fact(physical_origin_refs, root, [binding for _chat, binding in group],
+                                  on_unreadable=self._unreadable)
+            for (chat, _binding), ref in zip(group, refs or ()):
+                if ref is None:
+                    self._unreadable(ValueError(), "a matching founding reference could not be resolved")
+                else:
+                    by_key.setdefault(_source_ref_identity(ref), set()).add(chat)
+        return {key: frozenset(chats) for key, chats in by_key.items()}
 
     def rooms(self, row: Mapping[str, Any]) -> List[int]:
-        from ouroboros.chat_chain import row_address, source_row_id
+        from ouroboros.chat_chain import source_row_id
 
-        return self._known.get(source_row_id(dict(row))) or ([] if not self.gap else [int(row_address(row)["chat_id"])])
+        known = self._known.get(source_row_id(dict(row)), [])
+        if self._certified_room is not None:
+            return sorted({self._certified_room, *known})
+        return known
 
 
 def _authors(root: pathlib.Path, pairs: List[Tuple[int, Dict[str, Any]]], lineage: Mapping[str, Any]
@@ -432,8 +525,10 @@ _REFUSALS = {
                  "restart with offset=0 and no snapshot after it completes.",
     "unstable": "CHAT_HISTORY_SNAPSHOT_CHANGED: the conversation changed during this read; no mixed page was "
                 "returned; restart with offset=0 and no snapshot.",
-    "changed": "CHAT_HISTORY_SNAPSHOT_CHANGED: the query, the archive/live generations or an edited row changed; "
+    "changed": "CHAT_HISTORY_SNAPSHOT_CHANGED: the query, the archive/live generations, an edited row or the hit order changed; "
                "no mixed page was returned; restart with offset=0 and no snapshot.",
+    "rooms_unreadable": "CHAT_HISTORY_SNAPSHOT_CHANGED: room membership is incomplete; "
+                        "no mixed page was returned; restart with offset=0 and no snapshot.",
 }
 
 
@@ -454,12 +549,13 @@ def search(memory: Any, query: WordQuery, *, room: Optional[int], voice: str = "
     ``text``, ``speaker`` (``author|asker|owner|closer|host``), ``label``), ``seals`` (``[(room, page)]``));
     ``total`` (exact, else ``None``) and ``observed``; ``offset``, ``more``; ``gaps``, ``notes``, ``seal_gap``;
     ``snapshot`` (this page's token, ``None`` when the capture did not stabilize) and ``unstable`` (why not:
-    ``edit``, ``import`` (still running) or ``import_failed``, else ``None``); ``path``.
+    ``edit``, ``rooms_unreadable``, ``import`` or ``import_failed``); ``path``.
     ``visible_only`` (the neighbour door) keeps only rows a visible room shows now (a positive room id: Main, a
     Project, a place), resolved by the room rule before counting and paging; the mind's reads keep every row."""
-    from ouroboros.chat_chain import format_address, row_address, source_row_id
+    from ouroboros.chat_chain import ROOM_RULE_GAPS, format_address, row_address, source_row_id
     from ouroboros.dialogue_provenance import owner_speech, row_author
     from ouroboros.memory import chat_history_filter, normalized_chat_history_query
+    from ouroboros.room_appearances import GAP_DETAILS
 
     root = pathlib.Path(memory.drive_root)
     exact = chat_history_filter(filters, "")
@@ -493,18 +589,12 @@ def search(memory: Any, query: WordQuery, *, room: Optional[int], voice: str = "
     newest = order != "oldest"
     read = _posted(memory, query) if room is None else None
     handover = (read or {}).get("handover")
-    scope_gap = ""
-    if room is not None:  # a room's selection reads the room rule: check its sources before any row is selected
-        try:
-            room_rule_sources(root)
-        except Exception as exc:
-            scope_gap = (f"rooms_unreadable ({type(exc).__name__}): which rows room {room} shows cannot be decided, "
-                         "so none was read")
-            read = _unread(memory, room)
-    if not scope_gap and read is not None and not handover:
+    resolver = room_rule_sources(root) if room is not None else None
+    scope_gap = resolver.gap if isinstance(resolver, _UnavailableWorkRooms) else ""
+    if read is not None and not handover:
         read["pairs"] = [(seq, row) for seq, row in read["pairs"] if judge(row)]
-    elif not scope_gap:
-        read = _scan(memory, room, judge)
+    else:
+        read = _scan(memory, room, judge, resolver=resolver, query=query)
         if handover:
             read["path"] += f": more posting candidates than the re-check bound of {RECHECK_BOUND}"
     coverage = read["coverage"]
@@ -522,26 +612,35 @@ def search(memory: Any, query: WordQuery, *, room: Optional[int], voice: str = "
             first_copies[hit_seq] = seq
     # The rooms of exactly the rows this read hands out (all hits for the door's admission, else the page).
     offset, count = max(0, int(offset)), max(1, int(count))
-    showing = Showing(root, [row for _seq, row in (hits_all if visible_only else hits_all[offset:offset + count])])
+    showing = Showing(root, [row for _seq, row in (hits_all if visible_only else hits_all[offset:offset + count])],
+                      resolver=resolver, certified_room=room)
     if visible_only:  # the hidden partition (0) and synthetic traffic are no room a person reads
         hits_all = [(seq, row) for seq, row in hits_all if any(chat > 0 for chat in showing.rooms(row))]
     moved = _text_revision(root) != revision
-    failed = any(gap.get("kind") == "history_import_failed" for gap in coverage.get("gaps") or [])
-    stable = bool(coverage.get("snapshot_stable")) and not moved
+    gap_kinds = {str(gap.get("kind", "")) for gap in coverage.get("gaps") or []}
+    failed = "history_import_failed" in gap_kinds
+    scoped_gap = room is not None and bool(ROOM_RULE_GAPS.keys() & gap_kinds)
+    appearance_gap = room is not None and bool(GAP_DETAILS.keys() & gap_kinds)
+    # The door uses the showing projection to select hits unless a visible room already admits them.
+    incomplete_room = bool(scope_gap or scoped_gap or appearance_gap or (
+        visible_only and (room is None or room <= 0) and showing.gap))
+    stable = bool(coverage.get("snapshot_stable")) and not moved and not incomplete_room
     normalized = {**normalized_chat_history_query(filters, ""), "words": list(query.items),
                   "room_id": "" if room is None else str(room), "voice": voice, "order": order or "newest",
                   "chat_text_revision": revision,
                   **({"visible_only": True} if visible_only else {})}
-    current = _snapshot(coverage, normalized)
-    if requested and (not stable or requested != current):
-        return _refusal("changed" if stable else "unstable" if moved else "import_failed" if failed else "importing")
+    selected = hits_all if room is not None or visible_only or voice == "owner" else None
+    current = _snapshot(coverage, normalized, selected) if stable else None
+    if requested and requested != current:
+        return _refusal("changed" if stable else "unstable" if moved else "import_failed" if failed else
+                        "rooms_unreadable" if incomplete_room else "importing")
     result: Dict[str, Any] = {"refused": None, "refused_kind": None, "path": read["path"],
-                              "unstable": "edit" if moved else None if stable else "import_failed" if failed
-                              else "import"}
+                              "unstable": "edit" if moved else None if stable else "import_failed" if failed else
+                              "rooms_unreadable" if incomplete_room else "import"}
     gaps = [f"{gap.get('kind') or 'unknown'}" + (f" ({gap['detail']})" if gap.get("detail") else "")
             for gap in coverage.get("gaps") or []] + gaps_extra
-    if showing.gap or scope_gap:
-        gaps.append(showing.gap or scope_gap)
+    if scope_gap or (showing.gap and not scoped_gap):
+        gaps.append(scope_gap or showing.gap)
     if moved:  # an edit landed while this read ran: its count is what it saw, never exact
         gaps.append(UNSTABLE_GAP)
     page = hits_all[offset:offset + count]
@@ -583,7 +682,7 @@ def _line(root: pathlib.Path, hit: Mapping[str, Any], query: WordQuery, rooms: A
     from ouroboros.dialogue_provenance import dialogue_provenance
 
     row = hit["row"]
-    where = ", ".join(rooms.label({"chat_id": chat}) for chat in hit["rooms"]) or "shown in no room"
+    where = ", ".join(rooms.label({"chat_id": chat}) for chat in hit["rooms"]) or "no confirmed room"
     if hit["rooms"] and hit["written_chat"] not in hit["rooms"]:
         where += f" (written in chat {hit['written_chat']})"
     who = str(hit["author"].get("label") or "author not recorded")
@@ -629,7 +728,9 @@ def words_history(memory: Any, query: WordQuery, *, room: Optional[int], voice: 
     if found["snapshot"]:
         header += f" Continue with offset={found['offset'] + len(hits)}, snapshot={found['snapshot']}."
     else:
-        header += " Snapshot unavailable because the capture did not stabilize."
+        header += (" Snapshot unavailable because room membership is incomplete." if
+                   found["unstable"] == "rooms_unreadable" else
+                   " Snapshot unavailable because the capture did not stabilize.")
     if gaps:
         header += " Gaps: " + "; ".join(gaps) + "."
     if found["seal_gap"]:
@@ -638,6 +739,9 @@ def words_history(memory: Any, query: WordQuery, *, room: Optional[int], voice: 
         header += f" Note: {note}."
     header += f" Read by {found['path']}."
     if not hits:
-        return header + ("\n\n(no rows whose words match)" if not found["observed"] else "")
+        if found["observed"]:
+            return header
+        return header + ("\n\n(no rows whose words match)" if found["total"] == 0 else
+                         "\n\n(no matching rows in the readable part; absence is not established)")
     rooms = RoomLabelResolver(root)
     return header + "\n\n" + "\n".join(_line(root, hit, query, rooms) for hit in hits)

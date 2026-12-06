@@ -5,7 +5,7 @@ import './fixtures/call_modules.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { installDomDouble } from './dom_double.js';
-const { createCallCapsule } = await import('../../skills/live_conversation/ui/call_capsule.js');
+const { createCallCapsule, slowUploadLine } = await import('../../skills/live_conversation/ui/call_capsule.js');
 const { panelBox } = await import('../../skills/live_conversation/ui/call_stage.js');
 const { CALL_VISUAL } = await import('../../skills/live_conversation/ui/call_aura.js');
 
@@ -443,4 +443,41 @@ test('an image-incapable engine explains its hidden Show action; capable engines
             assert.equal(h.$('.call-small').textContent, '', 'failure sheet owns its explanation');
         } finally { h.done(); }
     }
+});
+
+test('a slow upload\'s reduced or paused picture is one quiet line in every view that shows the call\'s words, and nothing once it is whole', () => {
+    const lines = {
+        'reduced screen': 'Screen reduced · slow upload', 'paused screen': 'Screen paused · slow upload',
+        'reduced camera': 'Camera reduced · slow upload', 'paused camera': 'Camera paused · slow upload',
+        'reduced ': 'Screen reduced · slow upload', 'paused ': 'Screen paused · slow upload',
+        'ok screen': '', 'ok camera': '',
+    };
+    for (const [key, words] of Object.entries(lines)) {
+        const [status, kind] = key.split(' ');
+        assert.equal(slowUploadLine({ status, kind }), words, key);
+    }
+    assert.equal(slowUploadLine(null), '');
+    // A phone's chip and the big view show the line; no step to take, no error tone. The keyboard view hides the
+    // call's words altogether (call.css), so there the line is only kept, unchanged, for the next view to show.
+    const h = harness({ width: 390 });
+    try {
+        h.set({ ...reset, state: 'live', liveSince: 1, sharing: 'camera', video: { status: 'paused', kind: 'camera' } });
+        const small = () => [h.$('.call-small').textContent, h.$('.call-small').hidden];
+        assert.deepEqual(small(), ['Camera paused · slow upload', false]);
+        assert.ok(h.$('.call-small').classList.contains('call-vision-note'));
+        assert.equal(h.wrap.dataset.callTone, '');
+        assert.ok([...h.page.querySelectorAll('.call-action')].every(button => button.hidden));
+        h.$('.call-keyboard').click();
+        assert.deepEqual([h.wrap.dataset.callView, ...small()], ['keyboard', 'Camera paused · slow upload', false],
+            'kept through the keyboard view, which hides it');
+        h.$('.call-keyboard').click();
+        h.capsule.expand();
+        assert.deepEqual([h.wrap.dataset.callView, ...small()], ['big', 'Camera paused · slow upload', false]);
+        h.set({ video: null });
+        assert.deepEqual(small(), ['', true]);
+        h.set({ video: { status: 'reduced', kind: 'screen' } });
+        h.set({ state: 'failed', code: 'slow_uplink' });
+        assert.equal(h.$('.call-small').textContent, '', 'the slow_uplink ending keeps its own sentence');
+        assert.equal(h.$('.call-state').textContent, 'The connection is too slow to send live audio');
+    } finally { h.done(); }
 });

@@ -1280,6 +1280,23 @@ def test_the_read_seam_keeps_the_lane_keys_of_a_migration_that_could_not_finish(
     assert any("review lanes not migrated" in r.getMessage() for r in caplog.records)
 
 
+@pytest.mark.parametrize("main, held", [("claudexor::codex=gpt-main (local)", False), ("claudexor::codex=gpt-main", True)],
+                         ids=["network-id-ending-in-the-label", "control"])
+def test_the_read_seam_blames_no_access_when_no_row_can_hold_a_running_main(caplog, main, held):
+    """A never-configured install whose Main runs on a network id that itself ends in `` (local)`` gets no factory
+    reviewer (a row would read that label as this computer's model) and reviews on Main's own route: the read says
+    so, never that its access cannot run Main. A Main a row can hold is the control: one factory row."""
+    import logging
+    from ouroboros.subscription_install_presets import factory_review_rows, main_without_row
+
+    document = {"OUROBOROS_MODEL": main, "USE_LOCAL_MAIN": False}
+    assert (len(factory_review_rows(document)), main_without_row(document)) == (int(held), not held)
+    with caplog.at_level(logging.INFO, logger="ouroboros.review_pool_migration"):
+        _read(document)
+    said = " ".join(record.getMessage() for record in caplog.records)
+    assert ("wait for Main" in said, "reviews on Main" in said) == (False, not held), said
+
+
 def test_the_five_lane_keys_are_retired_with_the_catalog_as_successor():
     assert set(REVIEW_POOL_MIGRATED_SETTING_KEYS) <= set(RETIRED_SETTING_KEYS)
     for key in REVIEW_POOL_MIGRATED_SETTING_KEYS:

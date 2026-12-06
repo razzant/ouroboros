@@ -134,7 +134,8 @@ _CONTROL_DIR_BACKUP_MAX_BYTES = 5 * 1024 * 1024
 # Historical private spellings stay as aliases for call sites and tests.
 from ouroboros.tools.process_facts import (  # noqa: E402
     active_resolved_runtime as _active_resolved_runtime,
-    process_environment_tool, record_runtime_selection, selected_process_environment, wrap_script_result, script_refusal_with_source,
+    SETTINGS_FILE_FIELD, SETTINGS_FILE_TOOL_SCHEMA, process_environment_tool, record_runtime_selection,
+    selected_process_environment, wrap_script_result, script_refusal_with_source,
     publish_process_facts as _publish_process_facts,  # noqa: F401 — historical private spelling for call sites and tests
 )
 from ouroboros.tools.shell_process import (  # noqa: E402
@@ -607,6 +608,18 @@ def _run_script(
     _body_start_epoch = time.time()  # st_mtime audit; monotonic below is for durations
     _body_start_ts = time.monotonic()
     executor_active = _executor_can_run_cwd(ctx, resolved_workdir)
+    if executor_active:
+        executor = executor_ref_from_ctx(ctx)
+        if executor is not None and (getattr(executor, "forbids_host_fallback", False) or getattr(executor, "kind", "") != "local"):
+            from ouroboros.workspace_executor_paths import ExecutorPathRefused
+
+            try:
+                executor_map_host_path(executor, resolved_workdir)
+            except ExecutorPathRefused as exc:
+                return script_refusal_with_source(ctx, _pre_spawn_refusal(
+                    ctx, f"⚠️ SHELL_ERROR: {exc}. root={binding.root}, cwd={resolved_workdir}", tool="run_script"))
+            except ValueError:
+                pass
     active_workspace_script = binding.root == "active_workspace"
     if active_workspace_script:
         # Workspace scripts stage in an owned per-run dir under <cwd>/.ouroboros/tmp_scripts: the run's
@@ -721,7 +734,8 @@ def get_tools() -> List[ToolEntry]:
                     ),
                 },
 	                "cwd": {"type": "string", "default": "", "description": "Omit for active_workspace; use system_repo[/subdir] for Ouroboros or skill_payload[/subdir] with bucket+skill_name for a skill. task_drive, artifact_store, user_files and authorized absolute cwd forms are accepted, including Docker backend aliases inside active_workspace."},
-	                "env_from_settings": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Explicit environment variable → saved setting key mapping. Uses existing Settings-selection authority; secret values are masked in diagnostics."},
+	                "env_from_settings": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Requires Settings access. Env var → key; diagnostics mask secrets."},
+	                SETTINGS_FILE_FIELD: SETTINGS_FILE_TOOL_SCHEMA,
 	                "bucket": {"type": "string", "enum": ["external", "clawhub", "ouroboroshub", "user_repo"], "description": "Physical skill location for cwd=skill_payload[/subdir]."},
 	                "skill_name": {"type": "string", "description": "Exact skill identity for cwd=skill_payload[/subdir]."},
 	                "outputs": {
@@ -771,7 +785,8 @@ def get_tools() -> List[ToolEntry]:
 	                "args": {"type": "array", "items": {"type": "string"}, "default": []},
                 "module_format": {"type": "string", "enum": ["esm", "commonjs"], "description": "Node only: 'esm' stages the script as an ES module (.mjs), 'commonjs' as CommonJS (.cjs). Omit to keep the project's own rules — a staged .js follows the nearest package.json, and the package scope with its '#imports' is unchanged either way."},
 	                "cwd": {"type": "string", "default": "", "description": "Omit for active_workspace; use system_repo[/subdir] for Ouroboros or skill_payload[/subdir] with bucket+skill_name for a skill. Docker backend aliases inside active_workspace are accepted."},
-	                "env_from_settings": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Explicit environment variable → saved setting key mapping. Uses existing Settings-selection authority; secret values are masked in diagnostics."},
+	                "env_from_settings": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Requires Settings access. Env var → key; diagnostics mask secrets."},
+	                SETTINGS_FILE_FIELD: SETTINGS_FILE_TOOL_SCHEMA,
 	                "bucket": {"type": "string", "enum": ["external", "clawhub", "ouroboroshub", "user_repo"], "description": "Physical skill location for cwd=skill_payload[/subdir]."},
 	                "skill_name": {"type": "string", "description": "Exact skill identity for cwd=skill_payload[/subdir]."},
 	                "outputs": {

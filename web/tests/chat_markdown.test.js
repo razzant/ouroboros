@@ -111,8 +111,23 @@ test('chatMarkdownUrl accepts external schemes and the exact file route', () => 
         ['mailto:owner@example.com', 'mailto:owner@example.com'],
         ['/api/files/download?path=reports%2Fq1.pdf', '/api/files/download?path=reports%2Fq1.pdf'],
         ['/api/files/download?path=reports%2Ffinal+copy.pdf', '/api/files/download?path=reports%2Ffinal+copy.pdf'],
+        // A task's delivered file as send_file names it (core_artifacts.py, `quote(..., safe='')` on both parts).
+        ['/api/tasks/t-1/artifacts/report.md', '/api/tasks/t-1/artifacts/report.md'],
+        ['/api/tasks/7f3a.b_C/artifacts/Q1%20report%20%281%29%20%D0%B8%D1%82%D0%BE%D0%B3.pdf',
+            '/api/tasks/7f3a.b_C/artifacts/Q1%20report%20(1)%20%D0%B8%D1%82%D0%BE%D0%B3.pdf'],
     ];
     for (const [source, expected] of cases) assert.equal(chatMarkdownUrl(source), expected, source);
+});
+
+test('chatMarkdownUrl admits a task file only at its bare route: no selector, nested name or other task route', () => {
+    for (const source of ['/api/tasks/t-1/artifacts/report.md?archive=report', '/api/tasks/t-1/artifacts/report.md?wrap_up=s1',
+        '/api/tasks/t-1/artifacts/report.md?relpath=report.md', '/api/tasks/t-1/artifacts/report.md#top',
+        '/api/tasks/t-1/artifacts/dir/report.md', '/api/tasks/t-1/artifacts/dir%2Freport.md', '/api/tasks/t-1/artifacts/a%5Cb.md',
+        '/api/tasks/t-1/artifacts/%2e%2e', '/api/tasks/t-1/artifacts/..', '/api/tasks/t-1/artifacts/', '/api/tasks/t-1/artifacts/a%00b',
+        '/api/tasks/-t/artifacts/report.md', '/api/tasks/t%2F1/artifacts/report.md', '/api/tasks/t-1/detail', '/api/tasks/t-1',
+        '/api/tasks/t-1/artifacts/%E0%A4%A.md', '//example.com/api/tasks/t-1/artifacts/report.md']) {
+        assert.equal(chatMarkdownUrl(source), '', source);
+    }
 });
 
 test('chatMarkdownUrl rejects unsafe or non-exact relative URLs', () => {

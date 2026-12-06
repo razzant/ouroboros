@@ -194,6 +194,13 @@ def schedule_subagent_properties() -> Dict[str, Any]:
                 "Omit unless you can state real checks; omitted/empty/blank means no claims."
             ),
         },
+        "route_options": {
+            "type": "object",
+            "description": (
+                "Optional OpenRouter serving preferences for this child alone (e.g. only, ignore, order, sort, "
+                "quantizations, allow_fallbacks, max_price). Use inspect_route first; never inherited by descendants."
+            ),
+        },
     }
 
 
@@ -299,6 +306,11 @@ def _shape_problems(params: Dict[str, Any], unsupported: Any) -> tuple[list[str]
             problems.append("allowed_origins must contain exact HTTP(S) origins without paths, credentials or wildcards.")
         else:
             selections["allowed_origins"] = list(dict.fromkeys(origins))
+    if params.get("route_options") is not None:
+        if not isinstance(params["route_options"], (dict, str)):
+            problems.append("route_options must be a JSON object of OpenRouter serving preferences.")
+        else:
+            selections["route_options"] = params["route_options"]
     return problems, selections
 
 
@@ -438,6 +450,7 @@ def _validated_schedule_fields(params: Dict[str, Any], *, ctx: Any = None,
         "resource_policy": resource_policy,
         "parent_contract": parent,
         **({"named_note_selection": selections["named_note_selection"]} if "named_note_selection" in selections else {}),
+        **({"route_options": selections["route_options"]} if "route_options" in selections else {}),
         **input_source_fields,
         **directory_options,
     }, ""

@@ -47,9 +47,9 @@ import uuid
 from typing import Any, Dict, List
 
 from ouroboros.consciousness_authority import (
-    consciousness_origin_metadata, declared_own_origin, is_declared_own, work_kind,
+    consciousness_origin_metadata, declared_own_origin, schedule_requires_own_time, work_kind,
 )
-from ouroboros.tools.control_routing import OWN_TIME_WAIT_NOTE, own_time_on
+from ouroboros.tools.control_routing import OWN_TIME_WAIT_NOTE
 from ouroboros.deadline_utils import naive_instant, parse_deadline_ts
 from ouroboros.dialogue_provenance import presence_caller_binding, presence_root_carrier, presence_root_relation
 from ouroboros.settings_scales import EFFORT_SCALE, requested_effort
@@ -145,7 +145,7 @@ def _manage_schedules(
                 return publish_no_effect(ctx, json.dumps({"ok": False, "status": "not_found",
                                          "schedule_id": schedule_id}), tool_name="manage_schedules")
             row = observed_store(root, {"tasks": [row]})["tasks"][0]
-            return _schedule_definition_reply(row, ok=True)
+            return _schedule_definition_reply(ctx, row, ok=True)
         if operation == "update":
             from ouroboros.owner_words import cited_owner_basis
             owner_basis, cite_error = cited_owner_basis(ctx, owner_words)
@@ -155,7 +155,7 @@ def _manage_schedules(
             return _update_schedule(ctx, root, schedule_id, reason, {
                 "name": name, "objective": objective, "context": context, "run_at": run_at,
                 "cron": cron, "timezone": timezone, "reasoning_effort": reasoning_effort}, owner_basis=owner_basis,
-                mine=mine is True)
+                mine=mine is True, owned_by=owned_by)
         if operation not in SCHEDULE_ACTIONS:
             return publish_no_effect(ctx, json.dumps({"ok": False, "status": "invalid_action",
                                "allowed": ["list", "get", "update", *sorted(SCHEDULE_ACTIONS)]}, sort_keys=True), tool_name="manage_schedules")
@@ -171,9 +171,9 @@ def _manage_schedules(
             expected_hold_id=expected_hold_id, relation=relation,
             writer_kind=writer_kind, writer_metadata=writer_metadata,
             owned_by=owned_by, agent=True)  # who the row belongs to is decided on the held row
-        declared = outcome.pop("declared_own", False)  # the locked write's own result: no read after it
-        if outcome.get("changed") and (note := _own_time_note(ctx, outcome.get("schedule"), declared)):
-            outcome["note"] = note.strip()
+        outcome.pop("declared_own", None)
+        outcome.pop("own_work", None)
+        requires_own_time = outcome.pop("requires_own_time", False)
     except ScheduleRefused as exc:
         # Same typed marker the sibling refusals carry: the text channel is the
         # registered ABI, so a refusal must be legible there and not only in the
@@ -192,8 +192,24 @@ def _manage_schedules(
     try:
         schedule = outcome.get("schedule")
         if isinstance(schedule, dict):
+            from supervisor.schedule_view import apply_own_time_observation
+
+            # A receipt describes the locked result, not a later edit to the same ID.
+            row = {**schedule, "requires_consciousness": requires_own_time}
+            own_time = _own_time_status(root, row, requires_own_time)
+            apply_own_time_observation(row, own_time)
+            if outcome.get("status") in {"updated", "hold_released", "changed_audit_incomplete"}:
+                if note := _own_time_sentence(own_time):
+                    outcome["note"] = note.strip()
             outcome["schedule"] = schedule_tool_projection(
-                {"tasks": [_stored_row(root, schedule)]}, limit=1, result_limit=result_limit)["tasks"][0]
+                {"tasks": [row]}, limit=1, result_limit=result_limit)["tasks"][0]
+            if "last_outcome" not in schedule:
+                outcome["schedule"].pop("outcome", None)  # no matching cached result on the written row
+            if "author" in schedule:  # the audit row does not carry the assignment template
+                outcome["schedule"]["author"] = schedule["author"]
+            for key in ("kind", "destination", "objective_preview", "objective_truncated", "objective_preview_truncated"):
+                outcome["schedule"].pop(key, None)  # no template to infer or preview here
+            outcome["schedule"].update({key: schedule[key] for key in ("kind", "destination") if key in schedule})
     except ScheduleRefused as exc:
         # The mutation is ALREADY durable and audited by the time the row is
         # rendered. A row this process cannot fit is a missing receipt detail,
@@ -216,7 +232,7 @@ def _manage_schedules(
     # letting the outer transport cut JSON mid-string; selectors are retained.
     compact = {key: outcome[key] for key in (
         "ok", "changed", "status", "schedule_id", "operation_id", "running_or_queued", "audit",
-        "detail", "detail_truncated", "schedule_omitted_reason",
+        "note", "detail", "detail_truncated", "schedule_omitted_reason",
     ) if key in outcome}
     # ``detail`` is already bounded above and often names the actual blocker;
     # keep it rather than replacing the one explanation
@@ -235,13 +251,39 @@ def _schedule_writer(ctx: ToolContext) -> tuple[str, dict]:
     return work_kind(getattr(ctx, "task_metadata", None)), metadata
 
 
-def _own_time_note(ctx: ToolContext, row: Any, declared: Any = None) -> str:
-    """The waiting sentence for a write that leaves a declared, enabled, not withdrawn row while own time is off;
-    ``""`` otherwise. ``declared``: the locked write's own answer, else read from the row's origin."""
-    row = row if isinstance(row, dict) else {}
-    declared = is_declared_own(row.get("writer_origin")) if declared is None else declared
-    live = row.get("enabled", True) is not False and not row.get("delete_requested_at")
-    return OWN_TIME_WAIT_NOTE if declared and live and not own_time_on(ctx) else ""
+def _own_time_status(root: Any, row: Any, requires_own_time: bool | None = None) -> str | None:
+    """Observe the switch for a live row subject to its gate; None means the gate does not apply.
+
+    Write receipts based on an audit row take the dispatch predicate from the locked full row.
+    """
+    from supervisor.consciousness_carriers import observe_own_time
+    from supervisor.schedule_view import _is_consumed_once
+
+    if not isinstance(row, dict) or not row:
+        return None
+    if not row.get("enabled", True) or row.get("delete_requested_at") or _is_consumed_once(row):
+        return None
+    required = schedule_requires_own_time(row) if requires_own_time is None else requires_own_time
+    return observe_own_time(root) if required else None
+
+
+def _own_time_sentence(status: str | None) -> str:
+    if status is None:
+        return ""
+    if status == "off":
+        return OWN_TIME_WAIT_NOTE
+    future = " Future firings wait while Consciousness is off."
+    if status == "panic":
+        return " This schedule waits while Panic holds." + future
+    if status == "unknown":
+        return " The state of Consciousness could not be confirmed." + future
+    if status == "saved_on":
+        return " Consciousness is saved as on; its live state could not be confirmed." + future
+    return future
+
+
+def _own_time_note(root: Any, row: Any, requires_own_time: bool | None = None) -> str:
+    return _own_time_sentence(_own_time_status(root, row, requires_own_time))
 
 
 def _mine_error(tool: str, mine: Any, owner_words: Any, *, other: bool = False, other_words: str = "") -> str:
@@ -255,30 +297,31 @@ def _mine_error(tool: str, mine: Any, owner_words: Any, *, other: bool = False, 
     return f"⚠️ TOOL_ARG_ERROR ({tool}): mine: {other_words}." if other else ""
 
 
-def _stored_row(root: Any, audit_row: dict) -> dict:
-    """The changed row as stored now: the audit row lacks the facts the view derives."""
-    from supervisor.followup_policy import observed_store
-    from supervisor.queue import ScheduleStoreUnreadable, load_schedule_store
-
-    try:
-        row = next((row for row in load_schedule_store(root)["tasks"]
-                    if str(row.get("id") or "") == str(audit_row.get("id") or "")), None)
-    except ScheduleStoreUnreadable:
-        return audit_row
-    return observed_store(root, {"tasks": [row]})["tasks"][0] if row else audit_row
+def _schedule_room(ctx: ToolContext) -> dict:
+    metadata = getattr(ctx, "task_metadata", None)
+    metadata = metadata if isinstance(metadata, dict) else {}
+    chat = getattr(ctx, "current_chat_id", None)
+    project = getattr(ctx, "project_id", "") or metadata.get("project_id") or ""
+    return {"chat_id": metadata.get("chat_id") if chat in (None, "") else chat, "project_id": str(project).strip()}
 
 
-def _schedule_definition_reply(row: dict, **facts) -> str:
-    """Keep the full definition; tool-result delivery retains a source before any cut."""
+def _schedule_definition_reply(ctx: ToolContext, row: dict, **facts) -> str:
+    """Keep the definition in the reading task's audience before retaining any reply bytes."""
+    from ouroboros.install_identity import recorded_id
+    from ouroboros.schedule_contract import schedule_recipient
+    from ouroboros.tool_access import canonical_data_root
     from supervisor.queue import schedule_activity_projection
 
-    return json.dumps({**facts, "schedule": schedule_activity_projection({"tasks": [row]})["tasks"][0]},
-                      ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    root = canonical_data_root(ctx)
+    recipient = schedule_recipient(_schedule_room(ctx), drive_root=root)
+    view = schedule_activity_projection({"tasks": [row]}, agent_audience=(recipient, recorded_id(root)))
+    return json.dumps({**facts, "schedule": view["tasks"][0]}, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
 
 def _update_schedule(ctx: ToolContext, root: Any, schedule_id: str, reason: str, fields: dict,
-                     owner_basis: dict | None = None, mine: bool = False) -> str:
+                     owner_basis: dict | None = None, mine: bool = False, owned_by: Any = None) -> str:
     from supervisor.queue import patch_scheduled_task
+    from supervisor.schedule_view import apply_own_time_observation
 
     patch = {key: str(value).strip() for key, value in fields.items() if value is not None and str(value).strip()}
     if patch.get("run_at") and patch.get("cron"):
@@ -306,17 +349,19 @@ def _update_schedule(ctx: ToolContext, root: Any, schedule_id: str, reason: str,
     elif "cron" in patch:
         patch["trigger"] = {"type": "cron", "expr": patch.pop("cron")}
     assignment = bool(patch.keys() & {"objective", "context"}) and not mine  # declared work carries no owner words
-    if assignment or owner_basis:  # a new assignment keeps the words that changed it; a verified cite is stored either way
+    if assignment:
         from ouroboros.owner_words import SCHEDULE_TEXT, carried_owner_corpus
+        from supervisor.schedule_lifecycle import schedule_source_facts
 
-        # The schedule text this run holds is replaced by the edit itself: only words join the row.
-        carried = [row for row in carried_owner_corpus(ctx) if row.get("source") != SCHEDULE_TEXT] if assignment else []
-        if words := [*carried, *([owner_basis] if owner_basis else [])]:
-            patch["owner_corpus"] = words
+        # The locked writer knows whether text really changed; a verified cite for a move is not an assignment.
+        *words, owner_basis = schedule_source_facts(ctx, [
+            *(row for row in carried_owner_corpus(ctx) if row.get("source") != SCHEDULE_TEXT), owner_basis])
+        patch["owner_corpus"] = words
     writer_kind, writer_metadata = _schedule_writer(ctx)
+    writer_metadata.pop("owner_basis", None)  # only this edit's own verified basis can reclassify it
     outcome = patch_scheduled_task(schedule_id, patch, reason=reason, actor="agent",
                                    task_id=str(getattr(ctx, "task_id", "") or ""), drive_root=root,
-                                   writer_kind=writer_kind, agent=True, declare=mine,
+                                   writer_kind=writer_kind, agent=True, declare=mine, owned_by=owned_by,
                                    writer_metadata={**writer_metadata,
                                                     **({"owner_basis": owner_basis} if owner_basis else {})})
     if outcome.get("ok") is False:
@@ -324,13 +369,22 @@ def _update_schedule(ctx: ToolContext, root: Any, schedule_id: str, reason: str,
     facts = {key: outcome[key] for key in ("status", "changed_fields", "audit", "reconsidered_claim")}
     author_changed = outcome.pop("author_changed", False)
     row = {key: value for key, value in outcome.items() if key not in facts}
-    notes += _own_time_note(ctx, row)
+    row["requires_consciousness"] = schedule_requires_own_time(row)
+    own_time = _own_time_status(root, row, row["requires_consciousness"])
+    apply_own_time_observation(row, own_time)
+    if outcome["status"] == "updated":
+        notes += _own_time_sentence(own_time)
     if author_changed:
-        facts["author_changed"] = ("declared own work became your human's: it now runs while the consciousness switch "
-                                   "is off and outside the consciousness allowance and task cap")
+        from ouroboros.consciousness_authority import schedule_author
+
+        facts["author_changed"] = {
+            "owner": "future runs are your human's work and no longer depend on the Consciousness switch",
+            "own": "future runs are your own work and wait while the Consciousness switch is off",
+            "peer": "future runs follow a linked Ouroboros's letter",
+        }.get(schedule_author(row), "the replacement no longer has a confirmed assignment author")
     if notes:
         facts["argument_note"] = notes.strip()
-    return _schedule_definition_reply(row, ok=outcome["audit"] == "recorded",
+    return _schedule_definition_reply(ctx, row, ok=outcome["audit"] == "recorded",
                                       changed=outcome["status"] == "updated", **facts)
 
 
@@ -431,8 +485,12 @@ def get_tools() -> List[ToolEntry]:
                                            "Cyber Pro only — otherwise the task starts at my human's recommended "
                                            "level and the result says so. Omit for that level.",
                         },
-                        "owner_words": {"type": "string", "description": _OWNER_WORDS_PARAM},
-                        "mine": {"type": "boolean", "description": "true: your own, as in start_task; waits while the switch is off."},
+                        "owner_words": {"type": "string", "description": (
+                            "Cite only a real request for this assignment. Your human's independent work does not wait "
+                            "for Consciousness to be on. " + _OWNER_WORDS_PARAM)},
+                        "mine": {"type": "boolean", "description": (
+                            "true: your own work waits while Consciousness is off. An uncited assignment you start "
+                            "from a wake or place waits too, even without mine.")},
                     },
                     "required": ["objective", "relation"],
                 },
@@ -451,7 +509,9 @@ def get_tools() -> List[ToolEntry]:
                 "text, naming the skill or knowledge with its living procedure, or a note's verbatim words "
                 "shown without waking a model. Every change requires a reason and is audited. Update "
                 "preserves policy holds and paused state; its receipt says if an unstarted claim was "
-                "reconsidered. A consumed one-shot re-arms only with a new run_at or a cron. "
+                "reconsidered. Ordinary timing and lifecycle changes keep the assignment's author. "
+                "Taking over future firings is a separate action in the owner's Schedules interface. "
+                "A consumed one-shot re-arms only with a new run_at or a cron. "
                 "disable/delete stop future dispatch; admitted work keeps running. delete withdraws the "
                 "record, restorable for a while and retained until its accepted work settles and retention "
                 "expires. Generic restore cancels withdrawal (the row comes back enabled, even if paused before) or enables a paused row; a consumed one-shot "
@@ -479,8 +539,15 @@ def get_tools() -> List[ToolEntry]:
                 "relation": {"type": "string", "enum": ["related", "independent"], "description": "Resolve a legacy unknown relationship on restore. Related must bind the existing origin; no fresh budget is inferred."},
                 "offset": {"type": "integer", "minimum": 0, "description": "Zero-based list offset."},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 20, "description": "Rows per list page (max 20; responses stay bounded)."},
-                "owner_words": {"type": "string", "description": "Update: " + _OWNER_WORDS_PARAM},
-                "mine": {"type": "boolean", "description": "Update: the new objective or context is your own, as in start_task."},
+                "owner_words": {"type": "string", "description": (
+                    "Update: read the whole message and cite the request that assigns the new objective or context. "
+                    "Two separate requests can come from one message. Your human's independent assignment "
+                    "does not wait for Consciousness to be on. "
+                    "Quote their verified words verbatim or the complete label they pressed. An earlier press already "
+                    "used for this schedule is not a fresh choice. Ordinary edits do not change whose work it is.")},
+                "mine": {"type": "boolean", "description": (
+                    "Update: the new objective or context is your own. Your own assignments, including an uncited "
+                    "one from a wake, wait while Consciousness is off.")},
             }, "required": ["action"], "additionalProperties": False},
         }, _manage_schedules, timeout_sec=30),
     ]
@@ -648,7 +715,7 @@ def _handle_schedule_followup(ctx: ToolContext, **params) -> str:
             return publish_no_effect(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR", text=(
                 f"ERROR: FOLLOWUP_EFFORT_INVALID: {exc}. Nothing was scheduled.")))
     from ouroboros.tool_access import canonical_data_root
-    from supervisor.queue import schedule_transaction
+    from supervisor.queue import schedule_table_transaction
 
     try:
         drive_root = canonical_data_root(ctx)
@@ -684,7 +751,7 @@ def _handle_schedule_followup(ctx: ToolContext, **params) -> str:
     from supervisor.queue import ScheduleStoreUnreadable
 
     try:
-        with schedule_transaction(drive_root):
+        with schedule_table_transaction(drive_root):
             if notify:
                 return _register_note(ctx, task_id, drive_root, objective, trigger, cron, timezone,
                                       timezone_note, origin, relation, name=str(params.get("name") or "").strip(),
@@ -729,17 +796,28 @@ def _register_note(ctx: ToolContext, task_id: str, drive_root: Any, objective: s
 
     The row keeps the words and when they were written; the scheduler tick shows
     them at the trigger (``supervisor/schedule_notes.py``)."""
+    from ouroboros.owner_words import OWNER_PRESS, OWNER_WORD_SOURCES, carried_owner_corpus
+    from ouroboros.schedule_contract import NOTE_DESTINATION, schedule_recipient
     from ouroboros.utils import utc_now_iso
     from supervisor.queue import ScheduleRefused, ScheduleStoreUnreadable, upsert_scheduled_task
+    from supervisor.schedule_lifecycle import schedule_source_facts
 
     pending = _pending_for_task(task_id, drive_root)
+    destination = schedule_recipient(_schedule_room(ctx), drive_root=drive_root)
+    corpus = []
+    if not mine and (owner_basis or destination):
+        # Keep the verified cite even if the writer's room is unknown. Only a recorded room carries other words.
+        words = [owner_basis] if owner_basis else [row for row in carried_owner_corpus(ctx)
+                 if row.get("source") in OWNER_WORD_SOURCES | {OWNER_PRESS}]
+        if words:
+            corpus = schedule_source_facts(ctx, words)
     record = {
         "id": f"followup-{task_id}-{uuid.uuid4().hex[:6]}", "name": name or f"Reminder of task {task_id}",
         "kind": "notify", "source": FOLLOWUP_SOURCE, "enabled": True,
         "timezone": timezone, "trigger": trigger,
         "notification": {"text": objective, "set_at": utc_now_iso()},
-        # My human's cited words live in the one home the lifecycle and Off read; a note's template holds only them.
-        **({"task": {"metadata": {"owner_corpus": [owner_basis]}}} if owner_basis else {}),
+        **({NOTE_DESTINATION: destination} if destination else {}),
+        **({"task": {"metadata": {"owner_corpus": corpus}}} if corpus else {}),  # never the delivered note
     }
     writer_kind, writer_metadata = _schedule_writer(ctx)
     try:
@@ -769,7 +847,7 @@ def _register_note(ctx: ToolContext, task_id: str, drive_root: Any, objective: s
         "your objective verbatim in the owner's chat as a System row signed with when you wrote it and when "
         "it was due (after downtime, at the next start with both times). Pending follow-ups for this task: "
         f"{len(pending) + 1}; the owner can disable or delete it from the Schedules "
-        f"surface.{audit_note}{notes}{_own_time_note(ctx, stored)}"
+        f"surface.{audit_note}{notes}{_own_time_note(drive_root, stored)}"
     )
 
 
@@ -784,14 +862,8 @@ def _register_followup(ctx: ToolContext, task_id: str, drive_root: Any,
     pending = _pending_for_task(task_id, drive_root)
     metadata_src = getattr(ctx, "task_metadata", None)
     root_task_id = metadata_src.get("root_task_id") if isinstance(metadata_src, dict) else None
-    project_id = str(
-        getattr(ctx, "project_id", "")
-        or (metadata_src.get("project_id") if isinstance(metadata_src, dict) else "")
-        or ""
-    ).strip()
-    source_chat_id = getattr(ctx, "current_chat_id", None)
-    if source_chat_id in (None, "") and isinstance(metadata_src, dict):
-        source_chat_id = metadata_src.get("chat_id")
+    room = _schedule_room(ctx)
+    source_chat_id, project_id = room["chat_id"], room["project_id"]
     record = {
         "id": f"followup-{task_id}-{uuid.uuid4().hex[:6]}",
         "name": name or f"Follow-up of task {task_id}",
@@ -830,18 +902,22 @@ def _register_followup(ctx: ToolContext, task_id: str, drive_root: Any,
     # A letter's related step keeps that letter's producer cap beside the billing group its relation binds.
     record["task"]["metadata"].update(related_money(metadata_src, relation["kind"]))
     from ouroboros.owner_words import carried_owner_corpus
+    from supervisor.schedule_lifecycle import schedule_source_facts
 
     # My human's words ride by value, as a drafted start's, the cited ones among them; none: no claim.
     # Declared own work carries none of my human's words (``mine`` and a cite are refused together).
-    if corpus := [] if mine else [*carried_owner_corpus(ctx), *([owner_basis] if owner_basis else [])]:
-        record["task"]["metadata"]["owner_corpus"] = corpus
+    if not mine:
+        words = [*carried_owner_corpus(ctx), *([owner_basis] if owner_basis else [])]
+        if corpus := schedule_source_facts(ctx, words):
+            record["task"]["metadata"]["owner_corpus"] = corpus
     # The resource choice rides BY VALUE (#1315): the origin's producer-stamped intent,
     # else a direct turn's own (its room's default, or Main's system repo).
     intent = followup_resource_intent(ctx, metadata_src, project_id)
     if intent:
         record["task"]["metadata"]["resource_intent"] = intent
     # The same Presence carrier a promote keeps: a speaker's metadata, or the binding a
-    # promoted descendant root acts for; the ceiling rides by value and no Project is chosen.
+    # promoted descendant root acts for; the ceiling rides by value and no Project is chosen,
+    # so no room's default rides either (an older record's is ignored: ``task_project_membership``).
     # A new root authors its own objective, context and acceptance premises;
     # only the origin's authority and general constraints survive by value. The
     # origin's own predecessor is not this root's: it reads its direct origin
@@ -855,6 +931,8 @@ def _register_followup(ctx: ToolContext, task_id: str, drive_root: Any,
             if key not in {"objective", "context", "expected_output", "acceptance_claims", "success_criteria",
                            "predecessor_authority", "context_requires_development"}}
         record["task"].pop("project_id", None)
+        if intent.get("kind") == "room_default":  # its origin room's default would contradict the place's scope
+            record["task"]["metadata"].pop("resource_intent", None)
     elif not carrier:
         # The owner's own work related to a place: an ordinary follow-up keeping only the relation.
         record["task"]["metadata"].update(presence_root_relation(metadata_src))
@@ -901,5 +979,5 @@ def _register_followup(ctx: ToolContext, task_id: str, drive_root: Any,
         f"record is durable in state/scheduled_tasks.json and {lifecycle}; the owner can "
         f"disable or delete it from the Schedules surface. Relationship: {relation['kind']}; "
         f"hold: {stored.get('followup_hold') or 'none'}; wait: {stored.get('followup_wait') or 'none'}."
-        f"{audit_note}{timezone_note}{_own_time_note(ctx, stored)}"
+        f"{audit_note}{timezone_note}{_own_time_note(drive_root, stored)}"
     )

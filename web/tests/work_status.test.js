@@ -44,6 +44,7 @@ test('the room says one short word for every activity, transition and exact call
         unknown: 'Activity unconfirmed', ended_with_runs: 'Working', paused_review_finishing: 'Paused',
         unconfirmed_run: 'Activity unconfirmed', paused_unattributed: 'Paused', pausing_with_queued_helper: 'Pausing…',
         two_works_one_pausing: 'Working', working_with_review: 'Working', paused_stop_unknown: 'Paused',
+        pause_source_settling: 'Waiting',
     };
     for (const [name, word] of Object.entries(words)) assert.equal(roomStatusView(stateOf(name)).text, word, name);
     // A waiting room whose turn is a question says so in its word, in the amber ink beside the owner's dot; no note
@@ -68,6 +69,8 @@ test('the mark is the server\'s shape; whose move it is stands beside it, said i
     assert.deepEqual(facts('spending_limit'), ['pause', 'held', true, 'action']);
     assert.deepEqual(facts('model_access'), ['still', 'held', true, 'action']);
     assert.deepEqual(facts('sleeping'), ['still', 'held', false, ''], 'a wait that ends by itself holds still dots');
+    assert.deepEqual(facts('pause_source_settling'), ['still', 'held', false, ''],
+        'a pause still being saved ends by itself too: no limit to reach, nothing for the owner to do');
     assert.deepEqual(facts('direct_question', 1), ['still', 'wait', true, ''], 'its own word says the question');
     assert.deepEqual(facts('unknown'), ['ring', 'unknown', false, '']);
     // The room moves while anything in it runs: a paused work's finishing review moves its room, under the word Paused.
@@ -292,6 +295,36 @@ test('a sleep whose chosen helper still awaits its own Resume says so beside Wai
     assert.equal(memberState(state, 'sw-c').because[0].code, 'awaiting_selection');
 });
 
+test('a pause whose saved work is still being read waits by itself: Stop alone, no Resume, no move for the owner', () => {
+    const settling = 'The pause is still being saved; Ouroboros finishes it by itself';
+    const state = stateOf('pause_source_settling');
+    assert.equal(state.works.length, 1, 'the queue\'s one row is one work');
+    assert.deepEqual([state.works[0].activity, state.works[0].release, state.works[0].live], ['waiting', 'self', false]);
+    // No spending limit to reach and nothing to press: only the Stop every work keeps; its Resume would only be refused.
+    assert.deepEqual(workControls(state.works[0]),
+        { stop: ['archive-pause'], stopEarlier: [], pause: '', resume: '', hurry: '', wrapUp: '', model: '' });
+    assert.deepEqual([...resumeTargets(state)], []);
+    assert.deepEqual([roomStatusView(state).owner, roomStatusView(state).amber], [false, '']);
+    // The member reads the same from the server: its own reason, in the server's sentence.
+    const member = memberState(body('pause_source_settling'), 'archive-pause');
+    assert.deepEqual([workRowView(member).word, workLine(member)], ['Waiting', settling]);
+});
+
+test('the owner\'s whole-tree pause whose saved work is still read offers no Resume; a loss says the loss', () => {
+    // The root's real marker under its tree's own fence: the Resume door refuses while the source is read, so none.
+    const settling = stateOf('pause_source_settling_tree');
+    assert.deepEqual([settling.works[0].activity, settling.works[0].release], ['waiting', 'self']);
+    assert.deepEqual(workControls(settling.works[0]),
+        { stop: ['tree-pause'], stopEarlier: [], pause: '', resume: '', hurry: '', wrapUp: '', model: '' });
+    assert.deepEqual([...resumeTargets(settling)], []);
+    assert.equal(settling.works[0].because[0].code, 'pause_source_settling');
+    // Proven lost: the recovery's own reason, not the press; the tree's Resume stays the tree's own.
+    const lost = stateOf('pause_source_lost_tree');
+    assert.deepEqual([lost.works[0].because[0].code, lost.works[0].because[0].text],
+        ['pause_source_unreadable', 'The work saved at the pause could not be read']);
+    assert.equal(workControls(lost.works[0]).resume, 'tree-lost');
+});
+
 test('a reusable slot gets no control by its id; a real target keeps its own', () => {
     const slot = { controls: [{ action: 'stop', target: 'active' }, { action: 'pause', target: 'active' },
         { action: 'stop', target: 't-1' }] };
@@ -418,6 +451,8 @@ test('rows: their word, the line beside it, tone, mark and the owner\'s move fro
     assert.deepEqual(['word', 'tone', 'mark'].map((key) => row('queued_and_pausing', 1)[key]), ['Queued', 'queued', 'still']);
     assert.deepEqual(['tone', 'mark'].map((key) => row('working_call')[key]), ['live', 'moving']);
     assert.deepEqual(['word', 'tone', 'mark'].map((key) => row('sleeping')[key]), ['Waiting', 'held', 'still']);
+    assert.deepEqual(row('pause_source_settling'), { word: 'Waiting', tone: 'held', mark: 'still', ...quiet,
+        secondary: 'The pause is still being saved; Ouroboros finishes it by itself' });
     // An outcome stays beside Finalizing…, its dot in the outcome's tone; unknown stays unknown, a ring.
     assert.deepEqual(row('finalizing_failed'), { word: 'Failed', secondary: 'Finalizing…', tone: 'failed', mark: 'moving',
         ...quiet, outcome: 'error' });

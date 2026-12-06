@@ -251,23 +251,39 @@ def _carried(task):
 
 
 @pytest.mark.parametrize("authors", [True, False], ids=["schedules_api", "legacy_unknown"])
-def test_a_scheduled_run_s_continue_carries_its_schedule_text_through_every_successor(tmp_path, monkeypatch, authors):
+@pytest.mark.parametrize("history", ["no_earlier_conditions", "admitted", "also_captured"])
+def test_a_scheduled_run_s_continue_carries_its_schedule_text_through_every_successor(
+    tmp_path, monkeypatch, authors, history,
+):
     """One Continue and a repeated one: each successor's corpus holds the occurrence's accepted objective and its
     context-only condition under the supplier recorded for them (an unknown one stays unknown), each successor hands
     them to its helpers, sessions and reviewers, and none of them ever verifies as owner words, while my human's own
     mail to the work stays theirs and citable."""
     from tests.test_owner_continue import _install_queue, _interrupted, _owner_mail
-    from ouroboros.owner_words import OWNER_SOURCES
-    from ouroboros.task_results import write_task_result
+    from ouroboros.main_context_authority import project_main_task_authority
+    from ouroboros.owner_words import OWNER_SOURCES, PRIOR_ASSIGNMENT_SOURCE, SCHEDULE_FIELD, SCHEDULE_TEXT
+    from ouroboros.task_results import load_task_result, write_task_result
     from supervisor.continuation_admission import admit_continuation
 
     _queue, _state, workers = _install_queue(tmp_path, monkeypatch)
-    _interrupted(tmp_path, reason_code="interrupted_retry_lost", schedule_admission=_scheduled_occurrence(authors=authors),
-                 origin_message_text="", origin_message_ref={})
+    occurrence = _scheduled_occurrence(authors=authors)
+    occurrence["task"]["chat_id"] = 1
+    earlier = "The applicable earlier condition stays in scope: use the garden notebook."
+    item = {"source": SCHEDULE_TEXT, "supplier": PRIOR_ASSIGNMENT_SOURCE, "field": f"{PRIOR_ASSIGNMENT_SOURCE}:0",
+            "schedule_id": "digest", "supplied_at": "2026-11-08T09:00:00+00:00", "content": earlier}
+    if history != "no_earlier_conditions":
+        occurrence["task"]["metadata"][SCHEDULE_FIELD] = [item]
+    terminal = ({"review_evidence": {"task_inputs": {"owner_requirements_and_decisions": [item]}}}
+                if history == "also_captured" else {})
+    unchanged = copy.deepcopy(occurrence)
+    _interrupted(tmp_path, reason_code="interrupted_retry_lost", schedule_admission=occurrence,
+                 origin_message_text="", origin_message_ref={}, chat_id=1, **terminal)
     _owner_mail(tmp_path)  # my human's words to the work: "Also add the charts", "Use last week's numbers"
     expected = [("objective", "Summarize the tickets.", "schedule_api" if authors else "",
                  "2026-11-09T09:00:00+00:00" if authors else ""),
                 ("context", CONDITION, "schedule_api" if authors else "", "2026-11-09T09:05:00+00:00" if authors else "")]
+    if history != "no_earlier_conditions":
+        expected.append((item["field"], earlier, PRIOR_ASSIGNMENT_SOURCE, item["supplied_at"]))
     predecessor = "pred-1"
     for hop in (1, 2):
         admitted = admit_continuation(predecessor, action_nonce=f"schedule-text-{hop}")
@@ -277,13 +293,171 @@ def test_a_scheduled_run_s_continue_carries_its_schedule_text_through_every_succ
         ctx, handed, renders, cited_owner_basis, owner_words_contain = _successor_reads(successor, tmp_path)
         owners = [row["content"] for row in ctx._owner_directives if row["source"] in OWNER_SOURCES]
         assert "Use last week's numbers" in owners, "my human's words stay theirs"
-        assert [item["content"] for item in handed] == ["Summarize the tickets.", CONDITION]
+        assert [item["content"] for item in handed] == [body for _field, body, _supplier, _stamp in expected]
+        if history != "no_earlier_conditions":
+            assert project_main_task_authority(successor)["prior_schedule_sources"].count(earlier) == 1
+            assert all(text.count(earlier) == 1 for text in renders.values())
+            assert not owner_words_contain(ctx, "use the garden notebook.")
         for audience, text in renders.items():
             assert CONDITION in text and "not my human's words" in text, (hop, audience)
             assert ("supplied by the Schedules API" if authors else "a supplier the host did not record") in text
         basis, refusal = cited_owner_basis(ctx, "Do not publish anything")
         assert basis is None and refusal and not owner_words_contain(ctx, CONDITION), "never cited as owner words"
         assert cited_owner_basis(ctx, "Use last week's numbers")[0]["source"] == "owner_mailbox"
-        write_task_result(tmp_path, successor["id"], "running", metadata=successor["metadata"])
+        write_task_result(tmp_path, successor["id"], "running", metadata=successor["metadata"],
+                          chat_id=successor["chat_id"])
         write_task_result(tmp_path, successor["id"], "failed", reason_code="interrupted_retry_lost", result="again")
         predecessor = successor["id"]
+    assert load_task_result(tmp_path, "pred-1")["schedule_admission"] == unchanged
+
+
+@pytest.mark.parametrize("room,workspace_project", [(1, "folder-project"), (729, "")], ids=["main-workspace", "place-room"])
+def test_continue_preserves_earlier_schedule_words_for_the_same_chat(tmp_path, monkeypatch, room, workspace_project):
+    from ouroboros.owner_continue import owner_sources
+    from ouroboros.owner_words import PRIOR_ASSIGNMENT_SOURCE, SCHEDULE_FIELD, SCHEDULE_TEXT
+    from supervisor.continuation_admission import _schedule_sources_for_successor
+
+    occurrence = _scheduled_occurrence()
+    task = occurrence["task"]
+    task.update(chat_id=room, project_id=workspace_project)
+    earlier = {"source": SCHEDULE_TEXT, "schedule_id": "digest", "field": f"{PRIOR_ASSIGNMENT_SOURCE}:0",
+               "supplier": PRIOR_ASSIGNMENT_SOURCE, "content": CONDITION, "supplied_at": "2026-11-07T09:00:00+00:00"}
+    task["metadata"][SCHEDULE_FIELD] = [earlier]
+    source = owner_sources(tmp_path, {"schedule_admission": occurrence,
+                                      "owner_mailbox": {"read_complete": True, "rows": []}}, task["id"])
+    assert source["schedule_place"] == [str(room), ""]
+    same_room = _schedule_sources_for_successor(source, {"chat_id": room, "project_id": workspace_project}, drive_root=tmp_path)
+    assert earlier in same_room["schedule_text"]
+    moved = _schedule_sources_for_successor(source, {"chat_id": 2082, "project_id": "new-project"}, drive_root=tmp_path)
+    [moved_earlier] = [item for item in moved["schedule_text"] if item.get("supplier") == PRIOR_ASSIGNMENT_SOURCE]
+    assert CONDITION not in moved_earlier["content"] and "outside this view" in moved_earlier["content"]
+    assert "supplied_at" not in moved_earlier
+
+    if room != 1:
+        monkeypatch.setattr("ouroboros.project_admission.reserved_project_for_chat", lambda *_: {"id": "project"})
+        unknown = _schedule_sources_for_successor(source, {"chat_id": room}, drive_root=tmp_path)
+        assert moved_earlier in unknown["schedule_text"]
+
+
+@pytest.mark.parametrize("worker_copy", ["absent", "captured"])
+def test_frozen_schedule_excerpt_and_history_follow_only_the_original_recipient(tmp_path, monkeypatch, worker_copy):
+    from ouroboros.owner_continue import owner_corpus_rows, owner_sources
+    from ouroboros.owner_words import PRIOR_ASSIGNMENT_SOURCE, SCHEDULE_FIELD
+    from ouroboros.schedule_contract import SCOPED_EXCERPT_REFS, keep_corpus_text
+    from supervisor.continuation_admission import _schedule_sources_for_successor
+    from supervisor.schedule_lifecycle import materialize_assignment_history
+
+    occurrence = _scheduled_occurrence()
+    task = occurrence["task"]
+    task["chat_id"] = 1
+    first, excerpt = "List orchard flowers.", "List meadow flowers instead."
+    source = {"source": "initial_user", "content": f"{first}\n{excerpt}", "msg_id": "chat 1 / flower-plan",
+              "chat_id": "1", "client_message_id": "flower-plan", "source_install_id": "install-1"}
+    earlier = {**source, "basis": "cited", "cited": first}
+    current = {**source, "basis": "cited", "content": excerpt, "cited": excerpt, "shared_source_index": 0}
+    mark = {"source": PRIOR_ASSIGNMENT_SOURCE, "destination": ["1", ""], "prior_index": 0}
+    definition = {"task": {"chat_id": 1, "text": excerpt, "metadata": {"owner_corpus": [current, mark]}},
+                  "prior_owner_corpus": [earlier]}
+    keep_corpus_text(definition)
+    monkeypatch.setattr("ouroboros.install_identity.recorded_id", lambda _root: "install-1")
+    task["metadata"]["schedule_id"] = occurrence["schedule_id"]
+    materialize_assignment_history(definition, task, drive_root=tmp_path)
+    assert task["metadata"][SCOPED_EXCERPT_REFS] == ["chat 1 / flower-plan"]
+    [accepted] = task["metadata"]["owner_corpus"]
+    assert accepted["content"] == excerpt and "shared_source_index" not in accepted
+    result = {"schedule_admission": occurrence, "owner_mailbox": {"read_complete": True, "rows": []}}
+    if worker_copy == "captured":
+        result["metadata"] = {"owner_corpus": [accepted]}
+        result["review_evidence"] = {"task_inputs": {"owner_requirements_and_decisions": [accepted]}}
+    gathered = owner_sources(tmp_path, result, task["id"])
+    assert not gathered["gaps"]
+    same = _schedule_sources_for_successor(gathered, {"chat_id": 1}, drive_root=tmp_path)
+    assert [row["content"] for row in same["later"]] == [excerpt]
+    assert first in same["schedule_text"][-1]["content"]
+
+    carried = {key: same[key] for key in ("original", "schedule", "schedule_place", SCOPED_EXCERPT_REFS, "later")}
+    next_result = {"metadata": {"owner_corpus": owner_corpus_rows(same), "continuation": {"owner_sources": carried}},
+                   "owner_mailbox": {"read_complete": True, "rows": []}}
+    again = owner_sources(tmp_path, next_result, "next")
+    assert not again["gaps"]
+    moved = _schedule_sources_for_successor(again, {"chat_id": 829, "project_id": "flowers"}, drive_root=tmp_path)
+    assert not moved["later"] and SCOPED_EXCERPT_REFS not in moved
+    assert "outside this view" in moved["schedule_text"][-1]["content"]
+    assert not any("flower-plan" in str(row) or excerpt in row["content"] for row in owner_corpus_rows(moved))
+    assert first in task["metadata"][SCHEDULE_FIELD][-1]["content"]
+
+
+def test_a_moved_continue_keeps_its_assignment_and_retains_text_carried_from_another_schedule(tmp_path):
+    from ouroboros.schedule_contract import SCOPED_EXCERPT_REFS
+    from supervisor.continuation_admission import _schedule_sources_for_successor
+
+    own = {"source": "schedule_text", "schedule_id": "digest", "field": "objective", "supplier": "task",
+           "content": "Write the garden digest."}
+    parent = {**own, "schedule_id": "weekly", "field": "context", "content": "Keep the drafts in this room."}
+    sources = {"schedule": {"schedule_id": "digest"}, "schedule_place": ["1", ""], "schedule_text": [own, parent],
+               SCOPED_EXCERPT_REFS: ["schedule weekly context"]}
+    assert _schedule_sources_for_successor(sources, {"chat_id": 1}, drive_root=tmp_path) == sources
+    moved = _schedule_sources_for_successor(sources, {"chat_id": 829, "project_id": "flowers"}, drive_root=tmp_path)
+    [kept, retained] = moved["schedule_text"]
+    assert kept == own and retained["field"] == "prior_assignment_source:carried"
+    assert "outside this view" in retained["content"] and "applicable limits still stand" in retained["content"]
+    assert moved["schedule_place"] == ["1", ""] and SCOPED_EXCERPT_REFS not in moved
+
+
+def test_what_an_admission_gave_its_run_keeps_that_recipient_through_continue():
+    from ouroboros.schedule_continuation import keep_admitted_recipient
+
+    text = {"source": "schedule_text", "schedule_id": "digest", "field": "context", "content": "Keep the drafts here.",
+            "source_install_id": "install-1"}
+    passage = {"source": "owner_mailbox", "chat_id": "1", "client_message_id": "digest-plan", "content": "List the meadow."}
+    read, other = {**passage, "source_install_id": "install-1"}, {**passage, "client_message_id": "another-plan"}
+    facts = {"schedule_place": ["1", ""], "schedule_excerpt_refs": ["chat 1 / digest-plan"]}
+    for metadata in (facts, {"continuation": {"owner_sources": facts}}):  # the run, and its Continue in whichever room
+        given = keep_admitted_recipient([text, passage, read, other], metadata, "install-1")
+        recipient = {"source_install_id": "install-1", "source_recipient": ["1", ""]}
+        assert given == [{**text, **recipient}, {**passage, **recipient}, read, other]
+    assert keep_admitted_recipient([text, passage], {}, "install-1") == [text, passage]  # no schedule started this run
+
+
+def test_an_older_admission_reads_its_recipient_from_its_own_receipt_only_when_nothing_froze_one(monkeypatch):
+    import ouroboros.schedule_continuation as continuation
+
+    text = {"source": "schedule_text", "schedule_id": "digest", "field": "context", "content": "Keep the drafts here.",
+            "source_install_id": "install-1"}
+    passage = {"source": "owner_mailbox", "chat_id": "1", "client_message_id": "digest-plan", "content": "List the meadow."}
+    occurrence = {"schedule_occurrence": {"schedule_id": "digest", "token": "tok"}}
+    mixed = {**occurrence, "schedule_excerpt_refs": ["chat 1 / digest-plan"]}  # scoped excerpts, recipient not frozen
+    reads = []
+    for proved in (["1", ""], None):  # the run's own receipt proves its recipient, or nothing does
+        monkeypatch.setattr(continuation, "admitted_recipient",
+                            lambda root, task_id, proved=proved: reads.append((root, task_id)) or proved)
+        for metadata, rows in ((occurrence, [text]), (mixed, [text, passage])):
+            kept = continuation.keep_admitted_recipient(rows, metadata, "install-1", "/data", "run")
+            assert kept == [{**row, "source_install_id": "install-1", "source_recipient": proved} for row in rows]
+    assert reads == [("/data", "run")] * 4
+    monkeypatch.setattr(continuation, "admitted_recipient", lambda *args: pytest.fail("no receipt read is needed"))
+    frozen = {**occurrence, "schedule_place": ["7", "garden"]}
+    moved = {"continuation": {"owner_sources": {"schedule": {"schedule_id": "digest"}}}}  # held by value, no recipient
+    assert continuation.keep_admitted_recipient([text], frozen, "install-1", "/data", "run") == [
+        {**text, "source_recipient": ["7", "garden"]}]
+    assert continuation.keep_admitted_recipient([text], moved, "install-1", "/data", "run") == [
+        {**text, "source_recipient": None}]
+    assert continuation.keep_admitted_recipient([text], {}, "install-1", "/data", "run") == [text]
+
+
+def test_only_a_runs_own_receipt_of_that_occurrence_proves_its_recipient(tmp_path, monkeypatch):
+    from ouroboros.schedule_continuation import admitted_recipient
+    from ouroboros.task_results import write_task_result
+    from tests.test_owner_continue import _install_queue
+
+    _install_queue(tmp_path, monkeypatch)
+    for task_id, token, chat in (("root", "token", 7), ("foreign", "another", 7), ("hidden", "token", 0)):
+        scheduled = receipt()["schedule_admission"]
+        scheduled["task"].update(id=task_id, chat_id=chat, project_id="garden")
+        scheduled["token"] = token  # "another": not the occurrence its task was frozen with
+        write_task_result(tmp_path, task_id, "scheduled", schedule_admission=scheduled)
+        write_task_result(tmp_path, task_id, "running", metadata=scheduled["task"]["metadata"])  # the run writes on
+    write_task_result(tmp_path, "unreceipted", "running", result="started")
+    assert admitted_recipient(tmp_path, "root") == ["7", "garden"]
+    assert [admitted_recipient(tmp_path, task_id) for task_id in ("foreign", "hidden", "unreceipted", "absent")] == [
+        None] * 4

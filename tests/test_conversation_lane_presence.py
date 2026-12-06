@@ -241,7 +241,10 @@ def test_a_host_serving_alone_runs_the_turn_on_the_disclosed_degraded_executor(p
 
 
 @pytest.mark.parametrize("saved", [False, True], ids=["empty_saved_queue", "saved_queue_not_restored"])
-def test_a_server_before_its_pool_arms_refuses_the_turn_typed_and_touches_no_saved_queue(pool, monkeypatch, saved):
+@pytest.mark.parametrize("initialized", [False, True], ids=["before_queue_init", "after_queue_init"])
+def test_a_server_before_its_pool_arms_refuses_the_turn_typed_and_touches_no_saved_queue(
+    pool, monkeypatch, saved, initialized,
+):
     """S9: in the server process (it owns the live queue of this root) a Presence event that arrives before the
     pool arms (the boot's window between ``queue.init`` and ``spawn_workers``, or after a whole-table stop) is not
     started: ``PresenceTurnNotStarted``, the typed 503 ``presence_turn_not_started`` retry the connector already
@@ -254,9 +257,9 @@ def test_a_server_before_its_pool_arms_refuses_the_turn_typed_and_touches_no_sav
     from supervisor.inline_carrier import inline_vitals
 
     monkeypatch.setattr(conversation_lane, "_ARMED_TABLE", None)
-    monkeypatch.setattr(queue, "INITIALIZED", True)
+    monkeypatch.setattr(queue, "INITIALIZED", initialized)
     monkeypatch.setattr(queue, "OWNER_PID", os.getpid())
-    assert queue.owns_live_queue(pool.root)
+    assert queue.owns_live_queue(pool.root) is initialized
     path = queue.QUEUE_SNAPSHOT_PATH
     if saved:  # the previous generation's queue, not restored by this one yet
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -272,13 +275,37 @@ def test_a_server_before_its_pool_arms_refuses_the_turn_typed_and_touches_no_sav
     with pytest.raises(presence_runner.PresenceTurnNotStarted):
         dispatch_presence_turn(SimpleNamespace(turn_id=turn_id), drive_root=pool.root, skill_name="telegram-bot",
                                admission=admission, event=event, event_payload=_payload(event), staged_files=[],
-                               gate_wait=True)
+                               gate_wait=True, managed_queue=True)
     assert turn_id not in workers.RUNNING and registry.find(turn_id) is None
     assert inline_vitals()["degraded_total"] == degraded_before, "nothing ran on a server thread"
     if saved:
         assert path.read_bytes() == before, "the saved queue is untouched"
     else:
         assert not path.exists()
+
+
+@pytest.mark.parametrize("publication", [False, None])
+def test_an_embedded_host_without_a_retrying_lane_refuses_unconfirmed_admission(pool, monkeypatch, publication):
+    import os
+
+    from ouroboros import presence_admission
+    from supervisor import inline_carrier, queue
+
+    monkeypatch.setattr(conversation_lane, "_ARMED_TABLE", None)
+    monkeypatch.setattr(conversation_lane, "_SPAWN_REFUSED", ["carrier_spawn_refused:OSError"])
+    monkeypatch.setattr(queue, "INITIALIZED", True)
+    monkeypatch.setattr(queue, "OWNER_PID", os.getpid())
+    monkeypatch.setattr(queue, "persist_queue_snapshot", lambda **kw: None)
+    monkeypatch.setattr(queue, "publish_queue_snapshot", lambda **kw: publication)
+    monkeypatch.setattr(inline_carrier, "start_inline_turn", lambda *a, **kw: pytest.fail("turn started"))
+    admission, event = _admission(), _event()
+    monkeypatch.setattr(presence_admission, "admit_presence_turn", lambda **kw: admission)
+    turn_id = presence_runner.presence_turn_task_id(admission.binding_id, event.source_event_id)
+    with pytest.raises(presence_runner.PresenceTurnNotStarted, match="turn did not start"):
+        dispatch_presence_turn(SimpleNamespace(turn_id=turn_id), drive_root=pool.root, skill_name="telegram-bot",
+                               admission=admission, event=event, event_payload=_payload(event), staged_files=[],
+                               gate_wait=True, managed_queue=True)
+    assert turn_id not in workers.RUNNING
 
 
 def test_an_owner_turns_intake_follows_its_own_loop_and_never_another_writers(tmp_path):

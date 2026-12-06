@@ -237,7 +237,7 @@ def _request_changed_text(ctx: Any, record: Dict[str, Any], *, outcome: bool = F
     lines += [f"- {text}".replace("\n", "\n  ") for text in words] or [  # each whole and dated, every one
         "- (the request changed: its claims, contract, readings or the room's late reviews; no row of your human is new "
         "to that review)"]
-    found = _outcome_lines(record) if outcome else []
+    found = _outcome_lines(ctx, record) if outcome else []
     if found:
         lines += ["What that review found:", *found]
     lines.append("Do they change what was asked? If they do, revise the result, or ask for a review of the current "
@@ -536,7 +536,7 @@ def pending_review_choice_offered(ctx: Any) -> bool:
     return bool(getattr(ctx, "_result_review_pending", "")) and not _blocking_enforcement()
 
 
-def _outcome_lines(record: Dict[str, Any]) -> List[str]:
+def _outcome_lines(ctx: Any, record: Dict[str, Any]) -> List[str]:
     """A review's outcome, whole: every finding in the record's order (critical, advisory, then an added
     reviewer's, heard and never counted) and why no verdict formed when none did. Nothing is cut."""
     verdict = dict(record.get("verdict") or {})
@@ -546,9 +546,9 @@ def _outcome_lines(record: Dict[str, Any]) -> List[str]:
              for name, note in (("critical_findings", ""), ("advisory_findings", ""),
                                 ("additional_findings", "; added reviewer, heard, not counted"))
              for finding in verdict.get(name) or [] if isinstance(finding, dict)]
-    from ouroboros.review_continuation import continuable_seats
+    from ouroboros.tools.review_change import _result_with_stopped_offers
 
-    if offers := continuable_seats(record):  # continued only by the author's explicit choice, in the same wave
+    if offers := _result_with_stopped_offers(ctx, record, reused=True)["continuable_seats"]:
         lines.append("Stopped reviewers you may continue: review_change(review_reference="
                      + json.dumps({"record_id": record.get("record_id"), "task_id": record.get("task_id"), "surface": "result"})
                      + ", continue_seats=" + json.dumps([{k: o[k] for k in ("seat_id", "operation_id")} for o in offers]) + ").")
@@ -559,7 +559,7 @@ def _outcome_lines(record: Dict[str, Any]) -> List[str]:
     return lines
 
 
-def _findings_text(record: Dict[str, Any], *, blocking: bool, required: bool = True, revised: bool = False,
+def _findings_text(ctx: Any, record: Dict[str, Any], *, blocking: bool, required: bool = True, revised: bool = False,
                    raised: Optional[bool] = None) -> str:
     """Hand back the whole outcome and its actual recovery. Advisory leaves another wave to the author;
     Blocking needs PASS, Required alone adds a host wave; a raised cycle cap permits the author's explicit retry."""
@@ -570,7 +570,7 @@ def _findings_text(record: Dict[str, Any], *, blocking: bool, required: bool = T
               f"{aggregate}. Your current result differs and was not reviewed; this verdict stays that version's."
               if revised else
               f"[Result review] Your result {'was not reviewed' if aggregate == 'NOT_DISPATCHED' else 'was reviewed before delivery'} (record {record.get('record_id')}): {aggregate}."),
-             *_outcome_lines(record)]
+             *_outcome_lines(ctx, record)]
     lines.append(("Blocking enforcement: no review of this result can be bought until your human raises the review "
                   "ceiling, and it is not delivered unreviewed; stop the task explicitly, or wait for that."
                   if capped and not raised else
@@ -754,7 +754,7 @@ def _revised(ctx: Any, hold: Any, llm_trace: Dict[str, Any], subject: Any, recor
     Blocking holds until a review passes the delivered version."""
     received, record_id = _outcome_received(ctx, llm_trace, record), str(record.get("record_id") or "")
     if blocking:
-        return _show(ctx, hold, _findings_text(record, blocking=True, required=required, revised=True), record,
+        return _show(ctx, hold, _findings_text(ctx, record, blocking=True, required=required, revised=True), record,
                      "revision", outcome=not received)
     pair, aggregate = [record_id, subject.diff_sha], str((record.get("verdict") or {}).get("aggregate") or "")
     asked, words_asked = (getattr(ctx, name, None) or [] for name in ("_result_review_revision_asked",
@@ -770,7 +770,7 @@ def _revised(ctx: Any, hold: Any, llm_trace: Dict[str, Any], subject: Any, recor
         ctx._result_review_request_asked = [*words_asked, pair] if words else words_asked
         said = ["Its reviewers did not see these words of your human; do they change what was asked?",
                 *(f"- {text}".replace("\n", "\n  ") for text in words)] if words else []
-        return _show(ctx, hold, "\n".join([_findings_text(record, blocking=False, revised=True), *said]), record,
+        return _show(ctx, hold, "\n".join([_findings_text(ctx, record, blocking=False, revised=True), *said]), record,
                      "revision", outcome=not received)
     run = _bind_review_run(llm_trace, record, subject.diff_sha, "advisory", earlier_revision=True)
     run["informed_finish"] = _acceptance(ctx, subject.diff_sha, record)
@@ -929,7 +929,7 @@ def result_review_at_delivery(ctx: Any, content: str, llm_trace: Dict[str, Any],
             return _after_refusal(ctx, llm_trace, subject.diff_sha)
         elif standing or not required:  # still spent, or an author's own review: held until a review passes it
             ctx._completion_hold_cause = BLOCKING_REFUSAL_CAUSE  # each hold names its cause to the delivery owner
-            hold(_findings_text(settled_result_record(ctx, subject.diff_sha, rows, refusal=True) or {"verdict": {
+            hold(_findings_text(ctx, settled_result_record(ctx, subject.diff_sha, rows, refusal=True) or {"verdict": {
                 "aggregate": "NOT_DISPATCHED"}}, blocking=True, required=bool(required), raised=not standing))
             return True
     # The only review of this exact answer may have judged an earlier request (the owner's words changed since): one
@@ -990,11 +990,11 @@ def result_review_at_delivery(ctx: Any, content: str, llm_trace: Dict[str, Any],
     aggregate = str((record.get("verdict") or {}).get("aggregate") or "")
     received = _outcome_received(ctx, llm_trace, record)
     if aggregate == "PASS":  # a PASS its author has not received is handed back once too (owner, 2 Nov)
-        return False if received else _show(ctx, hold, _findings_text(record, blocking=False), record, "pass")
+        return False if received else _show(ctx, hold, _findings_text(ctx, record, blocking=False), record, "pass")
     if aggregate == "NOT_DISPATCHED":
         ctx._result_review_refused = {**(getattr(ctx, "_result_review_refused", None) or {}), subject.diff_sha: {
             "ceiling": _ceiling(record), "record_id": record_id}}
     if not received or blocking:  # Blocking holds any completed review of this result that did not pass it
-        return _show(ctx, hold, _findings_text(record, blocking=blocking, required=bool(required)), record, "findings")
+        return _show(ctx, hold, _findings_text(ctx, record, blocking=blocking, required=bool(required)), record, "findings")
     run["informed_finish"] = _acceptance(ctx, subject.diff_sha, record)  # the mind received it and delivered
     return False

@@ -13,8 +13,10 @@ from types import SimpleNamespace
 from ouroboros import loop as loop_module
 from ouroboros import loop_model_call
 from ouroboros.provider_models import tool_schema_limit
-from ouroboros.tool_capabilities import CORE_TOOL_NAMES, MCP_GATEWAY_TOOL_NAME, META_TOOL_NAMES, ROUTE_TAIL_TOOL_NAMES
-from ouroboros.tool_policy import PURPOSE_CHARS, fit_tool_schemas_to_limit, route_tool_limit_notice, tool_purpose
+from ouroboros.tool_capabilities import (
+    CORE_TOOL_NAMES, MCP_GATEWAY_TOOL_NAME, META_TOOL_NAMES, NANO_STANDING_SEED, STANDARD_STANDING_SEED, TOOL_GATEWAY_NAME,
+)
+from ouroboros.tool_policy import fit_tool_schemas_to_limit, route_tool_limit_notice, tool_purpose
 from tests.provider_contract_ci import (
     CANARY_TOOL_NAME,
     delegate_start_canary_arguments,
@@ -24,7 +26,8 @@ from tests.provider_contract_ci import (
 )
 
 OPENAI_MAIN = "openai::gpt-5.6-terra"
-PINNED = sorted(CORE_TOOL_NAMES | META_TOOL_NAMES | {MCP_GATEWAY_TOOL_NAME})  # the gateway keeps the list stable
+# Synthetic 128-cap ceiling fixture omits call_tool so all extras enter the candidate array and trigger the cap.
+PINNED = sorted((set(STANDARD_STANDING_SEED) | META_TOOL_NAMES) - {TOOL_GATEWAY_NAME})
 
 
 def _schema(name):
@@ -33,7 +36,7 @@ def _schema(name):
 
 
 def _catalog(total):
-    """Extras FIRST, so a plain truncation would cut core schemas."""
+    """Extras FIRST, so a plain truncation would cut standing schemas."""
     assert total > len(PINNED), "the pinned catalog alone is already this large"
     extras = [f"extra_{index:02d}" for index in range(total - len(PINNED))]
     return [_schema(name) for name in (*extras, *PINNED)]
@@ -55,12 +58,13 @@ def test_reselecting_a_full_tool_set_keeps_previously_omitted_tail_at_its_normal
     from ouroboros.provider_models import PROVIDER_TOOL_SCHEMA_LIMITS
     from ouroboros.window_learning import route_schema_trials
 
-    catalog = [_schema(name) for name in ('finish_task', 'maintain_harness', 'ordinary_work')]
+    # Rank order: Nano/Standard standing (read_file, finish_task) precede non-standing extras.
+    catalog = [_schema(name) for name in ('finish_task', 'read_file', 'maintain_harness')]
     monkeypatch.setitem(PROVIDER_TOOL_SCHEMA_LIMITS, 'openai', 2)
     slot = SimpleNamespace(_route_left_out_tool_names={'maintain_harness'}, _actor_loaded_tool_names=set())
     registry = SimpleNamespace(_ctx=slot, schemas=lambda: deepcopy(catalog), callable_rows=lambda _ns: [])
     selected = route_schema_trials(registry, [], catalog[:1], 'nano', OPENAI_MAIN, False, reselect=True)
-    assert _names(selected('max').schemas) == ['finish_task', 'ordinary_work']
+    assert _names(selected('max').schemas) == ['finish_task', 'read_file']
     assert selected('max').left_out == ('maintain_harness',)
     assert slot._route_left_out_tool_names == {'maintain_harness'}
 
@@ -250,20 +254,17 @@ def test_the_ceiling_keeps_a_tool_this_task_already_called():
 
 def test_a_schema_the_actor_enabled_stays_though_no_fit_left_it_out_before(tmp_path, monkeypatch):
     """A cold continuation keeps only its fitted list and a late-registered tool was never left out:
-    what enable_tools loads in this run is the actor's choice, so the ceiling keeps it."""
+    when enable_tools loads natively (e.g. voice / gateway=False), the ceiling keeps the actor's choice."""
     from ouroboros import loop, provider_models
-    from ouroboros.tool_policy import initial_tool_schemas
     from ouroboros.tools.registry import ToolRegistry
 
     registry = ToolRegistry(repo_dir=tmp_path, drive_root=tmp_path)
-    # The route tail would leave first; its own order is pinned by the role test below.
-    catalog = [schema for schema in initial_tool_schemas(registry)
-               if schema["function"]["name"] not in ROUTE_TAIL_TOOL_NAMES]
+    catalog = registry.schemas()
     unpinned = [name for name in _names(catalog) if name not in PINNED]
     chosen, tail = unpinned[-1], unpinned[-2]
     resident = [schema for schema in catalog if schema["function"]["name"] != chosen]
     monkeypatch.setitem(provider_models.PROVIDER_TOOL_SCHEMA_LIMITS, "openai", len(resident))  # at the ceiling
-    loop._setup_dynamic_tools(registry, resident, [])
+    loop._setup_dynamic_tools(registry, resident, [], gateway=False)
     assert "Call schemas loaded" in registry.execute("enable_tools", {"tools": chosen})
     ctx = _round_ctx(resident)
     ctx.tools = registry
@@ -279,7 +280,7 @@ def test_a_schema_the_actor_enabled_stays_though_no_fit_left_it_out_before(tmp_p
 
 
 def _installed_catalog(tmp_path, skill_tools):
-    """The shipped registry's round-one schemas plus one default-on skill's tools, in the product's order."""
+    """The standing schemas plus pinned skill/extra tools exceeding the 128 ceiling."""
     from ouroboros.tool_policy import initial_tool_schemas
     from ouroboros.tools.registry import ToolRegistry
 
@@ -291,50 +292,47 @@ def _installed_catalog(tmp_path, skill_tools):
 
 
 def test_a_route_that_cannot_carry_every_schema_sends_memory_and_work_and_names_the_tail(tmp_path):
-    """The rule beside CORE_TOOL_NAMES: memory and the work in front of the mind are always sent; owner
-    administration, rescue and one-off media wait behind every other schema; each left-out tool is named
-    with its own purpose. A tail tool this task already called keeps its place, and one whole skill
-    loaded on purpose still fits."""
-    memory = {"journal_read", "journal_write", "workpad_read", "workpad_write", "memory_map",
-              "memory_update_registry", "compact_context"}
+    """Ranking under a 128-tool cap: Nano floor (0) -> Standard standing (1) -> history protect (2) ->
+    current load first (3) -> earlier keep (4) -> extras/pins (5). Standing tools stay far under 128
+    even with a 25-tool skill pinned; overflowing extras are left out with their whole first sentence."""
+    standing_memory = {"memory_read", "knowledge_read", "knowledge_write", "journal_write",
+                       "workpad_read", "workpad_write", "compact_context"}
     from ouroboros.tools.registry import ToolRegistry
 
     registered = set(ToolRegistry(repo_dir=tmp_path, drive_root=tmp_path)._entries)
-    assert ROUTE_TAIL_TOOL_NAMES <= registered and ROUTE_TAIL_TOOL_NAMES.isdisjoint(CORE_TOOL_NAMES)
-    # Installation upkeep: its reader takes ordinary order, its two actions wait in the tail; the skill runner is sent.
-    assert "inspect_harness" not in CORE_TOOL_NAMES | ROUTE_TAIL_TOOL_NAMES and "skill_exec" in CORE_TOOL_NAMES
-    assert {"maintain_harness", "free_storage"} <= ROUTE_TAIL_TOOL_NAMES
-    for skill_tools in (25, 4):  # macOS/Linux and Windows default-on computer-use skills
-        catalog = _installed_catalog(tmp_path, skill_tools)
-        kept, left_out = fit_tool_schemas_to_limit(catalog, 128)
-        assert len(kept) == 128 and memory <= set(_names(kept)) and memory <= CORE_TOOL_NAMES
-        tail = [name for name in _names(catalog) if name in ROUTE_TAIL_TOOL_NAMES]
-        assert tail and set(tail).isdisjoint(_names(kept))
-        assert set(_names(kept)) - set(PINNED)  # ordinary schemas were sent while the whole tail waited
-        called = tail[0]
-        for chosen in ({"protect": (called,)}, {"first": (called,)}, {"keep": (called,)}):  # history, this load, an earlier one
-            kept_called, _ = fit_tool_schemas_to_limit(catalog, 128, **chosen)
-            assert called in _names(kept_called), chosen
-        skill = [name for name in _names(catalog) if name.startswith("ext_")]
-        loaded, _ = fit_tool_schemas_to_limit(catalog, 128, first=skill)
-        assert set(skill) <= set(_names(loaded)) and memory <= set(_names(loaded))  # memory stays beside a skill
-        notice = route_tool_limit_notice(OPENAI_MAIN, 128, len(catalog), left_out, selectors=META_TOOL_NAMES,
-                                         schemas=catalog)
-        by_name = {schema["function"]["name"]: schema for schema in catalog}
-        for name in left_out:
-            purpose, cut = tool_purpose(by_name[name])
-            assert f"\n- {name}: {purpose}{'…' if cut else ''}\n" in notice
-        assert notice == route_tool_limit_notice(OPENAI_MAIN, 128, len(catalog), left_out,
-                                                 selectors=META_TOOL_NAMES, schemas=list(reversed(catalog)))
-    # The one short purpose: the first sentence, bounded with or without a sentence stop.
+    assert set(NANO_STANDING_SEED) < set(STANDARD_STANDING_SEED) <= registered
+    assert CORE_TOOL_NAMES == frozenset(STANDARD_STANDING_SEED)
+    # Normal standing + 25 pinned skill tools fits well inside 128 with zero overflow.
+    assert len(_installed_catalog(tmp_path, 25)) < 128
+    # Overflow case: 100 pinned skill tools push past 128.
+    catalog = _installed_catalog(tmp_path, 100)
+    kept, left_out = fit_tool_schemas_to_limit(catalog, 128)
+    assert len(kept) == 128 and standing_memory <= set(_names(kept)) and set(STANDARD_STANDING_SEED) <= set(_names(kept))
+    assert left_out and set(left_out).isdisjoint(_names(kept))
+    called = left_out[-1]
+    for chosen in ({"protect": (called,)}, {"first": (called,)}, {"keep": (called,)}):
+        kept_called, _ = fit_tool_schemas_to_limit(catalog, 128, **chosen)
+        assert called in _names(kept_called), chosen
+    from ouroboros.tool_policy import route_tool_omission_purposes
+
+    notice = route_tool_limit_notice(OPENAI_MAIN, 128, len(catalog), left_out, selectors=META_TOOL_NAMES,
+                                     schemas=catalog)
+    expected_purposes = route_tool_omission_purposes(left_out, catalog)
+    for name in left_out:
+        assert f"\n- {name}: {expected_purposes[name]}\n" in notice
+        # Displaced pinned extensions preserve full multi-sentence constraints (4B).
+        if name.startswith("ext_"):
+            assert "Its details." in expected_purposes[name]
+    assert notice == route_tool_limit_notice(OPENAI_MAIN, 128, len(catalog), left_out,
+                                             selectors=META_TOOL_NAMES, schemas=list(reversed(catalog)))
+    # tool_purpose extracts the whole first sentence without chopping at 120 chars.
     def described(text):
         return {"function": {"name": "a", "description": text}}
 
     assert tool_purpose(described("Does one thing. And more.")) == ("Does one thing.", False)
     assert tool_purpose(described("No stop here")) == ("No stop here", False)
-    for text in ("word " * 60, "Long " * 60 + ". Then more."):
-        purpose, cut = tool_purpose(described(text))
-        assert len(purpose) == PURPOSE_CHARS and cut
+    long_first = ("Long " * 40).strip() + "."
+    assert tool_purpose(described(long_first + " Then more.")) == (long_first, False)
     # Every other route carries the same catalog byte for byte, in its own order.
     for model, use_local in (("openai/gpt-5.6-luna", False), ("anthropic::claude-sonnet-5", False),
                              ("claudexor::codex=gpt-6.2-astra", False), (OPENAI_MAIN, True)):

@@ -135,6 +135,52 @@ def test_import_export_and_regenerate_keep_owner_pins(tmp_path, monkeypatch):
         assert {item["language"] for item in client.get("/api/ui/i18n").json()["languages"]} == {"de", "ru"}
 
 
+def test_the_counts_a_person_reads_leave_out_a_telegram_panels_own_row_and_keep_it_queued(tmp_path, monkeypatch):
+    """A panel's own request waits for its next press, an older bridge's sentence is let go unbought: the status, the
+    language list and the Import and Regenerate replies count what waits for every window; the queue keeps all three."""
+    monkeypatch.setenv("OUROBOROS_UI_LANGUAGE", "ru")
+    memory.update_memory(tmp_path, "ru", lambda d: None, create=True)
+    memory.record_missing(tmp_path, "ru", [{"key": "Settings", "context": {"role": "nav"}},
+                                           {"key": "2 works left", "context": {"source": "2 works left", "role": "telegram"}}])
+    memory.record_missing(tmp_path, "ru", [{"key": "code:task.chip.paused",
+                                            "context": {"source": "Paused", "role": "telegram", "params": []}}], panel=True)
+    with _client(tmp_path) as client:
+        body = client.get("/api/ui/i18n").json()
+        assert body["stats"]["pending"] == 1 and [row["pending"] for row in body["languages"]] == [1]
+        imported = client.post("/api/ui/i18n/import", json={"language": "ru", "entries": {"Skills": {"text": "Навыки"}}})
+        regenerated = client.post("/api/ui/i18n/regenerate", json={})
+        assert imported.json()["stats"]["pending"] == regenerated.json()["stats"]["pending"] == 1
+    assert memory.pending_count(tmp_path, "ru") == 3
+
+
+def test_a_window_does_not_read_an_older_rows_words_for_another_english_and_the_file_keeps_them(tmp_path, monkeypatch):
+    """#3889/#3992: a store written before text keys kept their source. The window reads a generated text-key row
+    only while its hash, if any, names the key's own English; a row whose hash names a template stays in the file
+    unread, while a code, a row with its source, a person's or an import's words and an unhashed row are read."""
+    monkeypatch.setenv("OUROBOROS_UI_LANGUAGE", "ru")
+    behind, window = "behind “{name}”", "queued after {name}"
+    scoped = "Light" + memory.SCOPE_SEPARATOR + "[data-theme-control]"  # hashed by its English, the scope apart
+    rows = {behind: (window, "generated", None), scoped: ("Light", "generated", None),
+            "On hold": (None, "generated", None), "Held": ("Paused", "generated", "Paused"),
+            "Queued": ("Waiting", "owner", None), "Pause": ("Stop", "imported", None),
+            "code:task.chip.paused": ("Stopped", "generated", "Paused")}
+
+    def write(doc):
+        for key, (hashed, provenance, source) in rows.items():
+            doc["entries"][key] = {"text": "за {name}" if "{name}" in key else "слово", "provenance": provenance,
+                                   **({"source_hash": memory.source_hash(hashed)} if hashed else {}),
+                                   **({"source": source} if source else {})}
+        return doc
+
+    memory.update_memory(tmp_path, "ru", write, create=True)
+    before = memory.memory_path(tmp_path, "ru").read_bytes()
+    with _client(tmp_path) as client:
+        body = client.get("/api/ui/i18n").json()
+    assert sorted(body["entries"]) == sorted(set(rows) - {behind})
+    assert memory.memory_path(tmp_path, "ru").read_bytes() == before
+    assert behind in memory.load_memory(tmp_path, "ru")["entries"]
+
+
 def test_malformed_memory_is_reported_not_replaced(tmp_path, monkeypatch):
     monkeypatch.setenv("OUROBOROS_UI_LANGUAGE", "ru")
     path = memory.memory_path(tmp_path, "ru")

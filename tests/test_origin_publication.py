@@ -36,9 +36,16 @@ def refs(repo, prefix=""):
     return git(repo, "for-each-ref", "--format=%(refname)", *([prefix] if prefix else [])).splitlines()
 
 
-def test_default_push_never_backfills_reachable_tags_even_with_ambient_follow_tags(origin):
+def test_default_push_never_backfills_reachable_tags_even_with_ambient_follow_tags(origin, monkeypatch):
+    from unittest.mock import Mock
+
+    from supervisor import git_ops_remotes
+
     repo, remote = origin
+    choose = Mock(wraps=git_ops_remotes.publication_choice)
+    monkeypatch.setattr(git_ops_remotes, "publication_choice", choose)
     ok, message = git_ops.push_to_remote()
+    choose.assert_called_once_with()
     assert ok and "Pushed ouroboros" in message
     assert refs(remote) == ["refs/heads/ouroboros"]
     assert git(remote, "rev-parse", "ouroboros") == git(repo, "rev-parse", "HEAD")
@@ -82,6 +89,28 @@ def test_invalid_or_unadopted_tag_keeps_branch_success_but_reports_partial(origi
     ok, message = git_ops.push_to_remote(created_tag="v-new", expected_commit_sha=commit)
     assert ok and "partial publication" in message and "no automatic retry" in message
     assert refs(remote) == ["refs/heads/ouroboros"]
+
+
+@pytest.mark.parametrize("change", ["disconnect", "switch"])
+def test_branch_and_tag_keep_one_destination(origin, monkeypatch, change):
+    from supervisor.git_ops_remotes import keep_code_local
+
+    repo, remote = origin
+    calls = []
+    git(repo, "remote", "set-url", "--add", "--push", "origin", str(remote))
+    git(repo, "remote", "set-url", "--add", "--push", "origin", str(remote.parent / "second-copy"))
+    def branch(args, **_kwargs):
+        calls.append(args)
+        if change == "disconnect":
+            assert keep_code_local()[0]
+        else:
+            git(repo, "config", "--replace-all", "remote.origin.pushurl", str(remote.parent / "new-copy"))
+        return 0, "", ""
+
+    monkeypatch.setattr(git_ops, "_git_network_bounded", branch)
+    ok, message = git_ops.push_to_remote(created_tag="v-old", expected_commit_sha=git(repo, "rev-parse", "HEAD"))
+    assert ok and "partial publication" in message
+    assert len(calls) == 1 and calls[0][-2:] == ["origin", "refs/heads/ouroboros:refs/heads/ouroboros"]
 
 
 def test_ref_movement_cannot_replace_the_validated_tag_object(origin, monkeypatch):

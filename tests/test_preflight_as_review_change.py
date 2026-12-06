@@ -10,6 +10,7 @@ the same call, ``advisory_review`` stays its alias, and the old pipelines are go
 """
 from __future__ import annotations
 
+import contextlib
 import importlib.util
 import json
 from types import SimpleNamespace
@@ -49,6 +50,29 @@ def test_one_named_row_is_the_whole_panel(h: Harness, monkeypatch, member) -> No
     assert (result["panel"]["composition"], result["panel"]["chosen_by"]) == ("composed", "ouroboros")
     assert not {"pool", "strictness", "reason_missing"} & result["panel"].keys()
     assert not {"pool", "strictness", "reason_missing"} & record["panel"].keys()
+
+
+def test_first_preflight_keeps_the_input_time_through_an_edit_before_recording(h: Harness, monkeypatch):  # noqa: F811
+    _roster(monkeypatch)
+    _edit(h)
+    read_subject = rc._read_subject
+    before, after = "2026-01-01T10:00:00+00:00", "2026-01-01T10:01:00+00:00"
+    clock = [before]
+    monkeypatch.setattr(rc, "utc_now_iso", lambda: clock[0])
+
+    @contextlib.contextmanager
+    def edit_after_freeze(*args, **kwargs):
+        with read_subject(*args, **kwargs) as frozen:
+            assert not h.written
+            clock[0] = after
+            _edit(h, "later edit\n")
+            yield frozen
+
+    monkeypatch.setattr(rc, "_read_subject", edit_after_freeze)
+    result = _look(h, "api-scout")
+    subject = rl.load_record(h.drive, result["record_id"])["subject"]
+    assert subject["capture_started_at"] == before
+    assert "later edit" not in h.wave.calls[0].subject.diff_text
 
 
 @pytest.mark.parametrize("reviewer, aggregate", [("t1", "NOT_PERFORMED"), ("t2", "PASS"), ("s1", "PASS")])
@@ -92,6 +116,60 @@ def test_the_preflight_record_never_answers_a_change_wave_over_the_same_subject(
     assert len(h.wave.calls) == 2 and last["record_id"] == first["record_id"], "nor the other way round"
 
 
+def test_a_commit_that_reuses_an_earlier_look_names_it_and_claims_no_send(h: Harness, monkeypatch) -> None:  # noqa: F811
+    from ouroboros.review_execution_projection import commit_preflight_words
+
+    _roster(monkeypatch)
+    _edit(h)
+    sent, reused = (commit_gate.run_commit_preflight(h.ctx, "api-scout", commit_message="m", goal="", scope="",
+                                                     review_rebuttal="") for _ in range(2))
+    assert len(h.wave.calls) == 1 and "reused" not in sent and reused == {**sent, "reused": True}
+    assert commit_preflight_words({"preflight": sent}) == "sent, answered"
+    assert commit_preflight_words({"preflight": reused}) == "earlier look reused, answered"
+
+
+@pytest.mark.parametrize("replay", ["reference", "same_subject"])
+def test_a_free_replay_places_the_head_a_settlement_stop_cut_off(h: Harness, monkeypatch, replay) -> None:  # noqa: F811
+    """A late settlement replaces the answered record, then its checkout head: a stop between them leaves the older
+    look as the head. Collecting the reference again (its dispute input already saved) or a same-subject look returns
+    the answer free without writing the record; the replay places the head, and a clean replay writes nothing."""
+    from ouroboros.review_state import preflight_head_keys
+
+    _roster(monkeypatch)
+    _edit(h)
+    older = _look(h, "api-scout")
+    heads = rl.ledger_dir(h.drive) / rl.PREFLIGHT_HEADS_NAME
+    stale = heads.read_bytes()
+    _edit(h, "second edit\n")
+    newer = _look(h, "api-scout")
+
+    def collect():
+        text = h.tool(review_reference=newer["review_reference"])
+        return json.JSONDecoder().raw_decode(text[text.index("{"):])[0]
+
+    def again():
+        return collect() if replay == "reference" else _look(h, "api-scout")
+
+    def head_ids():
+        return {rl.latest_preflight_record(h.drive, repo_key=key)["record_id"] for key in keys}
+
+    collect()  # saves the dispute input, which the record a late settlement replaces already holds
+    heads.write_bytes(stale)  # that settlement's head write was cut off after its record was replaced
+    keys = preflight_head_keys(rl.load_record(h.drive, newer["record_id"])["subject"]["root"])
+    assert head_ids() == {older["record_id"]}
+    index, calls = rl.index_path(h.drive).read_bytes(), len(h.wave.calls)
+    revision = rl.load_record(h.drive, newer["record_id"])["revision"]
+    replayed = again()
+    assert (replayed["record_id"], replayed["reused"], replayed["aggregate"]) == (newer["record_id"], True,
+                                                                                  newer["aggregate"])
+    assert len(h.wave.calls) == calls and rl.index_path(h.drive).read_bytes() == index, "free, no new history"
+    assert rl.load_record(h.drive, newer["record_id"])["revision"] == revision, "the answer is not rewritten"
+    assert head_ids() == {newer["record_id"]}
+    placed = heads.stat().st_ino, heads.read_bytes()
+    again()
+    assert (heads.stat().st_ino, heads.read_bytes()) == placed, "a clean replay writes nothing"
+
+
 @pytest.mark.parametrize("enabled", [False, None], ids=["disabled", "unknown"])
 def test_an_unknown_or_disabled_row_is_refused_before_any_wave(h: Harness, monkeypatch, enabled) -> None:  # noqa: F811
     if enabled is not None:
@@ -108,21 +186,120 @@ def test_an_unparseable_answer_is_performed_never_a_pass(h: Harness, monkeypatch
     h.wave.status = "parse_failure"
     fact = commit_gate.run_commit_preflight(h.ctx, "api-scout", commit_message="m", goal="", scope="", review_rebuttal="")
     assert fact["status"] == "performed" and fact["record_id"] and fact["aggregate"] != rl.VERDICT_PASS
+    assert fact["answered"] is False, "a look sent without a readable answer is no answered look"
     [seat] = rl.load_record(h.drive, fact["record_id"])["rows"]
     assert seat["seat_id"] == "api-scout" and seat["status"] == "parse_failure"
 
 
-def test_a_crashed_look_is_still_performed_and_budget_stops_propagate(monkeypatch) -> None:
+@pytest.mark.parametrize(("row", "status", "words", "answered"), [
+    ({"operation_state": "pending_dispatch", "owner_pause_preparing": True},
+     "not_performed", "review paused before sending", False),
+    ({"status": "skipped"}, "not_performed", "review prepared but not sent", False),
+    ({"operation_state": "pending_dispatch"}, "dispatch_unknown", "review dispatch unconfirmed", False),
+    ({"operation_state": "in_flight"}, "dispatch_unknown", "review dispatch unconfirmed", False),
+    ({"operation_state": "in_flight", "physical_dispatch_observed": True},
+     "performed", "review sent, no readable answer recorded", False),
+    ({"operation_state": "error", "status": "error", "physical_dispatch_observed": True},
+     "performed", "review sent, no readable answer recorded", False),
+    ({"operation_state": "settled", "status": "responded"}, "performed", "Reviewed diff digest", True),
+])
+def test_inline_and_public_preflight_read_the_same_seat(monkeypatch, row, status, words, answered):
+    from ouroboros import merge_receipts as receipts
+
+    record = {"state": "settled" if answered else "pending", "record_id": "rl-example",
+              "rows": [row], "verdict": {"aggregate": "PASS" if answered else "NOT_PERFORMED"},
+              "subject": {"kind": "worktree", "diff_sha": "1" * 64}}
+    monkeypatch.setattr(rc, "run_review_change", lambda *a, **kw: {**record, "aggregate": record["verdict"]["aggregate"]})
+    ctx = SimpleNamespace(emit_progress_fn=lambda *a: None)
+    fact = commit_gate.run_commit_preflight(ctx, "reader", commit_message="m", goal="", scope="", review_rebuttal="")
+    assert (fact["status"], fact["record_id"], fact.get("answered", False)) == (status, record["record_id"], answered)
+    if row.get("owner_pause_preparing"):
+        assert fact["reason"] == "paused_before_send"
+    assert commit_gate._review_preflight_facts(SimpleNamespace(_commit_preflight=fact)) == fact
+    monkeypatch.setattr(rl, "load_record", lambda *a: record)
+    portable = receipts.load_review_record(None, record["record_id"])
+    body = receipts.public_block({"receipt_id": "example", "requested": {"method": "merge", "expected_head_sha": ""},
+                                  "review": {"record": portable}})
+    assert words in body and ("Reviewed diff digest" in body) == answered
+    assert ("Prepared diff digest" in body) != answered
+
+
+@pytest.mark.parametrize(("fact", "expected"), [
+    ({"status": "skipped"}, "skipped"),
+    ({"status": "performed", "answered": True}, "sent, answered"),
+    ({"status": "performed", "answered": False}, "sent, no readable answer"),
+    ({"status": "performed", "answered": True, "reused": True}, "earlier look reused, answered"),
+    ({"status": "performed", "answered": True, "reused": 1}, "sent, answered"),  # only the typed fact is read
+    ({"status": "not_performed", "reason": "paused_before_send"}, "not performed (paused before send)"),
+    # Before ``answered`` was kept, ``performed`` also named a refusal and a failed call.
+    ({"status": "performed", "aggregate": "PASS"}, "sent or an earlier look reused, answered"),
+    ({"status": "performed", "aggregate": "FAIL"}, "sent or an earlier look reused, answered"),
+    ({"status": "performed", "aggregate": "NOT_DISPATCHED"}, "not performed"),
+    ({"status": "performed", "aggregate": "NOT_PERFORMED"}, "dispatch unconfirmed"),
+    ({"status": "performed", "aggregate": "", "error": "RuntimeError: wave crashed"}, "dispatch unconfirmed"),
+    (None, "not recorded"),
+])
+def test_commit_preflight_tracks_a_separate_public_fact(monkeypatch, fact, expected):
+    from ouroboros import merge_receipts as receipts, review_projection
+
+    record = {"surface": "commit_gate", "record_id": "rl-test", "state": "settled", "rows": [],
+              "subject": {"kind": "index"}, "verdict": {"aggregate": "PASS"}}
+    if fact is not None:
+        record["preflight"] = {**fact, "reviewer": "sensitive-reviewer", "record_id": "private-look"}
+    monkeypatch.setattr(rl, "load_record", lambda *a: record)
+    portable = receipts.load_review_record(None, record["record_id"])
+    assert review_projection.ledger_record_panel(record)["preflight_detail"] == expected
+    body = receipts.public_block({"receipt_id": "example", "requested": {"method": "merge", "expected_head_sha": ""},
+                                 "review": {"record": portable}})
+    assert f"Commit preflight: {expected}." in body
+    assert "sensitive-reviewer" not in body and "private-look" not in body
+
+
+def test_a_crashed_look_keeps_its_unknown_dispatch_and_cause_and_budget_stops_propagate(monkeypatch) -> None:
     from ouroboros.usage_accounting import BudgetExceeded
 
     ctx = SimpleNamespace(emit_progress_fn=lambda *a: None)
     monkeypatch.setattr(rc, "run_review_change", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("wave crashed")))
     fact = commit_gate.run_commit_preflight(ctx, "api-scout", commit_message="m", goal="", scope="", review_rebuttal="")
-    assert fact == {"status": "performed", "record_id": "", "reviewer": "api-scout", "aggregate": "",
+    assert fact == {"status": "dispatch_unknown", "record_id": "", "reviewer": "api-scout", "reason": "failed",
                     "error": "RuntimeError: wave crashed"}
     monkeypatch.setattr(rc, "run_review_change", lambda *a, **kw: (_ for _ in ()).throw(BudgetExceeded("no funds")))
     with pytest.raises(BudgetExceeded):
         commit_gate.run_commit_preflight(ctx, "api-scout", commit_message="m", goal="", scope="", review_rebuttal="")
+
+
+@pytest.mark.parametrize(("raised", "reason"), [
+    ("REVIEWER_UNKNOWN: reviewer 'api-scout' is not an enabled catalog row (disabled)", "reviewer_unknown"),
+    ("root=system_repo does not resolve here: gone", "tool_arg_error"),
+], ids=["coded", "uncoded"])
+def test_a_typed_argument_refusal_is_not_performed_never_an_unconfirmed_dispatch(monkeypatch, raised, reason) -> None:
+    """The row can be disabled while the commit's tests run: the panel is then refused with a typed argument error
+    before any reviewer is paid, so nothing may have been sent. Any other failure keeps its unknown dispatch (above)."""
+    from ouroboros.review_execution_projection import commit_preflight_words
+
+    ctx = SimpleNamespace(emit_progress_fn=lambda *a: None, _review_advisory=[])
+    monkeypatch.setattr(rc, "run_review_change",
+                        lambda *a, **kw: (_ for _ in ()).throw(rc.ReviewChangeArgumentError(raised)))
+    fact = commit_gate.run_commit_preflight(ctx, "api-scout", commit_message="m", goal="", scope="", review_rebuttal="")
+    assert fact == {"status": "not_performed", "record_id": "", "reviewer": "api-scout", "reason": reason}
+    assert ctx._review_advisory == [f"Preflight by api-scout was not performed: {raised}"]
+    assert commit_preflight_words({"preflight": fact}) == f"not performed ({reason.replace('_', ' ')})"
+
+
+@pytest.mark.parametrize("returned, reason", [
+    ({"record_id": "rl-refused", "aggregate": rl.VERDICT_NOT_DISPATCHED,
+      "dispatch_refusal": {"kind": "review_wave_budget_insufficient", "message": "no wave fits the budget"}},
+     "review_wave_budget_insufficient"),
+    ({"record_id": "rl-unsent", "aggregate": rl.VERDICT_NOT_DISPATCHED}, "not_dispatched"),
+], ids=["refused_for_budget", "never_sent"])
+def test_a_look_refused_before_sending_is_not_performed_with_its_reason(monkeypatch, returned, reason) -> None:
+    ctx = SimpleNamespace(emit_progress_fn=lambda *a: None, _review_advisory=[])
+    monkeypatch.setattr(rc, "run_review_change", lambda *a, **kw: dict(returned))
+    fact = commit_gate.run_commit_preflight(ctx, "api-scout", commit_message="m", goal="", scope="", review_rebuttal="")
+    assert fact == {"status": "not_performed", "record_id": returned["record_id"], "reviewer": "api-scout",
+                    "reason": reason}
+    [note] = ctx._review_advisory
+    assert note.startswith("Preflight by api-scout was not performed: ")
 
 
 # --- the ``preflight_review`` tool -----------------------------------------------------

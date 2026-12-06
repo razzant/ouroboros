@@ -303,7 +303,7 @@ test('notes invite a letter without saving the placeholder and disclose each kno
     const { document } = sheetDom(t); const host = document.createElement('div');
     const questions = 'Who am I here? What may I do? What calls me at once? What matters here? What must I never do? What do you want to see afterwards?';
     for (const [safety_mode, sentence] of [
-        ['full', 'Ouroboros reads your words every time; the Safety Supervisor reads them when it checks outgoing actions or selected commands.'],
+        ['full', 'Ouroboros reads your words every time; the Safety Supervisor reads them when it checks outgoing actions, selected commands or selected edits.'],
         ['light', 'Ouroboros reads your words every time; the Safety Supervisor reads them when it checks outgoing actions.'],
         ['off', 'Ouroboros reads your words every time; the Safety Supervisor is off.'],
     ]) {
