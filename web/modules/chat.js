@@ -971,7 +971,7 @@ export function createChatInstance({
         const chain = episodes.note(record, detail);
         const receipt = syncSwarmReceipt(record, detail);
         const money = syncCostBreakdown(record, detail);  // a root's "Spent on" / "Ran on" rows in its Details
-        return Boolean((words || origin || files || history || candidate || money) && (renderLiveCardMeta(record), updateLiveCardCount(record), renderLiveCardTimeline(record), true))
+        return Boolean((words || origin || files || history || candidate || money) && (renderLiveCardMeta(record), updateLiveCardCount(record), renderLiveCardTimeline(record), syncBlockChrome(record), true))
             || chain || receipt;
     }
 
@@ -1576,7 +1576,6 @@ export function createChatInstance({
         }
         record.updates += 1;
         const wasFinished = record.finished;
-        if (summary.terminal && typeof summary.quietEffective === 'boolean') record.quietEffective = summary.quietEffective;
         // Empty frames name nothing (#1369).
         const headline = summary.headline || record.lastHumanHeadline || '';
         const syntheticKey = summary.dedupeKey || `${summary.phase || 'working'}|${headline}|${summary.body || ''}`;
@@ -1683,6 +1682,7 @@ export function createChatInstance({
         if (!wasFinished && blockVisible(record)) scheduleHistorySync('settled');
         if (!wasFinished && record.isSubagent) hydrateOpenSettledChild(record, hydrateCardReviews);
         syncLiveCardToggle(record);
+        syncBlockChrome(record);
     }
 
     function finishLiveCardMutation(groupId = '', phase = '') {

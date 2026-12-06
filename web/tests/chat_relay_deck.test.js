@@ -650,6 +650,10 @@ test('Main stacks clean completed background work cards beside relay notes as "{
         return card;
     };
     try {
+        // Real SPA always prepends a visible .chat-load-older pager when older history exists!
+        const pager = el('div', { className: 'chat-load-older' }, el('button', { text: 'Load more history' }));
+        f.feed.append(pager);
+
         const r1 = f.note('relay body', { summary: 'Quoted note', quote: 'owner words here' });
         const c1 = bgCard('bg-1', 'Telegram chat reply');
         const c2 = bgCard('bg-2', 'Quiet morning wake');
@@ -659,15 +663,17 @@ test('Main stacks clean completed background work cards beside relay notes as "{
         assert.equal(c1.dataset.deckTucked, '1');
         assert.equal(c2.dataset.deck, 'closed');
         assert.equal(c2.dataset.deckEdges, '2');
-        assert.equal(f.act(c2).textContent, '3+ updates', 'topmost background stack shows + when older history exists');
+        assert.equal(f.act(c2).textContent, '3+ updates', 'topmost background stack shows + past visible .chat-load-older');
+        assert.equal(f.act(c2).getAttribute('aria-label'), 'Show at least 3 updates');
         assert.equal(f.mark(c2)?.textContent, 'Your words in 1 earlier note', 'blue mark surfaces on closed .chat-live-card front');
 
         // Putting an anchor message above removes the top-edge + marker.
         const anchor = el('div', { className: 'chat-bubble user', text: 'Hello' });
-        f.feed.prepend(anchor);
+        f.feed.insertBefore(anchor, r1);
         f.decks.schedule();
         await settle();
         assert.equal(f.act(c2).textContent, '3 updates');
+        assert.equal(f.act(c2).getAttribute('aria-label'), 'Show 3 updates');
 
         // Surfacing a nested line inside a tucked background card opens the whole deck in place.
         const nested = c1.querySelector('.chat-live-line');
@@ -680,9 +686,30 @@ test('Main stacks clean completed background work cards beside relay notes as "{
         c2.emit('click', { target: c2.querySelector('.chat-live-title') });
         assert.equal(c2.dataset.deck, 'open');
 
-        // Folding via Show less works; opening Details on a new singleton prevents auto-tucking when joined.
+        // Folding via Show less works; reader protection holds on BOTH a singleton AND a closed stack's visible front card!
         f.act(r1).click();
         assert.equal(c2.dataset.deck, 'closed');
+        c2.dataset.expanded = '1';
+        const c3 = bgCard('bg-3', 'New arrival while front card Details are open');
+        await settle();
+        assert.equal(c2.dataset.deck, 'open', 'busy front card in closed stack must not be tucked when a new card arrives');
+        assert.equal(c2.dataset.deckTucked, undefined);
+        assert.equal(c3.dataset.deck, 'open');
+        // Explicit Show less still closes cleanly.
+        f.act(r1).click();
+        assert.equal(c3.dataset.deck, 'closed');
+        assert.equal(c2.dataset.deckTucked, '1');
+
+        // Open desktop row menu on a closed stack's front card also prevents auto-tucking on arrival.
+        c3.dataset.rowMenuOpen = '1';
+        const c4 = bgCard('bg-4', 'Arrival during open row menu');
+        await settle();
+        assert.equal(c3.dataset.deck, 'open');
+        assert.equal(c4.dataset.deck, 'open');
+        delete c3.dataset.rowMenuOpen;
+        f.act(r1).click();
+
+        // Singleton with open Details joining a second card opens immediately.
         f.row('break');
         const reading = bgCard('bg-open', 'Reading details', { expanded: true });
         await settle();
@@ -690,5 +717,27 @@ test('Main stacks clean completed background work cards beside relay notes as "{
         const joined = bgCard('bg-next', 'Next wake');
         await settle();
         assert.equal(joined.dataset.deck, 'open', 'open Details keeps joined deck open instead of tucking under the reader');
+
+        // Mixed stack ending in a relay note preserves extraRooms across its relay notes.
+        f.row('break2');
+        bgCard('bg-mix', 'Mixed bg');
+        f.note('from room A', { sender: { name: 'Alpha', chat_id: 10 }, summary: 'Alpha note' });
+        const frontNote = f.note('from room B', { sender: { name: 'Beta', chat_id: 20 }, summary: 'Beta note' });
+        await settle();
+        assert.equal(f.act(frontNote).textContent, '3 updates');
+        assert.equal(frontNote.querySelector('.chat-relay-rooms')?.hidden, false);
+        assert.equal(frontNote.querySelector('.chat-relay-rooms')?.textContent, 'and 1 more room');
+    } finally { f.close(); }
+});
+
+test('pure relay stack at top edge with older history stays "{n} notes" without a plus sign', async () => {
+    const f = fixture({ chatId: 1, hasOlderHistory: () => true });
+    try {
+        f.feed.append(f.env.el('div', { className: 'chat-load-older' }));
+        f.note('first relay', { summary: 'First' });
+        const second = f.note('second relay', { summary: 'Second' });
+        await settle();
+        assert.equal(f.act(second).textContent, '2 notes');
+        assert.equal(f.act(second).getAttribute('aria-label'), 'Show 2 notes');
     } finally { f.close(); }
 });

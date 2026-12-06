@@ -96,6 +96,7 @@ export function createHistoryReveal({ pager, reading, feed, records, present, ex
     return {
         exact,
         pin,
+        surface,
         canOlder: () => Boolean(pager?.getState?.()?.canOlder),
         // Reply's caller claims once before any I/O and carries that intent across destination lookup.
         // Task references keep their work-card semantics; only row references require an exact node.

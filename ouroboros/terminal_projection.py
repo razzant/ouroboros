@@ -480,8 +480,14 @@ def provider_completion_fields(record: dict) -> dict:
 def live_terminal_event(root: Any, event: dict, row: dict) -> dict:
     """Refresh only a recovered ending at the original push; compare stored revisions on the client."""
     from ouroboros.project_completion_facts import recorded_attempt
+    from ouroboros.project_facts import resolve_project_id
+    from ouroboros.project_placement import card_role_meta
 
-    view = {**provider_completion_fields(row), **event}
+    role_meta = card_role_meta(
+        {**event, **row},
+        bound=bool(resolve_project_id(row) or event.get("project_id")),
+    )
+    view = {**provider_completion_fields(row), **event, **role_meta}
     recovery = row.get("finalization_recovery")
     if not isinstance(recovery, dict) or row.get("reason_code") != "finalization_incomplete":
         return view
@@ -578,7 +584,9 @@ def _project_row(tid: str, row: dict, event: dict, ready: dict, *, delivery: dic
     excerpt = dialogue._completion_excerpt(row, chat_id=chat_id, salvage_only=True)
     text = dialogue.QUIET_RUN_HEADLINE if quiet else text + "".join(f" {part}" for part in (verdict, excerpt) if part)
     from ouroboros.dialogue_provenance import presence_provenance_fields
+    from ouroboros.project_placement import card_role_meta
 
+    pid = resolve_project_id(row)
     result = {
         "ts": utc_now_iso(),
         "terminal_time": ready.get("terminal_time") or terminal_time_fact(row),
@@ -588,7 +596,8 @@ def _project_row(tid: str, row: dict, event: dict, ready: dict, *, delivery: dic
         "summary_id": f"task-terminal:{tid}",
         "summary_kind": "terminal_root_projection" if is_root else "terminal_result_projection",
         "task_id": tid, "parent_task_id": parent, "root_task_id": lineage["root_task_id"],
-        "project_id": resolve_project_id(row), "chat_id": chat_id,
+        "project_id": pid, "chat_id": chat_id,
+        **card_role_meta(row, bound=bool(pid)),
         "delegation_role": str(row.get("delegation_role") or ""), "role": role,
         "status": row["status"], "outcome": outcome, "outcome_phase": phase, "outcome_final": True,
         "wake_silent": row.get("wake_silent") is True, "quiet_effective": quiet,
@@ -919,6 +928,7 @@ def _main_mirror_already_delivered(stored: dict, done: dict) -> bool:
     """True when a clean ``done`` root already sent its latest live message to Main and chose
     ``finish_task(silent=true)`` with no host notice, salvage, or review/outcome caveats."""
     from ouroboros import project_dialogue as dialogue
+    from ouroboros.review_overrides import WORK_KEY, card_line
     from ouroboros.task_finalization import HOST_AUTHORED_TERMINAL_ORIGINS, terminal_host_notice_text
 
     if stored.get("wake_silent") is not True or stored.get("main_message_sent_latest") is not True:
@@ -926,6 +936,8 @@ def _main_mirror_already_delivered(stored: dict, done: dict) -> bool:
     if stored.get("terminal_origin") in HOST_AUTHORED_TERMINAL_ORIGINS or terminal_host_notice_text(stored):
         return False
     if stored.get("finalization_recovery") or stored.get("delegated_runs_unreconciled"):
+        return False
+    if card_line(stored.get(WORK_KEY) or done.get(WORK_KEY)):
         return False
     if dialogue.outcome_phase(stored, done) != "done":
         return False

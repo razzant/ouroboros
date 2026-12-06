@@ -1121,6 +1121,7 @@ export function createRoomWork({
 
     function arrive(row, target, place) {
         close({ restoreFocus: false });
+        history?.surface?.(target);
         scrollToNode(target);
         showBack(place.anchor, place);
         // The card's one control of its own, "Details", takes the keyboard; a portal (which hides it) takes it itself.

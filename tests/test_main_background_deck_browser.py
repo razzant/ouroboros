@@ -160,6 +160,26 @@ def _seed_main_quiet_feed(root: Path) -> None:
         summary_fields={"schedule_name": "Hourly health sweep", "wake_silent": True, "quiet_effective": True},
     )
 
+    # 3. Unclean quiet wake with an independent review override must NEVER fold into the stack!
+    add_task_card(
+        "bg-review-warn-1",
+        minute=23,
+        text="Completed with a recorded review override.",
+        result_fields={
+            "wake_silent": True,
+            "quiet_effective": True,
+            "main_message_sent": False,
+            "title": "Nightly audit with review override",
+            "wake_summary": "Completed with a recorded review override.",
+            "review_overrides": {
+                "count": 1,
+                "latest": {"at": (start + timedelta(minutes=23)).isoformat(), "reason": "fail", "task_id": "bg-review-warn-1", "text": "Checklist item failed"},
+            },
+            "metadata": {"initiator": "consciousness", "wake_cause": "own_clock", "work_kind": "consciousness"},
+        },
+        summary_fields={"initiator": "consciousness", "wake_silent": True, "quiet_effective": True},
+    )
+
 
 def _save_shot(page, tmp_path: Path, name: str) -> None:
     dest = producer_evidence_dir(tmp_path, "main-background-deck")
@@ -192,6 +212,12 @@ def test_main_unified_background_deck_and_convert_gating(direct_server_with_data
             assert owner_card.get_attribute("data-bg-foldable") is None
             owner_convert = owner_card.locator("button").filter(has_text="Turn into project")
             assert owner_convert.count() >= 1 and owner_convert.first.is_visible()
+
+            # 1b. Unclean quiet wake with review override: stays OUTSIDE the stack and visible!
+            warn_card = page.locator(f'{MAIN} .chat-live-card[data-task-id="bg-review-warn-1"]')
+            assert warn_card.is_visible()
+            assert warn_card.get_attribute("data-deck") is None
+            assert warn_card.get_attribute("data-bg-foldable") is None
 
             # 2. Unified 4-item background stack: front card closed with 2 ledges, '4 updates' pill, time span, blue mark, no Turn into project.
             front = page.locator(f'{MAIN} .chat-live-card[data-task-id="bg-sched-1"]')
@@ -254,10 +280,15 @@ def test_main_unified_background_deck_and_convert_gating(direct_server_with_data
             assert front.get_attribute("data-deck") == "closed"
             assert page.locator(f'{MAIN} [data-deck-tucked="1"]').count() == 3
 
-            # 5. Light theme desktop + 390px phone + 320px narrow overflow checks & vision shots.
+            # 5. Light theme desktop (closed + open) + 390px phone (closed + open) + 320px narrow overflow checks & vision shots.
             page.evaluate("() => { document.documentElement.dataset.theme = 'light'; }")
             page.evaluate(_FRAMES)
             _save_shot(page, tmp_path, "04_light_1280_closed")
+            act.click()
+            page.evaluate(_FRAMES)
+            _save_shot(page, tmp_path, "04b_light_1280_open")
+            show_less.click()
+            page.evaluate(_FRAMES)
 
             for width, height, tag in ((390, 844, "05_dark_390_closed"), (320, 700, "06_dark_320_closed")):
                 page.evaluate("() => { document.documentElement.dataset.theme = 'dark'; }")
@@ -271,6 +302,19 @@ def test_main_unified_background_deck_and_convert_gating(direct_server_with_data
                 assert overflow["docW"] <= overflow["vw"] + 1, (tag, overflow)
                 assert overflow["feedSW"] <= overflow["feedW"] + 1, (tag, overflow)
                 _save_shot(page, tmp_path, tag)
+                if width == 390:
+                    act.click()
+                    page.evaluate(_FRAMES)
+                    overflow_open = page.evaluate("""() => {
+                        const feed = document.querySelector('#chat-messages');
+                        return { vw: innerWidth, docW: document.documentElement.scrollWidth,
+                                 feedW: feed ? feed.clientWidth : 0, feedSW: feed ? feed.scrollWidth : 0 };
+                    }""")
+                    assert overflow_open["docW"] <= overflow_open["vw"] + 1, ("05b_dark_390_open", overflow_open)
+                    assert overflow_open["feedSW"] <= overflow_open["feedW"] + 1, ("05b_dark_390_open", overflow_open)
+                    _save_shot(page, tmp_path, "05b_dark_390_open")
+                    show_less.click()
+                    page.evaluate(_FRAMES)
 
             maintenance = "/api/claudexor/maintenance/harnesses"
             unexpected = [e for e in errors if maintenance not in e and "503" not in e]

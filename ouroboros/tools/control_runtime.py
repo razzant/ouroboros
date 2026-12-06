@@ -630,7 +630,7 @@ def _send_user_message(ctx: ToolContext, text: str, reason: str = "", destinatio
                 if reply_to_relay is not None:
                     raise ContactRequestInvalid("omit reply_to_relay; Presence Main contact uses its host-bound source")
                 receipt = send_main_message(ctx, text, origin, request_id)
-                ctx._owner_message_sent = ctx._main_message_sent = ctx._main_message_sent_latest = True
+                ctx._owner_message_sent = True
                 return receipt
         except ContactRequestConflict as exc:
             return publish_no_effect(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR", text=(

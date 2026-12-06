@@ -187,9 +187,11 @@ export function createChatRowMenu({ feed, replies, cardOf, readControls, afterAc
         doc.body.append(menu);
         // A new finger on an item is a deliberate press, even just after the long press lifted.
         menu.addEventListener('pointerdown', () => tail.disarm());
+        if (row?.dataset) row.dataset.rowMenuOpen = '1';
         if (lift) { setPress(row, 'lift'); haptic('press'); }
         const binding = bindMenu(menu, { anchor, point, onClose: () => {
             menu.remove();
+            if (row?.dataset) delete row.dataset.rowMenuOpen;
             if (lift) setPress(row, '');
             if (current?.menu === menu) current = null;
         } });

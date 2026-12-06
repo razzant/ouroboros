@@ -110,7 +110,9 @@ export function noteOrigin(record, detail, place = detail?.place_origin) {
     const named = Boolean(sched) && record.scheduleName !== sched;
     if (named) record.scheduleName = sched;
     const conv = detail?.convertible_to_project ?? detail?.convertibleToProject;
-    const convChanged = typeof conv === 'boolean' && record.convertibleToProject !== conv;
+    const authoritativeConv = conv === true || record.convertibleToProject !== true
+        || Boolean(detail?.terminal || detail?.outcome_final || detail?.phase);
+    const convChanged = typeof conv === 'boolean' && authoritativeConv && record.convertibleToProject !== conv;
     if (convChanged) record.convertibleToProject = conv;
     const mainSent = (detail?.main_message_sent ?? detail?.mainMessageSent) === true;
     const sentChanged = mainSent && !record.mainMessageSent;
@@ -118,6 +120,9 @@ export function noteOrigin(record, detail, place = detail?.place_origin) {
     const repOnly = (detail?.schedule_report_only ?? detail?.scheduleReportOnly) === true;
     const repChanged = repOnly && !record.scheduleReportOnly;
     if (repChanged) record.scheduleReportOnly = true;
+    const quietEff = detail?.terminal ? detail?.quietEffective : detail?.quiet_effective;
+    const quietChanged = typeof quietEff === 'boolean' && record.quietEffective !== quietEff;
+    if (quietChanged) record.quietEffective = quietEff;
     const origin = record.isSubagent ? null : placeOriginOf(place);
     const placed = Boolean(origin) && JSON.stringify(origin) !== JSON.stringify(record.placeOrigin || null);
     if (placed) {
@@ -125,30 +130,38 @@ export function noteOrigin(record, detail, place = detail?.place_origin) {
         record.originRows = placeOriginRows(origin);
     }
     const painted = Boolean(record.placeOrigin) && paintOrigin(record);
-    return named || convChanged || sentChanged || repChanged || placed || painted;
+    return named || convChanged || sentChanged || repChanged || quietChanged || placed || painted;
 }
 
 /** Single UI consumer of the server's ``convertible_to_project`` truth (with legacy-host fallback only when absent). */
 export function isCardConvertible(record, work = null) {
     if (!record || record.isSubagent) return false;
+    if (typeof work?.convertible_to_project === 'boolean') {
+        if (work.convertible_to_project) record.convertibleToProject = true;
+        return work.convertible_to_project;
+    }
     if (typeof record.convertibleToProject === 'boolean') return record.convertibleToProject;
-    if (typeof work?.convertible_to_project === 'boolean') return work.convertible_to_project;
     return !record.placeOrigin && record.initiator !== 'consciousness'
         && !record.scheduleReportOnly && !record.scheduleName;
 }
 
-const UNCLEAN_BG_SELECTOR = '.model-fallback, .chat-live-review-flag, .chat-live-warning, .chat-live-uncommitted, .chat-live-storage-warn, [data-review-warn="1"]';
+const UNCLEAN_BG_SELECTOR = '.model-fallback, .chat-live-card.subagent[data-finished="0"]';
 
 /** Stamp ``data-bg-foldable="1"`` on a clean completed background Main root card for unified stacking in chat_relay_deck.js. */
 export function syncBackgroundFoldable(record, isMain) {
     const root = record?.root;
     if (!root) return false;
     const phase = record.phaseEl?.classList;
+    const remainderKey = `candidate-remainder|${record.groupId}`;
+    const hasRemainder = Array.isArray(record.items) && record.items.some((item) => item?.dedupeKey === remainderKey);
     const cleanDone = Boolean(isMain && !record.isSubagent && root.dataset.portal !== '1'
         && record.finished && root.dataset.finished === '1'
         && phase?.contains('done') && !phase.contains('warn') && !phase.contains('error') && !phase.contains('cancelled')
         && !record.causeHeld && !record.cancelRunBtn?.isConnected && !record.resumeRunBtn?.isConnected
-        && record.mainMessageSent !== true && !record.reviewOverrides?.count
+        && record.mainMessageSent !== true
+        && !record.reviewGateTotal && !record.reviewGateLine
+        && !record.historyRetentionProblem && !hasRemainder
+        && !record.historicalUnavailable && !record.historicalUnconfirmed && !root.dataset.receipt
         && !root.querySelector?.(UNCLEAN_BG_SELECTOR));
     const quiet = record.quietEffective === true || record.historicalTerminal?.quiet_effective === true;
     const positiveBg = Boolean(record.placeOrigin)

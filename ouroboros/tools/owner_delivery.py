@@ -238,21 +238,32 @@ def deliver_owner_event(ctx: Any, evt: Dict[str, Any], *, retain_dialogue: bool 
     def _record_main_delivery(mode: str) -> None:
         if is_a2a_chat_id(evt.get("chat_id")):
             return
+        from ouroboros.project_dialogue import ROOM_FIXED_ROW_TYPES
+        from ouroboros.projects_registry import project_thread_name
+        from ouroboros.tool_access import canonical_data_root
+
+        kind = evt.get("type")
+        fixed_room = evt.get("system_type") in ROOM_FIXED_ROW_TYPES or (
+            kind == "send_quiz" and bool(evt.get("presence_contact")))
         try:
-            chat, project_name = _resolved_room(ctx, evt)
+            if fixed_room:
+                chat = evt.get("chat_id")
+                project_name = (None if chat == WEB_UI_CHAT_ID or is_a2a_chat_id(chat)
+                                else project_thread_name(canonical_data_root(ctx), chat))
+            else:
+                chat, project_name = _resolved_room(ctx, evt)
         except Exception:
             return
         in_main = project_name is None and type(chat) is int and (
             chat == WEB_UI_CHAT_ID
             or (OWNER_ROOMS[0] <= chat <= OWNER_ROOMS[1] and presence_caller_binding(ctx) is None)
         )
-        kind = evt.get("type")
         if in_main and kind in (*_LOCAL_ROW_FRAMES, "send_message", "send_quiz"):
             ctx._main_message_sent = True
         if kind == "send_message":
             if in_main and mode == "live":
                 ctx._main_message_sent_latest = True
-            elif not in_main and lands_with_my_human(ctx, evt):
+            elif not in_main and (project_name is not None or lands_with_my_human(ctx, evt)):
                 ctx._main_message_sent_latest = False
 
     def _accepted(mode: str) -> str:

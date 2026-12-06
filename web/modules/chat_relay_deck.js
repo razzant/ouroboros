@@ -47,7 +47,11 @@ const setData = (el, key, value) => {
     else el.dataset[key] = String(value);
 };
 const isNote = (el) => Boolean(el?.__relayNote);
-const transparent = (el) => el.hidden || Boolean(el.classList?.contains('typing-bubble'));
+const transparent = (el) => el.hidden
+    || Boolean(el.classList?.contains('typing-bubble')
+        || el.classList?.contains('chat-load-older')
+        || el.classList?.contains('chat-empty-welcome')
+        || el.dataset?.ephemeral === '1');
 const thisWork = () => tr('chat.relay.this_work', 'this work');
 
 /**
@@ -75,7 +79,7 @@ export function createRelayDecks({ feed, chatId = 0, onDomWrite = (write) => wri
 
     function cardBusy(el) {
         if (!el || isNote(el)) return false;
-        if (el.dataset?.expanded === '1' || el.dataset?.rowPress) return true;
+        if (el.dataset?.expanded === '1' || el.dataset?.rowPress || el.dataset?.rowMenuOpen === '1') return true;
         if (el.querySelector?.('[data-live-review-summary][aria-expanded="true"], details[open]')) return true;
         const active = globalThis.document?.activeElement;
         if (active && el.contains?.(active) && active !== el.__bgDeckCard?.act) return true;
@@ -284,12 +288,14 @@ export function createRelayDecks({ feed, chatId = 0, onDomWrite = (write) => wri
         const deck = n > 1;
         const closed = deck && !open;
         const relayOnly = run.every(isNote);
-        const atTopEdge = closed && Boolean(hasOlderHistory?.()) && firstVisible() === run[0];
+        const atTopEdge = closed && !relayOnly && Boolean(hasOlderHistory?.()) && firstVisible() === run[0];
         const quoted = closed ? run.slice(0, -1).filter((el) => isNote(el) && el.__relayNote.note.quoted).length : 0;
         const span = closed ? range(run) : '';
         const noteRun = run.filter(isNote);
-        const extraRooms = closed && relayOnly ? new Set(noteRun.map((el) => el.__relayNote.note.room)).size - 1 : 0;
-        const works = closed && inMain && relayOnly ? worksOf(noteRun) : null;
+        const frontNote = isNote(run[n - 1]);
+        const extraRooms = closed && frontNote && noteRun.length > 1
+            ? new Set(noteRun.map((el) => el.__relayNote.note.room)).size - 1 : 0;
+        const works = closed && inMain && frontNote && noteRun.length > 1 ? worksOf(noteRun) : null;
         const held = run.find((el) => actOf(el) && actOf(el) === globalThis.document?.activeElement);
         let changed = false;
         run.forEach((el, i) => {
@@ -314,8 +320,9 @@ export function createRelayDecks({ feed, chatId = 0, onDomWrite = (write) => wri
                 if (stack) {
                     act.hidden = false;
                     const count = atTopEdge ? `${n}+` : n;
-                    act.textContent = relayOnly ? fmt('{n} notes', { n: count }) : fmt('{n} updates', { n: count });
-                    act.setAttribute('aria-label', relayOnly ? fmt('Show {n} notes', { n }) : fmt('Show {n} updates', { n }));
+                    act.textContent = relayOnly ? fmt('{n} notes', { n }) : fmt('{n} updates', { n: count });
+                    act.setAttribute('aria-label', relayOnly ? fmt('Show {n} notes', { n })
+                        : atTopEdge ? fmt('Show at least {n} updates', { n }) : fmt('Show {n} updates', { n }));
                     act.setAttribute('aria-expanded', 'false');
                 } else if (deck && open && i === 0) {
                     act.hidden = false;
@@ -536,10 +543,13 @@ export function createRelayDecks({ feed, chatId = 0, onDomWrite = (write) => wri
             let changed = false;
             for (const el of stale) changed = undressCard(el) || changed;
             for (const run of active) {
-                // A deck stays open while any member was open, or while a member is being read (open note text, open
-                // card Details/Reviews, focus, menu or selection: DESIGN reader ownership); Show less keeps it shut.
-                const open = run.length > 1 && run.some((el) => el.__relayOpen
-                    || (!el.dataset.deck && (isNote(el) ? el.dataset.raw === '1' : cardBusy(el))));
+                // A deck stays open while any member was open, or while a visible member (singleton note with open
+                // text, or a singleton / exposed front background card being read) would be tucked; Show less keeps it shut.
+                const open = run.length > 1 && run.some((el, i) => el.__relayOpen
+                    || (isNote(el)
+                        ? (!el.dataset.deck && el.dataset.raw === '1')
+                        : ((!el.dataset.deck || (el.dataset.deck === 'closed' && el.dataset.deckTucked !== '1' && i < run.length - 1))
+                            && cardBusy(el))));
                 changed = paint(run, open) || changed;
             }
             return changed;
@@ -559,9 +569,10 @@ export function createRelayDecks({ feed, chatId = 0, onDomWrite = (write) => wri
         queueMicrotask(reconcile);
     }
 
-    // A row inserted, removed, or changing its background-foldable eligibility changes the runs.
+    // A row inserted, removed, or changing its background-foldable or history-edge state changes the runs.
     const watcher = typeof MutationObserver === 'function' ? new MutationObserver((records) => {
-        if (records.some((m) => m.target === feed || m.target?.parentElement === feed)) schedule();
+        if (records.some((m) => m.target === feed || m.target?.parentElement === feed
+            || m.target?.parentElement?.classList?.contains?.('chat-load-older'))) schedule();
     }) : null;
     watcher?.observe(feed, { childList: true, subtree: true, attributes: true,
         attributeFilter: ['data-bg-foldable', 'data-portal', 'hidden'] });

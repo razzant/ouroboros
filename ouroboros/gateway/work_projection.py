@@ -855,10 +855,30 @@ def _project(drive_root: Any, owners: List[Mapping[str, Any]], raw: Dict[str, Ma
                     project_id=str(room_row.get("project_id") or ""), since=_since(room_row), controls=controls)
         if presence_turn or (current_row or {}).get("kind") == "presence":
             work["place_turn"] = True  # a correspondent's Presence turn (the fact its controls read)
+        from ouroboros.dialogue_store import OWNER_ROOMS
         from ouroboros.project_placement import convertible_to_project
-        work["convertible_to_project"] = convertible_to_project(
-            durable or current_row, main_room=(work.get("room") == 1), bound=bool(work.get("project_id")),
-        )
+        raw_room = room_row.get("chat_id")
+        try:
+            room_int = int(raw_room) if raw_room is not None and not isinstance(raw_room, bool) else None
+        except (TypeError, ValueError):
+            room_int = None
+        is_main_room = (not work.get("project_id") and not work.get("place_turn")
+                        and room_int is not None and OWNER_ROOMS[0] <= room_int <= OWNER_ROOMS[1])
+        raw_entry = raw.get(current_id) if isinstance(raw.get(current_id), Mapping) else None
+        conv_src = durable or obs.result(current_id) or (facts if isinstance(facts, Mapping) and facts and facts is not raw_entry else None)
+        if conv_src:
+            conv = convertible_to_project(conv_src, main_room=is_main_room, bound=bool(work.get("project_id")))
+            if not conv and is_main_room and work_id != current_id:
+                first_src = obs.result(work_id)
+                if first_src:
+                    conv = convertible_to_project(first_src, main_room=True, bound=False)
+            work["convertible_to_project"] = conv
+        elif is_main_room and isinstance((raw_entry or {}).get("convertible_to_project"), bool):
+            work["convertible_to_project"] = raw_entry["convertible_to_project"]
+        elif is_main_room and work.get("kind") == "direct":
+            work["convertible_to_project"] = True
+        else:
+            work["convertible_to_project"] = convertible_to_project(raw_entry or current_row, main_room=is_main_room, bound=bool(work.get("project_id")))
         if entry.get("unbound_start"):
             work["unbound_start"] = True  # the Stop confirmation reads this (task_control_menu.js UNBOUND_STOP_BODY)
         if current_row is not None and current_row.get("lead"):

@@ -97,6 +97,7 @@ def convertible_to_project(record: Any, *, main_room: bool | None = None, bound:
     from ouroboros.consciousness_authority import is_focus_wake, is_own_clock_wake
     from ouroboros.dialogue_provenance import is_presence_task
     from ouroboros.project_dialogue import owner_message_ref_is_valid
+    from ouroboros.project_naming import CONTINUE_TITLE_PREFIX
     from ouroboros.projects_registry import PROJECT_NAME_MAX
     from ouroboros.subagent_messages import place_origin
     from ouroboros.task_finalization import schedule_report_run
@@ -108,19 +109,54 @@ def convertible_to_project(record: Any, *, main_room: bool | None = None, bound:
             or schedule_report_run(record) or metadata.get("schedule_occurrence") or record.get("schedule_name")):
         return False
     title = record.get("title")
-    if isinstance(title, str) and title.strip() and len(title.strip()) <= PROJECT_NAME_MAX:
+    if (isinstance(title, str) and title.strip() and len(title.strip()) <= PROJECT_NAME_MAX
+            and not title.lstrip().startswith(CONTINUE_TITLE_PREFIX)):
         return True
     coined = record.get("model_coined_name")
     if isinstance(coined, str) and coined.strip() and coined == record.get("suggested_name"):
         return True
     ref = record.get("origin_message_ref") or metadata.get("origin_message_ref")
     if owner_message_ref_is_valid(ref):
+        snap = metadata.get("origin_message_snapshot")
+        if isinstance(snap, Mapping) and snap.get("placeholder_text"):
+            from ouroboros.chat_uploads import stored_refs
+
+            return any(
+                item.get("name") and (item.get("upload") or item.get("sha256")) and not item.get("unavailable")
+                for item in stored_refs(snap.get("attachments"))
+            )
         return True
-    if record.get("api_admission") or metadata.get("api_admission"):
-        return True
+    api_receipt = record.get("api_admission") if "api_admission" in record else metadata.get("api_admission")
+    if api_receipt is not None:
+        return isinstance(api_receipt, Mapping) and api_receipt.get("status") == "accepted"
     if (metadata.get("work_kind") == "owner"
             and (record.get("_admission_token") or metadata.get("source") == "api_task")):
         return True
+    return False
+
+
+def _had_main_delivery(record: Any) -> bool:
+    """True when ``record`` holds direct or historical evidence of a Main message or published Main quiz."""
+    from collections.abc import Mapping
+
+    if not isinstance(record, Mapping):
+        return False
+    if record.get("main_message_sent") is True:
+        return True
+    contacts = record.get("owner_contacts")
+    if isinstance(contacts, Mapping):
+        for entry in contacts.values():
+            if isinstance(entry, Mapping) and entry.get("registration_refused") is not True:
+                return True
+    quizzes = record.get("owner_quiz")
+    if isinstance(quizzes, Mapping):
+        for block in quizzes.values():
+            if not isinstance(block, Mapping):
+                continue
+            pub = block.get("publication_chat_id")
+            if ((pub == 1 or (block.get("presence_contact") and pub in (None, 1)))
+                    and str(block.get("state") or "") in {"open", "answered", "closed", "expired_terminal"}):
+                return True
     return False
 
 
@@ -129,7 +165,7 @@ def card_role_meta(record: Any, *, main_room: bool | None = None, bound: bool = 
     if not isinstance(record, dict):
         return {}
     facts: dict = {"convertible_to_project": convertible_to_project(record, main_room=main_room, bound=bound)}
-    if record.get("main_message_sent") is True:
+    if _had_main_delivery(record):
         facts["main_message_sent"] = True
     return facts
 

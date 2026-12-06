@@ -468,44 +468,103 @@ test('a nested child\'s origin is its parent\'s: it shows no line and no rows of
 });
 
 
-test('isCardConvertible and syncBackgroundFoldable obey server truth and exclude warnings, review flags, and Main-speaking turns', async () => {
-    const { isCardConvertible, syncBackgroundFoldable } = await import('../modules/task_origin.js');
+test('isCardConvertible and syncBackgroundFoldable obey server truth and exclude real review, storage, remainder, subagent, and Main-speaking states', async () => {
+    const { isCardConvertible, noteOrigin, syncBackgroundFoldable } = await import('../modules/task_origin.js');
+    const { syncReviewGateItem } = await import('../modules/review_gate_card.js');
+    const { syncHistoryRetentionItem } = await import('../modules/history_retention.js');
+    const { cardMetaKeys, syncCandidateRemainderItem } = await import('../modules/chat_activity.js');
+    const { historicalTerminalFacts } = await import('../modules/settled_card.js');
+
     const makeRec = (overrides = {}) => {
         const phase = { classes: new Set(['chat-live-phase', 'done']), contains(c) { return this.classes.has(c); } };
         return {
+            groupId: 'task-bg-1',
             isSubagent: false,
             finished: true,
+            items: [],
             phaseEl: { classList: phase },
             root: { dataset: { finished: '1' }, querySelector: () => null },
             ...overrides,
         };
     };
-    // Server boolean wins in both directions.
+
+    // Live work.convertible_to_project promotes an initially false card (e.g. mid-run coined name) and sticks.
+    const coinedCard = makeRec({ convertibleToProject: false });
+    assert.equal(isCardConvertible(coinedCard, { convertible_to_project: true }), true);
+    assert.equal(coinedCard.convertibleToProject, true);
+    assert.equal(isCardConvertible(coinedCard, null), true);
+    // A non-terminal progress frame carrying stale false does not overwrite promoted true.
+    noteOrigin(coinedCard, { convertible_to_project: false });
+    assert.equal(coinedCard.convertibleToProject, true);
+    // Server boolean wins when no work snapshot overrides it.
     assert.equal(isCardConvertible(makeRec({ convertibleToProject: true, placeOrigin: { placeId: 'p' } })), true);
     assert.equal(isCardConvertible(makeRec({ convertibleToProject: false })), false);
-    // Work snapshot boolean wins when card has none yet.
-    assert.equal(isCardConvertible(makeRec(), { convertible_to_project: false }), false);
-    assert.equal(isCardConvertible(makeRec(), { convertible_to_project: true }), true);
     // Legacy-host fallback hides Place, consciousness, and schedule cards.
     assert.equal(isCardConvertible(makeRec({ placeOrigin: { placeId: 'p' } })), false);
     assert.equal(isCardConvertible(makeRec({ initiator: 'consciousness' })), false);
     assert.equal(isCardConvertible(makeRec({ scheduleName: 'Daily' })), false);
     assert.equal(isCardConvertible(makeRec()), true);
 
-    // Background foldability: Place, quiet wake, modern quiet schedule fold in Main; warnings/mainMessageSent/owner tasks do not.
-    const placeCard = makeRec({ placeOrigin: { placeId: 'tg:1' } });
-    syncBackgroundFoldable(placeCard, true);
-    assert.equal(placeCard.root.dataset.bgFoldable, '1');
+    // Wire preservation in CARD_META_KEYS and ENDING_WORDS.
+    const meta = cardMetaKeys({ convertible_to_project: false, main_message_sent: true, schedule_report_only: true, schedule_name: 'Nightly' });
+    assert.equal(meta.convertible_to_project, false);
+    assert.equal(meta.main_message_sent, true);
+    assert.equal(meta.schedule_report_only, true);
+    assert.equal(meta.schedule_name, 'Nightly');
+    const histFacts = historicalTerminalFacts({
+        task_attempt: 1,
+        convertible_to_project: false,
+        main_message_sent: true,
+        schedule_report_only: true,
+        historical_terminal: { task_attempt: 1, phase: 'done', quiet_effective: true },
+    });
+    assert.equal(histFacts.convertible_to_project, false);
+    assert.equal(histFacts.main_message_sent, true);
+    assert.equal(histFacts.schedule_report_only, true);
 
-    const wakeCard = makeRec({ initiator: 'consciousness', quietEffective: true });
-    syncBackgroundFoldable(wakeCard, true);
-    assert.equal(wakeCard.root.dataset.bgFoldable, '1');
+    // Clean completed background classes fold in Main:
+    for (const clean of [
+        makeRec({ placeOrigin: { placeId: 'tg:1' } }),
+        makeRec({ initiator: 'consciousness', quietEffective: true }),
+        makeRec({ scheduleName: 'Morning check', quietEffective: true }),
+    ]) {
+        syncBackgroundFoldable(clean, true);
+        assert.equal(clean.root.dataset.bgFoldable, '1');
+    }
 
-    const modernSched = makeRec({ scheduleName: 'Morning check', quietEffective: true });
-    syncBackgroundFoldable(modernSched, true);
-    assert.equal(modernSched.root.dataset.bgFoldable, '1');
+    // Real warning writers prevent folding (never rely on fictional properties/selectors):
+    const reviewWarn = makeRec({ placeOrigin: { placeId: 'tg:1' } });
+    assert.equal(syncReviewGateItem(reviewWarn, {
+        review_overrides: { count: 1, latest: { at: '2026-12-06T10:00:00Z', reason: 'fail', text: 'Missing test' } },
+    }), true);
+    syncBackgroundFoldable(reviewWarn, true);
+    assert.equal(reviewWarn.root.dataset.bgFoldable, undefined);
 
-    // Never fold in a Project room, or when turn spoke to Main, or when review/warning flags exist, or ordinary owner work.
+    const storageWarn = makeRec({ placeOrigin: { placeId: 'tg:1' } });
+    assert.equal(syncHistoryRetentionItem(storageWarn, {
+        history_retention: { status: 'problem', problem_reasons: [{ reason: 'disk full', count: 1 }] },
+    }), true);
+    syncBackgroundFoldable(storageWarn, true);
+    assert.equal(storageWarn.root.dataset.bgFoldable, undefined);
+
+    const remainderWarn = makeRec({ placeOrigin: { placeId: 'tg:1' } });
+    assert.equal(syncCandidateRemainderItem(remainderWarn, {
+        outcome_axes: { execution: { mutation_attribution: { uncommitted_remainder: { state: 'known', count: 2, paths: ['a.py', 'b.py'] } } } },
+    }), true);
+    syncBackgroundFoldable(remainderWarn, true);
+    assert.equal(remainderWarn.root.dataset.bgFoldable, undefined);
+
+    const runningChild = makeRec({
+        placeOrigin: { placeId: 'tg:1' },
+        root: { dataset: { finished: '1' }, querySelector: (sel) => (sel.includes('subagent[data-finished="0"]') ? {} : null) },
+    });
+    syncBackgroundFoldable(runningChild, true);
+    assert.equal(runningChild.root.dataset.bgFoldable, undefined);
+
+    const unconfirmed = makeRec({ placeOrigin: { placeId: 'tg:1' }, historicalUnconfirmed: true });
+    syncBackgroundFoldable(unconfirmed, true);
+    assert.equal(unconfirmed.root.dataset.bgFoldable, undefined);
+
     const nonMain = makeRec({ placeOrigin: { placeId: 'tg:1' } });
     syncBackgroundFoldable(nonMain, false);
     assert.equal(nonMain.root.dataset.bgFoldable, undefined);
@@ -513,10 +572,6 @@ test('isCardConvertible and syncBackgroundFoldable obey server truth and exclude
     const spokeMain = makeRec({ placeOrigin: { placeId: 'tg:1' }, mainMessageSent: true });
     syncBackgroundFoldable(spokeMain, true);
     assert.equal(spokeMain.root.dataset.bgFoldable, undefined);
-
-    const warned = makeRec({ placeOrigin: { placeId: 'tg:1' }, reviewOverrides: { count: 1 } });
-    syncBackgroundFoldable(warned, true);
-    assert.equal(warned.root.dataset.bgFoldable, undefined);
 
     const ownerTask = makeRec({ convertibleToProject: true });
     syncBackgroundFoldable(ownerTask, true);
