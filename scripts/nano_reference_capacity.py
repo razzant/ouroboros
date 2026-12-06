@@ -89,6 +89,10 @@ BAND_MARGIN = 300
 WORK_MARGIN = 32
 WHEN = dt.datetime(2026, 1, 1, 0, 0, tzinfo=dt.timezone.utc)
 PORT, PID = 8767, 31
+# The context gate's host (Linux CI). The product reads each skill's manifest ``os`` against its host
+# (``skill_manifest.host_platform``); every start here reads this one, so any host counts the gate's profile, its
+# default-on built-ins included (a Windows host's own hold windows_computer_use: #4528's post-merge Windows leg).
+REFERENCE_PLATFORM = "linux"
 
 
 def work_floor(window: int) -> int:
@@ -207,9 +211,10 @@ def unload_extensions():
 
 
 def install_default_builtins(drive):
-    """This host's default-on built-ins as a new install's starter gets them: ``install_builtin_skill``, then the
-    ordinary turn-on (review, grants, dependencies, switch, extension load). Extensions load in this process, as the
-    product loads one without native or declared dependencies; a child-process catalog is refused (r4, item 5)."""
+    """The reference platform's default-on built-ins (``capture_start`` reads it as the host) as a new install's
+    starter gets them: ``install_builtin_skill``, then the ordinary turn-on (review, grants, dependencies, switch,
+    extension load). Extensions load in this process, as the product loads one without native or declared
+    dependencies; a child-process catalog is refused (r4, item 5)."""
     from ouroboros import extension_loader, extension_process_runner, skill_lifecycle_actions
     from ouroboros.extension_liveness import is_extension_live
     from ouroboros.skill_builtin import default_on_names, install_builtin_skill
@@ -444,10 +449,12 @@ def first_round(llm, registry, ctx, plan, tools, task, drive):
     return call, message, kinds
 
 
+@patch("ouroboros.contracts.skill_manifest.host_platform", lambda: REFERENCE_PLATFORM)
 def capture_start(text, model, count, source, *, present, sizes, installed=None):
     """One ordinary Nano start on a fresh synthetic profile served by ``model``, through its first Main round; a cold
     start counts its uncut request on the instance (``cold_start_witness``). ``installed``: an earlier start's results
-    on this profile, whose installation, memory and evidence a second start reuses."""
+    on this profile, whose installation, memory and evidence a second start reuses. The whole start reads the host as
+    ``REFERENCE_PLATFORM``: install, turn-on, discovery and the round."""
     from ouroboros import config, context, context_fit, context_health, context_measurement, local_model, memory_view
     from ouroboros import context_budget, send_clock
     from ouroboros.agent import Env

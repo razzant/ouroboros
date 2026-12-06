@@ -496,6 +496,7 @@ def test_a_reference_profile_is_a_fresh_install_with_its_default_on_builtins(mon
     so F prices the frame of a real fresh install (Opus r1, K1); their extensions load in this process and the tools
     they register stand in the start as on a running one (r4, item 5), with no extension process started."""
     from ouroboros import extension_process_runner
+    from ouroboros.contracts import skill_manifest
     from ouroboros.skill_builtin import default_on_names
 
     def no_child(*_args, **_kwargs):
@@ -503,10 +504,41 @@ def test_a_reference_profile_is_a_fresh_install_with_its_default_on_builtins(mon
 
     monkeypatch.setattr(extension_process_runner, "catalog_extension_surfaces", no_child)
     start = _start(False, monkeypatch)
-    names, system = default_on_names(reference.ROOT / "skills"), start["observed"]["system"]
+    with patch.object(skill_manifest, "host_platform", lambda: reference.REFERENCE_PLATFORM):  # the gate's, any host
+        names = default_on_names(reference.ROOT / "skills")
+    system = start["observed"]["system"]
     assert names and start["builtins"] == names
     assert all(f"\n- {name} (" in system for name in names)
     assert all(tool in system for tool in start["extension_tools"])  # the Nano connections map names each
+
+
+def test_every_host_counts_the_reference_platforms_profile(monkeypatch):
+    """#4528's post-merge Windows leg (run 47563723013): the product reads a built-in's manifest ``os`` against its
+    host, so a Windows host's default-on built-ins hold windows_computer_use where Linux holds unix_computer_use, and
+    that one starts only with its packages in an extension process. Every host counts the context gate's profile:
+    taken as Windows, its built-ins, the tools they register and its frame are those taken as Linux, and no package
+    is installed for it."""
+    from ouroboros.contracts import skill_manifest
+    from ouroboros.marketplace import isolated_deps
+    from ouroboros.skill_builtin import default_on_names
+
+    def no_package(*_args, **_kwargs):
+        raise AssertionError("the reference profile installs no package")
+
+    monkeypatch.setattr(isolated_deps, "install_isolated_dependencies", no_package)
+    count, tokens = _counter([])["fixture"]
+
+    def taken_as(host):
+        monkeypatch.setattr(skill_manifest, "host_platform", lambda: host)
+        start = _start(False, monkeypatch)
+        row = reference.decompose(count, tokens, start, "fixture", WORK)
+        frame = {part: size for part, size in row["frame_parts"].items() if part != "machine"}  # as the ratchet counts
+        return default_on_names(reference.ROOT / "skills"), (start["builtins"], start["extension_tools"], frame)
+
+    (windows_offer, windows), (linux_offer, linux) = taken_as("win32"), taken_as("linux")
+    assert "windows_computer_use" in windows_offer and "unix_computer_use" not in windows_offer  # the host's own offer
+    assert linux[0] == linux_offer and "unix_computer_use" in linux_offer and sum(linux[2].values()) > 0
+    assert windows == linux
 
 
 def test_a_start_refused_before_dispatch_is_the_rounds_own_recovery(monkeypatch):
