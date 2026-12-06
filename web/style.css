@@ -6987,7 +6987,7 @@ html[data-layout="stack"] .logs-card { padding: 0; background: none; box-shadow:
 .costs-pref-route { color: var(--text-primary); font-weight: 600; overflow-wrap: anywhere; }
 .costs-pref-summary { color: var(--text-secondary); font-size: var(--type-meta); line-height: var(--line-meta); overflow-wrap: anywhere; }
 .costs-pref-meta { color: var(--text-meta); font-size: var(--type-meta); line-height: var(--line-meta); overflow-wrap: anywhere; }
-.costs-pref-error { margin: 0; font-size: var(--type-meta); overflow-wrap: anywhere; }
+.costs-pref-error { margin: 0; font-size: var(--type-meta); line-height: var(--line-meta); overflow-wrap: anywhere; }
 .costs-pref-error[hidden] { display: none; }
 .costs-pref-clear { flex: none; align-self: center; }
 /* The period choice wraps on a narrow card: under a finger it takes the touch minimum as its height. */
