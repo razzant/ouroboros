@@ -8,10 +8,13 @@ Real venvs on ``sys.executable`` in tmp, no network.
 """
 from __future__ import annotations
 
+import importlib.metadata
 import os
 import re
+import shutil
 import subprocess
 import sys
+import zipfile
 from types import SimpleNamespace
 
 import pytest
@@ -126,11 +129,9 @@ def test_another_minor_is_rebuilt_by_the_installer_and_an_unreadable_cfg_is_kept
     real_run, pip = isolated_deps._run, []
 
     def run(cmd, **kwargs):
-        if list(cmd[1:4]) == ["-m", "pip", "install"]:
+        if SPECS[0]["package"] in cmd:  # the one download; the environment and its pip are made for real
             pip.append(cmd)
             return {"cmd": cmd[:2], "returncode": 0}
-        if list(cmd[1:3]) == ["-m", "venv"] and "--upgrade" not in cmd:  # a real venv; the pip it seeds is not used here
-            cmd = [*cmd[:3], "--without-pip", *cmd[3:]]
         return real_run(cmd, **kwargs)
 
     monkeypatch.setattr(isolated_deps, "_run", run)
@@ -149,6 +150,137 @@ def test_another_minor_is_rebuilt_by_the_installer_and_an_unreadable_cfg_is_kept
     assert len(pip) == 1 and not (skill.venv / SITE / "sentinel_pkg.py").exists(), "rebuilt, then reinstalled once"
     assert isolated_deps.python_env_binding(skill.loaded.skill_dir) == "current"
     assert ensure_skill_dependencies(skill.drive, skill.loaded) == ("installed", "") and len(pip) == 1
+
+
+@pytest.mark.parametrize(("binding", "cut"), [("absent", "venv"), ("other_python", "venv"), ("other_python", "packages")])
+def test_an_interrupted_host_venv_never_reuses_installed_receipts(skill, tmp_path, monkeypatch, binding, cut):
+    """The new Python can run before its reviewed packages have been installed."""
+    assert _state(skill)["status"] == "installed" and _imports(skill) == "29"
+    if binding == "absent":
+        shutil.rmtree(skill.venv)  # only the venv was lost; both receipts survive
+    else:
+        cfg = skill.venv / "pyvenv.cfg"
+        cfg.write_text(re.sub(r"(?m)^version = .*$", "version = 3.1.0", cfg.read_text(encoding="utf-8")), encoding="utf-8")
+    assert isolated_deps.python_env_binding(skill.loaded.skill_dir) == binding
+    wheel = tmp_path / "sentinel_pkg-1.0-py3-none-any.whl"
+    with zipfile.ZipFile(wheel, "w") as archive:
+        archive.writestr("sentinel_pkg.py", "VALUE = 29\n")
+        archive.writestr("sentinel_pkg-1.0.dist-info/METADATA", "Metadata-Version: 2.1\nName: sentinel-pkg\nVersion: 1.0\n")
+        archive.writestr("sentinel_pkg-1.0.dist-info/WHEEL", "Wheel-Version: 1.0\nRoot-Is-Purelib: true\nTag: py3-none-any\n")
+        archive.writestr("sentinel_pkg-1.0.dist-info/RECORD", "")
+
+    class Interrupted(BaseException):  # hard stop: neither installer error handler gets to publish a receipt
+        pass
+
+    real_run, package_installs = isolated_deps._run, []
+    interrupted = False
+
+    def run(cmd, **kwargs):
+        nonlocal interrupted
+        if cmd[-1] == SPECS[0]["package"]:
+            if cut == "packages" and not interrupted:
+                interrupted = True
+                raise Interrupted
+            package_installs.append(cmd)
+            return real_run([*cmd[:-1], "--no-index", "--no-deps", str(wheel)], **kwargs)
+        result = real_run(cmd, **kwargs)
+        if cut == "venv" and cmd[1:3] == ["-m", "venv"] and not interrupted:
+            assert result["returncode"] == 0, result
+            interrupted = True
+            raise Interrupted
+        return result
+
+    monkeypatch.setattr(isolated_deps, "_run", run)
+    with pytest.raises(Interrupted):
+        ensure_skill_dependencies(skill.drive, skill.loaded)
+    assert isolated_deps.python_env_binding(skill.loaded.skill_dir) == "current" and _imports(skill) == ""
+    assert (skill.venv.parent / isolated_deps._PIP_SEED_MARK).exists() == (cut == "venv")
+    assert isolated_deps.read_deps_state(skill.drive, "demo")["status"] == "installed", "prior receipt is kept"
+    before = _state(skill)["status"]
+    assert ensure_skill_dependencies(skill.drive, skill.loaded) == ("installed", "")
+    assert (before, len(package_installs), _imports(skill)) == ("missing", 1, "29"), "retry must install the real wheel"
+    assert _state(skill)["status"] == "installed"
+    assert ensure_skill_dependencies(skill.drive, skill.loaded) == ("installed", "") and len(package_installs) == 1
+
+
+def test_a_new_env_starts_with_the_services_pip_and_only_a_cut_short_seed_comes_back(tmp_path, monkeypatch):
+    """The first ``pip`` and ``python -m pip`` of a new environment are the service's release, not the interpreter's
+    older ``ensurepip`` copy; nothing is downloaded, and setuptools comes where ``ensurepip`` gives it, below 3.12.
+    A later batch leaves an existing environment's pip as it is, even without its command; only a seed cut short
+    (its mark still beside the venv) is written again, and no other package is touched."""
+    real_run, ran = isolated_deps._run, []
+    monkeypatch.setattr(isolated_deps, "_run", lambda cmd, **kwargs: ran.append(list(cmd)) or real_run(cmd, **kwargs))
+    env_root = tmp_path / ".ouroboros_env"
+    env_root.mkdir()
+    bin_dir, site = isolated_deps._ensure_python_env(env_root, 300), env_root / "python" / SITE
+    assert ran[0][1:4] == ["-m", "venv", "--without-pip"] and "--no-index" in ran[1] and len(ran) == 2
+    assert not (env_root / isolated_deps._PIP_SEED_MARK).exists()
+    dists = {dist.metadata["Name"]: dist for dist in importlib.metadata.distributions(path=[str(site)])}
+    assert set(dists) == ({"pip", "setuptools"} if sys.version_info < (3, 12) else {"pip"})
+    assert dists["pip"].read_text("INSTALLER").strip() == "pip" and dists["pip"].read_text("direct_url.json") is None
+    command, python = bin_dir / ("pip.exe" if WINDOWS else "pip"), bin_dir / ("python.exe" if WINDOWS else "python")
+
+    def version(*own):
+        return subprocess.run([*map(str, own), "--version"], capture_output=True, text=True, check=True,
+                              env={**os.environ, "PYTHONNOUSERSITE": "1", "PYTHONDONTWRITEBYTECODE": "1"}).stdout
+
+    for own in ([command], [python, "-m", "pip"]):
+        said = version(*own)
+        assert said.startswith(f"pip {importlib.metadata.version('pip')} from ") and env_root.name in said
+
+    (site / "installed.py").write_text("VALUE = 7\n", encoding="utf-8")
+    record, module = site / f"pip-{dists['pip'].version}.dist-info" / "RECORD", site / "pip" / "__main__.py"
+    files = [path for path in site.rglob("*") if path.is_file()]
+    stamps = {path: path.stat().st_mtime_ns for path in files}
+    command.unlink()  # its own pip stays reachable as ``python -m pip``: a later batch keeps it
+    ran.clear()
+    isolated_deps._ensure_python_env(env_root, 300)
+    assert ran == [] and not command.exists() and version(python, "-m", "pip").startswith("pip ")
+    assert stamps == {path: path.stat().st_mtime_ns for path in site.rglob("*") if path.is_file()}
+
+    for path in (record, module):  # a seed cut short: its mark is still there
+        path.unlink()
+    (env_root / isolated_deps._PIP_SEED_MARK).mkdir()
+    isolated_deps._ensure_python_env(env_root, 300)
+    assert len(ran) == 1 and all(path.is_file() for path in (command, record, module))
+    assert not (env_root / isolated_deps._PIP_SEED_MARK).exists()
+    others = [path for path in files if path.relative_to(site).parts[0].partition("-")[0] != "pip"]
+    assert site / "installed.py" in others and all(stamps[path] == path.stat().st_mtime_ns for path in others)
+
+
+def test_a_making_cut_short_before_its_cfg_resumes_and_an_unmarked_unreadable_env_is_kept(tmp_path, monkeypatch):
+    """``venv`` stopped after it made ``python/`` and before ``pyvenv.cfg``: with this installer's mark beside it the
+    next call completes the same venv (``--without-pip``, its packages kept) and seeds it; without the mark, or with
+    only a link at the mark's name, the unreadable environment is refused and left as it is."""
+    env_root, seeded = tmp_path / ".ouroboros_env", []
+    venv, mark = env_root / "python", env_root / isolated_deps._PIP_SEED_MARK
+    subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(venv)], check=True,
+                   env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"})
+    (venv / "pyvenv.cfg").unlink()
+    (venv / SITE / "kept.py").write_text("VALUE = 3\n", encoding="utf-8")
+    monkeypatch.setattr(isolated_deps, "_seed_pip", lambda bin_dir, root, timeout: seeded.append(bin_dir))
+    real_run, ran = isolated_deps._run, []
+    monkeypatch.setattr(isolated_deps, "_run", lambda cmd, **kwargs: ran.append(list(cmd)) or real_run(cmd, **kwargs))
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    try:
+        os.symlink(elsewhere, mark, target_is_directory=True)
+        links = [True]
+    except OSError:  # a Windows account without the link privilege
+        links = []
+    for _ in [False, *links]:
+        with pytest.raises(RuntimeError, match="no readable pyvenv.cfg; remove it to rebuild"):
+            isolated_deps._ensure_python_env(env_root, 300)
+        assert ran == [] and seeded == [] and not (venv / "pyvenv.cfg").exists()
+        if mark.is_symlink():
+            mark.unlink()
+    assert list(elsewhere.iterdir()) == []
+
+    mark.mkdir()
+    bin_dir = isolated_deps._ensure_python_env(env_root, 300)
+    assert len(ran) == 1 and ran[0][1:] == ["-m", "venv", "--without-pip", str(venv)] and seeded == [bin_dir]
+    assert isolated_deps.python_env_binding(env_root.parent) == "current" and not mark.exists()
+    assert (venv / SITE / "kept.py").read_text(encoding="utf-8") == "VALUE = 3\n"
 
 
 def test_a_packageless_or_npm_only_skill_keeps_todays_runtime_choice(skill, tmp_path):

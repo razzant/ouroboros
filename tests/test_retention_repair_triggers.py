@@ -496,7 +496,8 @@ def test_a_transient_failure_of_the_same_source_stays_retryable(tmp_path, monkey
     assert observability.retry_pending_child_ref_promotions(parent)["unchanged"] == [task]
 
 
-def test_a_source_whose_place_cannot_be_learned_now_stays_owed_and_is_retried(tmp_path, monkeypatch):
+@pytest.mark.parametrize("sharing_violation", [False, True], ids=["io", "sharing"])
+def test_a_source_whose_place_cannot_be_learned_now_stays_owed_and_is_retried(tmp_path, monkeypatch, sharing_violation):
     """``EvidenceUnavailable`` (where the bytes lie cannot be learned now: the packs catalog is busy or awaits its
     rebuild) is neither a missing nor a damaged source. The walk keeps the reference owed at its address
     (``pending_refs`` with its child path, the child drive retained), records no unavailable source and remembers
@@ -509,15 +510,35 @@ def test_a_source_whose_place_cannot_be_learned_now_stays_owed_and_is_retried(tm
     call = observability.persist_call(child, task_id=task, call_id="call", call_type="tool_call",
                                       payload={"tool": "read_file", "result": "exact bytes behind a busy catalog"})
     payload = json.loads(Path(call["manifest_ref"]["path"]).read_text(encoding="utf-8"))["full_payload_ref"]
-    exact, real = packs.read_loose_gzip(Path(payload["path"])), packs.blob_bytes
+    loose = Path(payload["path"])
+    exact = packs.read_loose_gzip(loose)
+    canonical = Path(observability.write_blob_bytes(parent, exact, kind=payload["kind"])["path"])
+    packs.ensure_index(child)  # usable, but built before this generation was published
+    packs.write_pack(child, task, 1, [payload])
+    loose.unlink()  # the child now holds only the packed copy
+    sidecar = packs.packs_dir(child) / packs.sidecar_name(task, 1)
+    read_loose, read_text = packs.read_loose_gzip, Path.read_text
+    read_failures = set()
 
-    def unlocatable(root, ref, **kwargs):
-        if ref.get("sha256") == payload["sha256"]:
-            raise packs.EvidenceUnavailable("evidence_unavailable: the packs catalog cannot answer now", reason="busy")
-        return real(root, ref, **kwargs)
+    def fail_canonical(path, *args, **kwargs):
+        if path == canonical:
+            read_failures.add("canonical")
+            raise OSError("transient canonical blob read failure")
+        return read_loose(path, *args, **kwargs)
+
+    def fail_sidecar(path, *args, **kwargs):
+        if path == sidecar:
+            read_failures.add("child")
+            if sharing_violation:
+                error = PermissionError(13, "fixture sidecar temporarily in use")
+                error.winerror = 32
+                raise error
+            raise OSError("transient child sidecar read failure")
+        return read_text(path, *args, **kwargs)
 
     with monkeypatch.context() as busy:
-        busy.setattr(packs, "blob_bytes", unlocatable)
+        busy.setattr(packs, "read_loose_gzip", fail_canonical)
+        busy.setattr(Path, "read_text", fail_sidecar)
         write_task_result(child, task, "completed", result="answer", artifact_status="ready")
         headless.copy_child_task_result(parent, {"id": task, "drive_root": str(child)})
         assert observability.retry_pending_child_ref_promotions(parent)["pending"] == [task]  # the deferred walk
@@ -525,10 +546,13 @@ def test_a_source_whose_place_cannot_be_learned_now_stays_owed_and_is_retried(tm
         assert state["status"] == "incomplete" and not state["unavailable_refs"], json.dumps(state)
         owed = [row for row in state["pending_refs"] if row.get("sha256") == payload["sha256"]]
         assert owed and owed[0]["path"] == payload["path"] and "EvidenceUnavailable" in owed[0]["reason"], json.dumps(state)
+        assert read_failures == {"canonical", "child"}
+        assert "placement sidecar cannot be read now" in owed[0]["reason"] and "evidence_corrupt" not in owed[0]["reason"]
         assert task_custody.settle_child_drive(parent, task, child, live=lambda _: False)["status"] == "retained"
         report = observability.retry_pending_child_ref_promotions(parent)
         assert report["retried"] == [task] and not report["unchanged"], report  # nothing remembered: read again
         assert task not in (maintenance_jobs.job(parent, source_retention.MEMO_JOB) or {}).get("observed", {})
+        canonical.unlink()
     assert observability.retry_pending_child_ref_promotions(parent)["completed"] == [task]
     assert packs.blob_bytes(parent, {**payload, "path": ""}) == exact
     assert task_custody.settle_child_drive(parent, task, child, live=lambda _: False)["status"] == "removed"

@@ -255,7 +255,7 @@ function accountsHtml(place, ui) {
 
 function notesHtml(place, ui) {
     const safety = {
-        full: () => tr('places.notes.safety.full_coverage', 'Ouroboros reads your words every time; the Safety Supervisor reads them when it checks outgoing actions or selected commands.'),
+        full: () => tr('places.notes.safety.full_coverage', 'Ouroboros reads your words every time; the Safety Supervisor reads them when it checks outgoing actions, selected commands or selected edits.'),
         light: () => tr('places.notes.safety.light_coverage', 'Ouroboros reads your words every time; the Safety Supervisor reads them when it checks outgoing actions.'),
         off: () => tr('places.notes.safety.off', 'Ouroboros reads your words every time; the Safety Supervisor is off.'),
     };

@@ -31,7 +31,8 @@ from ouroboros.runtime_mode_policy import (
     protected_paths_in,
     protected_write_block_message,
 )
-from ouroboros.tool_policy import BUILTIN_NAMESPACE, name_miss_guidance, tool_namespace, usable_selectors
+from ouroboros.tool_policy import (BUILTIN_NAMESPACE, call_label, miss_form, miss_label, miss_namespace,
+                                   name_miss_guidance, tool_namespace, unaddressed_miss_guidance, usable_selectors)
 from ouroboros.tool_capabilities import (
     ACTING_SUBAGENT_MODE,
     acting_tool_names_for_context,
@@ -141,13 +142,8 @@ _SYSTEM_INTRINSIC_REPO_MUTATION_TOOLS = frozenset({
 
 
 def _alias_hidden(ctx: Any, entry: ToolEntry) -> bool:
-    """Hide exact duplicate spellings only outside sealed name-bound grants.
-
-    A Presence ceiling may select the old name alone, or bind the two names
-    differently. Keep its exact schema and dispatch identity, not a renamed grant.
-    Older aliases retain their existing presentation contract.
-    """
-    if entry.name in {"vcs_commit_reviewed", "ocr_pdf"} and entry.alias_for:
+    """Hide exact duplicate spellings and legacy MCP-only door outside sealed ceilings."""
+    if entry.name == "call_mcp_tool" or (entry.name in {"vcs_commit_reviewed", "ocr_pdf"} and entry.alias_for):
         from ouroboros.presence_authority import presence_ceiling_from_context
 
         return presence_ceiling_from_context(ctx) is None
@@ -203,11 +199,9 @@ def _presence_bound_args(ctx: Any, name: str, args: Any) -> tuple[dict[str, Any]
                         "requires the presence's host-selected repo argument binding."
                     )
         bound = apply_presence_argument_bindings(ctx, name, dict(args or {}))
-        if not _presence_tool_allowed(ctx, name):
-            return {}, (
-                "⚠️ PRESENCE_CAPABILITY_BLOCKED: "
-                f"{name!r} is outside this presence task's positive capability ceiling."
-            )
+        if not _presence_tool_allowed(ctx, name):  # a name that is no bare token is not repeated; its form is said
+            return {}, (f"⚠️ PRESENCE_CAPABILITY_BLOCKED: {miss_label(name)} is outside this presence task's "
+                        f"positive capability ceiling.{miss_form(name)}")
         if ceiling is not None and name == "forward_to_worker":
             # A selected forward keeps its own tree and reaches only this binding's work.
             from ouroboros.presence_authority import presence_work_refusal
@@ -1018,13 +1012,16 @@ class ToolRegistry:
         addresses — never another namespace, never a policy-hidden name — plus, for
         a genuine MCP miss, an exact naming-rule identity. Nothing is called.
         """
+        refused, namespace, requested = reason is not None, miss_namespace(name), name.partition("__")[2]
         if extension_unavailable:
-            text = f"⚠️ Unknown tool: {name!r}: its extension is not live for this task right now. Nothing was executed."
+            text = f"⚠️ Unknown tool: {miss_label(name)}: its extension is not live for this task right now. Nothing was executed."
             reason = ToolResult(status="unavailable", code="EXTENSION_UNAVAILABLE", text=text, meta={"dynamic_provider": True})
-        elif reason is None:
-            text = f"⚠️ Unknown tool: {name!r} is not in this task's current callable catalog. Nothing was executed."
+        elif reason is None:  # a source's own refusal keeps its words; it never repeats a name that is no bare token
+            text = f"⚠️ Unknown tool: {miss_label(name)} is not in this task's current callable catalog. Nothing was executed."
             reason = ToolResult(status="error", code="UNKNOWN_TOOL", text=text)
-        namespace, requested = tool_namespace(name), name.partition("__")[2]
+        if namespace is None:
+            guidance = unaddressed_miss_guidance(name, self, refused=refused)
+            return _replace_tool_result(reason, text="\n".join([reason.text, *guidance]))
         rows = self.callable_rows(namespace)
         identity = []
         if rows and reason.code == "UNKNOWN_TOOL" and namespace.startswith("mcp_"):
@@ -1050,7 +1047,7 @@ class ToolRegistry:
         try:
             resolution = self._mcp_dispatch_resolution(name)
         except Exception as exc:
-            text = f"⚠️ TOOL_ERROR ({name}): MCP catalog lookup failed: {type(exc).__name__}: {exc}"
+            text = f"⚠️ TOOL_ERROR ({call_label(name)}): MCP catalog lookup failed: {type(exc).__name__}: {exc}"
             return ToolResult(status="error", code="TOOL_ERROR", text=text)
         return None if resolution.status == "callable" else self._name_miss_result(name, resolution.refusal(name))
 
@@ -1307,7 +1304,9 @@ class ToolRegistry:
         resolved_binding = None
         if entry is not None and not skip_binding and _target_binding_operation(name, args) is not None:
             try:
-                resolved_binding = _build_builtin_target_binding(self._ctx, name, args)
+                checked = path_normalization.checked_entries
+                resolved_binding = (_build_builtin_target_binding(self._ctx, name, args, checked_entries=checked)
+                                    if checked else _build_builtin_target_binding(self._ctx, name, args))
             except Exception as exc:
                 redirect = tool_resolution._light_binding_failure_result(name, args)
                 if redirect is not None:
@@ -1449,9 +1448,10 @@ class ToolRegistry:
         # LLM safety supervisor; only this first-party path carries a declaration.
         from ouroboros.peer_letters import message_approval_scope
         from ouroboros.safety import check_safety
-        from ouroboros.tools.process_facts import process_environment_scope
+        from ouroboros.tools.browser_download import page_reading_scope
+        from ouroboros.tools.process_facts import note_settings_file_cleanup, process_environment_scope
 
-        with message_approval_scope(self._ctx, name, args):
+        with message_approval_scope(self._ctx, name, args), page_reading_scope(self._ctx, name):
             is_safe, safety_msg = check_safety(
                 name,
                 args,
@@ -1462,6 +1462,9 @@ class ToolRegistry:
                 declared_policy=entry.safety_policy,
             )
             if not is_safe:
+                if name == "browser_action" and safety_msg.startswith("SAFETY_DOCUMENT_UNAVAILABLE:"):
+                    return ToolResult("blocked", "ACCESS_BLOCKED", text=f"⚠️ {safety_msg}",
+                                      meta={"operation_outcome": "completed_no_effect"})
                 return ToolResult(*safety_refusal(safety_msg), text=safety_msg)
             light_repo_before = (
                 registry_guard_process._light_repo_snapshot(system_repo_dir_for(self._ctx))
@@ -1473,26 +1476,31 @@ class ToolRegistry:
             )
             worktree_before = self._worktree_status_snapshot() if entry.mutates_worktree else None
             settings_before = registry_guard_process._owner_settings_snapshot() if name in _PROCESS_COMMAND_TOOLS else None
-            with process_environment_scope(self._ctx, name, args) as environment_error:
-                if environment_error is not None:
-                    return environment_error
-                if interpreter_resolution is None:  # node: post-gates (A-F4)
+            kept: list[str] = []
+            with process_environment_scope(self._ctx, name, args, cleanup_errors=kept) as environment_error:
+                if environment_error is None and interpreter_resolution is None:  # node: post-gates (A-F4)
                     from ouroboros.process_interpreters import resolve_node_postgates
 
                     args, interpreter_resolution = resolve_node_postgates(
                         self._ctx, name, args, runtime_mode=_runtime_mode,
                         effective_constraint=effective_constraint, resolved_binding=resolved_binding,
                     )
-                early_error, result = self._invoke_builtin_handler(
-                    name, entry, args, resolved_binding, interpreter_resolution, worktree_before, handoff,
-                )
+                if environment_error is None:
+                    early_error, result = self._invoke_builtin_handler(
+                        name, entry, args, resolved_binding, interpreter_resolution, worktree_before, handoff,
+                    )
+            if environment_error is not None:
+                return note_settings_file_cleanup(environment_error, kept, preparation_refused=True)
+            if early_error is not None:
+                early_error = note_settings_file_cleanup(early_error, kept)
+            else:
+                result = note_settings_file_cleanup(result, kept)
         if name in _PROCESS_COMMAND_TOOLS:
             # Tripwires run on the TOOL_ERROR path too: two early_error returns
             # fire AFTER the process already ran (#447 B2).
             checked = registry_guard_process._run_shell_post_checks(
                 self, early_error if early_error is not None else result,
-                light_repo_before=light_repo_before,
-                workspace_refs_before=workspace_refs_before,
+                light_repo_before=light_repo_before, workspace_refs_before=workspace_refs_before,
                 settings_before=settings_before, tool_name=name,
             )
             if early_error is not None:
@@ -1500,16 +1508,10 @@ class ToolRegistry:
             result = checked
         elif early_error is not None:
             return early_error
-
-        if (
-            name in _PROCESS_COMMAND_TOOLS
-            and mode_allows_protected_write(_runtime_mode)
-            and targets_system_repo
-            and getattr(self._ctx, "_protected_shell_notice_paths", None)
-        ):
+        if (name in _PROCESS_COMMAND_TOOLS and mode_allows_protected_write(_runtime_mode)
+                and targets_system_repo and getattr(self._ctx, "_protected_shell_notice_paths", None)):
             result = _append_shell_core_notice(
-                result,
-                args.get("cmd", args.get("command", "")),
+                result, args.get("cmd", args.get("command", "")),
                 paths=getattr(self._ctx, "_protected_shell_notice_paths", None),
             )
 
@@ -1539,10 +1541,12 @@ class ToolRegistry:
         if before is not None and after is not None and after == before:
             return
         try:
+            from ouroboros.review_ledger import ledger_root
             from ouroboros.review_state import invalidate_advisory_after_mutation
 
             invalidate_advisory_after_mutation(
                 pathlib.Path(self._ctx.drive_root),
+                ledger_root=ledger_root(self._ctx),
                 mutation_root=pathlib.Path(self._ctx.repo_dir),
                 source_tool=tool_name,
                 mutating_task_id=str(getattr(self._ctx, "task_id", "") or ""),

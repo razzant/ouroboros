@@ -251,7 +251,9 @@ def install_paid_stamp(ctx: Any, wave: Any) -> Dict[str, int]:
         update_state,
     )
 
-    holder = {"attempt": int(getattr(getattr(wave, "rejoin", None), "attempt", 0) or 0)}
+    rejoin = getattr(wave, "rejoin", None)
+    holder = {"attempt": int(getattr(rejoin, "attempt", 0) or 0),
+              "paid": bool(getattr(rejoin, "paid", False))}
     drive, task_id = review_state_root(ctx), str(getattr(ctx, "task_id", "") or "")
     identity = {"repo_key": make_repo_key(wave.root), "tool_name": _tool_name(wave), "task_id": task_id}
     if getattr(wave, "rejoin", None) is None:
@@ -277,6 +279,7 @@ def install_paid_stamp(ctx: Any, wave: Any) -> Dict[str, int]:
             mark_review_attempt_paid(drive, attempt=holder["attempt"], review_retry_key=wave.retry_key, **identity)
         else:  # no reservation (a caller dispatching without one): the row and its paid fact at once
             _record(paid=True)
+        holder["paid"] = True
 
     def _checkpoint(*, surface: str, slot_id: str, operation_id: str, invocation_id: str) -> None:
         checkpoint_pending_review_invocation(

@@ -185,7 +185,7 @@ def _transport_facts(transport: Mapping[str, Any]) -> Dict[str, Any]:
 class MembershipFacts(NamedTuple):
     """The registry facts room membership reads, taken once per call; ``rooms`` is the room rule over the same
     ``bindings`` snapshot. The first three are compared as they are (``legacy_units``), never through a digest."""
-    project_chat_ids: FrozenSet[int]
+    project_chat_ids: FrozenSet[int] | None  # None only in the checked recall projection, when the read failed
     bindings: Dict[str, int]
     projects_by_source_key: Dict[Tuple[Any, ...], FrozenSet[int]]
     rooms: Any
@@ -220,13 +220,13 @@ def _membership_facts(root: Any) -> MembershipFacts:
                            {key: frozenset(chats) for key, chats in by_key.items()}, RoomResolver(root))
 
 
-def rooms_of_row(meta: Mapping[str, Any], facts: MembershipFacts) -> FrozenSet[str]:
+def rooms_of_row(meta: Mapping[str, Any], facts: MembershipFacts, *, on_unreadable=None) -> FrozenSet[str]:
     """Every room ``room_membership.row_rooms`` puts this row in, as room ids, plus the Projects
     whose binding names it as their origin owner message (it also stays where it was written)."""
     from ouroboros.room_membership import binding_origin_allowed, row_rooms  # D15->D17 is lazy-only
 
     chat = chat_chain._row_chat_id(meta)
-    rooms = set(row_rooms(chat, meta, facts.project_chat_ids, facts.rooms))
+    rooms = set(row_rooms(chat, meta, facts.project_chat_ids, facts.rooms, on_unreadable=on_unreadable))
     if binding_origin_allowed(chat, meta):
         for key in meta.get("source_keys") or ():
             rooms.update(facts.projects_by_source_key.get(tuple(key), ()))

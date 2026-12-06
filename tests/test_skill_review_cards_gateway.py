@@ -105,7 +105,12 @@ def _terminal_record(**overrides) -> dict:
 
 def test_review_history_detail_found_record_renders_private_markdown(tmp_path):
     client, drive_root = _detail_client(tmp_path)
-    append_jsonl(_history_path(drive_root, "alpha"), _terminal_record())
+    path = _history_path(drive_root, "alpha")
+    record = _terminal_record()
+    record["raw_actor_records"][0]["usage"] = {"resolved_model": "openai/gpt-x", "reported_model": "openai/reply-x"}
+    record["raw_actor_records"][1]["usage"] = {"resolved_model": "anthropic/claude-y"}
+    append_jsonl(path, record)
+    original = path.read_bytes()
 
     resp = client.get("/api/skills/alpha/review-history/skill-job-1")
 
@@ -119,14 +124,15 @@ def test_review_history_detail_found_record_renders_private_markdown(tmp_path):
     # Normalized verdict rows from parsed_items are rendered per reviewer.
     assert "Skill review round 2 — snapshot abc123def456 (attempt 1)" in markdown
     assert "`alpha` — status=clean" in markdown
-    assert "### Reviewer: openai/gpt-x" in markdown
+    assert "### Reviewer: openai/reply-x [skill-triad-1]" in markdown
     assert "[PASS] manifest_schema: manifest ok" in markdown
     assert "[FAIL major] secrets_hygiene: token appears in plugin.py" in markdown
     # Raw reviewer bodies never leave the history file.
     assert "RAW-REVIEWER-TEXT-MUST-STAY-PRIVATE" not in markdown
     assert "DEGRADED-RAW-BODY-MUST-STAY-PRIVATE" not in markdown
-    # Degraded reviewers are disclosed honestly by model + status.
-    assert "anthropic/claude-y (empty_response)" in markdown
+    # Retain the old label as a label, not evidence of an answering model.
+    assert "model not reported (saved label anthropic/claude-y) [skill-triad-2] (empty_response)" in markdown
+    assert path.read_bytes() == original
     assert "withheld from chat" in markdown
     assert (
         "A terminal reviewer slot that never started or refused has no "
@@ -175,11 +181,11 @@ def test_review_history_detail_keeps_legacy_same_model_actors_distinct(tmp_path)
     ).json()["markdown"]
 
     assert (
-        "Reviewers: openai/gpt-x [legacy-actor-1], "
-        "openai/gpt-x [legacy-actor-2]"
+        "Reviewers: model not reported (saved label openai/gpt-x) [legacy-actor-1], "
+        "model not reported (saved label openai/gpt-x) [legacy-actor-2]"
     ) in markdown
-    assert "### Reviewer: openai/gpt-x [legacy-actor-1]" in markdown
-    assert "### Reviewer: openai/gpt-x [legacy-actor-2]" in markdown
+    assert "### Reviewer: model not reported (saved label openai/gpt-x) [legacy-actor-1]" in markdown
+    assert "### Reviewer: model not reported (saved label openai/gpt-x) [legacy-actor-2]" in markdown
     assert markdown.count("### Reviewer:") == 2
 
 

@@ -2510,3 +2510,46 @@ def test_forced_refused_or_stopped_completion_never_dispatches_work_reply(tmp_pa
         assert next_out_trace["forced_finalization"]["source"] == "model"
         assert [row["status"] for row in next_out_trace["forced_work_replies"]] == ["ok"]
         assert not registry._ctx._open_relays
+
+
+@pytest.mark.parametrize('source', ['fresh', 'old', 'missing'])
+@pytest.mark.parametrize('collision', [False, True])
+def test_forced_finish_can_choose_a_held_literal_only_with_the_fresh_source(tmp_path, monkeypatch, source, collision):
+    from ouroboros.loop_delivery import consume_completion_request
+    from tests.test_completion_selection import _new_input, _read_new_input, _stage
+
+    loop, registry, ctx, trace = _forced_test_context(tmp_path)
+    draft = 'Предложенный текст.\nExact spacing  \nEnd.'
+    if collision:
+        loop._replace_delivery_candidate(registry, ctx, trace, draft, control='candidate')
+    assert 'completion_requested' in _stage(registry, trace, answer=draft)
+    old = registry._ctx._acceptance_observation['owner_source_sha256']
+    words = _new_input(registry, tmp_path, 'owner')
+    _read_new_input(registry, ctx)
+    assert consume_completion_request(registry, ctx, trace) is False
+    retained = getattr(registry._ctx, '_delivery_candidate', None)
+    assert (retained is not None) == collision
+    sha = registry._ctx._completion_offered['answer_sha256']
+    if collision:
+        assert retained.content_sha256 == sha
+    sends = []
+
+    def decide(_llm, messages, *_a, **_kw):
+        sends.append(json.dumps(messages, ensure_ascii=False))
+        fresh = registry._ctx._acceptance_observation['owner_source_sha256']
+        assert fresh != old and all(x in sends[-1] for x in (words, fresh, sha))
+        request = {'action': 'finish', 'answer_sha256': sha}
+        if source != 'missing':
+            request['acceptance_subject'] = {'owner_source_sha256': fresh if source == 'fresh' else old}
+        return {'role': 'assistant', 'content': json.dumps(request)}, 0.0
+
+    monkeypatch.setattr(loop, 'call_llm_with_retry', decide)
+    text, _usage, returned = loop._forced_final_answer(
+        ctx, prompt='[ROUND_LIMIT]', fallback_text='Host fallback.', reason_code='round_limit')
+    assert len(sends) == 1
+    if not collision or source == 'fresh':
+        assert text == (draft if source == 'fresh' else 'Host fallback.')
+    evidence = returned['forced_completion_request']
+    assert evidence['status'] == ('selected' if source == 'fresh' else 'refused')
+    if source == 'old':
+        assert returned['forced_acceptance_subject']['applied'] is False

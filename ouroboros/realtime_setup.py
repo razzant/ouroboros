@@ -537,7 +537,7 @@ def session_candidate(host, factory, options, *, observation_fp=None):
     from ouroboros.context_source_view import emergency_address_view
     from ouroboros.context_budget import ContextReclaimRequest, REFUSAL_PASSES
     from ouroboros.context_compaction import context_reclaim_transcript_sha256
-    from ouroboros.context_renewal import renewal_view, physical_window_cut
+    from ouroboros.context_renewal import actor_readers, current_accounts, renewal_view, physical_window_cut
     from ouroboros.review_history_view import materialize_change_parts
     from ouroboros.capability_breakage import _TOLD, write_start_notice
     from ouroboros.tools.tool_discovery import update_resident_notice
@@ -701,8 +701,20 @@ def session_candidate(host, factory, options, *, observation_fp=None):
                     drive_root=host.ctx.drive_root, task_id=host.ctx.task_id, measure=measure,
                     usable_input=usable, density=ratio)
             elif rung == "physical_cut":
-                current, receipt = physical_window_cut(current, drive_root=host.ctx.drive_root,
-                    task_id=host.ctx.task_id, measure=measure, usable=usable, density=ratio)
+                def fine(candidate):  # ``measure`` unrounded: the sealed request's characters (the larger of its rows'
+                    sealed = []  # and its wire's) over four, at the density admission takes for this candidate's size
+                    session, _, sealing, _ = measure_session_wire(host, plan, candidate, schemas, factory, options,
+                                                                  canonical_rows=sealed, _room_fact=room_facts)
+                    rows = rows_for_engine(sealed or candidate, vision=host.model.vision,
+                                           fresh=not options.resume_handle, owner_mode=plan.preferred_mode,
+                                           schemas=schemas)
+                    chars = max(estimate_context_prompt_tokens([*rows, *extra], schemas, chars=True),
+                                estimate_context_prompt_tokens([session.wire], chars=True))
+                    return chars / 4 * sealing['fit']['measurement']['measurement_density']
+                view, receipt = physical_window_cut(current_accounts(host.ctx, current), drive_root=host.ctx.drive_root,
+                    task_id=host.ctx.task_id, measure=measure, usable=usable, density=ratio,
+                    readers=actor_readers(host.ctx), fine=fine)
+                current = view if receipt else current
             else:
                 reclaim = ContextReclaimRequest(route_fp=plan.route_fp,
                     round_id=f"{host.ctx.task_id}:call:{host.connection_number}",

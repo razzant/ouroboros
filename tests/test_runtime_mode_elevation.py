@@ -918,6 +918,10 @@ def test_every_settings_writer_routes_through_the_shared_prologue():
             "(contributor-review-isolation.json), never a settings document.",
         ("ouroboros/tools/core.py", "_data_write"):
             "names SETTINGS_PATH only to REFUSE agent writes to it.",
+        ("ouroboros/session_scratch_allocation.py", "foreground_settings_scratch"):
+            "writes the private workspace's custody record, not the Settings document.",
+        ("ouroboros/tools/process_facts.py", "_materialize_settings_files"):
+            "writes selected values to temporary per-call files, not to the Settings document.",
         ("ouroboros/gateway/owner_settings.py", "commit"):
             "the closure `_owner_update_settings` hands to its locked commit boundary: it only writes the "
             "bytes of `to_write`, which the enclosing function already ran through "
@@ -1505,12 +1509,21 @@ def test_set_tool_timeout_neither_propagates_nor_rewrites_the_saved_mode(isolate
 # ---------------------------------------------------------------------------
 
 
-def test_browser_context_mode_owner_post_uses_the_actual_operation():
+def test_browser_context_mode_owner_post_uses_the_actual_operation(monkeypatch):
     from types import SimpleNamespace
 
-    from ouroboros.browser_policy import _is_context_mode_owner_post
-    assert _is_context_mode_owner_post(SimpleNamespace(url="http://127.0.0.1:8765/api/owner/context-mode", method="POST"))
-    assert not _is_context_mode_owner_post(SimpleNamespace(url="http://127.0.0.1:8765/api/state", method="POST"))
+    from ouroboros import browser_policy
+    from ouroboros.browser_policy import browser_request_block_reason
+
+    monkeypatch.setattr(browser_policy, "runtime_service_kind", lambda *a: "main")  # the live gate at our endpoint
+
+    def blocked(url):
+        request = SimpleNamespace(url=url, method="POST", post_data="")
+        return "BROWSER_OWNER_CONTROL_BLOCKED" in browser_request_block_reason(
+            request, None, restricted=False, runtime_mode="advanced")
+
+    assert blocked("http://127.0.0.1:8765/api/owner/context-mode")
+    assert not blocked("http://127.0.0.1:8765/api/state")
 
 
 def test_save_settings_consent_inert_after_boot_baseline_pinned(isolated_settings):

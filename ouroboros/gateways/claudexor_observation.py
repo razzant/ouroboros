@@ -36,7 +36,10 @@ agent ends a reviewer slot (``review_execution._poll_session_terminal``).
 One terminal reason has its own addressed read: a successful run's detail with the earlier
 assistant output beside its answer, for an engine whose catalog announces the parameter
 (``earlier_output_supported``, ``get_run_with_earlier_output``), taken once with the caller's
-bound; ``delegate_output.resolve_terminal_primary`` binds and checks what it returns.
+bound; ``delegate_output.resolve_terminal_primary`` binds and checks what it returns. A wake's
+one detail read asks, the same way, for the typed facts of its timeline rows
+(``timeline_facts_supported``, ``get_run_with_timeline_facts``; ``delegate_progress``): no
+second read, and an engine that does not announce it is read as before.
 """
 
 from __future__ import annotations
@@ -58,6 +61,9 @@ WAIT_MANY_OPERATION = ("POST", "/v2/runs/wait-many")
 # zero wait. A repaired engine answers 200 with that row's ``not_found`` problem; an engine
 # without the repair answers 400 (``seen: null`` fails its schema). No run is touched.
 PROBE_RUN_ID = "capability-probe"
+# The run detail's opt-in for its timeline rows' typed facts: announced in the engine's catalog
+# (``timeline_facts_supported``), sent by the run read (``get_run(timeline_facts=True)``).
+TIMELINE_FACTS_PARAMETER = "includeTimelineFacts"
 # The engine's own bounds (packages/schema/src/run-observation.ts): targets per call,
 # wait window and the shape of a token it minted.
 WAIT_MANY_MAX_TARGETS = 1000
@@ -342,6 +348,8 @@ class ClaudexorObservationGateway:
     """The compact attention wait and the noncreating start lookup, as the owned HTTP client speaks them
     (mixed into the gateway)."""
 
+    TIMELINE_FACTS_QUERY = f"?{TIMELINE_FACTS_PARAMETER}=true"  # ``get_run(timeline_facts=True)``
+
     def wait_run_attention(self, targets: List[Dict[str, Any]], *, wait_ms: Optional[int],
                            timeout_sec: Optional[float], include_blocking: bool = False) -> Dict[str, Any]:
         """``POST /v2/runs/wait-many``: the engine's own result object, unprojected.
@@ -398,21 +406,36 @@ class ClaudexorObservationGateway:
             raise ClaudexorUnavailable("malformed_response", "Claudexor run detail returned no object")
         return body
 
+    def get_run_with_timeline_facts(self, run_id: str, *, timeout_sec: Optional[float] = None) -> Dict[str, Any]:
+        """``GET /v2/runs/:id?includeTimelineFacts=true``: the run read itself (a work or remote engine's own
+        reading of its detail included), its timeline rows with their typed facts, from an engine whose catalog
+        announces the parameter (``timeline_facts_supported``)."""
+        return self.get_run(run_id, timeout_sec=timeout_sec, timeline_facts=True)
 
-# The run-detail operation as the catalog spells it, and its terminal opt-in (claudexor #756).
+
+# The run-detail operation as the catalog spells it, its terminal opt-in (claudexor #756) and, above the mixin
+# that hands it to the run read, its timeline facts (``TIMELINE_FACTS_PARAMETER``).
 RUN_DETAIL_OPERATION = ("get:runs.id", "GET", "/v2/runs/:id")
 EARLIER_OUTPUT_PARAMETER = "includeEarlierAssistantOutput"
 
 
-def earlier_output_supported(operations: List[Dict[str, Any]]) -> bool:
-    """Does this engine's own catalog announce the run-detail query parameter for the earlier assistant output?
-    Negotiated structurally, like every route here: an engine that does not announce it has none."""
+def _run_detail_announces(operations: List[Dict[str, Any]], parameter: str) -> bool:
+    """Does this engine's own catalog announce ``parameter`` as a run-detail query parameter? Negotiated
+    structurally, like every route here: an engine that does not announce it has none."""
     return any(
         (operation.get("id"), operation.get("method"), operation.get("path")) == RUN_DETAIL_OPERATION
         and isinstance(operation.get("parameters"), list)
-        and any(isinstance(row, dict) and row.get("location") == "query" and row.get("name") == EARLIER_OUTPUT_PARAMETER
+        and any(isinstance(row, dict) and row.get("location") == "query" and row.get("name") == parameter
                 for row in operation["parameters"])
         for operation in operations if isinstance(operation, dict))
+
+
+def earlier_output_supported(operations: List[Dict[str, Any]]) -> bool:
+    return _run_detail_announces(operations, EARLIER_OUTPUT_PARAMETER)
+
+
+def timeline_facts_supported(operations: List[Dict[str, Any]]) -> bool:
+    return _run_detail_announces(operations, TIMELINE_FACTS_PARAMETER)
 
 
 @dataclass

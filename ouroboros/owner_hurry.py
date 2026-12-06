@@ -530,9 +530,9 @@ def emit_event(event_queue: Any, drive_root: Any, task_id: str, **kwargs: Any) -
     row = event_row(task_id, **kwargs)
     try:
         if event_queue is not None:
-            from ouroboros.loop_llm_call import _emit_live_log
+            from ouroboros.llm_observability import emit_main_live_log
 
-            _emit_live_log(event_queue, row)
+            emit_main_live_log(event_queue, row, now=utc_now_iso)
             return
         if drive_root is not None:
             from ouroboros.utils import append_jsonl

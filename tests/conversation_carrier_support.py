@@ -8,6 +8,7 @@ the actor it chose: the admission stays the real one, the carrier is this thread
 
 from __future__ import annotations
 
+import queue
 from types import SimpleNamespace
 from typing import Any, Callable, Dict, List, Optional
 
@@ -258,3 +259,43 @@ def inline_synchronously(monkeypatch) -> None:
     monkeypatch.setattr(InlineCarrier, "start", start)
     monkeypatch.setattr(InlineCarrier, "is_alive", lambda self: False)
     monkeypatch.setattr(InlineCarrier, "join", lambda self, timeout=None: None)
+
+
+class _FakeChatAgent:
+    """Captures the task dict the carrier's first step lays onto the admitted seed, without running the LLM."""
+
+    def __init__(self):
+        self.task = None
+
+    def handle_task(self, task):
+        self.task = task
+        return []
+
+
+def carried_turn(monkeypatch, drive, agent, chat_id, text, image_data=None, *, task_constraint=None,
+                 task_metadata=None, refusals=None):
+    """The owner's message through the real door and the real carrier body, here.
+
+    ``handle_chat_direct`` admits it to the conversation lane (its RUNNING row under Q, the ready lane
+    spare's queue; nothing of the body runs in the server), then ``carry`` runs the dispatched task
+    through ``worker_process.run_worker_task`` with ``agent``: the carrier's first step
+    (``prepare_conversation_task``: late answer or card press, attachments, Project binding, contract)
+    and then ``agent.handle_task``. A first step that refuses the turn (``ConversationRefusal``) is the
+    turn's own terminal (``refusal_terminal``); ``refusals`` collects those refusals instead of running
+    the terminal pipeline. Returns the dispatched task the carrier ran.
+    """
+    from supervisor import message_bus, worker_chat_lane, workers
+
+    [spare] = isolate_lane_pool(monkeypatch, drive, event_q=queue.Queue())
+    monkeypatch.setattr(message_bus, "get_bridge", lambda: SimpleNamespace(
+        send_chat_action=lambda *_a, **_k: None, broadcast=lambda *_a, **_k: None, push_log=lambda *_a, **_k: None))
+    if refusals is not None:
+        monkeypatch.setattr(worker_chat_lane, "refusal_terminal",
+                            lambda _agent, task, refusal, _queue: refusals.append((task, refusal)) or [])
+    assert workers.open_repo_writer_admission()
+    worker_chat_lane.handle_chat_direct(chat_id, text, image_data, task_constraint=task_constraint,
+                                        task_metadata=task_metadata)
+    rows = [tid for tid, meta in workers.RUNNING.items() if meta.get("lane") == "conversation"]
+    assert len(rows) == 1 and spare.busy_task_id == rows[0], "the server admitted the turn to the lane spare"
+    [ran] = carry(workers, spare, agent)
+    return ran

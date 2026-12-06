@@ -1,9 +1,9 @@
 // The one list of models (docs/DESIGN.md "Composer owner controls"): a field and its suggestions, the body of the Model
 // sheet in a composer (composer_model.js) and on a work's card (card_model.js), model_sheet.js around both. Without a
-// query it shows Main on a work's card (`mainRow`; a composer has no such row and may say one line instead, `lead`),
-// the pinned models, the recent ones, then the sources that can lead a work (one source: its models at once; more:
-// folded under `All sources`); typed words search every source; any id can be used as typed. The catalog suggests and
-// never admits (chat_model_routes.js).
+// query it shows Main where its scope can follow it (`mainRow`: a work's card, a room's composer; never the Main
+// chat's), a composer's one line (`lead`), the pinned models, the recent ones, then the sources that can lead a work
+// (one source: its models at once; more: folded under `All sources`); typed words search every source; any id can be
+// used as typed. The catalog suggests and never admits (chat_model_routes.js).
 //
 // The list is a grid the field drives (a combobox over it, focus stays in the field): a row's first cell picks its
 // model, its second is its Pin. Arrows Up and Down move among rows, then Right and Left between that row's cells
@@ -60,12 +60,12 @@ export function modelSearchField(doc, listId) {
 /**
  * The list painted into `el` (the grid) and driven by `input`. `main()`, `current()` and `recents()` are the caller's
  * routes (Main's now, the chosen one, the recent ones to offer); `follows()` says whether the scope follows Main now.
- * `mainRow`: `follow` puts Main first as the way to follow it (its facts `mainFacts()`), false none (a composer:
- * `lead()` then gives the one line it says above its rows, '' for none). `tierOf(route, { main, current })` is the
- * processing tier a pick would run on here, and for the row `current` now the tier its scope's work runs on: a
- * catalog price is said only where that tier pays it. `onRoute(route)` takes a pick
- * (null: follow Main), `onPin(route, pinned)` a Pin, `onSettings()` the way to Settings › Accounts and keys where
- * nothing but Main can lead, `onLeave({focus})` an Escape with nothing typed; `onPaint()` follows every repaint.
+ * `mainRow`: `follow` puts Main first as the way to follow it (its facts `mainFacts()`), false none (the Main chat's
+ * composer). `lead()` gives the one line a composer says above its model rows, '' for none. `tierOf(route, { main,
+ * current })` is the processing tier a pick would run on here, and for the row `current` now the tier its scope's work
+ * runs on: a catalog price is said only where that tier pays it. `onRoute(route)` takes a pick (null: follow Main),
+ * `onPin(route, pinned)` a Pin, `onSettings()` the way to Settings › Accounts and keys where nothing but Main can lead,
+ * `onLeave({focus})` an Escape with nothing typed; `onPaint()` follows every repaint.
  * Returns `{ paint, destroy }`.
  */
 export function createModelList({ el, input, id, store, main, current, recents, follows = () => false, mainRow = 'follow',
@@ -95,7 +95,8 @@ export function createModelList({ el, input, id, store, main, current, recents, 
             + `<span class="chat-model-row-id" data-i18n-skip>${esc(name || said.id)}</span>`
             + (tag ? `<span class="chat-model-row-tag">${esc(tag)}</span>` : '')
             + `<span class="chat-model-row-facts" data-i18n-skip>${esc(facts || (said ? [said.window, said.sourceLabel, said.price || payWords(said)].filter(Boolean).join(' · ') : ''))}`
-            + `${!facts && said?.computer ? ` · ${remoteMark(said)}` : ''}</span>${extra}</span>${pinCell}</div>`;
+            // A route on a server engine names that computer whatever facts its row tells (Main's, a typed one's).
+            + `${said?.computer ? ` · ${remoteMark(said)}` : ''}</span>${extra}</span>${pinCell}</div>`;
     };
 
     function paint() {
@@ -107,13 +108,14 @@ export function createModelList({ el, input, id, store, main, current, recents, 
         const shown = new Set();
         const add = (route, options = {}) => {
             // The row current now says what is true of it now: the tier its scope's work runs on, never a pick's.
-            const said = describe(route, { current: sameRoute(route, chosen) });
+            const here = !following && sameRoute(route, chosen);
+            const said = describe(route, { current: here });
             const key = said.key;
             if (shown.has(key)) return;
             shown.add(key);
             picks.set(key, { route });
             const unavailable = said.available === false ? '<span class="chat-model-row-tag">Unavailable</span>' : '';
-            parts.push(rowMarkup(key, said, { selected: !following && sameRoute(route, chosen), ...options,
+            parts.push(rowMarkup(key, said, { selected: here, ...options,
                 extra: unavailable, pin: store.isPinned(route) }));
         };
         const note = (words) => parts.push(`<p class="chat-model-note" role="presentation">${esc(words)}</p>`);
@@ -124,7 +126,7 @@ export function createModelList({ el, input, id, store, main, current, recents, 
         };
         if (!search.query && !search.only) {
             if (mainRow && mainRoute) {
-                // Main's row: a work's way to follow Main.
+                // Main's row: the way to follow Main, for a work or a room.
                 const said = describe(mainRoute, { main: true });
                 picks.set('main', { main: true, route: mainRoute });
                 parts.push(rowMarkup('main', said, { name: tr('model.row.main', 'Main'), selected: following, kind: 'main',

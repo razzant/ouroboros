@@ -742,7 +742,7 @@ test('render arm order and enhancement guard are pinned in source', () => {
     );
     assert.match(ternary, /renderSkillReviewDisclosure\(text, review \|\| null\)/);
     assert.match(ternary, /role === 'system' && markdown !== true\n\s+\? escapeHtml\(painted\)/);
-    assert.match(bubbleSource, /: renderChatMarkdown\(painted, \{ onPlain: \(\) => \{ unparsed = true; \} \}\);/);
+    assert.match(bubbleSource, /: renderChatMarkdown\(painted, \{ rowLinks: true, onPlain: \(\) => \{ unparsed = true; \} \}\);/);
     // `painted` is render-only (host_notice_text.js); Copy keeps the pre-cleanup `shown`. The words are `bubbleWords`'s,
     // which the bubble and the room's search (chat_search_words.js) share.
     assert.match(bubbleSource, /const painted = hostRowDisplayText\(\{ text: stored, role, system_type: systemType, narration, notice \}, text\);/);
@@ -903,6 +903,8 @@ const ENDING_ROW = { ...PLAIN_ROW, task_id: 'ended-root', delivery_id: 'project-
     status: 'failed', completion_reason: 'example_new_reason.', completion_notice: ENDING_NOTICE,
     content: `Launch › Ship release · Failed\nexample_new_reason. ${ENDING_NOTICE.salvage}` };
 const elements = (node) => node.children.filter((child) => child.nodeType !== 3);
+// Its one reference opens the work it ended there (DESIGN "Project completion mirror"; app.js `landOnAnswer`).
+const LAUNCH_WORK = { ...LAUNCH_REFERENCE, spoken: 'Open this work in Launch' };
 
 function renderEnding(row, role = 'system') {
     const { prior, mount } = installDom();
@@ -930,7 +932,7 @@ test('a no-answer ending reads as its work, true outcome and cause; the Project 
         assert.doesNotMatch(cause.textContent, /example_new_reason/, 'the line never shows the raw code');
         const actions = bubble.children.find((node) => node.classList.contains('system-message-actions'));
         assert.equal(bubble.children.indexOf(actions), bubble.children.indexOf(message) + 1);
-        assert.deepEqual(referenceShape(actions.children[0]), LAUNCH_REFERENCE);
+        assert.deepEqual(referenceShape(actions.children[0]), LAUNCH_WORK);
         // Display only: the bubble was built from the canonical text, which Copy keeps.
         assert.match(bubble.innerHTML, /Launch › Ship release · Failed\nexample_new_reason\./);
         assert.ok(bubble.querySelector('.chat-message-copy'));
@@ -949,7 +951,7 @@ test('an ending without the typed view keeps its retained text, never re-read in
             assert.match(bubble.innerHTML, /Launch › Ship release · Failed\nexample_new_reason\./);
             assert.equal(bubble.querySelector('.project-ending-details'), null);
             const actions = bubble.children.find((node) => node.classList.contains('system-message-actions'));
-            assert.deepEqual(referenceShape(actions.children[0]), LAUNCH_REFERENCE);
+            assert.deepEqual(referenceShape(actions.children[0]), LAUNCH_WORK);
         } finally { instance.destroy(); restoreDom(prior); }
     }
 });

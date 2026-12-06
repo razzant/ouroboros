@@ -68,11 +68,9 @@ def main_loop(tmp_path, monkeypatch):
                     target.update({"wire_layout": layout} if layout else {})
                 request = _attempt_request(target, candidate)
                 attempt_id = f"authored-send-{len(f.inputs)}"
-                # sealed as ``_candidate_before_dispatch`` does: the request's notice fact and block ranges, when set
-                facts = {key: value for key, value in (("local_notice", request.local_notice),
-                                                        ("system_spans", request.system_spans)) if value}
+                # sealed as ``_candidate_before_dispatch`` does: with where the send put its system blocks
                 persisted = persist_physical_candidate(f.ctx.drive_root, task_id="authored-main",
-                    attempt_id=attempt_id, candidate=candidate, candidate_facts=facts)
+                    attempt_id=attempt_id, candidate=candidate, candidate_facts=dict(request.sealed_layout or {}))
                 ua.adopt_physical_attempt_capture(ua.PhysicalAttemptCapture(
                     attempt_id, kwargs["model"], "openai", "settled", "canonical_json_v1",
                     candidate_manifest_ref=persisted["manifest_ref"], physical_context=request.physical_context,
@@ -245,6 +243,49 @@ def test_a_quoted_end_line_that_ends_a_helpers_notice_early_attests_no_owner_wor
 
     chosen, _moved, fact = project_local_system_prefix([composed, opened])
     assert fact["end"] == "[END SYSTEM NOTICE 2]" and digest in helper_owner_rows_in_system(f.ctx, chosen, None, fact)
+
+
+@pytest.mark.parametrize("lane", ["anthropic", "openrouter-anthropic"])
+def test_a_helpers_owner_words_are_attested_in_a_send_laid_out_for_its_cache(main_loop, tmp_path, monkeypatch, lane):
+    """A helper whose story was narrowed is sent its changing block in two parts with the story between them
+    (``llm_messages._cache_declared_system_context``). The words in it are attested where the sender recorded those
+    parts; the last sent block alone is not that block, so without the record they keep their ordinary delivery."""
+    import dataclasses
+
+    from ouroboros import context, dialogue_store, owner_relay
+    from ouroboros.context_input_selection import helper_owner_rows_in_system
+    from ouroboros.llm_messages import COMMON_HEAD_KEY, SHARED_HEAD_KEY
+    from ouroboros.task_results import write_task_result
+    from tests.test_doc_context import _make_env_and_memory
+    from tests.test_message_cache_boundary import _payload  # the request the lane itself builds
+
+    f = main_loop
+    env, memory = _make_env_and_memory(tmp_path / "source")
+    f.ctx.task_metadata = {"delegation_role": "subagent", "root_task_id": "quarterly-report"}
+    task = {"id": "authored-main", "type": "task", "text": "Draft a summary of the quarter.",
+            "metadata": f.ctx.task_metadata, "drive_root": str(f.ctx.drive_root), "budget_drive_root": str(f.ctx.drive_root)}
+    evidence = SimpleNamespace(route_fp="route-a", status="confirmed", stale=False, window_tokens=900_000)
+    row = {"direction": "in", "chat_id": 1, "ts": "2026-10-04T06:00:00+00:00", "text": "Use the final figures.",
+           "client_message_id": "quarterly-figures"}
+    dialogue_store.append(f.ctx.drive_root, "chat", row)
+    held = {owner_relay.owner_row_address(row): {**row, "carried": {"went_to": "sibling"}}}
+    write_task_result(f.ctx.drive_root, task["id"], "running", delegation_role="subagent",
+                      parent_task_id="quarterly-report", root_task_id="quarterly-report", held_owner_messages=held)
+    context.build_llm_messages(env, memory, {**task, "held_owner_messages": held}, ctx=f.ctx, reasoning_effort="medium",
+        route_resolver=lambda *_a, **_kw: ({"provider": "openai", "model": "openai::test-model"}, evidence))
+    plan, f.ctx.task_id = f.ctx.context_fit_plan, task["id"]
+    content = json.loads(plan.max_projection.system_content_json)
+    assert content[-1][COMMON_HEAD_KEY]["chars"], "a helper's outline is its opening every work of its kind repeats"
+    content[-2][SHARED_HEAD_KEY] = {"chars": len(content[-2]["text"]) // 2, "story_whole": False}  # a narrowed story's
+    f.ctx.context_fit_plan = dataclasses.replace(plan, max_projection=dataclasses.replace(
+        plan.max_projection, system_content_json=json.dumps(content)))
+    composed = f.ctx.context_fit_plan.projection("max").system_message()
+    layout = {}
+    sent = _payload(lane, [composed, {"role": "user", "content": task["text"]}], monkeypatch, layout)
+    assert [len(held) for held in layout["system_parts"]] == [*[1] * (len(content) - 2), 2, 2]
+    digest = owner_relay.owner_row_identity(row)["row_sha256"]
+    assert digest in helper_owner_rows_in_system(f.ctx, sent["messages"], sent.get("system"), None, layout["system_parts"])
+    assert digest not in helper_owner_rows_in_system(f.ctx, sent["messages"], sent.get("system"))
 
 
 @pytest.mark.parametrize("standing", ["context", "tree"])

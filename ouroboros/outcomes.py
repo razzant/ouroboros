@@ -908,8 +908,6 @@ def public_task_result(result: Dict[str, Any], *, include_outcome_axes: bool = T
             for child_key, child_value in enumerate(clone):
                 if isinstance(child_value, (dict, list)):
                     stack.append((child_value, clone, child_key))
-    if not isinstance(public, dict):
-        return {}
     # ABI-3 projection boundary: the public contract carries NO retired cost alias —
     # a stored legacy row's pair resolves deprecated-wins and leaves it under the honest
     # names only, through the ONE shared normalizer with the write_task_result rewrite
@@ -917,6 +915,10 @@ def public_task_result(result: Dict[str, Any], *, include_outcome_axes: bool = T
     from ouroboros.cost_projection import normalize_task_result_cost_planes
 
     public = normalize_task_result_cost_planes(public)
+    if "review_projection" in public:
+        from ouroboros.review_projection import saved_review_projection
+
+        public["review_projection"] = saved_review_projection(public["review_projection"])
     from ouroboros.delegate_output import project_task_output_readers
 
     # A run folder an older receipt printed unnamed is evidence here as well; every ref keeps its stored readers.

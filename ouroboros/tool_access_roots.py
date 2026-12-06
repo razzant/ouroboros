@@ -240,6 +240,7 @@ def _skill_payload_base(
     location: str,
     skill_name: str,
     allow_missing: bool = False,
+    review_reference_only: bool = False,
 ) -> tuple[pathlib.Path, str, str]:
     """Select one physical package and project its effective source."""
     from ouroboros.skill_payload_binding import resolve_skill_payload_base
@@ -253,6 +254,7 @@ def _skill_payload_base(
         location=location,
         skill_name=skill_name,
         allow_missing=allow_missing,
+        review_reference_only=review_reference_only,
     )
 
 

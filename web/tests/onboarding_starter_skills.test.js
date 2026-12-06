@@ -243,9 +243,14 @@ const freshOffer = () => ({ ...structuredClone(STARTER),
     sources: STARTER.sources.map((source) => ({ ...source, state: source.kind === 'hub' ? 'reading' : source.state })),
 });
 
+// The row's own notice, when it has one, is a node the change handler may remove: the ids whose notice went.
 function changeBox(host, id, checked) {
-    const box = { checked, dataset: { starterItem: id }, closest: () => ({ classList: { toggle() {} } }) };
+    const removed = [];
+    const notice = { remove: () => removed.push(id) };
+    const row = { classList: { toggle() {} }, querySelector: (selector) => (selector === '[data-starter-recheck]' ? notice : null) };
+    const box = { checked, dataset: { starterItem: id }, closest: () => row };
     host.handlers.change({ target: { closest: () => box } });
+    return removed;
 }
 
 test('fresh-root polling merges recommended additions, preserves edits and trust, and stops once ready', async () => {
@@ -774,4 +779,97 @@ test('categories of one skill close the list together as «More»; a list withou
     lone.mount(other);
     assert.deepEqual((other.innerHTML.match(/<h3[^>]*>[^<]*<\/h3>/g) || []).map((head) => text(head)), ['A', 'B', 'More']);
     assert.doesNotMatch(other.innerHTML, /<h3[^>]*>C</);
+});
+
+// Synthetic views: the step keeps the opaque `source_view` each item was offered from and Finish sends it back.
+const viewed = (view = (item) => (item.builtin ? 'builtin|' : 'git:shown|official')) => ({ ...STARTER,
+    groups: STARTER.groups.map((group) => ({ ...group, items: group.items.map((item) => ({ ...item, source_view: view(item) })) })) });
+
+test('each tick rides Finish with the source view it was shown from; a list without views sends none', async () => {
+    const step = createStarterSkillsStep({ read: async () => viewed() });
+    await step.loading;
+    step.mount(fakeHost());
+    const sent = step.payload();
+    assert.deepEqual(Object.keys(sent.starter_sources).sort(), [...sent.starter_skills].sort());
+    assert.equal(sent.starter_sources['builtin/telegram'], 'builtin|');
+    assert.equal(sent.starter_sources['ouroboros/duckduckgo'], 'git:shown|official');
+    const older = createStarterSkillsStep({ read: async () => STARTER });
+    await older.loading;
+    older.mount(fakeHost());
+    assert.ok(older.payload().starter_skills.length && !('starter_sources' in older.payload()));
+});
+
+test('a later read that changes a ticked skill’s source unticks it and asks again; ticking it again binds the new one', async () => {
+    let calls = 0;
+    const poll = pollingStep(async () => (++calls === 1 ? { ...viewed(), sources: [{ id: 'ouroboros', kind: 'hub', state: 'reading' }] }
+        : viewed((item) => (item.id === 'ouroboros/duckduckgo' ? 'git:replaced|official' : item.builtin ? 'builtin|' : 'git:shown|official'))));
+    await poll.step.loading;
+    const host = fakeHost();
+    poll.step.mount(host);
+    changeBox(host, 'builtin/telegram', false);  // an unrelated edit of the draft
+    host.handlers.click({ target: target({ '[data-starter-trust]': { dataset: { starterTrust: 'ouroboros', trust: 'review' } } }) });
+    await poll.tick();
+    const sent = poll.step.payload();
+    assert.ok(!sent.starter_skills.includes('ouroboros/duckduckgo'), 'never carried over to the replaced source');
+    assert.ok(!sent.starter_skills.includes('builtin/telegram') && sent.starter_skills.includes('ouroboros/pdf_tools'));
+    assert.equal(sent.skill_source_trust.ouroboros, 'review', 'the trust choice stays');
+    assert.match(text(rowOf(host.innerHTML, 'ouroboros/duckduckgo')), /The source for this skill changed\. Tick it again to install it\./);
+    assert.doesNotMatch(text(rowOf(host.innerHTML, 'ouroboros/pdf_tools')), /Tick it again/);
+    assert.deepEqual(poll.step.snapshot().recheck, ['ouroboros/duckduckgo']);
+    assert.deepEqual(changeBox(host, 'ouroboros/pdf_tools', false), [], 'an untick removes no notice');
+    assert.deepEqual(changeBox(host, 'ouroboros/duckduckgo', true), ['ouroboros/duckduckgo'], 'the row\'s notice goes at once');
+    assert.equal(poll.step.payload().starter_sources['ouroboros/duckduckgo'], 'git:replaced|official');
+    assert.deepEqual(poll.step.snapshot().recheck, []);
+});
+
+test('a tick whose item moved category, or whose read came back without its view, is asked again, never carried', async () => {
+    let calls = 0;
+    const moved = () => {   // the same item now offered from another source in another category
+        const next = viewed();
+        const from = next.groups.find((group) => group.items.some((item) => item.id === 'ouroboros/duckduckgo'));
+        const item = from.items.find((entry) => entry.id === 'ouroboros/duckduckgo');
+        from.items = from.items.filter((entry) => entry !== item);
+        next.groups = [...next.groups, { category: 'elsewhere', label: 'Elsewhere', items: [{ ...item, source_view: 'git:replaced|official' }] }];
+        return next;
+    };
+    const bare = () => viewed((item) => (item.id === 'ouroboros/pdf_tools' ? undefined : item.builtin ? 'builtin|' : 'git:shown|official'));
+    const poll = pollingStep(async () => {
+        calls += 1;
+        const reading = { sources: [{ id: 'ouroboros', kind: 'hub', state: 'reading' }] };
+        return calls === 1 ? { ...viewed(), ...reading } : calls === 2 ? { ...moved(), ...reading } : bare();
+    });
+    await poll.step.loading;
+    poll.step.mount(fakeHost());
+    assert.ok(poll.step.snapshot().ticked.includes('ouroboros/duckduckgo'));
+    await poll.tick();
+    assert.deepEqual(poll.step.snapshot().recheck, ['ouroboros/duckduckgo'], 'another category is no escape');
+    const rows = poll.step.snapshot().groups.flatMap((group) => group.items).filter((item) => item.id === 'ouroboros/duckduckgo');
+    assert.deepEqual(rows.map((item) => item.source_view), ['git:replaced|official'], 'one row per id: no stale twin');
+    const asked = poll.step.payload();   // the hub is still being read, yet the list is explicit from here
+    assert.ok(Array.isArray(asked.starter_skills) && !asked.starter_skills.includes('ouroboros/duckduckgo'));
+    await poll.tick();
+    const { ticked, recheck } = poll.step.snapshot();
+    assert.ok(!ticked.includes('ouroboros/duckduckgo') && !ticked.includes('ouroboros/pdf_tools'));
+    assert.ok(ticked.includes('ouroboros/word_tools'), 'a tick whose view held stays');
+    assert.deepEqual(recheck.sort(), ['ouroboros/duckduckgo', 'ouroboros/pdf_tools']);
+    assert.ok(poll.step.payload().starter_skills, 'a tick asked again counts as an edit: the list is explicit');
+});
+
+test('Finish’s refusal asks again for exactly the named ticks, reads the list anew and keeps every other choice', async () => {
+    let calls = 0, opened = 0;
+    const step = createStarterSkillsStep({ open: () => { opened += 1; }, now: () => 0, read: async () => (++calls === 1 ? viewed()
+        : viewed((item) => (item.id === 'ouroboros/duckduckgo' ? 'git:replaced|official' : item.builtin ? 'builtin|' : 'git:shown|official'))) });
+    await step.loading;
+    const host = fakeHost();
+    step.mount(host);
+    changeBox(host, 'ouroboros/pdf_tools', false);
+    await step.reconfirm(['ouroboros/duckduckgo']);
+    assert.equal(opened, 1, 'the same Skills step opens for the new decision');
+    assert.equal(calls, 2, 'the list is read again, whatever the polling window');
+    const sent = step.payload();
+    assert.ok(!sent.starter_skills.includes('ouroboros/duckduckgo') && !sent.starter_skills.includes('ouroboros/pdf_tools'));
+    assert.ok(sent.starter_skills.includes('builtin/telegram'), 'an untouched tick stays');
+    assert.match(text(rowOf(host.innerHTML, 'ouroboros/duckduckgo')), /Tick it again to install it\./);
+    changeBox(host, 'ouroboros/duckduckgo', true);
+    assert.equal(step.payload().starter_sources['ouroboros/duckduckgo'], 'git:replaced|official');
 });

@@ -15,6 +15,7 @@ import { settingsPageFor } from '../modules/settings_pages.js';
 import { PROVIDER_CARDS, createFlatKeyChoices, providerSettingsCard } from '../modules/settings_provider_cards.js';
 import { HAND_WRITTEN, ROWS, rowById } from '../modules/settings_rows.js';
 import { secretRowHtml, storedKeyRow } from '../modules/settings_secrets.js';
+import { SAVE_ACK_MS } from '../modules/ui_primitives.js';
 import { NodeStub, setup } from './dashboard_dom_fixture.js';
 import { Stub } from './helpers/settings_dom.js';
 
@@ -83,7 +84,7 @@ function server(t, { values = {}, status = statusAnswer(), skills = [] } = {}) {
         });
         return { ...Object.fromEntries(Object.entries(now).map(([key, value]) => [key, secret(key) && value ? MASK : structuredClone(value)])),
             OUROBOROS_CONNECTIONS: rows.map((row) => ({ ...row, ...(row.api_key ? { api_key: MASK } : {}) })),
-            _meta: { connections, effects: { GITHUB_REPO: 'next_task', GITHUB_TOKEN: 'next_task', TEAM_HOOK: 'next_task', OUROBOROS_CONNECTIONS: 'next_call' },
+            _meta: { connections, effects: { GITHUB_REPO: 'now', GITHUB_TOKEN: 'now', TEAM_HOOK: 'next_task', OUROBOROS_CONNECTIONS: 'next_call' },
                 tokens: { OUROBOROS_CONNECTIONS: `list-${state.revision}`, GITHUB_REPO: 'repo-1' },
                 custom_secret_keys: Object.keys(now).filter((key) => /^(TEAM|SLACK|MY)_/.test(key) && now[key]),
                 setup_contract: { modelSlots: [{ slot: 'main', settingKey: 'OUROBOROS_MODEL', label: 'Main Model' }] } } };
@@ -116,6 +117,7 @@ function server(t, { values = {}, status = statusAnswer(), skills = [] } = {}) {
             // The rows that still name a key which cannot send ride on the answer, as the gateway sends them.
             return response({ status: 'saved', saved: true, changes, ...(state.references ? { connection_references: state.references } : {}) });
         }
+        if (path === '/api/settings/github-origin' && state.githubOrigin) return response(await state.githubOrigin(method, body, init.headers));
         if (path === '/api/extensions') return response({ skills, live: { settings_sections: [] } });
         if (path === '/api/claudexor/status') {
             if (state.statusRefused) return response({ error: 'The app could not reach the engine.' }, 503);
@@ -176,6 +178,201 @@ function server(t, { values = {}, status = statusAnswer(), skills = [] } = {}) {
 }
 const starts = (world) => world.state.calls.filter((call) => STARTS.includes(call.path)).map((call) => `${call.method} ${call.url}`);
 
+test('GitHub code copy discloses exact public target and sends nothing more on Cancel', async (t) => {
+    const world = server(t);
+    let saved = '', current = '';
+    world.state.githubOrigin = (method, body) => {
+        if (method === 'GET') return { token_saved: true, saved_repo: saved, current: saved || current, local_only: false };
+        assert.equal(body.target, 'studio/other');
+        if (!body.confirmation) return { status: 'preview', confirmation: 'test-binding', account: 'fictional',
+            repo: 'studio/other', visibility: 'public', current: 'studio/home' };
+        assert.equal(body.confirmation, 'test-binding');
+        saved = 'studio/other';
+        return { status: 'saved', repo: saved, visibility: 'public' };
+    };
+    const local = await world.mount('accounts/github-code');
+    assert.equal(world.find('[data-github-copy-current]').textContent, 'No code copy connected.');
+    local.unmount();
+    current = 'studio/home';
+    const page = await world.mount('accounts/github-code');
+    const form = world.find('[data-github-copy-form]');
+    form.querySelector('[name="target"]').value = 'studio/other';
+    const submit = () => form.fire('submit', { target: form, preventDefault() {}, submitter: form.querySelector('[value="connect"]') });
+    world.state.answer = false;
+    await submit();
+    const posts = () => world.state.calls.filter(({ path, method }) => path === '/api/settings/github-origin' && method === 'POST').map(({ body }) => body);
+    assert.deepEqual(posts(), [{ action: 'connect', target: 'studio/other' }]);
+    const prompt = world.asked.at(-1);
+    assert.deepEqual(prompt.details.rows.map(({ value }) => value), ['studio/home', 'fictional', 'studio/other', 'Public']);
+    assert.equal(saved, '', 'Cancel leaves the destination untouched');
+    assert.equal(world.find('[data-github-copy-result]').textContent, 'Code copy unchanged.');
+    world.state.answer = true;
+    await submit();
+    assert.deepEqual(posts().at(-1), { action: 'connect', target: 'studio/other', confirmation: 'test-binding' });
+    assert.match(world.find('[data-github-copy-current]').textContent, /studio\/other/);
+    assert.equal(world.find('[data-github-copy-result]').textContent, 'Connected studio/other.');
+    assert.deepEqual(world.posts(), []);
+    page.unmount();
+});
+
+test('GitHub code copy returns to this computer after one question, as the owner\'s own press', async (t) => {
+    const world = server(t);
+    let saved = 'studio/prior', off = false, headers = null, refuse = true;
+    world.state.githubOrigin = (method, body, sent) => {
+        if (method === 'GET') return { token_saved: false, saved_repo: saved, current: 'studio/home', local_only: off };
+        assert.deepEqual(body, { action: 'local_only' });
+        headers = sent;
+        if (refuse) throw new Error('Could not turn off automatic pushes.');
+        saved = ''; off = true;
+        return { status: 'local_only', changes: {} };
+    };
+    const page = await world.mount('accounts/github-code');
+    const button = world.find('[data-github-copy-local]');
+    const posts = () => world.state.calls.filter(({ path, method }) => path === '/api/settings/github-origin' && method === 'POST');
+    assert.equal(button.disabled, false, 'leaving needs no token');
+    world.state.answer = false;
+    await button.fire('click', { target: button });
+    assert.deepEqual([posts().length, world.asked.length], [0, 1], 'Cancel sends nothing');
+    assert.equal(world.asked[0].bodyParams.repo, 'studio/home');
+    assert.equal(world.asked[0].details.rows[0].value, 'studio/prior');
+    world.state.answer = true;
+    await button.fire('click', { target: button });
+    assert.match(world.find('[data-github-local-result]').textContent, /Could not turn off/);
+    assert.equal(world.find('[data-github-token-hint]').hidden, false);
+    refuse = false;
+    await button.fire('click', { target: button });
+    assert.equal(posts().length, 2);
+    assert.equal(world.find('[data-github-local-result]').textContent, 'Code changes stay on this computer.');
+    assert.deepEqual([headers['X-Ouroboros-Surface'], headers['X-Ouroboros-Actor']], ['app', 'owner']);
+    assert.match(world.find('[data-github-copy-current]').textContent, /^Only on this computer\. .*studio\/home/);
+    assert.equal(button.disabled, true, 'nothing is left to stop');
+    page.unmount();
+});
+
+test('an unanswered creation names the previewed repository and checks the local connection', async (t) => {
+    const world = server(t);
+    const calls = [];
+    world.state.githubOrigin = (method, body) => {
+        calls.push(method);
+        if (method === 'GET') return { token_saved: true, saved_repo: '', current: '', local_only: false };
+        if (!body.confirmation) return { status: 'preview', confirmation: 'fixture', account: 'studio',
+            repo: 'studio/personal', visibility: 'private', current: '' };
+        throw Object.assign(new Error('Writer still running'), { body: { code: 'settings_save_timeout', saved: null } });
+    };
+    const page = await world.mount('accounts/github-code');
+    const form = world.find('[data-github-copy-form]');
+    form.querySelector('[name="target"]').value = 'personal';
+    world.state.answer = true;
+    await form.fire('submit', { target: form, preventDefault() {}, submitter: form.querySelector('[value="create_private"]') });
+    assert.match(world.find('[data-github-copy-result]').textContent, /studio\/personal on GitHub and the current code copy here/);
+    assert.deepEqual(calls, ['GET', 'POST', 'POST', 'GET']);
+    page.unmount();
+});
+
+test('returning to GitHub code copy keeps the draft and uses the latest read', async (t) => {
+    const world = server(t);
+    world.state.githubOrigin = () => { throw new Error('unavailable'); };
+    const page = await world.mount('accounts/github-code');
+    const target = world.find('[name="target"]');
+    target.value = 'studio/draft';
+    let finish;
+    world.state.githubOrigin = () => new Promise((resolve) => { finish = resolve; });
+    world.show('accounts/github-code');
+    await settle();
+    world.state.githubOrigin = () => ({ token_saved: true, current: 'studio/current', saved_repo: '', local_only: false });
+    world.show('accounts/github-code');
+    await settle();
+    finish({ token_saved: false, current: '', saved_repo: '', local_only: false });
+    await settle();
+    assert.match(world.find('[data-github-copy-current]').textContent, /studio\/current/);
+    assert.equal(world.find('[value="connect"]').disabled, false);
+    assert.equal(target.value, 'studio/draft');
+    page.unmount();
+});
+
+test('GitHub code copy distinguishes an incomplete status from no copy or no token', async (t) => {
+    const world = server(t);
+    const path = 'accounts/github-code';
+    const complete = { token_saved: true, saved_repo: 'studio/current', current: 'studio/current', local_only: false };
+    world.state.githubOrigin = () => complete;
+    const page = await world.mount(path);
+    const current = world.find('[data-github-copy-current]');
+    const hint = world.find('[data-github-token-hint]');
+    const buttons = ['[value="connect"]', '[value="create_private"]', '[data-github-copy-local]'].map(world.find);
+    assert.equal(current.textContent, 'Current code copy: studio/current');
+    assert.ok(buttons.every((button) => !button.disabled));
+    for (const answer of [null, {}, { ...complete, token_saved: 'yes' }, { ...complete, local_only: undefined },
+        { ...complete, saved_repo: null }, { ...complete, current: 0 }, { error: 'non-json response (HTTP 200)' }]) {
+        world.state.githubOrigin = () => answer;
+        world.show(path);
+        await settle();
+        assert.equal(current.textContent, 'Could not read the current Git remote.', JSON.stringify(answer));
+        assert.equal(hint.hidden, true);
+        assert.ok(buttons.every((button) => button.disabled));
+    }
+    page.unmount();
+});
+
+test('GitHub code copy acknowledgements keep one deadline and yield to the latest status', async (t) => {
+    const world = server(t);
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const path = 'accounts/github-code';
+    const connected = { token_saved: true, saved_repo: 'studio/next', current: 'studio/next', local_only: false };
+    const here = { ...connected, saved_repo: '', local_only: true };
+    let status = connected;
+    world.state.githubOrigin = (method, body) => {
+        if (method === 'GET') return status;
+        if (body.action === 'local_only') { status = here; return { status: 'local_only' }; }
+        if (!body.confirmation) return { status: 'preview', confirmation: 'binding', account: 'fictional',
+            repo: connected.current, visibility: 'private' };
+        status = connected;
+        return { status: 'saved', repo: connected.current, visibility: 'private' };
+    };
+    let page;
+    try {
+        page = await world.mount(path);
+        const form = world.find('[data-github-copy-form]');
+        const local = world.find('[data-github-copy-local]');
+        const connect = () => {
+            form.querySelector('[name="target"]').value = connected.current;
+            return form.fire('submit', { preventDefault() {}, submitter: form.querySelector('[value="connect"]') });
+        };
+        const refresh = async (answer) => { status = answer; world.show(path); await settle(); };
+        const repaint = () => globalThis.window.dispatchEvent({ type: 'ouro:language-changed' });
+        const words = (line) => [line.textContent, line.dataset.tone];
+        const ended = ['', undefined];
+        for (const [press, line, text, matching, newer] of [
+            [connect, world.find('[data-github-copy-result]'), 'Connected studio/next.',
+                { ...connected, current: 'Studio/Next' }, [here, { ...connected, saved_repo: 'studio/other' }, {}]],
+            [() => local.fire('click'), world.find('[data-github-local-result]'), 'Code changes stay on this computer.',
+                here, [connected, { ...here, saved_repo: 'studio/other' }, {}]],
+        ]) {
+            await refresh(connected);
+            await press();
+            t.mock.timers.tick(SAVE_ACK_MS - 1);
+            await refresh(matching);
+            repaint();
+            assert.deepEqual(words(line), [text, 'ok']);
+            t.mock.timers.tick(1);
+            repaint();
+            assert.deepEqual(words(line), ended, 'reading and repainting do not extend the acknowledgement');
+            for (const changed of newer) {
+                await refresh(connected);
+                await press();
+                assert.deepEqual(words(line), [text, 'ok']);
+                await refresh(changed);
+                assert.deepEqual(words(line), ended, 'an incompatible or unreadable status ends a standing acknowledgement');
+                await refresh(matching);
+                repaint();
+                assert.deepEqual(words(line), ended, 'a later compatible read cannot restore an earlier acknowledgement');
+            }
+        }
+    } finally {
+        page?.unmount();
+        t.mock.timers.reset();
+    }
+});
+
 test('the family is registered, and every path of it names its page', () => {
     assert.equal(settingsPageFor('accounts')?.prefix, 'accounts');
     const title = settingsPageFor('accounts').title;
@@ -190,7 +387,7 @@ test('the family is registered, and every path of it names its page', () => {
 });
 
 test('the rows of the page are data with one control per key, and search finds a key by its provider', () => {
-    assert.deepEqual([rowById('GITHUB_TOKEN').control.kind, rowById('GITHUB_REPO').control.kind], ['secret', 'text']);
+    assert.deepEqual([rowById('GITHUB_TOKEN').control.kind, rowById('GITHUB_REPO').control.kind], ['secret', 'door']);
     assert.deepEqual([rowById('GITHUB_TOKEN').page, rowById('GITHUB_REPO').page, rowById('OPENAI_BASE_URL').page, rowById('OPENAI_BASE_URL').fold],
         ['accounts', 'accounts', 'accounts/key/openai', true]);
     // Every field of every provider card has exactly one home: its key's page (or, for the legacy address, the fold).
@@ -1101,20 +1298,17 @@ test('a stored key\'s row says only whether a value is saved: no echo, no "was",
     await settle();
     assert.deepEqual(world.posts(), [{ GITHUB_TOKEN: 'ghp_new' }]);
     const result = row('GITHUB_TOKEN').querySelector('[data-setting-result]');
-    assert.equal(result.textContent, 'Saved · applies to new tasks');
+    assert.equal(result.textContent, 'Saved');
     assert.doesNotMatch(result.textContent, /was|ghp_/);
     assert.equal(row('GITHUB_TOKEN').querySelector('[data-setting-undo]'), null);
     assert.equal(row('GITHUB_TOKEN').querySelector('[data-setting-control]').value, '', 'the field is emptied');
     assert.equal(row('GITHUB_TOKEN').querySelector('[data-secret-field]').hidden, true, 'and put away once the write landed');
-    // The plain row beside it keeps the old free text in raw Details, and Undo separately.
-    const repo = row('GITHUB_REPO').querySelector('[data-setting-control]');
-    repo.value = 'studio/other';
-    await row('GITHUB_REPO').parentElement.fire('change', { target: repo });
-    await settle();
-    const repoResult = row('GITHUB_REPO').querySelector('[data-setting-result]');
-    assert.doesNotMatch(repoResult.textContent, /was studio\/home/);
-    assert.equal(repoResult.querySelector('.ui-result-details')?.textContent, 'studio/home');
-    assert.ok(repoResult.querySelector('[data-setting-undo]'));
+    // The copy uses a separate preview; the Settings page never sends a scalar repo save.
+    assert.equal(row('GITHUB_REPO').querySelector('[data-setting-control]'), null);
+    assert.equal(row('GITHUB_REPO').querySelector('[data-code-copy]').textContent, 'studio/home', 'the door says its current answer');
+    await world.container.fire('click', { target: row('GITHUB_REPO') });
+    assert.deepEqual(world.opened, ['accounts/github-code']);
+    assert.deepEqual(world.posts(), [{ GITHUB_TOKEN: 'ghp_new' }]);
     // Remove asks first; declined, nothing is sent; confirmed, the key is cleared and the row offers Add.
     const sent = world.posts().length;
     world.state.answer = false;

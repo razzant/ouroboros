@@ -280,6 +280,7 @@ def note_view(ctx: Any, usage: Optional[Dict[str, Any]] = None, messages: Option
     nothing) and a warning, never the positional rule."""
     from ouroboros.memory_floor import kept_level
     from ouroboros.memory_view import snapshot_from_json
+    from ouroboros.section_floor import own_view
 
     holder = usage if isinstance(usage, dict) else getattr(ctx, "_accumulated_usage", None)
     with _LOCK:
@@ -290,15 +291,18 @@ def note_view(ctx: Any, usage: Optional[Dict[str, Any]] = None, messages: Option
             core = getattr(plan, "core", None)
             json_text = getattr(core, "memory_view_json", "") if core is not None else ""
             snapshot = snapshot_from_json(json_text) if json_text else None
-            if snapshot is not None and snapshot.active:
+            if snapshot is not None and snapshot.active:  # the waking thread and covered arrivals are the request's
+                events, keys = _arrivals(ctx)  # own rows, whichever start it went with and whether or not lanes are
+                _add(record, events=events, messages=keys)
+            # A start sent again after a sleep was credited when its own capture was in this plan; the new one is not shown.
+            if snapshot is not None and snapshot.active and own_view(plan) is plan:
                 gone = dict(kept_level(snapshot, plan.projection(getattr(ctx, "active_context_mode", "") or "max")
                                        .memory_facts).addressed)
                 room = snapshot.room if isinstance(snapshot.room, dict) else {}
                 for source in (snapshot.owner_words_sources or {}).get("rows") or ():
                     if source.get("row_sha256") and source.get("room_id") is not None:
                         _add(record, source["room_id"], shas=[source["row_sha256"]])
-                events, keys = _arrivals(ctx)  # the waking thread is in the request whether or not lanes are
-                _add(record, nodes=_drawn_records(snapshot, gone), events=events, messages=keys)
+                _add(record, nodes=_drawn_records(snapshot, gone))
                 if snapshot.spec.room_lanes and room.get("room_id"):
                     here = str(room["room_id"])
                     order = [pos for item in room.get("lane1") or ()

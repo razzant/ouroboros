@@ -502,6 +502,7 @@ def _live_relation(ctx: Any, tested: dict, proof: Any = None) -> dict:
     """``tested`` against the live candidate of ``ctx.repo_dir``; a green ``proof`` also
     against its workload and selection, the rest of what that proof binds."""
     from ouroboros.commit_admission import capture_preflight_test_subject
+    from ouroboros.preflight_packages import lock_of
 
     try:
         repo = pathlib.Path(ctx.repo_dir)
@@ -510,7 +511,11 @@ def _live_relation(ctx: Any, tested: dict, proof: Any = None) -> dict:
             from ouroboros.test_selection import refresh_selection
 
             selection = refresh_selection(repo, proof.selection)
-        current = capture_preflight_test_subject(repo, selection=selection)
+        # Without a proof only the Git bytes are compared: the managed packages are not read (packages=""), so an
+        # unreadable folder of them does not turn a known byte relation into "unknown".
+        current = capture_preflight_test_subject(repo, selection=selection, data_root=canonical_data_root(ctx),
+                                                 packages=None if proof is not None else "",
+                                                 lock=lock_of(proof.workload) if proof is not None else None)
     except Exception:
         current = None
     if current is None:

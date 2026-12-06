@@ -1,0 +1,14 @@
+{
+  "what": "The harness rows of one RunDetail timeline (lastSeq 11) that the Claudexor inspection candidate served over HTTP for one fictitious Codex run, read twice: GET /v2/runs/:id (timeline-plain.json) and GET /v2/runs/:id?includeTimelineFacts=true (timeline-true.json). Two commands, one ok (exit 0) and one error (exit 2), and one completed context compaction. Both files are byte-identical copies of the candidate author's row extracts: the plain rows lack exactly harnessEventType, toolStatus, toolExitCode and contextKind, and every other field is equal. Not kept: the run's two lifecycle rows (run.created, run.completed), which carry no tool fact, and each response's summary, which names the builder's scratch path.",
+  "source": "The candidate's author ran it on invented frames; no model call and no private material.",
+  "engine_patch_sha256": "f703caa8f2c9283ba484853b54bbffdd862edca3533c8fc5a02d4bb8404abf2e",
+  "responses_sha256": {
+    "includeTimelineFacts=true": "dff2c4896db64eb14d2c5db5131a073f3f854bbd5fa4b47b5291bbb79b182e4c",
+    "plain": "09a85866a47773a98442c7a758df139c1d57322932947bbfaace2c2849f65912"
+  },
+  "response_last_seq": 11,
+  "files": {
+    "timeline-true.json": "c0a8e5c6898086814891f00231a36009d867e2e653a764ad8de0c45ab4c5828f",
+    "timeline-plain.json": "12da2e787049bbf22b15eae6230be905c3d4788115869ffd0289abfa4dd64b12"
+  }
+}

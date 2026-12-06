@@ -43,6 +43,11 @@ export function createHistoryReveal({ pager, reading, feed, records, present, ex
     // that handles its disclosure, then require the actual addressed node. A portal, retained context,
     // or a folded repeat with no original line is not an exact landing.
     function exact(address, id = '') {
+        // A row is drawn under its address's first 12 hex. A longer digest names it only through the host's read, which
+        // matches all of it (chat_chain.resolve_row) and brings back that row's id (`id`, from its caller's anchor):
+        // before that read nothing here answers to it.
+        const hash = address.startsWith('row:') ? address.lastIndexOf('#') : -1;
+        const drawnAs = hash < 0 || address.length <= hash + 13 ? address : id ? address.slice(0, hash + 13) : '';
         const opened = new Map();
         const disclose = record => {
             if (opened.has(record)) return;
@@ -53,7 +58,7 @@ export function createHistoryReveal({ pager, reading, feed, records, present, ex
             const nodes = [...feed.querySelectorAll('[data-row-address], [data-history-id]')].filter(node =>
                 node.dataset.originProjected !== '1' && (!address.startsWith('row:') || !node.closest?.('[data-portal="1"]')));
             // A gallery tile owns both identities and includes its filename and caption; its wrapper may hold other rows.
-            const matches = nodes.filter(node => node.dataset.rowAddress === address);
+            const matches = drawnAs ? nodes.filter(node => node.dataset.rowAddress === drawnAs) : [];
             return matches.find(node => node.matches?.('.chat-gallery-item, .chat-file-item')) || matches[0]
                 || (id && nodes.find(node => node.dataset.historyId === id && !node.dataset.rowAddress)) || null;
         }
@@ -62,7 +67,7 @@ export function createHistoryReveal({ pager, reading, feed, records, present, ex
             // A collapsed child card keeps an evolving System line by its source row (`sourceHistoryId`) and the
             // address a Reply to it names (`replyAddress`), never by `historyId` once the page is read again.
             // A line that already carries a different address cannot match this exact reference.
-            const names = item => item.replyAddress === address
+            const names = item => (drawnAs && item.replyAddress === drawnAs)
                 || (id && !item.replyAddress && (item.historyId === id || item.sourceHistoryId === id));
             const record = [...records.values()].find(record => record.root?.dataset.portal !== '1' && record.items?.some(names));
             for (let owner = record; owner && !opened.has(owner); owner = records.get(owner.parentGroupId)) {

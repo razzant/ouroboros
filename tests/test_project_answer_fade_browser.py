@@ -235,7 +235,8 @@ def test_folded_answer_footer_keeps_touch_targets_separate(project_chat, tmp_pat
         sample = f"The {size} map is ready for review."
         bubble = emit(page, f"finger-{size}", "\n\n".join([sample] * 12), project_name=name)
         expect(bubble.locator("[data-message-action='share']")).to_be_visible()
-        expect(bubble.locator('[data-intent="open-project"]')).to_have_attribute('aria-label', f'Open project {name}')
+        # The copy names no row of its answer, so its door opens the work it ended (app.js `landOnAnswer`).
+        expect(bubble.locator('[data-intent="open-project"]')).to_have_attribute('aria-label', f'Open this work in {name}')
         expect(bubble.locator('.msg-time > span[aria-hidden]')).to_be_visible()
         geo = bubble.evaluate(GEOMETRY)
         assert geo['folded'] and not geo['viewportOverflow'], geo

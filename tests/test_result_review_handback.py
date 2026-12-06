@@ -439,7 +439,7 @@ def test_host_handback_acknowledges_only_inserted_outcome_text_at_its_checkpoint
             raise RuntimeError("transcript insertion failed")
         shown.append(text)
 
-    text = "New owner words only" if handback == "request_only" else _findings_text(record, blocking=False)
+    text = "New owner words only" if handback == "request_only" else _findings_text(ctx, record, blocking=False)
     if handback == "insertion_failed":
         with pytest.raises(RuntimeError, match="transcript insertion failed"):
             _show(ctx, insert, text, record, "findings")

@@ -472,6 +472,12 @@ TOOL_CODE_SPECS: Mapping[str, ToolCodeSpec] = MappingProxyType(
             "warning",
             "enable or repair the MCP provider",
         ),
+        "SKILL_REVIEW_CONNECTION_UNAVAILABLE": _code_spec(
+            "unavailable", "unavailable", "warning", "check the reviewer connection under Settings › Accounts and keys, then run Review",
+        ),
+        "SKILL_REVIEW_AUTH_REQUIRED": _code_spec(
+            "unavailable", "unavailable", "warning", "add a key or sign in for the reviewer, then run Review",
+        ),
         "MCP_AUTH_REQUIRED": _code_spec(
             "unavailable",
             "unavailable",
@@ -625,8 +631,9 @@ class ToolResult:
 
     Optional producer fact: ``meta.operation_outcome="completed_no_effect"``
     describes a pre-effect refusal or completed read; ``completed`` describes
-    a foreground process exit, including nonzero. Neither metadata nor business
-    success grants custody settlement: the host observes handler unwind/join,
+    a confirmed operation (a process can exit nonzero); ``unknown`` describes an
+    unconfirmed effect even when the wrapper returned normally. Neither metadata
+    nor business success grants custody settlement: the host observes handler unwind/join,
     while independent process, receipt, model and delegated owners retain their
     own unfinished work. Missing metadata does not keep a joined local call live.
     """

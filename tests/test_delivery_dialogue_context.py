@@ -277,11 +277,23 @@ def test_presence_bound_send_elsewhere_discharges_and_retains_nothing(tmp_path, 
 
 
 def test_presence_private_main_contact_still_answers_my_human(tmp_path):
-    ctx, _chat = _place_bound(tmp_path, project=False)
-    assert deliver_owner_event(ctx, {"type": "send_message", "chat_id": 1, "text": "Privately: it is done.",
-                                     "system_type": "main_notice",
-                                     "progress_meta": {"presence_contact": {"task_id": "place-work"}}}) == "live"
-    assert not _owed(ctx) and len(pending_owner_dialogue(ctx)) == 1
+    from ouroboros.task_results import write_task_result
+    from ouroboros.tools.control_runtime import _send_user_message
+
+    ctx, chat = _place_bound(tmp_path, project=False)
+    ctx.current_chat_id = chat
+    ctx.task_metadata["presence"]["event"]["source_event_id"] = "contact-event"
+    write_task_result(tmp_path, ctx.task_id, "running", chat_id=chat, metadata=ctx.task_metadata)
+
+    assert _owed(ctx)
+    receipt = _send_user_message(ctx, "Privately: it is done.", destination="main")
+    assert "accepted for delivery" in receipt, receipt
+    event = ctx.event_queue.get_nowait()
+    assert (event["chat_id"], event["system_type"]) == (1, "main_notice")
+    assert event["progress_meta"]["presence_contact"]["source_event_id"] == "contact-event"
+    assert ctx._owner_reply_revision == 1 and not _owed(ctx)
+    [row] = pending_owner_dialogue(ctx)
+    assert row["content"].endswith("[Exact addressed text]\nPrivately: it is done.")
 
 
 def test_presence_bound_live_send_in_main_answers_my_human(tmp_path):

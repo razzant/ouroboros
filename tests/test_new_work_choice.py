@@ -277,6 +277,35 @@ def test_the_turn_starts_on_what_was_assigned_and_is_told_it_is_new_work(rooms, 
     assert "lead" not in plain["metadata"] and "processing" not in plain["metadata"]
 
 
+def test_a_send_on_the_model_a_room_started_with_is_never_told_as_its_owners_choice(rooms, monkeypatch):
+    """The accepted row, the bus and the turn's carrier all keep that its owner did not choose the model there; the
+    token names the model alone, so their pick of that very model answers the same token and drops the mark."""
+    from ouroboros import lead_fact
+    from supervisor import worker_chat_lane
+
+    root, room = rooms
+    started = {"kind": "model", "model": MAIN, "use_local": False}
+    token = saved_choice(root, room["id"])["choice_token"]
+    assert room["model_choice"] == started and token == model_choice_token(room["id"], started)
+    bridge, _echoes = _web_bridge(root, monkeypatch)
+    sent = dict(broadcast=True, sender_session_id="window-1", chat_id=room["chat_id"], project_id=room["id"])
+    lead = {"source": "room", "model": MAIN, "use_local": False}
+    for message_id, mark in (("msg-1", {"model_choice_copied": True}), ("msg-2", {})):
+        bridge.ui_send("Compare the two drafts", client_message_id=message_id, task_metadata={"new_work_token": token}, **sent)
+        assigned = {"model_choice": started, "processing_choice": "", **mark}
+        assert message_ingress.accepted_chat_message(root, room["chat_id"], message_id)["new_work"] == assigned
+        [update] = bridge.get_updates(0, timeout=0)
+        assert update["message"]["task_metadata"]["new_work"] == assigned
+        task = worker_chat_lane._seed_task(room["chat_id"], "Compare the two drafts", None, None,
+                                           update["message"]["task_metadata"])
+        expected = {**lead, **({"copied": True} if mark else {})}
+        assert task["metadata"]["lead"] == expected
+        route_choice.capture_lead(task, root)
+        assert task["metadata"]["lead"] == expected
+        assert ("did not choose it here" in lead_fact.chooser_words("room", expected)) is bool(mark)
+        assert _choose(root, room["id"], started) == token
+
+
 def test_only_the_web_acceptances_answer_rides_the_bus(rooms, monkeypatch):
     root, _room = rooms
     bridge, _echoes = _web_bridge(root, monkeypatch)
@@ -292,6 +321,8 @@ def test_the_carriers_are_built_only_from_a_whole_answer():
         "lead": {"source": "room", "model": BETA, "use_local": False}, "processing": {"source": "room", "tier": "fast"}}
     assert route_choice.new_work_carriers({"model_choice": {"kind": "main"}}) == {
         "lead": {"source": "main"}, "processing": {"source": "default"}}
+    assert route_choice.new_work_carriers({"model_choice": CHOSEN, "model_choice_copied": True})["lead"] == {
+        "source": "room", "model": BETA, "use_local": False, "copied": True}
     for broken in (None, "beta", {}, {"model_choice": "beta"}, {"model_choice": {"kind": "model", "model": ""}},
                    {"model_choice": {"kind": "model", "model": BETA}}):
         assert route_choice.new_work_carriers(broken) == {}

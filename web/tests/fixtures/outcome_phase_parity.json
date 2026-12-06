@@ -2,6 +2,18 @@
   "purpose": "One status-word family across the browser and the host. Every case is a terminal-or-not task record read by log_events.js (taskDoneIsTerminal + taskTerminalPhase + taskPresentation) and by ouroboros.project_dialogue (outcome_phase + OUTCOME_PHASE_HEADLINE + _completion_verdict). Every typed cause with an owner sentence carries a case here, so the two TASK_CAUSE_PHRASES twins cannot drift apart unnoticed. A new axis, reason or acceptance status is added to both sides in the same commit, with a row here.",
   "cases": [
     {
+      "name": "a typed terminal quota refusal names the quota, not a Continue offer",
+      "record": {"status": "failed", "reason_code": "resource_refusal_no_resend", "model_execution": {"resource_refusal": {"transport_reason": "quota"}}},
+      "phase": "error", "headline": "Failed",
+      "acceptance_clause": "Model subscription quota ran out before the task could finish.", "exact_clause": true
+    },
+    {
+      "name": "a historical resource refusal has a reason without guessing it was quota",
+      "record": {"status": "failed", "reason_code": "resource_refusal_no_resend"},
+      "phase": "error", "headline": "Failed",
+      "acceptance_clause": "Model access did not become available, so the task could not finish.", "exact_clause": true
+    },
+    {
       "name": "saved candidate remainder keeps Done and a terminated cause",
       "record": {"status": "completed", "reason_code": "final_message", "outcome_axes": {"execution": {"status": "ok", "mutation_attribution": {"uncommitted_remainder": {"state": "known", "count": 2, "paths_omitted": 2}}}}},
       "phase": "done", "headline": "Done",
@@ -1528,6 +1540,22 @@
     {
       "name": "a delivered salvage receipt is not the model's answer: the adoption keeps Failed",
       "record": {"status": "failed", "reason_code": "finalization_incomplete", "terminal_origin": "host_salvage", "finalization_recovery": {"cause": "app_stop", "answer": "delivered", "delivery_id": "final:t:abc", "attempt": 1}, "outcome_axes": {"lifecycle": {"status": "failed"}, "execution": {"status": "infra_failed", "reason_code": "finalization_incomplete"}, "artifacts": {"status": "not_applicable"}, "objective": {"status": "not_evaluated", "source": "none"}, "review": {"status": "skipped", "trigger": "supervisor_terminal"}}},
+      "phase": "error",
+      "headline": "Failed",
+      "acceptance_clause": "The answer was authored, but the task's finalization did not complete, so its review evidence, artifacts and cost accounting are incomplete.",
+      "exact_clause": true
+    },
+    {
+      "name": "late delivery of the adopted final changes the ending but leaves the original owed snapshot",
+      "record": {"status": "failed", "reason_code": "finalization_incomplete", "terminal_origin": "model_final", "finalization_recovery": {"cause": "app_stop", "answer": "owed", "delivery_bound": true, "delivery_id": "final:t:abc", "attempt": 1}, "outcome_axes": {"lifecycle": {"status": "failed"}, "execution": {"status": "infra_failed", "reason_code": "finalization_incomplete"}, "artifacts": {"status": "not_applicable"}, "objective": {"status": "not_evaluated", "source": "none"}, "review": {"status": "skipped", "trigger": "supervisor_terminal"}}},
+      "phase": "done",
+      "headline": "Done",
+      "acceptance_clause": "The answer was delivered. The task stopped before its review evidence, artifacts and cost accounting were stored.",
+      "exact_clause": true
+    },
+    {
+      "name": "fresh delivered registry observation without subject binding is not confirmation of this final",
+      "record": {"status": "failed", "reason_code": "finalization_incomplete", "terminal_origin": "model_final", "finalization_recovery": {"cause": "app_stop", "answer": "delivered", "delivery_bound": false, "delivery_id": "final:t:abc", "attempt": 2}, "outcome_axes": {"lifecycle": {"status": "failed"}, "execution": {"status": "infra_failed", "reason_code": "finalization_incomplete"}, "artifacts": {"status": "not_applicable"}, "objective": {"status": "not_evaluated", "source": "none"}, "review": {"status": "skipped", "trigger": "supervisor_terminal"}}},
       "phase": "error",
       "headline": "Failed",
       "acceptance_clause": "The answer was authored, but the task's finalization did not complete, so its review evidence, artifacts and cost accounting are incomplete.",

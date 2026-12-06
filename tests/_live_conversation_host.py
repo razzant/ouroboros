@@ -26,6 +26,7 @@ class Hub:
     def send_caption(self, *_args, **_kwargs): pass
     def send_turn(self, *_args): pass
     def send_activity(self, *_args): pass
+    def send_video(self, *_args): pass
     def flush(self): pass
     def play(self, pcm, item): self.audio.append((pcm, item))
     def end_by_ouroboros(self): self.ended_by_ouroboros = True

@@ -34,6 +34,14 @@ class _Registry:
     def execute_result(self, name, args):
         return self.handler(name, args)
 
+    # The double holds no catalog: like the real registry for a name it has no schema for, no schema and no
+    # policy reason (an argument error then carries no schema appendix).
+    def get_schema_by_name(self, _name):
+        return None
+
+    def policy_hidden_reason(self, _name):
+        return None
+
 
 def _call(registry, tmp_path, call_id="call_0", name="read_file", args=None, timeout=5):
     logs = tmp_path / "child" / "logs"

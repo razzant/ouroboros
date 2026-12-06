@@ -18,7 +18,7 @@ REAL_CALL_PLACE_FACTS = _place_guard.call_place_facts
 def test_no_checker_hold_and_no_retry_grant(supervisor, monkeypatch, mode, required):
     h = supervisor
     monkeypatch.setattr(h.module, "get_runtime_mode", lambda: mode)
-    monkeypatch.setattr(h.module, "_resolve_safety_routing", lambda: (False, False, "no backend"))
+    monkeypatch.setattr(h.module, "_resolve_safety_routing", lambda _selection=None: (False, False, "no backend"))
     if required == "explicit":
         h.values["OUROBOROS_MODEL_SAFETY"] = "explicit/model"
     else:
@@ -30,7 +30,7 @@ def test_no_checker_hold_and_no_retry_grant(supervisor, monkeypatch, mode, requi
     assert rows and not any(row.get("flagged") for row in rows) and all(row.get("held") for row in rows)
     assert h.module.check_safety("write_remote", {}, ctx=h.ctx)[0] == (mode == "cyber_pro")
     # Restored checker can approve the exact same speech; it did not consume an earlier flag.
-    monkeypatch.setattr(h.module, "_resolve_safety_routing", lambda: (False, False, None))
+    monkeypatch.setattr(h.module, "_resolve_safety_routing", lambda _selection=None: (False, False, None))
     assert h.module.check_safety("place_reply", {"text": "hello"}, ctx=h.ctx) == (True, "")
     assert len(h.calls) == 1
 
@@ -273,7 +273,7 @@ def test_a_prompt_that_cannot_be_loaded_is_a_missing_reading(supervisor, monkeyp
 
 def test_legacy_owner_backend_absence_still_warns(supervisor, monkeypatch):
     h = supervisor
-    monkeypatch.setattr(h.module, "_resolve_safety_routing", lambda: (False, False, "no backend"))
+    monkeypatch.setattr(h.module, "_resolve_safety_routing", lambda _selection=None: (False, False, "no backend"))
     assert h.module.check_safety("write_remote", {}, ctx=h.ctx)[0]
     h.values["OUROBOROS_MODEL_SAFETY"] = "required"
     assert not h.module.check_safety("write_remote", {}, ctx=h.ctx)[0]
@@ -582,7 +582,7 @@ def test_a_first_size_refusal_survives_a_throttled_repair_retry(supervisor, monk
     h = supervisor
     calls = []
     if shape == "local":
-        monkeypatch.setattr(h.module, "_resolve_safety_routing", lambda: (True, True, None))
+        monkeypatch.setattr(h.module, "_resolve_safety_routing", lambda _selection=None: (True, True, None))
 
     def call(**kwargs):
         calls.append(kwargs["call_type"])
@@ -754,7 +754,7 @@ def test_with_no_answer_the_supervisors_own_route_decides_as_before(supervisor, 
     # A fallback local Supervisor still warns when nothing answers; a remote chain route after it never takes
     # that warning: its unknown outcome or its throttled repair holds the call.
     h.ctx.task_metadata["work_kind"] = "owner"
-    monkeypatch.setattr(h.module, "_resolve_safety_routing", lambda: (True, True, None))
+    monkeypatch.setattr(h.module, "_resolve_safety_routing", lambda _selection=None: (True, True, None))
     unknown = TimeoutError("read timed out")
     unknown.physical_attempt_capture = SimpleNamespace(state="unresolved")
     for chain, outcome in ((RuntimeError("down"), "NOTE"), (unknown, "UNAVAILABLE"), ("not json", "UNAVAILABLE")):
@@ -778,6 +778,22 @@ def test_routes_carry_the_effective_binding_of_a_live_switch(supervisor, monkeyp
     # A switch to a local runtime is sent and charged as local.
     assert [route[:3] for route in h.module._safety_routes("model/a", False, {"fallback:1": {"use_local": True}})] == [
         ("model/a", False, "safety"), ("model/b", True, "fallback:1")]
+
+
+def test_a_labelled_local_fallback_of_the_supervisors_own_runtime_is_walked_once(supervisor, monkeypatch):
+    """A proposed local fallback names Main as ``local_lane_label(Main, True)`` while a local Supervisor's route goes
+    without that label: on the local lane the two are one runtime, walked once as first chosen, and another local id
+    keeps its own text. On the network ``model/a`` and ``model/a (local)`` are two ids, two routes."""
+    from ouroboros import model_slots
+
+    h = supervisor
+    monkeypatch.setattr(model_slots, "runtime_setting", lambda key, default=None: h.values.get(key, default))
+    h.values.update(OUROBOROS_MODEL_FALLBACKS="model/a (local), model/b (local)", USE_LOCAL_FALLBACK="true")
+    walked = lambda *args: [route[:3] for route in h.module._safety_routes(*args)]
+    assert walked("model/a", True) == [("model/a", True, "safety"), ("model/b (local)", True, "fallback:1")]
+    h.values["USE_LOCAL_FALLBACK"] = ""
+    assert walked("model/a", False) == [("model/a", False, "safety"), ("model/a (local)", False, "fallback:0"),
+                                        ("model/b (local)", False, "fallback:1")]
 
 
 def _card_answer(h, quiz, words, named):

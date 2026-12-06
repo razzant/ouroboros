@@ -76,7 +76,9 @@ _CAPTURE = _object({
     "prompt_tokens_bounded_estimate": {"type": "integer", "minimum": 0},
     "provider_reported_cost_only": {"type": "boolean"},
 })
-_CAPTURE["properties"].update(prompt_tokens_exact=_NULL_INT, context_window_tokens_exact=_NULL_INT)  # optional on older receipts
+_CAPTURE["properties"].update(  # Older receipts may omit these physical request facts.
+    prompt_tokens_exact=_NULL_INT, context_window_tokens_exact=_NULL_INT, api_surface=_STRING,
+)
 # The wire digest alone identifies the images of older self-describing candidates.
 _CAPTURE["properties"]["candidate_image_digests"] = {
     "type": ["array", "null"], "items": {"type": "string", "pattern": "^[0-9a-f]{64}$"}}

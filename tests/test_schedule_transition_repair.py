@@ -56,7 +56,10 @@ def _clock(monkeypatch):
 
 def _refused(q, monkeypatch, *, cron=False):  # noqa: F811
     from ouroboros import consciousness_allowance
+    from supervisor import state
 
+    # The wake row is the mind's own work: confirm the switch On, so the refusal is the cap's, not own time's.
+    state.update_state(lambda st: st.update(bg_consciousness_enabled=True), confirm=("bg_consciousness_enabled",))
     monkeypatch.setenv("OUROBOROS_CONSCIOUSNESS_MAX_TASKS", "0")
     monkeypatch.setattr(consciousness_allowance, "allowance_window", lambda _root: {
         "status": "available", "limit_usd": 10.0, "accounted_usd": 0.0,

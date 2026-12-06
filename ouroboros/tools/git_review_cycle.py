@@ -512,6 +512,7 @@ def _stage_candidate_for_review(
 def _receptive_wave(ctx: ToolContext, wave: contextlib.ExitStack, *, review_only: bool) -> tuple:
     """Bind receptive custody over frozen bytes; managed/read-only calls stay synchronous."""
     from ouroboros import review_pause
+    from ouroboros.review_wave import producers_reading
     from ouroboros.tools.review_subject import gate_reading_checkout
 
     binding = (None if review_only or _git()._authorized_managed_update_resolver(ctx)
@@ -524,7 +525,8 @@ def _receptive_wave(ctx: ToolContext, wave: contextlib.ExitStack, *, review_only
     try:
         subject = wave.enter_context(gate_reading_checkout(
             ctx, retry_key=str(getattr(ctx, "_current_review_retry_key", "") or ""), receptive=binding is not None,
-            retain=lambda: {"review_custody_pending": True} if _git()._review_custody_pending(ctx) else {}))
+            retain=lambda: producers_reading(str(getattr(ctx, "task_id", "") or ""), str(getattr(subject, "checkout", "") or ""))
+            or ({"review_custody_pending": True} if _git()._review_custody_pending(ctx) else {})))
     except Exception as exc:
         unfrozen = (f"receptive_wait_unavailable: the reviewed subject could not be frozen ({type(exc).__name__}: "
                     f"{exc}); this wave kept the synchronous wait on the live index")

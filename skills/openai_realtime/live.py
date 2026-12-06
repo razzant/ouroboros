@@ -188,9 +188,11 @@ class OpenAISession(JsonSession):
 
     async def open(self):
         await self.connect_wire()
+        # The largest single message of the opening is the first thing this socket shows about its line.
+        largest = max(self.events, key=lambda event: len(canonical_json(event)), default=None)
         for outgoing in self.events:
             self.setup_pending = outgoing is self.events[0]
-            await self.write(outgoing)
+            await (self.write_opening if outgoing is largest else self.write)(outgoing)
             while True:
                 event = await self.read()
                 kind = event.get("type")
@@ -381,7 +383,7 @@ class OpenAISession(JsonSession):
         self.outstanding[item["id"]] = item
         if source and image:
             self.source_images[source] = item["id"]
-        await self.write({"type": "conversation.item.create", "item": item})
+        await (self.write_picture if image else self.write)({"type": "conversation.item.create", "item": item})
 
     def convert(self, event):
         kind, item = event.get("type", ""), event.get("item_id", "")
@@ -536,6 +538,7 @@ class OpenAISession(JsonSession):
             if command.rate != 24000 or len(command.pcm) % 2:
                 raise RealtimeSetupError("audio_format", "OpenAI expects PCM16 mono at 24000 Hz")
             await self.write({"type": "input_audio_buffer.append", "audio": base64.b64encode(command.pcm).decode()})
+            self.heard(len(command.pcm) / 48000)
         elif isinstance(command, Video):
             # Frames are observations. They do not trigger a response by themselves.
             async with self.context_lock:

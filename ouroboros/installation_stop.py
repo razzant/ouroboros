@@ -63,22 +63,28 @@ def panic_input(root) -> dict:
             "ctime_ns": stat.st_ctime_ns, "size": stat.st_size}
 
 
-def panic_received(root, identity: dict) -> bool:
+def panic_received(root, identity: dict, *, strict: bool = False) -> bool:
     try:
         with (Path(root) / "state" / "state.json").open(encoding="utf-8") as stream:
             state = json.load(stream)
     except (OSError, ValueError):
+        if strict:
+            raise
         return False
+    if strict and not isinstance(state, dict):
+        raise ValueError("Panic receipt state is not an object")
     return bool(identity and isinstance(state, dict) and state.get(PANIC_RECEIPT) == identity)
 
 
-def installation_panic(root, *, strict: bool = False) -> bool:
-    """Only installation gates read this; unreadable input keeps their old veto."""
+def installation_panic(root, *, strict: bool = False, strict_receipt: bool = False) -> bool:
+    """Installation gates keep their veto; only passive observers opt into strict receipt reads."""
     try:
         identity = panic_input(root)
-        return bool(identity and not panic_received(root, identity))
+        if not identity:
+            return False
+        return not (panic_received(root, identity, strict=True) if strict_receipt else panic_received(root, identity))
     except (OSError, UnicodeError):
-        if strict:
+        if strict or strict_receipt:
             raise
         return True
 

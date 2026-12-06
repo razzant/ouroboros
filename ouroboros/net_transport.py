@@ -21,7 +21,8 @@ its sign-in keep httpx's own trust and add the file to it (``extra_ca_context``)
 
 It also owns how an openai SDK client takes its target: ``openai_client_class`` gives a route
 the routing leaf declared keyless the SDK's keyless form, and a private compatible base URL with
-its own query the form that composes each request path before that query.
+its own query the form that composes each request path before that query; ``new_openai_client``
+binds a direct OpenAI client to the organization and project its target resolved.
 """
 from __future__ import annotations
 
@@ -395,6 +396,46 @@ def openai_client_class(target: Dict[str, Any], *, async_client: bool = False):
     return _queried_client_class(client) if _keeps_query_after_path(target) else client
 
 
+_SDK_ACCOUNT_ENV = {"organization": "OPENAI_ORG_ID", "project": "OPENAI_PROJECT_ID"}
+_SDK_ACCOUNT_HEADERS = {"openai-organization": "organization", "openai-project": "project"}
+
+
+def openai_sdk_account() -> Dict[str, str]:
+    """The organization and project the openai SDK itself would send, only where set (blank is sent as blank).
+
+    As the SDK builds a client it reads ``OPENAI_ORG_ID`` and ``OPENAI_PROJECT_ID`` and lays the lines of
+    ``OPENAI_CUSTOM_HEADERS`` over them; a line naming either header, in any case, decides it (the last such line).
+    The direct OpenAI target carries the result (``sdk_account``), so its client, the client cache and the digested
+    recipient (``context_window.bound_target_scope``) share one read. Values stay in the target, as its key does."""
+    import os
+
+    account = {field: os.environ[name] for field, name in _SDK_ACCOUNT_ENV.items() if name in os.environ}
+    for line in os.environ.get("OPENAI_CUSTOM_HEADERS", "").split("\n"):  # the SDK's own parse of the variable
+        colon = line.find(":")
+        field = _SDK_ACCOUNT_HEADERS.get(line[:colon].strip().lower()) if colon >= 0 else None
+        if field:
+            account[field] = line[colon + 1:].strip()
+    return account
+
+
+def new_openai_client(target: Dict[str, Any], *, async_client: bool = False, **kwargs: Any):
+    """``target``'s SDK client, sending the organization and project the target resolved, or neither.
+
+    The SDK reads its environment again as it is built; what it took there for these two headers is replaced by the
+    target's pair, while a header the route passed itself (``default_headers``) still decides. A target that resolved
+    no ``sdk_account`` (every route but direct OpenAI) keeps the SDK's own construction."""
+    client_class = openai_client_class(target, async_client=async_client)
+    account = target.get("sdk_account")
+    if account is None:
+        return client_class(**kwargs)
+    client = client_class(**{field: account[field] for field in _SDK_ACCOUNT_ENV if field in account}, **kwargs)
+    client.organization, client.project = account.get("organization"), account.get("project")
+    routed = kwargs.get("default_headers") or {}
+    client._custom_headers = {name: value for name, value in client._custom_headers.items()
+                              if name.lower() not in _SDK_ACCOUNT_HEADERS or name in routed}
+    return client
+
+
 def _keyless_client_class(base, async_client: bool):
     import inspect
 
@@ -449,7 +490,8 @@ def make_no_proxy_client(target: Dict[str, Any], timeout: Any) -> Tuple[Any, Any
         timeout=timeout,
         transport=remote_httpx_transport(trust_env=False),
     )
-    oa_client = openai_client_class(target)(
+    oa_client = new_openai_client(
+        target,
         api_key=str(target.get("api_key") or ""),
         base_url=str(target.get("base_url") or ""),
         default_headers=dict(target.get("default_headers") or {}),
@@ -472,7 +514,8 @@ def make_no_proxy_async_client(target: Dict[str, Any], timeout: Any) -> Tuple[An
         timeout=timeout,
         transport=remote_httpx_transport(async_client=True, trust_env=False),
     )
-    oa_client = openai_client_class(target, async_client=True)(
+    oa_client = new_openai_client(
+        target, async_client=True,
         api_key=str(target.get("api_key") or ""),
         base_url=str(target.get("base_url") or ""),
         default_headers=dict(target.get("default_headers") or {}),

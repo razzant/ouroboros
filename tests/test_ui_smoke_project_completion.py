@@ -83,10 +83,10 @@ def test_ui_project_completion_pointer_keeps_project_history_scoped(direct_serve
                 assert summary.locator(".message").inner_text().strip() == f"{target_label} · Completed"
                 assert "Release shipped." not in summary_text
                 # The row points at its Project with the one reference: the Project's name, never a
-                # button of its own and never the raw id.
+                # button of its own and never the raw id. It keeps no answer, so it opens the work it ended.
                 reference = summary.locator('[data-intent="open-project"]')
                 assert reference.count() == 1
-                assert reference.get_attribute("aria-label") == f"Open project {project['name']}"
+                assert reference.get_attribute("aria-label") == f"Open this work in {project['name']}"
                 assert "Open Project" not in summary_text
                 assert project["id"] not in summary_text
 
@@ -104,6 +104,9 @@ def test_ui_project_completion_pointer_keeps_project_history_scoped(direct_serve
                 panel.wait_for(state="visible", timeout=30_000)
                 task_card = panel.locator(f'.chat-live-card[data-task-id="{task_id}"]')
                 task_card.wait_for(state="visible", timeout=10_000)
+                # The door lands on that work's card, focused like any exact landing (app.js `landOnAnswer`).
+                page.wait_for_function("id => document.activeElement?.dataset?.rowAddress === `task:${id}`",
+                                       arg=task_id, timeout=10_000)
                 assert task_card.locator(".chat-live-phase").inner_text().strip() == "Done"
                 task_card.locator("[data-live-disclosure]").click()
                 task_card.get_by_text(

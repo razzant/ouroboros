@@ -10,9 +10,9 @@ import { pageLabel } from './pages.js';
 import { showToast } from './toast.js';
 import { roomCovered, roomNotice, watchRoomCover } from './room_notice.js';
 import { anchorCard, bindLiveChildAnswer, childCardRow, childLineKey, createCardEvidence, createChildBubbles, isChildAnswer, lineReplyFields, childRowPlacement, placedCardRow, createPlacedCardAnchors, replayConcludesTask, takeChildAnswer } from './chat_row_placement.js';
-import { appendProjectRow, PROJECT_ROW_TYPES, refreshProjectAnswerFold } from './project_answer.js';
+import { appendProjectRow, openAnswerAt, PROJECT_ROW_TYPES, refreshProjectAnswerFold } from './project_answer.js';
 import { createWorkPortals, isPortal, reconcilePortalNotes } from './work_portal.js';
-import { createTaskEpisodes } from './task_episodes.js';
+import { createTaskEpisodes, namedFacts } from './task_episodes.js';
 import { syncSwarmReceipt } from './swarm_presentation.js';
 import { syncCostBreakdown } from './cost_breakdown_presentation.js';
 import { createChatMedia, showTaskIncidentToast } from './chat_media.js';
@@ -278,7 +278,7 @@ export function createChatInstance({
         frameNode: chatMedia.bubbleFrameNode,
         renderMaterial: chatMedia.buildDocumentBubble,
         releaseMaterials: chatMedia.release,
-        mountMarkdown: mountChatMarkdown,
+        mountMarkdown: (host, text) => mountChatMarkdown(host, text, { rowLinks: true }),
         enhanceMarkdown: enhanceMountedMarkdown,
         showToast,
         fetchDetail: fetchTaskDetailStrict,
@@ -1230,11 +1230,11 @@ export function createChatInstance({
         liveCardRecords.set(normalizedGroupId, record);
         liveCardBound.observe(liveCardRecords.size);
         // apply a name that arrived (task_named) before this card existed.
-        const _pendingName = pendingSuggestedNames.get(normalizedGroupId);
-        if (_pendingName && !record.isSubagent) {
+        const early = pendingSuggestedNames.get(normalizedGroupId);
+        if (early && !record.isSubagent) {
             pendingSuggestedNames.delete(normalizedGroupId);
-            record.suggestedName = _pendingName;
-            record.titleEl.textContent = _pendingName;
+            record.episode = early;
+            record.suggestedName = record.titleEl.textContent = early.name;
         }
         clearStickyCardState(record);
         setLiveCardPhase(record, 'working');
@@ -1267,24 +1267,20 @@ export function createChatInstance({
     }
 
     // Apply a coined name to a visible main card; buffer an early task_named frame.
-    function applySuggestedName(taskId, name) {
-        return withStableViewport(() => applySuggestedNameMutation(taskId, name));
-    }
-
-    function applySuggestedNameMutation(taskId, name) {
-        const tid = taskKey(taskId);
-        const nm = taskKey(name);
-        if (!tid || !nm) return false;
-        const record = liveCardRecords.get(tid);
-        if (!record) {
+    function applySuggestedName(taskId, name, title, modelCoined) {
+        return withStableViewport(() => {
+            const tid = taskKey(taskId);
+            const nm = taskKey(name);
+            if (!tid || !nm) return false;
+            const record = liveCardRecords.get(tid);
+            if (record) return episodes.rename(record, nm, title, modelCoined);
             // task_named reaches every instance, so bound the early-name buffer.
-            pendingSuggestedNames.set(tid, nm);
+            pendingSuggestedNames.set(tid, namedFacts(pendingSuggestedNames.get(tid), nm, title, false, modelCoined));
             if (pendingSuggestedNames.size > 100) {
                 pendingSuggestedNames.delete(pendingSuggestedNames.keys().next().value);
             }
             return false;
-        }
-        return episodes.rename(record, nm);
+        });
     }
 
     // A parent card comes only from the parent's OWN evidence here (its record, a census
@@ -2000,7 +1996,7 @@ export function createChatInstance({
         const { meta, ts, legacyKey, messageKey, deliveryKey } = messageIdentity(text, role, timestamp, isProgress, opts, chatId);
         const bubbles = () => [...messagesDiv.querySelectorAll('.chat-bubble')];
         const delivered = deliveryKey && seenMessageKeys.has(deliveryKey) && bubbles().find(node => node.dataset.deliveryId === opts.deliveryId);
-        if (delivered) return recordBubble(delivered);
+        if (delivered) { const named = openAnswerAt(delivered, opts.projectRowAddress); return recordBubble(delivered) || named; }
         const prior = findPriorBubble(bubbles, historyNodes, opts, replayKeys, legacyKey, chatId);
         if (prior && (opts.historyId || _historyReplayActive)) {
             rememberMessageKey(messageKey);
@@ -2426,12 +2422,11 @@ export function createChatInstance({
         onReadingLatest, arriving: () => reading.arriving, delivered: newestFacts.delivered,
         older: async current => {
             await historyPager.whenIdle();
-            if (!current()) return {};
-            const direction = readReceipt.continuation(pagerRecent);
-            // A failed present keeps the existing horizon repair.
-            if (direction === 'latest') return historyPager.latest(null, RECEIPT);
-            if (direction && !historyPager.getState().error) return historyPager.older(RECEIPT);
-            return historyPager.edge('older', { current, tags: RECEIPT });
+            const { error, retryDirection } = historyPager.getState();
+            // No walk to an unknown target, past a failed page or a refused view; a failed present is repaired.
+            const direction = current() && (!error || ['latest', 'recent'].includes(retryDirection)) && readReceipt.continuation(pagerRecent);
+            const result = direction === 'older' ? await (error ? historyPager.edge('older', { current, tags: RECEIPT }) : historyPager.older(RECEIPT)) : {};
+            return (direction === 'latest' || result.error?.body?.reason_code === 'history_view_changed') && current() ? historyPager.latest(null, RECEIPT) : result;
         },
         present: current => historyPager.whenIdle().then(() => current() && historyPager.getState().canNewer && historyPager.latest(null, RECEIPT)),
         land: (latest, token) => reading.land(() => newestMessageOffset(latest, newestFacts), token),
@@ -2805,7 +2800,12 @@ export function createChatInstance({
         readNewest: syncHistory, newestInFlight: () => historySyncPromise, newestRead: () => [catchUp.newestRequest, recentApplied], catchingUp: () => catchUp.reconnecting,
         canArrive: () => !arrivalGate(), arrivalGate,
         rebaseOlderEdge: ({ canNewer, canOlder }) => historyWindow?.horizonGap && !canNewer && !(canOlder && readingHistory()),
-        isPageProtected: isHistoryPageProtected,
+        isPageProtected: isHistoryPageProtected, mountedIds: () => new Set([...historyStamps(messagesDiv).map(([id]) => id),
+            ...[...liveCardRecords.values()].flatMap(record => record.root?.isConnected ? [...(record.historyIds || [])] : [])]),
+        // A changed view never re-anchors on a work card's line.
+        edgeRows: () => [...new Set([...messagesDiv.querySelectorAll('[data-row-address]')].filter(node => node.dataset.originProjected !== '1'
+            && !node.closest('[data-portal="1"], .chat-live-line') && !(node.dataset.historyId || '').startsWith('progress:'))
+            .map(node => node.dataset.rowAddress))],
         onState: snapshot => syncLoadOlderControl(snapshot),
     });
     // The saved text shown until the first canonical read (chat_preview.js); `self` carries room_retire.js's kept selection.
@@ -2816,7 +2816,7 @@ export function createChatInstance({
     function syncLoadOlderControl(snapshot = historyPager.getState()) {
         if (destroyed || leaving) return;
         withStableViewport(() => {
-            const coverage = historyCoverage(recentCoverage, snapshot.coverage);
+            const coverage = historyCoverage(recentCoverage, snapshot.coverage, snapshot.replaced);
             if (recentHasOrigins && !coverage.complete) coverage.gaps = true;
             historyWindow = historyControls.render(snapshot, coverage, reading.approximate);
             return true;
@@ -2834,9 +2834,9 @@ export function createChatInstance({
             return historySyncPromise ? owned : syncHistory({ reason: 'retry' });
         }
         const snapshot = historyPager.getState();
-        // ↓'s own failed read is a fresh ↓, later reading supersedes it; a changed view reads the present in place.
+        // ↓'s own failed read is a fresh ↓, later reading supersedes it; a changed view re-anchors or reads the present.
         if (snapshot.retryReturn) return showLatest({ reason: 'retry' });
-        if (snapshot.error?.body?.reason_code === 'history_view_changed') {
+        if (snapshot.error?.body?.reason_code === 'history_view_changed' && !snapshot.reanchors) {
             reading.cancel();
             return historyPager.latest(null, { reason: 'retry', decision: 'view_changed' });
         }
@@ -3204,6 +3204,10 @@ export function createChatInstance({
 
     onWs('log', (msg) => {
         if (!msg?.data) return;
+        if (isMain && msg.data.type === 'task_outcome_updated' && isPortal(liveCardRecords.get(msg.data.task_id))) {
+            portals.reflectRecoveredOutcome(msg);
+            return;
+        }
         // A log frame carries its task's canonical Project chat_id: only that panel builds/animates/finalizes its
         // card; a legacy frame without one goes to Main.
         if (!isMyLogThread(msg)) return;
@@ -3211,12 +3215,9 @@ export function createChatInstance({
         if (!msg.data._historical && ['task_done', 'task_model_wait'].includes(msg.data.type)) reread();
     });
 
-    // Admission names the card and its future Project. The broadcast has only
-    // task_id: applySuggestedName ignores ids this thread does not hold.
+    // This broadcast names work by task_id, whether its card is mounted yet or not.
     onWs('task_named', (msg) => {
-        withRemoteActivity(
-            () => applySuggestedName(msg?.task_id || '', msg?.suggested_name || ''),
-        );
+        withRemoteActivity(() => applySuggestedName(msg?.task_id, msg?.suggested_name, msg?.title, msg?.model_coined));
     });
 
     onWs('outbound_sent', (evt) => {

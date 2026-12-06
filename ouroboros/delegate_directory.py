@@ -32,15 +32,19 @@ discard the journal answered for good is asked again under a new key, any other 
 """
 from __future__ import annotations
 
+from functools import partial
 import json
+import os
 import re
+import shutil
+import stat
 from pathlib import Path
 from posixpath import normpath
 from hashlib import sha256
 import subprocess
-import uuid
 
 from ouroboros import delegate_custody as custody
+from ouroboros.artifact_storage import clone_bytes, private_clones, temporary_sibling
 from ouroboros.configured_subagents import SESSION_ACCESS_PROFILES
 from ouroboros.artifacts import stream_artifact_file
 from ouroboros.utils import atomic_write_json
@@ -378,7 +382,7 @@ def prepare_directory_execution(ctx, gateway, target_root, authority, strategy, 
 
 def _download(gateway, run_id, source, destination, expected=None, *, secrets=(), budget=None, check_manifest=None):
     destination.parent.mkdir(parents=True, exist_ok=True)
-    temporary = destination.with_name(f".{uuid.uuid4().hex}.tmp")
+    temporary = temporary_sibling(destination)  # the atomic signature: no deliverable, and reaped after a hard kill
     try:
         from ouroboros.secret_masking import SecretScan
         with temporary.open("xb") as sink:
@@ -424,7 +428,59 @@ def _files_manifest_ref(product, *, require_source=True):
     return source, digest
 
 
-def _fetch_manifest_files(gateway, run_id, original, cap_dir, *, secrets, direct, budget=None):
+def _clone_from_source(rel_path, destination, expected, *, first, source_root, staging, mode, secrets):
+    """The capture's copy of a file still unchanged in ``source_root``: a clone of its bytes alone, made first by FIRST
+    (``artifact_storage.private_clones``), else None and the engine's own copy. Never a work-domain path (its bytes
+    reach the service only through the work domain) and only for an identity the manifest states whole. It is cloned
+    by its resolved name, inside ``source_root`` and naming the folder entry's own file (one device and inode), into a
+    folder of its own in custody staging that no other user may enter (0700, no ACL) and hashed and scanned there, so
+    stale bytes or a secret never reach the capture folder or another user; the kept file is cloned from it in the
+    capture folder with MODE, so it gets the ACL a streamed write there inherits."""
+    from ouroboros import work_domain
+    from ouroboros.secret_masking import SecretScan
+
+    sha, size = expected.get("sha256"), expected.get("sizeBytes")
+    if (not _manifest_relative(rel_path) or not isinstance(sha, str) or not re.fullmatch(r"sha256:[a-f0-9]{64}", sha)
+            or type(size) is not int or work_domain.is_work(candidate := Path(source_root) / rel_path)):
+        return None
+    private = temporary_sibling(staging / "clone")  # no "+" and no task's name: a crashed one goes with the staging
+    temporary, kept = private / destination.name, temporary_sibling(destination)  # kept: as a download's temporary
+    try:
+        info = os.lstat(candidate)  # what the folder's entry already disproves makes no folder in staging
+        # os.path.realpath, not Path.resolve: an entry replaced since by a link loop is then an OSError (the engine's
+        # copy) on every Python, where Path.resolve raised RuntimeError for it before 3.13
+        if (not stat.S_ISREG(info.st_mode) or info.st_size != size
+                or not (real := Path(os.path.realpath(candidate, strict=True))).is_relative_to(
+                    Path(os.path.realpath(source_root, strict=True)))
+                or not os.path.samestat(info, os.stat(real))):  # the name it is cloned by reaches the entry's file
+            return None
+        staging.mkdir(parents=True, exist_ok=True)
+        private.mkdir(mode=0o700)  # before the clone, which may have its source's mode until FIRST sets 0600
+        try:
+            if not first(real, temporary):
+                return None
+        except BaseException:  # its helper's end unconfirmed: the folder stays, and goes with the staging
+            private = None
+            raise
+        scan = SecretScan(secrets)  # one read: stale bytes fail the identity before a secret could withhold them
+        measured = stream_artifact_file(temporary, scan, expected={"sha256": sha.removeprefix("sha256:"),
+                                                                   "size": size, "immutable": True})
+        if scan.found:
+            return {"reason": "installation_settings", "size": scan.size}
+        if not clone_bytes(temporary, kept, mode):
+            return None
+        os.replace(kept, destination)
+    except OSError:  # an identity mismatch included: the engine's copy is read instead
+        return None
+    finally:
+        if private is not None:
+            shutil.rmtree(private, ignore_errors=True)
+        kept.unlink(missing_ok=True)
+    return {"kind": "workspace_file_output", "name": destination.name, "path": str(destination), **measured,
+            "immutable": True}
+
+
+def _fetch_manifest_files(gateway, run_id, original, cap_dir, *, secrets, direct, budget=None, clone=None):
     from ouroboros.gateways.claudexor import ClaudexorUnavailable
 
     records, retained, gaps = [], {}, []
@@ -440,13 +496,18 @@ def _fetch_manifest_files(gateway, run_id, original, cap_dir, *, secrets, direct
                 raise ValueError(f"file {side} has no complete reference: {row.get('path')}")
             identity = (state.get("sha256"), state.get("sizeBytes"))
             if identity not in retained:
-                try:
-                    retained[identity] = _download(gateway, run_id, source, cap_dir / f"{side}-{index}",
-                                                   state, secrets=secrets, budget=budget)
-                except (ClaudexorUnavailable, OSError) as exc:
-                    if budget is None:
-                        raise  # legacy local directory capture retains its existing retry path
-                    retained[identity] = {"reason": str(getattr(exc, "code", "") or type(exc).__name__)}
+                dest = cap_dir / f"{side}-{index}"
+                cloned = clone(row["path"], dest, state) if clone else None
+                if cloned is not None:
+                    retained[identity] = cloned
+                else:
+                    try:
+                        retained[identity] = _download(gateway, run_id, source, dest,
+                                                       state, secrets=secrets, budget=budget)
+                    except (ClaudexorUnavailable, OSError) as exc:
+                        if budget is None:
+                            raise  # legacy local directory capture retains its existing retry path
+                        retained[identity] = {"reason": str(getattr(exc, "code", "") or type(exc).__name__)}
             item = retained[identity]
             if "reason" in item:
                 gaps.append({"path": row["path"], "side": side, **item})
@@ -559,7 +620,8 @@ def capture_directory_result(drive, entry, gateway, *, publish=True):
     changes, if any, were not captured (Apply applies nothing; Reject releases the copy).
     One capture fetches each content identity (digest and size) once: every file side keeps
     its own row, and a later side with the same identity names the first verified file.
-    Modes stay in the exact engine manifest; no retained file is chmodded.
+    Modes stay in the exact engine manifest; a kept file has a fresh write's mode, a clone of a still
+    unchanged source file included (``_clone_from_source``).
     """
     if not entry.settled and entry.terminal_state not in custody.TERMINAL_STATES:
         raise ValueError("the directory run has not completed")
@@ -620,7 +682,15 @@ def capture_directory_result(drive, entry, gateway, *, publish=True):
         raise ValueError("engine directory strategy differs from the recorded request")
     if not direct and original.get("complete") is not True:
         raise ValueError("the selected execution copy was not completely captured")
-    file_records, gaps = _fetch_manifest_files(gateway, entry.run_id, original, cap_dir, secrets=secrets, direct=direct)
+    from ouroboros.payload_release_state import staging_dir
+
+    with private_clones() as first:  # Linux: the capture's one helper process opens the sources, ended with it
+        clone = (partial(_clone_from_source, first=first, source_root=source_root, staging=staging_dir(drive),
+                         mode=stat.S_IMODE(raw_path.stat().st_mode), secrets=secrets)
+                 if first else None)  # elsewhere no source file is statted, opened or staged for a clone
+        file_records, gaps = _fetch_manifest_files(
+            gateway, entry.run_id, original, cap_dir, secrets=secrets, direct=direct, clone=clone,
+        )
     records = [raw, *file_records]
     manifest = {
         "schema_version": 1, "capture_kind": "engine_directory", "status": "ready",
@@ -1264,8 +1334,16 @@ def integrate_directory_result(ctx, entry, decision, reason, gateway, *, acknowl
     (``apply_plan``, ``apply_attempt_key``). A copy an older host applied without such records sends no apply
     (``older_apply``). When the engine answers a reject that it holds nothing of the copy left to discard, only
     its record of the whole delivery closes it (``_nothing_held``, ``delivered_before``).
-    Each answer publishes this call's typed file effect (``_effect``)."""
+    Each answer publishes this call's typed file effect (``_effect``). A run that worked in a declared remote
+    workspace is answered as its collection projects it (``worked_in_place_block``, refused as a Git run's explicit
+    disposition refuses it): its work is on that host, so no local file is captured, cloned, applied or discarded."""
     drive = custody.custody_root(ctx)
+    if (remote := worked_in_place_block(drive, entry, gateway)) is not None:
+        from ouroboros.tools.subagent_integration_delegated import _capture_failed_refusal
+
+        return _capture_failed_refusal(entry.run_id, str(remote.get("status") or ""), str(remote.get("note") or ""),
+                                       "After fixing that cause, call again." if remote.get("retry") == "transient"
+                                       else "")
     prepared = not entry.patch_captured if prepared is None else prepared
     try:
         manifest = capture_directory_result(drive, entry, gateway)

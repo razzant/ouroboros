@@ -213,6 +213,12 @@ def test_main_saved_during_the_drain_returns_once_after_the_restart(runtime, mon
     _stop_and_boot(runtime.queue, runtime.workers)
     _, returned_calls = worker(runtime, monkeypatch)
     assert [row["id"] for row in runtime.queue.PENDING] == [queued["id"]]
+    from ouroboros.task_results import load_task_result
+
+    card = load_task_result(runtime.root, queued["id"], strict=True)  # its whole first card, before the slot takes it
+    assert (card["status"], card["host_admission"]["status"], card["description"], card["type"]) == (
+        "scheduled", "accepted", "Main after Restart", queued["type"])
+    assert returned_calls == []
     runtime.workers.assign_tasks()
     assert [row["id"] for row in returned_calls] == [queued["id"]]
     assert returned_calls[0]["image_source_ref"] == queued["image_source_ref"]
@@ -323,8 +329,680 @@ def test_late_or_unconfirmed_intake_promises_no_execution(runtime, monkeypatch, 
     result = runtime.queue.enqueue_task({"id": "late", "type": "task", "text": "late", "chat_id": 0})
     assert result.get("_admission_blocked") == ("restart_intake_closed" if fault == "closed" else "restart_admission_unconfirmed")
     worker_chat_lane.handle_chat_direct(7, "late Main")
-    assert not calls and not runtime.queue.PENDING
-    assert notices and "not accepted" in notices[-1]
+    assert not calls
+    # A refused turn says so; one whose withdrawal no publication confirmed says its saving is unknown (#2799): a saved
+    # copy may hold it, so its row stays queued under its admission's hold with its id, which the words name (Telegram
+    # shows no details), and nothing dispatches it.
+    if fault == "closed":
+        assert not runtime.queue.PENDING and notices and "not accepted" in notices[-1]
+        return
+    from supervisor import dispatch_choice, task_admission
+
+    [kept] = runtime.queue.PENDING
+    assert kept["text"] == "late Main" and kept.get(task_admission.ADMISSION_RECEIPT_HOLD)
+    assert dispatch_choice.choose(runtime.queue, 10) == []
+    assert notices[-1] == f"Could not confirm that this turn was saved for after Restart (task {kept['id']})."
+
+
+@pytest.mark.parametrize("fault", ["none", "unsaved", "save_raised", "removal_unconfirmed", "removal_raised", "taken", "custody",
+                                   "unreadable"])
+def test_durable_host_admission_answers_only_for_its_own_row(runtime, monkeypatch, fault):
+    """#2799: a durable host admission publishes its row with Q free (a neighbour reads the queue meanwhile and finds
+    the row held from dispatch), then writes its receipt. A True publication counts only while the row still queues
+    under its own hold, outside a stop's terminal custody; the answer is admitted, refused (never admitted: its card
+    read absent and a publication confirmed the withdrawal) or unknown with its id kept. An unknown receipt, or a
+    withdrawal no publication confirmed (one whose publication raised included), keeps the row queued under its hold,
+    as a saved copy would boot: no dispatch is granted on it, and no control seeds a card in place of its receipt. Only
+    a receipt it wrote is read again later, and an absent card read then leaves it held."""
+    from ouroboros.task_results import load_task_result
+    from supervisor import dispatch_choice, task_admission
+
+    q, real, seen, withdrawing = runtime.queue, runtime.queue.publish_queue_snapshot, [], []
+    failing = {"unsaved": {"agent_restart_admission"}, "removal_raised": {"agent_restart_admission"},
+               "removal_unconfirmed": {"agent_restart_admission", "agent_restart_admission_unconfirmed"}}
+
+    def neighbour():
+        with q._queue_lock:
+            seen.append([bool(row.get(task_admission.ADMISSION_RECEIPT_HOLD))
+                         for row in q.PENDING if row["id"] == "host"])
+
+    def publish(reason=""):
+        reader = threading.Thread(target=neighbour)
+        reader.start()
+        reader.join(5)
+        assert not reader.is_alive(), "the barrier ran under Q"
+        if fault == "taken" and reason == "agent_restart_admission":
+            with q._queue_lock:
+                q.PENDING.clear()  # a Stop took the row meanwhile
+        if fault == "custody" and reason == "agent_restart_admission":
+            with q._queue_lock:  # a stop's terminal custody took a copy of the row meanwhile
+                q.PENDING[:] = [runtime.workers._make_terminalization_retry_task(
+                    row, row["id"], reason="stopped", status="cancelled", trigger="stop") for row in q.PENDING]
+        if fault == "save_raised" and reason == "agent_restart_admission":
+            raise OSError("initial publication did not return")
+        if fault == "removal_raised" and reason == "agent_restart_admission_unconfirmed":
+            withdrawing.append(dict(q.WITHDRAWING))  # its withdrawal is decided outside the queue meanwhile
+            raise TypeError("the capture could not be encoded")  # before the publication's own answer
+        return False if reason in failing.get(fault, ()) else real(reason=reason)
+
+    monkeypatch.setattr(q, "publish_queue_snapshot", publish)
+    if fault == "unreadable":
+        lost, write, load = [], task_admission.write_task_result, task_admission.load_task_result
+
+        def write_lost(root, tid, *args, **kwargs):
+            if kwargs.get("host_admission"):
+                lost.append(tid)
+                raise OSError("receipt write lost")
+            return write(root, tid, *args, **kwargs)
+
+        def load_lost(root, tid, *args, **kwargs):
+            if tid in lost:
+                raise OSError("receipt unreadable")
+            return load(root, tid, *args, **kwargs)
+
+        monkeypatch.setattr(task_admission, "write_task_result", write_lost)
+        monkeypatch.setattr(task_admission, "load_task_result", load_lost)
+    answer = q.enqueue_with_admission_receipt({"id": "host", "type": "task", "chat_id": 0, "text": "host",
+                                               "root_task_id": "host"}, durable=True)
+    assert seen[0] == [True], "the neighbour read the queue during the barrier and found the row held"
+    path = q.QUEUE_SNAPSHOT_PATH
+    saved = {row["id"] for row in json.loads(path.read_text())["pending"]} if path.exists() else set()
+    queued = [row for row in q.PENDING if row["id"] == "host"]
+    stored = load_task_result(runtime.root, "host") or {}
+    assert task_admission.ADMISSION_RECEIPT_HOLD not in answer
+    assert [row["id"] for row in dispatch_choice.choose(q, 10)] == (["host"] if fault == "none" else [])
+    if fault == "none":
+        assert not answer.get("_admission_blocked") and not answer.get("_admission_uncertain"), answer
+        assert queued and "host" in saved and stored["host_admission"]["status"] == "accepted"
+        assert task_admission.ADMISSION_RECEIPT_HOLD not in queued[0], "the hold ends with the call"
+        # Its receipt is the row's whole first card: its input, kind, room and lineage (``initial_card``).
+        assert (stored["type"], stored["chat_id"], stored["description"], stored["root_task_id"]) == (
+            "task", 0, "host", "host")
+    elif fault in ("unreadable", "removal_unconfirmed", "removal_raised"):  # neither admitted nor refused: still held
+        assert answer.get("_admission_uncertain") and not answer.get("_admission_blocked"), answer
+        assert queued and not stored and queued[0][task_admission.ADMISSION_RECEIPT_HOLD]
+        assert ("host" in saved) is (fault == "unreadable")  # unconfirmed: a saved copy may hold it all the same
+        with pytest.raises(ValueError):  # no control stands in for its receipt, and none is written
+            q.ensure_control_task_result("host")
+        assert load_task_result(runtime.root, "host") is None and queued[0][task_admission.ADMISSION_RECEIPT_HOLD]
+        # Its withdrawal ended with the call; only a receipt it wrote is read again, and its absent card ends nothing.
+        assert [list(entry) for entry in withdrawing] == ([["host"]] if fault == "removal_raised" else [])
+        assert not q.WITHDRAWING and list(q.UNREAD_RECEIPTS.values()) == (["host"] if fault == "unreadable" else [])
+        assert q.release_read_receipts() == [] and not q.UNREAD_RECEIPTS
+        assert queued[0][task_admission.ADMISSION_RECEIPT_HOLD] and dispatch_choice.choose(q, 10) == []
+    elif fault == "custody":  # that custody keeps its own record, never this receipt
+        assert answer.get("_admission_blocked") == "admission_row_left_queue" and answer.get("_admission_uncertain")
+        assert queued and queued[0]["_terminalization_retry"] and "host" in saved and not stored, answer
+    else:
+        assert answer.get("_admission_blocked") and not queued and not stored, answer
+        assert bool(answer.get("_admission_never_admitted")) is (fault in ("unsaved", "save_raised")), answer
+        assert bool(answer.get("_admission_uncertain")) is (fault not in ("unsaved", "save_raised")), answer
+        assert "host" not in saved
+
+
+@pytest.mark.parametrize("record", ["seed", "unmarked", "other_admission", "ended", "seed_unsaved"])
+def test_a_durable_admission_completes_only_its_own_rows_seed(runtime, monkeypatch, record):
+    """#2799: while a durable admission publishes outside Q, a control may seed its row's record
+    (``ensure_control_task_result``); that seed carries this admission's token as pending, the exact proof of this
+    attempt, and only it gains the accepted receipt, its own fields and status kept, once the publication is confirmed.
+    Any other record under the id (one without that proof, another admission's confirmation, an ended task's), and the
+    seed of an admission whose publication was not confirmed, stays as it is and is never read as absence or as a
+    receipt: the row keeps its hold with its outcome unknown, nothing dispatches it, and no later control seeds it."""
+    from ouroboros.task_results import load_task_result, write_task_result
+    from supervisor import dispatch_choice, task_admission
+
+    q, real, seen = runtime.queue, runtime.queue.publish_queue_snapshot, {}
+
+    def publish(reason=""):
+        landed = real(reason=reason)
+        if reason == "agent_restart_admission":  # Q is free: a control or another writer reaches the id meanwhile
+            if record in ("seed", "seed_unsaved"):
+                q.ensure_control_task_result("host")
+            else:
+                write_task_result(runtime.root, "host", "completed" if record == "ended" else "scheduled", chat_id=0,
+                                  result="another writer's record", **({"host_admission": {
+                                      "token": "other", "status": "accepted"}} if record == "other_admission" else {}))
+            seen.update(load_task_result(runtime.root, "host"))
+            if record == "seed_unsaved":
+                return False  # written, perhaps, but not confirmed: the row may or may not be saved
+        return landed
+
+    monkeypatch.setattr(q, "publish_queue_snapshot", publish)
+    answer = q.enqueue_with_admission_receipt({"id": "host", "type": "task", "chat_id": 0, "text": "host",
+                                               "root_task_id": "host"}, durable=True)
+    stored, queued = load_task_result(runtime.root, "host"), [row for row in q.PENDING if row["id"] == "host"]
+    saved = {row["id"] for row in json.loads(q.QUEUE_SNAPSHOT_PATH.read_text())["pending"]}
+    assert queued and "host" in saved and task_admission.ADMISSION_RECEIPT_HOLD not in answer
+    if record == "seed":
+        assert seen["host_admission"]["status"] == "pending" and not answer.get("_admission_uncertain"), answer
+        assert stored["host_admission"] == {**seen["host_admission"], "status": "accepted"}
+        assert stored["status"] == "scheduled" and stored["result"] == "Task accepted and scheduled."
+        assert all(stored[key] == value for key, value in seen.items() if key not in {"host_admission", "updated_at"})
+        assert task_admission.ADMISSION_RECEIPT_HOLD not in queued[0], "the hold ends with the call"
+        assert [row["id"] for row in dispatch_choice.choose(q, 10)] == ["host"]
+    else:
+        assert stored == seen, "the record another writer holds, or a seed never confirmed, is never rewritten"
+        assert answer.get("_admission_uncertain") and not answer.get("_admission_blocked"), answer
+        assert queued[0][task_admission.ADMISSION_RECEIPT_HOLD] and dispatch_choice.choose(q, 10) == []
+        with pytest.raises(ValueError):  # its outcome left unknown: no control stands in for its receipt
+            q.ensure_control_task_result("host")
+        assert load_task_result(runtime.root, "host") == seen
+
+
+@pytest.mark.parametrize("required", [True, False])
+def test_an_admission_in_one_transaction_never_rewrites_a_record_under_its_id(runtime, required):
+    """#2799: without a durable barrier the append and its receipt are one Q transaction, so a record already under the
+    id is another writer's and stays as it is. A required receipt withdraws the row nobody observed as the id's
+    duplicate (never admitted), not as a receipt that failed to persist; a receipt-less admission (an assisted update,
+    which has its own durable fact) keeps its row as before."""
+    from ouroboros.task_results import load_task_result, write_task_result
+
+    q = runtime.queue
+    write_task_result(runtime.root, "host", "scheduled", chat_id=0, result="another admission's record",
+                      host_admission={"token": "other", "status": "accepted"})
+    before = load_task_result(runtime.root, "host")
+    answer = q.enqueue_with_admission_receipt({"id": "host", "type": "task", "chat_id": 0, "text": "host",
+                                               "root_task_id": "host"}, receipt_required=required)
+    queued = [row for row in q.PENDING if row["id"] == "host"]
+    assert load_task_result(runtime.root, "host") == before and not answer.get("_admission_uncertain"), answer
+    if required:
+        assert (answer["_admission_blocked"], answer.get("_admission_never_admitted"), queued) == (
+            "duplicate_task_id", True, [])
+    else:
+        assert not answer.get("_admission_blocked") and queued, answer
+
+
+@pytest.mark.parametrize("fault", ["barrier", "receipt"])
+def test_an_optional_receipt_keeps_the_former_synchronous_sequence(runtime, monkeypatch, fault):
+    """#2799: the assisted update's resolver admits under its own Q with ``receipt_required=False`` and keeps the former
+    sequence: ``enqueue_task``'s own durable barrier (a restart pending), whose failure is its old refusal, then the
+    receipt. It is never held, never uncertain and never read again: a receipt that is lost and unreadable keeps its
+    row admitted as before."""
+    from supervisor import task_admission
+
+    q, hold = runtime.queue, task_admission.ADMISSION_RECEIPT_HOLD
+
+    def lost(*args, **kwargs):
+        raise OSError("receipt lost")
+
+    if fault == "barrier":
+        runtime.restart._AGENT_RESTART["status"] = "accepted"  # a restart pending: the synchronous barrier applies
+        monkeypatch.setattr(q, "publish_queue_snapshot", lambda **kwargs: False)
+    else:
+        monkeypatch.setattr(task_admission, "write_task_result", lost)
+        monkeypatch.setattr(task_admission, "load_task_result", lost)
+    with q._queue_lock:  # the resolver's own transaction
+        answer = q.enqueue_with_admission_receipt({"id": "assisted", "type": "task", "chat_id": 0, "text": "resolve",
+                                                   "root_task_id": "assisted"}, receipt_required=False, front=True)
+    assert "_admission_uncertain" not in answer and hold not in answer and not q.UNREAD_RECEIPTS, answer
+    if fault == "barrier":
+        assert answer["_admission_blocked"] == "restart_admission_unconfirmed" and not q.PENDING
+    else:
+        [row] = q.PENDING
+        assert not answer.get("_admission_blocked") and row["id"] == "assisted" and hold not in row
+
+
+@pytest.mark.parametrize("required", [False, True])
+def test_only_an_optional_receipt_keeps_its_own_physical_card_root(runtime, required):
+    """#2799: the assisted update's resolver (its receipt optional) keeps its card's former independent root, its own
+    id, while its metadata still names the earlier budget's root; a required receipt's card takes its lineage's root
+    (``task_results.initial_card``)."""
+    from ouroboros.task_results import load_task_result
+
+    q = runtime.queue
+    task = {"id": "resolver", "type": "task", "chat_id": 0, "text": "resolve", "metadata": {"root_task_id": "earlier"}}
+    with q._queue_lock:  # the resolver's own transaction
+        answer = q.enqueue_with_admission_receipt(task, receipt_required=required, front=True)
+    assert not answer.get("_admission_blocked") and not answer.get("_admission_uncertain"), answer
+    card = load_task_result(runtime.root, "resolver")
+    assert card["host_admission"]["status"] == "accepted" and card["metadata"]["root_task_id"] == "earlier"
+    assert card["root_task_id"] == ("earlier" if required else "resolver")
+
+
+def test_restart_names_a_durable_admission_only_once_its_receipt_landed(runtime, monkeypatch):
+    """#2799: Restart's returns (the door's list and its late supplement share one rule) name queued work by what it is.
+    A durable admission's row still held for its receipt is not yet accepted, so its presence names nothing (unnamed,
+    it is held after the Restart like other undecided work); a row whose receipt landed is named as before, also from a
+    list taken while it was held. A row withdrawn unconfirmed keeps its hold on its object, so such a list never names
+    it; only the answer leaves the hold out."""
+    from ouroboros import delegate_recovery
+    from supervisor import task_admission
+    from supervisor.restart_retention import prepare_restart_returns
+
+    q, write, load = runtime.queue, task_admission.write_task_result, task_admission.load_task_result
+    real, listed, hold = q.publish_queue_snapshot, {}, task_admission.ADMISSION_RECEIPT_HOLD
+    row = {"type": "task", "chat_id": 0, "text": "work"}
+
+    def lost(root, tid, *args, **kwargs):
+        if tid in ("held", "withdrawn") and kwargs.get("host_admission"):
+            raise OSError("receipt write lost")
+        return write(root, tid, *args, **kwargs)
+
+    def unreadable(root, tid, *args, **kwargs):
+        if tid == "held":
+            raise OSError("receipt unreadable")
+        return load(root, tid, *args, **kwargs)
+
+    def publish(reason=""):  # a door's list taken while an admission publishes outside Q: the live rows, then held
+        if reason == "agent_restart_admission":
+            listed.update((task["id"], (task, bool(task.get(hold)))) for task in q.PENDING if task["id"] not in listed)
+        return real(reason=reason)
+
+    monkeypatch.setattr(task_admission, "write_task_result", lost)
+    monkeypatch.setattr(task_admission, "load_task_result", unreadable)
+    monkeypatch.setattr(q, "publish_queue_snapshot", publish)
+    assert not q.enqueue_with_admission_receipt({**row, "id": "landed", "root_task_id": "landed"}, durable=True).get(
+        "_admission_blocked")
+    assert q.enqueue_with_admission_receipt({**row, "id": "held", "root_task_id": "held"}, durable=True).get(
+        "_admission_uncertain")
+    withdrawn = q.enqueue_with_admission_receipt({**row, "id": "withdrawn", "root_task_id": "withdrawn"}, durable=True)
+    assert withdrawn["_admission_blocked"] == "scheduled_result_persist_failed" and hold not in withdrawn, withdrawn
+    assert {tid: held for tid, (_task, held) in listed.items()} == {"landed": True, "held": True, "withdrawn": True}
+    assert [bool(task.get(hold)) for task in q.PENDING] == [False, True] and listed["withdrawn"][0][hold]
+    prepare_restart_returns(runtime.root, {}, [task for task, _held in listed.values()], transaction_id="tx-held")
+    assert delegate_recovery._read_restart_transaction(runtime.root, "tx-held")["queue_ids"] == ["landed"]
+
+
+@pytest.mark.parametrize("later", ["accepted", "unreadable", "busy", "absent", "seed", "other",
+                                   "managed_update", "owner_restart", "planned_restart"])
+def test_an_unread_receipt_ends_its_hold_only_when_its_own_accepted_receipt_reads(runtime, monkeypatch, later):
+    """#2799: an ordinary host admission whose receipt write landed while its answer and readback failed is unknown, its
+    row held (no worker takes it, no restart names it). The tick reads that exact receipt again off Q, never waiting on
+    a busy store: only this admission's own accepted receipt on its scheduled card ends the hold, on the queued row
+    itself, which is then dispatched as admitted with nothing written. A failed read (unreadable, busy) is kept for a
+    later tick; an absent card, a control's pending seed or another record leaves the row held, never read again. A
+    returning stop's list taken while it was held keeps it held and its receipt unread while that list stands (the
+    managed update's names no door, behind its closed writer gate), so the list names nothing; a stop that gives up
+    (each door's own reopening) leaves this generation to read that receipt again, and the row runs as admitted. A
+    rebind of the same queue in this process (``init_queue_refs``) ends none of it: the list, the hold, the receipt."""
+    from ouroboros import delegate_recovery, store, task_results
+    from ouroboros.task_results import write_task_result
+    from supervisor import dispatch_choice, task_admission
+    from supervisor.restart_retention import prepare_restart_returns
+
+    q, hold, write = runtime.queue, task_admission.ADMISSION_RECEIPT_HOLD, task_admission.write_task_result
+
+    def landed_unanswered(root, tid, *args, **kwargs):
+        if later != "absent":
+            write(root, tid, *args, **kwargs)
+        raise OSError("the receipt write's answer was lost")
+
+    def unreadable(*args, **kwargs):
+        raise OSError("receipt unreadable")
+
+    with monkeypatch.context() as admission:
+        admission.setattr(task_admission, "write_task_result", landed_unanswered)
+        admission.setattr(task_admission, "load_task_result", unreadable)
+        answer = q.enqueue_with_admission_receipt({"id": "host", "type": "task", "chat_id": 0, "text": "host",
+                                                   "root_task_id": "host"})
+    [row] = q.PENDING
+    token = row[hold]
+    assert answer.get("_admission_uncertain") and not answer.get("_admission_blocked") and hold not in answer
+    assert q.UNREAD_RECEIPTS == {token: "host"} and dispatch_choice.choose(q, 10) == []
+    if later in ("seed", "other"):
+        write_task_result(runtime.root, "host", "scheduled", chat_id=0, host_admission={
+            "token": token if later == "seed" else "another-admission", "status": "pending" if later == "seed" else
+            "accepted"})
+    door = later if later in ("managed_update", "owner_restart", "planned_restart") else ""
+    if door == "managed_update":  # its writer gate closes before its door-less list (``control._stop_repo_writers``)
+        runtime.workers.close_repo_writer_admission("managed_update:update")
+    listed = q.name_queue_returns(q.PENDING, "" if door == "managed_update" else door) if door else []
+    q.init_queue_refs(q.PENDING, q.RUNNING, q.QUEUE_SEQ_COUNTER_REF)  # a rebind in this process: all of it stands
+    card, budgets = task_results.load_task_result(runtime.root, "host"), []
+
+    def failing(*args, **kwargs):
+        budgets.append(store.bounded_wait(store.STORE_WAIT_SEC))
+        raise store.StoreBusy("contended", reason="contention") if later == "busy" else store.StoreError("unreadable")
+
+    with monkeypatch.context() as reading:
+        if later in ("unreadable", "busy"):
+            reading.setattr(task_results, "load_task_result", failing)
+        elif door:  # while the list stands nothing is read at all
+            reading.setattr(task_results, "load_task_result", lambda *a, **k: pytest.fail("read under a standing list"))
+        released = q.release_read_receipts()
+    assert q.PENDING == [row] and q.PENDING[0] is row
+    assert task_results.load_task_result(runtime.root, "host") == card, "a read decides; nothing is written"
+    if later == "accepted":
+        assert (card["status"], card["host_admission"]["token"], card["host_admission"]["status"]) == (
+            "scheduled", token, "accepted")
+        assert released == ["host"] and hold not in row and not q.UNREAD_RECEIPTS
+        assert [task["id"] for task in dispatch_choice.choose(q, 10)] == ["host"]
+        return
+    assert released == [] and row[hold] == token and dispatch_choice.choose(q, 10) == []
+    if later in ("unreadable", "busy"):
+        assert budgets == [0.0] and q.UNREAD_RECEIPTS == {token: "host"}, "kept for a later tick, never waited on"
+        return
+    if door:  # its own receipt reads accepted, yet while the list stands its row stays held and that receipt unread
+        assert (card["host_admission"]["token"], card["host_admission"]["status"]) == (token, "accepted")
+        assert listed == [row] and listed[0] is row and q.UNREAD_RECEIPTS == {token: "host"}
+        assert q.RETURNS_NAMED == ({} if door == "managed_update" else {"door": door})
+        prepare_restart_returns(runtime.root, {}, listed, transaction_id="tx-unread")
+        assert delegate_recovery._read_restart_transaction(runtime.root, "tx-unread")["queue_ids"] == []
+        if door == "managed_update":  # the update gives up and work goes on (``workers.open_repo_writer_admission``)
+            runtime.workers.open_repo_writer_admission()
+        else:  # that door's stop raised before its exit (``server_restart``)
+            q.reopen_queue_returns(door)
+        assert q.release_read_receipts() == ["host"] and hold not in row and not q.UNREAD_RECEIPTS
+        assert task_results.load_task_result(runtime.root, "host") == card, "a read decides; nothing is written"
+        assert [task["id"] for task in dispatch_choice.choose(q, 10)] == ["host"]
+        return
+    assert not q.UNREAD_RECEIPTS and q.release_read_receipts() == []  # decided once, not read again
+
+
+@pytest.mark.parametrize("withdrawn, ending", [(False, "stop"), (True, "stop"), (False, "returns"), (False, "")])
+def test_a_durable_admission_after_the_shutdown_export_keeps_its_rollback_form(runtime, monkeypatch, withdrawn, ending):
+    """#2799: a durable admission publishes outside Q, so an export can be taken while it waits and its save or
+    withdrawal lands after it: the shutdown's (its stop flag set first) or a restart's ``pre_restart_exit`` (taken
+    before either flag, once the restart named its returns, which refuses an admission its list missed). Like a restored
+    probe's late publication it keeps that export's embedded, rollback-readable form, so the last snapshot stays one
+    an older body reads, as does the mark of a row a host admission kept (by its own reason: no caller rechecks); an
+    ordinary edit keeps today's, as do both beside an export no ending process took."""
+    from ouroboros import runtime_limits, server_process
+    from ouroboros.queue_observation import SHARED_KEY
+    from supervisor import task_admission
+    from supervisor.work_stop_migration import FORMAT_KEY, FORMAT_VERSION
+
+    q, real, forms, stop = runtime.queue, runtime.queue.publish_queue_snapshot, [], threading.Event()
+    monkeypatch.setattr(runtime_limits, "STOP_ADMISSION_DRAIN_SEC", 0.0)
+    refused = withdrawn or ending == "returns"
+    monkeypatch.setattr(server_process, "_supervisor_stop", stop)
+    monkeypatch.setattr(server_process, "_restart_requested", threading.Event())
+
+    def publish(reason=""):
+        if reason == "agent_restart_admission":  # while this admission is outside Q...
+            if ending == "stop":
+                stop.set()  # ...the teardown begins, and the kill of every door exports first
+            elif ending == "returns":  # ...a restart takes its list without it (its wait ended): it is refused
+                door = threading.Thread(target=q.name_queue_returns, args=(q.PENDING, "planned_restart"))
+                door.start()
+                door.join(5)
+            assert real(reason="pre_restart_exit" if ending == "returns" else "server_shutdown")
+        landed = real(reason=reason)
+        forms.append((reason, json.loads(q.QUEUE_SNAPSHOT_PATH.read_text())[FORMAT_KEY]))
+        return landed
+
+    def lost(root, tid, *args, **kwargs):
+        if kwargs.get("host_admission"):
+            raise OSError("receipt write lost")
+        return write(root, tid, *args, **kwargs)
+
+    monkeypatch.setattr(q, "publish_queue_snapshot", publish)
+    write = task_admission.write_task_result
+    if withdrawn:  # its receipt never lands: the row is withdrawn, then that withdrawal is published
+        monkeypatch.setattr(task_admission, "write_task_result", lost)
+    answer = q.enqueue_with_admission_receipt({"id": "host", "type": "task", "chat_id": 0, "text": "host",
+                                               "root_task_id": "host"}, durable=True)
+    form = 1 if ending else FORMAT_VERSION
+    assert forms == [("agent_restart_admission", form)] + [("agent_restart_admission_unconfirmed", form)] * refused
+    saved = json.loads(q.QUEUE_SNAPSHOT_PATH.read_text())
+    assert saved[FORMAT_KEY] == form and (SHARED_KEY not in saved or not ending)
+    assert ("host" in {row["id"] for row in saved["pending"]}) is (not refused)
+    assert bool(answer.get("_admission_never_admitted")) is refused and not answer.get("_admission_uncertain"), answer
+    assert answer.get("_admission_blocked", "") == ("restart_intake_closed" if ending == "returns" and refused
+                                                    else "scheduled_result_persist_failed" if refused else "")
+    for reason in ("ordinary_edit", "update_description_requested", "ordinary_edit", "deep_self_review_enqueued",
+                   "ordinary_edit", "evolution_task_enqueued"):
+        assert real(reason=reason)  # once an ending exported, each follows a write in the other form
+        late = reason != "ordinary_edit"
+        assert json.loads(q.QUEUE_SNAPSHOT_PATH.read_text())[FORMAT_KEY] == (form if late else FORMAT_VERSION), reason
+
+def _returning_door(runtime, monkeypatch, door):
+    """One returning stop's own code up to its restart transaction, never a process teardown or exit: the owner's
+    Restart (``_prepare_owner_restart_returns``), the planned restart (``_finish_supervisor_restart``, its final export
+    included) or the managed update (``_stop_repo_writers`` up to its returns). Returns (run, transaction id)."""
+    from ouroboros.gateway import control
+    from supervisor import git_ops, restart_retention
+    from tests.test_configured_session_restore import InputReached
+
+    server, host = runtime.server, runtime.host
+    if door == "owner_restart":
+        monkeypatch.setattr(runtime.restart, "DATA_DIR", runtime.root)
+        monkeypatch.setitem(runtime.restart._LAST_RETURN_TX, "id", "tx-owner")
+        return lambda: runtime.restart._prepare_owner_restart_returns(host), lambda: "tx-owner"
+    if door == "planned_restart":
+        monkeypatch.setattr(server, "_begin_task_teardown", lambda **k: ("cancelled", "restart"))
+        monkeypatch.setattr(server, "_managed_update_pending_kwargs", lambda: {})
+        monkeypatch.setattr(server, "_planned_delegate_restart_transaction_id", "")
+        host.kill_workers, host.update_state = (lambda **k: None), (lambda change: change({}))
+        return (lambda: runtime.restart._finish_supervisor_restart(server, host),
+                lambda: server._planned_delegate_restart_transaction_id)
+    named, prepare = [], restart_retention.prepare_restart_returns
+
+    def returns_then_stop(*args, **kwargs):  # its transaction written, the update stops before any teardown
+        named.append(kwargs["transaction_id"])
+        prepare(*args, **kwargs)
+        raise InputReached
+    monkeypatch.setattr(git_ops, "DRIVE_ROOT", runtime.root)
+    for name, value in (("close_repo_writer_admission", lambda *_a: None), ("open_repo_writer_admission", lambda: None),
+                        ("drain_repo_writers", lambda: []),
+                        ("kill_workers_for_update", lambda **_k: pytest.fail("no process teardown"))):
+        monkeypatch.setattr(runtime.workers, name, value)
+    monkeypatch.setattr(control.update_progress, "advance", lambda *_a: None)
+    monkeypatch.setattr(restart_retention, "capture_update_returns", lambda *_a, **_k: {"rows": {}})
+    monkeypatch.setattr(restart_retention, "prepare_restart_returns", returns_then_stop)
+
+    def run():
+        with pytest.raises(InputReached):
+            control._stop_repo_writers("update")
+    return run, lambda: named[0]
+
+
+def _next_start(runtime, monkeypatch, transaction_id="", before_slot=None):
+    """The process ends and the next one starts from the real saved snapshot (no worker process): a fresh restart
+    transaction once its exit is acknowledged. ``before_slot`` reads the restored state before any slot exists.
+    Returns the rows a free fixture slot then receives."""
+    from tests._worker_recovery_helpers import _pool_events
+    from tests.test_restart_saved_work import _ack, _stop_and_boot
+
+    if transaction_id:
+        _ack(runtime.root, transaction_id)
+    monkeypatch.setattr(runtime.workers, "WORKERS", {})
+    _pool_events(runtime.workers, monkeypatch)
+    runtime.queue.RETURNS_NAMED.clear()
+    _stop_and_boot(runtime.queue, runtime.workers)
+    if before_slot is not None:
+        before_slot()
+    _, delivered = worker(runtime, monkeypatch)
+    runtime.workers.assign_tasks()
+    return delivered
+
+
+def test_the_owner_restart_names_its_own_queue_from_a_startup_context(runtime, monkeypatch):
+    """#2799: the owner's Restart pressed while the server starts reaches its returns with a context that carries no
+    queue (``server._startup_owner_command``): its list is this queue's own rows, read under Q, never a raise that
+    leaves the next boot holding them."""
+    from ouroboros import delegate_recovery
+
+    runtime.workers.RUNNING.pop("requester")
+    enqueue(runtime, "queued")
+    monkeypatch.setattr(runtime.restart, "DATA_DIR", runtime.root)
+    monkeypatch.setitem(runtime.restart._LAST_RETURN_TX, "id", "tx-startup")
+    startup = SimpleNamespace(RUNNING=runtime.workers.RUNNING)  # no PENDING of its own
+    runtime.restart._prepare_owner_restart_returns(startup)
+    assert runtime.queue.RETURNS_NAMED == {"door": "owner_restart"}
+    assert delegate_recovery._read_restart_transaction(runtime.root, "tx-startup")["queue_ids"] == ["queued"]
+
+
+@pytest.mark.parametrize("door", ["owner_restart", "planned_restart", "managed_update"])
+def test_a_restart_list_waits_for_a_durable_admission_already_writing(runtime, monkeypatch, door):
+    """#2799: a returning stop takes its list while a durable admission (a greeting, a turn saved for the restart)
+    still publishes its row outside Q. The list waits for that outcome outside Q, so the receipt lands first and the
+    restart names the row: it returns once under its own id, with its words and its card. Meanwhile another card and
+    the queue stay readable. A pre-existing pause stays paused. Only the owner's and the planned Restart close
+    automatic admission (``RETURNS_NAMED``); the managed update names none."""
+    from ouroboros import delegate_recovery, owned_shutdown, runtime_limits
+    from ouroboros.task_results import load_task_result, write_task_result
+
+    q, root = runtime.queue, runtime.root
+    runtime.workers.RUNNING.pop("requester")
+    monkeypatch.setattr(runtime_limits, "STOP_ADMISSION_DRAIN_SEC", 30.0)  # only the outcome ends this wait
+    monkeypatch.setattr(owned_shutdown, "stop_deadline", lambda: None)
+    write_task_result(root, "neighbour", "completed", result="its own card")
+    paused = enqueue(runtime, "paused")
+    with q._queue_lock:
+        paused["_owner_hold"] = {"reason": "owner"}
+    entered, release, settling = threading.Event(), threading.Event(), threading.Event()
+    real_publish, real_settle = q.publish_queue_snapshot, q.settle_durable_admissions
+
+    def publish(reason=""):
+        if reason == "agent_restart_admission" and not entered.is_set():
+            entered.set()  # the admission's own save, outside Q, held here
+            assert release.wait(30)
+        return real_publish(reason=reason)
+
+    def settle(**kwargs):
+        settling.set()
+        return real_settle(**kwargs)
+
+    monkeypatch.setattr(q, "publish_queue_snapshot", publish)
+    monkeypatch.setattr(q, "settle_durable_admissions", settle)
+    run_door, transaction_id = _returning_door(runtime, monkeypatch, door)
+    answers = []
+    admission = threading.Thread(target=lambda: answers.append(q.enqueue_with_admission_receipt(
+        {"id": "saved", "type": "task", "chat_id": 0, "text": "Main after Restart", "root_task_id": "saved"},
+        durable=True)))
+    admission.start()
+    assert entered.wait(30)
+    stop = threading.Thread(target=run_door)
+    stop.start()
+    assert settling.wait(30)
+    assert load_task_result(root, "neighbour", strict=True)["result"] == "its own card"  # before the release
+    with q._queue_lock:
+        assert {row["id"] for row in q.PENDING} == {"paused", "saved"}
+    assert stop.is_alive() and admission.is_alive()
+    release.set()
+    admission.join(30)
+    stop.join(30)
+    assert not admission.is_alive() and not stop.is_alive()
+    assert not answers[0].get("_admission_blocked") and not answers[0].get("_admission_uncertain"), answers
+    transaction = delegate_recovery._read_restart_transaction(root, transaction_id())
+    assert transaction["queue_ids"] == ["saved"], "named only once its receipt landed, so the list waited"
+    assert q.RETURNS_NAMED == ({} if door == "managed_update" else {"door": door})
+    assert q.DURABLE_ADMISSIONS == {}
+    monkeypatch.setattr(q, "publish_queue_snapshot", real_publish)
+    checked = []
+
+    def card_before_the_slot():  # restored from the real snapshot: its row and its whole first card, before any slot
+        card = load_task_result(root, "saved", strict=True)
+        assert (card["status"], card["host_admission"]["status"], card["type"], card["chat_id"]) == (
+            "scheduled", "accepted", "task", 0)
+        assert (card["description"], card["root_task_id"], card.get("started_at")) == (
+            "Main after Restart", "saved", None)
+        with q._queue_lock:
+            restored = [row for row in q.PENDING if row["id"] == "saved"]
+        assert [row["text"] for row in restored] == ["Main after Restart"]
+        checked.append("saved")
+
+    delivered = _next_start(runtime, monkeypatch, transaction_id(), before_slot=card_before_the_slot)
+    assert checked == ["saved"] and [row["id"] for row in delivered] == ["saved"]
+    assert delivered[0]["text"] == "Main after Restart"
+    card = load_task_result(root, "saved", strict=True)
+    assert card["status"] == "scheduled" and card["host_admission"]["status"] == "accepted"
+    kept = next(row for row in q.PENDING if row["id"] == "paused")
+    assert kept["_owner_hold"] == {"reason": "owner"}
+
+
+def test_a_restart_list_waits_once_for_the_writes_already_started_within_its_grace(runtime, monkeypatch):
+    """#2799: a returning stop's wait sees the finite set of durable writes already started when it begins (one that
+    starts meanwhile is not waited for, and the list leaves it out), never outlasts the grace a stop door began, and
+    the same stop's later list gets only what remains of that one wait. Under Q or once a Panic owns termination it
+    does not wait at all."""
+    from ouroboros import owned_shutdown, runtime_limits, server_control
+
+    q, grace, panic = runtime.queue, [None], [False]
+    monkeypatch.setattr(q, "DURABLE_ADMISSIONS", {})  # this test's own writes and deadline, never left to the next
+    monkeypatch.setattr(q, "_SETTLE_UNTIL", [0.0])
+    monkeypatch.setattr(runtime_limits, "STOP_ADMISSION_DRAIN_SEC", 30.0)
+    monkeypatch.setattr(owned_shutdown, "stop_deadline", lambda: grace[0])
+    monkeypatch.setattr(server_control, "panic_termination_requested", lambda: panic[0])
+
+    class Writes(threading.Condition):
+        def wait(self, timeout=None):  # while the wait runs, the early write settles and a new one starts
+            if q.DURABLE_ADMISSIONS.pop("early", None):
+                q.DURABLE_ADMISSIONS["later"] = "writing"
+            return super().wait(timeout)
+
+    monkeypatch.setattr(q, "_DURABLE_SETTLED", Writes())
+    q.DURABLE_ADMISSIONS["early"] = "writing"
+    started = time.monotonic()
+    assert q.settle_durable_admissions() is True and time.monotonic() - started < 5
+    with q._queue_lock:
+        assert q.close_durable_admissions() == ["later"] and q.DURABLE_ADMISSIONS == {"later": "missed"}
+    q.DURABLE_ADMISSIONS["stuck"] = "writing"
+    for limits, late in (({"grace": 0.2}, False), ({}, True), ({"panic": True}, False), ({"under_q": True}, False)):
+        grace[0] = time.monotonic() + limits["grace"] if "grace" in limits else None
+        panic[0] = limits.get("panic", False)
+        started = time.monotonic()
+        with q._queue_lock if limits.get("under_q") else contextlib.nullcontext():
+            assert q.settle_durable_admissions(late=late) is False
+        assert time.monotonic() - started < 5, (limits, late)  # never the 30 s a fresh wait would allow
+
+
+@pytest.mark.parametrize("case, door", [("refused", "owner_restart"), ("kept", "owner_restart"), ("kept", "planned_restart"),
+                                        ("kept", "managed_update"), ("required_unread", "owner_restart")])
+def test_an_admission_a_restart_list_left_out_is_refused_or_kept_with_its_id(runtime, monkeypatch, case, door):
+    """#2799: a durable admission still writing when a returning stop takes its list misses it (the wait ended), so
+    no receipt of it lands. With no record under its id it is withdrawn and refused once that withdrawal is saved; an
+    unreadable record keeps its row held under its id. So does a required receipt read back unknown, durable or not.
+    A kept row is never dispatched, no restart names it, and it stays held across later ordinary starts from the real
+    snapshot."""
+    from ouroboros import delegate_recovery, runtime_limits
+    from ouroboros.task_results import load_task_result
+    from supervisor import dispatch_choice, task_admission
+    from supervisor.events_budget import budget_hold_fact
+
+    q, root = runtime.queue, runtime.root
+    runtime.workers.RUNNING.pop("requester")
+    monkeypatch.setattr(runtime_limits, "STOP_ADMISSION_DRAIN_SEC", 0.0)
+    write, load, broken = task_admission.write_task_result, task_admission.load_task_result, [case != "refused"]
+
+    def unreadable(drive_root, tid, *args, **kwargs):
+        if tid == "saved" and broken[0]:
+            raise OSError("record unreadable")
+        return load(drive_root, tid, *args, **kwargs)
+
+    def lost(drive_root, tid, *args, **kwargs):
+        if tid == "saved" and broken[0] and kwargs.get("host_admission"):
+            raise OSError("receipt write lost")
+        return write(drive_root, tid, *args, **kwargs)
+
+    monkeypatch.setattr(task_admission, "load_task_result", unreadable)
+    monkeypatch.setattr(task_admission, "write_task_result", lost)
+    run_door, transaction_id = _returning_door(runtime, monkeypatch, door)
+    task = {"id": "saved", "type": "task", "chat_id": 0, "text": "Main after Restart", "root_task_id": "saved"}
+    if case == "required_unread":
+        answer = q.enqueue_with_admission_receipt(task)
+        run_door()
+    else:
+        real_publish = q.publish_queue_snapshot
+
+        def publish(reason=""):
+            if reason == "agent_restart_admission":
+                run_door()  # the stop takes its list while this admission writes outside Q
+            return real_publish(reason=reason)
+
+        monkeypatch.setattr(q, "publish_queue_snapshot", publish)
+        answer = q.enqueue_with_admission_receipt(task, durable=True)
+        monkeypatch.setattr(q, "publish_queue_snapshot", real_publish)
+    assert q.DURABLE_ADMISSIONS == {}
+    assert delegate_recovery._read_restart_transaction(root, transaction_id())["queue_ids"] == []
+    if case == "refused":  # its withdrawal is what the saved queue now says
+        saved = json.loads(q.QUEUE_SNAPSHOT_PATH.read_text(encoding="utf-8"))
+        assert answer["_admission_blocked"] == "restart_intake_closed" and answer["_admission_never_admitted"]
+        assert not answer.get("_admission_uncertain") and q.PENDING == []
+        assert "saved" not in {row["id"] for row in saved["pending"]}
+        assert load_task_result(root, "saved") is None
+        return
+    assert answer["_admission_uncertain"] and not answer.get("_admission_never_admitted"), answer
+    assert task_admission.ADMISSION_RECEIPT_HOLD not in answer and answer["id"] == "saved"
+    assert [row["id"] for row in q.PENDING] == ["saved"] and dispatch_choice.choose(q, 10) == []
+    broken[0] = False  # the next starts read the store as it is
+    for transaction in (transaction_id(), ""):  # the restart, then a later ordinary start
+        assert _next_start(runtime, monkeypatch, transaction) == []
+        assert [row["id"] for row in q.PENDING] == ["saved"] and q.PENDING[0]["text"] == "Main after Restart"
+        assert budget_hold_fact(q.PENDING[0]) is not None, "a saved hold, read back from the snapshot"
+        # Still unknown, never accepted: no door's restore manufactures a card for it (the owner's Restart included).
+        assert load_task_result(root, "saved") is None
 
 
 @pytest.mark.parametrize("boundary", ["before_marks", "after_marks"])
@@ -796,6 +1474,7 @@ def test_unknown_restart_effects_keep_independent_work_held(runtime, monkeypatch
 def test_restart_receipt_status_reaches_registry_and_durable_trace(runtime, monkeypatch, receipt_status):
     from ouroboros import loop_tool_execution
     from ouroboros.observability import read_call_payload
+    from ouroboros.task_finalization import _prior_tool_allows_quota_continue
     from ouroboros.tools import control_events
     from ouroboros.tools.registry import ToolRegistry
     from ouroboros.tools.tool_result import LegacyTextResultAdapter
@@ -842,6 +1521,16 @@ def test_restart_receipt_status_reaches_registry_and_durable_trace(runtime, monk
         result = row["tool_result"]
         assert result.status == expected_status
         assert row["is_error"] is not ok
+        trace = {"tool": row["fn_name"], **row["result_meta"]}
+        assert _prior_tool_allows_quota_continue(trace) is (receipt_status != "unconfirmed")
+        if receipt_status == "unconfirmed":
+            assert result.meta["operation_outcome"] == "unknown"
+            without_stamp = dict(result.meta)
+            without_stamp.pop("operation_outcome")
+            # The old producer already recorded the unknown ACK. An absent or
+            # contradictory generic outcome does not turn it into a refusal.
+            for meta in (without_stamp, {**without_stamp, "operation_outcome": "completed_no_effect"}):
+                assert not _prior_tool_allows_quota_continue({**trace, "tool_result_meta": meta})
         if ok:
             assert result.text == ("Restart requested. Reason (the caller's own words): \"finish first\"."
                                    if row is rows[0] else "Restart requested. The previously acknowledged request is unchanged.")
@@ -858,6 +1547,8 @@ def test_restart_receipt_status_reaches_registry_and_durable_trace(runtime, monk
     assert len(settled) == 2 and all(row["is_error"] is not ok for row in settled)
     if not ok:
         assert all(row["tool_result_meta"]["request_id"] == request_id for row in settled)
+    if receipt_status == "unconfirmed":
+        assert all(row["tool_result_meta"]["operation_outcome"] == "unknown" for row in settled)
 
 
 def evolution_completion(runtime, monkeypatch):

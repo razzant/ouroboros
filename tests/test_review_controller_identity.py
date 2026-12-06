@@ -40,7 +40,7 @@ def live(monkeypatch):
     from ouroboros import platform_layer, process_containment, process_identity
 
     seen = {"birth": _HERE, "kernel": _KERNEL}
-    monkeypatch.setattr(platform_layer, "pid_is_alive", lambda pid: pid == _PID)
+    monkeypatch.setattr(platform_layer, "pid_provably_gone", lambda pid: pid != _PID)
     monkeypatch.setattr(process_containment, "pid_is_zombie", lambda _pid: False)
     monkeypatch.setattr(platform_layer, "process_start_time", lambda _pid: seen["birth"])
     monkeypatch.setattr(process_identity, "process_kernel_birth", lambda _pid: seen["kernel"])
@@ -147,7 +147,7 @@ def processes(monkeypatch):
     seen = {_PID: (_HERE, _KERNEL), _OTHER: (_LINUX_OTHER, _LINUX_OTHER)}
     own = {"pid": os.getpid(), "birth": _HERE, "kernel_birth": ""}  # this process, never a row below
     monkeypatch.setattr(review_operation, "_SELF", {os.getpid(): own})
-    monkeypatch.setattr(platform_layer, "pid_is_alive", lambda pid: pid in seen)
+    monkeypatch.setattr(platform_layer, "pid_provably_gone", lambda pid: pid not in seen)
     monkeypatch.setattr(process_containment, "pid_is_zombie", lambda _pid: False)
     monkeypatch.setattr(platform_layer, "process_start_time", lambda pid: seen[pid][0])
     monkeypatch.setattr(process_identity, "process_kernel_birth", lambda pid: seen[pid][1])

@@ -4658,6 +4658,7 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
     text-underline-offset: 2px;
 }
 .md-link:focus-visible { outline: 2px solid var(--focus-accent-border); outline-offset: 2px; }
+.md-row-link { cursor: pointer; }
 
 /* Prevent wide tables from breaking bubble layout. */
 .md-table-wrap {
@@ -6326,7 +6327,7 @@ body.keyboard-open .model-sheet[data-sheet="bottom"] {
     font-size: var(--type-meta);
     line-height: var(--line-meta);
 }
-.model-tier-sizer { display: grid; visibility: hidden; pointer-events: none; }
+.model-tier-sizer { display: contents; visibility: hidden; pointer-events: none; }
 /* A fact line in the shared confirm dialog's content: what an Ultrafast is asked for (processing_choice.js). */
 .chat-model-sheet-fact { margin: 0 0 2px; color: var(--text-secondary); font-size: var(--type-meta); line-height: var(--line-meta); }
 
@@ -6948,9 +6949,27 @@ html[data-layout="stack"] .logs-card { padding: 0; background: none; box-shadow:
 [data-cost-class="uncached_input"] { background: var(--text-meta); }
 [data-cost-class="unclassified"], [data-cost-class="unsplit"] { background: var(--text-meta); opacity: 0.4; }  /* outside the four classes */
 .costs-period-writes td:first-child { overflow-wrap: anywhere; }
+.costs-period-upstreams { margin-top: var(--space-1); }
+.costs-period-upstream-table td:first-child { overflow-wrap: anywhere; }
+.costs-route-prefs { display: flex; flex-direction: column; gap: var(--space-3); min-width: 0; }
+.costs-route-prefs[hidden] { display: none; }
+.costs-route-prefs-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-2); }
+.costs-pref-list { display: grid; gap: var(--space-2); margin: 0; padding: 0; list-style: none; }
+.costs-pref-row { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: var(--space-2) var(--space-3); padding: var(--space-2) 0; border-bottom: 1px solid rgba(var(--neutral-rgb), 0.06); min-width: 0; }
+.costs-pref-row:last-child { border-bottom: 0; }
+.costs-pref-body { display: grid; gap: var(--space-1); flex: 1 1 14rem; min-width: 0; }
+.costs-pref-route { color: var(--text-primary); font-weight: 600; overflow-wrap: anywhere; }
+.costs-pref-summary { color: var(--text-secondary); font-size: var(--type-meta); line-height: var(--line-meta); overflow-wrap: anywhere; }
+.costs-pref-meta { color: var(--text-meta); font-size: var(--type-meta); line-height: var(--line-meta); overflow-wrap: anywhere; }
+.costs-pref-error { margin: 0; font-size: var(--type-meta); overflow-wrap: anywhere; }
+.costs-pref-error[hidden] { display: none; }
+.costs-pref-clear { flex: none; align-self: center; }
 /* The period choice wraps on a narrow card: under a finger it takes the touch minimum as its height. */
 @media (pointer: coarse) {
     .costs-period-choice { --control-h: var(--touch-target-min); }
+    .costs-period-upstreams > summary,
+    .costs-pref-clear,
+    .costs-pref-settings { min-height: var(--touch-target-min); }
 }
 /* Costs › the widgets their authors place here (costs_widgets.js): one card per widget in the Widgets board's own
    anatomy, its head (title; status and Start/Stop; the door to its board card) over its frame, which lies on the card
@@ -7054,6 +7073,18 @@ html[data-layout="stack"] .logs-card { padding: 0; background: none; box-shadow:
     .cost-table.costs-period-writes :is(th, td) { border-bottom: 0; white-space: normal; }
     .costs-period-writes tr > :first-child { grid-column: 1 / -1; }
     .costs-period-writes tr > :nth-child(2) { text-align: left; }
+    .costs-period-writes.costs-period-uncached tr { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+    .costs-period-upstream-table, .costs-period-upstream-table :is(thead, tbody, th, td) { display: block; }
+    .costs-period-upstream-table tr {
+        display: grid;
+        grid-template-columns: repeat(4, minmax(0, 1fr));
+        column-gap: var(--space-2);
+        border-bottom: 1px solid rgba(var(--neutral-rgb), 0.04);
+    }
+    .costs-period-upstream-table thead tr { border-bottom-color: var(--divider); }
+    .cost-table.costs-period-upstream-table :is(th, td) { border-bottom: 0; white-space: normal; }
+    .costs-period-upstream-table tr > :first-child { grid-column: 1 / -1; }
+    .costs-period-upstream-table tr > :nth-child(2) { text-align: left; }
 }
 
 /* Dashboard Storage (the owner-started count and the free-space tray): shared card, type, spacing
@@ -8113,6 +8144,8 @@ button.skills-mark { cursor: pointer; min-height: 0; }
 .skills-detail-label { min-width: 72px; color: var(--text-meta); font-size: var(--type-meta); font-weight: 500; }
 .skills-detail-value { min-width: 0; flex: 1 1 240px; overflow-wrap: anywhere; color: var(--text-primary); }
 .skills-detail-row[data-contribution-row] .skills-detail-value { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-1) var(--space-2); }
+.skills-detail-row[data-skill-standing-row] .skills-detail-value { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
+.skills-detail-row[data-skill-standing-row] .skills-detail-note { color: var(--text-meta); font-size: var(--type-meta); line-height: var(--line-meta); }
 .skills-detail-row code { padding: 1px 6px; border-radius: var(--radius-inner); background: rgba(var(--neutral-rgb), 0.05); font-size: var(--type-meta); }
 .skills-review-block { display: grid; gap: var(--space-1); color: var(--text-meta); font-size: var(--type-meta); line-height: var(--line-meta); }
 .skills-review-block:empty { display: none; }
@@ -11638,12 +11671,6 @@ html[data-layout="stack"] .project-panel {
 .document-reader-markdown p { margin-block: var(--space-3); }
 /* Headings take the chat reading ladder (with the rich-answer rules above). */
 .document-reader-markdown > :first-child { margin-block-start: 0; }
-
-/* A relative or refused link has no destination here: it reads as its words. */
-.document-reader-markdown a.md-link:not([href]) {
-    color: inherit;
-    text-decoration: none;
-}
 
 .document-reader-source {
     margin-block: 0;

@@ -24,6 +24,20 @@ from ouroboros.tools.registry import ToolContext, ToolRegistry
 RUN_AT = "2030-01-01T09:00:00+00:00"
 
 
+def _own_time_on(monkeypatch):
+    """The switch the scheduler's own-time gate reads: a promise a place made is the mind's own work.
+
+    These presence drives carry no state of their own (the fixtures only queue rows and a pointer),
+    so the confirmed On input is given to the two state readers the gate uses. Panic still reads
+    its own installation flag, and the allowance keeps the window the test itself sets.
+    """
+    from supervisor import queue, state
+
+    reader = lambda: {"bg_consciousness_enabled": True, "owner_chat_id": 1}  # noqa: E731
+    monkeypatch.setattr(state, "load_state", reader)
+    monkeypatch.setattr(queue, "load_state", reader)
+
+
 @pytest.fixture
 def table(tmp_path, monkeypatch):
     from supervisor import queue
@@ -203,6 +217,7 @@ def scheduler(table, monkeypatch):
     """The supervisor's scheduler pass over the same table, with consciousness work enabled."""
     from supervisor import queue
 
+    _own_time_on(monkeypatch)
     monkeypatch.setattr("supervisor.consciousness_carriers.autonomous_work_enabled", lambda *_a, **_kw: True,
                         raising=False)
     return table, queue.check_scheduled_tasks
@@ -243,6 +258,7 @@ def fired_context(tmp_path, monkeypatch):
     from tests.test_cache_optimization import _make_env_and_memory
 
     monkeypatch.setattr("ouroboros.safety.check_safety", lambda *_a, **_kw: (True, ""))
+    _own_time_on(monkeypatch)
     monkeypatch.setattr("supervisor.consciousness_carriers.autonomous_work_enabled", lambda *_a, **_kw: True,
                         raising=False)
     env, memory = _make_env_and_memory(tmp_path)

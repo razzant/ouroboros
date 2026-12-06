@@ -1119,7 +1119,7 @@ def test_helper_drafts_awaiting_my_decision_are_counted_with_their_rooms_and_dat
     assert part.ok
     waiting = store.waiting_drafts()
     assert len(waiting) == 3 and all(r == room and ts for r, ts in waiting)  # the part has its room and date too
-    facts = measure([], {}, [], (), waiting)["drafts"]
+    facts = measure([], {}, (), waiting)["drafts"]
     assert facts["count"] == 3 and facts["in_rooms"] == 1 and facts["oldest"] != "unknown" and facts["rooms"] == [[room, 3]]
     assert "members=true" in waiting_text({"drafts": facts})
-    assert "drafts" not in measure([], {}, [], ())
+    assert "drafts" not in measure([], {}, ())

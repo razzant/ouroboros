@@ -307,18 +307,27 @@ def carry_legacy_computers(settings: Dict[str, Any], stored: Optional[Mapping[st
 def remote_route_error(body: Mapping[str, Any], stored: Optional[Mapping[str, Any]] = None) -> str:
     """Why a save names a model on another engine where only Main and a room's model may (one sentence), "" when
     it does not: an Agents row (an older Ouroboros drops the whole roster on it; an agent's computer is its own
-    key) or any other model role, the fallback chain included. Safety's own slot saved again exactly as ``stored``
-    holds it (a checker kept on a server, ``remote_recipients``) names nothing new; its sends are judged there."""
+    key) or any other model role, the fallback chain included; with the role's local box off a trailing `` (local)`` is
+    part of its id and hides nothing. Safety's own slot saved again exactly as ``stored`` holds it (a checker kept on a
+    server, ``remote_recipients``) names nothing new; its sends are judged there."""
     from ouroboros.configured_subagents import SUBAGENTS_SETTING
     from ouroboros.model_slots import MODEL_ROLE_SETTINGS
+    from ouroboros.provider_models import claudexor_engine
+    from ouroboros.route_choice import box_checked
+    from ouroboros.settings_defaults import SETTINGS_DEFAULTS
 
+    saved = stored or {}
     for role, key in MODEL_ROLE_SETTINGS.items():
-        if role == "main" or key not in body:
+        box = f"USE_LOCAL_{role.upper()}"
+        has_box = box in SETTINGS_DEFAULTS
+        if role == "main" or (key not in body and not (has_box and box in body)):
             continue
-        if role == "safety" and isinstance(stored, Mapping) and str(body.get(key) or "") == str(stored.get(key) or ""):
+        model = body.get(key, saved.get(key))  # a partial save can change only the lane of the saved role
+        if role == "safety" and isinstance(stored, Mapping) and str(model or "") == str(saved.get(key) or ""):
             continue
-        for item in str(body.get(key) or "").split(","):
-            if _split_target(item)[1]:
+        network = has_box and not box_checked(body.get(box, saved.get(box)))
+        for item in str(model or "").split(","):
+            if claudexor_engine(item, use_local=False if network else None):
                 return (f"{key}: a model on another computer is chosen for Main or a room only; this role runs on "
                         "this computer's engine or a key. Nothing was saved.")
     raw = body.get(SUBAGENTS_SETTING)
@@ -335,7 +344,7 @@ def remote_route_error(body: Mapping[str, Any], stored: Optional[Mapping[str, An
     return ""
 
 
-def placement_save_error(body: Dict[str, Any], stored: Mapping[str, Any]) -> Tuple[str, str]:
+def placement_save_error(body: Dict[str, Any], stored: Mapping[str, Any], *, restored: Optional[Mapping[str, Any]] = None) -> Tuple[str, str]:
     """``(message, code)`` refusing a settings save's computer keys, ``("", "")`` when it may go; valid values are
     made canonical in ``body``. Only the shape is judged: a name later removed refuses the starts that reach it, so a
     save never depends on a host answering."""
@@ -349,7 +358,7 @@ def placement_save_error(body: Dict[str, Any], stored: Mapping[str, Any]) -> Tup
         return said + " Nothing was saved.", "engine_trust_unproven"
     if trust is not None:
         body[TRUST_KEY] = trust
-    if error := remote_route_error(body, stored):
+    if error := remote_route_error({**body, **restored} if restored else body, stored):
         return error, "remote_route_role_invalid"
     if COMPUTERS_KEY in body:
         _mapping, text, error = normalize_subagent_computers(body[COMPUTERS_KEY], keep_clear=True)

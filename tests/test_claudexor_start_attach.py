@@ -7,7 +7,9 @@ import pathlib
 import sys
 import threading
 import time
+from types import SimpleNamespace
 
+import httpx
 import pytest
 
 from ouroboros import claudexor_daemon as owned
@@ -25,13 +27,10 @@ def _point_owned_home(monkeypatch, config_dir: pathlib.Path, data_dir: pathlib.P
     monkeypatch.setattr(config_mod, "DATA_DIR", data_dir)
 
 
-def _daemon(token: str, *, silent_for: int, silence_sec: float = 30.0, serving_mode: str = "normal",
-            answer_delay_sec: float = 0.0):
+def _daemon(token: str, *, silent_for: int, silence_sec: float = 30.0, serving_mode: str = "normal"):
     """A daemon that accepts the socket but answers nothing for its first ``silent_for`` handshakes:
-    each holds the socket for ``silence_sec`` (or until ``hold`` is set), then drops it unanswered.
-    Later handshakes answer after ``answer_delay_sec`` (a busy daemon that answers late). Every
-    handshake's arrival is stamped on the test's clock (``arrivals``)."""
-    state = {"handshakes": 0, "silent_for": silent_for, "hold": threading.Event(), "arrivals": []}
+    each holds the socket for ``silence_sec`` (or until ``hold`` is set), then drops it unanswered."""
+    state = {"handshakes": 0, "silent_for": silent_for, "hold": threading.Event()}
 
     class _Daemon(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -53,13 +52,10 @@ def _daemon(token: str, *, silent_for: int, silence_sec: float = 30.0, serving_m
                 self._send(200, {})
                 return
             state["handshakes"] += 1
-            state["arrivals"].append(time.monotonic())
             if state["handshakes"] <= state["silent_for"]:
                 state["hold"].wait(silence_sec)  # an accepted socket with no answer: a busy loop, not an absent daemon
                 self.close_connection = True
                 return
-            if answer_delay_sec:
-                state["hold"].wait(answer_delay_sec)
             self._send(200, {"compatible": True, "protocolMajor": 3, "servingMode": serving_mode,
                              "engine": {"version": "9.9.9", "sha": "live"}})
 
@@ -210,44 +206,65 @@ def test_a_peer_ready_within_the_allowance_is_attached_by_the_re_probe_after_pre
         server.shutdown()
 
 
-def test_the_re_probe_after_preparation_is_bounded_by_the_remainder_not_its_own_five_seconds(monkeypatch, tmp_path):
-    server, state = _daemon("tok", silent_for=1, silence_sec=0.0, answer_delay_sec=0.8)
-    try:
-        _manager(monkeypatch, tmp_path, server, "tok", silent_wait=0.5, startup_pids=_peer_appears_during_preparation())
-        _preparation(monkeypatch, takes_sec=0.0)
-        probes = _recorded_probes(monkeypatch)
-        granted = monotonic_now()
-        deadline = granted + 0.2
-        with execution_deadline_scope(deadline):
-            with pytest.raises(ClaudexorUnavailable) as caught:
-                owned.ensure_owned_gateway()
-        ended = time.monotonic()
-        assert caught.value.code == "daemon_not_answering", "the typed custody of a live, late daemon"
-        # No remainder exceeds the allowance as granted on this clock. A coarse clock (Windows ticks every ~15.6 ms) may
-        # show no time spent, and then the remainder is the whole allowance in floating point: (t + 0.2) - t is
-        # 0.20000000000004547 at t = 1471.328. A nanosecond of slack is far below the claim, the remainder against 5 s.
-        assert len(probes) == 2 and probes[1][1] <= deadline - granted + 1e-9, \
-            f"the re-probe reads the remainder, not 5 s: {probes}"
-        assert ended - deadline < 0.5, "the start ended at the allowance, not when the daemon chose to answer"
-    finally:
-        state["hold"].set()
-        server.shutdown()
+def _timed_re_probe(monkeypatch, tmp_path, *, preparation_sec):
+    """Drive the real attach, descriptor, gateway and timeout path without spending wall time."""
+    from ouroboros import claudexor_runtime, model_wait
+
+    granted = now = 1194.0  # (granted + 0.2) - granted is slightly greater than decimal 0.2
+    deadline = granted + 0.2
+    events = []
+
+    def no_backoff(_seconds):
+        pytest.fail("this attach has no allowance left for another probe")
+
+    def prepare():
+        nonlocal now
+        events.append(("prepare", now, None))
+        now += preparation_sec
+        return [sys.executable]
+
+    def respond(request):
+        nonlocal now
+        assert (request.method, request.url.path) == ("POST", "/v2/handshake")
+        bound = request.extensions["timeout"]["read"]
+        events.append(("probe", now, bound))
+        if len(events) == 1:
+            raise httpx.RemoteProtocolError("the first handshake was dropped", request=request)
+        assert len(events) == 3, events
+        assert now < deadline, "a probe must not enter the transport at or after the deadline"
+        now += bound  # the late peer is still silent when the caller's read ends
+        raise httpx.ReadTimeout("the peer did not answer in time", request=request)
+
+    client = httpx.Client
+    monkeypatch.setattr(httpx, "Client", lambda **kw: client(transport=httpx.MockTransport(respond), **kw))
+    monkeypatch.setattr(owned, "time", SimpleNamespace(monotonic=lambda: now, sleep=no_backoff))
+    monkeypatch.setattr(model_wait, "monotonic_now", lambda _slot_id=None: now)
+    monkeypatch.setattr(claudexor_runtime, "get_runtime_manager", lambda: SimpleNamespace(pin=None, ensure=prepare))
+    manager = _manager(monkeypatch, tmp_path, SimpleNamespace(server_address=("127.0.0.1", 1)), "tok",
+                       silent_wait=0.5, startup_pids=_peer_appears_during_preparation())
+    with execution_deadline_scope(deadline), pytest.raises(ClaudexorUnavailable) as caught:
+        owned.ensure_owned_gateway()
+    assert caught.value.code == "daemon_not_answering"
+    assert caught.value.observation_reason == "observation_read_timeout"
+    assert manager._proc is None
+    return granted, deadline, events, now
+
+
+@pytest.mark.parametrize("preparation_sec", [0.0, 0.125], ids=["same-tick", "spent-part-of-allowance"])
+def test_the_re_probe_after_preparation_is_bounded_by_the_remainder_not_its_own_five_seconds(
+    monkeypatch, tmp_path, preparation_sec,
+):
+    granted, deadline, events, ended = _timed_re_probe(monkeypatch, tmp_path, preparation_sec=preparation_sec)
+    re_probe = granted + preparation_sec
+    assert events == [("probe", granted, deadline - granted), ("prepare", granted, None),
+                      ("probe", re_probe, deadline - re_probe)]
+    assert ended == deadline
 
 
 def test_no_request_starts_after_the_allowance_even_when_preparation_outlasts_it(monkeypatch, tmp_path):
-    server, state = _daemon("tok", silent_for=1, silence_sec=0.0)
-    try:
-        _manager(monkeypatch, tmp_path, server, "tok", silent_wait=0.5, startup_pids=_peer_appears_during_preparation())
-        _preparation(monkeypatch, takes_sec=0.3)  # preparation is not a probe: it may outlast the allowance
-        deadline = monotonic_now() + 0.2
-        with execution_deadline_scope(deadline):
-            with pytest.raises(ClaudexorUnavailable) as caught:
-                owned.ensure_owned_gateway()
-        assert caught.value.code == "daemon_not_answering"
-        assert state["handshakes"] == 1, "no request after the allowance: the re-probe never opened"
-        assert all(at < deadline for at in state["arrivals"])
-    finally:
-        server.shutdown()
+    granted, deadline, events, ended = _timed_re_probe(monkeypatch, tmp_path, preparation_sec=0.25)
+    assert ended > deadline  # preparation is not a probe: it may outlast the allowance
+    assert events == [("probe", granted, deadline - granted), ("prepare", granted, None)]
 
 
 def test_an_allowance_that_ends_unanswered_keeps_the_typed_custody_and_starts_no_probe_after_it(monkeypatch, tmp_path):

@@ -1371,7 +1371,7 @@ def test_daemon_read_timeout_repeats_only_before_create(setup, monkeypatch, phas
         sends.append(request.headers["Idempotency-Key"])
         raise httpx.ReadTimeout("Lost daemon reply", request=request)
 
-    def connect(**_kwargs):
+    def connect():
         gateway = object.__new__(ClaudexorGateway)
         gateway._client = httpx.Client(base_url="http://daemon.test", transport=httpx.MockTransport(fail))
         gateway.operations = lambda **_kwargs: []
@@ -1379,8 +1379,12 @@ def test_daemon_read_timeout_repeats_only_before_create(setup, monkeypatch, phas
             gateway.upload_model_request = lambda *_args, **_kwargs: REF
         return gateway
 
-    monkeypatch.setattr(transport, "ensure_owned_gateway", connect)
-    monkeypatch.setattr(transport, "llm_transport_timeout_sec", lambda _timeout: 0.01)
+    # Built before the call, and a send window of 50 ms below: the window is checked right after the gateway is
+    # obtained, and on Windows before Python 3.13 the monotonic clock moves in ticks of 15.6 ms, so a 10 ms window
+    # could end, unsent, on one tick. Such an attempt is not the lost upload reply under test.
+    ready = [connect() for _ in range(4)]
+    monkeypatch.setattr(transport, "ensure_owned_gateway", lambda **_kwargs: ready.pop() if ready else connect())
+    monkeypatch.setattr(transport, "llm_transport_timeout_sec", lambda _timeout: 0.05)
     monkeypatch.setattr(transport.time, "sleep", slept.append)
     usage = {}
     answer, _ = call_llm_with_retry(client, [{"role": "user", "content": "hello"}], MODEL, None, "high", 3,

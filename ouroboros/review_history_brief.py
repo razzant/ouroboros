@@ -231,11 +231,15 @@ def _shown_sources(rounds: list, rows: list) -> list:
         for carrier in [*_carriers(wave), *(wave.get("letters") or [])]:
             holders += [(carrier, "source"), (carrier, "same_content_as")]
         holders += [(decision, "source_ref") for decision in decisions]
-        holders += [(feedback, "source") for feedback in wave.get("historical_feedback") or [] if isinstance(feedback, dict)]
+        feedback = [entry for entry in wave.get("historical_feedback") or [] if isinstance(entry, dict)]
+        holders += [(entry, "source") for entry in feedback]
+        bodies = [entry.get("parsed_findings") for entry in feedback]
+        bodies.extend(entry["result"].get("text") for entry in feedback if isinstance(entry.get("result"), dict))
         for holder in [*_carriers(wave), *decisions]:
-            for value in list(holder.values()):
-                if isinstance(value, dict) and value.get("representation") == "actor_authored_view":
-                    holders += [(value, "selected_view"), (value.get("original") or {}, "source_ref")]
+            bodies.extend(holder.values())
+        for value in bodies:
+            if isinstance(value, dict) and value.get("representation") == "actor_authored_view":
+                holders += [(value, "selected_view"), (value.get("original") or {}, "source_ref")]
     holders += [(row, "source") for row in rows if isinstance(row, dict)]
     return [(holder, key) for holder, key in holders if isinstance(holder.get(key), dict)]
 
@@ -278,6 +282,36 @@ def _with_readers(rounds: list, rows: list, reader: Any, task_id: str = "") -> N
             how["read"] = reader(asked)
 
 
+def reviewer_history(history: dict, *, drive_root: Any, task_id: str, operative_subject: Any = None) -> dict:
+    """Give a new packet readable sources for just the accounts that apply to its history."""
+    from ouroboros.review_history_view import _at, _bytes, _group_note_payload, selected_review_history
+
+    def store(payload):
+        from ouroboros.artifacts import store_actor_source_bytes
+
+        return store_actor_source_bytes(drive_root, task_id, category="context_checkpoints", source_id="review-account",
+                                        data=_bytes(payload), extension="json")
+
+    def packet_accounts(shown, covered, texts, notes, transfers, groups):
+        for group, note in groups:  # earlier membership has been verified against its original selected source
+            group["source"] = {"field": "review_notes[0]", "source_ref": store({"review_notes": [_group_note_payload(note)]})}
+        if texts:
+            ref = store({"texts": texts, "covered": [body["binding"] for body in covered],
+                         "review_notes": notes, "transfers": transfers})
+            for body in covered:
+                value = _at(shown, body["path"])
+                if isinstance(value, dict) and value.get("representation") == "actor_authored_view":
+                    value["selected_view"] = ref.copy()
+            return ref
+
+    try:
+        return selected_review_history(history, drive_root=drive_root, task_id=task_id, operative_subject=operative_subject,
+                                       packet_accounts=packet_accounts)["history"]
+    except OSError:  # the excerpt could not be retained: give the reviewer the original decisions and letters
+        return {**history, "status": "source_unavailable", "gaps": [*(history.get("gaps") or []),
+                {"code": "REVIEW_ACCOUNT_SOURCE_UNAVAILABLE"}]}
+
+
 def render_review_history(history: Any, *, drive_root: Any, repo_root: Any, task_id: str = "",
                           reader: Any = None) -> str:
     """The prior-rounds section — the ONE owner for every brief that carries history: the gate's packet,
@@ -293,8 +327,7 @@ def render_review_history(history: Any, *, drive_root: Any, repo_root: Any, task
     dispute = review_dispute_history(history, drive_root=drive_root, repo_root=None, task_id=task_id)
     comparison = dispute.get("comparison")
     if task_id and drive_root is not None:
-        from ouroboros.review_history_view import selected_review_history
-        dispute = selected_review_history(dispute, drive_root=drive_root, task_id=task_id)["history"]
+        dispute = reviewer_history(dispute, drive_root=drive_root, task_id=task_id)
     from ouroboros.tools.review_helpers import build_review_history_section
     named = {a.get("review_record_id") for a in (comparison or {}).get("anchors") or [] if a.get("named")}
     decided = {row.get("review_record_id") for row in dispute["decision_rows"]  # a settled decision, not an open one

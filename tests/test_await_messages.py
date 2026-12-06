@@ -221,10 +221,14 @@ def test_under_an_execution_budget_the_real_executor_gets_the_typed_result_not_a
     (tmp_path / "work").mkdir()
     (tmp_path / "logs").mkdir()
     ctx = ToolContext(repo_dir=tmp_path / "work", drive_root=tmp_path, task_id="waiter")
-    ctx.task_attempt, ctx.task_metadata, ctx.task_started_at = 1, {"execution_timeout_sec": 5}, _time.time()
+    ctx.task_attempt, ctx.task_metadata = 1, {"execution_timeout_sec": 5}
     registry = ToolRegistry(repo_dir=ctx.repo_dir, drive_root=tmp_path)
     registry.set_context(ctx)
     args = {"timeout_sec": 6}
+    # The execution budget starts at the verifiable action, not with the test's scaffolding:
+    # building the registry is the harness's own work, and on a loaded host it can eat the
+    # whole five-second window before the handler runs (#3901).
+    ctx.task_started_at = _time.time()
     outer = lte._get_tool_timeout(registry, "await_messages", args)
     assert outer is not None and 2 <= outer <= 4, outer
     call = {"id": "call-await", "function": {"name": "await_messages", "arguments": json.dumps(args)}}

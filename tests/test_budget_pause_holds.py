@@ -219,10 +219,15 @@ def test_model_issued_child_selection_needs_the_roots_live_grant(tmp_path, monke
     assert row["grant"]["selected_by"] == "root-6" and row["grant"]["root_grant_id"] == root_grant
 
 
-def test_restart_parks_a_running_row_whose_pause_was_already_complete(tmp_path, monkeypatch):
+@pytest.mark.parametrize("lost_confirmation_ack", [False, True])
+def test_restart_parks_a_running_row_whose_pause_was_already_complete(tmp_path, monkeypatch, lost_confirmation_ack):
     """A RUNNING row at shutdown whose durable pause (row + source) was complete is parked
     under its exact marker, its root fence raised — never handed to the shutdown cancel fence."""
     from ouroboros import budget_pause
+    from ouroboros.queue_observation import load_queue_document
+    from ouroboros.task_results import load_task_result
+    from ouroboros.utils import iter_jsonl_objects
+    from supervisor import park_confirmation, queue_publication
 
     queue, _state, workers = _install_queue(tmp_path, monkeypatch)
     ctx, _limit, _pause_row = _pause(tmp_path, monkeypatch, task_id="park-1", scope="root")
@@ -234,13 +239,33 @@ def test_restart_parks_a_running_row_whose_pause_was_already_complete(tmp_path, 
     workers.RUNNING.clear()
     workers.PENDING[:] = []
     terminalized = []
-    assert queue.restore_pending_from_snapshot(terminalized=terminalized) == 1
+
+    def lost_ack(root, task_id, row, **kwargs):
+        budget_pause.set_budget_pause(root, task_id, row, **kwargs)
+        raise OSError("confirmation committed, acknowledgement lost")
+
+    with monkeypatch.context() as fault:
+        if lost_confirmation_ack:
+            fault.setattr(park_confirmation, "set_budget_pause", lost_ack)
+        assert queue.restore_pending_from_snapshot(terminalized=terminalized) == 1
+    if lost_confirmation_ack:
+        assert budget_pause.budget_pause_row(tmp_path, "park-1")["state"] == "paused"
+        assert load_task_result(tmp_path, "park-1")["status"] == "running"
+        (saved,) = load_queue_document(tmp_path, fresh=True)["pending"]
+        assert saved["task"]["_park_confirmation"] == "restart_during_pausing"
+        workers.PENDING.clear()
+        queue_publication.reset()
+        assert queue.restore_pending_from_snapshot(terminalized=terminalized) == 1
     assert terminalized == []
     parked = workers.PENDING[0]
     assert parked["id"] == "park-1" and parked["_budget_pause"]["exact_continuation"] is True
     assert parked["_budget_pause"]["fence_id"] and queue.BUDGET_ROOT_FENCES["park-1"]["status"] == "paused"
     row = budget_pause.budget_pause_row(tmp_path, "park-1")
     assert row["state"] == budget_pause.STATE_PAUSED and row["pause_source"] == "restart_during_pausing"
+    assert load_task_result(tmp_path, "park-1")["status"] == "scheduled"
+    (notice,) = [e for e in iter_jsonl_objects(tmp_path / "logs" / "events.jsonl")
+                 if e.get("type") == "budget_scope_paused" and e.get("task_id") == "park-1"]
+    assert notice["pause_id"] == row["pause_id"] and notice["pause_source"] == row["pause_source"]
 
 
 def test_a_consumed_grant_is_never_re_armed_by_a_later_revocation(tmp_path, monkeypatch):
@@ -796,3 +821,42 @@ def test_restart_finds_source_backed_direct_park_without_queue_or_handover(tmp_p
     assert (row["pause_source"], row["state"], row["source_ref"]) == (
         "restart_during_pausing", "paused", saved.value.pause["source_ref"])
     assert row["cause"] == workers.PENDING[0]["_budget_pause"]["cause"]
+
+
+def test_same_process_queue_init_preserves_the_saved_root_fence(tmp_path, monkeypatch):
+    """Re-initializing the same live, non-empty queue (same root, same process) keeps the root latch this process
+    holds and its owed reread of unreadable saved pauses: restore returns early over a live PENDING and never rereads
+    the saved latches, so a cleared map would publish the pause away. A new binding carries nothing over."""
+    from ouroboros.queue_observation import load_queue_document
+    from supervisor import queue as queue_module
+    from supervisor import task_lifecycle
+    from supervisor.events_budget import _set_root_budget_pause_locked
+
+    fences = {}  # one isolated map behind both names, as the queue re-exports task_lifecycle's
+    monkeypatch.setattr(queue_module, "BUDGET_ROOT_FENCES", fences)
+    monkeypatch.setattr(task_lifecycle, "BUDGET_ROOT_FENCES", fences)
+    queue, _state, workers = _install_queue(tmp_path, monkeypatch)
+    with queue._queue_lock:
+        member = _fenced_member(workers, "m-reinit", "root-reinit")
+        before = dict(_set_root_budget_pause_locked("root-reinit", {"reason": "owner"}))
+    assert before["cause"] == "owner_pause" and before["fence_id"] and before["paused_at"]
+    assert queue.publish_queue_snapshot("before_reinit") is True
+    assert load_queue_document(tmp_path, fresh=True)["budget_root_fences"] == [before]
+
+    queue.init(tmp_path)
+    assert queue.restore_pending_from_snapshot() == 0 and workers.PENDING == [member]
+    assert queue.BUDGET_ROOT_FENCES == {"root-reinit": before}
+    assert queue.publish_queue_snapshot("after_reinit") is True
+    assert load_queue_document(tmp_path, fresh=True)["budget_root_fences"] == [before]
+
+    # The owed reread itself, apart from any publication (none runs its handler here): kept by the same queue.
+    owed = {"door": "app_stop", "fences": (set(), False, False)}
+    queue.PRIOR_DIRECT_ROOTS["retry_pausing_envelopes"] = owed
+    queue.init(tmp_path)
+    assert queue.PRIOR_DIRECT_ROOTS.get("retry_pausing_envelopes") is owed
+    assert queue.BUDGET_ROOT_FENCES == {"root-reinit": before}
+
+    other = tmp_path / "other"
+    other.mkdir()
+    queue.init(other)
+    assert queue.BUDGET_ROOT_FENCES == {} and "retry_pausing_envelopes" not in queue.PRIOR_DIRECT_ROOTS

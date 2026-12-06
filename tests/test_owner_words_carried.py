@@ -454,8 +454,16 @@ def test_only_typed_or_confirmed_place_words_authorise_a_plain_start_or_schedule
 
     ctx, events, spoken = cited_door
     if door == "update":
+        # The first report has its own earlier message; the instruction for its
+        # replacement arrives only after that definition was saved.
+        source = ctx._owner_directives[0]["source"]
+        ctx._owner_directives = []
+        _record_owner_directive(ctx, source=source, content="Prepare the first report.", msg_id="first-report",
+                                origin={"ts": "2026-11-25T09:00:00+00:00"})
         assert followup._handle_schedule_followup(ctx, relation="independent", objective="Original work",
             run_at="2030-01-01T00:00:00+00:00").startswith("FOLLOWUP_SCHEDULED")
+        _record_owner_directive(ctx, source=source, content=LONG, msg_id="cited-item",
+                                origin={"ts": "2026-11-25T10:00:00+00:00"})
     before = schedules.list_scheduled_tasks(ctx.drive_root)["tasks"]
     if door == "start":
         text = control_routing._start_task(ctx, "Prepare the work", title="Report", owner_words="Do NOT ship on Friday.")
@@ -475,6 +483,7 @@ def test_only_typed_or_confirmed_place_words_authorise_a_plain_start_or_schedule
     assert any(row.get("cited") == "Do NOT ship on Friday." and row["content"] == LONG for row in corpus)
     if door == "update":
         assert after[0]["task"]["text"] == "Prepare the work"
+        assert not any(row.get("content") == "Prepare the first report." for row in corpus)
 
 
 def test_a_model_start_carries_spoken_words_only_on_the_lead_and_keeps_typed_owner_words_whole(cited_door):
@@ -507,14 +516,20 @@ def test_a_wake_can_cite_the_whole_pressed_choice_for_owner_work(cited_door, doo
     ctx, events, _ = cited_door
     ctx.task_metadata.update(wake_task_metadata("act", "heartbeat"))
     label = "Catalogue the blue reeds"
-    card = {"quiz_id": "marsh-card", "question": "Which work?", "options": [label], "answered_index": 0}
-    ctx._owner_directives = [{"source": "owner_press", "content": "1. " + label, "quiz_id": card["quiz_id"],
-                              "source_task_id": "marsh-keeper", "msg_id": "marsh-answer",
-                              "reply_to": answered_card_reply(card, "marsh-keeper")}]
+    ctx._owner_directives = []
+
+    def press(card_id, choice, answer_id, at):
+        card = {"quiz_id": card_id, "question": "Which work?", "options": [choice], "answered_index": 0}
+        _record_owner_directive(ctx, source="owner_press", content="1. " + choice, msg_id=answer_id,
+                                origin={"quiz_id": card_id, "source_task_id": "marsh-keeper", "ts": at},
+                                reply_to=answered_card_reply(card, "marsh-keeper"))
+
     when = "2040-05-01T00:00:00+00:00"
     if door == "update":
+        press("marsh-log-card", "Read the marsh log", "log-answer", "2026-11-25T09:00:00+00:00")
         assert followup._handle_schedule_followup(ctx, relation="independent", objective="Read the marsh log",
-                                                  run_at=when).startswith("FOLLOWUP_SCHEDULED")
+                                                  run_at=when, owner_words="Read the marsh log").startswith("FOLLOWUP_SCHEDULED")
+    press("marsh-card", label, "marsh-answer", "2026-11-25T10:00:00+00:00")
     before = schedules.list_scheduled_tasks(ctx.drive_root)["tasks"]
     def choose(cite):
         if door in ("start", "model"):
@@ -538,6 +553,8 @@ def test_a_wake_can_cite_the_whole_pressed_choice_for_owner_work(cited_door, doo
         corpus = meta["owner_corpus"]
     assert any(row.get("source") == "owner_press" and row.get("cited") == label and row.get("msg_id") == "marsh-answer"
                for row in corpus)
+    if door == "update":
+        assert not any(row.get("msg_id") == "log-answer" for row in corpus)
     if door == "model":
         assert meta["lead"]["source"] == "owner_press" and meta["lead"]["cited"] == label
     assert kind == "owner"

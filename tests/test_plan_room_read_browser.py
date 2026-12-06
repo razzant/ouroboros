@@ -64,6 +64,27 @@ def _call(name, arguments, ordinal):
             "function": {"name": name, "arguments": json.dumps(arguments)}}]}, "tool_calls"
 
 
+def _plan_call(names, arguments, ordinal):
+    """``plan_task`` by its own name where its schema rides the request, else through ``call_tool`` (since #4818 it is
+    on-demand, outside the standing seed, and a model calls it that way)."""
+    if "plan_task" in names:
+        return _call("plan_task", arguments, ordinal)
+    return _call("call_tool", {"name": "plan_task", "arguments": arguments}, ordinal)
+
+
+def _names_plan_task(function):
+    """A history call that ran ``plan_task``: directly, or as a ``call_tool`` envelope naming it."""
+    if function["name"] == "plan_task":
+        return True
+    if function["name"] != "call_tool":
+        return False
+    try:
+        arguments = json.loads(function.get("arguments") or "{}")
+    except ValueError:
+        return False
+    return isinstance(arguments, dict) and arguments.get("name") == "plan_task"
+
+
 def _last_line(result):
     numbers = re.findall(r"^\s*(\d+)\t", result, flags=re.MULTILINE)
     return int(numbers[-1]) if numbers else 0
@@ -108,16 +129,16 @@ class Provider:
 
     def main(self, payload):
         names = [tool["function"]["name"] for tool in payload.get("tools") or []]
-        if "plan_task" not in names:
+        if "plan_task" not in names and "call_tool" not in names:
             return {"role": "assistant", "content": "OK"}, "stop"
         called = {call["id"] for row in payload["messages"] for call in row.get("tool_calls") or []
-                  if call["function"]["name"] == "plan_task"}
+                  if _names_plan_task(call["function"])}
         results = [str(row.get("content") or "") for row in payload["messages"]
                    if row.get("role") == "tool" and row.get("tool_call_id") in called]
         with self.lock:
             self.main_tools, self.plan_results = names, results
         if not results:
-            return _call("plan_task", PLAN, 0)
+            return _plan_call(names, PLAN, 0)
         if len(results) == 1 or ": pending" in results[-1]:
             # Answers arrive in the mailbox; a free read shows them once the host has settled them, so a read that still
             # names a pending seat reads again. The pause only paces those reads; it proves nothing about settlement.
@@ -125,7 +146,7 @@ class Provider:
             while time.monotonic() < deadline and self.answered != set(SEATS):
                 time.sleep(0.5)
             time.sleep(2)
-            return _call("plan_task", {}, len(results))
+            return _plan_call(names, {}, len(results))
         return {"role": "assistant", "content": "The council answered; the plan record has its facts."}, "stop"
 
     def seat(self, seat, payload):
@@ -456,9 +477,9 @@ def look_saved(page, url, task_id, theme, tag, evidence):
     page.screenshot(path=str(evidence / f"saved-{tag}.png"))
     body.locator("dt", has_text=re.compile(r"^Participant inflight room$")).evaluate("el => el.scrollIntoView({block: 'center'})")
     page.screenshot(path=str(evidence / f"saved-rows-{tag}.png"))
-    seats = tuple(f"{seat} (synthetic/{seat})" for seat in SAVED)
+    seats = tuple(f"{seat} (" for seat in SAVED)
     view = {"theme": theme, "tag": tag, **seen, "facts": rows, "room_rows": room_rows(rows),
-            "seat_lines": {label: value for label, value, _color in rows if label in seats},
+            "seat_lines": {label: value for label, value, _color in rows if label.startswith(seats)},
             "saved_colors": sorted({color for label, _value, color in rows if label.startswith(("Participant unknown", "Participant inflight"))}),
             "overflow": card.evaluate("el => el.scrollWidth > el.clientWidth + 1") or page.evaluate(
                 "document.documentElement.scrollWidth > window.innerWidth + 1") or body.evaluate("el => el.scrollWidth > el.clientWidth + 1")}
@@ -481,8 +502,11 @@ def check_saved(view, ask, real_rooms):
     for seat in ("unknown", "inflight"):
         assert shown[f"Participant {seat} room"] == f"{prepared} · {MAY_NOT_HAVE_GONE}", shown
     status = {label: value for label, value, _color in view["facts"] if label in {f"Participant {seat}" for seat in SAVED}}
-    assert status == {f"Participant {seat}": f"status={facts['status']} · model=synthetic/{seat}" for seat, facts in SAVED.items()}, status
-    assert view["seat_lines"]["nosend (synthetic/nosend)"] == f"not sent — {SAVED['nosend']['not_dispatched_reason']}", view["seat_lines"]
+    assert status == {f"Participant {seat}": (
+        f"status={facts['status']} · observed_model=not reported · saved_label=synthetic/{seat}")
+        for seat, facts in SAVED.items()}, status
+    assert view["seat_lines"]["nosend (model not reported, saved label synthetic/nosend)"] == (
+        f"not sent — {SAVED['nosend']['not_dispatched_reason']}"), view["seat_lines"]
     assert not view["errors"].unexpected(), view["errors"].report()
     assert not view["overflow"] and view["facts_same_after_reload"], view
 

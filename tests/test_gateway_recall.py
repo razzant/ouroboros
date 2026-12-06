@@ -20,7 +20,7 @@ from ouroboros import dialogue_recall, dialogue_store as ds
 from ouroboros.gateway import recall
 from ouroboros.gateway.history_contracts import RecallRowResponse, RecallSearchResponse
 from ouroboros.gateway.schema import validate_ingress
-from tests._bindings import break_bindings, save_bindings
+from tests._bindings import break_bindings, load_bindings, save_bindings
 from tests._dialogue import healthy_main_fixture  # noqa: F401 -- the "healthy_main" fixture
 
 REPO = pathlib.Path(__file__).resolve().parents[1]
@@ -79,17 +79,38 @@ def test_search_reads_every_admitted_room_in_the_callers_order_never_a2a(tmp_pat
         {"name": "text", "speaker": "User", "text": "the archive decision, first said"}]
 
 
-def test_a_row_reopens_whole_through_the_reader_its_search_line_printed(tmp_path):
+def test_a_row_reopens_whole_through_the_reader_its_search_line_printed(tmp_path, monkeypatch):
     long_text = "archive decision " + "padding words " * 40 + "the very end"
     _say(tmp_path, "2026-11-01T10:00:00Z", long_text)
     hit = _search(tmp_path, "archive")["rows"][0]
     assert hit["fields"][0]["text"].endswith(f"[{len(long_text)} chars in full]")
     assert _run(hit["reopen"]) == [("row", hit["address"])] and hit["reopen"]["cli"] == ["recall", "--row", hit["address"]]
+    probes, read = [], ds.rows_by_identity
+    monkeypatch.setattr(ds, "rows_by_identity", lambda root, chat, ts, **kwargs:
+                        probes.append((chat, ts)) or read(root, chat, ts, **kwargs))
     reopened = _ok(tmp_path, *_run(hit["reopen"]))["row"]
+    assert probes == [(1, "2026-11-01T10:00:00Z"), (None, "2026-11-01T10:00:00Z")]
     assert reopened["fields"] == [{"name": "text", "speaker": "User", "text": long_text}]
     assert reopened["address"] == hit["address"] and reopened["reopen"] == hit["reopen"]
     short = hit["address"][: hit["address"].index("#") + 13]  # the 12-hex form a mind's line prints
     assert _ok(tmp_path, ("row", short))["row"]["address"] == hit["address"]
+
+
+@pytest.mark.parametrize("stamp", [0, 0.0, -0.0, False], ids=["integer", "float", "negative-zero", "flag"])
+def test_an_imported_falsy_stamp_reopens_from_its_printed_address(tmp_path, stamp, healthy_main):
+    from tests import _dialogue
+
+    target = {"ts": stamp, "chat_id": 1, "direction": "in", "text": "Imported juniper seed"}
+    _dialogue.seed(tmp_path, live={"chat": [
+        {**target, "ts": "", "text": "An empty stamp in the same room"},
+        {**target, "ts": str(stamp), "text": "An explicit scalar string in the same room"},
+        target,
+    ]})
+    _dialogue.import_all(tmp_path)
+    hit, = _search(tmp_path, "juniper seed", room_id=1)["rows"]
+    assert hit["address"].startswith("row:1@#")
+    reopened = _ok(tmp_path, *_run(hit["reopen"]))["row"]
+    assert reopened["address"] == hit["address"] and reopened["fields"][0]["text"] == target["text"]
 
 
 def test_an_unadmitted_row_is_not_found_even_by_its_known_address(tmp_path):
@@ -444,6 +465,42 @@ def test_a_projects_founding_message_is_found_and_reopened_in_both_its_rooms(tmp
     assert set(reopened["row"]["rooms"]) == {"1", alpha}
 
 
+def test_legacy_numeric_binding_places_its_verified_opening_but_not_unproved_task_speech(tmp_path):
+    from ouroboros import chat_chain
+    from ouroboros.owner_relay import owner_row_source
+    from ouroboros.projects_registry import create_project
+
+    project = create_project(tmp_path, "legacy-lanterns")
+    room = project["chat_id"]
+    opening = {"ts": "2026-11-01T09:00:00Z", "chat_id": 1, "direction": "in", "text": "Lantern opening"}
+    ds.append(tmp_path, "chat", opening)
+    ref, _words = owner_row_source(opening)
+    binding = {"task_id": "opening-task", "project_id": project["id"], "project_chat_id": room, "source_ref": ref}
+    save_bindings(tmp_path, {"bindings": {"opening-task": binding}})
+    _say(tmp_path, "2026-11-01T10:00:00Z", "Lantern in the room", chat_id=room)
+    _say(tmp_path, "2026-11-01T11:00:00Z", "A rehearsal narration", direction="out", task_id="opening-task")
+
+    page = _search(tmp_path, "lantern", room_id=room, order="oldest", count=1)
+    first, = page["rows"]
+    assert page["total"] == 2 and page["snapshot"] and page["next"]
+    follow = _ok(tmp_path, *_run(page["next"]))
+    assert follow["rows"][0]["fields"][0]["text"] == "Lantern in the room"
+    assert _search(tmp_path, "rehearsal narration", room_id=room)["total"] == 1
+
+    save_bindings(tmp_path, {"bindings": {"opening-task": {**binding, "project_chat_id": str(room)}}})
+    confirmed = _search(tmp_path, "lantern opening", room_id=room)
+    hit, = confirmed["rows"]
+    assert hit == first and confirmed["total"] is None and confirmed["next"] is None
+    assert _search(tmp_path, "lantern opening")["rows"] == [hit]
+    reopened = _ok(tmp_path, *_run(hit["reopen"]))["row"]
+    assert reopened["address"] == hit["address"] and set(reopened["rooms"]) == {"1", str(room)}
+    whole = list(chat_chain.iter_room_rows(tmp_path, str(room), from_addr=hit["address"], to_addr=hit["address"]))
+    assert [row["text"] for _address, row, _pos in whole] == [opening["text"]]
+    undecided = _search(tmp_path, "rehearsal narration", room_id=room)
+    assert undecided["rows"] == [] and undecided["total"] is undecided["snapshot"] is None
+    assert any("rooms_unreadable" in gap for gap in undecided["gaps"])
+
+
 def _bound_world(root):
     """A Project founded by an owner message whose address names only its room and checksum, and a task bound to it
     that spoke in the hidden partition: both rows are the Project's by the room rule's sources alone."""
@@ -486,6 +543,22 @@ def _break(root, monkeypatch, source):
         monkeypatch.setattr(project_dialogue, "physical_origin_refs", broken)
 
 
+def test_main_project_started_hit_survives_unreadable_reservations(tmp_path, monkeypatch):
+    _bound_world(tmp_path)
+    _say(tmp_path, "2026-11-01T08:00:00Z", "Archive rehearsal · Started",
+         type="project_started", direction="system", task_id="bound")
+    ordinary = _search(tmp_path, "archive rehearsal", room_id=1)
+    hit, = ordinary["rows"]
+    assert _ok(tmp_path, *_run(hit["reopen"]))["row"]["rooms"] == ["1"]
+
+    _break(tmp_path, monkeypatch, "reservations")
+    for room in ({"room_id": 1}, {}):
+        found = _search(tmp_path, "archive", **room)
+        assert hit in found["rows"] and hit["rooms"] == ["1"]
+        assert found["total"] is found["snapshot"] is found["next"] is None
+        assert any("rooms_unreadable" in gap for gap in found["gaps"])
+
+
 @pytest.mark.parametrize("source, words", [
     ("reservations", "archive bound"), ("bindings", "archive bound"), ("lineage", "archive loner"),
     ("founding", "archive founding"),
@@ -503,6 +576,110 @@ def test_every_unreadable_source_of_the_room_rule_is_one_gap_and_an_undecidable_
     assert not any("rooms_unreadable" in note for note in shaky["notes"])
     status, body = _refused(tmp_path, *_run(row["reopen"]))
     assert (status, body["code"]) == (503, "recall_source_unreadable")
+
+
+def test_unscoped_recall_keeps_known_hits_but_cannot_page_a_partial_room_selection(tmp_path, monkeypatch):
+    from ouroboros.memory import Memory
+
+    _bound_world(tmp_path)
+    _say(tmp_path, "2026-11-01T12:00:00Z", "archive newest ordinary row")
+    full = _search(tmp_path, "archive", count=1)
+    assert full["total"] == 4 and full["snapshot"] and full["next"]
+    page_two, reopen = _run(full["next"]), _run(full["rows"][0]["reopen"])
+
+    with monkeypatch.context() as transient:
+        _break(tmp_path, transient, "reservations")
+        partial = _search(tmp_path, "archive", count=1)
+        # Without reservations the task reply's placement is unknown, but the taskless Main rows stand.
+        assert (partial["total"], partial["observed"], partial["more"]) == (None, 2, 1)
+        assert partial["rows"] == full["rows"]
+        assert sum("rooms_unreadable" in gap for gap in partial["gaps"]) == 1
+        assert partial["snapshot"] is None and partial["next"] is None
+        assert partial["notes"] == [recall.ROOMS_INCOMPLETE]
+        assert _refused(tmp_path, *page_two) == (409, {
+            "code": "recall_snapshot_changed", "error": recall.ROOMS_INCOMPLETE})
+        status, body = _refused(tmp_path, *reopen)
+        assert (status, body["code"]) == (503, "recall_source_unreadable")
+
+        # The mind's unscoped search selects rows by words, not by visible room membership.
+        mind = dialogue_recall.words_history(Memory(tmp_path), dialogue_recall.parse(["archive"]),
+                                             room=None, count=1, filters={})
+        assert "observed=4; total_unknown" in mind and "Continue with offset=1, snapshot=" in mind
+        assert "rooms_unreadable" in mind
+
+    again = _search(tmp_path, "archive", count=1)
+    assert again == full
+    assert _ok(tmp_path, *_run(again["next"]))["rows"][0]["fields"][0]["text"] == "archive loner reply"
+    assert _ok(tmp_path, *reopen)["row"]["address"] == full["rows"][0]["address"]
+
+
+@pytest.mark.parametrize("source", ["reservations", "bindings"])
+def test_scoped_main_word_search_keeps_independently_placed_rows(tmp_path, monkeypatch, source):
+    from ouroboros.memory import Memory
+
+    for n in range(2):
+        _say(tmp_path, f"2026-11-01T12:0{n}:00Z", f"public rehearsal {n}")
+    ordinary = _search(tmp_path, "public rehearsal", room_id=1, count=1)
+    assert ordinary["total"] == 2 and ordinary["next"]
+    _break(tmp_path, monkeypatch, source)
+    partial = _search(tmp_path, "public rehearsal", room_id=1, count=1)
+    assert partial["rows"] == ordinary["rows"] and partial["rows"][0]["rooms"] == ["1"]
+    assert (partial["total"], partial["observed"], partial["more"]) == (None, 2, 1)
+    assert partial["snapshot"] is partial["next"] is None
+    assert partial["notes"] == [recall.ROOMS_INCOMPLETE] and len(partial["gaps"]) == 1
+    assert _refused(tmp_path, *_run(ordinary["next"])) == (409, {
+        "code": "recall_snapshot_changed", "error": recall.ROOMS_INCOMPLETE})
+    answer = dialogue_recall.words_history(Memory(tmp_path), dialogue_recall.parse(["public rehearsal"]),
+                                           room=1, count=1, filters={})
+    assert "observed=2; total_unknown" in answer and "public rehearsal 1" in answer and "Continue with" not in answer
+
+
+@pytest.mark.parametrize("indexed", [False, True], ids=["scan", "postings"])
+def test_main_stamp_still_uses_readable_bindings_when_reservations_fail(tmp_path, monkeypatch, indexed):
+    from ouroboros import dialogue_word_index as index, room_appearances
+
+    room = _bound_world(tmp_path)["chat_id"]
+    for n, (task_id, text) in enumerate((("unbound", "chestnut relay unbound"), ("bound", "chestnut relay bound"))):
+        ds.append(tmp_path, "chat", {"chat_id": room, "ts": f"2026-11-01T12:0{n}:00Z", "direction": "out",
+                                     "task_id": task_id, "logical_room_chat_id": 1, "text": text}, appearances=None)
+    _say(tmp_path, "2026-11-01T12:02:00Z", "chestnut relay in its own room", chat_id=room)
+    assert room_appearances.run(tmp_path, lambda: False)["state"] == "done"
+    if indexed:
+        if not index.fts5_available():
+            pytest.skip("SQLite has no FTS5")
+        assert index.run(tmp_path, lambda: False)["state"] == "done"
+    main_hit, = _search(tmp_path, "chestnut relay", room_id=1)["rows"]
+    assert main_hit["address"].startswith(f"row:{room}@") and main_hit["rooms"] == ["1"]
+    assert main_hit["fields"][0]["text"] == "chestnut relay unbound"
+
+    with monkeypatch.context() as partial:
+        _break(tmp_path, partial, "reservations")
+        for scope, expected in (({"room_id": 1}, ["chestnut relay unbound"]),
+                                ({"room_id": room}, ["chestnut relay in its own room"]),
+                                ({}, ["chestnut relay in its own room", "chestnut relay unbound"])):
+            found = _search(tmp_path, "chestnut relay", **scope)
+            assert [row["fields"][0]["text"] for row in found["rows"]] == expected
+            assert found["observed"] == len(expected) and found["total"] is found["snapshot"] is found["next"] is None
+            assert sum("project reservations" in gap for gap in found["gaps"]) == 1
+            if scope == {"room_id": 1}:
+                assert found["rows"][0]["address"] == main_hit["address"] and found["rows"][0]["rooms"] == ["1"]
+        status, body = _refused(tmp_path, *_run(main_hit["reopen"]))
+        assert (status, body["code"]) == (503, "recall_source_unreadable")
+
+    assert _ok(tmp_path, *_run(main_hit["reopen"]))["row"]["address"] == main_hit["address"]
+
+
+def test_scoped_recall_can_page_when_only_other_room_labels_are_incomplete(tmp_path, monkeypatch):
+    _bound_world(tmp_path)
+    # Main's own rule can place these rows; resolving the founding row's other room is separate.
+    _break(tmp_path, monkeypatch, "founding")
+    found = _search(tmp_path, "archive", room_id=1, count=1, order="oldest")
+    assert found["observed"] == 2 and found["total"] is None and found["notes"] == []
+    assert any("rooms_unreadable" in gap for gap in found["gaps"])
+    assert found["rows"][0]["rooms"] == ["1"]
+    assert found["snapshot"] and found["next"]
+    following = _ok(tmp_path, *_run(found["next"]))
+    assert following["rows"][0]["fields"][0]["text"] == "archive loner reply"
 
 
 def test_the_door_tells_an_import_still_running_from_an_observed_edit(tmp_path, monkeypatch):
@@ -554,9 +731,13 @@ def test_a_read_scoped_to_a_room_never_certifies_an_absence_it_could_not_check(t
         break_bindings(tmp_path)
     door = _search(tmp_path, "archive bound", room_id=alpha)  # typed: never an escaping exception
     assert door["total"] is None and door["rows"] == [] and sum("rooms_unreadable" in gap for gap in door["gaps"]) == 1
+    assert door["observed"] == 0 and door["snapshot"] is None and door["next"] is None
     mind = str(_chat_history(SimpleNamespace(drive_root=tmp_path, task_metadata={}, pending_events=[], task_id="t"),
                              words=["archive bound"], room_id=alpha))
     assert "observed=0; total_unknown" in mind and "rooms_unreadable" in mind and "total=0" not in mind
+    if damage == "bindings unreadable":
+        assert any(gap.startswith("rooms_unreadable (StoreMigrating)") for gap in door["gaps"])
+        assert "rooms_unreadable (StoreMigrating)" in mind
 
 
 
@@ -585,3 +766,243 @@ def test_one_strict_registry_read_however_many_bound_tasks_the_hits_hold(tmp_pat
         assert found["total"] == many
         reads[many] = counted[0]
     assert reads[8] == reads[2], reads  # never one registry read per bound task
+
+
+@pytest.mark.parametrize("damage", ["lineage", "null_binding"])
+def test_scoped_words_distinguish_readable_matches_and_an_unknown_absence(tmp_path, monkeypatch, damage):
+    from types import SimpleNamespace
+    from ouroboros import projects_registry
+    from ouroboros.store import StoreBusy
+    from ouroboros.task_results import write_task_result
+    from ouroboros.tools.control_runtime import _chat_history
+
+    project = _bound_world(tmp_path)
+    room = str(project["chat_id"])
+    write_task_result(tmp_path, "other-child", "running", chat_id=0, parent_task_id="bound", root_task_id="bound",
+                      delegation_role="subagent")
+    _say(tmp_path, "2026-11-01T10:20:00Z", "archive inherited heirloom", chat_id=0,
+         direction="out", task_id="other-child")  # Only the current-store lineage can place it.
+    _say(tmp_path, "2026-11-01T10:30:00Z", "archive still hidden", chat_id=0, direction="out", task_id="broken")
+    _say(tmp_path, "2026-11-01T11:30:00Z", "archive unrelated traffic", chat_id=-3)
+
+    def mind(words, **options):
+        ctx = SimpleNamespace(drive_root=tmp_path, task_metadata={}, pending_events=[], task_id="t")
+        return str(_chat_history(ctx, words=[words], room_id=room, **options))
+
+    full = _search(tmp_path, "archive", room_id=room, count=1)
+    assert full["total"] == 3 and full["next"] and "inherited heirloom" in json.dumps(full["rows"])
+    assert "inherited heirloom" in mind("heirloom")
+    assert _search(tmp_path, "doesnotoccur", room_id=room)["total"] == 0
+    assert "total=0" in mind("doesnotoccur")
+    projects_registry._TASK_LINEAGE.pop((str(tmp_path), "other-child"), None)  # force the next read to ask the store
+    if damage == "lineage":
+        real = projects_registry._read_lineage
+
+        def busy(root, ids, *, strict=False):
+            if "other-child" in ids:
+                if strict:
+                    raise StoreBusy("Synthetic task-lineage read timed out")
+                return None
+            return real(root, ids, strict=strict)
+
+        monkeypatch.setattr(projects_registry, "_read_lineage", busy)
+        hidden_words, partial_count = "heirloom", 2
+    else:
+        data = load_bindings(tmp_path)
+        data["bindings"]["broken"] = None
+        save_bindings(tmp_path, data)
+        hidden_words, partial_count = "hidden", 3
+
+    partial = _search(tmp_path, "archive", room_id=room)
+    assert partial["total"] is None and partial["observed"] == partial_count
+    assert partial["snapshot"] is None and partial["next"] is None
+    assert partial["notes"] == ["Room membership could not be checked in full. Start again without snapshot or offset."]
+    assert any("rooms_unreadable" in gap for gap in partial["gaps"])
+    assert "bound work" in json.dumps(partial["rows"]) and "founding words" in json.dumps(partial["rows"])
+    assert "still hidden" not in json.dumps(partial) and "unrelated traffic" not in json.dumps(partial)
+    assert "bound work" in mind("archive") and "total_unknown" in mind("archive")
+    missing = _search(tmp_path, hidden_words, room_id=room)
+    assert missing["total"] is None and missing["observed"] == 0 and missing["rows"] == []
+    assert "total_unknown" in mind(hidden_words) and "absence is not established" in mind(hidden_words)
+    assert _refused(tmp_path, *_run(full["next"])) == (409, {
+        "code": "recall_snapshot_changed", "error": partial["notes"][0]})
+
+
+def test_scoped_postings_match_full_pages_and_read_fewer_bodies(tmp_path, monkeypatch):
+    from ouroboros import dialogue_word_index as index
+    from ouroboros.projects_registry import create_project
+    from ouroboros.task_results import write_task_result
+
+    if not index.fts5_available():
+        pytest.skip("SQLite has no FTS5")
+    project = create_project(tmp_path, "alpha", name="Alpha")
+    room = project["chat_id"]
+    from ouroboros.projects_registry import bind_task_to_project
+
+    bind_task_to_project(tmp_path, "parent", project["id"], origin={"absent": "system"})
+    write_task_result(tmp_path, "sub", "completed", parent_task_id="parent", root_task_id="parent",
+                      delegation_role="subagent", chat_id=0)
+    for n in range(60):
+        _say(tmp_path, f"2026-11-01T10:{n:02d}:00Z", "unrelated local memo", chat_id=room)
+
+    # The old posting must be rejected when a row now has different words.
+    removed = ds.append(tmp_path, "chat", {"ts": "2026-11-01T11:00:00Z", "direction": "in", "chat_id": room,
+                                           "text": "hazelnut no longer visible"})
+    corrected = ds.append(tmp_path, "chat", {"ts": "2026-11-01T11:01:00Z", "direction": "in", "chat_id": room,
+                                             "text": "wrong word"})
+    _say(tmp_path, "2026-11-01T11:02:00Z", "hazelnut inherited reply", chat_id=0, direction="out", task_id="sub")
+    _say(tmp_path, "2026-11-01T11:03:00Z", "hazelnut other room", chat_id=7)
+    _say(tmp_path, "2026-11-01T11:04:00Z", "hazelnut synthetic", chat_id=-3)
+    _say(tmp_path, "2026-11-01T11:05:00Z", "hazelnut hidden", chat_id=0)
+    assert index.run(tmp_path, lambda: False)["state"] == "done"
+    ds.revise_text(tmp_path, "chat", removed.seq, "replaced memo")
+    ds.revise_text(tmp_path, "chat", corrected.seq, "hazelnut corrected")
+    _say(tmp_path, "2026-11-01T11:06:00Z", "hazelnut newly added", chat_id=room)
+
+    real, reads = ds._row, []
+
+    def counted(record):
+        row = real(record)
+        reads.append(row.seq)
+        return row
+
+    monkeypatch.setattr(ds, "_row", counted)
+
+    def pages(order):
+        first = _search(tmp_path, "hazelnut", room_id=room, order=order, count=1)
+        second = _ok(tmp_path, *_run(first["next"]))
+        final = _ok(tmp_path, *_run(second["next"]))
+        return first, second, final
+
+    paths, bodies = {}, {}
+    for order in ("newest", "oldest"):
+        reads.clear()
+        paths[order] = pages(order)
+        bodies[order] = len(reads)
+        with monkeypatch.context() as scan:
+            scan.setattr(index, "candidates", lambda *_a, **_kw: None)
+            reads.clear()
+            assert pages(order) == paths[order]
+            print(f"scoped {order}: {bodies[order]} postings vs {len(reads)} scan bodies across three pages")
+            assert bodies[order] * 5 < len(reads)
+    rows = [page["rows"][0]["fields"][0]["text"] for page in paths["oldest"]]
+    assert rows == ["hazelnut corrected", "hazelnut inherited reply", "hazelnut newly added"]
+
+
+def test_main_words_name_pending_appearances_only_when_a_written_chat_can_collide(tmp_path):
+    from ouroboros import room_appearances
+    from ouroboros.memory import Memory
+    from ouroboros.projects_registry import create_project
+
+    room = create_project(tmp_path, "alpha")["chat_id"]
+    ds.append(tmp_path, "chat", {"ts": "2026-11-01T10:00:00Z", "direction": "in", "chat_id": 1,
+                                 "text": "archive ordinary"}, appearances=None)
+    assert room_appearances.pending_below(tmp_path, ds.stream_end(tmp_path, "chat"))
+    ordinary = _search(tmp_path, "archive", room_id=1)
+    assert ordinary["total"] == 1 and ordinary["snapshot"]
+
+    ds.append(tmp_path, "chat", {"ts": "2026-11-01T11:00:00Z", "direction": "out", "chat_id": room,
+                                 "logical_room_chat_id": 1, "source": "skill:telegram",
+                                 "transport": {"kind": "telegram", "conversation_id": str(room), "bot_id": "123"},
+                                 "text": "archive bridge answer"}, appearances=None)
+    partial = _search(tmp_path, "archive", room_id=1, count=1)
+    assert partial["rows"] == ordinary["rows"] and partial["observed"] == 1
+    assert partial["total"] is partial["next"] is partial["snapshot"] is None
+    assert partial["notes"] == [recall.ROOMS_INCOMPLETE]
+    assert any(gap.startswith("appearances_deriving") and "Project" not in gap for gap in partial["gaps"])
+    absent = dialogue_recall.words_history(Memory(tmp_path), dialogue_recall.parse(["bridge answer"]),
+                                            room=1, filters={})
+    assert "observed=0; total_unknown" in absent and "absence is not established" in absent
+    assert "Continue with" not in absent
+
+    assert room_appearances.run(tmp_path, lambda: False)["state"] == "done"
+    caught_up = _search(tmp_path, "archive", room_id=1, count=1)
+    assert caught_up["total"] == 2 and not caught_up["gaps"]
+    assert caught_up["rows"][0]["fields"][0]["text"] == "archive bridge answer"
+    assert _ok(tmp_path, *_run(caught_up["next"]))["rows"] == ordinary["rows"]
+    bridge = caught_up["rows"][0]
+    everywhere = _search(tmp_path, "archive bridge answer")["rows"][0]
+    reopened = _ok(tmp_path, *_run(bridge["reopen"]))["row"]
+    for result in (bridge, everywhere, reopened):
+        assert result["rooms"] == ["1"] and result["room_id"] == "1"
+        assert result["address"] == bridge["address"] and result["address"].startswith(f"row:{room}@")
+
+    # A later unindexed Main-native row is found through its physical key; it cannot invent a collision.
+    ds.append(tmp_path, "chat", {"ts": "2026-11-01T12:00:00Z", "direction": "in", "chat_id": 1,
+                                 "text": "archive later ordinary"}, appearances=None)
+    assert room_appearances.pending_below(tmp_path, ds.stream_end(tmp_path, "chat"))
+    later = _search(tmp_path, "archive", room_id=1, count=1)
+    assert later["total"] == 3 and not later["gaps"] and later["snapshot"] and later["next"]
+    assert later["rows"][0]["fields"][0]["text"] == "archive later ordinary"
+    assert _ok(tmp_path, *_run(later["next"]))["rows"] == [bridge]
+
+
+def test_project_words_keep_proven_hits_during_appearance_derivation(tmp_path):
+    from ouroboros import room_appearances
+    from ouroboros.projects_registry import bind_task_to_project, create_project
+
+    project = create_project(tmp_path, "alpha")
+    room = project["chat_id"]
+    bind_task_to_project(tmp_path, "bound", project["id"], origin={"absent": "system"})
+    _say(tmp_path, "2026-11-01T10:00:00Z", "archive established", chat_id=room)
+    ds.append(tmp_path, "chat", {"ts": "2026-11-01T11:00:00Z", "direction": "out", "chat_id": 1,
+                                 "type": "main_notice", "task_id": "bound", "text": "archive old notice"},
+              appearances=None)
+    partial = _search(tmp_path, "archive", room_id=room)
+    assert "archive established" in json.dumps(partial["rows"])
+    assert partial["total"] is partial["next"] is partial["snapshot"] is None
+    assert any(gap.startswith("appearances_deriving") for gap in partial["gaps"])
+    assert room_appearances.run(tmp_path, lambda: False)["state"] == "done"
+    full = _search(tmp_path, "archive", room_id=room)
+    assert full["total"] == 2 and full["snapshot"] and not full["gaps"]
+
+
+def test_project_words_keep_proven_hits_with_an_unreadable_reply_target(tmp_path):
+    from ouroboros import room_appearances
+    from ouroboros.chat_references import reference_from_row
+    from ouroboros.projects_registry import bind_task_to_project, create_project
+    from tests._dialogue import import_all, seed
+
+    project = create_project(tmp_path, "alpha")
+    room = project["chat_id"]
+    target = {"ts": "2026-10-01T05:00:00Z", "direction": "system", "chat_id": 1, "task_id": "bound",
+              "type": "project_completion_summary", "text": "archive old award"}
+    ref = {key: value for key, value in reference_from_row(target).items() if key != "target_home"}
+    reply = {"ts": "2026-10-01T06:00:00Z", "direction": "in", "chat_id": 1, "client_message_id": "torn",
+             "text": "archive unplaced reply", "reply_to": ref}
+    seed(tmp_path, archives={"chat_20261001T000000.jsonl": [json.dumps(target)[:48] + "\n", reply]})
+    import_all(tmp_path)
+    bind_task_to_project(tmp_path, "bound", project["id"], origin={"absent": "system"})
+    _say(tmp_path, "2026-11-01T10:00:00Z", "archive established", chat_id=room)
+    assert room_appearances.run(tmp_path, lambda: False)["state"] == "done"
+    partial = _search(tmp_path, "archive", room_id=room)
+    row, = partial["rows"]
+    assert row["fields"][0]["text"] == "archive established"
+    assert partial["total"] is partial["next"] is partial["snapshot"] is None
+    assert partial["notes"] == [recall.ROOMS_INCOMPLETE]
+    assert any(gap.startswith("reply_target_unreadable") for gap in partial["gaps"])
+    assert not any(gap.startswith("appearances_deriving") for gap in partial["gaps"])
+
+
+def test_scoped_words_refuse_a_cursor_after_binding_an_existing_task(tmp_path):
+    from ouroboros.projects_registry import bind_task_to_project, create_project
+
+    project = create_project(tmp_path, "alpha")
+    _say(tmp_path, "2026-11-01T10:00:00Z", "archive oldest")
+    _say(tmp_path, "2026-11-01T11:00:00Z", "archive middle")
+    _say(tmp_path, "2026-11-01T12:00:00Z", "archive newest", direction="out", task_id="bound")
+    first = _search(tmp_path, "archive", room_id=1, count=1)
+    assert first["total"] == 3 and first["next"]
+    next_page = _run(first["next"])
+    second = _ok(tmp_path, *next_page)
+    assert second["snapshot"] == first["snapshot"]
+    assert second["rows"][0]["fields"][0]["text"] == "archive middle"
+    end = ds.stream_end(tmp_path, "chat")
+    revision = ds.meta(tmp_path, "chat_text_revision")
+    bind_task_to_project(tmp_path, "bound", project["id"], origin={"absent": "system"})
+    assert ds.stream_end(tmp_path, "chat") == end and ds.meta(tmp_path, "chat_text_revision") == revision
+    rebound = _search(tmp_path, "archive", room_id=1, count=1)
+    assert rebound["total"] == 2 and rebound["snapshot"] != first["snapshot"]
+    assert rebound["rows"][0]["fields"][0]["text"] == "archive middle"
+    status, body = _refused(tmp_path, *next_page)
+    assert (status, body["code"]) == (409, "recall_snapshot_changed")

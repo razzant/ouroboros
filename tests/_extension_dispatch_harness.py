@@ -31,8 +31,11 @@ def as_server() -> None:
 def settings_and_repo(monkeypatch, repo_root: pathlib.Path) -> None:
     from ouroboros import config
 
-    monkeypatch.setattr(config, "load_settings", lambda: {})
-    monkeypatch.setattr(config, "get_skills_repo_path", lambda: str(repo_root))
+    # Both functions can be bound by the first ToolRegistry constructed here.
+    settings_path = repo_root.parent / "extension-dispatch-settings.json"
+    settings_path.write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(config, "SETTINGS_PATH", settings_path)
+    monkeypatch.setenv("OUROBOROS_SKILLS_REPO_PATH", str(repo_root))
 
 
 def batch(registry, drive_root, *calls, task_id: str = "genprobe-task"):
@@ -60,8 +63,8 @@ def supervisor(monkeypatch, verdict="SAFE", runtime="advanced"):
     reset_safety_stores()
     monkeypatch.setattr(safety, "_SAFETY_STORM_UNTIL", 0)
     monkeypatch.setattr(safety, "_CHAIN_STORMS", {})
-    monkeypatch.setattr(safety, "_resolve_safety_routing", lambda: (False, False, None))
-    monkeypatch.setattr(safety, "get_safety_model", lambda: "fixture/checker")
+    monkeypatch.setattr(safety, "_resolve_safety_routing", lambda _selection=None: (False, False, None))
+    monkeypatch.setattr(safety, "safety_route", lambda: ("fixture/checker", False))
     monkeypatch.setattr(safety, "get_safety_mode", lambda *_a: "full")
     monkeypatch.setattr(safety, "get_runtime_mode", lambda: runtime)
     monkeypatch.setattr(safety, "_emit_durable_safety_event", lambda *_a, **_k: None)

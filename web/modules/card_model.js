@@ -31,7 +31,7 @@ import { modelWaitReasonLabel, modelWaitRoleLabel } from './model_wait.js';
 import { controlIcon } from './page_icons.js';
 import { modalNotice, showToast } from './toast.js';
 import { bindPopoverPosition } from './ui_interactions.js';
-import { describeRoute, normalizeRoute, routeKey, sameRoute, shortName } from './chat_model_routes.js';
+import { describeRoute, normalizeRoute, routeKey, routeSource, sameRoute, shortName } from './chat_model_routes.js';
 import { CONFIRMATION_FIELD, confirmRecipients, withRecipients } from './recipient_disclosure.js';
 
 // When a change of a work's model takes effect, in the answer's own code (`applied`).
@@ -43,7 +43,7 @@ export const APPLIED_WORDS = Object.freeze({
 const BASIS_WORDS = Object.freeze({
     main: ['model.basis.main', 'follows Main'],
     room: ['model.basis.room', 'this room\'s model'],
-    copied: ['model.basis.copied', 'copied from Main'],  // a room's model nobody chose there (`lead.copied`)
+    copied: ['model.basis.initial', 'this room\'s initial model'],  // a room's model nobody chose there (`lead.copied`)
     owner: ['model.basis.owner', 'you chose it'],
     owner_words: ['model.basis.owner_words', 'you asked for it'],
     owner_press: ['model.basis.owner_press', 'you pressed this option'],
@@ -51,10 +51,12 @@ const BASIS_WORDS = Object.freeze({
     place: ['model.basis.place', 'its place\'s model'],
     circle: ['model.basis.circle', 'its circle\'s model'],
 });
-// A fallback's cause is the failed call's code (lead_fact.adopt_fallback). The codes whose condition the wait card
-// already names are said in its words (model_wait.js); any other code is shown as the server gave it.
+// A fallback's cause is the failed call's code (lead_fact.fallback_cause). The codes whose condition the wait card
+// already names are said in its words (model_wait.js). No card waits for a server engine this computer may not send to
+// yet, so that condition has its own words here; any other code is shown as the server gave it.
 const CAUSE_WAIT_REASONS = Object.freeze({ subscription_window_exhausted: 'quota', quota_exhausted: 'quota',
     auth_error: 'auth', auth_required: 'auth', connection_unavailable: 'connection_unavailable' });
+const CAUSE_WORDS = Object.freeze({ remote_scope_unconfirmed: 'Sending to the server engine is not confirmed here' });
 // The two causes the fact's own words already say: a fallback with no failure code, and the mind's own switch.
 const CAUSES_SAID = new Set(['configured fallback', 'switch_model']);
 // A refused act by the server's `reason_code`. The last three are 503s: the decision is saved and only its delivery
@@ -84,7 +86,8 @@ export function causeWords(cause) {
     const code = String(cause || '').trim();
     if (!code || CAUSES_SAID.has(code)) return '';
     const reason = CAUSE_WAIT_REASONS[code];
-    return reason ? translateString(modelWaitReasonLabel(reason)) : code;
+    const words = reason ? modelWaitReasonLabel(reason) : CAUSE_WORDS[code];
+    return words ? translateString(words) : code;
 }
 
 /**
@@ -153,11 +156,12 @@ export function leadView(lead, { index = null, since = '', queued = false } = {}
     const quote = primary ? lead.primary.cited : lead.cited;
     const cited = typeof quote?.text === 'string' && quote.text.length ? { text: quote.text, clipped: quote.clipped === true } : null;
     const parts = [fallback ? origin : said.sourceLabel, said.short, fallback && since ? fmt('since {time}', { time: since }) : ''];
+    // The basis the words name: a room's model nobody chose there is its initial one (`lead.copied`).
+    const basisKey = basis === 'room' && lead.copied === true ? 'copied' : basis;
     return {
-        said, basis, fallback, primary, awaitingPrimary, leftMain, leftName, since, parts, cited,
+        said, basis, basisKey, fallback, primary, awaitingPrimary, leftMain, leftName, since, parts, cited,
         name: parts.filter(Boolean).join(' · '),
-        why: fallback ? left : [basis === 'main' ? '' : basisWords(basis === 'room' && lead.copied === true ? 'copied' : basis), left]
-            .filter(Boolean).join(' · '),
+        why: fallback ? left : [basis === 'main' ? '' : basisWords(basisKey), left].filter(Boolean).join(' · '),
         pending: pending && !sameRoute(pending, said.route)
             ? fmt(queued ? '→ {model} when it starts' : '→ {model} at the next step', { model: shortName(pending) }) : '',
         cause: causeWords(lead.cause),
@@ -385,7 +389,7 @@ export function paintCardModel(record, view, deps = {}) {
         // Set only when its words change: the room repaints every live card on each catalog notify, and an
         // unchanged label is no announcement (DESIGN §4).
         const label = [fmt('This work\'s model: {model}, {source}', { model: said.said.short, source: said.said.sourceLabel }),
-            said.fallback ? said.name : basisWords(said.basis)].filter(Boolean).join(', ');
+            said.fallback ? said.name : basisWords(said.basisKey)].filter(Boolean).join(', ');
         if (state.fact.getAttribute('aria-label') !== label) state.fact.setAttribute('aria-label', label);
     }
     syncSeparator(state);
@@ -525,11 +529,14 @@ export function openCardModel(record) {
         }
     }
     // Main's row follows Main; any other row is that route, Main's model now included (a model row is always itself).
-    // The route still serving a pending switch is a choice again: it cancels the switch before the next step.
+    // The route still serving a pending switch is a choice again: it cancels the switch before the next step. So is
+    // the route it is on, on a server engine: sent as a set, it is where this work's own answer is given when the
+    // server asks for one, and like any set it makes the route this work's own choice.
     const pick = (route) => {
         const choice = next();
         if (!route) return choice.follows ? close({ focus: true }) : run('follow');
-        if (!choice.follows && !view().said.fallback && !choice.pending && sameRoute(route, choice.route)) return close({ focus: true });
+        if (!choice.follows && !view().said.fallback && !choice.pending && sameRoute(route, choice.route)
+            && !routeSource(route).startsWith('remote:')) return close({ focus: true });
         return run('set', route);
     };
 

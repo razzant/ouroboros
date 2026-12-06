@@ -56,7 +56,8 @@ def test_store_task_result_persists_only_compact_review_projection(tmp_path):
 
     payload = read_result(tmp_path, "task-review-projection")
     actor = payload["review_projection"]["panels"][0]["actors"][0]
-    assert actor["model"] == "openai/gpt-5.6-sol"
+    # The saved row holds no reply that names a model: its label is what was asked, never what answered.
+    assert (actor["model"], actor["requested_model"]) == ("", "openai/gpt-5.6-sol")
     assert actor["parse_status"] == "valid"
     assert actor["semantic_verdict"] == "DEGRADED"
     assert "raw_text" not in actor

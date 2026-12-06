@@ -673,7 +673,7 @@ def test_commit_gate_review_refuses_unverified_root_cap_authority_without_dispat
     slot = [("slot_1", {"surface": "commit_gate", "task_id": "pre-ambig", "root_task_id": "pre-ambig"}, "triad/a", 1000, 100)]
     with ua.usage_scope(_scope(data_root, "pre-ambig", "pre-ambig", "pre-ambig", root_limit=None, group_limit=100.0)):
         with pytest.raises(review_continuation.ContinuationRefused) as refused:
-            review_continuation._admit_new_generation(s_amb, data_root, s_amb, slot, [])
+            review_continuation._admit_new_generation(s_amb, data_root, s_amb, slot)
     assert refused.value.reason == "billing_authority_unavailable" and "root_cap_source_ambiguous" in str(refused.value)
     assert "known spend has reached" not in str(refused.value).lower()
 

@@ -516,6 +516,7 @@
     "lightModel": "openai/gpt-6-luna",
     "localChatFormat": "",
     "localContextLength": 80000,
+    "localFallbackOnly": false,
     "localFilename": "",
     "localGpuLayers": -1,
     "localPort": 8766,

@@ -38,6 +38,9 @@ def test_finish_gist_rule_reaches_every_real_tool_projection(tmp_path, dialect):
     assert schema["function"]["description"].startswith(expected + "\n\n")
     field = schema["function"]["parameters"]["properties"]["summary"]
     assert field["description"].startswith("The gist, as this tool's description says; a held cause takes precedence.")
+    # Fresh owner-source selection is explained at the held-draft offer, not on every request.
+    selector = {"type": "string", "description": "Exact offered retained or whole held response hash."}
+    assert schema["function"]["parameters"]["properties"]["answer_sha256"] == selector
     if dialect == "openai_function":
         projected = LLMClient._sanitize_chat_completion_tools([schema])[0]["function"]
     elif dialect == "openai_custom":
@@ -50,6 +53,11 @@ def test_finish_gist_rule_reaches_every_real_tool_projection(tmp_path, dialect):
         projected = _request({"source": "codex", "resolved_model": "test-model"}, [], [schema],
                              {"model_account_override": ""})["tools"][0]["function"]
     assert projected["description"].startswith(expected)
+    if dialect == "openai_custom":
+        parameters = json.loads(projected["description"].rsplit("Input must be one JSON object matching this schema: ", 1)[1])
+    else:
+        parameters = projected["input_schema" if dialect == "anthropic" else "parameters"]
+    assert parameters["properties"]["answer_sha256"] == selector
 
 # Conditions the custom projection clipped from the schedule_subagent tail before #502. Check the
 # instructions in the delivered lead, not the placement or exact wording of the old paragraph.

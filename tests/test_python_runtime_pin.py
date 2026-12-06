@@ -17,6 +17,12 @@ import sys
 import pytest
 from packaging.markers import Marker
 from packaging.requirements import Requirement
+from packaging.version import Version
+
+if sys.version_info >= (3, 11):
+    import tomllib
+else:
+    import tomli as tomllib
 
 REPO = pathlib.Path(__file__).resolve().parents[1]
 CHECKER = REPO / "scripts" / "check_python_build.py"
@@ -80,6 +86,27 @@ def test_each_python_takes_exactly_one_pillow_line(python, pillow):
             if not marker.strip() or Marker(marker.strip()).evaluate(_environment(python)):
                 locked.append(requirement.strip().split("==", 1)[1])
     assert len(locked) == 1 and locked[0].split(".")[0] == pillow.split(".")[0]
+
+
+@pytest.mark.parametrize("python", ["3.10.0", "3.10.22", "3.11.0", "3.12.15"])
+def test_filelock_fixes_reach_python_311_and_310_keeps_its_line(python):
+    env = _environment(python)
+
+    def filelock_specs(lines):
+        reqs = (Requirement(line) for line in lines if line.strip() and not line.lstrip().startswith("#"))
+        return [r.specifier for r in reqs if r.name.lower() == "filelock" and (not r.marker or r.marker.evaluate(env))]
+
+    declared = filelock_specs(tomllib.loads(_read("pyproject.toml"))["project"]["dependencies"])
+    locked, = filelock_specs(_read("requirements-runtime.lock").splitlines())
+    pin, = locked
+    assert pin.operator == "=="
+    if env["python_version"] == "3.10":
+        assert declared == []  # Only the runtime lock pins the legacy dependency.
+        assert pin.version == "3.32.2"
+    else:
+        floor, = declared
+        assert any(s.operator == ">=" and Version(s.version) >= Version("4.3.3") for s in floor)
+        assert Version(pin.version) in floor
 
 
 def _check(*args: str) -> subprocess.CompletedProcess:

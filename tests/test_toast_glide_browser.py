@@ -51,12 +51,35 @@ GLIDE = """async () => {
     const second = toasts[1];
     const tops = [second.getBoundingClientRect().top];
     toasts[0].querySelector('.toast-dismiss').click();
+    // The engine's own transition says what the glide is: its time, its curve and where it starts. Held at a few times
+    // of its own, the box is read with no clock between the two readings, and then it must run to its end. That holds
+    // however few frames a runner paints, and whenever a frame's callback starts (#4656).
+    const run = second.getAnimations().find((a) => a.transitionProperty === 'transform');
+    let motion = null, ended = null;
+    const held = [];
+    if (run) {
+        motion = { duration: run.effect.getTiming().duration, easing: run.effect.getTiming().easing,
+            from: new DOMMatrixReadOnly(run.effect.getKeyframes()[0].transform).m42 };
+        run.pause();
+        for (const at of [0, 20, 50, 100, 200, 279]) {
+            run.currentTime = at;
+            held.push({ at, top: second.getBoundingClientRect().top, progress: run.effect.getComputedTiming().progress });
+        }
+        run.currentTime = 0;
+        run.play();
+        ended = await Promise.race([run.finished.then(() => 'finished', () => 'cancelled'),
+            new Promise((resolve) => setTimeout(() => resolve('still running after 3 s'), 3000))]);
+    }
     for (let i = 0; i < 40; i += 1) {
         await new Promise((resolve) => requestAnimationFrame(resolve));
         tops.push(second.getBoundingClientRect().top);
     }
-    return { tops, gone: !toasts[0].isConnected, stack: document.querySelectorAll('#toast-stack .toast').length };
+    const root = getComputedStyle(document.documentElement), time = root.getPropertyValue('--motion-close').trim();
+    return { tops, held, ended, motion, gone: !toasts[0].isConnected, stack: document.querySelectorAll('#toast-stack .toast').length,
+        close: { duration: parseFloat(time) * (/ms$/.test(time) ? 1 : 1000), easing: root.getPropertyValue('--ease-sheet') } };
 }"""
+# The close motion the design book publishes (docs/DESIGN.md "Motion": `--motion-close`, 280 ms going out).
+CLOSE_MS = 280
 
 
 @pytest.mark.parametrize('reduce', [False, True], ids=['motion', 'reduced'])
@@ -78,11 +101,23 @@ def test_a_dismissed_toast_leaves_and_the_one_below_glides_into_its_place(toast_
     assert travel > 30, ('the one below took the place of the one that left', facts)
     assert all(step <= 0.5 for step in steps), ('it only ever moves up into the place', steps)
     if reduce:
+        # The frames below are sampled after any transition has run out, so the engine says whether one ran at all.
+        assert not facts['motion'], ('no transition with reduced motion', facts)
         assert sum(1 for step in steps if step < -0.5) <= 1, ('at once with reduced motion', steps)
     else:
-        assert max(-step for step in steps) < travel * 0.6, ('no one-frame jump into the place', steps)
-        assert sum(1 for step in steps if step < -0.5) >= 3, ('it glides over several frames', steps)
-
+        # No jump into the place: the one below runs one transform transition, on the published close motion, from
+        # where it stood; held at times of its own it stands on its curve; and it runs to its end. One sampled step
+        # says nothing by itself: a runner that drops frames joins several into one (#4656).
+        motion, close = facts['motion'], facts['close']
+        assert motion, ('the one below glides by a transform transition', facts)
+        assert motion['duration'] == close['duration'] == CLOSE_MS \
+            and ''.join(motion['easing'].split()) == ''.join(close['easing'].split()), ('on the close motion', motion, close)
+        assert abs(motion['from'] - travel) <= 1, ('the glide starts where the notice stood, the whole way', motion, travel)
+        progress = [at['progress'] for at in facts['held']]
+        assert progress[0] == 0 and progress == sorted(progress) and progress[-1] > 0.99, ('its curve runs the whole way', facts)
+        for at in facts['held']:
+            assert abs(at['top'] - (tops[-1] + motion['from'] * (1 - at['progress']))) <= 0.5, ('held, it stands on its curve', at, facts)
+        assert facts['ended'] == 'finished', ('the glide runs to its end', facts)
 
 STACK = '#toast-stack'
 CLOSE = f'{STACK} .toast-dismiss'

@@ -168,12 +168,15 @@ def test_a_skill_s_inline_button_press_writes_no_owner_row(host, monkeypatch):
 def test_the_telegram_buttons_mark_their_command_as_a_press():
     """The producer stamp, on the inline consciousness buttons' one inject (``skills/telegram/plugin.py``)."""
     tree = ast.parse((REPO / "skills" / "telegram" / "plugin.py").read_text(encoding="utf-8"))
-    payloads = [node for node in ast.walk(tree) if isinstance(node, ast.Dict)
-                and any(isinstance(key, ast.Constant) and key.value == "text" for key in node.keys)
-                and any(isinstance(value, ast.Name) and value.id == "translated" for value in node.values)]
-    assert len(payloads) == 1
-    stamp = dict(zip([getattr(key, "value", None) for key in payloads[0].keys], payloads[0].values))["ui_control"]
-    assert ast.literal_eval(stamp) == {"name": "telegram_mind_panel"}
+    (producer,) = [node for node in ast.walk(tree) if isinstance(node, ast.AsyncFunctionDef)
+                   and node.name == "inject_turn"]
+    (inject,) = [node for node in ast.walk(producer) if isinstance(node, ast.Call)
+                 and isinstance(node.func, ast.Name) and node.func.id == "_inject"]
+    payload = inject.args[1]
+    assert isinstance(payload, ast.Dict)
+    fields = {getattr(key, "value", None): value for key, value in zip(payload.keys, payload.values)}
+    assert isinstance(fields["text"], ast.Name) and fields["text"].id == producer.args.args[0].arg
+    assert ast.literal_eval(fields["ui_control"]) == {"name": "telegram_mind_panel"}
 
 
 @pytest.mark.parametrize(("path", "frame"), [

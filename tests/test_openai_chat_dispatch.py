@@ -742,6 +742,53 @@ def test_a_custom_call_the_schema_refuses_names_its_field_and_its_healthy_neighb
     assert target.path.read_bytes() == note.raw and journal.read_bytes() == rows
 
 
+def test_a_custom_call_whose_name_is_no_bare_token_is_named_by_its_length_and_given_the_call_form(tmp_path):
+    """The arguments pasted into a custom call's name: the exact schema refuses it as an unknown tool before any
+    handler, the refusal repeats nothing from that name and gives the call's form in place of asking to correct the
+    arguments; a bare unknown name keeps its exact refusal."""
+    from ouroboros.tool_policy import call_form_line, miss_label
+    from ouroboros.tools.knowledge import get_tools as knowledge_tools
+    from ouroboros.tools.registry import ToolContext, ToolRegistry
+
+    schemas = {entry.name: entry.schema for entry in knowledge_tools()}
+    candidate = bind_wire_candidate(
+        target=_target(),
+        api_surface="chat.completions",
+        source_payload={
+            "model": "future-model-without-prefix",
+            "messages": [{"role": "user", "content": "Read the note."}],
+            "reasoning_effort": "medium",
+            "tool_choice": "auto",
+            "tools": [{"type": "function", "function": schemas["knowledge_read"]}],
+        },
+        candidate_spec=WireCandidateSpec("openai_chat_custom", "medium", "requested_wire_form"),
+        requested_effort="medium",
+        ladder_ordinal=1,
+    )
+    glued = 'knowledge_read {"topic": "CANARY-7f3a9e"}'
+    calls, receipts = normalize_openai_custom_tool_calls([
+        _custom_call("call-glued", glued, "{}"), _custom_call("call-bare", "knowledge_lookup", "{}")], candidate)
+    assert [receipt.error_code for receipt in receipts] == ["unknown_tool", "unknown_tool"]
+    drive = tmp_path / "drive"
+    registry = ToolRegistry(repo_dir=tmp_path, drive_root=drive)
+    registry.set_context(ToolContext(repo_dir=tmp_path, drive_root=drive, task_id="custom"))
+    registry._ctx._request_wire_custom_receipts = receipts
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    messages = [{"role": "assistant", "content": "", "tool_calls": calls}]
+
+    errors = handle_tool_calls(calls, registry, logs, "task", StatefulToolExecutor(), messages, {"tool_calls": []},
+                               lambda _text: None)
+
+    replies = {item["tool_call_id"]: item["content"] for item in messages if item.get("role") == "tool"}
+    assert errors == 2, replies
+    assert (f"⚠️ TOOL_ARG_ERROR: Arguments for {miss_label(glued)} failed the exact custom-tool schema "
+            f"(unknown_tool). {call_form_line(False)}") in replies["call-glued"], replies
+    assert "canary" not in replies["call-glued"].lower() and "Correct the arguments" not in replies["call-glued"]
+    assert ("⚠️ TOOL_ARG_ERROR: Arguments for 'knowledge_lookup' failed the exact custom-tool schema "
+            "(unknown_tool). Correct the arguments and call the tool again.") in replies["call-bare"], replies
+
+
 def test_custom_declined_spellings_offer_canonical_syntax_without_dispatch(tmp_path):
     import json
 

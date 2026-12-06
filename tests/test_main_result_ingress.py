@@ -168,7 +168,7 @@ def test_ingress_after_real_fallback_uses_adopted_plan_and_sent_envelope(main_lo
     answer, _, _ = f.run([refused, call(TOOL, {"name": "small"}, "fallback-result"), {"content": "done"}])
 
     assert answer == "done" and executed == ["small"]
-    assert [request["model"] for request in f.inputs] == ["openai/test-model", "openai/alternate", "openai/alternate"]
+    assert [request["model"] for request in f.inputs] == [original_plan.model, "openai/alternate", "openai/alternate"]
     assert measurements, "Fallback tool results must still use Main's allocation callback"
     for measured in measurements:
         assert measured["plan"] is not original_plan

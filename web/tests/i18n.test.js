@@ -119,6 +119,51 @@ test('tr treats a code whose English moved since generation as a stale miss', as
     applyPayload(EN);
 });
 
+// A template keyed apart from its English reads a generated entry only while it translates that English: its `source`,
+// else the text key itself, which is what a phone's batch under the key wrote (#3889/#3992). Pins render as written.
+test('fmt reads a generated entry under its key only while it translates the same English', async () => {
+    const behind = 'behind “{name}”';
+    const memory = (entry) => applyPayload({ ...RU, entries: { ...RU_ENTRIES, [behind]: entry } });
+    memory({ text: 'после «{name}»', provenance: 'generated' });
+    assert.equal(fmt(behind, { name: 'Atlas' }), 'после «Atlas»', 'the same English reads the words the phone bought');
+    assert.deepEqual(pendingMisses(), []);
+    assert.equal(fmt(behind, { name: 'Atlas' }, 'queued after {name}'), 'queued after Atlas');
+    assert.deepEqual(pendingMisses(), [behind]);
+    sent.length = 0;
+    await flushMisses();
+    const { source, params, stale } = sent[0].items[0].context;
+    assert.deepEqual({ source, params, stale }, { source: 'queued after {name}', params: ['name'], stale: true });
+    memory({ text: 'в очереди за {name}', provenance: 'generated', source: 'queued after {name}' });
+    assert.equal(fmt(behind, { name: 'Atlas' }, 'queued after {name}'), 'в очереди за Atlas');
+    assert.equal(fmt(behind, { name: 'Atlas' }), 'behind “Atlas”', 'and the key\'s own English asks again');
+    assert.deepEqual(pendingMisses(), [behind]);
+    for (const [provenance, text, shown] of [['owner', '', ''], ['imported', 'за {name}', 'за Atlas']]) {
+        memory({ text, provenance, source: 'queued after {name}' });
+        assert.equal(fmt(behind, { name: 'Atlas' }), shown, provenance);
+    }
+    assert.deepEqual(pendingMisses(), []);
+    applyPayload(EN);
+});
+
+// A store written before text keys kept their source holds the template's words with only its hash. The host leaves
+// such a row out of the payload (gateway/ui_i18n._readable); one an older host still hands over reads as the key's
+// English, so the template is a stale miss until the source the hash proves is named (ui_translation._name_sources).
+test('fmt reports an older entry without a source as stale until the host names it', async () => {
+    const behind = 'behind “{name}”';
+    const hash = 'sha256:0123456789abcdef01234567';
+    const older = { text: 'в очереди за {name}', provenance: 'generated', source_hash: hash };
+    applyPayload({ ...RU, entries: { ...RU_ENTRIES, [behind]: older } });
+    assert.equal(fmt(behind, { name: 'Atlas' }, 'queued after {name}'), 'queued after Atlas');
+    sent.length = 0;
+    await flushMisses();
+    const { source, stale } = sent[0].items[0].context;
+    assert.deepEqual({ source, stale }, { source: 'queued after {name}', stale: true });
+    applyPayload({ ...RU, entries: { ...RU_ENTRIES, [behind]: { ...older, source: 'queued after {name}' } } });
+    assert.equal(fmt(behind, { name: 'Atlas' }, 'queued after {name}'), 'в очереди за Atlas');
+    assert.deepEqual(pendingMisses(), []);
+    applyPayload(EN);
+});
+
 // A door's sign is drawn after its words, never typed into them (#4373 item 8). A memory saved before that keeps the
 // doors' earlier labels ("All {n} ›", "Read more ›") and translations that end in the mark. Pinned words, the owner's or
 // an import's, answer the bare label and show without the mark, so the drawn sign is the only one; a generated entry is

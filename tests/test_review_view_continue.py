@@ -34,7 +34,8 @@ def successor(ctx):
     row = load_task_result(ctx.drive_root, ctx.task_id, strict=True)
     binding = {'successor_task_id': successor_id(ctx.task_id, 'continue-view-test'), 'chat_id': 7,
                'workspace_root': str(ctx.repo_dir), 'workspace_mode': 'external'}
-    task = _successor_task(None, ctx.task_id, row, binding, {'cause': 'context_overflow'},
+    task = _successor_task(SimpleNamespace(DRIVE_ROOT=ctx.drive_root), ctx.task_id, row, binding,
+                          {'cause': 'context_overflow'},
                           {'original': {'content': OWNER}, 'later': []}, {})
     env = SimpleNamespace(drive_root=ctx.drive_root, repo_dir=ctx.repo_dir)
     assert validate_task_authority_sources(env, task) == {}

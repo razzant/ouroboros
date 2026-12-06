@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Keyless context PR gate; the same file list and retry policy run locally and in CI.
 
-``context-gate.yml`` selects request/tool/prompt/book changes and their test owners.
+``context-gate.yml`` selects request/tool/prompt/book changes and their test owners; a job of its own runs
+``nano_reference_capacity.py``, the Nano capacity lane on pinned public tokenizers (its docstring).
 No model calls or provider secrets are needed. TESTS accepts modules and node IDs:
 provider refusals, serving windows, authority histories, whole-input and recovery
 contracts, helper/reviewer budgets, first contact, and inventory source checks.
@@ -22,6 +23,8 @@ from pathlib import Path
 TESTS = (
     "tests/test_llm_extraction.py",
     "tests/test_nano_local_exact.py",
+    "tests/test_nano_reference_capacity.py",
+    "tests/test_context_local_density.py",
     "tests/test_local_context_evidence.py",
     "tests/test_llm_provider_golden.py",
     "tests/test_size_refusal.py",
@@ -30,6 +33,9 @@ TESTS = (
     "tests/test_window_authority.py",
     "tests/test_context_window.py",
     "tests/test_window_projection.py",
+    "tests/test_max_return.py::test_my_ask_decides_the_next_request_and_without_it_the_low_and_its_room_stay",
+    "tests/test_max_return.py::test_a_reprepared_max_rebound_keeps_only_the_last_dispatched_view",
+    "tests/test_stream_timeout_recovery.py::test_a_max_repeat_after_an_ordinary_pause_goes_only_unchanged_to_its_recipient",
     "tests/test_required_development_book.py",
     "tests/test_context_economy_window.py::test_a_chosen_read_on_an_unknown_window_stays_whole_after_an_unmeasured_engine_refusal",
     "tests/test_context_economy_window.py::test_an_account_reprepare_that_selects_nano_narrows_the_shown_low_view_and_keeps_its_provenance",
@@ -70,6 +76,7 @@ TESTS = (
     "tests/test_llm_ollama_gateway.py",
     "tests/test_llm_ollama_physical_admission.py",
     "tests/test_llm_local_stable_prefix.py",
+    "tests/test_llm_local_role_order.py",
     "tests/test_context_assembly_trace.py",
     "tests/test_main_authored_context.py::test_late_helper_delivery_uses_the_first_accepted_owner_words",
     "tests/test_llm_fallback.py",

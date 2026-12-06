@@ -194,17 +194,23 @@ def test_several_named_keys_wait_for_the_owner_and_only_our_proposals_follow(sub
                 "OUROBOROS_MODEL_FALLBACKS": "openai@work::owner-fallback"}
     body = _finish(ui, page)
     assert {slot: body[slot] for slot in SLOTS} == expected
-    assert {slot: onboarding.saved()[slot] for slot in SLOTS} == expected
+    # Start saves the owner's Main and Fallback and leaves Light, still the wizard's proposal, unsaved, so it keeps
+    # following Main's key (``gateway/onboarding._left_to_access``); the install runs all three as shown.
+    assert {slot: onboarding.saved().get(slot) for slot in SLOTS} == {**expected, "OUROBOROS_MODEL_LIGHT": None}
     # Before the choice the preview has no key to mint reviewers on (503 no_available_subagents); after it, it does.
-    _runs_on("openai@home", _reviewers(ui, every=False))
+    loaded = _runs_on("openai@home", _reviewers(ui, every=False))
+    assert {slot: loaded[slot] for slot in SLOTS} == expected
 
 
 @pytest.mark.parametrize("case", ["environment-choice", "saved-all-blank"])
 def test_an_operators_and_a_saved_choice_stay_while_the_wizards_own_slots_follow(subscription_ui, onboarding,
                                                                                 monkeypatch, case):
     """A model an operator's variable sets and lanes the document saves blank are choices: Finish saves them as they
-    are, while the slots neither sets still take the wizard's proposals."""
+    are, while the slots neither sets still take the wizard's proposals, left unsaved so they keep following the key."""
+    from ouroboros import config as cfg
+
     ui = subscription_ui
+    unsaved = set()  # the wizard's own proposals Start leaves out of the document (``_left_to_access``)
     if case == "environment-choice":
         page = _open(ui, onboarding, monkeypatch, OPENAI_API_KEY="fixture-built-in-key",
                      OUROBOROS_MODEL_LIGHT="openai::owner-env-light")
@@ -212,6 +218,7 @@ def test_an_operators_and_a_saved_choice_stay_while_the_wizards_own_slots_follow
         expected = {"OUROBOROS_MODEL": DIRECT_PROVIDER_DEFAULTS["openai"]["main"],
                     "OUROBOROS_MODEL_LIGHT": "openai::owner-env-light",
                     "OUROBOROS_MODEL_FALLBACKS": DIRECT_PROVIDER_DEFAULTS["openai"]["fallback"]}
+        unsaved = {"OUROBOROS_MODEL_FALLBACKS"}
     else:
         blanks = {key: "" for key in (*SLOTS, "OUROBOROS_MODEL_VISION", "OUROBOROS_MODEL_SAFETY",
                                       "OUROBOROS_MODEL_CONSCIOUSNESS")}
@@ -226,7 +233,9 @@ def test_an_operators_and_a_saved_choice_stay_while_the_wizards_own_slots_follow
     capture(page, f"wizard-kept-{case}")
     body = _finish(ui, page)
     assert {slot: body[slot] for slot in SLOTS} == expected
-    assert {slot: onboarding.saved()[slot] for slot in SLOTS} == expected
+    assert {slot: onboarding.saved().get(slot) for slot in SLOTS} == {
+        slot: None if slot in unsaved else value for slot, value in expected.items()}
+    assert {slot: cfg.load_settings()[slot] for slot in SLOTS} == expected  # what the install runs
     if case == "saved-all-blank":
         assert onboarding.saved()["OUROBOROS_MODEL_VISION"] == ""
 

@@ -54,6 +54,7 @@ def _clean_wave(monkeypatch, sends=None) -> list:
         return actor
 
     sends = [] if sends is None else sends
+    monkeypatch.setenv("OPENROUTER_API_KEY", "fixture-review-key")
     set_review_pool(monkeypatch, shared.golden_pool())
     monkeypatch.setattr(substrate.ReviewCoordinator, "_run_slot", shared.golden_physical_seam(sends, answer=answer))
     return sends
@@ -308,6 +309,7 @@ def test_direct_review_ignores_historical_completed_job_hash(tmp_path, monkeypat
     from tests.review_pool_rosters import set_review_pool
 
     monkeypatch.setenv("OUROBOROS_REVIEW_ENFORCEMENT", "advisory")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "fixture-review-key")
     set_review_pool(monkeypatch, shared.golden_pool())
     sends: list = []
     monkeypatch.setattr(substrate.ReviewCoordinator, "_run_slot", shared.golden_physical_seam(sends))

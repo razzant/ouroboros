@@ -371,13 +371,20 @@ function fill(template, params) {
 }
 
 /** A composed string: the translated template (plural form by `params.n`) or `template`,
- *  with `{name}` placeholders filled. The key IS the English template. */
+ *  with `{name}` placeholders filled. The key IS the English template unless `template` is given.
+ *  A generated entry translates its `source`, else its text key: one written for another English
+ *  under this key (a phone's sentence where this template is keyed) is a stale miss, as in `tr`. */
 export function fmt(key, params = {}, template = key) {
     let chosen = template;
     if (!state.english) {
-        const text = entryText(state.entries[key], params.n);
-        if (typeof text === 'string') chosen = unsigned(text, template);
-        else noteMiss(key, { source: template, params: Object.keys(params) });
+        const entry = state.entries[key];
+        const text = entryText(entry, params.n);
+        const english = typeof entry?.source === 'string' ? entry.source
+            : key.startsWith(CODE_PREFIX) ? template : key.split(SCOPE_SEPARATOR)[0];
+        const other = typeof text === 'string' && entry.provenance === 'generated'
+            && keyText(english) !== keyText(template);
+        if (typeof text === 'string' && !other) chosen = unsigned(text, template);
+        else noteMiss(key, { source: template, params: Object.keys(params), ...(other ? { stale: true } : {}) });
     }
     return fill(chosen, params);
 }

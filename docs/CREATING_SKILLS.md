@@ -442,13 +442,21 @@ flowchart LR
   payload bytes; edits stale it. Change-focused review sees the manifest, changed files and diff, with unchanged files
   readable, and judges the whole skill. Authors may finish through
   `skill_review(author_disposition="accepted", author_rationale=…)` with current preflight; see “Skill Review Checklist” below.
-  An addressed owner message can return the tool pending while reviewers finish; the same call later collects at $0.
+  The tool may return a running reference. The original job records the verdict and resumes setup for matching files when the panel finishes. Read that reference at $0.
   `.self_authored.json` and installation history are provenance, never approval; self-authored skills use the same lifecycle.
 - **Isolated deps** (pip / npm / uv / node) install into
   `data/skills/<bucket>/<name>/.ouroboros_env/`. Status is recorded
-  in `data/state/skills/<name>/deps.json`. Its Python venv names the app's interpreter: after
-  the app moves or brings another Python minor, Enable or the next startup re-points or rebuilds
-  it; until then the skill's Python is refused, never swapped for another interpreter.
+  in `data/state/skills/<name>/deps.json`. On the app's host Python specs install with the app's own pip, at least
+  26.2.2; an older one (a failed dependency sync) is not run, and the Python install fails until an Update or restart
+  syncs it. A venv the installer makes starts with that pip, which the skill may change; an existing venv keeps
+  whatever pip it has. A bare `python`/`python3` step runs the venv's interpreter; before the venv exists (a `download`
+  listed first) both come from PATH, else the app's interpreter, and `pip` only from PATH. A work container's image
+  makes and fills its venv with its own `python3` and pip ([DEPLOYMENT](DEPLOYMENT.md)). A recent pip refuses some
+  old packages whose version or metadata breaks today's standards; such a package needs a newer release. The venv
+  names that interpreter: after the app moves or brings another Python minor, Enable or the next startup re-points or
+  rebuilds it; until then the skill's Python is refused, never swapped for another interpreter. Creating or replacing a
+  host venv invalidates its old dependency fingerprint before changing the venv, so a retry still installs the packages
+  if interrupted after creation or pip seeding.
   In-process extension scopes are non-reentrant: no-dependency handlers of
   DIFFERENT skills share a read lease and overlap, the handlers of ONE skill
   run one at a time (your callbacks stay sequential, as under the old
@@ -998,8 +1006,8 @@ link that hold it: a check that failed, is still running or never ran sends the 
 armed. A draft that is no token (a space or line break inside, more than 512 characters) is said so in the page and
 never checked or sent; the identity route answers it 400, never `refused`. Finish saves the token alone in its one
 settings write, never the code; the completion route refuses a card's values from the Telegram Mini App, since a code names the account's owner.
-Once that write is saved, the owner's consent (the code and the options) is noted in `state/skill_starter.json`
-(`connections`), never in Settings or a log. Once the skill serves, the host makes one post of every
+Before that write the owner's consent (the code and the options) is noted in `state/skill_starter.json`
+(`connections`), never in Settings or a log; a code that cannot be noted saves nothing. Once the skill serves, the host makes one post of every
 `store: skill_settings` value of the card that shares a route (here the code and the option) to
 `/api/extensions/<skill>/<route>` from the server itself over
 loopback, so the route's own guard (owner changes only from the owner's local session) reads it as local; no request
@@ -1132,8 +1140,8 @@ contributes:
   reads speech from argument names, and no verdict marks a call speech. A built-in tool without declarations, such
   as `github_write`, declares no words (it can carry a comment body): outside Cyber Pro a DANGEROUS call of it waits
   for its exact call on your human's card, and in Cyber Pro its unread hold stays advice. An MCP tool is a declared
-  read when its configured server marks it `readOnlyHint: true`, otherwise `write`; that hint is trusted, so a server
-  lying about a write runs it unchecked, and Advises may call the tools a server marks read-only.
+  read when its configured server marks it `readOnlyHint: true` (a server annotation, not a review), otherwise
+  `write`; a server lying about a write runs it unchecked, and Advises may call the tools a server marks read-only.
 - `gesture` adds or removes a reaction-like response on one message, never speech, a pin or an edit. A focus sees its
   door beside the send doors, `message` prefilled only from `event.message.message_id`. With no send door a non-silent
   finish is still posted, so a reaction alone finishes `silent=true`.
@@ -2050,11 +2058,13 @@ The recommended closed-loop workflow is:
 1. Edit the skill payload under `data/skills/external/<name>/`,
    `data/skills/clawhub/<name>/`, or `data/skills/ouroboroshub/<name>/`.
 2. Run `skill_preflight(skill="<name>")` for cheap syntax/manifest checks.
-3. Run `skill_review(skill="<name>")` and address every critical finding.
-4. Inspect each advisory finding and either fix it or record why it is
-   accepted for now.
-5. Enable the skill, grant required keys/permissions (or use the auto-grant
-   setting for reviewed closed-loop development), then run `skill_exec`.
+3. Run `skill_review(skill="<name>")`. If it returns a running reference, read it with
+   `skill_review(skill="<name>", review_reference=…)` when the wave settles. Reading is free.
+   A fresh review after an inconclusive wave or an edit may dispatch another paid panel.
+4. Address critical findings. Fix advisory findings or record why you accept them.
+   After edits, review the new files before enabling them.
+5. Check the skill’s state after setup finishes. Grant any outstanding keys or permissions
+   and enable it if needed, then run `skill_exec`.
 6. Read stdout/stderr and `skill_exec_finished` / `skill_exec_failed` events,
    fix the payload, and repeat until the skill works.
 7. For a visible widget or Settings change, after enablement open at least one
@@ -2187,9 +2197,10 @@ Companion framing and call doors: `CLIENT_CONTRACT.md`, “Live Conversation”.
 
 ```python
 def register(api):
-    # Tools — agent-callable, namespaced as ext_<len>_<token>_<name>. The Installed Skills
-    # catalog names all of them; enable_tools("<skill name>") loads, in one call, the member
-    # schemas this task can see that fit the request.
+    # Tools — agent-callable, namespaced as ext_<len>_<token>_<name>. Unpinned extension tools
+    # appear in Block B `## Connections` with full descriptions and are callable from round one via
+    # call_tool(name, arguments); enable_tools("<skill name>") returns their full schemas in text
+    # without changing the request's tools array (owners may pin a skill via OUROBOROS_STANDING_TOOLS).
     api.register_tool(
         "search",
         handler=do_search,

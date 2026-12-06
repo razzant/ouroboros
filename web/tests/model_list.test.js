@@ -140,7 +140,19 @@ test('without a query a room\'s list is Main to follow, the pinned models, the r
         `${key(PINNED)} -pin`, `${key(RECENT)} -pin`]);
 });
 
-test('a composer\'s list has no Main row: the model in force is a row like any other, marked, under its one lead line', () => {
+test('a room\'s composer says its one line between Main\'s row and the models; while it follows Main only that row is marked', () => {
+    const facts = () => 'Follows Settings › Models · model-main';
+    const l = mountList({ lead: () => 'A pick is this room\'s own.', mainFacts: facts, recents: [MAIN, RECENT] });
+    assert.deepEqual(l.outline().slice(0, 5), ['main *', 'lead: A pick is this room\'s own.', '§ Recent', `${key(MAIN)} -pin`, `${key(RECENT)} -pin`]);
+    assert.equal(l.entry('main').facts, facts());
+    l.press(key(MAIN));
+    l.press('main');
+    assert.deepEqual(l.said.routes, [MAIN, null], 'Main\'s model is that route; only Main\'s row follows Main');
+    l.type('other');
+    assert.deepEqual([l.entry('main'), l.outline().some((entry) => entry.startsWith('lead: '))], [undefined, false], 'a search shows neither');
+});
+
+test('a list without Main\'s row (the Main chat\'s): the model in force is a row like any other, marked, under its one lead line', () => {
     const l = mountList({ mainRow: false, follows: false, lead: () => 'Follows Main. A pick leaves it.',
         store: storeOf({ pins: [PINNED] }), recents: [MAIN, RECENT] });
     assert.deepEqual(l.outline(), ['lead: Follows Main. A pick leaves it.', '§ Pinned', `${key(PINNED)} +pin`,
@@ -315,6 +327,8 @@ test('a catalog price is said only where the row\'s context pays the catalog\'s 
     const followed = [];
     const work = mountList({ store, main: opus, mainRow: 'follow', tierOf: (seen, options) => { followed.push([seen.model, options]); return 'standard'; } });
     assert.deepEqual([work.entry('main').facts, followed[0]], ['Follows Main · claude-opus-5.5', [OPUS.value, { main: true }]]);
+    assert.deepEqual(followed.find(([model, options]) => model === OPUS.value && !options.main), [OPUS.value, { current: false }],
+        'while the scope follows Main, the row of its model is a pick of that model, not the choice current now');
     assert.equal(routeFacts(describeRoute(store.index(), opus)), 'OpenRouter · $4 in / $20 out');
 });
 
@@ -513,4 +527,11 @@ test('a connected computer\'s source leads a work in the sheet: its models, its 
     assert.ok(remoteRow, 'its model is listed under it');
     assert.match(remoteRow, /data-computer="vps"/);
     assert.match(remoteRow, /<svg class="model-source-mark"/, 'with Codex\'s mark from that computer\'s descriptor');
+    l.list.destroy();
+    // Main on that computer: its row tells where Main is set and names the computer, as every row of its route does.
+    const followed = mountList({ store, main: route('claudexor@vps::codex=gpt-6-remote'), current: ASTRA,
+        mainFacts: () => 'Follows Settings › Models · gpt-6-remote' });
+    const html = followed.grid.innerHTML;
+    const main = html.slice(html.indexOf('data-row="main"'), html.indexOf('role="row"', html.indexOf('data-row="main"')));
+    assert.match(main, /Follows Settings › Models · gpt-6-remote · <span class="computer-mark" data-computer="vps">[\s\S]*build-box/);
 });

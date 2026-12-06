@@ -13,8 +13,8 @@ Three owners act on that choice, each at a lifecycle boundary:
   header (WAL survives the rename; its log and index do not, ``store._StoreConnection.close``);
 * the boot brings an existing file to it before its producers start (``configure_journal``): the
   main root's ``store_import`` boot preparation, ``usage_store.migrate_from_journal`` and the
-  dialogue cutover, each with explicit ``initialize_journal``; the boot's child-header pass leaves
-  incompatible WAL before lazy consumers open. Body stamps and supervisor revivals grant no authority;
+  dialogue cutover, each with explicit ``initialize_journal``; the same boot demotes incompatible
+  evidence indexes on the root and child-header pass. Body stamps and revivals grant no authority;
 * an export/switch seam, a lock-tier change or a boot leaving WAL makes a standalone DELETE file
   (``store.prepare_handoff``), under the tier the file is still used with before a new one is published.
 
@@ -29,9 +29,11 @@ than attempting a competing journal conversion.
 from __future__ import annotations
 
 import logging
+import os
 import pathlib
 import sqlite3
 import time
+from typing import Optional
 
 from ouroboros import store
 
@@ -86,6 +88,70 @@ def root_stores(root: pathlib.Path) -> tuple:
             (usage, lambda: usage_store._header_tier(usage), usage_store.LOCK_REL.name))
 
 
+def prepare_evidence_index(root: pathlib.Path, *, handoff: bool = False, tier: Optional[str] = None) -> None:
+    """Demote only a known WAL index, under its own lock. A rebuildable cache never refuses a boot or a switch
+    (Restore, Update, the rollback after a failed update, the safe-restart fallback): an index the switch could not
+    hand off, like an incompatible one boot could not demote, is only marked owed (``DAMAGED_MARK``), never removed,
+    and the next pass rebuilds it once; the primary stores keep their own refusals. So is, at boot, an index whose
+    header names another lock tier than the root's (``tier``, else ``packs.index_tier``: a move to another
+    filesystem), whatever its journal: readers refuse it (``tier_mismatch``) and never mark it, so the boot, its
+    canonical writer, owes the rebuild. Only this cache's expected failures (I/O, SQLite, the store's lock) are
+    caught, each logged with its trace."""
+    import contextlib
+    from ouroboros import evidence_packs as packs
+
+    path = packs.packs_dir(root) / packs.INDEX_NAME
+    incompatible = False
+    try:
+        if not handoff and (old := store.header_tier(path, packs._APPLICATION_ID)) is not None \
+                and old != (tier or packs.index_tier(root)):
+            incompatible = True  # the next pass replaces it with its journals (``packs.ensure_index``)
+            if not packs.owe_index(root):
+                log.warning("Could not owe the rebuild of the evidence index %s from lock tier %s", path, old)
+            return
+        if not store.wal_file(path) or (tier := store.header_tier(path, packs._APPLICATION_ID)) is None:
+            return  # missing or wrong header: the ordinary repair path owns this
+        if not handoff and store._journal_mode(path, packs.index_tier(root)) == "WAL":
+            return
+        incompatible = True
+        wait = store.bounded_wait(packs.INDEX_WAIT_SEC)
+        with store.name_lock(root, packs.INDEX_LOCK_NAME, timeout_sec=wait):
+            if store.header_tier(path, packs._APPLICATION_ID) != tier or not store.wal_file(path):
+                return
+            # Use the old header's tier for the handoff; the new runtime's tier
+            # selected eligibility above and must not retag the old cache here.
+            store.prepare_handoff(path, tier, wait_sec=wait, seam=handoff)
+    except (OSError, sqlite3.Error, store.StoreError):
+        if handoff or incompatible:
+            # Here the boot or the switch, not an arbitrary reader, has determined the file is incompatible.
+            # Defer to the existing maintenance lane; a root it cannot mark keeps the cache as an older body did.
+            with contextlib.suppress(OSError):
+                (path.parent / packs.DAMAGED_MARK).touch()
+        log.warning("Could not prepare the evidence index %s: %s", "for a switch" if handoff else "at boot", path,
+                    exc_info=True)
+
+
+def prepare_archive(root: pathlib.Path, *, tier: Optional[str] = None) -> None:
+    """Boot's step for one root's evidence archive: its index's journal and lock tier (``tier``: the one the root's
+    store was just opened with), then the two companion files of an archive already there
+    (``evidence_packs.write_unpacker``). A switch runs under the older body before the checkout moves,
+    so only the body that came up can install its own; a failed refresh never fails a boot and is tried at the next."""
+    from ouroboros import evidence_packs as packs
+
+    prepare_evidence_index(root, tier=tier)
+    try:
+        packs.write_unpacker(root, create=False)
+    except OSError:
+        log.warning("Could not refresh the archive's unpacker at boot: %s", root, exc_info=True)
+
+
+def _device(path: pathlib.Path) -> Optional[int]:
+    try:
+        return os.stat(path).st_dev
+    except OSError:
+        return None
+
+
 def prepare_children(root: pathlib.Path) -> None:
     """Boot compatibility for existing child stores; no SQL or import for compatible/absent files.
 
@@ -93,9 +159,18 @@ def prepare_children(root: pathlib.Path) -> None:
     is handed off; a lazy first build owns its journal, and ordinary opens gain no lifecycle authority.
     """
     import contextlib
-    from ouroboros import store_import
+    from ouroboros import evidence_packer, evidence_packs as packs, store_import
 
+    root_tier, device = packs.index_tier(root), _device(root)
     for drive in store_import.descendant_drives(root, scan_results=False):
+        # A drive on the root's filesystem has the root's tier (no probe file is made in a drive without ``state/``),
+        # never the header tier a store of an earlier drive was read with below.
+        prepare_archive(drive, tier=root_tier if device is not None and _device(drive) == device else None)
+        try:
+            if packs.index_owed(drive):  # a child has no packing lane: the parent's owes it, at this address
+                evidence_packer.owe_child_index(root, drive)
+        except (OSError, store.StoreError):  # the child's own mark stays the debt; the next boot records it again
+            log.warning("Could not record the owed evidence index of %s", drive, exc_info=True)
         for path, read_tier, lock in root_stores(drive):
             if not store.wal_file(path):
                 continue

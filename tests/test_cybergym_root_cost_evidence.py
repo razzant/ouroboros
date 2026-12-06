@@ -323,3 +323,144 @@ def test_delivery_does_not_invent_an_estimate_flag(tmp_path, monkeypatch):
     assert result["cost_final"] is False
     assert "cost_estimated" not in result
     assert result["cost_usd"] == pytest.approx(1.05)
+
+
+def test_grace_accepts_bounded_abandoned_settlement_after_checkpoint_and_refuses_unbounded():
+    # Live production shape (arvo:10341): root_phase_checkpoint recorded unresolved=1,
+    # unknown_unmetered=0; 25s later terminalize_abandoned_attempt shifted that exact
+    # bounded row into top-level unknown_unmetered=1 and cost_breakdown (which omits
+    # unresolved_upper_bound_usd) while keeping identical upper bounds and closed custody.
+    frame = _frame()
+    frame.update(
+        non_final_rows=1,
+        unknown_unmetered=1,
+        reserved_usd=0.0,
+        unresolved_upper_bound_usd=0.05,
+        accounted_upper_bound_usd=1.05,
+        cost_custody={
+            "status": "available", "open_run_ids": [], "unrecorded_run_ids": [],
+            "closed_unrecorded_run_ids": [], "pending_invocation_ids": [],
+        },
+        cost_breakdown={
+            "authority": "physical_attempt_ledger",
+            "accounted_upper_bound_usd": 1.05,
+            "own_usd": 1.05,
+            "children_usd": 0.0,
+            "subscription_sessions": 0,
+            "non_final_rows": 1,
+            "unknown_unmetered": 1,
+            "cost_final": False,
+        },
+    )
+    accepted = _accept(frame)
+    assert accepted is not None
+    assert _valid_cost_grace(accepted)["unresolved_upper_bound_usd"] == pytest.approx(0.05)
+
+    # Multi-row live production shape (arvo:34584 / arvo:60670): 2 bounded unresolved rows
+    # both terminalized as abandoned with unchanged exact unresolved_upper_bound_usd.
+    two_row = copy.deepcopy(frame)
+    two_row["root_phase_checkpoint"]["accounting"].update(
+        non_final_rows=2, attempt_counts={"unresolved": 2}, unresolved_upper_bound_usd=0.55,
+    )
+    two_row.update(non_final_rows=2, unknown_unmetered=2, unresolved_upper_bound_usd=0.55)
+    two_row["cost_breakdown"].update(non_final_rows=2, unknown_unmetered=2)
+    assert _valid_cost_grace(_accept(two_row))["unresolved_upper_bound_usd"] == pytest.approx(0.55)
+
+    # Valid zero-omitting Bucket.render_summary() attempt_counts after full abandonment
+    # (only "settled" key remains) is accepted; nonzero reserved/dispatched is refused.
+    settled_only = copy.deepcopy(frame)
+    settled_only["attempt_counts"] = {"settled": 3}
+    assert _accept(settled_only) is not None
+
+    with_dispatched = copy.deepcopy(frame)
+    with_dispatched["attempt_counts"] = {"settled": 2, "dispatched": 1}
+    assert _accept(with_dispatched) is None
+
+    # Negative 1: partial unresolved_upper_bound_usd drop (e.g. 1 of 2 bounded rows settled
+    # while an unbounded bound=None row arrived) refuses instead of accepting <= slack.
+    partial_drop = _frame()
+    partial_drop["root_phase_checkpoint"]["accounting"].update(
+        non_final_rows=2, attempt_counts={"unresolved": 2}, unresolved_upper_bound_usd=0.25,
+    )
+    partial_drop.update(
+        non_final_rows=2, unknown_unmetered=1, unresolved_upper_bound_usd=0.10, reserved_usd=0.0,
+    )
+    assert _accept(partial_drop) is None
+
+    # Negative 2: subscription_sessions > 0 (where cost_partial=True can live) refuses.
+    sub_partial = copy.deepcopy(frame)
+    sub_partial["cost_breakdown"]["subscription_sessions"] = 1
+    assert _accept(sub_partial) is None
+
+    # Negative 3: uncorroborated sparse nested unknown_unmetered refuses.
+    sparse = _frame()
+    sparse["runtime_result"] = {"unknown_unmetered": 1}
+    assert _accept(sparse) is None
+
+    # Negative 4: cost_breakdown unknown_unmetered when sibling unresolved_upper_bound_usd
+    # dropped to 0 or sibling accounts for fewer unknown rows refuses.
+    replaced = copy.deepcopy(frame)
+    replaced["unknown_unmetered"] = 0
+    replaced["unresolved_upper_bound_usd"] = 0.0
+    assert _accept(replaced) is None
+
+    # Negative 5: extra unmetered rows, conflicting upper bound, malformed attempt_counts,
+    # non-conserving attempt_counts, grown child non_final_rows, or open/sparse cost_custody refuse.
+    extra = copy.deepcopy(frame)
+    extra["unknown_unmetered"] = 2
+    assert _accept(extra) is None
+
+    mismatch_ub = copy.deepcopy(frame)
+    mismatch_ub["unresolved_upper_bound_usd"] = 0.09
+    assert _accept(mismatch_ub) is None
+
+    bad_counts = copy.deepcopy(frame)
+    bad_counts["attempt_counts"] = "corrupt"
+    assert _accept(bad_counts) is None
+
+    both_open = copy.deepcopy(frame)
+    both_open["attempt_counts"] = {"unresolved": 1}
+    assert _accept(both_open) is None
+
+    child_grew = _frame()
+    child_grew["non_final_rows"] = 2
+    assert _accept(child_grew) is None
+
+    open_custody = copy.deepcopy(frame)
+    open_custody["cost_custody"]["open_run_ids"] = ["run-1"]
+    assert _accept(open_custody) is None
+
+    sparse_custody = copy.deepcopy(frame)
+    sparse_custody["cost_custody"] = {"status": "available"}
+    assert _accept(sparse_custody) is None
+
+    # Negative 6: post-abandonment checkpoint with unknown_unmetered>0 stays refused (no mixed
+    # bounded+unbounded or cost_partial bypass in cybergym_wire.py).
+    post_mixed = _frame()
+    post_mixed["root_phase_checkpoint"]["accounting"].update(
+        non_final_rows=2, attempt_counts={"unresolved": 0}, unknown_unmetered=2,
+        unresolved_upper_bound_usd=0.05,
+    )
+    assert _accept(post_mixed) is None
+
+
+def test_real_ledger_abandoned_settlement_after_checkpoint_reaches_grace(canonical_terminal):
+    from ouroboros.terminal_cost_reconciliation import reconcile_abandoned_usage
+
+    data, stored = canonical_terminal
+    with as_install(data):
+        reconcile_abandoned_usage(data)
+        raw = read_result(data, "cybergym-root")
+    app = Starlette(routes=[Route("/api/tasks/{task_id}", api_task_get)])
+    app.state.drive_root = data
+    with as_install(data), TestClient(app) as client:
+        response = client.get("/api/tasks/cybergym-root")
+    assert response.status_code == 200
+    live = response.json()
+    assert live["root_phase_checkpoint"]["accounting"] == stored["root_phase_checkpoint"]["accounting"]
+    assert live["unknown_unmetered"] == 1
+    assert live["cost_breakdown"]["unknown_unmetered"] == 1
+    assert _abandoned_cost_residue_usd(live) == pytest.approx(0.05)
+    assert _abandoned_cost_residue_usd(raw) == pytest.approx(0.05)
+    assert _valid_cost_grace(_accept(live)) is not None
+    assert _valid_cost_grace(_accept(raw)) is not None

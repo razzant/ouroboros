@@ -18,10 +18,17 @@ import hashlib
 import logging
 import time
 from dataclasses import replace
+from functools import partial
 from typing import Any, Dict, Optional
 
-from ouroboros._usage_response import _plain, failed_chat_completion_shows_work, provider_body_error, refusal_failure_payload
+from ouroboros._usage_response import (
+    _plain, failed_chat_completion, failed_chat_completion_shows_work, provider_body_error, refusal_failure_payload,
+)
 from ouroboros.llm_ollama import limit_compatible_send
+from ouroboros.local_role_order import (
+    body_refusal, note_accepted, note_accepted_async, ordinary_accepted, remember_alternating, role_order_refused,
+    role_order_retry, role_order_unlearned,
+)
 
 from ouroboros.llm_attempt import (
     _attempt_request,
@@ -43,6 +50,7 @@ from ouroboros.deadline_utils import physical_dispatch_timeout
 from ouroboros.pricing_catalog import pin_tariff
 from ouroboros.llm_stream import consume_stream, consume_stream_async
 from ouroboros.openai_responses import responses_route
+from ouroboros.openai_responses_custody import EXCHANGE_TARGET_KEY, REPLAYED_TARGET_KEY, replay_exposure
 from ouroboros.provider_models import OPENAI_API_SURFACES
 from ouroboros.transport_custody import ProviderNotDispatched, is_processing_refusal
 from ouroboros.reasoning_artifacts import (
@@ -69,6 +77,14 @@ def _wire_surface(target: Dict[str, Any]) -> str:
     if target.get("provider") == "anthropic":
         return "messages"
     return OPENAI_API_SURFACES["responses"] if responses_route(target) else OPENAI_API_SURFACES["chat_completions"]
+
+
+def _before_dispatch(target, candidate, request):
+    if responses_route(target):
+        return _candidate_before_dispatch(candidate, request, exposure=partial(
+            replay_exposure, spans=tuple(target.get(REPLAYED_TARGET_KEY) or ()),
+            canonical_spans=tuple(target.get(EXCHANGE_TARGET_KEY) or ())))
+    return _candidate_before_dispatch(candidate, request)
 
 
 def _retryable_body_error(client: Any, body: Any) -> Optional[Dict[str, Any]]:
@@ -301,15 +317,31 @@ class _RecoveryLadderMixin:
         routing = extra.get("provider", {}) if isinstance(extra, dict) else None
         if not isinstance(routing, dict) or routing.get("allow_fallbacks") is False:
             return None  # fallbacks already forbidden, or a carrier shape this rung does not rewrite
+        incumbent_only = routing.get("only")
+        if isinstance(incumbent_only, list) and incumbent_only:
+            from ouroboros.openrouter_routing import intersect_provider_selectors
+            from ouroboros.pricing import _read_endpoint_catalog
+
+            route_model = str(target.get("usage_model") or target.get("resolved_model") or "")
+            cat = _read_endpoint_catalog(route_model, allow_live_fetch=False) if route_model else None
+            narrowed = (
+                intersect_provider_selectors(incumbent_only, providers, catalog=cat if isinstance(cat, dict) else None)
+                if providers else list(incumbent_only)
+            )
+            if not narrowed:
+                return None  # do not widen an exact incumbent 'only' outside its authorized pool
+            only_for_reask = narrowed
+        else:
+            only_for_reask = providers
         retry_payload = copy.deepcopy(payload)
         retry_routing = retry_payload.setdefault("extra_body", {}).setdefault("provider", {})
-        retry_routing.update({"allow_fallbacks": False, **({"only": providers} if providers else {})})
+        retry_routing.update({"allow_fallbacks": False, **({"only": only_for_reask} if only_for_reask else {})})
         log.warning(
             "OpenRouter final status %s is not among its upstream attempts' statuses %s; "
             "re-asking %s once on %s without provider fallbacks",
             status, sorted(statuses),
             str(target.get("usage_model") or target.get("resolved_model") or "(unknown model)"),
-            ", ".join(providers) or "its own choice of provider",
+            ", ".join(only_for_reask) or "its own choice of provider",
         )
         return retry_payload
 
@@ -399,11 +431,25 @@ class _RecoveryLadderMixin:
         retry_kwargs = copy.deepcopy(kwargs)
         retry_kwargs["messages"] = self._strip_openrouter_roundtrip_metadata(messages)
         if not self._has_replayed_reasoning_metadata(retry_kwargs["messages"]):
+            from ouroboros.llm_routing import openrouter_chat_routing
+
             extra_body = retry_kwargs.get("extra_body")
-            provider = extra_body.get("provider") if isinstance(extra_body, dict) else None
-            if isinstance(provider, dict):
-                provider.pop("allow_fallbacks", None)
-                if not provider:
+            if isinstance(extra_body, dict) and isinstance(extra_body.get("provider"), dict):
+                # Keep THIS attempt's authorized selectors/ranking intact so concurrent standing edits
+                # cannot redirect the retry to an unauthorized pool or combine order + sort; drop ONLY
+                # the host-synthesized sealed-reasoning allow_fallbacks=False pin when sources allow it.
+                repaired = copy.deepcopy(extra_body["provider"])
+                if repaired.get("allow_fallbacks") is False:
+                    stripped_sources = openrouter_chat_routing(target, retry_kwargs["messages"])
+                    if stripped_sources.get("allow_fallbacks") is False:
+                        pass  # owner floor, owner_words, or work explicitly requires allow_fallbacks=False
+                    elif "allow_fallbacks" in stripped_sources:
+                        repaired["allow_fallbacks"] = stripped_sources["allow_fallbacks"]
+                    else:
+                        repaired.pop("allow_fallbacks", None)
+                if repaired:
+                    extra_body["provider"] = repaired
+                else:
                     extra_body.pop("provider", None)
                 if not extra_body:
                     retry_kwargs.pop("extra_body", None)
@@ -512,19 +558,31 @@ class _RecoveryLadderMixin:
                     and self._has_replayed_reasoning_metadata(kwargs.get("messages") or []))
         transport_timeout = kwargs.get("timeout")
         prior_capture = None
+        sent: list = [None]  # the physical copy the last send carried: a strict template's refusal reads its turns
 
         def _send(candidate: Dict[str, Any]) -> Any:
             nonlocal prior_capture
-            candidate = _finalized_physical_candidate(target, candidate, _wire_surface(target), fresh_clock=True)
+            candidate = sent[0] = _finalized_physical_candidate(target, candidate, _wire_surface(target), fresh_clock=True)
             request = _with_tariff(_attempt_request(target, candidate), target, candidate)
 
             def dispatch():
                 timeout = physical_dispatch_timeout(transport_timeout)
+                t_dispatch = time.monotonic()
                 try:
                     response = create_fn(**candidate, **({"timeout": timeout} if timeout is not None else {}))
                     if candidate.get("stream"):
                         response = consume_stream(response, expected_choices=candidate.get("n", 1),
-                                                  responses=responses_route(target), opencode_go=request.opencode_go)
+                                                  responses=responses_route(target), opencode_go=request.opencode_go,
+                                                  started_mono=t_dispatch)
+                    else:
+                        elapsed_ms = round(max(0.0, time.monotonic() - t_dispatch) * 1000)
+                        try:
+                            if isinstance(response, dict):
+                                response["_physical_timing"] = {"duration_ms": elapsed_ms}
+                            else:
+                                object.__setattr__(response, "_physical_timing", {"duration_ms": elapsed_ms})
+                        except Exception:
+                            pass
                 except Exception as error:
                     if search_server_tool:
                         refusal_failure_payload(error)  # Retain charges on non-tier search failures too.
@@ -540,14 +598,16 @@ class _RecoveryLadderMixin:
                 result = _execute_candidate(
                     request,
                     limit_compatible_send(target, dispatch, self._resolve_remote_target),
-                    _candidate_before_dispatch(candidate, request),
+                    _before_dispatch(target, candidate, request),
                 )
                 note_wire_send_succeeded(last_physical_attempt_capture(), target, unpriced_add_on=request.unpriced_add_on)
+                note_accepted(target, candidate, result)  # a local route's answer disproves its display facts
                 prior_capture = strongest_dispatch_capture(prior_capture, last_physical_attempt_capture())
                 self._stage_reasoning_pin_disclosure(candidate)
                 # Only a generated answer means the model read this send; a body error read nothing.
                 note_replay_omission(replayed and _response_body_error(self, result) is None
                                      and not self._has_replayed_reasoning_metadata(candidate.get("messages") or []))
+                ordinary_accepted(target, "/v1", candidate, result)  # a strict route's record ends (``local_role_order``)
                 return result
             except UsageAccountingError as exc:
                 # Admission failure cannot leave its disclosure for a later call.
@@ -566,13 +626,16 @@ class _RecoveryLadderMixin:
             failure: Optional[Exception] = None,
             response: Any = None,
         ) -> Any:
-            """One bounded exception/body state machine, then signature recovery."""
+            """One bounded exception/body state machine, then signature recovery, then the turn order a strict
+            chat template accepts (``local_role_order``: one send of the alternating copy per call)."""
             try:
                 current_candidate = candidate
                 current_failure = failure
                 current_response = response
                 signature_used = False
+                role_order = None  # the refusal the alternating copy answers
                 for _ in range(8):
+                    role_send = False
                     if current_failure is None:
                         body = _response_body_error(self, current_response, for_retry=True)
                         retry_kwargs = plan_next_wire_retry(
@@ -593,6 +656,9 @@ class _RecoveryLadderMixin:
                                 target, current_candidate, current_failure,
                             )
                             signature_used = retry_kwargs is not None
+                        if retry_kwargs is None and role_order is None:
+                            retry_kwargs = role_order_retry(target, sent[0], current_candidate, current_failure)
+                            role_order, role_send = (current_failure, True) if retry_kwargs is not None else (None, False)
                         if retry_kwargs is None:
                             raise current_failure
                     current_candidate = retry_kwargs
@@ -602,8 +668,17 @@ class _RecoveryLadderMixin:
                     except UsageAccountingError:
                         raise
                     except Exception as retry_exc:
+                        if role_send:
+                            role_order_unlearned(target, role_order, retry_exc, sent[0])
                         current_failure = retry_exc
                         current_response = None
+                    else:
+                        if role_send and ((refused := _response_body_error(self, current_response)) is not None
+                                         or failed_chat_completion(_plain(current_response))):
+                            # an error body or an error finish answering the alternating copy is its refusal in another form
+                            role_order_unlearned(target, role_order, body_refusal(current_response, refused or {}), sent[0])
+                        if role_send:
+                            remember_alternating(target, "/v1", role_order)
                 if current_failure is not None:
                     raise current_failure
                 return current_response
@@ -627,7 +702,8 @@ class _RecoveryLadderMixin:
                     if standard is None:
                         raise
                 return _send(standard)
-            except Exception:
+            except Exception as exc:
+                role_order_refused(target, sent[0], exc)  # marks a one-send scope's refusal, grants nothing
                 self._pop_effort_clamp_disclosure()
                 raise
         try:
@@ -708,21 +784,33 @@ class _RecoveryLadderMixin:
                     and self._has_replayed_reasoning_metadata(kwargs.get("messages") or []))
         transport_timeout = kwargs.get("timeout")
         prior_capture = None
+        sent: list = [None]  # the physical copy the last send carried: a strict template's refusal reads its turns
 
         async def _send(candidate: Dict[str, Any]) -> Any:
             nonlocal prior_capture
-            candidate = _finalized_physical_candidate(target, candidate, _wire_surface(target), fresh_clock=True)
+            candidate = sent[0] = _finalized_physical_candidate(target, candidate, _wire_surface(target), fresh_clock=True)
             request = _attempt_request(target, candidate)
             if target.get("provider") == "deepseek":  # its key's balance read stays off the event loop
                 request = await asyncio.to_thread(_with_tariff, request, target, candidate)
 
             async def dispatch():
                 timeout = physical_dispatch_timeout(transport_timeout)
+                t_dispatch = time.monotonic()
                 try:
                     response = await create_fn(**candidate, **({"timeout": timeout} if timeout is not None else {}))
                     if candidate.get("stream"):
                         response = await consume_stream_async(response, expected_choices=candidate.get("n", 1),
-                                                              responses=responses_route(target), opencode_go=request.opencode_go)
+                                                              responses=responses_route(target), opencode_go=request.opencode_go,
+                                                              started_mono=t_dispatch)
+                    else:
+                        elapsed_ms = round(max(0.0, time.monotonic() - t_dispatch) * 1000)
+                        try:
+                            if isinstance(response, dict):
+                                response["_physical_timing"] = {"duration_ms": elapsed_ms}
+                            else:
+                                object.__setattr__(response, "_physical_timing", {"duration_ms": elapsed_ms})
+                        except Exception:
+                            pass
                 except Exception as error:
                     refusal = processing_refusal(target, candidate, error)
                     if refusal is error:
@@ -735,14 +823,16 @@ class _RecoveryLadderMixin:
                 result = await _execute_candidate_async(
                     request,
                     limit_compatible_send(target, dispatch, self._resolve_remote_target),
-                    _candidate_before_dispatch(candidate, request),
+                    _before_dispatch(target, candidate, request),
                 )
                 note_wire_send_succeeded(last_physical_attempt_capture(), target, unpriced_add_on=request.unpriced_add_on)
+                await note_accepted_async(target, candidate, result)  # as the sync send; store work off the loop
                 prior_capture = strongest_dispatch_capture(prior_capture, last_physical_attempt_capture())
                 self._stage_reasoning_pin_disclosure(candidate)
                 # Only a generated answer means the model read this send; a body error read nothing.
                 note_replay_omission(replayed and _response_body_error(self, result) is None
                                      and not self._has_replayed_reasoning_metadata(candidate.get("messages") or []))
+                ordinary_accepted(target, "/v1", candidate, result)  # a strict route's record ends (``local_role_order``)
                 return result
             except UsageAccountingError as exc:
                 # Sync-driver parity: central UAE discard (triad r4).
@@ -767,7 +857,9 @@ class _RecoveryLadderMixin:
                 current_failure = failure
                 current_response = response
                 signature_used = False
+                role_order = None
                 for _ in range(8):
+                    role_send = False
                     if current_failure is None:
                         body = _response_body_error(self, current_response, for_retry=True)
                         retry_kwargs = plan_next_wire_retry(
@@ -788,6 +880,9 @@ class _RecoveryLadderMixin:
                                 target, current_candidate, current_failure,
                             )
                             signature_used = retry_kwargs is not None
+                        if retry_kwargs is None and role_order is None:
+                            retry_kwargs = role_order_retry(target, sent[0], current_candidate, current_failure)
+                            role_order, role_send = (current_failure, True) if retry_kwargs is not None else (None, False)
                         if retry_kwargs is None:
                             raise current_failure
                     current_candidate = retry_kwargs
@@ -797,8 +892,18 @@ class _RecoveryLadderMixin:
                     except UsageAccountingError:
                         raise
                     except Exception as retry_exc:
+                        if role_send:
+                            await asyncio.to_thread(role_order_unlearned, target, role_order, retry_exc, sent[0])
                         current_failure = retry_exc
                         current_response = None
+                    else:
+                        if role_send and ((refused := _response_body_error(self, current_response)) is not None
+                                         or failed_chat_completion(_plain(current_response))):
+                            # an error body or an error finish answering the alternating copy is its refusal in another form
+                            await asyncio.to_thread(role_order_unlearned, target, role_order,
+                                                    body_refusal(current_response, refused or {}), sent[0])
+                        if role_send:
+                            await asyncio.to_thread(remember_alternating, target, "/v1", role_order)
                 if current_failure is not None:
                     raise current_failure
                 return current_response
@@ -809,7 +914,8 @@ class _RecoveryLadderMixin:
         if single_physical_send_active():
             try:
                 return await _send(kwargs)
-            except Exception:
+            except Exception as exc:
+                role_order_refused(target, sent[0], exc)
                 self._pop_effort_clamp_disclosure()
                 raise
         try:

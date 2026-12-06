@@ -64,6 +64,36 @@ def _admissible(ctx, room):
     return room == 1 or bool(room and reserved_project_for_chat(ctx.DRIVE_ROOT, room).get("lifecycle") == "active")
 
 
+def recorded_reply_place(binding: dict) -> list | None:
+    """Normalize a door's already recorded recipient, without resolving a current room."""
+    room = str(binding.get("chat_id") or "")
+    project = binding.get("project_id") or ""
+    if room == "1" and not project:
+        return [room, ""]
+    if room.isascii() and room.isdecimal() and int(room) > 1 and isinstance(project, str) and project:
+        return [room, project]
+    return None
+
+
+def received_place(root, task_id) -> list | None:
+    """The active Project's ``[room, project]`` or Main's ``["1", ""]`` at Reply intake; ``None`` if unproved."""
+    from ouroboros.project_admission import reserved_project_for_chat
+    from ouroboros.projects_registry import RoomResolver
+
+    try:
+        resolver = RoomResolver(root, strict=True)
+        room = resolver(task_id)
+        if room == 0:  # no resolved Project does not make this work Main
+            return ["1", ""] if resolver.lineage(task_id).get("chat_id") == 1 else None
+        project = reserved_project_for_chat(root, room)
+    except Exception:  # an unread binding proves no place; it never fails the caller
+        log.debug("Room of %s unreadable for a Reply's place", task_id, exc_info=True)
+        return None
+    pid = project.get("id")
+    active = project.get("lifecycle") == "active" and project.get("chat_id") == room
+    return [str(room), pid] if active and isinstance(pid, str) and pid else None
+
+
 _ANCESTOR_HOPS = 64  # integrity bound: a corrupted parent chain never makes one Reply read without limit
 
 

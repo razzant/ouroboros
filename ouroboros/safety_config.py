@@ -7,6 +7,10 @@ OWN_LIFE_COVERAGE_KEY = "OUROBOROS_CONSCIOUSNESS_SAFETY_MODE"
 SUPERVISOR_AXES = {OWNER_COVERAGE_KEY: "supervisor", OWN_LIFE_COVERAGE_KEY: "consciousness_supervisor"}
 
 
+class SupervisorOwnerRefusal(PermissionError):
+    """A write without the owner's authority would change the resolved Safety Supervisor: nothing was saved."""
+
+
 def _safety_values(settings: dict) -> dict:
     from ouroboros.deployment_policy import effective_settings
     from ouroboros.settings_defaults import SETTINGS_DEFAULTS
@@ -27,15 +31,21 @@ def _resolved_safety_configuration(values: dict) -> tuple:
     from ouroboros.configured_subagents import parse_configured_subagents
     from ouroboros.deployment_policy import checker
     from ouroboros.settings_scales import normalize_safety_mode
-    from ouroboros.model_slots import (model_role_option, MODEL_ACCOUNTS_KEY,
-                                     MODEL_CONTEXT_WINDOWS_KEY, MODEL_PROCESSING_PREFERENCES_KEY)
-    from ouroboros.route_choice import following_route
+    from ouroboros.model_slots import (model_role_option, normalize_model_role_options, safety_route,
+                                      MODEL_ACCOUNTS_KEY, MODEL_CONTEXT_WINDOWS_KEY, MODEL_PROCESSING_PREFERENCES_KEY)
 
-    model, local = following_route("safety", read=values.get)  # the checker's route as the runtime resolves it
-    local = local or model.endswith(" (local)")
-    model = model.removesuffix(" (local)")
-    options = tuple(model_role_option(key, "safety", settings=values)
-                    for key in (MODEL_ACCOUNTS_KEY, MODEL_CONTEXT_WINDOWS_KEY, MODEL_PROCESSING_PREFERENCES_KEY))
+    model, local = safety_route(read=values.get)
+
+    def option(key):
+        return model_role_option(key, "safety", settings=values, model=model, use_local=local)
+
+    # Keep and protect the checker's own saved pin even while dormant. A local or API checker does not use
+    # a subscription account: a pin on the Main or Light it follows is not a choice for this checker.
+    account = option(MODEL_ACCOUNTS_KEY)
+    if not account:
+        saved_accounts, _ = normalize_model_role_options(MODEL_ACCOUNTS_KEY, values.get(MODEL_ACCOUNTS_KEY))
+        account = saved_accounts.get("safety", "")
+    options = (account, option(MODEL_CONTEXT_WINDOWS_KEY), option(MODEL_PROCESSING_PREFERENCES_KEY))
     raw = values.get("OUROBOROS_SUBAGENTS")
     recheck = ()
     if (managed := checker()) is not None:
@@ -107,7 +117,7 @@ def _guard_safety_configuration(settings: dict, *, owner_write: bool = False) ->
     previous = normalize_consciousness_safety(
         cfg._settings_integrity.read_settings_json_verified(cfg.SETTINGS_PATH) or {})
     if safety_configuration_requires_owner(previous, settings):
-        raise PermissionError("The resolved Safety Supervisor is owner-controlled; use /api/owner/safety-model, safety-mode or safety-rules.")
+        raise SupervisorOwnerRefusal("The resolved Safety Supervisor is owner-controlled; use /api/owner/safety-model, safety-mode or safety-rules.")
 
 
 def _own_life_seed(raw: dict) -> str:

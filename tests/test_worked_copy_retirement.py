@@ -280,7 +280,9 @@ def test_a_malformed_release_record_still_saves_keep_and_the_next_pass_leaves_th
     assert answer["keep"] and answer["unknown"] == ["canonical_payloads"], answer
     assert read_document(root, "malformed").get("owner_keep")
     report = _prune(root)
-    assert report["held"] == {"owner_keep": len(copies)} and report["removed"] == 0, report
+    [pinned] = (handles / "working").glob("retired-*.json")
+    assert pinned.read_bytes() == copies[-1].read_bytes()
+    assert report["held"] == {"owner_keep": len(copies) + 1} and report["removed"] == 0, report
     assert all(path.is_file() for path in copies)
 
 
@@ -300,7 +302,9 @@ def test_a_first_saved_state_arriving_after_the_folder_walk_is_kept_by_its_folde
     assert answer["status"] != "already_retired" and f"saved_states:{copy.parent}" in answer["retained"], answer
     assert str(copy) not in answer["retained"] and read_document(root, "arrival").get("owner_keep")
     report = _prune(root)
-    assert report["held"] == {"owner_keep": 1} and copy.is_file(), report
+    assert report["held"] == {"owner_keep": 2} and copy.is_file(), report
+    [pinned] = copy.parent.glob("retired-*.json")
+    assert pinned.read_bytes() == copy.read_bytes()
 
 
 @pytest.mark.parametrize("walk", ["missed", "raised"])
@@ -729,6 +733,155 @@ def test_keep_after_a_pass_took_the_saved_states_says_so_never_kept(root, monkey
         f"saved_states:{handles / 'context_checkpoints'}", f"saved_states:{handles / 'working'}"}
 
 
+@pytest.mark.parametrize("cleanup", ["discard", "consume"])
+def test_keep_preserves_retired_working_bytes(root, cleanup):
+    from types import SimpleNamespace
+    from ouroboros import owner_keep, working_checkpoint as wc
+
+    task_id = "kept-source"
+    _task(root, task_id)
+    path = wc.checkpoint_path(root, task_id, 1, create=True)
+    path.write_bytes(b"saved fixture")
+    owner_keep.set_owner_keep(root, task_id, keep=True, source={"basis": "test"})
+    if cleanup == "discard":
+        wc.discard(root, task_id)
+    else:
+        wc.consume_recovery(SimpleNamespace(task_id="successor", drive_root=root),
+                            {"source_task_id": task_id, "from_attempt": 1})
+    assert wc.read_working(root, task_id, 1) == (b"", {})
+    retired = list(path.parent.glob("retired-*.json"))
+    assert retired and all(copy.read_bytes() == b"saved fixture" for copy in retired)
+
+
+@pytest.mark.parametrize("arrives", ["before_inventory", "before_custody"])
+def test_keep_covers_the_first_working_checkpoint_published_before_custody(root, monkeypatch, arrives):
+    from starlette.applications import Starlette
+    from starlette.routing import Route
+    from starlette.testclient import TestClient
+
+    from ouroboros import owner_keep, working_checkpoint as wc
+    from ouroboros.gateway.task_owner_keep import api_task_owner_keep
+    from tests._budget_pause_exact_helpers import _loop_ctx
+
+    task_id = "first-checkpoint"
+    handles = _task(root, task_id)
+    old_drive = root / "task_drives" / task_id
+    old_drive.mkdir(parents=True)
+    checkpoint = wc.checkpoint_path(root, task_id, 1)
+    place = f"saved_states:{handles / 'working'}"
+    _, limit = _loop_ctx(root, task_id, attempt=1)
+    inventory = owner_keep.inventory
+
+    def list_then_finish_handoff(*args):
+        listed = inventory(*args)
+        assert str(old_drive) in listed[0] and not listed[1], listed
+        assert (place in listed[0]) is (arrives == "before_inventory"), listed
+        old_drive.rmdir()
+        if arrives == "before_custody":
+            assert wc.save_round(limit, "post_batch")
+        assert checkpoint.is_file()
+        return listed
+
+    if arrives == "before_inventory":
+        assert wc.save_round(limit, "post_batch")
+    monkeypatch.setattr(owner_keep, "inventory", list_then_finish_handoff)
+    app = Starlette(routes=[Route("/api/tasks/{task_id}/owner-keep", api_task_owner_keep, methods=["POST"])])
+    app.state.drive_root = root
+    with TestClient(app) as client:
+        response = client.post(f"/api/tasks/{task_id}/owner-keep", json={"keep": True})
+    assert response.status_code == 200, response.text
+    answer = response.json()
+    saved = owner_keep.is_kept(root, task_id)
+    assert str(old_drive) in answer["retired"], answer
+    checkpoint_bytes = checkpoint.read_bytes()
+    # The writer publishes its working file, not a task-result change. The ordinary sweep must
+    # independently discover this fixture; do not add a second task-result write to make it eligible.
+    report = _prune(root)
+    observed = (answer["status"], answer["keep"], place in answer["retained"], saved,
+                report["removed"], report["held"],
+                checkpoint.is_file() and checkpoint.read_bytes() == checkpoint_bytes)
+    assert observed == ("partly_retired", True, True, True, 0, {"owner_keep": 2}, True), (answer, report)
+    [pinned] = checkpoint.parent.glob("retired-*.json")
+    assert pinned.read_bytes() == checkpoint_bytes
+
+
+
+@pytest.mark.parametrize("when", ["before_first", "after_ready"])
+def test_keep_pins_first_state_while_the_same_loop_keeps_rolling(root, monkeypatch, when):
+    from ouroboros import owner_keep, working_checkpoint as wc
+    from tests._budget_pause_exact_helpers import _loop_ctx
+
+    task_id = "rolling-keep"
+    _task(root, task_id, status="running")
+    _, limit = _loop_ctx(root, task_id)
+    live = wc.checkpoint_path(root, task_id, 1)
+    if when == "after_ready":
+        assert wc.save_round(limit, "ready")
+    answer = owner_keep.set_owner_keep(root, task_id, keep=True, source={"basis": "test"})
+    assert answer["keep"] and (f"saved_states:{live.parent}" in answer["retained"]) == (when == "after_ready")
+    if when == "before_first":
+        assert wc.save_round(limit, "ready")
+    exact = live.read_bytes()
+    [pinned] = live.parent.glob("retired-*.json")
+    assert pinned.read_bytes() == exact
+    # An ordinary subsequent save never probes Keep or waits on the Keep lock.
+    monkeypatch.setattr(owner_keep, "gate", lambda *a, **kw: pytest.fail("hot save acquired custody"))
+    for i, phase in enumerate(("pre_effect", "post_batch"), 2):
+        limit.messages.append({"role": "user", "content": f"synthetic {i}"})
+        assert wc.save_round(limit, phase)
+        assert wc.read_working(root, task_id, 1)[1]["working"]["seq"] == i
+        assert live.read_bytes() != exact and pinned.read_bytes() == exact
+        assert owner_keep.set_owner_keep(root, task_id, keep=True, source={"basis": "test"})["keep"]
+        assert list(live.parent.glob("retired-*.json")) == [pinned]
+
+
+def test_same_attempt_owner_wait_keeps_old_rolling_bytes_then_releases_them(root):
+    from ouroboros import owner_keep, owner_wait, store, working_checkpoint as wc
+    from ouroboros.saved_state_retirement import WORKED_COPIES, prune_worked_copies
+    from tests._budget_pause_exact_helpers import _loop_ctx
+
+    task_id = "returned-question"
+    write_task_result(root, task_id, "running", task_attempt=1)
+    _queue(root, running=[task_id])
+    _file(root / "observability" / "calls" / task_id / "llm-1.json", "{}")  # the usual retention proof has a call record
+    assert _prune(root)["removed"] == 0  # seed before the task has any copies
+    ctx, before = _loop_ctx(root, task_id, attempt=1)
+    ctx._owner_wait_requested = "question"
+    assert wc.save_round(before, "post_batch")
+    path = wc.checkpoint_path(root, task_id, 1)
+    original = path.read_bytes()
+    wait = owner_wait.checkpoint_owner_wait(ctx, before.messages, before.llm_trace, before.accumulated_usage,
+                                          before.round_idx, before.tool_schemas, before.owner_msg_seen)
+    owner_wait.set_owner_wait(root, task_id, {**wait, "state": "waiting"})
+    keep = owner_keep.set_owner_keep(root, task_id, keep=True, source={"basis": "test"})
+    assert keep["keep"] and f"saved_states:{path.parent}" in keep["retained"]
+    owner_wait.set_owner_wait(root, task_id, {**wait, "state": "resumed"})
+
+    _, returned = _loop_ctx(root, task_id, attempt=1)  # a new physical writer; no budget Resume input
+    returned.messages = [*before.messages, {"role": "user", "content": "ordinary answer"}]
+    assert wc.save_round(returned, "ready")
+    retired = list(path.parent.glob("retired-*-working_checkpoint-a1.json"))
+    assert retired and all(copy.read_bytes() == original for copy in retired)
+    current = path.read_bytes()
+    assert current != original
+    _, state = wc.read_working(root, task_id, 1)
+    assert state["working"]["seq"] == 1 and state["messages"][-1]["content"] == "ordinary answer"
+    with store.open_store(root, write=False) as txn:
+        assert txn.get_row(WORKED_COPIES, task_id) is None
+
+    release = owner_keep.set_owner_keep(root, task_id, keep=False, source={"basis": "test"})
+    assert release["status"] == "released" and not release["keep"]
+    stamp = time.time()
+    report = prune_worked_copies(root, now=stamp)
+    assert report["removed"] == 0 and report["waiting"] == len(retired)
+    assert all(copy.read_bytes() == original for copy in retired)
+    _queue(root, running=[task_id])
+    report = prune_worked_copies(root, now=stamp + (DAYS + 1) * 86400)
+    assert report["removed"] == len(retired) and not any(copy.exists() for copy in retired)
+    assert path.read_bytes() == current
+    assert {(line["name"], line["basis"], line["proven_at"]) for line in _ledger(path.parent.parent)} == {
+        (copy.name, "rolling_retired", _iso(stamp)) for copy in retired}
+
 
 def test_a_retry_walk_that_cannot_finish_lends_everything(root, monkeypatch):
     from ouroboros import source_retention, store
@@ -1044,3 +1197,106 @@ def test_a_new_walk_keeps_when_the_host_first_saw_a_work_settled(root):
     with store.open_store(root, write=False) as txn:
         assert txn.get_row(WORKED_COPIES, "nodate")["settled_at"] == first, "an install that updates often still gets there"
     assert prune_worked_copies(root, now=first + (DAYS + 1) * 86400)["removed"] == len(copies)
+
+
+
+@pytest.mark.parametrize("link_error", ["native", "linkless", "no_nofollow"])
+def test_keep_failed_atomic_replacement_leaves_the_canonical_checkpoint_readable(root, monkeypatch, link_error):
+    import errno
+
+    from ouroboros import owner_keep, utils
+    from ouroboros.saved_state_retirement import write_first_rolling
+
+    task_id = "keep-write-fault"
+    path = _file(_task(root, task_id) / "working" / "working_checkpoint-a1.json", "old")
+    replace = utils.replace_atomic
+    observations = []
+
+    if link_error != "native":
+        def unsupported(*args, **kwargs):
+            if link_error == "no_nofollow":
+                raise NotImplementedError("cannot ask for no-follow hard links")
+            raise OSError(errno.ENOTSUP, "no hard links on this volume")
+
+        monkeypatch.setattr(os, "link", unsupported)
+    assert owner_keep.set_owner_keep(root, task_id, keep=True, source={"basis": "test"})["keep"]
+    [first] = path.parent.glob("retired-*.json")
+
+    def fail_once(staged, target, **kw):
+        if target == path:
+            observations.append((path.read_bytes(), staged.read_bytes()))
+            if len(observations) == 1:
+                raise OSError(errno.ENOSPC, "synthetic disk full")
+        return replace(staged, target, **kw)
+
+    monkeypatch.setattr(utils, "replace_atomic", fail_once)
+    with pytest.raises(OSError) as error:
+        write_first_rolling(root, task_id, path, b"new")
+    assert error.value.errno == errno.ENOSPC
+    assert path.read_bytes() == b"old" and list(path.parent.glob("retired-*.json")) == [first]
+    write_first_rolling(root, task_id, path, b"new")
+    assert observations == [(b"old", b"new")] * 2
+    assert path.read_bytes() == b"new" and first.read_bytes() == b"old"
+
+
+def test_keep_refuses_to_roll_a_nonregular_canonical_checkpoint(root, monkeypatch):
+    from ouroboros import owner_keep
+    from ouroboros.saved_state_retirement import write_first_rolling
+
+    task_id = "keep-nonregular"
+    working = _task(root, task_id) / "working"
+    assert owner_keep.set_owner_keep(root, task_id, keep=True, source={"basis": "test"})["keep"]
+    live = working / "working_checkpoint-a1.json"
+    live.mkdir(parents=True)
+    marker = _file(live / "content", "leave untouched")
+    monkeypatch.setattr(os, "link", lambda *a, **kw: pytest.fail("linked a directory under Keep"))
+    with pytest.raises(OSError, match="not a regular rolling checkpoint"):
+        write_first_rolling(root, task_id, live, b"new")
+    assert marker.read_text() == "leave untouched" and not list(working.glob("retired-*.json"))
+
+
+def test_keep_saves_the_flag_but_does_not_claim_an_unproven_rolling_pin(root, monkeypatch):
+    import errno
+
+    from ouroboros import confined_files, owner_keep
+
+    task_id = "keep-pin-unreadable"
+    live = _file(_task(root, task_id) / "working" / "working_checkpoint-a1.json", "prior")
+
+    def unreadable(*a, **kw):
+        raise OSError(errno.EIO, "synthetic source read not answered")
+
+    def unsupported(*a, **kw):
+        raise NotImplementedError("cannot ask for no-follow hard links")
+
+    monkeypatch.setattr(os, "link", unsupported)
+    monkeypatch.setattr(confined_files, "open_regular_file", unreadable)
+    answer = owner_keep.set_owner_keep(root, task_id, keep=True, source={"basis": "test"})
+    place = f"saved_states:{live.parent}"
+    assert owner_keep.is_kept(root, task_id)
+    repeat = owner_keep.set_owner_keep(root, task_id, keep=True, source={"basis": "test"})
+    for receipt in (answer, repeat):
+        assert receipt["keep"] and "saved_states" in receipt["unknown"]
+        assert place not in receipt["retained"] and place not in receipt["retired"]
+    assert live.read_bytes() == b"prior" and not list(live.parent.glob("retired-*.json"))
+
+
+def test_keep_accepts_the_root_alias_but_does_not_follow_a_saved_state_folder_link(root):
+    from ouroboros import owner_keep
+
+    task_id = "keep-alias"
+    handles = _task(root, task_id)
+    _file(handles / "working" / "working_checkpoint-a1.json")
+    alias = root.with_name("alias")
+    try:
+        alias.symlink_to(root, target_is_directory=True)
+        (handles / "context_checkpoints").symlink_to(handles / "working", target_is_directory=True)
+    except OSError as exc:
+        pytest.skip(f"directory symlinks unavailable: {exc}")
+    aliased = alias / handles.relative_to(root)
+    assert owner_keep._saved_states_present(alias, aliased / "working") is True
+    assert owner_keep._saved_states_present(alias, aliased / "context_checkpoints") in (False, None)
+    (handles / "context_checkpoints").unlink()
+    answer = owner_keep.set_owner_keep(alias, task_id, keep=True, source={"basis": "test"})
+    assert f"saved_states:{aliased / 'working'}" in answer["retained"], answer
+    assert "saved_states" not in answer["unknown"] and "canonical_payloads" not in answer["unknown"], answer

@@ -559,6 +559,11 @@ def build_initial_setup_state(settings: dict, host_mode: str = "desktop", docume
     chosen = set(settings if document is None else document) | set(
         operator_variables(skill_environ(), [slot["settingKey"] for slot in _MODEL_SLOTS]))
     state["automaticModels"] = [slot["stateKey"] for slot in _MODEL_SLOTS if slot["settingKey"] not in chosen]
+    # The Fallback shown is Main's local label that the local-only choice reads as, no saved chain: the wizard names it
+    # untouched in ``propose_models`` until the owner edits that role's route (``gateway/onboarding._prepared_settings``).
+    from ouroboros.server_runtime import local_fallback_only
+
+    state["localFallbackOnly"] = bool(local_fallback_only(settings if document is None else document, settings))
     return state
 
 
@@ -690,7 +695,7 @@ def validate_setup_payload(data: dict, current_settings: dict) -> Tuple[dict, st
     pending_subscription = subscriptions_connected and not skip_presets
     if not isinstance(data.get(CONSCIOUSNESS_CHOICE_FIELD, False), bool):
         return {}, "consciousness must be true or false."
-    selected_subscription = provider_for_model(_string(data.get("OUROBOROS_MODEL"))) == "claudexor"
+    selected_subscription = provider_for_model(_string(data.get("OUROBOROS_MODEL")), use_local=False) == "claudexor"
     if selected_subscription:
         try:
             parse_claudexor_model(_string(data.get("OUROBOROS_MODEL")))
@@ -760,7 +765,8 @@ def validate_setup_payload(data: dict, current_settings: dict) -> Tuple[dict, st
         return {}, "Confirm the Main model before starting Ouroboros."
     from ouroboros.remote_placement import save_route_error  # where a route may name another computer, as in Settings
 
-    judged = dict(models)
+    use_local = dict(zip(_ACTIVE_LOCAL_KEYS, local_routing_flags(local_routing_mode, has_local)))
+    judged = {**models, **use_local}
     if data.get("OUROBOROS_SUBAGENTS"):
         judged["OUROBOROS_SUBAGENTS"] = data["OUROBOROS_SUBAGENTS"]
     if route_error := save_route_error(judged, current_settings):
@@ -786,8 +792,7 @@ def validate_setup_payload(data: dict, current_settings: dict) -> Tuple[dict, st
     except (TypeError, ValueError):
         return {}, "Local model context length and GPU layers must be integers."
 
-    use_local = local_routing_flags(local_routing_mode, has_local)
-    if has_local and not has_remote and not any(use_local):
+    if has_local and not has_remote and not any(use_local.values()):
         return {}, "Local-only setups must route at least one model to the local runtime."
 
     prepared = dict(current_settings)
@@ -818,10 +823,7 @@ def validate_setup_payload(data: dict, current_settings: dict) -> Tuple[dict, st
         "LOCAL_MODEL_SOURCE": local_source if has_local else "",
         "LOCAL_MODEL_FILENAME": local_filename if has_local else "",
         "LOCAL_MODEL_CHAT_FORMAT": local_chat_format if has_local else "",
-        "USE_LOCAL_MAIN": use_local[0],
-        "USE_LOCAL_LIGHT": use_local[1],
-        "USE_LOCAL_CONSCIOUSNESS": use_local[2],
-        "USE_LOCAL_FALLBACK": use_local[3],
+        **use_local,
     })
     if has_local:  # without a local model its saved window and GPU layers stay as they are (owner, 29.11.2026)
         prepared.update(LOCAL_MODEL_CONTEXT_LENGTH=local_context_length, LOCAL_MODEL_N_GPU_LAYERS=local_gpu_layers)

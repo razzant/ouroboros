@@ -146,8 +146,8 @@ def test_checkpoint_session_preserves_in_flight_deferral(
     reads = _observe(monkeypatch, {"summary": {"state": "running"}})
     controller = None
     if owner == "local":
-        monkeypatch.setitem(review_custody._ACTIVE, original_key, SimpleNamespace(
-            operation_id=OPERATION, actor=None, event=SimpleNamespace(is_set=lambda: False)))
+        monkeypatch.setitem(review_custody._ACTIVE, original_key, review_custody.ActiveReviewAttempt(
+            key=original_key, operation_id=OPERATION))
     elif owner == "controller":
         controller = {"pid": 1}
         monkeypatch.setattr(review_operation, "controller_state", lambda _identity: "alive")

@@ -494,6 +494,35 @@ def test_held_continue_waiting_on_external_runs_or_on_nothing_visible():
     assert alone["release"] == "self"
 
 
+@pytest.mark.parametrize("cause", ["project_assignment_unproven", "project_dispatch_unconfirmed",
+                                   "project_routing_fence_lookup_failed", "ending"])
+def test_a_project_hold_a_resume_left_is_said_beside_the_writer_wait(cause):
+    """Both waits outlive an accepted Resume, so the work says both, the Project hold first: while it stands no
+    settling of the earlier attempt starts the Continue, so no "Continue starts when..." sentence is made of the writer
+    wait (its subagents stay tails), whether the hold promises no start, is retried by itself or is already ending.
+    A real Pause keeps its own word first."""
+    from ouroboros.project_admission import project_hold_fact
+
+    held = {"_project_admission_restore_hold": {"reason": "deadline" if cause == "ending" else cause,
+                                                "detail": "recorded"},
+            **({"_terminalization_retry": {"status": "failed", "trigger": "deadline"}} if cause == "ending" else {})}
+    hold = project_hold_fact(held)
+    current = ws.classify_member(row("c", "budget_paused", pause_cause="unknown", project_admission_hold=hold),
+                                 {"hold": {"reason": "continuation_writer_unsettled"}})
+    said = [(entry["code"], entry["text"]) for entry in current["reasons"]]
+    wait = ("earlier_work_unconfirmed", ws.REASON_TEXT["earlier_work_unconfirmed"])
+    assert current["activity"] == "waiting" and said == [("project_admission", hold["label"]), wait]
+    work = ws.roll_up_work("p", [current, *_helpers(2)], episode={"task_id": "c", "state": current})
+    codes = [entry["code"] for entry in work["because"]]
+    assert work["activity"] == "waiting" and codes == ["project_admission", "earlier_work_unconfirmed"]
+    assert work["because"][0]["text"] == hold["label"] and work["tails"]  # its subagents are still said
+    paused = ws.classify_member(row("c", "budget_paused", pause_cause="unknown", project_admission_hold=hold),
+                                {"hold": {}})
+    assert paused["activity"] == "paused" and paused["reasons"][-1] == {**ws.reason("project_admission"),
+                                                                        "text": hold["label"]}
+    assert paused["reasons"][0]["code"] != "project_admission"
+
+
 def test_helpers_of_an_ended_attempt_keep_the_work_working_with_its_outcome():
     work = ws.roll_up_work("p", _helpers(2), episode={"task_id": "p"}, outcome="failed")
     assert work["activity"] == "working" and work["outcome"] == "failed" and work["live"] is True
@@ -1462,7 +1491,49 @@ def test_text_surfaces_say_the_works_with_the_cards_words_and_an_unread_projecti
         {"name": "h", "activity": "waiting", "because": [ws.reason("helpers_running", count=1)]},
         {"name": "g", "activity": "paused", "because": [{"code": "paused_by_owner", "text": "Paused for the night"}]}]})
     assert [(w["reason"], w["reason_code"]) for w in counted] == [
-        ("2 subagents still working", ""), ("1 subagent still working", "helpers_running"), ("Paused for the night", "")]
+        ("2 subagents still working", ""), ("1 subagent still working", "helpers_running"),
+        ("You paused it", "paused_by_owner")]  # a reworded Pause may hold its author's words: they stay in the window
+    assert [w["reason_parts"] for w in counted] == [
+        {"text": "{count} subagents still working", "params": {"count": 2}},
+        {"text": "1 subagent still working", "code": "work.because.helpers_running"},
+        {"text": "You paused it", "code": "work.because.paused_by_owner"}]
+
+
+@pytest.mark.parametrize("change", [{"text": "Sleeping until something else"}, {"wake": [{"kind": "unheard-of"}]},
+                                    {"wake": [{"kind": "tasks"}]}, {"wake": ["task"]}, {"wake": {"kind": "task"}}])
+def test_a_sentence_its_facts_do_not_rebuild_is_said_whole_and_offers_nothing(change):
+    entry = ws.sleep_reason({"tasks": ["t"]}, {"t": "Atlas"})
+    assert ws._reason_parts(entry)["text"] == "Sleeping until {what}"
+    said, = ws.said_works({"works_complete": True, "works": [
+        {"name": "a", "activity": "waiting", "because": [{**entry, **change}]}]})
+    assert said["reason"] == {**entry, **change}["text"] and said["reason_parts"] == {}
+
+
+def test_a_technical_pause_is_said_in_the_hosts_words_only():
+    """Each of the seven sentences a pause for an unreadable record says is offered whole, under the window's own text
+    key; any other words recorded there may be someone's, so the short sentence stands for them."""
+    from ouroboros import pause_notices as notices
+
+    assert len(notices.AUTHORITY_WAIT_TEXTS) == 7
+    for text in notices.AUTHORITY_WAIT_TEXTS:
+        assert ws._reason_parts({"code": "technical_pause", "text": text}) == {"text": text}
+    said, = ws.said_works({"works_complete": True, "works": [
+        {"name": "a", "activity": "paused", "because": [{"code": "technical_pause", "text": "Stopped for the night"}]}]})
+    assert said["reason"] == "After a technical problem" and said["reason_code"] == "technical_pause"
+
+
+def test_a_project_holds_labels_are_told_apart_by_their_text(monkeypatch):
+    from ouroboros import project_admission as admission
+
+    labels = set()
+    for unscoped in (True, False):
+        monkeypatch.setattr(admission, "host_unscoped", lambda _task, value=unscoped: value)
+        labels |= {admission.project_hold_fact({"_project_admission_restore_hold": {"reason": cause}})["label"]
+                   for cause in ("project_dispatch_unconfirmed", "project_routing_fence_lookup_failed",
+                                 admission.ASSIGNMENT_UNPROVEN)}
+        labels.add(admission.project_hold_fact({"_project_admission_restore_hold": {"reason": "deadline"},
+                                                "_terminalization_retry": {"status": "failed"}})["label"])
+    assert labels == set(ws._SHARED_CODE_TEXTS["project_admission"]) and len(labels) == 5
 
 
 @pytest.mark.parametrize("kind,raw,marked", [("presence", {}, True), ("managed_task", {"_presence_turn": True}, True),

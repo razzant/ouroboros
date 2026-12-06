@@ -12,16 +12,26 @@ from __future__ import annotations
 
 import logging
 import re
-from collections import deque
+from collections import OrderedDict, deque
+from contextlib import nullcontext
+from threading import Lock
 from typing import Any, Dict, List, Optional, Tuple
 
-from ouroboros._usage_response import preserve_round_finish, sdk_choice_has_finish_reason
+from ouroboros._usage_response import _bounded_response_metadata_label, preserve_round_finish, sdk_choice_has_finish_reason
 from ouroboros.deadline_utils import physical_dispatch_timeout
 from ouroboros.model_concurrency import limit_physical_send, measurement_slot
 
 from ouroboros.context_budget import LocalContextTooLargeError  # the typed overflow lives with the overflow vocabulary
-from ouroboros.llm_messages import DISPLAY_KEY, normalize_replayed_tool_call_arguments, project_local_system_prefix
+from ouroboros.llm_messages import (
+    ALTERNATING_TURNS_KEY, DISPLAY_KEY, alternating_turns, normalize_replayed_tool_call_arguments,
+    project_local_system_prefix,
+)
+from ouroboros.local_role_order import (
+    COUNT, alternating_route, exchange_refused, fact_key, note_accepted, note_render, ordinary_accepted,
+    remember_alternating, template_caution, tool_rows,
+)
 from ouroboros.llm_stream import LATER_OUTPUT_LIMIT_USAGE_KEY
+from ouroboros.local_model_server import TEMPLATE_REFUSED
 from ouroboros.local_reply_grammar import read_gemma4_reply
 from ouroboros.llm_attempt import (
     _attempt_request,
@@ -96,6 +106,63 @@ def _endpoint_port(base_url: Optional[str]) -> Optional[int]:
         return urlparse(str(base_url or "")).port
     except Exception:
         return None
+
+
+#: Per served file and serving process: whether adding a request's tools left the built-in model's rendered prompt
+#: as it was (``_rendered_without_tools``); ``None`` unknown, or claimed by the first send still counting.
+_RENDERS: "OrderedDict[Tuple[str, str], Optional[bool]]" = OrderedDict()
+_RENDERS_LOCK = Lock()
+_TOOL_KEYS = ("tools", "tool_choice", "functions", "function_call")
+
+
+def _rendered_sha(evidence: Any) -> str:
+    """The rendered prompt's SHA-256 an exact count of the built-in server states, else ``""``."""
+    sha = ((evidence.get("tokenizer_template_provenance") or {}).get("rendered_prompt_sha256")
+           if isinstance(evidence, dict) and evidence.get("input_is_exact") else None)
+    return sha if isinstance(sha, str) and re.fullmatch(r"[0-9a-f]{64}", sha) else ""
+
+
+def _rendered_without_tools(target: Dict[str, Any], candidate: Dict[str, Any]) -> None:
+    """Whether the built-in model's chat template takes the catalogue: once per served file and process, at the first
+    queued measured send of an ordinary text request that offers one (the person's turn last, ``tool_choice`` auto, no
+    earlier tool call or result: a template may print the tools only after some roles), the request is counted again
+    without its tool keys (all of ``_TOOL_KEYS``, never ``tools=[]``). Two exact counts of one instance with one
+    rendered prompt (``rendered_prompt_sha256``) mean adding the tools left that request's prompt as it was
+    (``local_role_order.note_render``); a failed half, another instance or an opaque handler say nothing. The catalogue
+    is sent either way. Each later send of that file and process that offers tools carries what the chat is told once
+    (``template_caution``, the words naming the request it checked)."""
+    from ouroboros.local_model import get_manager
+
+    measured = target.get("local_input_measurement") or {}
+    first, messages = _rendered_sha(measured), candidate.get("messages") or []
+    key = (fact_key(target), str(measured.get("process_id") or ""))
+    if not (candidate.get("tools") and first and all(key)):
+        return
+    with _RENDERS_LOCK:
+        claimed = (key not in _RENDERS and candidate.get("tool_choice") == "auto" and bool(messages)
+                   and isinstance(messages[-1], dict) and messages[-1].get("role") == "user" and not tool_rows(messages))
+        if claimed:
+            _RENDERS[key] = None  # a concurrent first send does not count it twice
+            while len(_RENDERS) > 16:
+                _RENDERS.popitem(last=False)
+    if claimed:
+        control = {name: value for name, value in candidate.items() if name not in _TOOL_KEYS}
+        base_url = target.get("local_dispatch_base_url")
+        port = _endpoint_port(base_url) if base_url else None
+        measure_input = getattr(get_manager(), "measure_prepared_input", None)
+        try:
+            evidence = (measure_input(control, **({"expected_port": port} if port is not None else {}))
+                        if callable(measure_input) and (port is not None or not base_url) else None)
+        except Exception:
+            evidence = None
+        second = _rendered_sha(evidence)
+        same = (second == first and evidence.get("input_tokens") == measured.get("input_tokens")
+                if second and str(evidence.get("process_id") or "") == key[1] else None)
+        with _RENDERS_LOCK:
+            _RENDERS[key] = same
+        note_render(target, same)
+    if _RENDERS.get(key):
+        target["template_caution"] = template_caution(COUNT, target)
 
 
 def _split_leading_reasoning(text: str) -> Tuple[str, str]:
@@ -217,13 +284,15 @@ class _LocalLaneMixin:
         self, messages: List[Dict[str, Any]], tools: Optional[List[Dict[str, Any]]],
         max_tokens: int, tool_choice: str, timeout: Optional[float] = None,
         processing_preference: Optional[str] = None,
-        base_url: Optional[str] = None,
+        base_url: Optional[str] = None, alternating: Optional[bool] = None,
     ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
         """Prepare the complete local payload for sizing and actual dispatch.
 
         ``base_url`` names the endpoint the SDK will actually reach. When given, the
         candidate's serving facts are bound to that endpoint: a count from a manager
-        listening elsewhere stays uncertain rather than describing another server."""
+        listening elsewhere stays uncertain rather than describing another server.
+        ``alternating``: the folded copy whose turns a strict template accepts
+        (``llm_messages.alternating_turns``); None asks the route's record (``local_role_order``)."""
         messages, moved, notice = project_local_system_prefix(self._normalize_system_message_placement(messages))  # before the count
         clean_messages = normalize_replayed_tool_call_arguments(
             self._strip_openrouter_roundtrip_metadata(
@@ -275,8 +344,11 @@ class _LocalLaneMixin:
                   "window_instance_id": str(evidence.get("process_id") or "")}
         if base_url:
             target["local_dispatch_base_url"] = str(base_url)
-        if moved:
-            target["wire_layout"] = {"local_stable_prefix": True, "moved_blocks": moved, "notice": notice}
+        layout = {"local_stable_prefix": True, "moved_blocks": moved, "notice": notice} if moved else {}
+        if alternating_route(target, "local") if alternating is None else alternating:
+            kwargs["messages"], layout[ALTERNATING_TURNS_KEY] = alternating_turns(clean_messages)
+        if layout:
+            target["wire_layout"] = layout
         return target, kwargs
 
     def _finalize_local_candidate(self, target: Dict[str, Any], payload: Dict[str, Any],
@@ -307,7 +379,10 @@ class _LocalLaneMixin:
         evidence = (measure_input(candidate, expected_port=endpoint_port)
                     if callable(measure_input) and endpoint_port is not None
                     else measure_input(candidate) if callable(measure_input) else None)
+        if isinstance(evidence, dict) and evidence.get("process_id"):  # the process that really answered this count
+            target["local_count_process_id"] = str(evidence["process_id"])
         if not (isinstance(evidence, dict) and evidence.get("supported")):
+            target["local_input_unmeasured"] = str(evidence.get("reason") or "") if isinstance(evidence, dict) else ""
             return candidate
         target["local_input_measurement"] = evidence
         pid = str(evidence.get("process_id") or "")
@@ -319,17 +394,21 @@ class _LocalLaneMixin:
         return _finalized_physical_candidate(target, payload, "chat.completions")
 
     def _prepared_local_candidate(self, messages, tools, max_tokens, tool_choice, processing_preference, reasoning_effort,
-                                  *, queued=False, base_url=None, model_role=""):
+                                  *, queued=False, base_url=None, held=False, alternating=None, model_role=""):
         """The measured, sealed request shared by the built-in sender and its budget lookahead.
 
         ``queued`` is the sender's own preparation: its count is a request to the built-in server that waits on
         the inference lock like a generation, so it takes the server's slot first and opens no connection before it
         (``model_concurrency.measurement_slot``). The lookahead tries that slot once instead: while a generation
         holds it no connection opens and the candidate keeps its estimate, so a price that is advice never stands
-        in line behind the work it prices. The template switch is counted and sent alike (``carry_template_effort``;
-        ``local_model_server`` hands it to the formatter): off for ``none``, on for any other effort of Main's own work
-        (``model_role`` in ``MAIN_WORK_ROLES``), the template's own default otherwise."""
-        from ouroboros.send_clock import stamp_clock_note
+        in line behind the work it prices. ``held``: the caller already holds that slot for this count
+        (``context_measurement._instance_count``), which is never tried again. ``alternating``: None is a sender's
+        choice of copy (the route's record, then the copy the formatter takes: ``local_role_order``); a count that is
+        no send names its copy (False: the ordinary one an estimate prices) and gets that copy's count alone, the
+        record neither read nor written. The template switch is counted and sent alike (``carry_template_effort``;
+        ``local_model_server`` hands it to the formatter): off for ``none``, on for any other effort of Main's own
+        work (``model_role`` in ``MAIN_WORK_ROLES``), the template's own default otherwise."""
+        from ouroboros.send_clock import alternating_layout, stamp_clock_note
 
         if base_url is None and not queued:
             # The lookahead owns no SDK client: snapshot the built-in route URL from one port read, so the
@@ -339,14 +418,50 @@ class _LocalLaneMixin:
 
             base_url = built_in_route(local_dispatch_port())["base_url"]
 
-        target, payload = self._build_local_candidate(messages, tools, max_tokens, tool_choice,
-                                                      processing_preference=processing_preference,
-                                                      base_url=base_url)
-        target["requested_reasoning_effort"] = reasoning_effort
-        carry_template_effort(payload, reasoning_effort, keeps_reasoning=model_role in MAIN_WORK_ROLES)
+        def prepared(alternating=None):
+            target, payload = self._build_local_candidate(messages, tools, max_tokens, tool_choice,
+                                                          processing_preference=processing_preference,
+                                                          base_url=base_url, alternating=alternating)
+            target["requested_reasoning_effort"] = reasoning_effort
+            carry_template_effort(payload, reasoning_effort, keeps_reasoning=model_role in MAIN_WORK_ROLES)
+            return target, payload
+
+        def counted_by(counted):
+            return counted.get("local_count_process_id") or counted.get("window_instance_id")
+
+        target, payload = prepared(alternating)
         # The clock line is sealed after the wait, and a count the server's one slot declined opens no connection.
-        with measurement_slot(target, wait=queued) as admitted:
-            return target, self._finalize_local_candidate(target, stamp_clock_note(payload), measure=admitted)
+        with nullcontext(True) if held else measurement_slot(target, wait=queued) as admitted:
+            candidate = self._finalize_local_candidate(
+                target, stamp_clock_note(payload, alternating=alternating_layout(target), fresh_source=True),
+                measure=admitted)
+            if alternating is not None:  # the copy its caller named, counted alone: no other copy, no record
+                return target, candidate
+            # A formatter that refused the counted copy, whose turns a strict template refuses side by side: the
+            # copy whose turns alternate is counted too, and sent when that count holds (``local_role_order``).
+            if (admitted and str(target.get("local_input_unmeasured") or "").startswith("formatter_measurement_failed")
+                    and alternating_turns(candidate["messages"])[0] is not candidate["messages"]):
+                strict_target, strict = prepared(alternating=True)
+                strict = self._finalize_local_candidate(strict_target, stamp_clock_note(strict, alternating=True,
+                                                                                         fresh_source=True))
+                if counted_by(strict_target) != counted_by(target):
+                    # Another process answered the second count: both counts and the record bind to one
+                    # instance, so its own ordinary copy is counted before the choice.
+                    target, payload = prepared(alternating=False)
+                    candidate = self._finalize_local_candidate(
+                        target, stamp_clock_note(payload, alternating=alternating_layout(target), fresh_source=True))
+                    if counted_by(strict_target) != counted_by(target) or not str(
+                            target.get("local_input_unmeasured") or "").startswith("formatter_measurement_failed"):
+                        return target, candidate
+                if strict_target.get("local_input_measurement"):
+                    remember_alternating(strict_target, "local")
+                    target, candidate = strict_target, strict
+                else:
+                    target["local_counts_refused"] = all(  # both copies: the template's own raise (``_chat_local``)
+                        t.get("local_input_unmeasured") == TEMPLATE_REFUSED for t in (target, strict_target))
+            if queued and admitted:  # the sender's own count, never the lookahead's
+                _rendered_without_tools(target, candidate)
+            return target, candidate
 
     def _chat_local(
         self, messages: List[Dict[str, Any]], tools: Optional[List[Dict[str, Any]]],
@@ -399,27 +514,39 @@ class _LocalLaneMixin:
             err = str(exc)
             if is_size_refusal(exc, any_status=True):
                 raise LocalContextTooLargeError(err) from exc
+            if local_target.get("local_counts_refused"):  # the tool exchange, if it carried one (``local_role_order``)
+                exchange_refused(local_target, exc, candidate)
             # Exception-owned capture proves this attempt; prior ContextVar may be unrelated.
             if outcome_unknown_on_chain(exc):
                 raise  # Outer custody owns an unknown physical outcome.
             log.warning("Local model request failed: %s", exc)
             raise
+        note_accepted(local_target, candidate, resp)  # the copy answered disproves the route's display facts
 
         resp_dict = resp.model_dump()
         usage = dict(resp_dict.get("usage") or {})
-        for host_key in ("stream_receipt", "response_finish_reason", LATER_OUTPUT_LIMIT_USAGE_KEY, "wire_layout"):
+        for host_key in ("stream_receipt", "response_finish_reason", LATER_OUTPUT_LIMIT_USAGE_KEY, "wire_layout", "reported_model"):
             usage.pop(host_key, None)  # host-owned facts (the choice's own finish below), never a usage extension
+        from ouroboros.local_model_server import LOCAL_WIRE_MODEL
+
+        # llama-cpp-python 0.3.34 (server/app.py -> llama_chat_format.py -> llama.py) can echo the wire alias
+        # supplied by the built-in client's request. It names no loaded model; keep other valid reply labels.
+        reported = _bounded_response_metadata_label(resp_dict.get("model"))
+        if reported is not None and reported != LOCAL_WIRE_MODEL:
+            usage["reported_model"] = reported
         choices = resp_dict.get("choices") or [{}]
         msg = (choices[0] if choices else {}).get("message") or {}
 
         # A Gemma 4 reply is read whole (``local_reply_grammar``): behind a prompt its exact count says ended as Gemma
         # 4's own templates end one, by that reader alone (no call admitted: text), or, without such a count, by its
-        # first marker. Any other reply as before.
+        # first marker. Any other reply as before, except that a request which forbids tools (``tool_choice`` none, as
+        # llama.cpp's parsers take it) reads no call from the text.
         tail = counted_gemma4_tail(local_target, candidate)
         gemma4 = read_gemma4_reply(msg, clean_tools, tail=tail, tool_choice=candidate.get("tool_choice"))
         if gemma4 is not None:
             msg = gemma4
-        elif not msg.get("tool_calls") and msg.get("content") and clean_tools:
+        elif (not msg.get("tool_calls") and msg.get("content") and clean_tools
+              and candidate.get("tool_choice") != "none"):
             functions = [t.get("function") or {} for t in clean_tools if isinstance(t, dict)]
             allowed_tool_names = {str(f.get("name", "")).strip() for f in functions}
             schemas = {str(f.get("name", "")).strip(): f.get("parameters") for f in functions}
@@ -439,9 +566,11 @@ class _LocalLaneMixin:
         # ledger row already carried provider=local, but a consumer reading the
         # returned usage alone could not attribute the call.
         usage["provider"] = "local"
-        usage["resolved_model"] = "local-model"
+        usage["resolved_model"] = LOCAL_WIRE_MODEL
         if isinstance(local_target.get("wire_layout"), dict):  # the shape this candidate took (``_build_local_candidate``)
             usage["wire_layout"] = dict(local_target["wire_layout"])
+        if clean_tools and local_target.get("template_caution"):  # said once per file (``_rendered_without_tools``)
+            usage["route_caution"], usage["route_caution_key"] = local_target["template_caution"]
         # The provider's own cut marker: consolidation refuses a truncated
         # summary by usage.response_finish_reason on every lane, this one too.
         first_choice = choices[0] if choices and isinstance(choices[0], dict) else {}
@@ -452,5 +581,6 @@ class _LocalLaneMixin:
             sdk_choice_has_finish_reason(resp, finish_reason)))
         from ouroboros.llm_attempt import attach_processing_receipt
 
+        ordinary_accepted(local_target, "local", candidate, resp_dict)  # after a real generation, never a count
         attach_processing_receipt(local_target, usage)
         return msg, usage

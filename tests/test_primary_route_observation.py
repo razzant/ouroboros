@@ -305,3 +305,49 @@ def test_a_zai_notice_names_the_selected_connections_plan_without_inferring_a_ch
     assert "api.z.ai" not in text
     [row] = _trial(primary="zai@unconfigured-fixture::glm", model="zai::glm")
     assert "its configured payment plan could not be read" in row["content"] and "Coding Plan" not in row["content"]
+
+
+@pytest.mark.parametrize("model", [BILLED_PRIMARY, BILLED_PRIMARY + " (local)"], ids=["plain-id", "id-ending-in-label"])
+def test_a_network_bindings_account_payment_and_receipt_follow_its_lane_not_its_label(monkeypatch, model):
+    """A binding states its lane: on the network lane an id ending in " (local)" is still the engine route a send
+    takes (``parse_model_route(use_local=False)``), with its chosen account, payment and receipt; the local lane and Auto
+    stay themselves."""
+    import json
+
+    from ouroboros.model_slots import MODEL_ACCOUNTS_KEY
+
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "chosen-fixture"}))
+    asked = []
+    monkeypatch.setattr("ouroboros.loop_messages.cached_tariff_text",
+                        lambda name, provider, prompt: asked.append((name, provider)) or "tariff fixture")
+    agent = SimpleNamespace(task_metadata={"configured_subagent": {"selected_subagent_id": "agent-fixture", "route": {
+        "kind": "api_model", "credential_profile_id": "agent-pin-fixture"}}})
+    assert observation._prepared_binding(agent, model, False, "subagent:agent-fixture", None) == (
+        model, False, "agent-pin-fixture")
+    owner = SimpleNamespace(primary_route={"model": model, "use_local": False, "role": "main"}, task_metadata={},
+                            task_model_override="", task_route_source="")
+    binding = observation._prepared_binding(owner, model, False, "main", None)
+    assert binding == (model, False, "chosen-fixture")
+    assert observation._route_words(binding) == f"{model} (account: chosen-fixture)"
+    assert observation._payment_basis(model, False).startswith("a Claudexor model route")
+    receipt = {"round": 1, "llm_call_id": "call-1", "model": model, "use_local": False, "requested_profile": "chosen-fixture"}
+    usage = {"_last_round_cache_usage": {"round": 1, "billing": "subscription_entitlement"}, "_last_llm_call_meta": receipt}
+    ctx = SimpleNamespace(tools=SimpleNamespace(_ctx=owner), active_model=model, active_use_local=False, round_idx=1,
+                          accumulated_usage=usage)
+    observation.record_round_route_result(ctx, "main", accepted=True, own_call=receipt)
+    assert usage[observation.PRIMARY_CALL_KEY]["request_binding"] == list(binding)
+    [row] = _trial(primary=model, usage=usage)
+    assert f"primary then was {model} (account: chosen-fixture) (role main)" in row["content"]
+    assert "The engine reported subscription entitlement billing for the last accepted call" in row["content"]
+    facts = observation.route_facts_text(owner, model=TRIAL_FALLBACK, use_local=False, role="fallback:0",
+                                         failed_model=model, failure={"failure_code": "quota_exhausted"}, waiter=None,
+                                         usage=usage, round_idx=1)
+    assert f"primary route is {model} (role main; account chosen-fixture) via claudexor" in facts
+    assert "The primary's own last accepted call in this task (round 1, call-1)" in facts and (model, "claudexor") in asked
+    local = observation._prepared_binding(owner, BILLED_PRIMARY, True, "main", None)
+    assert local == (BILLED_PRIMARY, True, "") and observation._route_words(local) == f"{BILLED_PRIMARY} (local)"
+    assert observation._payment_basis(BILLED_PRIMARY, True) == "the built-in local route has no provider charge"
+    assert observation._request_binding({**receipt, "model": BILLED_PRIMARY, "use_local": True}) == [BILLED_PRIMARY, True, ""]
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, "{}")
+    auto = observation._prepared_binding(owner, model, False, "main", None)
+    assert auto == (model, False, "") and observation._route_words(auto) == f"{model} (account: Auto)"

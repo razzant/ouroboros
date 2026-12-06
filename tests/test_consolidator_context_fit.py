@@ -303,7 +303,8 @@ def test_wait_route_override_and_reprepare_remeasure_whole_request(fit, monkeypa
     llm = _LLM(effect=switch)
     assert _call(llm)[0]
     assert llm.calls[0]["model"] == "changed/model"
-    assert llm.calls[0]["model_account_override"] == "changed-pin"
+    # A route without accounts carries none, whatever the switch held (model_slots.route_binding).
+    assert llm.calls[0]["model_account_override"] == ""
     # The wait's reprepare re-measured the whole request under the observed account.
     assert fit.tasks[1]["model_route"] == {"credentialProfileId": "changed-pin"}
     assert len(llm.calls) == 1 and len(fit.tasks) == 2

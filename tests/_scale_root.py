@@ -409,7 +409,8 @@ def execution_root(root: pathlib.Path) -> pathlib.Path:
 def checkout(exec_root: pathlib.Path, name: str, *, legacy: bool = False) -> Tuple[pathlib.Path, str]:
     """A private copy of a fixture source (``snap-<name>``, owned by ``<name>-task``) whose declared
     evidence folder holds a read-only Git object (copied as Git writes them, 0444), a log, and a
-    symlinked entry (a recorded gap). ``legacy``: its record carries ``file_baseline``, as a copy made
+    linked entry (a recorded gap): a symlink, or on Windows without the symlink privilege a junction to
+    a non-empty folder outside it. ``legacy``: its record carries ``file_baseline``, as a copy made
     before the one-primitive update does, so its checkout stays until disposition."""
     from ouroboros import subagent_worktrees as worktrees
     from ouroboros.delegate_start_instructions import EVIDENCE_DIRNAME
@@ -432,7 +433,17 @@ def checkout(exec_root: pathlib.Path, name: str, *, legacy: bool = False) -> Tup
     shutil.copy2(loose, kept)
     os.chmod(kept, 0o444)
     (evidence / "check.log").write_text("ran the checks\n" * 50, encoding="utf-8")
-    os.symlink(os.path.join("..", "README.md"), evidence / "linked-readme")
+    try:
+        os.symlink(os.path.join("..", "README.md"), evidence / "linked-readme")
+    except OSError as exc:
+        if getattr(exc, "winerror", None) != 1314:
+            raise
+        import _winapi
+
+        target = exec_root.parent.parent / "sources" / f"{name}-target"
+        target.mkdir(parents=True, exist_ok=True)
+        (target / "outside-marker").write_text("never evidence\n", encoding="utf-8")  # a followed link would copy it
+        _winapi.CreateJunction(str(target), str(evidence / "linked-dir"))
     return area, handle.baseline_sha
 
 

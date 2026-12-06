@@ -46,7 +46,7 @@ def _one_api_actor(monkeypatch):
 
 def _settings(monkeypatch, mode, availability="available"):
     values = mode_settings(mode, availability)
-    monkeypatch.setattr(config, "load_settings", lambda: dict(values))
+    monkeypatch.setattr(config, "load_settings", lambda **_: dict(values))  # a new room reads it with strict=True
     return values
 
 
@@ -244,6 +244,10 @@ def _wake(task_id="wake-1", **extra):
 
 def _fire_conscious(q, *, door="followup", project_id="", **extra):
     """A schedule a wake wrote, through the follow-up tool's writer or the host writer, fired by occurrence admission."""
+    from supervisor import state
+
+    # A wake's schedule is the mind's own work: confirm the switch On so the own-time gate lets it fire.
+    state.update_state(lambda st: st.update(bg_consciousness_enabled=True), confirm=("bg_consciousness_enabled",))
     wake = _wake(**({"project_id": project_id, "resource_intent": {"kind": "explicit_none", "project_id": project_id}}
                     if project_id else {}), **extra)
     if door == "followup":
@@ -266,7 +270,7 @@ def _catalog_settings(monkeypatch, mode):
     from tests.test_available_subagents_runtime import _api_row, _settings as actor_settings
 
     values = {**actor_settings(_api_row()), "OUROBOROS_SUBAGENTS_MODE": mode}
-    monkeypatch.setattr(config, "load_settings", lambda: dict(values))
+    monkeypatch.setattr(config, "load_settings", lambda **_: dict(values))
     return values
 
 
@@ -346,6 +350,8 @@ def test_continue_of_a_consciousness_schedule_is_admitted_under_the_rooms_off(tm
     from tests.test_owner_continue import NONCE
 
     queue, _state, workers = _install_queue(tmp_path, monkeypatch)
+    # This disposable drive has no state of its own yet: author the confirmed On input the gate reads.
+    _state.save_state({"owner_chat_id": 1, "bg_consciousness_enabled": True})
     monkeypatch.setattr(workers, "REPO_DIR", tmp_path / "repo")
     (tmp_path / "repo").mkdir()
     values = _settings(monkeypatch, "swarm")

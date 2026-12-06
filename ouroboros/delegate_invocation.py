@@ -202,15 +202,19 @@ def read(root, invocation_id: str, request_facts) -> Optional[dict]:
     return _answer(root, record, request_facts)
 
 
-def operation_record(root, operation_id: str, slot_id: str) -> Optional[dict]:
-    """The first matching REQUESTED in chain order, addressed by (operation, slot)."""
+def operation_record(root, operation_id: str, slot_id: str, *, run_id: str = "") -> Optional[dict]:
+    """The first matching REQUESTED in chain order, addressed by (operation, slot). With ``run_id``, an index that
+    has no answer (absent row, or a store older than the index) yields the start that run was bound by instead;
+    whose start that is, the caller proves (``review_operation.stopped_review_start``)."""
     from ouroboros import store
 
     with store.open_store(root, write=False) as txn:
-        if not txn.meta(COMPLETE):
+        complete = txn.meta(COMPLETE)
+        first = txn.get_row(OPERATIONS, operation_key(str(operation_id), str(slot_id))) if complete else None
+        iid = str((first or {}).get("invocation_id") or "") or (
+            str((txn.custody_row(str(run_id)) or {}).get("invocation_id") or "") if run_id else "")
+        if not complete and not iid:
             return {"state": LEGACY_GAP, "run_id": "", "reason": "request_order_not_backfilled"}
-        first = txn.get_row(OPERATIONS, operation_key(str(operation_id), str(slot_id)))
-        iid = str((first or {}).get("invocation_id") or "")
         record = _read(txn, iid) if iid else None
     answer = _answer(root, record, _request_facts)
     return {**answer, "invocation_id": iid} if answer is not None else None
@@ -313,6 +317,7 @@ def _request_facts(drive_root: Any, row: Dict[str, Any]) -> Dict[str, Any]:
         **{key: str(row.get(key) or "") for key in ("continuation_of", "capture_id", "snapshot_task_id")},
         **{key: copy.deepcopy(row[key]) for key in ("execution_mode", "effective_access", "thread_id", "authority_ceiling", "promotion",
                                                   "input_files", "named_notes",  # the selected inputs' source map, notes sent
+                                                  "start_owner_evidence",  # my human's rows its host blocks printed
                                                   "review_subject_restore") if key in row},  # a released review checkout
         # A copy: the source rows may be the shared, read-only custody memo.
         "resource_ref": copy.deepcopy(row.get("resource_ref")) if isinstance(row.get("resource_ref"), dict) else {},
