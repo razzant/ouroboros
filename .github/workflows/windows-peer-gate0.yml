@@ -1,0 +1,95 @@
+# Gate 0 probe: facts about Win32-OpenSSH forwarding before native Windows peers are designed.
+# Lives only on the orphan QA branch qa/windows-peer-gate0; nothing here is part of the product.
+# Results: artifact gate0-<runner> (report.json and logs/) and a table in the job summary.
+name: windows-peer-gate0
+
+on:
+  push:
+    branches: [qa/windows-peer-gate0]
+  workflow_dispatch:
+    inputs:
+      distribution:
+        description: Linux peer distribution (setup-wsl id)
+        type: choice
+        options: [Ubuntu-24.04, Ubuntu-22.04]
+        default: Ubuntu-24.04
+      wsl_version:
+        description: WSL version (the brief expects 1; 2 is for comparison only)
+        type: choice
+        options: ['1', '2']
+        default: '1'
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    name: gate0 ${{ matrix.runner }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [windows-2022, windows-2025]
+    env:
+      # A push has no inputs, so the defaults apply.
+      GATE0_DISTRIBUTION: ${{ inputs.distribution || 'Ubuntu-24.04' }}
+      GATE0_WSL_VERSION: ${{ inputs.wsl_version || '1' }}
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      # The Linux peer. If this fails, the probe still runs Q1 and records the outcome.
+      - id: wsl
+        uses: Vampire/setup-wsl@v7
+        continue-on-error: true
+        timeout-minutes: 12
+        with:
+          distribution: ${{ env.GATE0_DISTRIBUTION }}
+          wsl-version: ${{ env.GATE0_WSL_VERSION }}
+          set-as-default: 'true'
+          use-cache: 'false'  # leave the shared repository's Actions cache alone
+
+      # All checks. report.json is rewritten after each one, so a timeout keeps what was learned.
+      - id: probe
+        continue-on-error: true
+        timeout-minutes: 25
+        shell: pwsh
+        env:
+          GATE0_RUNNER: ${{ matrix.runner }}
+          GATE0_WSL_OUTCOME: ${{ steps.wsl.outcome }}
+        run: >-
+          python gate0/probe_windows.py --runner $env:GATE0_RUNNER --out gate0-out
+          --distro $env:GATE0_DISTRIBUTION --wsl-version $env:GATE0_WSL_VERSION
+          --wsl-setup-outcome $env:GATE0_WSL_OUTCOME
+
+      - name: Summary table
+        if: always()
+        shell: pwsh
+        run: python gate0/summarize.py gate0-out/report.json
+
+      - name: Upload report and logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: gate0-${{ matrix.runner }}
+          path: gate0-out/
+          if-no-files-found: warn
+          retention-days: 14
+          overwrite: true  # a re-run of one leg replaces its artifact instead of failing
+
+      # Red job = the Linux peer never became usable (Q2..Q7 then hold no facts) or the probe crashed.
+      - name: Verdict
+        if: steps.probe.outcome != 'success'
+        shell: pwsh
+        env:
+          GATE0_PROBE_OUTCOME: ${{ steps.probe.outcome }}
+        run: |
+          Write-Output "probe step outcome: $env:GATE0_PROBE_OUTCOME (see the summary table and report.json)"
+          exit 1
