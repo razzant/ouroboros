@@ -322,9 +322,8 @@ def _offered_read(ctx, reader, target, rows, end):
 SETTINGS_FILE_FIELD = "secret_files_from_settings"
 SETTINGS_FILE_TOOL_SCHEMA = {
     "type": "object", "additionalProperties": {"type": "string"},
-    "description": "Local macOS/Linux foreground only: map environment variable names to saved Settings keys. "
-                   "The environment gets paths, not values; do not use with outputs or bytes_equal. "
-                   "Files are private to the account and removed on normal return; this is not a program sandbox.",
+    "description": "Local macOS/Linux foreground only. Env var → Settings key; vars hold paths to owner-only files "
+                   "removed on normal return. Incompatible with outputs/bytes_equal; not a sandbox.",
 }
 _SETTINGS_FILE_TOOLS = frozenset({"run_command", "run_script", "verify_and_record"})
 _REFERENCE_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,127}")

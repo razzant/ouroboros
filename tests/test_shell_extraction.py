@@ -136,9 +136,9 @@ def test_shell_catalog_schema_bytes_and_handler_owners_are_stable():
     # outputs the command created or changed. Service-teardown=keep adds the clause that background children of
     # completed service_teardown=keep tasks also outlive the task. Safety hardening adds additive
     # `secret_files_from_settings` alongside `env_from_settings`: private 0600 files for a local macOS/Linux
-    # foreground command. The full pin includes run_script's Node module-format choice and its description.
+    # foreground command. The full pin includes run_script's Node module format and the compact Settings help.
     assert hashlib.sha256(schema_bytes).hexdigest() == (
-        "e7b28c4129a5e461d62a96e7c00982a56ee441b0a7d3aea79276830b5f432ce9"
+        "643cacce5779c9030542cb84aa3ffe4cba525befd10b7e02be4047534bb8d19c"
     )
     original = json.loads(schema_bytes)
     for schema in original:
