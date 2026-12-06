@@ -10,6 +10,7 @@ the author's questions ride the goal section.
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import pathlib
 import subprocess
@@ -599,6 +600,64 @@ def _directory_rows(root: pathlib.Path, touched) -> list[str]:
             if any(re.search(rf"(?<![\w-]){re.escape(name)}(?![\w-])", line) for name in names)]
 
 
+def _lines(count: int, word: str) -> str:
+    return "".join(f"/* {word} line {index:05d}: " + "x" * 60 + " */\n" for index in range(count))
+
+
+def _whole_file_marker(path: str) -> str:
+    """A line only ``path``'s whole file holds: its first, unchanged, so outside every hunk of the diff."""
+    return f"/* {path}: the whole file */\n"
+
+
+def _replayed_subject(tmp_path, files: dict, edits=(), marked=()) -> pathlib.Path:
+    """A repository whose index changes each of ``files`` (path: added lines, deleted lines, bytes before) by synthetic
+    lines of those sizes and each of ``edits`` (path, before, after) whole, written with LF on every system (Windows
+    would write CRLF, and the packet's sizes with it). Each of ``marked`` opens with its ``_whole_file_marker``."""
+    repo = tmp_path / "subject"
+    repo.mkdir()
+    _git(repo, "init", "-q")
+    for key, value in (("user.email", "t@example.com"), ("user.name", "t"), ("commit.gpgsign", "false")):
+        _git(repo, "config", key, value)
+    for path, (added, deleted, size) in files.items():
+        (repo / path).parent.mkdir(parents=True, exist_ok=True)
+        (repo / path).write_text((_whole_file_marker(path) if path in marked else "")
+                                 + _lines(max(size // 80, deleted + 1), "base"), encoding="utf-8", newline="\n")
+    for path, before, _after in edits:
+        (repo / path).parent.mkdir(parents=True, exist_ok=True)
+        (repo / path).write_text(before, encoding="utf-8", newline="\n")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "base")
+    for path, (added, deleted, _size) in files.items():
+        body = (repo / path).read_text(encoding="utf-8").split("\n")
+        body = body[:len(body) - 1 - deleted] + [line for line in _lines(added, "new").split("\n") if line] + [""]
+        (repo / path).write_text("\n".join(body), encoding="utf-8", newline="\n")
+    for path, _before, after in edits:
+        (repo / path).write_text(after, encoding="utf-8", newline="\n")
+    _git(repo, "add", "-A")
+    return repo
+
+
+def _frozen_index(repo: pathlib.Path, drive: pathlib.Path):
+    """The gate's context and frozen subject for ``repo``'s index, governed by this checkout's own documents."""
+    from ouroboros.tools.registry import ToolContext
+
+    ctx = ToolContext(repo_dir=repo, drive_root=drive)
+    ctx._review_iteration_count = 0
+    root = pathlib.Path(__file__).resolve().parents[1]
+    return ctx, freeze_subject(ctx, ReviewSubjectSpec("system_repo", str(repo), "index", surface="commit_gate",
+                                                      governance_root=str(root), layer="body"))
+
+
+def _whole_file_under_its_heading(text: str, repo: pathlib.Path, path: str) -> bool:
+    """Whether the packet carries ``path``'s whole post-change file right under its own heading, as the pack renders
+    it: the body itself is the proof, not the heading."""
+    from ouroboros.tools.review_prompt_text import format_prompt_code_block
+
+    head, body = f"\n### {path}\n", (repo / path).read_text(encoding="utf-8")
+    return head in text and text.split(head, 1)[1].startswith(
+        format_prompt_code_block(body, pathlib.PurePath(path).suffix.lstrip(".")))
+
+
 @pytest.mark.parametrize("files, window, rung, sections", HISTORY)
 def test_replayed_history_keeps_the_target_sections_and_directory_rows(tmp_path, monkeypatch, files, window, rung,
                                                                       sections):
@@ -608,31 +667,9 @@ def test_replayed_history_keeps_the_target_sections_and_directory_rows(tmp_path,
     unit is read where the packet heads it and compared with its source: a section's whole text as its chapter's
     file holds it, the directory's own rows that name a touched file, all of them and no other."""
     from ouroboros.tools import review as review_tool
-    from ouroboros.tools.registry import ToolContext
-
-    def lines(count, word):
-        return "".join(f"/* {word} line {index:05d}: " + "x" * 60 + " */\n" for index in range(count))
 
     root = pathlib.Path(__file__).resolve().parents[1]
-    repo = tmp_path / "subject"
-    repo.mkdir()
-    _git(repo, "init", "-q")
-    for key, value in (("user.email", "t@example.com"), ("user.name", "t"), ("commit.gpgsign", "false")):
-        _git(repo, "config", key, value)
-    for path, (added, deleted, size) in files.items():
-        (repo / path).parent.mkdir(parents=True, exist_ok=True)
-        (repo / path).write_text(lines(max(size // 80, deleted + 1), "base"), encoding="utf-8")
-    _git(repo, "add", "-A")
-    _git(repo, "commit", "-qm", "base")
-    for path, (added, deleted, _size) in files.items():
-        body = (repo / path).read_text(encoding="utf-8").split("\n")
-        body = body[:len(body) - 1 - deleted] + [line for line in lines(added, "new").split("\n") if line] + [""]
-        (repo / path).write_text("\n".join(body), encoding="utf-8")
-    _git(repo, "add", "-A")
-    ctx = ToolContext(repo_dir=repo, drive_root=tmp_path / "drive")
-    ctx._review_iteration_count = 0
-    frozen = freeze_subject(ctx, ReviewSubjectSpec("system_repo", str(repo), "index", surface="commit_gate",
-                                                   governance_root=str(root), layer="body"))
+    _ctx, frozen = _frozen_index(_replayed_subject(tmp_path, files), tmp_path / "drive")
     monkeypatch.setattr(review_tool, "reviewer_context_window", lambda *a, **k: window)
     text = build_two_part_brief(frozen, PACKET, drive_root=tmp_path / "drive", goal="Review")["system"]
     got = "diff" if "Full post-change snapshots were omitted" in text else "full"
@@ -652,6 +689,383 @@ def test_replayed_history_keeps_the_target_sections_and_directory_rows(tmp_path,
 
         [told] = [line for line in text.splitlines() if line.startswith(PACKET_LEFT_OUT)]
         assert f"`{UI_CONTRACTS}`" in told and DIRECTORY_ROWS not in told
+
+
+MODULE_SIZE = "docs/development/03-module-size-and-complexity.md"
+SHUTDOWN = "docs/architecture/09-shutdown-and-process-cleanup.md"
+PANIC_PATH = f"{SHUTDOWN}#Panic path"  # the section that names ``panic_source.py``
+SMALL_CHANGE = {"web/ui.css": (1, 1, 2_000), "docs/DESIGN.md": (1, 1, 2_000)}
+ORIGINAL_CHANGE = {**HISTORY[0][0], MODULE_SIZE: (1, 1, 15_916)}  # HISTORY's first, touching that chapter too
+
+
+def _ladder(monkeypatch) -> dict:
+    """The fit ladder measured. The governance share is taken against ``state["window"]`` and the input limit is
+    ``state["limit"]`` (``calibrated_input_token_limit``); every rendering the ladder assembles is recorded as (with
+    full files, with the -U3 diff ``state["staged"]``, words, evidence, history, estimated tokens) and every settle as
+    (no rendering fit, the settled packet's size). A probe at a limit nothing fits walks the whole ladder, so a test
+    derives its limits from the sizes measured, never from fixed windows that any edit of the books moves."""
+    from ouroboros.tools import governance_context, review_admission
+    from ouroboros.tools import review as review_tool
+
+    state = {"window": 1, "limit": 1, "staged": "", "steps": [], "settles": []}
+    assemble, settle = review_admission.assemble_packet_prompt, governance_context.settled_by_fit
+
+    def record(**parts):
+        prompt, stable = assemble(**parts)
+        state["steps"].append((parts["files_section"] != review_admission.triad_fit_note(),
+                               parts["diff_text"].strip() == state["staged"].strip(), parts["words_section"],
+                               parts["task_evidence_section"], parts["review_history_section"],
+                               review_tool.estimate_tokens(prompt)))
+        return prompt, stable
+
+    def settled(selection, tokens, limit, measure):
+        chosen = settle(selection, tokens, limit, measure)
+        state["settles"].append((tokens > limit, measure(chosen)))  # measuring it settles it, as the ladder does next
+        return chosen
+
+    monkeypatch.setattr(review_admission, "assemble_packet_prompt", record)
+    monkeypatch.setattr(governance_context, "settled_by_fit", settled)
+    monkeypatch.setattr(review_tool, "reviewer_context_window", lambda *a, **k: state["window"])
+    monkeypatch.setattr(review_tool, "calibrated_input_token_limit", lambda *a, **k: state["limit"])
+    monkeypatch.setattr(review_admission, "density_probe_before_size_refusal", lambda *a, **k: "no_sample")
+    return state
+
+
+def _renderings(state) -> dict:
+    """The probed ladder's renderings, each at its first measured size, in the ladder's order (a later pass that
+    renders one again, the governance fallback's, does not replace it)."""
+    first: dict = {}
+    for *rendering, tokens in state["steps"]:
+        first.setdefault(tuple(rendering), tokens)
+    return first
+
+
+def _limits(state) -> dict:
+    """The limits a probe gives a packet with no optional sections: its full files and no room ("full"), the fit
+    note's -U3 rendering and no room ("note"), and no rendering fit with the share's selection taken out ("bare")."""
+    sizes = {rendering[:2]: tokens for rendering, tokens in reversed(_renderings(state).items())}
+    return {"full": sizes[True, True], "note": sizes[False, True], "bare": state["settles"][-1][1]}
+
+
+def _brief(state, frozen, drive, limit: int):
+    """The packet seat's brief at ``limit``, or None where the irreducible packet is refused."""
+    state.update(limit=limit, staged=frozen.diff_text, steps=[], settles=[])
+    try:
+        return build_two_part_brief(frozen, PACKET, drive_root=drive, goal="Review")["system"]
+    except ValueError:
+        return None
+
+
+# A touched governance chapter that matches the change (razzant/ouroboros#4922), at limits derived from the packet's
+# own measured renderings (``_ladder``, ``_limits``): (the candidate's chapter, the share's window, the limit, the
+# places carrying the installed chapter). The candidate rewrote the chapter or holds the installed text word for word.
+# A window of 1 gives the share no room, so the packet's own room decides; 10**7 lets it select every matched unit.
+# "roomy" is room for every unit. Before the correction the rewritten chapter rode in the candidate's file at "full",
+# the installed rule in neither place.
+TOUCHED_CHAPTER = [
+    ("rewritten", 1, "full", {"pack", "named"}),
+    ("rewritten", 1, "roomy", {"pack", "inline"}),
+    ("rewritten", 1, "note", {"named"}),
+    ("installed", 1, "full", {"pack"}),
+    ("installed", 1, "roomy", {"pack"}),
+    ("installed", 1, "note", {"named"}),
+    ("rewritten", 10**7, "bare", {"named"}),
+]
+
+
+def test_a_touched_chapter_rides_in_its_full_file_only_while_it_holds_the_installed_text(tmp_path, monkeypatch):
+    """A touched governance chapter's installed text rides in the packet's full file only while that file holds it
+    word for word: then it is neither named as left out nor inlined a second time. A candidate that rewrote it carries
+    none of the installed rule, a matched unit like any other: inline where the packet holds it, else named on the
+    packet's left-out line, never in neither place; once the fit ladder drops the full files, the word-for-word one is
+    such a unit too. Each place is read by its text: the full file by its body under its own heading, the governing
+    chapter by its whole text under its own heading, the name on the left-out line."""
+    from ouroboros.tools.governance_context import PACKET_LEFT_OUT
+
+    installed = (pathlib.Path(__file__).resolve().parents[1] / MODULE_SIZE).read_text(encoding="utf-8")
+    edits = {"rewritten": (installed, _whole_file_marker(MODULE_SIZE) + _lines(200, "proposed")),
+             "installed": (installed + "An older closing line.\n", installed)}
+    state = _ladder(monkeypatch)
+    for candidate, window in dict.fromkeys((row[0], row[1]) for row in TOUCHED_CHAPTER):
+        (tmp_path / f"{candidate}-{window}").mkdir()
+        repo = _replayed_subject(tmp_path / f"{candidate}-{window}", SMALL_CHANGE, [(MODULE_SIZE, *edits[candidate])])
+        _ctx, frozen = _frozen_index(repo, tmp_path / "drive")
+        state["window"] = window
+        assert _brief(state, frozen, tmp_path / "drive", 1) is None  # the probe: no rendering fits a limit of 1
+        limits = {**_limits(state), "roomy": 10**9}
+        for mode, carried in [(row[2], row[3]) for row in TOUCHED_CHAPTER if row[:2] == (candidate, window)]:
+            text = _brief(state, frozen, tmp_path / "drive", limits[mode])
+            told = "".join(line for line in text.splitlines() if line.startswith(PACKET_LEFT_OUT))
+            places = {place for place, held in (("pack", _whole_file_under_its_heading(text, repo, MODULE_SIZE)),
+                                                ("inline", f"## {MODULE_SIZE}\n\n{installed.strip()}" in text),
+                                                ("named", f"`{MODULE_SIZE}`" in told)) if held}
+            where = (candidate, window, mode, places)
+            assert places == carried, where
+            assert ("Full post-change snapshots were omitted" in text) == (mode in ("note", "bare")), where
+            assert state["settles"][-1][0] == (mode == "bare"), where
+
+
+def test_a_section_of_a_touched_architecture_chapter_rides_with_its_file_only_while_it_holds_the_installed_text(
+        tmp_path, monkeypatch):
+    """A change to ``ouroboros/panic_source.py`` matches chapter 9's Panic path section, and the change touches that
+    chapter too; the share has no room (window 1) and the packet none beside its rendering. While the packet's full
+    file holds the installed chapter word for word, the section rides in it: not named as left out, not inlined under
+    its own heading, its text in the packet once, inside that file's body. A rewritten chapter (its own closing line
+    the marker) carries none of the installed section, which is then named; with the files dropped (the fit note)
+    the word-for-word one is named too."""
+    from ouroboros.tools.governance_context import PACKET_LEFT_OUT
+
+    root = pathlib.Path(__file__).resolve().parents[1]
+    installed, section = (root / SHUTDOWN).read_text(encoding="utf-8"), _source_section(root, PANIC_PATH)
+    marker = "A closing line only the rewritten chapter holds.\n"
+    edits = {"installed": (installed + "An older closing line.\n", installed), "rewritten": (installed, installed + marker)}
+    state = _ladder(monkeypatch)
+    for candidate, modes in (("installed", ("full", "note")), ("rewritten", ("full",))):
+        (tmp_path / candidate).mkdir()
+        repo = _replayed_subject(tmp_path / candidate, {"ouroboros/panic_source.py": (1, 1, 2_000)},
+                                 [(SHUTDOWN, *edits[candidate])])
+        _ctx, frozen = _frozen_index(repo, tmp_path / "drive")
+        assert _brief(state, frozen, tmp_path / "drive", 1) is None
+        limits = _limits(state)
+        for mode in modes:
+            text = _brief(state, frozen, tmp_path / "drive", limits[mode])
+            told = "".join(line for line in text.splitlines() if line.startswith(PACKET_LEFT_OUT))
+            rides, where = candidate == "installed" and mode == "full", (candidate, mode)
+            assert (f"`{PANIC_PATH}`" not in told) == rides and f"\n## {PANIC_PATH}\n" not in text, where
+            assert _whole_file_under_its_heading(text, repo, SHUTDOWN) == (mode == "full"), where
+            if rides:  # once, and inside the chapter's own body
+                assert text.count(section) == 1 and section in text.split(f"\n### {SHUTDOWN}\n", 1)[1], where
+            assert (marker in text) == (candidate == "rewritten"), where
+
+
+def test_the_gate_settles_a_riding_chapter_again_when_its_touched_pack_fails(tmp_path, monkeypatch):
+    """The gate's touched-file pack fails after the share left a touched chapter to ride in its full file (the
+    candidate holds the installed text word for word; window 1 gives the share no room). That file is then not in the
+    packet, which says the pack is unavailable, and the installed chapter is named on the packet's left-out line at
+    its first rendering's own size, inline where the packet holds it: the exception path takes every file's carrying
+    away and settles the selection again. With no room beside the rendering, the fit's own settlement adds nothing,
+    so nothing else can bring the chapter back."""
+    from ouroboros.tools import review as review_tool
+    from ouroboros.tools.governance_context import PACKET_LEFT_OUT
+    from ouroboros.tools.review_file_pack import build_touched_file_pack
+    from tests.review_pool_rosters import set_review_pool
+
+    installed = (pathlib.Path(__file__).resolve().parents[1] / MODULE_SIZE).read_text(encoding="utf-8")
+    repo = _replayed_subject(tmp_path, SMALL_CHANGE, [(MODULE_SIZE, installed + "An older closing line.\n", installed)])
+    ctx, frozen = _frozen_index(repo, tmp_path / "drive")
+    state, shares, select = _ladder(monkeypatch), [], review_tool._triad_governance_context
+
+    def _pack(root, paths, **kw):  # the chapter's own entry builds, the pack then fails on another touched file
+        if paths == ["web/ui.css"]:
+            raise OSError("web/ui.css: unreadable")
+        return build_touched_file_pack(root, paths, **kw)
+
+    monkeypatch.setattr(review_tool, "_triad_governance_context",
+                        lambda *a, **k: shares.append(select(*a, **k)) or shares[-1])
+    monkeypatch.setattr(review_tool, "build_touched_file_pack", _pack)
+    monkeypatch.setattr(review_tool, "_preflight_check", lambda *a: None)
+    set_review_pool(monkeypatch, [PACKET["model"]])
+
+    def gate(limit: int):
+        state.update(limit=limit, staged=frozen.diff_text, steps=[], settles=[])
+        return review_tool._prepare_unified_review(ctx, "Review", subject=frozen)
+
+    assert gate(1)[2]  # the probe: no rendering fits a limit of 1
+    for limit, place in ((_limits(state)["full"], "named"), (10**9, "inline")):
+        prepared, early, exited = gate(limit)
+        assert not exited and prepared, (limit, early)
+        share = shares[-1]  # the share's own selection: the chapter rides, neither inline nor left out
+        assert MODULE_SIZE not in share.inline_whole_documents and not any(
+            path.startswith(MODULE_SIZE) for path, _cost in share.left_out), limit
+        text = prepared["prompt"]
+        told = "".join(line for line in text.splitlines() if line.startswith(PACKET_LEFT_OUT))
+        assert "(touched file pack unavailable: web/ui.css: unreadable)" in text, limit
+        assert not _whole_file_under_its_heading(text, repo, MODULE_SIZE), limit
+        got = {(True, False): "named", (False, True): "inline"}.get(
+            (f"`{MODULE_SIZE}`" in told, f"## {MODULE_SIZE}\n\n{installed.strip()}" in text))
+        assert got == place, (limit, got)
+
+
+@functools.lru_cache(maxsize=None)
+def _opening_blocks(root: pathlib.Path, path: str) -> tuple:
+    """A chapter's opening blocks as the governance selector cuts them, read once per session."""
+    from ouroboros.reference_books import load_reference_book
+    from ouroboros.tools.governance_context import _opening_units
+
+    chapter = next(c for c in load_reference_book(root, "architecture").chapters if c.source_path == path)
+    return tuple(text.strip() for _start, text, _is_code in _opening_units(chapter))
+
+
+def _unit_fragments(root: pathlib.Path, head: str, touched) -> list | None:
+    """What a packet heading a governance unit must hold of its source, for the units ``_unit_holds_its_source`` does
+    not read: a chapter's opening block as the selector cuts it, or the directory's own rows naming a touched file."""
+    path, _, title = head.partition("#")
+    if not title.startswith("opening block"):
+        return None
+    if "(excerpt: " in title:
+        return _directory_rows(root, touched)
+    return [_opening_blocks(root, path)[int(title.split()[2]) - 1]]
+
+
+def _holds(root: pathlib.Path, text: str, head: str, touched) -> bool:
+    fragments = _unit_fragments(root, head, touched)
+    return _unit_holds_its_source(root, text, head) if fragments is None else all(part in text for part in fragments)
+
+
+def _unit_path(head: str) -> str:
+    """The manifest path a packet's governance heading names: a DESIGN bible excerpt is headed by its title, every
+    other unit by its path."""
+    from ouroboros.tools.governance_context import _DESIGN_BIBLE_PATH, _DESIGN_PRINCIPLES_PATH
+
+    if not head.startswith(f"{_DESIGN_BIBLE_PATH} (excerpt: "):
+        return head
+    return _DESIGN_BIBLE_PATH if head.endswith("(excerpt: the whole section)") else _DESIGN_PRINCIPLES_PATH
+
+
+def _priority(selection) -> dict:
+    """Each matched unit's rank in the agreed ladder, as a packet's first selection holds it: the units its inline
+    share admitted, then the rest, each in the order it was considered (its manifest's order). The packet's own
+    size returns units in that order (``settled_by_fit``)."""
+    share = {path for path, _cost in selection.share_admitted}
+    matched = [row["path"] for row in selection.manifest if row["tier"] in (2, 3) and (
+        row["disposition"] == "inline" or "share exhausted" in row["reason"] or "left out for fit" in row["reason"])]
+    return {path: (path not in share, index) for index, path in enumerate(matched)}
+
+
+def _exchange_faults(lost, gained, before, after, priority) -> list:
+    """The governance units a larger packet gave up for nothing that outranks them. A fuller form of the change's own
+    evidence (``before``, ``after``: the two packets' evidence ranks) may displace only a unit beyond the inline
+    share's own selection; a unit the share admitted, the top of the agreed ladder (``_priority``), gives way only to
+    a unit gained that ranks above it. A unit without a rank there ranks below every ranked one."""
+    import math
+
+    fuller = any(gain > had for had, gain in zip(before, after))
+    rank = lambda head: priority.get(_unit_path(head), (True, math.inf))  # noqa: E731
+    return sorted(head for head in lost
+                  if not (fuller and rank(head)[0]) and not any(rank(new) < rank(head) for new in gained))
+
+
+def test_a_larger_packet_may_not_trade_a_higher_rule_for_a_lower_listing():
+    """The exchange rule the gate's walk holds every pair of neighbouring limits to: the review protocol given up for
+    the module directory's rows, with the same evidence, is a fault; the other way round it is not; a gain the agreed
+    ladder does not rank buys nothing. A fuller form of the change's evidence may take the place of a unit beyond the
+    share's own selection (the rows), never of one the share admitted (the protocol)."""
+    priority = {_PROTOCOL: (False, 0), MODULE_SIZE: (False, 1), DIRECTORY_ROWS: (True, 5)}
+    same, fuller = (False, False, False, False, False), (False, True, False, False, False)
+    assert _exchange_faults({_PROTOCOL}, {DIRECTORY_ROWS}, same, same, priority) == [_PROTOCOL]
+    assert _exchange_faults({DIRECTORY_ROWS}, {_PROTOCOL}, same, same, priority) == []
+    assert _exchange_faults({_PROTOCOL}, {DIRECTORY_ROWS}, same, fuller, priority) == [_PROTOCOL]
+    assert _exchange_faults({DIRECTORY_ROWS}, set(), same, fuller, priority) == []
+    assert _exchange_faults({DIRECTORY_ROWS}, {f"{SHUTDOWN}#Unranked"}, same, same, priority) == [DIRECTORY_ROWS]
+    assert _exchange_faults({MODULE_SIZE, DIRECTORY_ROWS}, {_PROTOCOL}, same, same, priority) == []
+
+
+def test_the_original_change_is_covered_at_every_limit_of_the_gate(tmp_path, monkeypatch):
+    """razzant/ouroboros#4922's change (``HISTORY``'s first), touching a governance chapter too and with every optional
+    section a gate packet has (changed source words, recorded task evidence, a dispute history), at the gate across
+    input limits that walk its whole ladder, derived from the packet's own measured renderings (``_ladder``): each
+    rendering's exact size, one token below the whole reading and below the -U0 rendering, and the irreducible packet,
+    with a governance share that selects every matched unit (window 10**7) and one that selects none (window 1). At
+    each limit the ladder ends on the first rendering that fits it (else the -U0 one, settled by fit); the diff is the
+    subject's own -U3 or -U0 rendering, every touched file is whole under its own heading (read by its body, and a
+    touched document also by the line only its full file holds) or every one is omitted, each optional section is
+    there once, whole or in its shorter form, and every matched governance unit is carried with its source text,
+    rides in its own full file holding the installed text, or is named as left out (DESIGN's own form is said by its
+    map). The touched module-size chapter, rewritten, is inline or named. At each rendering's own size every unit the
+    share admitted is there. Between neighbouring limits a unit the larger packet no longer holds gives way only to a
+    unit ranked above it or, beyond the share's own selection, to a fuller form of the change's own evidence
+    (``_exchange_faults``). The ladder takes each step once, so a rendering it left behind is not revisited: that is
+    not asserted."""
+    import re
+
+    from ouroboros.review_words import HEADING
+    from ouroboros.tools import review as review_tool
+    from ouroboros.tools.governance_context import PACKET_LEFT_OUT
+    from tests.review_pool_rosters import set_review_pool
+
+    old, new = "The notebook is blue.", "The notebook is green."
+    caption = ("web/modules/caption.js", f'export const caption = "{old}";\n', f'export const caption = "{new}";\n')
+    marked = [path for path in ORIGINAL_CHANGE if path.startswith("docs/")]  # the touched governance documents
+    repo = _replayed_subject(tmp_path, ORIGINAL_CHANGE, [caption], marked)
+    touched, root = [*ORIGINAL_CHANGE, caption[0]], pathlib.Path(__file__).resolve().parents[1]
+    governing = (root / MODULE_SIZE).read_text(encoding="utf-8").strip()
+    preview = "Browser check: the caption reads green on the settings page. " * 20
+    evidence = {"task_id": "t-grid", "selected_count": 1, "unselected_count": 0, "source_complete": True,
+                "gap_count": 0, "source_chars": len(preview), "source_status": "ready", "preview": preview,
+                "source_ref": {"path": "evidence.txt", "sha256": "0" * 64}}
+    history = {"whole": "## Fixture dispute history\n\n" + "Round: a finding and its answer, recorded whole.\n" * 400,
+               "short": "## Fixture dispute history\n\nThe last round only.\n", "choice": True}
+    set_review_pool(monkeypatch, [PACKET["model"]])
+    monkeypatch.setattr(review_tool, "_preflight_check", lambda *a: None)
+    monkeypatch.setattr(review_tool, "_review_history_brief", lambda *a, **k: history)
+    state, selections, select = _ladder(monkeypatch), [], review_tool._triad_governance_context
+    monkeypatch.setattr(review_tool, "_triad_governance_context",
+                        lambda *a, **k: selections.append(select(*a, **k)) or selections[-1])
+    ctx, frozen = _frozen_index(repo, tmp_path / "drive")
+    diffs = (frozen.diff_text.strip(), frozen.render_prompt_diff(0).strip())
+
+    def ranked(files, u3, words, task_evidence, review_history) -> tuple:  # a rendering's evidence, as the text says
+        return files, u3, f'"{old}" → "{new}"' in words, preview in task_evidence, history["whole"] in review_history
+
+    def gate(limit: int):
+        state.update(limit=limit, staged=frozen.diff_text, steps=[], settles=[])
+        ctx._commit_review_evidence = dict(evidence)
+        return review_tool._prepare_unified_review(ctx, "Review", subject=frozen)
+
+    for window in (10**7, 1):
+        state["window"] = window
+        _prepared, _early, exited = gate(1)  # the probe: no rendering fits, the irreducible packet is refused
+        assert exited, window
+        renderings = [(ranked(*rendering), tokens) for rendering, tokens in _renderings(state).items()]
+        bare, priority = state["settles"][-1][1], _priority(selections[-1])
+        sizes = {rank: tokens for rank, tokens in renderings}  # whole, short history, compact evidence, fit note, -U0
+        assert len(sizes) == 5 and all(larger > smaller for (_r, larger), (_s, smaller) in zip(renderings, renderings[1:]))
+        whole, u0 = renderings[0][1], renderings[-1][1]
+        limits = sorted([*sizes.values(), u0 - 1, bare] if window > 1 else [u0, sizes[False, True, False, False,
+                                                                                     False], whole - 1, whole])
+        share = {path for path, _cost in selections[-1].share_admitted}  # the share's own selection, its ladder top
+        chapter_inline = MODULE_SIZE in share
+        seen = []
+        for limit in limits:
+            prepared, early, exited = gate(limit)
+            assert not exited and prepared, (window, limit, early)
+            text, where = prepared["prompt"], (window, limit)
+            full = "Full post-change snapshots were omitted" not in text
+            # every touched file whole right under its own heading, or none: its body and its own line, not the heading
+            assert [_whole_file_under_its_heading(text, repo, path) for path in touched] == [full] * len(touched), where
+            assert [text.count(_whole_file_marker(path)) for path in marked] == [int(full)] * len(marked), where
+            staged = text.split("## Staged diff\n\n", 1)[1].split("\n\n## Changed files", 1)[0].strip()
+            assert staged in diffs, where
+            words = text.split(HEADING, 1)[1].split("\n## ", 1)[0]
+            rank = (full, staged == diffs[0], f'"{old}" → "{new}"' in words, preview in text, history["whole"] in text)
+            assert text.count(HEADING) == 1 and rank[2] != ("OMISSION NOTE" in words), where
+            assert rank[3] != ("excerpt omitted to fit" in text) and rank[4] != (history["short"] in text), where
+            # the ladder ends on the first rendering that fits, else the -U0 one, settled by fit
+            assert rank == next((got for got, tokens in renderings if tokens <= limit), renderings[-1][0]), where
+            assert state["settles"][-1][0] == (limit < u0), where
+            heads = re.findall(r"(?m)^## (docs/[^\n]*)$", text)
+            assert len(heads) == len(set(heads)) and all(_holds(root, text, head, touched) for head in heads), where
+            told = "".join(line for line in text.splitlines() if line.startswith(PACKET_LEFT_OUT))
+            for row in prepared["governance_manifest"]:
+                if row["disposition"] == "navigation" and ("share exhausted" in row["reason"] or "left out for fit" in
+                                                             row["reason"]):  # a matched unit the packet does not inline
+                    document = row["path"].split("#", 1)[0]
+                    rides = full and document in touched and _whole_file_under_its_heading(text, repo, document) and (
+                        repo / document).read_text(encoding="utf-8") == (root / document).read_text(encoding="utf-8")
+                    assert (document == "docs/DESIGN.md" or document in heads or f"`{row['path']}`" in told
+                            or rides), (where, row["path"])  # heads: each read by its text
+            place = {(True, False): "named", (False, True): "inline"}.get((f"`{MODULE_SIZE}`" in told, governing in text))
+            exact = limit in sizes.values()  # a rendering's own size: no room beside it, the share's decision stands
+            if exact:  # every unit the share admitted, each read by its text under its own heading
+                assert not share - {_unit_path(head) for head in heads}, (where, sorted(
+                    share - {_unit_path(head) for head in heads}))
+            if exact or limit == bare:  # at the irreducible packet every matched unit is taken out
+                assert place == ("inline" if exact and chapter_inline else "named"), where
+            assert place, where  # inline or named: never neither, never both
+            seen.append((rank, set(heads), text))
+        for (before, heads, smaller), (after, more, larger) in zip(seen, seen[1:]):
+            lost = {head for head in heads if not _holds(root, larger, head, touched)}
+            assert not _exchange_faults(lost, more - heads, before, after, priority), (window, before, after, lost)
 
 
 def test_a_packet_sendable_with_the_resident_opening_selected_stays_sendable(monkeypatch):
@@ -679,10 +1093,14 @@ def test_a_packet_sendable_with_the_resident_opening_selected_stays_sendable(mon
 
 
 def test_a_many_file_change_gets_every_full_body_at_its_measured_window(tmp_path, monkeypatch):
-    """Thirteen synthetic web modules with one trailing comment each: at 263,750, the smallest 250-token step where
+    """Thirteen synthetic web modules with one trailing comment each: at 264,000, the smallest 250-token step where
     this packet fits them (``MEASURED_DELIVERY``'s comment; the target before #4325 and at ca7009c149c1: 262,750),
     it sends all thirteen full bodies, each under its own heading, its changed-files list pointing at the file
-    headings it already carries instead of repeating thirteen paths."""
+    headings it already carries instead of repeating thirteen paths. Re-measured 6 Dec 2026 at 9a94dd9346: at the
+    earlier step, 263,750 (08c9f3877c), the full-file rendering was 120,129 estimated tokens, the whole limit there;
+    razzant/ouroboros#4941 then rewrote chapter 06-2's opening paragraph and added a first section to its map, which
+    the books' navigation inlines (14 characters; #4942 added 1, and the release cut's title had given 8 back), and
+    the rendering became 120,131."""
     from ouroboros.tools import review as review_tool
     from ouroboros.tools.review_admission import CHANGED_FILES_ARE_HEADINGS
     from ouroboros.tools.registry import ToolContext
@@ -704,7 +1122,7 @@ def test_a_many_file_change_gets_every_full_body_at_its_measured_window(tmp_path
     ctx._review_iteration_count = 0
     frozen = freeze_subject(ctx, ReviewSubjectSpec("system_repo", str(subject), "index", surface="commit_gate",
                                                    governance_root=str(root), layer="body"))
-    monkeypatch.setattr(review_tool, "reviewer_context_window", lambda *a, **k: 263_750)
+    monkeypatch.setattr(review_tool, "reviewer_context_window", lambda *a, **k: 264_000)
     text = build_two_part_brief(frozen, PACKET, drive_root=tmp_path / "drive", goal="Review these edits")["system"]
     assert "Full post-change snapshots were omitted" not in text and CHANGED_FILES_ARE_HEADINGS in text
     bodies = {path: (subject / path).read_text(encoding="utf-8").rstrip("\n") for path in paths}
