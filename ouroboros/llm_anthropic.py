@@ -45,6 +45,7 @@ from ouroboros.llm_attempt import (
     reasoning_strip_retry_allowed,
 )
 from ouroboros.deadline_utils import physical_dispatch_timeout
+from ouroboros.llm_messages import _MessageShapingMixin
 from ouroboros.llm_stream import consume_stream
 from ouroboros.llm_capability_policy import normalize_reasoning_effort
 from ouroboros.provider_models import anthropic_thinking_off_type
@@ -140,7 +141,6 @@ def _canonical_exposure_row(row: Dict[str, Any]) -> Tuple[List[tuple], Optional[
     A bound native turn is its exact blocks and, beside them, the ordinary projection another route gets. Any other turn
     is that projection alone: neither a Responses reply's items nor a damaged receipt ride here."""
     from ouroboros.context_source_view import native_exposure
-    from ouroboros.llm import LLMClient
     from ouroboros.llm_messages import route_only_block, text_part
 
     role, content, lost = row.get("role"), row.get("content"), (None, False)
@@ -151,20 +151,20 @@ def _canonical_exposure_row(row: Dict[str, Any]) -> Tuple[List[tuple], Optional[
             # The send adapter wraps a marked string in one text block. Strip
             # cache metadata after rendering that exact shape, not by flattening wire blocks.
             if isinstance(content, str) and isinstance(row.get("cache_control"), dict):
-                content = LLMClient._content_with_cache_boundary(content, row["cache_control"])
-            return [(_exposure_block("user", LLMClient._anthropic_tool_result(row, content)), False)], None
+                content = _MessageShapingMixin._content_with_cache_boundary(content, row["cache_control"])
+            return [(_exposure_block("user", _AnthropicLaneMixin._anthropic_tool_result(row, content)), False)], None
         if role not in ("user", "assistant"):
             return [lost], None
         ordinary = []
         for part in content if isinstance(content, list) else [content]:
-            blocks = LLMClient._anthropic_blocks_from_content([part])
+            blocks = _AnthropicLaneMixin._anthropic_blocks_from_content([part])
             if role == "assistant" and route_only_block(part):  # sent as a text block of its text, or not at all
                 ordinary.extend((_exposure_block(role, block), True) for block in blocks or [part])
                 continue
             ordinary.extend((_exposure_block(role, block), False) for block in blocks)
             if isinstance(part, dict) and not text_part(part) and not (blocks and part.get("type") == "image_url"):
                 ordinary.append(lost)  # the retained blocks still constrain the order
-        calls, arguments_lost = LLMClient._anthropic_assistant_blocks({**row, "content": None})
+        calls, arguments_lost = _AnthropicLaneMixin._anthropic_assistant_blocks({**row, "content": None})
         ordinary.extend((_exposure_block(role, block), False) for block in calls)
         whole, native, _ = native_exposure(row)
     except (TypeError, ValueError, AttributeError, RecursionError):
@@ -471,7 +471,7 @@ class _AnthropicLaneMixin:
         if not tool_use_id:
             raise ValueError("Anthropic direct tool result is missing tool_call_id.")
         if isinstance(content, list):
-            content = cls._copy_messages_with_cache_policy(
+            content = _MessageShapingMixin._copy_messages_with_cache_policy(
                 [{"role": "tool", "content": content}], allow_message_cache_control=True,
                 flatten_tool_content_blocks=False,
             )[0]["content"]
