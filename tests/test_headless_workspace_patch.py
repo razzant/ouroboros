@@ -860,6 +860,54 @@ def test_a_direct_folders_evidence_folder_is_retained_once_beside_its_direct_cap
     assert _retained_files(mine["summary_path"]) == {".review-evidence/later.txt": b"mine\n"}, "the first task's evidence stays its own"
 
 
+@pytest.mark.parametrize("where", ["root", "entry"])
+def test_a_direct_folders_evidence_junction_is_named_and_never_listed(tmp_path, monkeypatch, where):
+    """Windows lists a junction as a folder, and ``os.walk`` enters it. A direct capture finds one made in the folder's
+    ``.review-evidence/`` by its own lstat and never lists its target: retention records the gap beside the task's new
+    ordinary file, while a supplied baseline path and an earlier task's file stay out. A later task finds nothing new
+    behind the entry junction it did not make although its target changed; a root junction is named again."""
+    from hashlib import sha256
+
+    from tests.test_delegated_verification_scratch import _Junctions, _listed, _through
+
+    parent, folder, outside = tmp_path / "data", tmp_path / "folder", tmp_path / "outside"
+    parent.mkdir()
+    folder.mkdir()
+    (outside / "nested").mkdir(parents=True)
+    (outside / "nested" / "marker.log").write_bytes(b"not this folder's\n")
+    supplied = b"a,b\n1,2\n"
+    baseline = {".review-evidence/supplied.csv": {"kind": "file", "size": len(supplied),
+                                                   "sha256": sha256(supplied).hexdigest(), "mode": 0o644}}
+    if where == "entry":
+        (folder / ".review-evidence" / "run-1").mkdir(parents=True)
+        (folder / ".review-evidence" / "earlier.log").write_bytes(b"an earlier task's\n")
+        (folder / ".review-evidence" / "supplied.csv").write_bytes(supplied)
+    time.sleep(0.05)
+    task = {"id": "task-direct", "workspace_root": str(folder), "started_at": utc_now_iso(),
+            "metadata": {"file_baseline": baseline}}
+    time.sleep(0.05)
+    if where == "root":
+        link, files = folder / ".review-evidence", {}
+    else:
+        (folder / ".review-evidence" / "run-1" / "check.log").write_bytes(b"ran the checks\r\n")
+        link, files = folder / ".review-evidence" / "linked-dir", {".review-evidence/run-1/check.log": b"ran the checks\r\n"}
+    changes = _Junctions(monkeypatch).make(outside, link)
+    listed, gap = _listed(monkeypatch), {"path": link.relative_to(folder).as_posix(), "reason": "evidence_symlink"}
+    for current in (task, {"id": "task-later", "workspace_root": str(folder), "started_at": utc_now_iso()}):
+        if current is not task:
+            time.sleep(0.05)
+            (changes / "added.log").write_bytes(b"new behind the junction\n")
+        write_task_result(parent, current["id"], "completed", workspace_root=str(folder), artifact_status="finalizing")
+        finalize_task_artifacts(parent, current)
+        manifest = json.loads((task_artifacts_dir(parent, current["id"]) / "workspace_patch.json").read_text(encoding="utf-8"))
+        if current is not task and where == "entry":
+            assert "named_evidence" not in manifest, "nothing new: the junction is the earlier task's, its target none"
+        else:
+            summary = json.loads(pathlib.Path(manifest["named_evidence"]["summary_path"]).read_text(encoding="utf-8"))
+            assert summary["gaps"] == [gap] and _retained_files(summary["summary_path"]) == (files if current is task else {})
+        assert _through(listed, link) == [], "its target was listed"
+
+
 def test_machine_patch_ignores_a_projects_textconv_driver(tmp_path):
     """A project may render a binary type for people through ``diff.<driver>.textconv``; the patch
     a parent applies must still carry the bytes, so `git apply --binary` restores the child's file."""

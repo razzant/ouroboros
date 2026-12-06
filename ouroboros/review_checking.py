@@ -523,14 +523,26 @@ def _git_delta(area: pathlib.Path, source: Mapping[str, Any], evidence: pathlib.
         # inventory fails capture while unrelated warnings, such as a symlinked ignore file, do not.
         if any(line.startswith("warning: could not open directory ") for line in listing_warning.splitlines()):
             raise CheckingAreaUnavailable(f"the checking copy could not be fully listed: {listing_warning}")
-        paths, kept_gitlinks = set(), []
+
+        def is_link(path: pathlib.Path) -> bool:  # its own lstat, so a junction too; a vanished entry is none
+            try:
+                return delegate_named_evidence._linked_stat(os.lstat(path))
+            except (FileNotFoundError, NotADirectoryError):
+                return False
+
+        paths, kept_gitlinks, junctions = set(), [], set()
         for raw in sorted(set(inventory.stdout.split(b"\0")) - {b""}):
             relative = os.fsdecode(raw)
             rel = pathlib.PurePosixPath(relative)
             if rel.parts[0] in excluded:
                 continue
-            # A tracked directory replaced with a link contributes the link, never its external target.
-            if any((area / parent).is_symlink() for parent in rel.parents if str(parent) != "."):
+            # A tracked directory replaced with a link contributes the link, never its external target. Git keeps
+            # no junction: one here or above (looked for from the top, never through it) is a named gap.
+            link = next((p for p in (*reversed(rel.parents), rel) if str(p) != "." and is_link(area / p)), None)
+            if link is not None and not os.path.islink(area / link):
+                junctions.add(link.as_posix())
+                continue
+            if link not in (None, rel):
                 continue
             path = area / relative
             if path.is_symlink() or path.is_file():
@@ -545,6 +557,7 @@ def _git_delta(area: pathlib.Path, source: Mapping[str, Any], evidence: pathlib.
                 raise CheckingAreaUnavailable(f"cannot retain new nested Git checking output {relative}")
             elif path.exists() and not path.is_dir():
                 raise CheckingAreaUnavailable(f"cannot retain non-file checking output {relative}")
+        gaps.extend({"path": name, "reason": "unsupported_entry_type"} for name in sorted(junctions))
         # A fresh index also records removals and ignores reviewer index flags
         # such as assume-unchanged/skip-worktree and index-only forged content.
         _git(area, "read-tree", "--empty", env=env)
@@ -606,8 +619,10 @@ def _directory_delta(area: pathlib.Path, source: Mapping[str, Any], evidence: pa
                 path = pathlib.Path(current) / name
                 info = path.lstat()
                 entry: Dict[str, Any] = {"mode": stat.S_IMODE(info.st_mode)}
-                if stat.S_ISLNK(info.st_mode):
+                if delegate_named_evidence._linked_stat(info):  # a junction too, which os.walk lists as a folder
                     entry.update(kind="symlink", target=os.readlink(path))
+                    if name in dirs:
+                        dirs.remove(name)  # never entered
                     if os.utime in os.supports_follow_symlinks:
                         entry["mtime_ns"] = info.st_mtime_ns
                 elif stat.S_ISDIR(info.st_mode):
@@ -710,7 +725,7 @@ def _capture_locked(data_root: Any, task_id: str, operation_id: str, *, hold: bo
     keep = thread_copy or hold or bool(physical.get("held_for_continuation"))
     if prior.get("status") in _RECEIPTED:
         return prior if keep else _release_unless_kept(data_root, task_id, area, prior, marker.get("git"))
-    if area.is_symlink():
+    if os.path.lexists(area) and delegate_named_evidence._linked_stat(os.lstat(area)):  # a junction too
         return {"status": "capture_failed", "area": str(area),
                 "error": "checking area was replaced by a symlink; target was not read"}
     if not area.is_dir():  # already captured and released: the retained summary answers
