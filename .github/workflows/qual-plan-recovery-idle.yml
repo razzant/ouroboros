@@ -1,0 +1,69 @@
+name: 'Plan recovery: late replies and idle collection on Ubuntu'
+on:
+  push:
+    branches: ['qual/plan-recovery-idle-b23163090b3d']
+permissions:
+  contents: read
+jobs:
+  plan-recovery-idle:
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Check the exact product parent, then leave the QA-only commit
+        shell: bash
+        run: |
+          set -eu
+          test "$(git rev-parse HEAD^)" = '17f8da98274cbc374448b0870a0fac6fa5e69661'
+          test "$(git rev-parse HEAD^^)" = '34c0ac3f4e47e11b68de98d42a46414832f888c9'
+          test "$(git rev-parse '17f8da98274cbc374448b0870a0fac6fa5e69661^{tree}')" = 'b23163090b3d34de0e342c8b1e7c0521141a936e'
+          test "$(git diff --name-status --no-renames HEAD^ HEAD)" = "$(printf 'A\t.github/workflows/qual-plan-recovery-idle.yml')"
+          git checkout --detach '17f8da98274cbc374448b0870a0fac6fa5e69661'
+          test -z "$(git status --porcelain)"
+      - uses: ./.github/actions/setup-python-env
+        with:
+          interpreter: shipped
+          install-project: 'false'
+      - name: Exercise late plan replies and idle collection
+        shell: bash
+        run: |
+          set -eu
+          py="$(command -v python)"
+          "$py" -B -I -S scripts/safe_test.py --temp-parent "$RUNNER_TEMP" --evidence-dir "$RUNNER_TEMP/focused" --timeout 600 -- "$py" -B -m pytest -o addopts= -n 0 -p no:cacheprovider --tb=short -q \
+            'tests/test_delegate_request_storage.py::test_canonical_body_and_event_precede_dispatch[None-review]' \
+            'tests/test_delegate_request_storage.py::test_canonical_body_and_event_precede_dispatch[blob-review]' \
+            'tests/test_delegate_request_storage.py::test_canonical_body_and_event_precede_dispatch[event-review]' \
+            'tests/test_plan_dialogue_review_regressions.py::test_a_seats_inline_rows_reach_its_readers_only_as_far_as_its_delivery_went[refused late]' \
+            'tests/test_plan_dialogue_review_regressions.py::test_a_seats_inline_rows_reach_its_readers_only_as_far_as_its_delivery_went[unknown late]' \
+            'tests/test_plan_dialogue_review_regressions.py::test_a_seats_inline_rows_reach_its_readers_only_as_far_as_its_delivery_went[refused late legacy]' \
+            'tests/test_plan_dialogue_review_regressions.py::test_a_seats_inline_rows_reach_its_readers_only_as_far_as_its_delivery_went[unknown late legacy]' \
+            tests/test_plan_collection_index.py::test_actual_plan_writes_set_selection_until_the_last_pending_seat_settles \
+            tests/test_plan_subject_root.py::test_a_late_reply_settles_from_its_recorded_assignment_after_the_candidate_is_bound \
+            tests/test_review_strict_model.py::test_a_cold_attach_only_collection_reports_the_strict_decision_its_start_recorded \
+            'tests/test_review_strict_model.py::test_started_recovery_rejoins_the_recorded_run_without_a_new_post[False]' \
+            'tests/test_review_strict_model.py::test_pending_replay_resends_the_recorded_bytes_under_the_recorded_key[False]' \
+            tests/test_plan_explicit_continuation.py::test_collect_plan_participant_names_the_assignment_apart_from_its_label_and_billing \
+            'tests/test_plan_explicit_continuation.py::test_the_same_no_start_facts_stay_unknown_on_a_legacy_seat_and_settle_free_only_on_a_new_one[dead]' \
+            'tests/test_plan_explicit_continuation.py::test_the_same_no_start_facts_stay_unknown_on_a_legacy_seat_and_settle_free_only_on_a_new_one[unknown]' \
+            tests/test_review_explicit_continuation.py::test_a_successor_refused_after_its_post_stays_unknown_and_its_repeat_choice_replays_it \
+            tests/test_child_duty_rest.py::test_legacy_pending_plan_observation_rests_then_accepts_the_same_operations_answer \
+            tests/test_child_duty_rest.py::test_stale_plan_observation_cannot_rewrite_a_racing_answer_or_clear_its_start_address
+      - name: Measure the former setup failures and eight live-set laws once, in one process
+        shell: bash
+        run: |
+          set -eu
+          py="$(command -v python)"
+          "$py" -B -I -S scripts/safe_test.py --temp-parent "$RUNNER_TEMP" --evidence-dir "$RUNNER_TEMP/counts" --timeout 2700 -- "$py" -B -m pytest -o addopts= -n 0 -p no:cacheprovider --tb=short -rA -q -m 'scale and not integration' \
+            tests/test_cost_contract.py tests/test_stand_counts.py \
+            tests/test_cost_live_set.py::test_the_live_set_was_really_there \
+            'tests/test_cost_live_set.py::test_a_pass_costs_the_same_when_one_axis_of_the_live_set_grew[paused-reconcile-maintenance]' \
+            'tests/test_cost_live_set.py::test_a_pass_costs_the_same_when_one_axis_of_the_live_set_grew[held-reconcile-maintenance]' \
+            'tests/test_cost_live_set.py::test_a_pass_over_the_largest_set_costs_the_same_at_every_size_of_history[reconcile-maintenance]' \
+            'tests/test_cost_live_set.py::test_a_pass_over_the_unchanged_largest_set_rests[reconcile-maintenance]' \
+            'tests/test_cost_live_set.py::test_a_pass_costs_the_same_when_one_axis_of_the_live_set_grew[paused-maintenance-child]' \
+            'tests/test_cost_live_set.py::test_a_pass_costs_the_same_when_one_axis_of_the_live_set_grew[held-maintenance-child]' \
+            'tests/test_cost_live_set.py::test_a_pass_over_the_largest_set_costs_the_same_at_every_size_of_history[maintenance-child]' \
+            'tests/test_cost_live_set.py::test_a_pass_over_the_unchanged_largest_set_rests[maintenance-child]'
