@@ -1,0 +1,241 @@
+# QA ONLY. Never merged and never part of the #4863 pull request. It runs once, from a throwaway verification
+# branch named qual/4863-windows-remote-recipients whose single extra commit adds this file as
+# .github/workflows/qual-4863-windows-remote-recipients.yml on top of the exact candidate (README.md beside this file).
+#
+# On the post-merge Windows leg's interpreter and pass (windows-latest; setup-python 3.10 through the shared pinned
+# action, dependencies only; TEMP/TMP on the runner's work disk; four workers; scripts/run_tests.py --lane-pass
+# parallel: xdist loadgroup, --max-worker-restart=0, --timeout=300) it runs the six tests of the room-binding repair,
+# and is green only when each of them really ran in this run: by node id, collected, started and finished once, its
+# setup, call and teardown passed in the pass's own results.json and events.jsonl (an empty pass also exits 0:
+# DEFAULT_PASS_EMPTY), no worker crashed, the session exited 0, and both test files are byte-equal to the candidate's
+# before and after the pass. Durations, the stores' journal mode and tests/_bindings.py's hash are observations, not
+# gates. Red on drift: a Python other than 3.10, or a test file other than the candidate's. Six tests on an otherwise
+# idle runner: their durations are no measure of the full post-merge load. No retry: a red is read, not rerun.
+# Public code only: no secret, no private path. Its token can only read; it writes nothing but its own artifact
+# (setup-uv may save its usual dependency cache): no issue, comment, label, status or marker.
+name: qual-4863-windows-remote-recipients
+run-name: "qual-4863: Windows room bindings of remote recipients at ${{ github.sha }}"
+
+on:
+  push:
+    branches: ['qual/4863-windows-remote-recipients']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: qual-4863-windows-remote-recipients
+  cancel-in-progress: true
+
+jobs:
+  windows-remote-recipients:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    env:
+      # As in post-merge.yml's windows leg: four workers on the runner's four vCPUs.
+      OUROBOROS_PREFLIGHT_TEST_WORKERS: "4"
+      QA_WORKFLOW: .github/workflows/qual-4863-windows-remote-recipients.yml
+      NODEIDS: |-
+        tests/test_remote_recipients.py::test_one_rooms_server_model_moves_no_checker_and_lends_neither_its_checks_nor_another_room_its_consent
+        tests/test_remote_recipients.py::test_a_room_made_while_main_runs_on_a_server_starts_there_unconsented_and_its_fallback_answers
+        tests/test_remote_recipients.py::test_a_works_own_model_is_its_rooms_consent_or_with_no_room_mains
+        tests/test_remote_recipients_contract.py::test_a_start_stamp_speaks_for_its_work_only_in_the_room_it_started_in
+        tests/test_remote_recipients_contract.py::test_a_main_root_moved_into_a_room_keeps_mains_grant_only_where_that_room_follows_main
+        tests/test_remote_recipients_contract.py::test_a_room_works_start_stamp_holds_there_after_the_room_picks_its_own_model
+      EXPECTED_FILES: |-
+        tests/test_remote_recipients.py 996b35366588c6e1ff0d0624b1b73b971c7161023e4f8a922c65891de2388ecb
+        tests/test_remote_recipients_contract.py 8d9c2c058baf850f9b569cdcdcbb5e37aa57d2e024d2f46abcdf55bd7c6fbb34
+      EXPECTED_PLATFORM: Windows
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 2  # the candidate commit under this file's one commit
+          persist-credentials: false
+      - name: The branch is the candidate plus this file alone
+        run: |
+          set -euo pipefail
+          changed="$(git diff --name-status HEAD~1 HEAD)"
+          printf 'candidate %s\nverification commit %s\n%s\n' "$(git rev-parse HEAD~1)" "$(git rev-parse HEAD)" "$changed"
+          if [[ "$changed" != $'A\t'"$QA_WORKFLOW" ]]; then
+            echo "::error title=qual-4863 tree::the verification commit must add $QA_WORKFLOW and change nothing else"
+            exit 1
+          fi
+      # Test temp on the runner's work disk (D:, beside the checkout), as in post-merge.yml.
+      - name: Put Windows test temp on the work disk
+        run: |
+          set -euo pipefail
+          echo "TEMP=$RUNNER_TEMP" >> "$GITHUB_ENV"
+          echo "TMP=$RUNNER_TEMP" >> "$GITHUB_ENV"
+          echo "EVIDENCE=$RUNNER_TEMP/qual-4863-recipients" >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/qual-4863-recipients"
+          git rev-parse HEAD~1 > "$RUNNER_TEMP/qual-4863-recipients/candidate-sha.txt"
+          git rev-parse HEAD > "$RUNNER_TEMP/qual-4863-recipients/verification-sha.txt"
+      # Dependencies only, never the project, as the post-merge leg installs them.
+      - uses: ./.github/actions/setup-python-env
+        id: setup_python
+        with:
+          interpreter: setup-python
+          install-project: 'false'
+      - name: The leg's interpreter and the candidate's two test files (red on drift)
+        id: conditions
+        run: |
+          python - <<'PY'
+          import hashlib, json, os, pathlib, platform, sys, tempfile
+          expected = dict(line.split() for line in os.environ["EXPECTED_FILES"].splitlines() if line.strip())
+          nodeids = os.environ["NODEIDS"].split()
+          files = {}
+          for path in expected:
+              data = pathlib.Path(path).read_bytes()
+              files[path] = {"sha256": hashlib.sha256(data).hexdigest(), "has_cr": b"\r" in data}
+          observed = {"tests/_bindings.py sha256": hashlib.sha256(pathlib.Path("tests/_bindings.py").read_bytes()).hexdigest()}
+          try:  # observation only, as post-merge's own journal step: loud on a drifted image, no verdict on the code
+              from ouroboros import store
+              probe = pathlib.Path(tempfile.mkdtemp()) / "probe.sqlite"
+              probe.touch()
+              observed["store_journal_mode"] = store._journal_mode(probe, store.TIER_ENFORCED)
+          except Exception as exc:  # noqa: BLE001 - recorded, never a gate
+              observed["store_journal_mode"] = f"unreadable: {type(exc).__name__}"
+          if observed["store_journal_mode"] != "PERSIST":
+              print(f"::warning title=qual-4863 journal::the stores run {observed['store_journal_mode']}, not the leg's PERSIST")
+          facts = {"python": sys.version.split()[0], "implementation": platform.python_implementation(),
+                   "executable": sys.executable, "platform": platform.platform(), "cpus": os.cpu_count(),
+                   "tempdir": tempfile.gettempdir(), "nodeids": nodeids, "files": files, "observed": observed}
+          pathlib.Path(os.environ["EVIDENCE"], "conditions.json").write_text(json.dumps(facts, indent=2) + "\n", encoding="utf-8")
+          print(json.dumps(facts, indent=2))
+          drift = {}
+          if sys.version_info[:2] != (3, 10):
+              drift["python"] = facts["python"]
+          if len(nodeids) != 6 or len(set(nodeids)) != 6 or any(n.split("::")[0] not in expected for n in nodeids):
+              drift["nodeids"] = nodeids
+          for path, wanted in expected.items():
+              if files[path] != {"sha256": wanted, "has_cr": False}:
+                  drift[path] = files[path]
+          for key, seen in drift.items():
+              print(f"::error title=qual-4863 drift::{key} is {seen!r}: this run would not check the candidate on the leg's condition")
+          sys.exit(1 if drift else 0)
+          PY
+      - name: The six tests in the leg's parallel pass
+        id: pass
+        if: ${{ !cancelled() && steps.conditions.outcome == 'success' }}
+        timeout-minutes: 15
+        run: |
+          set -uo pipefail
+          mapfile -t ids <<< "$NODEIDS"
+          if [[ ${#ids[@]} -ne 6 ]]; then
+            echo "::error title=qual-4863 nodeids::expected six node ids, read ${#ids[@]}"
+            exit 1
+          fi
+          set +e  # keep the exit: the verdict reads it beside the pass's own results.json
+          python scripts/run_tests.py --evidence-dir "$EVIDENCE/parallel" --lane-pass parallel "${ids[@]}" 2>&1 | tee "$EVIDENCE/parallel.log"
+          code=${PIPESTATUS[0]}
+          printf '{"parallel": %d}\n' "$code" | tee "$EVIDENCE/pass-exit.json"
+          exit "$code"
+      - name: Verdict
+        if: ${{ always() }}
+        env:
+          CONDITIONS: ${{ steps.conditions.outcome }}
+        run: |
+          evidence="${EVIDENCE:-$RUNNER_TEMP/qual-4863-recipients}"
+          mkdir -p "$evidence"
+          python - "$evidence" <<'PY'
+          import collections, hashlib, json, os, pathlib, subprocess, sys
+          evidence = pathlib.Path(sys.argv[1])
+          expected = os.environ["NODEIDS"].split()
+          want = sorted(expected)
+          files = dict(line.split() for line in os.environ["EXPECTED_FILES"].splitlines() if line.strip())
+
+          def read(name):
+              try:
+                  return json.loads((evidence / name).read_text(encoding="utf-8"))
+              except (OSError, ValueError):
+                  return {}
+
+          def read_events(name):
+              try:
+                  lines = (evidence / name).read_text(encoding="utf-8").splitlines()
+                  return [json.loads(line) for line in lines if line.strip()]
+              except (OSError, ValueError):
+                  return []
+
+          exit_code = read("pass-exit.json").get("parallel")
+          data = read("parallel/focused/results.json")
+          events = read_events("parallel/focused/events.jsonl")
+          identity, environment = data.get("github") or {}, data.get("environment") or {}
+          rows = data.get("reports") or []
+          plain = [row for row in rows if not row.get("is_subtest")]
+          phases = collections.defaultdict(lambda: collections.defaultdict(list))
+          for row in plain:
+              phases[row.get("nodeid")][row.get("phase")].append(row)
+          started = sorted(e.get("nodeid") for e in events if e.get("event") == "start")
+          finished = sorted(e.get("nodeid") for e in events if e.get("event") == "finish")
+          sessions = [e.get("session") for e in events if e.get("event") == "session"]
+          event_reports = sorted((e.get("nodeid"), e.get("phase"), e.get("outcome"))
+                                 for e in events if e.get("event") == "report" and not e.get("is_subtest"))
+          result_reports = sorted((row.get("nodeid"), row.get("phase"), row.get("outcome")) for row in plain)
+          after = {}
+          for path in files:
+              try:
+                  after[path] = hashlib.sha256(pathlib.Path(path).read_bytes()).hexdigest()
+              except OSError:
+                  after[path] = None
+          git_unchanged = subprocess.run(["git", "diff", "--quiet", "HEAD", "--", *files]).returncode == 0
+          log_path = evidence / "parallel.log"
+          log = log_path.read_text(encoding="utf-8", errors="replace") if log_path.is_file() else ""
+          checks = {
+              "the leg's conditions held (Python 3.10, both test files byte-equal to the candidate's, LF only)":
+                  os.environ.get("CONDITIONS") == "success",
+              "the parallel pass exited 0": exit_code == 0,
+              "results.json and events.jsonl are this run's (sha, run id, attempt; one session)": bool(data) and all(
+                  identity.get(key) == os.environ.get("GITHUB_" + key.upper(), "") for key in ("sha", "run_id", "run_attempt"))
+                  and sessions == [data.get("session")],
+              f"it ran on {os.environ['EXPECTED_PLATFORM']} with Python 3.10":
+                  environment.get("platform") == os.environ["EXPECTED_PLATFORM"] and str(environment.get("python", "")).startswith("3.10."),
+              "six tests collected, no collection failure or skip, no worker crash, session exit 0":
+                  data.get("tests_collected") == 6 and not data.get("collection_failures") and not data.get("collection_skips")
+                  and "worker_crash" not in data and data.get("session_exit_code") == 0,
+              "the pass was not empty (no DEFAULT_PASS_EMPTY in its log)": bool(log) and "DEFAULT_PASS_EMPTY" not in log,
+              "the reported node ids are exactly the six": sorted(phases) == want,
+              "each of the six: setup, call and teardown passed, once each (18 rows, no other row)":
+                  len(rows) == 18 and all(sorted(phases.get(node, {})) == ["call", "setup", "teardown"]
+                      and all(len(found) == 1 and found[0].get("outcome") == "passed" for found in phases[node].values())
+                      for node in want),
+              "events: each of the six started and finished exactly once, nothing else started":
+                  started == want and finished == want,
+              "events and results.json report the same node, phase and outcome rows": bool(event_reports) and event_reports == result_reports,
+              "both test files unchanged after the pass (sha256 and git)": after == files and git_unchanged,
+          }
+          conditions = read("conditions.json")
+          facts = {"candidate": (evidence / "candidate-sha.txt").read_text(encoding="utf-8").strip() if (evidence / "candidate-sha.txt").is_file() else None,
+                   "verification_commit": os.environ.get("GITHUB_SHA"), "run": [os.environ.get("GITHUB_RUN_ID"), os.environ.get("GITHUB_RUN_ATTEMPT")],
+                   "pass_exit": exit_code, "python": environment.get("python"), "platform": environment.get("platform"),
+                   "pytest": environment.get("pytest"), "machine": environment.get("machine"),
+                   "tests_collected": data.get("tests_collected"), "session_exit_code": data.get("session_exit_code"),
+                   "files_after": after, "observed": conditions.get("observed"),
+                   "phases": {node: {phase: [found[0].get("outcome"), found[0].get("duration_seconds")] for phase, found in phases[node].items()}
+                              for node in sorted(phases)}}
+          verdict = {"passed": all(checks.values()), "checks": checks, "facts": facts}
+          (evidence / "verdict.json").write_text(json.dumps(verdict, indent=2) + "\n", encoding="utf-8")
+          lines = ["### qual-4863: Windows room bindings of remote recipients", ""]
+          for node in want:
+              call = (facts["phases"].get(node, {}).get("call") or [None, None])[1]
+              lines.append(f"- {node.split('::')[1]}: call {call if call is None else round(call, 2)} s (test timeout 300 s; observed duration)")
+          lines += [f"- {'PASS' if ok else 'FAIL'} {name}" for name, ok in checks.items()]
+          print("\n".join(lines))
+          if os.environ.get("GITHUB_STEP_SUMMARY"):
+              with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+                  summary.write("\n".join(lines) + "\n")
+          sys.exit(0 if verdict["passed"] else 1)
+          PY
+      - name: Upload the evidence (public code, no raw JUnit)
+        if: ${{ always() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: qual-4863-windows-remote-recipients-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/qual-4863-recipients
+            !${{ runner.temp }}/qual-4863-recipients/**/*.xml
+          if-no-files-found: warn
+          retention-days: 14
