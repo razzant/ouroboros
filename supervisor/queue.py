@@ -9,8 +9,11 @@ import math
 import os
 import pathlib
 import queue as _stdqueue  # noqa: F401 — re-exported for the test suite's reap-queue isolation
+import threading
 import time  # noqa: F401 -- facade name tests read (queue.time)
-from typing import Any, Dict, List, Optional, Tuple
+import uuid
+from time import monotonic as _monotonic
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from supervisor.loop_load import MeasuredRLock
 from supervisor.state import (
@@ -97,13 +100,22 @@ def init(drive_root: pathlib.Path) -> None:
     global DRIVE_ROOT, FINALIZATION_GRACE_SEC, INITIALIZED, OWNER_PID, QUEUE_SNAPSHOT_PATH, QUEUE_PUBLICATION
     from supervisor.queue_publication import reset as reset_publication
 
+    same_queue = owns_live_queue(drive_root)  # read before this call rebinds the queue
     QUEUE_PUBLICATION = None
     reset_publication()  # nothing marked or published by this generation, no tick publisher yet
-    DRIVE_ROOT = drive_root
-    INITIALIZED, OWNER_PID = True, os.getpid()
-    QUEUE_SNAPSHOT_PATH = drive_root / "state" / "queue_snapshot.json"
+    with _queue_lock:
+        if same_queue and PENDING:
+            # Restore returns early over a live PENDING and never rereads the saved latches, so this
+            # process's own latches and its debt to reread unreadable saved pauses stay as they are.
+            for key in PRIOR_DIRECT_ROOTS.keys() - {"retry_pausing_envelopes"}:
+                del PRIOR_DIRECT_ROOTS[key]
+        else:
+            BUDGET_ROOT_FENCES.clear()
+            PRIOR_DIRECT_ROOTS.clear()
+        DRIVE_ROOT = drive_root
+        INITIALIZED, OWNER_PID = True, os.getpid()
+        QUEUE_SNAPSHOT_PATH = drive_root / "state" / "queue_snapshot.json"
     FINALIZATION_GRACE_SEC = get_finalization_grace_sec()
-    BUDGET_ROOT_FENCES.clear()
     # A previous process's direct-chat turns must not outlive it in the roster,
     # and this clear is the last moment their ids exist: the roster is taken over
     # here and handed to snapshot restore below, which fences them like any other
@@ -112,8 +124,9 @@ def init(drive_root: pathlib.Path) -> None:
     # same handover, so no direct result outlives the process that ran it.
     from supervisor.direct_roots import adopt_orphaned_direct_results, take_direct_roots
 
-    PRIOR_DIRECT_ROOTS.clear()
-    PRIOR_DIRECT_ROOTS.update(adopt_orphaned_direct_results(drive_root, take_direct_roots(drive_root)))
+    adopted = adopt_orphaned_direct_results(drive_root, take_direct_roots(drive_root))
+    with _queue_lock:
+        PRIOR_DIRECT_ROOTS.update(adopted)
 
 
 def refresh_timeouts_from_settings(settings: dict) -> None:
@@ -136,19 +149,95 @@ ADMISSION_RESERVATIONS: Dict[str, str] = {}
 # This generation's returning stop (planned or owner Restart) that copied PENDING for its
 # returns, under Q (``name_queue_returns``). The off-loop schedule duty reads it under Q before its final
 # enqueue: an admission after that copy would boot held (a planned stop's late step names only what came before it).
-# Those doors always exit; the next generation's ``init_queue_refs`` starts open.
+# Only that door ends it: its exit (a new process starts open) or ``reopen_queue_returns``, never a rebind in this
+# process (``init_queue_refs``: a startup Restart may name its list before the first bind).
 RETURNS_NAMED: Dict[str, str] = {}
+# This generation's durable host admissions between their append and their outcome, by token: ``writing`` while their
+# row is published outside Q, ``missed`` once a returning stop took its list without them (``enqueue_with_admission_receipt``).
+# Its own condition, never Q: a returning stop waits on it outside Q (``settle_durable_admissions``); a capture reads it
+# under Q through that condition, Q first (``queue_publication.admission_saved``).
+DURABLE_ADMISSIONS: Dict[str, str] = {}
+# Under Q: a required host admission whose receipt was written but read back unknown, by its hold's token (its row's id
+# beside it). Its exact receipt is read again off Q (``release_read_receipts``); only its own accepted receipt ends
+# that hold, never while a returning stop's list stands (``_returns_stand``): held when it was taken, a row stays held
+# until that stop exits, or gives up and this generation reads its receipt again.
+UNREAD_RECEIPTS: Dict[str, str] = {}
+# Under Q: a durable admission's row withdrawn from PENDING while the saved queue that leaves it out is unconfirmed, by
+# task id (its token beside it), from that removal to the hold that confirms it or queues the row again (``taken_out``).
+WITHDRAWING: Dict[str, str] = {}
+_DURABLE_SETTLED = threading.Condition()
+_SETTLE_UNTIL: List[float] = [0.0]  # the monotonic end of the current stop's one wait for them, its later list's too
 
 # Guards PENDING/RUNNING mutations across main loop, direct chat, watchdog. An RLock that
 # times its outermost waits and holds for the per-minute supervisor_load row.
 _queue_lock = MeasuredRLock()
 
 
-def name_queue_returns(pending: List[Dict[str, Any]], door: str) -> List[Dict[str, Any]]:
-    """Close automatic admission, then copy the queue a returning stop names (one Q step)."""
+def name_queue_returns(pending: Optional[List[Dict[str, Any]]] = None, door: str = "") -> List[Dict[str, Any]]:
+    """Copy the queue a returning stop names, once the durable admissions already writing settled
+    (``settle_durable_admissions``), in ONE Q step that also leaves the rest out of it (``close_durable_admissions``).
+    ``pending`` None copies this queue's own rows (the owner's Restart: a startup door's context carries none).
+    Both Restart doors name their ``door`` here, closing automatic admission (``RETURNS_NAMED``): the owner's takes
+    this one list, after its grace began. The managed update names none and may have no grace. It and the planned
+    Restart name later work once more (``restart_retention.name_late_returns``) within what remains of the same wait."""
+    settle_durable_admissions()
     with _queue_lock:
-        RETURNS_NAMED["door"] = door
-        return list(pending or [])
+        close_durable_admissions()
+        if door:
+            RETURNS_NAMED["door"] = door
+        return list(PENDING if pending is None else pending)
+
+
+def settle_durable_admissions(*, late: bool = False) -> bool:
+    """Before a returning stop takes its list, outside Q: wait for the durable admissions already writing when it
+    starts, a finite set (one that starts meanwhile is not waited for, and the list leaves it out), to reach their
+    outcome. One wait per stop: at most ``STOP_ADMISSION_DRAIN_SEC``, never past the grace a stop door already began
+    (``owned_shutdown.stop_deadline``); the stop's later list (``late``, ``restart_retention.name_late_returns``)
+    gets only what remains of it. Never under Q (Q spans memory only), never once a Panic owns termination. True
+    when none of that set still writes."""
+    from ouroboros.owned_shutdown import stop_deadline
+    from ouroboros.runtime_limits import STOP_ADMISSION_DRAIN_SEC
+    from ouroboros.server_control import panic_termination_requested
+
+    if _queue_lock._is_owned():
+        log.error("A returning stop takes its list under Q; durable admissions still writing miss it")
+        return False
+    grace = stop_deadline()
+    if not late:
+        _SETTLE_UNTIL[0] = _monotonic() + STOP_ADMISSION_DRAIN_SEC
+    if grace is not None:
+        _SETTLE_UNTIL[0] = min(_SETTLE_UNTIL[0], grace)
+    deadline = _SETTLE_UNTIL[0]
+    with _DURABLE_SETTLED:
+        writing = [token for token, state in DURABLE_ADMISSIONS.items() if state == "writing"]
+        while any(DURABLE_ADMISSIONS.get(token) == "writing" for token in writing):
+            left = deadline - _monotonic()
+            if left <= 0 or panic_termination_requested():
+                return False
+            _DURABLE_SETTLED.wait(min(left, 0.05))  # short waits: a Panic accepted meanwhile ends it
+    return True
+
+
+def close_durable_admissions() -> List[str]:
+    """Under Q, in the step that takes a returning stop's list: a durable admission still writing misses that list and
+    lands no receipt: refused once its withdrawal is saved, else kept under its id and held, never a return the list
+    does not name. A row held for an unread receipt (``UNREAD_RECEIPTS``) is in the list held, the same row object: no
+    read of its receipt ends that hold while the list stands (``_returns_stand``), so it is neither named after the list
+    was taken nor dispatched past that cutoff, whichever door took it. Returns the durable tokens it closed out."""
+    with _DURABLE_SETTLED:
+        missed = [token for token, state in DURABLE_ADMISSIONS.items() if state == "writing"]
+        DURABLE_ADMISSIONS.update(dict.fromkeys(missed, "missed"))
+    return missed  # no log here: its caller holds Q
+
+
+def _returns_stand() -> bool:
+    """Under Q, memory only: a returning stop's list stands. A Restart door named it (``RETURNS_NAMED``, cleared when
+    that stop raises: ``reopen_queue_returns``); the managed update takes its door-less list behind its closed writer
+    gate, opened again only when work goes on (``workers.open_repo_writer_admission``), never by its exit."""
+    from supervisor import workers
+
+    with workers._repo_writer_gate_lock:
+        return bool(RETURNS_NAMED or workers._repo_writer_gate_reason)
 
 
 def reopen_queue_returns(door: str) -> None:
@@ -160,7 +249,7 @@ def reopen_queue_returns(door: str) -> None:
             RETURNS_NAMED.clear()
     resume_admission()
 from supervisor.task_admission import (  # noqa: E402,F401 - public queue API
-    coerce_queue_order, enqueue_with_admission_receipt, prefer_terminalization_retry_rows,
+    ADMISSION_RECEIPT_HOLD, coerce_queue_order, prefer_terminalization_retry_rows,
     reject_invalid_task_depth, release_task_admission, restore_invalid_depth_admission,
     restore_terminalization_retry, restore_terminalization_retry_rows,
     reserve_task_admission,
@@ -178,13 +267,19 @@ from supervisor.task_reaper import (  # noqa: E402,F401 — re-exported for enfo
 
 def init_queue_refs(pending: List[Dict[str, Any]], running: Dict[str, Dict[str, Any]],
                     seq_counter_ref: Dict[str, int]) -> None:
-    """Bind queue structures owned by workers.py."""
+    """Bind queue structures owned by workers.py, under Q. A rebind in this process (a revived generation, or the
+    first bind after a startup Restart named its list) ends nothing still deciding: a Restart door's list stands
+    (``RETURNS_NAMED``), durable admissions keep their state and withdrawals, and an unread receipt stays readable
+    while its row is held in ``pending``. Only a new process starts with none of them."""
     global PENDING, RUNNING, QUEUE_SEQ_COUNTER_REF
-    PENDING = pending
-    RUNNING = running
-    QUEUE_SEQ_COUNTER_REF = seq_counter_ref
-    ADMISSION_RESERVATIONS.clear()
-    RETURNS_NAMED.clear()
+    with _queue_lock:
+        PENDING = pending
+        RUNNING = running
+        QUEUE_SEQ_COUNTER_REF = seq_counter_ref
+        ADMISSION_RESERVATIONS.clear()
+        held = {row.get(ADMISSION_RECEIPT_HOLD) for row in pending if isinstance(row, dict)}
+        for token in UNREAD_RECEIPTS.keys() - held:
+            del UNREAD_RECEIPTS[token]
 
 
 def _task_priority(task_type: str) -> int:
@@ -285,20 +380,47 @@ def prepared_root_billing(task: Dict[str, Any], *, resolved: Any = _UNRESOLVED):
         _PREPARED_ROOT_BILLING.reset(token)
 
 
-def bindings_before_q(root: Any = None):
+@contextlib.contextmanager
+def bindings_before_q(root: Any = None, *, fresh: bool = False):
     """The task bindings an admission or a launch reads under Q, read once before Q (``store_bindings.read_before``,
     within one acquisition slice): under Q they are served from that read, so a held store delays no queue reader
-    and opens nothing under Q; a failure is the admission's typed contention, raised where it reads them."""
+    and opens nothing under Q; a failure is the admission's typed contention, raised where it reads them. ``fresh``:
+    a read of its own, never an enclosing operation's earlier one (a new child's put under the placement lock)."""
     from ouroboros._usage_wait import ACQUISITION_SLICE_SEC
-    from ouroboros.store_bindings import read_before
+    from ouroboros import store_bindings
 
-    return read_before(DRIVE_ROOT if root is None else root, ACQUISITION_SLICE_SEC)
+    token = store_bindings._ONE_READ.set(None) if fresh else None
+    try:
+        with store_bindings.read_before(DRIVE_ROOT if root is None else root, ACQUISITION_SLICE_SEC):
+            yield
+    finally:
+        if token is not None:
+            store_bindings._ONE_READ.reset(token)
+
+
+# The exact row its host readmits right now (``host_readmission``): (task id, kind).
+_HOST_READMISSION: contextvars.ContextVar = contextvars.ContextVar("host_readmission", default=None)
+
+
+@contextlib.contextmanager
+def host_readmission(task_id: str, kind: str):
+    """The host's own readmission of one row it already admitted: ``"crash_retry"`` (``worker_health``, the same
+    RUNNING row after its worker died) or ``"accepted_republish"`` (``schedule_occurrence``, an accepted receipt's
+    frozen row). Inside, an ``enqueue_task`` of exactly that id keeps the row's attested absence of a Project, as
+    restore does, and reads its own room alone; a row with neither mark gets none minted and is refused when its
+    lineage names a room now. A caller's own mark still proves nothing; the call shape stays ``enqueue_task(task,
+    front)``."""
+    token = _HOST_READMISSION.set((str(task_id or "").strip(), kind))
+    try:
+        yield
+    finally:
+        _HOST_READMISSION.reset(token)
 
 
 def enqueue_task(
     task: Dict[str, Any], front: bool = False, *, restoring_snapshot: bool = False,
     consciousness_window: Optional[Dict[str, Any]] = None, continuation: bool = False,
-    project_admission: Optional[Dict[str, Any]] = None, durable: bool = False,
+    project_admission: Optional[Dict[str, Any]] = None, durable: bool = False, defer_barrier: bool = False,
 ) -> Dict[str, Any]:
     """Add task to PENDING (thread-safe: HTTP handlers enqueue concurrently
     with the supervisor main loop, so the mutation must hold the queue lock).
@@ -310,16 +432,19 @@ def enqueue_task(
     ``consciousness_window``: an allowance the caller already read OFF the queue lock
     (the scheduler). ``continuation``: host-derived only (a follow-up row's own
     ``continuation_of``) — a named continuation is not a spontaneous start, so it is
-    outside the consciousness concurrency cap; money (the allowance) still applies."""
+    outside the consciousness concurrency cap; money (the allowance) still applies.
+    ``defer_barrier``: the caller holding Q publishes after its hold itself (``enqueue_with_admission_receipt``)."""
     t = dict(task)
+    readmitted = (_HOST_READMISSION.get() or ("",))[0] == str(t.get("id") or "").strip() != ""
     from ouroboros.consciousness_authority import work_kind
     from ouroboros.server_restart import agent_restart_pending
-    from ouroboros.route_choice import capture_lead
+    from ouroboros.route_choice import capture_lead, start_refusal
     metadata = t.get("metadata") if isinstance(t.get("metadata"), dict) else {}
     metadata["work_kind"] = work_kind({"origin_message_ref": t.get("origin_message_ref"), **metadata})
     t["metadata"] = metadata
     if not restoring_snapshot:
-        t.pop("_project_scope_none", None)  # A caller's mark proves nothing: this admission attests absence anew.
+        if not readmitted:  # A caller's mark proves nothing: this admission attests absence anew.
+            t.pop("_project_scope_none", None)
         t.pop("_consciousness_continuation", None)  # never a caller-supplied marker
         if continuation:
             t["_consciousness_continuation"] = True
@@ -357,10 +482,11 @@ def enqueue_task(
     with bindings_before_q(), _queue_lock:  # a caller already holding Q read them before it (prepared_root_billing)
         require_unique_id = bool(t.pop("_require_unique_task_id", False))
         require_worker_pool = bool(t.pop("_require_worker_pool", False))
+        prepared_lineage = t.pop("_prepared_lineage", None)  # refuses a move; keeps its room (``events_schedule_task``)
         admission_token = str(t.pop("_admission_token", "") or "")
         task_id = str(t.get("id") or "").strip()
         reserved_token = str(ADMISSION_RESERVATIONS.get(task_id) or "")
-        if agent_restart_pending() and RETURNS_NAMED and not restoring_snapshot:
+        if (durable or agent_restart_pending()) and RETURNS_NAMED and not restoring_snapshot:
             if ADMISSION_RESERVATIONS.get(task_id) == admission_token:
                 ADMISSION_RESERVATIONS.pop(task_id, None)
             t["_admission_blocked"] = "restart_intake_closed"
@@ -458,7 +584,7 @@ def enqueue_task(
             t["_admission_owner_token"] = admission_token
         from contextlib import nullcontext
         from supervisor.followup_policy import scheduled_start
-        from ouroboros.project_admission import host_unscoped
+        from ouroboros.project_admission import ASSIGNMENT_UNPROVEN, host_unscoped, own_room
         from ouroboros.projects_registry import (
             ProjectAdmissionError, project_admission_guard, project_admission_view,
             task_project_membership, validate_project_admission,
@@ -472,6 +598,15 @@ def enqueue_task(
 
             with acquisition_budget(ACQUISITION_SLICE_SEC):  # under Q: a busy store refuses typed, never a full wait
                 bindings_snapshot = projection(DRIVE_ROOT)  # the current map, or the store's typed error
+            if isinstance(prepared_lineage, list) and not restoring_snapshot:
+                from ouroboros.project_admission import lineage_project
+
+                # Its drive and inputs were prepared for the room it names; a move since refuses it, never re-glued.
+                bound = lineage_project(DRIVE_ROOT, prepared_lineage, bindings_snapshot=bindings_snapshot)
+                if bound not in ("", project_id):
+                    raise ProjectAdmissionError(
+                        "project_routing_fence_changed", "The Project of this work changed while the subagent was "
+                        "prepared; scheduling it again prepares it for the current one.")
             if task_id not in RUNNING:
                 from ouroboros.project_placement import pending_placement, refresh_pending_placement
 
@@ -485,13 +620,32 @@ def enqueue_task(
             if has_project_admission:
                 validate_project_admission(project_admission)
             if project_admission is None or project_admission["project"] is None:
-                unscoped = restoring_snapshot and host_unscoped(t)
-                project_id, known_room = task_project_membership(DRIVE_ROOT, t, bindings_snapshot=bindings_snapshot)
+                unscoped = (restoring_snapshot or readmitted) and host_unscoped(t)
+                # Host-attested absence is the admitted scope, read against the row's own room alone: a room bound
+                # to its lineage since neither retargets nor refuses it, its own binding since does (hold release
+                # applies the same rule). A host readmission of a row with neither mark mints nothing and is refused
+                # when its lineage names a room it has none of (its scope was never recorded). A prepared child keeps
+                # its prepared room, or none: its intent or lineage never chooses another (the reread above refuses).
+                project_id, known_room = (own_room(t, bindings_snapshot) if unscoped or readmitted else
+                                          (project_id, False) if isinstance(prepared_lineage, list) else
+                                          task_project_membership(DRIVE_ROOT, t, bindings_snapshot=bindings_snapshot))
                 if project_id and unscoped:
-                    # Host-attested absence is the admitted scope: a later binding
-                    # never retargets it (hold release applies the same rule).
                     raise ProjectAdmissionError("project_routing_fence_changed",
                                                 "The task's original unscoped assignment changed.")
+                if readmitted and not (unscoped or project_id or project_admission) and task_project_membership(
+                        DRIVE_ROOT, t, bindings_snapshot=bindings_snapshot)[0]:
+                    raise ProjectAdmissionError("project_routing_fence_changed", "The task's Project at admission "
+                                                "was not recorded, and its lineage is in a room now.")
+                if project_id and project_admission is None and restoring_snapshot:
+                    # A saved row with no basis keeps only its own room (a lineage's or intent's, perhaps bound
+                    # since, is never borrowed; none: no room, never read as Main work) and waits held as unproven:
+                    # its recaptured basis is a record, no reread releases it and nothing dispatches it. A possible
+                    # earlier run it was held for stays named first (``revalidate_project_holds`` keeps that order).
+                    project_id, known_room = own_room(t, bindings_snapshot)
+                    if (t.get("_project_admission_restore_hold") or {}).get("reason") != "project_dispatch_unconfirmed":
+                        t["_project_admission_restore_hold"] = {
+                            "reason": ASSIGNMENT_UNPROVEN, "detail": "No admitted Project basis is recorded for this "
+                            "saved task; automatic recovery is not authorized."}
                 if project_id:
                     t["project_id"] = project_id
                     if project_admission is None:
@@ -517,12 +671,18 @@ def enqueue_task(
                         t["_project_admission"] = {key: value for key, value in project_admission.items()
                                                    if key != "workspace_claims"}
                         t["_project_admission"]["frozen"] = True
-                    elif not restoring_snapshot and not has_project_admission:
+                    elif not (restoring_snapshot or readmitted or has_project_admission):
                         t["_project_scope_none"] = True
                     if subagents_settings is not None:
                         from ouroboros.settings_integrity import record_subagents_admission
                         record_subagents_admission(t, DRIVE_ROOT, settings=subagents_settings, project=project)
                     if not restoring_snapshot:
+                        # An uncited start meets my human's choice for its room as committed now, whenever they made
+                        # it (``start_refusal``; the Main chat's is judged at the start alone). A refusal admits
+                        # nothing; the room and binding its promotion registered stay.
+                        if require_unique_id and t.get("source") == "promote_chat_to_task" and (
+                                refusal := start_refusal(t, project)):
+                            raise ProjectAdmissionError("project_routing_fence_changed", refusal)
                         capture_lead(t, DRIVE_ROOT, project=project, admitted=True, settings=lead_settings)
                     PENDING.append(t)
         except (OSError, ValueError, TypeError, RuntimeError) as exc:
@@ -548,16 +708,251 @@ def enqueue_task(
             ) else "none"
         if ADMISSION_RESERVATIONS.get(task_id) == admission_token:
             ADMISSION_RESERVATIONS.pop(task_id, None)
-        durable_before_reply = not restoring_snapshot and (durable or agent_restart_pending())
-    if durable_before_reply:
-        # Durable before the reply, after this function's own hold (Q spans memory only). A failed barrier
-        # withdraws the row under Q again: no accepted reply, no dispatch; a partial publication boots held for Resume.
-        if publish_queue_snapshot(reason="agent_restart_admission") is not True:
-            with _queue_lock:
-                PENDING[:] = [row for row in PENDING if row is not t]
-            publish_queue_snapshot(reason="agent_restart_admission_unconfirmed")
-            return {**t, "_admission_blocked": "restart_admission_unconfirmed"}
+        durable_before_reply = not restoring_snapshot and not defer_barrier and (durable or agent_restart_pending())
+    # Durable before the reply, after this function's own hold (Q spans memory only). A failed barrier
+    # withdraws the row under Q again: no accepted reply, no dispatch; a partial publication boots held for Resume.
+    if durable_before_reply and publish_queue_snapshot(reason="agent_restart_admission") is not True:
+        with _queue_lock:
+            PENDING[:] = [row for row in PENDING if row is not t]
+        publish_queue_snapshot(reason="agent_restart_admission_unconfirmed")
+        return {**t, "_admission_blocked": "restart_admission_unconfirmed"}
     return t
+
+
+_INTAKE_CLOSED = {"_admission_blocked": "restart_intake_closed",
+                  "_admission_detail": "a restart took its returns before this admission's receipt"}
+_RECEIPT_MISSING = {"_admission_blocked": "scheduled_result_persist_failed",
+                    "_admission_detail": "its durable scheduled receipt could not be persisted"}
+_RECORD_TAKEN = {"_admission_blocked": "duplicate_task_id", "_admission_detail": "another record holds this task id"}
+
+
+def enqueue_with_admission_receipt(task: Dict[str, Any], *, receipt_required: bool = True,
+                                   prepare_admission: Optional[Callable[[dict], bool]] = None, durable: bool = False,
+                                   mark: str = "", **enqueue_kwargs: Any) -> Any:
+    """Admit a host producer's row together with its positive scheduled receipt (``task_admission._host_receipt``).
+
+    Optional host preparation runs after queue validation, before any publication; a refusal removes the row no
+    capture has seen. It must never dispatch work. Without a durable barrier, append and receipt are ONE Q
+    transaction (the receipt's short write and its one readback are named sites, ARCHITECTURE §10.24), and ``mark``
+    names the caller's ordinary queue mark, made after Q for a row it kept (a late reason, ``queue_publication``: after
+    an ending's export it keeps that form). A receipt that is not ``receipt_required`` (an update's resolver, under its
+    own Q) keeps the former synchronous sequence: ``enqueue_task``'s own barrier (a refusal is its old block), then that
+    receipt with its former card root (``physical_root``); it is never held or uncertain. A required durable admission
+    (``durable``, or any while a restart is pending) appends under ``ADMISSION_RECEIPT_HOLD``, publishes the queue
+    outside Q, then writes the receipt under Q: the row is saved before its receipt, so no crash leaves a ``scheduled``
+    record without its row, and it makes no ordinary mark (a late one would rewrite a restart's export in the newer
+    form). That publication counts only when the bundle written last carries this very row under this hold, its own
+    capture's or one that overtook it, and no capture since its append left it out, since such a capture may land later
+    (``queue_publication.admission_saved``): a True barrier proves a write, never this row in it. A row a Stop or a
+    cancel took meanwhile (gone, or copied into its terminal custody) keeps that record, never this receipt. While it
+    writes it is in ``DURABLE_ADMISSIONS``: a returning stop's list waits for it (``name_queue_returns``), and if that
+    list was taken without it, no receipt of it lands (``restart_intake_closed`` once withdrawn); one that would start
+    after a Restart door named its list (``RETURNS_NAMED``, the owner's door too) is refused before its append, its id
+    free for a later start: the list a restart names is the accepted work its answers promised. Its outcome is decided
+    in one Q hold ending that state first: no control seeds its card after the read (``ensure_control_task_result``).
+
+    The answer: the queued row (admitted); ``_admission_blocked`` with ``_admission_never_admitted``, refused only once
+    its card is read absent and no saved queue holds the row; or ``_admission_uncertain``, the saved outcome unknown
+    with the id kept and nothing to repeat (and ``_admission_blocked`` once the row no longer queues here). A card that
+    may read as its own pending seed, unreadable or another record keeps a durable row under its hold, saved or not:
+    no unknown outcome dispatches it, and unnamed it is held after a restart. A receipt proved missing withdraws the
+    row (after a publication, the next one confirms it; unconfirmed, the row queues again under its hold), or keeps it
+    receipt-less when not ``receipt_required``; an unsaved row under another record's id is withdrawn
+    (``duplicate_task_id``). A consciousness root's allowance is read before Q, as ``enqueue_task`` does.
+    """
+    from ouroboros.server_restart import agent_restart_pending
+    from supervisor.task_admission import _host_receipt
+
+    restoring = bool(enqueue_kwargs.get("restoring_snapshot"))
+    if enqueue_kwargs.get("consciousness_window") is None and not restoring:
+        window = consciousness_admission_window(task)
+        if window is not None:
+            enqueue_kwargs["consciousness_window"] = window
+    token = uuid.uuid4().hex  # this admission's own: its hold and its receipt
+    # A required receipt's row is held from its append until its outcome is proved: a reader off Q (Evolution's status)
+    # never sees it queued while its receipt is still being written (#2799). Q-holding readers see no change.
+    held = receipt_required and not restoring
+    with prepared_root_billing(task), _queue_lock:  # the ledger read happens before the lock
+        # An optional receipt keeps its former synchronous sequence (an update's resolver, under its own Q):
+        # enqueue_task's own barrier, then the receipt; a refused barrier answers its old block, never a hold.
+        admitted = enqueue_task({**task, ADMISSION_RECEIPT_HOLD: token} if held else task,
+                                defer_barrier=receipt_required, durable=durable, **enqueue_kwargs)
+        if not isinstance(admitted, dict) or admitted.get("_admission_blocked"):
+            return _unheld(admitted) if isinstance(admitted, dict) else admitted
+        if prepare_admission is not None:
+            try:
+                prepared = prepare_admission(admitted)
+            except Exception:
+                log.warning("Host admission preparation failed; unobserved row removed", exc_info=True)
+                prepared = False
+            if not prepared:
+                PENDING[:] = [row for row in PENDING if row is not admitted]
+                return {**_unheld(admitted), "_admission_blocked": "admission_preparation_failed",
+                        "_admission_never_admitted": True}
+        kept = None
+        if restoring or not receipt_required or not (durable or agent_restart_pending()):
+            receipt = _host_receipt(DRIVE_ROOT, admitted, token, physical_root=not receipt_required)
+            if receipt == "landed" and held:
+                admitted.pop(ADMISSION_RECEIPT_HOLD, None)  # proved accepted: queued from here
+            if receipt == "unknown" and held:  # unread: still held, no worker takes it, and no restart names it
+                UNREAD_RECEIPTS[token] = str(admitted.get("id") or "")  # written: its own receipt may read accepted
+            if receipt not in ("landed", "unknown") and receipt_required:
+                PENDING[:] = [row for row in PENDING if row is not admitted]  # Q held since the append
+                return {**_unheld(admitted), **(_RECEIPT_MISSING if receipt == "absent" else _RECORD_TAKEN),
+                        "_admission_never_admitted": True}
+            kept = _receipt_answer(admitted, receipt, receipt_required)
+        else:
+            admitted[ADMISSION_RECEIPT_HOLD] = token  # no worker takes it while the queue is published outside Q
+            with _DURABLE_SETTLED:
+                DURABLE_ADMISSIONS[token] = "writing"
+    if kept is not None:  # queued here, its receipt written or unread: the next publication saves it
+        if mark:
+            persist_queue_snapshot(reason=mark)
+        return kept
+    try:
+        published = _admission_snapshot_confirmed(admitted, "agent_restart_admission")
+        with _queue_lock:
+            missed = _settle_durable(token) == "missed"  # a returning stop's list was taken without it
+            row = next((row for row in PENDING if isinstance(row, dict) and row.get(ADMISSION_RECEIPT_HOLD) == token
+                        and not row.get("_terminalization_retry")), None)  # a copy in a stop's terminal custody is taken
+            if row is not None:  # its card is read whether or not it was saved: a control may have seeded it
+                published = published and admission_saved(row, token)  # this row itself in the bundle written last
+                receipt = _host_receipt(DRIVE_ROOT, row, token, write=published and not missed)
+                if published and receipt == "landed":
+                    row.pop(ADMISSION_RECEIPT_HOLD, None)
+                    return row
+                if receipt != "absent":  # its card unread, its own seed pending or its id taken: held, unnamed, kept
+                    if receipt == "unknown" and published and not missed:  # saved, then written but read back unknown
+                        UNREAD_RECEIPTS[token] = str(row.get("id") or "")
+                    return _receipt_answer(row, receipt, True)
+                PENDING[:] = [entry for entry in PENDING if entry is not row]  # no card: withdrawn, then confirmed
+                WITHDRAWING[str(row.get("id") or "")] = token
+    finally:
+        _settle_durable(token)
+    answer = {key: value for key, value in (admitted if row is None else row).items() if key != ADMISSION_RECEIPT_HOLD}
+    if row is None:
+        log.warning("Host admission %s: the row left the queue before its receipt", admitted.get("id"))
+        return {**answer, "_admission_blocked": "admission_row_left_queue",
+                "_admission_uncertain": "the row left the queue before its receipt"}
+    refusal = (_INTAKE_CLOSED if missed else _RECEIPT_MISSING if published
+               else {"_admission_blocked": "restart_admission_unconfirmed"})
+    confirmed = _admission_snapshot_confirmed(row, "agent_restart_admission_unconfirmed")  # after the removal
+    # Unconfirmed, a saved queue may still hold it: it queues again under its hold, held and unnamed as that copy would
+    # boot. Its withdrawal ends in the same hold either way.
+    with _queue_lock:
+        if WITHDRAWING.get(str(row.get("id") or "")) == token:
+            del WITHDRAWING[str(row.get("id") or "")]
+        requeued = not confirmed and row.get("id") not in RUNNING and not any(
+            isinstance(entry, dict) and entry.get("id") == row.get("id") for entry in PENDING)
+        if requeued:
+            PENDING.append(row)
+            sort_pending()
+    if confirmed:
+        return {**answer, **refusal, "_admission_never_admitted": True}
+    log.warning("Host admission %s: its removal from the saved queue is unconfirmed; its id is kept", row.get("id"))
+    return {**answer, **({} if requeued else {"_admission_blocked": "admission_row_left_queue"}),
+            "_admission_uncertain": "its removal from the saved queue was not confirmed"}
+
+
+def _unheld(row: Dict[str, Any]) -> Dict[str, Any]:
+    """An answer never carries its admission's receipt hold: the hold belongs to the queued row alone."""
+    return {key: value for key, value in row.items() if key != ADMISSION_RECEIPT_HOLD}
+
+
+def _receipt_answer(row: Dict[str, Any], receipt: str, receipt_required: bool) -> Dict[str, Any]:
+    """The kept row's answer: admitted, or (a required receipt unread, or its id taken) its saved outcome unknown."""
+    if receipt in ("unknown", "occupied") and receipt_required:
+        return {**{key: value for key, value in row.items() if key != ADMISSION_RECEIPT_HOLD}, "_admission_uncertain": (
+            "its scheduled receipt could not be read back" if receipt == "unknown" else "another record holds its id")}
+    return row
+
+
+def _admission_snapshot_confirmed(row: dict, reason: str) -> bool:
+    """A failed capture or encoding, like an unanswered write, confirms neither admission nor withdrawal."""
+    try:
+        return publish_queue_snapshot(reason=reason) is True
+    except Exception:
+        log.warning("Queue publication %s raised for host admission %s", reason, row.get("id"), exc_info=True)
+        return False
+
+
+def _settle_durable(token: str) -> str:
+    """A durable admission's outcome is being decided: it leaves ``DURABLE_ADMISSIONS`` (a returning stop no longer
+    waits for it, and no control seeds its card) and the state it had is returned (``missed``, ``writing`` or "")."""
+    with _DURABLE_SETTLED:
+        state = DURABLE_ADMISSIONS.pop(token, "")
+        _DURABLE_SETTLED.notify_all()
+    return state
+
+
+def release_read_receipts() -> List[str]:
+    """Before a tick assigns, off Q: read each unread receipt (``UNREAD_RECEIPTS``) again by its exact token, then
+    decide it once in one short Q step. A row still queued under that same hold whose own ``accepted`` receipt reads
+    on a ``scheduled`` card is admitted as that write left it: its hold alone ends (an owner, money or Project hold, a
+    Stop or a cancel keeps its effect), and nothing is written but what its ordinary admission writes after its
+    receipt, an Evolution cycle's count (``evolution_lifecycle.record_evolution_cycle``). Absent, its own pending
+    seed, another record or a card that moved on leave it held for a restart's Resume, never read again; one still
+    unreadable, or a busy store (never waited on here), waits for a later tick. None is read or decided while a
+    returning stop's list stands (``_returns_stand``); a stop that gives up leaves them to be read again. Returns the
+    ids it released."""
+    from ouroboros.store import acquisition_budget
+    from ouroboros.task_results import STATUS_SCHEDULED, load_task_result
+    from supervisor.evolution_lifecycle import record_evolution_cycle
+    from supervisor.task_admission import ADMISSION_RECEIPT_HOLD, _own_receipt
+
+    if not UNREAD_RECEIPTS:  # the ordinary tick: nothing unread, no read and no lock
+        return []
+    with _queue_lock:
+        unread = {} if _returns_stand() else dict(UNREAD_RECEIPTS)
+    reads = {}
+    with acquisition_budget(0):  # the assignment tick never waits on a busy store for these
+        for token, tid in unread.items():
+            try:
+                stored = load_task_result(DRIVE_ROOT, tid, strict=True) or {}
+            except Exception:
+                continue  # still unreadable or busy: kept for a later tick
+            reads[token] = stored.get("status") == STATUS_SCHEDULED and _own_receipt(stored, token) == "accepted"
+    released, cycles = [], []
+    with _queue_lock:
+        if reads and not _returns_stand():  # a list taken meanwhile holds them as they were
+            held = {row[ADMISSION_RECEIPT_HOLD]: row for row in PENDING if isinstance(row, dict)
+                    and row.get(ADMISSION_RECEIPT_HOLD) and not row.get("_terminalization_retry")}
+            for token, accepted in reads.items():
+                tid = UNREAD_RECEIPTS.pop(token, None)  # None: decided, or its row no longer in a rebound queue
+                row = held.get(token) if tid is not None and accepted else None
+                if row is not None:
+                    row.pop(ADMISSION_RECEIPT_HOLD, None)
+                    released.append(tid)
+                    meta = row.get("metadata") if isinstance(row.get("metadata"), dict) else {}
+                    if row.get("type") == "evolution" and isinstance(meta.get("evolution_transaction"), dict):
+                        cycles.append((meta["evolution_transaction"].get("cycle"), tid))
+    for cycle, tid in cycles:  # off Q, once: its own transaction's cycle, as its ordinary admission counts it
+        try:
+            record_evolution_cycle(cycle, tid)
+        except Exception:
+            log.warning("Evolution cycle %s admitted; its count was not recorded", tid, exc_info=True)
+    if released:
+        log.info("Host admission receipts read back accepted; their holds ended: %s", ", ".join(released))
+    return released
+
+
+def taken_out(task_id: str) -> bool:
+    """Whether a task id its reader found in no queue row is still decided outside its absence: its row back (re-read
+    under Q with ``WITHDRAWING``, an admission's withdrawal whose saved queue is unconfirmed), or a Stop that took the
+    row (its active cancel intent: claimed before that removal, settled only after its terminal card). An unreadable
+    intent counts. False is a proven absence for this read; a reader that re-reads the card next sees a Stop's end."""
+    from ouroboros.cancel_intents import active_intents
+
+    if not task_id:
+        return False
+    with _queue_lock:
+        if task_id in WITHDRAWING or task_id in RUNNING or any(
+                isinstance(row, dict) and str(row.get("id") or "") == task_id for row in PENDING):
+            return True
+    try:
+        return task_id in active_intents(DRIVE_ROOT, strict=True)
+    except Exception:
+        return True
 
 
 def ensure_control_task_result(task_id: str) -> Dict[str, Any]:
@@ -566,9 +961,12 @@ def ensure_control_task_result(task_id: str) -> Dict[str, Any]:
     Queue membership owns the facts for every admission producer (review,
     evolution, assisted update and restore included). Keep the lock through
     create-only publication; a concurrent worker/terminal writer wins unchanged.
-    Billing and direct-chat operations never create lifecycle rows here.
+    Billing and direct-chat operations never create lifecycle rows here. A row under its admission's hold
+    (``ADMISSION_RECEIPT_HOLD``) is seeded only while that durable admission still writes, as its ``pending`` seed the
+    admission completes or reads as unknown; once its outcome is decided or left unknown, no control stands in for
+    its receipt (the control is refused and its row stays held).
     """
-    from ouroboros.task_results import load_task_result, resolve_task_lineage, write_task_result
+    from ouroboros.task_results import initial_card, load_task_result, write_task_result
 
     with _queue_lock:
         meta = RUNNING.get(task_id)
@@ -576,30 +974,23 @@ def ensure_control_task_result(task_id: str) -> Dict[str, Any]:
         status = "running" if isinstance(task, dict) else "scheduled"
         if not isinstance(task, dict):
             task = next((row for row in PENDING if row.get("id") == task_id), None)
-        if not isinstance(task, dict) or task.get("id") != task_id or task.get("_admission_blocked"):
+        hold = task.get(ADMISSION_RECEIPT_HOLD) if isinstance(task, dict) else None
+        if (not isinstance(task, dict) or task.get("id") != task_id or task.get("_admission_blocked")
+                or hold and DURABLE_ADMISSIONS.get(hold) != "writing"):
             raise ValueError("control requires an admitted pooled task")
         root = pathlib.Path(task.get("budget_drive_root") or DRIVE_ROOT)
         existing = load_task_result(root, task_id, strict=True)
         if existing is not None:
             return existing
-        fields = {key: task[key] for key in (
-            "type", "chat_id", "metadata", "task_contract", "root_task_id", "parent_task_id",
-            "delegation_role", "project_id", "workspace_root", "workspace_mode", "memory_mode",
-            "drive_root", "child_drive_root", "budget_drive_root", "queued_at", "admitted_dispatch", "_admission_owner_token",
-            "origin_message_text", "origin_message_ref", "admission_author", "objective", "title", "suggested_name",
-            "original_task_id", "timeout_retry_from", "deadline_at", "execution_timeout_sec", "root_cost_ceiling_usd",
-            "billing_group", "task_constraint", "objective_author", "owner_corpus", "task_group_id", "task_group",
-            "reasoning_effort",
-        ) if key in task}
-        fields["root_task_id"] = resolve_task_lineage(task_id, **{
-            key: task.get(key) for key in ("metadata", "root_task_id", "parent_task_id", "delegation_role",
-                                          "original_task_id", "timeout_retry_from")})["root_task_id"]
-        fields["description"] = task.get("description") or task.get("text") or ""
+        fields = {**initial_card(task), **{key: task[key] for key in ("admitted_dispatch", "_admission_owner_token")
+                                           if key in task}}
         # The host attempt key the assignment mirror and the executor's start copy write:
         # a split root's copyback authenticates its terminal time against it (terminal_time).
         fields["task_attempt"] = int((meta.get("attempt") if status == "running" else 0) or task.get("_attempt") or 1)
         if status == "running":
             fields["started_at"] = meta.get("started_at")
+        if hold:  # a durable admission's row before its receipt: that admission completes it, or reads it unknown
+            fields["host_admission"] = {"token": hold, "status": "pending"}
         return write_task_result(root, task_id, status, create_only=True, strict_existing_dict=True, **fields)
 
 
@@ -847,8 +1238,9 @@ def queue_deep_self_review_task(reason: str, model: str = "", force: bool = Fals
         "reviewer": reviewer,
         "_require_worker_pool": True,
         **({"metadata": dict(origin)} if origin else {}),
-    })
-    if admitted.get("_admission_blocked"):
+    }, mark="deep_self_review_enqueued")  # a row it kept, unconfirmed too, is marked; a durable one is already saved
+    unknown = str(admitted.get("_admission_uncertain") or "")
+    if admitted.get("_admission_blocked") and not unknown:
         reason = admitted.get("_worker_pool_disabled_reason") or admitted["_admission_blocked"]
         detail = str(admitted.get("_admission_detail") or "")
         # Restart restores a disabled worker pool and nothing else: a billing,
@@ -858,7 +1250,13 @@ def queue_deep_self_review_task(reason: str, model: str = "", force: bool = Fals
             answers, "deep_self_review_not_admitted", step="restart" if restart and not detail else "",
             details=f"{reason}{': ' + detail if detail else ''}"), role="system", system_type="deep_self_review_unavailable")
         return None
-    persist_queue_snapshot(reason="deep_self_review_enqueued")
+    if unknown:  # neither queued nor refused: its id and reviewer in words (Telegram has no Details), nothing advised
+        said = "Could not confirm that the deep self-review was queued (task {task_id}); reviewer: {reviewer}."
+        values = {"task_id": tid, "reviewer": reviewer or "Main"}
+        send_with_budget(int(target_chat_id), said.format(**values), task_id=tid, role="system",
+                         system_type="task_start_unconfirmed", **with_notice(
+                             answers, "deep_self_review_unconfirmed", details=unknown, template=said, values=values))
+        return None
     # Typed SYSTEM row: an acknowledgement is never a task's answer, and the bench
     # trajectory reader takes the last UNTYPED outbound row as one.
     send_with_budget(int(target_chat_id), f"Deep self-review is queued; reviewer: {reviewer or 'Main'}.", role="system", system_type="deep_self_review_queued",
@@ -935,6 +1333,9 @@ def get_evolution_status_snapshot(*, budget_projection: Optional[Dict[str, Any]]
     elif isinstance(running_task, dict):
         status = "running"
         detail = "Evolution task is running now."
+    elif isinstance(queued_task, dict) and queued_task.get(ADMISSION_RECEIPT_HOLD):
+        # Held for its receipt: no worker takes it, and queued_task_id still names it.
+        status, detail = "state_unknown", "The queued cycle's admission is not confirmed yet."
     elif isinstance(queued_task, dict):
         from ouroboros.store_hot_facts import snapshot
         from ouroboros.work_stop import current_stop, queue_control
@@ -1007,6 +1408,7 @@ from supervisor.queue_schedules import (  # noqa: E402, F401 -- intentional publ
     schedule_activity_projection,
     schedule_tool_projection,
     schedule_lifecycle_status,
+    schedule_table_transaction,
     schedule_transaction,
 )
 from supervisor.schedule_lifecycle import (  # noqa: E402, F401 -- intentional public re-exports
@@ -1021,6 +1423,7 @@ from supervisor.queue_snapshot import (  # noqa: E402, F401 -- intentional publi
     restore_pending_from_snapshot,
 )
 from supervisor.queue_publication import (  # noqa: E402, F401 -- intentional public re-exports
+    admission_saved,
     persist_queue_snapshot,
     publish_queue_changes,
     publish_queue_snapshot,

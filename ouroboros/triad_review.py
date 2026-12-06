@@ -361,7 +361,7 @@ def two_part_payload(payload: Any) -> Optional[Dict[str, Any]]:
 _FENCE_LINE_END = re.compile(r"\r\n|\r|\n")
 
 
-def _whole_json(raw_text: str, *, unique_keys: bool = False) -> Any:
+def _whole_json(raw_text: str, *, unique_keys: bool = False, parse_float: Any = None) -> Any:
     """The response as ONE JSON value — bare, or inside one code fence that opens
     on the first line and closes on the last; prose around the value is a
     non-response (the same discipline as the array contract). The whole text is
@@ -370,7 +370,8 @@ def _whole_json(raw_text: str, *, unique_keys: bool = False) -> Any:
     CR/LF only and the body between the fence lines is parsed as written, so a
     U+0085/U+2028/U+2029 inside a JSON string (``str.splitlines`` cuts there) is
     content too. A binding over the whole paired verdict may demand unique keys,
-    so a duplicate in B cannot silently replace a finding or a scope block."""
+    so a duplicate in B cannot silently replace a finding or a scope block. ``parse_float`` is ``json.loads``'s own
+    (a reader that must write the value back exactly may refuse a number; its ValueError makes no JSON value)."""
     def unique_object(pairs: list) -> dict:
         value = dict(pairs)
         if len(value) != len(pairs):
@@ -380,7 +381,7 @@ def _whole_json(raw_text: str, *, unique_keys: bool = False) -> Any:
     hook = unique_object if unique_keys else None
     text = str(raw_text or "").strip()
     try:
-        return json.loads(text, object_pairs_hook=hook)
+        return json.loads(text, object_pairs_hook=hook, parse_float=parse_float)
     except (json.JSONDecodeError, ValueError, TypeError):
         pass
     lines = _FENCE_LINE_END.split(text)
@@ -390,7 +391,8 @@ def _whole_json(raw_text: str, *, unique_keys: bool = False) -> Any:
     if tag and not tag.isalnum():
         return None
     try:
-        return json.loads(text[len(lines[0]):len(text) - len(lines[-1])].strip(), object_pairs_hook=hook)
+        return json.loads(text[len(lines[0]):len(text) - len(lines[-1])].strip(), object_pairs_hook=hook,
+                          parse_float=parse_float)
     except (json.JSONDecodeError, ValueError, TypeError):
         return None
 
@@ -869,11 +871,13 @@ def _append_review_model_error(ctx: Any, row: Dict[str, Any], *, source: str,
         identity = {key: str(row.get(key) or binding.get(key) or metadata.get(key) or getattr(scope, key, "")
                              or getattr(ctx, key, "") or "")
                     for key in ("task_id", "root_task_id", "parent_task_id", "review_wave_id")}
+        resp_provider = str(usage.get("response_provider") or row.get("response_provider") or "").strip()
         payload = {
             "ts": utc_now_iso(), "type": "review_model_error", "source": source, "skill": skill_name,
             **{key: value for key, value in identity.items() if value},
             "model": str(row.get("model_id") or row.get("model") or ""),
             "provider": str(usage.get("provider") or row.get("provider") or ""),
+            **({"response_provider": resp_provider} if resp_provider else {}),
             # A preview with a disclosed cut; the full response stays behind response_ref/the actor record.
             "status": str(row.get("status") or ""), "error": truncate_review_artifact(str(row.get("error") or "")),
             **{key: str(row.get(key) or "") for key in (

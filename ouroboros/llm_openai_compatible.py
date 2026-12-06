@@ -22,9 +22,10 @@ from ouroboros.llm_attempt import (
     openai_family_route, supports_message_cache_control,
 )
 from ouroboros.llm_messages import (
-    BLOCK_ROLE_KEY, STABLE_PREFIX_BLOCKS_KEY, normalize_replayed_tool_call_arguments, project_declared_system_prefix,
-    project_local_system_prefix,
+    ALTERNATING_TURNS_KEY, BLOCK_ROLE_KEY, STABLE_PREFIX_BLOCKS_KEY, alternating_turns,
+    normalize_replayed_tool_call_arguments, project_declared_system_prefix, project_local_system_prefix,
 )
+from ouroboros.reasoning_artifacts import redundant_reasoning_text
 from ouroboros.openai_responses import (
     REPLY_FACT_KEYS, attach_reply_facts, completion_view, responses_payload, responses_route,
 )
@@ -47,11 +48,11 @@ from ouroboros.request_wire_recovery import (
     finalize_wire_response,
     note_provider_metadata_drop_fields,
 )
-from ouroboros.utils import sanitize_tool_result_for_log
 from ouroboros.config import runtime_setting
 from ouroboros._usage_response import (
-    _reported_token_count, cache_pricing_usage, cache_read_count, cache_write_total, malformed_token_counts,
-    normalize_go_price, observed_processing_mode, preserve_round_finish, response_reported_price,
+    _RESPONSE_METADATA_LABEL_MAX_CHARS,  # noqa: F401 -- retained for the llm facade
+    _bounded_response_metadata_label, _reported_token_count, cache_pricing_usage, cache_read_count, cache_write_total,
+    malformed_token_counts, normalize_go_price, observed_processing_mode, preserve_round_finish, response_reported_price,
     sdk_choice_has_finish_reason, text_token_counts,
 )
 from ouroboros.event_usage import REPORTED_TOKENS_KEY, event_token_counts
@@ -63,10 +64,6 @@ log = logging.getLogger("ouroboros.llm")
 
 
 _FALSE_LIKE_ENV_VALUES = {"", "0", "false", "no", "off"}
-
-# Response-only labels are diagnostic facts, not canonical assistant fields. Keep
-# provider-supplied values bounded and printable before they enter usage custody.
-_RESPONSE_METADATA_LABEL_MAX_CHARS = 160
 
 
 def _project_openai_family_system(target: Dict[str, Any], messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -170,7 +167,8 @@ def project_route_system(target: Dict[str, Any], messages: List[Dict[str, Any]])
     the readers of the sent copy (with the stable blocks before C as the notice's ``stable_blocks``, C's head the
     range after them) and the cache marks its blocks carried as ``wire_layout["system_cache_marks"]`` (the first
     that asked for an hour as ``system_cache_first_1h``) for the send-time finalizer; the built-in model's sender
-    folds its own copy (``llm_local``)."""
+    folds its own copy (``llm_local``). The turn order a strict template accepts is joined later, on the send copy's
+    rows (``_build_remote_kwargs``), where its first repair joins it too (``local_role_order``)."""
     target.pop("wire_layout", None)  # a reused target keeps no earlier build's shape, whichever route it now takes
     if not local_server_route(target):
         return _project_openai_family_system(target, messages)
@@ -189,6 +187,21 @@ def project_route_system(target: Dict[str, Any], messages: List[Dict[str, Any]])
     if layout:
         target["wire_layout"] = layout
     return projected
+
+
+def _tool_cache_marks(messages: List[Dict[str, Any]], sent: List[Dict[str, Any]]) -> List[list]:
+    """The marks a local server's tool results no longer carry (#4691), each ``[n, mark]``: the mark of a result with
+    text (an empty one carried none in its list form either) after ``n`` marks the send copy ``sent`` (row for row
+    ``messages`` converted) renders before it, counted by ``_payload_cache_breakpoints`` (a row's mark joins its last
+    text's, a photo-only row renders none), so the send-time finalizer counts it in its own slot with its own hour
+    (``LLMClient._normalize_payload_cache_ttl``)."""
+    from ouroboros.llm_attempt import _PayloadCachePolicyMixin
+    from ouroboros.tool_result_record import logical_tool_result_text
+
+    return [[len(_PayloadCachePolicyMixin._payload_cache_breakpoints({"messages": sent[:index]})), dict(mark)]
+            for index, message in enumerate(messages) if isinstance(message, dict) and message.get("role") == "tool"
+            and isinstance(mark := message.get("cache_control"), dict)
+            and (logical_tool_result_text(message.get("content")) or "").strip()]
 
 
 def _one_system_string(messages: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], List[list], List[Dict]]:
@@ -231,20 +244,6 @@ def _joined_blocks_read_back(target: Dict[str, Any], messages: List[Dict[str, An
         return messages
     blocks = [{"type": "text", "text": content[span[0]:span[1]]} for span in spans]
     return [{**messages[0], "content": blocks}, *messages[1:]]
-
-
-def _bounded_response_metadata_label(value: Any) -> Optional[str]:
-    """Return a small printable response label, or omit an unsafe/unknown value."""
-    if not isinstance(value, str):
-        return None
-    label = value.strip()
-    if not label or len(label) > _RESPONSE_METADATA_LABEL_MAX_CHARS:
-        return None
-    if not label.isprintable():
-        return None
-    if sanitize_tool_result_for_log(label) != label:
-        return None
-    return label
 
 
 def _stage_effort_clamp_disclosure(
@@ -323,7 +322,11 @@ class _OpenAICompatibleLaneMixin:
             # A generic compatible server gets the canonical cache hints (unknown is not
             # no); one that refuses a hint is repaired and remembered by request-wire
             # recovery on that exact route. The other direct lanes keep their strip.
-            compatible = provider == "openai-compatible"
+            # The person's own server reads no hints: its tool results stay strings,
+            # which a template printing ``content|string`` prints as text (#4691); the
+            # marks those rows' text carried keep their slots and hours where the send-time
+            # finalizer decides a schema's mark, the cap and the hour, as their list form did.
+            compatible, local = provider == "openai-compatible", local_server_route(target)
             clean_messages = self._strip_openrouter_roundtrip_metadata(
                 self._copy_messages_with_cache_policy(
                     messages,
@@ -332,12 +335,15 @@ class _OpenAICompatibleLaneMixin:
                     # DeepSeek accepts content arrays only on user turns.
                     flatten_non_user_content_blocks=provider == "deepseek",
                     allow_cache_ttl=compatible,
+                    tool_cache_boundary=not local,
                 ),
                 keep_reasoning_content=(
                     provider in {"minimax", "openai-compatible"} or bool(target.get("requires_reasoning_echo"))
                 ),
                 keep_reasoning_details=bool(target.get("reasoning_split")),
             )
+            if local and (gone := _tool_cache_marks(messages, clean_messages)):
+                target.setdefault("wire_layout", {})["tool_cache_marks"] = gone
             if compatible and not target.get("requires_reasoning_echo"):
                 for _msg in clean_messages:
                     if isinstance(_msg, dict) and "reasoning_content" in _msg and (
@@ -355,6 +361,12 @@ class _OpenAICompatibleLaneMixin:
                     if isinstance(_msg, dict) and _msg.get("role") == "assistant":
                         if not isinstance(_msg.get("reasoning_content"), str):
                             _msg["reasoning_content"] = ""
+            from ouroboros.local_role_order import alternating_route
+
+            if local and alternating_route(target, "/v1"):  # a strict template's turn order (``local_role_order``), joined
+                # on these rows as its first repair joins them, so a turn already answered keeps its bytes
+                clean_messages, fact = alternating_turns(clean_messages)
+                target["wire_layout"] = {**(target.get("wire_layout") or {}), ALTERNATING_TURNS_KEY: fact}
             requested_effort = normalize_reasoning_effort(reasoning_effort)
             # Direct OpenAI Chat custom-ladder candidates normalize function rungs in
             # ``request_wire_receipts._derive_physical_payload`` so custom rungs keep raw ``custom.input``.
@@ -458,14 +470,7 @@ class _OpenAICompatibleLaneMixin:
             if not isinstance(message, dict):
                 continue
             message.pop("reasoning_content", None)
-            flat, details = message.get("reasoning"), message.get("reasoning_details")
-            # Drop only a complete exact text duplicate. All ordered entries must
-            # qualify; signed details and unknown metadata remain byte-identical.
-            if (message.get("role") == "assistant"
-                    and isinstance(flat, str) and flat and isinstance(details, list) and details
-                    and all(isinstance(entry, dict) and entry.get("type") == "reasoning.text"
-                            and isinstance(entry.get("text"), str) for entry in details)
-                    and "".join(entry["text"] for entry in details) == flat):
+            if redundant_reasoning_text(message):
                 message.pop("reasoning")
         effort = normalize_reasoning_effort(reasoning_effort)
         raw_return_reasoning = runtime_setting("OUROBOROS_RETURN_REASONING")
@@ -552,8 +557,9 @@ class _OpenAICompatibleLaneMixin:
                                                     if param not in supported and param in kwargs])
         apply_chat_compression_policy(target.get("base_url"), kwargs)
         apply_processing_preference(target, kwargs)
-        if allow_message_cache and cache_model.startswith("anthropic/"):
-            self._cache_declared_system_context(messages, kwargs)
+        if (allow_message_cache and cache_model.startswith("anthropic/")
+                and (layout := self._cache_declared_system_context(messages, kwargs))):
+            target["wire_layout"] = layout
         return kwargs
 
     def _responses_kwargs(self, target: Dict[str, Any], messages: List[Dict[str, Any]], max_tokens: int,
@@ -609,9 +615,22 @@ class _OpenAICompatibleLaneMixin:
             usage["service_tier"] = resp_dict["service_tier"]
         attach_processing_receipt(target, usage)
         usage.pop("stream_receipt", None)  # host-owned stream receipt, never a provider usage extension
+        usage.pop("duration_ms", None)
+        usage.pop("ttft_ms", None)
         if (wire_completion is None or isinstance(wire_completion, AssembledResponse)) and isinstance(
                 resp_dict.get("_stream_receipt"), dict):
             usage["stream_receipt"] = dict(resp_dict["_stream_receipt"])
+            for timing_key in ("duration_ms", "ttft_ms"):
+                if isinstance(usage["stream_receipt"].get(timing_key), (int, float)):
+                    usage[timing_key] = int(usage["stream_receipt"][timing_key])
+        phys_timing = (
+            wire_completion.get("_physical_timing")
+            if isinstance(wire_completion, dict)
+            else getattr(wire_completion, "_physical_timing", None)
+        )
+        if isinstance(phys_timing, dict) and "duration_ms" not in usage:
+            if isinstance(phys_timing.get("duration_ms"), (int, float)):
+                usage["duration_ms"] = int(phys_timing["duration_ms"])
         if isinstance(usage, dict):
             # These keys are host-owned projections of designated outer fields;
             # provider usage extensions must not spoof their provenance.
@@ -666,6 +685,12 @@ class _OpenAICompatibleLaneMixin:
             # This optional upstream serving label never replaces the accounting
             # provider assigned below.
             usage["response_provider"] = response_provider
+        reported_model = _bounded_response_metadata_label(resp_dict.get("model"))
+        if reported_model is not None:
+            # The model this reply names in its own outer field (a Responses reply's too, through
+            # ``completion_view``). It never replaces the accounting ``resolved_model`` assigned below:
+            # that is the request target the price and ledger row stay under, not what answered.
+            usage["reported_model"] = reported_model
         if resp_dict.get("id") and "response_id" not in msg:
             msg["response_id"] = resp_dict["id"]
 

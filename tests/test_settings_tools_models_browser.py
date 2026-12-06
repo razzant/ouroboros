@@ -255,7 +255,7 @@ def test_tools_from_the_home_a_switch_writes_one_entry_and_a_stale_list_is_refus
     assert slack.locator("[data-entry-sign-in]").inner_text() == "Sign in"
     assert level.locator('[data-entry-id="github"] [data-entry-sign-in]').count() == 0
     assert "Listing failed" in level.locator('[data-entry-id="browser"]').inner_text()
-    assert "Connections map ≈730 tokens in every Low/Max request" in level.locator("[data-mcp-global]").inner_text()
+    assert "Main Low/Max estimate (tokens): map ≈730; schemas ≈0 at start, others on demand." in level.locator("[data-mcp-global]").inner_text()
     assert not [url for url in subscription_ui["reads"] if "/api/mcp/refresh" in url or "/api/mcp/test" in url]
 
     # The switch of a saved head: one write of the list with one entry changed and the token of its read.

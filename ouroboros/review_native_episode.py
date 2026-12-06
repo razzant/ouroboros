@@ -471,7 +471,8 @@ class NativeToolRoundReviewExecutor(ReviewSlotExecutor):
         self._window = asdict(resolve_reviewer_window(
             slot.model, use_local=slot.use_local, model_role=f"reviewer:{slot.slot_id}",
             credential_profile_id=slot.session_profile, model_route=model_route, allow_fetch=False))
-        self._window.pop("capability_route", None)
+        for key in ("capability_route", "use_local"):  # its route's facts, held by the slot
+            self._window.pop(key, None)
         for key in ("window_tokens", "asserted_window_tokens"):
             self._window[key] = self._window[key] or None
         self._window["status"] = self._window["status"] or "unknown"
@@ -708,14 +709,14 @@ class NativeToolRoundReviewExecutor(ReviewSlotExecutor):
         Only routing and provider-private continuation state change. The same
         inspection schemas and completed tool results remain on the call.
         """
-        from ouroboros.llm import LLMClient
+        from ouroboros.loop_routes import working_messages_on_model_switch
         from ouroboros.review_records import apply_review_model_override
 
         slot = self.assignment.slot
         updated = apply_review_model_override(slot, {slot.model_role: {
             "model": values["model"], "use_local": values.get("use_local", False),
             "model_account_override": values.get("model_account_override", slot.session_profile)}})
-        messages[:] = LLMClient.sanitize_reasoning_on_model_switch(messages, slot.model, updated.model)
+        messages[:] = working_messages_on_model_switch(messages, slot.model, updated.model)
         self.assignment = replace(self.assignment, slot=updated)
         self._refresh_window(values.pop("_model_observed_route", None))
         self._retire_reasoning(messages, values.get("tools"), self._rounds_used + 1)
@@ -726,6 +727,7 @@ class NativeToolRoundReviewExecutor(ReviewSlotExecutor):
         from ouroboros.llm import add_usage
         from ouroboros.openai_chat_dispatch import custom_validation_by_call_id, pop_custom_validation_receipts
         from ouroboros.remote_recipients import seated_review
+        from ouroboros.review_execution_projection import api_reply_model
 
         request, slot = self.assignment.request, self.assignment.slot
         selected_slot = slot
@@ -749,6 +751,7 @@ class NativeToolRoundReviewExecutor(ReviewSlotExecutor):
         self._episode_usage = total_usage
         final_answer: Optional[str] = None
         last_content = ""  # the reviewer's latest prose — the product of an exhausted report episode
+        answer_model = ""  # the model the reply that wrote ``last_content`` named; never another round's
         end_reason = "not_started"  # the true reason is set by whichever end the episode takes
         round_idx = 0
         transcript_chars = last_send_chars = 0
@@ -775,7 +778,7 @@ class NativeToolRoundReviewExecutor(ReviewSlotExecutor):
                 self._retire_reasoning(messages, schemas, round_idx)
                 chat_kwargs = self._chat_kwargs(messages, schemas, max_tokens)
                 transport = review_transport_timeout(
-                    slot.model, getattr(slot, "transport_timeout_sec", None), deadline_at,
+                    slot.model, getattr(slot, "transport_timeout_sec", None), deadline_at, bool(slot.use_local),
                 )
                 if logical_deadline is not None:
                     # Recomputed immediately before dispatch: a window that
@@ -860,7 +863,7 @@ class NativeToolRoundReviewExecutor(ReviewSlotExecutor):
                 # A cut the provider left unfinished joins the unusable: no draft, no verdict, however it parses.
                 usability = "unfinished" if usability == "usable" and usage_reply_unfinished(usage) else usability
                 if content and usability == "usable":  # commentary is progress, an unusable reply no result: no draft
-                    last_content = content
+                    last_content, answer_model = content, api_reply_model(usage)
                 # The envelope joins the record BEFORE any terminal branch, so
                 # the terminal-round fact describes the decision-ending output
                 # itself — an empty or malformed final round included. The WHOLE
@@ -954,6 +957,9 @@ class NativeToolRoundReviewExecutor(ReviewSlotExecutor):
                 # mint a native run for an episode that never sent anything.
                 "resolved_model": str(
                     total_usage.get("resolved_model") or (slot.model if self._rounds_used else "")),
+                # What answered is only what the reply that wrote the answer named (``api_reply_model``):
+                # that stand-in, an accounting target and another round's name identify nothing.
+                "reported_model": answer_model,
                 **episode,
                 "native_tool_receipts": list(self._tool_receipts),
                 # Provenance class of this delivery: the host SAW these reads.

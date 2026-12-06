@@ -107,7 +107,7 @@ EXPECTED_TOOLS = [
     "browse_page", "browser_action", "showSecretHitl",
     "preflight_review", "review_change", "review_status",
     "compact_context", "set_tool_timeout", "request_restart", "prepare_self_change",
-    "inspect_harness", "maintain_harness", "free_storage", "propose_payload_release", "inspect_subagent",
+    "inspect_harness", "maintain_harness", "free_storage", "propose_payload_release", "inspect_route",
     "promote_to_stable", "schedule_subagent", "schedule_followup", "manage_schedules",
     "configure_presence",
     "integrate_subagent_patch", "compare_subagent_patches",
@@ -148,7 +148,7 @@ EXPECTED_TOOLS = [
     "list_skills", "skill_review", "skill_exec", "toggle_skill", "skill_owner_action",
     "skill_preflight", "submit_skill_to_hub",
     "skill_sources", "skill_search", "skill_install", "skill_update",
-    "list_available_tools", "enable_tools", "call_mcp_tool",
+    "list_available_tools", "enable_tools", "call_tool",
     "analyze_screenshot", "vlm_query", "view_image",
     "extract_pdf_text", "youtube_transcript", "extract_video_frames", "read_archive",
 ]

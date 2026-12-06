@@ -23,6 +23,7 @@ export const NEW_APP_URL = 'https://ouroboros-agent.ai/install/';
 const ACTIVE = new Set(['permission', 'admission', 'preparing', 'connecting', 'live', 'reconnecting', 'closing']);
 const SERVER_STATES = new Set(['preparing', 'connecting', 'live', 'reconnecting', 'closing', 'closed']);
 const TURNS = new Set(['awaiting', 'answering', 'idle']);
+const VIDEO_STATUSES = new Set(['reduced', 'paused']);  // what a slow upload leaves of the shared picture
 const rooms = new Set();  // every mounted room call, for the shell mark and "Go to the call"
 const MIC_FELL_BACK = 'The chosen microphone is not connected; the call hears the system microphone.';
 const SPEAKER_FELL_BACK = 'The chosen speaker is not connected; the call plays through the system speaker.';
@@ -96,7 +97,7 @@ export class CallSession {
     clear() {
         this.finishesDuringAdmission = null;
         Object.assign(this, { callId: '', code: '', detail: '', action: '', words: '', phase: '',
-            activity: { working: false, label: '' }, turn: 'idle', liveSince: 0, supportsVision: false });
+            activity: { working: false, label: '' }, turn: 'idle', video: null, liveSince: 0, supportsVision: false });
     }
 
     get active() { return ACTIVE.has(this.state); }
@@ -105,7 +106,7 @@ export class CallSession {
         const { state, code, detail, action, words, phase, muted, callId, liveSince } = this;
         return { state, code, detail, action, words, phase, muted, callId, liveSince, turn: this.turn,
             sharing: this.vision.kind, visionError: this.vision.error,
-            activity: { ...this.activity }, active: this.active };
+            video: this.video ? { ...this.video } : null, activity: { ...this.activity }, active: this.active };
     }
 
     setState(state, facts = {}) {
@@ -336,6 +337,14 @@ export class CallSession {
             if (!TURNS.has(msg.turn)) throw new Error('Invalid call turn.');
             this.turn = msg.turn;
             this.changed(this.view());
+        } else if (msg.type === 'video') {
+            // A slow upload reduced or paused what the engine sees of the shared picture; ok is the whole picture
+            // again. A status this page does not know belongs to a newer server and changes nothing.
+            if (msg.status === 'ok') this.video = null;
+            else if (VIDEO_STATUSES.has(msg.status)) {
+                this.video = { status: msg.status, kind: ['screen', 'camera'].includes(msg.kind) ? msg.kind : '' };
+            } else return;
+            this.changed(this.view());
         } else if (msg.type === 'flush') {
             if (!Number.isInteger(msg.epoch) || msg.epoch < 0 || msg.epoch > 65535) throw new Error('Invalid playback epoch.');
             this.flush(msg.epoch);
@@ -429,6 +438,7 @@ export class CallSession {
         lease?.release('cancelled');
         this.activity = { working: false, label: '' };
         this.turn = 'idle';
+        this.video = null;
         this.setState(state, facts);
         if (wasActive) this.settled(this.view());
     }

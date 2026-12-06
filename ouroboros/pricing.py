@@ -15,6 +15,7 @@ from typing import Any, Dict, List, Mapping, NamedTuple, Optional, Tuple
 
 import logging
 
+from ouroboros.model_slots import local_lane_label
 from ouroboros.provider_models import connection_id, normalize_model_identity, parse_model_route, provider_for_model
 from ouroboros.utils import utc_now_iso
 from ouroboros.config import runtime_setting
@@ -44,12 +45,14 @@ class PartialEndpointCatalog(NamedTuple):
     """Individually bound endpoint rows, never a price bound for the pool."""
 
     rows: PriceRows
+    duplicates: Tuple[Dict[str, Any], ...] = ()
 
 
 # Prices are intentionally never seeded from hand-maintained model rows. Each
 # provider cache contains only data returned by that exact route's catalog.
 _cached_pricing: Dict[str | tuple[str, str], PriceRows | PartialEndpointCatalog] = {}
 _pricing_fetched_at: Dict[str | tuple[str, str], float] = {}
+_pricing_observed_at: Dict[str | tuple[str, str], str] = {}
 _pricing_retry_after: Dict[str | tuple[str, str], float] = {}
 _pricing_fetch_in_progress: set[str | tuple[str, str]] = set()
 _pricing_lock = threading.Lock()
@@ -102,16 +105,36 @@ def get_pricing(
     return {} if isinstance(rows, PartialEndpointCatalog) else dict(rows)
 
 
-def _read_endpoint_catalog(model: str, allow_live_fetch: bool = True) -> PriceRows | PartialEndpointCatalog:
+def _read_endpoint_catalog(model: str, allow_live_fetch: bool = True, *,
+                           force_refresh: bool = False) -> PriceRows | PartialEndpointCatalog:
     from ouroboros.llm_pricing import openrouter_endpoint_slug
 
     slug = openrouter_endpoint_slug(model)
     # The public slug is the cache key, not the route that authorized the read.
-    return _read_catalog(("openrouter", slug), model, allow_live_fetch) if slug else {}
+    return _read_catalog(("openrouter", slug), model, allow_live_fetch, force_refresh=force_refresh) if slug else {}
+
+
+def read_openrouter_endpoint_catalog(
+    model: str, *, allow_live_fetch: bool = False, force_refresh: bool = False,
+) -> Tuple[PriceRows | PartialEndpointCatalog, str]:
+    """Read one public OpenRouter model's endpoint catalog and its observation ISO timestamp.
+
+    Non-OpenRouter or non-public routes return ``({}, "")`` with zero network requests,
+    even when ``force_refresh=True``.
+    """
+    from ouroboros.llm_pricing import openrouter_endpoint_slug
+
+    slug = openrouter_endpoint_slug(model)
+    if not slug:
+        return {}, ""
+    rows = _read_catalog(("openrouter", slug), model, allow_live_fetch or force_refresh, force_refresh=force_refresh)
+    with _pricing_lock:
+        observed_at = _pricing_observed_at.get(("openrouter", slug), "")
+    return rows, observed_at
 
 
 def _read_catalog(key: str | tuple[str, str], route_model: str,
-                  allow_live_fetch: bool) -> PriceRows | PartialEndpointCatalog:
+                  allow_live_fetch: bool, *, force_refresh: bool = False) -> PriceRows | PartialEndpointCatalog:
     """One catalog through the shared cache: ``key`` is a provider (its all-model catalog) or
     ``(provider, slug)`` (one model's endpoints, never answered stale)."""
     provider = key[0] if isinstance(key, tuple) else key
@@ -121,17 +144,22 @@ def _read_catalog(key: str | tuple[str, str], route_model: str,
         fresh = retry_later if isinstance(cached, PartialEndpointCatalog) else bool(_pricing_fetched_at.get(key)) and (
             time.time() - _pricing_fetched_at[key]
         ) < _pricing_ttl_sec()
-        if not allow_live_fetch or fresh or retry_later or key in _pricing_fetch_in_progress:
+        if not force_refresh and (not allow_live_fetch or fresh or retry_later or key in _pricing_fetch_in_progress):
             return {} if route_model and not fresh else cached
+        if key in _pricing_fetch_in_progress:
+            return cached if fresh else {}
         _pricing_fetch_in_progress.add(key)
     try:
         rows = _fetch_live_rows(provider, route_model) if route_model else _fetch_live_rows(provider)
     except Exception as exc:
         log.warning("Failed to fetch %s pricing catalog: %s", provider, exc)
         rows = {}
+    observed_iso = utc_now_iso()
     with _pricing_lock:
         _pricing_fetch_in_progress.discard(key)
         _cached_pricing[key] = rows
+        if rows:
+            _pricing_observed_at[key] = observed_iso
         if rows and not isinstance(rows, PartialEndpointCatalog):
             _pricing_fetched_at[key] = time.time()
             _pricing_retry_after.pop(key, None)
@@ -242,18 +270,18 @@ def _ordinary_bound(rows: Mapping[str, tuple], prompt_tokens: int, completion_to
 
 
 def _routing_pinned(route: str, *, flex: bool = False) -> bool:
-    """Whether OpenRouter provider routing for ``route`` as settings read NOW (``OUROBOROS_OR_PROVIDER`` merged with
-    its connection's own, ``llm_routing._resolve_or_provider``) may admit endpoints a tier pool leaves out
-    (``llm_routing.routing_admits_any_endpoint``). Only a figure with no candidate reads it: a candidate's own routing
-    (``AttemptRequest.provider_routing_pinned``) is what its send carries."""
+    """Whether OpenRouter provider routing for ``route`` (Settings floor composed with any active
+    standing/work serving preference) may admit endpoints a tier pool leaves out
+    (``llm_routing.routing_admits_any_endpoint``). Only a figure with no candidate reads it: a
+    candidate's own routing (``AttemptRequest.provider_routing_pinned``) is what its send carries."""
     from ouroboros.llm_attempt import ConnectionUnavailable
-    from ouroboros.llm_routing import _resolve_or_provider, resolve_target, routing_admits_any_endpoint
+    from ouroboros.llm_routing import openrouter_chat_routing, resolve_target, routing_admits_any_endpoint
 
     try:
         target = resolve_target(route)
     except ConnectionUnavailable:
         return True  # the connection's routing cannot be read: only the whole list bounds its calls
-    return routing_admits_any_endpoint(_resolve_or_provider(target.get("provider_routing")), flex=flex)
+    return routing_admits_any_endpoint(openrouter_chat_routing(target, []), flex=flex)
 
 
 def wrapup_screen_bound(model: str, native_tier: str, output_limit: int, *,
@@ -646,7 +674,7 @@ def normalize_usage_cost(usage: Dict[str, Any], *, model: str, use_local: bool,
     estimated = bool(usage.get("cost_estimated"))
     if use_local:
         cost, estimated = 0.0, False
-        display_model = f"{model} (local)"
+        display_model = local_lane_label(model, True)
         usage.update(cost_invalid=False, cost_final=True)
     elif cost is None and (raw_cost is not None or usage.get("cost_invalid")):
         log.warning("Provider reported an invalid cost (type=%s) for %s; keeping unknown, skipping estimation",
@@ -784,8 +812,8 @@ _SPEND_ROLES = (("main", "Main"), ("light", "Light"), ("safety", "Safety Supervi
 
 def _role_routes(settings: Mapping[str, Any], role: str) -> List[Tuple[str, bool]]:
     """The ``(model, local)`` routes a role's calls may take by this document, as the runtime resolves them: the
-    one rule of a role's slot asked over the document (``route_choice.following_route``; a model labelled
-    `` (local)`` parses as the local lane). The fallback chain runs its entries on its own box."""
+    one rule of a role's slot asked over the document (``route_choice.following_route``). The fallback chain runs
+    its entries on its own box."""
     from ouroboros.route_choice import box_checked, following_route
 
     read = settings.get
@@ -829,11 +857,11 @@ def spend_coverage(settings: Mapping[str, Any], subagents: Any = None) -> Tuple[
         except Exception:
             return False
 
-    def source(model: str, local: bool) -> str:
+    def source(model: str, local: Optional[bool]) -> str:
         if not model:
             return "catalog"
-        route = parse_model_route(model)
-        said = price_source("local" if local else route.kind, settings, "" if local else route.model)
+        route = parse_model_route(model, use_local=local)
+        said = price_source(route.kind, settings, route.model)
         return "unknown" if said == "catalog" and private_base(model) else said
 
     def condition(sources: List[str]) -> str:
@@ -869,7 +897,7 @@ def spend_coverage(settings: Mapping[str, Any], subagents: Any = None) -> Tuple[
     routes = [row.get("route") for row in _subagent_rows(subagents if subagents is not None
                                                         else settings.get("OUROBOROS_SUBAGENTS"))
               if row.get("enabled", True) is not False and isinstance(row.get("route"), Mapping)]
-    said = condition([source(str(route.get("target_id") or ""), False) for route in routes
+    said = condition([source(str(route.get("target_id") or ""), None) for route in routes  # a row's label is its lane
                       if route.get("kind") == "api_model"])
     if said:
         groups.append(("Agents", said))

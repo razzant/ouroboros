@@ -120,7 +120,7 @@ class CitedModelWords(TypedDict):
 class WorkPrimaryRoute(ChatModelRoute):
     basis: str  # main | a role it follows | room | owner | owner_words | owner_press | mind | fallback | place | circle.
     cited: NotRequired[CitedModelWords]
-    copied: NotRequired[Literal[True]]  # ``room`` only: the Main chat's model as the room copied it, never chosen there
+    copied: NotRequired[Literal[True]]  # ``room`` only: the model the room started with, never chosen there by its owner
 
 
 class WorkPendingRoute(ChatModelRoute):
@@ -222,8 +222,9 @@ class ChatModelChoice(TypedDict):
 
 
 class MainChatChoice(TypedDict):
-    """The Main chat's own model and tier for new work there (``/api/state`` ``main_chat``); a new room copies them
-    once. ``main_route`` and ``processing_tiers.main`` stay Main the role's."""
+    """The Main chat's own model and tier for new work there (``/api/state`` ``main_chat``). A new room starts once on
+    the model new work here runs on then (this choice, or Main's route while it follows Main) unless its start set
+    one, and on this tier unless it is Ultrafast. ``main_route`` and ``processing_tiers.main`` stay Main the role's."""
 
     model_choice: ChatModelChoice
     processing_choice: ProcessingTier
@@ -249,9 +250,10 @@ class MainBindingConditions(TypedDict):
 
 class OwnerChatModelRequest(ChatModelChoice):
     """``POST /api/owner/chat-model``: the model new work starts on in the named Project, or with ``scope`` in the
-    Main chat (which a new room copies). It never writes Main the role: a body naming neither is an older page's
-    write of that role and is refused (400, reload). A server model can return 409 with the exact recipient to show;
-    repeat the same choice with ``recipient_confirmation`` to confirm only the named chat or room."""
+    Main chat (a new room starts on it unless its start set one). It never writes Main the role: a body naming
+    neither is an older page's write of that role and is refused (400, reload). A server model can return 409 with
+    the exact recipient to show; repeat the same choice with ``recipient_confirmation`` to confirm only the named
+    chat or room."""
 
     project_id: NotRequired[str]
     scope: NotRequired[Literal["main_chat"]]  # the Main chat's own choice; never beside project_id

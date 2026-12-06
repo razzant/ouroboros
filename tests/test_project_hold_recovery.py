@@ -424,13 +424,14 @@ def test_unchanged_hold_does_not_rewrite_snapshot_but_changed_reason_does(host, 
     assert not writes and not sent
     host.pending[0]["_project_admission"] = None
     workers.assign_tasks()
-    assert not writes  # Unreadable placement authority still owns the refusal.
+    # A carrier memory alone proves damaged is named so while the registry stays torn: its reason changed.
+    assert len(writes) == 1
+    assert host.pending[0]["_project_admission_restore_hold"]["reason"] == "project_assignment_unproven"
+    assert "original" in host.pending[0]["_project_admission_restore_hold"]["detail"].lower()
     path.write_bytes(original)
     workers.assign_tasks()
-    assert len(writes) == 1
-    assert "original" in host.pending[0]["_project_admission_restore_hold"]["detail"].lower()
     workers.assign_tasks()
-    assert len(writes) == 1
+    assert len(writes) == 1  # the readable registry reads the same refusal: nothing to rewrite
 
 
 def test_replaced_binding_cannot_authorize_old_snapshot(host, tmp_path, monkeypatch):  # noqa: F811

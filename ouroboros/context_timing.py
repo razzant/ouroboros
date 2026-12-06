@@ -157,6 +157,27 @@ def apart() -> Iterator[Dict[str, Any]]:
             holder["window"] = _WORK.get()
 
 
+CALIBRATION = "calibration."
+
+
+@contextlib.contextmanager
+def calibration() -> Iterator[None]:
+    """``apart`` on this window's own thread, for work that calibrates the pass beside it (a cold local start's count,
+    the count of a minimum view: each renders and seals a sample the pass renders again by design). Its totals, its own
+    repeats included, join the window under ``calibration.<verb>``, apart from the pass's verbs, a failed one's too:
+    the receipt keeps the work, and none of its keys reads as the pass done again (``context_health._host_work_line``)."""
+    holder: Dict[str, Any] = {}
+    try:
+        with apart() as holder:
+            yield
+    finally:
+        window, target = holder.get("window"), _WORK.get()
+        for verb, n in (window[0].items() if window is not None and target is not None else ()):
+            if not verb.endswith("_again"):  # a total already counts each of its repeats
+                name = verb if verb.startswith(CALIBRATION) else CALIBRATION + verb  # a nested one's is named once
+                target[0][name] = target[0].get(name, 0) + n
+
+
 @contextlib.contextmanager
 def another_pass() -> Iterator[None]:
     """Work the measured window repeats by design (the fit's second route question and walk) as a pass of its own: its

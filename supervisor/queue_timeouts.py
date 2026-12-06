@@ -22,7 +22,7 @@ from __future__ import annotations
 import logging
 import pathlib
 import time
-from typing import Any, Dict, NamedTuple
+from typing import Any, Dict, NamedTuple, Optional
 
 from ouroboros.config import BODY_MAINTENANCE_INTERVAL_SEC
 from supervisor.cognitive_operations import _active_operation_progressing
@@ -205,15 +205,18 @@ def _retain_unsubmitted_deadline(task: dict, before: dict) -> None:
         _queue_pending_deadline(task)
 
 
-def pending_deadline_expirable(task: Dict[str, Any], *, strict: bool = False) -> bool:
+def pending_deadline_expirable(task: Dict[str, Any], *, strict: bool = False, why: Optional[list] = None) -> bool:
     """Expire ordinary waits and positively authorized, unstarted continuations.
 
     The selected continuation must retain its authority; historical carriers
     neither veto it nor grant a fallback. A caller-owned non-put marker binds
-    only its own working claim. Pause and unknown facts keep custody; the
-    reaper reads source, claim and controls again before settlement. Close
-    offers no park this would expire (``expired_park_close._reaper_expires``);
-    ``strict`` lets that reader see an unanswered store instead of a refusal.
+    only its own working claim. Pause, unknown facts and a source whose archive
+    decision is still owed keep custody; the reaper reads source, claim and
+    controls again before settlement. Close offers no park this would expire
+    (``expired_park_close._reaper_expires``); ``strict`` lets that reader see an
+    unanswered store instead of a refusal.
+    ``why`` gets ``"possible_handoff"`` when this occurrence or its matching receipt records a possible handoff.
+    A foreign receipt does not decide this row's deadline; the usual independent checks still govern it.
     """
     from types import SimpleNamespace
     from ouroboros.owner_pause import member_fence
@@ -241,9 +244,9 @@ def pending_deadline_expirable(task: Dict[str, Any], *, strict: bool = False) ->
     if hold is not None and (member_stop.get("cause") not in {"app_stop", "awaiting_selection"}
                              or member_stop.get("door_replaceable") or member_stop.get("release") != "resume"):
         return False
-    if project and (not isinstance(project, dict)
-                    or project.get("reason") not in ("project_routing_fence_lookup_failed", "deadline")):
-        return False
+    if project and (not isinstance(project, dict) or project.get("reason") not in (
+            "project_routing_fence_lookup_failed", "project_assignment_unproven", "deadline")):
+        return False  # an unproven Project still expires; an unconfirmed dispatch keeps its custody
     q, task_id = _queue(), str(task.get("id") or "")
     root_id = str(task.get("root_task_id") or task_id)
     fence = q.BUDGET_ROOT_FENCES.get(root_id) or {}
@@ -290,15 +293,22 @@ def pending_deadline_expirable(task: Dict[str, Any], *, strict: bool = False) ->
                     source = load_budget_pause(SimpleNamespace(task_id=task_id, task_attempt=task.get("_attempt") or 1,
                         budget_drive_root=result_root, drive_root=result_root), task[selected])
                     return source["_pause_row"].get("source_ref") == task[selected].get("source_ref")
+                if selected == "_working_recovery" and task[selected].get("pending_rolling_sha256"):
+                    return False  # its archive duty still owes this source's decision: no payload read under Q, no launch
                 if selected == "_working_recovery":
                     return (bool(_working_source(task, result_root)) if unsubmitted is not None
                             else _working_resume_granted(task, result_root, existing=stored))
                 return assisted_resume_authorizes(task, stored)
+            from supervisor.schedule_occurrence import _occurrence_of, first_dispatch_unsent, own_receipt
+
+            occurrence = _occurrence_of(task) or {}
+            if occurrence.get("dispatch") == "possible" or own_receipt(task, stored).get("dispatch") == "possible":
+                if why is not None:
+                    why.append("possible_handoff")
+                return False  # a schedule's handoff may have happened: its custody ends it, never its deadline
             if (task.get("admitted_dispatch") == "none" and stored.get("status") == "scheduled"
                     and not stored.get("started_at") and stored.get("admitted_dispatch", "none") == "none"):
                 return True
-            from supervisor.schedule_occurrence import first_dispatch_unsent
-
             if task.get("admitted_dispatch") == "none" and first_dispatch_unsent(task):
                 return True  # an earlier launcher's Project mark; its receipt proves no handoff
             # With no carrier selected, Project release's exact planned grant (#1500) is the

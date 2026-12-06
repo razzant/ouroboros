@@ -17,12 +17,83 @@ from __future__ import annotations
 import logging
 import pathlib
 import threading
+import time
+from contextlib import contextmanager
 from typing import Any
 
 from ouroboros.utils import utc_now_iso
 
 log = logging.getLogger(__name__)
 _LOCK = threading.Lock()
+
+
+@contextmanager
+def observe_pause_save(fault: dict, stage: str):
+    """Name only the operation that actually raised, without changing its exception or retry path."""
+    try:
+        yield
+    except Exception:
+        fault["stage"] = stage
+        raise
+
+
+def pause_save_failure(exc: BaseException, location: dict) -> dict:
+    """The failed exact pause's sanitized diagnostic, not an inference about its original checkpoint."""
+    import sqlite3
+
+    from ouroboros.store import StoreError
+
+    fact = {"operation": "save_exact_pause", "error_type": type(exc).__name__, **location}
+    errno = getattr(exc, "errno", None)
+    if type(errno) is int:
+        fact["errno"] = errno
+    sqlite_error = exc.__cause__ if isinstance(exc, StoreError) else exc
+    code = getattr(sqlite_error, "sqlite_errorcode", None) if isinstance(sqlite_error, sqlite3.Error) else None
+    if type(code) is int:
+        fact["sqlite_errorcode"] = code
+    if getattr(exc, "rollback_confirmed", None) is True:
+        fact["rollback_confirmed"] = True
+    return fact
+
+
+def authority_interruption_notice(fact: dict, *, subject: str, code: str) -> dict:
+    """Render the recorded authority failure; diagnostic fields belong in Details."""
+    from ouroboros.host_notice import fields
+
+    refused = fact["kind"] == "refused"
+    phrase = ("No new paid call was admitted because this task's billing lineage is missing or not its own; this "
+              "is not a budget limit, neither waiting nor a budget change repairs it, and saved work stays retained."
+              if refused else
+              f"No new paid call was admitted because this task's {subject} could not be read and its exact pause "
+              "could not be saved; this is not a budget limit, saved work stays retained, and nothing unsaved is "
+              "promised back.")
+    raw = fact["detail"]
+    if not refused:
+        raw += f"; pause: {fact['exact_pause_unavailable'] or 'no actor context'}"
+    if failure := fact.get("pause_save_failure"):
+        raw += f"; exact pause: {failure['error_type']}"
+        for key, label in (("stage", "stage"), ("errno", "errno"), ("sqlite_errorcode", "SQLite code"),
+                           ("rollback_confirmed", "rollback confirmed")):
+            if key in failure:
+                raw += f"; {label}: {failure[key]}"
+    return {"text": phrase, "record": f"{phrase} ({raw})", **fields(code, details=raw)}
+
+
+def pause_hold_facts(reason: str, *, exc: BaseException | None = None, detail: dict | None = None) -> dict:
+    """One typed hold fact: WHY this task is still fenced and nonterminal."""
+    from ouroboros.store import StoreBusy
+    row = {"hold_reason": reason, "observed_at": time.time()}
+    if exc is not None:
+        row["error"] = f"{type(exc).__name__}: {str(exc)[:200]}"
+        row["retryable_contention"] = (isinstance(exc, StoreBusy) and exc.reason == "contention"
+                                       and getattr(exc, "rollback_confirmed", False) is True)
+    if detail is not None:
+        row["unsettled"] = {
+            "review_attempts": (detail.get("review_attempts") or {}).get("unsettled") or [],
+            "tool_futures": (detail.get("tool_futures") or {}).get("unsettled") or [],
+            "observation_error": str(detail.get("observation_error") or ""),
+        }
+    return row
 
 
 def notice_fields(current: dict, root: Any, task_id: str, episode_id: str, reason: str, *,
@@ -82,21 +153,28 @@ def gap_words(gaps: Any, lead: str = "The Pause did not wait for") -> str:
             f"that nothing ties to this task ({named}); whether {'it belongs' if one else 'they belong'} here is unknown.")
 
 
+_AUTHORITY_SUBJECTS = {
+    "dispatch_fence_unreadable": "which tasks are stopped for spending",
+    "dispatch_fence_invalid": "a valid list of tasks stopped for spending",
+    "read_failed": "its spending record", "malformed_binding": "which spending account to use",
+    "start_custody_unreadable": "whether its delegated work started",
+    "owner_pause_authority_unreadable": "whether you paused its work",
+    "owner_launch_authority_unavailable": "whether it may start the next step",
+}
+
+
 def authority_subject(cause: str) -> str:
     """What the paused task could not read, in the reader's terms."""
-    return {
-        "dispatch_fence_unreadable": "which tasks are stopped for spending",
-        "dispatch_fence_invalid": "a valid list of tasks stopped for spending",
-        "read_failed": "its spending record", "malformed_binding": "which spending account to use",
-        "start_custody_unreadable": "whether its delegated work started",
-        "owner_pause_authority_unreadable": "whether you paused its work",
-        "owner_launch_authority_unavailable": "whether it may start the next step",
-    }.get(str(cause or "").partition(":")[0], "")
+    return _AUTHORITY_SUBJECTS.get(str(cause or "").partition(":")[0], "")
 
 
 def authority_wait_text(cause: str) -> str:
     subject = authority_subject(cause)
     return f"The task will continue automatically when it can read {subject}." if subject else ""
+
+
+# Every sentence ``authority_wait_text`` can say: a technical pause in other words may quote someone.
+AUTHORITY_WAIT_TEXTS = frozenset(map(authority_wait_text, _AUTHORITY_SUBJECTS))
 
 
 # A Resume refused on money (``supervisor.budget_resume``). The answer's ``message`` is what every door shows
@@ -110,6 +188,7 @@ RESUME_REFUSAL_WORDS = {
     "consciousness_allowance_unknown": "what is left of the consciousness limit cannot be read now.",
     "consciousness_disabled": "consciousness is off.",
     "budget_still_exhausted": "the total budget has nothing left; raise it, then press Resume.",
+    "root_accounting_unavailable": "this work's cost accounting could not be read. Try Resume again later, or end the work.",
     "root_hard_cap_exhausted": "this work's per-task cost cap is used up; raise this work's cap conversationally (set_task_cost_cap), then press Resume.",
     "independent_cap_exhausted": "this work's independent cost limit is used up; set_task_cost_cap does not raise it. Resolve that limit at its source, or end this work.",
     "work_cap_export_unverified": "this work's cap is used up, and a retained cap decision is unverified. Verify that record before trying Resume again.",

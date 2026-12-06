@@ -85,6 +85,7 @@ class ResponseLimitPreview(TypedDict):
     window: Dict[str, Any]  # context_view_facts.window_projection
     window_route: Dict[str, Any]  # the window acknowledgement's independent fingerprint
     window_ack: bool  # Whether a confirmation can be cleared.
+    route_notes: List[Dict[str, Any]]  # what its server showed of its chat template (local_role_order.route_notes)
 
 
 class ResponseLimitAckResponse(TypedDict):

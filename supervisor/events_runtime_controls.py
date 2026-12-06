@@ -120,7 +120,7 @@ def _handle_promote_to_stable(evt: Dict[str, Any], ctx: Any) -> None:
         new_sha = str(result["sha"])
         pushed = " and pushed to origin" if result.get("remote_pushed") else (
             ", but only here: its push to origin failed" if result.get("remote_error") else "")
-        push_error = f"; push: {result['remote_error']}" if result.get("remote_error") else ""
+        push_error = "".join(f"; push: {result[key]}" for key in ("remote_error", "remote_skipped") if result.get(key))
         ctx.send_with_budget(  # the branches and the commit are its details (DESIGN principle 7)
             int(st["owner_chat_id"]), f"Development is promoted to Stable{pushed}.",
             progress_meta=fields("promoted", details=f"{ctx.BRANCH_DEV} → {ctx.BRANCH_STABLE} at {new_sha[:12]}{push_error}"),

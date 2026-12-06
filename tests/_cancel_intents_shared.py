@@ -119,6 +119,27 @@ class DeliveryBus(_DeliveryMembership, __import__("queue").Queue):
         super().put(item, block, timeout)
         self._count(item)
 
+
+def local_answer_host(root, monkeypatch):
+    """Use the native sender and chat store with an isolated local bridge and an in-memory FIFO."""
+    from collections import deque
+
+    from ouroboros.utils import append_jsonl
+    from supervisor import events_chat_delivery as sender, message_bus as bus
+
+    queue, bridge, sent = DeliveryBus(), bus.LocalChatBridge({}), []
+    bridge._broadcast_fn = sent.append
+    monkeypatch.setattr("supervisor.workers.get_event_q", lambda *, create=True: queue)
+    monkeypatch.setattr(bus, "DATA_DIR", root)
+    monkeypatch.setattr(bus, "get_bridge", lambda: bridge)
+    monkeypatch.setattr(bus, "load_state", lambda: {"session_id": "qualification", "owner_id": 7})
+    monkeypatch.setattr(bus, "publish_event", lambda *_a, **_k: None)
+    monkeypatch.setattr(sender, "_DELIVERED_MESSAGE_IDS", deque(maxlen=256))
+    monkeypatch.setattr(sender, "_DEFERRED_DELIVERIES", set())
+    return types.SimpleNamespace(DRIVE_ROOT=root, RUNNING={}, EVENT_Q=queue,
+                                 append_jsonl=append_jsonl, send_with_budget=bus.send_with_budget), sent
+
+
 class _LiveProc:
     """A REAL OS process behind the worker-proc surface custody expects.
 

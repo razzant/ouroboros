@@ -14,7 +14,7 @@ in a returned request counts as seen."""
 
 from __future__ import annotations
 
-from ouroboros.loop_completion_schema import completion_schema as completion_schema
+from ouroboros.loop_completion_schema import completion_schema as completion_schema, selected_completion_text as selected_completion_text
 
 import hashlib
 import json
@@ -126,6 +126,7 @@ def _compute_subagent_handoff(tools: Any, drive_root: Any, task_id: str, content
     if drive_root is None or not task_id:
         return ""
     try:
+        from ouroboros.child_result_handoff import claim_changed_reminder, shown_child_readers
         from ouroboros.task_status import format_subagent_absorption_message
 
         metadata = getattr(tools._ctx, "task_metadata", {}) if isinstance(getattr(tools._ctx, "task_metadata", {}), dict) else {}
@@ -147,21 +148,11 @@ def _compute_subagent_handoff(tools: Any, drive_root: Any, task_id: str, content
             child for child in children
             if _loop()._child_disposition_state(child) not in HANDLED_CHILD_DISPOSITIONS
         ]
-        from ouroboros.tools.join_ledger import _child_result_sha256
-
-        pairs = frozenset(
-            f"{child.get('task_id') or child.get('id')}:{_child_result_sha256(child)}"
-            for child in children
-        )
-        shown = frozenset(getattr(tools._ctx, "_subagent_handoff_shown", None) or ())  # a list across a continuation
-        # P5: shown again ONLY on a structured change — a child result (id:sha) this parent was not handed
-        # yet; a decision recorded for some children drops them from the set and re-attaches nothing. Never
-        # by parsing final PROSE; finalizing with unhandled children appends a loud orphan note (P1).
-        if pairs - shown:
-            tools._ctx._subagent_handoff_shown = sorted(shown | pairs)
+        if claim_changed_reminder(tools._ctx, children):
             _absorb_budget = 160_000 if str(get_context_mode()).lower() == "max" else 60_000
             return format_subagent_absorption_message(
                 children, parent_task_id=task_id, budget_chars=_absorb_budget,
+                shown_whole=shown_child_readers(tools._ctx),
             )
     except Exception:
         log.debug("Failed to build subagent handoff reminder", exc_info=True)
@@ -227,20 +218,16 @@ def apply_delivery_subject_decision(
     from ouroboros.loop_messages import acknowledge_acceptance_observation
     from ouroboros.tools.review_result import supersede_result_runs
 
-    if not isinstance(subject, dict) or getattr(subject, "duplicate_keys", set()) or set(subject) - {
-        "owner_source_sha256", "effective_criteria", "material_tool_indices",
-    }:
-        return False, "acceptance_subject requires an exact owner source and optional criteria/tool indices"
-    criteria = subject.get("effective_criteria", _effective_delivery_criteria(tools._ctx))
-    if "effective_criteria" in subject and (not isinstance(criteria, str) or not criteria.strip()):
-        return False, "effective_criteria must state the complete current requirements"
-    indices = subject.get("material_tool_indices", getattr(tools._ctx, "_delivery_material_tool_indices", ()))
+    from ouroboros.loop_completion_schema import acceptance_subject_error
+
     observed = getattr(tools._ctx, "_acceptance_observation", {})
     count = min(len(llm_trace.get("tool_calls") or []), int(observed.get("tool_count") or 0))
-    if not isinstance(indices, (list, tuple)) or any(type(i) is not int or not 0 <= i < count for i in indices):
-        return False, "material_tool_indices must address tool results available to this Main turn"
-    if not isinstance(source := subject.get("owner_source_sha256"), str):
-        return False, "acceptance_subject.owner_source_sha256 must be the observed selector's sha256 string"
+    defaults = getattr(tools._ctx, "_delivery_material_tool_indices", ())
+    if error := acceptance_subject_error(subject, count, defaults):
+        return False, error
+    criteria = subject.get("effective_criteria", _effective_delivery_criteria(tools._ctx))
+    indices = subject.get("material_tool_indices", defaults)
+    source = subject["owner_source_sha256"]
     ack = acknowledge_acceptance_observation(tools._ctx, source)
     if not ack:
         # The typed cause and its facts; what Main does next is Main's decision.
@@ -648,24 +635,8 @@ def completion_observation(ctx: Any, trace: dict) -> dict:
     return {"subject": copy.deepcopy(getattr(ctx, "_acceptance_observation", {})),
             "model": (getattr(ctx, "_completion_observation", None) or {}).get("model"),  # until another reply answers
             "tool_count": len(trace.get("tool_calls") or []),
-            "owner_source_sha256": owner_source_sha256(ctx)}
-
-
-def selected_completion_text(request: dict, candidate: Any, messages: list,
-                             held_sha256: str = "") -> tuple[str | None, str]:
-    """Only complete explicit bytes and the two currently offered identities resolve."""
-    if "answer" in request:
-        text = request["answer"]
-        return (text, "") if isinstance(text, str) and (text.strip() or request.get("allow_empty")) else (None, "answer_unavailable")
-    selector = request.get("answer_sha256")
-    if candidate is not None and selector == candidate.content_sha256:
-        return candidate.full_text, ""
-    if selector and selector == held_sha256:
-        for row in reversed(messages):
-            text = row.get("content")
-            if row.get("role") == "assistant" and isinstance(text, str) and hashlib.sha256(text.encode("utf-8")).hexdigest() == selector:
-                return text, ""
-    return None, "selection_unavailable: select the current retained/whole held answer or supply complete bytes"
+            "owner_source_sha256": owner_source_sha256(ctx),
+            "owner_row_count": len(getattr(ctx, "_owner_directives", None) or ())}
 
 
 def forced_completion_selection(parsed: Any, malformed: bool, candidate: Any, *, tool_ctx: Any = None,
@@ -684,7 +655,13 @@ def forced_completion_selection(parsed: Any, malformed: bool, candidate: Any, *,
     request, error = completion_request(tool_ctx, {key: value for key, value in parsed.items() if key not in envelope_keys})
     if error:
         return None, None, "invalid_completion_request: " + error
-    text, error = selected_completion_text(request, candidate, messages or [], held_sha256)
+    from ouroboros.loop_completion_schema import completion_offer_selection
+    if (offer := completion_offer_selection(tool_ctx, request)) is not None:
+        text, error = offer
+        if not error:
+            request["_requires_offered_source"] = True
+    else:
+        text, error = selected_completion_text(request, candidate, messages or [], held_sha256)
     if not error and tool_ctx is not None and (request.get("wake_silent") or (  # R3: silence, or a focus's record
             records_only_now(tool_ctx) and _focus_turn(getattr(tool_ctx, "task_metadata", None)))) and owner_reply_owed(tool_ctx):
         error = OWNER_REPLY_OWED_REFUSAL
@@ -757,8 +734,10 @@ def consume_completion_request(tools: ToolRegistry, ctx: Any, trace: dict, conte
     observation = request.get("observation") or {}
     candidate = getattr(tool_ctx, "_delivery_candidate", None)
     calls = (trace.get("tool_calls") or [])[int(observation.get("tool_count") or 0):]
-    text, error = selected_completion_text(request, candidate, ctx.messages, getattr(tool_ctx, "_completion_held_sha256", ""))
-    from ouroboros.loop_completion_schema import legacy_selection_error
+    from ouroboros.loop_completion_schema import completion_offer_selection, legacy_selection_error, offer_refused_answer
+    offered = completion_offer_selection(tool_ctx, request)
+    text, error = offered if offered is not None else selected_completion_text(
+        request, candidate, ctx.messages, getattr(tool_ctx, "_completion_held_sha256", ""))
     error = legacy_selection_error(tool_ctx, request, text, calls) or error
     from ouroboros.place_reply import _focus_turn, records_only_now, riding_sends
     if ((request.get("wake_silent") or (records_only_now(tool_ctx) and _focus_turn(getattr(tool_ctx, "task_metadata", None))))
@@ -775,7 +754,10 @@ def consume_completion_request(tools: ToolRegistry, ctx: Any, trace: dict, conte
         # A legacy failed sibling may have contradicted the request or failed argument validation.
         error = ("completion_conflict_unknown: whether a failed completion request of this batch contradicted "
                  "this one is UNKNOWN (not recorded); select again after reading the completed batch")
-    if observation.get("owner_source_sha256") != owner_source_sha256(tool_ctx):
+    owner_changed = observation.get("owner_source_sha256") != owner_source_sha256(tool_ctx)
+    offer_for_owner_change = bool(owner_changed and observation.get("owner_source_sha256")
+                                  and error in {"", OWNER_REPLY_OWED_REFUSAL})
+    if owner_changed:
         error = "owner_input_changed: consider the new owner input before selecting completion"
     unseen = completion_observation_calls(calls)
     riding = riding_sends(tool_ctx, calls)  # a queued send into the turn's own conversation rides with its finish
@@ -797,7 +779,10 @@ def consume_completion_request(tools: ToolRegistry, ctx: Any, trace: dict, conte
     tool_ctx._completion_request, tool_ctx._completion_conflict = None, False
     if error:
         trace.setdefault("completion_refusals", []).append({"reason": error, "request": request})
-        ctx.messages.append({"role": "user", "content": "[SYSTEM NOTICE] Completion held: " + error})
+        offer = offer_refused_answer(tool_ctx, request, text, error, conflict,
+                                     source_moved=offer_for_owner_change and not unseen,
+                                     subject_refused=applied is False and not unseen)
+        ctx.messages.append({"role": "user", "content": "[SYSTEM NOTICE] Completion held: " + error + offer})
         if candidate is not None:
             _loop()._arm_delivery_control(tools, ctx, trace)
         _void_presence_completion(tool_ctx, ctx.messages)
@@ -806,7 +791,7 @@ def consume_completion_request(tools: ToolRegistry, ctx: Any, trace: dict, conte
                                 "acceptance_subject" if applied is False else error.split(":", 1)[0])
         return False
     trace.pop("task_completion", None)
-    tool_ctx._completion_selected = request
+    tool_ctx._completion_selected, tool_ctx._completion_offered = request, None  # an accepted selection ends an offer
     if isinstance(getattr(tool_ctx, "_presence_completion", None), dict):
         tool_ctx._presence_completion["message"] = text
         tool_ctx._presence_forced_declaration = {"status": "missing", "reason": "completion has not passed the common finalization gates"}
@@ -1005,7 +990,8 @@ def _resolve_forced_delivery_control_body(
             tool_ctx._forced_completion = {"request": request, "error": error}
         if error:
             return candidate.full_text if candidate else "", candidate is not None, True, True, False
-        retained = candidate is not None and request.get("answer_sha256") == candidate.content_sha256
+        retained = (candidate is not None and not request.get("_requires_offered_source")
+                    and request.get("answer_sha256") == candidate.content_sha256)
         return text, retained, False, True, not retained
     control_kind, replacement, _error = _classify_parsed_delivery_control(
         parsed, duplicate_protocol_key, embedded_protocol, envelope_keys=envelope_keys,
@@ -1290,10 +1276,12 @@ def _no_tool_final_answer(
             handoff_msg = _loop()._compute_subagent_handoff(tools, limit_ctx.drive_root, limit_ctx.task_id, content)
             if handoff_msg:  # the pre-delivery notice rides the same door: one door, one return
                 notice = _loop()._claim_pre_delivery_notice(tools, limit_ctx.drive_root, limit_ctx.task_id, llm_trace)
-                handoff_msg = f"{handoff_msg}\n\n{notice}" if notice else handoff_msg
                 if ready and content and content.strip():
                     messages.append({"role": "assistant", "content": content})
-                _loop()._append_or_merge_user_message(messages, f"[SYSTEM REMINDER]\n{handoff_msg}")
+                from ouroboros.child_result_handoff import CHILD_HANDOFF_KIND, stage_whole_children
+                _loop()._append_or_merge_user_message(messages, f"[SYSTEM REMINDER]\n{handoff_msg}"
+                                                      + (f"\n\n{notice}" if notice else ""), slot=tools._ctx, kind=CHILD_HANDOFF_KIND)
+                stage_whole_children(tools._ctx, getattr(handoff_msg, "complete_children", ()), messages[-1:])
                 note = "Subagent handoff status refreshed before final response." + (
                     " Pre-delivery facts shown with it." if notice else "")
                 emit_progress(note)

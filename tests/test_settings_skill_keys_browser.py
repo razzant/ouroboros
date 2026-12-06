@@ -70,9 +70,10 @@ def test_skill_keys_save_locally_without_echo_or_changing_running_work(direct_se
                 page.goto(url, wait_until="domcontentloaded")
                 page.wait_for_function("() => window.__testSockets?.some(s => s.readyState === 1)")
                 listing_page = open_settings(page, "accounts")
-                text = commit_row(page, "GITHUB_REPO", "owner/skill-key-proof")
+                listing_page.locator('[data-setting-row="GITHUB_TOKEN"] [data-secret-open]').click()
+                text = commit_row(page, "GITHUB_TOKEN", "synthetic-skill-key-proof")
                 assert text.startswith("Saved")
-                assert saves[-1] == {"GITHUB_REPO": "owner/skill-key-proof"}
+                assert saves[-1] == {"GITHUB_TOKEN": "synthetic-skill-key-proof"}
 
                 key_page = open_settings(page, "accounts/key/openrouter")
                 key_page.locator("#s-openrouter").fill(SYNTHETIC_OPENROUTER)

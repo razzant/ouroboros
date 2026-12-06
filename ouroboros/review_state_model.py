@@ -51,6 +51,19 @@ def _written_before(row: Dict[str, Any], landed: Any) -> bool:
     return written is not None and written < landed
 
 
+_DROPPED_MARKER_REASON = ("Edits made while the preflight look could not be read invalidated it; "
+                          "which of them came first after the look is not recorded.")
+
+
+def _held_beside(held: Optional[Dict[str, Any]], row: Dict[str, str]) -> Dict[str, Any]:
+    """A displaced marker joins those its checkout holds: the first two stay named (the
+    second as ``then``), a later one keeps only its time (``then.dropped_through``)."""
+    if not held:
+        return row
+    then = held.get("then")
+    return {**held, "then": {**then, "dropped_through": row["ts"]} if then else row}
+
+
 @dataclass
 class AdvisoryReviewState:
     """Top-level durable review state."""
@@ -66,8 +79,10 @@ class AdvisoryReviewState:
     # The task whose mutation or review wrote the marker; "" = not recorded.
     last_stale_task_id: str = ""
     # last_stale_* is the newest marker; the markers of other scopes it displaced stay
-    # here, by checkout key ("" = unscoped): {"ts", "reason", "task_id"} (#2573).
-    earlier_stale_markers: Dict[str, Dict[str, str]] = field(default_factory=dict)
+    # here, by checkout key ("" = unscoped): {"ts", "reason", "task_id"} (#2573), and so
+    # do its own scope's earlier ones while that checkout's look could not be read
+    # (``_held_beside``: a second as ``then``, later ones only as its ``dropped_through``).
+    earlier_stale_markers: Dict[str, Dict[str, Any]] = field(default_factory=dict)
     # What the retired obligation layer stored (``open_obligations``, ``commit_readiness_debts`` with the advisory
     # lane's debts among them, and their ``next_*_seq`` counters), under their original keys and exactly as stored:
     # history only, never open work; written back unchanged, so an earlier body reading the file after a rollback
@@ -157,18 +172,26 @@ class AdvisoryReviewState:
                 "task_id": self.last_stale_task_id, "repo_key": self.last_stale_repo_key}
 
     def _stale_markers(self) -> List[Dict[str, str]]:
-        """Every marker held, with its checkout key: the newest, then those it displaced
-        (a ``__new__``-built state has no factory default)."""
-        earlier = getattr(self, "earlier_stale_markers", None) or {}
-        rows = (self._newest_stale_marker(), *({**row, "repo_key": key} for key, row in earlier.items()))
+        """Every marker held, with its checkout key: the newest, then those it displaced,
+        a checkout's second in ``then`` (a ``__new__``-built state has no factory default)."""
+        rows = [self._newest_stale_marker()]
+        for key, held in (getattr(self, "earlier_stale_markers", None) or {}).items():
+            first = {name: value for name, value in held.items() if name != "then"}
+            rows += [{**row, "repo_key": key} for row in (first, held.get("then")) if row]
         return [row for row in rows if row.get("ts")]
 
     def stale_marker(self, repo_key: str = "", look_ts: str = "") -> Dict[str, str]:
         """The marker that invalidated ``repo_key``'s look recorded at ``look_ts`` (any
         look when empty): the first written at or after it, scoped to that checkout or
-        unscoped (an unscoped marker applies to every checkout); ``{}`` when none was."""
-        rows = [row for row in self._stale_markers() if row["repo_key"] in ("", repo_key) and row["ts"] >= look_ts]
-        return min(rows, key=lambda row: row["ts"], default={})
+        unscoped (an unscoped marker applies to every checkout); ``{}`` when none was.
+        A look a dropped marker (``dropped_through``) may have been first after is stale
+        with no editor named, never a later edit's name or reason."""
+        rows = [row for row in self._stale_markers() if row["repo_key"] in ("", repo_key)]
+        gap = next((row for row in rows if row["ts"] < look_ts <= row.get("dropped_through", "")), None)
+        if gap:
+            return {"ts": gap["dropped_through"], "reason": _DROPPED_MARKER_REASON, "task_id": "",
+                    "repo_key": gap["repo_key"]}
+        return min((row for row in rows if row["ts"] >= look_ts), key=lambda row: row["ts"], default={})
 
     def marker_postdates(self, look_ts: str, repo_key: str = "") -> bool:
         """Whether a stale marker already covers a look recorded at ``look_ts`` on ``repo_key``."""
@@ -176,19 +199,27 @@ class AdvisoryReviewState:
 
     def mark_look_stale(
         self, look_ts: str, *, reason_ts: str = "", reason: str = "", stale_repo_key: str = "", stale_task_id: str = "",
+        unread_look: bool = False,
     ) -> bool:
         """Write the stale marker for a preflight look — a ``surface=preflight``
         review-ledger record (D5-002). The FIRST mutation after the look writes the
         marker and later ones keep it, so the marker names the mutation that
         invalidated the look, never the latest editor. The newest marker of another
-        scope is displaced, not erased. Returns whether this call wrote it."""
+        scope is displaced, not erased. While the look cannot be read or kept no input
+        time (``unread_look``; ``look_ts`` is then the mutation's own time, or that look's
+        last write) the scope's own newest is displaced
+        too: once the look reads, it takes the first held that postdates it, so neither
+        an edit it already read nor this one is lost. A scope keeps the first two it
+        holds by name and a later one by time alone (``_held_beside``), so a look that
+        one was first after reads as a gap. Returns whether this call wrote it."""
         if not look_ts or self.marker_postdates(look_ts, stale_repo_key):
             return False
         earlier = dict(getattr(self, "earlier_stale_markers", None) or {})
-        if self.last_stale_from_edit_ts and self.last_stale_repo_key != stale_repo_key:
-            earlier[self.last_stale_repo_key] = {"ts": self.last_stale_from_edit_ts, "reason": self.last_stale_reason,
-                                                 "task_id": self.last_stale_task_id}
-        earlier.pop(stale_repo_key, None)  # superseded: it does not cover this look
+        newest = {"ts": self.last_stale_from_edit_ts, "reason": self.last_stale_reason, "task_id": self.last_stale_task_id}
+        if newest["ts"] and (unread_look or self.last_stale_repo_key != stale_repo_key):
+            earlier[self.last_stale_repo_key] = _held_beside(earlier.get(self.last_stale_repo_key), newest)
+        if not unread_look:
+            earlier.pop(stale_repo_key, None)  # superseded: it does not cover this look
         self.earlier_stale_markers = earlier
         self.last_stale_from_edit_ts = reason_ts or _rs()._utc_now()
         self.last_stale_reason = reason

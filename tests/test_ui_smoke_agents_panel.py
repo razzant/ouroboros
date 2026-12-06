@@ -515,15 +515,15 @@ def test_ui_smoke_list_editor_remove_hands_the_caret_on(direct_server_with_data,
                     page.locator('[data-confirm-ok]').click()
                     if not next_key:
                         page.wait_for_function("window.keyRemovalWriteHeld === true")
-                        # A late write answer must not take the caret from another field the owner chose.
-                        level.locator('[data-setting-row="GITHUB_REPO"] [data-setting-control]').focus()
+                        # A late write answer must not take focus from another control the owner chose.
+                        level.locator('[data-setting-row="GITHUB_REPO"][data-setting-door]').focus()
                         page.unroute("**/api/settings", hold_write_answer)
                         route, response = held.pop()
                         route.fulfill(response=response)
                     # A custom key leaves the server's list when cleared; named skill keys stay.
                     expect(row).to_have_count(0)
                     target = (f'[data-setting-row="{next_key}"] [data-secret-open]' if next_key
-                              else '[data-setting-row="GITHUB_REPO"] [data-setting-control]')
+                              else '[data-setting-row="GITHUB_REPO"][data-setting-door]')
                     expect(level.locator(target)).to_be_focused()
             capture(page, f"list-editor-remove-focus-{surface}-{engine}")
         except AssertionError:

@@ -102,11 +102,33 @@ def test_the_answer_keeps_the_client_shape_and_names_its_generation(serving):
     response = _get(serving.app)
     payload = _payload(response)
     assert set(payload) == STATE_FIELDS
+    # Both the current and legacy client fields describe the same effective position.
+    position = payload["bg_consciousness_state"]
+    assert isinstance(position, dict)
+    if "enabled" in position:
+        assert payload["bg_consciousness_enabled"] is position["enabled"]
     assert response.headers["cache-control"] == "no-store"
     assert response.headers[publication.GENERATION_HEADER] == "1"
     assert float(response.headers[publication.AGE_HEADER]) >= 0.0
     assert isinstance(payload["task_bindings"], dict) and payload["task_bindings_unchanged"] is False
     assert payload["boot"]["phase"] in {"starting", "serving", "ready", "failed"}
+
+
+def test_clock_startup_changes_the_publication_even_without_a_panic_queue(tmp_path, monkeypatch):
+    for name in ("probe", "_direct_turns_source", "checkout_identities"):
+        monkeypatch.setattr(publication, name, lambda *args, **kwargs: ((), None))
+    monkeypatch.setattr(publication, "_panic_queue_ready", lambda *_: False)
+    publisher = publication.Publisher(str(tmp_path))
+
+    def produce(*_):
+        return {"fields": {}, "task_bindings": {}}
+
+    starting = publisher.refresh(produce)
+    assert publisher.refresh(produce) is starting
+    failed = publisher.refresh(produce, supervisor_failed=True)
+    ready = publisher.refresh(produce, tasks_ready=True)
+    assert (starting.generation, failed.generation, ready.generation) == (1, 2, 3)
+    assert publisher.refresh(produce, tasks_ready=True) is ready
 
 
 @pytest.mark.parametrize("starts_ready", [False, True], ids=["becomes-ready", "readiness-clears"])

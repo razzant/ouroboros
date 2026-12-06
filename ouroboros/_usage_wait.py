@@ -437,10 +437,10 @@ def model_send(reservation, send, *, settle_late=None):
             result = send()
         except BaseException as exc:
             if sender_keeps():
-                settle_late(error=exc)
+                handover["confirmed_send"] = settle_late(error=exc)
             raise
         if sender_keeps():
-            settle_late(result=result)
+            handover["confirmed_send"] = settle_late(result=result)
         return result
 
     executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="model-send")
@@ -464,7 +464,7 @@ def model_send(reservation, send, *, settle_late=None):
             # The process still owns this sender's paid settlement (idle retirement waits).
             _ABANDONED_SENDS.add(future)
             future.add_done_callback(_ABANDONED_SENDS.discard)
-            raise _abandoned(reservation, future)
+            raise _abandoned(reservation, future, handover)
     finally:
         executor.shutdown(wait=not abandoned)
 
@@ -489,6 +489,16 @@ def _observe_late_outcome(capture) -> None:
         dispatched(capture)
 
 
+def _confirmed_late_send(capture, error):
+    """Positive sender evidence, independent of price; no inference from the local handoff alone."""
+    from ouroboros.transport_custody import attempt_end_known, is_pre_dispatch_transport_failure
+
+    if (capture is not None and capture.state not in {"released", "reserved"}
+            and not (error is not None and is_pre_dispatch_transport_failure(error))
+            and attempt_end_known(capture, error)):
+        return capture.attempt_id
+
+
 def late_settler(reservation, request, extractor, manifest_ref, capture, late_owner):
     """``model_send``'s ``settle_late``: the SENDER's settlement of an answer its receiver abandoned.
 
@@ -502,16 +512,20 @@ def late_settler(reservation, request, extractor, manifest_ref, capture, late_ow
 
     retain = retain_unadopted(request, reservation, control_reason="owner_pause_abandoned")
 
-    def settle_late(*, result=None, error=None) -> None:
+    def settle_late(*, result=None, error=None):
+        confirmed = None
         try:
             if error is not None:
                 state = ua._terminalize_failed_attempt(reservation, error, request)
-                _observe_late_outcome(ua._record_attempt_capture(
-                    reservation, request, state, candidate_manifest_ref=manifest_ref, exc=error))
+                ended = ua._record_attempt_capture(
+                    reservation, request, state, candidate_manifest_ref=manifest_ref, exc=error)
             else:
                 ua._account_response(reservation, request, result, extractor, manifest_ref)
-                _observe_late_outcome(ua.last_physical_attempt_capture())
-                retain(result, ua.last_physical_attempt_capture() or capture)
+                ended = ua.last_physical_attempt_capture() or capture
+            confirmed = _confirmed_late_send(ended, error)
+            _observe_late_outcome(ended)
+            if error is None:
+                retain(result, ended)
         except Exception:
             log.exception("Late settlement or retention of abandoned attempt %s failed; inspect durable attempt state",
                           reservation.attempt_id)
@@ -520,10 +534,11 @@ def late_settler(reservation, request, extractor, manifest_ref, capture, late_ow
                 late_owner(result, error)
             except Exception:
                 log.exception("Late transport custody of abandoned attempt %s failed", reservation.attempt_id)
+        return confirmed
     return settle_late
 
 
-def _abandoned(reservation, sender):
+def _abandoned(reservation, sender, outcome):
     """Retire the exact receiver identity, then describe the interruption.
 
     The retired consumer can never accept this answer (``conflicting_writers``
@@ -539,6 +554,18 @@ def _abandoned(reservation, sender):
     error.receiver_abandoned = True
     error.model_sender_future = sender
     error.ledger_attempt_ids = [reservation.attempt_id]
+
+    def after_confirmed_send(report):
+        """Use the same sender's completion, even if it beat the receiver's unwind."""
+        attempt_id = reservation.attempt_id
+
+        def finished(_done):
+            if outcome.get("confirmed_send") == attempt_id:
+                report(attempt_id)
+
+        sender.add_done_callback(finished)
+
+    error.after_confirmed_send = after_confirmed_send
     return error
 
 
@@ -559,6 +586,7 @@ async def model_send_async(reservation, complete, *, retain_on_cancel, retain_on
         # No await separates completion from its handover. Only the event loop
         # changes this state, so Pause cannot also take a completed outcome.
         if outcome.get("abandoned"):
+            outcome["confirmed_send"] = _confirmed_late_send(outcome["capture"], outcome.get("error"))
             _observe_late_outcome(outcome.get("capture"))
             try:
                 if "error" not in outcome:
@@ -593,7 +621,7 @@ async def model_send_async(reservation, complete, *, retain_on_cancel, retain_on
                     # its paid receipt even after this receiver has unwound.
                     _ABANDONED_SENDS.add(future)
                     future.add_done_callback(_ABANDONED_SENDS.discard)
-                    raise _abandoned(reservation, future)
+                    raise _abandoned(reservation, future, outcome)
         response = await asyncio.shield(future)
         if "error" in outcome:
             raise outcome["error"]

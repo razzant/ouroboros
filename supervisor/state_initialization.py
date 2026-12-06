@@ -43,7 +43,6 @@ consciousness switch its setup left on, and the first meeting its setup's Start 
 
 from __future__ import annotations
 
-import errno
 import hashlib
 import json
 import logging
@@ -79,7 +78,6 @@ RESET_CONFIRMATION = "reset_all_data"  # ``ResetRequest.confirm``: what a POST n
 # is recorded in the witness before the first move: a repeated request must reuse it, never re-derive it.
 SET_ASIDE_KEY = "projects_set_aside"
 _SET_ASIDE = re.compile(r"projects/\.before-reset-\d{8}-[0-9a-f]{8}")
-_NO_EXCLUSIVE_RENAME = {errno.ENOSYS, errno.ENOTSUP, errno.EOPNOTSUPP, errno.EINVAL}
 # What Reset removes whole, in its order; ``state/`` is cleared except ``_STATE_KEPT``. One Reset's passes
 # record each declared removal as pending before its effect, where ``state/`` clearing began and the Panic
 # input its owner confirmed over; the receipt proves the absence that completes each pending record.
@@ -821,12 +819,12 @@ def _rename_without_replacement(source: pathlib.Path, target: pathlib.Path) -> N
     """One atomic rename to a name that must not exist. Where the volume lacks that primitive (NFS,
     FUSE, some mounts), a plain rename follows only a proof that the target is absent: this first
     exclusive admission is the root's one writer, and a plain rename alone would replace an empty directory."""
-    from ouroboros.platform_file_rename import rename_exclusive
+    from ouroboros.platform_file_rename import UNAVAILABLE_ERRNOS, rename_exclusive
 
     try:
         rename_exclusive(source, target)
     except OSError as exc:
-        if exc.errno not in _NO_EXCLUSIVE_RENAME:
+        if exc.errno not in UNAVAILABLE_ERRNOS:
             raise
         confirm_absent(target)
         os.rename(source, target)

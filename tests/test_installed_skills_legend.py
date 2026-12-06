@@ -13,25 +13,23 @@ def _section(monkeypatch, tmp_path, surfaces):
 
 
 def test_the_tool_list_names_every_tool_sorted_whatever_the_registration_order(monkeypatch, tmp_path):
-    """The 27.10 call read the first eight names as the whole skill, enabled seven desktop tools and told the
-    owner that click and key did not exist. Every name is listed now, and sorted: the section sits in the
-    cached prefix, so two registration orders must give the same bytes."""
+    """Extension tools are mapped in full inside Block B (Connections); Block C stays compact with a count
+    pointer and identical bytes regardless of registration order."""
     names = ['list_connections', 'add_connection', 'test_connection', 'activate_connection', 'use_local',
              'clear_active_connection', 'capabilities', 'screenshot', 'click', 'key', 'type_text', 'scroll']
     first = _section(monkeypatch, tmp_path, names)
     assert first == _section(monkeypatch, tmp_path, list(reversed(names)))
     [line] = [line for line in first.splitlines() if line.startswith('  Tools:')]
-    assert line == '  Tools: ' + ', '.join(f'ext_19_r_unix_computer_use_{n}' for n in sorted(names))
-    assert 'more' not in line
-    assert first.splitlines()[1] == ('A "Tools" line that lists a skill\'s registered tools names all of them; '
-                                     'enable_tools("<skill name>") loads them in one call where their schemas are '
-                                     'not in the request yet.')
+    assert line == f'  Tools: {len(names)} registered tools (listed in Connections)'
+    assert 'ext_19_r_unix_computer_use_' not in line
+    assert first.splitlines()[1] == ('Registered extension tools are listed in Connections and callable via call_tool; '
+                                     'enable_tools("<skill name>") shows all call schemas for that skill.')
 
 
 def test_the_loading_hint_reaches_both_forms_only_beside_registered_tools(monkeypatch, tmp_path):
-    """A skill_exec skill registers no tool, so its name loads nothing: alone it gets no loading hint, beside an
+    """A skill_exec skill registers no tool, so its name inspects nothing: alone it gets no schema hint, beside an
     extension the hint is in the full and the compact form, and every skill keeps its name in both forms."""
-    hint = 'enable_tools("<skill name>") loads'
+    hint = 'enable_tools("<skill name>") shows'
     script = dict(name='script_tool', enabled=True, executable_review=True, type='script', version='1',
                   review_status='pass', description='Runs a script.', when_to_use='When asked.',
                   runnable_via_skill_exec=True, tool_surfaces=[])

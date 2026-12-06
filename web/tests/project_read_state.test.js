@@ -880,6 +880,115 @@ test('a newer arrival during the reach is where the one landing goes', async (t)
     assert.equal(r.messages.scrollTop, r.messages.scrollHeight);
 });
 
+// The room's view changes under the reach (a task bound to its Project): its older cursor is refused (409
+// history_view_changed), and the rows it walked name the newest message no longer. The present of the changed view
+// names it again; the reach goes on from there. Load more pressed later re-anchors where the reader is, as ever.
+test('a reach that meets a changed view reads the present, which names the newest message again, and lands there', async (t) => {
+    const reads = [];
+    let view = 1, arrivals = 0;
+    const addressed = (item) => ({ ...item, row_address: `row:2@${TS}#${item.history_id.split(':')[1].padStart(12, '0')}` });
+    const answer = (body) => ({ ok: true, json: async () => ({ profile_scope: PREVIEW_SCOPE, window: { complete: false,
+        truncated_by: ['page'] }, ...body }) });
+    const r = room(t, { onReadingLatest: () => { arrivals += 1; }, fetchHistory: async (url) => {
+        const query = new URL(String(url), 'http://local').searchParams, cursor = query.get('cursor');
+        reads.push(query.get('around') ? 'around' : cursor || 'newest');
+        if (cursor && !cursor.startsWith(`v${view}:`)) {
+            return { ok: false, status: 409, json: async () => ({ error: 'history_view_changed', reason_code: 'history_view_changed' }) };
+        }
+        if (query.get('around')) {
+            return answer({ messages: [addressed(row(5)), addressed(late(7))], page_cursor: 'page:around', next_cursor: null,
+                has_more: false, anchor: { state: 'found', history_id: 'chat:7' } });
+        }
+        if (cursor) return answer({ messages: [addressed(late(7))], page_cursor: cursor, next_cursor: `v${view}:older-2`, has_more: true });
+        const opened = view;
+        if (view === 1) view = 2;  // the binding changes once the opening read is out
+        return answer({ messages: [addressed(row(300)), addressed(row(301))], page_cursor: `page:v${opened}`, next_cursor: `v${opened}:older`,
+            has_more: true, window: { complete: false, truncated_by: ['quota'],
+                latest_message: { history_id: opened === 1 ? 'chat:9' : 'chat:7', out_of_order: true } } });
+    } });
+    placeAtTop(t, r, 'chat:7');
+    void r.instance.showLatest({ arrive: true });
+    r.instance.cancelHistoryPaint();
+    await r.instance.refreshHistory({ revision: 4 });
+    await until(() => r.shown().includes('chat:7') && r.messages.scrollTop === 0);
+    assert.deepEqual(reads, ['newest', 'v1:older', 'newest', 'v2:older'],
+        'refused, the reach reads the present and walks its chain: never around rows that name the newest message no longer');
+    assert.equal(arrivals, 1, 'and lands once, where that present names it');
+    view = 3;  // the view changes again while the reader reads
+    const button = r.messages.querySelector('.chat-load-older').querySelector('.chat-load-older-btn');
+    for (const handler of button.listeners.get('click')) await handler({ target: button });
+    await quiet();
+    assert.deepEqual(reads.slice(4), ['v2:older-2', 'around'], 'Load more goes on around the oldest message shown, in place');
+    assert.ok(r.shown().includes('chat:5'));
+});
+
+// The opening's claim (`arrive`'s token) holds each step of the walk: a reader who moves while its page is refused
+// keeps their place, the walk reads no present and lands nowhere, and Load more re-anchors where the reader is.
+test('a reach refused by a changed view after the reader moved reads no present: Load more goes on in place', async (t) => {
+    const reads = [];
+    let view = 1, arrivals = 0, release;
+    const held = new Promise((resolve) => { release = resolve; });
+    const addressed = (item) => ({ ...item, row_address: `row:2@${TS}#${item.history_id.split(':')[1].padStart(12, '0')}` });
+    const answer = (body) => ({ ok: true, json: async () => ({ profile_scope: PREVIEW_SCOPE, window: { complete: false,
+        truncated_by: ['page'] }, ...body }) });
+    const r = room(t, { onReadingLatest: () => { arrivals += 1; }, fetchHistory: async (url) => {
+        const query = new URL(String(url), 'http://local').searchParams, cursor = query.get('cursor');
+        reads.push(query.get('around') ? 'around' : cursor || 'newest');
+        if (cursor === 'v1:older') await held;
+        if (cursor) return { ok: false, status: 409, json: async () => ({ error: 'history_view_changed', reason_code: 'history_view_changed' }) };
+        if (query.get('around')) {
+            return answer({ messages: [addressed(row(5)), addressed(row(300))], page_cursor: 'page:around', next_cursor: null,
+                has_more: false, anchor: { state: 'found', history_id: 'chat:300' } });
+        }
+        view = 2;  // the binding changes once the opening read is out
+        return answer({ messages: [addressed(row(300)), addressed(row(301))], page_cursor: 'page:v1', next_cursor: 'v1:older',
+            has_more: true, window: { complete: false, truncated_by: ['quota'], latest_message: { history_id: 'chat:9', out_of_order: true } } });
+    } });
+    placeAtTop(t, r, 'chat:300');
+    void r.instance.showLatest({ arrive: true });
+    r.instance.cancelHistoryPaint();
+    await r.instance.refreshHistory({ revision: 4 });
+    await until(() => reads.length === 2);
+    r.readUp();  // the reader's own move while the walk's page is out
+    const kept = r.messages.scrollTop;
+    release();
+    await quiet();
+    assert.deepEqual([reads, r.messages.scrollTop, arrivals], [['newest', 'v1:older'], kept, 0], 'no present, no landing');
+    const button = r.messages.querySelector('.chat-load-older').querySelector('.chat-load-older-btn');
+    for (const handler of button.listeners.get('click')) await handler({ target: button });
+    await quiet();
+    assert.deepEqual(reads.slice(2), ['around'], 'the refused cursor is never read again: Load more re-anchors in place');
+    assert.equal(r.messages.scrollTop, kept);
+});
+
+// A failed page ends the walk (`arrive`): an unread opening that finds the window's own older read failed asks for no
+// page, neither that one again nor one in its place; its Retry stays the reader's.
+test('a reach that finds the window\'s older read failed reads nothing more: the failure ends it, its Retry the reader\'s', async (t) => {
+    const reads = [];
+    let target = 'chat:301';
+    const addressed = (item) => ({ ...item, row_address: `row:2@${TS}#${item.history_id.split(':')[1].padStart(12, '0')}` });
+    const r = room(t, { fetchHistory: async (url) => {
+        const cursor = new URL(String(url), 'http://local').searchParams.get('cursor');
+        reads.push(cursor || 'newest');
+        if (cursor) return { ok: false, status: 503, json: async () => ({ error: 'unavailable' }) };
+        return { ok: true, json: async () => ({ profile_scope: PREVIEW_SCOPE, messages: [addressed(row(300)), addressed(row(301))],
+            page_cursor: 'page:newest', next_cursor: 'older', has_more: true, window: { complete: false, truncated_by: ['quota'],
+                latest_message: { history_id: target, out_of_order: target !== 'chat:301' } } }) };
+    } });
+    await r.instance.refreshHistory({ revision: 1 });
+    const button = r.messages.querySelector('.chat-load-older').querySelector('.chat-load-older-btn');
+    for (const handler of button.listeners.get('click')) await handler({ target: button });
+    await quiet();
+    assert.equal(button.textContent, 'Retry loading messages');
+    target = 'chat:7';  // a newer revision names a message no page drawn holds
+    void r.instance.showLatest({ arrive: true });
+    r.instance.cancelHistoryPaint();
+    await r.instance.refreshHistory({ revision: 2 });
+    await quiet();
+    assert.deepEqual(reads, ['newest', 'older', 'newest'], 'the walk reads no older page');
+    assert.equal(button.textContent, 'Retry loading messages');
+});
+
 // A searched opening: the recent read's bounded search ran out (`latest_before`).
 const search = { complete: false, truncated_by: ['quota'], latest_message: null, latest_before: 15 };
 const notes = (n) => ({ ...row(n), role: 'user', text: `owner note ${n}` });

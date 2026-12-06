@@ -95,7 +95,7 @@ class FakeCore:
         self.works = copy.deepcopy(list(works))
         self.complete = complete
         self.reason = reason                      # `panic_recovery_reason`; ... sends none (an older host)
-        self.posts: list[tuple[str, dict]] = []   # Resume requests: (task id, body)
+        self.posts: list[tuple[str, dict | None]] = []   # Resume requests: (task id, body)
         self.stops: list[tuple[str, dict]] = []   # Stop requests: (task id, body)
         self.writes: list[tuple[str, dict]] = []  # any other write the page made (preferences, read receipts)
         self.answers: dict[str, object] = {}
@@ -129,7 +129,7 @@ class FakeCore:
                 **({} if self.reason is ... else {"panic_recovery_reason": self.reason})}
 
     def resume(self, route, task_id):
-        body = route.request.post_data_json
+        body = route.request.post_data_json if route.request.post_data else None
         self.posts.append((task_id, body))
         answer = self.answers.get(task_id, "ok")
         if answer == "hold":
@@ -229,12 +229,15 @@ def spa():
         thread.join(timeout=5)
 
 
-def capture(page, name, *, crop=True):
+def capture(page, name, *, crop=True, subject=None):
     root = os.environ.get("OUROBOROS_UI_EVIDENCE_DIR")
     if not root:
         return
     target = Path(root)
     target.mkdir(parents=True, exist_ok=True)
+    if subject is not None:
+        subject.screenshot(path=str(target / f"{name}.png"), animations="disabled")
+        return
     if page.locator(MESSAGE).count():
         page.locator(MESSAGE).scroll_into_view_if_needed()
     page.screenshot(path=str(target / f"{name}.png"), animations="disabled")
@@ -254,6 +257,47 @@ def wait_settled(page):
     """The press's answers are in and its reconciling read has repainted the message."""
     page.wait_for_function("selector => !document.querySelector(`${selector} [data-panic-resume]`)"
                            ".hasAttribute('aria-busy')", arg=MESSAGE, timeout=30_000)
+
+
+@pytest.mark.parametrize('engine', ['chromium', 'webkit'])
+def test_two_resume_doors_distinguish_a_refused_503_from_an_unknown_503(spa, engine, tmp_path, monkeypatch):
+    from playwright.sync_api import expect
+
+    if not os.environ.get('OUROBOROS_UI_EVIDENCE_DIR'):
+        monkeypatch.setenv('OUROBOROS_UI_EVIDENCE_DIR', str(tmp_path))
+    core = FakeCore(works=WORKS[:3])
+    words = 'The supervisor could not admit this request.'
+    plain = {'error': 'resume_unavailable', 'message': words}
+    marked = {**plain, 'resume_refused': True}
+    core.answers.update({'task-digest': (503, marked), 'task-outline': (503, plain)})
+    page, errors = spa(core, engine=engine)
+    budget = page.locator(".owner-action[data-owner-action='task-budget'] [data-resume-run]")
+    assert not core.posts
+    unknown = 'The Resume outcome is unknown; read the task.'
+    for payload, role, expected, frame in [(marked, 'alert', words, 'refused'), (plain, 'status', unknown, 'unknown')]:
+        core.answers['task-budget'] = (503, payload)
+        budget.click()
+        toast = page.locator(f'.toast[role={role}]').filter(has_text=expected)
+        expect(toast.locator('.toast-words')).to_have_text(expected)
+        expect(toast).to_be_visible()
+        expect(budget).to_be_enabled()
+        capture(page, f'resume-{frame}-{engine}', subject=toast)
+        toast.locator('.toast-dismiss').click()
+    assert core.posts == [('task-budget', None), ('task-budget', None)]
+    page.locator(f'{MESSAGE} [data-panic-all]').click()
+    page.locator(f'{MESSAGE} [data-panic-resume]').click()
+    wait_settled(page)
+    after = rows(page)
+    assert (after['task-digest']['outcome'], after['task-digest']['tone']) == (words, 'error')
+    assert (after['task-outline']['outcome'], after['task-outline']['tone']) == (
+        'No answer came back; it may already be back in the queue.', 'neutral')
+    assert (after['task-links']['outcome'], after['task-links']['tone']) == ('Resuming: the task returns to the queue.', 'ok')
+    for tid, frame in [('task-digest', 'refused'), ('task-outline', 'unknown'), ('task-links', 'accepted')]:
+        row = page.locator(f'{MESSAGE} .panic-recovery-row[data-task-id="{tid}"]')
+        expect(row.locator('.panic-recovery-outcome')).to_be_visible()
+        capture(page, f'panic-resume-{frame}-{engine}', subject=row)
+    assert core.posts[2:] == [(w['task_id'], {'expected_panic_hold_id': w['panic_hold_id']}) for w in WORKS[:3]]
+    assert not core.stops and not errors
 
 
 def test_expired_panic_row_crosses_to_close_without_joining_the_resume_selection(spa):

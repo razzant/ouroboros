@@ -366,14 +366,22 @@ def test_places_endpoint_keeps_full_connector_projection(client, connector, monk
     assert row["account_candidates"] == []
 
 
-@pytest.mark.parametrize("switch", [False, True, None, "panic"])
+@pytest.mark.parametrize("switch", [False, True, None, "panic", "booting", "clock_disabled"])
 def test_a_place_says_why_it_is_quiet_while_consciousness_is_off(tmp_path, monkeypatch, switch):
     """Owner 06.11: Off left every place that was not Paused only hearing for 28 hours while each surface, the mind's
     configure_presence included, read «active». The place's own view now says why it is quiet, by one cause (owner
     15.11, 5A: the switch off, Panic); the switch is read once a list, a brief view reads none, and a switch this read
     cannot know (state recovering or unreadable) is no claim, though intake stays closed on it."""
+    from types import SimpleNamespace
+
     from ouroboros.consciousness_view import place_views
+    from supervisor import panic_choice
     from supervisor.state import StateRead
+
+    monkeypatch.delenv("OUROBOROS_IN_WORKER", raising=False)
+    clock = SimpleNamespace(stopped_here=lambda _root: False,
+                            running_here=lambda root: root == tmp_path and switch is True)
+    monkeypatch.setattr(panic_choice, "bound_clock", lambda: None if switch == "booting" else clock)
     for state in ("active", "silent", "paused"):
         places.connect_place(tmp_path, place_id=state, connector="bridge", provider="chat", conversation_id=state,
                              label=state, state=state)
@@ -384,7 +392,7 @@ def test_a_place_says_why_it_is_quiet_while_consciousness_is_off(tmp_path, monke
             return StateRead("unavailable", "none", {}, reason="state unreadable")
         return StateRead("current", "primary", {"bg_consciousness_enabled": switch is not False})
     monkeypatch.setattr("supervisor.state.read_state", read_state)
-    monkeypatch.setattr("ouroboros.consciousness.panic_blocks_wake", lambda root: checks.append(root) or switch == "panic")
+    monkeypatch.setattr("ouroboros.consciousness.panic_blocks_wake", lambda root, **_kw: checks.append(root) or switch == "panic")
     monkeypatch.setattr(projection, "place_declarations", lambda _root: [])
     hearing = {"active", "silent"} if switch in (False, "panic") else set()
     cause = "panic" if switch == "panic" else "off"
@@ -398,6 +406,14 @@ def test_a_place_says_why_it_is_quiet_while_consciousness_is_off(tmp_path, monke
     inspected = json.loads(_configure_presence(ctx, "inspect", "active"))["place"]
     assert ("quiet" in inspected) is bool(hearing)
     assert "quiet" not in json.loads(places.places_path(tmp_path).read_text(encoding="utf-8"))["places"]["active"]
+    expected = "on" if switch is True else cause if hearing else "unknown"
+    assert projection.switch_state(tmp_path) == expected
+    # The same saved control admits the existing linked-speech check without claiming a live clock in Places.
+    if switch in ("booting", "clock_disabled", True):
+        assert projection.linked_speech_switch_state(tmp_path) == "on"
+        monkeypatch.setenv("OUROBOROS_IN_WORKER", "1")
+        assert projection.switch_state(tmp_path) == "unknown"
+        assert projection.linked_speech_switch_state(tmp_path) == "on"
 
 
 def test_brief_view_reads_one_index_pass_and_keeps_words_when_the_store_is_busy(tmp_path, monkeypatch):

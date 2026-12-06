@@ -204,7 +204,9 @@ class TestAliasProducerFanOutSweep:
         ("ouroboros/skill_loader.py", "cost_usd", "to_dict"): ("skill review outcome receipt serialization", 1),
         ("ouroboros/skill_loader.py", "cost_usd", "_read_review_record"): ("skill review state load", 1),
         ("ouroboros/skill_review.py", "cost_usd", "_run_deterministic_preflight"): ("skill review preflight receipt", 1),
-        ("ouroboros/skill_review.py", "cost_usd", "_outcome_from_result"): ("skill review outcome receipt, read from the wave record's cost", 1),
+        # The review.json projection (SkillReviewState) keeps its stored name; a typed $0 refusal writes the same known zero as
+        # the preflight row, explicitly since the state defaults to an unknown cost. The outcome and responses say total_usd.
+        ("ouroboros/skill_review.py", "cost_usd", "plugin_api_admission_refusal_outcome"): ("skill review admission refusal's review.json receipt", 1),
         ("ouroboros/skill_review.py", "cost_usd", "_persist_projection"): ("skill review outcome receipt (the review.json projection)", 1),
         ("ouroboros/tools/review_skill.py", "cost_usd", "seat_facts"): ("skill review per-seat facts of the review.json projection", 1),
         ("ouroboros/tools/review_skill.py", "cost_usd", "legacy_actor_records"): ("skill review record rows rendered in the legacy actor shape", 1),

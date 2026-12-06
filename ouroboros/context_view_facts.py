@@ -54,17 +54,32 @@ def memory_snapshot(plan):
     return mv.snapshot_from_json(core.memory_view_json) if core and core.memory_view_json else None
 
 
-def block_label(message, index, block, plan):
-    text = block.get("text", "") if isinstance(block, dict) else str(block)
-    if message.get("role") != "system":
-        return "assignment" if index == 1 else message.get("role", "message")
-    if "## My story" in text:
-        return "my story and identity"
-    if "## This room" in text or "## Other conversations" in text:
-        return "this room, my other conversations and runtime facts"
-    if text.startswith("## DEVELOPMENT.md"):
-        return "development book"
-    return "core and body map" if index == 0 else "runtime facts"
+def system_block_origins(message, plan, mode=""):
+    """The leading system row's producer kinds, witnessed at assembly and bound to its logical blocks."""
+    from ouroboros.context_assembly_trace import digest
+
+    project = getattr(plan, "projection", None)
+    if not callable(project) or message.get("role") != "system":
+        return []
+    witnesses = getattr(project(mode or getattr(plan, "initial_mode", "max")), "assembly_witnesses", ())
+    if not witnesses:
+        return []
+    content = message.get("content")
+    blocks = content if isinstance(content, list) else [content]
+    origins = [None] * len(blocks)
+    for row in witnesses:
+        kind, index = row.get("producer_kind"), row.get("block")
+        if row.get("source_kind") != "system_block" or not kind or type(index) is not int or not 0 <= index < len(blocks):
+            continue
+        block = blocks[index]
+        text = block.get("text") if isinstance(block, dict) else block
+        if isinstance(text, str) and len(text) == row.get("carrier_chars") and digest(text) == row.get("carrier_sha256"):
+            origins[index] = kind
+    return origins
+
+
+def block_label(origins, index):
+    return (origins[index] if index < len(origins) else None) or "system block (origin unrecorded)"
 
 
 def _producer_kind(messages, index, first_user):
@@ -98,6 +113,50 @@ def _producer_kind(messages, index, first_user):
     return "assignment" if index == first_user else "other delivered rows"
 
 
+def producer_parts(messages, tool_schemas, *, plan=None, active_effort="", density=1.0, provider=None,
+                   mode="", system_origins=None, raw_units=None, api_surface=None, schema_reference=None):
+    """Named contributions to one context estimate, as ``(kind, name, rows, tokens)``.
+
+    Group by the existing dialogue units and typed producers. An inspector supplies its already
+    inventoried units; their standalone fold prices do not enter this accounting. A system row
+    split into witnessed blocks counts as one row of each kind those blocks name.
+    """
+    from ouroboros.context_compaction import context_units
+    from ouroboros.context_measurement import producer_prompt_chars, reconcile_prompt_parts
+
+    first_user = next((i for i, row in enumerate(messages) if row.get("role") == "user"), -1)
+    units = context_units(messages, scope="dialogue") if raw_units is None else raw_units
+    if system_origins is None:
+        system_origins = system_block_origins(messages[0], plan, mode) if messages else []
+    surface = getattr(plan, "route_api_surface", "") if api_surface is None else api_surface
+    provider = getattr(plan, "provider", "") if provider is None else provider
+    weights, body, schemas, total = producer_prompt_chars(
+        messages, tool_schemas, provider=provider, reasoning_effort=active_effort, api_surface=surface,
+        base_url=getattr(plan, "route_base_url", ""), schema_reference=schema_reference)
+    covered = {i for unit in units for i in range(unit.start, unit.end + 1)}
+    parts = [(_producer_kind(messages, unit.start, first_user), unit.unit_id, range(unit.start, unit.end + 1),
+              sum(sum(weights[i]) for i in range(unit.start, unit.end + 1))) for unit in units]
+    for i, message in enumerate(messages):
+        if i in covered:
+            continue
+        for index, chars in enumerate(weights[i]):
+            kind = (block_label(system_origins if i == 0 else (), index) if message.get("role") == "system"
+                    else _producer_kind(messages, i, first_user))
+            parts.append((kind, kind, (i,), chars))
+    return reconcile_prompt_parts(parts, body, schemas, total, density)
+
+
+def part_kinds(parts):
+    """Each producer kind's tokens, unique transcript rows and parts, largest tokens first —
+    one accounting wherever a view names what fills the request, no part aggregated twice."""
+    kinds: Dict[str, list] = {}
+    for kind, _name, rows, tokens in parts:
+        total = kinds.setdefault(kind, [0, set(), 0])
+        total[0], total[2] = total[0] + tokens, total[2] + 1
+        total[1].update(rows)
+    return sorted(kinds.items(), key=lambda item: (-item[1][0], item[0]))
+
+
 LARGEST_SINGLE = "largest single "  # the label of the largest single part when its kind does not already name it
 
 
@@ -105,46 +164,24 @@ def largest_parts(view, *, measured):
     """The view's three largest parts by producer kind and its largest single part, as ``[label, tokens]`` pairs: the
     named sizes the facts row, the size terminal and the native room fact each frame and calibrate as their own
     (``measured``: the view's measured density, else raw estimates) in the request shape of the view's plan and
-    ``active_effort``. Kinds come from typed metadata its producer's binding vouches for (``_producer_kind``), system
-    blocks keep their block labels and the route's tool schemas are one part; ``kind ×N`` counts the transcript rows of
-    a kind that spans several. The single part is a unit's id (else its block or kind), said once: beside its kind when
-    it is that kind's only part, else as a last pair labelled ``LARGEST_SINGLE`` (pairs, the size terminal's stored form
-    that a same-task checkpoint carries across versions). Many small rows of one kind read as the one part they are, so
-    a resident kind that only grows is visible (BIBLE P1): facts, no advice (owner 09.10 5A). The review decisions say
+    ``active_effort``, over the one walk every named-size view shares (``producer_parts``; ``part_kinds``).
+    ``kind ×N`` counts the transcript rows of a kind that spans several. The single part is a unit's id (else its
+    block or kind), said once: beside its kind when it is that kind's only part, else as a last pair labelled
+    ``LARGEST_SINGLE`` (pairs, the size terminal's stored form that a same-task checkpoint carries across versions).
+    Many small rows of one kind read as the one part they are, so a resident kind that only grows is visible
+    (BIBLE P1): facts, no advice (owner 09.10 5A). The review decisions say
     their records and current/earlier split from the parts' typed meta (``review_resident_rows.decisions_split``)."""
-    from ouroboros.context_compaction import context_units
-    from ouroboros.context_measurement import estimate_context_prompt_tokens, tool_schema_tokens
-
     density = float(view.accumulated_usage.get("_context_measurement_density") or 1.0) if measured else 1.0
-    messages, plan = view.messages, view.context_fit_plan
-    first_user = next((i for i, row in enumerate(messages) if row.get("role") == "user"), -1)
-    units = context_units(messages, scope="dialogue", measurement_density=density)
-    covered = {i for unit in units for i in range(unit.start, unit.end + 1)}
-    parts = [(_producer_kind(messages, unit.start, first_user), unit.unit_id, range(unit.start, unit.end + 1),
-              unit.context_size_tokens) for unit in units]  # (kind, its name, its rows, tokens)
-    for i, message in enumerate(messages):
-        if i in covered:
-            continue
-        content, system = message.get("content"), message.get("role") == "system"
-        for chunk in [{**message, "content": [block]} for block in content] if system and isinstance(content, list) else [message]:
-            block = chunk.get("content")
-            kind = (block_label(message, i, block[0] if isinstance(block, list) and block else block, plan) if system
-                    else _producer_kind(messages, i, first_user))
-            parts.append((kind, kind, (i,), int(estimate_context_prompt_tokens([chunk]) * density)))
-    parts.append(("tool schemas", "tool schemas", (), int(tool_schema_tokens(view.tool_schemas,
-        provider=getattr(plan, "provider", ""), reasoning_effort=getattr(view, "active_effort", ""),
-        api_surface=getattr(plan, "route_api_surface", "")) * density)))
-    kinds: Dict[str, list] = {}
-    for kind, _name, rows, tokens in parts:  # each kind's tokens, transcript rows and parts
-        total = kinds.setdefault(kind, [0, set(), 0])
-        total[0], total[2] = total[0] + tokens, total[2] + 1
-        total[1].update(rows)
-    top = sorted(kinds.items(), key=lambda item: item[1][0], reverse=True)[:3]
+    parts = producer_parts(view.messages, view.tool_schemas, plan=view.context_fit_plan,
+                           active_effort=getattr(view, "active_effort", ""), density=density,
+                           mode=getattr(view, "active_context_mode", ""))
+    kinds = dict(part_kinds(parts))
+    top = list(kinds.items())[:3]
     own_kind, name, _rows, tokens = max(parts, key=lambda part: part[3])
     alone = kinds[own_kind][2] == 1 and own_kind in dict(top)  # the largest part is a named kind's only part
     from ouroboros.review_resident_rows import decisions_split  # the review parts' typed counts, never their text
 
-    split = decisions_split(messages) if "review decisions" in dict(top) else ""
+    split = decisions_split(view.messages) if "review decisions" in dict(top) else ""
     named = [[kind + (f" ×{len(rows)}" if len(rows) > 1 else "") + (f" ({split})" if split and kind == "review decisions"
               else "") + (f" ({name})" if alone and kind == own_kind != name else ""),
               total] for kind, (total, rows, _parts) in top]
@@ -160,21 +197,27 @@ def largest_parts_text(pairs):
 
 
 def memory_facts(plan, mode, messages=()):
-    """Captured memory facts of an integrating focus, absent from visible facts rows:
+    """Captured memory facts, absent from visible facts rows. A delegated child or nanny is told only what its read of
+    my other conversations lacks (``registry_fact``); an integrating focus, its measures, marks and waiting classes:
     on the owner's Max with a known window, the build's Max room (``memory_floor.measure_text``: the gate's need, the
     ordinary need, the measure by whose part it is) and how that build settled, a lowered one with its cause, in the
     build's own mode (its start's Low or Nano: a later route may take it lower; else the current mode).
     A cold restore builds a new capture; the task's historical ``plan.start`` is separate and may be unknown.
     my memory: the story with its pages no part or account holds yet (how many, their tokens, the rooms holding
     most of them) and the rooms' lines; what this view shows only by address and, beside it, the held note heads
-    that stand whole where the window took that from memory (``held_heads_fact``); marks and waiting classes
+    that stand whole where the window took that from memory (``held_heads_fact``); my other conversations read
+    without the Project registry (``registry_fact``); marks and waiting classes
     with their count, oldest date, list reader and closure act. Where the gate priced a shortest telling, what it is
     made of by kind (``start_facts``) rides the measure.
     Counted from the captured snapshot and its receipt; measures only, no advice and no
     threshold. Without a Max room fact (the owner's Low or Nano, an unknown window) it names the memory alone."""
     snapshot = memory_snapshot(plan)
-    if snapshot is None or snapshot.spec.role in DELEGATED_FOCUS_ROLES:
+    if snapshot is None:
         return ""
+    if (told := getattr(plan.projection(mode), "memory_line", None)) is not None:
+        return _unseen(told, messages)  # a start sent again after a sleep: the measures of the capture it was drawn from
+    if snapshot.spec.role in DELEGATED_FOCUS_ROLES:
+        return _unseen(registry_fact(snapshot).removeprefix("; "), messages)
     receipt = plan.projection(mode).memory_facts or {}
     room, blocks, pages = receipt.get("max_room"), receipt.get("blocks") or {}, floor.unfolded_pages(snapshot)
     composition = start_facts(plan, snapshot, receipt)
@@ -198,9 +241,27 @@ def memory_facts(plan, mode, messages=()):
         line += f"; first send chose {form} after a refusal on its planned connection; that refusal stated no window"
     shown = floor.addressed_text((receipt.get("floor") or {}).get("steps") or {})
     line += (resident_fact(plan, snapshot, receipt) + (f"; shown only by address: {shown}" if shown else "")
-             + held_heads_fact(plan, receipt) + f"; marks in view {len(snapshot.marks)}" + waiting_text(snapshot.waiting))
+             + held_heads_fact(plan, receipt) + registry_fact(snapshot) + f"; marks in view {len(snapshot.marks)}"
+             + waiting_text(snapshot.waiting))
+    return _unseen(line, messages)
+
+
+def _unseen(line, messages):
+    """``line``, or "" when a facts row in view already carries it."""
     return "" if any(message.get(HOST_CONTEXT_KIND_KEY) == CONTEXT_FACTS_NAME
                      and f" | {line} | " in f" | {message.get('content') or ''} | " for message in messages) else line
+
+
+def registry_fact(snapshot):
+    """What my other conversations may lack when this capture read them without the Project registry
+    (``store_status["project_registry"]``): a running work bound only to its Project is not placed by it
+    (``memory_room_activity.running_by_room``) and a closed Project's closure notice is not linked to its closure
+    (``memory_sealing.linked_rows``). A fact of the capture, never a waiting class; "" when the registry was read or
+    this view reads no other conversations."""
+    error = snapshot.store_status.get("project_registry")
+    return (f"; my other conversations were read without the Project registry ({error}): a running work bound only "
+            "to a Project may be missing or misplaced there, and a closed Project's closure notice may show as an open "
+            "row") if error else ""
 
 
 def held_heads_fact(plan, receipt):
@@ -421,11 +482,13 @@ def remember_size_refusal(ctx, refused, *, measured):
     that very request (``book``, as its own measurement counted it); only the host's known-window prediction before
     sending also keeps the window its admission judged (``capacity``), the one decomposition ``required_book_fact``
     subtracts from: a request the host sent was admitted with its book, and an exact local count is not in the units
-    of the book's estimate."""
+    of the book's estimate. A provider's own refusal keeps the input it takes beside the reply (``input_limit``) and its
+    count per token of the host's estimate (``density``), where it states them: this round's retry is sized by them."""
     import math
 
-    from ouroboros.size_refusal import for_usage
     from ouroboros.context_anchor import _anchor_model_key
+    from ouroboros.context_budget import MAIN_REPLY_RESERVE_TOKENS
+    from ouroboros.size_refusal import for_usage, refusal_measure
 
     usage, plan = ctx.accumulated_usage, getattr(ctx, "context_fit_plan", None)
     physical = getattr(refused, "physical_context", None)
@@ -457,6 +520,10 @@ def remember_size_refusal(ctx, refused, *, measured):
         slot["reply_limit"] = int(getattr(refused, "max_completion_tokens", 0) or 0)
     elif measured and usage.get("_context_window"):
         slot["window"] = dict(usage["_context_window"])  # the projection this request was sized against
+    if basis not in {"known_window_prediction", "exact_local_count"}:  # the provider's own words, not the host's count
+        limit, reply, size = refusal_measure(usage, slot["reserve"])  # an input stated, or a total less its reply
+        slot.update({**({"input_limit": max(0, limit - min(reply, MAIN_REPLY_RESERVE_TOKENS))} if limit else {}),
+                     **({"density": size / sent} if size and sent else {})})
     if own and physical.required_book_tokens:  # that request's own book, never a later measure of its route
         slot["book"] = int(physical.required_book_tokens)
         if basis == "known_window_prediction" and tokens and getattr(refused, "capacity_total_tokens", None):

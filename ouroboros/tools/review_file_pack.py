@@ -444,10 +444,13 @@ def triad_pack_exclusions(
       (``prefix_texts``: path -> the prefix's text) — pure duplication.
 
     A reference-book entrypoint's prefix copy is the COMPOSED book, so a
-    touched CHAPTER is duplicated exactly when its current bytes already sit
-    in that composition — the same byte-identity fact, asked of a member
-    instead of a whole file. Without this the split would have withheld
-    nothing and inlined every touched chapter twice.
+    touched CHAPTER the prefix carries only there is duplicated when its
+    current bytes sit in that composition (containment: a composition does
+    not mark where a member ends). Without this the split would have withheld
+    nothing and inlined every touched chapter twice. A chapter the prefix
+    carries under its OWN path is a whole document there, so only equal text
+    duplicates it: one the candidate cut short sits inside that copy without
+    being it, and withholding it would call the cut chapter byte-identical.
 
     A carrier edited outside its spans, a prefix doc whose bytes differ from
     the prefix copy and a managed subject (the caller skips this helper: its
@@ -459,7 +462,7 @@ def triad_pack_exclusions(
     for rel in paths:
         if rel in carriers:
             continue
-        member_of = book_entrypoint_for(rel) if book_path_role(rel) == "chapter" else ""
+        member_of = book_entrypoint_for(rel) if book_path_role(rel) == "chapter" and not prefix_texts.get(rel) else ""
         prefix_text = prefix_texts.get(rel) or (prefix_texts.get(member_of) or "" if member_of else "")
         if not prefix_text:
             continue

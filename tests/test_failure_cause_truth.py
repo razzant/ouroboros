@@ -175,12 +175,13 @@ def test_the_mind_reads_typed_facts_and_never_the_engines_retry_coach():
     decision = plan_record.gate_projection(record, cyber_pro=False)
     text = render_record(record, decision)
     assert record == before and "nextActions" in record["asks"][0]["participants"][0]["error"], "a display substitution never rewrites the stored row"
-    assert f'- ask a1 on revision 1: s1 (codex=gpt-6-astra): failed[run_failed] — reported cause: "{WORDS}"; s2 (m): answered' in text
+    assert (f'- ask a1 on revision 1: s1 (saved label codex=gpt-6-astra): failed[run_failed] — reported cause: "{WORDS}"; '
+            's2 (model not reported; saved label m): answered') in text.splitlines()
     for coach in ("nextActions", "Retry the run", "Inspect the run", "safeMessage", "harness_error"):
         assert coach not in text, coach
     # Other direction: a row that reported no words renders a bounded first line of the prose, no "reported cause".
     wordless = render_record(_record({**dead, "reported_cause": ""}), decision)
-    assert "s1 (codex=gpt-6-astra): failed[run_failed] — delegated review session run-e23 ended failed:" in wordless
+    assert "s1 (saved label codex=gpt-6-astra): failed[run_failed] — delegated review session run-e23 ended failed:" in wordless
     assert "reported cause" not in wordless and "Retry the run" not in wordless
 
 

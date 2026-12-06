@@ -448,6 +448,68 @@ def test_every_malformed_continuation_is_a_typed_refusal(tmp_path, bad):
         assert answer.startswith("CHAT_HISTORY_SNAPSHOT_INVALID")
 
 
+def test_showing_keeps_independent_room_proofs_when_one_lineage_is_unavailable(tmp_path, monkeypatch):
+    from ouroboros import projects_registry
+    from ouroboros.store import StoreBusy
+
+    reservations = {"alpha": {"id": "alpha", "chat_id": 1400}}
+    monkeypatch.setattr(projects_registry, "_map", lambda *_: {
+        "known": {"project_id": "alpha", "project_chat_id": 1400}})
+
+    def unavailable(*_args, **_kwargs):
+        raise StoreBusy("fixture lineage unavailable")
+
+    monkeypatch.setattr(projects_registry, "_read_lineage", unavailable)
+    resolver = projects_registry.RoomResolver(tmp_path, strict=True, reserved=reservations)
+    known = {"chat_id": 1500, "direction": "out", "task_id": "known"}
+    unknown = {"chat_id": 1500, "direction": "out", "task_id": "unavailable"}
+    independent = {"chat_id": 1, "direction": "out", "task_id": "unavailable", "presence_contact": {
+        "task_id": "unavailable", "binding_id": "fixture", "source_event_id": "fixture"}}
+    shown = dialogue_recall.Showing(tmp_path, [known, unknown, independent], resolver=resolver)
+    assert shown.rooms(known) == [1400]
+    assert shown.rooms(unknown) == []
+    assert shown.rooms(independent) == [1]
+    assert shown.gap.startswith("rooms_unreadable (StoreBusy)")
+    _say(tmp_path, "2026-11-01T10:00:00Z", "public rehearsal", **unknown)
+    answer = _read(tmp_path, words=["rehearsal"])
+    assert "observed=1; total_unknown" in answer and " · no confirmed room · " in answer
+    certified = dialogue_recall.Showing(tmp_path, [independent], resolver=resolver, certified_room=1400)
+    assert certified.rooms(independent) == [1, 1400]
+
+
+@pytest.mark.parametrize("source", ["reservations", "bindings", "both"])
+def test_showing_distinguishes_whole_source_failure_from_an_empty_map(tmp_path, monkeypatch, source):
+    from ouroboros import projects_registry
+    from ouroboros.store import StoreBusy
+
+    reads = []
+
+    def reservations(*_args, **_kwargs):
+        reads.append("reservations")
+        if source in ("reservations", "both"):
+            raise OSError("fixture reservations unavailable")
+        return [{"id": "alpha", "chat_id": 1400}]
+
+    def bindings(*_args, **_kwargs):
+        reads.append("bindings")
+        if source in ("bindings", "both"):
+            raise StoreBusy("fixture bindings unavailable")
+        return {}
+
+    monkeypatch.setattr(projects_registry, "list_reserved_projects", reservations)
+    monkeypatch.setattr(projects_registry, "_map", bindings)
+    plain = {"chat_id": 1, "direction": "in"}
+    unresolved = {"chat_id": 1500, "direction": "out", "task_id": "work"}
+    stamped = {**unresolved, "logical_room_chat_id": 1}
+    shown = dialogue_recall.Showing(tmp_path, [plain, unresolved, stamped])
+    assert reads == ["reservations", "bindings"]
+    assert shown.rooms(plain) == [1]
+    assert shown.rooms(unresolved) == []
+    assert shown.rooms(stamped) == ([1] if source == "reservations" else [])
+    assert ("project reservations" in shown.gap) is (source in ("reservations", "both"))
+    assert ("task bindings" in shown.gap) is (source in ("bindings", "both"))
+
+
 def test_learning_the_rooms_of_hits_never_reads_a_room(tmp_path, monkeypatch):
     """A Project founded by an address naming only a room and a checksum (resolving it walks that room). With the
     word index built, a miss reads no body, a hit in an unrelated room reads its own, and only the founding message

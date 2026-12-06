@@ -7,11 +7,11 @@
 // opens by itself only when a note under the card starts asking to check the assignments, else it stays as the
 // owner left it. The step reads the wizard's draft and writes nothing of it.
 import { escapeHtmlAttr as escapeHtml, formatUsd2 } from './utils.js';
-import { resolveModelRoleAssignments } from './model_roles.js';
+import { resolveModelRoleAssignments } from './model_role_values.js';
 import { familyLabels } from './onboarding_agents_step.js';
 import { sourcePresentation } from './harness_presentation.js';
 import { languageBlockHtml } from './settings_language.js';
-import { apiProviderLabel, isLocalFilesystemSource, processingIntentLabel } from './route_editor_primitives.js';
+import { apiProviderLabel, isLocalFilesystemSource, isSubscriptionSource, processingIntentLabel } from './route_editor_primitives.js';
 import { computerLabel } from './computers.js';
 import { PACKET_ONLY_POOL_WARNING, packetOnlyReviewPool, reviewPoolRows } from './subagents_settings.js';
 
@@ -51,9 +51,12 @@ export function createSummaryStep({ contract = {}, state, consciousness, localSl
     // `compact` keeps the source, the model and a pinned account: Main's row among the choices.
     function assignment(role, read, localName, compact = false) {
         const { slot, local, source, model, account, inherits, context, processing, inheritedProcessing } = role;
-        const subscription = !local && source.startsWith('subscription:');
+        const remote = source.startsWith('remote:'), subscription = !local && isSubscriptionSource(source);
+        const [, engine, ...name] = remote ? source.split(':') : [];
+        const provider = subscription ? sourcePresentation(remote ? name.join(':') : source.slice(13), read.sources).label
+            : apiProviderLabel(source, profiles);
         const facets = [local ? (localName ? `Local · ${localName}` : 'Local model')
-            : `${subscription ? sourcePresentation(source.slice(13), read.sources).label : apiProviderLabel(source, profiles)} · ${model}`];
+            : [remote && computerLabel(engine), provider, model].filter(Boolean).join(' · ')];
         if (subscription && (account || !compact)) facets.push(account ? `Account: ${account}` : 'Auto rotation');
         if (compact) return facets.join(' · ');
         facets.push(`Processing: ${processingIntentLabel(processing, inheritedProcessing, { helper: slot === 'fallback' })}`);
@@ -93,7 +96,7 @@ export function createSummaryStep({ contract = {}, state, consciousness, localSl
             .map(([key, label]) => [label, [special[key] || 'configured', ...keyWords(key)].join(' · ')]);
         const roles = resolveModelRoleAssignments(read.draft, slots, localSlot).filter((role) => role.local || role.model);
         const main = roles.find((role) => role.slot === 'main');
-        const usesSubscription = roles.some(({ local, source }) => !local && source.startsWith('subscription:'));
+        const usesSubscription = roles.some(({ local, source }) => !local && isSubscriptionSource(source));
         const routing = (contract.localRoutingModes || []).find((mode) => mode.value === state.localRoutingMode)?.label || 'Cloud models only';
         return {
             choices: [['Connected access', connected],

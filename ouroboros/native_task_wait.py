@@ -370,14 +370,17 @@ def envelope(ctx: Any, descriptor: Mapping[str, Any], *, unfinished: str, lead: 
     view = str(descriptor.get("view") or "")
     if descriptor.get("tool") == "wait_task":
         body = json.dumps(absent[ids[0]], ensure_ascii=False, indent=2) if absent else ""
-        text = results._single_wait_text(ctx, ids[0], waited, view=view, known=str(known.get(ids[0]) or ""),
-                                         withdrawn=withdrawn, unfinished=unfinished, body=body)
-        return (json.dumps(lead, ensure_ascii=False) + "\n\n" + text) if lead else text, meta, facts
+        text, child_meta = results._single_wait_result(ctx, ids[0], waited, view=view, known=str(known.get(ids[0]) or ""),
+                                                     withdrawn=withdrawn, unfinished=unfinished, body=body)
+        return (json.dumps(lead, ensure_ascii=False) + "\n\n" + text) if lead else text, {**meta, **child_meta}, facts
     for key in ("timeout_sec", "timed_out"):  # a sleep has no window to time out
         waited.pop(key, None)
-    payload = results._batch_wait_payload(ctx, waited, readable, known, [], view=view, withdrawn=withdrawn)
+    from ouroboros.child_result_handoff import whole_batch_meta
+
+    complete: set[str] = set()
+    payload = results._batch_wait_payload(ctx, waited, readable, known, [], view=view, withdrawn=withdrawn, complete=complete)
     payload["tasks"] = {tid: absent.get(tid) or payload["tasks"].get(tid) for tid in ids}
-    return json.dumps({**(lead or {}), **payload}, ensure_ascii=False, indent=2), meta, facts
+    return json.dumps({**(lead or {}), **payload}, ensure_ascii=False, indent=2), {**meta, **whole_batch_meta(payload, complete)}, facts
 
 
 def _child_facts(ids: List[str], rows: Mapping[str, Any],
@@ -417,6 +420,8 @@ def deliver_owed(limit_ctx: Any) -> bool:
     from ouroboros import loop
     from ouroboros.artifacts import task_id_for_artifacts
     from ouroboros.budget_pause import _hold_until
+    from ouroboros.child_result_handoff import child_pairs_for_text, stage_whole_children
+    from ouroboros.model_sleep import HOLD_NOTICE
     from ouroboros.observability import new_execution_id
     from ouroboros.tool_result_delivery import persist_result_source, project_tool_result_batch
     from ouroboros.tools import control_task_results as results
@@ -450,7 +455,8 @@ def deliver_owed(limit_ctx: Any) -> bool:
                 descriptor["delivery"] = {"text": text, "meta": meta, "observed_at": utc_now_iso()}
             else:
                 text, meta, facts = envelope(ctx, descriptor, unfinished="returned before terminal")
-                descriptor["delivery"] = {"text": text, "held": bool(meta), "observed_at": utc_now_iso(),
+                descriptor["delivery"] = {"text": text, "held": bool(meta.get(HOLD_NOTICE)), "meta": meta,
+                                          "observed_at": utc_now_iso(),
                                           "children": facts}
         delivery = descriptor["delivery"]
         source = persist_result_source(root, owner, source_id, delivery["text"])
@@ -471,14 +477,18 @@ def deliver_owed(limit_ctx: Any) -> bool:
 
     header, row, view, receipt = _hold_until(ctx, usage, "native_task_wait_undelivered", step,
                                               rail="native_task_wait", owner_pause_context=limit_ctx)
-    limit_ctx.messages.append(notice(header, str(view["result"])))
+    message = notice(header, str(view["result"]))
+    limit_ctx.messages.append(message)
+    delivery = descriptor["delivery"]
+    if not run_wait and not view.get("result_partial") and view["result"] == delivery["text"]:
+        stage_whole_children(ctx, child_pairs_for_text(delivery.get("meta") or {}, delivery["text"]), [message])
     if run_wait:  # the projected wake itself, not the notice around it, is what its acknowledgement parses
         from ouroboros.delegate_supervision import deliver_wake
 
         deliver_wake(ctx, {**row, "result_meta": {"tool_result_meta": dict(descriptor["delivery"]["meta"])}}, view,
                      str(view["result"]))
     elif descriptor["delivery"]["held"]:  # what the delivered view showed of a held dependency, as a tool result's
-        from ouroboros.model_sleep import HOLD_NOTICE, acknowledge_hold_delivery, credit_hold_source
+        from ouroboros.model_sleep import acknowledge_hold_delivery, credit_hold_source
 
         if view.get("result_partial"):
             credit_hold_source(ctx, {**row, "result_meta": {"tool_result_meta": {HOLD_NOTICE: True}}}, view)

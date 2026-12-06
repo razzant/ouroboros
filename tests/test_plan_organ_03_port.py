@@ -71,7 +71,7 @@ class _Barrier:
         self.drive, self.pending, self.settled, self.row_extra = drive, set(pending), dict(settled), dict(row_extra or {})
         self.calls, self.sent = [], {}
 
-    def __call__(self, request, *, slots, drive_root, llm, usage_ctx=None):
+    def __call__(self, request, *, slots, drive_root, llm, usage_ctx=None, bind_pending_invocation=None):
         self.calls.append([s.slot_id for s in slots])
         actors = []
         for slot in slots:
@@ -127,7 +127,7 @@ def test_cold_collection_reads_a_delegated_seat_attach_only_and_names_a_dead_api
     assert barrier.calls == [["s1", "s2", "s3"]], "one physical dispatch, ever"
     assert [(o["seat_id"], o["id"]) for o in pr._decision(cold, _record(harness))["open_objections"]] == [("s1", "o1")], \
         "the late objection stands like any other"
-    assert "s2 (m/b): pending — outcome unknown" in text and "a new ask to it may pay twice" in text
+    assert "s2 (requested m/b): pending — outcome unknown" in text and "a new ask to it may pay twice" in text
     # Reading again changes nothing: the unknown seat is never cleaned and never re-sent.
     _call(cold)
     assert _rows(harness)["s2"]["unresolved"] is True and barrier.calls == [["s1", "s2", "s3"]]
@@ -369,7 +369,7 @@ def test_a_missing_original_assignment_keeps_that_seat_unknown_and_the_other_ans
     assert rows["s1"]["status"] == "pending" and rows["s1"]["unresolved"] is True
     assert "Original review assignment unavailable" in rows["s1"]["error"] and rows["s1"]["operation_id"] == barrier.sent["s1"][2]
     assert rows["s2"]["status"] == "answered" and rows["s3"]["status"] == "answered" and barrier.calls == [["s1", "s2", "s3"]]
-    assert "s1 (m/a): pending — outcome unknown" in text
+    assert "s1 (requested m/a): pending — outcome unknown" in text
     # Every original assignment missing: nothing settles, nothing re-binds, nothing is re-sent.
     other = harness.make_ctx(task_id="task-2", force_plan=True)
     _write(other, ask="council")
@@ -413,7 +413,7 @@ def _drive_released_wave(tmp_path, monkeypatch, *, delay_s2=0.0, fail_s2=""):
     request.drain_deadline = time.monotonic()
     real_update, left = plan_record.update_participant, {"once": fail_s2 == "once"}
 
-    def interfered_update(root, task_id, *, ask_id, seat_id, facts):
+    def interfered_update(root, task_id, *, ask_id, seat_id, facts, **dispatch):
         if seat_id == "s2" and facts.get("status") == "answered":
             if delay_s2:
                 time.sleep(delay_s2)
@@ -421,7 +421,7 @@ def _drive_released_wave(tmp_path, monkeypatch, *, delay_s2=0.0, fail_s2=""):
             if fail_s2 == "always" or (left["once"] and own_hook):
                 left["once"] = False
                 raise StoreError("store busy (fixture)")
-        return real_update(root, task_id, ask_id=ask_id, seat_id=seat_id, facts=facts)
+        return real_update(root, task_id, ask_id=ask_id, seat_id=seat_id, facts=facts, **dispatch)
 
     monkeypatch.setattr(plan_record, "update_participant", interfered_update)
     import ouroboros.review_custody as custody

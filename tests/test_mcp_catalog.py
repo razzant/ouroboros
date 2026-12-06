@@ -10,7 +10,7 @@ import pytest
 from starlette.applications import Starlette
 from starlette.testclient import TestClient
 
-from ouroboros import config, mcp_catalog, mcp_client, server_boot
+from ouroboros import config, mcp_catalog, mcp_client, server_boot, tool_effects
 from ouroboros.tools.registry import ToolRegistry
 from ouroboros.tool_policy import format_capability_omissions
 from tests._mcp_loopback import loopback  # noqa: F401 -- the HTTP fixture of a real answer
@@ -21,6 +21,7 @@ def isolated(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "DATA_DIR", tmp_path)
     monkeypatch.setattr(config, "SETTINGS_PATH", tmp_path / "settings.json")
     monkeypatch.setattr(mcp_client, "_manager", None)
+    monkeypatch.setattr(tool_effects, "_MCP_ANNOTATIONS", {})
 
 
 def settings(**overrides):
@@ -28,13 +29,9 @@ def settings(**overrides):
     return {"MCP_ENABLED": True, "MCP_SERVERS": [server]}
 
 
-def install_settings(monkeypatch, value):
-    config.SETTINGS_PATH.write_text(json.dumps(value))
-    # Import before patching: lazy skill binding must not retain this fixture's lambda after teardown.
-    from ouroboros.tools import skill_exec
-
-    monkeypatch.setattr(config, "load_settings", lambda: value)
-    monkeypatch.setattr(skill_exec, "load_settings", config.load_settings)
+def install_settings(value):
+    # All readers, including tool modules first imported here, keep the real function.
+    config.SETTINGS_PATH.write_text(json.dumps(value), encoding="utf-8")
 
 
 def listing(*names):
@@ -83,8 +80,6 @@ def test_publication_seeds_identical_rows_without_transport(monkeypatch):
 
 
 def test_published_annotation_hints_reach_every_process(monkeypatch):
-    from ouroboros import tool_effects
-    monkeypatch.setattr(tool_effects, "_MCP_ANNOTATIONS", {})
     items = listing("read")
     items[0]["annotations"] = {"readOnlyHint": True, "destructiveHint": False}
     writer = publisher(items=items)
@@ -150,7 +145,7 @@ def test_secret_literal_omissions_survive_catalog_adoption_and_failed_relisting(
 
 def test_failed_relisting_retains_tools_and_discloses_in_task(monkeypatch, tmp_path):
     value = settings()
-    install_settings(monkeypatch, value)
+    install_settings(value)
     manager = publisher(value)
     assert manager.refresh_server("demo")["published"]
     before = json.loads(mcp_catalog.catalog_path("demo").read_text())
@@ -162,6 +157,10 @@ def test_failed_relisting_retains_tools_and_discloses_in_task(monkeypatch, tmp_p
     assert manager.list_tools_for_registry() == rows
     monkeypatch.setattr(mcp_client, "_manager", publisher(value))
     registry = ToolRegistry(repo_dir=tmp_path, drive_root=tmp_path / "fork")
+    from ouroboros.tools import control
+
+    assert control.load_settings is config.load_settings
+    assert control.load_settings(strict=True)["MCP_SERVERS"][0]["id"] == "demo"
     registry.schemas()
     notice = "\n".join(format_capability_omissions(registry.capability_omissions()))
     assert before["listed_at"] in notice and after["latest_attempt"]["at"] in notice
@@ -180,7 +179,7 @@ def test_failed_relisting_retains_tools_and_discloses_in_task(monkeypatch, tmp_p
 
 
 def test_first_failure_is_attempt_only_and_worker_never_lists(monkeypatch, tmp_path):
-    install_settings(monkeypatch, settings())
+    install_settings(settings())
     manager = publisher()
     assert not fail(manager)["ok"]
     envelope = json.loads(mcp_catalog.catalog_path("demo").read_text())
@@ -227,7 +226,7 @@ def test_boot_seeds_before_blocked_listing_and_prunes_removed(monkeypatch, tmp_p
     writer.refresh_server("demo")
     orphan = mcp_catalog.catalog_path("gone")
     orphan.write_text("{}")
-    install_settings(monkeypatch, settings())
+    install_settings(settings())
     manager = mcp_client.get_manager()
     entered, release, finished = threading.Event(), threading.Event(), threading.Event()
     async def blocked(cfg, timeout):
@@ -251,7 +250,7 @@ def test_boot_seeds_before_blocked_listing_and_prunes_removed(monkeypatch, tmp_p
     publisher({"MCP_ENABLED": True, "MCP_SERVERS": [fresh]}).refresh_server("fresh")
     saved = settings()
     saved["MCP_SERVERS"].append(fresh)
-    install_settings(monkeypatch, saved)
+    install_settings(saved)
     try:
         # The step applies the saved document; a Save still holding the document
         # lock neither delays nor cancels the boot prune and listing.
@@ -275,7 +274,7 @@ def test_boot_seeds_before_blocked_listing_and_prunes_removed(monkeypatch, tmp_p
 @pytest.mark.parametrize("evidence", ["none", "partial_after_empty", "invalid"])
 def test_uncertain_empty_catalog_has_only_provenance(monkeypatch, tmp_path, evidence):
     value = settings(url="file:///invalid") if evidence == "invalid" else settings()
-    install_settings(monkeypatch, value)
+    install_settings(value)
     manager = publisher(value, items=[])
     monkeypatch.setattr(mcp_client, "_manager", manager)
     if evidence.endswith("after_empty"):
@@ -309,7 +308,7 @@ def test_prune_sharing_violation_keeps_event_and_other_files_live(monkeypatch, s
     orphan = mcp_catalog.catalog_path("removed")
     orphan.write_text("{}")
     value = settings(url="https://replacement.test/mcp")
-    install_settings(monkeypatch, value)
+    install_settings(value)
     monkeypatch.setattr(mcp_client, "_manager", writer)
     background = Mock()
     monkeypatch.setattr(writer, "refresh_all_background", background)
@@ -365,7 +364,7 @@ def test_catalog_secret_hygiene_preserves_executable_fields():
 
 
 def test_next_registry_read_adopts_changed_file_but_resident_array_is_frozen(monkeypatch, tmp_path):
-    install_settings(monkeypatch, settings())
+    install_settings(settings())
     writer = publisher()
     writer.refresh_server("demo")
     reader = publisher()
@@ -497,8 +496,7 @@ def test_stat_cache_does_not_reparse_unchanged_files(monkeypatch):
 def test_refresh_endpoint_publishes_test_does_not_and_status_never_prunes(monkeypatch):
     from ouroboros.gateway import mcp as api
     value = settings()
-    install_settings(monkeypatch, value)
-    monkeypatch.setattr(api, "load_settings", lambda: value)
+    install_settings(value)
     writer = publisher()
     monkeypatch.setattr(mcp_client, "_manager", writer)
     app = TestClient(Starlette(routes=api.mcp_routes()))
@@ -507,6 +505,7 @@ def test_refresh_endpoint_publishes_test_does_not_and_status_never_prunes(monkey
     assert app.post("/api/mcp/refresh", json={"server_id": "demo"}).json()["published"]
     assert names(publisher()) == ["mcp_demo__ping"]
     value["MCP_SERVERS"] = []
+    install_settings(value)
     assert app.get("/api/mcp/status").json()["servers"] == []
     assert mcp_catalog.catalog_path("demo").exists()
     writer.become_lister()
@@ -517,7 +516,7 @@ def test_refresh_endpoint_publishes_test_does_not_and_status_never_prunes(monkey
 @pytest.mark.parametrize("is_server", [False, True])
 def test_mtime_settings_event_prunes_and_relists_only_in_server(monkeypatch, is_server):
     value = settings()
-    install_settings(monkeypatch, value)
+    install_settings(value)
     writer = publisher(value)
     writer.refresh_server("demo")
     reader = mcp_client.get_manager()
@@ -615,7 +614,7 @@ def test_same_server_refreshes_are_serial_without_blocking_manager_reads():
 
 def test_forked_manager_does_not_inherit_lister_role(monkeypatch):
     value = settings()
-    install_settings(monkeypatch, value)
+    install_settings(value)
     manager = mcp_client.get_manager()
     manager.become_lister()
     schedule = Mock()
@@ -632,7 +631,7 @@ def test_forked_manager_does_not_inherit_lister_role(monkeypatch):
 
 def test_dispatch_adopts_newly_published_name_before_resolving(monkeypatch, tmp_path):
     from ouroboros.tools.tool_result import ToolResult
-    install_settings(monkeypatch, settings())
+    install_settings(settings())
     writer = publisher(items=[])
     writer.refresh_server("demo")
     reader = publisher()

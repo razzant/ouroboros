@@ -269,6 +269,7 @@ def test_dispatch_keeps_leaf_separate_and_discloses_recorded_choice(monkeypatch)
     assert dispatch.effort == "high"
     note = dispatch_executor_note(dispatch.executor_resolution, dispatch.lane, cognitive_route=task["parent_cognitive_route"])
     assert "chosen by the delegator (cognition)" in note and "switch_model" in note
+    assert "You keep your inherited authority, and children inside the vendor session stay opaque." in note
     assert "metered rounds" not in note
     # Validation happens before any fresh leaf health request.
     task["parent_cognitive_route"].pop("processing_preference")
@@ -326,7 +327,7 @@ def test_restart_restores_frozen_binding_and_later_switch(tmp_path, monkeypatch,
     calls, published = [], []
     monkeypatch.setattr(loop, "_rebind_context_fit_plan", lambda *a, **kw: calls.append(kw) or ("plan", "max"))
     # The rebind only previews (``publish=False``); the restore publishes the binding it selected.
-    monkeypatch.setattr(loop_model_call, "publish_rebound_view", lambda _tools, plan, mode, *_a: published.append((plan, mode)))
+    monkeypatch.setattr(loop_model_call, "publish_rebound_view", lambda _tools, plan, mode, *_a, **_kw: published.append((plan, mode)))
     assert owner_wait.rebind_restored_route(restored, saved, []) == ("plan", "max")
     assert published == [("plan", "max")] and calls[0]["publish"] is False
     call = calls[0]

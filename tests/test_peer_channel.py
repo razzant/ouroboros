@@ -629,7 +629,7 @@ def test_t5_announce_matrix_and_speech_basis_check(tmp_path, monkeypatch, condit
 
         # Apply condition before channel comes back.
         if condition == "panic":
-            monkeypatch.setattr(place_projection, "switch_state", lambda root: "panic")
+            monkeypatch.setattr(place_projection, "linked_speech_switch_state", lambda root: "panic")
         elif condition == "paused":
             with acting_as(ch.root_a):
                 places.edit_place(ch.root_a, ch.place_a, "set_state", author=places.AUTHOR_OWNER,

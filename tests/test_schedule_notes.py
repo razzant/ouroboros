@@ -262,14 +262,18 @@ def test_history_shows_the_row_and_only_live_frames_ring(host):
 
 
 def test_the_next_turn_reads_the_note_as_a_host_fact(host):
+    from ouroboros.chat_chain import resolve_row
     from tests._memory_view_context import room_text
 
     _note(host.queue)
     host.queue.check_scheduled_tasks()
     rendered = room_text(host.root)  # the room of Main's next turn: a notice shows by its words
     [line] = [line for line in rendered.splitlines() if "Reminder · Ouroboros · written " in line]
-    assert line.startswith("[") and "; host" in line.split("]", 1)[0], line
-    assert "Call mother" in rendered and "; Ouroboros;" not in line  # a host fact, never my speech
+    header, title = line.split("] ", 1)
+    assert header.startswith("[host; row:1@"), line  # host fact, never my speech
+    row, _ = resolve_row(host.root, header.removeprefix("[host; "))
+    assert row is not None and (row["direction"], row["type"], row["source"]) == ("system", "reminder", "Ouroboros")
+    assert row["text"] == f"{title}\nCall mother" and "Call mother" in rendered
 
 
 def test_a_note_never_becomes_a_model_task(host):
@@ -327,3 +331,46 @@ def test_notes_go_to_the_owner_chat_else_main(tmp_path, monkeypatch, stored, exp
 
     monkeypatch.setattr(state, "control_in_copy", lambda _path, _key: stored)
     assert schedule_notes.owner_chat_id(tmp_path) == expected
+
+
+def test_unconfirmed_note_keeps_outcome_while_another_schedule_is_edited(host, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from supervisor import message_bus, queue_schedules
+
+    _note(host.queue)
+    entered, release = Event(), Event()
+    attempts = []
+
+    def edit_other_row():
+        with queue_schedules.schedule_table_transaction(host.root):
+            data = queue_schedules.load_schedule_store(host.root)
+            data["tasks"].append({"id": "other", "enabled": False, "name": "Changed by the owner"})
+            queue_schedules._write_scheduled_tasks(data, host.root)
+            entered.set()
+            assert release.wait(5)
+
+    with ThreadPoolExecutor(max_workers=1) as editor:
+        future = None
+
+        def unconfirmed(*_args, **_kwargs):
+            nonlocal future
+            attempts.append(1)
+            future = editor.submit(edit_other_row)
+            assert entered.wait(5)
+            raise OSError("delivery acknowledgement not obtained")
+
+        monkeypatch.setattr(message_bus, "send_with_budget", unconfirmed)
+        try:
+            with queue_schedules.automatic_acquisitions():
+                host.queue.check_scheduled_tasks()
+            rows = {row["id"]: row for row in queue_schedules.load_schedule_store(host.root)["tasks"]}
+            assert rows["note-1"]["last_error"] == "delivery not confirmed"
+            assert rows["other"]["name"] == "Changed by the owner"
+        finally:
+            release.set()
+        assert future is not None
+        future.result(timeout=5)
+    host.queue.check_scheduled_tasks()
+    assert attempts == [1]

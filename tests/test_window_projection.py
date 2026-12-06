@@ -162,7 +162,7 @@ def test_window_disagreement_names_the_observation_source(tmp_path, monkeypatch,
         return window_projection(resolve_window(evidence, 4096, root=tmp_path))
 
     projection = projected(3600)
-    assert (f"{label} says 400,000 total (2026-10-23 01:00)" in projection["text"]) is disagrees
+    assert (f"{label} says 400,000 total (2026-10-23 01:00Z)" in projection["text"]) is disagrees
     assert f"{other} says" not in projection["text"]
     assert bool(projection["contradiction"]) is disagrees
     assert bool(projected(86400)["contradiction"]) is disagrees

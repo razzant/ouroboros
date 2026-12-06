@@ -234,7 +234,7 @@ test('Consciousness: its cards are drawn once beside the summary; a refresh leav
     const safetyDoor = rowNode(card, 'consciousness-safety');
     const safetyMeta = safetyDoor.querySelector('.ui-row-meta');
     const safetyCaption = safetyMeta.querySelector('[data-row-caption]');
-    assert.equal(safetyCaption.textContent, 'Checks selected commands without inspecting the files they run or limiting program access.');
+    assert.equal(safetyCaption.textContent, 'Checks selected commands and edits. It does not inspect files a command loads or restrict program access.');
     assert.equal(safetyDoor.hasAttribute('data-no-meta'), false, 'the caption is shown');
     for (const [stored, value] of [['light', 'Outgoing'], ['off', 'Off'], ['unrecognized', ''], [undefined, ''], ['full', '+ Commands']]) {
         if (stored === undefined) delete server.stored.OUROBOROS_CONSCIOUSNESS_SAFETY_MODE;
@@ -244,7 +244,7 @@ test('Consciousness: its cards are drawn once beside the summary; a refresh leav
         assert.equal(rowNode(card, 'consciousness-safety'), safetyDoor, 'the same door survives a settings read');
         assert.equal(safetyMeta.querySelector('[data-row-caption]'), safetyCaption);
         assert.equal(safetyDoor.querySelector('[data-row-value]').textContent, value);
-        assert.equal(safetyCaption.textContent, stored === 'full' ? 'Checks selected commands without inspecting the files they run or limiting program access.' : '');
+        assert.equal(safetyCaption.textContent, stored === 'full' ? 'Checks selected commands and edits. It does not inspect files a command loads or restrict program access.' : '');
         assert.equal(safetyDoor.hasAttribute('data-no-meta'), stored !== 'full');
     }
     // The summary's refresh (every 20 s) and a save elsewhere repaint around the card: its nodes and a typed draft stay.

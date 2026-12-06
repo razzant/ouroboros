@@ -60,7 +60,8 @@ def root(tmp_path):
 
 def test_a_fresh_store_holds_the_tables_and_an_epoch_and_a_schema_fourteen_store_upgrades(tmp_path, monkeypatch):
     sb.prepare(tmp_path)
-    assert _meta(tmp_path, "schema_version") == store.SCHEMA_VERSION == sb.VERSION
+    assert _meta(tmp_path, "schema_version") == store.SCHEMA_VERSION
+    assert sb.VERSION == 15  # The bindings migration starts at 15 even as the store schema advances.
     assert _meta(tmp_path, sb.EPOCH) and _meta(tmp_path, sb.IMPORT)["state"] == "none"
     old = tmp_path / "old"
     with monkeypatch.context() as patch:
@@ -70,12 +71,15 @@ def test_a_fresh_store_holds_the_tables_and_an_epoch_and_a_schema_fourteen_store
             txn.set_meta("probe", 1)
     store.close_connections(store.store_path(old))
     with store.open_store(old, write=False) as txn:
+        assert txn.meta("schema_version") == 14
         assert not sb._present(txn) and txn.meta(sb.EPOCH) is None
     assert sb.projection(old) == {}, "a store that predates the table holds no binding"
     with pytest.raises(StoreMigrating):
         _bind(old, _row("t1"))  # a bind never writes past an unprepared store
     sb.prepare(old)
-    assert _meta(old, "schema_version") == store.SCHEMA_VERSION and _meta(old, sb.EPOCH)
+    with store.open_store(old, write=False) as txn:
+        assert txn.meta("schema_version") == store.SCHEMA_VERSION
+        assert txn.meta(sb.EPOCH) and txn.meta("probe") == 1
     assert _bind(old, _row("t1"))[1] == "inserted"
 
 

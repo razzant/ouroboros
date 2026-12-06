@@ -222,6 +222,104 @@ test('a failed read keeps content and its exact cursor for explicit retry', asyn
     assert.equal(h.pager.getState().error, null);
 });
 
+// A room's changed view refuses an older read's cursor (409 history_view_changed); the read around the oldest row shown
+// (`edgeRows`) goes on in the new view.
+function changedViewPager(fetchAround) {
+    const reads = [], ROW = 'row:1@2026-12-01T00:00:00Z#0123456789ab';
+    const refused = { status: 409, body: { reason_code: 'history_view_changed' } };
+    const pager = createChatHistoryPager({
+        fetchPage: (cursor, options) => {
+            reads.push(options.around || cursor);
+            if (!options.around) throw refused;
+            return fetchAround();
+        },
+        applyPage() {}, releasePage() {}, edgeRows: () => [ROW],
+    });
+    pager.acceptRecent(page(0));
+    const anchored = { ...page(2, { chain: 'B', messages: [{ history_id: 'chat:1' }, { history_id: 'chat:2' }] }),
+        anchor: { state: 'found', history_id: 'chat:2' } };
+    return { pager, reads, refused, ROW, anchored };
+}
+
+test('a cursor a changed view refused is never read again: an older read tells the refusal, the edge re-anchors at once', async () => {
+    let anchored;
+    const h = changedViewPager(() => anchored);
+    anchored = h.anchored;
+    const refused = await h.pager.older();
+    assert.equal(refused.error, h.refused, 'its caller sees the refusal (a walk to a first unread reads the present, chat.js)');
+    assert.deepEqual(await h.pager.older(), { status: 'error', error: h.refused, cursor: null });
+    assert.deepEqual(h.reads, ['before:A:1'], 'asked again, it answers with the refusal and reads nothing');
+    assert.equal((await h.pager.edge('older')).status, 'applied');
+    assert.deepEqual(h.reads, ['before:A:1', h.ROW], 'the edge reads around the row shown, never the refused cursor');
+    assert.equal(h.pager.getState().error, null);
+});
+
+test('a re-anchoring read that fails tells its own error in the refusal\'s place; its Retry re-anchors again', async () => {
+    const unavailable = { status: 503, body: { reason_code: 'history_source_unavailable', project_registry: 'unavailable' } };
+    let fail = true;
+    const h = changedViewPager(() => { if (fail) throw unavailable; return h.anchored; });
+    assert.equal((await h.pager.edge('older')).status, 'error');
+    const told = h.pager.getState();
+    assert.deepEqual([told.error, told.reanchors, told.loading], [unavailable, true, ''], 'the archive\'s refusal, not the stale 409');
+    fail = false;
+    assert.equal((await h.pager.retry()).status, 'applied');
+    assert.deepEqual(h.reads, ['before:A:1', h.ROW, h.ROW]);
+    assert.equal(h.pager.getState().error, null);
+});
+
+test('a re-anchoring that failed and then found no row of this room tells the refusal again: its cursor is read once', async () => {
+    const unavailable = { status: 503, body: { reason_code: 'history_source_unavailable', project_registry: 'unavailable' } };
+    let answer = () => { throw unavailable; };
+    const h = changedViewPager(() => answer());
+    assert.equal((await h.pager.edge('older')).status, 'error');
+    answer = () => ({ anchor: { state: 'not_found' } });  // the row shown is no longer this room's
+    assert.equal((await h.pager.retry()).status, 'anchor');
+    const told = h.pager.getState();
+    assert.deepEqual([told.error, told.reanchors, told.retryDirection], [h.refused, false, 'older'],
+        'the view\'s refusal, whose way on is the present (Refresh history, chat.js), not the archive\'s last error');
+    assert.deepEqual(h.reads, ['before:A:1', h.ROW, h.ROW], 'the refused cursor is never read again');
+});
+
+test('↓ pressed while a re-anchoring waits behind the room\'s newest read ends it: its next row never cancels ↓', async () => {
+    const reads = [], rows = ['row:1@2026-12-01T00:00:00Z#0123456789ab', 'row:1@2026-12-01T00:00:01Z#0123456789ac'];
+    let newest = null, releaseNewest;
+    const pager = createChatHistoryPager({
+        fetchPage: (cursor, options) => {
+            reads.push(options.around || cursor);
+            if (cursor) throw { status: 409, body: { reason_code: 'history_view_changed' } };
+            if (!options.around) return page(0, { chain: 'present' });
+            // The first row left this room; meanwhile the room reads its newest page on its own.
+            newest = new Promise(resolve => { releaseNewest = resolve; });
+            return { anchor: { state: 'moved', chat_id: 9 } };
+        },
+        applyPage() {}, releasePage() {}, edgeRows: () => rows, newestInFlight: () => newest,
+    });
+    pager.acceptRecent(page(0));
+    const pressed = pager.edge('older');
+    for (let n = 0; n < 50 && !(newest && pager.getState().loading === 'older'); n += 1) await null;
+    assert.deepEqual([reads, pager.getState().loading], [['before:A:1', rows[0]], 'older'], 'the second row waits for the newest read');
+    pager.toPresent();  // ↓ (chat.js showLatest), whose read of the present goes out at once
+    const latest = pager.latest(() => true);
+    newest = null;
+    releaseNewest();
+    assert.equal((await pressed).status, 'superseded');
+    assert.equal((await latest).status, 'applied', 'the present lands');
+    assert.deepEqual(reads, ['before:A:1', rows[0], null], 'the row left unasked is never read');
+    assert.equal(pager.getState().away, false);
+});
+
+test('a chain read after the present replaces it; a present read after the chain takes its place back', async () => {
+    const h = harness({ fetch: () => ({ ...page(3, { chain: 'B' }), readOrder: 2 }) });
+    h.pager.acceptRecent({ ...page(0), readOrder: 1 });
+    assert.equal(h.pager.getState().replaced, false, 'the chain is the present');
+    await h.pager.around('task:old', () => true);
+    assert.equal(h.pager.getState().replaced, true, 'a read around one place, asked for after the present');
+    h.pager.acceptRecent({ ...page(0, { chain: 'C' }), readOrder: 3 });
+    assert.equal(h.pager.getState().replaced, false, 'a read of the present asked for later answers for the window');
+    h.pager.acceptRecent({ ...page(0, { chain: 'C' }), readOrder: 1 });
+    assert.equal(h.pager.getState().replaced, false, 'an older answer landing late never makes the chain newer');
+});
+
 test('missing continuation facts fail visibly instead of inventing EOF', async () => {
     const h = harness({ fetch: () => ({ messages: [], page_cursor: 'replay:A:1' }) });
     h.pager.acceptRecent(page(0));

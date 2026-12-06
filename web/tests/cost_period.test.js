@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import { COST_PERIODS, compactTokens, costPeriodPresentation, mountCostPeriod } from '../modules/cost_period.js';
+import { routePreferencesPresentation } from '../modules/costs.js';
 
 // The period view as `GET /api/cost-breakdown?period=7d` answers it (ouroboros/gateway/cost_period.py).
 const VIEW = {
@@ -218,4 +219,78 @@ test('a recorded cost of nothing is said, never called unsplit', () => {
     assert.match(local.notes.at(-1), /^The bar is by tokens: the recorded cost is \$0\.00\.$/);
     assert.deepEqual(local.parts.filter((part) => part.share > 0).map((part) => [part.key, Math.round(part.share * 100)]),
         [['output', 23], ['unclassified', 77]]);  // 30 input tokens in no class beside 9 output, not 100% output
+});
+
+test('multi-upstream rows render collapsed disclosure preserving open state across Refresh, plus uncached_input with moved_upstream', async () => {
+    const multiView = {
+        available: true,
+        models: [
+            {
+                model: 'z-ai/glm-5.3', calls: 10, cost: 4.5, open_rows: 0, unpriced_rows: 0, unshared_cost: 0,
+                tokens: { cache_write: 0, cache_read: 4_000_000, output: 50_000, uncached_input: 2_000_000 },
+                by_class: null,
+                by_upstream: [
+                    { provider: 'Baidu', calls: 4, cost: 3.6, prompt_tokens: 2_000_000, cached_tokens: 0, completion_tokens: 20_000, effective_usd_per_m: 1.8, cache_hit_rate: 0 },
+                    { provider: 'Wafer', calls: 6, cost: 0.9, prompt_tokens: 4_000_000, cached_tokens: 3_400_000, completion_tokens: 30_000, effective_usd_per_m: 0.22, cache_hit_rate: 0.85 },
+                ],
+            },
+            {
+                model: 'openai/gpt-5', calls: 3, cost: 1.0, open_rows: 0, unpriced_rows: 0, unshared_cost: 0,
+                tokens: { cache_write: 0, cache_read: 0, output: 100, uncached_input: 1000 },
+                by_class: null,
+                by_upstream: [{ provider: 'OpenAI', calls: 3, cost: 1.0, prompt_tokens: 1000, cached_tokens: 0, completion_tokens: 100, effective_usd_per_m: 0.9, cache_hit_rate: 0 }],
+            },
+        ],
+        cache_writes: [],
+        uncached_input: [
+            { class: 'moved_upstream', detail: 'Wafer -> Baidu', calls: 4, uncached_tokens: 1_800_000 },
+            { class: 'tools_changed', detail: '', calls: 2, uncached_tokens: 200_000 },
+        ],
+    };
+    const shown = costPeriodPresentation(multiView);
+    assert.equal(shown.models[0].upstreams.length, 2);
+    assert.equal(shown.models[0].upstreams[0].perM, '$1.80/M');
+    assert.equal(shown.models[0].upstreams[0].cacheHit, '0%');
+    assert.equal(shown.models[0].upstreams[1].perM, '$0.22/M');
+    assert.equal(shown.models[0].upstreams[1].cacheHit, '85%');
+    assert.equal(shown.models[1].upstreams.length, 0);  // single-upstream stays omitted
+    assert.deepEqual(shown.uncached.map((r) => [r.label, r.calls, r.tokens]), [
+        ['Another provider served it (Wafer -> Baidu)', '4', '1.8M'],
+        ['The tool list changed', '2', '200k'],
+    ]);
+
+    const listeners = {};
+    const cells = {};
+    const host = {
+        innerHTML: '',
+        querySelector: (sel) => (cells[sel] ??= { textContent: '', innerHTML: '' }),
+        querySelectorAll: () => [],
+        addEventListener: (ev, fn) => { listeners[ev] = fn; },
+    };
+    const card = mountCostPeriod(host, { load: async () => multiView });
+    await card.reload();
+    assert.ok(cells['.costs-period-models'].innerHTML.includes('By provider (2)'));
+    assert.ok(!cells['.costs-period-models'].innerHTML.includes('By provider (1)'));
+    assert.ok(!cells['.costs-period-models'].innerHTML.includes('data-cost-upstreams="z-ai/glm-5.3" open'));
+    assert.ok(cells['.costs-period-writes-host'].innerHTML.includes('Uncached input by what preceded it'));
+    assert.ok(cells['.costs-period-writes-host'].innerHTML.includes('Another provider served it (Wafer -&gt; Baidu)'));
+
+    // Simulate owner opening disclosure -> Refresh preserves open state (DESIGN §10).
+    listeners.toggle({ target: { dataset: { costUpstreams: 'z-ai/glm-5.3' }, open: true } });
+    await card.reload();
+    assert.ok(cells['.costs-period-models'].innerHTML.includes('data-cost-upstreams="z-ai/glm-5.3" open'));
+});
+
+test('routePreferencesPresentation stays empty when no preferences exist and formats saved entries cleanly', () => {
+    assert.deepEqual(routePreferencesPresentation([]), []);
+    assert.deepEqual(routePreferencesPresentation(null), []);
+    const rows = routePreferencesPresentation([
+        { route: 'openrouter::z-ai/glm-5.3', options: { ignore: ['baidu'], allow_fallbacks: true }, by: 'mind', why: 'Avoid 0% cache', updated_at: '2026-12-05T20:00:00Z' },
+        { route: 'openrouter::qwen/qwen3', options: { only: ['wafer/us'] }, by: 'owner_words', updated_at: '2026-12-05T21:00:00Z' },
+    ]);
+    assert.equal(rows.length, 2);
+    assert.equal(rows[0].route, 'openrouter::z-ai/glm-5.3');
+    assert.equal(rows[0].summary, 'ignore: baidu · allow_fallbacks: true');
+    assert.equal(rows[0].meta, 'Saved by Ouroboros · Avoid 0% cache · 2026-12-05');
+    assert.equal(rows[1].meta, 'From your instruction · 2026-12-05');
 });

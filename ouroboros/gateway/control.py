@@ -504,7 +504,7 @@ async def api_update_description(request: Request) -> JSONResponse:
     if not named and (mode != "latest" or base_sha or target_sha):
         return json_error("mode write or rewrite with base_sha and target_sha, or mode latest alone, is required.", 400)
     try:
-        from ouroboros.update_letter import RecordBusy, RecordUnreadable, request_description
+        from ouroboros.update_letter import AdmissionUnconfirmed, RecordBusy, RecordUnreadable, request_description
 
         try:
             if named:
@@ -517,6 +517,9 @@ async def api_update_description(request: Request) -> JSONResponse:
                               reason="record_busy")
         except RecordUnreadable as exc:
             return json_error(f"{exc}; nothing was requested.", 503, reason="request_not_recorded")
+        except AdmissionUnconfirmed as exc:  # the request keeps this task id: the page keeps it and shows these words
+            return json_error(str(exc), 503, reason="task_status_unknown", task_id=exc.task_id, task_status="unknown",
+                              admission_outcome="unconfirmed")  # this press's own writer, never a refused second one
         if outcome["outcome"] == "in_flight":
             return json_error("A description is already being written.", 409,
                               task_id=outcome["task_id"], task_status=outcome["status"])
@@ -560,28 +563,27 @@ def _describe_latest() -> tuple[dict[str, Any], dict[str, Any]]:
 
 
 def _admit_description_task(task_id: str, text: str, metadata: Dict[str, Any]) -> str:
-    """Admit the owner's description request as an ordinary root task in the owner chat;
-    returns ``""`` or the refusal reason. Nothing else is started or stopped. Typed as a root
-    like every host-started one, so a host retry stays this request's own attempt. The press
-    is the web panel's: while the binding is known empty (no owner message yet) the task is
-    Main's, where the panel's door opens it; a bound or unreadable binding is used as read."""
+    """Admit the owner's description request as an ordinary root task in the owner chat; return ``""`` or the refusal
+    reason, or raise ``AdmissionUnconfirmed`` when neither is known. Nothing else is started or stopped. Typed as a
+    root like every host-started one, so a host retry stays this request's own attempt. The press is the web panel's:
+    while the binding is known empty (no owner message yet) the task is Main's, where the panel's door opens it; a
+    bound or unreadable binding is used as read."""
     from ouroboros.contracts.chat_id_policy import WEB_UI_CHAT_ID
-    from supervisor.queue import enqueue_with_admission_receipt, persist_queue_snapshot
+    from ouroboros.update_letter import AdmissionUnconfirmed
+    from supervisor.queue import enqueue_with_admission_receipt
     from supervisor.state import control_value, load_state
 
     st = load_state()
     unbound = control_value(st, "owner_chat_id") == (True, None)
-    admitted = enqueue_with_admission_receipt({
+    admitted = enqueue_with_admission_receipt({  # its mark covers a row kept unconfirmed; a durable one is saved
         "id": task_id, "type": "task", "chat_id": WEB_UI_CHAT_ID if unbound else int(st.get("owner_chat_id") or 0),
-        "root_task_id": task_id, "delegation_role": "root",
-        "text": text, "metadata": metadata, "_require_worker_pool": True, "_require_unique_task_id": True,
-    })
-    if not isinstance(admitted, dict):
-        return "refused"
-    if admitted.get("_admission_blocked"):
-        return str(admitted.get("_worker_pool_disabled_reason") or admitted["_admission_blocked"])
-    persist_queue_snapshot(reason="update_description_requested")
-    return ""
+        "root_task_id": task_id, "delegation_role": "root", "text": text, "metadata": metadata,
+        "_require_worker_pool": True, "_require_unique_task_id": True}, mark="update_description_requested")
+    answer = admitted if isinstance(admitted, dict) else {"_admission_blocked": "refused"}
+    if answer.get("_admission_uncertain"):  # neither queued nor refused: the request keeps this task id
+        raise AdmissionUnconfirmed(task_id)
+    blocked = answer.get("_admission_blocked")
+    return str(answer.get("_worker_pool_disabled_reason") or blocked) if blocked else ""
 
 
 _KNOWN_UPDATE_PLAN_KINDS = frozenset({"clean", "conflicting"})
@@ -657,7 +659,7 @@ def _stop_repo_writers(reason: str) -> list[str]:
         open_repo_writer_admission()
         return [f"active:{label}" for label in blocked]
     from supervisor import workers as worker_state
-    from supervisor.restart_retention import capture_update_returns
+    from supervisor.restart_retention import capture_update_returns, name_late_returns, prepare_restart_returns
 
     try:
         with worker_state._queue_lock:
@@ -684,10 +686,11 @@ def _stop_repo_writers(reason: str) -> list[str]:
                 restart_transaction_id=restart_transaction_id,
                 additional_task_ids=owner_wait_ids,
             )
-            from supervisor.restart_retention import prepare_restart_returns
+            from supervisor.queue import name_queue_returns
 
-            # The update's restart returns active work and the runnable queue (#1563).
-            return_ids = prepare_restart_returns(DRIVE_ROOT, worker_state.RUNNING, list(worker_state.PENDING),
+            # The update's restart returns active work and the runnable queue (#1563), its list taken once the
+            # durable admissions already writing settled; it names no RETURNS_NAMED (#2799).
+            return_ids = prepare_restart_returns(DRIVE_ROOT, worker_state.RUNNING, name_queue_returns(worker_state.PENDING),
                                                 transaction_id=restart_transaction_id,
                                                 direct=worker_state.direct_chat_turns(),
                                                 owner_wait_ids=owner_wait_ids)
@@ -730,9 +733,7 @@ def _stop_repo_writers(reason: str) -> list[str]:
     blockers = [f"service:{label}" for label in failed] + custody_blockers
     update_returns["quiesced"] = not blockers
     if not blockers and reason != "manual_rollback":  # a helper started after the returns were named (#3192);
-        from supervisor.restart_retention import name_late_returns  # a stop that did not quiesce adds no names
-
-        name_late_returns(DRIVE_ROOT, restart_transaction_id)
+        name_late_returns(DRIVE_ROOT, restart_transaction_id)  # a stop that did not quiesce adds no names
     return blockers
 
 

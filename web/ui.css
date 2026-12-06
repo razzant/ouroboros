@@ -2729,8 +2729,8 @@ body.keyboard-open .ui-modal { margin-block: 0 auto; }
 .status-mark[data-hue="failed"] { color: var(--red); }
 .status-mark[data-hue="neutral"] { color: var(--text-meta); }
 @keyframes status-mark-bounce {
-    0%, 52%, 100% { transform: translateY(0) scale(1); opacity: 0.55; }
-    26% { transform: translateY(-4px) scale(1.18); opacity: 1; }
+    0%, 100% { transform: translateY(0) scale(1); opacity: 0.55; }
+    50% { transform: translateY(-4px) scale(1.18); opacity: 1; }
 }
 @media (prefers-reduced-motion: reduce) {
     .status-mark[data-shape="moving"] > i { animation: none; }

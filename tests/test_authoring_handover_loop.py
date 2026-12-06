@@ -21,6 +21,7 @@ from ouroboros.llm import LLMClient
 from ouroboros.outcomes import derive_loop_outcome
 from ouroboros.owner_mailbox import KIND_FINALIZE_NOW, KIND_OWNER_MODEL, write_owner_message
 from ouroboros.tools.registry import ToolRegistry
+from tests._safety_fixtures import offline_safety_model_reply  # noqa: F401 - pytest fixture
 from tests.test_completion_selection import finish
 
 PRIMARY = "openai/model-a"
@@ -1799,7 +1800,7 @@ def test_selected_handover_keeps_the_real_verification_nudge_and_its_record(epis
     assert "receipt_absent" in outcome["outcome_axes"]["objective"]["warnings"]
 
 
-def test_selected_handover_keeps_the_real_skill_readiness_nudge(episode):
+def test_selected_handover_keeps_the_real_skill_readiness_nudge(episode, safety_model_reply):
     from tests.test_loop_skill_finalization import _write_self_authored_skill
 
     _write_self_authored_skill(episode.root)

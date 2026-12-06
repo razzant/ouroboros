@@ -42,8 +42,8 @@ from ouroboros import chat_chain, memory_inventory, memory_view_events as events
 from ouroboros.context_timing import timed, timed_section
 from ouroboros.memory_view_work import stored_bounds
 from ouroboros.contracts.chat_id_policy import WEB_UI_CHAT_ID
-from ouroboros.dialogue_provenance import (owner_speech, place_row_facts, recorded_person, recorded_speaker, row_class,
-                                           warm_lineage)
+from ouroboros.dialogue_provenance import (AGENT_AUTHOR, _derives, label_under_route, owner_speech, place_row_facts,
+                                           recorded_person, recorded_speaker, row_class, transport_facts, warm_lineage)
 
 _RANKS = ("retold", "considered", "nobody considered")  # F6w folds the first first
 MAIN = str(WEB_UI_CHAT_ID)
@@ -225,6 +225,9 @@ def capture(store: Any, root: Any, spec: Any, label: Callable[..., str], by_room
                                 "first": first, "notes": [], "words": [], "tasks": [], "silent": "", "folds": [],
                                 "newest": chat_chain.format_address(newest[0]) if newest else "",
                                 "last": newest[2] if newest else -1}
+        stated = _room_route(room, in_hand[room]) if place and engaged else ""
+        if stated:
+            item["via"] = stated  # its room line states the route once (``render_group``)
         group.setdefault("label", item["label"])
         group["rooms"].append(item)
         if not engaged:
@@ -247,8 +250,17 @@ def capture(store: Any, root: Any, spec: Any, label: Callable[..., str], by_room
             if n in claimed:
                 folded_rows.setdefault(claimed[n], []).append(entry)
                 continue
-            if cls["author"]["kind"] == "host":
-                shown.append((item, entry, {**cls["author"], "rank": 1, "counted": False}, None))
+            author = cls["author"]
+            host = author["kind"] == "host"
+            owner = not host and owner_speech(entry[1], author)
+            # Under the room's route, an untransported row says so. Owner, program and standalone host rows
+            # also travel apart from that heading; a transport they actually record stays explicit in both views.
+            alone = owner or host or author["kind"] == AGENT_AUTHOR
+            recorded = isinstance(entry[1].get("transport"), dict) and transport_facts(entry[1]["transport"])
+            in_room = ({"in_room": label_under_route(entry[1], author, stated)}
+                       if stated and not (alone and recorded) else {})
+            if host:
+                shown.append((item, entry, {**author, "rank": 1, "counted": False, **in_room}, None))
                 continue
             told = telling.considers(entry)
             # The rank keeps every act, an act from before the rule too; ``counted`` (what awaits a page) takes in an
@@ -257,8 +269,8 @@ def capture(store: Any, root: Any, spec: Any, label: Callable[..., str], by_room
             counted = (debt if overheard else acts).considers(entry) or told and not overheard  # an act of mine named it
             rank = 0 if told else 1 if not _unconsidered(entry, cls["author"], considered) or (
                 noted is not None and (_instant(entry[1].get("ts")) or noted) <= noted) else 2
-            shown.append((item, entry, {**cls["author"], "rank": rank, "counted": counted},
-                          None if owner_speech(entry[1], cls["author"]) else again.get(entry[0]["row_sha256"])))
+            shown.append((item, entry, {**author, "rank": rank, "counted": counted, **in_room},
+                          None if owner else again.get(entry[0]["row_sha256"])))
         for k, rows in sorted(folded_rows.items()):
             fold = folds[k]
             item["folds"].append({"sentence": str(fold[1]["wake_summary"]), "ts": str(fold[1].get("ts") or ""),
@@ -305,7 +317,9 @@ def _write_lines(shown, event_rooms, texts, root):
         events.finish_capture(room["events"], texts)
     by_room: Dict[int, tuple[Dict[str, Any], List[Tuple[str, Dict[str, Any]]]]] = {}
     for item, entry, author, earlier in shown:
-        word = mv._spoken(entry, author, texts, root)
+        # A wordless reaction leaves its target's words to its own reader (``dialogue_provenance.reaction_note``).
+        heading = {**author, "label": author["in_room"]} if "in_room" in author else None
+        word = mv._spoken(entry, author, texts, root, heading=heading, reaction_excerpt=False)
         if earlier is not None:  # the earlier copy's words: one line naming it, this row's text never read
             first, where = chat_chain.format_address(earlier[0]), earlier[1] or item["room_id"]
             same = "the same words as" if earlier[1] is None else f"the same row as in room {where}:"
@@ -366,6 +380,17 @@ def _conversation_chat(place: Mapping[str, Any]) -> int:
 
     keys = [place.get(key) for key in ("provider", "account_id", "conversation_id")]
     return presence_chat_id(conversation_key(*keys, ""))
+
+
+def _room_route(room: str, rows: List[Entry]) -> str:
+    """The route a place room's line states (``transport_facts``): that of the newest of its ``rows`` whose transport
+    derives this room's chat id (``dialogue_provenance._derives``), else ``""``; heads under the line read relative to
+    it (``label_under_route``)."""
+    for _address, meta, _pos in reversed(rows) if room.lstrip("-").isdigit() else ():
+        transport = meta.get("transport")
+        if isinstance(transport, Mapping) and _derives(transport, int(room)):
+            return transport_facts(transport)
+    return ""
 
 
 def _repeats(rows: List[Entry]) -> Dict[str, Dict[str, Any]]:

@@ -814,18 +814,21 @@ def _reseal_same_route(candidate, *, target, previous_source, source, physical):
 
 
 def rebind_clock_candidate(candidate: WireCandidateManifest, *, target: Mapping[str, Any],
-                           source_payload: Mapping[str, Any]) -> Tuple[WireCandidateManifest, Dict[str, Any]]:
-    """Stamp the canonical source and its bound physical twin with one clock sample."""
+                           source_payload: Mapping[str, Any],
+                           alternating: bool = False) -> Tuple[WireCandidateManifest, Dict[str, Any]]:
+    """Stamp the canonical source and its bound physical twin with one clock sample; ``alternating``: the line's
+    place in the copy a strict chat template accepts (``send_clock.stamp_clock_note``)."""
     from ouroboros.send_clock import split_clock_note, stamp_clock_note
 
-    blocks = candidate.source_profile.api_surface == "messages"
-    source = stamp_clock_note(dict(source_payload), blocks=blocks)
+    layout = {"blocks": candidate.source_profile.api_surface == "messages", "alternating": alternating}
+    source = stamp_clock_note(dict(source_payload), **layout)
     if source == source_payload:
         return candidate, source
     previous = candidate.physical_payload()
-    physical = stamp_clock_note(previous, blocks=blocks, same_line_as=source)
-    note, clock_free = split_clock_note(physical)
-    if note != split_clock_note(source)[0] or clock_free != split_clock_note(previous)[1]:
+    physical = stamp_clock_note(previous, **layout, same_line_as=source)
+    note, clock_free = split_clock_note(physical, alternating=alternating)
+    if (note != split_clock_note(source, alternating=alternating)[0]
+            or clock_free != split_clock_note(previous, alternating=alternating)[1]):
         raise ValueError("clock refresh changed unrelated physical input")
     return _reseal_same_route(candidate, target=target, previous_source=source_payload,
                               source=source, physical=physical), source

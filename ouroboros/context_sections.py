@@ -16,7 +16,7 @@ from datetime import datetime
 from typing import Any, List, Optional
 
 from ouroboros.context_budget import LARGE_CONTEXT_SECTION_CHARS
-from ouroboros.section_floor import HostSection, report_text
+from ouroboros.section_floor import BindingSection, HostSection, report_text
 from ouroboros.context_timing import timed_section
 
 log = logging.getLogger(__name__)
@@ -369,9 +369,10 @@ def _installed_skills_section(env: Any, skills: Any, selected_skill: str = "") -
             if token_effect:
                 lines.append(f"  Token effect: {token_effect}")
         if surfaces:
-            # Every name, sorted so registration order never moves these cached bytes: a cut list read as the
-            # whole set (the 27.10 call enabled 7 of 24 desktop tools and told the owner the rest did not exist).
-            lines.append(f"  Tools: {', '.join(sorted(surfaces))}")
+            # Live extension tools are mapped with full descriptions in Block B (Connections); keep only the count
+            # pointer here so Block C never duplicates the whole tool list or drifts from Block B (#4736).
+            count = len(surfaces)
+            lines.append(f"  Tools: {count} registered tool{'' if count == 1 else 's'} (listed in Connections)")
             listed = True
         elif skill.get("runnable_via_skill_exec"):
             lines.append("  Tools: skill_exec")
@@ -380,11 +381,10 @@ def _installed_skills_section(env: Any, skills: Any, selected_skill: str = "") -
     for form in (lines, operative):  # the call each address completes, once per form, before the untrusted metadata
         if any(line.startswith(_ADDRESSED) or _WHOLE in line for line in form):
             form.insert(len(_INSTALLED_SKILLS_HEADING) - 1, _MANIFEST_READ)
-    if listed:  # a skill_exec line names no registered tool, and its skill's name loads nothing
-        lines.insert(1, 'A "Tools" line that lists a skill\'s registered tools names all of them; '
-                        'enable_tools("<skill name>") loads them in one call where their schemas are not in the '
-                        "request yet.")
-        operative.insert(1, 'enable_tools("<skill name>") loads all tools a skill registers in one call.')
+    if listed:  # a skill_exec line names no registered tool, and its skill's name inspects nothing
+        lines.insert(1, 'Registered extension tools are listed in Connections and callable via call_tool; '
+                        'enable_tools("<skill name>") shows all call schemas for that skill.')
+        operative.insert(1, 'enable_tools("<skill name>") shows all call schemas a skill registers.')
     return HostSection("installed_skills", "\n".join(lines), "\n".join(operative), "list_skills")
 
 
@@ -571,8 +571,9 @@ _RUNTIME_COUNTED_LISTS = (
 _RUNTIME_SIZED_TEXTS = (("official_update", "letter", "text"),)
 
 
-def runtime_host_section(data: dict, coordination: str = "") -> HostSection:
+def runtime_host_section(data: dict, coordination: str = "", *, binds: tuple = (), notes: tuple = ()) -> HostSection:
     """Retain scalar facts and authority; show the producer's observational lists by exact count.
+    ``binds``: the tree's holds read with its ``notes`` (``task_tree_ledger.tree_ledger_tail``), kept beside the text.
 
     Grants, constraints, task contracts, origin words, review obligations, the filesystem
     affordances and the coordination ledger remain exact. Lists of past runs and their results,
@@ -602,8 +603,9 @@ def runtime_host_section(data: dict, coordination: str = "") -> HostSection:
             if isinstance(node, dict) and isinstance(node.get(path[-1]), kind):
                 node[path[-1]] = {fact: len(node[path[-1]]), "details": "retained full runtime section"}
     heading = "## Runtime context\n\n"
-    return HostSection("runtime", heading + json.dumps(data, ensure_ascii=False, separators=(",", ":")) + coordination,
-                       heading + json.dumps(projected, ensure_ascii=False, separators=(",", ":")) + lines + coordination)
+    return BindingSection("runtime", heading + json.dumps(data, ensure_ascii=False, separators=(",", ":")) + coordination,
+                          heading + json.dumps(projected, ensure_ascii=False, separators=(",", ":")) + lines + coordination,
+                          binds=binds, notes=notes)
 
 
 def _sanitize_live_works_dict(live: Any) -> tuple[Any, bool]:
@@ -820,14 +822,17 @@ def _refresh_projection(proj: Any, *, fresh_live: Optional[dict], only_if_smalle
         return proj, False
     from dataclasses import replace as _dc_replace
 
+    own, behind = _refresh_projection(getattr(proj, "own", None), fresh_live=fresh_live, only_if_smaller=only_if_smaller)
+    if behind:  # a start sent again after a sleep stands before the view this process captured (``start_lease``)
+        proj = _dc_replace(proj, own=own)
     try:
         content = json.loads(proj.system_content_json)
     except (ValueError, TypeError):
-        return proj, False
+        return proj, behind
     # Preserve whatever form (whole vs compact) the fitter actually selected for this projection (Opus W2 B1).
     new_content, hit = _refresh_content(content, fresh_live=fresh_live, only_if_smaller=only_if_smaller, operative=None)
     if not hit:
-        return proj, False
+        return proj, behind
     new_json = json.dumps(new_content, ensure_ascii=False, sort_keys=True)
     delta_tokens = (len(proj.system_content_json) - len(new_json)) // 4
     est = max(0, int(getattr(proj, "estimated_tokens", 0) or 0) - delta_tokens)
@@ -837,8 +842,9 @@ def _refresh_projection(proj: Any, *, fresh_live: Optional[dict], only_if_smalle
 
 def refresh_runtime_section_in_messages(messages: list, plan: Any = None, *, root: Any = None,
                                         exclude: str = "", only_if_smaller: bool = False) -> tuple[Any, bool]:
-    """Re-render stale/bloated ``## Runtime context`` in ``messages[0]`` and ``plan`` (core + projections) at
-    declared boundaries (cold Resume and physical overflow recovery; owner 2026-12-03 Q6=A). Ordinary rounds never call this."""
+    """Re-render stale/bloated ``## Runtime context`` in ``messages[0]`` and ``plan`` (core + projections) at declared
+    boundaries (a cold Resume and physical overflow recovery, as my human chose on 3 December 2026). Ordinary rounds never call this;
+    a timely return from a chosen cold sleep sends its answered row instead (``start_lease``, the later choice)."""
     if not messages or not isinstance(messages[0], dict) or messages[0].get("role") != "system":
         return plan, False
     fresh_live = _live_works_if_readable(root, exclude=exclude)
@@ -888,7 +894,9 @@ def refresh_runtime_section_in_messages(messages: list, plan: Any = None, *, roo
             if h0 or h1 or h2:
                 plan_updates["first_contact_normal"] = (p0, p1, p2, fcn[3], fcn[4])
         if plan_updates:
-            plan = _dc_replace(plan, **plan_updates)
+            from ouroboros.start_lease import recounted
+
+            plan = recounted(_dc_replace(plan, **plan_updates), messages)
             changed = True
     return plan, changed
 
@@ -900,14 +908,15 @@ def refresh_runtime_for_resume(ctx: Any, messages: list, plan: Any) -> tuple[Any
         messages, plan, root=root, exclude=str(getattr(ctx, "task_id", "") or ""), only_if_smaller=False)
 
 
-def refresh_runtime_for_overflow(ctx: Any) -> bool:
-    """Overflow-recovery boundary refresh: shrinks stale/bloated ``Runtime context`` before cutting dialogue/memory."""
+def refresh_runtime_for_overflow(ctx: Any, *, only_if_smaller: bool = True) -> bool:
+    """Overflow-recovery boundary refresh: shrinks stale/bloated ``Runtime context`` before cutting dialogue/memory.
+    ``only_if_smaller=False``: the fresh facts whatever their length, for a retry an exact count compares (#4528)."""
     tool_ctx = getattr(getattr(ctx, "tools", None), "_ctx", None)
     root = getattr(tool_ctx, "budget_drive_root", None) or getattr(tool_ctx, "drive_root", None)
     before_sys = ctx.messages[0] if ctx.messages else None
     plan, changed = refresh_runtime_section_in_messages(
         ctx.messages, ctx.context_fit_plan, root=root, exclude=str(getattr(ctx, "task_id", "") or ""),
-        only_if_smaller=True)
+        only_if_smaller=only_if_smaller)
     if changed:
         ctx.context_fit_plan = plan
         if tool_ctx is not None:
@@ -939,6 +948,17 @@ def earlier_obligation_lines(state: Any, repo_key: str, limit: Optional[int] = N
     return lines
 
 
+def _continuity_marker_lines(state: Any, stale_status: tuple[dict, str]) -> List[str]:
+    lines = []
+    marker, look_unreadable = stale_status
+    if marker:
+        lines += [f"- stale_marker={marker['ts']}: {marker['reason']}",
+                  f"  invalidated_by={state.stale_marker_attribution_note(marker=marker)}"]
+        if look_unreadable:
+            lines.append(f"  preflight_unreadable={look_unreadable} (marker unverified)")
+    return lines
+
+
 def continuity_status_lines(state: Any, repo_dir: pathlib.Path,
                             stale_status: tuple[dict, str] = ({}, "")) -> List[str]:
     """Current facts and uncertainty once, whole; historical executions have a reader.
@@ -947,12 +967,7 @@ def continuity_status_lines(state: Any, repo_dir: pathlib.Path,
 
     repo_key = make_repo_key(repo_dir)
     lines = ["## Review Continuity", f"- repo_key={repo_key}"]
-    marker, look_unreadable = stale_status
-    if marker:
-        lines += [f"- stale_marker={marker['ts']}: {marker['reason']}",
-                  f"  invalidated_by={state.stale_marker_attribution_note(marker=marker)}"]
-        if look_unreadable:
-            lines.append(f"  preflight_unreadable={look_unreadable} (marker unverified)")
+    lines += _continuity_marker_lines(state, stale_status)
     latest = state.latest_attempt_for(repo_key=repo_key)
     warnings = [str(w) for w in (getattr(latest, "readiness_warnings", None) or []) if str(w).strip()
                 and getattr(latest, "status", "") != "succeeded"]  # a landed attempt owes none
@@ -962,11 +977,18 @@ def continuity_status_lines(state: Any, repo_dir: pathlib.Path,
     return lines + earlier_obligation_lines(state, repo_key)
 
 
-def review_status_host_section(state: Any, repo_dir: pathlib.Path, drive_root: pathlib.Path) -> str:
-    from ouroboros.review_state import format_status_section, make_repo_key, stale_marker_status
+def review_status_host_section(state: Any, repo_dir: pathlib.Path, drive_root: pathlib.Path, *,
+                               execution_root: Optional[pathlib.Path] = None) -> str:
+    from ouroboros.review_state import format_status_section, load_state, make_repo_key, stale_marker_status
 
+    execution_root = execution_root or drive_root
+    marker_state = state if execution_root == drive_root else load_state(execution_root)
     repo_key = make_repo_key(repo_dir)
-    return HostSection('review_continuity',
-                       '\n'.join([format_status_section(state, repo_dir), *earlier_obligation_lines(state, repo_key, 120)]),
-                       '\n'.join(continuity_status_lines(state, repo_dir, stale_marker_status(state, drive_root, repo_key))
-                                 + ['Historical review ledger: review_status().']))
+    stale = stale_marker_status(marker_state, execution_root, repo_key, ledger_root=drive_root)
+    if not (state.latest_attempt() or state.earlier_open_obligations(repo_key) or stale[0]):
+        return ""
+    operative = continuity_status_lines(state, repo_dir, stale)
+    full = [format_status_section(state, repo_dir), *_continuity_marker_lines(marker_state, stale),
+            *earlier_obligation_lines(state, repo_key, 120)]
+    return HostSection('review_continuity', '\n'.join(full),
+                       '\n'.join([*operative, 'Historical review ledger: review_status().']))

@@ -206,8 +206,10 @@ class HostServiceContext:
         tool_schemas_getter: Optional[Callable[[], list[dict[str, Any]]]] = None,
         ws_broadcaster_getter: Optional[Callable[[], Callable[[dict], None]]] = None,
         presence_runner: Optional[Callable[..., Any]] = None,
+        managed_queue: bool = False,
     ):
         self.data_dir = pathlib.Path(data_dir)
+        self.managed_queue = managed_queue
         self.bridge_getter = bridge_getter or self._default_bridge
         self.tool_schemas_getter = tool_schemas_getter or self._default_tool_schemas
         self.ws_broadcaster_getter = ws_broadcaster_getter or self._default_ws_broadcaster
@@ -1492,6 +1494,7 @@ def create_host_service_app(
     tool_schemas_getter: Optional[Callable[[], list[dict[str, Any]]]] = None,
     ws_broadcaster_getter: Optional[Callable[[], Callable[[dict], None]]] = None,
     presence_runner: Optional[Callable[..., Any]] = None,
+    managed_queue: bool = False,
 ) -> Starlette:
     # host_notify imports this module's helpers; mounted here, imported lazily.
     from ouroboros.gateway.host_notify import _api_notify
@@ -1527,7 +1530,7 @@ def create_host_service_app(
     # The data root's one context: a linked Ouroboros's messages share it, also one that came before this service.
     app.state.host_service_context = host_service_context(
         data_dir, bridge_getter=bridge_getter, tool_schemas_getter=tool_schemas_getter,
-        ws_broadcaster_getter=ws_broadcaster_getter, presence_runner=presence_runner)
+        ws_broadcaster_getter=ws_broadcaster_getter, presence_runner=presence_runner, managed_queue=managed_queue)
     return app
 
 

@@ -74,6 +74,17 @@ def test_hub_rows_need_no_catalog_and_offer_skip_review(index, count):
     assert all(row["install"] is None for row in rows.values())  # no install record: no source facts
 
 
+def test_attestation_tool_and_cards_agree_on_skill_origins(index):
+    from ouroboros.tools.skill_exec import get_tools
+
+    build, drive_root = index
+    skills = [_skill(drive_root, bucket, f"sample-{bucket}") for bucket in ("clawhub", "native")]
+    rows, _ = build(0, extra=skills)
+    assert all(rows[skill.name]["owner_attestable"] for skill in skills)
+    tool = next(tool for tool in get_tools() if tool.name == "skill_owner_action")
+    assert "any skill origin" in tool.schema["description"] and "deterministic preflight" in tool.schema["description"]
+
+
 def test_the_manifest_read_never_fetches(index, monkeypatch):
     """GET /api/extensions/{skill}/manifest carries the same review facts and no source read."""
     import asyncio

@@ -42,7 +42,16 @@ def _assert_unknown(text):
     assert "before retrying" in text
 
 
-@pytest.mark.parametrize(("projection", "timeout_phase"), [("typed", "initialize"), ("text", "after_effect")])
+def _trace(result):
+    from ouroboros.loop_tool_execution import _typed_result_metadata
+
+    tool = "mcp_controlled__apply"
+    return {"tool": tool, **_typed_result_metadata(tool, result.text, True, result)}
+
+
+@pytest.mark.parametrize(("projection", "timeout_phase"), [
+    ("typed", "initialize"), ("typed", "after_effect"), ("text", "after_effect"),
+])
 def test_timeout_disclosure_survives_registry_and_status_read(
     tmp_path, monkeypatch, registry, timeout_phase, projection,
 ):
@@ -105,7 +114,21 @@ def test_timeout_disclosure_survives_registry_and_status_read(
     else:
         _assert_unknown(text)
     if projection == "typed":
-        assert result.meta.get("mcp_call_not_sent") is (timeout_phase == "initialize")
+        from ouroboros.task_finalization import _prior_tool_allows_quota_continue
+
+        unsent = timeout_phase == "initialize"
+        assert result.meta.get("mcp_call_not_sent") is unsent
+        assert result.meta.get("operation_outcome") == ("completed_no_effect" if unsent else "unknown")
+        trace = _trace(result)
+        assert _prior_tool_allows_quota_continue(trace) is unsent
+        if unsent:
+            for mismatch in (
+                {"status": "ok"}, {"tool_result_status": "ok"}, {"tool_result_code": "EXTENSION_TIMEOUT"},
+                {"tool_result_meta": {"mcp_call_not_sent": True}},  # old trace: cleanup is ambiguous
+                {"tool_result_meta": {**result.meta, "mcp_call_not_sent": False}},
+                {"tool_result_meta": {**result.meta, "backend_settled": False}},
+            ):
+                assert not _prior_tool_allows_quota_continue({**trace, **mismatch}), mismatch
     assert "reconcile" in TOOL_CODE_SPECS["MCP_TIMEOUT"].recovery
     expected = ["op-667"] if timeout_phase == "after_effect" else []
     assert effects == expected
@@ -118,6 +141,39 @@ def test_timeout_disclosure_survives_registry_and_status_read(
     assert calls[-1] == ("status", args)
     assert effects == expected
     assert closed_sessions == [True, False] and closed_transports == [True, True]
+
+
+@pytest.mark.parametrize(("closing", "joined", "answered", "not_sent"), [
+    (True, False, False, True),    # known unsent, but still closing
+    (True, True, False, True),     # inconsistent cleanup facts
+    (False, True, True, False),    # inconsistent submission facts
+])
+def test_timeout_without_consistent_joined_no_send_keeps_effect_unknown(
+    monkeypatch, registry, closing, joined, answered, not_sent,
+):
+    from ouroboros.task_finalization import _prior_tool_allows_quota_continue
+
+    manager = _configure({"url": "https://controlled.invalid/mcp"}, monkeypatch)
+
+    async def list_tools(_cfg, _timeout):
+        return [{"name": "apply", "input_schema": {}}]
+
+    async def timeout(*_args):
+        # Stand in for the transport's local phase facts, never a provider response.
+        exc = TimeoutError("synthetic transport result")
+        exc.mcp_unsent_closing = closing
+        exc.mcp_unsent_joined = joined
+        exc.mcp_server_answered = answered
+        raise exc
+
+    monkeypatch.setattr(manager, "_async_list_tools", list_tools)
+    monkeypatch.setattr(manager, "_async_call_tool", timeout)
+    assert manager.refresh_server("controlled")["ok"]
+    result = registry.execute_result("mcp_controlled__apply", {})
+    assert (result.status, result.code) == ("timeout", "MCP_TIMEOUT")
+    assert result.meta["mcp_call_not_sent"] is not_sent
+    assert result.meta["operation_outcome"] == "unknown"
+    assert not _prior_tool_allows_quota_continue(_trace(result))
 
 
 def test_real_stdio_effect_before_timeout_is_reconciled_by_status_read(tmp_path, registry, monkeypatch):

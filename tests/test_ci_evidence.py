@@ -13,7 +13,7 @@ import xml.etree.ElementTree as ET
 
 import pytest
 
-from tests._shared import retire_injected_export_fault
+from tests._shared import retire_injected_export_fault, suite_python
 
 REPO = Path(__file__).resolve().parents[1]
 SECRET = "synthetic-ci-secret-47d5fb6c-never-sent"
@@ -48,7 +48,7 @@ def _producer_command(tmp_path, source, *, conftest="", broken_export=False, arg
         "import pytest\n"
         f"raise SystemExit(pytest.main({argv!r}))\n", encoding="utf-8")
     command = [sys.executable, "-I", "-S", str(REPO / "scripts/safe_test.py"),
-               "--temp-parent", str(tmp_path), "--", sys.executable, str(entry)]
+               "--temp-parent", str(tmp_path), "--", suite_python(), str(entry)]
     return command, public, private
 
 

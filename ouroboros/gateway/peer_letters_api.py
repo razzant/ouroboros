@@ -122,11 +122,10 @@ def _link_refusal(request: Request, caller: dict, *, read_only: bool = False) ->
 
 
 def _admission(root: Any, caller: dict, *, new_work: bool) -> tuple[tuple[str, str] | None, Any]:
-    """What a new letter (``new_work``) or a new answer meets after the link checks, and the link's place: the one
-    reading the place's card states (``peer_links.effective_permissions``, a Panic read for new work only). A repeat
-    of what this link already sent never meets it again: it reads, as GET does."""
+    """Link permissions for new work or an answer. Only new work also meets the authoritative Panic check.
+    Already accepted letters still replay and read without readmission."""
     from ouroboros.peer_links import DOOR_REFUSALS, effective_permissions
-    from ouroboros.place_projection import switch_state
+    from ouroboros.presence_admission import assignment_hold
 
     records = _places(root)
     place = records.places.get(caller["place_id"])
@@ -134,9 +133,10 @@ def _admission(root: Any, caller: dict, *, new_work: bool) -> tuple[tuple[str, s
         return ("link_unknown", "this link's place is no longer connected"), None
     effect = effective_permissions(records.peer(caller["place_id"]), state=place.state,
                                    link={"code_check": "confirmed" if caller.get("code_confirmed") else "pending"},
-                                   switch=switch_state(root) if new_work else "")
-    refused = not effect["messages"] or (new_work and not effect["assignments"])
-    return (DOOR_REFUSALS[effect["reason"]] if refused else None), place
+                                   switch=assignment_hold(root) if new_work else "")
+    if not effect["messages"] or (new_work and not effect["assignments"]):
+        return DOOR_REFUSALS[effect["reason"]], place
+    return None, place
 
 
 def _room(place: Any) -> int:

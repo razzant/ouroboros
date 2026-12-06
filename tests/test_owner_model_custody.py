@@ -896,6 +896,7 @@ def test_cited_settings_scopes_use_owner_writers_and_uncited_attempts_refuse(hos
 
     root = host[0]
     create_project(root, "room", origin="owner_ui")
+    started_with = {"kind": "model", "model": A, "use_local": False}  # Main's model when the room was made
     _tools, ctx = turn(host, monkeypatch)
     ctx.project_id = "room"
     ctx._owner_directives = [{"source": source, "content": "Set that model for it."}]
@@ -903,7 +904,7 @@ def test_cited_settings_scopes_use_owner_writers_and_uncited_attempts_refuse(hos
         monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", mode)
         refused = _switch_model(ctx, B, scope=scope)
         assert "requires verified owner_words" in refused
-        assert read_model_choice(root, "room") == {"kind": "main"}
+        assert read_model_choice(root, "room") == started_with
         assert json.loads(config.SETTINGS_PATH.read_text(encoding="utf-8"))["OUROBOROS_MODEL"] == A
     result = _switch_model(ctx, B, owner_words="Set that model", scope=scope)
     assert '"ok": true' in result

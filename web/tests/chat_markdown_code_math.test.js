@@ -3,18 +3,37 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import vm from 'node:vm';
 
-// The real vendored parser: whether a block is code is marked's reading, not a guess.
-// The sanitizer and the DOM post-pass are the browser's (test_markdown_reading_browser).
+// The real vendored parser: whether a block is code, or a link names a saved row, is marked's reading, not a guess.
+// The sanitizer and the DOM post-pass are the browser's (test_markdown_reading_browser); here the post-pass meets only
+// the nodes a test hands it by selector (`found`): just enough of a DOM to watch its own moves on them.
 const priorMarked = globalThis.marked;
 const priorDocument = globalThis.document;
 const priorPurify = globalThis.DOMPurify;
 vm.runInThisContext(readFileSync(new URL('../marked.min.js', import.meta.url), 'utf8'));
+class Node {
+    constructor(tag, attributes = {}, children = []) {
+        Object.assign(this, { tagName: tag.toUpperCase(), attributes: { ...attributes }, dataset: {}, className: '', childNodes: [] });
+        this.classList = { add: (name) => { this.className = `${this.className} ${name}`.trim(); } };
+        this.append(...children);
+    }
+    getAttribute(name) { return this.attributes[name] ?? null; }
+    setAttribute(name, value) { this.attributes[name] = String(value); }
+    removeAttribute(name) { delete this.attributes[name]; }
+    append(...nodes) { for (const node of nodes) { node.parent?.childNodes.splice(node.parent.childNodes.indexOf(node), 1); node.parent = this; this.childNodes.push(node); } }
+    replaceWith(...nodes) {
+        const siblings = this.parent.childNodes, at = siblings.indexOf(this);
+        for (const node of nodes) { if (node.parent) node.parent.childNodes.splice(node.parent.childNodes.indexOf(node), 1); node.parent = this.parent; }
+        siblings.splice(at, 1, ...nodes);
+        this.parent = null;
+    }
+}
+let found = {};
 globalThis.document = {
-    createElement: () => ({
-        content: { querySelectorAll: () => [] },
+    createElement: (tag) => (tag === 'template' ? {
+        content: { querySelectorAll: (selector) => found[selector] || [] },
         get innerHTML() { return this.value; },
         set innerHTML(value) { this.value = String(value); },
-    }),
+    } : new Node(tag)),
 };
 globalThis.DOMPurify = { sanitize: (html) => html };
 const { prepareMarkdownSource, renderChatMarkdown } = await import('../modules/chat_markdown.js');
@@ -175,4 +194,68 @@ test('only a ``` that could open a fence keeps its line\'s math in view', () => 
     ]) {
         assert.equal(renderChatMarkdown(source), html, source);
     }
+});
+
+// A link to one saved chat row (`[words](row:<chat>@<ts>#<hex>)`, the address memory_read prints): the parser keeps its
+// words and address for the post-pass, which makes them a room's jump control or plain words.
+const ADDRESS = 'row:7@2025-01-02T03:04:05+00:00#0123456789ab';
+
+test('a link to a saved row keeps its exact address and words; any other destination stays marked\'s own link', () => {
+    assert.equal(renderChatMarkdown(`The post: [full text](${ADDRESS}).`),
+        `<p>The post: <span data-md-row-href="${ADDRESS}">full text</span>.</p>\n`);
+    // Its words keep their Markdown; a negative chat id (a private contact's room) is an address too. A longer digest
+    // stays as written, right or wrong past its first 12 hex: only the host's read of all of it names a row.
+    assert.match(renderChatMarkdown('[the **quiz**](row:-5@2026-01-01T00:00:00+00:00#0123456789abcdef)'),
+        /<span data-md-row-href="row:-5@2026-01-01T00:00:00\+00:00#0123456789abcdef">the <strong>quiz<\/strong><\/span>/);
+    assert.match(renderChatMarkdown('[near](row:7@2025-01-02T03:04:05+00:00#0123456789abf)'),
+        /data-md-row-href="row:7@2025-01-02T03:04:05\+00:00#0123456789abf"/);
+    // A row saved without a time has an address too (chat_chain.row_slot); nothing near an address is read as one:
+    // no prefix, no short digest, no blank, and none in angle brackets, which no author `<` opens here.
+    assert.match(renderChatMarkdown('[x](row:5@#0123456789ab)'), /data-md-row-href="row:5@#0123456789ab"/);
+    for (const href of ['row:abc', 'row:5@t#0123', 'row:5@a b#0123456789ab', 'final:task:0123456789abcdef', ADDRESS]) {
+        assert.doesNotMatch(renderChatMarkdown(`[words](<${href}>)`), /data-md-row-href/, href);
+    }
+    assert.match(renderChatMarkdown('[site](https://example.com/a)'), /<a href="https:\/\/example.com\/a">site<\/a>/);
+});
+
+test('in a room\'s message the row link is a link its room follows; anywhere else it reads as its words', () => {
+    const placeholder = () => {
+        const host = new Node('p');
+        const reference = new Node('span', { 'data-md-row-href': ADDRESS }, [new Node('strong')]);
+        host.append(reference);
+        found = { '[data-md-row-href]': [reference] };
+        return host;
+    };
+    const room = placeholder();
+    renderChatMarkdown(`[x](${ADDRESS})`, { rowLinks: true });
+    const [link] = room.childNodes;
+    assert.equal(link.tagName, 'A');
+    assert.equal(link.className, 'md-link md-row-link');
+    assert.equal(link.dataset.rowLink, ADDRESS);
+    assert.equal(link.attributes.role, 'link');
+    assert.equal(link.tabIndex, 0, 'keyboard reaches it');
+    assert.equal(link.getAttribute('href'), null, 'no destination the page could follow: `#` names a page here');
+    assert.equal(link.getAttribute('target'), null);
+    assert.deepEqual(link.childNodes.map(node => node.tagName), ['STRONG'], 'its words, as written');
+
+    const elsewhere = placeholder();
+    renderChatMarkdown(`[x](${ADDRESS})`);
+    assert.deepEqual(elsewhere.childNodes.map(node => node.tagName), ['STRONG'], 'a document or a Place shows the words');
+    found = {};
+});
+
+// An address a message may not follow (a relative path, a script, a near miss of a row's) leaves no anchor to look
+// like an action: the link's words stand in its place, as a refused image reference's do. A web address stays a link.
+test('a link whose address is refused reads as its words; a web address stays a link that opens outside', () => {
+    const host = new Node('p');
+    const relative = new Node('a', { href: 'notes/next.md' }, [new Node('em')]);
+    const script = new Node('a', { href: 'javascript:alert(1)' }, [new Node('strong'), new Node('code')]);
+    const site = new Node('a', { href: 'https://example.com/a' }, [new Node('b')]);
+    host.append(relative, script, site);
+    found = { a: [relative, script, site] };
+    renderChatMarkdown('x', { rowLinks: true });
+    found = {};
+    assert.deepEqual(host.childNodes.map(node => node.tagName), ['EM', 'STRONG', 'CODE', 'A']);
+    assert.deepEqual([site.getAttribute('href'), site.className, site.target, site.rel, site.childNodes.map(node => node.tagName)],
+        ['https://example.com/a', 'md-link', '_blank', 'noopener noreferrer', ['B']]);
 });

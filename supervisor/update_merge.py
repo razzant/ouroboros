@@ -1147,18 +1147,16 @@ def _recover_assisted_on_boot(tx: Dict[str, Any], supervisor_ready: bool) -> Dic
             if refreshed_conflicts is not None:
                 tx["conflict_paths"] = refreshed_conflicts
         rescue_info: Dict[str, Any] = {}
+        boot_gate = ""
         if not has_progress:
-            refused = refuse_unready_boot_resolver()  # no child imports the markers below, else unwound for the owner
-            if refused:
-                return refused
-            # The server's owner-control path must be resident before the
-            # re-materialized conflict markers land in the live tree (#283); it imports
-            # the first-party ``ouroboros`` and ``supervisor`` packages.
+            from supervisor import workers
             from supervisor.worker_chat_lane import preload_owner_control_path
-
+            boot_gate = assisted_writer_gate_reason(tx)
+            workers.close_repo_writer_admission(boot_gate)
+            if refused := refuse_unready_boot_resolver():
+                return refused
             preload_owner_control_path()
-            # Re-materialization hard-resets the tree: rescue surviving dirty work; the
-            # pointer persists BEFORE materialize and reaches the objective via enqueue.
+            # Rescue surviving work before the hard reset; preserve its pointer in the tx.
             rescue_info = _g.rescue_into_tx(
                 tx, key="progress_rescue", reason="assisted_rematerialize",
                 context="rematerialize", writer=write_update_tx)
@@ -1182,6 +1180,8 @@ def _recover_assisted_on_boot(tx: Dict[str, Any], supervisor_ready: bool) -> Dic
         tx["phase"] = "assisted_resolution"
         tx["resolution_attempts"] = attempts
         write_update_tx(tx)
+        if boot_gate:  # the durable gate now owns the window, including any resolver re-key at enqueue
+            workers.open_repo_writer_admission(expected_reason=boot_gate)
         resumed = bool(enqueue_assisted_resolution_task(tx))  # unadmitted: tx waits for the next boot
         _log_supervisor({"type": "managed_update_assisted_resumed" if resumed else "managed_update_assisted_resume_unadmitted",
                          "resolution_attempts": attempts, "preserved_progress": has_progress,

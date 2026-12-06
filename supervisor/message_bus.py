@@ -183,13 +183,15 @@ class LocalChatBridge:
         if settings:
             self.configure_from_settings(settings)
 
-    def broadcast(self, payload: dict) -> None:
-        """Broadcast to WebSocket clients, excluding A2A virtual chat_ids."""
+    def broadcast(self, payload: dict) -> bool:
+        """Broadcast to WebSocket clients, excluding A2A virtual chat_ids. True only when the bound
+        sender says a running server loop took the frame; never a window's read."""
         chat_id = payload.get("chat_id")
         if is_a2a_chat_id(chat_id):
-            return
+            return False
         if self._broadcast_fn:
-            self._broadcast_fn(payload)
+            return self._broadcast_fn(payload) is True
+        return False
 
     def get_updates(self, offset: int, timeout: int = 10) -> List[Dict[str, Any]]:
         """Return the waiting message and a bounded snapshot of its queued peers.
@@ -1286,6 +1288,7 @@ def send_with_budget(chat_id: int, text: str, log_text: Optional[str] = None,
             meta["narration"] = bool(narration)
         meta.setdefault("narration", False)
         from ouroboros.chat_references import answer_reference, live_transport, projection_fields, visible_source_reply
+        route_known = bool(task_id and DATA_DIR)
         if task_id and DATA_DIR and system_type not in ROOM_FIXED_ROW_TYPES and meta.get("_is_direct_chat") is not True:
             # The one room rule (A4) at the one send seam: a task-addressed host row
             # lands in its task's Project room on the durable row, the WebSocket frame
@@ -1313,6 +1316,7 @@ def send_with_budget(chat_id: int, text: str, log_text: Optional[str] = None,
                 log.debug("progress frame of %s withheld: its room cannot be read now", task_id, exc_info=True)
                 return {"chat_id": 0, "withheld": "task_room_unreadable"}
             except Exception:
+                route_known = False
                 log.debug("room rule failed for %s; the producer's address stands", task_id, exc_info=True)
 
         if not is_progress and task_id:
@@ -1406,4 +1410,7 @@ def send_with_budget(chat_id: int, text: str, log_text: Optional[str] = None,
                     raise MessageTransportError(f"message transport refused: {err}")
         except Exception as exc:
             raise MessageTransportError(str(exc)) from exc
-        return {"chat_id": chat_id}
+        # log_chat returns the canonical row, including on duplicate. It can disagree with this transport call.
+        recorded_room = (stored or {}).get("chat_id") if not is_progress and route_known else None
+        return {"chat_id": chat_id, **({"resolved_chat_id": recorded_room}
+                if type(recorded_room) is int and require_write and meta.get("delivery_id") else {})}

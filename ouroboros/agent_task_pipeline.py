@@ -616,8 +616,13 @@ def _stamp_presence_terminal_facts(
 
     metadata = task.get("metadata") if isinstance(task.get("metadata"), dict) else {}
     if reason_code == "resource_refusal_no_resend":
-        proof = presence_retry_proof(task, usage, llm_trace, ctx)
-        if proof:
+        from ouroboros.task_finalization import saved_presence_quota_project
+
+        refusal = usage.get("resource_refusal")
+        quota = isinstance(refusal, dict) and refusal.get("transport_reason") == "quota"
+        if project := (saved_presence_quota_project(task, ctx) if quota else {}):
+            usage["_quota_moved_presence_project"] = project  # terminal projection still requires round proof
+        elif project is not None and (proof := presence_retry_proof(task, usage, llm_trace, ctx)):
             task["metadata"] = metadata = {**metadata, "presence_retry_proof": proof}
     # The loop's own no-resend predicate, stamped where the Host guard reads the row back: a
     # dispatched attempt left unresolved is not answered by the rail's text or a salvaged draft.
@@ -964,11 +969,15 @@ def emit_task_results(
     # origin label (a wake-up's "consciousness"), so the chat row keeps both.
     _message_meta = {**subagent_message_meta(task, task_id=str(task.get("id") or "")), **initiator_meta(task)}
     from ouroboros.post_task_synthesis import task_tool_metrics
+    from ouroboros.terminal_time import source_task_attempt
     tool_metrics = task_tool_metrics(llm_trace)
+    attempt = source_task_attempt(task)
+    attempt_field = {"task_attempt": attempt} if attempt is not None else {}
     send_event = {
         "type": "send_message", "chat_id": _local_room or task["chat_id"],
         "text": published or "\u200b", "log_text": published or "",
         "format": "markdown", "task_id": task.get("id"), "ts": utc_now_iso(),
+        **attempt_field,  # the producing attempt travels with the owed answer, never inferred at send
         **({"address": LOCAL_FINAL_ADDRESS} if _local_return else {}),
     }
     if _message_meta:
@@ -1028,11 +1037,7 @@ def emit_task_results(
             if publication:  # an already owed or delivered answer needs no new rename
                 ctx._selected_answer_context = None
                 publication = None
-    from ouroboros.terminal_time import source_task_attempt
-
     duration_sec = round(time.time() - start_time, 3)
-    attempt = source_task_attempt(task)
-    attempt_field = {"task_attempt": attempt} if attempt is not None else {}
     _live_delivered = False
 
     def complete_publication() -> None:
@@ -1357,7 +1362,8 @@ def _store_task_result(env: Any, task: Dict[str, Any], text: str,
             # ``status``, ``pass_index``); nothing reads them and new rows carry none.
             root_phase_checkpoint.setdefault("post_task_synthesis", "pending_once")
         review_projection = _compact_review_projection(llm_trace, task, env.drive_root)
-        model_execution = model_execution_projection(usage)
+        model_execution = model_execution_projection(usage, reason_code=reason_code, trace=llm_trace, attempt=task.get("_attempt", 0),
+                                                     plan_record_at=(task.get("budget_drive_root") or env.drive_root, task.get("id")))
         write_task_result(
             env.drive_root,
             str(task.get("id") or ""),
@@ -1445,7 +1451,7 @@ def _store_task_result(env: Any, task: Dict[str, Any], text: str,
 
 
 @timed_section("review_context")
-def build_review_context(env: Any) -> str:
+def build_review_context(env: Any, *, canonical_root: Any = None) -> str:
     """Build a compact review continuity section for the main reasoning context."""
     try:
         from ouroboros.context_sections import continuity_status_lines, earlier_obligation_lines
@@ -1462,22 +1468,22 @@ def build_review_context(env: Any) -> str:
         )
         from ouroboros.task_results import load_task_result
 
-        state = load_state(pathlib.Path(env.drive_root))
+        execution_root = pathlib.Path(env.drive_root)
+        ledger_root = pathlib.Path(canonical_root or getattr(env, "budget_drive_root", None) or execution_root)
+        state = load_state(ledger_root)
         retired = retire_settled_continuations_for_context(
-            env.drive_root, state, lambda tid: load_task_result(env.drive_root, tid))
-        continuations, corrupt = list_review_continuations(env.drive_root)
+            ledger_root, state, lambda tid: load_task_result(ledger_root, tid))
+        continuations, corrupt = list_review_continuations(ledger_root)
         repo_dir = pathlib.Path(env.repo_dir)
         repo_key = make_repo_key(repo_dir)
+        marker_state = state if execution_root == ledger_root else load_state(execution_root)
+        stale = stale_marker_status(marker_state, execution_root, repo_key, ledger_root=ledger_root)
         earlier = earlier_obligation_lines(state, repo_key, limit=120)
-        if not state.latest_attempt() and not continuations and not corrupt and not earlier:
+        if not (state.latest_attempt() or continuations or corrupt or earlier or stale[0]):
             return ""
-
-        # Unfinished work and the checkout's stale marker only: the retired advisory
-        # gate projected no readiness here (decision 3A), and the commit gate is
-        # the panel, tests, custody and binding, none of which this section decides.
         lines: List[str] = ["## Review Continuity", f"- repo_key={repo_key}"]
 
-        marker, look_unreadable = stale_marker_status(state, pathlib.Path(env.drive_root), repo_key)
+        marker, look_unreadable = stale
         if marker:
             lines.append(
                 f"- stale_marker={marker['ts'][:19]}: "
@@ -1511,7 +1517,7 @@ def build_review_context(env: Any) -> str:
                     f"older continuation(s) omitted (showing {_CONTINUATION_CAP} most recent)."
                 )
             for item in shown_continuations:
-                task_status = str((load_task_result(env.drive_root, item.task_id) or {}).get("status") or "missing")
+                task_status = str((load_task_result(ledger_root, item.task_id) or {}).get("status") or "missing")
                 lines.append(
                     f"- task={item.task_id} status={task_status} source={item.source} "
                     f"stage={item.stage} tool={item.tool_name or 'commit_reviewed'} "
@@ -1569,7 +1575,7 @@ def build_review_context(env: Any) -> str:
 
         from ouroboros.section_floor import HostSection
 
-        operative = '\n'.join(continuity_status_lines(state, repo_dir, (marker, look_unreadable)) + lines[continuation_start:]
+        operative = '\n'.join(continuity_status_lines(state, repo_dir, stale) + lines[continuation_start:]
                               + ['Historical review ledger: review_status().'])
         history = format_status_section(state, repo_dir=repo_dir)
         if history:

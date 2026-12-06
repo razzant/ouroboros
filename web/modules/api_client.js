@@ -702,6 +702,8 @@ export const apiClient = {
     desktopBackground: () => fetchJson('/api/desktop/background', { cache: 'no-store' }),
     /** @returns {Promise<Object>} — Python contract: `ouroboros/gateway/contracts.py::DesktopAutostartResponse`. */
     setDesktopBackground: (enabled) => jsonPost('/api/desktop/background', { enabled: Boolean(enabled) }),
+    githubOrigin: () => fetchJson('/api/settings/github-origin', { cache: 'no-store' }),
+    githubOriginChange: (payload) => jsonPost('/api/settings/github-origin', payload, { headers: APP_SETTINGS_ORIGIN }),
     /** `headers`: the caller's declared origin (`APP_SETTINGS_ORIGIN` from the app's own pages). */
     saveSettings: (payload, { headers = {} } = {}) => fetchJson('/api/settings', {
         method: 'POST',

@@ -39,6 +39,7 @@ from ouroboros import places, conversation_lease
 from ouroboros.tool_effects import (EFFECT_GESTURE, EFFECT_MESSAGE, EFFECT_READ, ToolEffect, argument_value,
                                     bound_declaration, connector_of, effect_of, target_values, thread_pairs,
                                     touched_addresses)
+from ouroboros.tool_policy import miss_form, miss_label
 
 _PREFIX = "⚠️ RESOURCE_CONSTRAINT_BLOCKED: "
 PLACE_BINDING_VERSION = 1
@@ -293,49 +294,47 @@ def _conversation_keys(place: Any, effect: Any, targets: Mapping[str, list[str]]
 
 
 def _call_account(ctx: Any, place: Any, account: str = "") -> str:
-    return _account_for(_metadata(ctx), place, account)
-
-
-def _account_for(metadata: Mapping[str, Any], place: Any, account: str = "") -> str:
     if account or place.account_id not in {"", "*"}:
         return account or place.account_id
-    presence = metadata.get("presence") or {}
+    presence = _metadata(ctx).get("presence") or {}
     event = presence.get("event") or {}
     return str(event.get("account_id") or "") if presence.get("transport_skill") == place.connector else ""
 
 
 def dispatch_refusal(ctx: Any, name: str, args: Mapping[str, Any], *, ext_tool: Any = None,
                      is_mcp: bool = False) -> str:
-    """The refusal text for this call, ``""`` to allow."""
+    """The refusal text for this call, ``""`` to allow. A name that is no bare token is named by its length and
+    followed by the call's form (``miss_form``): what made it no bare token is most often the call's own values."""
     from ouroboros.consciousness_authority import is_observe_origin
 
+    label, form = miss_label(name), miss_form(name)
     try:
         call = _call_destinations(ctx, name, args, ext_tool, is_mcp)
     except _PlacesUnreadable as exc:
         effect = effect_of(name, ext_tool=ext_tool, is_mcp=is_mcp, ctx=ctx, args=args)
         if effect.effect == EFFECT_READ and not is_observe_origin(_metadata(ctx)):
             return ""
-        return (_PREFIX + f"The place records need repair, so {name!r} cannot be attributed to a place: {exc}. "
-                "Writes through this connector wait until Circles can read them again.")
+        return (_PREFIX + f"The place records need repair, so {label} cannot be attributed to a place: {exc}. "
+                f"Writes through this connector wait until Circles can read them again.{form}")
     effect = call.effect
     if call.problem:
         repair = ("Its connector's declaration needs a fix (CREATING_SKILLS, \"Declaring a place, tool effects and "
                   "an icon\"), published again, before it runs." if effect.problem else
                   "Call it again with each address argument as declared (string ids; one account and one thread "
                   "beside each list of conversations), or split it.")
-        return _PREFIX + f"Where {name!r} lands cannot be read: {call.problem}. Nothing ran. {repair}"
+        return _PREFIX + f"Where {label} lands cannot be read: {call.problem}. Nothing ran. {repair}{form}"
     if not effect.effect:
         return ""
     if is_observe_origin(_metadata(ctx)) and not (effect.declared and effect.effect == EFFECT_READ):
-        return (_PREFIX + f"Advises permits only declared reads from connectors and MCP; {name!r} may change "
-                "something outside. Use a declared read tool, or change Consciousness to Acts or Changes itself.")
+        return (_PREFIX + f"Advises permits only declared reads from connectors and MCP; {label} may change something "
+                f"outside. Use a declared read tool, or change Consciousness to Acts or Changes itself.{form}")
     if effect.effect == EFFECT_READ:
         return ""
     for reach in call.reaches.values():
         place = reach.place
         if reach.effects - {EFFECT_READ} and place.state in (places.STATE_SILENT, places.STATE_PAUSED):
-            return (_PREFIX + f"{place.label or place.place_id} is {place.state.title()}; {name!r} cannot write there. "
-                    "Change its state in Circles or with configure_presence before writing there.")
+            return (_PREFIX + f"{place.label or place.place_id} is {place.state.title()}; {label} cannot write there. "
+                    f"Change its state in Circles or with configure_presence before writing there.{form}")
     from ouroboros.telegram_owner_bot import is_owner_bot_place
     # An exact owner_bot place (the owner's own bot) never blocks an unattributable call of the connector's separate
     # bot: a new Silent group of A is not a hold on B's omitted-account writes. A reached owner_bot place still holds
@@ -344,9 +343,9 @@ def dispatch_refusal(ctx: Any, name: str, args: Mapping[str, Any], *, ext_tool: 
                if place.state in (places.STATE_SILENT, places.STATE_PAUSED) and not is_owner_bot_place(place)]
     if not call.attributable and blocked:
         labels = ", ".join(place.label or place.place_id for place in blocked)
-        return (_PREFIX + f"The destination of {name!r} cannot be attributed while {labels} is Silent or Paused. "
+        return (_PREFIX + f"The destination of {label} cannot be attributed while {labels} is Silent or Paused. "
                 "Use a tool with declared, attributable targets or change the state in Circles "
-                "or with configure_presence.")
+                f"or with configure_presence.{form}")
     if effect.effect == EFFECT_MESSAGE:
         return _author_refusal(ctx, name, args, call)
     if effect.effect == EFFECT_GESTURE:

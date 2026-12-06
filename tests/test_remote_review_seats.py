@@ -399,3 +399,47 @@ def test_the_host_copy_hold_follows_a_seat_copys_receipt_and_nothing_else(tmp_pa
     assert not seat_capture_owed(data, row)
     assert not seat_capture_owed(data, SimpleNamespace(execution_root=str(tmp_path / "copies" / "a-run")))
     assert not seat_capture_owed(data, SimpleNamespace(execution_root=""))
+
+
+@pytest.mark.parametrize("second_engine, expected", [("disabled", []), ("", ["second", "api"])])
+def test_skill_wave_counts_only_configured_engines_before_dispatch(monkeypatch, second_engine, expected):
+    from ouroboros import remote_engines
+    from ouroboros.review_execution import ReviewRouteKind
+    from ouroboros.tools.review_admission import skill_credential_admission
+
+    monkeypatch.setenv("OPENROUTER_API_KEY", "fixture")
+    monkeypatch.setattr(remote_engines, "engine_connection_rows", lambda settings=None: [
+        {"name": "disabled", "ssh_host": "example.invalid", "enabled": False},
+    ])
+    session = ReviewRouteKind.AGENT_SESSION
+    plan = {"models": ["codex=one", "codex=two", "openai/gpt-5"], "slot_ids": ["first", "second", "api"],
+            "routes": [session, session, ReviewRouteKind.API_CHAT], "engines": ["disabled", second_engine, ""],
+            "use_local": [False] * 3, "additional": [False] * 3, "retrieves": [True, True, False],
+            "parts": [("skill",)] * 3}
+    admitted, withheld, refusal = skill_credential_admission(plan)
+    assert admitted["slot_ids"] == expected
+    assert len(admitted["slot_ids"]) + len(withheld) == len(plan["slot_ids"])
+    assert (refusal is None) == bool(expected)
+    assert withheld[0]["failure_code"] == "remote_engine_disabled"
+    assert "disabled" in withheld[0]["reported_cause"]
+
+
+@pytest.mark.parametrize("trusted", [False, True])
+def test_remote_model_requires_local_trust_before_either_voter_starts(monkeypatch, trusted):
+    from ouroboros import remote_engines
+    from ouroboros.review_execution import ReviewRouteKind
+    from ouroboros.tools.review_admission import skill_credential_admission
+
+    monkeypatch.setenv("OPENROUTER_API_KEY", "fixture")
+    monkeypatch.setattr(remote_engines, "engine_connection_rows", lambda settings=None: [
+        {"name": "lab", "ssh_host": "example.invalid", "enabled": True, "trusted": trusted,
+         "trusted_store": "store", "trusted_principal": "principal"}])
+    plan = {"models": ["openai/gpt-5", "claudexor@lab::codex=gpt-5"], "slot_ids": ["paid", "remote"],
+            "routes": [ReviewRouteKind.API_CHAT] * 2, "use_local": [False] * 2,
+            "additional": [False] * 2, "retrieves": [False] * 2, "parts": [("skill",)] * 2}
+    admitted, withheld, refusal = skill_credential_admission(plan)
+    if trusted:
+        assert admitted["slot_ids"] == plan["slot_ids"] and not withheld and not refusal
+    else:
+        assert admitted["slot_ids"] == [] and len(withheld) == 2
+        assert refusal["kind"] == "remote_engine_untrusted"

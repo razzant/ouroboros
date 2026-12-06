@@ -176,15 +176,22 @@ MAIN_CONFIRMATION = ("Confirm Ultrafast for this model and account in Settings â
 
 def _effective_main_route(settings: dict) -> dict:
     from ouroboros.gateway.settings import _active_main_route
+    from ouroboros.provider_models import parse_model_route
+    from ouroboros.route_choice import box_checked
     from ouroboros.server_runtime import apply_runtime_provider_defaults
 
-    return _active_main_route(apply_runtime_provider_defaults(settings)[0])
+    normalized = apply_runtime_provider_defaults(settings)[0]
+    model = str(normalized.get("OUROBOROS_MODEL") or "").strip()
+    # The old unheaded spelling of a local Main (``qwen3 (local)``) keeps its label's lane; a headed id, its box's.
+    legacy = model.endswith(" (local)") and parse_model_route(model, use_local=False).model == model
+    return _active_main_route(normalized, use_local_override=None if legacy else box_checked(normalized.get("USE_LOCAL_MAIN")))
 
 
 def _main_destination(settings: dict) -> list:
     """``[model, use_local, pin]`` Main's own work runs on in ``settings``, as its Ultrafast rule names a destination:
-    the active route by the resolver every route consumer shares, with its pinned subscription account (``""``:
-    Auto, an API route or the local lane)."""
+    the active route on its box's lane, so a headed id that ends in `` (local)`` (``kind::``, a named engine's) is a
+    network id under an unticked box, while the old unheaded spelling of a local Main stays local, with its pinned
+    subscription account (``""``: Auto, an API route or the local lane)."""
     from ouroboros.model_slots import MODEL_ACCOUNTS_KEY, model_role_option
 
     route = _effective_main_route(settings)
@@ -222,7 +229,7 @@ def check_main_ultrafast(stored: dict, proposed: dict, condition: dict | None) -
         chosen = None
     from ouroboros.provider_models import claudexor_engine, parse_claudexor_model
 
-    engine = claudexor_engine(model) if pin else ""
+    engine = claudexor_engine(model, use_local=local) if pin else ""
     if (not isinstance(chosen, list) or len(chosen) != (6 if engine else 5)
             or chosen[:3] != target or type(chosen[1]) is not bool):
         raise BindingRefused(MAIN_CONFIRMATION)
@@ -286,6 +293,11 @@ def _api_owner_chat_model_sync(request: Request, body: Any) -> JSONResponse:
         return unsaved_error(str(exc), 400, code="chat_model_invalid")
     if refusal := _scope_refusal(body, project_id):
         return unsaved_error(refusal, 400, code="chat_model_invalid")
+    if not project_id:
+        try:  # the Main chat's own text holds the pair, or nothing is written (``main_chat_route_setting``)
+            main_chat_route_setting(choice)
+        except ValueError as exc:
+            return unsaved_error(str(exc), 400, code="chat_model_invalid")
     with settings_document_mutation():
         if project_id:
             try:  # its own model on a server engine: the owner's consent lands in this same room write
@@ -382,7 +394,9 @@ def _write_main_chat(request: Request | None, key: str, value: str, origin: dict
 
 
 def write_main_chat_model(request: Request | None, choice: dict, *, origin: dict | None = None) -> tuple[dict, dict]:
-    """Save the model new work in the Main chat starts on, which a new room copies; Main's reference follows Main.
+    """Save the model new work in the Main chat starts on, which a new room starts on unless its start set one (while
+    it follows Main, the room takes Main's route then: ``composer_cognition.new_room_choice``); Main's reference
+    follows Main.
     The composer's capsule and a cited ``switch_model(scope="new")`` share this writer. ``(previous, saved)``."""
     current = normalize_model_choice(choice)
     held = _write_main_chat(request, MAIN_CHAT_MODEL_KEY, main_chat_route_setting(current), origin)
@@ -523,18 +537,19 @@ def _write_main_route(request: Request | None, choice: dict, *, origin: dict | N
         model_role_option, normalize_model_role_options,
     )
     from ouroboros.provider_models import claudexor_engine, parse_claudexor_model, provider_for_model
+    from ouroboros.route_choice import box_checked
 
     result = {"ok": True, "project_id": ""}
 
     def transform(current):
-        old = _active_main_route(current)
+        old = _active_main_route(current, use_local_override=box_checked(current.get("USE_LOCAL_MAIN")))
         model, local = choice["model"], choice["use_local"]
-        subscription = not local and provider_for_model(model) == "claudexor"
+        subscription = provider_for_model(model, use_local=local) == "claudexor"
         pin = str(model_role_option(MODEL_ACCOUNTS_KEY, "main", settings=current) or "")
         try:
             keep = (subscription and not old["use_local"] and old["provider"] == "claudexor"
                     and parse_claudexor_model(model)[0] == parse_claudexor_model(old["model"])[0]
-                    and claudexor_engine(model) == claudexor_engine(old["model"]))
+                    and claudexor_engine(model, use_local=False) == claudexor_engine(old["model"], use_local=False))
         except ValueError:  # an unreadable saved route keeps no pin; the new choice is saved as chosen
             keep = False
         updated = apply_model_role_override(current, role="main", model=model,

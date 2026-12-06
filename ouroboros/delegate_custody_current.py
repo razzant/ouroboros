@@ -450,7 +450,7 @@ def tree_unbound_starts(root, tree: str) -> list:
                    and (row := facts["request"]).get("invocation_id") and not review_owned_source(row.get("source"))})
 
 
-def task_snapshot(root, task_id: str = "", *, root_task_id: str = "", wait_sec=store.STORE_WAIT_SEC):
+def task_snapshot(root, task_id: str = "", *, root_task_id: str = "", wait_sec=store.STORE_WAIT_SEC, review_wave_id=""):
     """One transaction's task runs and pending invocations; STARTED crosses no read gap.
 
     Runs use the task index. The request predicate scans only custody_open:
@@ -464,13 +464,20 @@ def task_snapshot(root, task_id: str = "", *, root_task_id: str = "", wait_sec=s
     with store.open_store(root, write=False, wait_sec=wait_sec) as txn:
         if root_task_id:
             where, params = _selected(txn, _TREE, _LEGACY_TREE, (root_task_id, root_task_id))
+            if review_wave_id:
+                where, params = f"({where}) AND json_extract(facts, '$.review_wave_id')=?", (*params, review_wave_id)
             raw = txn.custody_raw_rows(where, params)
-            requests = [facts for _, _, facts in tree_requests(txn, root_task_id)]
+            requests = [facts for _, _, facts in tree_requests(txn, root_task_id)
+                        if not review_wave_id or facts["request"].get("review_wave_id") == review_wave_id]
         else:
-            raw = txn.custody_raw_rows("task_id=?", (mine,))
+            # A skill's billing key addresses one purchase within the task (including the shared Skills page).
+            args = (mine, review_wave_id) if review_wave_id else (mine,)
+            wave = " AND json_extract(facts, '$.review_wave_id')=?" if review_wave_id else ""
+            raw = txn.custody_raw_rows("task_id=?" + wave, args)
+            wave = " AND json_extract(facts, '$.request.review_wave_id')=?" if review_wave_id else ""
             requests = [json_loads(row["facts"]) for row in txn.conn.execute(
                 "SELECT facts FROM obligations WHERE set_name='custody_open' "
-                "AND CAST(json_extract(facts, '$.request.task_id') AS TEXT)=? ORDER BY rowid", (mine,))]
+                "AND CAST(json_extract(facts, '$.request.task_id') AS TEXT)=?" + wave + " ORDER BY rowid", args)]
     runs_by_id = {rid: json_loads(text) for rid, text in raw.items()}
     if root_task_id and mine:
         runs_by_id = {rid: facts for rid, facts in runs_by_id.items() if facts.get("task_id") == mine}

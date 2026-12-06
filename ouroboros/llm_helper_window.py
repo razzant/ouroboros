@@ -91,7 +91,7 @@ def main_wire_ceiling(requested: int, limit, context, target=None, payload=None)
     from ouroboros.context_budget import MAIN_REPLY_RESERVE_TOKENS, main_reply_ceiling, main_reply_may_grow
     from ouroboros.transport_custody import sealed_provider_routing
 
-    routing = sealed_provider_routing(payload) if payload else None
+    routing = (sealed_provider_routing(payload) or {}) if payload is not None else None
     may_grow = main_reply_may_grow(
         required_book_tokens=int(getattr(context, "required_book_tokens", 0) or 0),
         hinted_start=bool((getattr(context, "first_contact_plan", None) or ("", False))[1]),

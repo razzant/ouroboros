@@ -73,7 +73,7 @@ async function withChat(run) {
             assert.ok(button && !button.hidden);
             for (const click of button.listeners.get('click')) await click({ target: button });
         };
-        await run(log, chat, (id = TASK) => walkCard(messages, id), { read, older });
+        await run(log, chat, (id = TASK) => walkCard(messages, id), { read, older, messages });
     } finally { instance?.destroy(); restoreDom(prior); }
 }
 
@@ -208,6 +208,90 @@ test('physical attempt zero keeps its live counters in either delivery order', a
 
 const saved = (event, id, extra = {}) => ({ ...event, role: 'system', system_type: 'task_summary',
     text: '', history_id: id, ...extra });
+
+test('late answer delivery repaints only the shown ending of the same attempt, without another chat row', async () => {
+    const recovery = { cause: 'app_stop', answer: 'exhausted', delivery_id: `final:${TASK}:0123456789abcdef`, attempt: 2 };
+    const failed = doneFrame(2, T2, SECOND, {}, { status: 'failed', reason_code: 'finalization_incomplete',
+        terminal_origin: 'model_final', finalization_recovery: { ...recovery, delivery_bound: false },
+        outcome_axes: { lifecycle: { status: 'failed' }, execution: { status: 'infra_failed' } },
+        terminal_delivery: { state: 'exhausted', delivery_id: recovery.delivery_id, chat_id: 2 } });
+    const update = (attempt, revision) => ({ type: 'task_outcome_updated', task_id: TASK, task_attempt: attempt, ts: R3,
+        current_outcome: { task_id: TASK, task_attempt: attempt, revision, status: failed.status,
+            outcome_axes: failed.outcome_axes, reason_code: failed.reason_code, terminal_origin: failed.terminal_origin,
+            _result_text_present: true, outcome_phase: 'done',
+            finalization_recovery: { ...recovery, attempt, delivery_bound: true, chat_id: 2 } } });
+    const delayedFailed = { ...failed, revision: T2, ts: '2026-11-18T12:00:01.000000+00:00' };
+    await withChat(async (log, _chat, card, { read, messages }) => {
+        // The room already holds this work's narration and one answer, as on the browser path.
+        // A bare Failed ending has no activity to keep a card mounted once it becomes Done.
+        const work = 'Checking the trail map.';
+        await read([
+            { role: 'assistant', task_id: TASK, task_attempt: 2, ts: T1, history_id: 'progress',
+                is_progress: true, narration: true, text: work },
+            saved(failed, 'terminal'),
+            { role: 'assistant', task_id: TASK, task_attempt: 2, ts: '2026-11-18T11:00:01Z',
+                history_id: 'answer', delivery_id: recovery.delivery_id, text: SECOND },
+        ]);
+        const mounted = card();
+        assert.ok(mounted?.isConnected && !mounted.hidden, 'the Failed card is already shown');
+        const chip = mounted.querySelector('[data-live-phase]');
+        assert.equal(chip.textContent, 'Failed');
+        mounted.querySelector('[data-live-disclosure]').click();
+        assert.equal(mounted.dataset.expanded, '1');
+        const timeline = mounted.querySelector('[data-live-timeline]');
+        // The DOM fixture keeps a rendered timeline row's identity, not its parsed text nodes.
+        const progressRow = () => timeline.querySelector('[data-history-id="progress"]');
+        assert.ok(progressRow(), 'the saved work line is in the expanded timeline');
+        const bubbles = () => [...messages.querySelectorAll('.chat-bubble.assistant')].filter(b => b.querySelector('.message'));
+        assert.equal(bubbles().length, 1);
+        const [answer] = bubbles();
+        assert.ok(markup(answer).includes(SECOND));
+
+        const prior = markup(mounted);
+        const deliveryWarning = /Delivery attempts ran out|Delivery of this final answer is unconfirmed/i;
+        assert.match(prior, deliveryWarning);
+        const other = update(2, R3);
+        for (const rejected of [update(1, R3), update(2, T1), {
+            ...other, task_id: 'other-card', current_outcome: { ...other.current_outcome, task_id: 'other-card' },
+        }]) {
+            await log(rejected);
+            assert.ok(card() === mounted && mounted.isConnected);
+            assert.equal(markup(mounted), prior);
+        }
+        assert.ok(!card('other-card'));
+        await log(update(2, R3));
+        assert.ok(card() === mounted && mounted.isConnected && !mounted.hidden, 'the same card stays mounted');
+        assert.equal(chip.textContent, 'Done');
+        assert.equal(mounted.dataset.expanded, '1');
+        assert.ok(progressRow(), 'the saved work line is still in the timeline');
+        const done = markup(mounted);
+        assert.match(done, /The answer was delivered/);
+        assert.doesNotMatch(done, deliveryWarning);
+        await log(update(2, R3));
+        await log(delayedFailed);
+        assert.ok(card() === mounted && mounted.isConnected);
+        assert.equal(markup(mounted), done);
+        assert.equal(bubbles().length, 1, 'the log update did not add another answer');
+        assert.ok(bubbles()[0] === answer && answer.isConnected && markup(answer).includes(SECOND));
+    });
+    await withChat(async (log, chat, card) => {
+        await log({ type: 'task_started', task_id: TASK, chat_id: 2, task_type: 'task', task_attempt: 2,
+            task_text: 'Check the inventory.', ts: T1, activity_emitted_at: T1 });
+        await chat({ task_id: TASK, role: 'assistant', is_progress: true, narration: true,
+            task_attempt: 2, content: 'Checking', text: 'Checking', ts: T1 });
+        const mounted = card();
+        const chip = mounted.querySelector('[data-live-phase]');
+        assert.equal(mounted.dataset.finished, '0');
+        await log(update(1, R3));
+        assert.equal(mounted.dataset.finished, '0', 'an older attempt cannot conclude the open card');
+        await log(update(2, R3));  // the stored delivery can overtake the first ending
+        assert.equal(chip.textContent, 'Done');
+        await log(delayedFailed);
+        assert.equal(card(), mounted);
+        assert.equal(chip.textContent, 'Done');
+        assert.doesNotMatch(markup(mounted), /Delivery attempts ran out|Delivery of this final answer is unconfirmed/i);
+    });
+});
 
 test('Load older keeps the selected result, duration and counts, including with a legacy carrier', async () => {
     await withChat(async (_log, _chat, card, { read, older }) => {

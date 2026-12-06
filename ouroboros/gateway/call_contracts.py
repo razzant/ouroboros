@@ -150,6 +150,14 @@ class CallCaption(TypedDict):
     replace: NotRequired[bool]  # cumulative/revised text replaces, never appends
 
 
+class CallVideo(TypedDict):
+    """What a slow upload leaves of a peer's shared picture: reduced, paused, or whole again (a joining
+    surface receives the latest unless it is ok). ``kind`` is empty when unknown."""
+    type: Literal["video"]
+    status: Literal["reduced", "paused", "ok"]
+    kind: Literal["screen", "camera", ""]
+
+
 class CallFlush(TypedDict):
     type: Literal["flush"]
     epoch: int
@@ -185,7 +193,7 @@ class CallSocketContract(TypedDict):
 PEER_CONTROLS = {"hello": CallHello, "mute": CallMute, "played": CallPlayed,
                  "context": CallContext, "participant": CallParticipant, "share": CallShare, "bye": CallBye}
 SERVER_CONTROLS = {"state": CallState, "activity": CallActivity, "turn": CallTurn, "caption": CallCaption,
-                   "flush": CallFlush}
+                   "flush": CallFlush, "video": CallVideo}
 
 
 def socket_contract() -> CallSocketContract:

@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import os
 import pathlib
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -21,8 +22,11 @@ import pytest
 from ouroboros import body_candidate, plan_record
 from ouroboros.tools import plan_ask
 from ouroboros.tools import review as _review  # noqa: F401 — binds its REPO_ROOT aliases before a test patches them
+from tests._review_session_route_shared import FakeGateway, _terminal_detail, fake_route as _fake_route
 from tests.body_candidate_support import git, isolate, make_serving
-from tests.test_plan_task_tool import CLEAN, _call, _reply, _slots, _Substrate, _user_text, _write
+from tests.test_plan_task_tool import CLEAN, _call, _slots, _Substrate, _user_text, _write
+
+fake_route = _fake_route
 
 WHY = "the session reads the copy itself"  # a first body ask that names fewer than all ticked reviewers says why
 
@@ -410,34 +414,81 @@ def test_evidence_an_ask_could_not_attach_is_named_in_its_result_and_in_the_free
         assert "cannot be attached directly" not in shown  # what to attach instead is said only for a deny root
 
 
-def test_a_late_reply_settles_from_its_recorded_assignment_after_the_candidate_is_bound(env):
-    """The paid send's recorded assignment, never the context's current roots: a free read after
-    ``prepare_self_change`` collects the pending seat by its row and retry key, re-sends nothing
-    and leaves the ask's delivery and attachments as they were sent."""
-    pending = {"status": "pending", "raw_text": "", "operation_state": "pending_dispatch", "late_result_pending": True}
-    sub = env.install({"sess1": pending})
-    ctx = env.ctx("t-late", workspace_root=env.clone, workspace_mode="external")
-    _write(ctx, affected_paths=["ouroboros/mod_a.py"], ask=["sess1"], attach=[BRIEF], reason=WHY)
-    sent = _asks(env, "t-late")[0]
-    env.prepare(ctx)
-    collected = []
-
-    def collector(root, *, task_id, surface, row, retry_key, usage_ctx=None, **_kw):
-        collected.append((pathlib.Path(root), task_id, surface, row["seat_id"], retry_key))
-        return {"slot_id": "sess1", "model": "cursor=grok", "status": "ok", "raw_text": _reply("Late, read from the clone."),
-                "error": "", "operation_id": row.get("operation_id"), "operation_state": "late_settled", "usage": {"cost": 0.02}}
-
-    env.monkeypatch.setattr("ouroboros.review_operation.collect_recorded_review_actor", collector)
-    _call(ctx)
-    assert collected == [(env.data, "t-late", "plan_review", "sess1", sent["retry_key"])] and len(sub.calls) == 1
-    settled = _asks(env, "t-late")[0]
-    assert settled["participants"][0]["status"] == "answered"
-    assert settled["participants"][0]["delivery_ref"] == sent["participants"][0]["delivery_ref"]
-    assert settled["attached"] == sent["attached"]
+def test_a_late_reply_settles_from_its_recorded_assignment_after_the_candidate_is_bound(env, fake_route, monkeypatch):
+    """A task without an explicit folder changes its plan subject when it binds a candidate."""
+    from ouroboros import delegate_invocation, observability, review_custody, review_execution
     from ouroboros.review_ledger import read_source
 
-    delivered = read_source(env.data, "t-late", sent["participants"][0]["delivery_ref"]).decode("utf-8")
-    assert f"you review {env.clone.resolve()} " in delivered
+    class WorkerLost(BaseException):
+        pass
+
+    ctx = env.ctx("t-late")
+    _, original = plan_ask.planning_roots(ctx)
+    assert ctx.active_repo_dir().resolve() == original == env.serving.resolve()
+    (original / BRIEF).parent.mkdir(parents=True)
+    (original / BRIEF).write_bytes(b"old-root-only brief\n")
+    [slot] = _slots(("sess1", "fake-review=fake-small", "session"))
+    slot = replace(slot, session_target="fake-review=fake-small")
+    monkeypatch.setattr(plan_ask, "plan_review_slots", lambda default_effort="": [slot])
+    monkeypatch.setattr("ouroboros.claudexor_daemon.ensure_owned_gateway", FakeGateway)
+    monkeypatch.setattr(FakeGateway, "create_thread", lambda *_a, **_kw: {"id": "thread-1"}, raising=False)
+    turns = []
+
+    def start_turn(self, thread_id, request, *, idempotency_key):
+        [seat] = _asks(env, ctx.task_id)[0]["participants"]
+        assert thread_id == "thread-1" and seat["pending_invocation_id"] == idempotency_key
+        turns.append(idempotency_key)
+        return {"runId": "run-1", "turnId": "turn-1"}
+
+    def lose_before_barrier(*, slots, run_slot, **_kw):
+        # Drive the real writer inline and stop after STARTED, before a reply or an in-process join exists.
+        run_slot(slots[0], "old-root-operation", {}, None, None)
+        pytest.fail("the worker did not stop")
+
+    def lose_reader(*_):
+        raise WorkerLost
+
+    monkeypatch.setattr(FakeGateway, "start_thread_turn", start_turn, raising=False)
+    with monkeypatch.context() as patch:
+        patch.setattr(review_custody, "run_custodied_review_slots", lose_before_barrier)
+        patch.setattr(review_execution, "_poll_session_terminal", lose_reader)
+        with pytest.raises(WorkerLost):
+            _write(ctx, affected_paths=["ouroboros/mod_a.py"], ask=["sess1"], attach=[BRIEF], reason=WHY)
+
+    [sent] = _asks(env, ctx.task_id)
+    [seat] = sent["participants"]
+    token = seat["pending_invocation_id"]
+    assert seat["status"] == "pending" and seat["operation_id"] == "old-root-operation"
+    assert delegate_invocation.invocation_record(env.data, token)["run_id"] == "run-1"
+    candidate, _ = env.prepare(ctx)
+    assert plan_ask.planning_roots(ctx) == (env.serving.resolve(), candidate) and candidate != original
+    assert ctx.active_repo_dir().resolve() == candidate
+    assert not (candidate / BRIEF).exists()
+
+    prompts = []
+    read_payload = observability.read_call_payload
+
+    def observe_prompt(root, *, task_id, call_id):
+        manifest, payload, refs = read_payload(root, task_id=task_id, call_id=call_id)
+        if call_id.endswith("_prompt"):
+            prompts.append((root, task_id, call_id, payload["request"]["session_root"]))
+        return manifest, payload, refs
+
+    monkeypatch.setattr(observability, "read_call_payload", observe_prompt)
+    monkeypatch.setattr("ouroboros.claudexor_daemon.read_owned_gateway", FakeGateway)
+    FakeGateway.detail = _terminal_detail(CLEAN)
+    text, result = _call(ctx)
+    assert result.status == "ok", text
+    assert (env.data, ctx.task_id, "old-root-operation_prompt", str(original)) in prompts
+    assert [run for gateway in FakeGateway.instances for run in gateway.run_gets] == ["run-1"]
+    assert turns == [token] and not any(gateway.start_requests for gateway in FakeGateway.instances)
+    [settled] = _asks(env, ctx.task_id)
+    [answered] = settled["participants"]
+    assert answered["status"] == "answered" and answered["reply"]["prose"] == json.loads(CLEAN)["prose"]
+    assert (settled["ask_id"], settled["record_id"]) == (sent["ask_id"], sent["record_id"])
+    assert answered["delivery_ref"] == seat["delivery_ref"] and settled["attached"] == sent["attached"]
+    delivered = read_source(env.data, ctx.task_id, seat["delivery_ref"]).decode("utf-8")
+    assert f"you review {original} " in delivered and "old-root-only brief" in delivered
 
 
 # ------------------------------------------------- a second body copy outside the folder and candidate (#2918)

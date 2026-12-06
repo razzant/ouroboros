@@ -69,13 +69,20 @@ def test_invocation_keeps_its_issued_view_even_after_another_request(tmp_path, i
     assert found == [expected]
 
 
-def test_observation_reads_the_actual_attempt_not_an_expanded_saved_schema():
-    ctx = SimpleNamespace(active_context_mode="max")
-    record_context_view(ctx, [], [schema()], physical_capture=None)
+def test_observation_reads_the_actual_attempt_not_an_expanded_saved_schema(tmp_path):
+    ctx = SimpleNamespace(active_context_mode="max", task_id="lead", drive_root=tmp_path)
+    messages = [{"role": "user", "content": "Write a synthetic note."}]
+    current, old = schema(), schema("old")
+    record_context_view(ctx, messages, [current], physical_capture=None)
     assert ctx._last_context_observation["chronicle_lead_rule"] is None
-    capture = SimpleNamespace(candidate_manifest_ref={"chronicle_lead_rule": 1})
-    record_context_view(ctx, [], [schema("old")], physical_capture=capture)
-    assert ctx._last_context_observation["chronicle_lead_rule"] == 1
+    for attempt_id, delivered, saved, rule in (("current", current, old, 1), ("old", old, current, None)):
+        ref = seal.persist_physical_candidate(tmp_path, task_id=ctx.task_id, attempt_id=attempt_id,
+            candidate={"messages": messages, "tools": [delivered]}, candidate_facts={})["manifest_ref"]
+        capture = SimpleNamespace(attempt_id=attempt_id, candidate_manifest_ref=ref)
+        record_context_view(ctx, messages, [saved], physical_capture=capture)
+        observed = ctx._last_context_observation
+        assert observed["physical_attempt_id"] == attempt_id and observed["physical_source_ref"] == ref
+        assert observed["chronicle_lead_rule"] == rule
 
 
 def test_registered_instruction_is_rechecked_when_an_attempt_changes_dialect(tmp_path):

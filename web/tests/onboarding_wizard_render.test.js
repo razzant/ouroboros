@@ -2274,7 +2274,7 @@ async function finishFromAccounts(bootstrap, query, { inputs = {}, models = {}, 
         routeLocal(localMode);
         await onAccounts?.(doc, 1);
         await click('next-btn');   // Accounts → Models.
-        type(models);
+        [models].flat().forEach(type);  // one edit after another where a test gives several
         if (revisit) {
             await click('back-btn');
             await onAccounts?.(doc, 2);
@@ -2367,6 +2367,23 @@ test('moving Main local withdraws only the generated Vision, including after a M
         assert.equal(body.LOCAL_ROUTING_MODE, 'all');
         assert.equal(body.OUROBOROS_MODEL_VISION, expected, name);
         if (name === 'main-edit') assert.equal(body.OUROBOROS_MODEL, 'zai::owner-main');
+    }
+});
+
+// The order things are connected in pins no paid role: a Main moved to a subscription leaves the service models its key
+// had proposed, Vision among them, and a Main back on that key proposes them again. A Vision the owner chose stays; a
+// subscription's own proposal does in `cloud-again` above.
+test('a Main moved to a subscription withdraws the Vision its key proposed, and a Main back on the key proposes it again', async () => {
+    const FLASH = 'zai::glm-5.3-flash', OWN = 'claudexor::codex=gpt-test', REMOTE = 'claudexor@studio-server::codex=gpt-remote';
+    for (const [name, models, walk, expected] of [
+        ['key-alone', {}, {}, ['zai::glm-5.3', FLASH, FLASH, FLASH]],
+        ['own-subscription', { 'main-model': OWN }, { revisit: true, shortcut: true }, [OWN, '', '', '']],
+        ['remote-engine', { 'main-model': REMOTE }, {}, [REMOTE, '', '', '']],
+        ['back-on-the-key', [{ 'main-model': REMOTE }, { 'main-model': 'zai::glm-5.3' }], {}, ['zai::glm-5.3', FLASH, FLASH, FLASH]],
+        ['chosen-Vision', { 'vision-model': FLASH, 'main-model': REMOTE }, {}, [REMOTE, '', FLASH, '']],
+    ]) {
+        const body = await finishFromAccounts(FRESH, `zai-subscription-main-${name}`, { inputs: { 'zai-key': ZAI_KEY }, models, ...walk });
+        assert.deepEqual([body.OUROBOROS_MODEL, body.OUROBOROS_MODEL_LIGHT, body.OUROBOROS_MODEL_VISION, body.OUROBOROS_MODEL_FALLBACKS], expected, name);
     }
 });
 

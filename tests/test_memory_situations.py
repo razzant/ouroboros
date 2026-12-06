@@ -214,9 +214,12 @@ def test_place_transport_stays_out_of_safety_and_continue_bytes_but_reaches_succ
     assert not (tmp_path / "memory" / "knowledge").exists()
 
     def check_prompt(meta):
+        import re
+
         ctx = SimpleNamespace(task_metadata=meta, task_id="transport-predecessor", drive_root=tmp_path)
-        return safety._build_check_prompt("run_command", {"cmd": ["echo", "hello"]},
-                                          [{"role": "user", "content": "The opening frame"}], ctx=ctx).encode()
+        rendered = safety._build_check_prompt("run_command", {"cmd": ["echo", "hello"]},
+                                              [{"role": "user", "content": "The opening frame"}], ctx=ctx)
+        return re.sub(r'nonce="[0-9a-f]+"', 'nonce="<nonce>"', rendered).encode()
 
     def successor(meta):
         gaps = []

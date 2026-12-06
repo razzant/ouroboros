@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from ouroboros.model_wait import execution_deadline_scope, future_result, monotonic_now
+from ouroboros.model_wait import ModelWaitInterrupted, execution_deadline_scope, future_result, monotonic_now
 
 import concurrent.futures
 import copy
@@ -27,7 +27,7 @@ from ouroboros.observability import new_call_id, persist_call
 from ouroboros.tool_call_log import (
     CALL_STARTED, CALL_SETTLED, CALL_WAIT_ENDED, append_call_row, append_failed, batch_member_settlement,
     claim_settlement, elapsed_ms, host_settlement, invocation_fields, new_invocation, persist_dispatch_source,
-    start_log_field, worker_phrase, worker_position,
+    batch_member_not_started, start_log_field, worker_phrase, worker_position,
 )
 from ouroboros.tool_capabilities import (
     FOREGROUND_MUTATIVE_TOOLS, call_segments, legacy_pool_response,
@@ -35,6 +35,7 @@ from ouroboros.tool_capabilities import (
     STATEFUL_BROWSER_TOOLS,
     requested_result_view, routing_action_for_tool, completion_control_call, substantive_tool_calls,
 )
+from ouroboros.tool_policy import call_label, miss_form, miss_label
 from ouroboros.tool_result_delivery import (
     FitCandidate, delivery_notes, prepare_producer_sources, project_tool_result_batch, reader_text, render_result_view,
     split_allowance, typed_result_facts, with_delivery_note, with_producer_source,
@@ -49,7 +50,7 @@ from ouroboros.tools.tool_result import (
     ToolResult,
 )
 from ouroboros.usage_accounting import UsageAccountingError
-from ouroboros.model_wait import ModelWaitInterrupted
+from ouroboros.model_wait import pause_control_kind, typed_model_control
 from ouroboros.utils import (
     append_jsonl,
     emit_cognitive_operation_event,
@@ -514,7 +515,8 @@ def _typed_result_metadata(
     if fn_name == "submit_skill_to_hub":
         from ouroboros.skill_publish_result import extract_skill_publish_result_metadata
 
-        meta.update(extract_skill_publish_result_metadata(result))
+        own = getattr(tool_result, "producer_text", None)  # the producer's own JSON, before any host note
+        meta.update(extract_skill_publish_result_metadata(result if own is None else own))
     return meta
 
 
@@ -582,8 +584,8 @@ def _execute_single_tool(
     Its ``tool_call`` row is the settlement of ``invocation`` (the wrapper's frozen
     identity; a direct caller gets a fresh one), whatever the caller's wait did.
     """
-    requested_fn_name = tc["function"]["name"]
-    fn_name = str(requested_fn_name or "").strip()
+    requested_fn_name = str(tc["raw_tool"] if tc.get("raw_tool") is not None else tc["function"]["name"] or "")  # as sent
+    fn_name = str(tc["function"]["name"] or "").strip()
     tool_call_id = tc["id"]
     is_code_tool = fn_name in tools.CODE_TOOLS
     invocation = invocation or new_invocation(
@@ -598,12 +600,15 @@ def _execute_single_tool(
                       **{key: invocation[key] for key in ("invocation_id", "task_attempt") if key in invocation}}
     settlement = {"type": CALL_SETTLED, "tool": fn_name, "task_id": task_id, **invocation_fields(invocation),
                   **start_log_field(invocation), **({"via": tc["via"]} if tc.get("via") else {})}
-
+    from ouroboros.tools.tool_discovery import with_gateway_schema
     try:
         args = json.loads(tc["function"]["arguments"] or "{}")
     except (json.JSONDecodeError, ValueError, RecursionError) as e:
-        result = f"⚠️ TOOL_ARG_ERROR: Could not parse arguments for '{requested_fn_name}': {e}"
-        tool_result = ToolResult(status="error", code="TOOL_ARG_ERROR", text=result)
+        tool_result = with_gateway_schema(tools, fn_name, ToolResult(
+            status="error", code="TOOL_ARG_ERROR",
+            text=f"⚠️ TOOL_ARG_ERROR: Could not parse arguments for {miss_label(fn_name)}: {e}"
+            + miss_form(fn_name, "\n")), via=tc.get("via"))
+        result = tool_result.text
         result_meta = _typed_result_metadata(fn_name, result, True, tool_result)
         trace_ref = {}
         try:
@@ -613,7 +618,7 @@ def _execute_single_tool(
                 call_id=new_call_id("tool_arg_error"),
                 call_type="tool_call",
                 payload={
-                    **trace_identity,
+                    **trace_identity, **({"raw_tool": requested_fn_name} if requested_fn_name != fn_name else {}),
                     "raw_arguments": tc.get("function", {}).get("arguments"),
                     "result": result,
                     "result_meta": result_meta,
@@ -648,11 +653,9 @@ def _execute_single_tool(
 
     args_for_log = sanitize_tool_args_for_log(fn_name, args if isinstance(args, dict) else {})
 
-    # Drop any stale thread-local facts before dispatch so a path that runs NO
-    # process of its own (arg errors, blocks, a plain read) can never inherit a
-    # previous call's measurements.
+    # Drop any stale thread-local facts before dispatch so a path that runs no process of its own
+    # cannot inherit a previous call's measurements.
     from ouroboros.tools.process_facts import consume_last_process_facts
-
     consume_last_process_facts()
 
     tool_ok, ran_with = True, None
@@ -661,9 +664,8 @@ def _execute_single_tool(
 
         with staged_read_delivery_scope():
             tool_result = host_refusal if host_refusal is not None else tools.execute_result(fn_name, args)
-        if tc.get("via"):  # a gateway call's typed error carries its MCP tool's catalog schema
-            from ouroboros.tools.tool_discovery import with_gateway_schema
-            tool_result = with_gateway_schema(tools, fn_name, tool_result)
+        if host_refusal is None and (tc.get("via") or tool_result.status == "error"):
+            tool_result = with_gateway_schema(tools, fn_name, tool_result, via=tc.get("via"), args=args)
         from ouroboros.place_guard import with_destination_facts  # a send into another place: its notes beside the act
         from ouroboros.tools.extension_dispatch import dispatched_descriptor  # read with the publication it ran
         tool_ctx = getattr(tools, "_ctx", None)
@@ -676,7 +678,7 @@ def _execute_single_tool(
     except Exception as e:
         tool_ok = False
         safe_error = sanitize_tool_result_for_log(f"{type(e).__name__}: {e}")
-        result = f"⚠️ TOOL_ERROR ({fn_name}): {safe_error}"
+        result = f"⚠️ TOOL_ERROR ({call_label(fn_name)}): {safe_error}"
         tool_result = ToolResult(status="error", code="EXECUTOR_ERROR", text=result)
         append_jsonl(drive_logs / "events.jsonl", _with_correlation({
             "ts": utc_now_iso(), "type": "tool_error", "task_id": task_id,
@@ -712,10 +714,10 @@ def _execute_single_tool(
         trace_ref = persist_call(
             pathlib.Path(drive_logs).parent,
             task_id=task_id,
-            call_id=record_call_id(f"tool_{fn_name}", str(invocation.get("invocation_id") or "")),
+            call_id=record_call_id("tool_call", str(invocation.get("invocation_id") or "")),
             call_type="tool_call",
             payload={
-                **trace_identity,
+                **trace_identity, **({"raw_tool": requested_fn_name} if requested_fn_name != fn_name else {}),
                 "args": args,
                 "result": result,
                 **({"producer_result": tool_result.producer_text,
@@ -740,7 +742,7 @@ def _execute_single_tool(
     settled_row = _with_correlation({
         "ts": utc_now_iso(), **settlement, "elapsed_ms": elapsed_ms(invocation),
         "args": args_for_log,
-        "result_preview": sanitize_tool_result_for_log(truncate_for_log(result, 2000)),
+        "result_preview": truncate_for_log(sanitize_tool_result_for_log(result), 2000),
         "is_error": is_error,
         # `status` is the code's coarse outcome bucket; the exact published code rides beside
         # it, so the row answers "how did this call end" without opening the trace.
@@ -814,11 +816,10 @@ def tool_timeout_text(fn_name: str, timeout_sec: float, reset_msg: str = "") -> 
     this same timeout policy: two spellings of "your tool did not come back"
     would be two contracts for one host fact.
     """
-    return (
-        f"⚠️ TOOL_TIMEOUT ({fn_name}): no answer within {timeout_sec}s, so control is returned to you. {reset_msg}"
-        "The call's outcome is unknown: an effect may already have happened, or may happen later. "
-        "Before repeating a call that changes something, check what the original did (a plain read needs no check)."
-    )
+    return (  # values pasted into a name are not repeated (``call_label``)
+        f"⚠️ TOOL_TIMEOUT ({call_label(fn_name)}): no answer within {timeout_sec}s, so control is returned to you. "
+        f"{reset_msg}The call's outcome is unknown: an effect may already have happened, or may happen later. "
+        "Before repeating a call that changes something, check what the original did (a plain read needs no check).")
 
 
 @contextlib.contextmanager
@@ -892,14 +893,15 @@ def _make_timeout_result(
         "timeout_sec": timeout_sec,
         **{key: invocation[key] for key in ("invocation_id", "task_attempt") if invocation and key in invocation},
     }
+    sent = str(tc["raw_tool"] if tc.get("raw_tool") is not None else (tc.get("function") or {}).get("name", fn_name) or "")
     try:
         trace_ref = persist_call(
             pathlib.Path(drive_logs).parent,
             task_id=task_id,
-            call_id=record_call_id(f"tool_timeout_{fn_name}", str(shared.get("invocation_id") or "")),
+            call_id=record_call_id("tool_timeout", str(shared.get("invocation_id") or "")),
             call_type="tool_timeout",
             payload={
-                **shared,
+                **shared, **({"raw_tool": sent} if sent != fn_name else {}),
                 "args": raw_args,
                 "args_redacted_preview": args_for_log,
                 "result": tool_result.text,
@@ -969,7 +971,7 @@ def _emit_finished(tools: ToolRegistry, live: Dict[str, Any], result: Dict[str, 
         **({"verification": result_meta["verification"]} if "verification" in result_meta else {}),
         **({"tool_result_meta": {key: published[key] for key in ("refused_step", "control_reason") if key in published}}
            if published.get("refused_step") is True else {}),
-        "result_preview": sanitize_tool_result_for_log(truncate_for_log(result.get("result", ""), 500)),
+        "result_preview": truncate_for_log(sanitize_tool_result_for_log(result.get("result", "")), 500),
         **extra,
     })
     return result
@@ -991,8 +993,7 @@ def _execute_with_timeout(
     BEFORE submission (#1316): that row means host processing began, not that the
     handler ran. A failed append is disclosed on the later rows, never a veto."""
     tc = copy.deepcopy(tc)  # caller mutation during executor delay cannot change the dispatched request
-    requested_fn_name = tc["function"]["name"]
-    fn_name = str(requested_fn_name or "").strip()
+    fn_name = str(tc["function"]["name"] or "").strip()
     tool_call_id = tc["id"]
     is_code_tool = fn_name in tools.CODE_TOOLS
     is_reviewed_mutative = fn_name in REVIEWED_MUTATIVE_TOOLS
@@ -1168,7 +1169,9 @@ def handle_tool_calls(
     whole, best effort, and no cap is invented.
     """
     initial_count = len(llm_trace.get("tool_calls") or [])
-    results = execute_tool_calls(tool_calls, tools, drive_logs, task_id, stateful_executor, llm_trace)
+    results, control = execute_tool_batch(tool_calls, tools, drive_logs, task_id, stateful_executor, llm_trace)
+    if (control := typed_model_control(control)) is not None and not pause_control_kind(control):  # a raw one leaves typed
+        raise control
     errors = process_tool_results(results, messages, llm_trace, emit_progress, tools=tools,
                                   fit_candidate=fit_candidate, tool_schemas=tool_schemas, project_results=project_results)
     from ouroboros.loop_nudges import observe_handover_work
@@ -1176,6 +1179,8 @@ def handle_tool_calls(
     observe_handover_work(tools._ctx, llm_trace, batch)
     if substantive_tool_calls(batch):
         tools._ctx._skill_finalization_injected = False
+    if control is not None:  # Either Pause rail now saves the closed batch in its own continuation.
+        raise control
     return errors
 
 
@@ -1204,39 +1209,29 @@ def _unexpected_batch_error(tools: ToolRegistry, tc: Dict[str, Any], exc: BaseEx
 def _left_by_control(tools: ToolRegistry, tc: Dict[str, Any], control: BaseException, *, started: bool,
                      skipped: bool = False) -> Dict[str, Any]:
     """What ending the batch left of one call. Only a never-entered call can say its effect did not happen."""
-    fn_name = str(tc.get("function", {}).get("name", "unknown") or "").strip()
+    label = call_label(str(tc.get("function", {}).get("name", "unknown") or "").strip())
     facts = batch_member_settlement(control, started=started, skipped=skipped)
     reason = facts.get("control_reason") or getattr(control, "control_reason", "") or type(control).__name__
     return _batch_error_result(tools, tc, (
-        f"⚠️ TOOL_ERROR ({fn_name}): {reason} interrupted this call before it returned. Its effect may have "
+        f"⚠️ TOOL_ERROR ({label}): {reason} interrupted this call before it returned. Its effect may have "
         "happened and may still finish; check before repeating it." if started else
-        f"⚠️ TOOL_ERROR ({fn_name}): NOT STARTED: {reason} ended this batch before the handler was entered."), meta=facts)
-
-
-def execute_tool_calls(tool_calls: List[Dict[str, Any]], tools: ToolRegistry, drive_logs: pathlib.Path, task_id: str,
-                       stateful_executor: StatefulToolExecutor, llm_trace: Dict[str, Any]) -> List[Dict[str, Any]]:
-    """Run one batch's effects and return their results; ``process_tool_results`` records them."""
-    results, control = execute_tool_batch(tool_calls, tools, drive_logs, task_id, stateful_executor, llm_trace)
-    if control is not None:
-        raise control
-    return results
+        f"⚠️ TOOL_ERROR ({label}): NOT STARTED: {reason} ended this batch before the handler was entered."), meta=facts)
 
 
 def execute_tool_batch(tool_calls: List[Dict[str, Any]], tools: ToolRegistry, drive_logs: pathlib.Path, task_id: str,
                        stateful_executor: StatefulToolExecutor, llm_trace: Dict[str, Any],
                        ) -> Tuple[List[Dict[str, Any]], Optional[Exception]]:
-    """``execute_tool_calls`` for a caller that records a batch cut short: one result per call, exact where it
-    finished, beside the exception that ended the batch, which that caller raises after recording them."""
+    """Run a batch: one result per call, exact where it finished, beside the control that cut it short."""
     from ouroboros.openai_chat_dispatch import custom_tool_argument_error, custom_validation_by_call_id
     from ouroboros.loop_delivery import completion_observation
     if not isinstance(getattr(tools._ctx, "_completion_observation", None), dict):
         tools._ctx._completion_observation = completion_observation(tools._ctx, llm_trace)
     tools._ctx._completion_conflict = False
-    from ouroboros.tools.tool_discovery import resolve_gateway_call
-    tool_calls = [resolve_gateway_call(tc) for tc in tool_calls]  # a gateway envelope runs as the MCP call it names
     validation = tuple(getattr(tools._ctx, "_request_wire_custom_receipts", ()) or ())
     tools._ctx._request_wire_custom_receipts, tools._ctx._custom_schema_reads = (), dict(r.schema_read for r in validation if r.schema_read)
     validation_by_id = custom_validation_by_call_id(validation)
+    from ouroboros.tools.tool_discovery import resolve_gateway_call
+    tool_calls = [resolve_gateway_call(tc, tools=tools, validation_by_id=validation_by_id) for tc in tool_calls]
 
     legacy = len(tool_calls) > 1 and legacy_pool_response(  # the old pool's own question, lazy and strict as it was:
         str(tc.get("function", {}).get("name") or "").strip() for tc in tool_calls)  # a malformed call raises here
@@ -1249,7 +1244,7 @@ def execute_tool_batch(tool_calls: List[Dict[str, Any]], tools: ToolRegistry, dr
         receipt = validation_by_id.get(str(tc.get("id") or ""))
         if receipt is not None and not receipt.allows_execution:
             fn_name = str((tc.get("function") or {}).get("name") or "").strip()
-            result = custom_tool_argument_error(fn_name, receipt)
+            result = custom_tool_argument_error(fn_name, receipt, label=miss_label(fn_name), form=miss_form(fn_name, ""))
             return _batch_error_result(tools, tc, result, meta=_extract_result_metadata(fn_name, result, True))
         from ouroboros.presence_context import confirmed_delivery_receipts
         from ouroboros.tools.extension_dispatch import extension_call_scope
@@ -1316,6 +1311,9 @@ def execute_tool_batch(tool_calls: List[Dict[str, Any]], tools: ToolRegistry, dr
             keep_first_receipts([outcomes[i][1] for i in segment if outcomes.get(i, (False,))[0]])
         if raised:  # the legacy pool: what its collector surfaced; a group: the smallest request index raised
             control = surfaced if legacy else outcomes[raised[0]][1]
+            if pause_control_kind(control):  # a sibling's already-observed Stop, typed or raw, wins over a park
+                control = next((exc for _, exc in (outcomes[i] for i in raised) if getattr(exc, "code", "") == ModelWaitInterrupted.code
+                                and getattr(exc, "control_reason", "") in {"cancelled", "panic", "finalize_requested"}), control)
             break
     results: List[Any] = []
     for idx, tc in enumerate(tool_calls):
@@ -1455,7 +1453,8 @@ def process_tool_results(
     from ouroboros.task_pacing import record_tool_activity
 
     for exec_result in results:
-        record_tool_activity(ctx, exec_result)
+        if not batch_member_not_started(exec_result):
+            record_tool_activity(ctx, exec_result)
     from ouroboros.artifacts import task_id_for_artifacts
     from ouroboros.delegation_knowledge_index import with_knowledge_index
 
@@ -1487,16 +1486,8 @@ def process_tool_results(
                     [*review_updates, *dialogue_updates, *image_messages])
     messages[:] = staged
 
-    for exec_result, view in zip(results, views):
-        if ctx is not None:
-            from ouroboros.delegate_output import acknowledge_staged_output_delivery
-
-            acknowledge_staged_output_delivery(ctx, exec_result, view)
+    for exec_result, view, observation in zip(results, views, image_observations):
         fn_name, is_error = exec_result["fn_name"], exec_result["is_error"]
-
-        if is_error:
-            error_count += 1
-
         truncated_result = str(view["result"])
         result_partial = bool(view.get("result_partial"))
         result_source_ref = view.get("result_source_ref") if isinstance(view.get("result_source_ref"), dict) else {}
@@ -1515,7 +1506,15 @@ def process_tool_results(
         })
         note_contribution(ctx, messages[-1], 'result_selection', form=(
             'partial_retained' if result_partial and result_source_ref else 'partial_unavailable' if result_partial else 'selected_result'))
+        if batch_member_not_started(exec_result):
+            continue  # the model gets its answer in order; no invocation to acknowledge or count
+        if ctx is not None:
+            from ouroboros.delegate_output import acknowledge_staged_output_delivery
+            acknowledge_staged_output_delivery(ctx, exec_result, view)
+        error_count += bool(is_error)
         acknowledge_inline_result(ctx, typed, view)
+        from ouroboros.child_result_handoff import stage_tool_result
+        stage_tool_result(ctx, exec_result, view, shown_result, messages)
         published = (exec_result.get("result_meta") or {}).get("tool_result_meta") or {}
         if ctx is not None and published.get("sleep_question_notice") and not (is_error or result_partial):
             from ouroboros.model_sleep import acknowledge_question_delivery
@@ -1573,6 +1572,7 @@ def process_tool_results(
                                      *([exec_result["delivery_note"]] if exec_result.get("delivery_note") else [])]}
                if "producer_source_ref" in exec_result else {}),
             **late_watch_fields(exec_result, ctx),
+            **({"image_attachment": observation} if observation else {}),
         })
 
     # These resident facts and exact bodies were included before allocation. Append
@@ -1593,8 +1593,5 @@ def process_tool_results(
     # then preserves tool-result contiguity BY CONSTRUCTION instead of relying on
     # the transport's adjacency repair to fix an interleaving we created ourselves.
     messages.extend(image_messages)
-    for row, observation in zip(llm_trace["tool_calls"][-len(results):], image_observations):
-        if observation:
-            row["image_attachment"] = observation
 
     return error_count

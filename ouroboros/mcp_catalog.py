@@ -31,6 +31,7 @@ from typing import Any, Callable
 
 from ouroboros import config
 from ouroboros.mcp_schema import redact_metadata, wrap_schema_text
+from ouroboros.tool_policy import miss_label
 from ouroboros.tools.tool_result import ToolResult
 from ouroboros.utils import atomic_write_json, json_snapshot, read_json_dict
 
@@ -551,17 +552,17 @@ class MCPNameResolution:
         if self.status == "not_found":
             where = (f"the current tool catalog of MCP server {server!r}" if server
                      else "the tool catalog of any configured MCP server")
-            text = f"⚠️ MCP_TOOL_NOT_FOUND: {name!r} is {self.detail or 'not in ' + where}. Nothing was executed."
+            text = f"⚠️ MCP_TOOL_NOT_FOUND: {miss_label(name)} is {self.detail or 'not in ' + where}. Nothing was executed."
             return ToolResult(status="error", code="UNKNOWN_TOOL", text=text)
         if self.status == "mcp_disabled":
             text = "⚠️ MCP_DISABLED: enable MCP in Extensions → MCP servers to use this tool."
         elif self.status == "server_disabled":
             text = (f"⚠️ MCP_DISABLED: MCP server {server!r} is disabled in Extensions → "
-                    f"MCP servers; {name!r} was not executed.")
+                    f"MCP servers; {miss_label(name)} was not executed.")
         elif self.status == "skill_unavailable":  # the binding's own refusal (skill_mcp.bind_config)
             text = f"⚠️ {self.detail}"
         else:
             text = (f"⚠️ MCP_CATALOG_UNAVAILABLE: MCP server {server!r} has incomplete discovery evidence "
-                    f"({self.detail}); whether {name!r} exists is "
+                    f"({self.detail}); whether {miss_label(name)} exists is "
                     "unknown. Nothing was executed.")
         return ToolResult(status="unavailable", code="MCP_CATALOG_UNAVAILABLE" if self.status == "catalog_unavailable" else "MCP_UNAVAILABLE", text=text)

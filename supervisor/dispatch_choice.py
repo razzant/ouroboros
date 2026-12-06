@@ -8,7 +8,9 @@ and refused about once a tick for days, three SQLite reads a look and forty look
    cancellation fence, the direct actor and the Presence carrier, the per-root child limit and the one-writer lane;
    its stat reads (a moved room's binding before the lane, a copied root's verdict, Off/Panic, the writer gate, the
    paid route at the limit) only for a row every memory gate before them passed;
-2. store (``_screen``, outside Q): the agent restart's holds, an evolution's campaign authority, a schedule's control
+2. store (``_screen``, outside Q): the agent restart's holds, an evolution's campaign authority, a saved-work
+   successor's answer the outbox holds or cannot read (``working_checkpoint.final_answer_registered``, which its mark
+   refuses too: chosen anyway, it would take the slot every pass), a schedule's control
    (``followup_policy.scheduled_start``), the owner Pause and the row's own sleep (``owner_pause._validate_launch``),
    read in one short transaction per store (``store_hot_facts.read_ahead``) beside the reads only schedules,
    evolution and a restart need; once a move, whether a moved row keeps its own resource
@@ -154,10 +156,11 @@ def _kept(queue: Any, row: Dict[str, Any], index: tuple, memo: Dict[tuple, str])
 def _repairable(row: Dict[str, Any]) -> bool:
     """A selection C2 decides and, when superseded, repairs: no other hold owns the row (the chooser's condition)."""
     from supervisor.events_budget import budget_hold_fact
+    from supervisor.task_admission import ADMISSION_RECEIPT_HOLD
 
     return bool(_carrier(row) and not row.get("_owner_hold") and not row.get("_project_admission_restore_hold")
-                and not row.get(_assignment()._LAUNCH_CLAIM) and not isinstance(row.get("_budget_pause"), dict)
-                and budget_hold_fact(row) is None)
+                and not row.get(ADMISSION_RECEIPT_HOLD) and not row.get(_assignment()._LAUNCH_CLAIM)
+                and not isinstance(row.get("_budget_pause"), dict) and budget_hold_fact(row) is None)
 
 
 def _drives(queue: Any) -> Dict[str, Any]:
@@ -194,6 +197,13 @@ def _own_refusal(queue: Any, row: Dict[str, Any], held: Dict[int, bool]) -> str:
     error = _pool()._evolution_assignment_error(row)  # "" for any other row, read only for an evolution
     if error:
         return "evolution_authority:" + error
+    from ouroboros.owner_wait import governing_continuation
+
+    if governing_continuation(row) == "working":  # a saved-work successor: the outbox its mark's write reads too
+        from ouroboros.working_checkpoint import final_answer_registered
+
+        if final_answer_registered(_drive(queue, row), _tid(row)):
+            return "answer_registered"
     if metadata.get("schedule_id"):
         from supervisor.followup_policy import scheduled_start
         from supervisor.queue_schedules import automatic_acquisitions

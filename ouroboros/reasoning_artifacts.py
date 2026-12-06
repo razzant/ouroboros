@@ -53,6 +53,16 @@ SIGNED_PORTABLE = ("anthropic/", "google/gemini-")
 _READABLE_DETAIL_TYPES = frozenset({"reasoning.text", "reasoning.summary"})
 
 
+def redundant_reasoning_text(message: Dict[str, Any]) -> bool:
+    """Only the exact whole text of the ordered OpenRouter details has no independent content."""
+    flat, details = message.get("reasoning"), message.get("reasoning_details")
+    return (message.get("role") == "assistant" and isinstance(flat, str) and bool(flat)
+            and isinstance(details, list) and bool(details)
+            and all(isinstance(entry, dict) and entry.get("type") == "reasoning.text"
+                    and isinstance(entry.get("text"), str) for entry in details)
+            and "".join(entry["text"] for entry in details) == flat)
+
+
 def sealed_reasoning_is_portable(model: Any) -> bool:
     normalized = str(model or "").strip().lstrip("~").lower()
     return normalized.startswith(SIGNED_PORTABLE)

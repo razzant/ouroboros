@@ -67,7 +67,7 @@ export function cardWords(settings, route = null) {
         'consciousness-allowance': { value: !Number.isFinite(allowance) ? '' : Number.isInteger(allowance) ? `$${allowance}` : usdText(allowance) },
         'consciousness-model': { value: modelRouteWords(route) },
         'consciousness-safety': { value: safety?.label || '',
-            ...(safety?.value === 'full' ? { caption: 'Checks selected commands without inspecting the files they run or limiting program access.' } : {}) },
+            ...(safety?.value === 'full' ? { caption: 'Checks selected commands and edits. It does not inspect files a command loads or restrict program access.' } : {}) },
         'consciousness-evolution': { value: 'OUROBOROS_POST_TASK_EVOLUTION' in settings ? whenName(CODECS.evolutionWhen.read(settings)) : '' },
     };
 }
@@ -132,7 +132,7 @@ export function summaryHtml(snapshot, { hasSocket = true, toggling = '' } = {}) 
     const panicChoice = snapshot.enabled === true && snapshot.panicChoiceAvailable
         ? `<button type="button" class="btn btn-default btn-sm" data-cx-act="panic-choice"${hasSocket && !toggling ? '' : ' disabled'}>${toggling === 'read-panic' ? switchReadingWords() : escapeHtml(tr('consciousness.switch.allow_panic_resume', 'Allow Panic resume'))}</button>` : '';
     // It cannot wake until Ouroboros starts again: the next step is beside the words that say so.
-    const restart = snapshot.enabled && snapshot.status === 'stopped'
+    const restart = (snapshot.enabled || snapshot.savedOn) && snapshot.status === 'stopped'
         ? `<button type="button" class="btn btn-default btn-sm" data-cx-act="restart"${hasSocket ? '' : ' disabled'}>Restart</button>` : '';
     return `<div class="dashboard-hero">
             <p class="dashboard-hero-kicker">${escapeHtml(kicker)}</p>

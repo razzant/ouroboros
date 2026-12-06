@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import copy
 import dataclasses
+import functools
 import hashlib
 import json
 import math
@@ -278,8 +279,9 @@ def _message(action: tuple, n: int) -> Dict[str, Any]:
              "fold": ("compact_context", {"working_note": "The parts read so far are summarised here; their exact "
                                                           "text stays readable.", "keep_unit_ids": []}),
              "switch": ("switch_model", {"model": action[-1]}),
-             "return": ("switch_model", {"primary": "return"})}
-    name, arguments = calls[kind]
+             "return": ("switch_model", {"primary": "return"}),
+             "sleep": ("await_messages", {"mode": "cold", "wake_after_sec": 1800})}
+    name, arguments = action[1:] if kind == "call" else calls[kind]
     return {"role": "assistant", "content": f"Next: {name}.", "tool_calls": [{
         "id": f"{kind}-{n}", "type": "function", "function": {"name": name, "arguments": json.dumps(arguments)}}]}
 
@@ -503,8 +505,10 @@ class World:
 
         task = task or self.task
         core = context._capture_context_core(self.env, self.memory, task, None, None)
-        core = dataclasses.replace(core, memory_view_json=self.snapshot(pages_extra), base_prompt=core.base_prompt
-                                   + system_extra, dynamic_text=core.dynamic_text + runtime_extra)
+        core = dataclasses.replace(
+            core, memory_view_json=self.snapshot(pages_extra), base_prompt=core.base_prompt + system_extra,
+            dynamic_sections=tuple(dataclasses.replace(part, full_text=part.full_text + runtime_extra)
+                                   if part.section_id == "scratchpad" else part for part in core.dynamic_sections))
         schemas = initial_tool_schemas(self.tools, context_mode=self.mode)
         built = context._build_context_fit_plan(
             self.env, core, task, preferred_mode=self.mode, tool_schemas=schemas,
@@ -566,7 +570,8 @@ def ledger(root: Any) -> List[Dict[str, Any]]:
         name, detail = prefix_class(physical.get("prefix"), row.get("prompt_cache_ttl") or "", None)
         fact = physical.get("prefix") if isinstance(physical.get("prefix"), dict) else {}
         out.append({"state": row.get("state"), "class": name, "detail": detail, "model": row.get("model"),
-                    "origins": list(fact.get("origins") or ()),
+                    "origins": list(fact.get("origins") or ()), "start_lease": fact.get("start_lease"),
+                    "sent": fact.get("sent"),
                     "window": physical.get("capacity_total_tokens"), "reserve": physical.get("response_reserve_tokens"),
                     "mode": physical.get("rendered_mode")})
     return out
@@ -595,6 +600,8 @@ class Life:
     mode: str = "max"
     second: bool = False  # after it, a second work's first request on the primary's key
     keeps_mode: bool = False  # nothing in this life is a reason to run in a lower mode than it started in
+    task: Tuple[Tuple[str, Any], ...] = ()  # more of its task
+    during: Tuple[Tuple[int, Any], ...] = ()  # what happens (given its ``World``) inside the answered request each names
 
 
 def run_life(life: Life, main_call: Any, monkeypatch: Any, tmp_path: Any, *, chaptered_map=None) -> Dict[str, Any]:
@@ -602,6 +609,7 @@ def run_life(life: Life, main_call: Any, monkeypatch: Any, tmp_path: Any, *, cha
     places = {place.name: place for place in life.places}
     world = World(main_call, monkeypatch, tmp_path, places, primary=life.primary, fallbacks=life.fallbacks,
                   light=life.light, mode=life.mode, memory=life.memory, pinned=life.pinned)
+    world.task.update(life.task)
     if chaptered_map is not None:
         chaptered_map(world.env.repo_dir)
     names = growth_files(world.ctx.drive_root, list(life.reads))
@@ -620,6 +628,7 @@ def run_life(life: Life, main_call: Any, monkeypatch: Any, tmp_path: Any, *, cha
         hold_queue(provider, int(life.queue[0]), float(life.queue[1]), held)
     if life.rotate:
         provider.before[life.rotate - 1] = lambda: setattr(provider, "engine_account", "account-b")
+    provider.before.update({at: functools.partial(happens, world) for at, happens in life.during})
     try:
         built = world.plan()
         if chaptered_map is not None:

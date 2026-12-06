@@ -407,6 +407,41 @@ def test_a_soft_work_room_shortfall_starts_with_the_real_room_in_its_notice(tmp_
     assert "Start room at planning was smaller than" not in plain and "Start room is smaller than requested" not in plain
 
 
+def test_cold_form_replay_keeps_the_required_book_notice_and_its_wire_placement(tmp_path, fixed_density):
+    from ouroboros import memory_floor as floor
+    from ouroboros.context_measurement import BOOK_NOTE_KEY, measured_book_placement
+    from ouroboros.primary_route_observation import restored_selection
+
+    tokens = 40_000
+    window = _tight_window(tmp_path, "max", headroom=math.ceil(tokens * RATIO) - 40_000 + 5_000)
+    tail = "Fresh facts follow the room."
+    core = replace(_core(tmp_path, required=True, book_tokens=tokens), dynamic_text=tail)
+    capture = _plan(tmp_path, core, "max", window)
+    shown = capture.max_projection
+    start, end = shown.book_placement.note_span
+    notice = _blocks(capture, "max")[-1]["text"][start:end]
+    assert "Start room at planning was smaller than" in notice
+
+    snap = memory_view.snapshot_from_json(core.memory_view_json)
+    address = snap.room["lane1"][0]["address"]
+    assert address not in dict(floor.kept_level(snap, shown.memory_facts).addressed).get("F2", ())
+    owner, messages = SimpleNamespace(_view_forms=[f"F2:{address}"]), []
+    restored = restored_selection(owner, capture, messages)
+    chosen = restored.max_projection
+    assert address in dict(floor.kept_level(snap, chosen.memory_facts).addressed)["F2"]
+    assert messages == [] and _book_blocks(restored, "max") == _book_blocks(capture, "max")
+    system = _blocks(restored, "max")
+    placement = measured_book_placement(restored, "max", restored.messages_for("max"))
+    first, last = placement.note_span
+    assert first < start and system[-1]["text"][first:last] == notice
+    assert system[-1]["text"].count(notice) == 1 and system[-1]["text"][last:] == "\n\n" + tail
+    assert chosen.memory_facts[BOOK_NOTE_KEY] == shown.memory_facts[BOOK_NOTE_KEY] > 0
+    assert required_book_addition(restored, "max") == required_book_addition(capture, "max")
+    ordinary = placement.ordinary_system(system)
+    assert not any(block["text"].startswith("## DEVELOPMENT.md\n") for block in ordinary)
+    assert notice not in ordinary[-1]["text"] and ordinary[-1]["text"].endswith(tail)
+
+
 def test_a_low_start_line_does_not_call_the_required_book_a_map(tmp_path, fixed_density):
     from ouroboros.context_view_facts import low_start_line
 
@@ -749,7 +784,7 @@ def test_counterfactual_start_marks_deferred_local_required_book_without_claimin
     forecast shows the projected mode and states that actual admission and final navigation are unknown until a
     matching exact local count (Astra's 165,496 window / 65,536 reply reserve frame), while definite cases keep
     ``starts ...``."""
-    from ouroboros import memory_floor
+    from ouroboros import memory_counterfactual, memory_floor
 
     core = _booked(_core(tmp_path, required=True, page_chars=2_000), tmp_path, book_body=BOOK_BODY)
     snapshot = memory_view.snapshot_from_json(core.memory_view_json)
@@ -763,11 +798,11 @@ def test_counterfactual_start_marks_deferred_local_required_book_without_claimin
     big_map = replace(big_map, development_md=core.development_md)
     for preferred, captured, mode, mode_label in (("low", core, "low", "Low"), ("max", core, "max", "Max"),
                                                   ("max", big_map, "low", memory_floor.TEMPORARY_LOW)):
-        deferred = memory_floor.counterfactual_starts(_plan(tmp_path, captured, preferred, window, provider="local"),
+        deferred = memory_counterfactual.counterfactual_starts(_plan(tmp_path, captured, preferred, window, provider="local"),
                                                       {"same": snapshot})
         assert deferred["measured"] and deferred["arms"]["same"]["mode"] == mode
         assert deferred["arms"]["same"]["local_admission_deferred"] is True
-        lines = "\n".join(memory_floor.counterfactual_lines(deferred))
+        lines = "\n".join(memory_counterfactual.counterfactual_lines(deferred))
         assert f"- same: projected {mode_label} (local required-handbook admission deferred: actual admission and final navigation" in lines
         assert "- same: starts " not in lines
 
@@ -779,9 +814,9 @@ def test_counterfactual_start_marks_deferred_local_required_book_without_claimin
         (_plan(tmp_path, _booked(_core(tmp_path, required=False, page_chars=2_000), tmp_path, book_body=BOOK_BODY),
                "low", window, provider="local"), "Low"),
     ):
-        definite = memory_floor.counterfactual_starts(plan, {"same": snapshot})
+        definite = memory_counterfactual.counterfactual_starts(plan, {"same": snapshot})
         assert "local_admission_deferred" not in definite["arms"]["same"]
-        assert f"- same: starts {expected_mode};" in "\n".join(memory_floor.counterfactual_lines(definite))
+        assert f"- same: starts {expected_mode};" in "\n".join(memory_counterfactual.counterfactual_lines(definite))
 
 
 def test_step_book_map_keeps_the_at_planning_book_notice_without_a_stale_remaining_count(main_call, tmp_path, fixed_density):
@@ -1739,9 +1774,9 @@ def test_pre_first_reply_saves_preserve_prepared_maps_and_distinguish_never_sent
        ``physical_calls=None`` pauses, abandoned-attempt pauses and ``physical_calls>=1`` pauses restore as NOT unread
        (preserving unknown-attempt fences and never newly shortening detailed maps); ONLY an exact live pause proven
        ``never sent`` (``physical_calls == 0``) keeps ``start_unread`` True so its first real send may still yield a map.
-    3) ``memory_floor.counterfactual_starts`` clears ``held_note_resume`` even without held heads so fresh selection
+    3) ``memory_counterfactual.counterfactual_starts`` clears ``held_note_resume`` even without held heads so fresh selection
        preview stays distinct from real cold restore."""
-    from ouroboros import context, continuation_tools, held_notes, memory_floor, owner_wait, working_checkpoint
+    from ouroboros import context, continuation_tools, held_notes, memory_counterfactual, memory_floor, owner_wait, working_checkpoint
     from ouroboros.capability_evidence import utc_now_iso
     from ouroboros.context_budget import bound_host_row
     from ouroboros.loop_round_limits import start_unread
@@ -1794,7 +1829,7 @@ def test_pre_first_reply_saves_preserve_prepared_maps_and_distinguish_never_sent
     assert _rows(roomy_cold) == ["body_map"]
     snapshot = memory_view.snapshot_from_json(roomy_cold.core.memory_view_json)
     before_resume = dict(roomy_cold.core.held_note_resume)
-    preview = memory_floor.counterfactual_starts(roomy_cold, {"now": snapshot})
+    preview = memory_counterfactual.counterfactual_starts(roomy_cold, {"now": snapshot})
     assert roomy_cold.core.held_note_resume == before_resume
     assert "body_map" not in [name for name, _saved in preview["arms"]["now"]["host"]]
     roomy_fresh = build(1_000_000, source="local_health")
@@ -1805,7 +1840,7 @@ def test_pre_first_reply_saves_preserve_prepared_maps_and_distinguish_never_sent
         tight_cold = replace(build(tight_start, source="local_health", held_note_resume=empty_resume),
                              core=replace(roomy_fresh.core, held_note_resume=empty_resume))
         assert _rows(tight_cold) == []
-        tight_preview = memory_floor.counterfactual_starts(tight_cold, {"now": snapshot})
+        tight_preview = memory_counterfactual.counterfactual_starts(tight_cold, {"now": snapshot})
         assert tight_cold.core.held_note_resume == empty_resume
         assert "body_map" in [name for name, _saved in tight_preview["arms"]["now"]["host"]]
 
@@ -1934,7 +1969,7 @@ def test_the_physical_cut_is_sized_without_the_book(tmp_path, monkeypatch):
     size = estimate_context_prompt_tokens(messages, [])
     seen = {}
 
-    def cut(seed, *, drive_root, task_id, measure, usable, density=1.0):
+    def cut(seed, *, drive_root, task_id, measure, usable, density=1.0, readers=None, fine=None):
         seen.update(measured=measure(seed), raw=estimate_context_prompt_tokens(seed, []), usable=usable)
         return seed, None
 

@@ -65,7 +65,7 @@ def _next_round_pays(ctx: Any) -> bool:
     from ouroboros.provider_models import provider_for_model
     from ouroboros.usage_accounting import paid_admission
 
-    return paid_admission("local" if ctx.active_use_local else provider_for_model(str(ctx.active_model or "")), None)
+    return paid_admission(provider_for_model(ctx.active_model, use_local=bool(ctx.active_use_local)), None)
 
 
 def _strict_tree_settled_usd(tree_info: Any, ctx: Any, tool_ctx: Any) -> float:
@@ -704,19 +704,15 @@ def _handle_authority_unavailable(
             scope="task", reason_text=str(exc), cause=exc.cause)
     fact = {"kind": exc.kind, "cause": exc.cause, "root_task_id": getattr(exc, "root_task_id", ""), "detail": str(exc),
             "exact_pause_unavailable": str(usage.get("exact_pause_unavailable") or "")}
+    if save_failure := usage.pop("pause_save_failure", None):
+        fact["pause_save_failure"] = save_failure
     usage.update(execution_status="infra_failed", reason_code=code, billing_authority=fact)
     ctx.llm_trace["billing_authority"] = fact
-    phrase = ("No new paid call was admitted because this task's billing lineage is missing or not its own; this "
-              "is not a budget limit, neither waiting nor a budget change repairs it, and saved work stays retained."
-              if exc.kind == "refused" else
-              f"No new paid call was admitted because this task's {subject} could not be read and its exact pause "
-              "could not be saved; this is not a budget limit, saved work stays retained, and nothing unsaved is "
-              "promised back.")
-    raw = str(exc) if exc.kind == "refused" else f"{exc}; pause: {fact['exact_pause_unavailable'] or 'no actor context'}"
-    message = f"{phrase} ({raw})"  # the record keeps the raw cause; the row says the phrase with it behind Details
-    from ouroboros.host_notice import fields
+    from ouroboros.pause_notices import authority_interruption_notice
 
-    usage["host_notice_row"] = {"text": phrase, "record": message, **fields(code, details=raw)}
+    notice = authority_interruption_notice(fact, subject=subject, code=code)
+    usage["host_notice_row"] = notice
+    message = notice["record"]
     if limit_ctx is None:
         _loop()._finalize_task_services(ctx)
         return message, usage, ctx.llm_trace

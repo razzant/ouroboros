@@ -590,7 +590,7 @@ def continuation_decision_state(root: Any, record: Dict[str, Any], seats: Any = 
     if not decisions:
         return set(), set()
     origin = str(record.get("task_id") or ended_owner or "")
-    retry_key = str(record.get("review_wave_id") or "")
+    retry_key = str((record.get("fingerprints") or {}).get("retry_key") or record.get("review_wave_id") or "")
     task_rows: Dict[str, Any] = {}
     holders = _known_wave_holders(origin, record, (ended_owner,))
     wave_live = wave_has_live_review_operation(root, retry_key, holders=holders, rows=task_rows)
@@ -661,7 +661,7 @@ def record_explicit_selection(
     duty until it is discharged (``source_lending_hold``)."""
     from ouroboros import review_pause, store
     from ouroboros.late_review_marks import OWED_SET
-    from ouroboros.review_continuation import ContinuationRefused, _decision_holder, continuable_seats
+    from ouroboros.review_continuation import ContinuationRefused, _decision_holder
     from ouroboros.review_ledger import seat_open
     from ouroboros.task_custody import task_custody_lock
     from ouroboros.tool_access_paths import canonical_data_root
@@ -690,8 +690,7 @@ def record_explicit_selection(
     with task_custody_lock(canonical, owner) if lent else contextlib.nullcontext(True) as locked:
         if not locked or (lent and not (pathlib.Path(attempt_root) / _rs()._STATE_RELPATH).is_file()):
             raise ContinuationRefused("roster_unavailable", "the predecessor's retained drive is being settled; choose "
-                                      "again" if not locked else "the predecessor's retained drive was retired",
-                                      continuable_seats(record))
+                                      "again" if not locked else "the predecessor's retained drive was retired")
         if dutiable:
             new_ops = {c.seat_id: str(c.entry["operation_id"]) for c in active if c.rejoin is None}
             prospective = sorted(
@@ -709,16 +708,14 @@ def record_explicit_selection(
                 if lent:  # the loan names the duty before it exists: a duty never stands without its loan
                     lend_source_drive(canonical, key, (base_id, target_id))
             except Exception as exc:
-                raise ContinuationRefused("duty_unwritable", f"the continuation duty store is unreadable: {exc}",
-                                          continuable_seats(record)) from exc
+                raise ContinuationRefused("duty_unwritable", f"the continuation duty store is unreadable: {exc}") from exc
             if not already_owed:
                 if not review_pause.owe_unwaited_review(
                     ctx, surface=surface, retry_key=retry_key, record_id=record_id, attempt=int(attempt or 0),
                     attempt_root=attempt_root, attempt_task_id=str(roster.task_id or ""),
                     continued=prospective, selected_operations=selected_ops,
                 ):
-                    raise ContinuationRefused("duty_unwritable", "the continuation custody duty could not be recorded",
-                                              continuable_seats(record))
+                    raise ContinuationRefused("duty_unwritable", "the continuation custody duty could not be recorded")
                 created_duty_id = target_id
     needs_write = any(c.rejoin is None or (actor and _decision_holder(record, c.rejoin) != actor) for c in active)
     if not needs_write:

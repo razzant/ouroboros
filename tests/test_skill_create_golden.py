@@ -3,6 +3,7 @@ regression turns a test red. Flagship: light can CREATE a new external skill fro
 pre-mkdir payload), the exact behavior the f705b37 blanket is_dir gate regressed."""
 
 from ouroboros.contracts.skill_payload_policy import decide_payload_short_form
+from tests._safety_fixtures import offline_safety_model_reply  # noqa: F401 - pytest fixture
 
 
 def test_light_creates_new_external_skill_from_scratch(tmp_path):
@@ -65,7 +66,7 @@ def test_skill_create_signal_only_fires_for_root_manifest():
     assert _is_skill_create_signal("") is False
 
 
-def test_short_form_create_marks_new_skill_self_authored(tmp_path, monkeypatch):
+def test_short_form_create_marks_new_skill_self_authored(tmp_path, monkeypatch, safety_model_reply):
     """End-to-end: creating a new external skill via the bucket+skill_name short-form (SKILL.md into
     a non-existent payload) succeeds AND marks it self-authored. The short-form synthesizes a
     skill_repair constraint, so provenance marking must NOT be suppressed for a genuine create

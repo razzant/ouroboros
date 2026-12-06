@@ -306,7 +306,7 @@ def subagent_message_meta(
         cognitive = {}
     from ouroboros.subagent_runtime import cognitive_route_billing_basis
 
-    local = source.get("use_local_model", metadata.get("use_local_model", cognitive.get("use_local_model", False)))
+    local = source.get("use_local_model", metadata.get("use_local_model", cognitive.get("use_local_model")))
     cost = source.get("cost_usd", source.get("cost", metadata.get("cost_usd", metadata.get("cost"))))
     route, billing = cognitive_route_billing_basis(first("coordinator_route") or meta["model"] or cognitive.get("model", ""),
                                                  use_local=local, cost=cost)

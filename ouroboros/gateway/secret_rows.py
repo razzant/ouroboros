@@ -45,6 +45,12 @@ def rehydrate_rows(incoming: Any, current: Any, *, identity: Callable[[dict], An
 
 # --- MCP_SERVERS ------------------------------------------------------------------
 
+# The flags read by mcp_client.normalize_server_config. A JSON float 1.0 is off
+# under setting_flag, but a browser reposts it as integer 1 (on), even in a
+# neighbouring row. Put only that ambiguous value in its canonical off form.
+_MCP_SETTINGS_FLAGS = ("enabled", "schemas_at_start", "task_session", "browser_policy")
+
+
 def mask_mcp_servers(servers: Any) -> list:
     from ouroboros.mcp_headers import mask_headers
     if not isinstance(servers, list):
@@ -58,6 +64,10 @@ def mask_mcp_servers(servers: Any) -> list:
         if not isinstance(entry, dict):
             continue
         clone = dict(entry)
+        for key in _MCP_SETTINGS_FLAGS:
+            value = clone.get(key)
+            if isinstance(value, float) and value == 1.0:
+                clone[key] = False
         if clone.get("id"):
             clone["id"] = _mcp_canonical_id(clone.get("id"))
         if "url" in clone:

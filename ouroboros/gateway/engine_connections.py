@@ -123,7 +123,10 @@ def _listing(runs: Iterable[str] = ()) -> Dict[str, Any]:
             sessions.append(facts(record, run_id, waiting))
     places = [place for place, _record, _waiting_files in asked]
     sessions.extend(facts(record, place["run_id"], waiting) for place, record, waiting in asked if record is not None)
-    return {"connections": remote_engines.status(), "sessions": sessions,
+    ledger: Dict[str, bool] = {}
+    connections = remote_engines.status(ledger=ledger)
+    # `stop_ledger_read`: the stops Emergency Stop owes were read; false says this listing cannot settle any.
+    return {"connections": connections, "stop_ledger_read": ledger.get("read") is True, "sessions": sessions,
             "panic": remote_deadline.panic_summary(rows=live), "places": places,
             "this_computer": this_computer_name()}  # Settings names it before any room's state
 

@@ -741,6 +741,8 @@ def _refused_ask(model: str) -> str:
 
 
 FACTS_ONLY = "Facts, not an instruction."
+# Each ask names the binding its own request carried (``call_account``): the primary's requests carry Auto (#4786).
+PRIMARY_ASK = f"{PRIMARY} (account: Auto)"
 OPENS = "[ROUTE FACTS] This round's asks from its first provider content refusal on: "
 
 
@@ -757,7 +759,7 @@ def test_a_spares_row_carries_its_rounds_content_refusal_once(data_root, tmp_pat
     [switch, refused] = _facts(llm.sent[2][1])
     assert _facts(llm.sent[3][1]) == [switch, refused]  # one row per round: the next request adds none
     assert f"answered this round after {PRIMARY} failed with content_filter" in switch and switch.endswith(_SPARE_CLOSING)
-    assert re.fullmatch(rf"{re.escape(OPENS)}{_refused_ask(PRIMARY)}\. {FALLBACK}, 1 ask: answered once\. "
+    assert re.fullmatch(rf"{re.escape(OPENS)}{_refused_ask(PRIMARY_ASK)}\. {FALLBACK}, 1 ask: answered once\. "
                         rf"The provider said: \"{re.escape(REFUSED)}\" Its category: not given on this connection\. "
                         rf"{re.escape(FACTS_ONLY)}", refused), refused
     assert (switch + refused).count(REFUSED) == 1 and "$0.0000" not in refused
@@ -775,7 +777,7 @@ def test_the_primary_reads_its_rounds_refusal_in_a_short_row_never_told_to_retur
     before = _facts(llm.sent[4][1])  # the walk's primary ask: only the earlier switch's row, from the transcript
     assert len(before) == 1 and CONTENT_FILTER not in before[0]
     [short] = _facts(llm.sent[5][1])[len(before):]
-    assert re.fullmatch(rf"{re.escape(OPENS)}{_refused_ask(FALLBACK)}\. {re.escape(PRIMARY)}, 1 ask: answered once\. "
+    assert re.fullmatch(rf"{re.escape(OPENS)}{_refused_ask(FALLBACK)}\. {re.escape(PRIMARY_ASK)}, 1 ask: answered once\. "
                         rf"The provider said: \"{re.escape(REFUSED)}\" Its category: not given on this connection\. "
                         rf"{re.escape(FACTS_ONLY)}", short), short
     assert "switch_model" not in short and "stay on this route" not in short
@@ -812,7 +814,7 @@ def test_an_owner_row_written_over_the_spares_switch_row_keeps_the_refusal_facts
     assert written and text == "done" and [model for model, _ in llm.sent] == [PRIMARY] + [FALLBACK] * 3
     assert _facts(llm.sent[2][1]) == _facts(llm.sent[3][1]) == [mine, _facts(llm.sent[2][1])[1]]
     refused = _facts(llm.sent[2][1])[1]
-    assert re.match(rf"{re.escape(OPENS)}{_refused_ask(PRIMARY)}\. {FALLBACK}, 1 ask: answered once\.", refused), refused
+    assert re.match(rf"{re.escape(OPENS)}{_refused_ask(PRIMARY_ASK)}\. {FALLBACK}, 1 ask: answered once\.", refused), refused
     assert refused.endswith(_SPARE_CLOSING) and refused.count(REFUSED) == 1 and "_round_refusals" not in usage
 
 
@@ -832,7 +834,7 @@ def test_a_settings_row_pending_after_an_answered_refused_round_keeps_both(data_
     before = _facts(llm.sent[4][1])
     settings, refused = _facts(llm.sent[5][1])[len(before):]
     assert settings.startswith(f"[ROUTE FACTS] Main changed in Settings: earlier/main → {PRIMARY}.")
-    assert re.fullmatch(rf"{re.escape(OPENS)}{_refused_ask(FALLBACK)}\. {re.escape(PRIMARY)}, 1 ask: answered once\. "
+    assert re.fullmatch(rf"{re.escape(OPENS)}{_refused_ask(FALLBACK)}\. {re.escape(PRIMARY_ASK)}, 1 ask: answered once\. "
                         rf"The provider said: \"{re.escape(REFUSED)}\" Its category: not given on this connection\. "
                         rf"{re.escape(FACTS_ONLY)}", refused), refused
     assert "_round_refusals" not in usage

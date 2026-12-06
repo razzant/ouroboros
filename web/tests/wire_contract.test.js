@@ -310,8 +310,9 @@ test('live structured delivery frames keep additive grouping and size fields', (
     // chat.js draws it before final handling).
     const chat = moduleFile('chat.js');
     assert.match(moduleFile('chat_media.js'), /quiz: appendQuizMessage,/);
-    // The card gets the SAME sanitizing markdown pipeline as assistant bubbles.
-    assert.match(chat, /mountMarkdown: mountChatMarkdown/);
+    // The card gets the SAME sanitizing markdown pipeline as assistant bubbles, a saved row's links its jumps as theirs.
+    assert.match(chat, /mountMarkdown: \(host, text\) => mountChatMarkdown\(host, text, \{ rowLinks: true \}\)/);
+    assert.match(moduleFile('chat_text_bubble.js'), /renderChatMarkdown\(painted, \{ rowLinks: true,/);
     assert.match(chat, /enhanceMarkdown: enhanceMountedMarkdown/);
     assert.match(contracts, /WS_MESSAGE_TYPES[\s\S]*?"links"/);
 });
