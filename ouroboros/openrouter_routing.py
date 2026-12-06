@@ -22,7 +22,7 @@ from __future__ import annotations
 
 import copy
 from dataclasses import dataclass
-from typing import Any, Dict, List, Mapping, Optional, Sequence
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 # Native OpenRouter provider routing keys validated for mind/owner route_options.
 # Excluded unconditionally: service_tier, enforce_distillable_text, model, effort, headers, credentials.
@@ -404,17 +404,30 @@ def _filter_by_processing_mode(rows: Dict[str, Any], processing_mode: str = "", 
     }
 
 
+# OpenRouter's documented quantization families (provider selection, Quantization): a level admits its variants.
+_QUANTIZATION_FAMILIES = {"fp4": ("mxfp4", "nvfp4"), "fp8": ("mxfp8",)}
+
+
+def _quantization_admits(level: str, quantization: str) -> bool:
+    return quantization == level or quantization in _QUANTIZATION_FAMILIES.get(level, ())
+
+
 def admitted_endpoints(
     catalog: Any,
     routing: Any,
     *,
     processing_mode: str = "",
     model: str = "",
+    parameters: frozenset = frozenset(),
+    unproven: bool = False,
 ) -> Optional[Dict[str, Any]]:
     """Return the subset of a COMPLETE catalog admitted by ``routing``, or ``None`` if catalog is incomplete/unknown.
 
     Single-owner endpoint filter shared by output-limit proof (``response_limits``),
     tariff range quotes (``loop_messages``), tier-floor validation, and ``inspect_route``.
+    ``require_parameters`` drops an endpoint whose catalogued ``supported_parameters`` omit one of the request's
+    sent ``parameters``; an endpoint without that list stays. ``unproven`` also keeps an endpoint no quantization
+    level of its own excludes (the catalogue states none): what a send cannot rule out may still serve it.
     """
     from ouroboros.pricing import PartialEndpointCatalog
 
@@ -462,10 +475,17 @@ def admitted_endpoints(
         if not isinstance(quantizations, list) or not all(isinstance(q, str) and q.strip() for q in quantizations):
             return None
         allowed_q = {q.strip().lower() for q in quantizations}
+        allowed_q |= {variant for level in allowed_q for variant in _QUANTIZATION_FAMILIES.get(level, ())}
         rows = {
             tag: row for tag, row in rows.items()
-            if str((getattr(row, "source", {}) or {}).get("quantization") or "").strip().lower() in allowed_q
+            if (level := str((getattr(row, "source", {}) or {}).get("quantization") or "").strip().lower()) in allowed_q
+            or (unproven and not level)
         }
+
+    if cleaned.get("require_parameters") is True and parameters:
+        rows = {tag: row for tag, row in rows.items()
+                if not isinstance(listed := (getattr(row, "source", {}) or {}).get("supported_parameters"), list)
+                or not listed or set(parameters) <= set(listed)}
 
     max_price = cleaned.get("max_price")
     if isinstance(max_price, Mapping):
@@ -497,25 +517,18 @@ def catalog_quantization_summary(catalog: Any, admitted: Optional[Mapping[str, A
     from ouroboros.pricing import PartialEndpointCatalog
 
     rows = catalog.rows if isinstance(catalog, PartialEndpointCatalog) else (catalog if isinstance(catalog, Mapping) else {})
-    all_formats = sorted({
-        str((getattr(row, "source", {}) or {}).get("quantization") or "unknown").strip() or "unknown"
-        for row in rows.values()
-    })
+
+    def formats(pool: Mapping[str, Any]) -> List[str]:
+        return sorted({str((getattr(row, "source", {}) or {}).get("quantization") or "unknown").strip() or "unknown"
+                       for row in pool.values()})
+    all_formats = formats(rows)
     if admitted is None:
         return {"catalog_complete": False, "all_formats": all_formats, "admitted_formats": [], "excluded_formats": []}
-    admitted_formats = sorted({
-        str((getattr(row, "source", {}) or {}).get("quantization") or "unknown").strip() or "unknown"
-        for row in admitted.values()
-    })
-    excluded_formats = sorted(set(all_formats) - set(admitted_formats))
-    return {
-        "catalog_complete": not isinstance(catalog, PartialEndpointCatalog) and bool(rows),
-        "all_formats": all_formats,
-        "admitted_formats": admitted_formats,
-        "excluded_formats": excluded_formats,
-        "admitted_count": len(admitted),
-        "total_count": len(rows),
-    }
+    admitted_formats = formats(admitted)
+    return {"catalog_complete": not isinstance(catalog, PartialEndpointCatalog) and bool(rows),
+            "all_formats": all_formats, "admitted_formats": admitted_formats,
+            "excluded_formats": sorted(set(all_formats) - set(admitted_formats)),
+            "admitted_count": len(admitted), "total_count": len(rows)}
 
 
 def _apply_lower_layer(
@@ -583,7 +596,10 @@ def _apply_lower_layer(
         elif key == "quantizations":
             if "quantizations" in base:
                 upper_q = {q.lower() for q in base["quantizations"]}
-                inter_q = sorted({q.lower() for q in value} & upper_q)
+                lower_q = {q.lower() for q in value}
+                # A documented level admits its variants (``fp8``: ``mxfp8``): the meet keeps the narrower of a pair.
+                inter_q = sorted({q for q in lower_q if any(_quantization_admits(u, q) for u in upper_q)}
+                                 | {u for u in upper_q if any(_quantization_admits(q, u) for q in lower_q)})
                 if not inter_q:
                     raise RouteOptionsError(
                         "empty_quantization_pool",
@@ -659,8 +675,12 @@ def compose_openrouter_routing(
     cyber_pro: bool = False,
     catalog: Any = None,
     processing_mode: str = "",
+    names: Optional[Mapping[str, Any]] = None,
 ) -> ComposedRouting:
     """Compose all OpenRouter provider-routing authorities into one canonical dict.
+
+    ``catalog`` admits or refuses the composed pool and relates selector names; ``names`` (endpoint rows) only
+    relates them: a display name and an endpoint tag of one provider meet as that tag, and nothing is refused.
 
     Authority order:
     - Outside Cyber Pro: ``host_pins > owner_floor (Settings) > owner_words > mind``
@@ -679,6 +699,7 @@ def compose_openrouter_routing(
     base: Dict[str, Any] = {}
     provenance: Dict[str, str] = {}
     pool_sort = openrouter_pool_sort(model)
+    selector_rows = names if isinstance(names, Mapping) else catalog if isinstance(catalog, Mapping) else None
 
     if owner_floor:
         src_label = "owner_settings_default" if cyber_pro else "owner_settings"
@@ -711,7 +732,7 @@ def compose_openrouter_routing(
             base, provenance, validated_owner,
             layer_name="owner_words",
             strict_monotonic=not cyber_pro,
-            catalog=catalog if isinstance(catalog, Mapping) else None,
+            catalog=selector_rows,
         )
 
     # Within mind authority, work_options replaces standing_options wholesale (even when work_options == {}).
@@ -739,15 +760,18 @@ def compose_openrouter_routing(
             base, provenance, validated_mind,
             layer_name=mind_layer_name,
             strict_monotonic=True,
-            catalog=catalog if isinstance(catalog, Mapping) else None,
+            catalog=selector_rows,
         )
 
     # Apply inviolable host protocol pins last: they always win per key (even in Cyber Pro over
     # owner_words) without raising RouteOptionsError and wiping unrelated pool filters on Round 2+.
     if host_pins:
         for k, v in copy.deepcopy(dict(host_pins)).items():
+            # A layer that asked the same value keeps its name beside the pin: a reroute that drops the
+            # protocol pin may relax only what the pin alone held (``llm_fallback``, #4951).
+            held = provenance.get(k) if k in base and base[k] == v else ""
             base[k] = v
-            provenance[k] = "host_pin"
+            provenance[k] = f"{held}+host_pin" if held else "host_pin"
 
     # Check final combined ranking contradiction & empty-pool conflict.
     if "order" in base and any(k in base for k in ("sort", "preferred_min_throughput", "preferred_max_latency")):
@@ -805,6 +829,58 @@ def compose_openrouter_routing(
     return ComposedRouting(provider=canonicalize_provider_routing(base), provenance=provenance)
 
 
+def _composable_owner_words(compose: Callable[..., ComposedRouting], words: Optional[Mapping[str, Any]]
+                            ) -> Tuple[Optional[Dict[str, Any]], List[str], Optional[RouteOptionsError]]:
+    """Owner words as far as they compose under host pins and Settings, one constraint at a time (#4951).
+
+    Each ``max_price`` component and each ``ignore`` selector stands on its own, any other key whole: in the words'
+    order, one stays unless a higher layer, or a constraint already kept, contradicts it. Returns the words kept,
+    the constraints set aside (``max_price.prompt``, ``ignore:baidu``, ``only``) and why the whole words did not
+    compose (``None`` when they did)."""
+    try:
+        compose(owner_words_options=words)
+        return (dict(words) if words else None), [], None
+    except RouteOptionsError as exc:
+        cause = exc
+    kept: Dict[str, Any] = {}
+    dropped: List[str] = []
+
+    def keep(name: str, trial: Dict[str, Any]) -> None:
+        nonlocal kept
+        try:
+            compose(owner_words_options=trial)
+        except RouteOptionsError:
+            dropped.append(name)
+        else:
+            kept = trial
+
+    for key, value in dict(words or {}).items():
+        if key == "max_price" and isinstance(value, Mapping):
+            for part, cap in value.items():
+                keep(f"max_price.{part}", {**kept, key: {**kept.get(key, {}), part: cap}})
+        elif key == "ignore" and isinstance(value, list):
+            for selector in value:
+                keep(f"ignore:{selector}", {**kept, key: [*kept.get(key, []), selector]})
+        else:
+            keep(key, {**kept, key: value})
+    return kept or None, dropped, cause
+
+
+def _note_drops(provenance: Dict[str, str], drops: Sequence[Tuple[str, Optional[RouteOptionsError]]],
+                words: Optional[Mapping[str, Any]], cut: Sequence[str]) -> None:
+    """Name what one send set aside and why: ``_dropped_layer`` (a mind layer before owner words, joined by ``+``),
+    ``_drop_code``/``_drop_message`` (their causes in that order) and, when owner words kept other constraints,
+    ``_dropped_keys`` (those they lost)."""
+    drops = [(label, cause) for label, cause in drops if cause is not None]
+    if not drops:
+        return
+    provenance["_dropped_layer"] = "+".join(label for label, _ in drops)
+    provenance["_drop_code"] = "+".join(cause.code for _, cause in drops)
+    provenance["_drop_message"] = " | ".join(cause.message for _, cause in drops)
+    if words and cut:
+        provenance["_dropped_keys"] = ",".join(cut)
+
+
 def compose_openrouter_routing_for_dispatch(
     *,
     route_model: str,
@@ -816,53 +892,75 @@ def compose_openrouter_routing_for_dispatch(
     work_options: Optional[Mapping[str, Any]],
     cyber_pro: bool,
     processing_mode: str = "",
+    request_input: Optional[Callable[[], int]] = None,
+    reply_tokens: int = 0,
+    request_parameters: frozenset = frozenset(),
+    reply_for: Optional[Callable[[Mapping[str, Any]], int]] = None,
 ) -> ComposedRouting:
     """Compose OpenRouter routing at send time with layer-wise degradation (work -> standing -> owner_words).
 
-    Never fails open by discarding a higher authority's binding restriction when a lower layer conflicts.
+    Never fails open by discarding a higher authority's binding restriction when a lower layer conflicts: owner words
+    that conflict lose only the constraints a higher layer contradicts (``_composable_owner_words``, ``_dropped_keys``),
+    and a mind layer compatible with what stays still composes under them. Selector names meet through the cached
+    endpoint catalogue read here once (``names``), which never refuses a pool at the send. A send's own request
+    (``request_input``, its input counted as its reply allowance counts it; its sent ``request_parameters`` and reply
+    allowance) also drops a mind layer whose pool that catalogue proves to serve it worse than the pool without that
+    layer (``openrouter_serving_fit.serving_shortfall``): the mind's serving choice never makes a send fail, shrink
+    its intact input, lose a field the owner's route takes or the reply that route offers it. Owner layers never yield
+    to that. Each drop names its own cause (``_drop_code``).
     """
+    import functools
     import logging
 
-    candidates = [
-        ("none", owner_words_options, standing_options, work_options),
-        ("work", owner_words_options, standing_options, None),
-        ("standing", owner_words_options, None, None),
-    ]
-    first_err: Optional[RouteOptionsError] = None
-    for dropped_label, ow, st, wk in candidates:
+    from ouroboros.openrouter_serving_fit import send_window_check
+    from ouroboros.pricing import PartialEndpointCatalog, _read_endpoint_catalog
+
+    catalog = _read_endpoint_catalog(route_model, allow_live_fetch=False)  # the cache only: a send never fetches it
+    compose = functools.partial(
+        compose_openrouter_routing, model=route_model, host_pins=host_pins, owner_floor=owner_floor,
+        cyber_pro=cyber_pro, processing_mode=processing_mode,
+        names=catalog.rows if isinstance(catalog, PartialEndpointCatalog) else catalog)
+    words, cut, words_cause = _composable_owner_words(compose, owner_words_options)
+    if words_cause is not None:
+        logging.getLogger(__name__).warning(
+            "Owner words for %s lose %s under higher layers (%s: %s)",
+            route_key, ", ".join(cut) or "nothing", words_cause.code, words_cause.message)
+    window = send_window_check(catalog, route_model, request_input, reply_tokens, processing_mode,
+                               request_parameters, reply_for)
+    cause: Optional[RouteOptionsError] = None  # why the candidate before this one was passed over
+    for dropped_label, st, wk in (("none", standing_options, work_options), ("work", standing_options, None),
+                                  ("standing", None, None)):
         try:
-            composed = compose_openrouter_routing(
-                model=route_model,
-                host_pins=host_pins,
-                owner_floor=owner_floor,
-                owner_words_options=ow,
-                standing_options=st,
-                work_options=wk,
-                cyber_pro=cyber_pro,
-                processing_mode=processing_mode,
-            )
-            prov = dict(composed.provenance)
-            if first_err is not None and dropped_label != "none":
-                prov["_dropped_layer"] = dropped_label
-                prov["_drop_code"] = first_err.code
-                prov["_drop_message"] = first_err.message
-            return ComposedRouting(provider=composed.provider, provenance=prov)
+            composed = compose(owner_words_options=words, standing_options=st, work_options=wk)
         except RouteOptionsError as exc:
-            if first_err is None:
-                first_err = exc
+            if cause is None:
                 logging.getLogger(__name__).warning(
                     "OpenRouter serving preference for %s did not compose cleanly (%s: %s); degrading lowest conflicting layer",
                     route_key, exc.code, exc.message,
                 )
+            cause = exc
+            continue
+        if window is not None and (wk if wk is not None else st):  # the mind's layer in this candidate, if any
+            try:  # the same send without the mind's layers
+                owner = compose(owner_words_options=words).provider
+            except RouteOptionsError:  # Cyber Pro Settings that contradict themselves without the mind's override
+                owner = None
+            code, message = window(composed.provider, owner) if owner is not None else ("", "")
+            if code:
+                logging.getLogger(__name__).info("OpenRouter serving preference for %s yields for this send (%s: %s)",
+                                                 route_key, code, message)
+                cause = RouteOptionsError(code, message)
+                continue
+        prov = dict(composed.provenance)
+        _note_drops(prov, [(dropped_label, cause if dropped_label != "none" else None), ("owner_words", words_cause)],
+                    words, cut)
+        return ComposedRouting(provider=composed.provider, provenance=prov)
 
-    fallback = copy.deepcopy(dict(host_pins))
-    fallback_prov = {k: "host_pin" for k in fallback}
-    for key, value in owner_floor.items():
-        if key not in fallback:
-            fallback[key] = copy.deepcopy(value)
-            fallback_prov[key] = "owner_settings"
-    if first_err is not None:
-        fallback_prov["_dropped_layer"] = "owner_words"
-        fallback_prov["_drop_code"] = first_err.code
-        fallback_prov["_drop_message"] = first_err.message
+    # Settings that contradict themselves go out as written, the pins over them, and every lower layer is set aside.
+    fallback, fallback_prov = copy.deepcopy(dict(owner_floor)), {key: "owner_settings" for key in owner_floor}
+    for key, value in copy.deepcopy(dict(host_pins)).items():
+        held = "owner_settings+" if key in fallback and fallback[key] == value else ""
+        fallback[key], fallback_prov[key] = value, f"{held}host_pin"
+    mind = standing_options is not None or work_options is not None
+    _note_drops(fallback_prov, [("standing", cause if mind else None), ("owner_words", words_cause)], words, cut)
     return ComposedRouting(provider=fallback, provenance=fallback_prov)

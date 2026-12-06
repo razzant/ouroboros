@@ -8,7 +8,11 @@ Combines for ANY route (OpenRouter, direct API, Claudexor subscriptions, local):
    even when ``refresh_catalog=True``).
 3. Bounded empirical ``usage.sqlite`` delivery facts using the route/time index
    (per-upstream settled cost, observed all-in $/M, cache hit %, zero-cache rate,
-   adjacent upstream switches, latency/TTFT percentiles, error counts, denominators).
+   cache-base provenance, answer latency/TTFT percentiles, outcome counts, denominators).
+   An answer's outcome is not its bill: ``accepted``/``failed``/``unresolved`` say what the
+   send returned (a provider-stated failure, or a stream received whole and rejected, is
+   ``failed`` and a cut wire ``unresolved``, priced or not; a price applied later proves money,
+   never an answer), ``settled_calls`` whose bill settled.
 4. Deterministic conditional cold/warm counterfactual arithmetic via ``pricing.py``
    (facts only — zero host-side scoring, ranking, or auto-routing).
 5. Full compatibility with configured subagents (delegates to ``inspect_subagent``,
@@ -70,7 +74,15 @@ def _empirical_route_stats(
                     "json_extract(extra, '$.duration_ms') AS duration_ms, "
                     "json_extract(extra, '$.ttft_ms') AS ttft_ms, "
                     "json_extract(extra, '$.physical_context.prefix') AS prefix, "
-                    "json_extract(extra, '$.cache_write_tokens_invalid') AS cache_write_tokens_invalid "
+                    "json_extract(extra, '$.cache_write_tokens_invalid') AS cache_write_tokens_invalid, "
+                    "json_type(extra, '$.physical_failure') IS NOT NULL AS physical_failure, "
+                    "json_extract(extra, '$.physical_failure.stage') AS failure_stage, "
+                    "json_extract(extra, '$.physical_failure.provider_status_code') AS failure_status, "
+                    "json_extract(extra, '$.physical_failure.stream_rejected') AS failure_rejected, "
+                    "json_extract(extra, '$.physical_failure.exception_type') AS failure_exception, "
+                    "json_type(extra, '$.provider_price_receipt') IS NOT NULL AS price_receipt, "
+                    "json_extract(extra, '$.provider_price_receipt.prior.state') AS prior_state, "
+                    "json_extract(extra, '$.provider_price_receipt.prior.settle_reason') AS prior_settle_reason "
                     "FROM attempts "
                     "WHERE provider=? AND model=? AND COALESCE(kind, 'attempt')='attempt' "
                     "AND julianday(ts_reserved)>=julianday(?) "
@@ -102,9 +114,9 @@ def _empirical_route_stats(
 
     total_calls = 0
     settled_calls = 0
+    outcomes = {"accepted_calls": 0, "failed_calls": 0, "unresolved_calls": 0}
     priced_calls = 0
     unpriced_calls = 0
-    errored_calls = 0
     open_calls = 0
     total_cost = 0.0
     total_prompt = 0
@@ -114,8 +126,8 @@ def _empirical_route_stats(
     cache_counted_prompt = 0
     cache_counted_cached = 0
     zero_cache_calls = 0
-    adjacent_pairs = 0
-    adjacent_switches = 0
+    base_known = 0
+    base_moved = 0
     durations: List[float] = []
     ttfts: List[float] = []
     by_upstream: Dict[str, Dict[str, Any]] = {}
@@ -127,23 +139,37 @@ def _empirical_route_stats(
             continue  # pre-dispatch release: never reached an upstream
         if state in ("reserved", "dispatched"):
             open_calls += 1
-            continue  # still in flight: neither settled nor errored
-        is_abandoned_settled = state == "settled" and settle_reason == "abandoned"
+            continue  # still in flight: neither settled nor unresolved
         if state not in ("settled", "unresolved"):
             continue
         total_calls += 1
         upstream = str(row.get("response_provider") or "").strip() or "(unlabelled)"
         up = by_upstream.setdefault(upstream, {
-            "provider": upstream, "calls": 0, "settled_calls": 0, "priced_calls": 0, "errored_calls": 0,
+            "provider": upstream, "calls": 0, "settled_calls": 0, "accepted_calls": 0, "failed_calls": 0,
+            "unresolved_calls": 0, "priced_calls": 0,
             "cost": 0.0, "prompt_tokens": 0, "priced_prompt_tokens": 0, "completion_tokens": 0, "cached_tokens": 0,
             "cache_counted_calls": 0, "cache_counted_prompt": 0, "zero_cache_calls": 0,
             "_durations": [], "_ttfts": [],
         })
         up["calls"] += 1
-        if state != "settled" or is_abandoned_settled:
-            errored_calls += 1
-            up["errored_calls"] += 1
-            continue
+        # The answer's outcome and the bill are separate facts, and no price moves the outcome. A send with a
+        # retained failure is ``failed`` only on a terminal fact of its own: a returned error reply, an HTTP status,
+        # or a stream that ended whole and was rejected (``stream_rejected``; a legacy row by that exception's
+        # name); any other failure (a cut wire, a timeout) stays ``unresolved`` however it was or will be priced.
+        # A send without one is ``accepted`` when its own settlement recorded the reply: a price applied after it
+        # (``provider_price_receipt``) settles money only, and its ``prior`` names that earlier record (a legacy
+        # receipt without one proves none).
+        billed = state == "settled" and settle_reason != "abandoned"
+        recorded = billed and (not row.get("price_receipt") or (
+            row.get("prior_state") == "settled" and str(row.get("prior_settle_reason") or "") != "abandoned"))
+        terminal = (row.get("failure_stage") == "response_body_error" or type(row.get("failure_status")) is int
+                    or bool(row.get("failure_rejected")) or row.get("failure_exception") == "RejectedProviderStream")
+        outcome = (("failed_calls" if terminal else "unresolved_calls") if row.get("physical_failure")
+                   else "accepted_calls" if recorded else "unresolved_calls")
+        outcomes[outcome] += 1
+        up[outcome] += 1
+        if not billed:
+            continue  # an unknown bill counts no tokens or money
         settled_calls += 1
         up["settled_calls"] += 1
 
@@ -181,6 +207,8 @@ def _empirical_route_stats(
                 zero_cache_calls += 1
                 up["zero_cache_calls"] += 1
 
+        if outcome != "accepted_calls":
+            continue  # latency and cache-base provenance below describe answered calls only
         if row.get("duration_ms") is not None:
             try:
                 d_ms = float(row["duration_ms"])
@@ -196,7 +224,10 @@ def _empirical_route_stats(
             except (TypeError, ValueError):
                 pass
 
-        # Adjacent upstream switches across accepted settled turns (c_tok > 0 excludes billed-empty glitches).
+        # Cache-base provenance: ``base_served_by`` is the upstream label of this route's previous answered
+        # request, the base ``departs`` compares against. Another label here says the upstream changed between
+        # the two sends; it proves neither that this call extended that prefix nor what any cache did
+        # (c_tok > 0 excludes billed-empty glitches).
         if c_tok > 0 and row.get("prefix") and upstream != "(unlabelled)":
             try:
                 pf = json.loads(row["prefix"])
@@ -205,9 +236,9 @@ def _empirical_route_stats(
             if isinstance(pf, dict):
                 prev_up = str(pf.get("base_served_by") or "").strip()
                 if prev_up:
-                    adjacent_pairs += 1
+                    base_known += 1
                     if prev_up != upstream:
-                        adjacent_switches += 1
+                        base_moved += 1
 
     upstream_list: List[Dict[str, Any]] = []
     for up in by_upstream.values():
@@ -223,9 +254,11 @@ def _empirical_route_stats(
             "provider": up["provider"],
             "calls": up["calls"],
             "settled_calls": up["settled_calls"],
+            "accepted_calls": up["accepted_calls"],
+            "failed_calls": up["failed_calls"],
+            "unresolved_calls": up["unresolved_calls"],
             "priced_calls": up["priced_calls"],
-            "errored_calls": up["errored_calls"],
-            "cost_usd": round(up["cost"], 6) if up["priced_calls"] else None,
+            "cost": round(up["cost"], 6) if up["priced_calls"] else None,
             "prompt_tokens": up["prompt_tokens"],
             "priced_prompt_tokens": up["priced_prompt_tokens"],
             "completion_tokens": up["completion_tokens"],
@@ -240,7 +273,7 @@ def _empirical_route_stats(
             "ttft_ms_p90": _percentile(t_list, 0.9),
             "ttft_samples": len(t_list),
         })
-    upstream_list.sort(key=lambda u: (-(u["cost_usd"] or 0.0), -u["calls"], u["provider"]))
+    upstream_list.sort(key=lambda u: (-(u["cost"] or 0.0), -u["calls"], u["provider"]))
 
     return {
         "available": True,
@@ -250,11 +283,11 @@ def _empirical_route_stats(
         "truncated": truncated,
         "calls": total_calls,
         "settled_calls": settled_calls,
+        **outcomes,
         "open_calls": open_calls,
         "priced_calls": priced_calls,
         "unpriced_calls": unpriced_calls,
-        "errored_calls": errored_calls,
-        "cost_usd": round(total_cost, 6) if priced_calls else None,
+        "cost": round(total_cost, 6) if priced_calls else None,
         "prompt_tokens": total_prompt,
         "priced_prompt_tokens": priced_prompt,
         "completion_tokens": total_completion,
@@ -265,9 +298,9 @@ def _empirical_route_stats(
         "cache_counted_calls": cache_counted_calls,
         "zero_cache_rate": (round(zero_cache_calls / cache_counted_calls, 4)
                             if cache_counted_calls > 0 else None),
-        "adjacent_upstream_pairs": adjacent_pairs,
-        "adjacent_upstream_switches": adjacent_switches,
-        "upstream_switch_rate": round(adjacent_switches / adjacent_pairs, 4) if adjacent_pairs > 0 else None,
+        "cache_base_known_calls": base_known,
+        "cache_base_other_upstream_calls": base_moved,
+        "cache_base_other_upstream_rate": round(base_moved / base_known, 4) if base_known > 0 else None,
         "duration_ms_p50": _percentile(durations, 0.5),
         "duration_ms_p90": _percentile(durations, 0.9),
         "duration_samples": len(durations),
@@ -298,7 +331,11 @@ def _openrouter_catalog_view(
     partial = isinstance(catalog, PartialEndpointCatalog)
     rows = catalog.rows if partial else (catalog if isinstance(catalog, Mapping) else {})
     duplicates = list(catalog.duplicates) if partial else []
-    admitted = admitted_endpoints(catalog, effective_routing, processing_mode=processing_mode, model=route_model) if not partial and rows else None
+    # Every OpenRouter Chat send carries its reasoning object and a reply bound (``llm_openai_compatible``); a send's
+    # own tools, format, temperature, input and reply size are unknown here, so ``admitted_now`` is a projection.
+    sent = frozenset({"reasoning", "max_tokens"})
+    admitted = admitted_endpoints(catalog, effective_routing, processing_mode=processing_mode, model=route_model,
+                                  parameters=sent) if not partial and rows else None
     admitted_tags = set(admitted.keys()) if isinstance(admitted, Mapping) else None
 
     endpoints_out: List[Dict[str, Any]] = []
@@ -340,6 +377,7 @@ def _openrouter_catalog_view(
             "latency_last_30m": src.get("latency_last_30m"),
             "throughput_last_30m": src.get("throughput_last_30m"),
             "is_zdr": src.get("is_zdr"),
+            "supported_parameters": src.get("supported_parameters"),  # null: unknown, never "supports all"
             "admitted_now": (tag in admitted_tags) if admitted_tags is not None else None,
             "rates_usd_per_m": {
                 "prompt": in_r,
@@ -365,6 +403,12 @@ def _openrouter_catalog_view(
             "cache_hit_rate": sample_cache_hit_rate,
             "note": "Deterministic catalog arithmetic only (advertised rates != observed billing).",
         },
+        "admission_assumptions": {
+            "sent_fields": sorted(sent),
+            "note": ("admitted_now projects a send carrying only these fields: a real send's tools, response format, "
+                     "temperature, input and reply size can narrow its pool, and a mind layer may yield for that "
+                     "send, so no endpoint here is promised admission."),
+        },
         "endpoints": endpoints_out,
         **({"ambiguous_duplicates": duplicates} if duplicates else {}),
     }
@@ -382,13 +426,12 @@ def inspect_route(
     sample_output_tokens: int = 4_000,
     sample_cache_hit_rate: float = 0.9,
     drive_root: Any = None,
-    work_route_options: Optional[Mapping[str, Any]] = None,
-    work_route_options_route: str = "",
-    work_route_options_by: str = "mind",
+    work_routes: Any = None,
     active_route: str = "",
     active_use_local: bool = False,
 ) -> Dict[str, Any]:
-    """Inspect any route (active binding, subagent row, role, or explicit route string)."""
+    """Inspect any route (active binding, subagent row, role, or explicit route string). ``work_routes`` is the
+    caller's own work layer (``serving_preferences.work_route_state``), read for the inspected route only."""
     import os
     from ouroboros import route_choice
     from ouroboros.config import DATA_DIR, get_runtime_mode
@@ -430,9 +473,7 @@ def inspect_route(
         if cfg_route.get("kind") == "api_model" and cfg_route.get("target_id"):
             resolved_route = str(cfg_route["target_id"])
             # Never bleed caller's work override onto an inspected subagent row; use the row's own if any.
-            work_route_options = None
-            work_route_options_route = ""
-            work_route_options_by = "mind"
+            work_routes = None
         else:
             # Session/Claudexor subagent: return full inspect_subagent payload with clean controls note.
             return {
@@ -470,13 +511,10 @@ def inspect_route(
     provider = "local" if (target_use_local or parsed.local or parsed.kind == "local") else (parsed.kind or "openrouter")
     canonical = f"local::{parsed.model}" if provider == "local" else canonical_route_key(resolved_route)
 
-    # Apply work_route_options ONLY when unbound or explicitly bound to this exact canonical route.
-    matched_work_opts: Optional[Dict[str, Any]] = None
-    matched_work_by = "mind"
-    if work_route_options is not None:
-        if not work_route_options_route or canonical_route_key(work_route_options_route) == canonical:
-            matched_work_opts = dict(work_route_options)
-            matched_work_by = str(work_route_options_by or "mind").strip() or "mind"
+    # The caller's work options for exactly this route, if it has any.
+    work = work_routes.choice(canonical) if work_routes is not None and provider != "local" else None
+    matched_work_opts: Optional[Dict[str, Any]] = work.options if work is not None else None
+    matched_work_by = work.by if work is not None else "mind"
 
     target: Dict[str, Any] = {}
     resolve_error = ""
@@ -558,6 +596,7 @@ def inspect_route(
                 "standing_preference": standing_entry,
                 "work_override": dict(matched_work_opts) if matched_work_opts is not None else None,
                 **({"work_override_by": matched_work_by} if matched_work_opts is not None else {}),
+                **({"work_override_basis": work.basis} if work is not None and work.basis else {}),
                 "effective_routing": effective_routing,
                 "provenance": provenance,
             } if provider == "openrouter" else {}),
@@ -594,14 +633,8 @@ def inspect_route_tool(
         active_local = bool(getattr(ctx, "active_use_local_override", None)
                             if getattr(ctx, "active_use_local_override", None) is not None
                             else getattr(ctx, "active_use_local", False))
-        work_opts = getattr(ctx, "active_route_options", None)
-        work_route = str(getattr(ctx, "active_route_options_route", "") or "") if work_opts is not None else ""
-        work_by = str(getattr(ctx, "active_route_options_by", "mind") or "mind") if work_opts is not None else "mind"
-        if work_opts is None:
-            sub_cfg = (getattr(ctx, "task_metadata", None) or {}).get("configured_subagent")
-            if isinstance(sub_cfg, dict) and isinstance(sub_cfg.get("route_options"), dict):
-                work_opts = sub_cfg["route_options"]
-                work_route = str(sub_cfg.get("route_options_route") or "")
+        from ouroboros.serving_preferences import work_route_state
+
         body = inspect_route(
             route=route,
             subagent_id=subagent_id,
@@ -613,9 +646,7 @@ def inspect_route_tool(
             sample_output_tokens=sample_output_tokens,
             sample_cache_hit_rate=sample_cache_hit_rate,
             drive_root=drive_root,
-            work_route_options=work_opts,
-            work_route_options_route=work_route,
-            work_route_options_by=work_by,
+            work_routes=work_route_state(ctx),
             active_route=active_route,
             active_use_local=active_local,
         )
