@@ -153,9 +153,6 @@ class ReviewSessionWaitingOnUser(RuntimeError):
     deliberate non-goal (owner: no host-wait for a review lane; see docs/ARCHITECTURE.md).
     """
 
-_DELIVERY_RANK = {"api_chat": 0, "native_tool_rounds": 1, "agent_session": 2}
-
-
 def slot_delivery(slot: Any) -> str:
     """The delivery a slot runs on — `api_chat` (packet), `native_tool_rounds`
     (an api row bound to a configured subagent) or `agent_session` — the same
@@ -163,13 +160,6 @@ def slot_delivery(slot: Any) -> str:
     if getattr(slot, "route", None) is ReviewRouteKind.AGENT_SESSION:
         return "agent_session"
     return "native_tool_rounds" if getattr(slot, "retrieves", False) else "api_chat"
-
-
-def panel_delivery_class(slots: Any) -> str:
-    """A panel's delivery CLASS is its slowest delivery: session over native
-    over packet, and an empty panel is a packet panel. TELEMETRY classification
-    only (owner R52) — it labels the timing row and paces nothing."""
-    return max((slot_delivery(slot) for slot in slots or ()), key=_DELIVERY_RANK.__getitem__, default="api_chat")
 
 
 # Policy keys a retrieving executor consumes itself (`review_native_episode`,
