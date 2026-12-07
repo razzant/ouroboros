@@ -1083,6 +1083,25 @@ def test_the_last_frame_copy_takes_the_folders_it_emptied_and_never_one_that_hol
     assert (ctx.repo_dir / ".review-drive" / ".gitignore").is_file()  # the view's own ignore file stays
 
 
+def test_a_collection_reads_recorded_frames_only_for_a_settled_wave_whose_record_names_them(evidence_context, monkeypatch):
+    """The seam the collection calls: a wave without frames costs no read of its seats' recorded requests, and a
+    framed wave's copies are looked up only once it is settled with no seat open or still owed."""
+    from ouroboros import review_evidence, review_frames
+
+    read = []
+    monkeypatch.setattr(review_evidence, "pending_commit_review_evidence", lambda ctx, key="": read.append(key) or {})
+    attempt, framed = SimpleNamespace(review_retry_key="round"), {"brief": {"frames": "digest"}}
+    closed = [{"status": "responded", "operation_state": "settled"}]
+    for record, seats in (({"state": "settled", "rows": closed, "brief": {}}, ()),
+                          ({"state": "pending", "rows": closed, **framed}, ()),
+                          ({"state": "settled", "rows": [{"operation_state": "in_flight"}], **framed}, ()),
+                          ({"state": "settled", "rows": closed, **framed}, [{"late_result_pending": True}])):
+        review_frames.release_recorded_frames(evidence_context, attempt, record, seats)
+    assert read == []
+    review_frames.release_recorded_frames(evidence_context, attempt, {"state": "settled", "rows": closed, **framed}, closed)
+    assert read == [review_frames.FRAMES_KEY]
+
+
 @pytest.mark.parametrize("pending", [False, True])
 def test_a_failed_or_settled_commit_review_lets_go_of_its_frame_copies(evidence_context, tmp_path, monkeypatch, pending):
     from ouroboros.review_frames import materialize_frames_session_view

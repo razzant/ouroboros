@@ -333,15 +333,18 @@ def release_recorded_frames(ctx: Any, attempt: Any, record: Any, seats: Any = ()
     """A wave finally settled through its reference lets go of the project copies its seats' recorded requests name
     (``review_evidence.pending_commit_review_evidence``: the attempt's own record, never a new manifest). Only once
     ``record`` is settled and no seat, on the record or among the ``seats`` just collected, is open or still owed:
-    a partial collection never takes a running reader's pictures."""
+    a partial collection never takes a running reader's pictures. A record whose brief names no frames had none,
+    and its collection reads no recorded request here."""
     import copy
 
     from ouroboros.review_custody import _row_is_pending
     from ouroboros.review_evidence import pending_commit_review_evidence
     from ouroboros.review_ledger import seat_open
 
-    rows = [row for row in (*((record or {}).get("rows") or ()), *seats) if isinstance(row, dict)]
-    if (record or {}).get("state") != "settled" or any(seat_open(row) or _row_is_pending(row) for row in rows):
+    record = record or {}
+    rows = [row for row in (*(record.get("rows") or ()), *seats) if isinstance(row, dict)]
+    if (not (record.get("brief") or {}).get("frames") or record.get("state") != "settled"
+            or any(seat_open(row) or _row_is_pending(row) for row in rows)):
         return
     reader = copy.copy(ctx)
     reader._pending_review_attempt, reader._current_review_retry_key = attempt, attempt.review_retry_key

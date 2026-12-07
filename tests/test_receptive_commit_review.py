@@ -837,7 +837,7 @@ def test_a_wave_collected_by_its_reference_lets_go_of_its_frame_copies_only_once
     A collection through the reference that leaves while a seat is still owed takes nothing; the final settlement
     through the reference releases them, from the views the seats' own recorded requests name."""
     from ouroboros.review_frames import freeze_frames_manifest, materialize_frames_session_view
-    from ouroboros.tools import review
+    from ouroboros.tools import review, review_change
     from ouroboros.tools.review_change import _handle_review_change
     from tests.review_pool_rosters import pool_roster, pool_seat, set_review_pool
     from tests.test_commit_review_task_evidence import _frames_manifest
@@ -847,12 +847,14 @@ def test_a_wave_collected_by_its_reference_lets_go_of_its_frame_copies_only_once
     a, outcome = author, {}
     exhibit = freeze_frames_manifest(_frames_manifest(tmp_path / "shots"), data_root=a.data, task_id=TASK)
     (a.repo / ".git" / "info" / "exclude").write_text("/.review-drive/\n", encoding="utf-8")
-    inner = review._prepare_unified_review
+    inner, run = review._prepare_unified_review, review_change.run_review_change
+    # The wave carries the frozen exhibit as an in-process caller hands it (``_frames``, the operator script's way).
+    monkeypatch.setattr(review_change, "run_review_change", lambda ctx, **args: run(ctx, **args, _frames=exhibit))
 
     def framed(ctx, *args, **kwargs):  # the real preparation's step for a session seat, in a project read in place
         prepared, early, exited = inner(ctx, *args, **kwargs)
         ctx._commit_review_frames = prepared["authored_frames"] = materialize_frames_session_view(
-            dict(getattr(ctx, "_commit_review_frames", None) or exhibit), a.repo)
+            ctx._commit_review_frames, a.repo)
         return prepared, early, exited
     monkeypatch.setattr(review, "_prepare_unified_review", framed)
     _git(a.repo, "add", "change.py")
