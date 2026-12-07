@@ -1,0 +1,282 @@
+# One-off qualification harness. It is not a product change and not a repository workflow.
+# 1. Substitute 0db2888e7dc81c18634a2e95d9ddbeda7380cffe (commit under test), ac5bfa5f6c8d252a3e7328eee7a0cbaf434c58b2 (its first parent), e6a91da6466bd93c9c233c2520c2e0990ce1b799 (its tree)
+#    and e6a91da6466b (a prefix of that tree, 7 characters or more).
+# 2. Commit this file alone as .github/workflows/qual-g29-review-sources.yml on top of the product.
+# 3. Push that commit to the branch qual/g29-c-e6a91da6466b.
+name: Verify reviewed file contents and checkout preparation on Ubuntu
+on:
+  push:
+    branches: ['qual/g29-c-e6a91da6466b']
+permissions:
+  contents: read
+jobs:
+  review-sources:
+    runs-on: ubuntu-latest
+    timeout-minutes: 36
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Bind product, base, tree and the QA-only delta, then check out the product
+        shell: bash
+        run: |
+          set -eu
+          for id in '0db2888e7dc81c18634a2e95d9ddbeda7380cffe' 'ac5bfa5f6c8d252a3e7328eee7a0cbaf434c58b2' 'e6a91da6466bd93c9c233c2520c2e0990ce1b799'; do [[ $id =~ ^[0-9a-f]{40}$ ]] || exit 1; done
+          [[ 'e6a91da6466bd93c9c233c2520c2e0990ce1b799' == 'e6a91da6466b'* && 'e6a91da6466b' =~ ^[0-9a-f]{7,40}$ ]] || exit 1
+          test "$(git rev-list --parents -n 1 HEAD)" = "$GITHUB_SHA 0db2888e7dc81c18634a2e95d9ddbeda7380cffe"
+          test "$(git rev-parse '0db2888e7dc81c18634a2e95d9ddbeda7380cffe^1')" = 'ac5bfa5f6c8d252a3e7328eee7a0cbaf434c58b2'
+          test "$(git rev-parse '0db2888e7dc81c18634a2e95d9ddbeda7380cffe^{tree}')" = 'e6a91da6466bd93c9c233c2520c2e0990ce1b799'
+          test "$(git diff --name-status --no-renames '0db2888e7dc81c18634a2e95d9ddbeda7380cffe' HEAD)" = "$(printf 'A\t.github/workflows/qual-g29-review-sources.yml')"
+          git checkout --detach '0db2888e7dc81c18634a2e95d9ddbeda7380cffe'
+          test "$(git rev-parse HEAD)" = '0db2888e7dc81c18634a2e95d9ddbeda7380cffe'
+          test -z "$(git status --porcelain=v1 --untracked-files=all)"
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.10'
+      - uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9
+        with:
+          version: '0.12.1'
+          enable-cache: false
+      - name: Install the locked test dependencies
+        id: deps
+        shell: bash
+        run: |
+          set -eu
+          UV_PROJECT_ENVIRONMENT="$RUNNER_TEMP/test-env" uv sync --locked --group dev --extra browser --no-install-project --python "$(command -v python)"
+      - name: Lint for undefined and unused names
+        shell: bash
+        run: '"$RUNNER_TEMP/test-env/bin/ruff" check --select F --no-cache .'
+      - name: Run the reviewed-source and preparation checks and verify the whole outcome
+        if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
+        shell: python
+        run: |
+          import ast
+          import hashlib
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+          import xml.etree.ElementTree as ET
+          from collections import Counter
+          from pathlib import Path
+
+          BASE, PRODUCT, TREE = 'ac5bfa5f6c8d252a3e7328eee7a0cbaf434c58b2', '0db2888e7dc81c18634a2e95d9ddbeda7380cffe', 'e6a91da6466bd93c9c233c2520c2e0990ce1b799'
+          # Left out, red on both base and candidate in the earlier comparison: [same_owner] of the existing-checkout
+          # case and [synchronous-reference], [receptive-reference] of the Cyber Pro adviser case.
+          HELD = ('tests/test_review_explicit_continuation.py::'
+                  'test_an_existing_checkout_is_held_for_the_deciding_task_against_a_pass_that_already_judged_it')
+          ADVISER = ('tests/test_review_change_end_to_end.py::'
+                     'test_a_cyber_pro_commit_adviser_still_running_keeps_its_own_round_beside_the_counted_pool')
+          SELECTION = [
+              'tests/test_two_part_brief.py',
+              'tests/test_measure_review_pack.py',
+              'tests/test_receptive_commit_review.py',
+              'tests/test_review_checkout_retirement.py',
+              'tests/test_git_review_enforcement.py',
+              'tests/test_commit_gate.py',
+              'tests/test_review_subject_spec.py',
+              'tests/test_scope_required_sources.py',
+              'tests/test_review_binary_context.py',
+              'tests/test_review_contract_completeness.py',
+              'tests/test_reference_book_pack_assembly.py',
+              'tests/test_domain_manifest.py',
+              'tests/test_domain_report.py',
+              'tests/test_architecture_facts.py',
+              'tests/test_generated_inventories.py',
+              'tests/test_docs_sync.py',
+              'tests/test_persistence_lifetimes.py',
+              'tests/test_review_explicit_continuation.py::test_a_carried_successor_start_replayed_after_a_restart_restores_its_pruned_checkout_before_the_post',
+              HELD + '[successor]',
+              'tests/test_review_change_end_to_end.py::test_the_public_builder_renders_the_brief_each_seat_was_sent',
+              ADVISER + '[synchronous-request]',
+              ADVISER + '[receptive-request]',
+              ADVISER + '[review_only-request]',
+              'tests/test_smoke.py::test_no_oversized_modules',
+              'tests/test_smoke.py::test_size_ratchet_manifest_matches_live_tree',
+              'tests/test_smoke.py::test_size_ratchet_transition_against_explicit_base',
+              'tests/test_smoke.py::test_no_extremely_oversized_functions',
+              'tests/test_reference_book_budgets.py::test_a_change_does_not_grow_the_body_map',
+              'tests/test_reference_book_budgets.py::test_every_book_chapter_fits_one_default_read',
+              'tests/test_reference_book_budgets.py::test_a_change_does_not_grow_bible_or_the_prompts',
+              'tests/test_repo_health_smoke.py::test_checked_in_manifest_generator_check_is_exact',
+              'tests/test_appearance_static.py',
+              'tests/test_available_subagents_ui_static.py',
+              'tests/test_chat_lazy_rows_static.py',
+              'tests/test_design_quantities_static.py',
+              'tests/test_design_system_css_static.py',
+              'tests/test_floating_material_static.py',
+              'tests/test_mcp_ui_static.py',
+              'tests/test_modal_surfaces_static.py',
+              'tests/test_motion_static.py',
+              'tests/test_page_chrome_static.py',
+              'tests/test_pages_registry_static.py',
+              'tests/test_settings_addresses_static.py',
+              'tests/test_settings_zero_survives_static.py',
+              'tests/test_shell_layout_static.py',
+              'tests/test_shell_tokens_static.py',
+              'tests/test_status_marks_static.py',
+              'tests/test_web_dialogs_static.py',
+              'tests/test_web_source_picker_static.py',
+              'tests/test_web_typography_static.py',
+              'tests/test_widgets_ui_static.py',
+              'tests/test_words_glossary_static.py',
+          ]
+          # The only accepted non-pass: this test needs tiktoken, which uv.lock does not carry.
+          ALLOWED_SKIPS = {'tests/test_measure_review_pack.py::test_o200k_is_never_downloaded'}
+
+          repo = Path(os.environ['GITHUB_WORKSPACE'])
+          temp = Path(os.environ['RUNNER_TEMP'])
+          work = temp / 'g29-c'
+          python = str(temp / 'test-env' / 'bin' / 'python')
+          proof, public, junit = work / 'proof', work / 'public', work / 'junit.xml'
+          files = [item for item in SELECTION if '::' not in item]
+          named = [item for item in SELECTION if '::' in item]
+
+
+          def end(verdict, why):
+              print(f'QUALIFICATION {verdict}: {why}', flush=True)
+              sys.exit(0 if verdict == 'PASS' else 1)
+
+
+          def git(*args):
+              return subprocess.run(['git', *args], cwd=repo, check=True, capture_output=True).stdout
+
+
+          def checkout_fault():
+              if git('rev-parse', 'HEAD', 'HEAD^{tree}').decode().split() != [PRODUCT, TREE]:
+                  return 'HEAD or its tree is not the product'
+              return 'the checkout is not clean' if git('status', '--porcelain=v1', '--untracked-files=all') else ''
+
+
+          if fault := checkout_fault():
+              end('NO_RUN', fault)
+          absent = [item for item in files + [n.split('::')[0] for n in named] if not (repo / item).is_file()]
+          if absent or len(set(SELECTION)) != len(SELECTION):
+              end('NO_RUN', f'selected files are missing or repeated: {absent}')
+          work.mkdir()
+
+          # A push to a qual branch would make the two book-growth cases skip themselves (they treat such a push as
+          # a whole release). This run measures one change, BASE to PRODUCT, so the event name is withheld.
+          command = [python, '-I', '-S', 'scripts/safe_test.py', '--temp-parent', str(temp), '--evidence-dir', str(proof),
+                     '--timeout', '1500', '--', 'env', '-u', 'GITHUB_EVENT_NAME', f'OURO_SIZE_RATCHET_BASE_REF={BASE}',
+                     python, '-B', '-m', 'pytest', '-o', 'addopts=', '-n', '0', '-p', 'no:cacheprovider', '--tb=short', '-q',
+                     f'--ci-evidence-dir={public}', f'--junitxml={junit}', *SELECTION]
+          # Raw output stays on the runner. Only the bounded summary below reaches the job log.
+          with (work / 'command.log').open('xb') as output:
+              code = subprocess.run(command, cwd=repo, stdout=output, stderr=subprocess.STDOUT).returncode
+
+
+          def load(path):
+              try:
+                  return json.loads(path.read_bytes())
+              except (OSError, ValueError) as error:
+                  end('INCOMPLETE', f'exit {code}; {path.name} is missing or unreadable ({type(error).__name__})')
+
+
+          runs = list(proof.glob('run-*'))
+          if len(runs) != 1:
+              end('NO_RUN', f'exit {code}; {len(runs)} safe_test evidence folders')
+          result = load(runs[0] / 'result.json')
+          NOTES = ('stopped', 'launch_error', 'containment_error', 'evidence_error', 'evidence_fallback',
+                   'source_gap', 'interrupt_escalation')
+          print(f'exit {code}; execution {result.get("execution")}; '
+                + str({key: str(result[key])[:300] for key in NOTES if result.get(key)}), flush=True)
+          if result.get('execution') == 'not_run':
+              end('NO_RUN', 'the test command never started')
+          source = load(runs[0] / 'source' / 'source.json')
+          report = load(public / 'results.json')
+          try:
+              cases = ET.parse(junit).getroot().findall('.//testcase')
+          except (OSError, ET.ParseError) as error:
+              end('INCOMPLETE', f'exit {code}; JUnit is missing or unreadable ({type(error).__name__})')
+
+          gaps = [key for key in NOTES if result.get(key)]
+          if result.get('execution') != 'executed':
+              gaps.append('execution is not confirmed')
+          cleanup = result.get('cleanup')
+          if not isinstance(cleanup, dict) or cleanup.get('retained'):
+              gaps.append('scratch was not released')
+          clean = {'source_snapshot': 'complete', 'head': PRODUCT, 'diff_sha256': hashlib.sha256(b'').hexdigest(),
+                   'untracked': [], 'excluded_outputs': [], 'gaps': []}
+          if (any(source.get(key) != value for key, value in clean.items())
+                  or (source.get('base') or {}).get('tree') != TREE or (source.get('index') or {}).get('tree') != TREE
+                  or not source.get('repository') or not Path(source['repository']).samefile(repo)):
+              gaps.append('the source record does not show the clean product')
+
+          selected = report.get('selected_nodeids') or []
+          rows = report.get('reports') or []
+          if not code == result.get('returncode') == report.get('session_exit_code'):
+              gaps.append(f'exit statuses differ: {code}, {result.get("returncode")}, {report.get("session_exit_code")}')
+          if report.get('collection_failures') or report.get('collection_skips'):
+              gaps.append('collection failures or skips')
+          if not selected or len(set(selected)) != len(selected) or report.get('tests_collected') != len(selected):
+              gaps.append('the selection record is empty or inconsistent')
+
+          # Named cases: exactly the listed ones, so the three excluded parameters cannot come back unnoticed.
+          partial = Counter(item for item in selected if item.split('::', 1)[0] not in files)
+          if partial != Counter(named):
+              gaps.append(f'named cases differ; missing {sorted(Counter(named) - partial)[:3]}, '
+                          f'unexpected {sorted(partial - Counter(named))[:3]}')
+          # Whole files: every test the product's own source defines must have been selected.
+          DEFS = (ast.FunctionDef, ast.AsyncFunctionDef)
+          for path in files:
+              wanted = set()
+              for node in ast.parse((repo / path).read_bytes()).body:
+                  if isinstance(node, DEFS) and node.name.startswith('test_'):
+                      if not any('fixture' in ast.dump(decorator) for decorator in node.decorator_list):
+                          wanted.add(node.name)
+                  elif isinstance(node, ast.ClassDef) and node.name.startswith('Test'):
+                      wanted.update(f'{node.name}::{item.name}' for item in node.body
+                                    if isinstance(item, DEFS) and item.name.startswith('test_'))
+              ran = {item.split('[', 1)[0].split('::', 1)[1] for item in selected if item.startswith(path + '::')}
+              if not ran or wanted - ran:
+                  gaps.append(f'{path}: not selected: {sorted(wanted - ran)[:3] or "any test"}')
+
+          phases = Counter((row['nodeid'], row['phase']) for row in rows if not row['is_subtest'])
+          if phases != Counter((item, phase) for item in selected for phase in ('setup', 'call', 'teardown')):
+              gaps.append('not exactly one setup, call and teardown report for each selected case')
+
+
+          def junit_key(nodeid):
+              head = nodeid.split('[', 1)[0]
+              parts = head.split('::')
+              return ('.'.join([parts[0][:-3].replace('/', '.'), *parts[1:-1]]), parts[-1] + nodeid[len(head):])
+
+
+          if Counter((c.get('classname'), c.get('name')) for c in cases) != Counter(map(junit_key, selected)):
+              gaps.append('the JUnit cases differ from the selected cases')
+
+
+          def allowed_skip(row):
+              # Every skipped row carries wasxfail: None marks a plain skip, a text marks an expected failure.
+              return (row['nodeid'] in ALLOWED_SKIPS and row['phase'] == 'call' and row['outcome'] == 'skipped'
+                      and row.get('wasxfail') is None and not row['is_subtest'])
+
+
+          bad = [row for row in rows if (row['outcome'] != 'passed' or 'wasxfail' in row) and not allowed_skip(row)]
+          excused = {junit_key(item) for item in ALLOWED_SKIPS}
+          marked = [(c, child) for c in cases for child in c
+                    if child.tag in ('failure', 'error') or (child.tag == 'skipped'
+                                                              and (c.get('classname'), c.get('name')) not in excused)]
+          print(f'{len(selected)} selected cases ({len(files)} whole files, {len(named)} named); '
+                f'{sum(row["is_subtest"] for row in rows)} subtest reports; {sum(map(allowed_skip, rows))} allowed skip(s)')
+          for row in bad[:30]:
+              print(f'  {row["outcome"]} in {row["phase"]}: {row["nodeid"]} {row.get("error_type") or ""}')
+          for case, child in marked[:30]:
+              if child.tag != 'skipped':
+                  spots = re.findall(r'^(?:tests|ouroboros|scripts)/[\w./-]+\.py:\d+:', child.text or '', re.M)
+                  print(f'  {case.get("name")}: {spots[-1] if spots else "location not found"}')
+          if fault := checkout_fault():
+              gaps.append(f'after the run: {fault}')
+
+          if any(row['outcome'] == 'failed' for row in rows) or any(child.tag != 'skipped' for _, child in marked):
+              end('FAIL', 'at least one case failed' + (f'; also: {"; ".join(gaps[:8])}' if gaps else ''))
+          if bad or marked:
+              gaps.append('a case outside the allowed list was skipped, xfailed or xpassed')
+          if code:
+              gaps.append(f'the command exited {code}')
+          if gaps:
+              end('INCOMPLETE', '; '.join(gaps[:8]))
+          end('PASS', f'{len(selected)} cases with all phases reported; exits, JUnit and source record agree')
