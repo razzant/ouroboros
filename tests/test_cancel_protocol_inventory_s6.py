@@ -200,6 +200,11 @@ TERMINAL_WRITERS = {
     # after source/CURRENT readiness checks; detection no longer writes results.
     ('supervisor/worker_health.py::_recover_crashed_task_without_terminal', 'STATUS_CANCELLED'): 'terminal',
     ('supervisor/worker_health.py::_recover_crashed_task_without_terminal', 'STATUS_FAILED'): 'terminal',
+    # #4975: the crash policy's terminal of an attempt nothing may retry is one shared writer. The reaper above calls it
+    # at the death; the archive recovery pass calls it later for the pause such a death left settling, once that working
+    # state is proven lost (restart_retention._end_lost_pause, which writes no result of its own). Its ``still`` check
+    # runs inside the result transaction, so the later caller yields to a terminal, a Stop, a saved wait or an answer.
+    ('supervisor/worker_health.py::crash_terminal', 'STATUS_FAILED'): 'terminal',
     ('supervisor/worker_pool_lifecycle.py::_write_failure_result', 'final_status'): 'dynamic',
     ('supervisor/workers.py::_settle_cancelled_pending_row', 'status_cancelled'): 'dynamic',
     ('supervisor/workers.py::_terminalize_invalid_pending_depth', 'STATUS_FAILED'): 'terminal',

@@ -290,7 +290,8 @@ export function createCallCards({ feed, ws = null, doc = feed?.ownerDocument, li
         const text = String(msg.text || '');
         if (msg.final && !text.trim()) { dropCaption(id); return; }
         let entry = captions.get(id);
-        if (!entry && !text) return;  // an item named before its words: nothing to show yet
+        // An item named before its words (the audio's bind: empty, not final, no replace) shows nothing, and an earlier line keeps its place.
+        if (!text && (!entry || (!msg.final && !msg.replace))) return;
         const was = following();
         const card = cardForCall(call);
         if (!entry) {

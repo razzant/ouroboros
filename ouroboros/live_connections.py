@@ -143,11 +143,14 @@ class PreparedConnection:
         if self.reader is not None and self.reader.task.done():
             return True  # its transport closed, or its engine refused it, while it waited for the handoff
         from ouroboros.realtime_credentials import capture_session_credentials
+        return (self._outgrown() or self.catch_up() is False or self.ahead
+                and capture_session_credentials(self.host.turn, self.provider).scope != self.credentials.scope)
+
+    def _outgrown(self):
+        """The fitted prefix or the tools changed, or a row only a fit can carry arrived."""
         messages = self.host.messages
         return (messages[:len(self.source)] != self.source or self.host.schemas != self.source_schemas
-                or any(self._refit_row(row) for row in messages[len(self.source):])
-                or self.catch_up() is False or self.ahead
-                and capture_session_credentials(self.host.turn, self.provider).scope != self.credentials.scope)
+                or any(self._refit_row(row) for row in messages[len(self.source):]))
 
     def _refit_row(self, row):
         """A row a new connection can hold only in its fitted setup: a completed call/result unit (as live items its
@@ -168,19 +171,44 @@ class PreparedConnection:
         tail = copy.deepcopy(self.host.messages[len(self.source):])
         self._catchup = (tail, await self._measure_tail(tail) if tail else None)
 
-    async def _measure_tail(self, tail):
-        from ouroboros.llm_attempt import main_context_fit_refusal
+    def _tail_wire(self, tail):
+        """This opened candidate with ``tail`` behind its fitted rows, sealed and priced: ``(request, evidence)``."""
         from ouroboros.realtime_setup import measure_session_wire, rows_for_engine
         view = self.view
-        _, request, evidence, _ = await joined(asyncio.to_thread(measure_session_wire,
+        _, request, evidence, _ = measure_session_wire(
             view, view.plan, [*rows_for_engine(view.messages, vision=self.host.model.vision,
                 fresh=not self.options.resume_handle, owner_mode=view.plan.preferred_mode, schemas=view.schemas), *tail],
             view.schemas, self.provider['session'], self.options, _room_fact=False, fresh=False, opening_allowance_tokens=(
-                self.session.output_bound_tokens or self.session.selected.output_allowance_tokens)))
+                self.session.output_bound_tokens or self.session.selected.output_allowance_tokens))
+        return request, evidence
+
+    def _serves_past_window(self):
         # An append to an opened candidate is live conversation: on a route that serves past its window (under the
         # bundled call) it is measured for adoption but never refused for size; the setup itself met the fit ladder.
-        past = self.host.state.get('serving_policy') and getattr(self.session, 'serves_past_window', False)
-        return None if main_context_fit_refusal(request) is not None and not past else (request, evidence)
+        return bool(self.host.state.get('serving_policy') and getattr(self.session, 'serves_past_window', False))
+
+    async def _measure_tail(self, tail):
+        from ouroboros.llm_attempt import main_context_fit_refusal
+        request, evidence = await joined(asyncio.to_thread(self._tail_wire, tail))
+        refused = main_context_fit_refusal(request) is not None and not self._serves_past_window()
+        return None if refused else (request, evidence)
+
+    async def _state_held_notes(self):
+        """What my held notes owe by now joins a prepared candidate's adoption tail (``live_context_view.
+        held_note_changes``): the catch-up below carries it silently on the connection that starts serving, measured on
+        its opened wire where that wire has a size line. Crowded, it goes in its least form and that catch-up's own
+        measure decides: a tail the opened wire cannot hold makes the candidate stale, and the next fit prices it
+        with everything else. A sequential opening priced it in its fit (``fit_opening_held_notes``); nothing is
+        stated for a candidate adoption is about to refuse, nor for an engine that declares no silent update."""
+        from ouroboros.live_context_view import held_note_changes
+        if (self.view._sequential_opening or not getattr(self.session, 'silent_context_updates', False)
+                or self._outgrown() or self.catch_up() is False):
+            return
+        fitted = len(self.source)
+        measure = None if self._serves_past_window() else (
+            lambda rows: self._tail_wire(rows[fitted:])[1]['fit']['measurement'])
+        await joined(asyncio.to_thread(held_note_changes, self.host, plan=self.view.plan, measure=measure,
+                                       mandatory=measure is not None))
 
     async def close(self):
         # A healthy candidate dropped unadopted because an answer came after its seal spends its renewal's one such refit
@@ -216,7 +244,14 @@ class PreparedConnection:
         # Both credential trials start with the lease's capture, not the first trial's projected view.
         source = self._fit_source
         view = self.view = copy.copy(source)
-        view.ctx = copy.copy(source.ctx)
+        # Every fresh connection the call waits for (none serves meanwhile) prices my held notes in its own fit.
+        view._sequential_opening = not self.ahead and not self.options.resume_handle
+        if view._sequential_opening:
+            from ouroboros.live_context_view import copy_held_note_state
+
+            view.ctx = copy_held_note_state(source.ctx)
+        else:
+            view.ctx = copy.copy(source.ctx)
         view.messages, view.schemas = copy.deepcopy(self.source), copy.deepcopy(self.source_schemas)
         view.ctx.messages, view.tools = view.messages, source.tools.copy_for(view.ctx)
         view.ctx._actor_loaded_tool_names = set(source.ctx._actor_loaded_tool_names)
@@ -230,8 +265,12 @@ class PreparedConnection:
         from ouroboros.context_images import fresh_call_images
         view._fitted_frame_rows = fresh_call_images(view.messages, owner_mode=view.plan.preferred_mode)
         view._context_session = self.session
+        from ouroboros.live_context_view import held_source_digests
+        view._opening_held = held_source_digests(view.messages)  # what an opening delivers of my held notes
         if self.options.resume_handle:
-            previous = getattr(getattr(self.host, '_connection_view', None), '_context_session', None)
+            incumbent = getattr(self.host, '_connection_view', None)
+            view._opening_held = getattr(incumbent, '_opening_held', frozenset())
+            previous = getattr(incumbent, '_context_session', None)
             if previous is not None and hasattr(previous, 'held_context_rows') and hasattr(self.session, 'held_context_rows'):
                 self.session.held_context_rows = copy.deepcopy(previous.held_context_rows)
         self.host.timing_event('fit_done')
@@ -253,7 +292,7 @@ class PreparedConnection:
 
     async def _adopt(self):
         from ouroboros.capability_breakage import adopt_told
-        from ouroboros.live_context_view import record_session_view
+        from ouroboros.live_context_view import adopt_held_note_state, record_session_view, withdraw_unsent_held_rows
         from ouroboros.realtime_setup import text_input_estimate, rows_for_engine
         host, view = self.host, self.view
         async with host._tools_lock:
@@ -261,6 +300,10 @@ class PreparedConnection:
                 from ouroboros.realtime_credentials import capture_session_credentials
                 if capture_session_credentials(host.turn, self.provider).scope != self.credentials.scope:
                     raise RealtimeSetupError('prepared_stale', 'account changed while preparing')
+            await self._state_held_notes()
+            # The catch-up writes source rows of mine only while heard, unless a provider holds them already: the
+            # serving one's record, or this candidate's own opening.
+            await joined(asyncio.to_thread(withdraw_unsent_held_rows, host, view._opening_held))
             # An authored edit/revision to the fitted prefix needs a fresh fit;
             # append-only arrivals use the ordinary ordered context update lane.
             if host.messages[:len(self.source)] != self.source or host.schemas != self.source_schemas:
@@ -308,6 +351,8 @@ class PreparedConnection:
                 host._prepared_successor = None
             publish(host, view)
             adopt_told(host.ctx, view.ctx)  # the capability notices this connection's rows told
+            if getattr(view, '_held_in_opening', False):
+                adopt_held_note_state(host.ctx, view.ctx)
             record_session_view(host, evidence, manifest)
             self.host.timing_event('switched')
             self.connection['switched_at'] = time.time()
@@ -317,6 +362,11 @@ class PreparedConnection:
                 self.caught_up = True
             if not self.options.resume_handle:
                 host.tool_results_delivered(host.messages)
+            if hasattr(self.session, 'before_answer_context'):
+                from functools import partial
+                from ouroboros.live_context_view import native_answer_rows
+
+                self.session.before_answer_context = partial(native_answer_rows, view)
 
     async def _lifetime(self):
         with ExitStack() as scope:
@@ -339,9 +389,12 @@ class PreparedConnection:
             work = _LoopWork(); work.task = asyncio.current_task()
             scope.enter_context(extension_work_scope(self.provider, work))
             from ouroboros.capability_breakage import _TOLD
-            from ouroboros.live_context_view import drain_exposure
+            from ouroboros.live_context_view import drain_exposure, withdraw_unsent_held_rows
             await drain_exposure(host)
             async with host._tools_lock:
+                # Any opening carries only source rows heard now or delivered: a native resume's setup restates the
+                # whole fitted history too (Gemini's archive), while it still counts only what its predecessor delivered.
+                await joined(asyncio.to_thread(withdraw_unsent_held_rows, host))
                 self.source_revision = host._history_version
                 take = getattr(host, 'refit_snapshot', None)  # the structure this candidate is fitted from
                 self.source_snapshot = take() if take is not None else None
@@ -397,6 +450,19 @@ class PreparedConnection:
                 # write keep their socket exactly as it was.
                 if host.model.vision and hasattr(self.session, 'write_picture'):
                     self.session.line = getattr(host.state.get('attention'), 'uplink', None)
+                from ouroboros.live_context_view import guard_opening_writes, opening_still_heard, queued_context_rows
+                # Only an adapter that declares it asks again at its own writes is handed a source row of my held
+                # notes that no provider holds; a method it inherits proves nothing. Another's stay owed
+                # (``source_rows_wait``), and an opening that sealed one is fitted again without it.
+                checked = getattr(self.session, 'checks_rows_at_write', False) is True
+                host._rows_checked_at_write = checked
+                if checked:
+                    from functools import partial
+
+                    self.session._before_context_write = partial(queued_context_rows, view)
+                await opening_still_heard(view)  # a link unheard during the fit: fit again, never send its row
+                if checked:  # again inside an opening write that carries one
+                    guard_opening_writes(view, self.session)
                 with credentials.activate():
                     try:
                         await self.session.open()
@@ -466,5 +532,6 @@ class PreparedConnection:
                         host._connection_accounting = False
                         host._connection_quote = None
                 if host._caption_dirty:
-                    await joined(asyncio.to_thread(host.checkpoint, 'ready'))
-                    host._caption_dirty = False
+                    async with host._tools_lock:  # never save a mailbox's seen/ACK state before its words join history
+                        await joined(asyncio.to_thread(host.checkpoint, 'ready'))
+                        host._caption_dirty = False

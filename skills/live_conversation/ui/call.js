@@ -296,11 +296,13 @@ export class CallSession {
                 latency: outputLatency(this.context) });
             return;
         }
-        if (data.type === 'played') {
-            const last = this.played.get(data.item_id) || 0;
-            if (data.item_id && Number.isInteger(data.played_ms) && data.played_ms > last) {
-                this.played.set(data.item_id, data.played_ms);
-                this.send({ type: 'played', item_id: data.item_id, played_ms: data.played_ms });
+        if (data.type === 'played') {  // a last sample is news even when the floored milliseconds stay the same
+            const last = this.played.get(data.item_id) || 0, samples = Number.isInteger(data.played_samples);
+            const count = samples ? data.played_samples : data.played_ms;
+            if (data.item_id && Number.isInteger(data.played_ms) && Number.isInteger(count) && count > last) {
+                this.played.set(data.item_id, count);
+                this.send({ type: 'played', item_id: data.item_id, played_ms: data.played_ms,
+                    ...(samples ? { played_samples: data.played_samples } : {}) });
             }
         }
         if (data.type !== 'capture' || this.muted || data.generation !== this.captureGeneration

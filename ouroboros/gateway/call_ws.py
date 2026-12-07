@@ -52,7 +52,8 @@ def _control(text: str) -> dict:
         raise CallPeerError("invalid_call_control")
     if message["type"] == "hello" and type(message["protocol"]) is not int:
         raise CallPeerError("invalid_call_control")
-    if message["type"] == "played" and (message["played_ms"] < 0 or not message["item_id"]):
+    if message["type"] == "played" and (message["played_ms"] < 0 or message.get("played_samples", 0) < 0
+                                        or not message["item_id"]):
         raise CallPeerError("invalid_playback_ack")
     # Unknown additive fields never cross the trust boundary as control facts.
     return {key: value for key, value in message.items() if key in shape.__annotations__}

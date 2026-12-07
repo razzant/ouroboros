@@ -459,7 +459,7 @@ def local_model_choices(model_start, monkeypatch, request):
 
     def work_choice(_ctx, choice):
         events.append({"metadata": {"lead": choice}})
-        return "Primary saved", True
+        return control_models.SwitchOutcome("Primary saved", "applied", choice["model"], choice["use_local"])
 
     monkeypatch.setattr(control_models, "request_work_model", work_choice)
 
@@ -769,3 +769,68 @@ def test_uncited_cyber_scope_hint_names_its_writer_without_claiming_both_are_set
     text = _switch_model(ctx, model="vendor/fast-one", scope=scope)
     assert not events and _published_tool_result(ctx, None).code == "TOOL_ARG_ERROR"
     assert "through its existing writer" in text and "existing settings writer" not in text
+
+
+@pytest.fixture
+def cited_writes(configured_model_start, monkeypatch):
+    """The real ``switch_model`` handler with only the durable model writers recorded (#4951 route_options)."""
+    writes = []
+    monkeypatch.setattr("ouroboros.composer_cognition.update_project_model_choice",
+                        lambda root, pid, choice: writes.append(choice) or ({"kind": "main"}, choice))
+    monkeypatch.setattr("ouroboros.gateway.owner_effort._write_main_route",
+                        lambda _request, choice, **kw: writes.append(choice) or {"ok": True, "main_route": choice})
+    monkeypatch.setattr("ouroboros.gateway.owner_effort.write_main_chat_model",
+                        lambda _request, choice, **kw: writes.append(choice) or ({"kind": "main"}, choice))
+    monkeypatch.setattr("ouroboros.gateway.ui_preferences.record_model_recent", lambda *a: None)
+    return configured_model_start[0], writes
+
+
+@pytest.mark.parametrize("scope", ["room", "new"])
+def test_route_options_for_a_choice_that_follows_main_need_a_route_of_their_own(cited_writes, scope):
+    """``main`` there is the follow-Main sentinel, never the OpenRouter id ``main``: options bind to an explicit route
+    or to nothing, and nothing is saved under ``openrouter::main``."""
+    from ouroboros.serving_preferences import get_serving_preference, work_route_state
+    from ouroboros.tool_access_paths import canonical_data_root
+    from ouroboros.tools.control_runtime import _switch_model
+
+    ctx, writes = cited_writes
+    ask = dict(model="main", scope=scope, project_id="alpha" if scope == "room" else "", owner_words="use the other one",
+               route_options={"ignore": ["baidu"]})
+    for route_scope in ("work", "standing"):
+        text = _switch_model(ctx, **ask, route_scope=route_scope)
+        assert "invalid_route_scope" in text and "follows Main" in text and not writes
+    assert work_route_state(ctx).choice("openrouter::main") is None
+    assert get_serving_preference("openrouter::main", drive_root=canonical_data_root(ctx)) is None
+
+    text = _switch_model(ctx, **ask, route_scope="standing", route="openrouter::vendor/fast-one")
+    assert writes == [{"kind": "main"}] and "OK (route_options)" in text
+    root = canonical_data_root(ctx)
+    assert get_serving_preference("openrouter::vendor/fast-one", drive_root=root)["options"] == {"ignore": ["baidu"]}
+    assert get_serving_preference("openrouter::main", drive_root=root) is None
+
+
+def test_route_options_check_the_lane_the_switch_resolves_and_say_an_unconfirmed_choice_as_unconfirmed(
+        cited_writes, monkeypatch):
+    """A slash-named local model is the local lane before anything changes; an applied cited switch saves the options
+    for the route it chose; a write whose outcome is unknown leaves them unsaved and says it is unconfirmed."""
+    from ouroboros.serving_preferences import work_route_state
+    from ouroboros.tools.control_runtime import _switch_model
+
+    ctx, writes = cited_writes
+    monkeypatch.setattr("ouroboros.tools.control_models._local_model_name", lambda: "qwen/qwen3-coder")
+    ask = dict(scope="main", owner_words="use the other one", route_options={"ignore": ["baidu"]})
+    text = _switch_model(ctx, model="qwen/qwen3-coder", **ask)
+    assert "no_serving_choice_on_lane" in text and "(local)" in text and not writes
+
+    text = _switch_model(ctx, model="vendor/fast-one", **ask)
+    assert writes.pop()["model"] == "vendor/fast-one" and "OK (route_options)" in text
+    saved = work_route_state(ctx).choice("openrouter::vendor/fast-one")
+    assert (saved.options, saved.by) == ({"ignore": ["baidu"]}, "owner_words")
+
+    def unknown(*_a, **_k):
+        raise OSError("storage unavailable")
+
+    monkeypatch.setattr("ouroboros.gateway.owner_effort._write_main_route", unknown)
+    text = _switch_model(ctx, model="vendor/fast-two", **ask)
+    assert "route_options not saved: whether the model choice was saved is not confirmed" in text
+    assert "did not apply" not in text and work_route_state(ctx).choice("openrouter::vendor/fast-two") is None

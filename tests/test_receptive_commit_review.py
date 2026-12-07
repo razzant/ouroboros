@@ -278,6 +278,157 @@ def test_mail_ends_the_author_wait_reviewers_continue_over_frozen_bytes_and_git_
     assert len(_notices(a)) == 1
 
 
+def _closed_uncollected_wave(a):
+    """A wave the author left in its late_wait (mail ended the call) whose reviewers then answered: one row of this
+    task, ``reviewed`` in ``review_only``, no custody left, nobody collected it. The index still holds its subject,
+    ``value = 2``. Returns that row and the reference the author was handed."""
+    from ouroboros.review_state import _attempt_has_active_review_custody
+
+    outcome = {}
+    thread = _commit(a, outcome)
+    assert a.reviewer.sent["m1"].wait(60) and a.reviewer.preparing_m2.wait(60)
+    write_owner_message(a.data, "Checking the file after the review.", TASK)
+    _join(thread)
+    reference = json.loads(outcome["result"].split("\n", 1)[1])["review_reference"]
+    a.reviewer.release()
+    until(lambda: _notices(a))
+    rows = [row for row in load_state(a.data).attempts if row.review_record_id == reference["review_record_id"]]
+    assert len(rows) == 1 and not _attempt_has_active_review_custody(rows[0]), rows
+    assert (rows[0].status, rows[0].phase) == ("reviewed", "review_only"), rows
+    _read_mail(a)
+    return rows[0], reference
+
+
+@pytest.mark.parametrize("restaged", [False, True])
+def test_a_new_subject_never_restages_a_closed_wave_s_index(author, monkeypatch, restaged):
+    """A closed uncollected wave lends nothing to another subject: its staged ``value = 2`` (left by the wave, or
+    restored and added again by hand) is what the preflight sees and what stays, never the later ``value = 3``."""
+    a = author
+    _closed_uncollected_wave(a)
+    if restaged:
+        _git(a.repo, "restore", "--staged", "--", "change.py")
+        _git(a.repo, "add", "--", "change.py")
+    (a.repo / "change.py").write_text("value = 3\n", encoding="utf-8")
+    seen, outcome = [], {}
+    monkeypatch.setattr(a.git, "_run_review_preflight_tests", lambda *_a, **_kw: seen.append(
+        _git(a.repo, "show", ":change.py")) or "1 failed")
+
+    _join(_commit(a, outcome, message="Separate new change"))
+
+    assert "1 failed" in outcome["result"] and sorted(a.reviewer.rounds) == ["m1", "m2"], outcome
+    assert seen == ["value = 2"] and _git(a.repo, "show", ":change.py") == "value = 2"
+    assert (a.repo / "change.py").read_text(encoding="utf-8") == "value = 3\n"
+
+
+def test_the_exact_collection_returns_a_closed_wave_s_index_to_head_and_keeps_the_newer_file(author):
+    """The same unchanged call collects the closed wave at $0 from its staged ``value = 2`` while the file already
+    holds ``value = 3``: the index returns to HEAD, HEAD and the file stay, and no reviewer is bought."""
+    a = author
+    head = _git(a.repo, "rev-parse", "HEAD")
+    settled, _reference = _closed_uncollected_wave(a)
+    (a.repo / "change.py").write_text("value = 3\n", encoding="utf-8")
+    outcome = {}
+
+    _join(_commit(a, outcome))
+
+    assert outcome["result"].startswith("Review outcome returned before commit."), outcome["result"]
+    reference = json.loads(outcome["result"].split("\n", 1)[1])["review_reference"]
+    assert reference["review_record_id"] == settled.review_record_id and sorted(a.reviewer.rounds) == ["m1", "m2"]
+    _collected_at_zero(a, reference, settled)
+    assert _git(a.repo, "diff", "--cached", "--name-only") == "" and _git(a.repo, "rev-parse", "HEAD") == head
+    assert (a.repo / "change.py").read_text(encoding="utf-8") == "value = 3\n" and a.ctx._own_staging_tail is None
+
+
+def test_the_public_reference_collects_a_closed_wave_at_zero_and_a_refused_reference_undoes_nothing(author):
+    """``commit_reviewed(review_reference=...)`` over a closed wave whose ``value = 2`` is staged while the file holds
+    ``value = 3``. A reference refused after it named the wave's record (an unknown seat to continue) undoes nothing and
+    spends nothing; the plain reference then collects at $0 and returns only that wave's staging to HEAD."""
+    a = author
+    head = _git(a.repo, "rev-parse", "HEAD")
+    settled, reference = _closed_uncollected_wave(a)
+    (a.repo / "change.py").write_text("value = 3\n", encoding="utf-8")
+
+    with _parent(a):
+        refused = a.git._commit_reviewed(a.ctx, review_reference=reference,
+                                         continue_seats=[{"seat_id": "absent", "operation_id": "absent"}])
+    assert "unknown_seat" in refused or "has no seat absent" in refused, refused
+    assert _git(a.repo, "show", ":change.py") == "value = 2" and sorted(a.reviewer.rounds) == ["m1", "m2"]
+    assert a.ctx._own_staging_tail is not None and a.ctx._own_staging_tail.record_id == settled.review_record_id
+    with _parent(a):
+        collected = a.git._commit_reviewed(a.ctx, review_reference=reference)
+
+    assert collected.startswith("Review outcome returned before commit."), collected
+    assert "GIT_WARNING" not in collected and sorted(a.reviewer.rounds) == ["m1", "m2"], collected
+    assert _git(a.repo, "diff", "--cached", "--name-only") == "" and _git(a.repo, "rev-parse", "HEAD") == head
+    assert (a.repo / "change.py").read_text(encoding="utf-8") == "value = 3\n" and a.ctx._own_staging_tail is None
+
+
+def test_a_shown_collection_git_refused_leaves_no_right_to_clear_the_index_later(author, monkeypatch):
+    """Git refuses the collection's undo: the outcome still returns with one warning saying what the index holds, and
+    the tail is spent, so the next exact reference returns the same outcome at $0 and leaves ``value = 2`` staged."""
+    from ouroboros.tools import patch_staging
+
+    a = author
+    _settled, reference = _closed_uncollected_wave(a)
+    (a.repo / "change.py").write_text("value = 3\n", encoding="utf-8")
+    restore = patch_staging.restore_index
+    monkeypatch.setattr(patch_staging, "restore_index", lambda *_a: "another Git holds the index")
+    with _parent(a):
+        refused = a.git._commit_reviewed(a.ctx, review_reference=reference)
+    monkeypatch.setattr(patch_staging, "restore_index", restore)
+
+    head, warning = refused.split("\n\n---\n⚠️ GIT_WARNING (reset): ")
+    assert head.startswith("Review outcome returned before commit.") and "review_reference" in head, head
+    assert warning.startswith("Git refused to undo this call's staging (another Git holds the index); the index still "
+                              "holds the staging of change.py; no lock was removed or worked around."), warning
+    assert _git(a.repo, "show", ":change.py") == "value = 2" and a.ctx._own_staging_tail is None
+    with _parent(a):
+        again = a.git._commit_reviewed(a.ctx, review_reference=reference)
+
+    assert again.startswith("Review outcome returned before commit.") and "GIT_WARNING" not in again, again
+    assert _git(a.repo, "show", ":change.py") == "value = 2" and sorted(a.reviewer.rounds) == ["m1", "m2"]
+    assert (a.repo / "change.py").read_text(encoding="utf-8") == "value = 3\n"
+
+
+@pytest.mark.parametrize("fail", ["head moved", "index unread"])
+def test_a_shown_collection_git_cannot_confirm_still_spends_its_right_once(author, monkeypatch, fail):
+    """The same shown collection when HEAD moved under it or the index cannot be read before the undo: the outcome
+    returns once with that reason naming the wave's change.py, nothing is undone, the tail is already spent, and the
+    next exact reference returns the same outcome at $0 leaving ``value = 2`` staged."""
+    from ouroboros.tools import git_plumbing, patch_staging
+    a = author
+    _settled, reference = _closed_uncollected_wave(a)
+    (a.repo / "change.py").write_text("value = 3\n", encoding="utf-8")
+    undo, calls = a.git._unstage_candidate, []
+
+    def unconfirmed(*_args):
+        raise RuntimeError("the index is unreadable")
+
+    def first_undo_unconfirmed(ctx, **kwargs):
+        with monkeypatch.context() as m:
+            if not calls:
+                m.setattr(*((git_plumbing, "_head_identity", lambda _repo: "a later commit") if fail == "head moved"
+                            else (patch_staging, "index_entries", unconfirmed)))
+            calls.append(fail)
+            return undo(ctx, **kwargs)
+
+    monkeypatch.setattr(a.git, "_unstage_candidate", first_undo_unconfirmed)
+    with _parent(a):
+        shown = a.git._commit_reviewed(a.ctx, review_reference=reference)
+    head, warning = shown.split("\n\n---\n⚠️ GIT_WARNING (reset): ")
+    assert head.startswith("Review outcome returned before commit.") and "review_reference" in head, head
+    assert warning.startswith(
+        "HEAD moved during this call, so the collected review's staging of change.py was left in the index as it is; "
+        if fail == "head moved" else "Reading Git before undoing this call's staging failed (the index is "
+        "unreadable); what the index holds of change.py is unconfirmed."), warning
+    assert _git(a.repo, "show", ":change.py") == "value = 2" and a.ctx._own_staging_tail is None and calls
+    with _parent(a):
+        again = a.git._commit_reviewed(a.ctx, review_reference=reference)
+    assert again.startswith("Review outcome returned before commit.") and "GIT_WARNING" not in again, again
+    assert _git(a.repo, "show", ":change.py") == "value = 2" and sorted(a.reviewer.rounds) == ["m1", "m2"]
+    assert (a.repo / "change.py").read_text(encoding="utf-8") == "value = 3\n"
+
+
 @pytest.mark.parametrize("first_paths,collect,moved", [
     (["change.py", "maybe.txt"], {"paths": None}, False),
     (["maybe.txt"], {"paths": None}, False),

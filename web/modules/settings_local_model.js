@@ -4,7 +4,7 @@
  *  applies when the local model is stopped and started again (its row says so); nothing here asks for a restart of
  *  Ouroboros. The status is read while this page is on screen. The server owns any start requested with the install. */
 import { apiFetch, fetchJson } from './api_client.js';
-import { bindSettingRows, exactInteger, setButtonBusy, settingsRow } from './settings_controls.js';
+import { bindSettingRows, exactInteger, paintWithRow, setButtonBusy, settingsRow, settingsSnapshot } from './settings_controls.js';
 import { registerSettingsPage } from './settings_pages.js';
 import { checkerUses, deploymentOf } from './settings_policy.js';
 import { rowsOf } from './settings_rows.js';
@@ -252,20 +252,22 @@ function mountLocalModel(container, { path, ctx }) {
         void readStatus();
     });
 
+    // What a deployment fixes follows the last read, whoever made it; a failed read leaves it as the last one said.
+    const policy = () => { const settings = settingsSnapshot(); if (settings) applyLocalModelPolicy(container, checkerUses(deploymentOf(settings._meta), 'local')); };
     const read = async () => {
-        try {
-            const settings = await ctx.readSettings();
-            if (alive) applyLocalModelPolicy(container, checkerUses(deploymentOf(settings?._meta), 'local'));
-        } catch { /* the rows keep what they show */ }
-        if (alive) bound.paint();
+        await ctx.readSettings().catch(() => null);  // the rows keep what they show
+        if (alive) { policy(); bound.paint(); }
         void readStatus();
     };
     const onShown = (event) => { if (event.detail?.path === path) void read(); };
     globalThis.window?.addEventListener('ouro:settings-page-shown', onShown);
+    policy();
+    const offRead = paintWithRow(PAGE, policy);
     void read();
     const interval = setInterval(readStatus, POLL_MS);
     return { unmount() {
         alive = false;
+        offRead();
         clearInterval(interval);
         globalThis.window?.removeEventListener('ouro:settings-page-shown', onShown);
         bound.dispose();

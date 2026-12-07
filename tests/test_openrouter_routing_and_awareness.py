@@ -328,7 +328,9 @@ def test_control_plane_switch_model_and_schedule_subagent_route_options(tmp_path
     # Options-only call sets work override without flipping route_choice.explicit!
     out = _switch_model(ctx, route_options={"ignore": ["baidu"]})
     assert out.startswith("OK (route_options):")
-    assert ctx.active_route_options == {"ignore": ["baidu"]}
+    from ouroboros.serving_preferences import work_route_state
+
+    assert work_route_state(ctx).choice("openrouter::z-ai/glm-5.3").options == {"ignore": ["baidu"]}
     assert route_choice.follows(ctx.route_choice) == "main"
 
     # Combined invalid route_options refuses WHOLE call with ZERO model mutation.
@@ -651,7 +653,9 @@ def test_r1_review_regressions_host_pins_degradation_limits_and_timing(tmp_path,
         ow_work = openrouter_chat_routing(t_ow, [], drive_root=tmp_path)
     assert ow_work["only"] == ["inference-net/us"]
 
-    # 6. _target_or_provider must not crash with KeyError: 0 on unbound work options & must match bound route.
+    # 6. _target_or_provider must not crash with KeyError: 0 on unbound work options & must match bound route. A
+    # catalog warm-up (mind=True) reads the whole composition; a reply budget planned before the send reads the
+    # owner's route, without the mind's narrowing (it may yield at the send) and with the owner's words (#4951).
     cap_target = {
         "provider": "openrouter",
         "model": "z-ai/glm-5.3",
@@ -659,12 +663,12 @@ def test_r1_review_regressions_host_pins_degradation_limits_and_timing(tmp_path,
         "capability_route": {"provider": "openrouter", "model": "z-ai/glm-5.3", "dispatch_base_url": "https://openrouter.ai/api/v1"},
     }
     clear_serving_preference("openrouter::z-ai/glm-5.3", drive_root=tmp_path)
-    with with_work_route_options({"ignore": ["baidu"]}, route=""):
-        resolved_unbound = _target_or_provider(cap_target, drive_root=tmp_path)
-    assert resolved_unbound.get("ignore") == ["baidu"]
-    with with_work_route_options({"ignore": ["baidu"]}, route="openrouter::z-ai/glm-5.3"):
-        resolved_bound = _target_or_provider(cap_target, drive_root=tmp_path)
-    assert resolved_bound.get("ignore") == ["baidu"]
+    for bound_route in ("", "openrouter::z-ai/glm-5.3"):
+        with with_work_route_options({"ignore": ["baidu"]}, route=bound_route):
+            assert _target_or_provider(cap_target, drive_root=tmp_path, mind=True).get("ignore") == ["baidu"]
+            assert "ignore" not in _target_or_provider(cap_target, drive_root=tmp_path)
+        with with_work_route_options({"ignore": ["baidu"]}, route=bound_route, by="owner_words"):
+            assert _target_or_provider(cap_target, drive_root=tmp_path).get("ignore") == ["baidu"]
 
     # 7. P-R3 regression guard: bare {"allow_fallbacks": False} (repro) must NOT collapse 131k -> 8k!
     cat = {
@@ -720,28 +724,36 @@ def test_r1_review_regressions_host_pins_degradation_limits_and_timing(tmp_path,
     assert rerouted is not None
     assert rerouted["extra_body"]["provider"] == {"only": ["wafer/us"]}
 
-    # 9. Physical timing extracted BEFORE settlement & provider spoofed timing stripped.
+    # 9. Returned usage carries no timing (#4951): settlement reads THIS attempt's host-measured time from its typed
+    # carriers (``physical_timing_fields``); a provider's own field and another attempt's receipt are no evidence.
+    from ouroboros._usage_response import PhysicalTiming, physical_timing_fields
+
     assembled = AssembledResponse({
         "provider": "Wafer",
         "usage": {"prompt_tokens": 100, "completion_tokens": 20, "duration_ms": 999999, "ttft_ms": 888888},
-        "_stream_receipt": {"duration_ms": 140, "ttft_ms": 50},
+        "_stream_receipt": {"attempt_id": "att-1", "duration_ms": 140, "ttft_ms": 50},
     })
     norm_u, _c, _f = usage_from_response(assembled, provider="openrouter")
     assert norm_u["response_provider"] == "Wafer"
-    assert norm_u["duration_ms"] == 140 and norm_u["ttft_ms"] == 50
+    assert "duration_ms" not in norm_u and "ttft_ms" not in norm_u
+    assert physical_timing_fields(assembled, "att-1") == {"duration_ms": 140, "ttft_ms": 50}
+    assert physical_timing_fields(assembled, "att-2") == {}
 
     non_stream = SimpleNamespace(
         provider="Relace",
         usage=SimpleNamespace(prompt_tokens=100, completion_tokens=20),
-        _physical_timing={"duration_ms": 320},
+        _physical_timing=PhysicalTiming(attempt_id="att-3", duration_ms=320),
     )
     norm_ns, _c2, _f2 = usage_from_response(non_stream, provider="openrouter")
-    assert norm_ns["duration_ms"] == 320 and "ttft_ms" not in norm_ns
+    assert "duration_ms" not in norm_ns and physical_timing_fields(non_stream, "att-3") == {"duration_ms": 320}
+    spoofed = {"provider": "Relace", "usage": {"prompt_tokens": 1}, "_physical_timing": {"attempt_id": "att-4", "duration_ms": 1}}
+    assert physical_timing_fields(spoofed, "att-4") == {}  # parsed JSON is a plain dict, never the host's carrier
 
 
 def test_r1_review_local_role_named_conn_isolation_and_atomic_switch(tmp_path, monkeypatch):
     from ouroboros import usage_accounting as ua
     from ouroboros.route_inspection import inspect_route
+    from ouroboros.tools.control_models import SwitchOutcome
     from ouroboros.tools.control_route_options import apply_switch_model_route_options, run_cited_switch_with_route_options
 
     monkeypatch.setenv("OUROBOROS_DATA_DIR", str(tmp_path))
@@ -798,10 +810,10 @@ def test_r1_review_local_role_named_conn_isolation_and_atomic_switch(tmp_path, m
     )
     named_obs = inspect_route(route="openrouter@work::z-ai/glm-5.3", period="30d", drive_root=tmp_path)
     emp = named_obs["empirical"]
-    assert emp["settled_calls"] == 2
-    assert emp["errored_calls"] == 0
+    assert emp["settled_calls"] == 2 and emp["accepted_calls"] == 2
+    assert emp["failed_calls"] == 0 and emp["unresolved_calls"] == 0
     assert emp["open_calls"] == 1
-    assert emp["cost_usd"] == 2.0
+    assert emp["cost"] == 2.0 and "cost_usd" not in emp  # the public name; ABI-3 retired cost_usd
     assert emp["priced_prompt_tokens"] == 1_000_000
     assert emp["effective_usd_per_m_prompt"] == 2.0
     assert all(u["provider"] == "WorkProv" for u in emp["by_upstream"])
@@ -811,7 +823,7 @@ def test_r1_review_local_role_named_conn_isolation_and_atomic_switch(tmp_path, m
     ctx = SimpleNamespace(
         drive_root=tmp_path, task_id="root1", task_metadata={"type": "user"},
         active_model="openrouter::z-ai/glm-5.3", active_use_local=False,
-        active_route_options=None, active_route_options_route="", active_route_options_by="mind",
+        work_route_options=None,
     )
     rcpt, err = apply_switch_model_route_options(
         ctx, route_options={"ignore": ["baidu"]}, route_scope="standing", dry_run=True,
@@ -822,7 +834,7 @@ def test_r1_review_local_role_named_conn_isolation_and_atomic_switch(tmp_path, m
     monkeypatch.setattr("ouroboros.owner_words.cited_owner_basis", lambda *a, **kw: ({"source": "chat", "quoted": "no baidu"}, ""))
     out = run_cited_switch_with_route_options(
         ctx,
-        cited_switch=lambda *a, **kw: "Model write refused (plain text without warning prefix).",
+        cited_switch=lambda *a, **kw: SwitchOutcome("Model write refused (plain text without warning prefix).", "refused"),
         refuse=lambda _c, t: f"REFUSED: {t}",
         model="openrouter::z-ai/glm-5.3",
         owner_words="no baidu",
@@ -832,19 +844,19 @@ def test_r1_review_local_role_named_conn_isolation_and_atomic_switch(tmp_path, m
         model_as_typed=False,
         ro_kw={"route_options": {"ignore": ["baidu"]}, "route_scope": "work", "route": "", "why": ""},
     )
-    assert "OK (route_options)" not in out
-    assert ctx.active_route_options is None
+    assert "OK (route_options)" not in out and "route_options not saved" in out
+    assert ctx.work_route_options is None
 
     # 4. Subagent work clear stores {} (not None) so loop does not fall back to configured_subagent options.
     sub_ctx = SimpleNamespace(
         drive_root=tmp_path, task_id="child1", task_metadata={"parent_task_id": "root1", "configured_subagent": {"route_options": {"ignore": ["baidu"]}}},
         active_model="openrouter::z-ai/glm-5.3", active_use_local=False,
-        active_route_options=None, active_route_options_route="", active_route_options_by="mind",
+        work_route_options=None,
     )
     rcpt2, err2 = apply_switch_model_route_options(sub_ctx, route_options={}, route_scope="work")
     assert err2 == "" and rcpt2 is not None
-    assert sub_ctx.active_route_options == {}
-    assert sub_ctx.active_route_options_route == "openrouter::z-ai/glm-5.3"
+    assert sub_ctx.work_route_options.choice("openrouter::z-ai/glm-5.3").options == {}
+    assert [route for route, _choice in sub_ctx.work_route_options.entries] == ["openrouter::z-ai/glm-5.3"]
 
 
 def test_r2_review_regressions_owner_words_merge_suffix_tiers_cyber_pro_privacy(tmp_path, monkeypatch):
@@ -870,7 +882,7 @@ def test_r2_review_regressions_owner_words_merge_suffix_tiers_cyber_pro_privacy(
     ctx = SimpleNamespace(
         drive_root=tmp_path, task_id="root1", task_metadata={"type": "user"},
         active_model="openrouter::z-ai/glm-5.3", active_use_local=False,
-        active_route_options=None, active_route_options_route="", active_route_options_by="mind",
+        work_route_options=None,
     )
     monkeypatch.setattr("ouroboros.owner_words.cited_owner_basis", lambda *a, **kw: ({"source": "live_call", "msg_id": "call-7", "cited": "use wafer first"}, ""))
     monkeypatch.setattr("ouroboros.pricing.read_openrouter_endpoint_catalog", lambda *a, **kw: (_sample_catalog(), "2026-12-05"))
@@ -915,7 +927,7 @@ def test_r2_review_regressions_owner_words_merge_suffix_tiers_cyber_pro_privacy(
     ctx_flex = SimpleNamespace(
         drive_root=tmp_path, task_id="root1", task_metadata={"type": "user"},
         active_model="openrouter::z-ai/glm-5.3", active_use_local=False,
-        active_route_options=None, active_route_options_route="", active_route_options_by="mind",
+        work_route_options=None,
     )
     _r_bad, err_k8a = apply_switch_model_route_options(ctx_flex, route_options={"only": ["std/fp8"]}, route_scope="work")
     assert "processing_tier_floor_holds" in err_k8a

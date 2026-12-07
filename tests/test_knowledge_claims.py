@@ -4,11 +4,13 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Event
 
 import pytest
 
-from ouroboros import dialogue_store, knowledge, knowledge_versions
+from ouroboros import dialogue_store, knowledge, knowledge_versions, memory_view_events
 from ouroboros.places import connect_place, conversation_chat_id
 from ouroboros.presence_bindings import conversation_key
 from ouroboros.tools.registry import ToolContext, ToolRegistry
@@ -25,12 +27,239 @@ def _write(registry, address, content, **kwargs):
                                                 "mode": "overwrite", "content": content, **kwargs})
 
 
-REMOVED = ("A removed name stops holding this head in works that start from now on; a work already running keeps "
-           "the heads it started with.")
+REMOVED = ("A removed name stops holding this head: a running native work that no longer holds it is told so once at its "
+           "next step, and the head it was shown stays.")
 
 
 def _markdown(claims, body="Project notes.\n"):
     return "---\ntype: note\nclaims: " + json.dumps(claims) + "\n---\n" + body
+
+
+_SOURCE = {"source": "conversation:chat/example/team", "to": "room:1"}
+
+
+def _sources(entries, body="Team note.\n"):
+    return "---\nsources: " + json.dumps(entries, ensure_ascii=False) + "\n---\n" + body
+
+
+def _publication_view(target):
+    with knowledge.knowledge_write_lock(target.shelf):
+        note = knowledge.read_knowledge_note(target)
+        return (knowledge_versions.publication_view_stamp(target), note.revision,
+                knowledge_versions.recorded_sources(target.shelf, note.address.topic, note.metadata.get("sources")))
+
+
+def test_sources_only_overwrite_refuses_body_erasure_and_yaml_edit_keeps_every_byte(tmp_path):
+    registry = _registry(tmp_path)
+    target = knowledge.resolve_knowledge_address(tmp_path, "desk", "global")
+    body = "Моя заметка.\r\n\r\n## History\r\nOlder facts.\r\n"
+    assert _write(registry, target, body).startswith("✅")
+    note = knowledge.read_knowledge_note(target)
+    original = target.path.read_bytes(), knowledge_versions.journal_path(target).read_bytes()
+    for entries in ([_SOURCE], []):
+        refused = _write(registry, target, _sources(entries, " \n"), expected_revision=note.revision)
+        assert "this overwrite sets sources and carries no body" in refused and "mode=edit" in refused
+        assert (target.path.read_bytes(), knowledge_versions.journal_path(target).read_bytes()) == original
+    assert not knowledge_versions.claim_record_path(target.shelf, target.topic).exists()
+
+    for entries in ([_SOURCE], []):
+        saved = _write(registry, target, _sources(entries, ""), mode="edit", expected_revision=note.revision)
+        assert saved.startswith("✅")
+        assert ("Linked sources: none" in saved) == (not entries)
+        note = knowledge.read_knowledge_note(target)
+        assert note.raw[note.source.body_span.start_byte:] == original[0].split(b"---\n", 2)[-1]
+        assert note.metadata["sources"] == entries
+
+
+def test_source_receipt_distinguishes_canonical_names_from_invalid_and_unobserved_addresses(tmp_path):
+    registry = _registry(tmp_path)
+    target = knowledge.resolve_knowledge_address(tmp_path, "desk", "global")
+    route = {"provider": "chat", "account_id": "T%2F", "conversation_id": "C/1", "thread_id": "thread/7"}
+    chat = conversation_chat_id(conversation_key(**route))
+    dialogue_store.append(tmp_path, "chat", {"type": "place_arrival", "chat_id": chat, "direction": "in",
+                                           "transport": route, "text": "Example"})
+    assert memory_view_events.route_names(route)[-1] == "thread:chat/T%252F/C%2F1/thread%2F7"
+    exact = {"source": memory_view_events.route_names(route)[-1], "to": f"room:{chat}"}
+    assert memory_view_events.route_of_name(exact["source"]) == route
+    assert memory_view_events.decode_component("T%252F") == "T%2F"
+    assert memory_view_events.room_of_name(exact["to"]) == str(chat)
+    invalid = [{**exact, "source": name} for name in ("conversation:incomplete", "conversation:chat/T/C%2f1",
+                                                      "thread:chat/T/C/", "thread:chat/T/C/7/spare")]
+    invalid += [{**exact, "to": name} for name in ("room:01", "room:+1", "room:-0", "room:١",
+                                                  "room:", "conversation:incomplete", "place:example")]
+    unknown = {**_SOURCE, "to": "room:999"}
+    receipt = _write(registry, target, _sources([exact, *invalid, unknown, exact]))
+    assert receipt.startswith("✅") and "Ignored sources entries" in receipt
+    projection = next(line for line in receipt.splitlines() if line.startswith("Linked sources:"))
+    assert f"{exact['source']} → {exact['to']} from chat position #" in projection
+    assert f"{unknown['source']} → {unknown['to']} from chat position #" in projection
+    assert "source not found; destination not found" in projection
+    assert all(repr(item) in receipt for item in invalid)
+    assert knowledge_versions.source_entries([exact, *invalid, unknown]) == [exact, unknown]
+    assert knowledge_versions.source_entries(_publication_view(target)[2]) == [exact, unknown]
+
+
+def test_first_source_receipt_outlives_a_second_writer_and_snapshot_waits_for_projection(tmp_path, monkeypatch):
+    registry = _registry(tmp_path)
+    target = knowledge.resolve_knowledge_address(tmp_path, "desk", "global")
+    dialogue_store.append(tmp_path, "chat", {"chat_id": 1, "role": "user", "text": "Before the link"})
+    first_position = dialogue_store.stream_end(tmp_path, "chat")
+    record = knowledge_versions.claim_record_path(target.shelf, target.topic)
+    projecting, allow_projection, formatting, allow_receipt = (Event() for _ in range(4))
+    reader_requested, reader_acquired = Event(), Event()
+    real_write, real_publish = knowledge.write_knowledge_note, knowledge_versions.utils.atomic_write_json
+    real_lock = knowledge.file_lock_exclusive
+
+    def delayed_projection(path, data, **kwargs):
+        if path == record and not projecting.is_set():
+            projecting.set()  # writer already appended its final journal row under the shelf lock
+            assert allow_projection.wait(5)
+        return real_publish(path, data, **kwargs)
+
+    def delayed_receipt(*args, **kwargs):
+        result = real_write(*args, **kwargs)
+        formatting.set()  # the ordinary tool wrapper has the outcome; the shelf lock has been released
+        assert allow_receipt.wait(5)
+        return result
+
+    def checking_lock(fd):
+        reader_requested.set()
+        real_lock(fd)
+        reader_acquired.set()
+
+    monkeypatch.setattr(knowledge_versions.utils, "atomic_write_json", delayed_projection)
+    monkeypatch.setattr(knowledge, "write_knowledge_note", delayed_receipt)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        writer = pool.submit(_write, registry, target, _sources([_SOURCE]))
+        try:
+            assert projecting.wait(5)
+            assert knowledge_versions.publication_stamp(target)[2] > 0 and not record.exists()
+            monkeypatch.setattr(knowledge, "file_lock_exclusive", checking_lock)
+            reader = pool.submit(_publication_view, target)
+            assert reader_requested.wait(5) and not reader_acquired.wait(0.05)
+            allow_projection.set()
+            assert formatting.wait(5)
+            stamp, revision, entries = reader.result(timeout=5)
+            assert stamp == knowledge_versions.publication_view_stamp(target)
+            assert entries == [{**_SOURCE, "from_seq": first_position}]
+
+            emptied = real_write(target, _sources([]), expected_revision=revision, writer="turn")
+            assert emptied.ok and not emptied.source_links
+            dialogue_store.append(tmp_path, "chat", {"chat_id": 1, "role": "user", "text": "Between the two links"})
+            last_position = dialogue_store.stream_end(tmp_path, "chat")
+            recreated = real_write(target, _sources([_SOURCE]), expected_revision=emptied.current.revision,
+                                   writer="turn")
+            assert recreated.ok and recreated.current.revision == revision  # same content, a different publication
+            assert _publication_view(target)[2] == [{**_SOURCE, "from_seq": last_position}]
+            assert first_position < last_position
+        finally:
+            allow_projection.set()
+            allow_receipt.set()
+        reply = writer.result(timeout=5)
+    assert f"Linked sources: {_SOURCE['source']} → room:1 from chat position #{first_position};" in reply
+    assert f"from chat position #{last_position}" not in reply
+
+
+def test_claim_projection_repair_invalidates_a_capture_without_reappending_the_journal(tmp_path, monkeypatch):
+    target = knowledge.resolve_knowledge_address(tmp_path, "desk", "global")
+    first = knowledge.write_knowledge_note(target, _markdown(["room:1"]), writer="turn")
+    record = knowledge_versions.claim_record_path(target.shelf, target.topic)
+    content = _sources([_SOURCE])
+    dialogue_store.append(tmp_path, "chat", {"chat_id": 1, "role": "user", "text": "Before the link"})
+    position = dialogue_store.stream_end(tmp_path, "chat")
+    real_publish = knowledge_versions.utils.atomic_write_json
+
+    def refused_record(path, *args, **kwargs):
+        if path == record:
+            raise OSError("projection replace refused")
+        return real_publish(path, *args, **kwargs)
+
+    with monkeypatch.context() as failure:
+        failure.setattr(knowledge_versions.utils, "atomic_write_json", refused_record)
+        incomplete = knowledge.write_knowledge_note(target, content, expected_revision=first.current.revision,
+                                                    writer="turn")
+    assert not incomplete.ok and incomplete.reason == "publication_incomplete" and not incomplete.source_links
+    stamp, revision, old = _publication_view(target)
+    assert not old and incomplete.current.revision == revision
+
+    dialogue_store.append(tmp_path, "chat", {"chat_id": 1, "role": "user", "text": "After the journal row"})
+    restored = knowledge.write_knowledge_note(target, content, expected_revision=revision, writer="turn")
+    assert restored.ok and restored.reason == "unchanged" and restored.current.revision == revision
+    refreshed, _, links = _publication_view(target)
+    assert refreshed[0] == stamp[0] and refreshed[1] != stamp[1]
+    assert links == [{**_SOURCE, "from_seq": position}] and restored.source_links == tuple(links)
+
+
+def test_publication_positions_keep_a_revert_to_the_same_revision_and_bound_its_history(tmp_path):
+    target = knowledge.resolve_knowledge_address(tmp_path, "desk", "global")
+    other = knowledge.resolve_knowledge_address(tmp_path, "unrelated", "global")
+    first = knowledge.write_knowledge_note(target, _sources([_SOURCE], "A\n"), writer="turn")
+    before = _publication_view(target)[0][0]
+    middle = knowledge.write_knowledge_note(target, _sources([_SOURCE], "B\n"), writer="turn",
+                                           expected_revision=first.current.revision, reason="New fact",
+                                           focus={"task_id": "editor"})
+    assert middle.ok and knowledge.write_knowledge_note(other, "Other\n").ok
+    final = knowledge.write_knowledge_note(target, "", mode="revert", writer="turn", version=first.current.revision,
+                                          expected_revision=middle.current.revision, reason="Withdraw the fact",
+                                          focus={"task_id": "corrector"})
+    assert final.ok and final.current.revision == first.current.revision
+    after = _publication_view(target)[0][0]
+    assert knowledge.write_knowledge_note(target, "Third\n", mode="append").ok
+
+    current = final.current.revision
+    assert knowledge_versions.publication_edits(target, before, before, current=current) == []
+    rows = knowledge_versions.publication_edits(target, list(before), list(after), current=current)
+    assert [(row["mode"], row["revision"], row["reason"], row["focus"]["task_id"], row["written"]) for row in rows] == [
+        ("overwrite", middle.current.revision, "New fact", "editor", True),
+        ("revert", final.current.revision, "Withdraw the fact", "corrector", True),
+    ]
+    with pytest.raises(knowledge_versions.VersionUnavailable, match="not recorded"):
+        knowledge_versions.publication_edits(target, None, after, current=current)
+    with pytest.raises(knowledge_versions.VersionUnavailable, match="identity or ending changed"):
+        first_wrong, last_wrong = (tuple((stamp[0], stamp[1] + 1, *stamp[2:])) for stamp in (before, after))
+        knowledge_versions.publication_edits(target, first_wrong, last_wrong, current=current)
+
+
+def test_a_capture_whose_replacement_failed_is_listed_as_an_attempt_not_a_write(tmp_path, monkeypatch):
+    """A writer journals its capture before it replaces the note: a capture is no receipt. One the next capture (or the
+    revision read with the end stamp) does not find in the note stays listed, not confirmed as written; the retry of
+    the same bytes that did land is a write (red: both were counted as writes)."""
+    target = knowledge.resolve_knowledge_address(tmp_path, "desk", "global")
+    first = knowledge.write_knowledge_note(target, "A\n", writer="turn")
+    before = _publication_view(target)[0][0]
+    real = knowledge.write_bytes_atomic
+
+    def refuse(*_args, **_kwargs):
+        raise OSError("disk refused the replacement")
+
+    monkeypatch.setattr(knowledge, "write_bytes_atomic", refuse)
+    failed = knowledge.write_knowledge_note(target, "B\n", writer="turn", expected_revision=first.current.revision,
+                                           reason="lost")
+    assert not failed.ok and failed.reason == "publication_incomplete"
+    assert knowledge.read_knowledge_note(target).revision == first.current.revision
+    monkeypatch.setattr(knowledge, "write_bytes_atomic", real)
+    landed = knowledge.write_knowledge_note(target, "B\n", writer="turn", expected_revision=first.current.revision,
+                                           reason="kept")
+    assert landed.ok
+    monkeypatch.setattr(knowledge, "write_bytes_atomic", refuse)
+    assert not knowledge.write_knowledge_note(target, "C\n", writer="turn", expected_revision=landed.current.revision,
+                                              reason="lost again").ok
+    after = _publication_view(target)[0][0]
+    rows = knowledge_versions.publication_edits(target, before, after, current=landed.current.revision)
+    assert [(row["reason"], row["revision"], row["written"]) for row in rows] == [
+        ("lost", landed.current.revision, False),
+        ("kept", landed.current.revision, True),
+        ("lost again", rows[2]["revision"], False),
+    ]
+    # A capture that kept the note's own bytes (its index or claims could still fail after it): no byte witness.
+    journal = knowledge_versions.journal_path(target)
+    same = {**json.loads(journal.read_bytes().splitlines()[-1]), "old_sha256": landed.current.revision,
+            "new_sha256": landed.current.revision, "reason": "same bytes"}
+    with journal.open("ab") as handle:
+        handle.write(json.dumps(same).encode() + b"\n")
+    rows = knowledge_versions.publication_edits(target, after, _publication_view(target)[0][0],
+                                                current=landed.current.revision)
+    assert [(row["reason"], row["written"]) for row in rows] == [("same bytes", False)]
 
 
 def test_only_recorded_claims_hold_a_note_and_the_start_reads_just_its_inventory_and_record(tmp_path, monkeypatch):

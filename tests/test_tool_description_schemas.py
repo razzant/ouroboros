@@ -63,11 +63,13 @@ def test_finish_gist_rule_reaches_every_real_tool_projection(tmp_path, dialect):
 # instructions in the delivered lead, not the placement or exact wording of the old paragraph.
 _SCHEDULE_PRECALL = (
     "no commits, tool self-grants or identity/scratchpad",
-    "Cyber children inherit review/skill/runtime tools, bounded",
+    "Cyber children inherit bounded review/skill/runtime tools",
     "Same-round starts run concurrently",
-    "Cold parallel starts may cost a full prefix write if priced, either input",
-    "Native children message any task in their tree",
+    "Either input: cold parallel starts may pay a full prefix write",
+    "Native children message any task in-tree",
     "name interim reports, recipients and when to stop",
+    "Omit input_sources: share room context or inherit declared (blind starts only)",
+    "Shared session start or Continue can carry eligible linked sources' full words",
     "Continue: delegate_start(subagent_id=id, continue_from=run_id, prompt=''); work may repeat",
     "read the handoff",
 )
@@ -157,6 +159,8 @@ _SQL_ONLY = "db, query, max_rows, snapshot and timeout_sec are op=sql only"
 # the previous hashes in every profile, without changing previously published structure.
 # Both starts add optional computer (where a new session runs, only when my human named it, remote_placement);
 # without it: delegate_start f08b11bb73f9a737 / 722bc912841f2df4, schedule_subagent f770c5c50794d5a2 / 89f5c5b9ba37c901.
+# schedule_subagent: + route_options (an untyped object: one child's OpenRouter serving options from its first send),
+# #4941/#4951; its lead paid the custom-tool budget again; removing that field recovers 2bb58993832cf642 / 0577ce360cb9e221.
 _STRUCTURE = {
     "query_data": {"full": "d7100565e686c951", "readonly": "d7100565e686c951", "acting": "d7100565e686c951"},
     "delegate_start": {"full": "f4e4295d5c48857e", "readonly": "28495bc74dbc3f5a", "acting": "28495bc74dbc3f5a"},
@@ -164,7 +168,7 @@ _STRUCTURE = {
     "wait_tasks": {"full": "50667317e4bef21f", "readonly": "50667317e4bef21f", "acting": "50667317e4bef21f"},
     # readonly prunes write_surface, write_root, protected_paths_grant and external_tool_grants, and the
     # write-side geometry workspace, directory_strategy and scope_paths (before those three: 89f5c5b9ba37c901).
-    "schedule_subagent": {"full": "2bb58993832cf642", "readonly": "0577ce360cb9e221", "acting": "2bb58993832cf642"},
+    "schedule_subagent": {"full": "bb39207de809eff9", "readonly": "0a1b47e6aa2a6df7", "acting": "bb39207de809eff9"},
 }
 
 
@@ -190,6 +194,11 @@ def test_prose_edits_keep_structure_and_deliver_conditions_in_every_profile(tmp_
             assert isinstance(raw_field.get("description"), str) and raw_field["description"].strip()
             assert "computer_confirmation" not in stripped.get("required", ())
             assert stripped["properties"].pop("computer_confirmation") == {"type": "string"}
+        if name == "schedule_subagent":
+            description = function["parameters"]["properties"]["route_options"]["description"]
+            assert "for this child alone" in description and "descendants never inherit them" in description
+            assert "route_options" not in stripped.get("required", ())
+            assert stripped["properties"]["route_options"] == {"type": "object"}
         structure = json.dumps(stripped, sort_keys=True, separators=(",", ":"))
         assert hashlib.sha256(structure.encode()).hexdigest()[:16] == _STRUCTURE[name][profile], name
         catalog = project_function_tools_to_openai_custom([schemas[name]])
@@ -291,7 +300,6 @@ def test_nano_selected_schedule_lead_stands_without_other_delegation_leads(subte
             for condition in (*_SCHEDULE_PRECALL, "write_root, else workspace_root, else new Git tree",
                               "Default native READ-ONLY", "no other writes or shell/review/runtime/skills",
                               "ACTING write_surface: self_worktree",
-                              "Omit input_sources: normally shares room context, inherits declared; declared: deliberate blind starts only",
                               "access='readonly' forces read-only", "private evidence-only copies"):
                 assert condition in custom, condition
             system = " ".join((pathlib.Path(__file__).resolve().parents[1] / "prompts" / "SYSTEM.md")
