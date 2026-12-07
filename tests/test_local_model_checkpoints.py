@@ -167,9 +167,11 @@ def _partial_state_functions(target) -> None:
 
     def put(ctx, source, size, seq_id, flags):
         assert seq_id == 0 and flags == 1
-        if ctx.refuse_restore:
-            return 0
-        ctx.state = _STATE.unpack(bytes(source[:_STATE.size]))
+        position, value = _STATE.unpack(bytes(source[:_STATE.size]))
+        if ctx.refuse_restore:  # half read: the position moved, the state is not the saved one
+            ctx.state = (position, 0)
+            return size - 1
+        ctx.state = (position, value)
         ctx.restores += 1
         return size
 
