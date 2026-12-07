@@ -328,8 +328,10 @@ jobs:
           --budget linux:starting-the-scripted=900 --budget linux:starting-the-server=3900
           --timeout 7200 --every 240 --poll 15
 
-      # s8 adds five Linux server restarts (about 1-2 minutes of TCG boot each, the channel's return, two works in
-      # flight). A short gate run: only=s1_intro,s8_linux_restart_reconnect (verdict PARTIAL-PASS at best).
+      # s8 adds five Linux server restarts and one restart of the whole Linux unit (about 1-2 minutes of TCG boot
+      # each, a fresh exchange both ways after each, two works in flight). A short gate run:
+      # only=s1_intro,s8_linux_restart_reconnect (verdict PARTIAL-PASS at best; the coordinator then exits 2, so the
+      # Verdict step below fails the job after the summary and the artifacts).
       - name: Scenarios
         id: scenarios
         continue-on-error: true

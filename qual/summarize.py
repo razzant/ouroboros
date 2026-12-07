@@ -65,40 +65,74 @@ def _s2(ev: dict) -> list[str]:
             continue
         same = (rec.get("expected_sha256") and rec.get("full_sha256") == rec.get("expected_sha256")
                 and rec.get("full_chars") == str(rec.get("expected_chars")))
+        same_run = bool(rec.get("run")) and rec.get("run") == rec.get("result_run") == rec.get("payload_run")
         lines.append(f"- s2 {leg}: via={rec.get('via')} artifact_sha_ok={rec.get('artifact_sha_ok')} "
                      f"read_calls={rec.get('read_calls')} received {rec.get('full_chars')} chars, "
                      f"{'exactly the text the receiver produced' if same else 'NOT the text the receiver produced'} "
-                     f"(expected {rec.get('expected_chars')} chars)")
+                     f"(expected {rec.get('expected_chars')} chars); accepted run {rec.get('run')}, "
+                     f"{'the same run in the result and its payload' if same_run else 'NOT the run of the result read'}"
+                     f" ({rec.get('result_run')}, {rec.get('payload_run')})")
     return lines
 
 
+def _exchange(ex, door) -> str:
+    """One judged restart's fresh exchange both ways: per direction how it ended and when its reply came."""
+    if not isinstance(ex, dict):
+        return f"exchange not run ({str(ex)[:80]})"
+    parts = []
+    for direction in ("W2L", "L2W"):
+        leg = ex.get(direction) if isinstance(ex.get(direction), dict) else {}
+        reply = leg.get("reply_at")
+        when = f"reply {reply - door:.0f} s after the door's earliest listening" if _num(reply) and _num(door) \
+            else "no reply"
+        parts.append(f"{direction} {leg.get('status') or str(leg.get('error') or 'not run')[:60]} ({when})")
+    return "exchange " + "; ".join(parts)
+
+
 def _s8(ev: dict) -> list[str]:
-    """Per s8 restart: when the restarted door listened, when the Windows card left and regained the verified state,
-    sessions and owned ssh.exe PIDs before and after; per work item, how the work ended."""
+    """Per s8 restart: whether the stop landed in a boot, when the restarted door listened, the fresh exchange that
+    proves the return (judged) and, as facts, when the Windows card left the verified state and the sessions before
+    and after; R6's unit-restart attempts; per work item, how the work ended."""
     lines = []
     for item in ev.get("items") or []:
         for r in item.get("restarts") or []:
-            t0, door, broke, back = r.get("t_stop"), r.get("door_listen_at"), r.get("broke_at"), r.get("returned_at")
+            t0, door, seen, broke = r.get("t_stop"), r.get("door_listen_at"), r.get("door_seen_at"), r.get("broke_at")
+            stop = r.get("stop") if isinstance(r.get("stop"), dict) else {}
+            pre = r.get("pre_stop") if isinstance(r.get("pre_stop"), dict) else {}
 
             def at(t, t0=t0) -> str:
                 return f"+{t - t0:.0f} s" if _num(t) and _num(t0) else "never"
 
-            if r.get("superseded"):
-                ret = "superseded by the next stop"
-            elif _num(back) and _num(door):
-                ret = f"back {back - door:.0f} s after the door listened (bound {r.get('bound_s')} s)"
+            if r.get("kind") == "unit":
+                landed = (f"unit restart rc {stop.get('unit_rc')}, side booting {stop.get('booting_before')}, door "
+                          f"listening {stop.get('door_listening_before')}, side pid {r.get('side_pid_before')} -> "
+                          f"{r.get('side_pid_after')}")
             else:
-                ret = "NOT back within the bound"
-            lines.append(f"- s8 {r.get('label')}: door listening {at(door)}, card left the verified state {at(broke)}, "
-                         f"verified again {at(back)}; {ret}; session {(r.get('card_before') or {}).get('session')} -> "
-                         f"{(r.get('last_view') or {}).get('session')}; owned ssh.exe {r.get('ssh_before')} -> "
-                         f"{r.get('ssh_after')}; owner writes before the return {r.get('owner_actions')}")
+                landed = (f"stopped a boot {stop.get('was_booting')} (before the stop: booting {pre.get('booting')}, "
+                          f"door listening {pre.get('door_listening')})")
+            if r.get("superseded"):
+                ret = "superseded by the next stop" + (" (missed the boot)" if r.get("missed_boot") else "")
+            else:
+                card = r.get("card_after") if isinstance(r.get("card_after"), dict) else {}
+                ret = (f"{_exchange(r.get('exchange'), door)} (bound {r.get('bound_s')} s); card at the end "
+                       f"{card.get('state')}/{card.get('subreason')}; owner writes before the exchange "
+                       f"{r.get('owner_actions')}")
+            lines.append(f"- s8 {r.get('label')}: {landed}; door listening {at(door)} (seen {at(seen)}); {ret}; "
+                         f"facts: card left the verified state {at(broke)}, session "
+                         f"{(r.get('card_before') or {}).get('session')} -> {r.get('session_after')}, owned ssh.exe "
+                         f"{r.get('ssh_before')} -> {r.get('ssh_after')}")
+        if item.get("unit_attempts"):
+            lines.append(f"  - unit restart attempts: {item['unit_attempts']}; Windows side "
+                         f"{item.get('windows_before')} -> {item.get('windows_after')}")
         work = item.get("work") if isinstance(item.get("work"), dict) else None
         if work:
             before, after = work.get("receiver_tasks_before") or [], work.get("receiver_tasks_after") or []
+            saved = work.get("saved") if isinstance(work.get("saved"), dict) else {}
             lines.append(f"  - work {item.get('direction')}: sender {work.get('sender_status')}, result delivered "
-                         f"{work.get('delivered')} time(s), run ids {work.get('runs')}, receiver tasks {len(before)} -> "
-                         f"{len(after)}, Resume answers {[res.get('status') for res in work.get('resumed') or []]}")
+                         f"{work.get('delivered')} time(s) over {work.get('conversation_calls')} requests, run ids "
+                         f"{work.get('runs')} (accepted {work.get('run')}), receiver tasks {len(before)} -> "
+                         f"{len(after)}, Resume answers {[res.get('status') for res in work.get('resumed') or []]}, "
+                         f"other holds {saved.get('foreign_holds')}")
     if ev.get("intervals_s"):
         lines.append(f"- s8 seconds between stops: {ev['intervals_s']}")
     return lines

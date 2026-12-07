@@ -10,9 +10,9 @@ Three uses, one module:
   -> 127.0.0.1:2222 (QEMU user-net hostfwd) with an exact known_hosts entry (``StrictHostKeyChecking=yes`` as in
   the product), and the boot seed served over HTTP as the NoCloud datasource.
 
-A boot seed only installs keys, refreshes the harness files and starts ``qual-side.service``; nothing is
-installed under TCG. Keys are synthetic ed25519 keys made for one run; no secret of the repository or the runner
-is written anywhere.
+A boot seed only installs keys, refreshes the harness files, lets the run's user restart ``qual-side.service`` (one
+sudoers rule, s8's R6) and starts that unit; nothing is installed under TCG. Keys are synthetic ed25519 keys made
+for one run; no secret of the repository or the runner is written anywhere.
 """
 from __future__ import annotations
 
@@ -86,12 +86,20 @@ def boot_seed(seed: pathlib.Path, instance: str, user_pub: str, host_priv: str, 
     quiet_apt = [["sh", "-c", "systemctl mask --now apt-daily.timer apt-daily-upgrade.timer apt-daily.service "
                               "apt-daily-upgrade.service unattended-upgrades.service > /dev/console 2>&1; "
                               "echo QUAL-APT-AUTOMATION-MASKED rc=$? > /dev/console; true"]]
+    # Round 14 (R6): s8 restarts the whole Linux side once, its unit, while its server boots (what run 8's systemd did
+    # to it). The run's user may run exactly that one command as root, nothing else; the rule is checked by visudo
+    # before it is put in place, and the console says whether it was.
+    unit_restart = [["sh", "-c", "printf 'ouro ALL=(root) NOPASSWD: /usr/bin/systemctl restart qual-side.service\\n' "
+                                 "> /etc/sudoers.d/90-qual-side.new && chmod 0440 /etc/sudoers.d/90-qual-side.new "
+                                 "&& visudo -cf /etc/sudoers.d/90-qual-side.new "
+                                 "&& mv /etc/sudoers.d/90-qual-side.new /etc/sudoers.d/90-qual-side; "
+                                 "echo QUAL-SUDO-UNIT-RESTART rc=$? > /dev/console; true"]]
     write_seed(seed, instance, {
         "users": [{"name": "ouro", "shell": "/bin/bash", "lock_passwd": True, "ssh_authorized_keys": [user_pub]}],
         "ssh_pwauth": False,
         "ssh_deletekeys": True,
         "ssh_keys": {"ed25519_private": host_priv, "ed25519_public": host_pub},
-        "runcmd": [*fetch, *quiet_apt, ["sh", "-c", "echo QUAL-BOOT-SEED-APPLIED > /dev/console"],
+        "runcmd": [*fetch, *quiet_apt, *unit_restart, ["sh", "-c", "echo QUAL-BOOT-SEED-APPLIED > /dev/console"],
                    ["systemctl", "start", "--no-block", "qual-side.service"]],
     })
 

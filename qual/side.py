@@ -21,7 +21,10 @@ Endpoints (JSON in, JSON out):
   POST /submit {description,timeout}  start a root task, returns task_id once RUNNING
   POST /wait {task_id,timeout} wait for the terminal row and the durable result; a row not ended in the window
                                comes back with its current state (``row.current``)
-  GET  /calls?since=N          model-call transcript texts after index N
+  GET  /calls?since=N          model-call transcript texts after index N; with ``mark`` (and ``tag``) per call the
+                               deliveries carrying it, their ids, the letters sent, the run ids shown, the task opening
+                               (and whether the task text names ``tag``); ``brief=1`` leaves the texts out
+  GET  /events?type=K          rows of the server's own ``logs/events.jsonl`` of type K (ids and time only)
   POST /write {relpath,text}   write a synthetic file under the side's data dir
   POST /stop, POST /start      stop / start the server process tree (same data dir); /stop also stops a server that
                                an asynchronous start is still booting, and answers with guest-clock times
@@ -368,13 +371,15 @@ class Side:
             stored = {"error": f"{type(exc).__name__}: {exc}"}
         return {"row": row, "stored": stored}
 
-    def calls(self, since: int, mark: str = "", brief: bool = False) -> dict:
+    def calls(self, since: int, mark: str = "", brief: bool = False, tag: str = "") -> dict:
         """Texts of the stub calls after ``since``, per call the tool calls already in that conversation, and its last
         messages whole (``recent``: run 5's saved texts kept only head and tail, not the wake notice between them).
-        With ``mark`` (s8): per call, how many results delivered to that conversation carry ``mark``, the letters
-        it sent (``delegate_to_ouroboros`` text heads), which name the sender's own conversation even when other
-        conversations quote its tag in a host notice, and the distinct run ids it was shown. ``brief`` leaves out the
-        texts."""
+        With ``mark`` (s8): per call, how many results delivered to that conversation carry ``mark`` and one id per
+        such delivery (``delivery_ids``), the letters it sent (``delegate_to_ouroboros`` text heads), which name the
+        sender's own conversation even when other conversations quote its tag in a host notice, the distinct run ids
+        it was shown, and the opening of its task text (``opening``: it names the conversation even in a request whose
+        own letter a compaction dropped). With ``tag``: per call, whether its task text names ``tag``. ``brief``
+        leaves out the texts."""
         snapshot = list(self.stub.calls)
         bodies = [body for _kind, body in snapshot[since:]]
         out = {"count": len(snapshot), "kinds": [kind for kind, _body in snapshot[since:]],
@@ -384,9 +389,22 @@ class Side:
                        recent=[self.scripts.recent_messages(b) for b in bodies])
         if mark:
             out.update(marked=[self.scripts.delivered_marked(b, mark) for b in bodies],
+                       marked_ids=[self.scripts.delivery_ids(b, mark) for b in bodies],
                        letters=[self.scripts.letters(b) for b in bodies],
-                       runs=[self.scripts.run_ids(b) for b in bodies])
+                       runs=[self.scripts.run_ids(b) for b in bodies],
+                       openings=[self.scripts.opening(b) for b in bodies])
+        if tag:
+            out["tagged"] = [tag in self.scripts.task_text(b) for b in bodies]
         return out
+
+    EVENT_KEYS = ("ts", "type", "task_id", "letter_id", "place_id", "link_id")
+
+    def events(self, kind: str) -> dict:
+        """The server's own ``logs/events.jsonl`` rows of type ``kind`` (R12: s6 and s8 judge acceptance by the
+        receiver's ``peer_letter_accepted`` rows), each cut to its ids and time; read from the file, so a stopped
+        server's rows are read too."""
+        rows = self.h.ArtifactOracle(self.root / "data").events(kind)
+        return {"type": kind, "rows": [{key: row.get(key) for key in self.EVENT_KEYS if key in row} for row in rows]}
 
     def write(self, relpath: str, text: str) -> dict:
         target = (self.server.data_root / relpath).resolve()
@@ -685,7 +703,9 @@ def serve(side: Side, host: str, port: int, stack_every: float) -> None:
                     return self._reply(200, side.info())
                 if url.path == "/calls":
                     return self._reply(200, side.calls(int(query.get("since", ["0"])[0]), query.get("mark", [""])[0],
-                                                       query.get("brief", ["0"])[0] == "1"))
+                                                       query.get("brief", ["0"])[0] == "1", query.get("tag", [""])[0]))
+                if url.path == "/events":
+                    return self._reply(200, side.events(query.get("type", [""])[0]))
                 if url.path == "/stdio":
                     return self._reply(200, side.stdio_read(int(query.get("since", ["0"])[0]),
                                                             int(query.get("cap", ["400000"])[0])))

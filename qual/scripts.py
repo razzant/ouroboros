@@ -38,6 +38,14 @@ received text exactly with what the receiver produced.
 Round 13 (s8): ``transient_refusal``, ``letters``, ``delivered_marked`` and ``run_ids`` serve ``side.py``'s gate and
 ``/calls``.
 
+Round 14 (R12): the sender keeps the run id its delegation was accepted under (the receipt's, the first run id this
+conversation is shown) and never takes a later one for it. Its final names that run (``run=``), the run id at the top
+of the delivered result it read (``result_run=``) and the one inside the payload whose text it reports
+(``payload_run=``), so the judge binds the received text to the accepted delegation: a result of another run, read
+whole and consistent with its own artifact, no longer passes. ``delivery_ids`` and ``opening`` let ``/calls`` count
+deliveries over every request of a conversation, not only its last one. ``assign(retry_transient=n)`` serves the fresh
+exchange that proves a channel's return: a "channel down now" refusal (nothing sent) is retried up to n times.
+
 Synthetic data only: every marker below is invented for the qualification.
 """
 from __future__ import annotations
@@ -187,6 +195,41 @@ def delivered_marked(body: dict, mark: str) -> int:
     return sum(1 for text in delivered_texts(body) if mark in text and not _VIEW_RE.search(text))
 
 
+def delivery_ids(body: dict, mark: str) -> list:
+    """s8: one id per result delivered to this request that carries ``mark`` (the same results ``delivered_marked``
+    counts): a tool result by its ``tool_call_id`` (the stub numbers its calls per side, so the same result shown
+    again in a later request keeps its id, and a second delivery has another), a slept wait's output by the SHA-256 of
+    its text, numbered by occurrence within this request. The coordinator unites them over every request of one
+    conversation, so a delivery that a later compaction dropped still counts."""
+    ids: list = []
+    seen: dict = {}
+
+    def add(key: str) -> None:
+        seen[key] = seen.get(key, 0) + 1
+        ids.append(key if seen[key] == 1 else f"{key}#{seen[key]}")
+
+    for message in body.get("messages") or []:
+        if not isinstance(message, dict):
+            continue
+        if message.get("role") == "tool":
+            text = _content(message)
+            if mark in text and not _VIEW_RE.search(text):
+                call_id = str(message.get("tool_call_id") or "")
+                add(f"tool:{call_id}" if call_id else
+                    f"tool-sha:{hashlib.sha256(text.encode('utf-8')).hexdigest()[:16]}")
+        elif message.get("role") == "user":
+            for output in _WAIT_OUTPUT_RE.findall(_content(message)):
+                if mark in output and not _VIEW_RE.search(output):
+                    add(f"wait-sha:{hashlib.sha256(output.encode('utf-8')).hexdigest()[:16]}")
+    return ids
+
+
+def opening(body: dict, chars: int = 400) -> str:
+    """s8: the head of this conversation's user messages (its task first): it names the sender's conversation by its
+    assignment tag even in a request whose own letter (``letters``) a compaction dropped."""
+    return task_text(body)[:chars]
+
+
 def run_ids(body: dict) -> list:
     """s8: the distinct delegated run ids this conversation was shown (tool results and slept-wait outputs), oldest
     first: one letter's work is one run, so a second id is a second run of the same work."""
@@ -328,43 +371,71 @@ def full_result(artifact: dict, views: dict) -> dict:
     return {"error": "too_many_pieces"}
 
 
+def result_run(text: str) -> str:
+    """The run id at the top of a delivered result (a terminal payload or its bounded preview: ``run_id`` is its second
+    key): the first JSON object in the text, whatever host text trails it, else the first ``"run_id":`` in it;
+    ``""`` when there is none."""
+    decoder, at = json.JSONDecoder(), text.find("{")
+    for _ in range(20):
+        if at < 0:
+            break
+        try:
+            value = decoder.raw_decode(text, at)[0]
+        except ValueError:
+            at = text.find("{", at + 1)
+            continue
+        if isinstance(value, dict) and isinstance(value.get("run_id"), str):
+            return value["run_id"]
+        break
+    rid = json_after(text, "run_id")
+    return rid if isinstance(rid, str) else ""
+
+
 def _found(text: str) -> dict:
-    """What one delivered text says about the result it carries: the product's counts, its ``output_delivery`` and,
-    when that says the inline payload is whole (or there is none), the receiver's text inline."""
+    """What one delivered text says about the result it carries: the product's counts, its ``output_delivery``, the
+    run id it names and, when the delivery says the inline payload is whole (or there is none), the receiver's text
+    inline."""
     delivery = json_after(text, "output_delivery")
     delivery = delivery if isinstance(delivery, dict) else None
     inline = None
     if delivery is None or delivery.get("complete") is True:
         inline = primary_text(json_after(text, "primary_output"))
-    return {"summary": _delivery(text), "delivery": delivery, "inline": inline}
+    return {"summary": _delivery(text), "delivery": delivery, "inline": inline, "run": result_run(text)}
 
 
 def assign(body_text: Callable[[dict], str], *, place_id: str, letter: str, answer: str, expect: str,
-           final: str, title: str = "qual assignment") -> Callable[[dict], dict]:
+           final: str, title: str = "qual assignment", retry_transient: int = 0) -> Callable[[dict], dict]:
     """Sender: delegate_to_ouroboros once, answer each question it is shown (``asked``) with ``answer``, finish when
     ``expect`` arrives in a tool result or a slept wait's output (``delivered_texts``). An empty ``answer`` holds: the
     question stays unanswered and the step keeps waiting (S5 keeps accepted work waiting that way). A refusal before a
-    run exists ends the turn with its code.
+    run exists ends the turn with its code, the newest one; with ``retry_transient`` (a fresh exchange after a
+    restart, round 14) a refusal that says the channel is down now and nothing was sent (``TRANSIENT_REFUSALS``) is
+    answered by delegating again, at most that many times, as a model would after the stub's patience.
 
     When the result arrives (run 11): a whole inline payload ends the turn with its text's facts (``via=inline``); a
     bounded preview is read whole first through its ``read_next`` (``via=read_next``, ``full_result``), and the final
     says whether the staged bytes match the artifact's own SHA-256 and the facts of the receiver's text they hold. A
-    preview without ``read_next`` ends with ``unrecoverable``. Views read and the result found are kept by run id and
-    artifact path, and the run id itself (one step serves one task's conversation), so a later request whose older
-    messages were compacted, the delegation's own result among them, still finishes the walk and never delegates
-    again."""
-    seen: dict = {}
+    preview without ``read_next`` ends with ``unrecoverable``. Views read, the result found and the accepted run id are
+    kept in the step (one step serves one task's conversation), so a later request whose older messages were
+    compacted, the delegation's own result among them, still finishes the walk and never delegates again.
+
+    The accepted run (round 14) is the first run id this conversation is shown, its receipt's; a later id never
+    replaces it, and it is the one waited on and answered. Of the delivered results carrying ``expect`` (never a
+    ``read_file`` view) the one naming the accepted run is taken, else the first. The final names the accepted run
+    (``run=``), the run id at the top of that result (``result_run=``) and the one inside the payload whose text it
+    reports (``payload_run=``: the inline payload's, or the staged payload's own ``run_id``); ``none`` when absent."""
     views: dict = {}
-    memo = {"run": ""}
+    memo: dict = {"run": "", "found": None}
 
     def full(run_id: str, found: dict, body: dict, results: list, calls: list) -> dict:
-        summary = f"{final}: {expect} run={run_id} {found['summary']}"
+        summary = f"{final}: {expect} run={run_id} result_run={found['run'] or 'none'} {found['summary']}"
         if found["inline"] is not None:
-            return {"final": f"{summary} via=inline {text_facts(found['inline'])}"}
+            return {"final": f"{summary} via=inline {text_facts(found['inline'])} payload_run={found['run'] or 'none'}"}
         delivery = found["delivery"] or {}
         read_next, artifact = delivery.get("read_next"), delivery.get("artifact")
         if not isinstance(read_next, dict) or not read_next.get("path") or not isinstance(artifact, dict):
-            return {"final": f"{summary} via=none {text_facts(None)} unrecoverable ({_head(delivery.get('note'), 160)})"}
+            return {"final": f"{summary} via=none {text_facts(None)} payload_run=none unrecoverable "
+                             f"({_head(delivery.get('note'), 160)})"}
         path = str(read_next["path"])
         name = re.split(r"[\\/]", path)[-1]
         for text in tool_texts(body):
@@ -374,17 +445,19 @@ def assign(body_text: Callable[[dict], str], *, place_id: str, letter: str, answ
         state = full_result(artifact, {(line, pos): view for (owner, line, pos), view in views.items() if owner == path})
         reads = sum(1 for tool, _ in calls if tool == "read_file")
         if "error" in state:
-            return {"final": f"{summary} via=read_next {text_facts(None)} {state['error']} read_calls={reads}"}
+            return {"final": f"{summary} via=read_next {text_facts(None)} payload_run=none {state['error']} "
+                             f"read_calls={reads}"}
         if "next" in state:
             want = state["next"]
             last = calls[-1] if calls else ("", {})
             if last[0] == "read_file" and last[1].get("path") == path and \
                     last[1].get("start_line") == want["start_line"] and last[1].get("start_char") == want["start_char"]:
-                return {"final": f"{summary} via=read_next {text_facts(None)} read_stuck line={want['start_line']} "
-                                 f"char={want['start_char']} ({_head(results[-1] if results else '', 200)}) "
-                                 f"read_calls={reads}"}
+                return {"final": f"{summary} via=read_next {text_facts(None)} payload_run=none read_stuck "
+                                 f"line={want['start_line']} char={want['start_char']} "
+                                 f"({_head(results[-1] if results else '', 200)}) read_calls={reads}"}
             if reads >= _FULL_READS:
-                return {"final": f"{summary} via=read_next {text_facts(None)} read_cap read_calls={reads}"}
+                return {"final": f"{summary} via=read_next {text_facts(None)} payload_run=none read_cap "
+                                 f"read_calls={reads}"}
             return {"tool": "read_file", "arguments": {
                 "root": str(read_next.get("root") or "artifact_store"), "path": path,
                 "start_line": want["start_line"], "max_lines": int(read_next.get("max_lines") or 2000),
@@ -394,31 +467,38 @@ def assign(body_text: Callable[[dict], str], *, place_id: str, letter: str, answ
         except ValueError:
             payload = None
         text = primary_text(payload.get("primary_output")) if isinstance(payload, dict) else None
+        inner = payload.get("run_id") if isinstance(payload, dict) else None
         return {"final": f"{summary} via=read_next artifact_sha_ok={state['artifact_sha_ok']} "
-                         f"artifact_chars={artifact.get('chars')} {text_facts(text)} read_calls={reads}"}
+                         f"artifact_chars={artifact.get('chars')} {text_facts(text)} "
+                         f"payload_run={inner if isinstance(inner, str) and inner else 'none'} read_calls={reads}"}
 
     def step(body: dict) -> dict:
         results, calls = tool_texts(body), own_calls(body)
-        joined = "\n".join(results)
         if len(calls) >= _STEP_CAP:
             return {"final": f"{final}: step cap after {len(calls)} calls ({_head(results[-1] if results else '')})"}
-        runs = _RUN_RE.findall(joined) or ([memo["run"]] if memo["run"] else [])
-        if not runs:
-            for text in results:
-                if code := refusal(text):
-                    return {"final": f"{final}: refused {code}"}
-            if any(name == "delegate_to_ouroboros" for name, _ in calls):
-                return {"final": f"{final}: no run id ({_head(results[-1] if results else '')})"}
-            return {"tool": "delegate_to_ouroboros", "arguments": {
+        if not memo["run"]:
+            shown = _RUN_RE.findall("\n".join(results))
+            memo["run"] = shown[0] if shown else ""
+        run_id = memo["run"]
+        if not run_id:
+            delegate = {"tool": "delegate_to_ouroboros", "arguments": {
                 "place_id": place_id, "title": title, "text": letter, "cost_ceiling_usd": 1.0}}
-        run_id = memo["run"] = runs[-1]
-        if run_id not in seen:
-            for text in delivered_texts(body):
-                if expect in text:
-                    seen[run_id] = _found(text)
-                    break
-        if run_id in seen:
-            return full(run_id, seen[run_id], body, results, calls)
+            codes = [code for text in results if (code := refusal(text))]
+            sent = sum(1 for name, _ in calls if name == "delegate_to_ouroboros")
+            if codes:
+                if codes[-1] in TRANSIENT_REFUSALS and sent <= int(retry_transient or 0):
+                    return delegate
+                return {"final": f"{final}: refused {codes[-1]}"}
+            if sent:
+                return {"final": f"{final}: no run id ({_head(results[-1] if results else '')})"}
+            return delegate
+        if memo["found"] is None:
+            candidates = [text for text in delivered_texts(body) if expect in text and not _VIEW_RE.search(text)]
+            if candidates:
+                own = [text for text in candidates if result_run(text) == run_id]
+                memo["found"] = _found((own or candidates)[0])
+        if memo["found"] is not None:
+            return full(run_id, memo["found"], body, results, calls)
         answered = {str(args.get("interaction_id") or "") for name, args in calls if name == "delegate_answer"}
         open_iids = [iid for iid in asked(body) if iid not in answered]
         if open_iids and answer:
