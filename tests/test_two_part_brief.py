@@ -12,14 +12,18 @@ from __future__ import annotations
 
 import functools
 import hashlib
+import json
 import pathlib
 import subprocess
 from types import SimpleNamespace
 
 import pytest
 
+from ouroboros import work_domain
 from ouroboros.review_ledger import PART_CHANGE, PART_COUPLING, seat_parts
+from ouroboros.tools import review_file_pack as file_pack
 from ouroboros.tools.review_admission import build_two_part_brief
+from ouroboros.tools.review_prompt_text import format_prompt_code_block
 from ouroboros.tools.review_brief_coupling import COUPLING_CHECKLIST_SECTION, answer_format_section
 from ouroboros.tools.review_multi_model import TRIAD_USER_TURN
 from ouroboros.tools.review_subject import ReviewSubjectSpec, freeze_subject
@@ -1198,3 +1202,585 @@ def test_both_packet_callers_restore_the_words_section_on_fallback(tmp_path, mon
     words = text.split(HEADING, 1)[1].split("\n## Staged diff", 1)[0]
     assert words.count(f'"{old}" → "{new}"') == 1
     assert "OMISSION NOTE" not in words
+
+
+# razzant/ouroboros#4330: a packet reviewer's full files are the reviewed Git tree's, never a later edit of the folder.
+# After ``git add`` (B) the working file may already hold another revision (C). The diff shows B, so the touched-file
+# pack beside it, and each decision taken from that text, must hold B in every door that assembles a packet: the
+# public builder, the gate over a frozen subject and the gate over the live staged index. A name keeps its line feed,
+# an index restaged under the gate's live reads is refused rather than mixed, what Git cannot give is named as a gap,
+# and the number of files never multiplies Git processes.
+DOORS = ["brief", "gate_frozen", "gate_live_index"]
+INSTALLED = (pathlib.Path(__file__).resolve().parents[1] / MODULE_SIZE).read_text(encoding="utf-8")
+NAMES = ["mod[1].py", "mod1.py"]  # close literal names: as a pathspec the first also matches the second
+
+
+def _repo(tmp_path, files: dict) -> pathlib.Path:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    for args in (("init", "-q"), ("config", "user.email", "t@example.com"), ("config", "user.name", "t"),
+                 ("config", "core.autocrlf", "false"), ("config", "gc.auto", "0")):
+        _git(repo, *args)
+    _write(repo, files)
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "base")
+    return repo
+
+
+def _write(repo, files: dict) -> None:
+    for name, text in files.items():
+        (repo / name).parent.mkdir(parents=True, exist_ok=True)
+        (repo / name).write_bytes(text.encode("utf-8"))
+
+
+def _entry(name: str, text: str) -> str:
+    return f"### {name}\n{format_prompt_code_block(text, pathlib.PurePosixPath(name).suffix.lstrip('.'))}\n"
+
+
+def _files_section(packet: str) -> str:
+    return packet.split("## Current touched files", 1)[1].split("## Staged diff", 1)[0]
+
+
+def _door(door: str, repo, drive, monkeypatch, *, limit: int = 10**9, renders=None):
+    """``door``'s answer through its real assembler and fit ladder: the packet seat's text, or the gate's
+    ``(prepared, early, exited)`` with the context whose warnings it wrote. ``renders`` receives the diff of every
+    rendering the ladder assembles."""
+    from ouroboros.tools import review as review_tool
+    from ouroboros.tools import review_admission
+    from tests.review_pool_rosters import set_review_pool
+
+    ctx, frozen = _frozen_index(repo, drive)
+    _ladder(monkeypatch).update(window=10**7, limit=limit, staged=frozen.diff_text)
+    if renders is not None:
+        def recorded(assemble=review_admission.assemble_packet_prompt, **parts):
+            renders.append(parts["diff_text"])
+            return assemble(**parts)
+        monkeypatch.setattr(review_admission, "assemble_packet_prompt", recorded)
+    if door == "brief":
+        return build_two_part_brief(frozen, PACKET, drive_root=drive, goal="Review")["system"]
+    monkeypatch.setattr(review_tool, "_preflight_check", lambda *a: None)
+    set_review_pool(monkeypatch, [PACKET["model"]])
+    return ctx, review_tool._prepare_unified_review(ctx, "Review", subject=frozen if door == "gate_frozen" else None)
+
+
+def _packet(door: str, repo, drive, monkeypatch) -> str:
+    """What the packet seat is sent through ``door``."""
+    answer = _door(door, repo, drive, monkeypatch)
+    if door == "brief":
+        return answer
+    _ctx, (prepared, early, exited) = answer
+    assert prepared and not exited, early
+    return prepared["prompt"]
+
+
+@pytest.mark.parametrize("door", DOORS)
+def test_every_packet_door_sends_the_reviewed_files_whole(tmp_path, monkeypatch, door):
+    """Staged B beside a different C on disk: two close names, a whole handbook chapter, a file staged and then lost
+    from the folder, and one the change deletes while the folder still has it."""
+    names = [*NAMES, MODULE_SIZE, "lost.py"]
+    reviewed = {name: "".join(f"{name} reviewed {i}\n" for i in range(60)) for name in names}
+    reviewed[MODULE_SIZE] = INSTALLED + "A closing line only the reviewed chapter holds.\n"
+    repo = _repo(tmp_path, {**{name: text.replace(" 30\n", " thirty\n") for name, text in reviewed.items()},
+                            MODULE_SIZE: INSTALLED, "gone.py": "GONE_BASE = 1\n"})
+    _write(repo, reviewed)
+    _git(repo, "rm", "-q", "--cached", "gone.py")
+    _git(repo, "--literal-pathspecs", "add", "--", *names)
+    _write(repo, {**{name: f"UNSTAGED_C of {name}\n" for name in names}, "gone.py": "UNSTAGED_C of gone.py\n"})
+    (repo / "lost.py").unlink()
+
+    packet = _packet(door, repo, tmp_path / "drive", monkeypatch)
+    section = _files_section(packet)
+
+    assert "UNSTAGED_C" not in packet
+    for name, text in reviewed.items():
+        assert section.count(_entry(name, text)) == 1, name
+    assert "### gone.py\n\n*(no file of this name after the change)*\n" in section
+    assert "OMISSION NOTE" not in section and "-GONE_BASE = 1" in packet
+
+
+@pytest.mark.parametrize("door", DOORS)
+def test_a_line_feed_in_a_name_never_brings_in_the_neighbour_its_tail_names(tmp_path, monkeypatch, door):
+    """``lf\\nmod1.py`` is staged new beside an untouched ``mod1.py``. Split at its line feed, the name would send the
+    neighbour's text as part of the change and call the staged file absent; it stays one name with its own text."""
+    repo = _repo(tmp_path, {"mod1.py": "NEIGHBOUR_TEXT = 1\n"})
+    _write(repo, {"lf\nmod1.py": "LF_STAGED = 2\n"})
+    _git(repo, "add", "-A")
+    section = _files_section(_packet(door, repo, tmp_path / "drive", monkeypatch))
+    assert "NEIGHBOUR_TEXT" not in section and "### lf\n\n" not in section
+    assert section.count(_entry("lf\nmod1.py", "LF_STAGED = 2\n")) == 1
+
+
+@pytest.mark.parametrize("door", ["gate_frozen", "gate_live_index"])
+def test_an_index_restaged_under_the_gates_reads_is_refused_never_mixed(tmp_path, monkeypatch, door):
+    """B is frozen; C is staged before the gate's own reads (the frozen door: ``review_change``'s synchronous gate
+    subject) or between its diff and its file list (the live door: the commit gate of a synchronous author). One
+    candidate's diff beside another's files is never assembled: the wave stops and names both trees."""
+    from ouroboros.tools import review as review_tool
+
+    repo = _repo(tmp_path, {"a.py": "BASE = 0\n"})
+    _write(repo, {"a.py": "STAGED_B = 1\n"})
+    _git(repo, "add", "-A")
+    reviewed = _git(repo, "write-tree").stdout.strip()
+
+    def restage(*_a):
+        _write(repo, {"a.py": "RESTAGED_C = 2\n"})
+        _git(repo, "add", "-A")
+    if door == "gate_frozen":
+        monkeypatch.setattr(review_tool, "_capture_triad_staged_diff", lambda *a, _capture=review_tool.
+                            _capture_triad_staged_diff, **k: (restage(), _capture(*a, **k))[1])
+    else:
+        monkeypatch.setattr(review_tool, "_subject_changed_paths", lambda *a, _paths=review_tool.
+                            _subject_changed_paths: (restage(), _paths(*a))[1])
+    ctx, (prepared, early, exited) = _door(door, repo, tmp_path / "drive", monkeypatch)
+    mixed = prepared and ("RESTAGED_C" in prepared["prompt"], "STAGED_B" in prepared["prompt"])
+    assert (prepared, early, exited) == (None, None, True), f"assembled (C in packet, B in packet) = {mixed}"
+    now = _git(repo, "write-tree").stdout.strip()
+    [told] = [line for line in ctx._review_advisory if "staged index changed" in str(line)]
+    assert reviewed in told and now in told and ctx._last_review_block_reason == "infra_failure"
+
+
+@pytest.mark.parametrize("restaged", [False, True])
+@pytest.mark.parametrize("door", DOORS)
+def test_the_zero_context_rung_of_a_staged_index_is_the_reviewed_trees(tmp_path, monkeypatch, door, restaged):
+    """The -U0 rung of a staged index is read when the fit ladder reaches it, after the files and the full diff. With
+    C staged in between it is refused, and the ladder keeps B's full diff; it is never C's diff beside B's files."""
+    from ouroboros.tools import review as review_tool
+
+    lines = [f"LINE_{i} = {i}\n" for i in range(1, 6)]
+    repo = _repo(tmp_path, {"a.py": "".join(lines)})
+    _write(repo, {"a.py": "".join([*lines[:2], "STAGED_B = 3\n", *lines[3:]])})
+    _git(repo, "add", "-A")
+    diffs, governance = [], review_tool._triad_governance_context
+
+    def restage_then_select(*a, **k):
+        if restaged:
+            _write(repo, {"a.py": "".join([*lines[:2], "RESTAGED_C = 3\n", *lines[3:]])})
+            _git(repo, "add", "-A")
+        return governance(*a, **k)
+    monkeypatch.setattr(review_tool, "_triad_governance_context", restage_then_select)
+    try:  # nothing fits a limit of one token: every rung is tried, then the packet is refused
+        _door(door, repo, tmp_path / "drive", monkeypatch, limit=1, renders=diffs)
+    except ValueError:
+        pass
+    zero = [diff for diff in diffs if "@@ -3 +3 @@" in diff]
+    assert diffs and not any("RESTAGED_C" in diff for diff in diffs)
+    assert bool(zero) is not restaged and all("+STAGED_B = 3" in diff for diff in zero)
+
+
+@pytest.mark.parametrize("door", DOORS)
+def test_a_chapter_is_called_a_duplicate_of_the_rule_by_its_reviewed_text(tmp_path, monkeypatch, door):
+    """The folder holds the installed chapter word for word while the reviewed one was cut short: the reviewer gets
+    the cut chapter, not a note that its text equals the installed rule."""
+    cut = INSTALLED[:INSTALLED.index("### Pragmatic SOLID")]
+    repo = _repo(tmp_path, {MODULE_SIZE: INSTALLED})
+    _write(repo, {MODULE_SIZE: cut})
+    _git(repo, "add", "-A")
+    _write(repo, {MODULE_SIZE: INSTALLED})
+    section = _files_section(_packet(door, repo, tmp_path / "drive", monkeypatch))
+    assert _entry(MODULE_SIZE, cut) in section and "PACK EXCLUSION NOTE" not in section
+
+
+def test_the_duplicate_rule_reads_the_files_the_pack_reads(tmp_path):
+    repo = _repo(tmp_path, {MODULE_SIZE: "base\n"})
+    _write(repo, {MODULE_SIZE: "staged\n"})
+    _git(repo, "add", "-A")
+    _write(repo, {MODULE_SIZE: "folder\n"})
+    files = file_pack.read_reviewed_files(repo, "", [MODULE_SIZE])
+    assert file_pack.triad_pack_exclusions(
+        repo, [MODULE_SIZE], prefix_texts={MODULE_SIZE: "folder\n"}, files=files) == (set(), "")
+    excluded, note = file_pack.triad_pack_exclusions(
+        repo, [MODULE_SIZE], prefix_texts={MODULE_SIZE: "staged\n"}, files=files)
+    assert excluded == {MODULE_SIZE} and "whose reviewed text is byte-identical" in note
+
+
+@pytest.mark.parametrize("damage", ["missing", "corrupt"])
+def test_an_unavailable_object_is_a_named_gap_and_its_neighbours_stay_whole(tmp_path, monkeypatch, damage):
+    """The object of the middle file is gone or damaged after the subject froze: its place says so, the folder's text
+    never fills it, and the files before and after it keep their reviewed bodies."""
+    names = ["a.py", "b.py", "c.py"]
+    repo = _repo(tmp_path, {name: "base\n" for name in names})
+    _write(repo, {name: f"reviewed {name}\n" * 200 for name in names})
+    _git(repo, "add", "-A")
+    _ctx, frozen = _frozen_index(repo, tmp_path / "drive")
+    oid = _git(repo, "rev-parse", ":b.py").stdout.strip()
+    stored = repo / ".git" / "objects" / oid[:2] / oid[2:]
+    stored.chmod(0o644)
+    if damage == "missing":
+        stored.unlink()
+    else:
+        raw = stored.read_bytes()
+        stored.write_bytes(raw[:-8] + bytes(8))
+    _write(repo, {name: "UNSTAGED_C\n" for name in names})
+    _ladder(monkeypatch).update(window=10**7, limit=10**9, staged=frozen.diff_text)
+    section = _files_section(build_two_part_brief(frozen, PACKET, drive_root=tmp_path / "drive", goal="Review")["system"])
+    assert "### b.py\n\n*(omitted — its reviewed Git object is missing or damaged)*\n" in section
+    assert "OMISSION NOTE: 1 file(s) omitted from direct context: b.py" in section and "UNSTAGED_C" not in section
+    assert all(_entry(name, f"reviewed {name}\n" * 200) in section for name in ("a.py", "c.py"))
+
+
+def test_an_unreadable_tree_is_a_gap_for_every_file(tmp_path):
+    repo = _repo(tmp_path, {"a.py": "base\n"})
+    files = file_pack.read_reviewed_files(repo, "0" * 40, ["a.py", "new.py"])
+    pack, omitted = file_pack.build_touched_file_pack(repo, ["a.py", "new.py"], files=files)
+    assert omitted == ["a.py", "new.py"] and "base" not in pack
+    assert pack.count("*(omitted — the reviewed Git tree could not be read (CalledProcessError))*") == 2
+
+
+def test_names_and_kinds_the_tree_holds_keep_their_own_answer(tmp_path):
+    """Binary, oversized, credential-shaped, empty, linked, unmerged and alike-decoding entries, set straight into the
+    index: a name is compared as the diff's own listing decodes it."""
+    repo = _repo(tmp_path, {"base.txt": "base\n"})
+
+    def blob(data: bytes) -> str:
+        return subprocess.run(["git", "-C", str(repo), "hash-object", "-w", "--stdin"], input=data,
+                              capture_output=True, check=True).stdout.decode().strip()
+
+    rows = [(b"100644", b"hi\r\nyou\r\n", 0, b"crlf.txt"), (b"100755", b"", 0, b"empty.sh"), (b"100644", b"\0\1", 0, b"raw"),
+            (b"100644", b"x" * (file_pack._FILE_SIZE_LIMIT + 1), 0, b"big.txt"), (b"100644", b"SECRET", 0, b".env"),
+            (b"120000", b"base.txt", 0, b"link"), (b"100644", b"ours", 2, b"unmerged"), (b"100644", b"theirs", 3, b"unmerged"),
+            (b"100644", b"one", 0, b"\xff.txt"), (b"100644", b"two", 0, b"\xfe.txt"), (b"100644", b"spaced", 0, b"base.txt ")]
+    subprocess.run(["git", "-C", str(repo), "update-index", "-z", "--index-info"], check=True, input=b"".join(
+        b"%s %s %d\t%s\0" % (mode, blob(data).encode(), stage, name) for mode, data, stage, name in rows))
+    paths = ["crlf.txt", "empty.sh", "raw", "big.txt", ".env", "link", "unmerged", "�.txt", "base.txt ", "base.txt"]
+    pack, omitted = file_pack.build_touched_file_pack(repo, paths, files=file_pack.read_reviewed_files(repo, "", paths))
+    assert omitted == ["raw", "big.txt", ".env", "link", "unmerged", "�.txt"]
+    for name, text in (("crlf.txt", "hi\nyou\n"), ("empty.sh", ""), ("base.txt ", "spaced"), ("base.txt", "base\n")):
+        assert _entry(name, text) in pack, name
+    pack.encode("utf-8")  # what a seat is sent and the record stores: no surrogate from an undecodable name
+    assert "SECRET" not in pack and "byte limit" in pack and pack.count("no single version under this name") == 1
+    assert pack.count(file_pack.UNADDRESSABLE_NAME) == 1
+
+
+@pytest.mark.parametrize("door", DOORS)
+def test_an_assignment_with_undecodable_names_stays_serializable(tmp_path, monkeypatch, door):
+    """Two names that decode alike, set straight into the index: the whole assignment is plain UTF-8 and JSON, their
+    shared name is one gap for both, and the neighbour keeps its text."""
+    repo = _repo(tmp_path, {"a.py": "base\n"})
+    _write(repo, {"a.py": "reviewed\n"})
+    _git(repo, "add", "-A")
+    oid = _git(repo, "rev-parse", ":a.py").stdout.strip().encode()
+    subprocess.run(["git", "-C", str(repo), "update-index", "-z", "--index-info"], check=True, input=b"".join(
+        b"100644 %s 0\t%s\0" % (oid, name) for name in (b"\xff.txt", b"\xfe.txt")))
+    packet = _packet(door, repo, tmp_path / "drive", monkeypatch)
+    assert json.loads(json.dumps({"system": packet}, ensure_ascii=False).encode("utf-8"))["system"] == packet
+    section = _files_section(packet)
+    assert _entry("a.py", "reviewed\n") in section and f"### �.txt\n\n*(omitted — {file_pack.UNADDRESSABLE_NAME})*" in section
+
+
+def test_an_oversized_binary_without_an_extension_keeps_its_metadata_in_a_managed_packet(tmp_path):
+    repo = _repo(tmp_path, {"base.txt": "base\n"})
+    (repo / "image").write_bytes(b"\0" * (file_pack._FILE_SIZE_LIMIT + 1))
+    _git(repo, "add", "-A")
+    (repo / "image").write_text("UNSTAGED_C\n", encoding="utf-8")
+    pack, omitted = file_pack.build_touched_file_pack(
+        repo, ["image"], represent_binary=True, files=file_pack.read_reviewed_files(repo, "", ["image"]))
+    assert omitted == [] and f"staged object size: `{file_pack._FILE_SIZE_LIMIT + 1}` bytes" in pack
+
+
+def test_release_carriers_are_cut_by_the_reviewed_files(tmp_path):
+    carrier = '[project]\nname = "ouroboros"\nversion = "%s"\n'
+    repo = _repo(tmp_path, {"VERSION": "1.0.0\n", "pyproject.toml": carrier % "1.0.0"})
+    _write(repo, {"VERSION": "1.0.1\n", "pyproject.toml": carrier % "1.0.1"})
+    _git(repo, "add", "-A")
+    _write(repo, {"pyproject.toml": carrier % "1.0.1" + 'dependencies = ["later"]\n'})
+    paths = ["VERSION", "pyproject.toml"]
+    files = file_pack.read_reviewed_files(repo, "", paths)
+    assert file_pack.triad_pack_exclusions(repo, paths, prefix_texts={}, files=files)[0] == set(paths)
+    assert file_pack.triad_pack_exclusions(repo, paths, prefix_texts={}, files={})[0] == set()  # nothing read, nothing cut
+
+
+def test_eighty_five_files_cost_the_git_processes_of_two(tmp_path, monkeypatch):
+    """Counted at the process boundary while the real assembler builds the whole packet."""
+    counts, popen = {}, subprocess.Popen
+
+    class Counted(popen):
+        def __init__(self, args, *rest, **kw):
+            commands.append([str(part) for part in args] if isinstance(args, (list, tuple)) else [str(args)])
+            super().__init__(args, *rest, **kw)
+
+    for number in (2, 85):
+        (tmp_path / str(number)).mkdir()
+        names = [f"pkg/m{i}.py" for i in range(number)]
+        repo = _repo(tmp_path / str(number), {name: "X = 1\n" for name in names})
+        _write(repo, {name: f"X = 2  # {name}\n" for name in names})
+        _git(repo, "add", "-A")
+        _write(repo, {name: "UNSTAGED_C\n" for name in names})
+        _ctx, frozen = _frozen_index(repo, tmp_path / "drive")
+        _ladder(monkeypatch).update(window=10**7, limit=10**9, staged=frozen.diff_text)
+        commands = []
+        with monkeypatch.context() as patch:
+            patch.setattr(subprocess, "Popen", Counted)
+            packet = build_two_part_brief(frozen, PACKET, drive_root=tmp_path / "drive", goal="Review")["system"]
+        assert all(_entry(name, f"X = 2  # {name}\n") in packet for name in names)
+        # ``review_words`` reads each preimage the diff names for its own section; everything else is counted.
+        counts[number] = [args[:3] for args in commands if args[:3] != ["git", "cat-file", "blob"]]
+    assert counts[2] == counts[85]
+    assert [row for row in counts[85] if row[1] in ("ls-tree", "ls-files", "cat-file")] == [
+        ["git", "ls-tree", "-r"], ["git", "cat-file", "--batch-check"], ["git", "cat-file", "--batch"]]
+
+
+def test_the_reader_uses_the_folders_own_git_domain(tmp_path, monkeypatch):
+    """A refusal of the work domain is a gap; nothing falls back to Git of the service or to the folder."""
+    repo = _repo(tmp_path, {"a.py": "base\n"})
+
+    def refuse(*_a, **_k):
+        raise ValueError("the work domain refused")
+    monkeypatch.setattr(work_domain, "run", refuse)
+    assert {f.gap for f in file_pack.read_reviewed_files(repo, "", ["a.py"]).values()} == {
+        "the reviewed Git tree could not be read (ValueError)"}
+
+
+# Beside the pack, a retrieving seat is owed whole sources (``scope_required_sources``): a row names the reviewed tree's
+# text only while the folder the seat opens gives that text, so a later revision is neither folded nor credited inline.
+BIBLE_B = "# Bible\n\nSTAGED_B principle.\n"
+BIBLE_C = "# Bible\n\nUNSTAGED_C principle, written after git add.\n"
+
+
+def _required(door: str, repo, drive, monkeypatch) -> tuple:
+    """The retrieving seat's required-source rows as its policy is handed them, and the brief text listing them (the
+    complete brief the seat is pointed to where its landing pages it)."""
+    from ouroboros.tools import review_brief_coupling as coupling
+
+    briefs: dict = {}
+    store = coupling._store_review_source
+    monkeypatch.setattr(coupling, "_store_review_source", lambda repo_dir, brief, raw, source_id, **k: (
+        briefs.__setitem__(source_id, raw.decode("utf-8")), store(repo_dir, brief, raw, source_id, **k))[1])
+    if door == "brief":
+        _ctx, frozen = _frozen_index(repo, drive)
+        brief = build_two_part_brief(frozen, RETRIEVING, drive_root=drive, task_id="t-4330", goal="Review")
+        rows, text = brief["manifest"]["native_required_sources"], brief["system"]
+    else:
+        import ouroboros.reviewer_slot_config as slot_cfg
+        from ouroboros.review_execution import ReviewRouteKind
+        from ouroboros.tools import review as review_tool
+        from ouroboros.tools.registry import ToolContext
+
+        monkeypatch.setattr(slot_cfg, "commit_triad_delivery", lambda: {
+            "models": [RETRIEVING["model"]], "routes": [ReviewRouteKind.API_CHAT], "efforts": [""],
+            "session_targets": [RETRIEVING["model"]], "session_profiles": [""], "subagent_ids": [""],
+            "use_local": [None], "slot_ids": [RETRIEVING["slot_id"]], "retrieves": [True],
+            "parts": [(PART_CHANGE, PART_COUPLING)]})
+        monkeypatch.setattr(review_tool, "_preflight_check", lambda *a: None)
+        drive.mkdir(exist_ok=True)
+        ctx = ToolContext(repo_dir=repo, drive_root=drive)  # governs itself: the BIBLE it inlines is the folder's C
+        ctx.task_id, ctx._review_iteration_count = "t-4330", 0
+        ctx._review_history, ctx._review_advisory, ctx._coupling_review_history = [], [], {}
+        prepared, early, exited = review_tool._prepare_unified_review(ctx, "Review")
+        assert prepared and not exited, early
+        plan = prepared["row_plan"]
+        rows, text = plan["session_policies"][0]["native_required_sources"], plan["session_tasks"][0]
+    return rows, briefs.get(coupling.COMPLETE_BRIEF_SOURCE, text)
+
+
+@pytest.mark.parametrize("paged", [False, True], ids=["inline", "paged"])
+@pytest.mark.parametrize("door", ["brief", "gate_live_index"])
+def test_a_retrieving_seat_is_owed_the_reviewed_text_of_a_required_source(tmp_path, monkeypatch, door, paged):
+    """BIBLE.md is staged as B and rewritten in the folder as C before the wave. The path the seat would open gives C,
+    so its row names B's tree and says the source is unavailable, with no identity a read of C or the BIBLE the live
+    gate inlines could be credited to. Paged, the ladder moves the diff and then the whole brief to stored sources, and
+    the row stays so; no copy of B is stored for it. The same call with the folder back at B names B again."""
+    repo = _repo(tmp_path, {"BIBLE.md": "# Bible\n\nBASE principle.\n"})
+    _write(repo, {"BIBLE.md": BIBLE_B})
+    _git(repo, "add", "-A")
+    tree = _git(repo, "write-tree").stdout.strip()
+    _write(repo, {"BIBLE.md": BIBLE_C})
+    if paged:
+        from ouroboros import review_native_episode
+
+        monkeypatch.setattr(review_native_episode, "native_landing_at", lambda bound: 1)
+    rows, text = _required(door, repo, tmp_path / "drive", monkeypatch)
+
+    [bible] = [row for row in rows if row["path"] == "BIBLE.md"]
+    assert (bible["candidate_tree"], bible["coverage_basis"]) == (tree, "source_unavailable")
+    assert "holds other bytes at this path" in bible["reason"]
+    assert not {"source_revision", "complete_sha256", "complete_chars"} & set(bible)
+    assert [row["disposition"] for row in rows if row is not bible] == ["review_subject"] * (2 if paged else 0)
+    assert f"- BIBLE.md (modified, source_unavailable); {bible['reason']}\n" in f"{text}\n"
+
+    _write(repo, {"BIBLE.md": BIBLE_B})
+    rows, text = _required(door, repo, tmp_path / "drive", monkeypatch)
+    [bible] = [row for row in rows if row["path"] == "BIBLE.md"]
+    digest = hashlib.sha256(BIBLE_B.encode("utf-8")).hexdigest()
+    assert (bible["candidate_tree"], bible["source_revision"], bible["complete_sha256"], bible["complete_chars"]) == (
+        tree, digest, digest, len(BIBLE_B)) and "reason" not in bible
+    # Only the live gate inlines this repository's own BIBLE: now it is B, so B was delivered (a paged brief moves it out).
+    inlined = door == "gate_live_index" and not paged
+    assert bible["coverage_basis"] == ("delivered_inline" if inlined else "candidate_blob")
+
+
+@pytest.mark.parametrize("folder", ["absent", "directory", "outside_link", "link_loop", "not_utf8", "unreadable",
+                                    "crlf"])
+def test_a_required_source_is_available_only_while_its_folder_gives_the_reviewed_text(tmp_path, folder):
+    """What a reviewer opening the path would get is measured like its reader: confined to the root, a regular file,
+    text. Anything else than B's bytes is named and carries no identity, a link loop included. CRLF where Git holds LF
+    is other bytes, so another source for a read receipt, even though its universal-newline text is B's."""
+    import os
+
+    from ouroboros.tools.scope_required_sources import scope_required_sources
+
+    repo = _repo(tmp_path, {"prompts/SYSTEM.md": "BASE\n", "prompts/OTHER.md": "BASE\n"})
+    _write(repo, {"prompts/SYSTEM.md": "STAGED_B\n", "prompts/OTHER.md": "OTHER_B\n"})
+    _git(repo, "add", "-A")
+    tree, path = _git(repo, "write-tree").stdout.strip(), repo / "prompts" / "SYSTEM.md"
+    path.unlink()
+    if folder == "directory":
+        path.mkdir()
+    elif folder in ("outside_link", "link_loop"):
+        (tmp_path / "outside.md").write_bytes(b"STAGED_B\n")  # the same text, but not this repository's file
+        try:
+            path.symlink_to(tmp_path / "outside.md" if folder == "outside_link" else path)
+        except OSError:
+            pytest.skip("this host makes no symbolic link")
+    elif folder != "absent":
+        path.write_bytes({"not_utf8": b"STAGED_B \xff\n", "unreadable": b"STAGED_B\n", "crlf": b"STAGED_B\r\n"}[folder])
+        if folder == "unreadable":
+            path.chmod(0)
+            if os.access(path, os.R_OK):
+                pytest.skip("this host reads a file without read permission")
+    other, system = scope_required_sources(repo, [("M", "prompts/SYSTEM.md"), ("M", "prompts/OTHER.md")],
+                                           staged_tree_sha=tree)
+    assert other["coverage_basis"] == "candidate_blob" and other["candidate_tree"] == system["candidate_tree"] == tree
+    assert other["source_revision"] == hashlib.sha256(b"OTHER_B\n").hexdigest()  # equal bytes: the file's own revision
+    assert system["coverage_basis"] == "source_unavailable" and "complete_sha256" not in system
+    assert "source_revision" not in system
+    assert {"absent": "holds no file", "directory": "holds no file", "outside_link": "path escapes repository root",
+            "link_loop": "path resolution error", "not_utf8": "gives no readable text",
+            "unreadable": "unreadable file", "crlf": "holds other bytes"}[folder] in system["reason"]
+
+
+def test_a_required_name_with_a_trailing_space_is_owed_as_git_names_it_never_as_its_neighbour(tmp_path, monkeypatch):
+    """Git's ``prompts/answer.md `` is another file than the live ``prompts/answer.md`` beside it, but a reviewer's
+    ``read_file`` of that name opens the neighbour: dispatch trims the argument. The row keeps the literal name and says
+    its text is not delivered; neither file's identity stands for it, and the plain neighbour stays readable."""
+    from ouroboros.review_native_episode import inspection_registry
+
+    repo, drive = _repo(tmp_path, {"prompts/answer.md": "NEIGHBOUR text\n"}), tmp_path / "drive"
+    spaced = b"SPACED file, its own text\n"
+    (repo / "prompts" / "answer.md ").write_bytes(spaced)
+    if (repo / "prompts" / "answer.md").read_bytes() != b"NEIGHBOUR text\n":
+        pytest.skip("this filesystem keeps no name with a trailing space apart from its neighbour")
+    _git(repo, "add", "-A")
+    rows, _text = _required("brief", repo, drive, monkeypatch)
+    assert "prompts/answer.md" not in {row["path"] for row in rows}
+    [row] = [row for row in rows if row["path"] == "prompts/answer.md "]
+    assert row["coverage_basis"] == "source_unavailable" and "'prompts/answer.md'" in row["reason"]
+    assert not {"source_revision", "complete_sha256", "complete_chars"} & set(row)
+    registry, _ctx, _schemas = inspection_registry(str(repo), drive)  # the native seat's own door, dispatch included
+    opened = registry.execute("read_file", {"path": row["path"], "root": row["root"]})
+    assert "NEIGHBOUR text" in opened and "SPACED" not in opened
+    _write(repo, {"prompts/answer.md": "NEIGHBOUR edited\n"})
+    _git(repo, "add", "-A")
+    rows, _text = _required("brief", repo, drive, monkeypatch)
+    plain = {row["path"]: row for row in rows}["prompts/answer.md"]
+    assert (plain["coverage_basis"], plain["source_revision"]) == (
+        "candidate_blob", hashlib.sha256(b"NEIGHBOUR edited\n").hexdigest())
+
+
+def test_a_seat_in_the_isolated_checkout_reads_the_reviewed_text_its_row_names(tmp_path, monkeypatch):
+    """The folder holds C; the wave's isolated checkout holds B. The row of the seat reading there names B, the real
+    ``read_file`` of that path gives B's bytes, and the host folds that read as complete coverage of the row."""
+    from ouroboros.review_native_episode import NativeToolRoundReviewExecutor
+    from ouroboros.tools.core_file_tools import _read_file
+    from ouroboros.tools.registry import ToolContext
+    from ouroboros.tools.review_subject import isolated_checkout
+
+    repo, drive = _repo(tmp_path, {"prompts/SYSTEM.md": "BASE prompt\n"}), tmp_path / "drive"
+    _write(repo, {"prompts/SYSTEM.md": "STAGED_B prompt\n"})
+    _git(repo, "add", "-A")
+    _write(repo, {"prompts/SYSTEM.md": "UNSTAGED_C prompt\n"})
+    ctx, frozen = _frozen_index(repo, drive)
+    with isolated_checkout(ctx, frozen.spec) as isolated:
+        brief = build_two_part_brief(isolated, RETRIEVING, drive_root=drive, task_id="t-4330", goal="Review")
+        [row] = [row for row in brief["manifest"]["native_required_sources"] if row["path"] == "prompts/SYSTEM.md"]
+        opened = (pathlib.Path(isolated.checkout) / "prompts" / "SYSTEM.md").read_bytes()
+        assert opened == b"STAGED_B prompt\n"
+        assert (row["candidate_tree"], row["source_revision"], row["coverage_basis"]) == (
+            frozen.tree_sha, hashlib.sha256(opened).hexdigest(), "candidate_blob")
+        executor = object.__new__(NativeToolRoundReviewExecutor)
+        executor.assignment = SimpleNamespace(request=SimpleNamespace(policy={"native_required_sources": [row]}))
+        executor._inspection_ctx = ToolContext(repo_dir=pathlib.Path(isolated.checkout), drive_root=drive)
+        body = _read_file(executor._inspection_ctx, row["path"], root=row["root"])
+        receipt = executor._read_extent(body, len(body))
+        executor._tool_receipts = [{"tool": "read_file", "outcome": "executed", "delivered": True,
+                                    "opened_root": row["root"], "opened_path": row["path"], **receipt}]
+        assert "STAGED_B prompt" in body and receipt["source_revision"] == row["source_revision"]
+        assert executor._read_coverage()["status"] == "complete"
+
+
+def _deleted_beside_its_lookalike(tmp_path) -> pathlib.Path:
+    """The change deletes a prompt named with raw 0xff while another file, literally named U+FFFD, stays; a Cyrillic
+    name with spaces changes beside them. The raw name lives in Git alone: not every file system can hold it."""
+    repo = _repo(tmp_path, {"prompts/�.md": "SURVIVING_NEIGHBOUR\n", "prompts/Имя с пробелом.md": "BASE\n"})
+    oid = subprocess.run(["git", "-C", str(repo), "hash-object", "-w", "--stdin"], input=b"DELETED_TEXT\n",
+                         capture_output=True, check=True).stdout.strip()
+    subprocess.run(["git", "-C", str(repo), "update-index", "-z", "--index-info"], check=True,
+                   input=b"100644 %s 0\tprompts/\xff.md\0" % oid)
+    _git(repo, "commit", "-qm", "both names")
+    subprocess.run(["git", "-C", str(repo), "update-index", "-z", "--index-info"], check=True,
+                   input=b"0 " + b"0" * 40 + b"\tprompts/\xff.md\0")
+    _write(repo, {"prompts/Имя с пробелом.md": "ПРАВКА\n"})
+    _git(repo, "add", "--", "prompts/Имя с пробелом.md")
+    return repo
+
+
+@pytest.mark.parametrize("door", DOORS)
+def test_a_deleted_name_never_brings_its_surviving_lookalike_into_a_packet(tmp_path, monkeypatch, door):
+    repo = _deleted_beside_its_lookalike(tmp_path)
+    packet = _packet(door, repo, tmp_path / "drive", monkeypatch)
+    section = _files_section(packet)
+    assert "SURVIVING_NEIGHBOUR" not in packet and "-DELETED_TEXT" in packet
+    assert f"### prompts/�.md\n\n*(omitted — {file_pack.UNADDRESSABLE_NAME})*\n" in section
+    assert "OMISSION NOTE: 1 file(s) omitted from direct context: prompts/�.md" in section
+    assert _entry("prompts/Имя с пробелом.md", "ПРАВКА\n") in section
+
+
+@pytest.mark.parametrize("door", ["brief", "gate_live_index"])
+def test_a_deleted_name_never_brings_its_surviving_lookalike_as_a_preimage(tmp_path, monkeypatch, door):
+    """``git show HEAD:prompts/�.md`` would succeed, with the neighbour's text. The row says why no preimage is read,
+    names no address for one, and nothing of the neighbour is stored or sent."""
+    from ouroboros.tools import review_brief_coupling as coupling
+
+    repo, stored, store = _deleted_beside_its_lookalike(tmp_path), [], coupling._store_review_source
+    monkeypatch.setattr(coupling, "_store_review_source", lambda repo_dir, brief, raw, source_id, **k: (
+        stored.append(raw), store(repo_dir, brief, raw, source_id, **k))[1])
+    rows, text = _required(door, repo, tmp_path / "drive", monkeypatch)
+    owed = {row["path"]: row for row in rows if row["disposition"] != "review_subject"}
+    assert set(owed) == {"prompts/�.md", "prompts/Имя с пробелом.md"}
+    gone, named = owed["prompts/�.md"], owed["prompts/Имя с пробелом.md"]
+    assert (gone["disposition"], gone["coverage_basis"], gone["reason"]) == (
+        "deleted", "preimage_unavailable", file_pack.UNADDRESSABLE_NAME)
+    assert not {"preimage", "preimage_of", "complete_sha256"} & set(gone)
+    assert (named["coverage_basis"], named["source_revision"]) == (
+        "candidate_blob", hashlib.sha256("ПРАВКА\n".encode("utf-8")).hexdigest())
+    assert "SURVIVING_NEIGHBOUR" not in text and not any(b"SURVIVING_NEIGHBOUR" in raw for raw in stored)
+    assert f"- prompts/�.md (deleted, {file_pack.UNADDRESSABLE_NAME})" in text  # the touched list sizes no neighbour
+
+
+def test_a_pack_read_from_the_folder_opens_no_lookalike_either(tmp_path):
+    repo = _deleted_beside_its_lookalike(tmp_path)
+    pack, omitted = file_pack.build_touched_file_pack(repo, ["prompts/�.md", "prompts/Имя с пробелом.md"])
+    assert omitted == ["prompts/�.md"] and "SURVIVING_NEIGHBOUR" not in pack
+    assert _entry("prompts/Имя с пробелом.md", "ПРАВКА\n") in pack
+
+
+def test_a_required_name_the_tree_holds_ambiguously_is_a_gap_never_the_folders_file(tmp_path):
+    """Two prompt names that decode alike, set straight into the index, beside a folder file named as both decode:
+    that row is a gap, the folder's text never stands in, and the neighbour in the same read keeps its own answer."""
+    from ouroboros.tools.scope_required_sources import scope_required_sources
+
+    repo = _repo(tmp_path, {"prompts/SYSTEM.md": "BASE prompt\n"})
+    _write(repo, {"prompts/SYSTEM.md": "STAGED_B prompt\n"})
+    _git(repo, "add", "-A")
+    oid = _git(repo, "rev-parse", ":prompts/SYSTEM.md").stdout.strip().encode()
+    subprocess.run(["git", "-C", str(repo), "update-index", "-z", "--index-info"], check=True, input=b"".join(
+        b"100644 %s 0\t%s\0" % (oid, name) for name in (b"prompts/\xff.md", b"prompts/\xfe.md")))
+    tree = _git(repo, "write-tree").stdout.strip()
+    _write(repo, {"prompts/�.md": "UNSTAGED_C neighbour\n"})
+
+    system, alike = scope_required_sources(repo, [("M", "prompts/SYSTEM.md"), ("A", "prompts/�.md")],
+                                           staged_tree_sha=tree)
+    assert (alike["path"], alike["coverage_basis"], alike.get("reason")) == (
+        "prompts/�.md", "source_unavailable", file_pack.UNADDRESSABLE_NAME)
+    assert "complete_sha256" not in alike
+    assert (system["complete_sha256"], system["coverage_basis"]) == (
+        hashlib.sha256(b"STAGED_B prompt\n").hexdigest(), "candidate_blob")
