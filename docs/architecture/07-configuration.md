@@ -54,7 +54,7 @@ One row per key (`settings_defaults.py`). `unset`-default and `Env-only` rows ha
 | OPENAI_COMPATIBLE_API_KEY | "" | OpenAI-compatible key |
 | OPENAI_COMPATIBLE_BASE_URL | "" | OpenAI-compatible URL (own key; blank = no auth) |
 | OPENAI_COMPATIBLE_CONTINUE_UNCONFIRMED | "" | Unnamed server's consent URL, saved as an id (§6) |
-| OPENAI_COMPATIBLE_OLLAMA_KEEP_ALIVE | "" | Ollama keeps the model loaded `15m`/`30m` after a reply; empty: its server decides (rows: `ollama_keep_alive`; §6) |
+| OPENAI_COMPATIBLE_OLLAMA_KEEP_ALIVE | "" | Ollama keeps the model loaded `15m`/`30m` after a reply; empty: its server decides (rows: `ollama_keep_alive`; CLIENT_CONTRACT §4) |
 | CLOUDRU_FOUNDATION_MODELS_API_KEY | "" | Cloud.ru key |
 | CLOUDRU_FOUNDATION_MODELS_BASE_URL | `https://foundation-models.api.cloud.ru/v1` | Cloud.ru base URL |
 | GIGACHAT_CREDENTIALS | "" | Auth key |
