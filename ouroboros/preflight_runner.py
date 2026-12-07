@@ -410,6 +410,27 @@ def _copy_untracked(repo_dir: pathlib.Path, worktree: pathlib.Path) -> None:
         shutil.copy2(src, dst)
 
 
+def _shared_qa_caches(source=None) -> dict:
+    """The package cache and browser folder every gate run shares instead of filling its own tree.
+
+    The host's own ``UV_CACHE_DIR`` / ``PLAYWRIGHT_BROWSERS_PATH`` when it names an existing directory
+    (Playwright's ``0``, its bundled browsers, passes through as it is), else the data root's
+    ``package-downloads/uv`` and ``playwright-browsers`` (PERSISTENCE). Nothing is created here: uv and
+    Playwright make the folder on first use."""
+    from ouroboros.config import resolve_data_dir
+    from ouroboros.workspace_preflight import package_downloads_root
+
+    source, data = os.environ if source is None else source, resolve_data_dir()
+    fallbacks = {"UV_CACHE_DIR": package_downloads_root(data) / "uv",
+                 "PLAYWRIGHT_BROWSERS_PATH": data / "playwright-browsers"}
+    chosen = {}
+    for key, fallback in fallbacks.items():
+        value = str(source.get(key) or "").strip()
+        bundled = key == "PLAYWRIGHT_BROWSERS_PATH" and value == "0"
+        chosen[key] = value if bundled or (value and os.path.isdir(value)) else str(fallback)
+    return chosen
+
+
 def _preflight_env(temp_root: pathlib.Path, repo_worktree: pathlib.Path, *, create=True, cwd=None,
                    workers: Optional[int] = None, node: Optional[str] = None) -> dict:
     from ouroboros.test_environment import (
@@ -422,9 +443,11 @@ def _preflight_env(temp_root: pathlib.Path, repo_worktree: pathlib.Path, *, crea
     temp_root = pathlib.Path(temp_root).resolve(strict=False)
     # The scrub drops settings keys (`test_environment.settings_keys`), secret suffixes,
     # `NODE_OPTIONS`, `VIRTUAL_ENV`, `PLAYWRIGHT_NODEJS_PATH`, OUROBOROS_/GH_/GIT_/PYTEST_/PYTHON/UV_/PIP_
-    # prefixes and launch descriptors; writable paths are re-rooted under `temp_root`.
+    # prefixes and launch descriptors; writable paths are re-rooted under `temp_root`, except the shared
+    # package cache and browser folder (`_shared_qa_caches`).
     env = node_environment(without_launch_descriptors(isolated_environment(  # ``node``: the one the gate's lane ran
         temp_root, repo_worktree, create=create, keep=DIAGNOSTIC_OUTPUT_KEYS)), node)
+    env.update(_shared_qa_caches())
     # PREPENDED, so `-p ouroboros_preflight_probe` resolves to the gate's own
     # worker-count plugin and not to anything the candidate tree or the
     # operator's PYTHONPATH happens to shadow it with.

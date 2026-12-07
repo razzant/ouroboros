@@ -530,14 +530,6 @@ def isolated_environment(root: Path, repo: Path, *, source=None, keep=(), create
         if create:
             path.mkdir(parents=True, exist_ok=True)
         env[key] = str(path)
-    src = os.environ if source is None else source
-    for opt_key, env_key in (("OUROBOROS_SHARED_UV_CACHE_DIR", "UV_CACHE_DIR"),
-                             ("OUROBOROS_SHARED_PLAYWRIGHT_BROWSERS_PATH", "PLAYWRIGHT_BROWSERS_PATH")):
-        shared = str(src.get(opt_key) or "").strip()
-        if shared:
-            resolved = Path(shared).resolve()
-            if resolved.is_dir():
-                env[env_key] = str(resolved)
     env.update({
         "OUROBOROS_REPO_DIR": str(repo),
         "OUROBOROS_SETTINGS_PATH": str(root / "data" / "settings.json"),
