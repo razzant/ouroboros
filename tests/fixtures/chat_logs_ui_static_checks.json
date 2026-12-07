@@ -1191,7 +1191,7 @@
     "id": "test_chat_block_chrome_follows_work",
     "path": "web/modules/chat.js",
     "kind": "contains",
-    "value": "portals.syncConvert(record, isMain && work && !isPortal(record) && !(window.__ouroTaskBindings || {})[record.groupId]);"
+    "value": "portals.syncConvert(record, work);"
   },
   {
     "id": "test_chat_block_chrome_follows_work",

@@ -2317,8 +2317,10 @@ from below its place) while the older cards emerge from the stack's place, all o
 ledges settle under the front card; a new note slides 24 px in from the side its room
 lies on (Main from the left, a Project arriving in Main from the right); reduced motion
 fades and lets nothing travel. In Main, clean completed background work cards (external
-place turns, quiet own-clock wake-ups, and clean quiet scheduled runs with no warnings,
-review flags, or messages sent to Main) join the same chronological stack beside relay
+place turns, own-clock wake-ups, and scheduled runs with no material warnings or
+review flags — even when that run posted its own unstacked message bubble to Main;
+detail-only `Details` warnings stay in the card without holding folding, and
+convertible Main root cards never fold) join the same chronological stack beside relay
 notes (`chat_relay_deck.js`): a stack with background cards reads `N updates` (or `N+ updates`
 when the topmost stack touches the loaded history edge; relay-only stacks stay `N notes`),
 keeps the blue `Your words in N earlier notes` mark on the closed front card whenever a

@@ -54,6 +54,14 @@ export function reviewGateLine(fact) {
 export function syncReviewGateItem(record, detail) {
     const fact = detail?.review_overrides;
     const line = reviewGateLine(fact);
+    if (!line) {
+        // Older canonical root publications stored only the formatted review_gate sentence on completion_notice.
+        const noticeLine = typeof detail?.completion_notice?.review_gate === 'string'
+            ? detail.completion_notice.review_gate.trim() : '';
+        if (!record || !noticeLine || record.reviewGateLine) return false;
+        record.reviewGateLine = noticeLine;
+        return true;
+    }
     // Each part's count only grows and each latest carries its time (a skill left on again keeps its count and moves
     // its latest): the sum of counts, then the newest of those times, orders two reads of one work's fact.
     const total = counted(fact) + counted(fact?.continued) + counted(fact?.landed) + counted(fact?.skills);

@@ -382,7 +382,7 @@ export function taskReasonCodes(evt) {
     return codes;
 }
 
-export function taskReasonDetail(evt, codes = []) {
+export function taskReasonDetail(evt, codes = [], { includeDetails = true } = {}) {
     const phrase = (code) => describedCause(code, codes);
     const record = normalizeTaskTerminalRecord(evt);
     const canonicalReview = record.outcome_axes?.review, decision = canonicalReview != null
@@ -433,7 +433,8 @@ export function taskReasonDetail(evt, codes = []) {
         firstAttempt = phrase(firstAttemptClauseKey(reason, execution));
     }
     if (reviewCause && (reason === reviewCause || bypass[reason] === reviewCause)) clause = '';
-    const excluded = ['', 'delegated_custody_unreconciled', 'terminal_delivery_unknown', 'terminal_delivery_exhausted', ...FINISH_DELIVERY];
+    const excluded = ['', 'delegated_custody_unreconciled', 'terminal_delivery_unknown', 'terminal_delivery_exhausted',
+        ...FINISH_DELIVERY, ...(includeDetails ? [] : DETAIL_ONLY_WARNINGS)];
     const warnings = [...(Array.isArray(objective?.warnings) ? objective.warnings : []), objective?.warning || ''];
     // The failure the record holds, in owner words; a record without the fact keeps its code's sentence.
     const named = { residual_tool_errors_without_review: residualToolErrorsPhrase(execution), verification_red_unreconciled: redCheckPhrase(objective) };
@@ -455,7 +456,8 @@ export function taskReasonDetail(evt, codes = []) {
     if (severity === 'cancelled' && execution?.cancel_policy_reason === 'evolution_disabled_in_light_mode') {
         context.unshift(phrase('evolution_disabled_in_light_mode'));
     }
-    const line = joinCauseClauses([clause, firstAttempt, ...context, ...warningClauses, phrase(finishCause(reviewCause, canonicalReview?.author_finish_over)),
+    const shownReviewCause = !includeDetails && reviewCause === 'previous_revision_accepted' ? '' : reviewCause;
+    const line = joinCauseClauses([clause, firstAttempt, ...context, ...warningClauses, phrase(finishCause(shownReviewCause, canonicalReview?.author_finish_over)),
         ...FINISH_DELIVERY.filter((code) => warnings.includes(code)).map((code) => taskReasonPhrase(code)), rationale, remainderClause, cleanupClause,
         ...acceptanceIncidentClauses(decision, reason, causePhraseLookup),
         ...terminalLimitations(record, reason, held, authorStop), custody ? taskReasonPhrase(custody) : '',
@@ -1002,6 +1004,7 @@ export function taskTerminalSummary(evt = {}) {
         reasonCodesNote(taskReasonCodes(evt)), heldCallsLine(record?.outcome_axes?.execution),  // here alone (owner 11.11, A)
         terminal ? savedTerminalRowNote(evt) : ''].filter(Boolean).join('\n');
     const cause = terminal && !quiet ? taskReasonDetail(evt) : '';
+    const materialCause = terminal ? Boolean(taskReasonDetail(evt, [], { includeDetails: false })) : false;
     return {
         ...chatView({
             phase: presentation.phase, headline: presentation.headline, body,
@@ -1010,6 +1013,7 @@ export function taskTerminalSummary(evt = {}) {
             // A task that ends with a cause states it on the collapsed line (DESIGN, activity block).
             ...(cause ? { activityPreview: cause } : {}),
         }),
+        ...(terminal ? { materialCause } : {}),
         ...(observedOutcome ? { observedOutcome } : {}),
         ...(cause && outcome === 'error' && record.completion_notice?.provider_incident ? { providerIncident: true } : {}),
         ...(terminal && evt.schedule_report_only === true && evt.task_id && { fullRef: String(evt.task_id), truncated: true, fullField: 'schedule_report' }),

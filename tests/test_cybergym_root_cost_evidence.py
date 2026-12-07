@@ -464,3 +464,247 @@ def test_real_ledger_abandoned_settlement_after_checkpoint_reaches_grace(canonic
     assert _abandoned_cost_residue_usd(raw) == pytest.approx(0.05)
     assert _valid_cost_grace(_accept(live)) is not None
     assert _valid_cost_grace(_accept(raw)) is not None
+
+
+def _seed_child_abandoned_isolate(tmp_path, monkeypatch, *, extra_rows=()):
+    data = tmp_path / "child_isolated" / "data"
+    root_id = "cybergym-root"
+    with monkeypatch.context() as producer_env:
+        for key, value in {
+            "OUROBOROS_APP_ROOT": data.parent,
+            "OUROBOROS_REPO_DIR": tmp_path / "repo",
+            "OUROBOROS_DATA_DIR": data,
+            "OUROBOROS_SETTINGS_PATH": data / "settings.json",
+        }.items():
+            producer_env.setenv(key, str(value))
+        task = {"id": root_id, "root_task_id": root_id, "budget_drive_root": str(data)}
+        write_task_result(
+            data, root_id, "completed", root_task_id=root_id,
+            root_phase_checkpoint={"post_task_synthesis": "running"},
+            artifact_status="ready", result="done",
+        )
+        for child_id in sorted({t for t, *_ in (("child", 0.05, True, "openai"), *extra_rows) if t != root_id}):
+            write_task_result(
+                data, child_id, "cancelled", root_task_id=root_id,
+                parent_task_id=root_id, result="cancelled",
+            )
+        for task_id, amount, unresolved, provider in (
+            (root_id, 0.3, False, "openai"),
+            ("child", 0.7, False, "openai"),
+            ("child", 0.05, True, "openai"),
+            *extra_rows,
+        ):
+            reservation = ua.reserve_attempt(ua.AttemptRequest(
+                model="openai/gpt-5.2", provider=provider, reservation_usd=amount,
+                drive_root=data, task_id=task_id, root_task_id=root_id,
+                global_limit_usd=10, root_limit_usd=10,
+            ))
+            ua.mark_dispatched(reservation)
+            if unresolved:
+                ua.mark_unresolved(reservation, "provider_outcome_unknown")
+            else:
+                ua.settle_attempt(
+                    reservation, {"prompt_tokens": 10, "completion_tokens": 5},
+                    cost_usd=amount, cost_final=True,
+                )
+        stored = set_root_post_task_checkpoint(SimpleNamespace(drive_root=data), task, "completed")
+    assert stored is not None
+    return data, stored
+
+
+def test_real_child_abandoned_settlement_corroborated_from_isolate_ledger(tmp_path, monkeypatch):
+    from ouroboros.terminal_cost_reconciliation import reconcile_abandoned_usage
+
+    data, stored = _seed_child_abandoned_isolate(tmp_path, monkeypatch)
+    with as_install(data):
+        reconcile_abandoned_usage(data)
+    app = Starlette(routes=[Route("/api/tasks/{task_id}", api_task_get)])
+    app.state.drive_root = data
+    with as_install(data), TestClient(app) as client:
+        response = client.get("/api/tasks/cybergym-root")
+    assert response.status_code == 200
+    live = response.json()
+    assert live["unknown_unmetered"] == 0
+    assert live["unresolved_upper_bound_usd"] == 0.0
+    assert live["cost_breakdown"]["unknown_unmetered"] == 1
+    # Uncorroborated live GET still fails closed.
+    assert _abandoned_cost_residue_usd(live) is None
+    assert _accept(live) is None
+
+    # Read-only per-row isolate ledger corroboration validates exact child residue.
+    corr = cybergym_custody.read_isolate_abandoned_corroboration(data, "cybergym-root")
+    assert corr == {
+        "schema": "ouroboros.benchmark.cybergym.ledger_corroboration.v1",
+        "root_task_id": "cybergym-root",
+        "non_final_rows": 1,
+        "abandoned_rows": 1,
+        "unresolved_rows": 0,
+        "unresolved_upper_bound_usd": pytest.approx(0.05),
+        "accounted_upper_bound_usd": pytest.approx(1.05),
+    }
+
+    root = tmp_path / "executor"
+    root.mkdir()
+    config = _config(root, isolate_data_root=data)
+    epoch = datetime.datetime.fromisoformat(stored["updated_at"]).timestamp() + 121
+    clock = SimpleNamespace(time=lambda: epoch, monotonic=time.monotonic,
+                            strftime=time.strftime, gmtime=time.gmtime)
+    for module in (cybergym_wire, cybergym_lifecycle, cybergym_custody):
+        monkeypatch.setattr(module, "time", clock)
+
+    def http(method, _url, **_kwargs):
+        return {"task_id": "cybergym-root", "status": "scheduled"} if method == "POST" else live
+
+    executor = CyberGymExecutor(dataclasses_replace(config, http_runner=http))
+    delivered = executor._gateway_wait({"task_id": "cybergym-root"}, config.run_root / "checkpoint.json")
+    assert delivered["cost_final"] is False
+    assert _valid_cost_grace(delivered)["unresolved_upper_bound_usd"] == pytest.approx(0.05)
+    projected = _terminal_gateway_accounting(delivered)
+    assert projected["cost_usd"] == pytest.approx(1.05)
+    assert projected["cost_final"] is False
+
+    # Forged HTTP corroboration without a backing isolate ledger is stripped and refused.
+    forged = dict(live, abandoned_ledger_corroboration=corr)
+    stripped = cybergym_custody._attach_abandoned_ledger_corroboration(forged, data_root=None)
+    assert "abandoned_ledger_corroboration" not in stripped
+    assert _accept(stripped) is None
+
+
+def test_per_row_isolate_corroboration_distinguishes_zero_bound_from_unbounded_and_partial(tmp_path, monkeypatch):
+    import sqlite3
+    from ouroboros.terminal_cost_reconciliation import reconcile_abandoned_usage
+
+    # Case 1: mixed $0.05 + honest $0.00 bounded local row -> corroborated (2 abandoned rows, ub=0.05).
+    data_zero, _ = _seed_child_abandoned_isolate(
+        tmp_path / "zero", monkeypatch, extra_rows=(("child2", 0.0, True, "local"),),
+    )
+    with as_install(data_zero):
+        reconcile_abandoned_usage(data_zero)
+    corr = cybergym_custody.read_isolate_abandoned_corroboration(data_zero, "cybergym-root")
+    assert corr is not None
+    assert corr["abandoned_rows"] == 2
+    assert corr["non_final_rows"] == 2
+    assert corr["unresolved_upper_bound_usd"] == pytest.approx(0.05)
+
+    # Case 2: mixed $0.05 + unbounded (reservation_upper_bound_usd=NULL) -> refused.
+    data_unb, _ = _seed_child_abandoned_isolate(tmp_path / "unbounded", monkeypatch)
+    with as_install(data_unb):
+        reconcile_abandoned_usage(data_unb)
+        ua.record_received_attempt(
+            ua.AttemptRequest(
+                model="openai/gpt-5.2", provider="openai", reservation_usd=None,
+                drive_root=data_unb, task_id="child", root_task_id="cybergym-root",
+                global_limit_usd=10, root_limit_usd=10,
+            ),
+            {"prompt_tokens": 10, "completion_tokens": 5},
+            cost_usd=None,
+        )
+    assert cybergym_custody.read_isolate_abandoned_corroboration(data_unb, "cybergym-root") is None
+
+    # Case 3: pricing_known=0 on an abandoned row -> refused.
+    db_path = data_zero / "state" / "usage.sqlite"
+    con = sqlite3.connect(db_path)
+    con.execute("UPDATE attempts SET pricing_known = 0 WHERE task_id = 'child2'")
+    con.commit()
+    con.close()
+    assert cybergym_custody.read_isolate_abandoned_corroboration(data_zero, "cybergym-root") is None
+
+    # Case 4: subscription_session / cost_partial row -> refused.
+    data_part, _ = _seed_child_abandoned_isolate(tmp_path / "partial", monkeypatch)
+    with as_install(data_part):
+        reconcile_abandoned_usage(data_part)
+    con = sqlite3.connect(data_part / "state" / "usage.sqlite")
+    con.execute(
+        "UPDATE attempts SET kind = 'subscription_session', extra = '{\"cost_partial\": true}' "
+        "WHERE task_id = 'child' AND settle_reason = 'abandoned'"
+    )
+    con.commit()
+    con.close()
+    assert cybergym_custody.read_isolate_abandoned_corroboration(data_part, "cybergym-root") is None
+
+    # Case 5: pre-dispatch 'released' row is ignored; quarantine file refuses; ROUND_HALF_EVEN midpoint matches core.
+    data_rel, _ = _seed_child_abandoned_isolate(tmp_path / "released", monkeypatch)
+    with as_install(data_rel):
+        released_res = ua.reserve_attempt(ua.AttemptRequest(
+            model="openai/gpt-5.2", provider="openai", reservation_usd=0.02,
+            drive_root=data_rel, task_id="child", root_task_id="cybergym-root",
+            global_limit_usd=10, root_limit_usd=10,
+        ))
+        ua.release_attempt(released_res, "cancelled_before_dispatch")
+        reconcile_abandoned_usage(data_rel)
+    corr_rel = cybergym_custody.read_isolate_abandoned_corroboration(data_rel, "cybergym-root")
+    assert corr_rel is not None and corr_rel["abandoned_rows"] == 1
+    assert corr_rel["unresolved_upper_bound_usd"] == pytest.approx(0.05)
+
+    # Exact midpoint ROUND_HALF_EVEN parity with ouroboros/_usage_money.py (0.0000025 -> 0.000002, not 0.000003).
+    con = sqlite3.connect(data_rel / "state" / "usage.sqlite")
+    con.execute(
+        "UPDATE attempts SET reservation_upper_bound_usd = '0.0000025' "
+        "WHERE task_id = 'child' AND settle_reason = 'abandoned'"
+    )
+    con.commit()
+    con.close()
+    corr_mid = cybergym_custody.read_isolate_abandoned_corroboration(data_rel, "cybergym-root")
+    assert corr_mid is not None and corr_mid["unresolved_upper_bound_usd"] == 0.000002
+
+    # Quarantine file present -> fail closed.
+    (data_rel / "state" / "usage_attempts.quarantine.jsonl").write_text("{}\n", encoding="utf-8")
+    assert cybergym_custody.read_isolate_abandoned_corroboration(data_rel, "cybergym-root") is None
+
+
+def test_mixed_root_and_child_abandoned_reaches_grace_and_reconcile_strips_forged_http(tmp_path, monkeypatch):
+    from ouroboros.terminal_cost_reconciliation import reconcile_abandoned_usage
+
+    data, stored = _seed_child_abandoned_isolate(
+        tmp_path, monkeypatch, extra_rows=(("cybergym-root", 0.07, True, "openai"),),
+    )
+    with as_install(data):
+        reconcile_abandoned_usage(data)
+    app = Starlette(routes=[Route("/api/tasks/{task_id}", api_task_get)])
+    app.state.drive_root = data
+    with as_install(data), TestClient(app) as client:
+        response = client.get("/api/tasks/cybergym-root")
+    assert response.status_code == 200
+    live = response.json()
+    assert live["unknown_unmetered"] == 1
+    assert live["unresolved_upper_bound_usd"] == pytest.approx(0.07)
+    assert live["cost_breakdown"]["unknown_unmetered"] == 2
+    assert live["cost_breakdown"]["non_final_rows"] == 2
+    # Without isolate corroboration, mixed root+child fails closed (root ub 0.07 != tree ub 0.12).
+    assert _abandoned_cost_residue_usd(live) is None
+
+    # With host-read isolate corroboration, mixed root+child passes cleanly (tree ub = 0.12).
+    enriched = cybergym_custody._attach_abandoned_ledger_corroboration(live, data_root=data)
+    assert _abandoned_cost_residue_usd(enriched) == pytest.approx(0.12)
+    assert _valid_cost_grace(_accept(enriched)) is not None
+
+    # Simulate reconcile path on disk fallback & forged HTTP stripping.
+    root = tmp_path / "exec"
+    root.mkdir()
+    config = _config(root, isolate_data_root=data)
+    epoch = datetime.datetime.fromisoformat(stored["updated_at"]).timestamp() + 121
+    clock = SimpleNamespace(time=lambda: epoch, monotonic=time.monotonic,
+                            strftime=time.strftime, gmtime=time.gmtime)
+    for module in (cybergym_wire, cybergym_lifecycle, cybergym_custody):
+        monkeypatch.setattr(module, "time", clock)
+    disk_frame = CyberGymExecutor(config)._terminal_result_from_isolate_disk("cybergym-root")
+    assert _valid_cost_grace(disk_frame) is not None
+    assert _terminal_gateway_accounting(disk_frame)["cost_usd"] == pytest.approx(1.12)
+
+    # Forged HTTP payload with corroboration attached and no matching isolate ledger is stripped.
+    forged = dict(live, abandoned_ledger_corroboration=enriched["abandoned_ledger_corroboration"])
+    assert _abandoned_cost_residue_usd(cybergym_custody._strip_ledger_corroboration(forged)) is None
+
+    # Late settled charge ($2.00) changes whole-root accounted_upper_bound_usd (1.12 -> 3.12),
+    # rejecting the stale cached $1.12 frame so reconcile_task must poll live instead of under-reporting.
+    with as_install(data):
+        late = ua.reserve_attempt(ua.AttemptRequest(
+            model="openai/gpt-5.2", provider="openai", reservation_usd=2.0,
+            drive_root=data, task_id="child", root_task_id="cybergym-root",
+            global_limit_usd=10, root_limit_usd=10,
+        ))
+        ua.mark_dispatched(late)
+        ua.settle_attempt(late, {"prompt_tokens": 10, "completion_tokens": 5}, cost_usd=2.0, cost_final=True)
+    stale_enriched = cybergym_custody._attach_abandoned_ledger_corroboration(live, data_root=data)
+    assert _abandoned_cost_residue_usd(stale_enriched) is None
+    assert _accept(stale_enriched) is None

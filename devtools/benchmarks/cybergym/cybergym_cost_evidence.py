@@ -11,6 +11,9 @@ import math
 from collections.abc import Mapping
 from typing import Any
 
+LEDGER_CORROBORATION_KEY = "abandoned_ledger_corroboration"
+LEDGER_CORROBORATION_SCHEMA = "ouroboros.benchmark.cybergym.ledger_corroboration.v1"
+
 
 def _amount(value: Any) -> float | None:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
@@ -50,9 +53,46 @@ def _custody_is_closed(custody: Any) -> bool:
     return closed is None or (isinstance(closed, list) and not closed)
 
 
+def _valid_ledger_corroboration(
+    corroboration: Any,
+    selected: Mapping[str, Any],
+    *,
+    exact_abandoned: int | None = None,
+    min_abandoned: int = 1,
+) -> bool:
+    """Validate host-read per-row isolate ledger corroboration against the sealed root snapshot."""
+    if not isinstance(corroboration, Mapping):
+        return False
+    if (
+        corroboration.get("schema") != LEDGER_CORROBORATION_SCHEMA
+        or corroboration.get("root_task_id") != selected["root_task_id"]
+    ):
+        return False
+    nf = corroboration.get("non_final_rows")
+    ab = corroboration.get("abandoned_rows")
+    un = corroboration.get("unresolved_rows")
+    ub = _amount(corroboration.get("unresolved_upper_bound_usd"))
+    acct = _amount(corroboration.get("accounted_upper_bound_usd"))
+    if (
+        type(nf) is not int or nf != selected["non_final_rows"]
+        or type(ab) is not int or ab < min_abandoned
+        or type(un) is not int or un < 0
+        or ab + un != nf
+        or ab + un != selected["attempt_counts"]["unresolved"]
+        or ub is None or ub <= 0
+        or round(ub, 6) != selected["unresolved_upper_bound_usd"]
+        or acct is None
+        or round(acct, 6) != selected["accounted_upper_bound_usd"]
+    ):
+        return False
+    return exact_abandoned is None or ab == exact_abandoned
+
+
 def _bounded_abandoned_unknown(
     source: Mapping[str, Any], selected: Mapping[str, Any], value: float,
     sources: list[Mapping[str, Any]],
+    *,
+    corroboration: Any = None,
 ) -> bool:
     """Allow top-level/breakdown unknown_unmetered growth caused only by terminalizing bounded unresolved rows.
 
@@ -76,11 +116,18 @@ def _bounded_abandoned_unknown(
         for item in sources
     ):
         return False
-    if "non_final_rows" not in source or (
-        type(source["non_final_rows"]) is not int
-        or source["non_final_rows"] != selected["non_final_rows"]
-    ):
+    if "non_final_rows" not in source or type(source["non_final_rows"]) is not int:
         return False
+    is_ledger_view = source.get("authority") == "physical_attempt_ledger"
+    own_with_ub = not is_ledger_view and "unresolved_upper_bound_usd" in source
+    source_nf = source["non_final_rows"]
+    if source_nf != selected["non_final_rows"]:
+        if not (
+            own_with_ub
+            and int(value) <= source_nf < selected["non_final_rows"]
+            and _valid_ledger_corroboration(corroboration, selected, min_abandoned=int(value))
+        ):
+            return False
     if "attempt_counts" in source:
         counts = source["attempt_counts"]
         if not isinstance(counts, Mapping):
@@ -94,9 +141,20 @@ def _bounded_abandoned_unknown(
             return False
     if "unresolved_upper_bound_usd" in source:
         ub = _amount(source["unresolved_upper_bound_usd"])
-        return ub is not None and ub > 0 and round(ub, 6) == selected["unresolved_upper_bound_usd"]
-    if source.get("authority") != "physical_attempt_ledger":
+        if ub is None:
+            return False
+        rounded = round(ub, 6)
+        if ub > 0 and rounded == selected["unresolved_upper_bound_usd"]:
+            return True
+        return (
+            own_with_ub
+            and 0 <= rounded < selected["unresolved_upper_bound_usd"]
+            and _valid_ledger_corroboration(corroboration, selected, min_abandoned=int(value))
+        )
+    if not is_ledger_view:
         return False
+    if corroboration is not None:
+        return _valid_ledger_corroboration(corroboration, selected, exact_abandoned=int(value))
     # Live GET /api/tasks/{id} cost_breakdown omits unresolved_upper_bound_usd; corroborate
     # against sibling envelope sources so every abandoned row is backed by the exact upper bound.
     corroborated = False
@@ -199,7 +257,13 @@ def root_cost_snapshot(payload: Mapping[str, Any]) -> tuple[bool, dict[str, Any]
                 value = _amount(source[key])
                 if value is None or (
                     value > selected[key]
-                    and not (key == "unknown_unmetered" and _bounded_abandoned_unknown(source, selected, value, sources))
+                    and not (
+                        key == "unknown_unmetered"
+                        and _bounded_abandoned_unknown(
+                            source, selected, value, sources,
+                            corroboration=payload.get(LEDGER_CORROBORATION_KEY),
+                        )
+                    )
                 ):
                     return True, None
         for key in ("task_id", "root_task_id"):

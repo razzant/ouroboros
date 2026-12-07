@@ -13032,7 +13032,7 @@ html[data-layout="stack"] .project-panel {
 .chat-relay-note .chat-relay-more:focus-visible { outline: 2px solid var(--focus-accent-border); outline-offset: 2px; }
 
 /* Clean completed background root cards stacked in Main (chat_relay_deck.js; DESIGN "Replies"):
-   reuses the relay deck's exact face, bottom ledges, quiet surface token, and reduced-motion rules
+   reuses the relay deck's exact face, bottom ledges, native card surface, and reduced-motion rules
    without shrinking text or overriding open-card reading/selection behavior. */
 .chat-live-card.chat-bg-deck-card[data-deck] {
     --relay-reserve: 0px;
@@ -13057,7 +13057,7 @@ html[data-layout="stack"] .project-panel {
 .chat-live-card.chat-bg-deck-card[data-deck] > :is(.chat-relay-face, .chat-relay-ledge) {
     position: absolute;
     border-radius: var(--radius-object);
-    background: var(--voice-ouroboros-note);
+    background: var(--voice-ouroboros-card);
     box-shadow: var(--elev-rest);
     pointer-events: none;
 }
@@ -13084,7 +13084,8 @@ html[data-layout="stack"] .project-panel {
 .chat-live-card.chat-bg-deck-card[data-deck-edges="2"] > .chat-relay-ledge { display: block; }
 @media (hover: hover) {
     .chat-live-card.chat-bg-deck-card[data-deck="closed"] { cursor: pointer; }
-    .chat-live-card.chat-bg-deck-card[data-deck="closed"]:hover > .chat-relay-face { background: var(--voice-ouroboros-note-hover); }
+    .chat-live-card.chat-bg-deck-card[data-deck="closed"]:hover > .chat-relay-face { filter: brightness(1.06); }
+    html[data-theme="light"] .chat-live-card.chat-bg-deck-card[data-deck="closed"]:hover > .chat-relay-face { filter: none; background: var(--voice-ouroboros); }
 }
 .chat-live-card.chat-bg-deck-card[data-deck="closed"]:active > .chat-relay-face:not(:has(button:active)) { filter: var(--press); }
 .chat-live-card.chat-bg-deck-card[data-deck].is-quote-target { animation: none; }
