@@ -39,7 +39,7 @@ from ouroboros.server_entrypoint import (ResetLaunch, ServerAdmissionRefused, ad
 from ouroboros.launcher_bootstrap import automatic_launch_allowed
 from ouroboros import body_adoption, consciousness_clock, display_projections, host_notice, places, process_scope, server_boot, store_switch
 from ouroboros.server_web import TEXT_COMPRESSION, ServedUI
-from ouroboros.config import resolve_port_file
+from ouroboros.config import EXPORT_REFUSED_EXIT_CODE, resolve_port_file
 from ouroboros.process_logging import configure_process_logging
 from ouroboros.task_finalization import host_operation_reply_kwargs
 from ouroboros import usage_store  # the boot import of the retired journal (run_startup_phase below)
@@ -1516,15 +1516,15 @@ def main() -> int:
         # Bounds graceful wait; owned-work stop below has its own deadline, then this thread exits.
         force_exit_timeout_sec = 5 if _LAUNCHER_MANAGED else 30
         if not _uvicorn_exited.wait(timeout=force_exit_timeout_sec):
-            log.warning("Uvicorn did not exit within %ss; finishing cleanup before restart",
-                        force_exit_timeout_sec)
+            log.warning("Uvicorn did not exit within %ss; finishing cleanup before restart", force_exit_timeout_sec)
         try:
             # Our listeners close on exit/exec; port sweeps add no ownership proof.
             cleanup = _emergency_process_cleanup()
             restart_drained = _uvicorn_exited.is_set() and not _exit_signalled.is_set() and not panic_termination_requested()
             outcome = store_switch.switch_at_restart(DATA_DIR, REPO_DIR, cleanup, restart_drained=restart_drained)
             if isinstance(outcome, dict) and outcome.get("source_containers_failed"):
-                raise RuntimeError(f"source container export failed: {outcome['source_containers_failed']}")
+                log.critical("Restart refused; source container export failed: %s", outcome["source_containers_failed"])
+                return exit_after_shutdown(EXPORT_REFUSED_EXIT_CODE)
             if not _LAUNCHER_MANAGED:
                 if reset_launch is not None:
                     reset_launch.select_reset_reexec(outcome)

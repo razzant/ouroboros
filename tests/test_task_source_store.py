@@ -513,6 +513,7 @@ def test_round5_fences_locks_repairs_piece_classification_and_vacuum_followup(tm
         time.sleep(0.05)  # writer waits on task_custody_lock first, NOT _db_lock
         assert tsv.merge_child_container(data, child_l, tid_l) == 1
     th.join(timeout=5)
+    assert not th.is_alive()
     assert not w_err
 
     # 3. Astra #8: loose=True writes physical loose file even when bytes already exist in container.
@@ -571,3 +572,73 @@ def test_round5_fences_locks_repairs_piece_classification_and_vacuum_followup(tm
     assert tsv.container_has_packable_rows(data, tid_vac) is True
     assert tss.vacuum_pending_container(db_vm, max_pages=4096) is True
     assert tsv.container_has_packable_rows(data, tid_vac) is False
+
+
+def test_round6_fencing_vacuum_pending_loose_repair_and_confinement(tmp_path, monkeypatch):
+    """Astra #1/#2/#3/#5/#7, Neon vacuum_pending: pre-mkdir fence, vacuum_pending meta, loose repair unlink, zero-decomp verify, confined export."""
+    import hashlib, os as _os, sqlite3
+    from ouroboros import evidence_packs, task_custody, task_source_views as tsv
+
+    data = tmp_path / "data"
+
+    # 1. Closed publication fence before _connect(create=True) prevents mkdir / container creation.
+    tid_mk = "task-fence-mkdir"
+    db_mk = tss.container_path_for_task(data, tid_mk)
+    with task_custody.publication_fence(lambda: True):
+        with pytest.raises(task_custody.PublicationClosed):
+            tss.put_source(data, tid_mk, "source_handles/context_checkpoints/m.txt", b"m", category="context_checkpoints", source_id="m")
+    assert not db_mk.parent.exists()
+
+    # 2. retire_source and delete_source mark vacuum_pending='1' inside the commit even if incremental vacuum fails.
+    tid_vp = "task-vp"
+    r1 = tss.put_source(data, tid_vp, "workspace_residual/a.bin", _os.urandom(128 * 1024), category="workspace_residual", source_id="a")
+    r2 = tss.put_source(data, tid_vp, "workspace_residual/b.bin", _os.urandom(128 * 1024), category="workspace_residual", source_id="b")
+    r3 = tss.put_source(data, tid_vp, "workspace_residual/c.bin", _os.urandom(16 * 1024), category="workspace_residual", source_id="c")
+    db_vp = tss.container_path_for_task(data, tid_vp)
+    with monkeypatch.context() as mp:
+        mp.setattr(tss, "_vacuum_container", lambda *_a, **_k: (_ for _ in ()).throw(sqlite3.OperationalError("busy")))
+        assert tss.retire_source(data, tid_vp, r1["path"], reason="completed", note="ok") is True
+        with sqlite3.connect(db_vp) as vc:
+            assert vc.execute("SELECT value FROM meta WHERE key = 'vacuum_pending'").fetchone() == ("1",)
+        assert tss.delete_source(data, tid_vp, r2["path"]) is True
+    assert r3["path"] and tsv.container_has_packable_rows(data, tid_vp) is True
+    assert tss.vacuum_pending_container(db_vp, max_pages=4096) is True
+    assert tsv.container_has_packable_rows(data, tid_vp) is False
+
+    # 3. store_checkpoint_if_absent repairs corrupt legacy loose file and unlinks damaged loose file once container verifies.
+    tid_lr = "task-loose-repair"
+    rel_lr = "source_handles/context_checkpoints/owner-wait-lr.json"
+    loose_lr = evidence_packs._handle_path(data, tid_lr, rel_lr)
+    loose_lr.parent.mkdir(parents=True, exist_ok=True)
+    loose_lr.write_bytes(b'{"corrupt": ')
+    good_lr = b'{"repaired": true}\n'
+    tsv.store_checkpoint_if_absent(data, tid_lr, rel_lr, good_lr, source_id="lr", fence=lambda: None)
+    assert tss.get_source_bytes(data, tid_lr, rel_lr) == good_lr
+    assert not loose_lr.exists()
+
+    # 4. verify_virtual_retained_handle validates sha256 without decompressing piece payloads.
+    digest_lr = hashlib.sha256(good_lr).hexdigest()
+    target_lr = artifacts.task_artifacts_dir(data, tid_lr, create=False) / rel_lr
+    decomp = []
+    real_decomp = tss._decompress_piece
+    with monkeypatch.context() as mp:
+        mp.setattr(tss, "_decompress_piece", lambda *a, **kw: decomp.append(1) or real_decomp(*a, **kw))
+        assert tsv.verify_virtual_retained_handle(data, tid_lr, rel_lr, digest_lr, target_lr) == target_lr
+    assert decomp == []
+    with pytest.raises(ValueError, match="sha256"):
+        tsv.verify_virtual_retained_handle(data, tid_lr, rel_lr, "0" * 64, target_lr)
+
+    # 5. Export / materialization confines intermediate parent symlinks.
+    if hasattr(_os, "symlink"):
+        tid_sym = "task-export-sym"
+        tss.put_source(data, tid_sym, "workspace_residual/sub/file.txt", b"safe", category="workspace_residual", source_id="s")
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        task_dir = artifacts.task_artifacts_dir(data, tid_sym, create=True)
+        (task_dir / "workspace_residual").mkdir(parents=True, exist_ok=True)
+        (task_dir / "workspace_residual" / "sub").symlink_to(outside)
+        with pytest.raises(ValueError, match="symlink"):
+            tsv.export_sources_to_loose(data, tid_sym)
+        report = {"packs": 0, "handles": 0, "bytes": 0}
+        with pytest.raises(evidence_packs.EvidenceCorrupt, match="symlink"):
+            tsv.materialize_containers_for_older_body([data], report)

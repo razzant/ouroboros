@@ -111,7 +111,12 @@ def _release_unless_kept(data_root: Any, task_id: str, area: pathlib.Path, summa
     from ouroboros.workspace_residual import verify_seat_ignored_before_release
     with gate(data_root, task_id, timeout_sec=0) as why:
         if not why and not verify_seat_ignored_before_release(pathlib.Path(data_root), task_id, area, area.parent, list(summary.get("ignored_not_retained") or ())):
-            return {**summary, "area": str(area), "kept_reason": "capture_unproven"}
+            held = {**summary, "area": str(area), "kept_reason": "capture_unproven"}
+            if ev := summary.get("evidence_dir"):
+                ev_path = pathlib.Path(ev)
+                if ev_path.is_dir() and ev_path.resolve(strict=False).is_relative_to(pathlib.Path(data_root).resolve(strict=False)):
+                    atomic_write_json(ev_path / "summary.json", held)
+            return held
         released = summary if why else _release_area(area, summary, git)
         if not (why or "cleanup_error" in released):
             release_seat_scratch(data_root, task_id, area.parent)
@@ -393,9 +398,9 @@ def _prepare_locked(data_root: Any, task_id: str, operation_id: str, source: Map
     if recorded and recorded.get("source") != dict(source):
         raise CheckingAreaUnavailable("the same checking operation cannot change its frozen source")
     receipt = _receipt(data_root, task_id, operation_id)
-    if recorded and area.is_dir() and not recorded.get("materializing") and receipt.get("status") not in _RECEIPTED:
+    if recorded and area.is_dir() and not recorded.get("materializing") and (receipt.get("status") not in _RECEIPTED or receipt.get("kept_reason")):
         made_by = recorded.pop("allocated_by", None)  # reused: its maker can no longer prove it unused
-        if receipt:  # kept for its failed capture: reused as left, captured anew; only a new run proves its end
+        if receipt:  # kept for its failed/unproven capture: reused as left, captured anew; only a new run proves its end
             recorded.update(capture_id=uuid.uuid4().hex, created_at=utc_now_iso())
         if receipt or made_by:
             atomic_write_json(marker, recorded)
@@ -920,7 +925,7 @@ def _retire_previous_turn(data_root: Any, task_id: str, previous: Mapping[str, A
     receipt = _receipt(data_root, task_id, operation)
     if not receipt:
         raise CheckingAreaUnavailable("the previous thread turn could not be captured; copy retained")
-    if receipt.get("status") == "capture_failed":  # its bytes stay with that turn, never block this one
+    if receipt.get("status") == "capture_failed" or receipt.get("kept_reason"):  # its bytes stay with that turn, never block this one
         _move_area(area, unindexed(home, "area"), previous.get("git"))
 
 

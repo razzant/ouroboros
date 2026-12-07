@@ -57,7 +57,7 @@ from ouroboros.config import (
     PANIC_EXIT_CODE,
     PID_FILE, PORT_FILE,
     REPO_DIR,
-    RESTART_EXIT_CODE,
+    EXPORT_REFUSED_EXIT_CODE, RESTART_EXIT_CODE,
     SETTINGS_PATH,
     acquire_pid_lock,
     apply_settings_to_env as _apply_settings_to_env,
@@ -807,9 +807,7 @@ def agent_lifecycle_loop(port: int = AGENT_SERVER_PORT) -> None:
             break
 
         if _agent_restart_requested.is_set():
-            # Launcher-requested recycle (first-run configuration): deliberate,
-            # so it skips crash accounting exactly like the agent's own code-42
-            # restart. No dependency sync — nothing about the checkout changed.
+            # Launcher-requested recycle skips crash accounting like code-42; no dep sync needed.
             _agent_restart_requested.clear()
             log.info("Restarting the agent to adopt the saved first-run configuration.")
             continue
@@ -819,10 +817,7 @@ def agent_lifecycle_loop(port: int = AGENT_SERVER_PORT) -> None:
             sync_existing_repo_from_bundle(_bootstrap_context())  # a deployment policy's packages are its administrator's: none synced
             if not os.environ.get("OUROBOROS_DEPLOYMENT_POLICY", "").strip() and not install_deps(_bootstrap_context()):
                 # Retry dependency sync once before letting imports fail under the crash fuse.
-                log.error(
-                    "Dependency install failed after the restart request; "
-                    "retrying once in %ds.", _DEPS_RETRY_DELAY_SEC,
-                )
+                log.error("Dependency install failed after the restart request; retrying once in %ds.", _DEPS_RETRY_DELAY_SEC)
                 time.sleep(_DEPS_RETRY_DELAY_SEC)
                 if not install_deps(_bootstrap_context()):
                     log.error(
@@ -835,6 +830,10 @@ def agent_lifecycle_loop(port: int = AGENT_SERVER_PORT) -> None:
             if launcher_sources_changed(REPO_DIR, bundle_dir=_bundle_dir(), source_root=pathlib.Path(__file__).parent):
                 _exec_source_launcher(transfer_when_windowed)  # refused: this shell starts the next generation
             continue
+
+        if exit_code == EXPORT_REFUSED_EXIT_CODE:
+            log.critical("Server refused restart because source container export failed (exit code %d); stopping launcher.", exit_code)
+            break
 
         now = time.time()
         crash_times.append(now)

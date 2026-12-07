@@ -863,15 +863,13 @@ class PackSweep:
         if self.rows is not None:
             return
         self.taking = True
-        try:
-            self._manifest_unknown = False
-            with store.open_store(self.root, write=False) as txn:
-                rows = keep_rows(self.root, txn=txn)
-                self.legacy_rows, self.legacy_backfill = _legacy_keep_rows(txn)
-            self.unknown = self.legacy_backfill
-            self.collect_keep({**rows, **self.legacy_rows})
-        finally:
-            self.taking = False
+        self._manifest_unknown = False
+        with store.open_store(self.root, write=False) as txn:
+            rows = keep_rows(self.root, txn=txn)
+            self.legacy_rows, self.legacy_backfill = _legacy_keep_rows(txn)
+        self.unknown = self.legacy_backfill
+        self.collect_keep({**rows, **self.legacy_rows})
+        self.taking = False
 
     def refresh_legacy_backfill(self) -> None:
         """Additively fold legacy keep-rows once backfill completes while keeping prior holds."""

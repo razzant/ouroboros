@@ -591,7 +591,7 @@ def test_main_refuses_restart_when_source_container_export_fails(monkeypatch, tm
     finally:
         _stop_restart_watcher(server)
     assert restarts == []
-    assert exits == [1]
+    assert exits == [server.EXPORT_REFUSED_EXIT_CODE]
 
 
 @pytest.mark.parametrize("launcher_managed", [True, False])
@@ -1922,3 +1922,16 @@ def test_supervisor_revival_clears_a_stale_stop_flag(monkeypatch):
         assert started == [server._supervisor_generation]  # the latch-checking thread body (#1142)
     finally:
         server._supervisor_stop.clear()
+
+
+def test_export_refused_exit_code_contracts():
+    """Astra B1 / Opus A1: EXPORT_REFUSED_EXIT_CODE=43 exits cleanly from server and stops launcher without crash loop."""
+    import pathlib
+    from ouroboros import config
+
+    assert config.EXPORT_REFUSED_EXIT_CODE == 43
+    srv_src = (pathlib.Path(config.__file__).resolve().parent.parent / "server.py").read_text(encoding="utf-8")
+    lnch_src = (pathlib.Path(config.__file__).resolve().parent.parent / "launcher.py").read_text(encoding="utf-8")
+    assert "exit_after_shutdown(EXPORT_REFUSED_EXIT_CODE)" in srv_src
+    assert "if exit_code == EXPORT_REFUSED_EXIT_CODE:" in lnch_src
+    assert lnch_src.index("if exit_code == EXPORT_REFUSED_EXIT_CODE:") < lnch_src.index("crash_times.append(")

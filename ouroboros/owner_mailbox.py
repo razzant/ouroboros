@@ -631,11 +631,11 @@ def promote_owner_attachments(parent: Any, child: Any, task_id: str, state: Dict
         if error:
             raise OSError(error)
         for ref in refs:
-            expected_sha = str(ref.get("sha256") or "")
-            if not expected_sha:
-                raise ValueError("attachment manifest ref missing sha256")
-            rel = pathlib.PurePosixPath(str(ref["path"]))
-            src = task_artifact_dir_path(child, task_id) / ref["path"]
+            raw_path, expected_sha = str(ref.get("path") or ""), str(ref.get("sha256") or "")
+            if not raw_path or not expected_sha:
+                raise ValueError("attachment manifest ref missing path or sha256")
+            rel = pathlib.PurePosixPath(raw_path)
+            src = task_artifact_dir_path(child, task_id) / raw_path
             if len(rel.parts) == 3 and rel.parts[:2] == ("source_handles", "context_checkpoints") and not src.exists():
                 source_id, ext = rel.name.rsplit(f"-{expected_sha}.", 1)
                 raw = read_actor_source_bytes(child, task_id, ref, retained=False)

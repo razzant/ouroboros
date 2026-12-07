@@ -598,8 +598,8 @@ def test_a_generation_closed_inside_a_mailbox_cleanup_writes_and_unlinks_nothing
         artifacts.stream_artifact_file(Path(item["abs_path"]), expected=item)
 
 
-def test_promote_owner_attachments_propagates_publication_closed_on_staged_and_container_refs(tmp_path):
-    """Neon / Opus A2 / Astra #4: PublicationClosed propagates past error wrapping in manifest & mailbox promotion."""
+def test_promote_owner_attachments_propagates_publication_closed_on_staged_and_container_refs(tmp_path, monkeypatch):
+    """Neon / Opus A2 / Astra #4 / artifacts.py:468: PublicationClosed propagates past error wrapping in manifest & mailbox promotion."""
     from ouroboros import observability
 
     data = tmp_path / "data"
@@ -618,13 +618,25 @@ def test_promote_owner_attachments_propagates_publication_closed_on_staged_and_c
             observability.promote_child_task_refs(data, drive, TASK, {"status": "completed", "result": "ok"})
     assert state["pending_refs"] == [] and state["unavailable_refs"] == []
 
-    # Removing loose manifest JSON exercises the container-backed >25 attachment_manifest_ref branch directly.
+    # Removing loose manifest JSON and bypassing materialize hits the container-backed >25 attachment_manifest_ref loop directly.
     refs = []
     owner_mailbox.owner_attachment_manifest(drive, TASK, _source_refs=refs, answers=True)
     assert refs and len(refs) == 1
     loose_manifest = artifacts.task_artifact_dir_path(drive, TASK) / refs[0]["path"]
     loose_manifest.unlink(missing_ok=True)
+    with monkeypatch.context() as mp:
+        mp.setattr(artifacts, "materialize_inherited_attachment_manifest", lambda *_a, **_k: ([], ""))
+        with task_custody.publication_fence(lambda: True):
+            with pytest.raises(task_custody.PublicationClosed):
+                owner_mailbox.promote_owner_attachments(data, drive, TASK, state)
+    assert state["pending_refs"] == [] and state["unavailable_refs"] == []
+
+    # promote_task_attachment_refs also propagates PublicationClosed instead of converting to pending_refs/unavailable_refs.
+    t2 = "task-contract-fenced"
+    drive2 = headless.prepare_task_drive(data, t2, "empty")
+    (tmp_path / "m2").mkdir(parents=True, exist_ok=True)
+    manifest2 = _staged(tmp_path / "m2", drive2, 2, "c")
     with task_custody.publication_fence(lambda: True):
         with pytest.raises(task_custody.PublicationClosed):
-            owner_mailbox.promote_owner_attachments(data, drive, TASK, state)
+            artifacts.promote_task_attachment_refs(data, drive2, t2, {"task_contract": {"attachment_manifest": manifest2}}, state)
     assert state["pending_refs"] == [] and state["unavailable_refs"] == []

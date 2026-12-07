@@ -465,6 +465,8 @@ def promote_task_attachment_refs(parent: Any, child: Any, task_id: str, result: 
         result.update(authority)
         if isinstance(result.get("metadata"), dict) and isinstance(result["metadata"].get("task_contract"), dict):
             result["metadata"] = {**result["metadata"], "task_contract": result["task_contract"]}
+    except PublicationClosed:
+        raise
     except (OSError, ValueError, TypeError) as exc:
         paths = [str(row.get("abs_path") or "") for row in rows if isinstance(row, dict)]
         state["unavailable_refs"].append({"kind": "task_attachment", "reason": f"{type(exc).__name__}: {exc}"})

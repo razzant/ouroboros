@@ -1116,9 +1116,24 @@ def test_a_checkout_moved_by_hand_gets_the_bindings_at_the_restart_exit(target_r
     from ouroboros import artifacts, task_source_views as tsv
 
     artifacts.store_actor_source_bytes(root, "t-late-ckpt", category="context_checkpoints", source_id="c1", data=b"{}", extension="json")
-    monkeypatch.setattr(store_bindings, "export_for_older_body", lambda *_a, **_kw: {"status": "completed"})
-    monkeypatch.setattr(tsv, "materialize_containers_for_older_body", lambda *_a, **_kw: (_ for _ in ()).throw(OSError("disk full")))
-    c_fail = store_switch.switch_at_restart(root, repo, census)
+    with monkeypatch.context() as scoped:
+        scoped.setattr(store_bindings, "export_for_older_body", lambda *_a, **_kw: {"status": "completed"})
+        scoped.setattr(tsv, "materialize_containers_for_older_body", lambda *_a, **_kw: (_ for _ in ()).throw(OSError("disk full")))
+        c_fail = store_switch.switch_at_restart(root, repo, census)
     assert c_fail["status"] == "failed" and "disk full" in c_fail["source_containers_failed"]
     rows2 = [json.loads(line) for line in (root / "logs" / "supervisor.jsonl").read_text(encoding="utf-8").splitlines()]
     assert any(row.get("type") == "source_containers_export_failed" for row in rows2)
+
+    # Round 6 Astra B1: blockers still attempt container export in _export_for_checkout; T2 switch failures set source_containers_failed.
+    root2 = _bound_root(tmp_path / "r2")
+    artifacts.store_actor_source_bytes(root2, "t-blk", category="context_checkpoints", source_id="c2", data=b'{"x":1}', extension="json")
+    exported_with_blockers = store_switch._export_for_checkout(root2, repo, new, blockers=["worker_exits_unconfirmed"])
+    assert exported_with_blockers.get("blockers") == ["worker_exits_unconfirmed"]
+    assert not exported_with_blockers.get("source_containers_failed")
+    assert (root2 / "task_results" / "artifacts" / "t-blk" / "source_handles" / "context_checkpoints").is_dir()
+
+    root3 = _bound_root(tmp_path / "r3")
+    artifacts.store_actor_source_bytes(root3, "t-t2fail", category="context_checkpoints", source_id="c3", data=b"{}", extension="json")
+    monkeypatch.setattr(store_switch, "switch_needs", lambda *_a, **_k: {"facts": True, "money": False, "handles": False, "threads": False, "dialogue": False})
+    t2_fail = store_switch.switch_at_restart(root3, repo, {"worker_exits": None, "live_children": [], "owned_stop": {"state": "completed"}})
+    assert t2_fail["status"] == "refused" and "quiescence_unconfirmed" in t2_fail.get("source_containers_failed", "")

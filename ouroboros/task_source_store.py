@@ -160,6 +160,9 @@ def _container_lock(db_path: pathlib.Path, *, create_parent: bool = False, timeo
                     continue
                 if need_lock:
                     if create_parent:
+                        if not db_path.parent.is_dir():
+                            from ouroboros.task_custody import fence_publication
+                            fence_publication()
                         db_path.parent.mkdir(parents=True, exist_ok=True)
                     if db_path.parent.is_dir() and not os.access(db_path.parent, os.W_OK | os.X_OK):
                         raise PermissionError(errno.EACCES, f"source container directory not writable: {db_path.parent}")
@@ -531,11 +534,11 @@ def _put_with_chunks(
     container_path: Any = None, record_amp: bool = True, verify_existing: bool = False,
 ) -> Dict[str, Any]:
     from ouroboros.task_custody import fence_publication
-
     db_path = _resolve_db_path(drive_root, task_id, container_path)
     now = _utc_now_iso()
     stored_delta = 0
     with _container_lock(db_path, create_parent=True):
+        fence_publication()
         with contextlib.closing(_connect(db_path, create=True, drive_root=drive_root)) as conn:
             assert conn is not None
             conn.execute("BEGIN IMMEDIATE")
@@ -569,14 +572,12 @@ def _put_with_chunks(
                 with contextlib.suppress(sqlite3.Error):
                     conn.execute("ROLLBACK")
                 raise
-    if record_amp and drive_root is not None:
-        fence_publication()
-        with contextlib.suppress(OSError, ValueError):
-            record_write_amp(drive_root, logical_bytes=size, stored_bytes=stored_delta, category=category)
-    return {
-        "path": norm_rel, "category": str(category), "source_id": str(source_id),
-        "sha256": digest, "size": size, "stored_delta": stored_delta, "container": str(db_path),
-    }
+        if record_amp and drive_root is not None:
+            fence_publication()
+            with contextlib.suppress(OSError, ValueError):
+                record_write_amp(drive_root, logical_bytes=size, stored_bytes=stored_delta, category=category)
+    return {"path": norm_rel, "category": str(category), "source_id": str(source_id),
+            "sha256": digest, "size": size, "stored_delta": stored_delta, "container": str(db_path)}
 
 
 def put_source(
@@ -756,7 +757,7 @@ def verify_source_sha256(
 
 
 def _vacuum_container(conn: sqlite3.Connection, *, max_pages: int = 4096) -> bool:
-    conn.execute(f"PRAGMA incremental_vacuum({max(1, int(max_pages))})").fetchall()
+    conn.executescript(f"PRAGMA incremental_vacuum({max(1, int(max_pages))});")
     rem = int(conn.execute("PRAGMA freelist_count").fetchone()[0])
     mode = conn.execute("PRAGMA journal_mode").fetchone()
     if mode and str(mode[0]).lower() == "wal":
@@ -838,6 +839,7 @@ def retire_source(
                     )
                     conn.execute("DELETE FROM span WHERE rel_path = ?", (norm_rel,))
                     _delete_orphan_pieces(conn)
+                    conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('vacuum_pending', '1')")
                     conn.execute("COMMIT")
                 else:
                     conn.execute("ROLLBACK")
@@ -970,6 +972,8 @@ def delete_source(
                     conn.execute("DELETE FROM source")
                     conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('unlink_pending', '1')")
                     empty = True
+                else:
+                    conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('vacuum_pending', '1')")
                 conn.execute("COMMIT")
             except Exception:
                 with contextlib.suppress(sqlite3.Error):
@@ -991,6 +995,5 @@ def has_source_container(task_dir: Any) -> bool:
 def __getattr__(name: str) -> Any:
     if name in _VIEW_EXPORTS:
         from ouroboros import task_source_views
-
         return getattr(task_source_views, name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

@@ -1000,9 +1000,9 @@ def _export_for_checkout(root: pathlib.Path, repo_dir: Any, head: str, *, blocke
     if need_containers:
         if not waited:
             wait_ready(root)
+        if blockers:
+            out["blockers"] = list(blockers)
         try:
-            if blockers:
-                raise RuntimeError(f"quiescence_unconfirmed: {', '.join(blockers)}")
             out["source_containers"] = _export_source_containers(root)
         except Exception as exc:
             err = f"{type(exc).__name__}: {exc}"
@@ -1065,5 +1065,10 @@ def switch_at_restart(root: Any, repo_dir: Any, cleanup: Any, *, restart_drained
     except Exception as exc:
         log.critical("Authority switch at the restart exit raised; the intent waits for the next boot", exc_info=True)
         outcome = {"status": "error", "error": f"{type(exc).__name__}: {exc}"}
+    head = rev_parse(repo_dir, "HEAD")
+    if head and lacks_source_container_reader(repo_dir, head) and outcome.get("status") != "completed" and not outcome.get("source_containers_failed"):
+        rec = read_json_dict(root / RECEIPT_REL) or {}
+        if not (isinstance(rec.get("steps"), dict) and rec["steps"].get("source_containers") is not None):
+            outcome["source_containers_failed"] = str(outcome.get("error") or outcome.get("reason") or outcome.get("status") or "switch_failed")
     log.warning("Authority switch at the restart exit: %s", outcome)
     return outcome

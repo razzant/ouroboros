@@ -678,24 +678,29 @@ def test_gc_removes_only_candidates_without_unique_work(body):
     junk = body_candidate.prepare(junk_ctx)
     (pathlib.Path(junk["path"]) / "ouroboros/__pycache__").mkdir()
     (pathlib.Path(junk["path"]) / "ouroboros/__pycache__/mod_a.cpython-311.pyc").write_bytes(b"\0cache")
-    env_root = pathlib.Path(body_candidate.process_environment(junk_ctx, junk_ctx.repo_dir)["HOME"]).parent
+    held_ctx = make_ctx(serving, data, "gc-held")
+    held = body_candidate.prepare(held_ctx)
+    (pathlib.Path(held["path"]) / "scratch.tmp").write_bytes(b"unique")
+    env_root = pathlib.Path(body_candidate.process_environment(held_ctx, held_ctx.repo_dir)["HOME"]).parent
 
     kept_fresh = subagent_worktrees.prune_orphans(retention_days=30)
     assert kept_fresh["removed"] == 0 and pathlib.Path(clean["path"]).is_dir()
 
     # A clean checkout still belongs to its live owner; age cannot remove its working address.
-    assert _expire_all() == {"removed": 0, "kept": 2}
+    assert _expire_all() == {"removed": 0, "kept": 3}
     _terminal(data, "gc-clean")
     _terminal(data, "gc-junk")
+    _terminal(data, "gc-held")
     report = _expire_all()
 
-    # A name the patch rules leave out is no evidence the file is temporary: that candidate stays.
-    assert report["removed"] == 1
-    assert not pathlib.Path(clean["path"]).exists() and pathlib.Path(junk["path"]).is_dir() and env_root.is_dir()
-    (pathlib.Path(junk["path"]) / "ouroboros/__pycache__/mod_a.cpython-311.pyc").unlink()
+    # Verified rebuildable __pycache__ releases with clean; non-cache scratch.tmp stays held.
+    assert report["removed"] == 2
+    assert not pathlib.Path(clean["path"]).exists() and not pathlib.Path(junk["path"]).exists()
+    assert pathlib.Path(held["path"]).is_dir() and env_root.is_dir()
+    (pathlib.Path(held["path"]) / "scratch.tmp").unlink()
     assert _expire_all()["removed"] == 1
 
-    assert not pathlib.Path(clean["path"]).exists() and not pathlib.Path(junk["path"]).exists()
+    assert not pathlib.Path(held["path"]).exists()
     assert not env_root.exists()
     assert git(serving, "branch", "--list", "candidate/*") == ""
     assert body_candidate.list_candidates() == []
@@ -745,6 +750,11 @@ def test_gc_preserves_dirty_untracked_ignored_binary_and_committed_work_before_d
     assert git(serving, "for-each-ref", body_candidate.PIN_PREFIX) == ""
     _terminal(data, "gc-unique")
 
+    # Fork 2A: non-cache ignored local-notes/ignored.md holds candidate rather than force-pinning into Git.
+    assert _expire_all() == {"removed": 0, "kept": 1}
+    assert (candidate / "local-notes/ignored.md").read_text() == "ignored but unique\n"
+    (candidate / "local-notes/ignored.md").unlink()
+
     report = _expire_all()
 
     pin = body_candidate.PIN_PREFIX + bound["candidate_id"]
@@ -752,7 +762,6 @@ def test_gc_preserves_dirty_untracked_ignored_binary_and_committed_work_before_d
     assert git(serving, "rev-parse", f"{pin}^") == tip
     assert git(serving, "show", f"{pin}:ouroboros/mod_b.py") == "GEN = 'DIRTY'"
     assert git(serving, "show", f"{pin}:untracked.txt") == "loose"
-    assert git(serving, "show", f"{pin}:local-notes/ignored.md") == "ignored but unique"
     shown = subprocess.run(["git", "show", f"{pin}:big.bin"], cwd=serving, capture_output=True, check=True).stdout
     assert shown == binary
     assert git(serving, "ls-tree", "-r", "--name-only", pin, "--", "ouroboros/gone.py") == ""

@@ -594,6 +594,12 @@ def prune_review_checkouts(data_root: Any, live_task_ids: Any, *, views_since: O
                     from ouroboros.workspace_residual import verify_seat_ignored_before_release
 
                     if not verify_seat_ignored_before_release(pathlib.Path(data_root), task_id, area, home, ignored):
+                        held_r = {**receipt, "area": str(area), "kept_reason": "capture_unproven"}
+                        if ev := receipt.get("evidence_dir"):
+                            ev_path = pathlib.Path(ev)
+                            if ev_path.is_dir() and ev_path.resolve(strict=False).is_relative_to(pathlib.Path(data_root).resolve(strict=False)):
+                                from ouroboros.utils import atomic_write_json
+                                atomic_write_json(ev_path / "summary.json", held_r)
                         report["kept"] += 1
                         holds.note("capture_unproven", home.name)
                         return True

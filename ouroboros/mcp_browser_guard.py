@@ -26,15 +26,14 @@ asks) sends one UTF-8 JSON line per TCP connection and gets one line back:
   resource ceiling, runtime-data and protected paths) of its symlink-resolved target, with ``read_file``'s
   root inference (an absolute path selects the root holding it, else ``active_workspace``) and its
   own optional selectors (``bucket``/``skill_name`` of a ``skill_payload`` file, ``""`` when absent);
-  each must open no-follow as a regular file through the store's raw reader as ``read_file`` reads
-  (``ConfinedDirectory.open_for_read`` of a folder held for search alone: a WAL index refused unopened, no
-  descriptor closed under this process's SQLite locks; an absent packed checkpoint written back first, as
-  ``read_file`` does), a managed work path through ``read_file``'s own ``work_domain.read_bytes`` (never a
-  service open of its spelling). Intake does not invoke the ``read_file`` tool or inherit its
-  availability; the calling MCP tool retains its own dispatch checks. At most ``FILE_INTAKE_FILES``
-  files and ``FILE_INTAKE_BYTES`` (20 MiB) together are selected, a growing file only to that bound.
-  Restoring a packed source happens first and may read and write the whole member, even when the
-  selection then exceeds the bound. Selected bytes are retained by ``store_actor_source_bytes``
+  each must open no-follow as a regular file through the store's raw reader or read directly
+  from ``sources.sqlite`` / ``.xz`` packs without loose extraction (a WAL index refused unopened, no
+  descriptor closed under this process's SQLite locks), a managed work path through ``read_file``'s
+  own ``work_domain.read_bytes`` (never a service open of its spelling). Intake does not invoke the
+  ``read_file`` tool or inherit its availability; the calling MCP tool retains its own dispatch
+  checks. At most ``FILE_INTAKE_FILES`` files and ``FILE_INTAKE_BYTES`` (20 MiB) together are selected,
+  a growing or packed/container source exceeding that bound is refused without full read or disk
+  write. Selected bytes are retained by ``store_actor_source_bytes``
   and answered by absolute ``path``, original basename ``name`` (the selected spelling's),
   ``size`` and ``sha256``, never inline. Any refusal, or the session closing meanwhile,
   answers no file at all; bytes already retained stay, unanswered, under their digest name.

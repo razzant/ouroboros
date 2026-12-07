@@ -1383,3 +1383,25 @@ def test_exact_resume_verifies_refreshed_pause_ref_off_lock_and_never_reads_unde
         res_rot = queue.resume_budget_paused_task("pause-rot")
     assert res_rot["ok"] is False and res_rot["error"] == "selection_authority_changed"
     assert rot_reads and not any(rot_reads)
+
+
+def test_observe_exact_resume_prefers_nested_checkpoint_pause_id(tmp_path, monkeypatch):
+    """Astra #8: nested checkpoint.pause_id takes precedence over stale outer pause_id."""
+    from ouroboros import artifacts, budget_pause, owner_pause
+    from supervisor import budget_resume, continuation_admission
+
+    monkeypatch.setattr(owner_pause, "read_fence", lambda *_a, **_kw: {})
+    monkeypatch.setattr(budget_pause, "observe_task_runs", lambda *_a, **_kw: {"runs": []})
+    monkeypatch.setattr(continuation_admission, "action_writers", lambda *_a, **_kw: [])
+    tid = "pause-nested-id"
+    ref = artifacts.store_actor_source_bytes(tmp_path, tid, category="context_checkpoints", source_id="nested", data=b"{}", extension="json")
+    task = {
+        "id": tid, "root_task_id": tid,
+        "_budget_pause": {
+            "pause_id": "outer-stale-id", "reason": "budget",
+            "checkpoint": {"pause_id": "inner-fresh-id", "source_ref": ref},
+        },
+    }
+    ext, refusal = budget_resume.observe_exact_resume(None, task, tid, tmp_path, gaps=[])
+    assert refusal is None and ext is not None
+    assert ext["verified_source_ref"] == [("inner-fresh-id", ref, True)]

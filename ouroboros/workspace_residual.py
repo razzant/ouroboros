@@ -18,6 +18,9 @@ from ouroboros.workspace_residual_git import (
     capture_git_commits,
     is_initializing_worktree_lock as is_initializing_worktree_lock,
     readonly_patch_unsaved,
+    safe_checkout_work,
+    safe_git_env,
+    safe_seat_ignored_and_tip,
     stamp_preflight_owner as stamp_preflight_owner,
     sweep_abandoned_preflight_trees as sweep_abandoned_preflight_trees,
 )
@@ -307,8 +310,7 @@ def _work_fingerprint(path: pathlib.Path, work: Dict[str, Any]) -> str:
     from ouroboros import subagent_worktrees as sw
 
     digest = hashlib.sha256()
-    env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0"}
-    digest.update(sw._git_env(path, "ls-files", "-s", "-z", env=env).stdout)
+    digest.update(sw._git_env(path, "-c", "core.fsmonitor=false", "-c", "core.hooksPath=", "-c", "core.pager=cat", "ls-files", "-s", "-z", env=safe_git_env()).stdout)
     digest.update(str(work.get("tip") or "").encode("utf-8"))
     for rel in sorted(set(work.get("tracked") or []) | set(work.get("untracked") or [])):
         target = _confined_workspace_path(path, rel)
@@ -374,28 +376,54 @@ def _put_verified_file(
     return str(res["sha256"]), int(res["size"])
 
 
+def _has_installation_secrets(payload: bytes, secret_values: Any) -> bool:
+    if not secret_values or not payload:
+        return False
+    from ouroboros.secret_masking import SecretScan
+    scan = SecretScan(secret_values)
+    scan.write(payload)
+    return scan.found
+
+
+def _file_has_installation_secrets(target: pathlib.Path, secret_values: Any) -> bool:
+    if not secret_values:
+        return False
+    from ouroboros.secret_masking import SecretScan
+    with open(target, "rb") as fh:
+        return SecretScan(secret_values).read_from(fh)
+
+
+def _bundle_has_installation_secrets(path: pathlib.Path, commit_base: str, env: Dict[str, str], secret_values: Any) -> bool:
+    if not secret_values or not commit_base:
+        return False
+    from ouroboros import subagent_worktrees as sw
+    rev = "HEAD" if commit_base == "__root__" else f"{commit_base}..HEAD"
+    raw = sw._git_env(
+        path, "-c", "core.fsmonitor=false", "-c", "core.hooksPath=", "-c", "core.pager=cat",
+        "log", "-p", "-m", "--no-ext-diff", "--no-textconv", "--no-color", rev, env=env,
+    ).stdout
+    return _has_installation_secrets(raw, secret_values)
+
+
 def capture_workspace_to_container(
     data_root: pathlib.Path, task_id: str, path: pathlib.Path, work: Dict[str, Any], caches: List[str],
     *, source_tag: str, record_receipt: bool = True, commit_base: str = "",
 ) -> Dict[str, Any]:
     """Persist diffs, staged/working deltas, files, commits, and cache receipt into ``sources.sqlite``."""
-    from ouroboros import body_candidate, subagent_worktrees as sw, task_source_store as tss
+    from ouroboros import secret_masking, subagent_worktrees as sw, task_source_store as tss
 
-    if path.is_symlink() or not path.is_dir():
+    if path.is_symlink() or not path.is_dir() or (path / ".git").is_symlink():
         raise ResidualCaptureRefused(CAPTURE_UNPROVEN, f"workspace missing or symlink: {path}")
     tid, c_path = _container_target(data_root, task_id, f"{path}:{source_tag}")
     exp_untracked = work.get("_expected_untracked") if "_expected_untracked" in work else work.get("untracked")
     fp_work = {**work, "untracked": exp_untracked or ()}
     before_fp = _work_fingerprint(path, fp_work)
-    env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0"}
-    patch_bytes = sw._git_env(path, "diff", "--binary", "--no-ext-diff", "--no-textconv", "--no-color", "HEAD", env=env).stdout
-    staged_bytes = sw._git_env(path, "diff", "--cached", "--binary", "--no-ext-diff", "--no-textconv", "--no-color", "HEAD", env=env).stdout
-    working_bytes = sw._git_env(path, "diff", "--binary", "--no-ext-diff", "--no-textconv", "--no-color", env=env).stdout
-    commits_bytes, bundle_bytes = capture_git_commits(path, commit_base, str(work.get("tip") or ""), env)
 
     all_paths = sorted(set(work.get("tracked") or []) | set(work.get("untracked") or []))
     if special := _find_special_file(path):
         raise ResidualCaptureRefused(CAPTURE_UNPROVEN, f"special file cannot be captured: {special}")
+    secret_values = secret_masking.installation_secret_bytes()
+    secret_paths: set[str] = set()
     for rel in all_paths:
         target = _confined_workspace_path(path, rel)
         try:
@@ -406,6 +434,21 @@ def capture_workspace_to_container(
             raise ResidualCaptureRefused("nested_repository", f"nested repository or directory cannot be captured: {rel}")
         if not (stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode)):
             raise ResidualCaptureRefused(CAPTURE_UNPROVEN, f"special file cannot be captured: {rel}")
+        if stat.S_ISREG(st.st_mode) and _file_has_installation_secrets(target, secret_values):
+            secret_paths.add(rel)
+
+    env = safe_git_env()
+    ps = ["--", ".", *(f":(exclude,literal){rel}" for rel in sorted(secret_paths))] if secret_paths else []
+    diff_flags = ("-c", "core.fsmonitor=false", "-c", "core.hooksPath=", "diff", "--binary", "--no-ext-diff", "--no-textconv", "--no-color")
+    patch_bytes = sw._git_env(path, *diff_flags, "HEAD", *ps, env=env).stdout
+    staged_bytes = sw._git_env(path, *diff_flags, "--cached", "HEAD", *ps, env=env).stdout
+    working_bytes = sw._git_env(path, *diff_flags, *ps, env=env).stdout
+    commits_bytes, bundle_bytes = capture_git_commits(path, commit_base, str(work.get("tip") or ""), env)
+    if (
+        any(_has_installation_secrets(buf, secret_values) for buf in (patch_bytes, staged_bytes, working_bytes, commits_bytes))
+        or (bundle_bytes and _bundle_has_installation_secrets(path, commit_base, env, secret_values))
+    ):
+        raise ResidualCaptureRefused("installation_secret", "workspace diff or commit contains installation secret")
 
     totals = [0, 0, 0]
     for patch_name, raw_patch in (
@@ -422,7 +465,9 @@ def capture_workspace_to_container(
         except FileNotFoundError:
             entries[rel] = {"type": "missing"}
             continue
-        if stat.S_ISLNK(st.st_mode):
+        if rel in secret_paths:
+            entries[rel] = {"type": "omitted_installation_secret"}
+        elif stat.S_ISLNK(st.st_mode):
             entries[rel] = {"type": "symlink", "target": os.readlink(target)}
         elif stat.S_ISREG(st.st_mode):
             blob_rel = f"{RESIDUAL_CATEGORY}/{source_tag}/blobs/{hashlib.sha256(rel.encode('utf-8', 'replace')).hexdigest()[:12]}-{pathlib.PurePosixPath(rel).name}"
@@ -451,7 +496,7 @@ def capture_workspace_to_container(
             tss.record_write_amp(data_root, logical_bytes=totals[0], stored_bytes=totals[1],
                                  category=RESIDUAL_CATEGORY, writes=totals[2])
 
-    after_work = body_candidate.checkout_work(path)
+    after_work = safe_checkout_work(path)
     if (
         (set(after_work["tracked"]), set(after_work["untracked"]), set(after_work["ignored"]), after_work["tip"])
         != (set(work.get("tracked") or []), set(exp_untracked or []), set(work.get("ignored") or []), work.get("tip"))
@@ -464,7 +509,8 @@ def capture_workspace_to_container(
 def _staged_diverging_paths(path: pathlib.Path) -> List[str]:
     from ouroboros import subagent_worktrees as sw
 
-    raw = sw._git_env(path, "status", "--porcelain", "-z", "--untracked-files=no", "--no-renames", env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"}).stdout
+    raw = sw._git_env(path, "-c", "core.fsmonitor=false", "-c", "core.hooksPath=",
+                      "status", "--porcelain", "-z", "--untracked-files=no", "--no-renames", env=safe_git_env()).stdout
     return [c[3:].decode("utf-8", "surrogateescape") for c in raw.split(b"\0") if len(c) > 3 and c[0:1] not in (b" ", b"?") and c[1:2] != b" "]
 
 
@@ -754,35 +800,61 @@ def discard_unsaved_copy(
 def verify_seat_ignored_before_release(
     data_root: pathlib.Path, task_id: str, area: pathlib.Path, home: pathlib.Path, ignored: List[str],
 ) -> bool:
-    """Before removing a receipted seat, hold live non-cache ignored files and disclose rebuildable caches."""
-    from ouroboros import task_source_store as tss
-    from ouroboros.body_candidate import checkout_work
+    """Before removing a receipted seat, verify live ignored/cache/commit custody in ``sources.sqlite``."""
+    from ouroboros import secret_masking, task_source_store as tss
     from ouroboros.review_checking import EVIDENCE_DIRNAME, _IGNORED_EVIDENCE_DIRS
 
     if not (area.exists() or area.is_symlink()):
         return True
-    if (area / ".git").is_symlink():
+    if area.is_symlink():
+        return False
+    try:
+        marker = json.loads((home / "checking.json").read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        marker = {}
+    except (OSError, ValueError):
+        return False
+    git_meta = marker.get("git") if isinstance(marker.get("git"), dict) else None
+    if (area / ".git").is_symlink() and not (git_meta and git_meta.get("objects")):
         return False
     excl = {EVIDENCE_DIRNAME, *_IGNORED_EVIDENCE_DIRS}
     cands = {r for rel in (ignored or ()) if (r := rel.rstrip("/")) and r.split("/", 1)[0] not in excl and os.path.lexists(area / r)}
-    if (area / ".git").exists():
+    tip = ""
+    if (area / ".git").exists() or (git_meta and git_meta.get("objects")):
         try:
-            cands.update(r for rel in (checkout_work(area).get("ignored") or ()) if (r := rel.rstrip("/")) and r.split("/", 1)[0] not in excl and os.path.lexists(area / r))
+            live_ign, tip = safe_seat_ignored_and_tip(area, git_meta)
         except Exception:
             return False
-    if not cands:
-        return True
-    caches, non_cache = classify_ignored_paths(area, sorted(cands))
+        cands.update(r for rel in live_ign if (r := rel.rstrip("/")) and r.split("/", 1)[0] not in excl and os.path.lexists(area / r))
+    caches, non_cache = ([], []) if not cands else classify_ignored_paths(area, sorted(cands))
     if non_cache:
         return False
-    if caches:
+    commit_base = _seat_commit_base(area, {"tip": tip}, marker)
+    if commit_base is None:
+        return False
+    commits_bytes, bundle_bytes = (b"", b"")
+    if commit_base:
+        g_env = safe_git_env()
+        try:
+            commits_bytes, bundle_bytes = capture_git_commits(area, commit_base, tip, g_env)
+        except Exception:
+            return False
+        s_vals = secret_masking.installation_secret_bytes()
+        if _has_installation_secrets(commits_bytes, s_vals) or (bundle_bytes and _bundle_has_installation_secrets(area, commit_base, g_env, s_vals)):
+            return False
+    if caches or commits_bytes or bundle_bytes:
         tag = hashlib.sha256(f"seat:{home.name}:{area}".encode("utf-8", "replace")).hexdigest()[:12]
         tid, c_path = _container_target(data_root, task_id, f"{area}:seat-{tag}")
-        receipt = {"schema": 1, "policy": "fork_2a_rebuildable_caches", "path": str(area),
-                   "released_caches": [{"path": rel, "size": (area / rel).lstat().st_size if (area / rel).is_file() else 0} for rel in caches]}
-        r_bytes = (json.dumps(receipt, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
         totals = [0, 0, 0]
-        _put_verified_bytes(data_root, tid, f"{RESIDUAL_CATEGORY}/seat-{tag}/residual_receipt.json", r_bytes, source_id=f"seat-{tag}-receipt", c_path=c_path, totals=totals)
+        if caches:
+            receipt = {"schema": 1, "policy": "fork_2a_rebuildable_caches", "path": str(area),
+                       "released_caches": [{"path": rel, "size": (area / rel).lstat().st_size if (area / rel).is_file() else 0} for rel in caches]}
+            _put_verified_bytes(data_root, tid, f"{RESIDUAL_CATEGORY}/seat-{tag}/residual_receipt.json",
+                                (json.dumps(receipt, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8"), source_id=f"seat-{tag}-receipt", c_path=c_path, totals=totals)
+        if commits_bytes:
+            _put_verified_bytes(data_root, tid, f"{RESIDUAL_CATEGORY}/seat-{tag}/commits.patch", commits_bytes, source_id=f"seat-{tag}-commits", c_path=c_path, totals=totals)
+        if bundle_bytes:
+            _put_verified_bytes(data_root, tid, f"{RESIDUAL_CATEGORY}/seat-{tag}/commits.bundle", bundle_bytes, source_id=f"seat-{tag}-bundle", c_path=c_path, totals=totals)
         if totals[2]:
             with contextlib.suppress(OSError, ValueError):
                 tss.record_write_amp(data_root, logical_bytes=totals[0], stored_bytes=totals[1], category=RESIDUAL_CATEGORY, writes=totals[2])
@@ -794,7 +866,7 @@ def _seat_commit_base(area: pathlib.Path, work: Dict[str, Any], marker: Dict[str
 
     source = marker.get("source") if isinstance(marker.get("source"), dict) else {}
     if (area / ".git").is_symlink():
-        return None
+        return "" if isinstance(marker.get("git"), dict) and marker["git"].get("objects") else None
     if not (area / ".git").exists():
         return ""
     parent = str(source.get("parent") or "")
@@ -802,11 +874,24 @@ def _seat_commit_base(area: pathlib.Path, work: Dict[str, Any], marker: Dict[str
     if parent:
         return parent if tip != parent else ""
     try:
-        unanchored = int(sw._git(area, "rev-list", "--count", tip, "--not", "--branches").stdout.strip() or "0")
+        unanchored = int(sw._git_env(
+            area, "-c", "core.fsmonitor=false", "-c", "core.hooksPath=",
+            "rev-list", "--count", tip, "--not", "--branches", env=safe_git_env(),
+        ).stdout.strip() or "0")
     except Exception:
         return None
     if unanchored == 0:
         return ""
+    if unanchored == 1 and source.get("kind") == "git_tree":
+        try:
+            hdr = sw._git_env(
+                area, "-c", "core.fsmonitor=false", "-c", "core.hooksPath=", "-c", "core.pager=cat",
+                "show", "-s", "--format=%T%n%P%n%s", tip, env=safe_git_env(),
+            ).stdout.decode("utf-8", "replace").splitlines()
+            if hdr == ["4b825dc642cb6eb9a060e54bf8d69288fbee4904", "", "ouroboros: empty base of a review seat"]:
+                return ""
+        except Exception:
+            return None
     return "__root__" if source.get("kind") == "git_tree" else None
 
 
@@ -815,7 +900,6 @@ def prepare_review_seat_release(
 ) -> Dict[str, Any]:
     """Auto-capture uncaptured diffs/commits/files + disclose caches and write durable receipt."""
     from ouroboros import subagent_worktrees as sw
-    from ouroboros.body_candidate import checkout_work
     from ouroboros.review_checking import _capture_directory
     from ouroboros.utils import atomic_write_json
 
@@ -829,7 +913,7 @@ def prepare_review_seat_release(
                 marker = json.loads((home / "checking.json").read_text(encoding="utf-8"))
             except FileNotFoundError:
                 marker = {}
-        work = checkout_work(area)
+        work = safe_checkout_work(area, marker.get("git"))
         if not work.get("tip"):
             return {"ok": False, "reason": CAPTURE_UNPROVEN}
         commit_base = _seat_commit_base(area, work, marker)
@@ -838,10 +922,10 @@ def prepare_review_seat_release(
         caches, non_cache = classify_ignored_paths(area, work["ignored"])
         if non_cache:
             return {"ok": False, "reason": CAPTURE_UNPROVEN, "non_cache_ignored": non_cache}
-        env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0"}
+        env = safe_git_env()
         has_diff = bool(
-            sw._git_env(area, "diff", "--no-ext-diff", "--no-textconv", "--no-color", "HEAD", env=env).stdout
-            or sw._git_env(area, "diff", "--cached", "--no-ext-diff", "--no-textconv", "--no-color", "HEAD", env=env).stdout
+            sw._git_env(area, "-c", "core.fsmonitor=false", "-c", "core.hooksPath=", "diff", "--no-ext-diff", "--no-textconv", "--no-color", "HEAD", env=env).stdout
+            or sw._git_env(area, "-c", "core.fsmonitor=false", "-c", "core.hooksPath=", "diff", "--cached", "--no-ext-diff", "--no-textconv", "--no-color", "HEAD", env=env).stdout
         )
         capture: Optional[Dict[str, Any]] = None
         if has_diff or work["tracked"] or work["untracked"] or caches or commit_base:

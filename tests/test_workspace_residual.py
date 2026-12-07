@@ -786,3 +786,94 @@ def test_sweep_refuses_foreign_locked_worktree_captures_detached_merge_bundle_an
     assert wr.verify_seat_ignored_before_release(data, "t-sym", bad_area, bad_seat, []) is False
     assert wr._seat_commit_base(bad_area, {"tip": base_sha}, marker) is None
     assert wr.prepare_review_seat_release(data, "t-sym", bad_area, bad_seat, marker=marker) == {"ok": False, "reason": wr.CAPTURE_UNPROVEN}
+
+
+def test_round6_secret_exclusion_hostile_git_seat_commits_and_kept_reason(tmp_path, monkeypatch):
+    """Astra B2/B3/B4: secret exclusion, hostile git config immunity, seat commit capture, kept_reason lifecycle."""
+    import hashlib
+    from ouroboros import body_candidate, review_checking, secret_masking, task_source_store as tss, workspace_residual as wr
+    from ouroboros.workspace_residual_git import safe_seat_ignored_and_tip
+
+    data, repo = tmp_path / "data", tmp_path / "repo"
+    _init_repo(repo)
+    (repo / "tracked_secret.txt").write_text("placeholder\n", encoding="utf-8")
+    _git(repo, "add", "tracked_secret.txt")
+    _git(repo, "commit", "-q", "-m", "add tracked file")
+    data.mkdir()
+
+    # 1. Installation secret bytes excluded from diffs (:(exclude,literal)) & omitted from blobs.
+    fake_secret = "sk-test-secret-99887766"
+    monkeypatch.setattr(secret_masking, "installation_secret_bytes", lambda: {fake_secret.encode("utf-8")})
+    wt_sec = tmp_path / "wt_sec"
+    _git(repo, "worktree", "add", "--detach", str(wt_sec))
+    (wt_sec / "good.txt").write_text("clean content\n", encoding="utf-8")
+    (wt_sec / "tracked_secret.txt").write_text(f"OPENAI_API_KEY={fake_secret}\n", encoding="utf-8")
+    (wt_sec / "leak.json").write_text(f'{{"OPENAI_API_KEY": "{fake_secret}"}}\n', encoding="utf-8")
+    work_sec = body_candidate.checkout_work(wt_sec)
+    cap = wr.capture_workspace_to_container(data, "t-sec", wt_sec, work_sec, [], source_tag="sec1")
+    manifest = json.loads(tss.get_source_bytes(data, "t-sec", cap["manifest"]).decode("utf-8"))
+    assert manifest["files"]["leak.json"]["type"] == "omitted_installation_secret"
+    assert manifest["files"]["tracked_secret.txt"]["type"] == "omitted_installation_secret"
+    assert manifest["files"]["good.txt"]["type"] == "file"
+    tpatch = tss.get_source_bytes(data, "t-sec", "workspace_residual/sec1/tracked.patch") or b""
+    wpatch = tss.get_source_bytes(data, "t-sec", "workspace_residual/sec1/working.patch") or b""
+    assert fake_secret.encode("utf-8") not in tpatch and fake_secret.encode("utf-8") not in wpatch
+
+    # 2. Hostile child .git/config hook/fsmonitor + local commit on receipted seat is captured by verify_seat_ignored_before_release & prepare_review_seat_release.
+    base_sha = _git(repo, "rev-parse", "HEAD").strip()
+    op_id = "op-seat-commit"
+    home = review_checking.seat_dir(data, "t-seat-v", op_id)
+    area = home / "area"
+    home.mkdir(parents=True)
+    _git(repo, "worktree", "add", "--detach", str(area), base_sha)
+    (area / "seat_work.py").write_text("x = 1\n", encoding="utf-8")
+    _git(area, "add", "seat_work.py")
+    _git(area, "commit", "-q", "-m", "reviewer commit")
+    pwned = tmp_path / "pwned_marker"
+    _git(area, "config", "core.fsmonitor", f"touch {pwned}")
+    from ouroboros.utils import atomic_write_json
+    atomic_write_json(home / "checking.json", {"source": {"kind": "git_tree", "parent": base_sha}, "operation_id": op_id})
+    _ign, tip = safe_seat_ignored_and_tip(area)
+    assert tip == _git(area, "rev-parse", "HEAD").strip()
+    assert not pwned.exists()
+    assert wr.verify_seat_ignored_before_release(data, "t-seat-v", area, home, []) is True
+    assert not pwned.exists()
+    tag = hashlib.sha256(f"seat:{home.name}:{area}".encode("utf-8", "replace")).hexdigest()[:12]
+    assert b"reviewer commit" in (tss.get_source_bytes(data, "t-seat-v", f"workspace_residual/seat-{tag}/commits.patch") or b"")
+    rel_safe = wr.prepare_review_seat_release(data, "t-seat-v", area, home)
+    assert rel_safe["ok"] is True and not pwned.exists()
+
+    # 3. review_checking._release_unless_kept persists kept_reason, _prepare_locked preserves it, _retire_previous_turn relocates it.
+    op_keep = "op-keep-reason"
+    k_home = review_checking.seat_dir(data, "t-keep", op_keep)
+    k_area = k_home / "area"
+    k_ev = k_home / "evidence"
+    k_area.mkdir(parents=True)
+    k_ev.mkdir(parents=True)
+    (k_area / ".git").symlink_to(repo / ".git")  # causes verify_seat_ignored_before_release -> False
+    keep_marker = {"schema": 1, "task_id": "t-keep", "operation_id": op_keep, "source": {"kind": "workspace"}, "area": str(k_area)}
+    atomic_write_json(k_home / "checking.json", keep_marker)
+    summary = {"status": "retained", "evidence_dir": str(k_ev), "source": {"kind": "workspace"}, "gaps": []}
+    atomic_write_json(k_ev / "summary.json", summary)
+    held = review_checking._release_unless_kept(data, "t-keep", k_area, summary)
+    assert held.get("kept_reason") == "capture_unproven"
+    assert json.loads((k_ev / "summary.json").read_text(encoding="utf-8")).get("kept_reason") == "capture_unproven"
+    # Switch k_area to real dir with custom file and confirm _prepare_locked keeps it rather than deleting it.
+    (k_area / ".git").unlink()
+    (k_area / "precious.txt").write_text("keep me", encoding="utf-8")
+    reused = review_checking.prepare_seat_area(data, "t-keep", op_keep, {"kind": "workspace"})
+    assert reused == str(k_area) and (k_area / "precious.txt").read_text(encoding="utf-8") == "keep me"
+    # _retire_previous_turn moves kept copy cleanly via _move_area.
+    op_turn = "op-turn-keep"
+    t_home = review_checking.seat_dir(data, "t-keep", op_turn)
+    (t_home / "evidence").mkdir(parents=True)
+    atomic_write_json(t_home / "checking.json", {"schema": 1, "task_id": "t-keep", "operation_id": op_turn, "source": {"kind": "workspace"}})
+    atomic_write_json(t_home / "evidence" / "summary.json", {"status": "retained", "kept_reason": "capture_unproven", "evidence_dir": str(t_home / "evidence")})
+    th_home = review_checking.seat_dir(data, "t-keep", "thread:s1")
+    th_home.mkdir(parents=True, exist_ok=True)
+    th_area = th_home / "area"
+    th_area.mkdir(parents=True, exist_ok=True)
+    (th_area / "thread_precious.txt").write_text("move me", encoding="utf-8")
+    monkeypatch.setattr(review_checking, "_capture_locked", lambda *_a, **_k: {})
+    review_checking._retire_previous_turn(data, "t-keep", {"operation_id": op_turn}, th_area)
+    assert not th_area.exists() and (review_checking.unindexed(t_home, "area") / "thread_precious.txt").read_text(encoding="utf-8") == "move me"

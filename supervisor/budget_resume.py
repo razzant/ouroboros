@@ -51,7 +51,7 @@ def observe_exact_resume(q, task, task_id, result_root, *, gaps):
     fence_id = str(fence.get("fence_id") or "")
     external["resume_fence_id"] = fence_id
     cp = task["_budget_pause"].get("checkpoint")
-    cands = [(str(task["_budget_pause"].get("pause_id") or ""), cp["source_ref"])] if isinstance(cp, dict) and cp.get("source_ref") else []
+    cands = [(str(cp.get("pause_id") or task["_budget_pause"].get("pause_id") or ""), cp["source_ref"])] if isinstance(cp, dict) and cp.get("source_ref") else []
     try:
         durable_row = saved_budget_pause(load_task_result(result_root, task_id, strict=True) or {})
     except Exception:

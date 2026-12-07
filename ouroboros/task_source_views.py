@@ -160,10 +160,12 @@ def store_checkpoint_if_absent(
     """Write checkpoint into ``sources.sqlite`` unless verified readable copy already exists (repairs corrupt container/loose)."""
     from ouroboros import evidence_packs as packs
 
+    repaired_loose = False
     try:
         info = packs.handle_info(drive_root, task_id, rel_path)
     except packs.EvidenceCorrupt:
         tss.get_source_info(drive_root, task_id, rel_path)
+        repaired_loose = True
         info = None
     if info is not None:
         if tss.get_source_info(drive_root, task_id, rel_path) is None:
@@ -190,6 +192,12 @@ def store_checkpoint_if_absent(
             drive_root, task_id, rel_path, b"" if data is None else data,
             category=CHECKPOINT_CATEGORY, source_id=source_id, verify_existing=True,
         )
+    if repaired_loose:
+        sinfo = tss.get_source_info(drive_root, task_id, rel_path)
+        loose = packs._handle_path(drive_root, task_id, rel_path)
+        if sinfo is not None and loose.is_file() and not loose.is_symlink():
+            if tss.verify_source_sha256(drive_root, task_id, rel_path, sinfo["sha256"], int(sinfo["size"])):
+                loose.unlink(missing_ok=True)
 
 
 def virtual_entries_at(directory: pathlib.Path, *, include_packs: bool = True) -> List[Tuple[str, bool]]:
@@ -250,16 +258,16 @@ def virtual_handle_names_at(directory: pathlib.Path) -> List[str]:
 
 
 def verify_virtual_retained_handle(root: Any, owner: str, relative: str, digest: str, target: pathlib.Path) -> Optional[pathlib.Path]:
-    """Verify a virtual retained checkpoint handle without materializing it to disk."""
+    """Verify virtual retained handle metadata without decompressing full bytes during read admission."""
     from ouroboros import evidence_packs as packs
-    from ouroboros.artifacts import read_actor_source_bytes
+    from ouroboros.payload_release_state import check_source_release
 
     info = packs.handle_info(root, owner, relative)
     if info is None:
         return None
-    ref = {"kind": "task_source", "root": "artifact_store", "path": relative,
-           "size": int(info["size"]), "sha256": digest}
-    read_actor_source_bytes(root, owner, ref, retained=True)
+    if str(info.get("sha256") or "") != str(digest):
+        raise ValueError("actor source ref failed sha256 verification")
+    check_source_release(root, owner, pathlib.PurePosixPath(relative).parts)
     return target
 
 
@@ -425,6 +433,23 @@ def seal_all_containers(drive_root: Any, *, strict: bool = False) -> None:
         tss.seal_container(db_path, strict=strict)
 
 
+def _confined_export_target(base: pathlib.Path, rel: str, error_cls: Any, *, prefix: str = "") -> pathlib.Path:
+    if base.is_symlink():
+        raise error_cls(f"{prefix}export base is a symlink: {base}")
+    base_real = base.resolve(strict=False)
+    parts = pathlib.PurePosixPath(rel).parts
+    if not parts or any(p in ("", ".", "..") or "\\" in p or "/" in p for p in parts):
+        raise error_cls(f"{prefix}unsafe relative export path: {rel}")
+    cur = base
+    for part in parts:
+        cur = cur / part
+        if cur.is_symlink():
+            raise error_cls(f"{prefix}loose target traverses symlink: {cur}")
+    if not cur.resolve(strict=False).is_relative_to(base_real):
+        raise error_cls(f"{prefix}loose target escapes root: {cur}")
+    return cur
+
+
 def _materialize_container_rows(
     root: pathlib.Path, task_id: str, db_path: pathlib.Path, report: Dict[str, Any], *,
     categories: Optional[Iterable[str]] = None,
@@ -441,9 +466,7 @@ def _materialize_container_rows(
     report["packs"] += 1
     task_dir = root / "task_results" / "artifacts" / validate_task_id(task_id)
     for row in rows:
-        target = task_dir / row["path"]
-        if target.is_symlink():
-            raise EvidenceCorrupt(f"evidence_corrupt: loose target is a symlink: {target}")
+        target = _confined_export_target(task_dir, row["path"], EvidenceCorrupt, prefix="evidence_corrupt: ")
         if target.is_file():
             try:
                 if hashlib.sha256(target.read_bytes()).hexdigest() == row["sha256"]:
@@ -565,7 +588,7 @@ def export_sources_to_loose(
         if allowed_cats is not None and row["category"] not in allowed_cats:
             continue
         rel = row["path"]
-        dest = base / rel
+        dest = _confined_export_target(base, rel, ValueError)
         if dest.is_file() and not dest.is_symlink():
             with contextlib.suppress(OSError):
                 if hashlib.sha256(dest.read_bytes()).hexdigest() == row["sha256"]:
