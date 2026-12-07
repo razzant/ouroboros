@@ -43,7 +43,7 @@ class _Memory:
     def __init__(self, hybrid: bool, state_size: int = 64):
         self.hybrid, self.state_size = hybrid, state_size
         self.cells, self.state = [], (-1, 17)
-        self.decoded = self.saves = self.restores = self.clears = 0
+        self.decoded = self.saves = self.restores = self.clears = self.logits = 0
         self.refuse_restore = self.refuse_trim = self.refuse_save = False
         self.fail_from = None  # a position whose read fails, once, after that one token went into the memory
 
@@ -74,10 +74,12 @@ class _Memory:
                 self.fail_from = None
                 raise RuntimeError("llama_decode returned -2")
         self.decoded += len(tokens)
+        if tokens:  # the logits are the last read's: a trim or a state put back leaves them as they were
+            cells = sum(cell * (index + 1) for index, cell in enumerate(self.cells))
+            self.logits = (cells ^ (self.state[1] if self.hybrid else 0)) % 1000
 
     def sample(self) -> int:
-        cells = sum(cell * (index + 1) for index, cell in enumerate(self.cells))
-        return (cells ^ (self.state[1] if self.hybrid else 0)) % 1000
+        return self.logits
 
 
 class FakeLlama:
@@ -91,7 +93,7 @@ class FakeLlama:
         self._n_ctx, self.n_tokens, self._requires_eval = n_ctx, 0, True
         self._model, self.context_params = SimpleNamespace(vocab=None), SimpleNamespace(embeddings=False)
         self.verbose, self.chat_handler, self.chat_format, self._chat_handlers = False, None, "fixture", {}
-        self.resets, self.prompts, self.closed = 0, [], 0
+        self.resets, self.prompts, self.closed, self.sampler_error = 0, [], 0, None
 
     @property
     def _input_ids(self):
@@ -116,6 +118,9 @@ class FakeLlama:
         self._requires_eval = False
 
     def generate(self, tokens, reset=True, **_sampling):
+        if self.sampler_error:  # the vendor builds its sampler before it looks at the memory
+            error, self.sampler_error = self.sampler_error, None
+            raise error
         tokens = list(tokens)
         if reset and self.n_tokens > 0:
             longest = checkpoints.common_prefix([int(token) for token in self._input_ids], tokens)
@@ -677,6 +682,21 @@ def test_a_prompt_that_is_exactly_the_live_sequence_with_its_logits_ready_is_not
     assert _text(three) == _text(one) and cache.last["reason"] == "slot:G" and model.resets == resets
 
 
+def test_a_call_that_fails_behind_a_restore_leaves_no_logits_to_sample_from(stand_in):
+    """A state goes back, then the vendor refuses the request before it reads a token. The logits are still an older
+    read's, so a prompt that ends exactly where the state stands must be read, not sampled from them."""
+    model = stand_in.Llama()
+    stand_in.chat(model, _conversation("first"))
+    boundary = getattr(model, checkpoints._CACHE_ATTRIBUTE).slots["G"].n_tokens
+    model.sampler_error = ValueError("presence_penalty")
+    with pytest.raises(ValueError):
+        stand_in.chat(model, _conversation("first"))
+    assert model.n_tokens == boundary and model.ctx.restores == 1
+    prompt = model.prompts[0][:boundary]
+    assert (model.create_completion(prompt, max_tokens=4)["choices"][0]["text"]
+            == stand_in.Llama().create_completion(prompt, max_tokens=4)["choices"][0]["text"])
+
+
 def test_a_read_that_raises_inside_the_layer_ends_in_a_full_read_and_a_right_answer(stand_in):
     expected = _text(stand_in.chat(stand_in.Llama(), _conversation("first")))
     model = stand_in.Llama()
@@ -755,6 +775,7 @@ def test_a_prompt_the_vendor_rendered_differently_is_read_whole(stand_in):
     cache = getattr(model, checkpoints._CACHE_ATTRIBUTE)
     reply = stand_in.chat(model, _conversation("second"), formatter=clocked)
     assert "prompt_tokens_details" not in reply["usage"] and cache.last["reason"] == "render_mismatch"
+    assert cache.last["prompt_n"] is None  # how much the vendor read is its own matter
     assert cache.valid_slots() == {} and model.ctx.restores == 0
     cold = stand_in.Llama()
     assert _text(reply) == cold.create_completion(model.prompts[-1], max_tokens=6)["choices"][0]["text"]
@@ -852,6 +873,7 @@ def test_short_of_memory_the_states_shrink_to_one_then_none_and_the_reply_stays(
     assert cache.roles == [] and cache.slots == {} and cache.bytes == 0
     reply = stand_in.chat(model, _conversation("second"))  # no states any more: the vendor's own reply
     assert _text(reply) == expected and "prompt_tokens_details" not in reply["usage"]
+    assert checkpoints.cache_stats(model) == checkpoints._NO_STATS  # and no numbers of the request before it
 
     monkeypatch.setattr(checkpoints, "_allocate", bytearray)  # the limit itself: two states of 0.75 MiB under 1 MiB
     monkeypatch.setenv(checkpoints.CACHE_MAX_MIB_ENV, "1")
@@ -950,6 +972,15 @@ def test_the_limit_holds_while_a_state_is_replaced_or_given_up(stand_in, monkeyp
     reply = stand_in.chat(model, _conversation("third"))
     assert cache.roles == ["G"] and alive[3:] == [800 * 1024] and _cached(reply) > 0
     assert 800 * 1024 < cache.bytes <= cache.max_bytes
+    model = stand_in.Llama(state_size=400 * 1024)
+    stand_in.chat(model, _conversation("first"))
+    held = getattr(model, checkpoints._CACHE_ATTRIBUTE).bytes
+    own = 2 * 4 * len(model.prompts[0])  # the request's prompt, and the vendor's tokens it is held against, count too
+    for limit, roles in ((held + own, ["H0", "G"]), (held + own - 1, ["G"])):
+        model = stand_in.Llama(state_size=400 * 1024)
+        checkpoints.cache_for(model).max_bytes = limit
+        stand_in.chat(model, _conversation("first"))
+        assert getattr(model, checkpoints._CACHE_ATTRIBUTE).roles == roles
 
 
 def test_a_state_that_does_not_go_back_whole_costs_a_full_read_not_an_error(stand_in):
@@ -1044,6 +1075,10 @@ def test_an_abandoned_streams_late_end_changes_nothing_of_a_newer_request(stand_
     abandoned.close()
     assert cache.last == numbers and numbers["reason"] == "foreign_eval" and cache.valid_slots() == {}
     assert _text(after) == _text(stand_in.chat(stand_in.Llama(), _conversation("fourth")))
+    ended, newest = (checkpoints.CheckpointPlan(array("i"), {}) for _ in range(2))
+    cache.serving, cache.pending = ended, newest  # a newer plan is already waiting: an end clears its own alone
+    checkpoints._finish(cache, ended)
+    assert cache.serving is None and cache.pending is newest
 
 
 def test_a_plan_no_one_read_serves_only_a_generation_of_the_very_same_tokens(stand_in):

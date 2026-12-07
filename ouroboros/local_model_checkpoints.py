@@ -9,11 +9,12 @@ message and the tools) and ``G`` where the reply's opening starts. ``Llama.gener
 puts back the deepest state that is still a prefix of the live sequence and of the prompt, reads on from there and
 saves the states it passes. The prompt is the vendor's own. The reply equals a cold read in the same segments;
 against the vendor's one long read its numbers differ slightly, as between two batch sizes. A state that does not
-go back, a read that raises, a prompt the vendor rendered differently and a generation that is not a chat drop the
-states, and the vendor reads the whole prompt.
+go back, a read of this layer that raises, a prompt the vendor rendered differently and a generation that is not a
+chat drop the states, and the vendor serves the call as it does without them.
 
-Memory: one buffer a state, written in place, and the tokens it stands behind, at most
-``OUROBOROS_LOCAL_CACHE_MAX_MIB`` together at every moment in the process (160 by default, 0 turns the reuse off).
+Memory: one buffer a state, written in place, the tokens it stands behind and the request's own copies of its prompt's
+tokens, at most ``OUROBOROS_LOCAL_CACHE_MAX_MIB`` together at every moment in the process (160 by default, 0 turns the
+reuse off).
 What a state replaces is freed before the new one is allocated, and a model that saves frees what the model served
 before it held. Short of memory the states shrink ``H0+G -> G -> none`` for the life of the process. Nothing is
 written to disk, and all of it ends with the server process."""
@@ -157,14 +158,15 @@ class PartialCheckpointCache:
         """Put ``slot`` back: its whole buffer read by the library, then everything from its position on trimmed
         (the recurrent part now stands at ``n_tokens - 1``, so the trim is whole cells of the attention part). False
         when the library read another size or the trim is refused (``Llama.eval`` would ignore that answer and
-        decode on): the caller resets. The vendor's own trim at this position then marks the logits stale."""
+        decode on): the caller resets. The logits are still the last read's, so they are marked stale at once: a call
+        that fails before the next read (the vendor builds its sampler first) leaves none to sample from."""
         native, size = _native(), len(slot.buf)
         source = (ctypes.c_uint8 * size).from_buffer(slot.buf)
         read = native.llama_state_seq_set_data_ext(
             llama.ctx, source, size, 0, native.LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY)
         if read != size or not llama._ctx.kv_cache_seq_rm(-1, slot.n_tokens, -1):
             return False
-        llama.n_tokens = slot.n_tokens
+        llama.n_tokens, llama._requires_eval = slot.n_tokens, True
         return True
 
     def free(self, *roles: str) -> None:
@@ -185,6 +187,7 @@ class PartialCheckpointCache:
         native = _native()
         flags = native.LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY
         size = int(native.llama_state_seq_get_size_ext(llama.ctx, 0, flags))
+        own = 2 * tokens.itemsize * len(tokens)  # this request's prompt, and the vendor's tokens it was held against
         if self not in _HOLDERS:
             while _HOLDERS:
                 _HOLDERS.pop().free()
@@ -197,7 +200,7 @@ class PartialCheckpointCache:
             try:
                 if len(slot.buf) != size:
                     slot.buf = bytearray()
-                if self.bytes + size + slot.ids.itemsize * n_tokens > self.max_bytes + len(slot.buf):
+                if self.bytes + size + slot.ids.itemsize * n_tokens + own > self.max_bytes + len(slot.buf):
                     raise MemoryError("checkpoint memory limit")
                 if len(slot.buf) != size:
                     slot.buf = _allocate(size)
@@ -301,7 +304,7 @@ def _finish(cache: PartialCheckpointCache, plan: CheckpointPlan, reply: Any = No
     nothing."""
     if cache.serving is not plan:
         return
-    cache.serving = cache.pending = None
+    cache.serving, cache.pending = None, None if cache.pending is plan else cache.pending
     cache.last = {**_NO_STATS, "reason": "not_generated", **plan.stats, "cache_n": plan.restored or 0,
                   "id": reply.get("id") if isinstance(reply, Mapping) else None,
                   "slots": cache.valid_slots(), "bytes": cache.bytes}
@@ -342,18 +345,18 @@ def _prefill(llama: Any, cache: PartialCheckpointCache, plan: CheckpointPlan, to
 
 def _generate_with_plan(vendor, llama, cache: PartialCheckpointCache, plan: CheckpointPlan, tokens, args, kwargs):
     started, stats = time.perf_counter(), plan.stats
-    stats["prompt_n"] = len(tokens)
-    if array("i", tokens) != plan.prompt:  # the vendor's render differs (a template that reads the clock)
-        cache.invalidate_all("render_mismatch")
-        stats["reason"] = "render_mismatch"
-    else:
-        try:
+    try:
+        if array("i", tokens) == plan.prompt:
             plan.restored, stats["reason"] = _prefill(llama, cache, plan, tokens)
-        except Exception as error:  # the vendor reads the whole prompt
-            cache.invalidate_all("prefill_failed")
-            llama.reset()
-            plan.restored, stats["reason"] = 0, f"prefill_failed:{type(error).__name__}"
-        stats["prompt_n"] -= plan.restored
+            stats["prompt_n"] = len(tokens) - plan.restored
+        else:  # the vendor's render differs (a template that reads the clock): how much it reads is its own matter
+            cache.invalidate_all("render_mismatch")
+            stats.update(reason="render_mismatch", prompt_n=None)
+    except Exception as error:  # the vendor reads the whole prompt
+        cache.invalidate_all("prefill_failed")
+        llama.reset()
+        plan.restored = 0
+        stats.update(reason=f"prefill_failed:{type(error).__name__}", prompt_n=len(tokens))
     # The live sequence now ends at a boundary before the prompt's last token, is the whole prompt or is empty: the
     # vendor's own trim there removes nothing, and it reads the rest.
     inner, sent = vendor(llama, tokens, *args, **kwargs), None
@@ -389,6 +392,8 @@ def install_hybrid_checkpoints(llama_class: Any = None) -> None:
         if plan is None or not cache.active(self):
             cache.serving = None  # whatever was being served, its end is no longer the newest
             cache.invalidate_all("foreign_eval")
+            if not cache.roles:  # every state was given up: from now on a model without the layer
+                cache.last = {}
             yield from vendor(self, tokens, *args, **kwargs)
             return
         yield from _generate_with_plan(vendor, self, cache, plan, tokens, args, kwargs)
