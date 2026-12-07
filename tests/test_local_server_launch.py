@@ -2884,13 +2884,16 @@ def test_a_first_install_takes_the_verified_runtime_and_an_installed_one_is_upda
     manager._runtime_status = "ok" if installed else "missing"
     status = _status_answer(monkeypatch, manager)
     assert (status["runtime_package_version"], status["runtime_verified_version"]) == (installed, "0.3.38")
-    # The packaged interpreter installs with --user: its record is read where pip wrote it.
+    # The packaged interpreter installs with --user: its record is read where pip wrote it, and Python imports that
+    # site before the bundled packages, so an update over a bundled engine is the version the next model runs on.
     user_site = tmp_path / "userbase" / "site-packages"
-    record(user_site, "0.3.38")
     monkeypatch.setattr(site, "getusersitepackages", lambda: str(user_site))
     monkeypatch.setattr(platform_layer, "pip_install_target_args", lambda interpreter: ["--user"])
-    assert local_model_launch.installed_runtime_version() == (installed or "0.3.38")
+    assert local_model_launch.installed_runtime_version() == installed
+    record(user_site, "0.3.40")
+    assert local_model_launch.installed_runtime_version() == "0.3.40"
     assert local_model_launch._get_install_command()[4:] == ["--user", "--upgrade", "llama-cpp-python[server]"]
+    assert (_status_answer(monkeypatch, manager)["runtime_package_version"]) == "0.3.40"
 
 
 @pytest.mark.parametrize("windows", [False, True])

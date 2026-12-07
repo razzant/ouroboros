@@ -63,9 +63,9 @@ def names_a_local_file(source: str) -> bool:
 
 
 def installed_runtime_version() -> str:
-    """The llama-cpp-python version installed where this server imports and installs it: its import path and, for a
-    ``--user`` install, the user site pip writes into (a folder that did not exist when this process started is not on
-    its path). "" when none is installed or its record cannot be read."""
+    """The llama-cpp-python version the next model process imports: for a ``--user`` install the user site pip writes
+    into, read first as Python imports it (a folder that did not exist when this process started is not on its path),
+    else this server's import path. "" when none is installed or its record cannot be read."""
     import importlib.metadata
     import site
 
@@ -74,7 +74,7 @@ def installed_runtime_version() -> str:
     try:
         paths = list(sys.path)
         if "--user" in pip_install_target_args(sys.executable):
-            paths.append(site.getusersitepackages())
+            paths.insert(0, site.getusersitepackages())  # a user install is imported before the bundled copy
         for found in importlib.metadata.distributions(name="llama-cpp-python", path=paths):
             return str(found.version or "")
     except Exception:
