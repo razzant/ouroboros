@@ -3,8 +3,12 @@
 The second account is created with a random password (never written to the report), runs small Python
 helpers through CreateProcessWithLogonW (the method Gate 0 G0-d proved on windows-2022/2025) and is
 deleted afterwards. Helpers write JSON into a shared scratch folder the coordinator reads.
-n3 samples the door port with psutil (a Windows dependency of the product, so present in the venv the coordinator
-runs in) and the owned ssh.exe through process handles opened before the stop (their exit code).
+n3 samples the door's exact address 127.0.0.1:P with psutil (a Windows dependency of the product, so present in the
+venv the coordinator runs in) and the owned ssh.exe through process handles opened before the stop (their exit code).
+Its ``held`` stop keeps the tunnels' Job open through a handle duplicated from the server, so the tunnel ssh.exe
+outlive the killed server for as long as the harness needs. The server's Job handles are found in ntdll's system
+handle listing (``NtQuerySystemInformation`` class 64, SystemExtendedHandleInformation: outside the SDK documentation,
+stable since Windows XP and what Process Explorer and handle.exe read); only Job handles are duplicated.
 """
 from __future__ import annotations
 
@@ -72,6 +76,34 @@ elif mode == "squat":
             except OSError:
                 pass
     res.update(connections=conns, bytes=total)
+elif mode == "wild":  # only the wildcard 0.0.0.0:P; records the client port of every connection it accepts
+    port, seconds = int(sys.argv[3]), float(sys.argv[4]); res["bound"] = None; res["accepted"] = []; total = 0
+    for opt in (None, socket.SO_REUSEADDR):
+        s = socket.socket()
+        try:
+            if opt is not None:
+                s.setsockopt(socket.SOL_SOCKET, opt, 1)
+            s.bind(("0.0.0.0", port)); s.listen(16); res["bound"] = f"0.0.0.0 reuse={opt is not None}"; break
+        except OSError as e:
+            s.close(); res.setdefault("bind_errors", []).append(f"reuse={opt is not None}: {getattr(e, 'winerror', None)}")
+    if res["bound"]:
+        open(out + ".ready", "w").close()
+        s.settimeout(0.2); end = time.monotonic() + seconds; stopping = None
+        while time.monotonic() < end and (stopping is None or time.monotonic() < stopping):
+            if stopping is None and os.path.exists(out + ".stop"):
+                stopping = time.monotonic() + 1.0  # what is already queued is still accepted
+            try:
+                c, addr = s.accept()
+            except OSError:
+                continue
+            res["accepted"].append(addr[1]); c.settimeout(0.5)
+            try:
+                total += len(c.recv(65536))
+            except OSError:
+                pass
+            c.close()
+        s.close()
+    res["bytes"] = total
 elif mode == "door":
     port = int(sys.argv[3]); res["requests"] = {}
     for name, headers in (("host_ip", {"Host": f"127.0.0.1:{port}"}), ("host_peer", {"Host": f"peer.localhost:{port}"}),
@@ -291,48 +323,296 @@ def _door_port(run) -> int:
 
 
 def door_port_held(run, ev: dict) -> dict:
-    """The door keeps its address while a tunnel ssh.exe that delivers to it lives (ARCHITECTURE ch.12).
+    """The door keeps its exact address 127.0.0.1:P while a tunnel ssh.exe that delivers to it lives (ARCHITECTURE
+    ch.12); a 0.0.0.0:P row belongs to someone else and never counts.
 
-    Each tunnel ssh.exe holds its own handle to the door's exclusive listener (round 7), so through the product's
-    own Quit and through an abrupt kill of the server tree alike: no sample may show such an ssh.exe alive while the
-    door port is not listening, no owned ssh.exe may outlive the stop, and the port is free once they are gone.
-    Each stop is followed by a restart and a reopened link. Evidence is written into ``ev`` as it is gathered."""
+    Each tunnel ssh.exe inherits its own handle to the door's exclusive listener (an explicit handle list, round 8).
+    Three stops, each followed by a restart and a reopened link: the product's own Quit, an abrupt kill of the server,
+    and ``held``, the same kill while the harness keeps the tunnels' Job open so that they outlive the server. In each,
+    no sample may show such an ssh.exe alive while 127.0.0.1:P is not listening, no owned ssh.exe may outlive the stop
+    and the address is free once they are gone. After the server died, ``held`` also proves that the address is still
+    the door's own (its row keeps the dead server's PID, which Windows records for the socket's creator, or a holder's)
+    for as long as the holders live and no longer, and that a second account's listener on 0.0.0.0:P, bound after the
+    kill, accepts no connection made to 127.0.0.1:P meanwhile but does accept the control made once they are gone.
+    Evidence is written into ``ev`` as it is gathered."""
     until = run.until  # the running coordinator's, stretched by --slow (an import would get a fresh SLOW = 1.0)
 
-    for case in ("graceful", "abrupt"):
+    for case in ("graceful", "abrupt", "held"):
         until(run.channel_up, 240, label=f"channel up before the {case} stop")
         door_port, holders, owned = _door_holders(run)
         assert holders, f"no tunnel ssh.exe to watch before the {case} stop"
-        action = (lambda: run.win.quit_graceful(120)) if case == "graceful" else run.win.stop
-        ev[case] = got = _sample_stop(action, door_port, holders, owned)
-        run.win.start()
+        try:
+            if case == "held":
+                ev[case] = {"window": (window := {})}  # kept if the window fails half way
+                ev[case] = got = _held_stop(run, door_port, holders, owned, window)
+            else:
+                action = (lambda: run.win.quit_graceful(120)) if case == "graceful" else run.win.stop
+                ev[case] = got = _sample_stop(action, door_port, holders, owned)
+        finally:
+            run.win.start()  # a no-op for a server that is still up; s7 needs it either way
         assert "sampler_error" not in got["marks"], f"{case}: the sampler failed, nothing proven: {got['marks']}"
-        assert got["listening_before"], f"{case}: the door port {door_port} was not listening before the stop"
+        assert got["listening_before"], f"{case}: 127.0.0.1:{door_port} was not listening before the stop"
     until(run.channel_up, 240, label="channel up after n3")
     assert ev["graceful"]["action"].get("graceful"), (
         f"the product's Quit did not finish by itself: {ev['graceful']['action']}")
-    for case in ("graceful", "abrupt"):
-        got = ev[case]
+    for case in ("graceful", "abrupt", "held"):
+        got, port = ev[case], ev[case]["door_port"]
         assert got["samples"] >= 5, f"{case}: too few samples to judge: {got['samples']}"
-        assert not got["violation_count"], (f"{case}: a tunnel ssh.exe was alive while the door port was not "
+        assert not got["violation_count"], (f"{case}: a tunnel ssh.exe was alive while 127.0.0.1:{port} was not "
                                             f"listening: {got['violations'][:5]}")
         assert not got["owned_left"], f"{case}: an owned ssh.exe outlived the stop: {got['owned_left']}"
-        assert got["free_at_end"], f"{case}: the door port was still listening after every owned ssh.exe ended"
+        assert got["free_at_end"], f"{case}: 127.0.0.1:{port} still listened after every owned ssh.exe ended"
+    _judge_held(ev["held"])
     return ev
 
 
-def _sample_stop(action, door_port: int, holders: set, owned: set) -> dict:
-    """Sample (door port listening, tunnel ssh.exe alive) every ~20 ms from before ``action`` until 3 s after it.
+def _judge_held(got: dict) -> None:
+    """The claims only ``held`` can make (``door_port_held``)."""
+    w, port = got["window"], got["door_port"]
+    assert w.get("server_exit_code") not in (None, 259), f"held: the server still ran after the kill: {w}"
+    assert w.get("holders_alive_after_kill") and w.get("holders_alive_after_probe"), (
+        f"held: the tunnels did not outlive the server around the probe, nothing proven: {w}")
+    exact = [pid for ip, pid in w["rows_after_kill"] if ip == "127.0.0.1"]
+    assert exact and set(exact) <= {w["server_pid"], *got["holders"]}, (
+        f"held: after the kill 127.0.0.1:{port} was not the door's own listening row (creator pid {w['server_pid']} "
+        f"or a holder): {w['rows_after_kill']}")
+    squatter, probe, control = w.get("squatter") or {}, w.get("probe") or {}, w.get("control") or {}
+    accepted = list(squatter.get("accepted") or [])
+    assert str(squatter.get("bound") or "").startswith("0.0.0.0"), (
+        f"held: the second account held no 0.0.0.0:{port}, nothing proven: {squatter}")
+    assert probe.get("connected"), (
+        f"held: nobody took the probe to 127.0.0.1:{port} (the door's backlog should), nothing proven: {w}")
+    assert probe.get("client_port") not in accepted, (
+        f"held: another account's 0.0.0.0:{port} accepted a connection to 127.0.0.1:{port} while the tunnels held "
+        f"the door's address: {w}")
+    assert control.get("client_port") in accepted, (
+        f"held: the control made after the tunnels ended never reached 0.0.0.0:{port}, so the probe proves nothing: {w}")
+    assert accepted == [control["client_port"]], f"held: 0.0.0.0:{port} also accepted other connections: {accepted}"
+    gone = w.get("row_gone_after_holders_s")
+    assert gone is not None and gone <= 5, f"held: 127.0.0.1:{port} did not go within 5 s of the tunnels: {w}"
+
+
+def _held_stop(run, door_port: int, holders: set, owned: set, window: dict) -> dict:
+    """The abrupt kill while the tunnels' Job is held open (``door_port_held``): the window after the server's death
+    is the harness's to measure, then it ends the Job itself (kill-on-close semantics, same as the product's).
+    ``window`` is filled as facts arrive."""
+    server_pid = int(run.win.info()["server_pid"])
+    window["server_pid"] = server_pid
+    with Account() as acct, _JobHold(server_pid, holders) as hold:
+        window.update(held_jobs=len(hold.jobs), holders_in_held_jobs=sorted(hold.covered))
+        assert hold.covered == set(holders), (f"harness: the tunnels' Job could not be held open (holders "
+                                              f"{sorted(holders)}, held {sorted(hold.covered)})")
+
+        def during(alive) -> None:
+            window["server_exit_code"] = hold.server_exit_code(wait=30)
+            window["rows_after_kill"] = _listen_rows(door_port)
+            window["holders_alive_after_kill"] = alive(holders)
+            squat = acct.start("wild", str(door_port), "300")
+            ready = pathlib.Path(str(squat[1]) + ".ready")
+            deadline = time.monotonic() + 60
+            while not ready.exists() and time.monotonic() < deadline:
+                time.sleep(0.2)
+            try:
+                window["rows_with_squatter"] = _listen_rows(door_port)
+                window["probe"] = _probe(door_port)
+                time.sleep(2)  # a connection the squatter could take is taken by now: it polls every 0.2 s
+                window["holders_alive_after_probe"] = alive(holders)
+                window["server_exit_code_after_probe"] = hold.server_exit_code()
+                released = time.monotonic()
+                window["released"] = hold.release()
+                gone = _first_true(lambda: not alive(holders), 20)
+                free = _first_true(lambda: not any(ip == "127.0.0.1" for ip, _pid in _listen_rows(door_port)), 10)
+                window["holders_gone_s"] = None if gone is None else round(gone - released, 3)
+                window["row_gone_after_holders_s"] = (None if gone is None or free is None
+                                                       else round(max(0.0, free - gone), 3))
+                window["rows_after_release"] = _listen_rows(door_port)
+                window["control"] = _probe(door_port)
+                time.sleep(1)
+            finally:
+                pathlib.Path(str(squat[1]) + ".stop").write_text("", encoding="utf-8")
+                window["squatter"] = acct.wait(squat, timeout=60)
+
+        got = _sample_stop(run.win.stop, door_port, holders, owned, during=during)
+    got["window"] = window
+    return got
+
+
+def _first_true(pred, timeout: float):
+    """The monotonic time ``pred`` first held, polled every 50 ms; ``None`` if it never did within ``timeout``."""
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        if pred():
+            return time.monotonic()
+        time.sleep(0.05)
+    return None
+
+
+def _listen_rows(door_port: int) -> list:
+    """``[address, pid]`` of every LISTEN row on ``door_port``; Windows keeps a socket's creator as its pid."""
+    import psutil
+
+    return [[c.laddr.ip, c.pid] for c in psutil.net_connections(kind="tcp")
+            if c.status == psutil.CONN_LISTEN and c.laddr and c.laddr.port == door_port]
+
+
+def _probe(port: int) -> dict:
+    """One connection to 127.0.0.1:``port`` from a client port bound first, so a listener's record can name it."""
+    import socket
+
+    sock = socket.socket()
+    try:
+        sock.bind(("127.0.0.1", 0))
+        out: dict = {"client_port": sock.getsockname()[1]}
+        sock.settimeout(5)
+        try:
+            sock.connect(("127.0.0.1", port))
+            sock.sendall(b"n3 probe: synthetic bytes no other account may receive\r\n")
+            out["connected"] = True
+        except OSError as exc:
+            out.update(connected=False, error=f"{type(exc).__name__}: {exc}"[:200])
+        return out
+    finally:
+        sock.close()
+
+
+class _HandleEntry(ctypes.Structure):  # SYSTEM_HANDLE_TABLE_ENTRY_INFO_EX
+    _fields_ = [("Object", ctypes.c_void_p), ("UniqueProcessId", ctypes.c_size_t), ("HandleValue", ctypes.c_size_t),
+                ("GrantedAccess", wintypes.ULONG), ("CreatorBackTraceIndex", wintypes.USHORT),
+                ("ObjectTypeIndex", wintypes.USHORT), ("HandleAttributes", wintypes.ULONG), ("Reserved", wintypes.ULONG)]
+
+
+def _system_handles() -> list:
+    """Every open handle on this machine: ``NtQuerySystemInformation(SystemExtendedHandleInformation = 64)``."""
+    nt = ctypes.WinDLL("ntdll")
+    nt.NtQuerySystemInformation.argtypes = (wintypes.ULONG, ctypes.c_void_p, wintypes.ULONG,
+                                            ctypes.POINTER(wintypes.ULONG))
+    nt.NtQuerySystemInformation.restype = ctypes.c_long
+    size = 1 << 22
+    while True:
+        buf, need = ctypes.create_string_buffer(size), wintypes.ULONG(0)
+        status = nt.NtQuerySystemInformation(64, buf, size, ctypes.byref(need)) & 0xFFFFFFFF
+        if status == 0:
+            break
+        if status != 0xC0000004 or size >= 1 << 29:  # STATUS_INFO_LENGTH_MISMATCH asks for a larger buffer
+            raise OSError(f"NtQuerySystemInformation(SystemExtendedHandleInformation) failed: 0x{status:08x}")
+        size = max(size * 2, need.value + (1 << 20))
+    count = ctypes.c_size_t.from_buffer(buf).value
+    return list((_HandleEntry * count).from_buffer(buf, 2 * ctypes.sizeof(ctypes.c_size_t)))
+
+
+class _JobHold:
+    """This process's own handles to the server's Jobs that contain ``holders`` (the product's kill-on-close Jobs),
+    duplicated before the server is killed: those Jobs, and the ssh.exe in them, outlive it until ``release``. Any
+    other Job of the server is closed again at once, so nothing else outlives it."""
+
+    def __init__(self, server_pid: int, holders: set) -> None:
+        self.server_pid, self.holders = server_pid, set(holders)
+        self.jobs: list = []
+        self.covered: set = set()
+        self.server = None
+        self.k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        self.k32.CreateJobObjectW.argtypes = (wintypes.LPVOID, wintypes.LPCWSTR)
+        self.k32.CreateJobObjectW.restype = wintypes.HANDLE
+        self.k32.IsProcessInJob.argtypes = (wintypes.HANDLE, wintypes.HANDLE, ctypes.POINTER(wintypes.BOOL))
+        self.k32.IsProcessInJob.restype = wintypes.BOOL
+        self.k32.TerminateJobObject.argtypes = (wintypes.HANDLE, wintypes.UINT)
+        self.k32.TerminateJobObject.restype = wintypes.BOOL
+
+    def __enter__(self) -> "_JobHold":
+        import _winapi
+
+        # PROCESS_DUP_HANDLE | PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE
+        self.server = _winapi.OpenProcess(0x0040 | 0x1000 | 0x00100000, False, self.server_pid)
+        members: dict = {}
+        try:
+            probe = self.k32.CreateJobObjectW(None, None)  # its row in the listing names the Job object type
+            if not probe:
+                raise OSError(f"harness: CreateJobObjectW failed: winerror {ctypes.get_last_error()}")
+            try:
+                handles = _system_handles()
+                job_type = [e.ObjectTypeIndex for e in handles
+                            if e.UniqueProcessId == os.getpid() and e.HandleValue == probe]
+            finally:
+                _winapi.CloseHandle(probe)
+            assert job_type, "harness: the Job object type is not in the handle listing"
+            for pid in self.holders:
+                try:
+                    members[pid] = _winapi.OpenProcess(0x1000, False, pid)
+                except OSError:
+                    pass
+            me = _winapi.GetCurrentProcess()
+            for entry in handles:
+                if entry.UniqueProcessId != self.server_pid or entry.ObjectTypeIndex != job_type[0]:
+                    continue
+                try:
+                    job = _winapi.DuplicateHandle(self.server, entry.HandleValue, me, 0, False, 2)  # SAME_ACCESS
+                except OSError:
+                    continue
+                inside = {pid for pid, proc in members.items() if self._contains(job, proc)}
+                if inside:
+                    self.jobs.append(job)
+                    self.covered |= inside
+                else:
+                    _winapi.CloseHandle(job)
+        except BaseException:
+            self.__exit__()
+            raise
+        finally:
+            for proc in members.values():
+                _winapi.CloseHandle(proc)
+        return self
+
+    def _contains(self, job, proc) -> bool:
+        inside = wintypes.BOOL(0)
+        return bool(self.k32.IsProcessInJob(proc, job, ctypes.byref(inside))) and bool(inside.value)
+
+    def server_exit_code(self, wait: float = 0):
+        """The server's exit code (259 while it runs), after waiting up to ``wait`` seconds for it to end."""
+        import _winapi
+
+        if self.server is None:
+            return None
+        if wait:
+            _winapi.WaitForSingleObject(self.server, int(wait * 1000))
+        return _winapi.GetExitCodeProcess(self.server)
+
+    def release(self) -> list:
+        """Close the held Job handles, once. After the server died they are the last ones, so the Jobs end with their
+        ssh.exe (kill-on-close; TerminateJobObject first makes it explicit). While the server still runs (a failure
+        before the kill) its own handles keep the Jobs and nothing of the product ends."""
+        import _winapi
+
+        server_gone = self.server is not None and _winapi.GetExitCodeProcess(self.server) != 259
+        done = []
+        for job in self.jobs:
+            if server_gone:
+                ok = bool(self.k32.TerminateJobObject(job, 1))
+                done.append(ok or f"TerminateJobObject failed: winerror {ctypes.get_last_error()}")
+            _winapi.CloseHandle(job)
+        self.jobs = []
+        return done
+
+    def __exit__(self, *_exc) -> None:
+        import _winapi
+
+        self.release()
+        if self.server is not None:
+            _winapi.CloseHandle(self.server)
+            self.server = None
+
+
+def _sample_stop(action, door_port: int, holders: set, owned: set, during=None) -> dict:
+    """Sample (127.0.0.1:P listening, tunnel ssh.exe alive) every ~20 ms from before ``action`` until 3 s after it,
+    and after ``during(alive)`` when given (``held``'s window).
 
     Alive is an exit code still STILL_ACTIVE (259), read through a handle opened before the stop. Windows sets the
     exit code when a process's last thread ends and only then runs down its handles (the door listener's among
     them), so an ssh.exe judged gone may still hold the port for a moment, never the reverse. The handle also pins
     the process object: a reused PID cannot pass for it, and an exited ssh.exe whose object is still referenced
-    (by its Job or the server's Popen) is not taken for a live one."""
+    (by its Job or the server's Popen) is not taken for a live one. Listening is the exact 127.0.0.1:P row: another
+    account may hold 0.0.0.0:P beside it (run 4), and that row is not the door's."""
     import _winapi
     import threading
-
-    import psutil
 
     handles: dict = {}
     for pid in owned:
@@ -344,10 +624,6 @@ def _sample_stop(action, door_port: int, holders: set, owned: set) -> dict:
     def alive(pids) -> list:
         return [pid for pid in sorted(pids) if pid in handles and _winapi.GetExitCodeProcess(handles[pid]) == 259]
 
-    def listening() -> bool:
-        return any(c.status == psutil.CONN_LISTEN and c.laddr and c.laddr.port == door_port
-                   for c in psutil.net_connections(kind="tcp"))
-
     samples, violations, marks, stop, t0 = [], [], {}, threading.Event(), time.monotonic()
 
     def sampler() -> None:
@@ -355,14 +631,16 @@ def _sample_stop(action, door_port: int, holders: set, owned: set) -> dict:
             while not stop.is_set():
                 # The port first, then the processes: an exit code never returns to 259, so "alive" read after
                 # "not listening" proves that both held at the moment of the port read.
-                port_open = listening()
+                rows = _listen_rows(door_port)
+                port_open = any(ip == "127.0.0.1" for ip, _pid in rows)
                 live = alive(holders)
                 t = round(time.monotonic() - t0, 3)
                 samples.append((t, port_open, len(live)))
                 if live and not port_open:
-                    violations.append({"t": t, "holders_alive": live})
+                    violations.append({"t": t, "holders_alive": live, "rows": rows})
                 if not port_open:
                     marks.setdefault("port_free_at", t)
+                    marks.setdefault("rows_when_free", rows)
                 if not live:
                     marks.setdefault("holders_gone_at", t)
                 time.sleep(0.02)
@@ -376,6 +654,9 @@ def _sample_stop(action, door_port: int, holders: set, owned: set) -> dict:
         marks["stop_called_at"] = round(time.monotonic() - t0, 3)
         result = action()
         marks["stop_returned_at"] = round(time.monotonic() - t0, 3)
+        if during is not None:
+            during(alive)
+            marks["window_closed_at"] = round(time.monotonic() - t0, 3)
         time.sleep(3)
     finally:
         stop.set()

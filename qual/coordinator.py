@@ -29,6 +29,7 @@ SYSTEM_SSH = r"C:\Windows\System32\OpenSSH\ssh.exe"
 REQUIRED = ("s1_intro", "s2_work_both_ways", "s3_permissions_and_off", "s4_owner_ui_isolation",
             "s5_pause_stop_reconnect", "s6_drop_without_duplicates", "n1_second_account", "n2_config_forwards",
             "n3_door_port_held", "s7_quit_panic_revoke")  # s7 revokes the link, so it runs last
+ENDED = ("completed", "failed", "cancelled", "canceled", "interrupted")  # a task row that runs no more
 SLOW = 1.0  # --slow: the harness's own waits stretch with the emulated guest; the product's timeouts never do
 
 
@@ -232,7 +233,8 @@ class Run:
                 continue
             out[side.name] = {"count": got.get("count"), "tools": got.get("tools"),
                               "texts": [t if len(t) <= 8000 else f"{t[:3000]}\n[... {len(t) - 6000} chars ...]\n{t[-3000:]}"
-                                        for t in got.get("texts") or []]}
+                                        for t in got.get("texts") or []],
+                              "recent": got.get("recent")}
         path = self.out / "transcripts" / f"{name}.json"
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -419,39 +421,67 @@ class Run:
     def s5_pause_stop_reconnect(self, ev: dict) -> None:
         # Run 4: expect="never" matched the system prompt, so the sender finished right after delegating, and the
         # later note script took over the sender's own turns. Unique markers, and one script per task by its tag.
+        # Run 5: the sender holds the question (answer=""), so the accepted work keeps waiting on it until Stop.
         self.win.route(("[S5-NOTE]", "send_note", dict(place_id=self.place_win, text="must not pass [S5-PAUSED]",
                                                        final="S5-NOTE")),
                        ("[S5]", "assign", dict(place_id=self.place_win, letter="Long synthetic work [S5-LETTER]",
-                                               answer="S5-HOLD-ANSWER", expect="S5-EXPECT-NEVER-PRODUCED",
+                                               answer="", expect="S5-EXPECT-NEVER-PRODUCED",
                                                final="S5-FINAL")), repeat=300)
         self.lin.route(("[S5-LETTER]", "ask_and_hold", dict(question="S5 waiting question")), repeat=300)
+        self.expect_active("before S5")
         before = self.win.calls_since(0)["count"]
         task_id = self.win.submit("Start long work on Linux [S5]")
-        until(lambda: any("S5 waiting question" in t for t in self.win.calls_since(before)["texts"]), 300,
-              label="Linux asked (work accepted)")
-        paused = self.win.api_status("POST", f"/api/places/{self.place_win}", {"state": "paused"})
-        ev["pause"] = paused.get("status")
-        assert paused.get("status") == 200, paused
-        note = self.win.run_task("Send a note while paused [S5-NOTE]", timeout=300)
-        ev["note_while_paused"] = str((note.get("stored") or {}).get("result") or "")[:300]
-        assert "S5-NOTE: refused link_paused" in ev["note_while_paused"], ev["note_while_paused"]
-        ev["sender_row_before_stop"] = self._task_status(self.win, task_id)
-        assert not self._room_has(self.lin, self.place_lin, "must not pass [S5-PAUSED]"), "a paused letter arrived"
-        cancel = self.win.api_status("POST", f"/api/tasks/{task_id}/cancel", {"cascade": True})
-        ev["stop"] = cancel.get("status")
-        lin_tasks = lambda: [t for t in self.lin.api("GET", "/api/tasks").get("tasks", [])  # noqa: E731
-                             if "S5" in json.dumps(t)]
-        until(lambda: lin_tasks() and all(str(t.get("status")) in ("cancelled", "canceled") for t in lin_tasks()),
-              180, label="the Linux work reads back cancelled")
-        ev["linux_rows"] = lin_tasks()
-        # Reconnect while Paused: drop the channel, then reconnect; the place stays Paused.
-        for proc in self.owned():
-            subprocess.run(["taskkill", "/F", "/PID", str(proc["ProcessId"])], capture_output=True)
-        rec = self.win.api_status("POST", f"/api/peer-links/{self.link_id}/reconnect", {})
-        ev["reconnect"] = rec.get("status")
-        until(self.channel_up, 180, label="channel up after Reconnect while Paused")
-        assert self.peer_place(self.win).get("state") == "paused", "Reconnect un-paused the place"
-        self.win.api("POST", f"/api/places/{self.place_win}", {"state": "active"})
+        try:
+            until(lambda: any("S5 waiting question" in t for t in self.win.calls_since(before)["texts"]), 300,
+                  label="Linux asked (work accepted)")
+            paused = self.win.api_status("POST", f"/api/places/{self.place_win}", {"state": "paused"})
+            ev["pause"] = paused.get("status")
+            assert paused.get("status") == 200, paused
+            note = self.win.run_task("Send a note while paused [S5-NOTE]", timeout=300)
+            ev["note_while_paused"] = str((note.get("stored") or {}).get("result") or "")[:300]
+            # The paused place is the sender's own: the product refuses before anything leaves (gateways/peer.py,
+            # place_paused, nothing sent). link_paused is the receiver's code when ITS place is paused.
+            assert "S5-NOTE: refused place_paused" in ev["note_while_paused"], ev["note_while_paused"]
+            ev["sender_row_before_stop"] = self._task_status(self.win, task_id)
+            assert not self._room_has(self.lin, self.place_lin, "must not pass [S5-PAUSED]"), "a paused letter arrived"
+            cancel = self.win.api_status("POST", f"/api/tasks/{task_id}/cancel", {"cascade": True})
+            ev["stop"] = cancel.get("status")
+            lin_tasks = lambda: [t for t in self.lin.api("GET", "/api/tasks").get("tasks", [])  # noqa: E731
+                                 if "S5" in json.dumps(t)]
+            until(lambda: lin_tasks() and all(str(t.get("status")) in ("cancelled", "canceled") for t in lin_tasks()),
+                  180, label="the Linux work reads back cancelled (Stop during Pause)")
+            ev["linux_rows"] = lin_tasks()
+            # Reconnect while Paused: drop the channel, then reconnect; the place stays Paused.
+            for proc in self.owned():
+                subprocess.run(["taskkill", "/F", "/PID", str(proc["ProcessId"])], capture_output=True)
+            rec = self.win.api_status("POST", f"/api/peer-links/{self.link_id}/reconnect", {})
+            ev["reconnect"] = rec.get("status")
+            until(self.channel_up, 180, label="channel up after Reconnect while Paused")
+            assert self.peer_place(self.win).get("state") == "paused", "Reconnect un-paused the place"
+        finally:
+            # Run 5 left the place Paused when the note assertion failed; s6 and n1 then failed on it.
+            ev["restore"] = self._restore_active(self.win, self.place_win, task_id)
+
+    def _restore_active(self, ctl: Ctl, place_id: str, task_id: str = "") -> dict:
+        """Put ``place_id`` back to Active and stop ``task_id`` if it still runs; facts, never an exception."""
+        out: dict = {}
+        if task_id:
+            out["task"] = status = self._task_status(ctl, task_id)
+            if status not in ENDED:
+                try:
+                    out["cancel"] = ctl.api_status("POST", f"/api/tasks/{task_id}/cancel", {"cascade": True}).get("status")
+                except Exception as exc:  # evidence only
+                    out["cancel"] = f"{type(exc).__name__}: {exc}"[:200]
+        try:
+            out["active"] = ctl.api_status("POST", f"/api/places/{place_id}", {"state": "active"}).get("status")
+        except Exception as exc:  # evidence only
+            out["active"] = f"{type(exc).__name__}: {exc}"[:200]
+        return out
+
+    def expect_active(self, when: str) -> None:
+        """Both sides' places of this link are Active: a scenario that inherits a Paused place fails here, named."""
+        states = {ctl.name: self.peer_place(ctl).get("state") for ctl in (self.win, self.lin)}
+        assert all(state == "active" for state in states.values()), f"places not Active {when}: {states}"
 
     # -- S6 drop without duplicate execution -----------------------------------------------------
     def s6_drop_without_duplicates(self, ev: dict) -> None:
@@ -460,9 +490,20 @@ class Run:
                                                answer="S6-ANSWER", expect=marker, final="S6-FINAL")), repeat=200)
         self.lin.route(("[S6-LETTER]", "ask_then_result", dict(question="S6 question", answer="S6-ANSWER",
                                                                marker=marker, size=2000)), repeat=200)
+        self.expect_active("before S6")
         task_id = self.win.submit("Once-only work [S6]")
-        until(lambda: any("Synthetic once-only work" in json.dumps(t) for t in self.lin.api("GET", "/api/tasks")
-                          .get("tasks", [])), 300, label="Linux accepted the S6 letter")
+
+        def accepted() -> bool:
+            if any("Synthetic once-only work" in json.dumps(t) for t in self.lin.api("GET", "/api/tasks").get("tasks", [])):
+                return True
+            status = self._task_status(self.win, task_id)
+            if status in ENDED:  # refused or ended: waiting proves nothing
+                out = self.win._call("POST", "/wait", {"task_id": task_id, "timeout": 60}, timeout=120)
+                raise AssertionError(f"the S6 sender ended ({status}) before Linux accepted the letter: "
+                                     f"{str((out.get('stored') or {}).get('result') or '')[:400]}")
+            return False
+
+        until(accepted, 300, label="Linux accepted the S6 letter")
         killed = []
         for proc in self.owned():  # drop right after acceptance (receipt may be in flight)
             subprocess.run(["taskkill", "/F", "/PID", str(proc["ProcessId"])], capture_output=True)
@@ -537,6 +578,7 @@ class Run:
     def n1_second_account(self, ev: dict) -> None:
         import negatives
 
+        self.expect_active("before N1")
         negatives.second_account(self, ev)  # writes into ev as it goes: run 4 lost the evidence on the first assert
 
     def n2_config_forwards(self, ev: dict) -> None:
@@ -561,16 +603,20 @@ DISCLOSURES = [
     "The Windows side runs as the runner account (an administrator); the negative checks use a separate "
     "temporary non-admin account. A packaged (frozen) Windows build is not exercised.",
     "Quit in s7 and n3 is the product's own Quit (quit on the launcher stop pipe). n3 also kills the server tree "
-    "abruptly and asserts the same: every tunnel ssh.exe holds its own handle to the door listener (round 7), so "
-    "none may be alive (exit code still 259) while the door port is not listening. The branch where an "
-    "unconfirmed SSH stop keeps the port bound after shutdown is forced only in the portable test "
-    "(tests/test_peer_door.py), not here.",
+    "abruptly and asserts the same: every tunnel ssh.exe inherits its own handle to the door listener (an explicit "
+    "handle list, round 8), so none may be alive (exit code still 259) while the door's exact address 127.0.0.1:P "
+    "is not listening; a 0.0.0.0:P row never counts. n3's third stop kills the server while the harness holds the "
+    "tunnels' Job open through a handle it duplicated from the server: the product never lets a tunnel outlive "
+    "its server (kill-on-close), so that window is made by the harness. In it the address stays the door's and a "
+    "second account's 0.0.0.0:P listener gets no connection made to 127.0.0.1:P, then gets the control made after "
+    "the tunnels end. The branch where an unconfirmed SSH stop keeps the port bound after shutdown is forced only "
+    "in the portable test (tests/test_peer_door.py), not here.",
     "S6 drops ssh.exe right after the receiver records the letter; the exact moment between acceptance and "
     "the sender's receipt is best effort, not forced by a hook.",
     "N1: Windows lets another account bind 0.0.0.0 on the door's port beside the door's exclusive 127.0.0.1 "
     "listener (run 4). N1 measures that such a listener receives no Linux -> Windows connection while the door "
     "listens. That the door's address outlives the process that bound it, for as long as a tunnel ssh.exe holds "
-    "its handle, is the native pytest step's (qual-out/native-pytest.*), not N1's.",
+    "its handle, is shown by n3's held stop and the native pytest step (qual-out/native-pytest.*), not by N1.",
     "The native pytest step runs tests/test_peer_door.py, test_peer_win_ssh.py and test_platform_tcp_owner.py on "
     "this runner before the scenarios; it is part of the verdict and fails unless both native H2 tests ran and "
     "passed.",

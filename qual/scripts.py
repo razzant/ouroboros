@@ -14,6 +14,11 @@ Run 4 lessons this module encodes (review/FIX-REPORT-5.md):
   expected word is looked for only in tool results, and "did I already call X" is read from the assistant's own
   tool calls, never from whether a path or word appears in the text.
 
+Run 5 lesson (review/FIX-REPORT-7.md): a question that lands while the sender sleeps in ``delegate_wait`` wakes it
+with a user notice (``Delegated question observation`` naming ``pending_interaction_ids``), and a later
+``delegate_wait`` shows that already-shown question as ``"waiting_on_user": true`` beside ``pending_interactions``,
+never again as ``"status": "waiting_on_user"``. ``asked`` reads all three forms.
+
 Synthetic data only: every marker below is invented for the qualification.
 """
 from __future__ import annotations
@@ -24,6 +29,9 @@ from typing import Callable
 
 _RUN_RE = re.compile(r'"run_id": "([0-9a-f]{32})"')
 _IID_RE = re.compile(r'"interaction_id": "([^"]+)"')
+_NOTICE_IDS_RE = re.compile(r'"pending_interaction_ids": \[([^\]]*)\]')
+_QUOTED_RE = re.compile(r'"([^"]+)"')
+_WAITING = ('"status": "waiting_on_user"', '"waiting_on_user": true')
 _MSG_RE = re.compile(r'"status": "(?:received|queued)"[^}]*"letter_id": "(msg-[0-9a-f]{32})"')
 _REFUSED_RE = re.compile(r'"status": "refused"')
 _CODE_RE = re.compile(r'"(refusal_code|reason)": "([a-z][a-z0-9_]*)"')
@@ -87,6 +95,35 @@ def refusal(text: str) -> str:
     return codes.get("refusal_code") or codes.get("reason") or "unknown"
 
 
+def asked(body: dict) -> list:
+    """Interaction ids of the questions this conversation was shown, oldest first, each once: a tool result that waits
+    on a question (``"status": "waiting_on_user"``, news, or ``"waiting_on_user": true`` beside
+    ``pending_interactions``, a question already shown) and a woken turn's ``Delegated question observation`` notice
+    (``pending_interaction_ids``)."""
+    ids: list = []
+    for message in body.get("messages") or []:
+        if not isinstance(message, dict):
+            continue
+        text = _content(message)
+        if message.get("role") == "tool" and any(form in text for form in _WAITING):
+            ids += _IID_RE.findall(text)
+        elif message.get("role") == "user" and "Delegated question observation" in text:
+            for group in _NOTICE_IDS_RE.findall(text):
+                ids += _QUOTED_RE.findall(group)
+    return list(dict.fromkeys(ids))
+
+
+def recent_messages(body: dict, count: int = 4, chars: int = 4000) -> list:
+    """The conversation's last ``count`` messages as ``[role, text cut to chars, tool calls made]`` (transcripts:
+    a saved text keeps only its head and tail, and tool results and wake notices sit between them)."""
+    out = []
+    for message in (body.get("messages") or [])[-count:]:
+        if isinstance(message, dict):
+            names = [str(((call or {}).get("function") or {}).get("name") or "") for call in message.get("tool_calls") or []]
+            out.append([str(message.get("role") or ""), _content(message)[:chars], names])
+    return out
+
+
 def _head(text: str, n: int = 240) -> str:
     return " ".join(str(text or "").split())[:n]
 
@@ -100,8 +137,9 @@ def _delivery(text: str) -> str:
 
 def assign(body_text: Callable[[dict], str], *, place_id: str, letter: str, answer: str, expect: str,
            final: str, title: str = "qual assignment") -> Callable[[dict], dict]:
-    """Sender: delegate_to_ouroboros once, answer each new ask_sender question with ``answer``, finish when
-    ``expect`` arrives in a tool result. A refusal before a run exists ends the turn with its typed code."""
+    """Sender: delegate_to_ouroboros once, answer each question it is shown (``asked``) with ``answer``, finish when
+    ``expect`` arrives in a tool result. An empty ``answer`` holds: the question stays unanswered and the step keeps
+    waiting (S5 keeps accepted work waiting that way). A refusal before a run exists ends the turn with its code."""
 
     def step(body: dict) -> dict:
         results, calls = tool_texts(body), own_calls(body)
@@ -122,17 +160,18 @@ def assign(body_text: Callable[[dict], str], *, place_id: str, letter: str, answ
             if expect in text:
                 return {"final": f"{final}: {expect} run={run_id} {_delivery(text)}"}
         answered = {str(args.get("interaction_id") or "") for name, args in calls if name == "delegate_answer"}
-        open_iids = [iid for iid in _IID_RE.findall(joined) if iid not in answered]
-        if open_iids and joined.rfind('"status": "waiting_on_user"') > joined.rfind('"status": "delivered"'):
+        open_iids = [iid for iid in asked(body) if iid not in answered]
+        if open_iids and answer:
             return {"tool": "delegate_answer", "arguments": {
                 "run_id": run_id, "interaction_id": open_iids[-1],
                 "answers": [{"question_id": open_iids[-1], "free_text": answer}]}}
-        # delegate_wait answers at once while the run waits on a question this side already answered (or whose
-        # answer was refused): three such immediate returns in a row end the turn instead of spinning the script.
+        # delegate_wait answers at once while the run waits on a question this side answered (or whose answer was
+        # refused, or that it holds): three such immediate returns in a row end the turn instead of spinning.
         tail = results[-3:]
-        if len(tail) == 3 and all('"status": "waiting_on_user"' in t for t in tail) and \
+        if len(tail) == 3 and all(any(form in t for form in _WAITING) for t in tail) and \
                 all(name == "delegate_wait" for name, _ in calls[-3:]):
-            return {"final": f"{final}: still waiting_on_user after an answer ({_head(tail[-1])})"}
+            why = "holding the question" if not answer else "after an answer"
+            return {"final": f"{final}: still waiting_on_user {why} ({_head(tail[-1])})"}
         return {"tool": "delegate_wait", "arguments": {"run_id": run_id}}
 
     return step

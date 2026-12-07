@@ -226,10 +226,12 @@ class Side:
         return {"row": row, "stored": stored}
 
     def calls(self, since: int) -> dict:
-        """Texts of the stub calls after ``since``, and per call the tool calls already in that conversation."""
+        """Texts of the stub calls after ``since``, per call the tool calls already in that conversation, and its last
+        messages whole (``recent``: run 5's saved texts kept only head and tail, not the wake notice between them)."""
         bodies = [body for _kind, body in list(self.stub.calls)[since:]]
         return {"count": len(self.stub.calls), "texts": [self.h.body_text(b) for b in bodies],
-                "tools": [[name for name, _ in self.scripts.own_calls(b)][-12:] for b in bodies]}
+                "tools": [[name for name, _ in self.scripts.own_calls(b)][-12:] for b in bodies],
+                "recent": [self.scripts.recent_messages(b) for b in bodies]}
 
     def write(self, relpath: str, text: str) -> dict:
         target = (self.server.data_root / relpath).resolve()
