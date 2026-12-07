@@ -999,6 +999,34 @@ def test_a_subscription_main_still_answers_at_the_reached_global_limit(lane, mon
     assert lane.body == [lane.task] and lane.errors == []
 
 
+@pytest.mark.parametrize("extra, gated", [
+    ({"_presence_turn": True}, False),  # its door and its carrier asked before the RUNNING write: no second gate
+    ({"_presence_turn": True, "_working_recovery": {"source_ref": "saved"}}, True),  # a moved turn's saved work
+    ({"_presence_turn": True, "_attempt": 2}, True),  # another attempt of a place turn
+    ({}, True),  # an ordinary direct turn, as before
+], ids=["fresh_place_turn", "resumed_place_turn", "second_attempt", "owner_turn"])
+def test_at_the_reached_global_limit_only_a_fresh_place_turn_skips_the_strict_gate(lane, monkeypatch, extra, gated):
+    """A fresh place turn asked the total budget at its door and again before its RUNNING write
+    (``place_intake.allowance_attention``), so its preparation does not ask again: its first reservation is the
+    fence, which refuses a paid send at a spent limit. Every other paid direct turn still meets the strict gate."""
+    import os
+
+    from ouroboros.llm_attempt import PhysicalDispatchInterrupted
+    from supervisor import state
+
+    monkeypatch.setenv("OUROBOROS_MODEL", "openai/gpt-5.2")
+    monkeypatch.setenv("USE_LOCAL_MAIN", "")
+    monkeypatch.setattr(state, "budget_remaining", lambda *_a, **_k: 0.0)
+    task, start = {**lane.task, **extra}, task_settings_snapshot({}, os.environ)
+    if not gated:
+        _settings, scope = lane.host._prepare_task_start(task, start)
+        assert scope.task_id == "S"
+        return
+    with pytest.raises(PhysicalDispatchInterrupted) as refused:
+        lane.host._prepare_task_start(task, start)
+    assert refused.value.control_reason == "budget_exhausted"
+
+
 @pytest.mark.parametrize("rollback_confirmed", [False, True])
 def test_unconfirmed_money_outcome_never_retries_prestart(lane, monkeypatch, rollback_confirmed):
     from ouroboros.usage_ledger import UsageLockUnavailable

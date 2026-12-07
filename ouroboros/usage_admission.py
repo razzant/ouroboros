@@ -1,9 +1,10 @@
 """Read-side admission projections over the usage store.
 
-Two readers that decide whether money may be committed, kept beside each other
-because both must see the same axes the reservation itself checks
-(``usage_accounting.reserve_attempt``): the review wave's whole-wave fit and the
-whole-work BILLING GROUP (owner Batch4 2A).
+Readers that decide whether money may be committed, kept beside each other
+because each must see the same axes the reservation itself checks
+(``usage_accounting.reserve_attempt``): the review wave's whole-wave fit, the
+reached global limit a door weighs before it opens new paid work
+(``global_limit_reached``) and the whole-work BILLING GROUP (owner Batch4 2A).
 
 The group is the one piece of monetary continuity across an owner's Continue:
 a new root admitted by Continue keeps its own genuine task/root/parent ids,
@@ -925,6 +926,25 @@ def current_usage_projection(
     with usage_store.read(root, allow_stale=allow_stale) as txn:
         return projection_view(txn, limit=limit, include_roots=include_roots,
                                degraded=usage_store.integrity_degraded(root))
+
+
+def global_limit_reached(drive_root: pathlib.Path | str | None = None) -> bool:
+    """Whether KNOWN spend on this root's ledger has reached the live GLOBAL limit (none set: never), the fact a
+    door weighs ``usage_accounting.paid_admission`` against before it opens new work. It is read as the reservation
+    reads it (``resolve_total_budget_usd`` over this projection) in any process, never from a supervisor global.
+    The display read may only admit: no room, or no answer within its wait, is decided on the exact read. An
+    unreadable ledger raises: unknown is neither room nor a spent budget, and the caller says so."""
+    from ouroboros.settings_setup_contract import resolve_total_budget_usd
+
+    limit = resolve_total_budget_usd()
+    if limit is None:
+        return False
+    try:
+        if current_usage_projection(drive_root, global_limit_usd=limit, allow_stale=True)["remaining_known_usd"] > 0:
+            return False
+    except UsageLockUnavailable:
+        pass  # no answer within the display wait: the exact read below decides
+    return current_usage_projection(drive_root, global_limit_usd=limit)["remaining_known_usd"] <= 0
 
 
 def _task_money_snapshot_in_txn(txn: Any, fields: Dict[str, Any], root_id: str) -> Dict[str, Any]:

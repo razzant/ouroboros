@@ -1544,6 +1544,10 @@ an external request already accepted by the provider.
 Paused, consciousness Off/Panic, or no matching wake returns `silent` (heard).
 That final decision stays on the accepted room record: a retry stays silent after On,
 without creating a task document or retained context-source blob for the heard event.
+A matching event is heard the same way, final, once the total budget is spent and the focus it would start needs
+paid admission (an API route: reason `budget_exhausted` in the local history; a subscription or local route still
+starts it, and raising the budget later wakes nothing); a cost ledger that cannot be read returns
+`cost_accounting_unavailable` with `disposition: retry` and `retry_after` instead, never a heard answer.
 A connector that saw `GET /identity.presence_attention_version: 1` sends `attention_version: 1`
 on `POST /presence/turn` or as a query parameter on `GET /presence/work/{work_ref}`. A successful
 view adds `attention: {decision}`: `heard` (saved), `handed_off` (accepted by running work, not
@@ -1557,7 +1561,7 @@ An exhausted or unknown allowance returns `consciousness_allowance_exhausted`,
 offer it again after that time; it is never a heard answer. Physical capacity keeps the existing
 `presence_capacity_full` retry response. A matching event focuses consciousness in
 that room under the owner's autonomy level and allowance, independently of its own
-clock. Before allowance, rate or capacity is consulted, the conversation's current author, else its
+clock. Before the total budget, allowance, rate or capacity is consulted, the conversation's current author, else its
 sole reader (a promoted or follow-up root of this place and conversation whose loop reads mail or
 is in an unheld cold sleep, or an author parked for its review or private question, whose wait
 wakes and retakes the conversation before any model call), receives later arrivals as typed

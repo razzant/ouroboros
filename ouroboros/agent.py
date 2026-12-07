@@ -1017,13 +1017,15 @@ class OuroborosAgent:
 
         Positive storage contention keeps the unstarted input waiting visibly under its controls and
         clocks, with no direct-turn idle window (owner 2026-10-21, A); only these reads repeat and the
-        body runs once afterwards. The direct lane's strict money gate now shares this owner."""
+        body runs once afterwards. The direct lane's strict money gate now shares this owner; a fresh place
+        turn asked the total budget at its door and before its RUNNING write, so its first reservation fences it."""
         from ouroboros._usage_wait import retry_presend
         from ouroboros.config import task_settings_scope
+        from ouroboros.owner_wait import fresh_input
         from ouroboros.settings_integrity import actor_settings_snapshot
         from ouroboros.usage_origin import task_usage_scope
 
-        if task.get("_is_direct_chat"):
+        if task.get("_is_direct_chat") and not (task.get("_presence_turn") and fresh_input(task)):
             from supervisor.state import budget_remaining, load_state
             from supervisor.worker_assignment import needs_paid_admission
             from ouroboros.llm_attempt import PhysicalDispatchInterrupted
@@ -1045,7 +1047,6 @@ class OuroborosAgent:
                 root_limit = 0.0
             from ouroboros.usage_admission import task_billing_fields
             from ouroboros.usage_ledger import BillingAuthorityUnavailable
-            from ouroboros.owner_wait import fresh_input
             if task.get("_fresh_identity") and task_id == root_task_id and fresh_input(task):
                 # An id the host minted for this input starts with the proven-empty fan-out base, so
                 # finalization reads no unrelated history; an absent row alone proves nothing (#1528).

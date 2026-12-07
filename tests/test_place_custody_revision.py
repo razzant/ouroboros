@@ -395,22 +395,23 @@ def test_v2_answers_once_its_prepared_author_takes_mail_and_keeps_capacity_until
 
 def test_a_v2_author_answers_only_after_its_real_preparation_passed(v2, monkeypatch):
     """The production ``handle_task`` binds its turn for Stop before preparing, but it answers early only once
-    its loop is prepared. A global budget refusal in that preparation ends the author before any loop: its
-    event gets that refusal, never ``continuing``, so a sequential transport hands no follower to a consumer
-    that will never read it, and its next event meets ordinary admission. Nothing reaches a model."""
-    import supervisor.state
+    its loop is prepared. A refusal in that preparation that holds for a place turn (a deployment's required
+    extension not running in this process) ends the author before any loop: its event gets that refusal, never
+    ``continuing``, so a sequential transport hands no follower to a consumer that will never read it, and its next
+    event meets ordinary admission. Nothing reaches a model."""
+    from ouroboros import deployment_extensions
 
     h, entered, refuse = v2, threading.Event(), threading.Event()
 
-    def exhausted(_state, **_kwargs):  # the production check's own refusal: no room left in the global budget
+    def unmet(*_args, **_kwargs):  # the production check's own refusal: this process must not start ordinary work
         entered.set()
-        assert refuse.wait(BARRIER), "the test never let the budget read answer"
-        return 0.0
+        assert refuse.wait(BARRIER), "the test never let the hold read answer"
+        return deployment_extensions.HOLD_REASON
 
-    monkeypatch.setattr(supervisor.state, "budget_remaining", exhausted)
+    monkeypatch.setattr(deployment_extensions, "hold_reason", unmet)
     thread, box = post_later(h, 1)
     ref = turn_ref(h, 1)
-    assert entered.wait(BARRIER), "the author never reached its budget check"
+    assert entered.wait(BARRIER), "the author never reached its preparation's last check"
     agent, = h.agents
     assert agent._busy and agent._current_task_id == ref  # Stop, Pause and steering address it already
     thread.join(0.5)
