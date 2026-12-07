@@ -1594,5 +1594,5 @@ export function initUpdates({ mount, state, ws }) {
     });
     bindAppVersionRender({ getStatus: () => latestStatus, render });  // same lifetime as the panel
     mountLivePage('updates', { state, body: page });  // the one body both lists show (live_pages.js)
-    watchLivePage('updates', state, { shown() { loadStatus({ fetchRemote: false }); versions.load(); } });
+    watchLivePage('updates', state, { shown() { if (!['restarting', 'restart_required'].includes(phase)) { loadStatus({ fetchRemote: false }); versions.load(); } } });  // a restart asked for or owed is the reconnect's and the boot's to end
 }
