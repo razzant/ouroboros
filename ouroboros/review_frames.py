@@ -149,8 +149,8 @@ def _frame_bytes(folder: pathlib.Path, relative: str, admit: Optional[Callable[[
     path = (folder / relative).resolve()
     if not path.is_relative_to(folder):
         raise _Unavailable("the file resolves outside the manifest's folder")
-    if admit is not None and admit(path):
-        raise _Unavailable("the reading boundary of view_image refuses this file")
+    if admit is not None and (boundary := admit(path)[0]):
+        raise _Unavailable(boundary)
     if not path.is_file():
         raise _Unavailable("no such file")
     raw = _read_bounded(path)
@@ -172,9 +172,10 @@ def freeze_frames_manifest(manifest: Any, *, data_root: Any, task_id: str,
     """The exhibit of the author's manifest (``{}`` when none is named, or when it names no frame and no gap), its
     bytes read exactly once here.
 
-    ``admit(path)`` returns a refusal reason or ``""`` (a tool call passes the reading boundary its ``view_image``
-    already holds, ``tool_frames_admission``; the operator's own script reads its own files). A malformed manifest
-    raises ``ValueError`` before anything is staged or paid."""
+    ``admit(path)`` returns ``(boundary, words)``, both ``""`` when the file may be read (a tool call passes the
+    reading boundary its ``view_image`` already holds, ``tool_frames_admission``; the operator's own script reads its
+    own files): a refused frame's row says the path-free ``boundary``, a refused manifest's error the boundary's own
+    ``words`` for its author. A malformed manifest raises ``ValueError`` before anything is staged or paid."""
     from ouroboros.artifacts import store_actor_source_bytes
     from ouroboros.image_preparation import image_mime
 
@@ -184,7 +185,7 @@ def freeze_frames_manifest(manifest: Any, *, data_root: Any, task_id: str,
         path = pathlib.Path(str(manifest)).expanduser().resolve()
     except (OSError, RuntimeError) as exc:  # a link loop, an unknown home
         raise ValueError(f"frames manifest {manifest} cannot be resolved: {type(exc).__name__}") from exc
-    if admit is not None and (refusal := admit(path)):
+    if admit is not None and (refusal := admit(path)[1]):
         raise ValueError(f"frames manifest {path}: {refusal}")
     rows, not_taken = _read_manifest(path)
     if not rows and not not_taken:
@@ -213,16 +214,20 @@ def freeze_frames_manifest(manifest: Any, *, data_root: Any, task_id: str,
 def tool_frames_admission(ctx: Any) -> dict:
     """A tool call's intake: its task's store and the reading boundary its own ``view_image`` holds (the admitted
     roots, the read-file parity guards and the protected-artifact policy); a relative manifest path is the active
-    workspace's, as for ``view_image``."""
+    workspace's, as for ``view_image``. ``admit`` names which of the three refused, in words that hold no path, beside
+    that boundary's own words (a rule's text can name a path, so it never enters a frame's row)."""
     from ouroboros.tool_access import canonical_data_root
     from ouroboros.tools.review_multi_model import review_request_task_id
     from ouroboros.tools.vision import _allowed_file_roots, _path_is_under, _read_file_parity_block
 
-    def admit(path: pathlib.Path) -> str:
+    def admit(path: pathlib.Path) -> tuple[str, str]:
         if not any(_path_is_under(path, root) for root in _allowed_file_roots(ctx)):
-            return "outside every root view_image may read"
+            return "outside the roots view_image may read", "outside every root view_image may read"
+        if words := _read_file_parity_block(ctx, path):
+            return "a read rule of this task refuses it", words
         from ouroboros.protected_artifacts import block_reason_for_path
-        return _read_file_parity_block(ctx, path) or block_reason_for_path(ctx, path, "read_bytes") or ""
+        words = block_reason_for_path(ctx, path, "read_bytes")
+        return ("the protected-artifact policy refuses it", words) if words else ("", "")
     return {"data_root": canonical_data_root(ctx), "task_id": review_request_task_id(ctx), "admit": admit}
 
 

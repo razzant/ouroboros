@@ -703,6 +703,28 @@ def test_the_authors_frames_are_frozen_at_intake_and_make_their_own_round(
     with pytest.raises(rc.ReviewChangeArgumentError, match="frames_manifest belongs to a change review"):
         rc.parse_request({"subject": "result", "frames_manifest": str(manifest)})
     assert plain["reused"] is False
+    # A FRAME that boundary refuses costs that frame, and its row tells the author which of the three boundaries
+    # refused it (the roots, a read rule of this task, the protected-artifact policy) in words that hold no path:
+    # a rule's own text can name one, and a frame's row reaches every seat's prompt.
+    from ouroboros.review_frames import frames_section, freeze_frames_manifest, tool_frames_admission
+
+    shots = h.project / "shots"
+    named = _frames_manifest(shots, {name: red for name in ("fine.png", "unrooted.png", "ruled.png", "kept.png")})
+    monkeypatch.setattr("ouroboros.tools.vision._allowed_file_roots", lambda *a, **kw: [
+        named, *(shots / name for name in ("fine.png", "ruled.png", "kept.png"))])
+    monkeypatch.setattr("ouroboros.tools.vision._read_file_parity_block", lambda ctx, path: (
+        f"READ_BLOCKED: {path} is runtime data" if path.name == "ruled.png" else ""))
+    monkeypatch.setattr("ouroboros.protected_artifacts.block_reason_for_path", lambda ctx, path, operation: (
+        f"RESOURCE_POLICY_BLOCKED: the contract protects {path}" if path.name == "kept.png" else ""))
+    exhibit = freeze_frames_manifest(str(named), **tool_frames_admission(h.ctx))
+    fine, *refused = exhibit["frames"]
+    assert fine["status"] == "frozen" and [frame["status"] for frame in refused] == ["unavailable"] * 3
+    roots, rule, policy = (frame["reason"] for frame in refused)
+    assert "roots view_image may read" in roots and "read rule of this task" in rule, (roots, rule)
+    assert "protected-artifact policy" in policy and len({roots, rule, policy}) == 3, policy
+    told = json.dumps(exhibit["frames"]) + "".join(frames_section(exhibit, delivery=d) for d in ("packet", "native", "session"))
+    assert str(shots) not in told and "BLOCKED" not in told and not any(
+        name in told for name in ("unrooted.png", "ruled.png", "kept.png"))
 
 
 def test_the_registered_review_change_takes_a_frames_manifest_and_a_call_without_one(
