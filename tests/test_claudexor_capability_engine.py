@@ -123,7 +123,10 @@ def real_engine(request, tmp_path, monkeypatch):
 
 
 def call(fixture, asynchronous=False, **kwargs):
-    values = {"messages": [{"role": "user", "content": "hello"}], "model": MODEL, **kwargs}
+    # The stories were captured from keyless calls (cache_affinity "", the default then). A call naming no key now
+    # carries this install's key (llm_claudexor.cache_key_for_model), derived from the data root, so a recorded upload
+    # could never match it: the stories name the keyless call they recorded.
+    values = {"messages": [{"role": "user", "content": "hello"}], "model": MODEL, "cache_affinity": "", **kwargs}
     return asyncio.run(fixture.client.chat_async(**values)) if asynchronous else fixture.client.chat(**values)
 
 
