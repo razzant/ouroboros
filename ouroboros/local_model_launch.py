@@ -75,7 +75,8 @@ def installed_runtime_version() -> str:
         paths = list(sys.path)
         user_site = site.getusersitepackages() if "--user" in pip_install_target_args(sys.executable) else ""
         if user_site and user_site not in paths:  # made after this process started: Python would read it just there
-            at = next((i for i, folder in enumerate(paths) if os.path.basename(folder) == "site-packages"), len(paths))
+            own = site.getsitepackages() if hasattr(site, "getsitepackages") else []
+            at = next((i for i, folder in enumerate(paths) if folder in own), len(paths))
             paths.insert(at, user_site)
         for found in importlib.metadata.distributions(name="llama-cpp-python", path=paths):
             return str(found.version or "")

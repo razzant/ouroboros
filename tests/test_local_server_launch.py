@@ -2872,6 +2872,7 @@ def test_a_first_install_takes_the_verified_runtime_and_an_installed_one_is_upda
     if installed:
         record(packages, installed)
     monkeypatch.setattr(sys, "path", [str(packages)])
+    monkeypatch.setattr(site, "getsitepackages", lambda: [str(packages)], raising=False)
     monkeypatch.setattr(platform_layer, "pip_install_target_args", lambda interpreter: [])
     assert local_model_launch.installed_runtime_version() == installed
     argv = local_model_launch._get_install_command()
@@ -2892,11 +2893,11 @@ def test_a_first_install_takes_the_verified_runtime_and_an_installed_one_is_upda
     assert local_model_launch.installed_runtime_version() == installed
     record(user_site, "0.3.40")
     assert local_model_launch.installed_runtime_version() == "0.3.40"
-    # Python reads PYTHONPATH before either: an engine placed there is the one the model process runs on.
-    engines = tmp_path / "engines"
-    record(engines, "0.3.41")
-    monkeypatch.setattr(sys, "path", [str(engines), str(packages)])
-    assert local_model_launch.installed_runtime_version() == "0.3.41"
+    # Python reads PYTHONPATH before either, whatever the folder is called: an engine there is the one the model runs on.
+    for engines in (tmp_path / "engines", tmp_path / "outside" / "site-packages"):
+        record(engines, "0.3.41")
+        monkeypatch.setattr(sys, "path", [str(engines), str(packages)])
+        assert local_model_launch.installed_runtime_version() == "0.3.41"
     monkeypatch.setattr(sys, "path", [str(packages)])
     assert local_model_launch._get_install_command()[4:] == ["--user", "--upgrade", "llama-cpp-python[server]"]
     assert (_status_answer(monkeypatch, manager)["runtime_package_version"]) == "0.3.40"
