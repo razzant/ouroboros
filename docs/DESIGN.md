@@ -3467,7 +3467,8 @@ value is written when its field is left, and its line says `Saved`, the value it
 secret: `Saved` alone). A change that waits says when in that line, as the server answers: from the next model
 call or wake, to new tasks, after restart, on the local model's restart; while a restart waits the row shows both
 values. A refusal keeps the typed text and says why. Raising Access, lowering a Safety level, opening to the
-network, turning automatic grants on and a removal ask first. An editor of several fields and the owner's rules
+network, turning automatic grants on, updating the local runtime past the version Ouroboros is verified with and a
+removal ask first. An editor of several fields and the owner's rules
 keep their own Save.
 
 **Claudexor engines** (a Settings page beside Accounts and keys): an engine runs Claude Code, Codex,
