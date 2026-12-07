@@ -334,7 +334,9 @@ def release_recorded_frames(ctx: Any, attempt: Any, record: Any, seats: Any = ()
     (``review_evidence.pending_commit_review_evidence``: the attempt's own record, never a new manifest). Only once
     ``record`` is settled and no seat, on the record or among the ``seats`` just collected, is open or still owed:
     a partial collection never takes a running reader's pictures. A record whose brief names no frames had none,
-    and its collection reads no recorded request here."""
+    and its collection reads no recorded request here. It takes only a view whose recorded holder mark it finds, and
+    consumes that mark: a copy whose mark is already gone was released before and, if it is there again, was put back
+    for a continued seat (``review_subject.restore_released_subject``), so it is not this collection's to take."""
     import copy
 
     from ouroboros.review_custody import _row_is_pending
@@ -348,7 +350,14 @@ def release_recorded_frames(ctx: Any, attempt: Any, record: Any, seats: Any = ()
         return
     reader = copy.copy(ctx)
     reader._pending_review_attempt, reader._current_review_retry_key = attempt, attempt.review_retry_key
-    release_frames_session_view(pending_commit_review_evidence(reader, FRAMES_KEY))
+    held = []
+    for view in pending_commit_review_evidence(reader, FRAMES_KEY).get("session_views") or ():
+        try:
+            pathlib.Path(f"{view['session_path']}.holders", str(view["holder"])).unlink()
+        except (OSError, KeyError):
+            continue
+        held.append(view)
+    release_frames_session_view({"session_views": held})
 
 
 def frames_for_send(executor: Any) -> list:
