@@ -305,6 +305,7 @@ export function initSettings(ctx = {}) {
         // way to this level (live_pages.js).
         tellLive();
         if (!quiet) {
+            if (level && !row) landLivePages(level.el, null);  // a door that names no row drops an earlier door's row
             if (row && level) {
                 if (!landLivePages(level.el, () => revealRow(level, row))) revealRow(level, row);
             } else if (opened) {  // beside the home too: a keyboard reaches the page at once, and Back returns to the row

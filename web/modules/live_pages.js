@@ -181,15 +181,17 @@ export function livePageShown(name) {
 
 /** A door landed on `root` (a section, a panel, a level) while a page it shows there was still on its way: `land(body)`
  *  is kept for each such page and runs once its body has arrived and the page is shown; a later door replaces it, and
- *  the lists showing anything else first drops it. Answers whether a page waits (false: the caller's landing is done). */
+ *  the lists showing anything else first drops it. A later door to the same place that asks nothing (`land` null) drops
+ *  what an earlier one asked: the earlier door's row never takes the keyboard from where the later one left it.
+ *  Answers whether a page waits for `land` (false: the caller's landing is done, or nothing was asked). */
 export function landLivePages(root, land) {
     let waits = false;
     for (const held of pages.values()) {
         const section = namedBy(held);
         const host = held.body && held.hosts[section];
         if (!host || host === held.body.parentElement || !root?.contains?.(host)) continue;
-        held.landing = { section, land };
-        waits = true;
+        held.landing = land ? { section, land } : null;
+        waits = Boolean(land);
     }
     return waits;
 }

@@ -235,6 +235,25 @@ test('what a door asked of a page still on its way is done when the page has arr
     stopped();
     await settle();
     assert.deepEqual(landed.map(([label]) => label), ['row', 'second']);
+    // A second door to the same place that asks nothing drops what the first asked: nothing lands when the page arrives,
+    // and a landing asked after it (the forward jump's top) is the one that is done.
+    underSettings();
+    frames();
+    door();
+    landLivePages(w.dashboard.place, land('dropped'));
+    assert.equal(landLivePages(w.dashboard.place, null), false, 'nothing is asked, so nothing waits');
+    stopped();
+    await settle();
+    assert.deepEqual([landed.map(([label]) => label), w.body.parentElement], [['row', 'second'], w.dashboard.host]);
+    underSettings();
+    frames();
+    door();
+    landLivePages(w.dashboard.place, land('dropped'));
+    landLivePages(w.dashboard.place, null);
+    landLivePages(w.dashboard.place, land('top'));
+    stopped();
+    await settle();
+    assert.deepEqual(landed.map(([label]) => label), ['row', 'second', 'top']);
 });
 
 test('the control a page keeps in its band stands in the band of the list that shows it, and in none while no list does', async (t) => {

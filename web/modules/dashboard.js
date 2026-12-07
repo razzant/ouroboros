@@ -343,8 +343,9 @@ export function initDashboard({ state, ws, layers = null, openSettings = null, s
             window.dispatchEvent(new CustomEvent('ouro:dashboard-subtab-shown', { detail: { tab: name } }));
         };
         if (layers?.batch) layers.batch(steps); else steps();
-        // A row of a page still on its way to this panel (live_pages.js) is revealed when the page has arrived.
-        if (row && !focusSettingRow(panel, row)) landLivePages(panel, () => focusSettingRow(panel, row));
+        // A row of a page still on its way to this panel (live_pages.js) is revealed when the page has arrived; a door
+        // that names no row drops the row an earlier door asked of that page.
+        if (!row || !focusSettingRow(panel, row)) landLivePages(panel, row ? () => focusSettingRow(panel, row) : null);
         return true;
     }
 
