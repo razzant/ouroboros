@@ -130,57 +130,31 @@ def _is_link_or_junction(path: pathlib.Path) -> bool:
     return False
 
 
-def _infer_drive_root(target: pathlib.Path, anchor: Any = None) -> Optional[pathlib.Path]:
+def _infer_drive_root(target: pathlib.Path) -> Optional[pathlib.Path]:
     abs_t = pathlib.Path(os.path.abspath(os.fspath(target)))
-    if anchor is not None:
-        abs_a = pathlib.Path(os.path.abspath(os.fspath(anchor)))
-        if abs_t == abs_a or abs_t.is_relative_to(abs_a):
-            return abs_a
     idx = next((i for i in range(len(abs_t.parts) - 2, -1, -1) if abs_t.parts[i : i + 2] == ("task_results", "artifacts")), None)
     return pathlib.Path(*abs_t.parts[:idx]) if idx is not None else None
 
 
-def _check_ancestors_no_symlink(target: pathlib.Path, *, anchor: Any = None) -> Optional[pathlib.Path]:
-    stop = _infer_drive_root(target, anchor)
-    if stop is None:
-        return None
-    cur = pathlib.Path(os.path.abspath(os.fspath(target)))
-    while cur != stop and cur.parent != cur:
-        if _is_link_or_junction(cur):
-            raise ValueError(f"source container ancestor may not be a symlink: {cur}")
-        cur = cur.parent
-    return stop
-
-
 def _mkdir_and_sync_ancestors(target: pathlib.Path, *, anchor: Any = None) -> None:
-    assert_test_data_path(target)
-    stop = _check_ancestors_no_symlink(target, anchor=anchor)
-    cur = pathlib.Path(os.path.abspath(os.fspath(target)))
-    chain: List[pathlib.Path] = []
-    while cur.parent != cur and (not os.path.lexists(cur) or (stop is not None and cur != stop and cur.is_relative_to(stop))):
-        chain.append(cur)
-        cur = cur.parent
-    if _is_link_or_junction(cur) and (stop is None or (cur != stop and not stop.is_relative_to(cur))):
-        raise ValueError(f"source container ancestor may not be a symlink: {cur}")
-    if stop is None and not chain and cur.parent != cur:
-        chain.append(cur)
-    for folder in reversed(chain):
-        try:
-            folder.mkdir(exist_ok=False)
-        except FileExistsError:
-            if _is_link_or_junction(folder) and (stop is None or (folder != stop and not stop.is_relative_to(folder))):
-                raise ValueError(f"source container ancestor may not be a symlink: {folder}")
-        fsync_folder(folder.parent)
+    """Create ``target`` with any missing parents and fsync its parent; links on the way are followed.
+
+    ``anchor`` is accepted for existing callers and not used.
+    """
+    pathlib.Path(target).mkdir(parents=True, exist_ok=True)
+    fsync_folder(pathlib.Path(target).parent)
 
 
 @contextlib.contextmanager
 def _container_lock(db_path: pathlib.Path, *, create_parent: bool = False, timeout_sec: float = 30.0, anchor: Any = None) -> Iterator[bool]:
-    """Serialize container lifecycle across threads AND processes without leaking lazy directories."""
+    """Serialize container lifecycle across threads AND processes without leaking lazy directories.
+
+    ``anchor`` is accepted for existing callers and not used.
+    """
     from ouroboros.platform_layer import acquire_exclusive_file_lock, release_exclusive_file_lock
     from ouroboros.task_custody import holds_task_custody_lock, task_custody_lock
 
     lock_path = db_path.with_name(f"{db_path.name}.lock")
-    _check_ancestors_no_symlink(db_path.parent, anchor=anchor)
     custody = _child_drive_target(db_path)
     deadline = time.monotonic() + max(0.0, float(timeout_sec))
     for attempt in range(2):
@@ -202,7 +176,7 @@ def _container_lock(db_path: pathlib.Path, *, create_parent: bool = False, timeo
                         if not db_path.parent.is_dir():
                             from ouroboros.task_custody import fence_publication
                             fence_publication()
-                        _mkdir_and_sync_ancestors(db_path.parent, anchor=anchor)
+                        _mkdir_and_sync_ancestors(db_path.parent)
                     if db_path.parent.is_dir() and not os.access(db_path.parent, os.W_OK | os.X_OK):
                         raise PermissionError(errno.EACCES, f"source container directory not writable: {db_path.parent}")
                     held: Dict[str, Any] = {}
@@ -408,7 +382,6 @@ def _connect(
     db_path: pathlib.Path, *, create: bool, readonly: bool = False, drive_root: Any = None, deadline: Optional[float] = None,
 ) -> Optional[sqlite3.Connection]:
     """Open ``db_path``; return None when absent (or 0-byte) and ``create`` is False."""
-    _check_ancestors_no_symlink(db_path.parent, anchor=drive_root)
     if not create:
         try:
             st = db_path.lstat()
@@ -426,7 +399,7 @@ def _connect(
     desired = _desired_journal_mode(db_path, drive_root, tier)
     if create:
         assert_test_data_path(db_path)
-        _mkdir_and_sync_ancestors(db_path.parent, anchor=drive_root)
+        _mkdir_and_sync_ancestors(db_path.parent)
         if not (db_path.is_file() and db_path.stat().st_size > 0):
             tmp = db_path.with_name(f".{db_path.name}.tmp.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}")
             tmp_conn = _open_configured(str(tmp), tmp, readonly=False, tier=tier, timeout_sec=_remaining_timeout(deadline))
@@ -615,7 +588,7 @@ def _put_with_chunks(
     assert_test_data_path(db_path)
     now = _utc_now_iso()
     stored_delta = 0
-    with _container_lock(db_path, create_parent=True, anchor=drive_root):
+    with _container_lock(db_path, create_parent=True):
         fence_publication()
         with contextlib.closing(_connect(db_path, create=True, drive_root=drive_root)) as conn:
             assert conn is not None
@@ -694,9 +667,6 @@ def _ro_conn(
     from ouroboros import store
     norm_rel = _normalize_rel_path(rel_path) if rel_path is not None else ""
     db_path = _resolve_db_path(drive_root, task_id, container_path)
-    _check_ancestors_no_symlink(db_path.parent, anchor=drive_root)
-    if _is_link_or_junction(db_path):
-        raise ValueError(f"source container may not be a symlink: {db_path}")
     if not os.path.lexists(db_path):
         yield None, db_path, norm_rel
         return
@@ -706,7 +676,7 @@ def _ro_conn(
     need_wal_seal_lock = desired == "DELETE" and has_wal and os.access(db_path.parent, os.W_OK | os.X_OK)
     need_proc_lock = tier == store.TIER_NAME or need_wal_seal_lock
     deadline = time.monotonic() + max(0.0, float(timeout_sec))
-    lock_cm = _container_lock(db_path, create_parent=False, timeout_sec=_remaining_timeout(deadline), anchor=drive_root)
+    lock_cm = _container_lock(db_path, create_parent=False, timeout_sec=_remaining_timeout(deadline))
     with (lock_cm if need_proc_lock else contextlib.nullcontext(True)) as locked:
         if need_proc_lock and not locked:
             yield None, db_path, norm_rel
@@ -836,7 +806,7 @@ def retire_source(drive_root: Any, task_id: str, rel_path: Any, *, reason: str, 
     """Logically retire ``rel_path``, free unreferenced chunks, and incrementally vacuum."""
     norm_rel, db_path = _normalize_rel_path(rel_path), _resolve_db_path(drive_root, task_id, container_path)
     assert_test_data_path(db_path)
-    with _container_lock(db_path, create_parent=False, anchor=drive_root) as locked:
+    with _container_lock(db_path, create_parent=False) as locked:
         if not locked:
             return False
         conn = _connect(db_path, create=False, drive_root=drive_root)
@@ -877,7 +847,6 @@ def _unlink_with_retry(path: pathlib.Path, *, attempts: int = 5) -> bool:
 
 def _seal_container_unlocked(target: pathlib.Path, *, strict: bool = False, anchor: Any = None, wal_only: bool = False) -> None:
     from ouroboros import store
-    _check_ancestors_no_symlink(target.parent, anchor=anchor)
     if _is_link_or_junction(target):
         raise ValueError(f"source container may not be a symlink: {target}")
     if not target.is_file() or target.stat().st_size == 0 or (wal_only and not (store.wal_file(target) or os.path.lexists(f"{target}-wal"))):
@@ -896,13 +865,12 @@ def seal_container(db_path: pathlib.Path, *, strict: bool = False, anchor: Any =
     """Checkpoint WAL (if present) and convert ``db_path`` to standalone DELETE mode."""
     from ouroboros import store
     target = pathlib.Path(db_path)
-    _check_ancestors_no_symlink(target.parent, anchor=anchor)
     if _is_link_or_junction(target):
         raise ValueError(f"source container may not be a symlink: {target}")
     if not target.is_file() or (wal_only and not (store.wal_file(target) or os.path.lexists(f"{target}-wal"))):
         return
     assert_test_data_path(target)
-    with _container_lock(target, create_parent=False, anchor=anchor) as locked:
+    with _container_lock(target, create_parent=False) as locked:
         if not locked:
             return
         _seal_container_unlocked(target, strict=strict, anchor=anchor, wal_only=wal_only)
@@ -961,7 +929,7 @@ def delete_source(drive_root: Any, task_id: str, rel_path: Any, *, container_pat
     """Delete one source row, GC orphan pieces, and unlink DB when zero active rows remain."""
     norm_rel, db_path = _normalize_rel_path(rel_path), _resolve_db_path(drive_root, task_id, container_path)
     assert_test_data_path(db_path)
-    with _container_lock(db_path, create_parent=False, timeout_sec=lock_timeout_sec, anchor=drive_root) as locked:
+    with _container_lock(db_path, create_parent=False, timeout_sec=lock_timeout_sec) as locked:
         if not locked:
             return False
         conn = _connect(db_path, create=False, drive_root=drive_root)

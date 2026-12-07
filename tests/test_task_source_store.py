@@ -98,6 +98,33 @@ def test_artifacts_store_and_stream_route_checkpoints_into_container(tmp_path):
     assert artifacts.read_actor_source_bytes(data, tid, s_ref) == stream_payload
 
 
+@pytest.mark.parametrize("linked", ["task_results", "task_folder"])
+def test_symlinked_layout_writes_reads_lists_and_searches_container(tmp_path, linked):
+    from ouroboros import task_source_views as tsv
+    from tests.test_task_download_confinement import _junction_or_link
+
+    data, elsewhere, tid = tmp_path / "data", tmp_path / "elsewhere", "task-linked"
+    elsewhere.mkdir()
+    if linked == "task_results":
+        data.mkdir()
+        _junction_or_link(data / "task_results", elsewhere)
+    else:
+        (data / "task_results" / "artifacts").mkdir(parents=True)
+        _junction_or_link(data / "task_results" / "artifacts" / tid, elsewhere)
+    payload = b'{"turn":1,"text":"linked needle"}\n'
+    ref = artifacts.store_actor_source_bytes(data, tid, category="context_checkpoints", source_id="cp-linked", data=payload, extension="json")
+    assert artifacts.read_actor_source_bytes(data, tid, ref) == payload
+    assert tss.get_source_bytes(data, tid, ref["path"]) == payload
+    assert [row["path"] for row in tss.list_sources(data, tid)] == [ref["path"]]
+    task_dir = data / "task_results" / "artifacts" / tid
+    matches, *_rest = tsv.search_virtual_sources(task_dir, "linked needle", regex=False)
+    assert [m.path for m in matches] == [task_dir / ref["path"]]
+    streamed = artifacts.stream_actor_source(data, tid, category="tool_results", source_id="tool-linked", extension="txt",
+                                             fill=lambda sink: sink.write(b"tool output"))
+    assert (task_dir / streamed["path"]).read_bytes() == b"tool output"
+    assert artifacts.read_actor_source_bytes(data, tid, streamed) == b"tool output"
+
+
 def test_streaming_code_search_finds_virtual_checkpoint_without_materializing(tmp_path, monkeypatch):
     data = tmp_path / "data"
     repo = tmp_path / "repo"
@@ -858,7 +885,7 @@ def test_store_export_and_confined_regressions(tmp_path, monkeypatch):
     assert tse.merge_child_container(canonical, child, tid_ret) == 0
     assert tss.get_source_bytes(canonical, tid_ret, cp2) is None
 
-    # 3. New deep container syncs created ancestors, rejects symlinked ancestor, and propagates fsync EIO.
+    # 3. New deep container syncs its new folders and propagates fsync EIO.
     synced: list[Path] = []
     real_fsync = tss.fsync_folder
     with monkeypatch.context() as mp:
@@ -890,8 +917,6 @@ def test_store_export_and_confined_regressions(tmp_path, monkeypatch):
         with pytest.raises((OSError, PermissionError, ValueError), match="unsafe child source container|symlink"):
             tse.merge_child_container(canonical, bad_child_sym, "t-broken-db")
 
-        with pytest.raises(ValueError, match="symlink"):
-            tss._mkdir_and_sync_ancestors(sym_root / "task_results" / "artifacts" / "t-sym" / "source_handles")
 
     # 5. 240-byte long filename exports via bounded atomic_temp_path without ENAMETOOLONG.
     tid_long = "t-longname"
@@ -1020,7 +1045,7 @@ def test_checkpoint_repair_symlinks_export_guards_schema_and_retired_views(tmp_p
     with pytest.raises(ValueError, match="digest"):
         tse.merge_child_container(data, child_drv, tid)
 
-    # 2. Symlinked task artifact dir with existing source_handles/ fails read, write, and strict seal (including broken symlinks).
+    # 2. A symlinked task artifact dir is followed for read, write and seal; a container file that is a broken symlink is refused.
     if hasattr(os, "symlink"):
         outside_task = tmp_path / "outside_task_art"
         outside_sh = outside_task / "source_handles"
@@ -1031,15 +1056,12 @@ def test_checkpoint_repair_symlinks_export_guards_schema_and_retired_views(tmp_p
         sym_art = data / "task_results" / "artifacts" / sym_tid
         sym_art.parent.mkdir(parents=True, exist_ok=True)
         sym_art.symlink_to(outside_task)
-        for fn in (
-            lambda: tss.get_source_info(data, sym_tid, "workspace_residual/o/a.txt"),
-            lambda: tss.get_source_bytes(data, sym_tid, "workspace_residual/o/a.txt"),
-            lambda: tss.list_sources(data, sym_tid),
-            lambda: tss.put_source(data, sym_tid, "workspace_residual/o/b.txt", b"new", category="workspace_residual", source_id="n"),
-            lambda: tss.seal_container(tss.container_path_for_task(data, sym_tid), strict=True),
-        ):
-            with pytest.raises(ValueError, match="symlink"):
-                fn()
+        assert tss.get_source_info(data, sym_tid, "workspace_residual/o/a.txt")["size"] == 3
+        assert tss.get_source_bytes(data, sym_tid, "workspace_residual/o/a.txt") == b"out"
+        tss.put_source(data, sym_tid, "workspace_residual/o/b.txt", b"new", category="workspace_residual", source_id="n")
+        assert [r["path"] for r in tss.list_sources(data, sym_tid)] == ["workspace_residual/o/a.txt", "workspace_residual/o/b.txt"]
+        tss.seal_container(tss.container_path_for_task(data, sym_tid), strict=True)
+        assert tss.get_source_bytes(None, "t-out", "workspace_residual/o/b.txt", container_path=outside_db) == b"new"
 
         broken_db = data / "task_results" / "artifacts" / "t-broken-seal" / "source_handles" / tss.SOURCE_CONTAINER_NAME
         broken_db.parent.mkdir(parents=True, exist_ok=True)
@@ -1450,7 +1472,7 @@ def test_container_hardening_locks_races_bounds_and_linkless_export(tmp_path, mo
         release.set()
         holder.join(timeout=5.0)
 
-    # 7. Bounded zlib decompression, assert_test_data_path guard before mutation, stream_actor_source sync, torn UTF-8.
+    # 7. Bounded zlib decompression, assert_test_data_path guard before mutation, torn UTF-8.
     bomb_raw = b"A" * (tss.MAX_CHUNK_BYTES + 1024)
     with pytest.raises(ValueError, match="exceeds"):
         tss._decompress_piece("zlib", zlib.compress(bomb_raw), hashlib.sha256(bomb_raw).hexdigest())
@@ -1463,14 +1485,6 @@ def test_container_hardening_locks_races_bounds_and_linkless_export(tmp_path, mo
             tss.put_source(guarded_root, "t-guard", "workspace_residual/g.txt", b"hi", category="workspace_residual", source_id="g")
     assert checked and not guarded_root.exists()
 
-    anc_root = tmp_path / "anc_stream"
-    anc_dirs: list[Path] = []
-    real_anc = tss._mkdir_and_sync_ancestors
-    with monkeypatch.context() as mp:
-        mp.setattr(tss, "_mkdir_and_sync_ancestors", lambda p, **k: (anc_dirs.append(Path(p)), real_anc(p, **k)))
-        artifacts.stream_actor_source(anc_root, "t-anc", category="context_checkpoints", source_id="a1", extension="json", fill=lambda s: s.write(b"{}"))
-    assert anc_dirs and anc_dirs[0].name == "source_handles"
-
     utf_root = tmp_path / "torn_utf8"
     utf_leg = ssr._ledger(utf_root, "t-utf8")
     utf_leg.parent.mkdir(parents=True)
@@ -1478,7 +1492,7 @@ def test_container_hardening_locks_races_bounds_and_linkless_export(tmp_path, mo
     utf_leg.write_bytes(b"\xe2\x82\n" + valid_entry + b"\n")
     assert [row["name"] for row in ssr.retired_lines(utf_root, "t-utf8", strict=True)] == ["ok.json"]
 
-    # 8. Overlapping TIER_NAME readers retain lock, mutator lock/guard safety, ancestor sync retry, unreadable WAL, setup leak, tight deadline & size cap, XZ fallback.
+    # 8. Overlapping TIER_NAME readers retain lock, mutator lock/guard safety, unreadable WAL, setup leak, tight deadline & size cap, XZ fallback.
     import sqlite3
     from ouroboros import code_search_rg, evidence_packer, utils
 
@@ -1518,29 +1532,7 @@ def test_container_hardening_locks_races_bounds_and_linkless_export(tmp_path, mo
         mp.setattr(tss, "assert_test_data_path", lambda _p: (_ for _ in ()).throw(RuntimeError("stream_guard")))
         with pytest.raises(RuntimeError, match="stream_guard"):
             artifacts.stream_actor_source(stream_uncreated, "t-sg", category="context_checkpoints", source_id="sg1", extension="json", fill=lambda s: s.write(b"{}"))
-    assert not stream_uncreated.exists()
-
-    sync_root = tmp_path / "sync_retry"
-    sync_target = tss.container_path_for_task(sync_root, "t-sync").parent
-    synced_dirs: list[Path] = []
-    real_fsync = tss.fsync_folder
-    with monkeypatch.context() as mp:
-        fail_parent = True
-
-        def _flaky_fsync(p):
-            nonlocal fail_parent
-            if fail_parent and Path(p) == sync_target.parent.parent:
-                fail_parent = False
-                raise OSError(errno.EIO, "parent sync interrupted")
-            synced_dirs.append(Path(p))
-            return real_fsync(p)
-
-        mp.setattr(tss, "fsync_folder", _flaky_fsync)
-        with pytest.raises(OSError, match="parent sync interrupted"):
-            tss._mkdir_and_sync_ancestors(sync_target, anchor=sync_root)
-        synced_dirs.clear()
-        tss._mkdir_and_sync_ancestors(sync_target, anchor=sync_root)
-        assert sync_target.parent in synced_dirs and sync_target.parent.parent in synced_dirs
+    assert not tss.container_path_for_task(stream_uncreated, "t-sg").exists()
 
     wal_ro_root = tmp_path / "wal_ro_unreadable"
     tss.put_source(wal_ro_root, "t-wro", "workspace_residual/w.txt", b"hello", category="workspace_residual", source_id="w1")

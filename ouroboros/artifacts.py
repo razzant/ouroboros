@@ -758,11 +758,9 @@ def stream_actor_source(drive_root: Union[pathlib.Path, str], task_id: str, *, c
     sibling, hashed here, and the file is published write-once under its digest name only when the measured
     bytes match ``expected`` (``size``/``sha256`` where given). ``admit_target`` can refuse the exact measured
     address before publication or reuse. A mismatch, denial or failed ``fill`` publishes nothing."""
-    from ouroboros.task_source_store import _mkdir_and_sync_ancestors
-
-    base_dir = task_artifact_dir_path(drive_root, task_id, create=False)
+    base_dir = task_artifact_dir_path(drive_root, task_id, create=True)
     folder = base_dir / _SOURCE_HANDLES_SUBDIR if category == "context_checkpoints" else base_dir / _SOURCE_HANDLES_SUBDIR / str(category)
-    _mkdir_and_sync_ancestors(folder, anchor=drive_root)
+    folder.mkdir(parents=True, exist_ok=True)
     temporary = temporary_sibling(folder / f"{validate_task_id(task_id)}.stream")
     try:
         with temporary.open("xb") as handle:

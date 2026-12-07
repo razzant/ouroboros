@@ -510,7 +510,7 @@ def container_worked_copies(
     folder: pathlib.Path, worked_copy_fn: Callable[[str, str], Optional[str]], seen_names: set,
 ) -> List[Tuple[pathlib.Path, str, ContainerEntryStat]]:
     db_path = pathlib.Path(folder) / "source_handles" / tss.SOURCE_CONTAINER_NAME
-    if db_path.parent.is_symlink() or db_path.is_symlink():
+    if db_path.is_symlink():
         raise OSError(errno.ELOOP, f"unsafe source container symlink: {db_path}")
     if not db_path.is_file():
         return []
