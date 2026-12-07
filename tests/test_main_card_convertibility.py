@@ -168,8 +168,20 @@ def test_card_role_meta_live_terminal_and_project_row_parity(tmp_path):
     assert live["main_message_sent"] is True
 
     projected = _project_row("t-1", result, {"ts": "2026-12-06T10:01:00Z", "chat_id": 1}, {"chat_id": 1})
-    assert projected["convertible_to_project"] is True
+    assert "convertible_to_project" not in projected, "mutable convertibility must stay read-time, never on disk"
     assert projected["main_message_sent"] is True
+
+    # Consciousness terminal_root_projection persists immutable initiator without persisting convertible_to_project:
+    wake_row = {
+        "task_id": "wake-proj-1",
+        "chat_id": 1,
+        "status": "completed",
+        "wake_silent": True,
+        "metadata": {"initiator": "consciousness", "wake_cause": "own_clock"},
+    }
+    projected_wake = _project_row("wake-proj-1", wake_row, {"ts": "2026-12-06T10:02:00Z", "chat_id": 1}, {"chat_id": 1})
+    assert projected_wake["initiator"] == "consciousness"
+    assert "convertible_to_project" not in projected_wake
 
     # Historical pre-upgrade recovery without explicit main_message_sent boolean:
     legacy_contact = {
@@ -514,14 +526,12 @@ def test_settled_continued_api_work_keeps_convertible_to_project_on_replay_and_l
     )
     assert [w["work_id"] for w in snap_paused["works"]] == ["api-ep1"]
 
-    # Private-drive Continue successor: _bind_task_progress_for_task resolves Episode 1 from canonical budget_drive_root!
+    # _bind_task_progress_for_task must NOT write mutable convertible_to_project onto append-only progress rows
+    # (and must not crash on stub agents lacking .env):
     from ouroboros.agent import OuroborosAgent
 
-    private_drive = tmp_path / "private_exec_drive"
-    private_drive.mkdir()
     captured_meta: list[dict] = []
     stub_agent = SimpleNamespace(
-        env=SimpleNamespace(drive_root=private_drive, budget_drive_root=None),
         _current_chat_id=1,
         _current_task_metadata={**(succ.get("metadata") or {}), "budget_drive_root": str(tmp_path)},
         _bind_task_progress=lambda tid, cid, meta, att, record_only=False: captured_meta.append(meta) or (lambda *_a, **_k: None),
@@ -530,7 +540,7 @@ def test_settled_continued_api_work_keeps_convertible_to_project_on_replay_and_l
         stub_agent,
         {"id": succ_id, "title": "Continue: Nightly API audit", "budget_drive_root": str(tmp_path)},
     )
-    assert captured_meta and captured_meta[0]["convertible_to_project"] is True
+    assert captured_meta and "convertible_to_project" not in captured_meta[0]
 
     # Strict binding store errors (StoreError / ValueError) inside Continue fallback fail closed, never raising!
     from ouroboros import projects_registry as pr
@@ -684,3 +694,93 @@ def test_three_episode_continue_middle_bound_keeps_parity_across_all_carriers(tm
         by_wid = {w["work_id"]: w for w in snap_item["works"]}
         assert "tri-ep1" in by_wid
         assert by_wid["tri-ep1"]["convertible_to_project"] is False
+
+
+def test_followup_regressions_mirror_detail_only_backfill_media_and_project_room_gating(tmp_path):
+    """Covers follow-up fixes:
+    1) Bug #1b: _main_mirror_already_delivered suppresses duplicate Project card on detail-only receipt_absent
+       while still emitting on material caveats (open_obligations).
+    2) Bug #2 & #8: attach_current_outcomes backfills initiator + convertible_to_project onto historical
+       terminal_root_projection carriers without stamping convertible_to_project onto media/document rows,
+       and Episode-1 tasks bound via store_bindings lose convertibility even when result lacks project_id.
+    3) Bug #9: works_snapshot excludes registered Project chats from is_main_room.
+    4) Owner 4C: prompts/FOCUS.md and control.py destination wording carry LLM-first Main guidance without thresholds.
+    """
+    from pathlib import Path
+
+    from ouroboros.gateway.work_projection import works_snapshot
+    from ouroboros.project_completion_facts import apply_current_ending, attach_current_outcomes
+    from ouroboros.projects_registry import RoomResolver, bind_task_to_project, create_project
+    from ouroboros.terminal_projection import _main_mirror_already_delivered
+    from ouroboros.tools.control import _MESSAGE_DESTINATION_DESCRIPTION
+
+    # 1. Bug #1b: receipt_absent is detail-only (suppress duplicate mirror), open_obligations is material (keep mirror).
+    base_stored = {
+        "status": "completed",
+        "wake_silent": True,
+        "main_message_sent_latest": True,
+        "outcome_phase": "done",
+        "outcome_axes": {
+            "lifecycle": {"status": "completed"},
+            "execution": {"status": "ok"},
+            "objective": {"status": "solved", "warnings": ["receipt_absent"]},
+        },
+    }
+    assert _main_mirror_already_delivered(base_stored, {"status": "completed"}) is True
+    with_obligations = {
+        **base_stored,
+        "outcome_axes": {
+            **base_stored["outcome_axes"],
+            "review": {"acceptance_decision": {"status": "accepted", "open_obligations": ["re-verify"]}},
+        },
+    }
+    assert _main_mirror_already_delivered(with_obligations, {"status": "completed"}) is False
+
+    # 2a. Bug #2: attach_current_outcomes backfills initiator & convertible_to_project onto pre-fix replay_evidence rows.
+    wake_result = {
+        "task_id": "wake-legacy-1",
+        "chat_id": 1,
+        "status": "completed",
+        "wake_silent": True,
+        "metadata": {"initiator": "consciousness", "wake_cause": "own_clock"},
+    }
+    replay_carrier = {
+        "task_id": "wake-legacy-1",
+        "system_type": "task_summary",
+        "summary_kind": "terminal_root_projection",
+        "historical_terminal": {"status": "completed", "phase": "done", "quiet_effective": True},
+    }
+    attach_current_outcomes([replay_carrier], wake_result, tmp_path, offer=None, rooms=RoomResolver(tmp_path, strict=False))
+    assert replay_carrier["initiator"] == "consciousness"
+    assert replay_carrier["convertible_to_project"] is False
+    assert replay_carrier["historical_terminal"]["initiator"] == "consciousness"
+    assert replay_carrier["historical_terminal"]["convertible_to_project"] is False
+
+    # 2b. Bug #8: apply_current_ending never leaks convertible_to_project/main_message_sent onto media/document bubbles.
+    doc_row = {"msg_type": "document", "filename": "report.txt", "title": "Report"}
+    apply_current_ending(doc_row, {"title": "Task Title", "convertible_to_project": False, "main_message_sent": True, "outcome_phase": "done"})
+    assert "convertible_to_project" not in doc_row
+    assert "main_message_sent" not in doc_row
+    assert doc_row["title"] == "Report"
+
+    # 2c. Bug #8: converted Episode-1 task without project_id on its result row returns convertible_to_project=False via store_bindings.
+    ep1_proj = create_project(tmp_path, "ep1-converted", name="Converted", origin="owner_ui")
+    ep1_res = {"task_id": "ep1-only", "chat_id": 1, "status": "completed", "title": "Check logs", "metadata": {"work_kind": "owner"}}
+    assert card_role_meta(ep1_res, drive_root=tmp_path)["convertible_to_project"] is True
+    bind_task_to_project(tmp_path, "ep1-only", ep1_proj["id"], origin={"absent": "system"})
+    assert card_role_meta(ep1_res, drive_root=tmp_path)["convertible_to_project"] is False
+
+    # 3. Bug #9: works_snapshot excludes registered Project chats from is_main_room even without explicit binding map.
+    snap_proj = works_snapshot(
+        tmp_path,
+        [{"activity_id": "proj-work-1", "chat_id": ep1_proj["chat_id"], "kind": "managed_task", "phase": "working", "started_at": 400.0}],
+        {"proj-work-1": {"title": "Project task"}},
+        bindings={},
+    )
+    assert snap_proj["works"] and snap_proj["works"][0]["convertible_to_project"] is False
+
+    # 4. Owner 4C: LLM-first Main interruption guidance in FOCUS.md and control.py destination description.
+    focus_text = (Path(__file__).resolve().parents[1] / "prompts" / "FOCUS.md").read_text(encoding="utf-8")
+    assert "Before interrupting Main, weigh the cost of waiting against Dialogue and Main facts." in focus_text
+    assert "routine work updates belong here" in _MESSAGE_DESTINATION_DESCRIPTION
+    assert "live Main room facts" in _MESSAGE_DESTINATION_DESCRIPTION

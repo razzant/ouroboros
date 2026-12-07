@@ -612,7 +612,7 @@ def _annotate_terminal_task_truth(
                 message.update((live_cost_by_task if is_latest else terminal_receipt_by_task).get(task_id) or {})
             system_type = str(message.get("system_type") or "")
             final_row = not message.get("is_progress") and message.get("task_terminal_status")
-            if same_attempt and (system_type == "task_summary" or final_row or (is_latest and task_id not in summary_anchors)):
+            if same_attempt and (system_type in {"task_summary", "task_evidence"} or final_row or (is_latest and task_id not in summary_anchors)):
                 apply_current_ending(message, truth)
             elif same_attempt and system_type == "subagent_terminal_notice" and "delegated_runs_unreconciled" in truth:
                 # Older terminal notices also state the current list, including an explicit [].

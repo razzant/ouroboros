@@ -116,7 +116,8 @@
        "target": "p",
        "scope": "cascade"
       }
-     ]
+     ],
+     "convertible_to_project": false
     }
    ],
    "rooms": {
@@ -209,7 +210,8 @@
        "target": "w",
        "scope": "cascade"
       }
-     ]
+     ],
+     "convertible_to_project": false
     }
    ],
    "rooms": {
@@ -317,6 +319,7 @@
        "scope": "cascade"
       }
      ],
+     "convertible_to_project": true,
      "client_message_id": "cm-ask"
     }
    ],
@@ -428,6 +431,7 @@
        "scope": "cascade"
       }
      ],
+     "convertible_to_project": true,
      "client_message_id": "cm-prep"
     }
    ],
@@ -532,6 +536,7 @@
        "scope": "cascade"
       }
      ],
+     "convertible_to_project": true,
      "client_message_id": "cm-carried"
     }
    ],
@@ -626,6 +631,7 @@
        "scope": "cascade"
       }
      ],
+     "convertible_to_project": true,
      "client_message_id": "cm-call"
     }
    ],
@@ -745,7 +751,8 @@
        "target": "o",
        "scope": "cascade"
       }
-     ]
+     ],
+     "convertible_to_project": false
     }
    ],
    "rooms": {
@@ -865,7 +872,8 @@
        "target": "m",
        "scope": "cascade"
       }
-     ]
+     ],
+     "convertible_to_project": false
     }
    ],
    "rooms": {
@@ -978,7 +986,8 @@
        "target": "s",
        "scope": "cascade"
       }
-     ]
+     ],
+     "convertible_to_project": false
     }
    ],
    "rooms": {
@@ -1100,7 +1109,8 @@
        "target": "a",
        "scope": "cascade"
       }
-     ]
+     ],
+     "convertible_to_project": false
     }
    ],
    "rooms": {
@@ -1227,7 +1237,8 @@
        "target": "z",
        "scope": "cascade"
       }
-     ]
+     ],
+     "convertible_to_project": false
     },
     {
      "work_id": "q",
@@ -1291,7 +1302,8 @@
        "target": "q",
        "scope": "cascade"
       }
-     ]
+     ],
+     "convertible_to_project": false
     }
    ],
    "rooms": {
@@ -1470,7 +1482,8 @@
        "target": "pr",
        "scope": "cascade"
       }
-     ]
+     ],
+     "convertible_to_project": false
     }
    ],
    "rooms": {
@@ -1589,7 +1602,8 @@
        "target": "wa",
        "scope": "cascade"
       }
-     ]
+     ],
+     "convertible_to_project": false
     },
     {
      "work_id": "wb",
@@ -1651,7 +1665,8 @@
        "target": "wb",
        "scope": "cascade"
       }
-     ]
+     ],
+     "convertible_to_project": false
     }
    ],
    "rooms": {
@@ -1745,7 +1760,8 @@
        "target": "wr",
        "scope": "cascade"
       }
-     ]
+     ],
+     "convertible_to_project": false
     }
    ],
    "rooms": {
@@ -1906,7 +1922,8 @@
        "target": "so",
        "scope": "cascade"
       }
-     ]
+     ],
+     "convertible_to_project": false
     }
    ],
    "rooms": {
@@ -2000,7 +2017,8 @@
        "target": "f",
        "scope": "cascade"
       }
-     ]
+     ],
+     "convertible_to_project": false
     }
    ],
    "rooms": {
@@ -2091,7 +2109,8 @@
        "target": "sl",
        "scope": "cascade"
       }
-     ]
+     ],
+     "convertible_to_project": false
     }
    ],
    "rooms": {
@@ -2252,7 +2271,8 @@
        "target": "sw",
        "scope": "cascade"
       }
-     ]
+     ],
+     "convertible_to_project": false
     }
    ],
    "rooms": {
@@ -2391,7 +2411,8 @@
        "target": "sn",
        "scope": "cascade"
       }
-     ]
+     ],
+     "convertible_to_project": false
     }
    ],
    "rooms": {
@@ -2500,7 +2521,8 @@
        "target": "st",
        "scope": "cascade"
       }
-     ]
+     ],
+     "convertible_to_project": false
     }
    ],
    "rooms": {
@@ -2593,7 +2615,8 @@
        "target": "qh",
        "scope": "cascade"
       }
-     ]
+     ],
+     "convertible_to_project": false
     },
     {
      "work_id": "qp",
@@ -2667,7 +2690,8 @@
        "target": "qp",
        "scope": "cascade"
       }
-     ]
+     ],
+     "convertible_to_project": false
     }
    ],
    "rooms": {
@@ -2761,7 +2785,8 @@
        "target": "qh",
        "scope": "cascade"
       }
-     ]
+     ],
+     "convertible_to_project": false
     },
     {
      "work_id": "qf",
@@ -2837,7 +2862,8 @@
        "target": "qf",
        "scope": "cascade"
       }
-     ]
+     ],
+     "convertible_to_project": false
     }
    ],
    "rooms": {
@@ -2936,7 +2962,8 @@
        "target": "qh",
        "scope": "cascade"
       }
-     ]
+     ],
+     "convertible_to_project": false
     },
     {
      "work_id": "qr",
@@ -3010,7 +3037,8 @@
        "target": "qr",
        "scope": "cascade"
       }
-     ]
+     ],
+     "convertible_to_project": false
     }
    ],
    "rooms": {
@@ -3104,7 +3132,8 @@
        "target": "qh",
        "scope": "cascade"
       }
-     ]
+     ],
+     "convertible_to_project": false
     },
     {
      "work_id": "qd",
@@ -3178,7 +3207,8 @@
        "target": "qd",
        "scope": "cascade"
       }
-     ]
+     ],
+     "convertible_to_project": false
     }
    ],
    "rooms": {
@@ -3295,7 +3325,8 @@
        "target": "qh",
        "scope": "cascade"
       }
-     ]
+     ],
+     "convertible_to_project": true
     },
     {
      "work_id": "qs",
@@ -3369,7 +3400,8 @@
        "target": "qs",
        "scope": "cascade"
       }
-     ]
+     ],
+     "convertible_to_project": false
     }
    ],
    "rooms": {
@@ -3468,7 +3500,8 @@
        "target": "qh",
        "scope": "cascade"
       }
-     ]
+     ],
+     "convertible_to_project": false
     },
     {
      "work_id": "qt",
@@ -3542,7 +3575,8 @@
        "target": "qt",
        "scope": "cascade"
       }
-     ]
+     ],
+     "convertible_to_project": false
     }
    ],
    "rooms": {
@@ -3638,7 +3672,8 @@
        "target": "qu",
        "scope": "cascade"
       }
-     ]
+     ],
+     "convertible_to_project": false
     }
    ],
    "rooms": {
@@ -3719,7 +3754,8 @@
        "target": "u",
        "scope": "cascade"
       }
-     ]
+     ],
+     "convertible_to_project": false
     }
    ],
    "rooms": {
@@ -3796,7 +3832,8 @@
        "target": "r",
        "scope": "cascade"
       }
-     ]
+     ],
+     "convertible_to_project": false
     }
    ],
    "rooms": {
@@ -3891,7 +3928,8 @@
        "target": "p",
        "scope": "cascade"
       }
-     ]
+     ],
+     "convertible_to_project": false
     }
    ],
    "rooms": {
@@ -4030,7 +4068,8 @@
        "target": "rv",
        "scope": "cascade"
       }
-     ]
+     ],
+     "convertible_to_project": false
     }
    ],
    "rooms": {
@@ -4110,7 +4149,8 @@
        "target": "x",
        "scope": "cascade"
       }
-     ]
+     ],
+     "convertible_to_project": false
     }
    ],
    "rooms": {
@@ -4214,7 +4254,8 @@
        "target": "n",
        "scope": "cascade"
       }
-     ]
+     ],
+     "convertible_to_project": false
     }
    ],
    "rooms": {
@@ -4355,7 +4396,8 @@
        "target": "mh",
        "scope": "cascade"
       }
-     ]
+     ],
+     "convertible_to_project": false
     }
    ],
    "rooms": {
@@ -4491,7 +4533,8 @@
        "target": "rr",
        "scope": "cascade"
       }
-     ]
+     ],
+     "convertible_to_project": false
     }
    ],
    "rooms": {
@@ -4629,7 +4672,8 @@
        "target": "sr",
        "scope": "cascade"
       }
-     ]
+     ],
+     "convertible_to_project": false
     }
    ],
    "rooms": {
@@ -4756,7 +4800,8 @@
        "target": "re",
        "scope": "cascade"
       }
-     ]
+     ],
+     "convertible_to_project": false
     }
    ],
    "rooms": {
@@ -4865,7 +4910,8 @@
        "target": "cs",
        "scope": "cascade"
       }
-     ]
+     ],
+     "convertible_to_project": false
     }
    ],
    "rooms": {
@@ -4958,7 +5004,8 @@
        "target": "archive-pause",
        "scope": "cascade"
       }
-     ]
+     ],
+     "convertible_to_project": false
     }
    ],
    "rooms": {
@@ -5076,7 +5123,8 @@
        "target": "tree-pause",
        "scope": "cascade"
       }
-     ]
+     ],
+     "convertible_to_project": false
     }
    ],
    "rooms": {
@@ -5214,7 +5262,8 @@
        "target": "tree-lost",
        "scope": "cascade"
       }
-     ]
+     ],
+     "convertible_to_project": false
     }
    ],
    "rooms": {

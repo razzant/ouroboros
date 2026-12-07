@@ -3830,6 +3830,7 @@
                 "eligible": false,
                 "refusal": "author_finished"
               },
+              "convertible_to_project": false,
               "cost_accounting_status": "available",
               "cost_custody": {
                 "closed_unrecorded_run_ids": [],
@@ -3953,6 +3954,7 @@
                 "eligible": false,
                 "refusal": "author_finished"
               },
+              "convertible_to_project": false,
               "cost_accounting_status": "available",
               "cost_custody": {
                 "closed_unrecorded_run_ids": [],
@@ -4046,7 +4048,9 @@
               "unresolved_upper_bound_usd": 0.0
             },
             {
+              "convertible_to_project": false,
               "historical_terminal": {
+                "convertible_to_project": false,
                 "phase": "done",
                 "provenance": "canonical_task_result_after_finalization",
                 "quiet_effective": false,
@@ -4717,6 +4721,7 @@
                 "eligible": false,
                 "refusal": "author_finished"
               },
+              "convertible_to_project": false,
               "cost_accounting_status": "available",
               "cost_custody": {
                 "closed_unrecorded_run_ids": [],
@@ -4840,6 +4845,7 @@
                 "eligible": false,
                 "refusal": "author_finished"
               },
+              "convertible_to_project": false,
               "cost_accounting_status": "available",
               "cost_custody": {
                 "closed_unrecorded_run_ids": [],
@@ -4933,7 +4939,9 @@
               "unresolved_upper_bound_usd": 0.0
             },
             {
+              "convertible_to_project": false,
               "historical_terminal": {
+                "convertible_to_project": false,
                 "phase": "done",
                 "provenance": "canonical_task_result_after_finalization",
                 "quiet_effective": false,
@@ -5781,6 +5789,7 @@
                 "eligible": false,
                 "refusal": "author_finished"
               },
+              "convertible_to_project": false,
               "cost_accounting_status": "available",
               "cost_custody": {
                 "closed_unrecorded_run_ids": [],
@@ -5904,6 +5913,7 @@
                 "eligible": false,
                 "refusal": "author_finished"
               },
+              "convertible_to_project": false,
               "cost_accounting_status": "available",
               "cost_custody": {
                 "closed_unrecorded_run_ids": [],
@@ -5997,7 +6007,9 @@
               "unresolved_upper_bound_usd": 0.0
             },
             {
+              "convertible_to_project": false,
               "historical_terminal": {
+                "convertible_to_project": false,
                 "phase": "done",
                 "provenance": "canonical_task_result_after_finalization",
                 "quiet_effective": false,
@@ -6908,6 +6920,7 @@
                 "eligible": false,
                 "refusal": "author_finished"
               },
+              "convertible_to_project": false,
               "cost_accounting_status": "available",
               "cost_custody": {
                 "closed_unrecorded_run_ids": [],
@@ -7031,6 +7044,7 @@
                 "eligible": false,
                 "refusal": "author_finished"
               },
+              "convertible_to_project": false,
               "cost_accounting_status": "available",
               "cost_custody": {
                 "closed_unrecorded_run_ids": [],
@@ -7124,7 +7138,9 @@
               "unresolved_upper_bound_usd": 0.0
             },
             {
+              "convertible_to_project": false,
               "historical_terminal": {
+                "convertible_to_project": false,
                 "phase": "done",
                 "provenance": "canonical_task_result_after_finalization",
                 "quiet_effective": false,
@@ -7816,6 +7832,7 @@
                 "eligible": true,
                 "refusal": ""
               },
+              "convertible_to_project": false,
               "cost_accounting_status": "available",
               "cost_custody": {
                 "closed_unrecorded_run_ids": [],
@@ -7943,6 +7960,7 @@
                 "eligible": true,
                 "refusal": ""
               },
+              "convertible_to_project": false,
               "cost_accounting_status": "available",
               "cost_custody": {
                 "closed_unrecorded_run_ids": [],
@@ -8040,7 +8058,9 @@
               "unresolved_upper_bound_usd": 0.0
             },
             {
+              "convertible_to_project": false,
               "historical_terminal": {
+                "convertible_to_project": false,
                 "phase": "error",
                 "provenance": "canonical_task_result_after_finalization",
                 "quiet_effective": false,
@@ -8245,6 +8265,7 @@
               "_is_direct_chat": false,
               "cancelable": true,
               "continuation_offer": null,
+              "convertible_to_project": false,
               "history_id": "progress:511",
               "history_position": {
                 "offset": 511,
@@ -8432,6 +8453,7 @@
                   "target": "gallery-task-paused"
                 }
               ],
+              "convertible_to_project": false,
               "episode": {
                 "live": true,
                 "task_id": "gallery-task-paused"
@@ -8636,6 +8658,7 @@
               "_is_direct_chat": false,
               "cancelable": true,
               "continuation_offer": null,
+              "convertible_to_project": false,
               "history_id": "progress:513",
               "history_position": {
                 "offset": 513,
@@ -8810,6 +8833,7 @@
                   "target": "gallery-task-running"
                 }
               ],
+              "convertible_to_project": false,
               "episode": {
                 "live": true,
                 "task_id": "gallery-task-running"

@@ -12966,7 +12966,7 @@ html[data-layout="stack"] .project-panel {
 .chat-live-card.chat-bg-deck-card[data-deck] > :is(.chat-relay-face, .chat-relay-ledge) {
     position: absolute;
     border-radius: var(--radius-object);
-    background: var(--voice-ouroboros-note);
+    background: var(--voice-ouroboros-card);
     box-shadow: var(--elev-rest);
     pointer-events: none;
 }

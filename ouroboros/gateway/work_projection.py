@@ -723,6 +723,14 @@ def _project(drive_root: Any, owners: List[Mapping[str, Any]], raw: Dict[str, Ma
             entry["unbound_start"] = True
     works: List[Dict[str, Any]] = []
     moved: Dict[str, List[Dict[str, Any]]] = {}  # owner actions the measurement placed in a room not their work's
+    try:
+        from ouroboros.place_arrivals import place_room_chats
+        from ouroboros.projects_registry import list_reserved_projects
+
+        project_chat_ids = frozenset(int(p["chat_id"]) for p in list_reserved_projects(drive_root, strict=False) if p.get("chat_id") is not None)
+        place_chats = frozenset(int(c) for c in place_room_chats(drive_root))
+    except Exception:
+        project_chat_ids, place_chats = frozenset(), frozenset()
     unconfirmed: List[str] = []  # tasks whose action address the measurement could not prove
     # The census rows' own names: what a sleep waits for is said by them, never by an id or a new read.
     names = {task_id: _first_name(facts) for task_id, facts in raw.items()}
@@ -890,7 +898,8 @@ def _project(drive_root: Any, owners: List[Mapping[str, Any]], raw: Dict[str, Ma
             except Exception:
                 family_bound = True
         is_main_room = (not family_bound and not work.get("place_turn")
-                        and room_int is not None and OWNER_ROOMS[0] <= room_int <= OWNER_ROOMS[1])
+                        and room_int is not None and OWNER_ROOMS[0] <= room_int <= OWNER_ROOMS[1]
+                        and room_int not in project_chat_ids and room_int not in place_chats)
         raw_entry = raw.get(current_id) if isinstance(raw.get(current_id), Mapping) else None
         conv_src = durable or obs.result(current_id) or (facts if isinstance(facts, Mapping) and facts and facts is not raw_entry else None)
         if family_bound or not is_main_room:

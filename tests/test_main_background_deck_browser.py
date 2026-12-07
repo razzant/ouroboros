@@ -100,14 +100,19 @@ def _seed_main_quiet_feed(root: Path) -> None:
         minute=5,
         text="Answered the group question concisely.",
         result_fields={
-            "wake_silent": True,
-            "quiet_effective": True,
+            "wake_silent": False,
+            "quiet_effective": False,
             "main_message_sent": False,
             "title": "Replied to Wernisag in Abstract Ouroboros Chat",
             "wake_summary": "Answered the group question concisely.",
+            "outcome_axes": {
+                "lifecycle": {"status": "completed"},
+                "execution": {"status": "ok"},
+                "objective": {"status": "solved", "warnings": ["receipt_absent"]},
+            },
             "metadata": presence_meta,
         },
-        summary_fields={"wake_silent": True, "quiet_effective": True},
+        summary_fields={"wake_silent": False, "quiet_effective": False},
     )
 
     ds.append(root, "chat", {
@@ -141,7 +146,7 @@ def _seed_main_quiet_feed(root: Path) -> None:
             "wake_summary": "Everything clean; nothing needs attention.",
             "metadata": {"initiator": "consciousness", "wake_cause": "own_clock", "work_kind": "consciousness"},
         },
-        summary_fields={"initiator": "consciousness", "wake_silent": True, "quiet_effective": True},
+        summary_fields={"wake_silent": True, "quiet_effective": True},
     )
 
     add_task_card(
@@ -158,6 +163,24 @@ def _seed_main_quiet_feed(root: Path) -> None:
             "metadata": {"schedule_occurrence": "occ-1", "schedule_name": "Hourly health sweep", "work_kind": "owner"},
         },
         summary_fields={"schedule_name": "Hourly health sweep", "wake_silent": True, "quiet_effective": True},
+    )
+
+    # 2b. Clean speaking consciousness wake (owner 2A): its proactive_message bubble stays an anchor,
+    #     while its clean green Done card folds alongside adjacent background cards.
+    add_task_card(
+        "bg-speaking-wake-1",
+        minute=21,
+        text="Shared a short morning note in Main.",
+        result_fields={
+            "wake_silent": False,
+            "quiet_effective": False,
+            "owner_message_sent": True,
+            "main_message_sent": True,
+            "title": "Morning check-in note",
+            "wake_summary": "Shared a short morning note in Main.",
+            "metadata": {"initiator": "consciousness", "wake_cause": "own_clock", "work_kind": "consciousness"},
+        },
+        summary_fields={"initiator": "consciousness", "main_message_sent": True},
     )
 
     # 3. Unclean quiet wake with an independent review override must NEVER fold into the stack!
@@ -180,6 +203,32 @@ def _seed_main_quiet_feed(root: Path) -> None:
         summary_fields={"initiator": "consciousness", "wake_silent": True, "quiet_effective": True},
     )
 
+    # 4. Unfinished running Presence task_evidence row (Bug #3): stays unstacked and NEVER flashes Turn into project.
+    live_ts = (start + timedelta(minutes=25)).isoformat()
+    seed_result(root, "bg-presence-live-1", {
+        "task_id": "bg-presence-live-1",
+        "status": "running",
+        "chat_id": 1,
+        "text": "Reading latest messages in Abstract Ouroboros Chat...",
+        "metadata": presence_meta,
+    })
+    ds.append(root, "progress", {
+        "chat_id": 1,
+        "ts": live_ts,
+        "task_id": "bg-presence-live-1",
+        "text": "Reading latest messages in Abstract Ouroboros Chat...",
+        "direction": "out",
+        "is_progress": True,
+        "place_origin": {
+            "place_id": "tg:abstract-chat",
+            "place_label": "Abstract Ouroboros Chat",
+            "provider": "Telegram",
+            "wakes": ["reply"],
+            "labels": {"reply": "reply to it"},
+            "actor": {"label": "Wernisag"},
+        },
+    }, feed=True)
+
 
 def _save_shot(page, tmp_path: Path, name: str) -> None:
     dest = producer_evidence_dir(tmp_path, "main-background-deck")
@@ -201,7 +250,7 @@ def test_main_unified_background_deck_and_convert_gating(direct_server_with_data
         page.on("console", lambda msg: msg.type == "error" and errors.append(f"console: {msg.text}"))
         try:
             _open(page, direct_server_with_data["url"])
-            page.locator(f'{MAIN} .chat-live-card[data-task-id="bg-sched-1"][data-deck="closed"]').wait_for(
+            page.locator(f'{MAIN} .chat-live-card[data-task-id="bg-speaking-wake-1"][data-deck="closed"]').wait_for(
                 state="visible", timeout=10000
             )
             page.evaluate(_FRAMES)
@@ -219,22 +268,42 @@ def test_main_unified_background_deck_and_convert_gating(direct_server_with_data
             assert warn_card.get_attribute("data-deck") is None
             assert warn_card.get_attribute("data-bg-foldable") is None
 
-            # 2. Unified 4-item background stack: front card closed with 2 ledges, '4 updates' pill, time span, blue mark, no Turn into project.
-            front = page.locator(f'{MAIN} .chat-live-card[data-task-id="bg-sched-1"]')
+            # 1c. Unfinished Presence task_evidence (Bug #3): stays unstacked and NEVER flashes Turn into project.
+            live_presence = page.locator(f'{MAIN} .chat-live-card[data-task-id="bg-presence-live-1"]')
+            assert live_presence.is_visible()
+            assert live_presence.get_attribute("data-deck") is None
+            assert live_presence.locator("button").filter(has_text="Turn into project").count() == 0
+            live_presence.click(button="right")
+            page.evaluate(_FRAMES)
+            live_menu_items = [t.strip() for t in page.locator(".chat-row-menu button, .chat-row-menu [role='menuitem']").all_inner_texts()]
+            assert "Turn into project" not in live_menu_items, live_menu_items
+            page.keyboard.press("Escape")
+            page.evaluate(_FRAMES)
+
+            # 2. Unified 5-item background stack (incl. receipt_absent Presence card + speaking wake 2A):
+            #    front card closed with 2 ledges, '5 updates' pill, time span, blue mark, native card color, no Turn into project.
+            front = page.locator(f'{MAIN} .chat-live-card[data-task-id="bg-speaking-wake-1"]')
             assert front.get_attribute("data-deck") == "closed"
             assert front.get_attribute("data-deck-edges") == "2"
             act = front.locator(":scope > .chat-live-foot .chat-relay-act")
             assert act.is_visible()
-            assert act.inner_text().strip() == "4 updates"
+            assert act.inner_text().strip() == "5 updates"
             span = front.locator(".chat-bg-deck-span")
             assert span.is_visible() and "–" in span.inner_text()
             words_mark = front.locator(":scope > .chat-relay-words-inside")
             assert words_mark.is_visible()
             assert "Your words in 1 earlier note" in words_mark.inner_text()
             assert front.locator("button").filter(has_text="Turn into project").count() == 0
+            # Stacked card face keeps native .chat-live-card background colour (no shift to relay-note tint).
+            bg_parity = page.evaluate("""() => {
+                const owner = document.querySelector('#chat-messages .chat-live-card[data-task-id="owner-task-1"]');
+                const face = document.querySelector('#chat-messages .chat-live-card[data-task-id="bg-speaking-wake-1"] > .chat-relay-face');
+                return { ownerBg: getComputedStyle(owner).backgroundColor, faceBg: getComputedStyle(face).backgroundColor };
+            }""")
+            assert bg_parity["faceBg"] == bg_parity["ownerBg"], bg_parity
 
             tucked = page.locator(f'{MAIN} [data-deck-tucked="1"]')
-            assert tucked.count() == 3
+            assert tucked.count() == 4
 
             _save_shot(page, tmp_path, "01_dark_1280_closed")
 
@@ -278,7 +347,7 @@ def test_main_unified_background_deck_and_convert_gating(direct_server_with_data
             show_less.click()
             page.evaluate(_FRAMES)
             assert front.get_attribute("data-deck") == "closed"
-            assert page.locator(f'{MAIN} [data-deck-tucked="1"]').count() == 3
+            assert page.locator(f'{MAIN} [data-deck-tucked="1"]').count() == 4
 
             # 5. Light theme desktop (closed + open) + 390px phone (closed + open) + 320px narrow overflow checks & vision shots.
             page.evaluate("() => { document.documentElement.dataset.theme = 'light'; }")

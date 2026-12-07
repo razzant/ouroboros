@@ -285,7 +285,7 @@ export function syncClosingSentence(record, detail) {
 
 // The words a settled card reads from its ending: its sentence and line, the host's word on whether that sentence
 // named the run, its name, schedule and place.
-const ENDING_WORDS = ['wake_summary', 'wake_line', 'named_by_summary', 'suggested_name', 'title', 'schedule_name', 'place_origin', 'convertible_to_project', 'main_message_sent', 'schedule_report_only'];
+const ENDING_WORDS = ['wake_summary', 'wake_line', 'named_by_summary', 'suggested_name', 'title', 'schedule_name', 'place_origin', 'initiator', 'continue_requester', 'convertible_to_project', 'main_message_sent', 'schedule_report_only'];
 
 /** The terminal facts a replayed history row froze for its card (chat.js `historicalTerminals`, settled through
  *  `noteTaskDetails`): its durable terminal, the current outcome's phase, and its ending's words. */
@@ -326,7 +326,7 @@ export function selectCardAttempt(record, attempt) {
     const journal = observed ? toolEvidenceView(record.toolFold) : null;
     Object.assign(record, { cardAttempt: attempt, attemptMetrics: {}, rounds: null, roundsRecorded: false, durationSec: null,
         toolCalls: record.portalActivity?.tool_calls ?? journal?.calls ?? null, toolErrors: journal?.errors ?? null,
-        quietEffective: false, causeHeld: false, wakeSummary: '', wakeLine: '', collapsedActivityLead: '' });
+        quietEffective: false, causeHeld: false, materialCauseHeld: undefined, mainMessageSent: false, wakeSummary: '', wakeLine: '', collapsedActivityLead: '' });
 }
 
 export function applyCardEnding(record, stamp) {

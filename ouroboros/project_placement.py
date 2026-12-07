@@ -111,11 +111,13 @@ def convertible_to_project(
     if (is_own_clock_wake(metadata) or is_focus_wake(metadata)
             or schedule_report_run(record) or metadata.get("schedule_occurrence") or record.get("schedule_name")):
         return False
+    task_id = str(record.get("task_id") or record.get("id") or "").strip()
     is_continuation = bool(metadata.get("continuation") or record.get("continuation_admission"))
-    if (is_continuation or record.get("continued_by")) and drive_root is not None:
-        task_id = str(record.get("task_id") or record.get("id") or "").strip()
-        if task_id:
-            try:
+    if task_id and drive_root is not None:
+        try:
+            if _work_binding(drive_root, task_id).get("project_id"):
+                return False
+            if is_continuation or record.get("continued_by"):
                 from supervisor.continuation_admission import verified_work_episodes
 
                 episodes = verified_work_episodes(drive_root, task_id)
@@ -128,14 +130,15 @@ def convertible_to_project(
                     if isinstance(first_rec, Mapping):
                         return convertible_to_project(first_rec, main_room=main_room, bound=bound)
                     return False
-            except Exception:
-                return False
+        except Exception:
+            return False
     title = record.get("title")
     if (isinstance(title, str) and title.strip() and len(title.strip()) <= PROJECT_NAME_MAX
             and not (is_continuation and title.lstrip().startswith(CONTINUE_TITLE_PREFIX))):
         return True
     coined = record.get("model_coined_name")
-    if isinstance(coined, str) and coined.strip() and coined == record.get("suggested_name"):
+    if (isinstance(coined, str) and coined.strip() and len(coined.strip()) <= PROJECT_NAME_MAX
+            and coined == record.get("suggested_name")):
         return True
     ref = record.get("origin_message_ref") or metadata.get("origin_message_ref")
     if owner_message_ref_is_valid(ref):

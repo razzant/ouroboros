@@ -302,12 +302,12 @@ export function createRelayDecks({ feed, chatId = 0, onDomWrite = (write) => wri
     // Everything that follows from a run and its state: who is in front, what is tucked, the ledges, the address, the
     // controls. It is idempotent: a member whose place and state did not change keeps every node, so ordinary reconciles
     // write nothing here.
-    function paint(run, open) {
+    function paint(run, open, topVisible = firstVisible()) {
         const n = run.length;
         const deck = n > 1;
         const closed = deck && !open;
         const relayOnly = run.every(isNote);
-        const atTopEdge = closed && !relayOnly && Boolean(hasOlderHistory?.()) && firstVisible() === run[0];
+        const atTopEdge = closed && !relayOnly && Boolean(hasOlderHistory?.()) && topVisible === run[0];
         const quoted = closed ? run.slice(0, -1).filter((el) => isNote(el) && el.__relayNote.note.quoted).length : 0;
         const span = closed ? range(run) : '';
         const noteRun = run.filter(isNote);
@@ -535,9 +535,10 @@ export function createRelayDecks({ feed, chatId = 0, onDomWrite = (write) => wri
         let run = [];
         const flush = () => { if (run.length) out.push(run); run = []; };
         for (const el of [...feed.children]) {
+            if (transparent(el)) continue;
             if (isMember(el)) {
                 run.push(el);
-            } else if (!transparent(el)) flush();
+            } else flush();
         }
         flush();
         return out;
@@ -562,6 +563,7 @@ export function createRelayDecks({ feed, chatId = 0, onDomWrite = (write) => wri
         settled = true;
         onDomWrite(() => {
             let changed = false;
+            const topVisible = firstVisible();
             for (const el of stale) changed = undressCard(el) || changed;
             for (const run of active) {
                 // A deck stays open while any member was open, or while a visible member (singleton or exposed
@@ -569,7 +571,7 @@ export function createRelayDecks({ feed, chatId = 0, onDomWrite = (write) => wri
                 const open = run.length > 1 && run.some((el, i) => el.__relayOpen
                     || ((!el.dataset.deck || (el.dataset.deck === 'closed' && el.dataset.deckTucked !== '1' && i < run.length - 1))
                         && memberBusy(el)));
-                changed = paint(run, open) || changed;
+                changed = paint(run, open, topVisible) || changed;
             }
             return changed;
         });

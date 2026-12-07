@@ -109,6 +109,9 @@ export function noteOrigin(record, detail, place = detail?.place_origin) {
     const sched = detail?.schedule_name || detail?.scheduleName;
     const named = Boolean(sched) && record.scheduleName !== sched;
     if (named) record.scheduleName = sched;
+    const init = typeof detail?.initiator === 'string' ? detail.initiator.trim() : '';
+    const initChanged = Boolean(init) && record.initiator !== init;
+    if (initChanged) record.initiator = init;
     const conv = detail?.convertible_to_project ?? detail?.convertibleToProject;
     const authoritativeConv = conv === true || record.convertibleToProject !== true
         || detail?.terminal === true || detail?.outcome_final === true;
@@ -120,9 +123,12 @@ export function noteOrigin(record, detail, place = detail?.place_origin) {
     const repOnly = (detail?.schedule_report_only ?? detail?.scheduleReportOnly) === true;
     const repChanged = repOnly && !record.scheduleReportOnly;
     if (repChanged) record.scheduleReportOnly = true;
-    const quietEff = detail?.terminal ? detail?.quietEffective : detail?.quiet_effective;
+    const quietEff = detail?.quietEffective ?? detail?.quiet_effective;
     const quietChanged = typeof quietEff === 'boolean' && record.quietEffective !== quietEff;
     if (quietChanged) record.quietEffective = quietEff;
+    const matCause = detail?.materialCause;
+    const matChanged = typeof matCause === 'boolean' && record.materialCauseHeld !== matCause;
+    if (matChanged) record.materialCauseHeld = matCause;
     const origin = record.isSubagent ? null : placeOriginOf(place);
     const placed = Boolean(origin) && JSON.stringify(origin) !== JSON.stringify(record.placeOrigin || null);
     if (placed) {
@@ -130,19 +136,15 @@ export function noteOrigin(record, detail, place = detail?.place_origin) {
         record.originRows = placeOriginRows(origin);
     }
     const painted = Boolean(record.placeOrigin) && paintOrigin(record);
-    return named || convChanged || sentChanged || repChanged || quietChanged || placed || painted;
+    return named || initChanged || convChanged || sentChanged || repChanged || quietChanged || matChanged || placed || painted;
 }
 
-/** Single UI consumer of the server's ``convertible_to_project`` truth (with legacy-host fallback only when absent). */
+/** Single UI consumer of the server's ``convertible_to_project`` truth (fail-closed until server confirms). */
 export function isCardConvertible(record, work = null) {
     if (!record || record.isSubagent) return false;
-    if (typeof work?.convertible_to_project === 'boolean') {
-        if (work.convertible_to_project) record.convertibleToProject = true;
-        return work.convertible_to_project;
-    }
+    if (typeof work?.convertible_to_project === 'boolean') return work.convertible_to_project;
     if (typeof record.convertibleToProject === 'boolean') return record.convertibleToProject;
-    return !record.placeOrigin && record.initiator !== 'consciousness'
-        && !record.scheduleReportOnly && !record.scheduleName;
+    return false;
 }
 
 const UNCLEAN_BG_SELECTOR = '.model-fallback, .chat-live-card.subagent[data-finished="0"]';
@@ -154,20 +156,23 @@ export function syncBackgroundFoldable(record, isMain) {
     const phase = record.phaseEl?.classList;
     const remainderKey = `candidate-remainder|${record.groupId}`;
     const hasRemainder = Array.isArray(record.items) && record.items.some((item) => item?.dedupeKey === remainderKey);
+    const blockedByCause = typeof record.materialCauseHeld === 'boolean' ? record.materialCauseHeld : Boolean(record.causeHeld);
     const cleanDone = Boolean(isMain && !record.isSubagent && root.dataset.portal !== '1'
         && record.finished && root.dataset.finished === '1'
         && phase?.contains('done') && !phase.contains('warn') && !phase.contains('error') && !phase.contains('cancelled')
-        && !record.causeHeld && !record.cancelRunBtn?.isConnected && !record.resumeRunBtn?.isConnected
-        && record.mainMessageSent !== true
+        && !blockedByCause && !record.cancelRunBtn?.isConnected && !record.resumeRunBtn?.isConnected
+        && !isCardConvertible(record)
         && !record.reviewGateTotal && !record.reviewGateLine
         && !record.historyRetentionProblem && !hasRemainder
         && !record.historicalUnavailable && !record.historicalUnconfirmed && !root.dataset.receipt
         && !root.querySelector?.(UNCLEAN_BG_SELECTOR));
-    const quiet = record.quietEffective === true || record.historicalTerminal?.quiet_effective === true;
+    const quiet = typeof record.quietEffective === 'boolean'
+        ? record.quietEffective : record.historicalTerminal?.quiet_effective === true;
     const positiveBg = Boolean(record.placeOrigin)
-        || (record.initiator === 'consciousness' && quiet)
-        || record.scheduleReportOnly === true
-        || (Boolean(record.scheduleName) && quiet);
+        || record.initiator === 'consciousness'
+        || Boolean(record.scheduleName)
+        || quiet
+        || record.scheduleReportOnly === true;
     const wanted = cleanDone && positiveBg;
     if (wanted === (root.dataset.bgFoldable === '1')) return false;
     if (wanted) root.dataset.bgFoldable = '1';

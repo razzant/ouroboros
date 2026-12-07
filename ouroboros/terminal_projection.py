@@ -670,7 +670,8 @@ def _project_row(tid: str, row: dict, event: dict, ready: dict, *, delivery: dic
     excerpt = dialogue._completion_excerpt(row, chat_id=chat_id, salvage_only=True)
     text = dialogue.QUIET_RUN_HEADLINE if quiet else text + "".join(f" {part}" for part in (verdict, excerpt) if part)
     from ouroboros.dialogue_provenance import presence_provenance_fields
-    from ouroboros.project_placement import card_role_meta
+    from ouroboros.project_placement import _had_main_delivery
+    from ouroboros.subagent_messages import initiator_meta
 
     pid = resolve_project_id(row)
     result = {
@@ -683,7 +684,8 @@ def _project_row(tid: str, row: dict, event: dict, ready: dict, *, delivery: dic
         "summary_kind": "terminal_root_projection" if is_root else "terminal_result_projection",
         "task_id": tid, "parent_task_id": parent, "root_task_id": lineage["root_task_id"],
         "project_id": pid, "chat_id": chat_id,
-        **card_role_meta(row, bound=bool(pid), drive_root=drive_root),
+        **initiator_meta(row),
+        **({"main_message_sent": True} if _had_main_delivery(row) else {}),
         "delegation_role": str(row.get("delegation_role") or ""), "role": role,
         "status": row["status"], "outcome": outcome, "outcome_phase": phase, "outcome_final": True,
         "wake_silent": row.get("wake_silent") is True, "quiet_effective": quiet,
@@ -1040,7 +1042,7 @@ def _main_mirror_already_delivered(stored: dict, done: dict, *, delivery: dict |
         return False
     if dialogue.outcome_phase(stored, done) != "done":
         return False
-    return not dialogue._completion_verdict(stored, done)
+    return not dialogue._completion_verdict(stored, done, include_review_details=False)
 
 
 def settle_terminal_projection(drive_root: Any, task_id: str, *, task: dict | None = None,
