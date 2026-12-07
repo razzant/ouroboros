@@ -194,6 +194,7 @@ class LocalModelManager:
         self._runtime_install_log: str = ""
         self._pending_start: dict | None = None  # click-time settings, until spawn, cancellation or failure
         self._started_after_install = False
+        self._install_updated = False  # the last install's pip upgraded an installed runtime to the newest release
         self._install_generation: int = 0
         self._install_running = False  # an accepted install's worker holds the launch claim until it ends
         self._install_cancelled = threading.Event()
@@ -276,7 +277,10 @@ class LocalModelManager:
         status = self.get_status()
         runtime = self._runtime_status
         if status == "error" and self._model_refused and runtime == "ok":  # an install's own state outranks it
-            runtime = "model_refused_after_update" if self._started_after_install else "model_refused"
+            # Only the newest release refusing the file leaves no update to try: after a first install, of the verified
+            # version, the refusal is the plain one, and its update is offered.
+            updated = self._started_after_install and self._install_updated
+            runtime = "model_refused_after_update" if updated else "model_refused"
         return {
             "status": status,
             "error": self._error,
@@ -291,6 +295,10 @@ class LocalModelManager:
             "runtime_load_error": self._runtime_load_error if runtime == "missing" else "",
             "runtime_check_error": self._runtime_check_error if runtime == "missing" else "",
             "runtime_install_log": self._runtime_install_log[-500:] if self._runtime_install_log else "",
+            # The installed llama-cpp-python ("" when none is) and the one Ouroboros's checks run against.
+            "runtime_package_version": local_model_launch.installed_runtime_version(),
+            "runtime_verified_version": local_model_launch.VERIFIED_RUNTIME_VERSION,
+            "started_after_install": self._started_after_install,  # the last start was the one an install asked for
             "pending_start": None if self._install_cancelled.is_set() else self._pending_start,
             # A process this manager started is still its own, also one a Stop could not end: Stop can be pressed again.
             "stoppable": self._proc is not None or self._install_proc is not None or bool(self._kept_installers()),
@@ -433,6 +441,7 @@ class LocalModelManager:
 
         try:
             cmd, env = _get_install_command(), _get_install_env()
+            self._install_updated = "--upgrade" in cmd  # what this install asks pip for: the newest, or the verified one
             log.info("Installing llama-cpp-python: %s", " ".join(cmd))
             kwargs = _with_hidden_subprocess({
                 "stdout": subprocess.PIPE,
@@ -583,6 +592,8 @@ class LocalModelManager:
         is this launch's status and error (none of the last start's stays); one while a server runs is that server's."""
         if self._proc is not None and self._proc.poll() is None:  # the status stays that launch's own (Astra r6 A5)
             raise RuntimeError("The local model is already starting or running. Stop it first.")
+        with self._lock:
+            self._started_after_install = after_install  # also of a start that ends here, before the server starts
         try:
             return self._find_or_fetch(source, filename, progress_cb, after_install)
         except Exception as e:
@@ -942,6 +953,7 @@ class LocalModelManager:
         """Forget the launch: no process, offline, nothing of it shown (the caller holds the lock)."""
         self._proc = None
         self._status = "offline"
+        self._started_after_install = False
         self._applied_settings = {}
         self._error = None
         self._context_length = 0

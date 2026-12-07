@@ -168,13 +168,16 @@ def test_the_count_route_fingerprints_the_switch_the_host_sent(native_model, mon
     (("configured",), "configured", "configured", "unknown", "unavailable"),
 ])
 def test_loaded_chat_status_observes_the_wires_current_selection(monkeypatch, aliases, default, current, mode, expected):
+    """The known version is the one a first install takes (``VERIFIED_RUNTIME_VERSION``): a pin raised without this
+    check learning the new layout answers ``unavailable`` here for every loaded model."""
     import sys
     from types import SimpleNamespace
 
+    from ouroboros.local_model_launch import VERIFIED_RUNTIME_VERSION
     from ouroboros.local_model_server import loaded_chat_status
 
     monkeypatch.setitem(sys.modules, "llama_cpp", SimpleNamespace(
-        __version__="0.3.37" if mode == "unknown" else "0.3.38", LLAMA_POOLING_TYPE_NONE=0,
+        __version__="0.3.37" if mode == "unknown" else VERIFIED_RUNTIME_VERSION, LLAMA_POOLING_TYPE_NONE=0,
         llama_model_has_decoder=lambda _: mode != "encoder",
         llama_pooling_type=lambda _: int(mode == "pooled"),
         llama_chat_format=SimpleNamespace(),

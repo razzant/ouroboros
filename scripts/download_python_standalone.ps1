@@ -75,7 +75,10 @@ if ($LASTEXITCODE -ne 0) {
 echo ""
 Write-Host "=== Installing optional: local model support ==="
 try {
-    uv pip install --python "${Dest}\python.exe" --quiet "llama-cpp-python[server]" 2>&1
+    # The release Ouroboros is verified with: ouroboros/local_model_launch.py VERIFIED_RUNTIME_VERSION
+    # (tests/test_local_runtime_pin_static.py keeps the two equal).
+    $LlamaCppPythonVersion = "0.3.38"
+    uv pip install --python "${Dest}\python.exe" --quiet "llama-cpp-python[server]==$LlamaCppPythonVersion" 2>&1
     if ($LASTEXITCODE -ne 0) {
         throw "llama-cpp-python installation failed with exit code $LASTEXITCODE"
     }
