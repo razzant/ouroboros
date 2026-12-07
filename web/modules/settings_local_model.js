@@ -19,10 +19,11 @@ const POLL_MS = 3000;
 // The fields a deployment's checker binds when it answers from this model (`deployment_policy.local_launch_refusal`).
 const FIXED_KEYS = ['LOCAL_MODEL_SOURCE', 'LOCAL_MODEL_FILENAME', 'LOCAL_MODEL_PORT', 'LOCAL_MODEL_CHAT_FORMAT'];
 
-// Asked before an install that updates an installed runtime: pip then takes the newest llama-cpp-python release, which
-// no release of Ouroboros has named yet (`runtime_verified_version` is the one its checks run against).
+// Asked before an install that updates an installed runtime: pip then takes the newest llama-cpp-python release. That
+// may be the verified one itself (`runtime_verified_version`, which Ouroboros's checks run against); only a newer
+// one is unchecked, so the question says what follows in that case and claims nothing of the release it cannot see.
 const UPDATE_QUESTION = { title: 'Update the local runtime?', confirmLabel: 'Update',
-    body: 'This installs the newest llama-cpp-python release, which Ouroboros has not checked. Installed now: {installed}. Verified with Ouroboros: {verified}. Until an Ouroboros release names the newer version, checks that depend on the verified one (the tool test’s reading in Setup, the loaded-model status) may be unavailable.' };
+    body: 'This installs the newest llama-cpp-python release. Installed now: {installed}. Verified with Ouroboros: {verified}. If the newest release is newer than {verified}, Ouroboros has not checked it, and checks that depend on the version (the tool test’s reading in Setup, the loaded-model status) may be unavailable until an Ouroboros release names it.' };
 
 /** A deployment checker answering locally binds this server's identity: those fields read only, its note shown
  *  (the Start endpoint refuses any other launch). */

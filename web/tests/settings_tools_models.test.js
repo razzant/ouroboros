@@ -1859,7 +1859,9 @@ test('a first install asks nothing; an install over an installed runtime is an u
     assert.equal(questions.length, 1);
     assert.deepEqual([questions[0].title, questions[0].confirmLabel, questions[0].bodyParams],
         ['Update the local runtime?', 'Update', { installed: '0.3.19', verified: '0.3.38' }]);
-    assert.match(questions[0].body, /newest llama-cpp-python release, which Ouroboros has not checked\. Installed now: \{installed\}\. Verified with Ouroboros: \{verified\}\./);
+    // It says what pip takes and what follows if that is newer than the verified version; the newest may be the verified one.
+    assert.match(questions[0].body, /^This installs the newest llama-cpp-python release\. Installed now: \{installed\}\. Verified with Ouroboros: \{verified\}\. If the newest release is newer than \{verified\}, Ouroboros has not checked it, and /);
+    assert.doesNotMatch(questions[0].body, /which Ouroboros has not checked/);
     assert.deepEqual([page.asked, page.install.disabled, page.action()], [[], false, '']);
     answer = true;
     await page.press(page.install);
