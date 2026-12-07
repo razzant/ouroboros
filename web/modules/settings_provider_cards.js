@@ -112,6 +112,11 @@ export const PROVIDER_CARDS = [
         note: 'Pick Z.ai as the source in Models or Agents, then choose glm-5.3 or glm-5.3-flash. Coding Plan subscribers: set Plan to <code>coding</code>; the default <code>payg</code> is pay-as-you-go, and a Coding Plan key tested there reports No credits.',
     },
     {
+        id: 'aimlapi', kind: 'aimlapi', title: 'AI/ML API', icon: '', hint: 'Direct OpenAI-compatible runtime, many vendors on one key', advanced: true,
+        fields: [{ id: 's-aimlapi-key', rowField: 'api_key', settingKey: 'AIMLAPI_API_KEY', secret: true, label: 'API key', placeholder: '...' }],
+        note: 'Pick AI/ML API as the source in Models or Agents, then choose a model id from its catalog, for example anthropic/claude-sonnet-5.5 or google/gemini-3.8-flash. Keys: <a href="https://aimlapi.com/app/keys" target="_blank" rel="noopener">aimlapi.com/app/keys</a>.',
+    },
+    {
         id: 'gigachat', kind: 'gigachat', title: 'GigaChat', icon: '../providers/gigachat.svg', hint: 'Sber GigaChat via the gigachat library', advanced: true,
         fields: [
             { id: 's-gigachat-credentials', rowField: 'credentials', settingKey: 'GIGACHAT_CREDENTIALS', secret: true, label: 'Authorization key', placeholder: 'Base64 client_id:secret (OAuth)' },

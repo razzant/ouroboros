@@ -771,7 +771,7 @@ def infer_api_key_type(model: str, provider: Optional[str] = None) -> str:
     model text never relabels it as an OpenRouter or Anthropic key, empty model included."""
     provider_name = str(provider or "").strip().lower()
     if provider_name in {"local", "openrouter", "openai", "anthropic", "openai-compatible", "cloudru", "gigachat",
-                         "minimax", "deepseek", "zai", "claudexor"}:
+                         "minimax", "deepseek", "zai", "aimlapi", "claudexor"}:
         return provider_name
     raw_model = str(model or "").strip()
     route = parse_model_route(raw_model)

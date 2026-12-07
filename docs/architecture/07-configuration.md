@@ -71,6 +71,7 @@ One row per key (`settings_defaults.py`). `unset`-default and `Env-only` rows ha
 | DEEPSEEK_API_KEY | "" | DeepSeek key (`deepseek::`) |
 | ZAI_API_KEY | "" | Z.ai key (`zai::`) |
 | ZAI_PLAN | "" | Endpoint: empty/`payg` or `coding` |
+| AIMLAPI_API_KEY | "" | AI/ML API key (`aimlapi::`) |
 | OUROBOROS_CONNECTIONS | [] | Extra direct-provider keys/URLs, never exported |
 | OUROBOROS_ENGINE_CONNECTIONS | [] | Named SSH engines (§6) |
 | OUROBOROS_ENGINE_TRUST | "{}" | Owner-confirmed engine store (§6) |
@@ -244,6 +245,7 @@ Direct prefixes hit official APIs while proxies/mirrors (and Z.ai's China host) 
 - **DeepSeek (`deepseek::`)**: `DEEPSEEK_BASE_URL`, `DEEPSEEK_REASONING_EFFORT_ALIASES`; forced tools disable thinking.
 - **MiniMax**: `MINIMAX_DIRECT_DEFAULTS` (saved choices stay); exact direct `MiniMax-M3.1-Flash` maps none/minimal→low, ultra→max (`MINIMAX_FLASH_EFFORT_ALIASES`); `reasoning_split=true` replays verbatim same-route (display-only details; live wire unverified). Move PAYG M2.7 pins before [18 Nov 2026](https://platform.minimax.io/docs/faq/models.md).
 - **Z.ai (`zai::`)**: GLM via `ZAI_PLAN`/`resolve_zai_base_url` and `ZAI_REASONING_EFFORT_ALIASES` (absent `reasoning_effort` runs at max); forced tool choice keeps its tier; 429 code 1113 is billing (Coding Plan keys on PAYG included), so Test reports `No credits`, not `Rate limited`.
+- **AI/ML API (`aimlapi::`)**: fixed `AIMLAPI_BASE_URL` (`https://api.aimlapi.com/v1`, no owner base URL, so the key reaches only that host); the model is the catalog id after the prefix (`aimlapi::anthropic/claude-sonnet-5.5`); effort rides the standard field like any Chat Completions route; `AIMLAPI_DIRECT_DEFAULTS` has no deep-review default; the `/models` picker keeps `openai/chat-completions` rows.
 - **GigaChat (`gigachat::`)**: native `gigachat` library (`llm_gigachat.py`, not compatible lane), one tool call/turn, omits `reasoning_effort` (hidden reasoning can exhaust the output budget and return empty content); with no live cost source, cost stays unknown, never a static tariff; scope rows retrieve on their own window (§6 Review stack).
 
 ---
