@@ -881,3 +881,58 @@ def test_a_window_a_refusal_set_says_how_its_number_was_known(subscription_ui, w
     setup_browser.capture(page, f"refusal-basis-{basis}-{width}x{height}-light")
     assert not server.posts
     page.close()
+
+
+WEB_SEARCH_FORM = """() => {
+    const level = document.querySelector('#page-settings [data-settings-page="models/role/websearch"]');
+    const field = (selector) => { const node = level?.querySelector(selector); return node && [node.value, node.disabled]; };
+    return { source: field('#s-websearch-source'), model: field('#s-websearch-model'), save: field('[data-editor-save]'),
+             preview: level?.querySelector('[data-websearch-preview]')?.textContent.trim() ?? null };
+}"""
+
+
+def test_web_search_opened_cold_follows_the_first_read_that_lands_whoever_made_it(both_engines_ui):
+    """Issue #3469: Web search opened before anything was read. Its own read is refused while an older read of the
+    same document (the Models list's) is still out; when that one lands, the open form shows its source and model and
+    can be edited, without being left and opened again. The reads are held and released here, as the live probe did."""
+    ui = both_engines_ui
+    page = ui["new_page"](viewport={"width": 1360, "height": 900})
+    server = FakeSettings(ui, OUROBOROS_WEBSEARCH_BACKEND="openai", OUROBOROS_WEBSEARCH_MODEL="gpt-5.2")
+    held, answering = [], []
+
+    def hold(route):
+        if route.request.method != "GET" or answering:
+            server.answer(route)
+        else:
+            held.append(route)
+
+    page.route(lambda url: urlparse(url).path == "/api/settings" and not urlparse(url).query, hold)
+    page.route(lambda url: urlparse(url).path == "/api/settings" and "websearch_preview" in urlparse(url).query,
+               lambda route: route.fulfill(content_type="application/json", body=json.dumps({"legs": [], "unavailable": []})))
+    page.goto(ui["url"] + "/")
+    page.wait_for_function("() => Boolean(window.__ouroSettings)")
+
+    def until(check):
+        for _ in range(100):
+            if check():
+                return True
+            page.wait_for_timeout(50)
+        return False
+
+    open_settings(page, "models")  # the list's read is the neighbour: held, nothing is read yet
+    assert until(lambda: held), "the Models list read the settings"
+    before = len(held)
+    open_settings(page, "models/role/websearch")
+    assert until(lambda: len(held) > before), "Web search made its own read"
+    page.wait_for_timeout(300)
+    oldest, rest = held[0], held[1:]
+    for route in rest:  # the newest reads, the page's own among them, are refused
+        route.fulfill(status=500, content_type="application/json", body=json.dumps({"error": "refused"}))
+    page.wait_for_function(f"() => ({WEB_SEARCH_FORM})().preview === 'Could not be read'")
+    assert page.evaluate(WEB_SEARCH_FORM)["source"][1] is True, "nothing read: the form is not operable"
+    answering.append(True)
+    server.answer(oldest)  # the neighbour's read lands
+    until(lambda: page.evaluate(WEB_SEARCH_FORM)["source"] == ["openai", False])
+    form = page.evaluate(WEB_SEARCH_FORM)
+    assert (form["source"], form["model"], form["save"][1]) == (["openai", False], ["gpt-5.2", False], False), form
+    page.close()

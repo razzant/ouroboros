@@ -744,8 +744,8 @@ def _retrieving_brief(
                      if brief.required_sources is not None else None)
     preimage_sources = []
     for row in required_rows or ():
-        if row.get("coverage_basis") != "preimage_unavailable":
-            continue
+        if row.get("coverage_basis") != "preimage_unavailable" or not row.get("preimage"):
+            continue  # a row with no preimage address already says why none is read (``scope_required_sources``)
         try:
             raw = subprocess.run(
                 ["git", "show", str(row["preimage"])], cwd=repo_dir, check=True,

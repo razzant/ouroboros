@@ -39,6 +39,7 @@ from tests._review_session_route_shared import (
     FakeLLM,
     _agent_request,
     _agent_slot,
+    _record_pending_review_invocation,
     _run_session_directly,
     _terminal_detail,
     elapse_during_review_preparation,
@@ -975,30 +976,6 @@ def test_failed_pending_invocation_checkpoint_refuses_provider_post(
     assert gateway.removals == []
     assert state == {}
 
-def _record_pending_review_invocation(
-    drive_root, *, invocation_id: str, task_id: str = "t-b", request=None, **facts,
-):
-    route_id = "fake-review"
-    body = request or {
-        "prompt": "review this",
-        "instructions": "stored review instructions",
-        "authPreference": "subscription",
-        "mode": "ask",
-        "access": "readonly",
-        "scope": {"kind": "project", "root": "/tmp/fake-repo"},
-        "harnesses": [route_id],
-        "primaryHarness": route_id,
-        "maxSeconds": 30,
-        "model": "fake-small",
-        "effort": "low",
-    }
-    assert custody.record_start_requested(
-        drive_root, run_id="", task_id=task_id,
-        idempotency_key="stored-logical-key", invocation_id=invocation_id,
-        max_seconds=30, request=body, project_id="proj-owned",
-        project_owned=True, route=route_id, surface="scope_review",
-        slot_id="scope_slot_1", **facts,
-    )
 
 @pytest.mark.parametrize("serving", ["store-a", "store-b"])
 def test_pending_recovery_replays_its_key_only_into_the_recording_store(tmp_path, fake_route, monkeypatch, serving):
@@ -1468,3 +1445,29 @@ def test_final_route_observation_absence_is_disclosed_without_discarding_the_ver
     projection = reviewer_slot_last_executions()[slot.slot_id]
     assert projection["capability_delta"] == deltas
     assert projection["effective"]["model"] == usage["resolved_model"]
+
+
+def _seat(target):
+    return SimpleNamespace(model=target, session_target=target)
+
+
+def test_review_seat_identity_for_family_and_native_rows():
+    """A family seat compares the member its attempt recorded sending (``observed_attempt``), never the selector;
+    a native seat compares itself exactly as before."""
+    from ouroboros.review_execution import session_identity_deltas
+
+    facts = {"effective_route_ids": ["agy"], "route_id": "agy", "model": "gemini-4-neon-high"}
+    asked = {"harness_id": "agy", "requested_model": "family/gemini-4-neon"}
+    sent = {**asked, "submitted_model": "gemini-4-neon-high"}
+    assert session_identity_deltas(_seat("agy=family/gemini-4-neon"), {**facts, "observed_attempt": sent}) == []
+    [unrecorded] = session_identity_deltas(_seat("agy=family/gemini-4-neon"), {**facts, "observed_attempt": asked})
+    assert unrecorded["reason"] == "family_member_not_recorded"
+    [unasked] = session_identity_deltas(_seat("agy=family/gemini-4-neon"), facts)
+    assert unasked["reason"] == "family_request_not_recorded", "no attempt facts: nothing credits the family"
+    [differs] = session_identity_deltas(_seat("agy=family/gemini-4-neon"),
+                                        {**facts, "model": "gemini-4-flash", "observed_attempt": sent})
+    assert (differs["reason"], differs["requested"], differs["submitted"], differs["effective"]) == (
+        "family_member_differs", "model family/gemini-4-neon", "model gemini-4-neon-high", "model gemini-4-flash")
+    assert session_identity_deltas(_seat("agy=gemini-4-neon-high"), facts) == [], "a native exact pin is unchanged"
+    [native] = session_identity_deltas(_seat("agy=gemini-4-neon-low"), facts)
+    assert native["reason"] == "session_route_resolves_its_own_model"

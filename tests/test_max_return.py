@@ -714,7 +714,7 @@ def _stamps(tool_ctx):
     return tuple(getattr(tool_ctx, name) for name in (transcript_prefix.SCOPED_SANCTION_ATTR, transcript_prefix.ORIGINS_ATTR))
 
 
-# Claudexor on the engine build this host ships (6.6.3), a profile pinned or Auto: an answer's own continuation binds the
+# Claudexor on the engine build this host ships (6.6.4), a profile pinned or Auto: an answer's own continuation binds the
 # next request to the account and model that produced it, and the engine refuses a dispatch elsewhere before it starts
 # (``invalid_continuation``). Fictitious accounts: A answered (the wider window), B is the one the engine may choose
 # instead (a smaller one).
@@ -910,7 +910,7 @@ def test_voluntary_max_preserves_both_limits_with_the_same_recipient(monkeypatch
 
 
 # The engine build whose contract a ``codex.responses.v1`` row's binding was read at (``llm_substitution._BOUND_FORMS``).
-BOUND_ENGINE = ("6.6.3", "61f319c73431224c210a4472251395159d9e1e69")
+BOUND_ENGINE = ("6.6.4", "ebd7b77fe14946363a13786070c5209d7274d7a5")
 
 
 def test_a_row_binds_on_the_shipped_build_its_contract_was_read_at_and_on_no_other(monkeypatch):
@@ -927,7 +927,7 @@ def test_a_row_binds_on_the_shipped_build_its_contract_was_read_at_and_on_no_oth
         "``replay`` and model.ts), then move BOUND_ENGINE; an Auto Max rests on it (llm_substitution._BOUND_FORMS).")
     version, sha = BOUND_ENGINE
     assert binds_continuations(BOUND_ENGINE) is True
-    for engine in (("6.6.4", sha), ("6.6.2", sha), (version, "b" * 40), (version, sha[:12]), (version, ""), ("", sha),
+    for engine in (("6.6.5", sha), ("6.6.3", sha), (version, "b" * 40), (version, sha[:12]), (version, ""), ("", sha),
                    ("", ""), None):
         assert binds_continuations(engine) is False
 
@@ -1204,7 +1204,7 @@ def test_an_auto_max_goes_only_to_an_engine_proven_to_bind_its_row(auto_max, cas
     from ouroboros import loop_routes
 
     f, (version, sha) = auto_max, BOUND_ENGINE
-    engine = {"another_version": ("6.6.4", sha), "another_build": (version, "b" * 40)}.get(case, BOUND_ENGINE)
+    engine = {"another_version": ("6.6.5", sha), "another_build": (version, "b" * 40)}.get(case, BOUND_ENGINE)
     _handshaken(f.gateway, f.descriptor, engine,
                 serving={"recovery_only": "recovery_only", "never_handshaken": ""}.get(case, "normal"))
     if case == "replaced_descriptor":
@@ -1362,7 +1362,7 @@ def test_a_max_whose_create_may_stand_is_rejoined_only_on_the_build_it_was_check
         replacement.accepted_operations = f.gateway.accepted_operations  # one store: a repeated key is one operation
         f.descriptor.write_text(f"generation {'2' * (len(reopened) + 2)}", encoding="utf-8")
         reopened.append(_handshaken(replacement, f.descriptor, BOUND_ENGINE if case == "same_build" else (
-            "6.6.4", "b" * 40), serving="recovery_only" if case == "same_build" and not reopened else "normal"))
+            "6.6.5", "b" * 40), serving="recovery_only" if case == "same_build" and not reopened else "normal"))
         return replacement
 
     monkeypatch.setattr(transport, "read_owned_gateway", reopen)

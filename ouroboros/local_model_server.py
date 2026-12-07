@@ -2,7 +2,8 @@
 arguments when a model's chat template fails on the JSON text the OpenAI wire carries (Qwen3.8's does) or prints that
 text without the arguments (Qwen3.5's, #4775), and always for a call the built-in Gemma 4 reader read, a request's own
 template arguments handed to the template
-(``TemplateArgumentsCarrier``), and the environment its managed launch starts with (last-position logits only)."""
+(``TemplateArgumentsCarrier``), a request its own request model refuses answered 422 without its input
+(``install_validation_refusal``), and the environment its managed launch starts with (last-position logits only)."""
 
 import contextlib
 import contextvars
@@ -266,6 +267,39 @@ def install_served_formatter_call() -> None:
         handler_with_request_arguments._ouroboros_served_call = True
         llama_chat_format.chat_formatter_to_chat_completion_handler = handler_with_request_arguments
 
+def install_validation_refusal() -> None:
+    """Patch this server process once: a request its own request model refuses (FastAPI's ``RequestValidationError`` or
+    a pydantic ``ValidationError``) is answered 422 ``invalid_request_error``, as the count route answers one, not with
+    the 500 llama-cpp-python 0.3.38 makes of every exception it does not recognize (``server/errors.py``), which the
+    loop retries as an outage. The words name each refused field by its location, words and type (``errors()``), never
+    its input: the vendor's text quotes whole rows, tool arguments included, into ``events.jsonl``, and a row's words
+    ("maximum context length is 80128 tokens") would read as a size refusal, since 422 is one of
+    ``context_budget.SIZE_REFUSAL_STATUSES`` and the built-in lane reads size words at any status. An answer the vendor
+    gives itself other than its 500, every other error, and a vendor without this wrapper stay the vendor's."""
+    try:
+        from fastapi.exceptions import RequestValidationError
+        from llama_cpp.server.errors import RouteErrorHandler
+        from pydantic import ValidationError
+    except ImportError:
+        return
+    vendor = RouteErrorHandler.error_message_wrapper
+    if getattr(vendor, "_ouroboros_validation_refusal", False):
+        return
+
+    def error_message_wrapper(self, error, body=None):
+        status, answer = vendor(self, error=error, body=body)
+        if status != 500 or not isinstance(error, (RequestValidationError, ValidationError)):
+            return status, answer
+        rows = list(error.errors())
+        words = "; ".join(f"{'.'.join(map(str, row.get('loc') or ()))}: {row.get('msg')} ({row.get('type')})"
+                          for row in rows)
+        return 422, {"message": f"{len(rows)} validation errors: {words}", "type": "invalid_request_error",
+                     "param": None, "code": None}
+
+    error_message_wrapper._ouroboros_validation_refusal = True
+    RouteErrorHandler.error_message_wrapper = error_message_wrapper
+
+
 def _chat_handler(model, chat_format):
     # Match Llama.create_chat_completion's handler precedence without calling it.
     return (model.chat_handler or model._chat_handlers.get(model.chat_format)
@@ -309,6 +343,9 @@ def measure_chat_input(model: Any, payload: dict) -> dict:
             # Whether the prompt ended as Gemma 4's own templates end one, and how (``local_reply_grammar``): a fixed
             # tail of template markers, never the prompt's own text.
             "gemma4_tail": gemma4_tail(formatted.prompt),
+            # Whether the template opened the reply's thought: the reply starts inside it (Qwen3.5 and later with
+            # reasoning on; ``llm_local.counted_think_opened``).
+            "think_opened": formatted.prompt.rstrip(" \t\r\n").endswith("<think>"),
             "tokenizer_template_provenance": {
                 "source": "serving_llama_formatter", "library_version": llama_cpp.__version__,
                 "chat_format": str(model.chat_format or ""),
@@ -398,6 +435,7 @@ def main():
     from llama_cpp.server import __main__ as server
 
     install_served_formatter_call()
+    install_validation_refusal()
     create_app = server.create_app
     server.create_app = lambda *args, **kwargs: with_template_arguments(
         with_measurement_route(create_app(*args, **kwargs)))

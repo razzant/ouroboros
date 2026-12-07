@@ -426,7 +426,8 @@ def _build_preflight_staged(target_repo: str, fallback: str = "") -> str:
 
 # The api pack's guaranteed-fit ladder lives with the rest of the pre-dispatch
 # assembly machinery; the module-level name stays importable and patchable here.
-from ouroboros.tools.review_admission import fit_triad_prompt as _fit_triad_prompt, packet_quorum_limit, packet_seats
+from ouroboros.tools.review_admission import (fit_triad_prompt as _fit_triad_prompt, index_compact_diff, index_moved,
+                                              packet_quorum_limit, packet_seats)
 from ouroboros.tools.review_brief_coupling import release_wave_copies as _release_wave_copies
 
 
@@ -527,25 +528,44 @@ def _capture_triad_staged_diff(
         return None, None, None
 
 
-def _subject_changed_paths(frozen: Any, target_repo) -> tuple[str, str]:
-    """``(changed, preflight_staged)`` of the reviewed subject: the gate asks the
+def _subject_changed_paths(frozen: Any, target_repo) -> tuple[list, str]:
+    """``(paths, preflight_staged)`` of the reviewed subject: the gate asks the
     staged index of the reading root; a frozen worktree/base..head subject has
-    no staged index to ask and carries its own frozen path set."""
+    no staged index to ask and carries its own frozen path set. ``paths`` are the
+    names as the tree holds them, a line feed included; only the preflight's
+    text joins them into lines."""
     if frozen is not None and not frozen.is_system_index:
-        changed = "\n".join(path for _status, path in frozen.name_status)
-        return changed, format_name_status_for_preflight(
-            "\n".join(f"{status}\t{path}" for status, path in frozen.name_status), fallback=changed)
+        paths = [path for _status, path in frozen.name_status]
+        return paths, format_name_status_for_preflight(
+            "\n".join(f"{status}\t{path}" for status, path in frozen.name_status), fallback="\n".join(paths))
     from ouroboros.tools.review_subject import subject_changes
 
     # NUL-decoded paths: a display-quoted name (a UTF-8 rename on default Git) would not open in the touched-file
     # pack. Git's display form is for the preflight's text alone.
-    changed = "\n".join(path for _status, path, _source in subject_changes(target_repo))
-    if not changed:
+    paths = [path for _status, path, _source in subject_changes(target_repo)]
+    if not paths:
         try:
-            changed = run_cmd(["git", "diff", "--cached", "--name-only"], cwd=target_repo)
+            # Git's display lines, the last resort once the NUL list came back empty.
+            paths = [p for p in run_cmd(["git", "diff", "--cached", "--name-only"], cwd=target_repo).split("\n") if p.strip()]
         except Exception:
-            changed = ""
-    return changed, _build_preflight_staged(target_repo, fallback=changed)
+            paths = []
+    return paths, _build_preflight_staged(target_repo, fallback="\n".join(paths))
+
+
+def _staged_index_tree(frozen: Any, target_repo) -> str:
+    """The tree a staged-index packet's full files are read from, while its diff and file list are read live: the
+    frozen subject's own tree, or the gate's index as written before its reads. "" for a subject with no live index
+    to read (its frozen trees are its evidence) and for an index that cannot be written as a tree (unmerged), which
+    keeps reading the index itself."""
+    from ouroboros.tools.review_binary_context import StagedDiffUnavailable
+    from ouroboros.tools.review_subject import _real_index_tree
+
+    if frozen is not None:
+        return frozen.tree_sha if frozen.is_system_index else ""
+    try:
+        return _real_index_tree(target_repo)
+    except StagedDiffUnavailable:
+        return ""
 
 
 def _review_history_brief(ctx: ToolContext, frozen: Any, rebuttal: str = "") -> dict:
@@ -608,17 +628,23 @@ def _prepare_unified_review(ctx: ToolContext, commit_message: str,
         return prepare_recorded_commit_review(ctx, target_repo=target_repo, layer=layer,
                                               frozen=frozen, review_rebuttal=review_rebuttal)
 
+    index_tree = _staged_index_tree(frozen, target_repo)
     diff_text, subject, capture_block = _capture_triad_staged_diff(ctx, target_repo, frozen=frozen)
     if diff_text is None or not diff_text.strip():  # capture block, advisory skip, or empty diff
         return None, capture_block, True
 
-    changed, preflight_staged = _subject_changed_paths(frozen, target_repo)
+    paths, preflight_staged = _subject_changed_paths(frozen, target_repo)
+    if index_tree and (moved := index_moved(target_repo, index_tree)):
+        ctx._last_review_block_reason = "infra_failure"
+        _handle_review_block_or_warning(ctx, moved, "The staged index changed under the review; nothing was reviewed. ")
+        return None, None, True
     # Reviewers of a managed resolution read the RESOLUTION path set (delta ∪
     # conflict anchors); the preflight staged list stays on the FULL candidate
     # (I2 — full-tree invariants are never narrowed). The release preflight
     # (version carriers, Architecture rows) is the installed body's own contract:
     # a foreign root under the body's rules (layer ``core``) does not carry it.
-    review_changed = "\n".join(subject.touched_paths()) if subject is not None else changed
+    touched_paths = [name for name in (subject.touched_paths() if subject is not None else paths) if name]
+    review_changed = "\n".join(touched_paths)  # the packet's "Changed files" lines; a name keeps its own place above
     preflight_err = _preflight_check(commit_message, preflight_staged, target_repo) if layer == "body" else ""
     if preflight_err:
         from ouroboros.commit_admission import preflight_evidence_unavailable
@@ -647,8 +673,6 @@ def _prepare_unified_review(ctx: ToolContext, commit_message: str,
 
     history = _review_history_brief(ctx, frozen, review_rebuttal)
     review_history_section = history["whole"]  # every round whole unless the packet cannot hold them (A2_REWORK 12)
-
-    touched_paths = [f.strip() for f in review_changed.strip().splitlines() if f.strip()]
 
     # Per-row identity/delivery/strength from the ONE review-pool builder
     # (``review_pool_slots``): the catalog's marked rows (a never-configured install
@@ -696,13 +720,15 @@ def _prepare_unified_review(ctx: ToolContext, commit_message: str,
     # keeps every full text — its reviewed delta is M0→staged, not HEAD→staged.
     pack = {"represent_binary": subject is not None, "m0_tree": getattr(subject, "m0_tree", "") or "",
             "staged_tree": getattr(subject, "staged_tree", "") or "", "exclude_paths": set()}
-    carries = pack_carries(target_repo, touched_paths, pack, build_touched_file_pack)
+    carries = pack_carries(target_repo, touched_paths, pack, build_touched_file_pack,
+                           tree=pack["staged_tree"] or getattr(frozen, "tree_sha", "") or index_tree)
     governance = _triad_governance_context(
         ctx, touched_paths, checklist_section, api_models, api_slots, votes=votes, governance_root=governance_root,
         layer=layer, subject_root=subject_root, review_words=words, full_files=carries)
     try:
         pack["exclude_paths"], exclusion_note = (set(), "") if subject is not None else triad_pack_exclusions(
-            pathlib.Path(target_repo), touched_paths, prefix_texts=dict(governance.inline_whole_documents))
+            pathlib.Path(target_repo), touched_paths, prefix_texts=dict(governance.inline_whole_documents),
+            files=pack["files"])
         current_files_section, _omitted = carries.section()
         if _omitted:
             current_files_section += f"\n\n{pack_omission_note(_omitted)}"
@@ -787,8 +813,9 @@ def _prepare_unified_review(ctx: ToolContext, commit_message: str,
         prompt, stable_prefix_len, fit_error = _fit_triad_prompt(
             api_models, _assemble_prompt, current_files_section, diff_text,
             review_changed, target_repo, ctx=ctx, subject=subject, votes=votes, layer=layer,
-            slots=api_slots,  # a frozen non-index subject re-renders ITS pinned trees at -U0
-            compact_diff=(lambda: frozen.render_prompt_diff(0)) if frozen is not None and not frozen.is_system_index else None,
+            slots=api_slots,  # a frozen non-index subject re-renders ITS pinned trees at -U0; a staged index holds its tree
+            compact_diff=(lambda: frozen.render_prompt_diff(0)) if frozen is not None and not frozen.is_system_index
+            else index_compact_diff(target_repo, index_tree) if index_tree else None,
         )
         for i, slot in zip(api_indices, api_slots):
             models[i], row_plan["session_profiles"][i], row_plan["use_local"][i] = slot.model, slot.session_profile, slot.use_local

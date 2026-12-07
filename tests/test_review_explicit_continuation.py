@@ -1283,6 +1283,9 @@ def test_an_existing_checkout_is_held_for_the_deciding_task_against_a_pass_that_
     judged = _marker_text(checkout.parent)  # an already-started pass judged this checkout removable
     if actor == "same_owner":
         successor = predecessor
+        # #4987: the handback now keeps the hand-staged reviewed bytes; this case continues on the author's
+        # unstaged state, so its index is HEAD's again (the gate path has its own test below)
+        _git(a.repo, "reset", "-q", "HEAD", "--", "change.py")
     else:
         write_task_result(a.data, predecessor, "completed", chat_id=7)
         write_task_result(a.data, successor, "running", chat_id=7)
@@ -1330,3 +1333,122 @@ def test_a_gate_continuation_on_the_reviewed_bytes_posts_with_every_paged_view(s
     assert post["root"] == original["scope"]["root"] and post["tree"], (post, continued)
     assert all(post["files"][name] == name.rsplit("/", 1)[1][:-4] for name in named), post["files"]
     assert "read-only" not in continued, "the exact bytes continue inside the paid gate itself"
+
+
+def test_an_exact_gate_continuation_left_unobserved_keeps_its_checkout_until_its_seat_settles(stopped_wave, monkeypatch):
+    """#4987, the gate's own non-terminal exit: with the reviewed bytes staged the continued seat runs in the gate's
+    re-frozen checkout. After run-2 is POSTed no reply about it arrives and the deadline cancel reaches no daemon, so
+    what run-2 does stays unobserved: its poll ends ``in_flight`` (``ReviewPollUnavailable``, never resent) and the
+    ordinary gate returns the author. That exit, and a retirement pass while the seat is unsettled, leave the
+    checkout, its marker, the prepared source, every paged view and the author's hand-staged Git byte for byte.
+    Collecting the same reference once run-2's answer can be read starts nothing, settles the seat and lets the gate's
+    own exit release the checkout."""
+    import hashlib
+    import pathlib
+    import subprocess
+    import threading
+
+    from ouroboros import claudexor_daemon, review_execution
+    from ouroboros.review_checking_prune import prune_review_checkouts
+    from ouroboros.tools.review_subject import CHECKOUT_MARKER
+    from tests.test_receptive_commit_review import TASK
+
+    a = stopped_wave
+    # A real margin for preparing the continuation before its POST; only run-2's poll budget is spent (below).
+    monkeypatch.setenv("OUROBOROS_REVIEW_MODEL_TIMEOUT_SEC", "600")
+    monkeypatch.setattr(FakeGateway, "ask_input_limits", lambda self: _AnyRoute({"*": {"prompt_budget": 1200}}), raising=False)
+    # Attach-only collection opens its own read connection to the engine: the same scripted one.
+    monkeypatch.setattr(claudexor_daemon, "read_owned_gateway", lambda **_kw: FakeGateway())
+    # The author's own Git before any gate: HEAD, the hand-staged index and its blob B, byte for byte.
+    head, staged = _git(a.repo, "rev-parse", "HEAD"), _git(a.repo, "ls-files", "-s")
+    staged_b = subprocess.run(["git", "show", ":change.py"], cwd=a.repo, check=True, capture_output=True).stdout
+    handback = _commit_json(_commit_call(a))
+    reference, offer = handback["review_reference"], handback["continuable_seats"]
+    record_id = reference["review_record_id"]
+    original = a.engine.posts[0][0]
+    checkout, named = pathlib.Path(original["scope"]["root"]), _drive_files(json.dumps(original))
+    marker = checkout.parent / CHECKOUT_MARKER
+    assert named and not checkout.exists()
+    assert _git(a.repo, "ls-files", "-s") == staged, "the handback kept the hand-staged reviewed bytes"
+    rounds, lost, answered = sorted(a.reviewer.rounds), threading.Event(), a.engine.detail
+    lost.set()
+    blind, reads, cancels, budgets = [], [], [], []
+    real_cancel, real_poll = FakeGateway.cancel_run, review_execution._poll_session_terminal
+
+    def detail(gateway, run_id):  # while lost, no reply about run-2 arrives
+        if run_id == "run-2" and lost.is_set():
+            blind.append(run_id)
+            raise ClaudexorUnavailable("daemon_unreachable", "this poll reply about run-2 was lost")
+        reads.append(run_id)
+        return answered(gateway, run_id)
+
+    def cancel(gateway, run_id, *, reason=""):  # the deadline cancel reaches no daemon either
+        if run_id == "run-2" and lost.is_set():
+            cancels.append(reason)
+            raise ClaudexorUnavailable("daemon_unreachable", "the deadline cancel was not delivered")
+        return real_cancel(gateway, run_id, reason=reason)
+
+    def poll(gateway, custody, custody_drive, entry, run_id, seconds):  # run-2's poll budget alone has run out
+        if run_id == "run-2" and lost.is_set():
+            budgets.append((seconds, len(a.engine.posts)))
+            seconds = 0.0
+        return real_poll(gateway, custody, custody_drive, entry, run_id, seconds)
+    a.engine.detail = detail
+    monkeypatch.setattr(FakeGateway, "cancel_run", cancel)
+    monkeypatch.setattr(review_execution, "_poll_session_terminal", poll)
+
+    def held():  # what run-2 reads (the marker as data, the source and views as bytes) beside the author's Git
+        return {"marker": json.loads(marker.read_text(encoding="utf-8")), "source": (checkout / "change.py").read_bytes(),
+                "views": {name: hashlib.sha256((checkout / name).read_bytes()).hexdigest() for name in named},
+                "head": _git(a.repo, "rev-parse", "HEAD"), "index": _git(a.repo, "ls-files", "-s")}
+
+    def states():  # the ledger's own seat beside the attempt and its raw seat row: separate records of one seat
+        [attempt] = [row for row in load_state(a.data).attempts if row.review_record_id == record_id]
+        [row] = [row for row in attempt.triad_raw_results if row["slot_id"] == "second"]
+        seat = _seat(a, record_id)
+        return {"ledger": {"status": seat["status"], "operation_state": seat.get("operation_state"),
+                           "failure_code": seat.get("failure_code"),
+                           "continuations": [c["invocation_id"] for c in seat["continuations"]]},
+                "attempt": (attempt.attempt, attempt.status, attempt.phase),
+                "seat": {key: row.get(key) for key in ("status", "operation_state", "late_result_pending",
+                                                        "failure_code", "pending_invocation_id", "delegated_run_id")}}
+    left = _commit_call(a, review_reference=reference, continue_seats=[
+        {"seat_id": "second", "operation_id": offer[0]["operation_id"]}])
+    assert left.startswith("Review outcome returned before commit: reviewers are still running."), left
+    assert budgets and all(0 < budget <= 600 and posted == 2 for budget, posted in budgets), (
+        "each run-2 poll began after its POST with real budget left, which the test alone spent", budgets)
+    assert blind and not reads and cancels and set(cancels) == {"review_slot_timeout"}, (blind, reads, cancels)
+    [choice] = _seat(a, record_id)["continuations"]
+    assert [key for _body, key in a.engine.posts][1:] == [choice["invocation_id"]]
+    assert a.engine.posts[1][0]["continueFrom"] == "run-1" and 0 < a.engine.posts[1][0]["maxSeconds"] <= 600
+    assert [post[0]["scope"]["root"] for post in a.engine.posts] == [str(checkout)] * 2
+    waiting = states()
+    assert waiting == {"ledger": {"status": "pending", "operation_state": "in_flight", "failure_code": "review_poll_unavailable",
+                                  "continuations": [choice["invocation_id"]]},
+                       "attempt": (1, "reviewing", "late_wait"),
+                       "seat": {"status": "pending", "operation_state": "in_flight", "late_result_pending": True,
+                                "failure_code": "review_poll_unavailable",
+                                "pending_invocation_id": choice["invocation_id"], "delegated_run_id": "run-2"}}, waiting
+    kept = held()
+    assert kept == {"marker": kept["marker"], "source": staged_b, "head": head, "index": staged,
+                    "views": {name: name.rsplit("/", 1)[1][:-4] for name in named}}, kept
+    assert kept["marker"]["task_id"] == TASK, kept["marker"]
+    # The author has returned and run-2 is unobserved: a retirement pass holds everything it reads, unchanged.
+    swept = prune_review_checkouts(a.data, {TASK}, retention_days=0)
+    assert (swept["checkouts_kept"], swept["checkouts_removed"]) == (1, 0), swept
+    assert [hold["class"] for hold in swept["holds"]] == ["review_custody_active"], swept
+    assert held() == kept and states() == waiting
+    lost.clear()  # replies about run-2 arrive again, and it has answered
+    collected = _commit_call(a, review_reference=reference)
+    assert collected.startswith("Review outcome returned before commit.") and "still running" not in collected, collected
+    assert "run-2" in reads and len(a.engine.posts) == 2 and sorted(a.reviewer.rounds) == rounds, "collected, never sent"
+    settled = states()
+    assert settled == {"ledger": {"status": "responded", "operation_state": "late_settled", "failure_code": "",
+                                  "continuations": [choice["invocation_id"]]},
+                       "attempt": (1, "reviewed", "review_only"),
+                       "seat": {"status": "responded", "operation_state": "late_settled",
+                                "late_result_pending": False, "failure_code": "", "pending_invocation_id": "",
+                                "delegated_run_id": "run-2"}}, settled
+    assert _git(a.repo, "rev-parse", "HEAD") == head and _git(a.repo, "ls-files", "-s") == staged
+    # Nothing reads it any more: the collecting gate's own exit released the checkout.
+    assert not checkout.exists() and not marker.exists()

@@ -29,7 +29,8 @@ from ouroboros.gateways.claudexor import (ClaudexorUnavailable, engine_at_least,
 from ouroboros.gateways.claudexor_metadata import current_engine, model_gateway, remembered_engine
 from ouroboros.llm_attempt import (
     _PhysicalSendNotStarted, _attempt_request, _candidate_before_dispatch, effort_request_facts, physical_attempt_headroom)
-from ouroboros.llm_capability_policy import model_catalog as model_catalog, catalog_admits_model as catalog_admits_model
+from ouroboros.llm_capability_policy import (
+    catalog_admits_model as catalog_admits_model, model_catalog as model_catalog, read_optional_operations)
 from ouroboros.send_clock import stamp_clock_note
 from ouroboros.llm_substitution import (
     CONTINUATION_ENGINE_KEY, AccountRotation, CapabilityRetry, SubstitutionBudget,
@@ -72,7 +73,8 @@ def serving_engine_version(engine: str = "") -> str:
 
 
 def model_sources(*, processing_view: bool = False, engine: str = "") -> dict:
-    """Expose declared model sources and their credential owners, without a routing table."""
+    """Expose declared model sources and their credential owners, without a routing table. The accounts view is
+    optional: where it is not offered the legacy listing answers."""
     gateway = metadata_gateway(engine)
     try:
         if processing_view:
@@ -81,7 +83,7 @@ def model_sources(*, processing_view: bool = False, engine: str = "") -> dict:
             except ImportError:
                 pass  # An older host facade keeps its strict legacy request.
             else:
-                if account_catalog_supported(gateway.operations(), "/v2/model-sources"):
+                if account_catalog_supported(read_optional_operations(gateway.operations), "/v2/model-sources"):
                     return gateway.list_model_sources(view="accounts")
         return gateway.list_model_sources()
     finally:
@@ -668,7 +670,8 @@ class _ModelInvocation:
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         raise ClaudexorUnavailable("daemon_not_answering", "Call deadline elapsed before model creation")
-                    operations = timed("daemon.operations", self.gateway.operations, timeout_sec=remaining)
+                    operations = read_optional_operations(  # two optional evidence flags; refusals are handled below
+                        lambda: timed("daemon.operations", self.gateway.operations, timeout_sec=remaining))
                     break
                 except ClaudexorUnavailable as error:
                     # No model create has been attempted. Wait on this call's

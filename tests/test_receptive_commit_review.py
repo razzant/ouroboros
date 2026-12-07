@@ -690,6 +690,163 @@ def test_an_unfrozen_subject_keeps_the_synchronous_wait_and_says_so(author, monk
     assert _commit_count(a) == 1
 
 
+def _add_times_out(monkeypatch, calls, *, timeout=True):
+    """#2602 fault injection (not the historical cause): the real ``worktree add`` runs, Git's
+    ``locked``=initializing is restored as a killed add leaves it, and the call ends in TimeoutExpired;
+    or (``timeout=False``) Git refuses the add outright, a confirmed end."""
+    from ouroboros import work_domain
+
+    real = work_domain.run
+
+    def run(cmd, **kwargs):
+        words = [str(word) for word in cmd]
+        calls.append(words[1:3])
+        if words[1:3] == ["worktree", "add"] and not timeout:
+            return subprocess.CompletedProcess(words, 128, b"", b"fatal: invalid reference")
+        if words[1:3] == ["worktree", "add"]:
+            real(cmd, **kwargs)
+            common = pathlib.Path(_git(kwargs["cwd"], "rev-parse", "--path-format=absolute", "--git-common-dir"))
+            for registration in (common / "worktrees").iterdir():
+                (registration / "locked").write_text("initializing", encoding="utf-8")
+            raise subprocess.TimeoutExpired(words, 300)
+        return real(cmd, **kwargs)
+    monkeypatch.setattr(work_domain, "run", run)
+
+
+def _left_copies(a):
+    checkouts = a.data / "state" / "review_checkouts"
+    return ([entry for entry in checkouts.iterdir() if entry.name not in {"seats", "views"}],
+            _git(a.repo, "worktree", "list", "--porcelain").count("locked initializing"))
+
+
+@pytest.mark.parametrize("ends", ["unconfirmed", "refused"])
+def test_a_failed_checkout_preparation_reviews_live_once_and_its_rerun_collects_that_wave(author, monkeypatch, ends):
+    """The first call is a fresh synchronous wave on the live index, disclosed with the original cause; the same
+    unchanged call then collects THAT settled wave at $0. An unconfirmed preparation is left as Git left it, and
+    the rerun neither removes nor rebuilds it; a confirmed refusal leaves nothing."""
+    a, calls, outcome, again = author, [], {}, {}
+    _add_times_out(monkeypatch, calls, timeout=ends == "unconfirmed")
+    a.reviewer.release()
+    _join(_commit(a, outcome))
+    assert outcome["result"].startswith("Review outcome returned before commit."), outcome["result"]
+    settled = load_state(a.data).attempts[-1]
+    reason = json.dumps(settled.degraded_reasons)
+    assert "receptive_wait_unavailable" in reason and "kept the synchronous wait on the live index" in reason
+    assert sorted(a.reviewer.rounds) == ["m1", "m2"] and a.roots["m1"] == str(a.repo), "a fresh synchronous read"
+    kept, locked = _left_copies(a)
+    if ends == "unconfirmed":
+        assert "CheckoutPreparationUnconfirmed" in reason and "TimeoutExpired" in reason, "the original cause is kept"
+        assert "Git registration registered, locked (initializing)" in reason and "no reviewer read it" in reason
+        assert len(kept) == 1 and (kept[0] / "repo.noindex").is_dir() and locked == 1
+        assert ["worktree", "remove"] not in calls, "a preparation that may still run is not removed"
+    else:
+        assert "invalid reference" in reason and "CheckoutPreparationUnconfirmed" not in reason
+        assert kept == [] and locked == 0
+    calls.clear()
+    _join(_commit(a, again))
+    assert again["result"].startswith("Review outcome returned before commit."), again["result"]
+    assert sorted(a.reviewer.rounds) == ["m1", "m2"], "the same call collects its result without another send"
+    reference = json.loads(again["result"].split("\n", 1)[1])["review_reference"]
+    assert reference["review_record_id"] == settled.review_record_id
+    _collected_at_zero(a, reference, settled)
+    if ends == "unconfirmed":  # the rerun is refused from the left marker: no add, no removal
+        assert ["worktree", "add"] not in calls and ["worktree", "remove"] not in calls
+        assert _left_copies(a)[1] == 1 and (kept[0] / "repo.noindex").is_dir()
+    else:  # a confirmed refusal again removes only what that call made
+        assert _left_copies(a) == ([], 0)
+    assert _commit_count(a) == 1
+
+
+def test_an_unconfirmed_checkout_preparation_of_a_frozen_subject_answers_the_tool_call_without_a_model(author, monkeypatch):
+    """What the author reads from the real ``review_change`` call: the original cause, what was observed at the
+    copy and its registration, that no reviewer read it and what comes next; no model is called, and the
+    same call again is refused from the left preparation's own marker without removing or rebuilding it."""
+    from ouroboros.tools.registry import ToolRegistry
+    from tests.review_pool_rosters import pool_roster, pool_seat, set_review_pool
+
+    a, calls, outcome = author, [], {}
+    _add_times_out(monkeypatch, calls)
+    set_review_pool(monkeypatch, pool_roster(pool_seat("first", "test/m1", delivery="native"),
+                                             pool_seat("second", "test/m2", delivery="native")))
+    monkeypatch.setattr("ouroboros.safety.check_safety", lambda *_a, **_k: (True, ""))
+    a.reviewer.release()
+    registry = ToolRegistry(a.repo, a.data)
+    registry.set_context(a.ctx)
+    args = {"root": "system_repo", "subject": "worktree", "goal": "Raise the value.", "scope": "change.py only"}
+
+    def run(key):
+        with _parent(a):
+            outcome[key] = registry.execute("review_change", args)
+    _join(_produce(a, lambda: run("first")))
+    first = outcome["first"]
+    assert first.startswith("⚠️ TOOL_ERROR (review_change): isolated checkout could not be created: TimeoutExpired("), first
+    assert "its end is not confirmed" in first and "folder present, .git present" in first
+    assert "Git registration registered, locked (initializing)" in first and "no reviewer read it" in first
+    assert "the retirement pass never releases a lock" in first and "until its holder unlocks it" in first
+    assert a.reviewer.rounds == []
+    calls.clear()
+    _join(_produce(a, lambda: run("again")))
+    again = outcome["again"]
+    assert again.startswith("⚠️ TOOL_ERROR (review_change): isolated checkout was not prepared: an earlier "
+                            "preparation at this path is left because its checkout.json records a preparation"), again
+    assert "locked (initializing)" in again and a.reviewer.rounds == []
+    assert ["worktree", "add"] not in calls and ["worktree", "remove"] not in calls
+    kept, locked = _left_copies(a)
+    assert len(kept) == 1 and (kept[0] / "repo.noindex").is_dir() and locked == 1
+
+
+@pytest.mark.parametrize("marker", ["preparing", "unreadable", "finished", "markerless"])
+def test_only_a_finished_or_markerless_checkout_isolates_its_wave_from_the_live_index(author, marker):
+    """#2602, one state check (``round_checkout_ready``). Wave A leaves its retained checkout by mail; its
+    ``checkout.json`` then says ``preparing`` (as written before ``worktree add``), cannot be read, is the finished
+    record, or is absent (a checkout made before the marker). A synchronous author's gate reads that checkout in place
+    only when it is finished or markerless; beside a left preparation it keeps the live read and raises nothing the
+    cycle would disclose as a refused receptive wait. Another intent over other bytes gets its own panel only beside an
+    isolated reader; otherwise the overlap guard refuses it and the live index keeps A's subject. The folder and its
+    marker stay as they were."""
+    from ouroboros.tools.review_subject import StagedDiffUnavailable, gate_reading_checkout, round_checkout_repo
+
+    a, outcome = author, {}
+    thread = _commit(a, outcome)
+    assert a.reviewer.sent["m1"].wait(60) and a.reviewer.preparing_m2.wait(60)
+    write_owner_message(a.data, "Status?", TASK)
+    _join(thread)
+    _read_mail(a)
+    left = load_state(a.data).attempts[-1]
+    checkout = round_checkout_repo(a.ctx, left.review_retry_key, TASK)
+    record = checkout.parent / "checkout.json"
+    assert left.phase == "late_wait" and not json.loads(record.read_text(encoding="utf-8")).get("preparing")
+    if marker == "preparing":
+        record.write_text(json.dumps({**json.loads(record.read_text(encoding="utf-8")), "preparing": True}),
+                          encoding="utf-8")
+    elif marker == "unreadable":
+        record.write_text("{", encoding="utf-8")
+    elif marker == "markerless":
+        record.unlink()
+    isolated, kept = marker in {"finished", "markerless"}, record.read_bytes() if record.exists() else None
+    try:  # a synchronous author's gate read of this round; the cycle discloses a raise as receptive_wait_unavailable
+        with gate_reading_checkout(a.ctx, retry_key=left.review_retry_key, receptive=False,
+                                   retain=lambda: {"left_wave_reads_it": True}) as frozen:
+            gate = ("live index" if frozen is None
+                    else "its checkout" if pathlib.Path(frozen.checkout) == checkout else frozen.checkout)
+    except StagedDiffUnavailable as exc:
+        gate = type(exc).__name__
+    (a.repo / "change.py").write_text("value = 5\n", encoding="utf-8")
+    other = {}
+    _join(_commit(a, other, message="Other intent"))
+    result = other["result"]
+    overlap = ("own panel" if result.startswith("Review outcome returned before commit.")
+               else "refused" if "REVIEWED_ATTEMPT_IN_PROGRESS" in result else result)
+    assert (gate, overlap) == (("its checkout", "own panel") if isolated else ("live index", "refused")), result
+    if isolated:
+        assert [text for _model, _root, text in a.reviewer.reads] == ["value = 5\n"] * 2, "B's panel read B's bytes"
+    else:
+        assert a.reviewer.rounds == ["m1"] and _git(a.repo, "show", ":change.py") == "value = 2", "nothing restaged"
+    assert checkout.is_dir() and (record.read_bytes() if record.exists() else None) == kept
+    assert next(row for row in load_state(a.data).attempts if row.attempt == left.attempt).phase == "late_wait"
+    assert _commit_count(a) == 1
+
+
 def test_a_late_settlement_after_another_call_touches_only_its_own_attempt(author):
     """Another intent over the same bytes is another candidate: it gets its own panel while the
     left wave still runs; the left wave's late settlement writes only its own attempt and is
@@ -807,8 +964,8 @@ def test_review_change_hears_mail_and_the_same_unchanged_call_collects_its_wave(
     result = outcome["result"]
     assert result.startswith("An addressed message reached you while the reviewers ran"), result
     # The notice reaches a running task only; after its end the record keeps the outcome, a room shows it only where
-    # its ownership is proven, and its author alone collects it by reference.
-    for fact in ("while this task runs", "stays in its record", "when the room is known", "this task's alone"):
+    # its ownership is proven, and its author collects it by reference (a recorded Continue successor only reads it).
+    for fact in ("while this task runs", "stays in its record", "when the room is known", "its recorded Continue successor may read it, sending nothing"):
         assert fact in result, (fact, result)
     first = _payload(result)
     assert first["state"] != "settled", first

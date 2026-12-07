@@ -2,10 +2,12 @@
 
 Boundary: this leaf reads ``review_state`` records (commit attempts and the stale marker; the
 retired advisory lane's and obligation layer's archives only by their address) and renders the semantic
-read-model plus the human-facing ``review_status`` payload and one-line message. It knows nothing
+read-model plus the human-facing ``review_status`` payload and one-line message; of the ledger it reads only the one
+wave record a selected change, result or skill attempt links (``wave_record``). It knows nothing
 about other evidence and must never import ``ouroboros.review_evidence`` — the
 dependency runs the other way, which keeps the module a leaf. It also owns the read-only join of a split-drive task's
-canonically held ``review_change`` attempts that ``review_evidence`` shares.
+canonically held ``review_change`` attempts that ``review_evidence`` shares; ``review_status`` widens that join to the
+result and skill attempts the same root keeps.
 """
 
 from __future__ import annotations
@@ -35,7 +37,7 @@ def build_review_projection(
 
     ``task_id`` is a record FILTER; ``reader_task_id`` is the calling task, the
     only identity the stale-marker attribution may be relative to, and the one
-    whose ``review_change`` rows ``canonical_root`` holds: they join this drive's
+    whose change, result and skill rows ``canonical_root`` holds: they join this drive's
     rows before any filter, so every filter reads the drive's own view. The
     retired advisory lane's rows are only named where they are kept
     (``advisory_run_archive``), never read as freshness, guidance or debt.
@@ -46,7 +48,7 @@ def build_review_projection(
     repo_dir_path = pathlib.Path(repo_dir) if repo_dir else None
     state = load_state(drive_root_path)
     state.attempts, canonical_unreadable = with_canonical_change_attempts(
-        state.attempts, canonical_root, drive_root_path, reader_task_id)
+        state.attempts, canonical_root, drive_root_path, reader_task_id, tools=WAVE_RECORD_TOOLS)
     if predecessor_rows or predecessor_ids:
         state.attempts = _with_predecessor_attempts(state.attempts, predecessor_rows, predecessor_ids)
     checkout_key = make_repo_key(repo_dir_path) if repo_dir_path is not None else None
@@ -93,6 +95,8 @@ def build_review_projection(
         advisory_overrides = read_json_dict(drive_root_path / "state" / "advisory_overrides.json") or {}
     except Exception:
         advisory_overrides = {}
+    wave_facts, wave_reader = ({}, {}) if unproven else _wave_record(
+        selected_attempt, pathlib.Path(canonical_root or drive_root_path), reader_task_id)
     return {
         "state": state,
         "filters": {
@@ -116,6 +120,8 @@ def build_review_projection(
         "predecessor_row_unproven": unproven,
         "advisory_run_archive": _advisory_run_archive(state, drive_root_path),
         "obligation_archive": _obligation_archive(state, drive_root_path),
+        "wave_record": wave_facts,
+        "wave_reader": wave_reader,
     }
 
 
@@ -173,25 +179,110 @@ def _obligation_archive(state: Any, drive_root: pathlib.Path) -> Dict[str, Any]:
             "commit_readiness_debts": len(debts), "note": _OBLIGATION_ARCHIVE_NOTE}
 
 
+# The rows whose record the canonical root keeps (``review_change_custody.review_state_root``), and every row a Continue
+# predecessor's own drives lend ``review_status`` (``preflight_review._predecessor_attempt_rows``).
+WAVE_RECORD_TOOLS = frozenset({"review_change", "review_result", "review_skill"})
+PREDECESSOR_TOOLS = WAVE_RECORD_TOOLS | {"commit_reviewed", "vcs_commit_reviewed"}
+_WAVE_RECORD_NOTE = (
+    "The wave record's own reduction of its seats, read once by the record id this attempt row holds. The attempt's "
+    "status and block_reason say what happened to the attempt (an owner process that died, for one); a verdict here "
+    "is the record's, never the attempt's, and is shown only when the record settled. Reading it grants no Continue, "
+    "collection or new review.")
+
+
+def _wave_seat_counts(rows: List[Dict[str, Any]]) -> Dict[str, int]:
+    """Each seat once, in the ledger's own words: an answer arrived; open (``seat_open``); never dispatched (a refusal or
+    an unsent wave); lost with its worker (an owner's proven death, no producer outcome kept); outcome unknown (lost
+    custody, never sent again); ended without a usable answer."""
+    from ouroboros import review_ledger as ledger
+
+    counts = dict.fromkeys(("answered", "open", "not_dispatched", "worker_lost", "outcome_unknown", "no_answer"), 0)
+    for seat in rows:
+        key = ("answered" if str(seat.get("status") or "") in ledger.ANSWERED_STATUSES
+               else "open" if ledger.seat_open(seat)
+               else "not_dispatched" if ledger.row_verdict(seat) == ledger.VERDICT_NOT_DISPATCHED
+               else "worker_lost" if seat.get("failure_code") == "process_local_review_worker_lost"
+               else "outcome_unknown" if seat.get("operation_state") == "custody_lost" or seat.get("late_result_pending")
+               else "no_answer")
+        counts[key] += 1
+    return counts
+
+
+def _wave_record(attempt: Any, ledger_root: pathlib.Path,
+                 reader_task_id: str) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """The selected change, result or skill attempt's wave record as public ``review_status`` facts: its state, its seats
+    counted apart and, once settled, its recorded aggregate; beside them the $0 read of that record its own reader
+    admits (``_wave_reader``). One bounded local read of the record the row already links
+    (``review_ledger.load_record``), under no lock: no scan, collection, send or remote read. Read for the attempt's own
+    task and for its recorded Continue chain, the readers ``review_change`` and ``skill_review`` already let read it by
+    reference (``owner_continue.recorded_continuation``, as ``review_collection.continued_review_author``); another task
+    is told only that it is not read. An unreadable record is named apart from a missing one; neither, nor an unread
+    one, offers a read. ``({}, {})`` when the selected row is no such attempt or links no record."""
+    record_id = str(getattr(attempt, "review_record_id", "") or "")
+    if attempt is None or not record_id or str(getattr(attempt, "tool_name", "") or "") not in WAVE_RECORD_TOOLS:
+        return {}, {}
+    owner = str(getattr(attempt, "task_id", "") or "")
+    try:
+        from ouroboros.owner_continue import recorded_continuation
+
+        readable = bool(owner) and (owner == reader_task_id or (
+            bool(reader_task_id) and recorded_continuation(ledger_root, owner, reader_task_id)))
+    except Exception as exc:
+        return {"record_id": record_id, "not_read": f"its Continue chain could not be read ({type(exc).__name__})"}, {}
+    if not readable:
+        return {"not_read": "another task's wave; only that task and its recorded Continue chain read its record"}, {}
+    from ouroboros import review_ledger as ledger
+
+    try:
+        record = ledger.load_record(ledger_root, record_id)
+    except (OSError, ValueError) as exc:
+        return {"record_id": record_id, "unreadable": f"{type(exc).__name__}: {exc}"}, {}
+    if record is None or str(record.get("task_id") or "") != owner:
+        return {"record_id": record_id, "missing": "no record of this task's wave is kept under this id"}, {}
+    settled = record.get("state") == ledger.STATE_SETTLED
+    return {"record_id": record_id, "state": str(record.get("state") or ""), "revision": ledger.record_revision(record),
+            "aggregate": str((record.get("verdict") or {}).get("aggregate") or "") or None if settled else None,
+            "seats": _wave_seat_counts([row for row in record.get("rows") or () if isinstance(row, dict)]),
+            "note": _WAVE_RECORD_NOTE}, _wave_reader(record)
+
+
+def _wave_reader(record: Dict[str, Any]) -> Dict[str, Any]:
+    """The read-only door of one wave record the reader may read, in the shape ``review_waiting`` redirects with: a
+    skill record whose subject keeps its skill and reviewed bytes to ``skill_review`` with its exact content hash
+    (``review_waiting.skill_review_read_args``); every other change, result or skill record (an older skill record kept
+    without its digest included) to ``review_change`` with the record's reference
+    (``review_collection.reference_for``). Both read the record at $0 for its task and its recorded Continue chain;
+    neither continues another task's seats nor starts a review."""
+    from ouroboros.review_waiting import skill_review_read_args
+    from ouroboros.tools.review_collection import reference_for
+
+    arguments = skill_review_read_args(record) if record.get("surface") == "skill" else {}
+    if arguments:
+        return {"tool": "skill_review", "arguments": arguments}
+    return {"tool": "review_change", "arguments": {"review_reference": reference_for(record), "read": True}}
+
+
 def _with_predecessor_attempts(attempts: List[Any], rows: Any, dropped_ids: Any) -> List[Any]:
-    """``attempts`` with the Continue predecessors' commit rows read from their own drives. The fork's copy of a known
-    predecessor (read, or named in the gap) is no source and is dropped; every other local row stays. The whole is in
-    the same order contract as every merged projection (``_attempt_order_key``)."""
+    """``attempts`` with the Continue predecessors' commit and wave rows read from their own drives. The fork's copy of
+    a known predecessor (read, or named in the gap) is no source and is dropped; every other local row stays. The whole
+    is in the same order contract as every merged projection (``_attempt_order_key``)."""
     from ouroboros.review_state_records import _attempt_identity_tuple, _attempt_order_key
 
     held = {_attempt_identity_tuple(row) for row in rows}
     kept = [row for row in attempts if _attempt_identity_tuple(row) not in held and not (
-        row.task_id in dropped_ids and row.tool_name in {"commit_reviewed", "vcs_commit_reviewed"})]
+        row.task_id in dropped_ids and row.tool_name in PREDECESSOR_TOOLS)]
     return sorted([*kept, *rows], key=_attempt_order_key)
 
 
 def with_canonical_change_attempts(attempts: List[Any], canonical_root: Any, drive_root: Any,
-                                   task_id: str) -> Tuple[List[Any], str]:
+                                   task_id: str, *, tools: Any = ("review_change",)) -> Tuple[List[Any], str]:
     """``attempts`` (this task's drive rows) plus the ``review_change`` rows its canonical
     root holds for it (``review_change_custody.review_state_root``), and why that root
     could not be read ("" when it was). The canonical row wins an identity both roots
     hold (a move interrupted between its two saves). Reading moves nothing; an
-    unreadable canonical state is named, never read as no rows."""
+    unreadable canonical state is named, never read as no rows. ``tools`` widens the
+    join to the other wave rows that root keeps (``review_result``, ``review_skill``);
+    only ``review_status`` passes it, so commit evidence keeps reading change rows alone."""
     if not canonical_root or not task_id or (
             pathlib.Path(canonical_root).resolve() == pathlib.Path(drive_root).resolve()):
         return attempts, ""
@@ -202,7 +293,8 @@ def with_canonical_change_attempts(attempts: List[Any], canonical_root: Any, dri
         state = _load_state_unlocked(pathlib.Path(canonical_root), strict_attempt_authority=True)
     except (OSError, TypeError, ValueError) as exc:
         return attempts, f"{pathlib.Path(canonical_root) / _STATE_RELPATH} unreadable ({type(exc).__name__}: {exc})"
-    owned = state.filter_attempts(task_id=task_id, tool_name="review_change")
+    wanted = frozenset(tools)
+    owned = [row for row in state.filter_attempts(task_id=task_id) if row.tool_name in wanted]
     held = {_attempt_identity_tuple(row) for row in owned}
     return (sorted([*(row for row in attempts if _attempt_identity_tuple(row) not in held), *owned],
                    key=_attempt_order_key) if owned else attempts), ""
@@ -284,9 +376,35 @@ def build_review_status_payload(projection: Dict[str, Any], *, next_step: str, i
         "next_step": next_step,
     }
     # A bound settled record (``selected_settled``, read by the caller) offers the same reference before a consumer
-    # repairs the row's own projection; this read-only diagnostic writes nothing.
+    # repairs the row's own projection; this read-only diagnostic writes nothing. Only a commit attempt offers the
+    # commit door; a change, result or skill attempt offers only the read of its wave record that was read here.
     settled = bool(projection.get("selected_settled"))
-    if selected_attempt is not None and not projection.get("predecessor_row_unproven") and (
+    wave_tool = selected_attempt is not None and str(selected_attempt.tool_name or "") in WAVE_RECORD_TOOLS
+    if wave_tool:
+        reader = projection.get("wave_reader") or {}
+        if reader:
+            payload["review_reference"] = dict(reader["arguments"]["review_reference"])
+            payload["wave_reader"] = reader
+            payload["next_step"] = (
+                f"Read this wave's record at $0 with {reader['tool']} and these exact arguments (wave_reader). Reading "
+                "grants no Continue of another task's seats and starts no review; independent checks still apply.")
+        else:
+            why = ("wave_record names why" if projection.get("wave_record") else
+                   "its task's Continue history is not proven here" if projection.get("predecessor_row_unproven") else
+                   "the row links no wave record")
+            payload["next_step"] = (
+                f"This {_attempt_kind(selected_attempt)}'s wave record is not read here ({why}), so this status offers "
+                "no reference or next review; read the original review's tool result if it is retained.")
+    elif selected_attempt is None and (wanted := str(projection["filters"].get("tool_name") or "")) in WAVE_RECORD_TOOLS:
+        # A lookup of one wave kind answers for that kind: no commit door and no other author's row stands in for it.
+        why = (" (predecessor_attempts_gap names what was not listed)" if projection.get("predecessor_attempts_gap")
+               else " (canonical_attempts_unreadable names what was not read)"
+               if projection.get("canonical_attempts_unreadable") else "")
+        payload["next_step"] = (
+            f"No readable {wanted} record for these filters on this request{why}, so this status offers no reference "
+            "or next review; read the original review's tool result if it is retained.")
+    elif selected_attempt is not None and not projection.get("predecessor_row_unproven") and (
+            selected_attempt.tool_name in {"commit_reviewed", "vcs_commit_reviewed"}) and (
             settled or selected_attempt.phase in {"review_only", "late_wait"}):
         from ouroboros.review_records import review_outcome_received
 
@@ -298,13 +416,16 @@ def build_review_status_payload(projection: Dict[str, Any], *, next_step: str, i
         if received:
             payload["review_reference"] = {"surface": "commit", **{key: getattr(selected_attempt, key) for key in
                 ("repo_key", "task_id", "tool_name", "attempt", "pre_review_fingerprint", "review_record_id")}}
-            payload["next_step"] = ("Read the returned findings. You may revise and request another permitted review, stop, or collect the whole outcome at $0 with "
-                "commit_reviewed, this review_reference and no author_disposition; the review_reference that call returns, with an explicit author_disposition/rationale, commits the current bytes of the paths it reviewed (or the paths you name) without a new panel. Independent checks still apply.")
+            payload["next_step"] = ("Read the returned findings. You may revise and request another permitted review, stop, or collect the whole outcome at $0 "
+                "with commit_reviewed, this review_reference and no author_disposition. Collection can also send a previously chosen continuation "
+                "that never started; that start can incur cost. The review_reference that call returns, with an "
+                "explicit author_disposition/rationale, commits the current bytes of the paths it reviewed (or the paths you name) without a new "
+                "panel. Independent checks still apply.")
     if projection.get("canonical_attempts_unreadable"):
         payload["canonical_attempts_unreadable"] = projection["canonical_attempts_unreadable"]
     if projection.get("predecessor_attempts_gap"):
         payload["predecessor_attempts_gap"] = projection["predecessor_attempts_gap"]
-    for key in ("advisory_run_archive", "obligation_archive", "code_review_allowance"):  # optional facts, when present
+    for key in ("advisory_run_archive", "obligation_archive", "code_review_allowance", "wave_record"):  # when present
         if projection.get(key):
             payload[key] = projection[key]
     payload["message"] = payload["status_summary"]
@@ -506,4 +627,6 @@ def _review_status_message(projection: Dict[str, Any]) -> str:
                    f"{projection['canonical_attempts_unreadable']}")
     if projection.get("predecessor_attempts_gap"):
         current = f"{current}  |  {projection['predecessor_attempts_gap']}"
+    if aggregate := (projection.get("wave_record") or {}).get("aggregate"):  # the record's verdict, apart from the row's
+        current = f"{current}  |  Its wave record settled {aggregate} (wave_record)."
     return current

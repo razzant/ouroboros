@@ -10,14 +10,8 @@ import pytest
 from ouroboros.model_slots import task_model_binding, task_processing_preference
 from ouroboros.subagent_runtime import SubagentSelectionError
 from ouroboros.supervisor_route import capture_cognitive_route, validate_cognitive_route
+from tests._helper_owner_words_shared import cognition_row
 from tests.test_available_subagents_runtime import _api_row, _session_row, _settings, _snapshot
-
-
-def cognition_row():
-    row = _api_row("cognition", "claudexor::codex=gpt-5.6-sol", "high")
-    row["route"]["credential_profile_id"] = "account-a"
-    row["processing_preference"] = "economy"
-    return row
 
 
 def parent(**kwargs):

@@ -203,7 +203,9 @@ def test_crash_before_first_ledger_write_rejoins_the_original_request_exhibit(tm
             review_change.run_review_change(ctx, **ask, _preflight_execution=None if legacy else original)
 
     [paid] = _paid_rows(ctx.drive_root, project)
-    assert not review_ledger.load_record(ctx.drive_root, paid.review_record_id)
+    # The reservation opened its address before any send; the crash left it untouched, never settled.
+    reserved = review_ledger.load_record(ctx.drive_root, paid.review_record_id)
+    assert (reserved["revision"], reserved["state"]) == (0, "pending")
     assert len(sends) == 3 and len(starts) == 1
     assert all(row.get("operation_id") and not row.get("prompt_ref") for row in paid.triad_raw_results)
     collector = SimpleNamespace(**vars(ctx))

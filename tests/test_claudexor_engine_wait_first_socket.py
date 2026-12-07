@@ -113,8 +113,8 @@ class _LoopbackDaemon:
                 elif self.path == "/v2/handshake":
                     self._reply(200, {"compatible": True, "protocolMajor": config.CLAUDEXOR_PROTOCOL_MAJOR,
                                       "servingMode": "normal", "engine": {"version": "9.9.9", "sha": "fixture"}})
-                elif self.path == "/v2/operations":
-                    self._reply(200, {"operations": []})
+                elif self.path == "/v2/operations":  # a catalog listing a route: an empty one is not kept
+                    self._reply(200, {"operations": [{"method": "POST", "path": "/v2/uploads", "parameters": []}]})
                 else:
                     self._reply(404, {"code": "not_found", "message": self.path})
 

@@ -299,26 +299,32 @@ def test_a_successor_start_is_sent_once_under_its_own_token(stopped_wave, monkey
     assert list(a.engine.keys).count(token) == 1 and len(a.engine.keys) == 2  # one run per token, no new generation
 
 
+def _critical_finding(a, monkeypatch):
+    a.engine.fates["run-1"] = "answer"  # Both counted seats answer; the critical finding then has a verdict.
+    chat = a.reviewer.chat
+
+    def finding(*args, **kwargs):
+        message, usage = chat(*args, **kwargs)
+        answer = json.loads(message["content"])
+        answer.update(change=[{"item": "code_quality", "verdict": "FAIL", "severity": "critical",
+                               "reason": "The reviewed fixture value is wrong."}], change_clean=False)
+        return {**message, "content": json.dumps(answer)}, usage
+    monkeypatch.setattr(a.reviewer, "chat", finding)
+
+
 @pytest.mark.parametrize("same_bytes", [True, False])
 @pytest.mark.parametrize("separate", [True, False])
 def test_author_decides_on_current_bytes(stopped_wave, monkeypatch, same_bytes, separate):  # noqa: F811
     a = stopped_wave
     if not same_bytes:
-        a.engine.fates["run-1"] = "answer"  # Both counted seats answer; the critical finding then has a verdict.
-        chat = a.reviewer.chat
-        def finding(*args, **kwargs):
-            message, usage = chat(*args, **kwargs)
-            answer = json.loads(message["content"])
-            answer.update(change=[{"item": "code_quality", "verdict": "FAIL", "severity": "critical",
-                                   "reason": "The reviewed fixture value is wrong."}], change_clean=False)
-            return {**message, "content": json.dumps(answer)}, usage
-        monkeypatch.setattr(a.reviewer, "chat", finding)
+        _critical_finding(a, monkeypatch)
     canonical, predecessor, root, first = _start(a, "child" if separate else "pooled")
     ref = first["review_reference"]
     before = load_record(canonical, ref["review_record_id"])["verdict"]
     successor_root = _successor(a, canonical, predecessor, root, separate=separate)
     if not same_bytes:
         (a.repo / "change.py").write_text("value = 3\n", encoding="utf-8")
+        _git(a.repo, "add", "change.py")  # #4987: the hand stages the bytes it decides on; the tool keeps them
     landed = _commit_call(a, review_reference=ref, author_disposition={
         "disposition": "accepted", "rationale": "I read the feedback and checked the current bytes."})
     assert _git(a.repo, "show", "HEAD:change.py") == f"value = {2 if same_bytes else 3}", landed
@@ -332,6 +338,30 @@ def test_author_decides_on_current_bytes(stopped_wave, monkeypatch, same_bytes, 
         assert before["aggregate"] == "FAIL" and record["verdict"]["critical_findings"]
     [own] = [row for row in load_state(successor_root).attempts if row.task_id == SUCCESSOR and row.status == "succeeded"]
     assert own.author_disposition["review_reference"]["task_id"] == predecessor
+    assert len(a.engine.posts) == 1
+
+
+@pytest.mark.parametrize("separate", [True, False])
+def test_a_decision_with_the_reviewed_bytes_still_staged_lands_them_not_the_later_disk_edit(
+        stopped_wave, monkeypatch, separate):  # noqa: F811
+    """#4987: the reviewed bytes the hand staged stay staged through the handback; a later unstaged edit on disk is
+    not the decision's subject. The decision lands exactly the reviewed tree, keeps the verdict, sends nothing."""
+    a = stopped_wave
+    _critical_finding(a, monkeypatch)
+    canonical, predecessor, root, first = _start(a, "child" if separate else "pooled")
+    ref = first["review_reference"]
+    before = load_record(canonical, ref["review_record_id"])["verdict"]
+    _successor(a, canonical, predecessor, root, separate=separate)
+    assert _git(a.repo, "show", ":change.py") == "value = 2", "the handback kept the hand-staged reviewed bytes"
+    (a.repo / "change.py").write_text("value = 3\n", encoding="utf-8")
+    landed = _commit_call(a, review_reference=ref, author_disposition={
+        "disposition": "accepted", "rationale": "I read the feedback and checked the current bytes."})
+    assert _git(a.repo, "show", "HEAD:change.py") == "value = 2", landed
+    assert (a.repo / "change.py").read_text(encoding="utf-8") == "value = 3\n", "the unstaged edit stays the hand's"
+    record = load_record(canonical, ref["review_record_id"])
+    delta = record["author_decision"]["subject_delta"]
+    assert delta["reviewed_tree"] == delta["staged_tree"] == record["subject"]["tree_sha"]
+    assert record["verdict"] == before and before["aggregate"] == "FAIL" and record["verdict"]["critical_findings"]
     assert len(a.engine.posts) == 1
 
 

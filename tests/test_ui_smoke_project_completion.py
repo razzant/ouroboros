@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from functools import partial
+
 import pytest
 
 from tests.test_ui_smoke_playwright import direct_server_with_data  # noqa: F401
@@ -598,6 +600,130 @@ def test_ui_no_answer_ending_keeps_codes_copy_and_project_context(
             page.keyboard.press('Enter')
             expect(page.locator('#project-panel-title')).to_have_text(meta['project_name'])
             (evidence / 'page-errors.json').write_text(json.dumps(list(errors)), encoding='utf-8')
+            assert not errors.unexpected(), errors
+        finally:
+            browser.close()
+
+
+# Seed the real publisher/receipt writers BEFORE the disposable server starts. A fixture sink
+# writes directly to that profile's dialogue store; neither a system banner nor a connector is used.
+# ``typed``: the final event keeps its attempt and origin, as the real builder makes it, so the native sender's
+# receipt proves this attempt's sending in the Project; else an older sender's event, whose receipt confirms nothing.
+# A typed revised finish runs on its own retained fork, as an ordinary Project root does: the page reads it through
+# that child-drive replica of the same attempt and bytes.
+def _finish_project_rows(root, *, typed=False):
+    from collections import deque
+    from ouroboros import dialogue_store, headless
+    from ouroboros.projects_registry import bind_task_to_project, create_project
+    from ouroboros.task_results import load_task_result, write_task_result
+    from ouroboros.terminal_projection import settle_terminal_projection
+    from supervisor import events_chat_delivery as delivery, terminal_delivery as td
+    from supervisor.event_observation import ObservedEventQueue
+    from supervisor.message_bus import log_chat
+    from tests.test_terminal_card_delivery_states import ATTEMPT, _ctx, _stored
+    from tests.test_result_review_cards_browser import _finish_axes, _axes
+
+    project = create_project(root, "finish-room", name="Finish room")
+    room = project["chat_id"]
+    host = _ctx(root, [])
+    host.EVENT_Q = ObservedEventQueue()
+
+    def local_row(chat, text, **kw):
+        row = log_chat("system" if kw["role"] == "system" else "out", chat, 1, text, drive_root=root,
+                       record_type=kw["system_type"], task_id=kw["task_id"], message_meta=kw["progress_meta"],
+                       ts=kw["ts"], require_write=True)
+        written = (row or {}).get("chat_id")  # as the native seam answers (``send_with_budget``): the room it wrote in
+        named = type(written) is int and kw.get("require_write")  # a named delivery's own write
+        return {"chat_id": chat, **({"resolved_chat_id": written} if named else {})}
+
+    host.send_with_budget = local_row
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(delivery, "_DELIVERED_MESSAGE_IDS", deque(maxlen=256))
+        for tid, axes in (("report-revised", _finish_axes("revised")), ("report-pass", _axes("clean-pass"))):
+            bind_task_to_project(root, tid, project["id"], room, origin={"absent": "system"})
+            fields = {"chat_id": room, "project_id": project["id"], "root_task_id": tid, "delegation_role": "root",
+                      "reason_code": "final_message"}
+            if typed and tid == "report-revised":
+                child = headless.prepare_task_drive(root, tid, "forked", project_id=project["id"])
+                write_task_result(child, tid, "completed", _terminal_observed=True, result=f"Answer for {tid}.",
+                                  outcome_axes=axes, terminal_origin="model_final", task_attempt=ATTEMPT, **fields)
+                fields["child_drive_root"] = str(child)
+            event = _stored(root, tid, f"Answer for {tid}.", axes, **fields)
+            if typed and tid == "report-revised":
+                # The fork's drive is taken by copy-back before any card may state a fact of it: the
+                # publication gate (``headless.terminal_task_files_ready``) asks the canonical row
+                # whether it adopted the child's result, and without that adoption the settle below
+                # defers as ``child_files`` and the canonical receipt is never written at all.
+                assert headless.copy_child_task_result(root, {"id": tid, "drive_root": str(child)}) is not None, (
+                    "the canonical row did not take the fork's result by copy-back")
+                canonical = load_task_result(root, tid)
+                assert headless.terminal_task_files_ready(root, {"id": tid, "drive_root": str(child)}, canonical), (
+                    "the canonical row must have adopted the fork's drive before a card may state its sending")
+            if not typed:
+                event.pop("task_attempt", None)
+                event.pop("terminal_origin", None)
+            dialogue_store.append(root, "progress", {"chat_id": room, "task_id": tid, "content": f"Checking {tid}",
+                                                      "ts": "2026-10-01T09:00:00Z", "narration": True})
+            assert td.register_pending_delivery(root, event)
+            assert delivery._handle_send_message(event, host)
+            (receipt,) = td.terminal_answer_receipts(root, tid)["delivered"]
+            assert (receipt["chat_id"], receipt.get("task_attempt"), receipt.get("terminal_origin")) == (
+                (room, ATTEMPT, "model_final") if typed else (room, None, None)), receipt
+            settle_terminal_projection(root, tid, event_queue=host.EVENT_Q)
+            if typed and tid == "report-revised":  # this attempt's receipt binds the sending its Project card states
+                marker = load_task_result(root, tid)["canonical_terminal_projection"]
+                assert marker["answer_sent_to"] == {"chat_id": room, "delivery_id": event["delivery_id"]}, marker
+            mirror = host.EVENT_Q.get_nowait()
+            assert (mirror["delivery_id"], mirror["chat_id"]) == (f"project-completion:{tid}", 1)
+            assert delivery._handle_send_message(mirror, host)
+
+
+@pytest.mark.ui_browser
+@pytest.mark.parametrize("direct_server_with_data, typed", [(partial(_finish_project_rows, typed=typed), typed)
+                                                            for typed in (False, True)],
+                         indirect=["direct_server_with_data"], ids=["legacy", "typed"])
+@pytest.mark.parametrize("engine", ["chromium", "webkit"])
+def test_finish_main_mirror_links_to_its_own_project_card(direct_server_with_data, tmp_path, engine,  # noqa: F811
+                                                          typed):
+    """The Main copy of a Project ending never states the Project's sending; the Project card states what its own
+    receipt proves: sent for a typed receipt of this attempt, also when the page reads the task through its retained
+    fork, and not confirmed for an older sender's untyped one."""
+    from playwright.sync_api import expect, sync_playwright
+
+    from tests._shared import producer_evidence_dir
+    from tests.ui_console_errors import PageErrors
+    from tests.test_result_review_cards_browser import REVISED, UNCONFIRMED, SENT
+
+    mode = "typed" if typed else "legacy"
+    evidence = producer_evidence_dir(tmp_path / "screenshots", "result-review-finish-delivery",
+                                     env="OUROBOROS_BROWSER_EVIDENCE_OUT")
+    evidence.mkdir(parents=True, exist_ok=True)
+    with sync_playwright() as pw:
+        browser = getattr(pw, engine).launch()
+        try:
+            page = browser.new_page(viewport={"width": 1100, "height": 750}, reduced_motion="reduce")
+            errors = PageErrors(page, engine)
+            page.goto(direct_server_with_data["url"], wait_until="domcontentloaded")
+            selector = '#chat-messages [data-system-type="project_completion_summary"].project-answer'
+            revised = page.locator(selector + '[data-task-id="report-revised"]')
+            plain = page.locator(selector + '[data-task-id="report-pass"]')
+            expect(revised.locator('.message')).to_have_text("Answer for report-revised.")
+            expect(revised.locator('.project-answer-limitation')).to_contain_text(REVISED)
+            # The copy's own delivery to Main is no sending of the answer, and the Project's is not this row's to state.
+            expect(revised).not_to_contain_text(SENT)
+            expect(plain.locator('.message')).to_have_text("Answer for report-pass.")
+            expect(plain.locator('.project-answer-limitation')).to_have_count(0)
+            revised.screenshot(path=str(evidence / f"{engine}-{mode}-main-mirror.png"))
+            revised.locator('[data-intent="open-project"]').click()
+            expect(page.locator('#project-panel-title')).to_have_text("Finish room")
+            card = page.locator('#panel-pchat-finish-room .chat-live-card[data-task-id="report-revised"]')
+            expect(card.locator('[data-live-phase]')).to_have_text("Done with warnings")
+            if card.get_attribute('data-expanded') != '1':
+                card.locator('[data-live-disclosure]').click()
+            expect(card).to_contain_text(REVISED)
+            expect(card).to_contain_text(SENT if typed else UNCONFIRMED)
+            expect(card).not_to_contain_text(UNCONFIRMED if typed else SENT)
+            card.screenshot(path=str(evidence / f"{engine}-{mode}-project-source.png"))
             assert not errors.unexpected(), errors
         finally:
             browser.close()

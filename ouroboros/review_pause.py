@@ -756,11 +756,11 @@ def _left_attempt(record: Dict[str, Any]) -> Any:
 
     surface, task_id, retry_key = str(record["surface"]), _left_task_id(record), str(record["retry_key"])
     attempt_no = int(record.get("attempt") or 0)
-    # Change attempts moved to canonical custody. Still read a pre-move legacy
-    # row if this left wave has not yet re-entered through its author's context.
+    # Change attempts moved to canonical custody; a pre-move legacy row is still read until this wave re-enters through its
+    # author's context. A row already located by its record (an attach: ``attempt_record_id``) is that row on its drive alone.
     roots = (_left_review_root(record),) if record.get("attempt_root") else dict.fromkeys((_left_review_root(record), pathlib.Path(record["drive_root"])))
     attempt = next((row for root in roots for row in reversed(load_state(root).attempts)
-                    if row.tool_name == _LEFT_TOOLS.get(surface) and row.task_id == task_id
+                    if row.tool_name == _LEFT_TOOLS.get(surface) and row.task_id == task_id and record.get("attempt_record_id") in (None, row.review_record_id)
                     and row.review_retry_key == retry_key and attempt_no in (0, int(row.attempt or 0))), None)
     if attempt is None:
         raise LookupError("its attempt row is not in the review state")
@@ -816,7 +816,7 @@ def _left_roster_settled(record: Dict[str, Any]) -> bool:
                 continue
             request, slot = recorded_review_assignment(drive, task_id=_left_task_id(record), surface=kind, row=row,
                 retry_key=retry_key, root_task_id=str(attempt.root_task_id or ""), review_contract=str(attempt.review_contract_fingerprint or ""))
-            actor = recover_review_producer(drive, request, slot, row)
+            actor = recover_review_producer(drive, request, slot, row, raise_unread=True)  # unread bytes prove nothing
             if actor is None or (actor.operation_state == "in_flight" and wave_has_live_review_operation(drive, retry_key, holders=holders, rows=rows_cache)):
                 return False
         return True
@@ -866,14 +866,21 @@ def _left_seats(record: Dict[str, Any]) -> Tuple[Any, List[Dict[str, Any]], str]
         if _compacted_roster(attempt):
             return attempt, [], "its attempt row was compacted and keeps no seat roster"
         for kind, slot_id, row in _left_rows(attempt):
-            actor = (collect_recorded_review_actor(drive, task_id=task_id, surface=kind, row=row, retry_key=retry_key,
-                root_task_id=str(attempt.root_task_id or ""), review_contract=str(attempt.review_contract_fingerprint or "")) if _row_is_pending(row) else row)
-            parts = (actor.get("outcome") or {}).get("parts") or row.get("parts") or (row.get("review_plan") or {}).get("parts") or ()
-            seats.append({"surface": kind, "slot_id": slot_id, "parts": list(parts), **{key: actor.get(key) for key in _SEAT_FACTS},
-                          "model": actor.get("model") or actor.get("model_id"), "raw_text": actor.get("raw_text") or actor.get("text") or ""})
+            seats.append(_left_seat(kind, slot_id, row, collect_recorded_review_actor(
+                drive, task_id=task_id, surface=kind, row=row, retry_key=retry_key,
+                root_task_id=str(attempt.root_task_id or ""), review_contract=str(attempt.review_contract_fingerprint or ""),
+                attempt=attempt) if _row_is_pending(row) else row))
     except Exception as exc:  # an unreadable record: every seat stays unknown, said in the mark itself
         gap = f"{type(exc).__name__}: {exc}"
     return attempt, seats, gap
+
+
+def _left_seat(kind: str, slot_id: str, row: Dict[str, Any], actor: Dict[str, Any]) -> Dict[str, Any]:
+    """One seat of a left wave as its record settles (``_settle_left_record``): ``actor``, the row's own outcome or one
+    collected for it, under the row's parts; a dead owner's close projects its rows the same way."""
+    parts = (actor.get("outcome") or {}).get("parts") or row.get("parts") or (row.get("review_plan") or {}).get("parts") or ()
+    return {"surface": kind, "slot_id": slot_id, "parts": list(parts), **{key: actor.get(key) for key in _SEAT_FACTS},
+            "model": actor.get("model") or actor.get("model_id"), "raw_text": actor.get("raw_text") or actor.get("text") or ""}
 
 
 def _seat_unknown(seat: Dict[str, Any]) -> bool:
@@ -896,8 +903,11 @@ def _left_record(record: Dict[str, Any]) -> Dict[str, Any]:
 
 def _settle_left_record(record: Dict[str, Any], seats: List[Dict[str, Any]], *, final: bool, attempt: Any = None) -> Optional[Dict[str, Any]]:
     """Settle the wave's ledger record from ``seats`` (``parse_seat_answers`` -> ``settle_from_collected``): in-flight, unsent
-    or live ``START_UNBOUND`` seats stay pending; ``final`` closes ended unsent choices, fails lost seats, and raises when it fails."""
+    or live ``START_UNBOUND`` seats stay pending, and so does a seat whose saved answer exists but did not read now
+    (``UNREAD_OUTCOME``), final or not, so its duty waits and a later pass reads it at $0; ``final`` closes ended unsent
+    choices, fails lost seats, and raises when it fails."""
     from ouroboros import review_ledger as ledger
+    from ouroboros.review_operation import UNREAD_OUTCOME
     from ouroboros.review_records import reported_review_cost
     from ouroboros.triad_review import parse_seat_answers
     record_id = str(record.get("record_id") or "")
@@ -918,8 +928,9 @@ def _settle_left_record(record: Dict[str, Any], seats: List[Dict[str, Any]], *, 
         slot, unknown = str(seat.get("slot_id") or ""), _seat_unknown(seat)
         lost = str(seat.get("operation_state") or "") == "custody_lost"
         seat_final = final and str(seat.get("operation_id") or "") not in live_ops
-        if unknown and (not lost or (not seat_final and (seat.get("usage") or {}).get("custody_state") == START_UNBOUND)):
-            continue  # its answer may still arrive, or its live author's collection may still bind its start
+        if unknown and (not lost or seat.get("failure_code") == UNREAD_OUTCOME
+                        or (not seat_final and (seat.get("usage") or {}).get("custody_state") == START_UNBOUND)):
+            continue  # its answer may still arrive, its saved bytes read on a later pass (final too), or its live author's collection binds its start
         row_parts[slot] = tuple(seat.get("parts") or ("change",))
         result = {key: seat[key] for key in _SEAT_FACTS if seat.get(key) is not None and key != "cost_usd"}
         usage = seat.get("usage") or {}

@@ -504,6 +504,7 @@ def test_a_source_whose_place_cannot_be_learned_now_stays_owed_and_is_retried(tm
     nothing, so the next retry reads it again and promotes the exact bytes once they can be located. A source truly
     missing keeps its own remembered gap (``test_unchanged_missing_inventory_waits_for_real_repair...``)."""
     from ouroboros import evidence_packs as packs
+    from tests._packed_read_probe import release_pack_readers
 
     parent, task = tmp_path / "canonical", "unknown-place"
     child = headless.prepare_task_drive(parent, task, "empty")
@@ -555,6 +556,8 @@ def test_a_source_whose_place_cannot_be_learned_now_stays_owed_and_is_retried(tm
         canonical.unlink()
     assert observability.retry_pending_child_ref_promotions(parent)["completed"] == [task]
     assert packs.blob_bytes(parent, {**payload, "path": ""}) == exact
+    # This fixture retries and settles in one process. Close its reader so Windows can move the child directory.
+    assert release_pack_readers(child) == 1
     assert task_custody.settle_child_drive(parent, task, child, live=lambda _: False)["status"] == "removed"
 
 

@@ -743,12 +743,13 @@ def _check_overlapping_review_attempt(ctx: ToolContext) -> Optional[str]:
 def _readers_frozen(ctx: ToolContext, attempts: Sequence[Any]) -> bool:
     """Every open attempt's reviewers read its round's retained isolated checkout (a wave
     whose author could leave it); a live-index reader, or an unverifiable one, keeps the
-    index as part of its wave's identity."""
-    from ouroboros.tools.review_subject import round_checkout_repo
+    index as part of its wave's identity. A preparation left unfinished there is no such
+    checkout (``round_checkout_ready``): its wave read the live index."""
+    from ouroboros.tools.review_subject import round_checkout_ready
 
     try:
-        return bool(attempts) and all(item.review_retry_key and round_checkout_repo(
-            ctx, item.review_retry_key, item.task_id).is_dir() for item in attempts)
+        return bool(attempts) and all(item.review_retry_key and round_checkout_ready(
+            ctx, item.review_retry_key, item.task_id) for item in attempts)
     except Exception:
         return False
 

@@ -412,6 +412,10 @@ def run_parallel_review(
             # ---- Phase 2: submit the prepared wave to the executor. ----
             try:
                 if not bool(getattr(ctx, "_review_reconcile_only", False)):
+                    # What the wave assigns and gives each seat, for the record its reservation opens.
+                    ctx._last_review_structured = _structured_review_result(
+                        prepared, started_ts=_started_ts, retry_key=retry_key, wave_refusal=None, exited=exited,
+                        early=early, subject=subject)
                     _reserve_parallel_review_roster(ctx, prepared)
             except Exception as e:
                 log.warning("Commit review custody reservation failed: %s", e)

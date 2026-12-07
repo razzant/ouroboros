@@ -1,0 +1,36 @@
+{
+  "_contract": "Synthetic GET /v2/harnesses/agy/models?view=accounts&includeModelFamilies=true answer, shaped by the Claudexor candidate's ControlHarnessAccountCatalog.modelFamilies (HarnessModelFamily: selector, label, effortLevels, members). Not a live read; ids are illustrative.",
+  "harnessId": "agy",
+  "partial": false,
+  "accounts": [
+    {
+      "credentialProfileId": "personal",
+      "availability": "available",
+      "problem": null,
+      "catalog": {
+        "harnessId": "agy", "credentialProfileId": "personal", "source": "api", "observedAt": "2026-12-03T12:00:00Z",
+        "provenance": "account_catalog", "verifiedAgainst": null, "sourceProgram": null,
+        "models": [
+          {"id": "gemini-4-neon-low", "label": "Gemini 4 Neon (Low)"},
+          {"id": "gemini-4-neon-high", "label": "Gemini 4 Neon (High)"},
+          {"id": "gemini-4-orchestrator", "label": "Gemini 4 Orchestrator"}
+        ],
+        "modelFamilies": [
+          {"selector": "family/gemini-4-neon", "label": "Gemini 4 Neon", "effortLevels": ["low", "high"],
+           "members": [{"effort": "low", "id": "gemini-4-neon-low"}, {"effort": "high", "id": "gemini-4-neon-high"}]}
+        ]
+      }
+    },
+    {
+      "credentialProfileId": "work",
+      "availability": "available",
+      "problem": null,
+      "catalog": {
+        "harnessId": "agy", "credentialProfileId": "work", "source": "api", "observedAt": "2026-12-03T12:00:00Z",
+        "provenance": "account_catalog", "verifiedAgainst": null, "sourceProgram": null,
+        "models": [{"id": "gemini-4-orchestrator", "label": "Gemini 4 Orchestrator"}],
+        "modelFamilies": []
+      }
+    }
+  ]
+}

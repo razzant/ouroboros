@@ -81,17 +81,20 @@ _HARDENED_DIFF_FLAGS = (
 )
 
 
-def _git_bytes(repo_dir, args: List[str]) -> Tuple[int, bytes, str]:
-    """Run git in ``repo_dir`` without GIT_DIFF_OPTS; return (rc, stdout, stderr). A work folder's Git is the work
-    domain's: a refusal or an end its container did not confirm is this call's failure."""
+def _git_run(repo_dir, args: List[str]) -> subprocess.CompletedProcess:
+    """Git in ``repo_dir`` without GIT_DIFF_OPTS, through the work domain when the folder is its; raises as it does."""
     from ouroboros import work_domain
     from ouroboros.git_observation import host_git_env
     env = host_git_env({k: v for k, v in os.environ.items() if k != "GIT_DIFF_OPTS"})
+    return work_domain.run(["git", *args], cwd=str(repo_dir),
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=300, env=env)
+
+
+def _git_bytes(repo_dir, args: List[str]) -> Tuple[int, bytes, str]:
+    """Run git in ``repo_dir`` without GIT_DIFF_OPTS; return (rc, stdout, stderr). A work folder's Git is the work
+    domain's: a refusal or an end its container did not confirm is this call's failure."""
     try:
-        result = work_domain.run(
-            ["git", *args], cwd=str(repo_dir),
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=300, env=env,
-        )
+        result = _git_run(repo_dir, args)
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         return 1, b"", repr(exc)
     return result.returncode, result.stdout or b"", (
@@ -924,6 +927,119 @@ def _frozen(ctx: Any, spec: ReviewSubjectSpec, checkout: str) -> FrozenSubject:
                          at_head=at_head)
 
 
+class CheckoutPreparationUnconfirmed(StagedDiffUnavailable):
+    """The isolated checkout was not prepared and what is at its path is kept as it is, unread: a preparation's
+    end no wave confirmed, or a checkout Git would not unregister. No reviewer reads it; the message says what
+    this process observed there."""
+
+
+def _registration(root: str, checkout: pathlib.Path) -> str:
+    """How Git in ``root`` lists ``checkout`` now (with its lock reason); ``unknown`` when the list is unreadable."""
+    rc, out, err = _git_bytes(root, ["worktree", "list", "--porcelain", "-z"])
+    if rc != 0:
+        return f"unknown (worktree list failed: {err or 'no detail'})"
+    target, found = os.path.realpath(checkout), None
+    for field in out.split(b"\0"):
+        if field.startswith(b"worktree "):
+            found = os.path.realpath(field[len(b"worktree "):].decode("utf-8", "surrogateescape")) == target
+        elif found and field.split(b" ", 1)[0] == b"locked":
+            return f"registered, locked ({field[len(b'locked '):].decode('utf-8', 'replace') or 'no reason'})"
+        elif found and not field:
+            return "registered"
+    return "registered" if found else "not listed"
+
+
+def _left_facts(root: str, checkout: pathlib.Path) -> str:
+    """What this process observed at a checkout it leaves as it is, each fact ``unknown`` when unread."""
+    def seen(path: pathlib.Path) -> str:
+        try:
+            return "present" if os.path.lexists(path) else "absent"
+        except (OSError, ValueError) as exc:
+            return f"unknown ({type(exc).__name__})"
+    git, registration = seen(checkout / ".git"), _registration(root, checkout)
+    if seen(checkout.parent) == "absent":
+        later = ("the retirement pass goes by folders and finds none here, so a registration stays until Git removes it: "
+                 "the next wave of this round asks Git to, and a locked one waits for its holder to unlock it")
+    elif git == "absent":
+        later = ("the retirement pass keeps it while it has no .git, since Git then shows nothing that could prove its "
+                 "writer ended" if _preparation_left(checkout.parent) else
+                 "with no .git the retirement pass deletes only the folder, after the task ended and is not live; a "
+                 "registration Git still lists stays")
+    elif registration.startswith("registered, locked"):
+        later = ("the retirement pass never releases a lock: after the task ended and is not live it asks Git, which "
+                 "refuses while the lock is there, so it stays until its holder unlocks it")
+    else:
+        later = "the retirement pass removes it only after the task ended and is not live, once Git unregisters it"
+    return (f"kept as it is at {checkout} (folder {seen(checkout)}, .git {git}, "
+            f"Git registration {registration}); no reviewer read it. While it is kept, this round's "
+            "subject is not reviewed from a checkout in this task (a commit gate reads the live index synchronously "
+            f"instead); {later}")
+
+
+def _never_started(exc: BaseException) -> bool:
+    """The exception itself proves no process started (``work_domain.WorkDomainRefused``). Any other, a plain
+    ``OSError`` included, leaves the command's end unknown."""
+    return getattr(exc, "process_not_started", None) is True
+
+
+def _discard_checkout(root: str, checkout_root: pathlib.Path, checkout: pathlib.Path, *, task_id: str = "") -> str:
+    """Remove this round's own copy: ``""`` once it is gone, else why it stays with its ``checkout.json``.
+
+    The folder goes only after Git's ``worktree remove`` is known to have ended and Git lists no registration; a
+    refused removal (a lock: never released here), one Git still lists or cannot list keeps everything. An end nobody
+    confirmed keeps it whatever the list says then, and ``checkout.json`` records it as unfinished, so no wave reads a
+    copy that may be half removed or starts a second removal over the first (``_preparation_left``)."""
+    import json
+
+    from ouroboros.utils import atomic_write_json, utc_now_iso
+
+    why = ""
+    try:
+        removed = _git_run(root, ["worktree", "remove", "--force", str(checkout)])
+        if removed.returncode != 0:
+            why = (removed.stderr or b"").decode("utf-8", "replace").strip() or "no detail"
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        why = repr(exc)
+        if not _never_started(exc):
+            if checkout_root.is_dir():
+                marker = {"task_id": str(task_id or ""), "created_at": utc_now_iso(), "schema_version": 1}
+                with contextlib.suppress(OSError, ValueError, TypeError):
+                    if (checkout_root / CHECKOUT_MARKER).exists():
+                        marker = dict(json.loads((checkout_root / CHECKOUT_MARKER).read_text(encoding="utf-8")))
+                    atomic_write_json(checkout_root / CHECKOUT_MARKER, {
+                        **marker, "preparing": True, "removal_unconfirmed": utc_now_iso()})
+            return f"worktree remove failed ({why}); its end is not confirmed"
+    registration = _registration(root, checkout)
+    if registration != "not listed":
+        return f"worktree remove failed ({why or f'Git still answers {registration}'})"
+    shutil.rmtree(checkout_root, ignore_errors=True)
+    return "Git unregistered it, but its folder could not be deleted" if os.path.lexists(checkout_root) else ""
+
+
+def _preparation_left(checkout_root: pathlib.Path) -> str:
+    """Why the folder at ``checkout_root`` is no checkout a recorded preparation finished, else ``""``: its
+    ``checkout.json`` still says ``preparing`` (written before ``worktree add``, cleared once the tree matched, and
+    written again by a removal whose end is not confirmed), or is there and cannot be read. A folder without one (a
+    checkout made before the marker, or a preparation stopped before writing it, which starts no Git) is judged by
+    its tree and Git's registration instead."""
+    import json
+
+    try:
+        marker = json.loads((checkout_root / CHECKOUT_MARKER).read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return ""
+    except (OSError, ValueError) as exc:
+        return f"its checkout.json is unreadable ({type(exc).__name__})"
+    if not isinstance(marker, dict):
+        return "its checkout.json is unreadable"
+    if marker.get("removal_unconfirmed"):
+        return f"its checkout.json records a removal at {marker['removal_unconfirmed']} whose end no wave confirmed"
+    if marker.get("preparing"):
+        return (f"its checkout.json records a preparation begun at {marker.get('created_at') or 'an unrecorded time'} "
+                "whose end no wave confirmed")
+    return ""
+
+
 @contextlib.contextmanager
 def isolated_checkout(ctx: Any, spec: ReviewSubjectSpec, *,
                       retain: Optional[Callable[[], Mapping[str, Any]]] = None,
@@ -940,7 +1056,7 @@ def isolated_checkout(ctx: Any, spec: ReviewSubjectSpec, *,
     open custody retained — is read as it is, never rebuilt; any other content
     there is replaced.
 
-    Removed on exit unless ``retain()`` names open custody then (a reviewer seat
+    Removed on exit (``_discard_checkout``) unless ``retain()`` names open custody then (a reviewer seat
     whose answer is still owed, an open preflight run): a checkout a paid worker
     may still read is kept for reconciliation, and the caller records the fact.
     An unreadable custody answer is disclosed as unknown and keeps the checkout, and
@@ -952,6 +1068,25 @@ def isolated_checkout(ctx: Any, spec: ReviewSubjectSpec, *,
     Reuse and retirement share no per-token lock. A rejoin beginning after the
     retirement custody check can lose a checkout it just reused; published custody
     guards and rebuilding after completed retirement do not close this race.
+
+    A preparation whose end is not confirmed may still have a Git process writing
+    there: one of its Git steps (``worktree add``, ``git apply``, ``write-tree``) timed
+    out or raised without proof that it never started, its work-domain group was not
+    confirmed ended, or the preparation was interrupted. ``checkout.json`` says ``preparing``
+    from before ``worktree add`` until the tree matched, so such a folder and its
+    registration stay as they are, and a later wave at that path (or a restore) neither
+    reads, removes nor rebuilds it while that marker, or a marker it cannot read, is
+    there; it raises ``CheckoutPreparationUnconfirmed`` with what it observed. A folder
+    without a marker is judged as a finished one: read in place at the frozen tree, else
+    replaced, and so is a registration Git keeps for a folder removed outside it. A
+    replacement Git will not unregister (a ``worktree lock``) or whose registration it
+    cannot read raises the same. A confirmed refusal (a step that returned an error or
+    provably never started, another tree) removes what it made where it is refused, a
+    restore's included, so the same call can prepare again; what Git will not unregister
+    then stays ``preparing`` with both reasons. A finished checkout whose removal on exit
+    Git refuses stays as it was, for a rerun or the retirement pass; one whose removal has
+    no confirmed end is left like an unfinished preparation. What the retirement pass does
+    with a left one is ``_left_facts``'s answer (``review_checking_prune``).
     """
     from ouroboros.tool_access_paths import canonical_data_root
 
@@ -961,25 +1096,37 @@ def isolated_checkout(ctx: Any, spec: ReviewSubjectSpec, *,
     checkout_root = canonical_data_root(ctx) / "state" / CHECKOUT_SUBDIR / name
     checkout = unindexed(checkout_root, "repo")
     frozen = dataclasses.replace(identity, checkout=str(checkout))
-    reused = failed = False
+    prepared = reused = failed = False
+    unconfirmed = ""
     try:
         reused = _retained_checkout_at(checkout, frozen.tree_sha)
         if not reused:
-            _materialize_checkout(spec.root, checkout_root, checkout, frozen,
-                                  task_id=str(getattr(ctx, "task_id", "") or ""))
+            try:
+                _materialize_checkout(spec.root, checkout_root, checkout, frozen,
+                                      task_id=str(getattr(ctx, "task_id", "") or ""))
+            except CheckoutPreparationUnconfirmed as exc:
+                unconfirmed = str(exc)
+                raise
+            except StagedDiffUnavailable:
+                raise  # a confirmed refusal, which removed what it made
+            except BaseException as exc:
+                unconfirmed = f"the preparation was interrupted ({type(exc).__name__}) before its end was confirmed"
+                raise
+        prepared = True
         yield frozen
     except BaseException:
         failed = True
         raise
     finally:
-        held = checkout_retention(retain)
+        held = ({"preparation_unconfirmed": unconfirmed} if unconfirmed
+                else checkout_retention(retain) if prepared else {})
         if not held and failed and reused:
             held = {"custody_undetermined": "the wave failed before it settled its own custody"}
         if held:
             log.warning("review checkout %s retained: custody unresolved (%s)", checkout, ", ".join(sorted(held)))
-        else:
-            _git_bytes(spec.root, ["worktree", "remove", "--force", str(checkout)])
-            shutil.rmtree(checkout_root, ignore_errors=True)
+        elif prepared and (kept := _discard_checkout(spec.root, checkout_root, checkout,
+                                                     task_id=str(getattr(ctx, "task_id", "") or ""))):
+            log.warning("review checkout %s kept with its checkout.json: %s", checkout, kept)
 
 
 def round_checkout_repo(ctx: Any, retry_key: str, task_id: str) -> pathlib.Path:
@@ -989,18 +1136,27 @@ def round_checkout_repo(ctx: Any, retry_key: str, task_id: str) -> pathlib.Path:
     return unindexed(canonical_data_root(ctx) / "state" / CHECKOUT_SUBDIR / checkout_token(retry_key, task_id=task_id), "repo")
 
 
+def round_checkout_ready(ctx: Any, retry_key: str, task_id: str) -> bool:
+    """This round's checkout is there and no preparation was left unfinished at it (``_preparation_left``): a
+    finished one, or one made before ``checkout.json``. A left preparation was never a reviewer's source (its wave
+    read the live index), and a marker that cannot be read leaves that unknown, so neither isolates the round."""
+    checkout = round_checkout_repo(ctx, retry_key, task_id)
+    return checkout.is_dir() and not _preparation_left(checkout.parent)
+
+
 @contextlib.contextmanager
 def gate_reading_checkout(ctx: Any, *, retry_key: str, receptive: bool,
                           retain: Callable[[], Mapping[str, Any]]) -> Iterator[Optional[FrozenSubject]]:
     """The commit gate's subject frozen in this round's isolated checkout when its author
     may leave the wave (``review_pause.receptive_author``): every retrieving seat, native
     and read-only included, then reads immutable bytes through the gate's own capture.
-    A rejoin reads the checkout its wave retained, receptive or not, so the attempt keys
-    stay exact; otherwise ``None`` keeps the live gate read of a synchronous author.
+    A rejoin reads the checkout its wave retained (``round_checkout_ready``), receptive or
+    not, so the attempt keys stay exact; otherwise ``None`` keeps the live gate read of a
+    synchronous author, beside a left preparation too, which stays as it is.
     A setup failure raises before any seat reads; the caller discloses it."""
     task_id = str(getattr(ctx, "task_id", "") or "")
     token = checkout_token(retry_key, task_id=task_id)
-    if not receptive and not round_checkout_repo(ctx, retry_key, task_id).is_dir():
+    if not receptive and not round_checkout_ready(ctx, retry_key, task_id):
         yield None
         return
     spec = ReviewSubjectSpec(root_kind=ROOT_KIND_SYSTEM, root=str(ctx.repo_dir), kind=SUBJECT_KIND_INDEX, layer="body")
@@ -1010,8 +1166,9 @@ def gate_reading_checkout(ctx: Any, *, retry_key: str, receptive: bool,
 
 def _retained_checkout_at(checkout: pathlib.Path, tree_sha: str) -> bool:
     """A checkout at this path whose index IS the frozen tree: what an earlier wave
-    of the same round left for its open custody, and what its rerun reads."""
-    if not checkout.is_dir():
+    of the same round left for its open custody, and what its rerun reads. A preparation
+    whose end no wave confirmed is never one, whatever its index says now."""
+    if not checkout.is_dir() or _preparation_left(checkout.parent):
         return False
     try:
         return _real_index_tree(checkout) == tree_sha
@@ -1021,36 +1178,79 @@ def _retained_checkout_at(checkout: pathlib.Path, tree_sha: str) -> bool:
 
 def _materialize_checkout(root: str, checkout_root: pathlib.Path, checkout: pathlib.Path,
                           frozen: FrozenSubject, *, task_id: str = "") -> None:
+    """Make the frozen subject's checkout at its path; the shared body of ``isolated_checkout`` and a restore, whose
+    docstring says what each refusal leaves."""
     from ouroboros.utils import atomic_write_json, utc_now_iso
 
-    if checkout_root.exists():  # stale content under the round's name: replaced, never read
-        _git_bytes(root, ["worktree", "remove", "--force", str(checkout)])
-        shutil.rmtree(checkout_root, ignore_errors=True)
-    checkout_root.mkdir(parents=True, exist_ok=True)
-    try:  # first, so a crash below still leaves the owner a later retirement needs; never the review's failure
-        atomic_write_json(checkout_root / CHECKOUT_MARKER,
-                          {"task_id": str(task_id or ""), "created_at": utc_now_iso(), "schema_version": 1})
-    except OSError:
-        log.warning("review checkout marker not written in %s", checkout_root, exc_info=True)
-    rc, _raw, err = _git_bytes(root, ["worktree", "add", "--detach", str(checkout), frozen.parent_sha])
-    if rc != 0:
-        raise StagedDiffUnavailable(f"isolated checkout could not be created: {err or 'no detail'}")
+    def refused(reason: str, *, made: bool = True) -> StagedDiffUnavailable:
+        """The answer to a known end: this preparation's own folder is removed, or kept with why it could not be.
+        ``made=False``: no Git started, so the marker and the empty folder just made go, but only while no worktree
+        folder is there and Git lists no registration; otherwise both stay, still ``preparing``, with why."""
+        if not made:
+            try:
+                os.lstat(checkout)
+                folder = "present"
+            except FileNotFoundError:
+                folder = "absent"
+            except OSError as exc:
+                folder = f"unknown ({type(exc).__name__})"
+            if folder == "absent" and (registration := _registration(root, checkout)) == "not listed":
+                with contextlib.suppress(OSError):
+                    (checkout_root / CHECKOUT_MARKER).unlink(missing_ok=True)
+                    checkout_root.rmdir()
+                return StagedDiffUnavailable(reason)
+            seen = f"Git answers {registration}" if folder == "absent" else f"the worktree folder is {folder}"
+            return CheckoutPreparationUnconfirmed(
+                f"{reason}; its preparation is kept because {seen}; " + _left_facts(root, checkout))
+        if kept := _discard_checkout(root, checkout_root, checkout, task_id=task_id):
+            return CheckoutPreparationUnconfirmed(f"{reason}; {kept}; " + _left_facts(root, checkout))
+        return StagedDiffUnavailable(reason)
+
+    def step(failure: str, run: Callable[[], subprocess.CompletedProcess], *, first: bool = False) -> bytes:
+        try:
+            ended = run()
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            if _never_started(exc):
+                raise refused(f"{failure}: {exc!r}", made=not first) from exc
+            raise CheckoutPreparationUnconfirmed(  # a Git child may still write there
+                f"{failure}: {exc!r}; its end is not confirmed, so it is " + _left_facts(root, checkout)) from exc
+        if ended.returncode != 0:
+            raise refused(f"{failure}: " + ((ended.stderr or b"").decode("utf-8", "replace").strip() or "no detail"))
+        return ended.stdout or b""
+
+    present = checkout_root.exists()
+    if present and (left := _preparation_left(checkout_root)):  # its writer may still run: nothing is removed or read
+        raise CheckoutPreparationUnconfirmed(
+            f"isolated checkout was not prepared: an earlier preparation at this path is left because {left}; "
+            + _left_facts(root, checkout))
+    # Stale content under the round's name, or a registration Git keeps for a folder removed outside it (which
+    # ``worktree add`` refuses): replaced, never read, once Git confirms the registration gone.
+    if (present or _registration(root, checkout).startswith("registered")) and (
+            kept := _discard_checkout(root, checkout_root, checkout, task_id=task_id)):
+        raise CheckoutPreparationUnconfirmed(
+            f"isolated checkout could not be replaced: {kept}; " + _left_facts(root, checkout))
+    marker = {"task_id": str(task_id or ""), "created_at": utc_now_iso(), "schema_version": 1}
+    try:  # first, so a crash below leaves the owner and the unfinished preparation a later wave and retirement read
+        checkout_root.mkdir(parents=True, exist_ok=True)
+        atomic_write_json(checkout_root / CHECKOUT_MARKER, {**marker, "preparing": True})
+    except OSError as exc:
+        raise refused(f"isolated checkout could not be created: checkout.json not written ({exc!r})", made=False) from exc
+    step("isolated checkout could not be created",
+         lambda: _git_run(root, ["worktree", "add", "--detach", str(checkout), frozen.parent_sha]), first=True)
     if frozen.patch.strip():
         # Capture and apply stay byte-paired (bytes in, bytes out): a text
         # round trip could normalize line endings the patch describes.
-        try:
-            applied = subprocess.run(
-                ["git", "apply", "--index", "--whitespace=nowarn", "--binary"], cwd=str(checkout),
-                input=frozen.patch, capture_output=True, timeout=300)
-        except (OSError, subprocess.SubprocessError) as exc:
-            raise StagedDiffUnavailable(f"patch did not apply to the isolated checkout: {exc!r}") from exc
-        if applied.returncode != 0:
-            raise StagedDiffUnavailable("patch did not apply to the isolated checkout: "
-                                        + (applied.stderr or b"").decode("utf-8", "replace").strip())
-    applied_tree = _real_index_tree(checkout)
+        step("patch did not apply to the isolated checkout", lambda: subprocess.run(
+            ["git", "apply", "--index", "--whitespace=nowarn", "--binary"], cwd=str(checkout),
+            input=frozen.patch, capture_output=True, timeout=300))
+    applied_tree = step("isolated checkout tree could not be written",
+                        lambda: _git_run(checkout, ["write-tree"])).decode("ascii", "replace").strip()
     if applied_tree != frozen.tree_sha:
-        raise StagedDiffUnavailable(f"isolated checkout tree {applied_tree[:12]} is not the frozen "
-                                    f"subject tree {frozen.tree_sha[:12]}")
+        raise refused(f"isolated checkout tree {applied_tree[:12]} is not the frozen subject tree {frozen.tree_sha[:12]}")
+    try:  # the preparation ended with the frozen tree: from here a rerun may read or replace it
+        atomic_write_json(checkout_root / CHECKOUT_MARKER, marker)
+    except OSError as exc:
+        raise refused(f"isolated checkout could not be marked prepared ({exc!r})") from exc
 
 
 _DRIVE_POINTER = r"\.review-drive/([A-Za-z0-9_.-]+)/([0-9a-f]{64})\.txt"

@@ -467,6 +467,7 @@ class Work(WorkLeadFields):
     gaps: NotRequired[List[Dict[str, Any]]]
     client_message_id: NotRequired[str]
     place_turn: NotRequired[bool]  # a correspondent's Presence turn: Telegram's owner list leaves it out
+    convertible_to_project: NotRequired[bool]  # server truth for Main's 1-click Turn into project & row menu
     unbound_start: NotRequired[bool]  # an accepted delegate start no engine run answers yet: its Stop is a request
     # taken against the recorded request and the tree, never against a remote run handle; the remote start's true
     # fate stays unknown until a stop is confirmed (#3428; ``task_control_menu.js``). Said only when true.
@@ -516,3 +517,8 @@ class WorkStateFields(TypedDict):
     works_gaps: List[Dict[str, Any]]  # typed gaps of the work projection.
     panic_recovery: NotRequired[List[PanicRecoveryMember]]  # global pending members, not Main's attention filter
     panic_recovery_complete: NotRequired[bool]  # complete post-readiness census with custody of the saved queue; false or absent: do not offer to return all work
+    # Why the census is not complete, null when it is: "not_ready" (tasks starting), "read_failed" (a census sub-read,
+    # a hold without a durable identity, or the saved queue could not be read or restored) before "queue_unowned" (the
+    # saved queue is not in this process's custody: nothing is known about it). Absent (an older host) or unknown: the
+    # flag alone decides.
+    panic_recovery_reason: NotRequired[Optional[Literal["not_ready", "read_failed", "queue_unowned"]]]

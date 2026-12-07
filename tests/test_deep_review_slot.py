@@ -1001,3 +1001,29 @@ def test_the_retrieving_task_inlines_the_bodys_dated_facts(review_repo, tmp_path
     line = next(l for l in task.splitlines() if l.startswith("Body (the Runtime section's vitals"))
     assert "body as of " in line and "boot 10-25 18:00 ouroboros@abcdef123456" in line  # another day: the day is shown
     assert "runtime python " in line and ", sqlite " in line
+
+
+@pytest.mark.parametrize("reported,shown", [("", "unreported"), ("gemini-4-neon-high", "gemini-4-neon-high")])
+def test_a_family_session_row_never_reports_its_selector_as_the_model_that_ran(review_repo, review_drive, monkeypatch,
+                                                                                 reported, shown):
+    """``family/<key>`` names no model that ran: with no observation the provenance says unreported; a native row
+    still falls back to its own target (``test_session_row_runs_through_the_session_executor_...``)."""
+    import ouroboros.review_execution as review_execution
+
+    class _Family(_FakeSessionExecutor):
+        def execute(self):
+            return ReviewAttemptResult(
+                message={"content": _REPORT, "session_transcript": _REPORT, "delegated_run_id": "run-1",
+                         "verdict_method": "report"},
+                usage={"provider": "claudexor", "delegated_route": "agy", "delegated_run_id": "run-1",
+                       "verdict_method": "report", **({"resolved_model": reported} if reported else {})},
+                raw_text=_REPORT)
+
+    monkeypatch.setattr(review_execution, "_review_route_executor", _Family)
+    monkeypatch.setattr(deep_self_review, "_session_route_reason", lambda row: "")
+    target = "agy=family/gemini-4-neon"
+    text, usage = run_deep_self_review(review_repo, review_drive, object(), lambda _m: None, task_id="dsr-family",
+                                       slot=_row("agent_session", target, session_target=target, profile_id="lagoon"))
+    assert usage.get("resolved_model", "") == reported
+    assert f"model={shown}," in text and f"(model {shown})" in text
+    assert "model=family/" not in text and "model=agy=family/" not in text

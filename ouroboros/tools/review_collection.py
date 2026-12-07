@@ -21,43 +21,94 @@ def reference_for(record, attempt=None):
 
 
 def resolve_reference(ctx, reference, *, commit=False):
-    """Identity lookup only. It grants neither a new dispatch nor a landing."""
+    """Identity lookup only: no dispatch or landing. A change, result or skill record whose row is gone resolves with none."""
     from ouroboros.review_ledger import ledger_root, load_record
-    from ouroboros.review_state import _attempt_review_roster_rows, load_state, make_repo_key
-    from ouroboros.tools.review_change_custody import review_state_root
+    from ouroboros.review_state import _attempt_review_roster_rows, make_repo_key
 
     if not isinstance(reference, dict):
         raise ValueError("review_reference must be the object returned by the original review")
     record_id = str(reference.get("record_id") or reference.get("review_record_id") or "")
     record = load_record(ledger_root(ctx), record_id) if record_id else None
-    if not record or not (record.get("task_id") == str(ctx.task_id) or (commit and continued_review_author(ctx, record.get("task_id")))):
+    if not record or not continued_review_author(ctx, record.get("task_id")):
         raise ValueError("review_reference does not name this author's review record")
     if commit and reference.get("repo_key", make_repo_key(pathlib.Path(ctx.repo_dir))) != make_repo_key(pathlib.Path(ctx.repo_dir)):
         raise ValueError("the reference belongs to another repository")
-    root, attempt = locate_commit_source(ctx, {**reference, "task_id": record["task_id"]}, record_id=record_id) if commit else (review_state_root(ctx), None)
-    if not commit:
-        attempt = next((row for row in reversed(load_state(root).attempts) if row.review_record_id == record_id
-                        and row.task_id == record["task_id"]), None)
+    root, attempt = (locate_commit_source(ctx, {**reference, "task_id": record["task_id"]}, record_id=record_id) if commit
+                     else record_attempt(ctx, record))
     # A wave reserves its roster before any seat sends and is paid only at its first send (#2410): the
     # reserved operations are the custody this reference collects, whether or not one was sent yet.
     reserved = attempt is not None and any(row.get("operation_id") for row in _attempt_review_roster_rows(attempt))
     if not (attempt is not None and (attempt.paid or reserved)) or (
             not commit and attempt.raw_stripped and record.get("state") != "settled"):
-        if record.get("state") == "settled" and (record.get("verdict") or {}).get("aggregate") == "NOT_DISPATCHED":
-            refusal = record.get("dispatch_refusal") if isinstance(record.get("dispatch_refusal"), dict) else {}
-            raise ValueError("this review was never dispatched (NOT_DISPATCHED"
-                             + (f", {refusal['kind']}" if refusal.get("kind") else "")
-                             + "): no reviewer was sent or paid, so there is no answer to collect")
-        raise ValueError(commit_source_missing(ctx, record["task_id"]) if commit else
-                         "the original paid attempt or its recorded roster is unavailable")
-    if (attempt.tool_name == "commit_reviewed") != commit:
+        if commit or record.get("surface") == "commit_gate":
+            if record.get("state") == "settled" and (record.get("verdict") or {}).get("aggregate") == "NOT_DISPATCHED":
+                refusal = record.get("dispatch_refusal") if isinstance(record.get("dispatch_refusal"), dict) else {}
+                raise ValueError("this review was never dispatched (NOT_DISPATCHED"
+                                 + (f", {refusal['kind']}" if refusal.get("kind") else "")
+                                 + "): no reviewer was sent or paid, so there is no answer to collect")
+            raise ValueError(commit_source_missing(ctx, record["task_id"]) if commit else
+                             "the original paid attempt or its recorded roster is unavailable")
+        attempt = None  # a reservation is no send: the record alone answers (``record_read``)
+    if (attempt.tool_name == "commit_reviewed" if attempt is not None else record.get("surface") == "commit_gate") != commit:
         raise ValueError("collect this reference with its original review tool")
     if commit and attempt.repo_key != make_repo_key(pathlib.Path(ctx.repo_dir)):
         raise ValueError("the reference belongs to another repository")
     expected = reference_for(record, attempt)
-    if any(key not in expected or expected[key] != value for key, value in reference.items() if key != SHOWN_OUTCOMES):
+    if attempt is None:  # a key its record contradicts is refused; one no saved fact proves is named by ``record_read``
+        unproven_keys(record, reference)
+    elif any(key not in expected or expected[key] != value for key, value in reference.items() if key != SHOWN_OUTCOMES):
         raise ValueError("review_reference identity differs from the recorded paid attempt")
     return root, attempt, record
+
+
+def record_attempt(ctx, record):
+    """``(root, row)``: the attempt row a change, result or skill ``record`` names, from canonical custody, read first,
+    else a recorded Continue predecessor's own retained drive (a row written there before custody moved), listed only
+    then: a busy retained drive never hides the canonical row (#3418). Read strictly: an unreadable state is
+    refused by name, never read as a row that is gone; a commit's retained-first order is ``locate_commit_source``'s."""
+    from ouroboros.review_ledger import ledger_root
+    from ouroboros.review_state import _load_state_unlocked
+    from ouroboros.store import StoreError
+    from ouroboros.tools.review_change_custody import review_state_root
+
+    task, own = record["task_id"], record["task_id"] == str(ctx.task_id)
+    canonical, where = (review_state_root(ctx) if own else ledger_root(ctx)), "its canonical custody"
+
+    def held(root):
+        return next((row for row in reversed(_load_state_unlocked(pathlib.Path(root), strict_attempt_authority=True).attempts)
+                     if row.review_record_id == record["record_id"] and row.task_id == task), None)
+    try:  # an own task's busy lock stays its own refusal
+        if (row := held(canonical)) is not None or own:
+            return canonical, row
+        where = f"a retained drive of {task}"
+        kept = str(pathlib.Path(canonical).resolve(strict=False))
+        return next(((root, row) for root in commit_attempt_roots(ctx, task)
+                     if str(pathlib.Path(root).resolve(strict=False)) != kept and (row := held(root)) is not None),
+                    (canonical, None))
+    except (OSError, ValueError, StoreError) as exc:  # a busy retained drive's listing too (``StoreBusy``)
+        raise ValueError(f"this review's attempt state is unreadable on {where} ({exc}); this call read and sent "
+                         "nothing; the same reference reads it again at $0") from exc
+
+
+def unproven_keys(record, reference):
+    """The keys of ``reference`` its record cannot prove once the attempt row is gone: its attempt number, and a repository
+    key or fingerprint an older record keeps no fact for. The record's binding proves the reviewed material and its retry
+    key the repository key; a key the record contradicts is refused."""
+    prints, subject = record.get("fingerprints") or {}, record.get("subject") or {}
+    retry, unproven = str(prints.get("retry_key") or ""), []
+    held = {**reference_for(record), "review_record_id": record["record_id"], "pre_review_fingerprint": prints.get("binding"),
+            "tool_name": {"result": "review_result", "skill": "review_skill"}.get(record.get("surface"), "review_change")}
+    for key, value in reference.items():
+        if key == "repo_key" and retry:  # the round's retry key names the reviewed root's repository key
+            known = retry.startswith(f"review:{value}:{subject.get('kind')}:{subject.get('diff_sha')}:")
+        elif held.get(key) or key not in ("attempt", "repo_key", "pre_review_fingerprint"):
+            known = key == SHOWN_OUTCOMES or (key in held and held[key] == value)
+        else:
+            unproven.append(key)
+            continue
+        if not known:
+            raise ValueError(f"review_reference {key} differs from what its review record holds")
+    return unproven
 
 
 def commit_source_missing(ctx, task_id):
@@ -123,16 +174,24 @@ def continued_review_author(ctx, task_id):
     return recorded_continuation(ledger_root(ctx), task_id, own)
 
 
+def reference_lineage(ctx, record):
+    """Beside a reused result: whether its ``review_reference`` is readable here. Another task's wave is read and collected
+    by reference only by that task and its recorded Continue chain (``continued_review_author``); no grant is added."""
+    owner = str(record.get("task_id") or "")
+    if not owner or continued_review_author(ctx, owner):
+        return {}
+    return {"reference_scope": {"readable_by": "original_lineage_only", "task_id": owner, "detail": (
+        "This reused review is returned in full here. Its review_reference names the original wave's task, so only "
+        "that task and its recorded Continue chain can read or collect it by reference; nothing was bought or sent.")}}
+
+
 def attempt_roster(root, attempt):
     """The paid attempt's recorded seats, and each seat's compare-and-swap (``Roster.transition``) under its state lock."""
-    from types import SimpleNamespace
     from ouroboros.review_continuation import ContinuationRefused, Roster
-    from ouroboros.review_custody import prepare_frozen_review_reconciliation
+    from ouroboros.review_pause import _left_rows
     from ouroboros.review_state import ReviewStateMutation, _utc_now, load_state, update_state
 
-    holder = SimpleNamespace()
-    prepare_frozen_review_reconciliation(holder, attempt)
-    rows = {slot: (surface, row) for surface, seats in holder._review_frozen_rows.items() for slot, row in seats.items()}
+    rows = {slot: (surface, row) for surface, slot, row in _left_rows(attempt)}
 
     def seat_of(state, seat_id):
         current = state.latest_attempt_for(repo_key=attempt.repo_key, tool_name=attempt.tool_name,
@@ -220,21 +279,58 @@ def repair_round(ctx, root, *, repo_key, tool_name, retry_key):
     return continue_or_repair(ctx, root, attempt, record, None)
 
 
-def collect_change(ctx, reference, continue_seats=None, *, skill_lifecycle=False):
-    """Join original operations at $0; never freeze, test, apply or consume a cycle. ``continue_seats`` (or a
-    recorded continuation this collection finds unsent) sends the chosen successors first, in the same wave. A code
-    result carries the work's allowance as a new wave's answer does (read free, for the wave's own checkout)."""
+def collect_change(ctx, reference, continue_seats=None, *, read=False, skill_lifecycle=False):
+    """Join original operations at $0; never freeze, test, apply or consume a cycle. ``continue_seats`` (or a recorded
+    continuation this collection finds unsent) sends chosen successors first, in this task's own wave (a skill
+    lifecycle job keeps its settlement, ``skill_lifecycle``); ``read`` and a predecessor's record send nothing
+    (``attached_collection``, ``record_read``); a code result carries its allowance. A left skill wave's notice names
+    its own reader from the record (``review_pause._skill_read_instruction``); every other wave's, the shared one."""
     from ouroboros.review_cycles import allowance_field
     from ouroboros.review_ledger import ledger_root
     from ouroboros.review_state import replay_look_head
     from ouroboros.tools.commit_gate import resolve_root_task_id
 
     root, attempt, record = resolve_reference(ctx, reference)
-    result = collect_wave(ctx, root, attempt, record, continue_seats, skill_lifecycle=skill_lifecycle,
-                          reissue="review_change(review_reference=the original reference)")
+    own = record["task_id"] == str(ctx.task_id)
+    if continue_seats is not None and (read or not own or attempt is None):
+        raise ValueError("continue_seats continues this task's own review over its kept attempt row only; nothing was decided or sent")
+    if attempt is None:  # a record-only read heads its checkout and states a code wave's allowance as a collection does
+        replay_look_head(ledger_root(ctx), record)
+        checkout = str((record.get("subject") or {}).get("root") or "")  # the wave's saved root; unproven is unknown
+        return {**record_read(ctx, record, reference), **(allowance_field(
+            ctx, resolve_root_task_id(ctx), "review_change", checkout=checkout if pathlib.Path(checkout).is_absolute() else "")
+            if record.get("surface") in ("change", "preflight") else {})}
+    result = (collect_wave(ctx, root, attempt, record, continue_seats, read_only=read, skill_lifecycle=skill_lifecycle,
+                           reissue="review_change(review_reference=the original reference)") if own
+              else attached_collection(ctx, root, attempt, record))
     replay_look_head(ledger_root(ctx), record)  # a settled replay writes no record that would place its head
     return {**_with_run_answers(ctx, attempt, record, result)[1],
             **allowance_field(ctx, resolve_root_task_id(ctx), attempt.tool_name, checkout=attempt.repo_key)}
+
+
+def record_read(ctx, record, reference):
+    """A named wave read without its attempt row (after eviction/compaction, or by the holder of an issued skill reuse
+    receipt for another task's wave): its verified saved producer receipts are collected under the original assignment,
+    for the original author as for anyone else. No attempt is restored and no seat can be continued or queried; gaps
+    and unproven reference keys stay visible."""
+    from ouroboros.review_history import read_original_run_answers
+    from ouroboros.review_ledger import ledger_root, seat_open
+    from ouroboros.tools.review_change import review_result
+
+    unproven = unproven_keys(record, reference)
+    held = record.get("state") != "settled" or any(seat_open(row) for row in record["rows"])
+    gap = ""
+    if held:
+        record, gap = _recorded_producers(ledger_root(ctx), record)
+    result = review_result(record, reused=True)
+    read_original_run_answers(ctx, record["task_id"], result["rows"])
+    held = record.get("state") != "settled" or any(seat_open(row) for row in result["rows"])
+    return {**result, "continuable_seats": [],
+            **({"collection_gap": "Some seats are still open; this read holds no attempt row of the wave. "
+                                  + (gap + "; " if gap else "") + "this read sent nothing; whether the wave itself "
+                                  "was sent is the record's to say."} if held else {}),
+            **({"reference_gap": f"The record alone does not prove this reference's {', '.join(unproven)}: its attempt row "
+                                 "is gone, so it is read under its own id only."} if unproven else {})}
 
 
 def _with_run_answers(ctx, attempt, record, result):
@@ -292,9 +388,16 @@ def collect_wave(ctx, root, attempt, record, continue_seats=None, *, reissue, re
     ctx._left_review_wait = copy.deepcopy(record.get("waiting") or {})
     from ouroboros.review_waiting import select_helpers
     select_helpers(ctx)  # Synchronous collectors also restore the saved selection.
-    if record.get("state") == "settled" and not (read_only and open_additional_seats(record)):
+    # An explicit read of a settled wave joins an open adviser's live seat only while its roster is intact; a compacted
+    # row keeps no roster to join, so its read closes from the record's own addresses like a bare reference.
+    if record.get("state") == "settled" and not (read_only and open_additional_seats(record) and not attempt.raw_stripped):
         ctx._left_review_wait = None
+        gap = ""
+        if open_additional_seats(record):  # an open adviser's saved answer closes from the record's own addresses
+            record, gap = _recorded_producers(ledger_root(ctx), record)  # (compacted roster too); starts nothing
         result = {**review_result(record, reused=True), **({"continuation": continuation} if continuation else {})}
+        if gap and open_additional_seats(record):
+            result["collection_gap"] = gap + "; a later read of the same reference retries at $0"
         result.update(offered_now(ctx, root, attempt, record) if result["continuable_seats"] else {})
         try:
             reconcile_collected_attempt(root, ledger_root(ctx), attempt, record)
@@ -507,31 +610,98 @@ def read_only_collection(ctx, root, attempt, record, staged, continue_seats=None
 
 
 def attached_collection(ctx, root, attempt, record):
-    """A verified successor collects the predecessor's wave attach-only, never sending or rejoining its workers.
-    The ledger settles first; a busy predecessor attempt row defers only its closed-seat projection."""
+    """A verified successor collects the predecessor's wave of any surface attach-only, never sending or rejoining
+    its workers; only a commit wave offers its stopped seats (a change, result or skill wave is read, #2901). The
+    ledger settles first; a busy predecessor attempt row defers only its closed-seat projection; a compacted row:
+    ``left_record``."""
     from ouroboros import review_pause
-    from ouroboros.review_custody import _row_is_pending
     from ouroboros.review_ledger import ledger_root
     from ouroboros.review_state_records import ReviewStateLockError
     from ouroboros.store import StoreError
     from ouroboros.tools.review_change import review_result
-    from ouroboros.tools.review_change_custody import settle_collected_attempt
 
-    left = {"surface": "commit", "task_id": str(attempt.task_id), "record_id": str(record["record_id"]),
+    commit = record.get("surface") == "commit_gate"
+    left = {"surface": reference_for(record, attempt)["surface"], "task_id": str(attempt.task_id),
+            "record_id": str(record["record_id"]), "attempt_record_id": str(attempt.review_record_id or ""),
             "retry_key": str(attempt.review_retry_key or ""), "attempt": int(attempt.attempt or 0),
-            "drive_root": str(root), "canonical_root": str(ledger_root(ctx))}
+            "drive_root": str(root), "attempt_root": str(root), "canonical_root": str(ledger_root(ctx))}
     wave, seats, gap = review_pause._left_seats(left)
-    settled = None if gap else review_pause._settle_left_record(left, seats, final=False)
+    settled, gap = left_record(ctx, attempt, record, left, seats, gap)
     result = review_result(settled or record, reused=True)
-    result.update(offered_now(ctx, root, wave or attempt, settled or record) if result["continuable_seats"] else {})
+    if not commit:
+        result["continuable_seats"] = []
+        if gap:  # a commit's readback is the gate's own
+            result["collection_gap"] = f"its seats were not collected here ({gap}); this read sent nothing"
+    elif result["continuable_seats"]:
+        result.update(offered_now(ctx, root, wave or attempt, settled or record))
     try:
-        if settled is not None and wave is not None and (closed := [seat for seat in seats if not _row_is_pending(seat)]):
-            settle_collected_attempt(root, wave, closed, settled, ledger=ledger_root(ctx))
+        review_pause._settle_left_attempt(left, wave, seats, settled)
     except ReviewStateLockError as exc:
         result["attempt_row"] = _row_deferred(exc)
     except (OSError, StoreError, LookupError, ValueError) as exc:
         result["attempt_row"] = _row_deferred(exc, "source_attempt_unavailable")
     return result
+
+
+def _recorded_producers(root, record):
+    """Read only the producer CAS of the operations this record explicitly reserved, never the engine or an intent."""
+    from dataclasses import asdict
+
+    from ouroboros.review_ledger import seat_open, settle_from_collected
+    from ouroboros.review_operation import recorded_review_assignment, recover_review_producer
+    from ouroboros.review_records import reported_review_cost
+
+    fingerprints = record.get("fingerprints") or {}
+    owner = record.get("root_task_id") or (record["task_id"] if record["surface"] == "skill" else "")
+    retry, contract = fingerprints.get("retry_key"), fingerprints.get("review_contract")
+    if not (owner and retry and contract):
+        return record, "the record lacks its original root, retry key or review contract"
+    actors, gaps = [], []
+    for seat in filter(seat_open, record["rows"]):
+        slot_id, operation = seat.get("seat_id"), seat.get("operation_id")
+        if not slot_id or not operation:
+            gaps.append("a reserved seat has no operation address")
+            continue
+        row = {"slot_id": slot_id, "operation_id": operation}
+        try:
+            # These ledger surfaces dispatch all their parts under the panel's physical lane.
+            request, slot = recorded_review_assignment(root, task_id=record["task_id"], surface="multi_model_review",
+                row=row, retry_key=retry, root_task_id=owner, review_contract=contract)
+            actor = recover_review_producer(root, request, slot, row, raise_unread=True)
+        except FileNotFoundError:
+            gaps.append(f"{slot_id}: original assignment missing")
+            continue
+        except OSError as exc:  # saved bytes that exist but did not read now: the seat stays open, a later read is $0
+            gaps.append(f"{slot_id}: its saved assignment or outcome did not read now ({type(exc).__name__}: {exc}); a later read retries at $0")
+            continue
+        except (ValueError, KeyError, TypeError) as exc:
+            gaps.append(f"{slot_id}: original assignment mismatched ({type(exc).__name__}: {exc})")
+            continue
+        if actor is None or actor.operation_state in {"pending_dispatch", "in_flight", "custody_lost"}:
+            why = (actor.error or actor.reported_cause) if actor is not None and actor.operation_state == "custody_lost" else ""
+            gaps.append(f"{slot_id}: no verified complete producer outcome" + (f" ({why})" if why else ""))
+            continue
+        actors.append({**asdict(actor), "model_id": actor.model, "cost_usd": reported_review_cost(actor.usage)})
+    if actors:
+        record = settle_from_collected(root, record["record_id"], actors) or record
+    return record, "; ".join(gaps)
+
+
+def left_record(ctx, attempt, record, left, seats, gap):
+    """``(record, gap)`` an attached collection leaves: ``seats`` settled onto it, else ``None`` beside its ``gap``. A
+    settled wave's compacted row, whose exact reference the collection already proved, keeps no roster: an open
+    additional adviser's saved producer outcome closes onto the record (``settle_from_collected`` keeps the counted
+    answers and verdict), and the gap stays only while a seat is open."""
+    from ouroboros import review_pause
+    from ouroboros.review_ledger import ledger_root, open_additional_seats, seat_open
+    from ouroboros.review_owner_custody import OPENED_SURFACES
+
+    if not gap:
+        return review_pause._settle_left_record(left, seats, final=False), ""
+    if not attempt.raw_stripped or record.get("surface") not in OPENED_SURFACES:
+        return None, gap
+    record, missing = _recorded_producers(ledger_root(ctx), record) if open_additional_seats(record) else (record, "")
+    return record, "; ".join(filter(None, (gap, missing))) if any(map(seat_open, record["rows"])) else ""
 
 
 def reviewed_subject(ctx, source):
@@ -1014,7 +1184,8 @@ def default_commit_continuation(ctx, kwargs) -> str:
     return ("⚠️ REVIEW_AUTHOR_CONTINUATION_INVALID: author_disposition names no review_reference, and a decision "
             "answers an outcome it has read. Nothing was staged or committed. Next: decide with the review_reference "
             f"that outcome (attempt {latest.attempt}, the latest returned for this copy) returned; without it, collect "
-            f"that outcome at $0 with review_reference={json.dumps(named)} and no author_disposition.")
+            f"that outcome at $0 with review_reference={json.dumps(named)} and no author_disposition. Collection can also send a previously "
+            "chosen continuation that never started; that start can incur cost.")
 
 
 def set_aside_wrong_step_fields(ctx, continuation, wake_on):
@@ -1053,7 +1224,7 @@ def conclude_change(ctx, reference, value):
     agree with that record and, where its paid attempt is still recorded, with that attempt (``reference_for``)."""
     from ouroboros.review_doctrine import CONCLUSION_STATES, CONCLUSIONS_KEY
     from ouroboros.review_history_view import queue_review_history_context
-    from ouroboros.review_ledger import ledger_root, load_record, revise_record
+    from ouroboros.review_ledger import ledger_root, load_record, record_revision, revise_record
     from ouroboros.review_state import load_state
     from ouroboros.utils import utc_now_iso
 
@@ -1081,7 +1252,7 @@ def conclude_change(ctx, reference, value):
             **({"decided_by_task": str(ctx.task_id)} if task != str(ctx.task_id) else {})}
     try:  # the revision it writes is named, so a merge card reads no later review from it
         kept = revise_record(ledger_root(ctx), rid, lambda now: {**now, CONCLUSIONS_KEY: [
-            *(now.get(CONCLUSIONS_KEY) or []), {**word, "revision": int(now.get("revision") or 1) + 1}]})
+            *(now.get(CONCLUSIONS_KEY) or []), {**word, "revision": record_revision(now) + 1}]})
     except OSError:
         kept = None
     if kept is None:
