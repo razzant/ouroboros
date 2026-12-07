@@ -666,6 +666,7 @@ def _workspace_request(gateway: Any, request: Dict[str, Any], folder: str, key: 
     """A start in a declared remote workspace: every root the request names is that folder and the project stays
     there; the declared inputs still travel, beside it under ``<remote_root>/<key>/``, with their own identity."""
     from ouroboros.remote_engines import engine_connection
+    from ouroboros.subagent_work_order import append_remote_workspace_note
 
     facts = gateway.tunnel
     name = facts["connection"]
@@ -677,33 +678,32 @@ def _workspace_request(gateway: Any, request: Dict[str, Any], folder: str, key: 
     scope = staged.get("scope") if isinstance(staged.get("scope"), dict) else {}
     execution = staged.get("execution") if isinstance(staged.get("execution"), dict) else {}
     local = [str(path) for path in (execution.get("workspaceRoot"), scope.get("root")) if path]
-    path_map: List[Tuple[str, str]] = [(path, folder) for path in local]
-    created = False
+    note = (f"\n\nREMOTE ENGINE (host fact): this run works directly in the remote workspace {folder} on the engine "
+            f"{name!r}; its tools run on that host and what you change there stays there.")
+    path_map = [(path, folder) for path in local]
     if staged.get("_host_inputs"):
         inputs_folder = run_folder(str(facts.get("remote_root") or ""), key)
         if refusal := _user_refusal(facts, name):
             raise refusal
         entries, input_map = _input_entries(staged, inputs_folder, [])
+        path_map += input_map
+        append_remote_workspace_note(staged, note + _path_map_note(path_map))
         meta = _inputs_meta(entries)
         identity = _identity(b"inputs", *(meta[key_] for key_ in sorted(meta)))
         marker = posixpath.join(inputs_folder, INPUTS_MARKER)
         seen = _read_marker(facts, marker, f"Reading the run's inputs on {name}").decode("utf-8", "replace").strip()
-        if not seen:
+        created = not seen
+        if created:
             seen = _send(facts, _inputs_script(inputs_folder),
                          _tar_feed(None, [], [*meta.items(), ("identity", identity.encode())], members=entries),
                          f"Sending the run's inputs to {name}").decode("utf-8", "replace").strip()
-            created = True
         if seen.splitlines()[-1:] != [identity]:
             raise _changed(name, inputs_folder)
-        path_map += input_map
         staged["_staged_folder"] = {"folder": inputs_folder, "created": created}
+    else:
+        append_remote_workspace_note(staged, note + _path_map_note(path_map))
     staged.pop("_host_inputs", None)
     staged.pop("_prepared_copy", None)
-    note = (f"\n\nREMOTE ENGINE (host fact): this run works directly in the remote workspace {folder} on the engine "
-            f"{name!r}; its tools run on that host and what you change there stays there.") + _path_map_note(path_map)
-    staged["instructions"] = f"{staged.get('instructions') or ''}{note}"
-    if staged.get("continueFrom"):  # as for a staged copy: this start's own inputs, for a resumed session
-        staged["prompt"] = f"{staged.get('prompt') or ''}{note}"
     staged["scope"] = {**scope, "root": folder}
     staged["scope"].pop("ephemeral", None)
     if execution:
@@ -718,6 +718,7 @@ def staged_request(gateway: Any, request: Dict[str, Any], *, idempotency_key: st
     workspace, that folder. The prompt and instructions keep their words; a path map is appended."""
     from ouroboros.config import CLAUDEXOR_EPHEMERAL_SCOPE_MIN_VERSION
     from ouroboros.gateways.claudexor import engine_at_least
+    from ouroboros.subagent_work_order import append_remote_workspace_note
 
     facts, name = gateway.tunnel, gateway.tunnel["connection"]
     workspace = str((gateway.engine_ref or {}).get("workspace") or "")
@@ -759,6 +760,9 @@ def staged_request(gateway: Any, request: Dict[str, Any], *, idempotency_key: st
     remote_aux = [posixpath.join(folder, "aux", str(index)) for index in range(len(aux))]
     entries, input_map = _input_entries(staged, folder, [str(copy_root)], staged_files=set(files))
     staged.pop("_host_inputs", None)
+    path_map = [(str(copy_root), work), (str(local), remote_source), (source, remote_source),
+                *zip(aux, remote_aux), *input_map]
+    append_remote_workspace_note(staged, remote_note(name, work, excluded) + _path_map_note(path_map))
     manifest = b"".join(path + b"\0" for path in sorted(rel.encode("utf-8", "surrogateescape") for rel in files))
     index = _expected_index(copy_root, files, git=top is not None and not selected_only)
     meta = _inputs_meta(entries)
@@ -776,12 +780,6 @@ def staged_request(gateway: Any, request: Dict[str, Any], *, idempotency_key: st
                                "baseline; nothing was started.")
     if seen != identity:
         raise _changed(name, folder)
-    path_map = [(str(copy_root), work), (str(local), remote_source), (source, remote_source),
-                *zip(aux, remote_aux), *input_map]
-    note = remote_note(name, work, excluded) + _path_map_note(path_map)
-    staged["instructions"] = f"{staged.get('instructions') or ''}{note}"
-    if staged.get("continueFrom"):  # a resumed session may keep its first instructions: its prompt names THIS copy
-        staged["prompt"] = f"{staged.get('prompt') or ''}{note}"
     staged["scope"] = {**scope, "root": work, "ephemeral": True}
     if execution:
         staged["execution"] = {**execution, **({"workspaceRoot": remote_source} if "workspaceRoot" in execution else {}),

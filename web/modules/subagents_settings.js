@@ -48,6 +48,7 @@ export const MAX_AVAILABLE_SUBAGENTS = 50;  // = ouroboros/configured_subagents.
 const KEY = 'OUROBOROS_SUBAGENTS';
 export const SUBAGENT_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/;
 export const ALLOW_EMPTY_REVIEW_POOL = 'allow_empty_review_pool';
+const ASK_PURPOSE = 'When should Ouroboros choose this subagent?';  // setup asks it under the field, Settings inside it
 const MINTED_FROM = { review_lane: 'From a former review lane', factory_default: 'Factory reviewer' };
 
 const SETTING_KEYS = new Set(['enabled', 'items']);
@@ -471,8 +472,8 @@ function rowDetailsHtml(row, state, rowKey) {
 }
 
 // An on/off that writes at once is the shared switch; one that is a field of a form with its own Save is a checkbox.
-export function toggleHtml(field, label, checked, live, recheckId = '') {
-    const attrs = `type="checkbox" data-subagent-field="${field}"${recheckId ? ` data-recheck-mark="${escapeHtml(recheckId)}"` : ''} aria-label="${escapeHtml(label)}"${checked ? ' checked' : ''}`;
+export function toggleHtml(field, label, checked, live, recheckId = '', described = '') {
+    const attrs = `type="checkbox" data-subagent-field="${field}"${recheckId ? ` data-recheck-mark="${escapeHtml(recheckId)}"` : ''} aria-label="${escapeHtml(label)}"${described ? ` aria-describedby="${described}"` : ''}${checked ? ' checked' : ''}`;
     return live ? `<label class="ui-switch"><input ${attrs} role="switch" aria-checked="${checked}"${field === 'enabled' ? ' data-entry-switch' : ''}><span class="ui-switch-track" aria-hidden="true"><span class="ui-switch-thumb"></span></span></label>`
         : `<input class="ui-checkbox" ${attrs}>`;
 }
@@ -489,19 +490,14 @@ const namedRows = (text, state) => String(text || '').replace(/Subagents? (\d+(?
     (_all, list) => list.replace(/\d+/g, (n) => agentName(state.setting.items[n - 1], state)));
 
 function headMarkHtml(row, state) {
-    const identity = rowIdentity(row, state);
-    return harnessIdentityMarkup(identity.harnessId, {
-        label: identity.label,
-        channel: identity.channel,
-        className: 'available-subagent-route-identity',
-    });
+    const identity = rowIdentity(row, state);  // its label and channel are the mark's own options
+    return harnessIdentityMarkup(identity.harnessId, { ...identity, className: 'available-subagent-route-identity' });
 }
 
 /** A card's head in setup; Settings › Agents draws list heads via agents_list_view.js. */
 function subagentHeadHtml(row, state, index) {
     const ordinal = index + 1;
     const status = rowStatus(row, state);
-    const mark = headMarkHtml(row, state);
     const rowKey = row._uiKey || row.subagent_id;
     const reason = rowStatusReason(status);
     // The title side wraps within itself; the Reviewer mark and the actions own
@@ -510,7 +506,7 @@ function subagentHeadHtml(row, state, index) {
                 <div class="available-subagent-title">
                     <label class="available-subagent-enable" title="Owner switch: a switched-off subagent keeps its configuration and stays editable; no new delegation selects it and it does not review."><input class="ui-checkbox" type="checkbox" data-subagent-field="enabled" aria-label="Subagent ${ordinal} enabled for new work"${row.enabled === false ? '' : ' checked'}></label>
                     <h4 class="available-subagent-heading" id="available-subagent-${escapeHtml(rowKey)}-heading">Subagent ${ordinal}</h4>
-                    <div class="available-subagent-route-identity-wrap">${mark}</div>
+                    <div class="available-subagent-route-identity-wrap">${headMarkHtml(row, state)}</div>
                     <span class="settings-inline-status" data-subagent-status data-tone="${escapeHtml(status.tone)}" title="${escapeHtml(status.text)}">${escapeHtml(status.label)}</span>
                 </div>
                 <div class="available-subagent-actions">
@@ -532,9 +528,9 @@ function reviewLinesHtml(row, state, index) {
 }
 
 /**
- * A card's form, in parts: how the agent runs, what it is for, its one meta line, then Processing
- * and Details. Setup stacks them under the head; an agent's page in Settings lays the same parts
- * out in its cards.
+ * A card's form, in parts: how the agent runs, what it is for (asked under the field where no lead
+ * asks it: setup), its one meta line, then Processing and Details. Setup stacks them under the head;
+ * an agent's page in Settings lays the same parts out in its cards.
  */
 function subagentFormParts(row, state, index) {
     const ordinal = index + 1;
@@ -571,12 +567,12 @@ function subagentFormParts(row, state, index) {
                     ? field('Account', selectHtml(`data-subagent-field="account" aria-label="Account for Subagent ${ordinal}"`, [{ label: '', options: profileOptions }], row.route.credential_profile_id || ''))
                     : ''}
                 ${field('Reasoning effort', `<span class="available-subagent-effort-facet" data-subagent-effort-facet data-named="${escapeHtml(namedRowEffort(row))}">${effortFacetHtml(row, ordinal)}</span>`)}
-                ${session ? field('Access', selectHtml(`id="actor-${escapeHtml(rowKey)}-access" data-subagent-field="access" aria-label="Access for Subagent ${ordinal}"`, [{ label: '', options: ACCESS_CHOICES }], row.access || 'full')) : ''}
+                ${session ? field('Access', selectHtml(`id="actor-${escapeHtml(rowKey)}-access" data-subagent-field="access" aria-label="Access for Subagent ${ordinal}" aria-describedby="actor-${escapeHtml(rowKey)}-meta actor-${escapeHtml(rowKey)}-access-help"`, [{ label: '', options: ACCESS_CHOICES }], row.access || 'full')) : ''}
                 ${reviewDeliveryHtml(row, state, index)}
             </div>`,
-        purpose: (label) => `<label class="available-subagent-purpose ui-field">${label}
-                <textarea class="ui-control" data-subagent-field="recommended_use" rows="1" aria-label="Description for Subagent ${ordinal}" placeholder="When should Ouroboros choose this subagent?">${escapeHtml(row.recommended_use)}</textarea>
-            </label>`,
+        purpose: (label, asked = false) => `<label class="available-subagent-purpose ui-field">${label}
+                <textarea class="ui-control" data-subagent-field="recommended_use" rows="1" aria-label="Description for Subagent ${ordinal}"${asked ? ` aria-describedby="actor-${escapeHtml(rowKey)}-meta actor-${escapeHtml(rowKey)}-recommended_use-help"` : ` placeholder="${ASK_PURPOSE}"`}>${escapeHtml(row.recommended_use)}</textarea>
+                ${asked ? `<span class="ui-field-help" id="actor-${escapeHtml(rowKey)}-recommended_use-help">${ASK_PURPOSE}</span>` : ''}</label>`,
         meta: `<div id="actor-${escapeHtml(rowKey)}-meta" class="available-subagent-meta ui-field-help" data-subagent-meta${meta.qualifier ? ' data-availability-qualifier' : ''}${meta.tone ? ` data-tone="${escapeHtml(meta.tone)}"` : ''}${meta.text ? '' : ' hidden'}>${escapeHtml(meta.text)}</div>`,
         more: `${processingDetailsHtml(`data-subagent-field="processing_preference" aria-label="Processing for Subagent ${ordinal}"`, row.processing_preference, state.processingPreference, { helper: true })}
             ${rowDetailsHtml(row, state, rowKey)}`,
@@ -592,7 +588,7 @@ export function availableSubagentRowMarkup(row, state, index = 0) {
         <article class="available-subagent-row" data-subagent-row="${escapeHtml(rowKey)}" aria-labelledby="available-subagent-${escapeHtml(rowKey)}-heading"${invalid ? ' data-invalid' : ''}>
             ${subagentHeadHtml(row, state, index)}
             ${form.route}
-            ${form.purpose('Description')}
+            ${form.purpose('Description', true)}
             ${form.meta}
             ${form.more}
         </article>`;
@@ -609,8 +605,13 @@ function agentPageHtml(row, state, index, live) {
     const saved = state.loadedItems.find((item) => item.subagent_id === row.subagent_id);
     const recheck = saved?.rechecks_flags === true
         || (saved?.route.kind === ROUTE_KIND_API_MODEL && saved.delivery === 'packet' && saved.enabled !== false);
-    const use = (field, title, meta, checked) => `<div class="ui-row settings-row agent-use" data-kind="switch"${meta ? '' : ' data-no-meta'}><p class="ui-row-title">${title}</p>
-        <p class="ui-row-meta"><span>${escapeHtml(meta)}</span></p><div class="ui-row-actions">${toggleHtml(field, title, checked, live, field === 'rechecks_flags' ? row.subagent_id : '')}</div></div>`;
+    const use = (field, title, meta, checked) => {
+        const id = `actor-${escapeHtml(row._uiKey || row.subagent_id)}`;
+        const box = toggleHtml(field, title, checked, live, field === 'rechecks_flags' ? row.subagent_id : '', `${id}-meta ${id}-${field}-help`);
+        const tag = live ? 'div' : 'label';  // a draft's box is a field of the form, so its whole row is its label
+        return `<${tag} class="ui-row settings-row agent-use" data-kind="switch"${meta ? '' : ' data-no-meta'}><span class="ui-row-title">${title}</span>
+            <span class="ui-row-meta" id="${id}-${field}-help"><span>${escapeHtml(meta)}</span></span>${live ? `<div class="ui-row-actions">${box}</div>` : box}</${tag}>`;
+    };
     const card = (title, body, lead = '') => `<section class="ui-card settings-card"><h3 class="settings-card-title agents-card-title">${title}</h3>
         ${lead ? `<p class="settings-card-lead">${lead}</p>` : ''}${body}</section>`;
     return `<p class="settings-page-lead">${identityPartsHtml(rowIdentity(row, state).parts)}</p>
@@ -831,8 +832,7 @@ export function createAvailableSubagentsEditor({
             if (processingSummary) processingSummary.textContent = processingIntentLabel(row.processing_preference, state.processingPreference, { helper: true });
             el.toggleAttribute('data-invalid', judged);
             el.querySelectorAll('[data-subagent-field]').forEach((field) => {
-                const prefix = `actor-${row._uiKey || row.subagent_id}`;
-                field.setAttribute('aria-describedby', `${prefix}-meta${field.dataset.subagentField === 'access' ? ` ${prefix}-access-help` : ''}`);
+                if (!field.hasAttribute('aria-describedby')) field.setAttribute('aria-describedby', `actor-${row._uiKey || row.subagent_id}-meta`);  // a field with words of its own names them and the meta where it is rendered
                 if (field.dataset.subagentField !== 'recommended_use') field.setAttribute('aria-invalid', String(judged));
             });
             const status = rowStatus(row, state);

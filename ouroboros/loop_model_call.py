@@ -33,7 +33,8 @@ from ouroboros.context_view_facts import FALLBACK_PRESEND_SIZE_KEY, FRESH_FACTS_
 from ouroboros.extension_late_result import return_account, return_processing_preference, take_letter_send
 from ouroboros.llm import LLMClient
 from ouroboros.loop_routes import fallback_candidates as _route_candidates, working_messages_on_model_switch
-from ouroboros.loop_llm_call import CODEX_CONTENT_POLICY_DENIED, REBOUND_PHYSICAL_CONTEXT_KEY, REFUSED_CANDIDATE_KEY, TIMEOUT_REPEAT_KEY, RESTORED_UNKNOWN_ROUND_KEY
+from ouroboros.held_note_relay import revalidate_restored
+from ouroboros.loop_llm_call import CODEX_CONTENT_POLICY_DENIED, REBOUND_PHYSICAL_CONTEXT_KEY, REFUSED_CANDIDATE_KEY, TIMEOUT_REPEAT_KEY, RESTORED_UNKNOWN_ROUND_KEY, round_sent_before
 from ouroboros.loop_round_limits import (_coarsen_memory_view, _measure_trial_candidate, _record_presend_fit_refusal,
                                          _run_emergency_address_pass, _shorten_book_map, book_yield_due, pre_admission_size_refusal, start_unread)
 from ouroboros.observability import new_execution_id
@@ -864,7 +865,8 @@ def _dispatch_round_model(
 
     (replacing_max[0].replacement_max.copy_low_reasoning if replacing_max else _loop()._retire_main_reasoning)(ctx)
     changed = tell_changes and hold_round_change(ctx)
-    if append_context_facts(ctx) or changed:
+    withdrawn = round_sent_before(ctx.accumulated_usage, ctx.round_idx) and revalidate_restored(ctx.tools._ctx, ctx.messages)  # a later send: the linked rows heard now
+    if append_context_facts(ctx) or changed or withdrawn:
         disposition = _loop()._measure_round_main_fit(
             ctx, automatic_pass_used=bool(getattr(disposition, "automatic_pass_used", False)))
     seal_refused_retry(ctx, disposition)
@@ -1019,6 +1021,7 @@ def _reprepare_waiting_main(ctx: _RoundModelCallContext, kwargs: dict, max_token
     from ouroboros.usage_accounting import current_physical_attempt_predicate, bind_physical_attempt_context
 
     leave_max(ctx)  # the call goes on: the new request starts from the Low fold and decides my ask again; a sent one stays told
+    revalidate_restored(ctx.tools._ctx, (getattr(ctx, "fallback_source", None) or (None, ctx.messages))[1])  # after the wait: linked rows heard now
     model, use_local = kwargs["model"], kwargs.get("use_local", False)
     previous_model = str(ctx.active_model or "")
     role = kwargs["model_role"]
@@ -1125,6 +1128,8 @@ def _reprepare_waiting_main(ctx: _RoundModelCallContext, kwargs: dict, max_token
         )
     if observe := getattr(physical_attempt_tracker(), "prepared_messages", None):
         observe(kwargs["messages"])
+    from ouroboros.physical_attempt_context import rebind_queue_wait_admission
+    rebind_queue_wait_admission(kwargs["messages"])  # a queue wait admits this request, not the one it replaced
     kwargs.update(task_pacing.main_loop_wire_options(
         model, use_local=use_local, allow_server_web_search=_loop()._server_web_allowed_by_task(ctx.tools._ctx),
         bypass_response_cache=bool(kwargs.get("bypass_response_cache"))))

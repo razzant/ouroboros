@@ -23,6 +23,7 @@ from typing import Any, Dict, Optional
 
 from ouroboros._usage_response import (
     _plain, failed_chat_completion, failed_chat_completion_shows_work, provider_body_error, refusal_failure_payload,
+    stamp_physical_timing,
 )
 from ouroboros.llm_ollama import limit_compatible_send
 from ouroboros.local_role_order import (
@@ -431,22 +432,17 @@ class _RecoveryLadderMixin:
         retry_kwargs = copy.deepcopy(kwargs)
         retry_kwargs["messages"] = self._strip_openrouter_roundtrip_metadata(messages)
         if not self._has_replayed_reasoning_metadata(retry_kwargs["messages"]):
-            from ouroboros.llm_routing import openrouter_chat_routing
-
             extra_body = retry_kwargs.get("extra_body")
             if isinstance(extra_body, dict) and isinstance(extra_body.get("provider"), dict):
                 # Keep THIS attempt's authorized selectors/ranking intact so concurrent standing edits
                 # cannot redirect the retry to an unauthorized pool or combine order + sort; drop ONLY
-                # the host-synthesized sealed-reasoning allow_fallbacks=False pin when sources allow it.
+                # the host-synthesized sealed-reasoning allow_fallbacks=False pin, and only where this
+                # attempt's own composition shows the pin alone held it: a layer that asked it too keeps
+                # it, and policy read now never relaxes it (#4951).
                 repaired = copy.deepcopy(extra_body["provider"])
-                if repaired.get("allow_fallbacks") is False:
-                    stripped_sources = openrouter_chat_routing(target, retry_kwargs["messages"])
-                    if stripped_sources.get("allow_fallbacks") is False:
-                        pass  # owner floor, owner_words, or work explicitly requires allow_fallbacks=False
-                    elif "allow_fallbacks" in stripped_sources:
-                        repaired["allow_fallbacks"] = stripped_sources["allow_fallbacks"]
-                    else:
-                        repaired.pop("allow_fallbacks", None)
+                held_by = (target.get("_routing_provenance") or {}) if isinstance(target, dict) else {}
+                if repaired.get("allow_fallbacks") is False and held_by.get("allow_fallbacks") == "host_pin":
+                    repaired.pop("allow_fallbacks", None)
                 if repaired:
                     extra_body["provider"] = repaired
                 else:
@@ -575,18 +571,12 @@ class _RecoveryLadderMixin:
                                                   responses=responses_route(target), opencode_go=request.opencode_go,
                                                   started_mono=t_dispatch)
                     else:
-                        elapsed_ms = round(max(0.0, time.monotonic() - t_dispatch) * 1000)
-                        try:
-                            if isinstance(response, dict):
-                                response["_physical_timing"] = {"duration_ms": elapsed_ms}
-                            else:
-                                object.__setattr__(response, "_physical_timing", {"duration_ms": elapsed_ms})
-                        except Exception:
-                            pass
+                        stamp_physical_timing(response, t_dispatch)
                 except Exception as error:
                     if search_server_tool:
                         refusal_failure_payload(error)  # Retain charges on non-tier search failures too.
                     refusal = processing_refusal(target, candidate, error)
+                    stamp_physical_timing(refusal, t_dispatch)  # a raised send's measured time rides its error
                     if refusal is error:
                         raise
                     raise refusal from error
@@ -803,16 +793,10 @@ class _RecoveryLadderMixin:
                                                               responses=responses_route(target), opencode_go=request.opencode_go,
                                                               started_mono=t_dispatch)
                     else:
-                        elapsed_ms = round(max(0.0, time.monotonic() - t_dispatch) * 1000)
-                        try:
-                            if isinstance(response, dict):
-                                response["_physical_timing"] = {"duration_ms": elapsed_ms}
-                            else:
-                                object.__setattr__(response, "_physical_timing", {"duration_ms": elapsed_ms})
-                        except Exception:
-                            pass
+                        stamp_physical_timing(response, t_dispatch)
                 except Exception as error:
                     refusal = processing_refusal(target, candidate, error)
+                    stamp_physical_timing(refusal, t_dispatch)  # a raised send's measured time rides its error
                     if refusal is error:
                         raise
                     raise refusal from error

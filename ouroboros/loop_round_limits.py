@@ -14,7 +14,7 @@ import queue
 
 from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple
-from ouroboros import task_pacing
+from ouroboros import held_note_relay, task_pacing
 from ouroboros.context import build_incoming_user_content
 from ouroboros.context_budget import HOST_CONTEXT_KIND_KEY, OWNER_WORDS_KIND, WHOLE_CATEGORY
 from ouroboros.deadline_utils import parse_deadline_ts
@@ -522,7 +522,7 @@ def _context_overflow_retries(tool_ctx: Any, record: str = "_context_overflow_re
 
 
 def _run_round_compaction(messages: List[Dict[str, Any]], ctx: _CompactionRoundContext) -> List[Dict[str, Any]]:
-    """Apply the authored view; Main fit owns automatic cuts. Append changed roster and mark facts to the outgoing
+    """Apply the authored view; Main fit owns automatic cuts. Append changed roster, marks and held-note facts to the outgoing
     tail, after the rewrite but before acceptance and sealing. A fresh fold defers the roster one round (owner 6C);
     append_mark_changes adds only changes no visible row or memory_mark result states yet."""
     from ouroboros.loop_routes import settle_max_ask
@@ -559,6 +559,7 @@ def _run_round_compaction(messages: List[Dict[str, Any]], ctx: _CompactionRoundC
     from ouroboros.skill_context_snapshot import maybe_append_skill_snapshots
     maybe_append_skill_snapshots(ctx.tools._ctx, messages, ctx.drive_root)
     append_mark_changes(ctx.tools._ctx, messages)
+    held_note_relay.append_round_changes(ctx, messages)
     return messages
 
 
@@ -1324,18 +1325,6 @@ def _finalize_limit_ctx(
 # ---------------------------------------------------------------------------
 
 
-def _publish_reclaimed_transcript(ctx: Any, rebuilt: list, *, by: str = "compaction") -> None:
-    """Publish a reclaim candidate as the live transcript (the same seams every pass uses).
-
-    ``by`` names the rewrite for the next send's prefix record: a refusal pass or a renewal is no fold."""
-    invalidate_task_cache_splits(ctx.task_id)
-    ctx.messages[:] = rebuilt
-    sanction_rewrite(ctx.tools._ctx, by)
-    ctx.tools._ctx.messages = ctx.messages
-    _loop().seal_task_transcript(ctx.messages)
-    prune_reclaim_trace_refs(ctx.tools._ctx, ctx.messages)
-
-
 def _measure_trial_candidate(ctx: Any, messages: list, *, frame=None, facts_cost=False, refresh_facts=False) -> Any:
     """Measure ``messages`` as the sealed candidate with its next facts line; the live round stays untouched."""
     from ouroboros.loop_messages import append_context_facts
@@ -1406,7 +1395,9 @@ def _run_emergency_address_pass(ctx: Any, disposition: Any, *, rung: str, goal_t
            if policy and rung == "bodies" else {}),
     )
     if receipt.status == "applied":
-        _publish_reclaimed_transcript(ctx, rebuilt, by=f"{'refusal_pass' if cause == 'context_size' else cause}:{rung}")
+        from ouroboros.context_renewal import publish_reclaimed_transcript
+
+        publish_reclaimed_transcript(ctx, rebuilt, by=f"{'refusal_pass' if cause == 'context_size' else cause}:{rung}")
         if policy is not None:
             policy["facts_priced"] = True
     elif first:

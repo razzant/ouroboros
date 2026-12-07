@@ -135,14 +135,25 @@ def test_the_window_counts_from_the_work_end_not_from_the_file(root):
 
 
 def test_the_owners_keep_holds_and_its_release_lets_them_go(root):
-    from ouroboros.owner_keep import set_owner_keep
+    """A new Keep also pins the rolling file under the name of its own period (``first_kept_rolling_path``): the same
+    bytes, one more saved state held with the rest. Its release lets every one go, the pin with its own line."""
+    from ouroboros.owner_keep import kept_at, set_owner_keep
+    from ouroboros.saved_state_retirement import first_kept_rolling_path
 
     handles = _task(root, "kept")
     copies = _copies(handles)
     set_owner_keep(root, "kept", keep=True, source={"basis": "test"})
-    assert _prune(root)["held"] == {"owner_keep": len(copies)} and all(path.exists() for path in copies)
+    pinned = first_kept_rolling_path(copies[-1], kept_at(root, "kept"))
+    assert sorted((handles / "working").glob("retired-*.json")) == [pinned]
+    assert pinned.read_bytes() == copies[-1].read_bytes()
+    report = _prune(root)
+    assert report["held"] == {"owner_keep": len(copies) + 1} and report["removed"] == 0, report
+    assert all(path.is_file() for path in [*copies, pinned])
     set_owner_keep(root, "kept", keep=False, source={"basis": "test"})
-    assert _prune(root)["removed"] == len(copies)
+    assert _prune(root)["removed"] == len(copies) + 1
+    assert not any(path.exists() for path in [*copies, pinned])
+    assert {(line["name"], line["kind"]) for line in _ledger(handles) if line["folder"] == "working"} == {
+        (copies[-1].name, "working_rolling"), (pinned.name, "working_rolling")}
 
 
 def test_without_call_records_the_record_would_name_nothing_so_the_states_stay(root):
@@ -249,7 +260,8 @@ def test_a_crash_between_the_line_and_the_removal_writes_no_second_line(root, mo
 
 
 def test_keep_on_a_work_whose_only_material_left_is_its_saved_states_is_saved(root):
-    from ouroboros.owner_keep import set_owner_keep
+    from ouroboros.owner_keep import kept_at, set_owner_keep
+    from ouroboros.saved_state_retirement import first_kept_rolling_path
 
     handles = _task(root, "lean")
     # Its recorded child drive is already settled away: without the saved states named, Keep would be answered
@@ -259,8 +271,12 @@ def test_keep_on_a_work_whose_only_material_left_is_its_saved_states_is_saved(ro
     answer = set_owner_keep(root, "lean", keep=True, source={"basis": "test"})
     assert answer["status"] in ("kept", "partly_retired") and answer["keep"] is True
     assert {f"saved_states:{path.parent}" for path in copies} <= set(answer["retained"]), "the folders, never a path per file"
-    assert not {str(path) for path in copies} & set(answer["retained"])
-    assert _prune(root)["held"] == {"owner_keep": len(copies)}
+    pinned = first_kept_rolling_path(copies[-1], kept_at(root, "lean"))  # Keep's own copy of the rolling file
+    assert not {str(path) for path in [*copies, pinned]} & set(answer["retained"])
+    assert pinned.read_bytes() == copies[-1].read_bytes()
+    report = _prune(root)
+    assert report["held"] == {"owner_keep": len(copies) + 1} and report["removed"] == 0, report
+    assert all(path.is_file() for path in [*copies, pinned])
 
 
 @pytest.mark.parametrize("operation", ["unreadable", {"state": "accounted", "files": 1}])
@@ -410,17 +426,22 @@ def test_releasing_a_keep_makes_the_retirement_step_owed_now(root):
 
 
 def test_storage_shows_what_the_pass_released_and_what_it_keeps_never_the_window(root):
-    from ouroboros.owner_keep import set_owner_keep
+    from ouroboros.owner_keep import kept_at, set_owner_keep
+    from ouroboros.saved_state_retirement import first_kept_rolling_path
     from ouroboros.storage_removers import place_removers
 
-    _copies(_task(root, "gone"))
-    _copies(_task(root, "waiting", ended_days_ago=DAYS - 1))  # inside the owner's days: the rule, never a hold
-    _copies(_task(root, "kept"))
+    gone = _copies(_task(root, "gone"))
+    waiting = _copies(_task(root, "waiting", ended_days_ago=DAYS - 1))  # inside the owner's days: the rule, never a hold
+    kept = _copies(_task(root, "kept"))
     set_owner_keep(root, "kept", keep=True, source={"basis": "test"})
-    _prune(root)
+    pinned = first_kept_rolling_path(kept[-1], kept_at(root, "kept"))  # the Keep's own copy of the rolling file
+    assert pinned.read_bytes() == kept[-1].read_bytes()
+    report = _prune(root)
     line = next(fact for fact in place_removers(root, engine=False)["task_results"] if fact["id"] == "saved_states")
-    assert line["released"] == 5 and line["held"] == 5
+    assert line["released"] == report["removed"] == len(gone) and line["held"] == len(kept) + 1
+    assert report["held"] == {"owner_keep": len(kept) + 1} and report["waiting"] == len(waiting), report
     assert [(hold["class"], hold["example"]) for hold in line["holds"]] == [("owner_keep", "kept")]
+    assert all(path.is_file() for path in [*waiting, *kept, pinned]) and not any(path.exists() for path in gone)
 
 
 def test_a_finished_write_puts_its_row_and_the_pass_drops_it_once_nothing_is_left(root):

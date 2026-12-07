@@ -184,6 +184,18 @@ class LiveSession(Protocol):
     # Optional: words being said, or said and not yet recognised, apart from any open call.
     # A forced switch waits for it; a loss with it set leaves a hearing-gap fact. Absent: VAD events alone.
     input_pending: bool
+    # Optional, bound by the host on a serving connection: awaited just before the adapter itself writes a response it
+    # owes (to a tool result; OpenAI's also to committed speech); it writes and holds the rows it returns, then rechecks
+    # its own conditions for that response, which stays owed when they no longer hold. A response the provider's own
+    # turn detection starts gets no such read: nothing is promised there. Absent or None: no read.
+    before_answer_context: Callable[[], Awaitable[Sequence[dict]]] | None
+    # Opt in only when this adapter asks the host again about every host-marked row (``_host_text_sha256``: a source
+    # row of the host's held notes) as the last await before every write that carries any of it, and records the row
+    # (``hold_context``) only after its last: ``JsonSession.write_rows`` for a queued update's rows and an answer's
+    # context, ``write_opening_rows`` for the opening. Inherited methods are no opt-in. Absent/False: the host hands it
+    # no source row that states positions unless a provider of the call already holds it or an accepted request carried
+    # it; those positions stay owed for the next ordinary request, while heads, notices and every other row travel.
+    checks_rows_at_write: bool = False
 
     def final_captions(self) -> list[LiveEvent]: ...
     async def open(self) -> None: ...
@@ -311,10 +323,14 @@ class LiveHost(Protocol):
 
     async def caption(self, speaker: str, text: str, item_id: str, *, heard: bool = False, played_ms: int = 0,
                       interrupted: bool = False, completed: bool = False, replace: bool = False,
-                      speaker_label: str = "") -> None:
+                      speaker_label: str = "", played_by: str = "", played_peer: str = "") -> None:
         """Write one final caption to history: owner words, a heard participant, or spoken output."""
-        # replace revises the same item's text, retaining identity and playback/provenance;
-        # unchanged replays do nothing. A replacement before the first write creates one row.
+        # played_by and played_peer name the peer (its role and opaque id) whose own playback reports covered all
+        # of a completed answer's audio, given only once its terminal receipt proved that audio whole; a written
+        # caption alone never says it was heard, and a playback report says the audio played, not that it was understood.
+        # A written row never changes: replace gives the same item's other words, which keep the proof written, and the
+        # same words again write only proof that rose. A later version names the immutable first row (version_of),
+        # retaining the original speaker without accepting new owner words. Unchanged replays do nothing.
 
     async def retain_frame(self, data: bytes, mime: str, *, source: str = "") -> str:
         """Retain exact bytes in this task's artifacts; return the absolute reader path.
@@ -351,6 +367,21 @@ class LiveHost(Protocol):
     async def delivery_fits(self, rows, schemas) -> bool:
         """Whether held input plus pending delivery fits this connection; unknown declines fallback."""
         return False
+
+    async def offer_context_rows(self, session: LiveSession, rows: Sequence[dict],
+                                 quiet: Callable[[], bool]) -> list[dict] | None:
+        """Optional: rows to prepend to one already due offer of ``rows`` on ``session`` while ``quiet()`` holds;
+        None declines this offer, which stays pending. Older hosts add none."""
+        return []
+
+    async def standing_context_rows(self, rows: Sequence[dict]) -> list[dict]:
+        """Optional: ``rows`` a delayed ContextUpdate is about to write, less the host's rows withdrawn now (a held
+        source row no provider holds whose link is no longer heard). Await it last before the write. Older hosts keep
+        every row."""
+        return list(rows)
+
+    def unsent_context_rows(self, rows: Sequence[dict]) -> None:
+        """Optional: ``rows`` a failed write took down undelivered; the host owes its held rows among them again."""
 
     def tool_results_delivered(self, rows) -> None:
         """Optional whole-delivery receipt; older hosts retain their existing bookkeeping."""

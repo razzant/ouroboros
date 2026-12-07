@@ -86,12 +86,14 @@ def _handed_over(row) -> bool:
 
 
 def _mark_changes_row(row) -> bool:
-    """A journal-backed mark-change row: the host states each changed mark's latest change in one typed row. It is an
-    arrival (not an owner row and not a first-request host row), so an ordinary fold may take it."""
+    """A journal-backed arrival row: the host states each changed mark's latest change, or my held notes' head changes
+    or a linked source's new rows (``held_note_relay``), in one typed row. It is an arrival (not an owner row and not
+    a first-request host row), so an ordinary fold may take it."""
     from ouroboros.context_budget import HOST_CONTEXT_KIND_KEY
+    from ouroboros.held_note_relay import HEAD_CHANGES_KIND, SOURCE_ROWS_KIND
     from ouroboros.mark_anchors import MARK_CHANGES_KIND
 
-    return row.get(HOST_CONTEXT_KIND_KEY) == MARK_CHANGES_KIND
+    return row.get(HOST_CONTEXT_KIND_KEY) in (MARK_CHANGES_KIND, HEAD_CHANGES_KIND, SOURCE_ROWS_KIND)
 
 
 def standing_rows(messages: list) -> dict:
@@ -244,8 +246,8 @@ def record_context_view(ctx, messages, tool_schemas, *, physical_capture=_CANONI
                 [] if max_return_refusal(plan, mode) else answered_recipient(physical_capture, answer, plan))
         if ref and (proof := read_context_observation_exposure(
                 ctx, observed, ref, answered_attempt_id=physical_capture.attempt_id)) is not None:
-            basis, exposed = proof
-            observation.update(exposed_units=list(exposed), exposure_basis=basis,
+            basis, exposed, carriers = proof
+            observation.update(exposed_units=list(exposed), exposure_basis=basis, physical_carriers=carriers,
                                physical_source_status="observed_projection",
                                physical_attempt_id=physical_capture.attempt_id, physical_source_ref=ref)
     publish_context_observation(ctx, observation)

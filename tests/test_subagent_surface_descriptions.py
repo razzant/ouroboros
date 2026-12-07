@@ -10,13 +10,13 @@ from supervisor.events_subagent_admission import _compose_subagent_text
 def test_schedule_and_integration_describe_the_three_write_surfaces():
     schedule = next(entry.schema for entry in control_tools() if entry.name == "schedule_subagent")
     description = schedule["description"]
-    assert "workspace_root: existing start folder (default: yours; omit for genesis; with external_workspace must " \
-           "match write_root if both set; self_worktree needs a Git worktree root)" in description
+    assert "workspace_root: existing folder (default yours; omit for genesis; " \
+           "match any write_root for external_workspace)" in description
     # The default child reads; a write_surface value is what makes it acting.
     assert description.index("Default native READ-ONLY") < description.index("ACTING write_surface")
-    assert "Read-only input_files: file/git_range" in description
-    assert "self_worktree isolates eligible Git files, uncommitted too (integrate_subagent_patch)" in description
-    assert "external_workspace writes shared files (write_root, else workspace_root, else new Git tree)" in description
+    assert "input_files: read-only file/git_range" in description
+    assert "self_worktree (Git worktree root) isolates eligible files, even uncommitted (integrate_subagent_patch)" in description
+    assert "external_workspace shares writes (write_root, else workspace_root, else new Git tree)" in description
     assert "Private harness snapshots: integrate_delegated_patch" in description
     assert "Non-acting sessions keep configured access in private evidence-only copies" in description
     access = schedule["parameters"]["properties"]["access"]["description"]
@@ -61,9 +61,9 @@ def test_every_wire_profile_carries_the_write_surfaces_and_folder_conditions(tmp
     wire = project_function_tools_to_openai_custom([schema]).wire_tools()[0]["custom"]["description"]
     assert len(wire) <= MAX_CUSTOM_DESCRIPTION_CHARS
     lead = wire.partition("\n")[0]
-    for clause in ("default: yours", "omit for genesis", "with external_workspace must match write_root if both set",
-                   "self_worktree needs a Git worktree root", "self_worktree isolates eligible Git files", "external_workspace writes "
-                   "shared files", "genesis: own empty durable Git repo", "Read-only input_files"):
+    for clause in ("default yours", "omit for genesis", "match any write_root for external_workspace",
+                   "self_worktree (Git worktree root) isolates eligible files", "external_workspace shares writes",
+                   "genesis: own empty durable Git repo", "input_files: read-only"):
         assert clause in lead, (profile, clause)
     import json
 

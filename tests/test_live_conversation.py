@@ -551,6 +551,11 @@ def test_the_opening_is_the_cue_plus_the_engine_line_and_the_turn_tells_its_visi
     assert host.turn.supports_images is host.turn.catalog_model.vision is True
 
 
+def _stored(*_args, **_kwargs):
+    """The store's answer for a stubbed Presence write: its row's sequence and the row (the host keeps its address)."""
+    return [SimpleNamespace(seq=1, row={'chat_id': 1, 'ts': 'synthetic', 'text': 'stored'})]
+
+
 @pytest.mark.parametrize('kind', ['own', 'heard', 'presence'])
 def test_only_the_owners_own_call_speech_can_be_cited(host_world, monkeypatch, kind):
     from ouroboros.owner_words import cited_owner_basis, carried_owner_corpus
@@ -561,7 +566,7 @@ def test_only_the_owners_own_call_speech_can_be_cited(host_world, monkeypatch, k
         host.turn.spec = replace(host.turn.spec, presence_binding_id='place')
         host.task['metadata']['presence'] = {'event': {'source_event_id': 'call-event'}}
         monkeypatch.setattr('ouroboros.presence_call.record_call_utterance', lambda *a, **kw: True)
-        monkeypatch.setattr('ouroboros.dialogue_store.rows_by_client_id', lambda *a, **kw: [SimpleNamespace(seq=1)])
+        monkeypatch.setattr('ouroboros.dialogue_store.rows_by_client_id', _stored)
     asyncio.run(host.caption('owner', words, 'citation-item', heard=kind == 'heard'))
     assert cited_owner_basis(host.ctx, 'Use the other one')[0] is None
     basis, _error = cited_owner_basis(host.ctx, 'Use the other one', call_speech=True)
@@ -569,6 +574,25 @@ def test_only_the_owners_own_call_speech_can_be_cited(host_world, monkeypatch, k
     if basis:
         assert basis['cited'] == 'Use the other one' and basis['source'] == 'live_call'
     assert carried_owner_corpus(host.ctx) == before
+
+
+@pytest.mark.parametrize('played_by,completed,confirmed', [('meeting', True, True), ('owner', True, False),
+                                                           ('meeting', False, False), ('', True, False)])
+def test_only_a_meeting_peers_reported_playback_makes_my_spoken_words_delivered(host_world, monkeypatch, played_by,
+                                                                                completed, confirmed):
+    """A Presence call's spoken caption is ``authored``; only a completed answer the meeting peer reported played reaches
+    the receipt as ``delivered`` (its ``played_ms``). An interrupted answer, the owner's own peer, or no report confirms
+    nothing, whatever the caption says."""
+    host, recorded = host_world.host, []
+    host.turn.spec = replace(host.turn.spec, presence_binding_id='place')
+    host.task['metadata']['presence'] = {'event': {'source_event_id': 'call-event'}}
+    monkeypatch.setattr('ouroboros.presence_call.record_call_utterance', lambda *a, **kw: recorded.append(kw) or True)
+    monkeypatch.setattr('ouroboros.dialogue_store.rows_by_client_id', _stored)
+    asyncio.run(host.caption('ouroboros', 'The agenda comes first.', 'said-1', played_ms=900, interrupted=not completed,
+                             completed=completed, played_by=played_by, played_peer='peer-7' if played_by else ''))
+    [kwargs] = recorded
+    assert kwargs['direction'] == 'out' and kwargs['played_ms'] == (900 if confirmed else 0)
+    assert kwargs['played_peer'] == ('peer-7' if played_by else '')
 
 
 

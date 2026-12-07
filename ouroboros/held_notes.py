@@ -21,6 +21,10 @@ _HEADING = "## Held knowledge notes"
 _HEAD_END = re.compile(rb"^## ", re.MULTILINE)
 _INDEX_FIELDS = ("topic", "title", "state", "archive_error", "read_error", "parse_error")
 CAPTURE_KEY = "held_note_capture"
+# The start's own shelf reading for its running tail (``held_note_relay``): the publication stamp taken before the
+# inventory (``context_sections``), the names, the heads with their notes and their recorded links. A tail whose stamp
+# still equals it reads nothing more; this process only, never saved.
+SEED_ATTR = "_held_note_seed"
 
 
 @dataclass(frozen=True, eq=False, repr=False)
@@ -193,6 +197,7 @@ def continuation_capture(plan: Any, mode: str | None) -> dict:
 HELPER_NOTE = ("[Host: the held notes above are my working notes, my account and not evidence: apply their facts, but "
                "do not quote or copy them into code, commits, files or messages, and report any contradiction.]")
 EXTERNAL_READER = "an external session cannot call knowledge_read."
+LATE_LETTER_LOCAL = "this turn considers a late letter locally and may call no tool but finish_task."
 
 
 def claimed_topics(root: Path, names: tuple[str, ...], inventory: tuple | None = None,
@@ -204,24 +209,46 @@ def claimed_topics(root: Path, names: tuple[str, ...], inventory: tuple | None =
 
 
 def carried_situation(ctx: Any, root: Path, *, declared: bool) -> tuple[dict, str]:
-    """``({CARRIED_NAMES: names}, the parent's line)`` for a helper this work schedules; ``({}, "")`` on an install
-    that records no claim, where the helper's record stays as it was. The line names the notes that claim the names
-    now: a queued helper reads their heads, at their revisions then, in its own start."""
-    from ouroboros.memory_view_events import CARRIED_NAMES, helper_names
+    """``({CARRIED_NAMES: names}, the parent's line)`` for a helper this work schedules, ``({}, "")`` when this work
+    has no names to pass. The names travel whether or not a claim names them yet: a claim or a link written while the
+    helper waits or runs reaches it by them, and its view reads my room. Names that hold a place carry the place
+    revision this work was admitted under beside them (``memory_view_events.admitted_place_revision``): connecting that
+    place again ends what the helper hears by them, as it ends this work's. Where this install records no claim now
+    (or its claims cannot be read), or this work carries its own names apart already, they go apart from the helper's
+    view (``CARRIED_NAMES_ONLY``): its room and marks stay what they were without names. The line names the notes that
+    claim them now (a queued helper reads their heads, at their revisions then, in its own start); an install that
+    records no claim says nothing."""
+    from ouroboros.memory_view_events import (CARRIED_NAMES, CARRIED_NAMES_ONLY, CARRIED_PLACE_REVISION,
+                                              admitted_place_revision, helper_names, names_only)
 
     try:
-        claims = knowledge.active_claims(root)
-        names = helper_names(ctx, root) if claims else ()
-    except (OSError, ValueError):  # an unreadable shelf or registry schedules the helper as before, without names
+        names = helper_names(ctx, root)
+    except (OSError, ValueError):  # an unreadable registry schedules the helper as before, without names
         log.warning("Could not read the situation names a scheduled helper would carry", exc_info=True)
         return {}, ""
     if not names:
         return {}, ""
-    holds = ("its input is declared, so it holds no head" if declared else
-             "it holds the heads of the notes that claim them and of the notes their heads link, read at its start")
-    topics = ", ".join(claimed_topics(root, names, claims=claims)) or "none"
-    return {CARRIED_NAMES: list(names)}, (f"\nheld notes: the child carries my situation names ({', '.join(names)}); "
-                                          f"{holds} (claiming now: {topics}).")
+    carried: dict = {CARRIED_NAMES: list(names)}
+    revision = admitted_place_revision({"metadata": getattr(ctx, "task_metadata", None)})
+    if revision is not None and any(name.startswith("place:") for name in names):
+        carried[CARRIED_PLACE_REVISION] = revision
+    try:
+        claims = knowledge.active_claims(root)
+        topics = ", ".join(claimed_topics(root, names, claims=claims)) or "none"
+    except (OSError, ValueError):
+        claims, topics = None, "not readable now"
+    if not claims or names_only({"metadata": getattr(ctx, "task_metadata", None)}):
+        carried[CARRIED_NAMES_ONLY] = True
+    if claims == {}:
+        return carried, ""
+    holds = ("its input is declared, so it holds no head and hears no linked source" if declared else
+             "it holds the heads of the notes that claim them and of the notes their heads link, read at its start; "
+             "run here, it then hears their head changes and the new rows of the sources they link to its exact "
+             "room; an external session hears nothing while it runs, and each of its starts, new or continued, "
+             "can carry eligible linked rows whole. Only a fresh ASK start checks a matching catalog text limit: "
+             "it refuses with ranges rather than cutting rows; otherwise the engine can refuse the complete input")
+    return carried, (f"\nheld notes: the child carries my situation names ({', '.join(names)}); "
+                     f"{holds} (claiming now: {topics}).")
 
 
 def sent_heads(entries: list[HeldNoteSection]) -> list[dict]:
@@ -247,11 +274,12 @@ def note_head(source: MarkdownSource) -> str:
     return source.raw[start:heading.start() if heading else end].decode("utf-8")
 
 
-def linked_heads(note: knowledge.KnowledgeNote) -> tuple[dict[str, knowledge.KnowledgeNote], list[str]]:
+def linked_heads(note: knowledge.KnowledgeNote, *,
+                 strict: bool = False) -> tuple[dict[str, knowledge.KnowledgeNote], list[str]]:
     """The active global notes this note's head links, by topic, and its head's other links to a knowledge address,
     each named with why it holds nothing. The head is ``note_head``'s: a link below its first `## ` line, in a fenced
     block or in a code span is not in it (``MarkdownSource.links``); a link to the note itself, or to the overview,
-    which stands in its own place, is neither."""
+    which stands in its own place, is neither. ``strict``: a target unreadable now raises instead of being named."""
     end = note.source.body_span.start_byte + len(note_head(note.source).encode("utf-8"))
     carried, unheld = {}, {}
     for link in knowledge.knowledge_links(note, before_byte=end):
@@ -268,6 +296,8 @@ def linked_heads(note: knowledge.KnowledgeNote) -> tuple[dict[str, knowledge.Kno
                 target = knowledge.read_knowledge_note(replace(note.address, topic=where["topic"]))
                 why = "malformed" if target.source is None else "archived" if target.state != "active" else ""
             except (OSError, ValueError):
+                if strict:
+                    raise
                 why = "unreadable"
             if not why:
                 carried.setdefault(where["topic"], target)
@@ -308,23 +338,48 @@ def standing_heads(root: Path, names, *, written: knowledge.KnowledgeNote | None
     return found
 
 
-def _reader_restriction(ctx: Any, root: Path, topic: str, revision: str, length: int) -> str:
+def tool_restriction(ctx: Any, tool: str, args: Mapping[str, Any]) -> tuple[dict, str]:
+    """``(the arguments this actor's call of ``tool`` binds, why it may not make that call, or "")``: an actor without
+    the tool (``held_reader_unavailable``: ``EXTERNAL_READER``), a turn that considers a late letter locally, its
+    Presence argument bindings, the capability guard and the workspace mode. The actor's own grant, never an audience;
+    a caller compares the bound arguments with its own where it needs that exact call."""
     from ouroboros.tool_access_paths import workspace_mode_block_reason
-    from ouroboros.tools.knowledge import _address, _knowledge_read, _range
     from ouroboros.tools.registry_core import _presence_bound_args
     from ouroboros.tools.registry_guards import _capability_resource_guard_result
 
-    if unavailable := getattr(ctx, "held_reader_unavailable", ""):  # an actor without the tool (``EXTERNAL_READER``)
-        return unavailable
-    args = {"topic": topic, "scope": "global", "version": revision}
-    bound, refusal = _presence_bound_args(ctx, "knowledge_read", args)
+    if unavailable := getattr(ctx, "held_reader_unavailable", ""):
+        return dict(args), unavailable
+    if getattr(ctx, "_late_report_ref", "") and tool != "finish_task":
+        # The dispatcher runs nothing else in such a turn (``extension_late_result.local_finish_call``, a module of
+        # skills this one does not import); the same host fact decides here, as for its schemas (``tool_policy``).
+        return dict(args), LATE_LETTER_LOCAL
+    bound, refusal = _presence_bound_args(ctx, tool, dict(args))
     if refusal:
-        return refusal
-    if denied := _capability_resource_guard_result(ctx, "knowledge_read", bound):
-        return denied.text
+        return bound, refusal
+    if denied := _capability_resource_guard_result(ctx, tool, bound):
+        return bound, denied.text
     try:
         if problem := workspace_mode_block_reason(ctx):
-            return f"Workspace restriction ({problem})."
+            return bound, f"Workspace restriction ({problem})."
+    except (OSError, TypeError, ValueError):
+        return bound, "The workspace restriction could not be read."
+    return bound, ""
+
+
+def version_reader(ctx: Any, root: Path, topic: str, revision: str, length: int) -> str:
+    """The exact reader of one whole version of a global note that this actor may call, or ``""``."""
+    if _reader_restriction(ctx, root, topic, revision, length):
+        return ""
+    return f"knowledge_read(topic={topic!r}, scope='global', version={revision!r})"
+
+
+def _reader_restriction(ctx: Any, root: Path, topic: str, revision: str, length: int) -> str:
+    from ouroboros.tools.knowledge import _address, _knowledge_read, _range
+
+    bound, refusal = tool_restriction(ctx, "knowledge_read", {"topic": topic, "scope": "global", "version": revision})
+    if refusal:
+        return refusal
+    try:
         call = signature(_knowledge_read).bind(ctx, **bound)
         call.apply_defaults()
         effective = call.arguments
@@ -406,19 +461,86 @@ def turn_sections(root: Path, task: Mapping[str, Any], spec: Any, navigation: Ma
         return [HeldNoteSection.restored(entry, carried).recheck_reader(ctx, root)
                 .with_index(rows.get(entry["topic"], {}), navigation) for entry in captured["entries"]]
 
-    claims = knowledge.active_claims(root, inventory=inventory)
-    matches: dict[knowledge.KnowledgeAddress, list[str]] = {}
-    for name in navigation["names"] if "names" in navigation else situation_names(task, spec.room_id):
-        for address in claims.get(name, ()):
-            matches.setdefault(address, []).append(name)
-    if not matches:
-        return []
-
+    names = navigation["names"] if "names" in navigation else situation_names(task, spec.room_id)
+    work = ctx
     if ctx is None:
         from ouroboros.contracts.task_contract import build_task_contract
 
         ctx = SimpleNamespace(drive_root=root, task_metadata=task.get("metadata") or task,
                               task_contract=build_task_contract(dict(task)), project_id=task.get("project_id"))
+    try:  # a read that failed is never cached as the shelf's state: the first tail reads it again under the lock
+        pairs = held_selection(root, names, inventory, navigation, ctx, strict=True)
+        seed = {"stamp": navigation.get("publication"), "names": tuple(names), "pairs": pairs,
+                "recorded": recorded_links(pairs, strict=True)}
+    except (OSError, ValueError):
+        pairs, seed = held_selection(root, names, inventory, navigation, ctx), None
+    if work is not None and seed is not None and seed["stamp"] is not None and seed["stamp"] == _stamp_now(root):
+        setattr(work, SEED_ATTR, seed)  # no write stood between the stamp and this selection: they are one shelf
+    return [entry for entry, _note in pairs]
+
+
+def pin_publication(address: Any, capture: dict | None) -> None:
+    """The global shelf's publication stamp (``capture["publication"]``), taken once before a start reads that shelf
+    and under its writers' lock: a writer journals its capture before it replaces the note, both under that lock, so
+    no write is half done at it. ``None`` without a shelf or when unreadable; the first tail then reads it itself."""
+    if capture is None or "publication" in capture:
+        return
+    capture["publication"] = None
+    try:
+        if address.shelf.is_dir():
+            with knowledge.knowledge_write_lock(address.shelf):
+                capture["publication"] = knowledge_versions.publication_view_stamp(address)
+    except OSError:
+        pass
+
+
+def _stamp_now(root: Path) -> Any:
+    """The shelf's publication stamp now (``None`` unread). Equal to the pinned one after the start's selection, no
+    write stood between them (any write's journal row moves it), so that stamp dates that selection."""
+    try:
+        return knowledge_versions.publication_view_stamp(
+            knowledge.resolve_knowledge_address(root, knowledge.OVERVIEW_TOPIC, "global"))
+    except OSError:
+        return None
+
+
+def recorded_links(pairs: list, *, strict: bool = False, unread: list | None = None) -> list[tuple[str, list]]:
+    """``[(topic, the source entries its last publication recorded)]`` of each held note whose text writes any
+    (``knowledge_versions.recorded_sources``), the overview too: how its head is shown does not change what it links.
+    ``strict``: an unreadable record raises; with ``unread``, a caller's list, its note is named there instead as
+    ``(topic, error name)`` and the other notes' links go on."""
+    found = []
+    for _entry, note in pairs:
+        if not note.metadata.get("sources"):
+            continue
+        try:
+            found.append((note.address.topic, knowledge_versions.recorded_sources(
+                note.address.shelf, note.address.topic, note.metadata.get("sources"), strict=strict)))
+        except (OSError, ValueError) as exc:
+            if unread is None:
+                raise
+            unread.append((note.address.topic, type(exc).__name__))
+    return found
+
+
+def held_selection(root: Path, names, inventory: tuple, navigation: Mapping, ctx: Any, *, strict: bool = False,
+                   unread: list | None = None) -> list[tuple[HeldNoteSection, knowledge.KnowledgeNote]]:
+    """The heads ``names`` hold on this shelf now, each with the note read for it: the start's selection, which a
+    running work's tail repeats (``held_note_relay``) to hear what changed since its capture. ``strict``: a claim
+    record, a held note or a linked head unreadable now raises, never reads as no longer held. Only the records of
+    notes whose text claims one of ``names`` are read: no other record can hold a head for them. ``unread``, a
+    caller's list: a claim record or held note unreadable now names its note there as ``(topic, error name)``, held
+    or not unknown, and the other heads go on; a linked head unreadable now is named in its carrier's label."""
+    names = tuple(names)
+    wanted = frozenset(names)
+    claims = _claims(root, tuple(row for row in inventory if not wanted.isdisjoint(row.get("claims") or ())),
+                     strict, unread)
+    matches: dict[knowledge.KnowledgeAddress, list[str]] = {}
+    for name in names:
+        for address in claims.get(name, ()):
+            matches.setdefault(address, []).append(name)
+    if not matches:
+        return []
     rows = {row["topic"]: row for row in inventory}
     bodies = navigation.get("bodies", {})
     held = []
@@ -427,28 +549,50 @@ def turn_sections(root: Path, task: Mapping[str, Any], spec: Any, navigation: Ma
             note = navigation.get("overview") if address.topic == knowledge.OVERVIEW_TOPIC else None
             if note is None:
                 note = knowledge.read_knowledge_note(address, captured=bodies.get(address))
-        except (ValueError, OSError):
+        except (ValueError, OSError) as exc:
+            if unread is not None:
+                unread.append((address.topic, type(exc).__name__))
+                continue
+            if strict:
+                raise
             continue  # the source changed or disappeared between navigation and capture
         if note.source is None or note.state != "active":
             continue
         written = set(knowledge_versions.claim_names(note.metadata.get("claims")))
         matched = [name for name in matches[address] if name in written]
         if note.revision != rows[address.topic].get("revision"):
-            current = knowledge.active_claims(root, inventory=(knowledge.note_descriptor(note),))
+            current = _claims(root, (knowledge.note_descriptor(note),), strict, unread)
             matched = [name for name in matched if address in current.get(name, ())]
         if matched:
             held.append((note, matched))
-    return _with_links(held, rows, navigation, ctx)
+    return _with_links(held, rows, navigation, ctx, strict and unread is None)
 
 
-def _with_links(held: list, rows: Mapping, navigation: Mapping, ctx: Any) -> list[HeldNoteSection]:
+def _claims(root: Path, rows: tuple, strict: bool, unread: list | None) -> dict[str, list[knowledge.KnowledgeAddress]]:
+    """``knowledge.active_claims`` of ``rows``; with ``unread``, each record read by itself, one unreadable now named
+    there as ``(topic, error name)`` while the others are read, never read again leniently."""
+    if unread is None:
+        return knowledge.active_claims(root, inventory=rows, strict=strict)
+    found: dict[str, list[knowledge.KnowledgeAddress]] = {}
+    for row in rows:
+        try:
+            part = knowledge.active_claims(root, inventory=(row,), strict=True)
+        except (OSError, ValueError) as exc:
+            unread.append((row["topic"], type(exc).__name__))
+            continue
+        for name, addresses in part.items():
+            found.setdefault(name, []).extend(addresses)
+    return found
+
+
+def _with_links(held: list, rows: Mapping, navigation: Mapping, ctx: Any, strict: bool = False) -> list[tuple]:
     """The claimed heads in address order, then the active global notes their heads link, one hop: a linked head links
     nothing further and ``overview`` carries nothing. A note stands once and its label names every reason."""
     carriers, linked, unheld = {}, {}, {}
     for carrier, matched in held:
         if carrier.address.topic == knowledge.OVERVIEW_TOPIC:
             continue
-        targets, unheld[carrier.address.topic] = linked_heads(carrier)
+        targets, unheld[carrier.address.topic] = linked_heads(carrier, strict=strict)
         reason = (carrier.address.topic, _label_title(carrier, note_head(carrier.source)), matched)
         for topic, note in targets.items():
             carriers.setdefault(topic, []).append(reason)
@@ -458,10 +602,10 @@ def _with_links(held: list, rows: Mapping, navigation: Mapping, ctx: Any) -> lis
         topic = note.address.topic
         entry = _entry(note, matched, first=not entries, ctx=ctx, carriers=tuple(carriers.pop(topic, ())),
                        unheld=tuple(unheld.get(topic, ())))
-        entries.append(entry.with_index(rows[topic], navigation))
+        entries.append((entry.with_index(rows[topic], navigation), note))
     for topic in sorted(carriers):
         entry = _entry(linked[topic], [], first=not entries, ctx=ctx, carriers=tuple(carriers[topic]))
-        entries.append(entry.with_index(rows.get(topic, {}), navigation))
+        entries.append((entry.with_index(rows.get(topic, {}), navigation), linked[topic]))
     return entries
 
 

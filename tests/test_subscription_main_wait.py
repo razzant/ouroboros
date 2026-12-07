@@ -101,6 +101,38 @@ def test_quota_auto_wait_rejoins_same_round_then_repairs_changed_account(main_ca
     assert [row["state"] for row in ledger(ctx.drive_root)].count("settled") == 1
 
 
+def linked_rows(ctx, tool_ctx=None):
+    """Two invented rows of a linked conversation (``held_note_relay``) appended to ``ctx``'s acting list, their
+    record on the work's context (``tool_ctx``, else the round's own): one an accepted request carried (KEPT_WORDS),
+    one staged since (PENDING_WORDS), whose links this work cannot read now (no note of it links that conversation).
+    Returns the pending row."""
+    from ouroboros.context_budget import HOST_TEXT_SHA_KEY, bound_host_row
+    from ouroboros.held_note_sources import SOURCE_HEADER, SOURCE_ROWS_KIND, linked_by, source_header
+
+    link = linked_by({"name": "conversation:chat/T/C", "links": [("team-page", "room:1", 3)]})
+    kept, pending = (bound_host_row(SOURCE_ROWS_KIND, f"{SOURCE_HEADER}\n{source_header(7, seq, seq, link)}\n{words}")
+                     for seq, words in ((4, "KEPT_WORDS: carried by an accepted request."), (5, "PENDING_WORDS: staged since.")))
+    ctx.messages.extend([kept, pending])
+    (tool_ctx or ctx.tools._ctx)._held_note_relay = {"shown": ["conversation:chat/T/C"],
+                                                     "rows": {kept[HOST_TEXT_SHA_KEY]: {"credited": True}}}
+    return pending
+
+
+def test_the_send_after_a_quota_wait_holds_only_the_linked_rows_heard_after_it(main_call, monkeypatch):
+    """The send after an in-call wait carries the linked row an accepted request carried and not the pending one
+    whose links cannot be read now (``linked_rows``); the send before the wait held both."""
+    ctx, gateway, _controller, _events, _decide, _observations = main_call
+    saved_settings(monkeypatch, ctx.drive_root, OUROBOROS_MODEL_FALLBACKS="")  # no configured route: the wait is in place
+    pending = linked_rows(ctx)
+    gateway.results = [_failed("subscription_window_exhausted"), result()]
+    gateway.dispatch = ["not_started", "response_received"]
+    answer, _cost, _mode = _dispatch(ctx)
+    assert answer and len(gateway.uploads) == 2
+    before, after = (json.dumps(upload[0]["messages"], ensure_ascii=False) for upload in gateway.uploads)
+    assert "KEPT_WORDS" in before and "PENDING_WORDS" in before
+    assert "KEPT_WORDS" in after and "PENDING_WORDS" not in after and pending not in ctx.messages
+
+
 @pytest.mark.parametrize("image_mode", ["off", "caption"])
 def test_wait_reprepares_vision_from_canonical_images(main_call, monkeypatch, image_mode):
     from ouroboros import vision_routing
@@ -704,8 +736,8 @@ def test_live_owner_wait_reprojects_affinity(main_call, monkeypatch, destination
 
     reprepare = loop_model_call._reprepare_waiting_main
 
-    def observed_reprepare(call, values, *carried):
-        answer = reprepare(call, values, *carried)
+    def observed_reprepare(call, values, *carried, **options):  # the seam passes ``hint=`` by keyword
+        answer = reprepare(call, values, *carried, **options)
         prepared.append(
             {
                 "model": answer.kwargs["model"],

@@ -450,7 +450,8 @@ def observe_argument_refusal(task_metadata: Any, name: str, args: Mapping[str, A
 
     The protected dispatch guard asks this on every call, so it also carries the
     narrowings Act shares: below Full, ``configure_presence`` lists and inspects
-    places (``PLACE_READ_ACTIONS``), and ``switch_model`` writes no room, new-work or Main choice.
+    places (``PLACE_READ_ACTIONS``), and ``switch_model`` writes no room, new-work or Main choice
+    and no standing route preference.
     """
     tool = str(name or "").strip()
     values = args if isinstance(args, Mapping) else {}
@@ -464,14 +465,24 @@ def observe_argument_refusal(task_metadata: Any, name: str, args: Mapping[str, A
             "a word in Main, a Full wake with configure_presence."
         )
     if (tool == "switch_model" and is_consciousness_origin(metadata)
-            and normalize_level(metadata.get("consciousness_autonomy")) != LEVEL_FULL
-            and (str(values.get("scope") or "") in {"room", "new", "main"}
-                 or str(values.get("route_scope") or "").strip().lower() == "standing")):
-        return (
-            "⚠️ RESOURCE_CONSTRAINT_BLOCKED: below Full autonomy a wake does not change Main, "
-            "a room's model, the model new work starts on, or standing route preferences; your human "
-            "changes them in Settings/Costs or by a word in Main, a Full wake may carry the change."
-        )
+            and normalize_level(metadata.get("consciousness_autonomy")) != LEVEL_FULL):
+        # Two distinct owner surfaces: a model choice lives in the Model capsule, a
+        # standing route preference in Costs -> Provider preferences (its Clear).
+        standing = (" Standing route preferences stay too; your human clears one with Clear "
+                    "in Costs -> Provider preferences.")
+        if str(values.get("scope") or "") in {"room", "new", "main"}:
+            return (
+                "⚠️ RESOURCE_CONSTRAINT_BLOCKED: below Full autonomy a wake does not change Main, "
+                "a room's model or the model new work starts on; your human changes them in the "
+                "Model capsule or by a word in Main, a Full wake may carry the cite."
+                + (standing if str(values.get("route_scope") or "").strip().lower() == "standing" else "")
+            )
+        if str(values.get("route_scope") or "").strip().lower() == "standing":
+            return (
+                "⚠️ RESOURCE_CONSTRAINT_BLOCKED: below Full autonomy a wake does not save or clear "
+                "a standing route preference; your human clears one with Clear in Costs -> Provider "
+                "preferences or answers by a word in Main, a Full wake may carry the cite."
+            )
     if not is_observe_origin(task_metadata):
         return ""
     if tool in {"write_file", "edit_text"}:
