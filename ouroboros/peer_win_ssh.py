@@ -87,27 +87,34 @@ _FORWARD_FORMS = re.compile(
     r"|debug1: Local forwarding listening on (?:path .+|\S+ port \d+)\."
     r"|debug1: remote forward (?:success|failure) for: listen (?:.+:)?-?\d+, connect .+:-?\d+|"
     + _PLAIN_FORWARD_FORMS.pattern)
-# An owner LogVerbose pattern puts a tag between the level prefix and the message (log.c sshlogv): v8.6.0.0
-# "file:func():line: ", V8.9.1.0 to v9.5.0.0 "... (pid=N): ", v10.x "... (bin=argv0, pid=N): "; the file part follows
-# the last "/" of __FILE__ (all of an MSVC path), cut to 48 bytes. The tunnel passes LogVerbose=none and clients before
-# 8.5 have none, so only a ProxyJump hop prints one here. One exact tag at the start of a message is removed before the
-# line is classified; a forward word behind anything else tag-shaped there is a line this audit cannot confirm. A tag
-# is never looked for mid-line. Every log line fits log.c's 1024-byte buffer (CRLF included); a longer line is judged
-# by its start.
+# An owner LogVerbose pattern puts a tag between the level prefix and the message (log.c sshlogv, tag[128]): v8.6.0.0
+# "file:func():line: ", V8.9.1.0 to v9.8.3.0 "... (pid=N): ", v10.x "... (bin=argv0, pid=N): ". The file part follows
+# the last "/" of __FILE__, so in an MSVC build it is the whole Windows source path cut to 48 bytes: any character but
+# ":" (save a drive's "C:\"), spaces and parentheses included. After the line number log.c writes only ": " or " (",
+# so a banner naming a source location and going on otherwise stays ordinary text. The tunnel passes LogVerbose=none
+# and clients before 8.5 have none, so only a ProxyJump hop prints a tag here. One exact tag at the start of a message
+# is removed before the line is classified; a forward word behind anything else tag-shaped there is a line this audit
+# cannot confirm. Both patterns are anchored and bounded (linear); a tag is never looked for mid-line. Every log line
+# fits log.c's 1024-byte buffer (CRLF included); a longer line is judged by its start.
 _LEVEL = re.compile(r"debug[123]: ")
-_EXACT_TAG = re.compile(r"\S{1,48}?:[A-Za-z_][A-Za-z0-9_]{0,47}\(\):\d{1,10}(?: \((?:bin=.{0,96}?, )?pid=\d{1,10}\))?: ")
-_TAG_SHAPED = re.compile(r"\S{1,200}?:[A-Za-z_][A-Za-z0-9_]{0,47}\(\):\d")
+_TAG_FILE = r"(?:[^:]|:(?=\\))"
+_TAG_CORE = r":[A-Za-z_][A-Za-z0-9_]{0,47}\(\):\d{1,10}"
+# bin= is what the 127-byte tag leaves after its 17 fixed characters and four one-character fields: at most 106.
+_EXACT_TAG = re.compile(_TAG_FILE + r"{1,48}?" + _TAG_CORE + r"(?: \((?:bin=.{0,106}?, )?pid=\d{1,10}\))?: ")
+_TAG_SHAPED = re.compile(_TAG_FILE + r"{1,200}?" + _TAG_CORE + r"(?:: | \()")
 _FORWARD_MARKERS = ("Local connections to ", "Remote connections from ", "Local forwarding listening on ",
                     "remote forward success for: ", "remote forward failure for: ", *_PLAIN_FORWARD_STARTS)
 _LOG_LINE_MAX = 1024
+_PENDING_LINE_SEC = 0.5  # how long the publication decision waits for the end of a line already partly read
 _VIS_ESCAPES = re.compile(rb"\\(\\|[0-3][0-7]{2})")
 _REMOTE_WINDOWS_MARKERS = ("is not recognized as an internal or external command", "the term '/bin/sh' is not",
                            "the syntax of the command is incorrect", "'/bin/sh' is not recognized")
 _PORT_ATTEMPTS = 3
 # The oldest Win32-OpenSSH source tag (v7.7.2.0) whose forward lines, log framing and options this channel was checked
-# against; the version comes from ``ssh -V``.
+# against; the version comes from ``ssh -V``. A release counts only whole: digits cut short (``OpenSSH_for_Windows_9.``)
+# are no version; a banner naming none at all (``OpenSSH_for_Windows, LibreSSL``) reads as too old.
 _MIN_WINDOWS_SSH = (7, 7)
-_WINDOWS_SSH_VERSION = re.compile(r"OpenSSH_for_Windows_(\d+)\.(\d+)", re.IGNORECASE)
+_WINDOWS_SSH_RELEASE = re.compile(r"OpenSSH_for_Windows(?:_(\d+)\.(\d+)(?:p\d+)?(?![\d.])|(?![_\d.]))", re.IGNORECASE)
 _VERSION_CACHE: dict[tuple[str, float], str] = {}
 
 
@@ -123,6 +130,14 @@ class WindowsSshTooOld(RuntimeError):
     """The Win32-OpenSSH found is older than 7.7 or names no version; the message says what to do."""
 
 
+class WindowsSshVersionUnread(RuntimeError):
+    """``ssh.exe -V`` did not complete (timeout, failed exit, overflow) or cut its release short: no version was read,
+    nothing is cached, and the next attempt asks again (a retryable refusal, never ``ssh_too_old``)."""
+
+
+_PROBE_REFUSALS = (WindowsSshContainmentError, WindowsSshSpawnStopped, WindowsSshTooOld, WindowsSshVersionUnread)
+
+
 def windows_spawn_failure(exc: BaseException) -> Optional[Tuple[str, str]]:
     """``(reason, subreason)`` of a typed contained-spawn refusal in ``exc`` or its cause, else ``None``."""
     for err in (exc, exc.__cause__):
@@ -132,6 +147,8 @@ def windows_spawn_failure(exc: BaseException) -> Optional[Tuple[str, str]]:
             return REASON_SESSION_CLOSED, "stopped"
         if isinstance(err, WindowsSshTooOld):
             return REASON_SSH_TOO_OLD, ""
+        if isinstance(err, WindowsSshVersionUnread):
+            return REASON_SESSION_CLOSED, "ssh_version_unread"
     return None
 
 
@@ -269,8 +286,9 @@ def _run_helper(argv: list[str], drive_root: pathlib.Path, timeout_sec: float, *
 
 
 def _windows_ssh_banner(ssh_bin: str, drive_root: pathlib.Path, shutdown_begun: Callable[[bool], bool]) -> str:
-    """The ``OpenSSH_for_Windows`` line ``ssh_bin -V`` prints, else ``""``. Only a completed answer (exit 0) is cached;
-    a containment failure or a stop raises instead of reading as "not OpenSSH" (a lasting ``ssh_not_found``)."""
+    """The ``OpenSSH_for_Windows`` line of a completed ``ssh_bin -V`` (exit 0, read whole), ``""`` when it names no
+    Win32-OpenSSH; only a banner is cached. A probe that did not complete or a release cut short raises
+    ``WindowsSshVersionUnread``; a containment failure or a stop raises its own refusal. None of them is a version."""
     try:
         key = (os.path.normcase(os.path.realpath(ssh_bin)), os.path.getmtime(ssh_bin))
     except OSError:
@@ -282,22 +300,23 @@ def _windows_ssh_banner(ssh_bin: str, drive_root: pathlib.Path, shutdown_begun: 
         raise WindowsSshContainmentError(done.stderr or "ssh.exe could not be contained")
     if shutdown_begun(False):
         raise WindowsSshSpawnStopped("stopped while checking ssh.exe")
+    if done.timed_out or done.overflow or done.reason or done.returncode != 0:
+        why = done.reason or ("too much output" if done.overflow else f"exit {done.returncode}")
+        raise WindowsSshVersionUnread(f"ssh.exe -V ({ssh_bin}) did not complete ({why}); it is asked again next time")
     banner = next((line.strip() for line in f"{done.stdout}\n{done.stderr}".splitlines()
                    if "openssh_for_windows" in line.lower()), "")
-    if banner and done.returncode == 0 and not (done.reason or done.timed_out or done.overflow):
+    if banner and not _WINDOWS_SSH_RELEASE.search(banner):
+        raise WindowsSshVersionUnread(f"ssh.exe -V ({ssh_bin}) printed no whole release ({banner[:80]}); "
+                                      "it is asked again next time")
+    if banner:
         _VERSION_CACHE[key] = banner  # a "no" is asked again next time: it may have been a passing failure
     return banner
 
 
-def _is_win32_openssh(ssh_bin: str, drive_root: pathlib.Path, shutdown_begun: Callable[[bool], bool]) -> bool:
-    """Whether ``ssh_bin -V`` reports ``OpenSSH_for_Windows`` (:func:`_windows_ssh_banner`)."""
-    return bool(_windows_ssh_banner(ssh_bin, drive_root, shutdown_begun))
-
-
 def windows_ssh_version(banner: str) -> Optional[Tuple[int, int]]:
-    """``(major, minor)`` from an ``OpenSSH_for_Windows_X.YpZ`` banner, else ``None``."""
-    found = _WINDOWS_SSH_VERSION.search(banner or "")
-    return (int(found[1]), int(found[2])) if found else None
+    """``(major, minor)`` of the whole ``OpenSSH_for_Windows_X.Y[pZ]`` release in ``banner``, else ``None``."""
+    found = _WINDOWS_SSH_RELEASE.search(banner or "")
+    return (int(found[1]), int(found[2])) if found and found[1] else None
 
 
 def windows_ssh_too_old(banner: str) -> str:
@@ -320,17 +339,26 @@ def windows_ssh_candidates() -> list[str]:
 def resolve_windows_ssh_client(drive_root: pathlib.Path, *, explicit: Optional[str] = None,
                                shutdown_begun: Callable[[bool], bool] = lambda _closing: False
                                ) -> Optional[Tuple[str, Tuple[int, int]]]:
-    """``(path, version)`` of the first candidate reporting ``OpenSSH_for_Windows`` 7.7 or later; an ``explicit`` path
-    (tests, qualification) passes the same check. Raises ``WindowsSshTooOld`` when only an older (or unreadable)
-    version was found, and ``WindowsSshContainmentError``/``WindowsSshSpawnStopped`` from the probe."""
-    too_old = ""
+    """``(path, version)`` of the first candidate whose completed ``-V`` reports ``OpenSSH_for_Windows`` 7.7 or later;
+    an ``explicit`` path (tests, qualification) passes the same check. When none does, raises
+    ``WindowsSshVersionUnread`` if a probe did not complete (retryable), else ``WindowsSshTooOld`` if only an older
+    or versionless one answered; ``WindowsSshContainmentError``/``WindowsSshSpawnStopped`` come from the probe."""
+    too_old, unread = "", None
     for candidate in ([explicit] if explicit is not None else windows_ssh_candidates()):
-        if not pathlib.Path(candidate).is_file() or not (banner := _windows_ssh_banner(candidate, drive_root,
-                                                                                        shutdown_begun)):
+        if not pathlib.Path(candidate).is_file():
+            continue
+        try:
+            banner = _windows_ssh_banner(candidate, drive_root, shutdown_begun)
+        except WindowsSshVersionUnread as exc:
+            unread = unread or exc
+            continue
+        if not banner:
             continue
         if (version := windows_ssh_version(banner)) is not None and version >= _MIN_WINDOWS_SSH:
             return candidate, version
         too_old = too_old or banner
+    if unread is not None:
+        raise unread
     if too_old:
         raise WindowsSshTooOld(windows_ssh_too_old(too_old))
     return None
@@ -350,7 +378,7 @@ def resolve_windows_ssh_for_command(drive_root: pathlib.Path, explicit: Optional
     try:
         if found := resolve_windows_ssh_client(drive_root, explicit=explicit, shutdown_begun=shutdown_begun):
             return found[0], found[1], None
-    except (WindowsSshContainmentError, WindowsSshSpawnStopped, WindowsSshTooOld) as exc:
+    except _PROBE_REFUSALS as exc:
         return None, None, PeerSshCommandResult(255, "", str(exc), reason=windows_spawn_failure(exc)[0])
     return None, None, PeerSshCommandResult(255, "", "Windows OpenSSH Client (ssh.exe) was not found", False,
                                             REASON_SSH_NOT_FOUND)
@@ -390,13 +418,6 @@ def _unvis(line: str) -> str:
     return raw.decode("utf-8", "surrogateescape")
 
 
-def _complete_lines(stderr: str) -> list[str]:
-    """Each complete stderr line without its ``\\r`` (OpenSSH ends log lines with CRLF; a pipe may add one more);
-    a growing last line waits."""
-    lines = (stderr or "").split("\n")
-    return [line.rstrip("\r") for line in (lines if (stderr or "").endswith("\n") else lines[:-1])]
-
-
 def _classify_line(line: str, *, over: bool = False) -> Tuple[str, str]:
     """One complete stderr line as ``(kind, message)``. ``message`` is the line as OpenSSH meant it (:func:`_unvis`)
     with one exact LogVerbose tag at the start of its message removed, level kept; ``kind`` is ``"forward"`` for a
@@ -426,32 +447,6 @@ def _port_line(message: str, local_port: int) -> bool:
             or message.removeprefix("channel_setup_fwd_listener_tcpip: ") == f"cannot listen to port: {local_port}")
 
 
-def _judged(line: str) -> Tuple[str, str, bool]:
-    """:func:`_classify_line` of a complete line, cut at log.c's buffer as the stream audit cuts it."""
-    raw = line.encode("utf-8", "surrogateescape")
-    over = len(raw) > _LOG_LINE_MAX
-    if over:
-        line = raw[:_LOG_LINE_MAX].decode("utf-8", "surrogateescape")
-    return (*_classify_line(line, over=over), over)
-
-
-def _forward_lines(stderr: str) -> list[str]:
-    return [message for kind, message, _over in map(_judged, _complete_lines(stderr)) if kind]
-
-
-def audit_windows_ssh_stderr_forwards(stderr: str, *, expected: dict[str, str]) -> str:
-    """The first forward line (local, remote or dynamic, port or path, allocated port, any reply) that is not
-    one of ``expected``, or ``""``: the stream audit's rule (:class:`ForwardAudit`) over a whole text."""
-    allowed = set(expected.values())
-    return next((message for kind, message, _over in map(_judged, _complete_lines(stderr))
-                 if kind == "odd" or (kind and message not in allowed)), "")
-
-
-def _local_port_taken(stderr: str, local_port: int) -> bool:
-    return any(not over and _port_line(message, local_port)
-               for _kind, message, over in map(_judged, _complete_lines(stderr)))
-
-
 class _AuditState(NamedTuple):
     stray: Optional[Tuple[str, bool]]  # the first forward line not ours, and whether it is well-formed
     lost: str  # why a line could not be judged
@@ -460,13 +455,14 @@ class _AuditState(NamedTuple):
     unrequested: bool  # that reply before any request
     refusal: str  # sshd refused our -R
     port_taken: bool
-    ended: bool  # the drain stopped reading
+    ended: bool  # the drain stopped reading (recorded before it closes the stream or waits for ssh.exe)
 
 
 class ForwardAudit:
     """One rise attempt's verdict on ``ssh.exe``'s stderr, judged line by line as the drain reads it (never re-read
     from the drain's 32 KiB tail, so nothing scrolls out unjudged): every forward line must be one of ours, ssh must
-    request our ``-R`` before sshd confirms it. Each fact is sticky; a fault while judging refuses the attempt."""
+    request our ``-R`` before sshd confirms it. Each fact is sticky; a fault while judging refuses the attempt. The
+    publication decision takes the final state once (:meth:`settle`); later lines are no longer judged."""
 
     def __init__(self, expected: dict[str, str], local_port: int) -> None:
         self._expected, self._allowed, self._port = expected, frozenset(expected.values()), local_port
@@ -474,25 +470,27 @@ class ForwardAudit:
         self._line, self._over, self._retired = bytearray(), False, False
         self._state = _AuditState(None, "", False, False, False, "", False, False)
 
-    def feed(self, chunk: bytes) -> None:
-        """The drain's ``on_chunk``: a chunk as read, ``b""`` when reading ended. Never raises."""
+    def feed(self, chunk: bytes, why: str = "") -> None:
+        """The drain's ``on_chunk``: each chunk as read, then ``(b"", why)`` once reading ended (``why``: the read
+        error, kept as a line that could not be judged). The end is recorded even after :meth:`settle`. Never raises."""
         with self._lock:
-            if self._retired:
-                return
             try:
-                if not chunk:
+                if self._retired:
+                    pass
+                elif not chunk:
                     if self._line or self._over:
                         self._judge()  # the last line, without a line feed
-                    self._state = self._state._replace(ended=True)
-                    return
-                start = 0
-                while (end := chunk.find(b"\n", start)) != -1:
-                    self._keep(chunk[start:end])
-                    self._judge()
-                    start = end + 1
-                self._keep(chunk[start:])
+                else:
+                    start = 0
+                    while (end := chunk.find(b"\n", start)) != -1:
+                        self._keep(chunk[start:end])
+                        self._judge()
+                        start = end + 1
+                    self._keep(chunk[start:])
             except Exception as exc:  # noqa: BLE001 - a line that could not be judged refuses, never passes
                 self._state = self._state._replace(lost=self._state.lost or f"{type(exc).__name__}: {exc}")
+            if not chunk:
+                self._state = self._state._replace(ended=True, lost=self._state.lost or why)
 
     def _keep(self, piece: bytes) -> None:
         room = _LOG_LINE_MAX - len(self._line)
@@ -523,11 +521,14 @@ class ForwardAudit:
         with self._lock:
             return self._state
 
-    def retire(self) -> None:
-        """The decision is made: later stderr is no longer audited."""
+    def settle(self) -> Optional[_AuditState]:
+        """The final state for the publication decision, every line read so far judged; later stderr is no longer
+        audited. ``None`` (nothing settled) while part of a line has been read without its end: never dropped."""
         with self._lock:
+            if self._line or self._over:
+                return None
             self._retired = True
-            self._line.clear()
+            return self._state
 
 
 def classify_windows_ssh_failure(stderr: str, *, returncode: Optional[int] = None, was_up: bool = False,
@@ -703,7 +704,7 @@ class WindowsPeerSshHolder(PeerSshHolder):
         self._master_retiring = False
         try:
             ssh_bin = self._resolve_ssh_executable()
-        except (WindowsSshContainmentError, WindowsSshSpawnStopped, WindowsSshTooOld) as exc:
+        except _PROBE_REFUSALS as exc:
             return self._fail(*windows_spawn_failure(exc), str(exc))
         if not ssh_bin:
             return self._fail(REASON_SSH_NOT_FOUND, "", "Windows OpenSSH Client (ssh.exe) was not found")
@@ -771,9 +772,8 @@ class WindowsPeerSshHolder(PeerSshHolder):
                 f"{probe_err}\n{snapshot()}".strip(), returncode=rc if rc is not None else 255, was_up=False,
                 stage="master" if rc is not None else "probe"))
         # Like the POSIX order: the reverse socket only counts once the peer's letters door answered.
-        if failure := self._await_reverse(proc, raw, audit):
+        if failure := self._await_reverse(proc, raw, audit) or self._publish_verdict(proc, raw, audit):
             return self._abandon(proc, failure)
-        audit.retire()
         self._endpoint = endpoint  # before publishing: a partial publish is still removed by its generation
         try:
             peer_win_endpoint.write_descriptor(self._drive_root, endpoint)
@@ -784,7 +784,7 @@ class WindowsPeerSshHolder(PeerSshHolder):
                                      remote_end, f"127.0.0.1:{door_port}", remote_door, "", proc.pid, utc_now_iso())
         return session_obj, proc, snapshot, reader, None
 
-    def _start_stderr_drain(self, proc: subprocess.Popen, on_chunk: Optional[Callable[[bytes], None]] = None
+    def _start_stderr_drain(self, proc: subprocess.Popen, on_chunk: Optional[Callable[..., None]] = None
                             ) -> Tuple[Callable[[], str], threading.Thread]:
         """Byte-faithful (``surrogateescape``) for the forward audit (``on_chunk``); messages pass :func:`_readable`."""
         raw, reader = _exec.start_master_stderr_drain(proc, self._wake_event.set, errors="surrogateescape",
@@ -848,10 +848,9 @@ class WindowsPeerSshHolder(PeerSshHolder):
 
     def _await_reverse(self, proc: subprocess.Popen, snapshot: Callable[[], str],
                        audit: ForwardAudit) -> Optional[PeerSshFailure]:
-        """sshd's exact ``-R`` reply for our return socket after ssh's own line requesting it, both case kept
-        (``ExitOnForwardFailure=no`` keeps ssh alive to report a refusal), read anywhere in this attempt.
-
-        The audit's verdict on every line read so far decides, before anything is published."""
+        """Wait for sshd's exact ``-R`` reply for our return socket after ssh's own line requesting it, both case kept
+        (``ExitOnForwardFailure=no`` keeps ssh alive to report a refusal), read anywhere in this attempt. Each pass
+        reads a snapshot of the audit and stops early on a refusal; :meth:`_publish_verdict` decides."""
         deadline = time.monotonic() + self._forward_timeout_sec
         while time.monotonic() < deadline and not self._should_exit():
             state = audit.state()
@@ -870,4 +869,29 @@ class WindowsPeerSshHolder(PeerSshHolder):
             return PeerSshFailure(REASON_SESSION_CLOSED, "stopped", "Stopped", occurred_at=utc_now_iso())
         return PeerSshFailure(REASON_SESSION_HUNG, "forward_timeout", "the reverse letter forward was not confirmed",
                               occurred_at=utc_now_iso())
+
+    def _publish_verdict(self, proc: subprocess.Popen, snapshot: Callable[[], str],
+                         audit: ForwardAudit) -> Optional[PeerSshFailure]:
+        """The one decision that lets the descriptor out, over the audit's final state (:meth:`ForwardAudit.settle`):
+        every line read so far judged, a line read in part awaited briefly for its end, else refused. Any recorded
+        fault, the end of stderr or a dead ``ssh.exe`` refuses; the caller then tears the attempt down."""
+        deadline = time.monotonic() + _PENDING_LINE_SEC
+        while (state := audit.settle()) is None:
+            if self._should_exit():
+                return PeerSshFailure(REASON_SESSION_CLOSED, "stopped", "Stopped", occurred_at=utc_now_iso())
+            if time.monotonic() >= deadline:
+                return self._unconfirmed("a stderr line was still incomplete when the forward list was decided")
+            self._stop_event.wait(0.02)
+        if failure := self._audit_failure(state, proc):
+            return failure
+        if state.refusal:
+            return classify_windows_ssh_failure(_readable(f"{state.refusal}\n{snapshot()}"), returncode=proc.poll(),
+                                                was_up=False, stage="forward")
+        if proc.poll() is not None:
+            return classify_windows_ssh_failure(_readable(snapshot()), returncode=proc.poll(), was_up=False,
+                                                stage="master")
+        if not state.confirmed:  # sticky, so only a caller that skipped _await_reverse gets here
+            return PeerSshFailure(REASON_SESSION_HUNG, "forward_timeout", "the reverse letter forward was not "
+                                  "confirmed", occurred_at=utc_now_iso())
+        return None
 

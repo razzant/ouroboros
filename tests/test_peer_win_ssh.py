@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import os
 import pathlib
+import re
 import shutil
 import socket
 import subprocess
@@ -175,6 +176,18 @@ def _audited(ours: dict[str, str], *texts: str) -> peer_win_ssh.ForwardAudit:
     return audit
 
 
+def _stray(ours: dict[str, str], text: str) -> str:
+    """The first forward line of ``text`` that is not ours, or one the stream audit cannot read; ``""`` if none."""
+    stray = _audited(ours, text).state().stray
+    return stray[0] if stray else ""
+
+
+def _port_taken(text: str, port: int) -> bool:
+    audit = peer_win_ssh.ForwardAudit(_ours(), port)
+    audit.feed(text.encode("utf-8", "surrogateescape"))
+    return audit.state().port_taken
+
+
 @pytest.mark.parametrize("stray", [
     "debug1: Local connections to LOCALHOST:1080 forwarded to remote address socks:0",  # DynamicForward
     "debug1: Local connections to 127.0.0.1:50111 forwarded to remote address 10.0.0.9:22",
@@ -188,16 +201,16 @@ def _audited(ours: dict[str, str], *texts: str) -> peer_win_ssh.ForwardAudit:
 ])
 def test_verbose_audit_refuses_every_forward_but_ours(stray: str) -> None:
     ours = _ours()
-    assert peer_win_ssh.audit_windows_ssh_stderr_forwards(_SETUP + _SUCCESS, expected=ours) == ""
-    found = peer_win_ssh.audit_windows_ssh_stderr_forwards(_SETUP + stray + "\r\n" + _SUCCESS, expected=ours)
+    assert _stray(ours, _SETUP + _SUCCESS) == ""
+    found = _stray(ours, _SETUP + stray + "\r\n" + _SUCCESS)
     assert found == stray
 
 
 def test_verbose_audit_reads_only_complete_lines() -> None:
     growing = _SETUP + "debug1: Local connections to LOCALHOST:10"
-    assert peer_win_ssh.audit_windows_ssh_stderr_forwards(growing, expected=_ours()) == ""
+    assert _stray(_ours(), growing) == ""
     done = growing + "80 forwarded to remote address socks:0\n"
-    assert "LOCALHOST:1080" in peer_win_ssh.audit_windows_ssh_stderr_forwards(done, expected=_ours())
+    assert "LOCALHOST:1080" in _stray(_ours(), done)
 
 
 def _render(text: str, raw: Any) -> str:
@@ -220,10 +233,10 @@ def test_a_non_ascii_peer_folder_matches_byte_for_byte(tmp_path: pathlib.Path, r
     stderr = _render("".join(f"{ours[k]}\r\n" for k in ("local", "remote", "listening", "success")), raw)
     holder = _holder(tmp_path, [])
     holder._forward_timeout_sec = 0.3
-    assert peer_win_ssh.audit_windows_ssh_stderr_forwards(stderr, expected=ours) == ""
+    assert _stray(ours, stderr) == ""
     assert holder._await_reverse(_Proc(), lambda: stderr, _audited(ours, stderr)) is None
     other = _render(ours["success"].replace("Проекты", "Проекти") + "\r\n", raw)
-    assert peer_win_ssh.audit_windows_ssh_stderr_forwards(stderr + other, expected=ours)
+    assert _stray(ours, stderr + other)
 
 
 def test_the_holder_reads_ssh_stderr_byte_for_byte(tmp_path: pathlib.Path) -> None:
@@ -493,7 +506,7 @@ def test_reverse_reply_must_name_our_socket_in_its_exact_case(tmp_path: pathlib.
     holder = _holder(tmp_path, [])
     holder._forward_timeout_sec = 0.3
     other = "debug1: remote forward success for: listen /d/R-1-2.sock:-2, connect 127.0.0.1:50222"
-    assert peer_win_ssh.audit_windows_ssh_stderr_forwards(_SETUP + other + "\r\n", expected=_ours()) == other
+    assert _stray(_ours(), _SETUP + other + "\r\n") == other
     failure = holder._await_reverse(_Proc(), lambda: _SETUP + other + "\r\n", _audited(_ours(), _SETUP + other + "\r\n"))
     assert failure is not None and failure.reason == REASON_SSH_CONFIG_FORWARDS
 
@@ -522,7 +535,7 @@ def test_a_server_banner_that_mentions_forwards_is_not_a_forward(tmp_path: pathl
                                                                  monkeypatch: pytest.MonkeyPatch, banner: str) -> None:
     """N-banner: sshd's banner reaches ssh.exe's stderr verbatim; only whole OpenSSH lines are forwards or port
     errors, so a correct connection behind such a banner still rises."""
-    assert peer_win_ssh.audit_windows_ssh_stderr_forwards(f"{banner}\r\n{_SETUP}{_SUCCESS}", expected=_ours()) == ""
+    assert _stray(_ours(), f"{banner}\r\n{_SETUP}{_SUCCESS}") == ""
     holder = _holder(tmp_path, [])
     holder._connect_timeout_sec, holder._forward_timeout_sec = 0.3, 0.3
     proc = _Proc()
@@ -573,7 +586,7 @@ def test_f2_our_own_tagged_lines_still_rise(tmp_path: pathlib.Path, tag: str, wh
                    for k in ("local", "remote", "listening", "success"))
     holder = _holder(tmp_path, [])
     holder._forward_timeout_sec = 0.3
-    assert peer_win_ssh.audit_windows_ssh_stderr_forwards(text, expected=ours) == ""
+    assert _stray(ours, text) == ""
     assert holder._await_reverse(_Proc(), lambda: text, _audited(ours, text)) is None
 
 
@@ -592,7 +605,7 @@ def test_f2_a_tagged_foreign_forward_is_refused(tmp_path: pathlib.Path, foreign:
     lines = [_tagged(ours[k], tag) if ours_tagged else ours[k] for k in ("local", "remote", "listening", "success")]
     lines.insert(2, _tagged(foreign, tag))
     text = "".join(f"{line}\r\n" for line in lines)
-    assert peer_win_ssh.audit_windows_ssh_stderr_forwards(text, expected=ours) == foreign
+    assert _stray(ours, text) == foreign
     holder = _holder(tmp_path, [])
     holder._forward_timeout_sec = 0.3
     failure = holder._await_reverse(_Proc(), lambda: text, _audited(ours, text))
@@ -611,7 +624,7 @@ def test_f2_a_forward_behind_a_tag_in_an_unknown_form_fails_closed(tmp_path: pat
     holder = _holder(tmp_path, [])
     holder._forward_timeout_sec = 0.3
     text = _SETUP + odd + "\r\n" + _SUCCESS
-    assert peer_win_ssh.audit_windows_ssh_stderr_forwards(text, expected=_ours()) == odd
+    assert _stray(_ours(), text) == odd
     failure = holder._await_reverse(_Proc(), lambda: text, _audited(_ours(), text))
     assert failure is not None
     assert (failure.reason, failure.subreason) == (REASON_SSH_CONFIG_FORWARDS, "forwards_unconfirmed")
@@ -620,8 +633,8 @@ def test_f2_a_forward_behind_a_tag_in_an_unknown_form_fails_closed(tmp_path: pat
 def test_f2_a_tagged_port_error_still_reads_as_a_taken_port() -> None:
     """F2: forced, an ``error_f`` line carries its function inside the tag instead of before the message."""
     taken = "channels.c:channel_setup_fwd_listener_tcpip():4120 (pid=4242): cannot listen to port: 50111\r\n"
-    assert peer_win_ssh._local_port_taken(taken, 50111) and not peer_win_ssh._local_port_taken(taken, 50112)
-    assert peer_win_ssh._local_port_taken("channel_setup_fwd_listener_tcpip: cannot listen to port: 50111\r\n", 50111)
+    assert _port_taken(taken, 50111) and not _port_taken(taken, 50112)
+    assert _port_taken("channel_setup_fwd_listener_tcpip: cannot listen to port: 50111\r\n", 50111)
 
 
 def test_f3_our_request_seen_earlier_in_the_attempt_counts_past_the_kept_tail(tmp_path: pathlib.Path) -> None:
@@ -689,8 +702,8 @@ def test_f4_an_extra_carriage_return_before_the_line_feed_frames_the_same_lines(
     text = (_SETUP + _SUCCESS).replace("\r\n", "\r\r\n")
     holder = _holder(tmp_path, [])
     holder._forward_timeout_sec = 0.3
-    assert peer_win_ssh._complete_lines(text) == peer_win_ssh._complete_lines(_SETUP + _SUCCESS)
-    assert peer_win_ssh.audit_windows_ssh_stderr_forwards(text, expected=_ours()) == ""
+    assert _audited(_ours(), text).state() == _audited(_ours(), _SETUP + _SUCCESS).state()
+    assert _stray(_ours(), text) == ""
     assert holder._await_reverse(_Proc(), lambda: text, _audited(_ours(), text)) is None
 
 
@@ -870,30 +883,31 @@ def test_version_probe_caches_only_a_completed_answer(tmp_path: pathlib.Path, mo
     monkeypatch.setattr(peer_win_ssh, "_VERSION_CACHE", {})
     _custody(monkeypatch, _Layer(assign=False))
     with pytest.raises(peer_win_ssh.WindowsSshContainmentError):
-        peer_win_ssh._is_win32_openssh(str(ssh), tmp_path, lambda _closing: False)
+        peer_win_ssh._windows_ssh_banner(str(ssh), tmp_path, lambda _closing: False)
     layer = _Layer()
     _custody(monkeypatch, layer)
     answers = iter([False] + [True] * 8)  # the stop arrives while ssh.exe is still suspended
     with pytest.raises(peer_win_ssh.WindowsSshSpawnStopped):
-        peer_win_ssh._is_win32_openssh(str(ssh), tmp_path, lambda _closing: next(answers))
+        peer_win_ssh._windows_ssh_banner(str(ssh), tmp_path, lambda _closing: next(answers))
     assert peer_win_ssh._VERSION_CACHE == {} and not [c for c in layer.calls if c[0] == "resume"]
     assert ("close", "job-1") in layer.calls
-    assert peer_win_ssh._is_win32_openssh(str(ssh), tmp_path, lambda _closing: False) is True
+    assert peer_win_ssh._windows_ssh_banner(str(ssh), tmp_path, lambda _closing: False) == BANNER.strip()
     assert list(peer_win_ssh._VERSION_CACHE.values()) == [BANNER.strip()]
 
 
 def test_version_probe_asks_again_after_a_failed_answer(tmp_path: pathlib.Path,
                                                       monkeypatch: pytest.MonkeyPatch) -> None:
-    """N1: an ``ssh.exe -V`` that exited non-zero with no typed reason may have failed in passing; it is not cached
-    as "not OpenSSH", and the next resolve gets the real answer."""
+    """N1, G4: an ``ssh.exe -V`` that exited non-zero may have failed in passing. It reads as no answer at all (a
+    retryable refusal, neither "not OpenSSH" nor a version), is not cached, and the next resolve gets the real one."""
     ssh = tmp_path / "ssh.exe"
     ssh.write_text("", encoding="utf-8")
     monkeypatch.setattr(peer_win_ssh, "_VERSION_CACHE", {})
     _custody(monkeypatch, _Layer(), child="import sys; sys.exit(1)")
-    assert peer_win_ssh._is_win32_openssh(str(ssh), tmp_path, lambda _closing: False) is False
+    with pytest.raises(peer_win_ssh.WindowsSshVersionUnread):
+        peer_win_ssh._windows_ssh_banner(str(ssh), tmp_path, lambda _closing: False)
     assert peer_win_ssh._VERSION_CACHE == {}
     _custody(monkeypatch, _Layer())
-    assert peer_win_ssh._is_win32_openssh(str(ssh), tmp_path, lambda _closing: False) is True
+    assert peer_win_ssh._windows_ssh_banner(str(ssh), tmp_path, lambda _closing: False) == BANNER.strip()
 
 
 def test_a_refused_contained_spawn_closes_its_pipes_and_is_not_current(tmp_path: pathlib.Path,
@@ -935,7 +949,7 @@ def test_a_rise_after_a_teardown_still_runs_its_own_helpers(tmp_path: pathlib.Pa
     _settled_ledger(monkeypatch)
     monkeypatch.setattr(peer_win_ssh, "_VERSION_CACHE", {})
     if warm:  # the first rise cached the version: only ``ssh -G`` meets the flag
-        assert peer_win_ssh._is_win32_openssh(sys.executable, tmp_path, lambda _closing: False) is True
+        assert peer_win_ssh._windows_ssh_banner(sys.executable, tmp_path, lambda _closing: False) == BANNER.strip()
     holder = _holder(tmp_path, ["0000000000a1"])
     holder._link16, holder._remote_door_dir = "0123456789abcdef", DOOR
     holder._current_proc = dropped = _exited()
@@ -1129,12 +1143,28 @@ def test_live_channel_probe_verifies_the_real_listener_owner() -> None:
 
 
 @_WINDOWS
-def test_live_resolution_takes_the_windows_feature_ssh(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    feature = peer_win_ssh.windows_ssh_candidates()[0]
-    if not pathlib.Path(feature).is_file():
-        pytest.skip("the OpenSSH Client optional feature is not installed")
+def test_live_resolution_follows_the_product_rule(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """G5: on this machine's real clients, resolution (real ``-V`` inside its kill-on-close Job) picks what the rule
+    says: System32 then %ProgramFiles%\\OpenSSH, the first reporting OpenSSH for Windows 7.7 or later; with only an
+    older one installed it refuses with the update sentence. The expectation reads each ``-V`` independently."""
+    expected, older = None, ""
+    for candidate in peer_win_ssh.windows_ssh_candidates():
+        if not pathlib.Path(candidate).is_file():
+            continue
+        done = subprocess.run([candidate, "-V"], capture_output=True, text=True, timeout=20, stdin=subprocess.DEVNULL)
+        found = re.search(r"OpenSSH_for_Windows_(\d+)\.(\d+)", done.stdout + done.stderr)
+        if found and (int(found[1]), int(found[2])) >= (7, 7):
+            expected = candidate
+            break
+        older = older or (found[0] if found else "")
+    if expected is None and not older:
+        pytest.skip("no Win32-OpenSSH client in System32 or %ProgramFiles%\\OpenSSH")
     monkeypatch.setattr(peer_win_ssh, "_VERSION_CACHE", {})
-    assert peer_win_ssh.resolve_windows_ssh(tmp_path) == feature  # real -V inside its kill-on-close Job
+    if expected is None:
+        with pytest.raises(peer_win_ssh.WindowsSshTooOld):
+            peer_win_ssh.resolve_windows_ssh(tmp_path)
+        return
+    assert peer_win_ssh.resolve_windows_ssh(tmp_path) == expected
 
 
 # Round 5 (FIX-BRIEF-4, Opus wave 4). ssh.exe's stderr as a real pipe the holder's own drain reads: ``read1`` hands
@@ -1143,6 +1173,7 @@ class _Pipe:
     def __init__(self) -> None:
         self._queue, self._eof, self._asking = bytearray(), False, False
         self._cond = threading.Condition()
+        self.closed = threading.Event()
 
     def write(self, text: str) -> None:
         with self._cond:
@@ -1176,7 +1207,7 @@ class _Pipe:
             assert self._cond.wait_for(lambda: self._asking and not self._queue, timeout)
 
     def close(self) -> None:
-        pass
+        self.closed.set()
 
 
 class _PipedProc:
@@ -1272,7 +1303,7 @@ def test_r5_f4_a_banner_naming_a_log_tag_mid_line_is_not_a_forward(tmp_path: pat
                                                                   monkeypatch: pytest.MonkeyPatch, banner: str) -> None:
     """F4 (Astra wave 4): an owner LogVerbose tag sits only at the start of a message (``debug1: `` then the tag).
     A server banner that names one mid-line, followed by forward words, is ordinary text and the channel rises."""
-    assert peer_win_ssh.audit_windows_ssh_stderr_forwards(f"{banner}\r\n{_SETUP}{_SUCCESS}", expected=_ours()) == ""
+    assert _stray(_ours(), f"{banner}\r\n{_SETUP}{_SUCCESS}") == ""
     ours = _rise_ours()
     failure, published, _torn = _piped_rise(tmp_path, monkeypatch,
                                             before_door=f"{banner}\r\n{_rise_setup(ours)}{ours['success']}\r\n")
@@ -1284,11 +1315,16 @@ def test_r5_opus1_a_long_banner_line_full_of_tag_shapes_is_judged_quickly() -> N
     used to backtrack over every pair of positions (about two seconds per check on this Mac)."""
     banner = "x():1 " * 11000
     started = time.monotonic()
-    assert peer_win_ssh.audit_windows_ssh_stderr_forwards(f"{banner}\r\n{_SETUP}{_SUCCESS}", expected=_ours()) == ""
+    assert _stray(_ours(), f"{banner}\r\n{_SETUP}{_SUCCESS}") == ""
+    assert time.monotonic() - started < 0.5
+    started = time.monotonic()  # the classifier itself, on the whole line and with spaces in the file part (G3)
+    for line in (banner, "x y():1 (" * 11000, "debug1: a b:f():1 (" * 9000):
+        assert peer_win_ssh._classify_line(line)[0] == ""
     assert time.monotonic() - started < 0.5
 
 
 # F5: the ``ssh -V`` banner of each Win32-OpenSSH source tag (version.h: SSH_RELEASE, plus the LibreSSL suffix).
+# From v9.8.3.0 on, SSH_RELEASE ends with SSH_WINDOWS_BANNER " Win32-OpenSSH-GitHub" (Opus wave 5, A2).
 _WIN32_BANNERS = {
     "7.7p1": "OpenSSH_for_Windows_7.7p1, LibreSSL 2.6.5",
     "8.1p1": "OpenSSH_for_Windows_8.1p1, LibreSSL 3.0.2",
@@ -1296,6 +1332,7 @@ _WIN32_BANNERS = {
     "8.9p1": "OpenSSH_for_Windows_8.9p1, LibreSSL 3.4.3",
     "9.5p1": "OpenSSH_for_Windows_9.5p1, LibreSSL 3.8.2",
     "9.5p2": "OpenSSH_for_Windows_9.5p2, LibreSSL 3.8.2",
+    "9.8p2": "OpenSSH_for_Windows_9.8p2 Win32-OpenSSH-GitHub, LibreSSL 4.0.0",
     "10.0p2": "OpenSSH_for_Windows_10.0p2 Win32-OpenSSH-GitHub, LibreSSL 4.0.0",
     "10.4p1": "OpenSSH_for_Windows_10.4p1 Win32-OpenSSH-GitHub, LibreSSL 4.1.0",
 }
@@ -1405,7 +1442,8 @@ def _local_openssh() -> tuple[str, tuple[int, int]]:
     if ssh is None:
         pytest.skip("no OpenSSH client")
     done = subprocess.run([ssh, "-V"], capture_output=True, text=True, timeout=20, stdin=subprocess.DEVNULL)
-    found = __import__("re").search(r"OpenSSH_(\d+)\.(\d+)", done.stderr + done.stdout)
+    # Portable OpenSSH says "OpenSSH_9.6p1", Win32-OpenSSH "OpenSSH_for_Windows_9.5p2" (version.h SSH_RELEASE).
+    found = re.search(r"OpenSSH_(?:for_Windows_)?(\d+)\.(\d+)", done.stderr + done.stdout)
     if found is None:
         pytest.skip("not an OpenSSH client")
     return ssh, (int(found[1]), int(found[2]))
@@ -1472,18 +1510,20 @@ def test_r5_f5_each_version_s_tag_form_is_read_exactly(tmp_path: pathlib.Path, m
 
 def test_r5_f1_the_drain_hands_every_chunk_to_an_opt_in_reader_and_marks_the_end() -> None:
     """F1: the shared drain gives each chunk it reads to an opt-in reader (POSIX passes none), then ``b""`` at the
-    end of the stream; its kept tail is unchanged."""
+    end of the stream (no read error: ``why`` is empty); its kept tail is unchanged."""
     proc = _PipedProc()
     seen: list[bytes] = []
+    whys: list[str] = []
     ended = threading.Event()
-    snapshot, reader = peer_ssh_exec.start_master_stderr_drain(proc, ended.set, errors="surrogateescape",
-                                                               on_chunk=seen.append)
+    snapshot, reader = peer_ssh_exec.start_master_stderr_drain(
+        proc, ended.set, errors="surrogateescape",
+        on_chunk=lambda chunk, why="": (seen.append(chunk), whys.append(why)))
     proc.stderr.write("a" * 40000 + "\r\n")
     proc.stderr.wait_read_through()
     proc.stderr.end()
     reader.join(timeout=5)
     assert ended.is_set() and seen[-1] == b"" and b"".join(seen) == ("a" * 40000 + "\r\n").encode()
-    assert len(snapshot()) == peer_ssh_exec._STDERR_BUFFER_MAX_BYTES
+    assert set(whys) == {""} and len(snapshot()) == peer_ssh_exec._STDERR_BUFFER_MAX_BYTES
 
 
 def test_r5_f1_a_line_the_audit_could_not_judge_fails_closed(tmp_path: pathlib.Path,
@@ -1516,3 +1556,326 @@ def test_r5_a_line_longer_than_any_openssh_log_line_is_judged_by_its_start(tmp_p
     forged = "debug1: Local connections to " + "A" * 2000 + ":1 forwarded to remote address x:2\r\n"
     failure, published, _torn = _piped_rise(tmp_path, monkeypatch, before_door=forged + tail)
     assert failure is not None and failure.subreason == "forwards_unconfirmed" and published == []
+
+
+# Round 6 (FIX-BRIEF-5, Astra wave 5): publication is one decision over the audit's final state; the drain reports the
+# end of reading before it closes the stream or waits for ssh.exe; a tag's file part may hold spaces; only a completed
+# ``ssh -V`` with a whole release decides the version.
+_HOP = "debug1: Local connections to LOCALHOST:1080 forwarded to remote address socks:0"
+
+
+def _after_reply(monkeypatch: pytest.MonkeyPatch, then: Any) -> None:
+    """Run ``then(proc)`` once ``_await_reverse`` saw sshd's reply on its snapshot, before anything is published."""
+    seen = peer_win_ssh.WindowsPeerSshHolder._await_reverse
+
+    def await_reverse(self: Any, proc: Any, snapshot: Any, audit: Any) -> Any:
+        verdict = seen(self, proc, snapshot, audit)
+        if verdict is None:
+            then(proc)
+        return verdict
+
+    monkeypatch.setattr(peer_win_ssh.WindowsPeerSshHolder, "_await_reverse", await_reverse)
+
+
+def _confirmed_rise(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Any, list[Any], list[Any]]:
+    ours = _rise_ours()
+    return _piped_rise(tmp_path, monkeypatch, before_door=_rise_setup(ours) + ours["success"] + "\r\n")
+
+
+@pytest.mark.parametrize("late", ["hop", "fault"])
+def test_r6_g1_an_error_judged_after_the_reply_was_seen_still_refuses(tmp_path: pathlib.Path,
+                                                                     monkeypatch: pytest.MonkeyPatch, late: str) -> None:
+    """G1 (Astra wave 5, high): sshd's reply was seen on a snapshot; before anything is published the drain judges a
+    hop's forward line, or a line the audit cannot judge (Astra's ``ValueError`` in ``lost``). The decision is taken
+    over the audit's final state: refused, torn down, never published."""
+    if late == "fault":
+        judge = peer_win_ssh._classify_line
+
+        def broken(line: str, **kw: Any) -> Any:
+            if "judged after the reply" in line:
+                raise ValueError("a classifier fault")
+            return judge(line, **kw)
+
+        monkeypatch.setattr(peer_win_ssh, "_classify_line", broken)
+    line = _HOP if late == "hop" else "debug1: channel 3: judged after the reply"
+
+    def judge_one_more(proc: Any) -> None:
+        proc.stderr.write(line + "\r\n")
+        proc.stderr.wait_read_through()
+
+    _after_reply(monkeypatch, judge_one_more)
+    failure, published, torn = _confirmed_rise(tmp_path, monkeypatch)
+    assert failure is not None and published == [] and len(torn) == 1
+    assert (failure.reason, failure.subreason) == (REASON_SSH_CONFIG_FORWARDS,
+                                                   "verbose_audit" if late == "hop" else "forwards_unconfirmed")
+
+
+@pytest.mark.parametrize("rest", ["forwarded to remote address socks:0\r\n", ""], ids=["completed", "never"])
+def test_r6_g1_a_line_still_incomplete_at_the_decision_is_judged_or_refused(tmp_path: pathlib.Path,
+                                                                           monkeypatch: pytest.MonkeyPatch,
+                                                                           rest: str) -> None:
+    """G1: part of a hop's forward line was read when the decision falls (Astra: ``retire()`` dropped 31 such bytes).
+    It is never dropped: the decision waits briefly for the line's end and judges the whole line, or refuses."""
+    timers: list[threading.Timer] = []
+
+    def read_part(proc: Any) -> None:
+        proc.stderr.write("debug1: Local connections to LOCALHOST:1080 ")
+        proc.stderr.wait_read_through()
+        if rest:
+            timers.append(threading.Timer(0.1, proc.stderr.write, args=(rest,)))
+            timers[-1].start()
+
+    _after_reply(monkeypatch, read_part)
+    failure, published, torn = _confirmed_rise(tmp_path, monkeypatch)
+    for timer in timers:
+        timer.join(5)
+    assert failure is not None and published == [] and len(torn) == 1
+    assert (failure.reason, failure.subreason) == (REASON_SSH_CONFIG_FORWARDS,
+                                                   "verbose_audit" if rest else "forwards_unconfirmed")
+    assert ("LOCALHOST:1080" if rest else "incomplete") in failure.detail
+
+
+def test_r6_g1_an_ordinary_line_that_ends_during_the_decision_still_rises(tmp_path: pathlib.Path,
+                                                                         monkeypatch: pytest.MonkeyPatch) -> None:
+    """G1: waiting for a line's end refuses nothing ordinary."""
+    timers: list[threading.Timer] = []
+
+    def read_part(proc: Any) -> None:
+        proc.stderr.write("debug1: channel 0: ordinary")
+        proc.stderr.wait_read_through()
+        timers.append(threading.Timer(0.1, proc.stderr.write, args=(" diagnostics\r\n",)))
+        timers[-1].start()
+
+    _after_reply(monkeypatch, read_part)
+    failure, published, torn = _confirmed_rise(tmp_path, monkeypatch)
+    for timer in timers:
+        timer.join(5)
+    assert failure is None and len(published) == 1 and torn == []
+
+
+def test_r6_g2_stderr_that_ended_while_ssh_still_runs_refuses_before_publication(tmp_path: pathlib.Path,
+                                                                                monkeypatch: pytest.MonkeyPatch) -> None:
+    """G2 (Astra wave 5, high), Astra's probe: ssh.exe's stderr reaches its end while ssh.exe is still alive by
+    ``poll()``. The drain records the end in the audit before it closes the stream and waits for the process (that
+    wait, up to 200 ms for a live ssh.exe, is held open here so the outcome does not depend on timing); the decision
+    that follows refuses and nothing is published."""
+    released = threading.Event()
+    monkeypatch.setattr(peer_ssh_exec, "_quiet_wait", lambda _proc, _timeout: released.wait(5.0))
+    seen = peer_win_ssh.WindowsPeerSshHolder._await_reverse
+
+    def await_reverse(self: Any, proc: Any, snapshot: Any, audit: Any) -> Any:
+        proc.stderr.end()
+        assert proc.stderr.closed.wait(5.0)  # the drain read the end and closed the stream; ssh.exe still runs
+        return seen(self, proc, snapshot, audit)
+
+    monkeypatch.setattr(peer_win_ssh.WindowsPeerSshHolder, "_await_reverse", await_reverse)
+    try:
+        failure, published, torn = _confirmed_rise(tmp_path, monkeypatch)
+    finally:
+        released.set()
+    assert failure is not None
+    assert (failure.reason, failure.subreason) == (REASON_SSH_CONFIG_FORWARDS, "forwards_unconfirmed")
+    assert "ended" in failure.detail and published == [] and len(torn) == 1
+
+
+def test_r6_g2_the_drain_reports_the_end_and_a_read_error_before_closing_or_waiting(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """G2: the opt-in reader learns that reading ended, with the read error, before the drain closes the stream and
+    before it waits for the process."""
+    events: list[Any] = []
+    broken = OSError(32, "The pipe has been ended")  # Python makes errno 32 a BrokenPipeError
+
+    class _Broken(_Pipe):
+        def read1(self, size: int = -1) -> bytes:
+            if chunk := super().read1(size):
+                return chunk
+            raise broken
+
+        def close(self) -> None:
+            events.append("close")
+
+    proc = _PipedProc()
+    proc.stderr = _Broken()
+    monkeypatch.setattr(peer_ssh_exec, "_quiet_wait", lambda _proc, _timeout: events.append("wait"))
+    ended = threading.Event()
+    _snapshot, reader = peer_ssh_exec.start_master_stderr_drain(
+        proc, ended.set, errors="surrogateescape", on_chunk=lambda chunk, why=None: events.append((chunk, why)))
+    proc.stderr.write("x\r\n")
+    proc.stderr.wait_read_through()
+    proc.stderr.end()
+    reader.join(timeout=5)
+    assert ended.is_set()
+    assert events == [(b"x\r\n", None), (b"", f"{type(broken).__name__}: {broken}"), "close", "wait"]
+    assert "The pipe has been ended" in events[1][1]
+
+
+def test_r6_g2_the_end_of_reading_and_a_read_error_stay_in_the_audit() -> None:
+    """G2: the end of reading is durable audit state, recorded with its read error (refused as unjudged lines)."""
+    audit = _audited(_ours(), _SETUP + _SUCCESS)
+    audit.feed(b"", "OSError: [Errno 32] The pipe has been ended")
+    state = audit.state()
+    assert state.ended and "The pipe has been ended" in state.lost and state.confirmed
+
+
+# G3: Win32-OpenSSH is built with MSVC, so a tag's file part is the whole Windows source path, cut to 48 bytes, with
+# spaces, parentheses and the drive's colon (log.c sshlogv; strnvis doubles each backslash on the wire).
+_SPACED_FILES = {
+    "whole": r"C:\Users\John Smith\openssh-portable\ssh.c",
+    "cut": r"C:\Users\John Smith\source\repos (x64)\openssh-portable\channels.c"[:48],
+}
+_TAG_FORMS = {  # the line number is followed by ": " (8.6) or by " (" (8.9 to 9.8, 10.x)
+    "8.6": "{where}",
+    "8.9-9.8": "{where} (pid=7)",
+    "10.x": r"{where} (bin=C:\Program Files\OpenSSH\ssh.exe, pid=7)",
+}
+
+
+def _wire(text: str) -> str:
+    return text.replace("\\", "\\\\")
+
+
+@pytest.mark.parametrize("form", list(_TAG_FORMS))
+@pytest.mark.parametrize("file", list(_SPACED_FILES))
+def test_r6_g3_a_tag_whose_source_path_holds_spaces_is_read_in_every_form(tmp_path: pathlib.Path,
+                                                                         monkeypatch: pytest.MonkeyPatch,
+                                                                         form: str, file: str) -> None:
+    """G3 (Astra wave 5): the same hop forward line with a spaced-path tag is a forward in every supported tag form,
+    so it is refused; the hop's ordinary tagged line still lets the channel rise."""
+    def tagged(where: str, message: str) -> str:
+        return _wire(f"debug1: {_TAG_FORMS[form].format(where=f'{_SPACED_FILES[file]}:{where}')}: {message}")
+
+    hop = tagged("ssh_init_forwarding():1993", _HOP.removeprefix("debug1: "))
+    assert peer_win_ssh._classify_line(hop) == ("forward", _HOP)
+    ours = _rise_ours()
+    tail = _rise_setup(ours) + ours["success"] + "\r\n"
+    failure, published, _torn = _piped_rise(tmp_path, monkeypatch, before_door=hop + "\r\n" + tail)
+    assert failure is not None and (failure.reason, failure.subreason) == (REASON_SSH_CONFIG_FORWARDS, "verbose_audit")
+    assert published == []
+    ordinary = tagged("ssh_connect_direct():451", "Connecting to jump port 22.")
+    rose, published, _torn = _piped_rise(tmp_path, monkeypatch, before_door=ordinary + "\r\n" + tail)
+    assert rose is None and len(published) == 1
+
+
+@pytest.mark.parametrize("banner", [
+    "Notice: forwarding here is audited by ssh_init_forwarding():1993. Local connections to the build farm are logged.",
+    "Policy (ops): see channels.c:channel_setup_fwd_listener_tcpip():4120 - Allocated port numbers are recorded.",
+    "See channels.c:channel_setup_fwd_listener_tcpip():4120 - Allocated port numbers are recorded.",
+    r"Builds from C:\Program Files\src\ssh.c:ssh_init_forwarding():1993 log Local connections to the farm.",
+])
+def test_r6_g3_a_banner_naming_a_function_mid_line_is_still_ordinary(tmp_path: pathlib.Path,
+                                                                    monkeypatch: pytest.MonkeyPatch, banner: str) -> None:
+    """G3: a server banner that names a source location, with spaces before it and forward words after it, is not a
+    tag (a tag's line number is followed only by ``": "`` or ``" ("``), and the channel rises."""
+    assert peer_win_ssh._classify_line(banner)[0] == ""
+    ours = _rise_ours()
+    rose, published, _torn = _piped_rise(tmp_path, monkeypatch,
+                                         before_door=f"{banner}\r\n{_rise_setup(ours)}{ours['success']}\r\n")
+    assert rose is None and len(published) == 1
+
+
+_TIMED_OUT = {"timed_out": True, "reason": REASON_COMMAND_TIMEOUT}
+_UNREAD_ANSWERS = {
+    "timeout-cut": PeerSshCommandResult(255, "", "OpenSSH_for_Windows_9.", **_TIMED_OUT),
+    "timeout-whole": PeerSshCommandResult(255, "", "OpenSSH_for_Windows_9.5p2, LibreSSL 3.8.2\r\n", **_TIMED_OUT),
+    "failed-exit": PeerSshCommandResult(1, "", "OpenSSH_for_Windows_9.5p2, LibreSSL 3.8.2\r\n"),
+    "cut-banner": PeerSshCommandResult(0, "", "OpenSSH_for_Windows_9.\r\n"),
+}
+
+
+@pytest.mark.parametrize("answer", list(_UNREAD_ANSWERS))
+def test_r6_g4_a_probe_that_did_not_complete_is_retried_and_never_read_as_a_version(
+        tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, answer: str) -> None:
+    """G4 (Astra F5): only a completed ``ssh -V`` whose banner names a whole release decides the version. A timeout
+    (with a cut or a whole banner), a failed exit or a cut banner refuses before any connection with a retryable
+    reason, is not cached, and the next rise asks again."""
+    asked: list[str] = []
+    answers = iter([_UNREAD_ANSWERS[answer], PeerSshCommandResult(0, "", _WIN32_BANNERS["9.5p2"] + "\r\n")])
+
+    def run_helper(argv: list[str], *_a: Any, **_k: Any) -> PeerSshCommandResult:
+        if argv[1:] == ["-V"]:
+            asked.append(argv[0])
+            return next(answers)
+        return PeerSshCommandResult(0, "hostname h\nlocalforward [127.0.0.1]:1 [x]:2\n", "")
+
+    monkeypatch.setattr(peer_win_ssh, "_run_helper", run_helper)
+    monkeypatch.setattr(peer_win_ssh, "_VERSION_CACHE", {})
+    _settled_ledger(monkeypatch)
+    holder = _holder(tmp_path, ["0000000000a1", "0000000000a2"])
+    holder._link16, holder._remote_door_dir = "0123456789abcdef", DOOR
+    monkeypatch.setattr(holder, "_spawn_master", lambda *_a: pytest.fail("no ssh.exe may start"))
+    failure = holder._establish_rise()[4]
+    assert failure is not None and (failure.reason, failure.subreason) == (REASON_SESSION_CLOSED, "ssh_version_unread")
+    assert peer_win_ssh._VERSION_CACHE == {}
+    again = holder._establish_rise()[4]  # asked again: now a whole 9.5p2 answer, so the rise reaches ``ssh -G``
+    assert len(asked) == 2 and (again.reason, again.subreason) == (REASON_SSH_CONFIG_FORWARDS, "config")
+
+
+@pytest.mark.parametrize("answer", ["timeout-cut", "timeout-whole"])
+def test_r6_g4_a_one_shot_command_after_a_timed_out_probe_is_retryable(tmp_path: pathlib.Path,
+                                                                      monkeypatch: pytest.MonkeyPatch,
+                                                                      answer: str) -> None:
+    """G4: pairing and remote checks run one-shot; a timed-out ``ssh -V`` refuses them with a retryable reason,
+    never the lasting ``ssh_too_old`` and never as an accepted client."""
+    monkeypatch.setattr(peer_win_ssh, "_run_helper", lambda argv, *_a, **_k: _UNREAD_ANSWERS[answer])
+    monkeypatch.setattr(peer_win_ssh, "_VERSION_CACHE", {})
+    monkeypatch.setattr(peer_ssh, "IS_WINDOWS", True)
+    monkeypatch.setattr(peer_ssh_exec, "run_bounded_command", lambda *_a, **_k: pytest.fail("no ssh.exe may connect"))
+    done = peer_ssh.run_ssh_command("train31", ["ouroboros", "link", "show"], drive_root=tmp_path,
+                                    ssh_executable=sys.executable)
+    assert (done.ok, done.reason) == (False, REASON_SESSION_CLOSED) and "ssh.exe -V" in done.stderr
+
+
+_RESOLUTION_ANSWERS = {
+    "9.5p2": PeerSshCommandResult(0, "", _WIN32_BANNERS["9.5p2"] + "\r\n"),
+    "10.0p2": PeerSshCommandResult(0, "", _WIN32_BANNERS["10.0p2"] + "\r\n"),
+    "7.6p1": PeerSshCommandResult(0, "", "OpenSSH_for_Windows_7.6p1, LibreSSL 2.6.4\r\n"),
+    "timeout": _UNREAD_ANSWERS["timeout-whole"],
+}
+
+
+@pytest.mark.parametrize("feature, msi, chosen", [
+    ("9.5p2", "10.0p2", "feature"),
+    ("7.6p1", "9.5p2", "msi"),  # Astra: a side-by-side MSI 9.5 next to an in-box 7.6
+    (None, "9.5p2", "msi"),
+    ("7.6p1", None, "too_old"),
+    ("timeout", "9.5p2", "msi"),
+    ("7.6p1", "timeout", "unread"),
+])
+def test_r6_g5_resolution_takes_the_first_admin_location_reporting_7_7_or_later(
+        tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, feature: Any, msi: Any, chosen: str) -> None:
+    """G5, with substituted ``-V`` answers: the product's rule is System32 then %ProgramFiles%\\OpenSSH (never PATH),
+    the first one reporting OpenSSH for Windows 7.7 or later; only an older one installed gives the update sentence;
+    an unanswered probe leaves a retryable refusal."""
+    places = {"feature": tmp_path / "System32" / "OpenSSH" / "ssh.exe", "msi": tmp_path / "OpenSSH" / "ssh.exe"}
+    given = {"feature": feature, "msi": msi}
+    for name, path in places.items():
+        if given[name] is not None:
+            path.parent.mkdir(parents=True)
+            path.write_bytes(b"")
+    answer_of = {str(places[name]): _RESOLUTION_ANSWERS[given[name]] for name in places if given[name] is not None}
+    monkeypatch.setattr(peer_win_ssh, "windows_ssh_candidates", lambda: [str(places["feature"]), str(places["msi"])])
+    monkeypatch.setattr(peer_win_ssh, "_run_helper", lambda argv, *_a, **_k: answer_of[argv[0]])
+    monkeypatch.setattr(peer_win_ssh, "_VERSION_CACHE", {})
+    if chosen in places:
+        assert peer_win_ssh.resolve_windows_ssh(tmp_path) == str(places[chosen])
+        return
+    with pytest.raises(Exception) as refused:
+        peer_win_ssh.resolve_windows_ssh(tmp_path)
+    reason = peer_win_ssh.windows_spawn_failure(refused.value)
+    assert reason == ((peer_ssh_exec.REASON_SSH_TOO_OLD, "") if chosen == "too_old"
+                      else (REASON_SESSION_CLOSED, "ssh_version_unread"))
+
+
+def test_r6_g5_the_real_ssh_tests_recognise_every_openssh_banner(monkeypatch: pytest.MonkeyPatch) -> None:
+    """G5: on Windows ``ssh -V`` prints ``OpenSSH_for_Windows_9.5p2``; the real-SSH tests read it instead of skipping."""
+    for banner, version in (("OpenSSH_for_Windows_9.5p2, LibreSSL 3.8.2", (9, 5)),
+                            (_WIN32_BANNERS["9.8p2"], (9, 8)),
+                            (_WIN32_BANNERS["10.0p2"], (10, 0)),
+                            ("OpenSSH_9.6p1 Ubuntu-3ubuntu13.5, OpenSSL 3.0.13 30 Jan 2024", (9, 6)),
+                            ("OpenSSH_10.2p1, LibreSSL 3.3.6", (10, 2))):
+        monkeypatch.setattr(shutil, "which", lambda _name: sys.executable)
+        monkeypatch.setattr(subprocess, "run", lambda *_a, _b=banner, **_k: subprocess.CompletedProcess([], 0, "", _b))
+        try:
+            assert _local_openssh() == (sys.executable, version)
+        except pytest.skip.Exception:
+            pytest.fail(f"the real-SSH tests would skip on {banner!r}")

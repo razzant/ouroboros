@@ -340,7 +340,14 @@ def test_real_openssh_windows_option_a_argv_mixed_forwards(tmp_path_factory: pyt
     Unix door and ``-R`` peer Unix socket to a local TCP door, the ``-v`` lines the holder audits, and the stale
     remote socket that forces a fresh session after ``ssh`` dies (sshd's default ``StreamLocalBindUnlink no``)."""
     from ouroboros.peer_ssh_argv import build_windows_tunnel_argv
-    from ouroboros.peer_win_ssh import _forward_lines, audit_windows_ssh_stderr_forwards, windows_forward_lines
+    from ouroboros.peer_win_ssh import ForwardAudit, _classify_line, windows_forward_lines
+
+    def judged(stderr: str, expected: dict[str, str], local_port: int) -> tuple:
+        """The holder's stream audit over ``stderr`` as its drain reads it, and every forward line OpenSSH printed."""
+        audit = ForwardAudit(expected, local_port)
+        audit.feed(stderr.encode("utf-8", "surrogateescape"))
+        kinds = (_classify_line(line.rstrip("\r")) for line in stderr.split("\n"))
+        return audit.state(), {message for kind, message in kinds if kind}
 
     ssh_bin = shutil.which("ssh")
     sshd_bin = shutil.which("sshd") or ("/usr/sbin/sshd" if pathlib.Path("/usr/sbin/sshd").exists() else None)
@@ -415,8 +422,10 @@ def test_real_openssh_windows_option_a_argv_mixed_forwards(tmp_path_factory: pyt
         ours = windows_forward_lines(local_port=p1, remote_door_sock=str(remote / "door.sock"),
                                      remote_return_sock=r1, door_port=door_port)
         # Every line the holder expects, in real OpenSSH's exact wording, and nothing else that names a forward.
-        assert {ours["local"], ours["remote"], ours["listening"], ours["success"]} <= set(_forward_lines(stderr))
-        assert audit_windows_ssh_stderr_forwards(stderr, expected=ours) == ""
+        state, seen = judged(stderr, ours, p1)
+        assert {ours["local"], ours["remote"], ours["listening"], ours["success"]} <= seen
+        assert (state.stray, state.lost, state.unrequested, state.requested, state.confirmed) == (None, "", False,
+                                                                                                   True, True)
         assert _wait_until(lambda: pathlib.Path(r1).exists(), 1.0), "sshd removed the dead session's socket"
         again, p2, r2 = tunnel("0000000000a1")  # the same remote path as the dead session
         _wait_until(lambda: again.poll() is not None, 3.0)  # ExitOnForwardFailure=no: it stays up and reports
@@ -425,8 +434,9 @@ def test_real_openssh_windows_option_a_argv_mixed_forwards(tmp_path_factory: pyt
         refused = again.stderr.read().decode("utf-8", "surrogateescape")
         theirs = windows_forward_lines(local_port=p2, remote_door_sock=str(remote / "door.sock"),
                                        remote_return_sock=r2, door_port=door_port)
-        assert {theirs["failure"], theirs["refused"]} & set(_forward_lines(refused))
-        assert audit_windows_ssh_stderr_forwards(refused, expected=theirs) == ""
+        state, seen = judged(refused, theirs, p2)
+        assert {theirs["failure"], theirs["refused"]} & seen
+        assert state.stray is None and state.refusal in (theirs["failure"], theirs["refused"])
     finally:
         for proc in tunnels:
             if proc.poll() is None:

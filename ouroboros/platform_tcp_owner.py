@@ -4,7 +4,8 @@ A Windows opener reaches its linked Ouroboros through ``ssh.exe``'s ``-L`` liste
 ``127.0.0.1``. Loopback TCP has no file permissions, so before the first request byte the
 connection is attributed to that exact ``ssh.exe`` (PID and birth) through the kernel's own
 TCP table (``iphlpapi.GetExtendedTcpTable``), which works the same in a frozen build. The
-letters door binds with ``SO_EXCLUSIVEADDRUSE`` and its state directory must be a real
+letters door binds ``127.0.0.1`` with ``SO_EXCLUSIVEADDRUSE`` (that address, not the port: see
+``bind_windows_exclusive_loopback``) and its state directory must be a real
 directory (no reparse point) owned by this account before its owner-only DACL is applied.
 A file read from there is trusted only through the handle it is read from: that handle must
 name this account as owner and a DACL that lets no other account in.
@@ -186,7 +187,13 @@ def verify_windows_inbound_tcp_client(*, client_port: int, door_port: int,
 
 
 def bind_windows_exclusive_loopback(port: int = 0) -> socket.socket:
-    """An IPv4 listener on ``127.0.0.1:port`` that no other socket (or account) can co-bind."""
+    """An IPv4 listener on ``127.0.0.1:port`` that no other socket can bind on that address.
+
+    ``SO_EXCLUSIVEADDRUSE`` covers the specific address only: another account may still bind ``0.0.0.0`` on the
+    same port. Winsock documents that bind as succeeding and covering every interface except this address; on
+    windows-2025 plain and ``SO_REUSEADDR`` binds of ``127.0.0.1`` failed (10048, 10013) and the wildcard succeeded.
+    Once this socket is closed a wildcard listener may receive connections for ``127.0.0.1``, which is why the door
+    keeps it until its ``ssh.exe`` has stopped."""
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     try:
         sock.setsockopt(socket.SOL_SOCKET, _SO_EXCLUSIVEADDRUSE, 1)

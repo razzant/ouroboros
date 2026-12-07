@@ -9,9 +9,11 @@ connections are refused regardless of network password or owner cookies.
 On Windows (an opener only, reached by its own ``ssh.exe`` ``-R`` forward) the door binds ``127.0.0.1:0`` with
 ``SO_EXCLUSIVEADDRUSE``, never the main port, serves without proxy headers, and additionally requires a direct
 numeric loopback client, ``Host: peer.localhost`` exactly and no ``Origin`` (a browser page cannot satisfy both).
-uvicorn serves a duplicate of that socket and closes only the duplicate; the original stays bound until
-every owned ``ssh.exe`` is confirmed stopped (after an unconfirmed or failed stop this module holds it, beyond
-the server session that opened it, until a later confirmed stop or process exit).
+The exclusive bind keeps the address, not the port: another account may hold ``0.0.0.0`` on it, and such a
+listener may receive connections for ``127.0.0.1`` once the door's listener is gone. So uvicorn serves a duplicate
+of that socket and closes only the duplicate; the original stays bound until every owned ``ssh.exe`` is
+confirmed stopped (after an unconfirmed or failed stop this module holds it, beyond the server session that
+opened it, until a later confirmed stop or process exit; a crash of the whole process may free it first).
 """
 from __future__ import annotations
 
@@ -255,8 +257,9 @@ async def serve_peer_door(
         if not IS_WINDOWS:
             boot.peer_door_listener.close()
         elif not getattr(boot, "peer_door_stopping", False):  # server shutdown settles SSH itself, once
-            # An ssh.exe -R still alive could hand the next binder of this port the peer's link key: stop every
-            # owned SSH child first and keep the port bound if any stop stays unconfirmed (until process exit).
+            # An ssh.exe -R still alive could hand the peer's link key to the next listener on this port (a wildcard
+            # bind another account may already hold): stop every owned SSH child first and keep the port bound if
+            # any stop stays unconfirmed (until process exit).
             threading.Thread(target=_close_after_ssh_settled, args=(boot,), name="peer-door-ssh-settle",
                              daemon=True).start()
 
