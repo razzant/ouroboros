@@ -59,7 +59,8 @@ function projectPanel() {
 }
 
 // A room whose composer offered its field: shown and live until `page.shown` or `page.inert` says otherwise. Its
-// words' box is `box`; `hint.scrollWidth` is what one line of the words needs, `hint.clientWidth` what the box gives.
+// words' box is `box`; `hint.fits(words, small)` says whether those words show whole there, on one line or (`small`)
+// in two small lines, which is all the module reads of the rendered words.
 function room({ main = false, panel = null, box = { left: 500, right: 900 } } = {}) {
     const lit = new Set(), staged = [];
     const page = { shown: true, inert: false,
@@ -67,7 +68,9 @@ function room({ main = false, panel = null, box = { left: 500, right: 900 } } = 
         closest: (selector) => (selector === '[inert]' ? (page.inert ? page : null) : selector === '.project-panel' ? panel : null),
         contains: (node) => holds(page, node) };
     panel?.pages.push(page);
-    const hint = { textContent: '', dataset: {}, covered: null, scrollWidth: 300, clientWidth: 400,
+    const hint = { textContent: '', small: false, covered: null, fits: () => true, clientWidth: 100, clientHeight: 20, scrollHeight: 20,
+        get scrollWidth() { return hint.fits(hint.textContent, hint.small) ? 100 : 101; },
+        toggleAttribute(name, on) { if (name === 'data-wraps') hint.small = on; },
         parentElement: { getBoundingClientRect: () => box }, style: { setProperty: (name, value) => { hint.covered = [name, value]; } } };
     const release = takeFileDrops({ page, hint, main, stage: (files) => staged.push(...files),
         inputArea: { classList: { toggle: (name, on) => (on ? lit.add(name) : lit.delete(name)) } } });
@@ -250,25 +253,38 @@ test('what says that no drag runs puts the field out, and is heard only while a 
     } finally { main.release(); sh.restore(); }
 });
 
-test('the words keep to the part of the field that shows, in two small lines where one line does not fit', () => {
+test('the field says the words that show whole in the part of it that shows: the sentence, else the compact words', () => {
     const sh = shell();
     const panel = projectPanel();
     const main = room({ main: true }), project = room({ panel });
     try {
-        // Main's field runs under the docked Project's panel from 700: that much of its words' box is covered.
+        const strip = chrome('project-panel-backdrop');
+        const says = (each) => [each.hint.textContent, each.hint.small, each.hint.covered];
+        // Main's field runs under the docked Project's panel from 700: that much of its words' box is covered, and
+        // there one line of the sentence does not fit: it stands in two small lines.
         sh.doc.panel = { left: 700, right: 1400 };
-        main.hint.scrollWidth = 230;
-        main.hint.clientWidth = 196;
-        sh.fire('dragover', chrome('project-panel-backdrop'));
-        assert.deepEqual([main.hint.covered, 'wraps' in main.hint.dataset], [['--file-drop-covered', '200px'], true]);
-        // The Project's own field lies in the panel: nothing of it is covered, and its words fit their line.
+        main.hint.fits = (words, small) => small || words === 'Attach to Main';
+        sh.fire('dragover', strip);
+        assert.deepEqual(says(main), ['Drop files to attach to Main', true, ['--file-drop-covered', '200px']]);
+        // The Project's own field lies in the panel: nothing of it is covered, and its sentence fits its line.
         sh.fire('dragover', inside(project.page));
-        assert.deepEqual([project.hint.covered, 'wraps' in project.hint.dataset], [['--file-drop-covered', '0px'], false]);
-        // The panel narrower (a wider window), Main's words fit one line again: the mark leaves.
+        assert.deepEqual(says(project), ['Drop files to attach to this project', false, ['--file-drop-covered', '0px']]);
+        // Where the sentence does not show whole in either form (beside a typed draft, a longer language, less of the
+        // field), the compact words name the room: on one line where that fits, in two small lines where not.
+        main.hint.fits = (words) => words === 'Attach to Main';
+        sh.fire('dragover', strip);
+        assert.deepEqual(says(main).slice(0, 2), ['Attach to Main', false]);
+        main.hint.fits = (words, small) => words === 'Attach to Main' && small;
+        sh.fire('dragover', strip);
+        assert.deepEqual(says(main).slice(0, 2), ['Attach to Main', true]);
+        project.hint.fits = (words) => words === 'Attach to this project';
+        sh.fire('dragover', inside(project.page));
+        assert.deepEqual(says(project).slice(0, 2), ['Attach to this project', false]);
+        // The panel narrower (a wider window), Main's sentence fits one line again: the small mark leaves.
         sh.doc.panel = { left: 1000, right: 1400 };
-        main.hint.clientWidth = 396;
-        sh.fire('dragover', chrome('project-panel-backdrop'));
-        assert.deepEqual([main.hint.covered, 'wraps' in main.hint.dataset], [['--file-drop-covered', '0px'], false]);
+        main.hint.fits = () => true;
+        sh.fire('dragover', strip);
+        assert.deepEqual(says(main), ['Drop files to attach to Main', false, ['--file-drop-covered', '0px']]);
     } finally { main.release(); project.release(); sh.restore(); }
 });
 

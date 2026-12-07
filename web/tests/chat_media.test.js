@@ -854,7 +854,8 @@ test('bindComposerFileTargets stages pasted images and offers the room to the wi
     const leaves = new Set();
     const page = { getClientRects: () => [{}], closest: () => null, contains: (node) => node === page,
         addEventListener: (type, fn) => leaves.add(fn), removeEventListener: (type, fn) => leaves.delete(fn) };
-    const hint = { textContent: '', dataset: {}, style: { setProperty() {} }, parentElement: { getBoundingClientRect: () => ({}) } };
+    const hint = { textContent: '', toggleAttribute() {}, style: { setProperty() {} }, parentElement: { getBoundingClientRect: () => ({}) },
+        scrollWidth: 100, clientWidth: 100, scrollHeight: 20, clientHeight: 20 };  // its sentence shows whole
     const staged = [];
     const prior = [globalThis.window, globalThis.document];
     [globalThis.window, globalThis.document] = [win, { documentElement: { dataset: {} }, querySelectorAll: () => [], querySelector: () => null }];

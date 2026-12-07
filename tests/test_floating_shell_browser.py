@@ -828,8 +828,9 @@ def test_a_file_dropped_on_the_bar_while_a_project_leaves_goes_to_the_room_shown
 # after: the rooms whose field is lit and what the field says, which room the root names, how much of itself each part
 # shows (its own opacity times every box it lies in: 1 is untouched), the field's colour beside the soft crimson, the
 # ring round the composer, the Project's scrim, where the words stand against the field, the draft's visible box, a
-# staged reply and Send, and whether they are said small and stand whole in their box.
-WINDOW_DRAG = """async ([x, y, how]) => {
+# staged reply and Send, whether they are said small and stand whole in their box, and, with `name`, where those words
+# of theirs are drawn (the room's name: an ellipsis or a clamp leaves them outside the words' box).
+WINDOW_DRAG = """async ([x, y, how, name]) => {
     const at = document.elementFromPoint(x, y), transfer = new DataTransfer();
     if (how === 'words') transfer.setData('text/plain', 'notes');
     else transfer.items.add(new File(['dropped'], 'dropped.txt', { type: 'text/plain' }));
@@ -843,12 +844,19 @@ WINDOW_DRAG = """async ([x, y, how]) => {
     const soft = getComputedStyle(probe).backgroundColor;
     probe.remove();
     const box = (el) => { const b = el.getBoundingClientRect(); return { left: b.left, top: b.top, bottom: b.bottom, right: b.right, height: b.height }; };
+    const drawn = (hint, words) => { const text = hint.firstChild, from = words ? hint.textContent.indexOf(words) : -1;
+        if (!text || from < 0) return null;
+        const range = document.createRange();
+        range.setStart(text, from);
+        range.setEnd(text, from + words.length);
+        return box(range); };
     const picture = () => { const lit = rooms().filter((r) => r.querySelector('.drag-active'));
         const room = lit[0] || rooms().find((r) => r.getClientRects().length && !r.closest('[inert]'));
         const field = room?.querySelector('.chat-field'), input = room?.querySelector('textarea'), hint = lit[0]?.querySelector('.chat-drop-hint');
         const words = input && getComputedStyle(input), quote = room?.querySelector('.chat-quote--composer');
         return { lit: lit.map((r) => r.id), receives: document.documentElement.dataset.fileDrop || null,
             words: hint && getComputedStyle(hint).visibility === 'visible' ? hint.textContent : '', hint: hint ? box(hint) : null,
+            named: hint ? drawn(hint, name) : null,
             fit: hint ? { small: hint.hasAttribute('data-wraps'), whole: hint.scrollWidth <= hint.clientWidth && hint.scrollHeight <= hint.clientHeight } : null,
             field: field ? { shows: shows(field), lit: getComputedStyle(field).backgroundColor === soft, ...box(field) } : null,
             draft: input ? { value: input.value, shows: shows(input), scrolled: input.scrollTop,
@@ -872,18 +880,26 @@ WINDOW_DRAG = """async ([x, y, how]) => {
 # The middle of what a selector shows.
 MIDDLE = """(selector) => { const b = [...document.querySelectorAll(selector)].find((el) => el.getClientRects().length).getBoundingClientRect();
     return [b.left + b.width / 2, b.top + b.height / 2]; }"""
+# Main's strip beside a docked Project: its middle, where the room starts, and the panel's edge.
+STRIP = """() => { const room = document.querySelector('#content').getBoundingClientRect();
+    const panel = document.querySelector('#project-panel').getBoundingClientRect();
+    return { at: [(room.left + panel.left) / 2, room.top + room.height / 2], left: room.left, edge: panel.left }; }"""
 SOFTENED, ANYWHERE = 0.55, "Drop files anywhere to attach to "
 
 
-def _window_drag(page, selector, how="drop"):
-    return page.evaluate(WINDOW_DRAG, [*(selector if isinstance(selector, list) else page.evaluate(MIDDLE, selector)), how])
+def _window_drag(page, selector, how="drop", name=None):
+    return page.evaluate(WINDOW_DRAG, [*(selector if isinstance(selector, list) else page.evaluate(MIDDLE, selector)), how, name])
 
 
-def _desk(shell_ui, **transport):
-    page = shell_ui["new_page"](viewport={"width": 1440, "height": 844}, has_touch=False)
+def _desk(shell_ui, *, width=1440, height=844, touch=False, sidebar=None, **transport):
+    """Main on screen in a window of this size; `sidebar` is a sidebar width the owner saved (a wide one leaves a
+    narrow room)."""
+    page = shell_ui["new_page"](viewport={"width": width, "height": height}, has_touch=touch)
     Transport(page, history={1: _addressed(1, "Main"), 42: _addressed(42, "Project")}, **transport)
     page.goto(shell_ui["url"])
     page.wait_for_selector("#chat-messages .chat-message-reply")
+    if sidebar:
+        page.evaluate("width => document.documentElement.style.setProperty('--sidebar-width', width)", sidebar)
     return page
 
 
@@ -936,9 +952,7 @@ def test_with_two_rooms_on_screen_the_file_goes_to_the_room_under_the_pointer(sh
     try:
         project = facts["project"] = _dock_project(page, "600px")
         facts["chosen"] = page.evaluate("() => [...document.querySelectorAll('#primary-sidebar [aria-current]')].map((row) => row.dataset.projectId || row.dataset.navPage)")
-        strip = page.evaluate("""() => { const room = document.querySelector('#content').getBoundingClientRect();
-            const panel = document.querySelector('#project-panel').getBoundingClientRect();
-            return [(room.left + panel.left) / 2, room.top + room.height / 2]; }""")
+        strip = page.evaluate(STRIP)["at"]
         facts["panel"] = _window_drag(page, "#project-panel .chat-messages", "leave")
         facts["strip"] = _window_drag(page, strip)
         facts["sidebar"] = _window_drag(page, "#primary-sidebar")
@@ -968,10 +982,9 @@ def test_mains_words_stand_whole_in_the_part_of_its_field_a_docked_project_leave
     facts = {"engine": shell_ui["engine"], "panel": panel}
     try:
         _dock_project(page, panel)
-        facts["edge"] = page.evaluate("() => document.querySelector('#project-panel').getBoundingClientRect().left")
-        facts["strip"] = _window_drag(page, page.evaluate("""() => { const room = document.querySelector('#content').getBoundingClientRect();
-            const panel = document.querySelector('#project-panel').getBoundingClientRect();
-            return [(room.left + panel.left) / 2, room.top + room.height / 2]; }"""), "leave")
+        strip = page.evaluate(STRIP)
+        facts["edge"] = strip["edge"]
+        facts["strip"] = _window_drag(page, strip["at"], "leave", "Main")
     finally:
         record(f"window-drop-shown-part-{panel}-{shell_ui['engine']}", facts)
         page.close()
@@ -980,7 +993,67 @@ def test_mains_words_stand_whole_in_the_part_of_its_field_a_docked_project_leave
     assert held["field"]["right"] > facts["edge"], ("the case: the field runs under the panel", facts)
     assert held["hint"]["right"] <= facts["edge"] + 0.5, ("the words keep to the part that shows", facts)
     assert held["fit"] == {"small": small, "whole": True}, ("whole: one line where it fits, small lines where not", facts)
+    assert _names(held, facts["edge"]), ("the room's name is drawn in the part that shows", facts)
     assert held["field"]["height"] == facts["strip"]["after"]["field"]["height"], ("no height moves", facts)
+
+
+def _names(held, edge=None):
+    """Whether the room's name is drawn whole inside the words' box (and left of `edge`, a docked panel's): an
+    ellipsis or a clamped line leaves it outside."""
+    named, hint = held["named"], held["hint"]
+    return bool(named) and hint["left"] - 0.5 <= named["left"] and named["right"] <= min(hint["right"], edge or hint["right"]) + 0.5 \
+        and hint["top"] - 0.5 <= named["top"] and named["bottom"] <= hint["bottom"] + 0.5
+
+
+# Another interface language, as the gateway's dictionary brings it (the real i18n module takes the payload): a
+# sentence much longer than the English one, and compact words that name Main.
+GERMAN = {"sentence": "Dateien an einer beliebigen Stelle im Fenster ablegen, um sie dem Hauptchat anzuhängen",
+          "compact": "An Hauptchat anhängen", "name": "Hauptchat"}
+TRANSLATE = """(words) => import('/static/modules/i18n.js').then((i18n) => i18n.applyPayload({ language: 'de', english: false,
+    entries: { 'code:chat.file_drop_main_anywhere': { text: words.sentence }, 'code:chat.file_drop_main_compact': { text: words.compact } } }))"""
+SNAPSHOT_SIDEBAR, SNAPSHOT_PANEL = "426px", "559px"  # widths an owner saved: a wide sidebar, a Project wider than Main's strip
+
+
+@pytest.mark.parametrize("scene", ["tablet-draft", "two-rooms-draft", "translated"])
+def test_the_field_names_its_room_where_the_sentence_does_not_fit(shell_ui, scene):
+    """Where the sentence does not fit what shows of the field, the field says compact words that still name the
+    room, drawn whole: beside a typed draft on a tablet whose owner keeps a wide sidebar (one small line); in Main's
+    strip beside a docked Project, with a draft in Main; and in an empty narrow field in a language whose sentence is
+    long. Where the sentence fits (a wide room, the same draft, the same language) the field says the sentence."""
+    facts = {"engine": shell_ui["engine"], "scene": scene}
+    translated, docked = scene == "translated", scene == "two-rooms-draft"
+    says, name = (GERMAN["compact"], GERMAN["name"]) if translated else ("Attach to Main", "Main")
+    sentence = GERMAN["sentence"] if translated else "Drop files to attach to Main" if docked else ANYWHERE + "Main"
+    narrow = dict(width=1230, height=838, sidebar=SNAPSHOT_SIDEBAR) if docked else dict(width=820, height=1180, touch=True,
+                                                                                    sidebar=SNAPSHOT_SIDEBAR)
+    pages = []
+    try:
+        for room, window, panel in (("narrow", narrow, SNAPSHOT_PANEL), ("wide", {}, "600px")):
+            page = _desk(shell_ui, projects=[PROJECT] if docked else (), **window)
+            pages.append(page)
+            if translated:
+                page.evaluate(TRANSLATE, GERMAN)
+            else:
+                page.fill("#chat-input", "A draft")
+            place = "#chat-messages"
+            if docked:
+                _dock_project(page, panel)
+                strip = page.evaluate(STRIP)
+                place, facts[f"{room}-edge"] = strip["at"], strip["edge"]
+            facts[room] = _window_drag(page, place, "leave", name)
+    finally:
+        record(f"window-drop-names-room-{scene}-{shell_ui['engine']}", facts)
+        for page in pages:
+            page.close()
+    narrow, wide = facts["narrow"]["held"], facts["wide"]["held"]
+    assert narrow["lit"] == ["page-chat"] and wide["lit"] == ["page-chat"], ("the case: Main receives", facts)
+    assert wide["words"] == sentence and wide["fit"]["whole"] and _names(wide, facts.get("wide-edge")), (
+        "where the sentence fits, the field says it", facts)
+    assert narrow["hint"]["right"] - narrow["hint"]["left"] < wide["hint"]["right"] - wide["hint"]["left"], (
+        "the case: less of the field shows", facts)
+    assert narrow["words"] == says and narrow["fit"]["whole"], ("compact words where the sentence does not fit", facts)
+    assert _names(narrow, facts.get("narrow-edge")), ("the room's name is drawn whole in what shows of the field", facts)
+    assert narrow["hint"]["right"] <= narrow["send"] + 0.5, ("the words end before Send", facts)
 
 
 def test_where_nobody_receives_a_file_the_window_still_keeps_it_from_the_browser(shell_ui):

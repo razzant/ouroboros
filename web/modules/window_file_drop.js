@@ -42,14 +42,35 @@ export function isFileDrag(event) {
     return Array.from(event.dataTransfer?.types || []).includes('Files');
 }
 
-// "Anywhere" is true only while one room is on screen.
+// What a field may say, the sentence first ("anywhere" is true only while one room is on screen), then the compact
+// words that still name the room where the sentence does not fit.
 function fieldWords(main, alone) {
     if (main) {
-        return alone ? tr('chat.file_drop_main_anywhere', 'Drop files anywhere to attach to Main')
-            : tr('chat.file_drop_main', 'Drop files to attach to Main');
+        return [alone ? tr('chat.file_drop_main_anywhere', 'Drop files anywhere to attach to Main')
+            : tr('chat.file_drop_main', 'Drop files to attach to Main'),
+        tr('chat.file_drop_main_compact', 'Attach to Main')];
     }
-    return alone ? tr('chat.file_drop_project_anywhere', 'Drop files anywhere to attach to this project')
-        : tr('chat.file_drop_project', 'Drop files to attach to this project');
+    return [alone ? tr('chat.file_drop_project_anywhere', 'Drop files anywhere to attach to this project')
+        : tr('chat.file_drop_project', 'Drop files to attach to this project'),
+    tr('chat.file_drop_project_compact', 'Attach to this project')];
+}
+
+/** Write into `room`'s field the first of its words that shows whole there, and say whether any does. The words keep
+ *  to the part of the field that shows (Main's field runs under a docked Project's panel); each is tried on one line
+ *  and then in two small lines (style.css draws both where the placeholder stands, and one small line beside a typed
+ *  draft). Measured as rendered: another interface language's words are as long as they are. */
+function say({ hint, main }, alone) {
+    const box = hint.parentElement.getBoundingClientRect();
+    const panel = main ? document.querySelector('#project-panel.open')?.getBoundingClientRect() : null;
+    hint.style.setProperty('--file-drop-covered', `${panel ? Math.max(0, box.right - Math.max(box.left, panel.left)) : 0}px`);
+    for (const words of fieldWords(main, alone)) {
+        for (const small of [false, true]) {
+            if (hint.textContent !== words) hint.textContent = words;
+            hint.toggleAttribute('data-wraps', small);
+            if (hint.scrollWidth <= hint.clientWidth && hint.scrollHeight <= hint.clientHeight) return true;
+        }
+    }
+    return false;
 }
 
 const onScreen = (room) => room.page.getClientRects().length > 0 && !room.page.closest('[inert]');
@@ -64,21 +85,8 @@ function receiver(at) {
     return { room, alone: shown.length < 2 };
 }
 
-/** The words keep to the part of the field that shows (Main's field runs under a docked Project's panel), and where
- *  one line of them does not fit there the field says them in two small lines (style.css). Measured as written: another
- *  interface language's words are as long as they are. */
-function fitWords({ hint, main }) {
-    const box = hint.parentElement.getBoundingClientRect();
-    const panel = main ? document.querySelector('#project-panel.open')?.getBoundingClientRect() : null;
-    hint.style.setProperty('--file-drop-covered', `${panel ? Math.max(0, box.right - Math.max(box.left, panel.left)) : 0}px`);
-    delete hint.dataset.wraps;
-    if (hint.scrollWidth > hint.clientWidth) hint.dataset.wraps = '';
-}
-
 /** Light `room`'s field with its words (no room: nothing is lit) and say on the root which room receives. */
 function light(room = null, alone = false) {
-    const words = room ? fieldWords(room.main, alone) : '';
-    if (lit === room && (!room || room.hint.textContent === words)) return;
     if (lit !== room) {
         lit?.inputArea.classList.toggle('drag-active', false);
         room?.inputArea.classList.toggle('drag-active', true);
@@ -88,9 +96,7 @@ function light(room = null, alone = false) {
         if (!room !== !lit) watch(Boolean(room));
         lit = room;
     }
-    if (!lit) return;
-    lit.hint.textContent = words;
-    fitWords(lit);
+    if (lit) say(lit, alone);
 }
 
 /** Remember the element the drag is over, and hear its leave on the element itself. */
