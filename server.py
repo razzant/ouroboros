@@ -1534,7 +1534,7 @@ def main() -> int:
                 _restart_current_process(args.host, actual_port)
         except Exception:
             log.exception("Restart failed; cleanup or transfer is unconfirmed, custody retained")
-            return exit_after_shutdown(1)  # Panic retains termination even when cleanup/transfer failed.
+            return exit_after_shutdown(EXPORT_REFUSED_EXIT_CODE if store_switch.checkout_needs_container_export(DATA_DIR, REPO_DIR) else 1)  # Panic retains termination even when cleanup/transfer failed.
         exit_after_shutdown(RESTART_EXIT_CODE)
 
     restart_thread = threading.Thread(target=_check_restart, daemon=True)

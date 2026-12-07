@@ -482,16 +482,6 @@ def host_git_capture_env(
         work_domain.discard(control) if is_work else _rmtree_control(control)
 
 
-def safe_seat_ignored_and_tip(area: pathlib.Path, git: Optional[Mapping[str, Any]] = None, *, seed_tree: str = "") -> Tuple[List[str], str]:
-    """Inspect a checking area's ignored paths and HEAD tip without consulting child ``.git/config``/index."""
-    if _resolve_host_git_layout(area, git) is None:
-        return [], ""
-    with host_git_capture_env(area, git=git, seed_tree=seed_tree, preserve_index=False) as (op_env, layout):
-        inv = _git_run(area, *_SAFE_GIT_FLAGS, "ls-files", "--others", "--ignored", "--exclude-standard", "-z", env=op_env)
-    ignored = sorted({r for raw in inv.stdout.split(b"\0") if raw and (r := os.fsdecode(raw).rstrip("/"))})
-    return ignored, str(layout["head_sha"] or "")
-
-
 def find_changed_gitlinks(path: pathlib.Path, op_env: Dict[str, str]) -> List[str]:
     """Return tracked ``160000`` gitlink paths holding files, symlinks, special entries, or non-empty dirs."""
     ls_s = _git_run(path, *_SAFE_GIT_FLAGS, "ls-files", "-s", "-z", env=op_env).stdout
@@ -558,37 +548,6 @@ def safe_staged_diverging_paths(path: pathlib.Path, git: Optional[Mapping[str, A
     return _parse_staged_diverging(path, raw)
 
 
-def safe_seat_release_probe(
-    area: pathlib.Path, git: Optional[Mapping[str, Any]] = None, *, seed_tree: str = "", parent: str = "", is_git_tree: bool = False,
-) -> Dict[str, Any]:
-    """Run all read-only Git checks for seat release in a single ephemeral control ``GIT_DIR``."""
-    from ouroboros import work_domain
-
-    if _resolve_host_git_layout(area, git) is None:
-        return {"ignored": [], "tip": "", "unanchored": None, "commit_header": [], "staged_paths": [], "staged_bytes": b""}
-    with host_git_capture_env(area, git=git, preserve_index=True, include_refs=not bool(parent)) as (op_env, layout):
-        tip = str(layout["head_sha"] or "")
-        st_raw = _git_run(area, *_SAFE_GIT_FLAGS, "status", "--porcelain", "-z", "--untracked-files=no", "--no-renames", "--ignore-submodules=all", env=op_env).stdout
-        staged_paths = _parse_staged_diverging(area, st_raw)
-        staged_bytes = (
-            _git_run(area, *_SAFE_GIT_FLAGS, "diff", "--binary", "--no-ext-diff", "--no-textconv", "--no-color", "--ignore-submodules=all", "--cached", "HEAD", env=op_env).stdout
-            if (staged_paths and tip) else b""
-        )
-        unanchored: Optional[int] = None
-        commit_header: List[str] = []
-        if not parent and tip:
-            unanchored = int(_git_run(area, *_SAFE_GIT_FLAGS, "rev-list", "--count", tip, "--not", "--branches", env=op_env).stdout.strip() or "0")
-            if unanchored == 1 and is_git_tree:
-                commit_header = _git_run(area, *_SAFE_GIT_FLAGS, "show", "-s", "--no-show-signature", "--format=%T%n%P%n%s", tip, env=op_env).stdout.decode("utf-8", "replace").splitlines()
-        seed_idx = pathlib.Path(op_env["GIT_INDEX_FILE"]).with_name("index.seed")
-        _write_ctrl_bytes(seed_idx, b"", work_domain.is_work(area), mode=0o600)
-        ign_env = {**op_env, "GIT_INDEX_FILE": str(seed_idx)}
-        _populate_seed_index(area, ign_env, seed_tree, tip)
-        inv = _git_run(area, *_SAFE_GIT_FLAGS, "ls-files", "--others", "--ignored", "--exclude-standard", "-z", env=ign_env)
-        ignored = sorted({r for raw in inv.stdout.split(b"\0") if raw and (r := os.fsdecode(raw).rstrip("/"))})
-    return {"ignored": ignored, "tip": tip, "unanchored": unanchored, "commit_header": commit_header, "staged_paths": staged_paths, "staged_bytes": staged_bytes}
-
-
 def safe_work_fingerprint_index(path: pathlib.Path, git: Optional[Mapping[str, Any]] = None) -> bytes:
     if _resolve_host_git_layout(path, git) is None:
         return b""
@@ -623,16 +582,6 @@ def safe_has_diff(path: pathlib.Path, *, git: Optional[Mapping[str, Any]] = None
             _git_run(path, *flags, "HEAD", env=op_env, check=False).returncode != 0
             or _git_run(path, *flags, "--cached", "HEAD", env=op_env, check=False).returncode != 0
         )
-
-
-def safe_seat_unanchored_count(area: pathlib.Path, tip: str, *, git: Optional[Mapping[str, Any]] = None) -> int:
-    with host_git_capture_env(area, git=git, include_refs=True) as (op_env, _layout):
-        return int(_git_run(area, *_SAFE_GIT_FLAGS, "rev-list", "--count", tip, "--not", "--branches", env=op_env).stdout.strip() or "0")
-
-
-def safe_commit_header(area: pathlib.Path, tip: str, *, git: Optional[Mapping[str, Any]] = None) -> List[str]:
-    with host_git_capture_env(area, git=git) as (op_env, _layout):
-        return _git_run(area, *_SAFE_GIT_FLAGS, "show", "-s", "--no-show-signature", "--format=%T%n%P%n%s", tip, env=op_env).stdout.decode("utf-8", "replace").splitlines()
 
 
 def capture_git_commits(

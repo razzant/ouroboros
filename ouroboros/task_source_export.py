@@ -103,24 +103,34 @@ def seal_all_containers(drive_root: Any, *, strict: bool = False) -> None:
 
 
 def _confined_parts(base: pathlib.Path, rel: str, error_cls: Any, prefix: str = "") -> List[str]:
-    if base.is_symlink():
-        raise error_cls(f"{prefix}export base is a symlink: {base}")
+    del base  # ConfinedDirectory treats base as the configured anchor and confines all descendant parts.
     parts = cf.relative_parts(rel)
     if not parts:
         raise error_cls(f"{prefix}unsafe relative export path: {rel}")
     return parts
 
 
-def _confined_file_sha256(base: pathlib.Path, rel: str, error_cls: Any, *, prefix: str = "") -> Optional[str]:
+def _confined_file_sha256(
+    base: pathlib.Path, rel: str, error_cls: Any, *, prefix: str = "", sync_dirs: bool = False,
+) -> Optional[str]:
     parts = _confined_parts(base, rel, error_cls, prefix)
     try:
-        with cf.confined_directory(base, parts[:-1]) as directory:
+        with contextlib.ExitStack() as stack:
+            directory = stack.enter_context(cf.ConfinedDirectory(base))
+            dirs = [directory]
+            for part in parts[:-1]:
+                directory = stack.enter_context(directory.child(part))
+                dirs.append(directory)
             fh, _st = directory.open(parts[-1])
             with fh:
                 h = hashlib.sha256()
                 for chunk in iter(lambda: fh.read(1 << 20), b""):
                     h.update(chunk)
-                return h.hexdigest()
+                digest = h.hexdigest()
+            if sync_dirs:
+                for d in reversed(dirs):
+                    d.sync_dir()
+            return digest
     except FileNotFoundError:
         return None
     except OSError as exc:
@@ -153,8 +163,7 @@ def _write_confined_stream(
     tmp_name = atomic_temp_path(base.joinpath(*parts)).name
     try:
         if not os.path.lexists(base):
-            anchor = base.parents[2] if len(base.parts) >= 3 and base.parts[-3:-1] == ("task_results", "artifacts") else None
-            tss._mkdir_and_sync_ancestors(base, anchor=anchor)
+            tss._mkdir_and_sync_ancestors(base, anchor=base)
         with contextlib.ExitStack() as stack:
             directory = stack.enter_context(cf.ConfinedDirectory(base))
             for part in parts[:-1]:
@@ -169,49 +178,112 @@ def _write_confined_stream(
         raise
 
 
+def _retired_set_for(root: Any, task_id: str) -> set:
+    from ouroboros.saved_state_retirement import retired_lines
+
+    if root is None:
+        return set()
+    return {
+        (str(item.get("folder") or ""), str(item.get("name") or ""), item.get("sha256"))
+        for item in retired_lines(pathlib.Path(root), task_id, strict=True)
+    }
+
+
+def _is_retired_row(retired: set, rel_path: str, sha256: str) -> bool:
+    if not retired:
+        return False
+    parts = pathlib.PurePosixPath(rel_path).parts
+    if len(parts) != 3 or parts[0] != "source_handles" or parts[1] not in ("context_checkpoints", "working"):
+        return False
+    return (parts[1], parts[2], sha256) in retired or (parts[1], parts[2], None) in retired
+
+
+def _can_replace_differing_loose(rel_path: str, category: str, row_sha: str) -> bool:
+    from ouroboros.source_retention import source_handle_digest
+
+    return category == CHECKPOINT_CATEGORY and bool(d := source_handle_digest(rel_path)) and d == row_sha
+
+
+def _export_rows_locked(
+    drive_root: pathlib.Path, tid: str, db_path: pathlib.Path, base: pathlib.Path, rel_prefix: str,
+    categories: Optional[Iterable[str]], error_cls: Any, *, prefix: str = "", report: Optional[Dict[str, Any]] = None,
+) -> int:
+    from ouroboros.source_retention import source_handle_digest
+
+    allowed_cats = set(categories) if categories is not None else None
+    try:
+        retired = _retired_set_for(drive_root, tid)
+    except (OSError, ValueError) as exc:
+        raise error_cls(f"{prefix}unreadable retirement ledger for {tid}: {exc}") from exc
+    rows = [
+        row for row in tss.list_sources(drive_root, tid, include_retired=False, container_path=db_path)
+        if (allowed_cats is None or row["category"] in allowed_cats)
+        and not _is_retired_row(retired, row["path"], row["sha256"])
+    ]
+    if not rows:
+        return 0
+    if report is not None:
+        report["packs"] += 1
+    exported = 0
+    for row in rows:
+        validate_container_namespace(row["path"], row["category"], error_cls, prefix=prefix)
+        if row["category"] == CHECKPOINT_CATEGORY and (d := source_handle_digest(row["path"])) and d != row["sha256"]:
+            raise error_cls(f"{prefix}checkpoint digest mismatch for {row['path']}")
+        target_rel = f"{rel_prefix}{row['path']}"
+        existing = _confined_file_sha256(base, target_rel, error_cls, prefix=prefix, sync_dirs=True)
+        if existing == row["sha256"]:
+            continue
+        if existing is not None and not _can_replace_differing_loose(row["path"], row["category"], row["sha256"]):
+            raise error_cls(f"{prefix}conflicting loose file at {row['path']}; refusing overwrite")
+        try:
+            chunks = tss.iter_source_chunks(drive_root, tid, row["path"], container_path=db_path)
+            _write_confined_stream(base, target_rel, chunks, row["sha256"], int(row["size"]), error_cls, prefix=prefix)
+        except error_cls:
+            raise
+        except (ValueError, sqlite3.Error) as exc:
+            raise error_cls(f"{prefix}container handle {row['path']}: {exc}") from exc
+        exported += 1
+        if report is not None:
+            report["handles"] += 1
+            report["bytes"] += int(row["size"])
+    return exported
+
+
 def _materialize_container_rows(
     root: pathlib.Path, task_id: str, db_path: pathlib.Path, report: Dict[str, Any], *,
     categories: Optional[Iterable[str]] = None,
 ) -> None:
     from ouroboros.evidence_packs import EvidenceCorrupt
 
-    allowed_cats = set(categories) if categories is not None else None
     tid = validate_task_id(task_id)
-    with tss._container_lock(db_path, create_parent=False):
+    with tss._container_lock(db_path, create_parent=False, anchor=root):
         tss._seal_container_unlocked(db_path, strict=True)
-        rows = tss.list_sources(root, task_id, include_retired=False, container_path=db_path)
-        if allowed_cats is not None:
-            rows = [row for row in rows if row["category"] in allowed_cats]
-        if not rows:
-            return
-        report["packs"] += 1
-        for row in rows:
-            validate_container_namespace(row["path"], row["category"], EvidenceCorrupt, prefix="evidence_corrupt: ")
-            root_rel = f"task_results/artifacts/{tid}/{row['path']}"
-            if _confined_file_sha256(root, root_rel, EvidenceCorrupt, prefix="evidence_corrupt: ") == row["sha256"]:
-                continue
-            try:
-                chunks = tss.iter_source_chunks(root, task_id, row["path"], container_path=db_path)
-                _write_confined_stream(root, root_rel, chunks, row["sha256"], int(row["size"]), EvidenceCorrupt, prefix="evidence_corrupt: ")
-            except EvidenceCorrupt:
-                raise
-            except (ValueError, sqlite3.Error) as exc:
-                raise EvidenceCorrupt(f"evidence_corrupt: container handle {row['path']}: {exc}") from exc
-            report["handles"] += 1
-            report["bytes"] += int(row["size"])
+        _export_rows_locked(
+            root, tid, db_path, root, f"task_results/artifacts/{tid}/",
+            categories, EvidenceCorrupt, prefix="evidence_corrupt: ", report=report,
+        )
 
 
 def container_pending_restore_bytes(roots: Iterable[Any], *, categories: Optional[Iterable[str]] = None) -> int:
+    from ouroboros.source_retention import source_handle_digest
+
     allowed_cats = set(categories) if categories is not None else None
     total = 0
     for root, task_id, db_path in _iter_task_containers(roots, strict=True):
         tid, root_p = validate_task_id(task_id), pathlib.Path(root)
+        retired = _retired_set_for(root_p, tid)
         for row in tss.list_sources(root, task_id, include_retired=False, container_path=db_path):
-            if allowed_cats is not None and row["category"] not in allowed_cats:
+            if (allowed_cats is not None and row["category"] not in allowed_cats) or _is_retired_row(retired, row["path"], row["sha256"]):
                 continue
             validate_container_namespace(row["path"], row["category"], ValueError)
-            if _confined_file_sha256(root_p, f"task_results/artifacts/{tid}/{row['path']}", ValueError) != row["sha256"]:
-                total += int(row["size"])
+            if row["category"] == CHECKPOINT_CATEGORY and (d := source_handle_digest(row["path"])) and d != row["sha256"]:
+                raise ValueError(f"checkpoint digest mismatch for {row['path']}")
+            existing = _confined_file_sha256(root_p, f"task_results/artifacts/{tid}/{row['path']}", ValueError)
+            if existing == row["sha256"]:
+                continue
+            if existing is not None and not _can_replace_differing_loose(row["path"], row["category"], row["sha256"]):
+                raise ValueError(f"conflicting loose file at {row['path']}; refusing overwrite")
+            total += int(row["size"])
     return total
 
 
@@ -265,22 +337,17 @@ def export_sources_to_loose(
     drive_root: Any, task_id: str, *, target_root: Any = None,
     container_path: Any = None, categories: Optional[Iterable[str]] = None,
 ) -> int:
-    """Materialize active sources from ``sources.sqlite`` back to loose files atomically."""
-    allowed_cats = set(categories) if categories is not None else None
-    rows = tss.list_sources(drive_root, task_id, include_retired=False, container_path=container_path)
-    base = pathlib.Path(target_root) if target_root is not None else pathlib.Path(drive_root) / "task_results" / "artifacts" / validate_task_id(task_id)
-    exported = 0
-    for row in rows:
-        if allowed_cats is not None and row["category"] not in allowed_cats:
-            continue
-        rel = row["path"]
-        validate_container_namespace(rel, row["category"], ValueError)
-        if _confined_file_sha256(base, rel, ValueError) == row["sha256"]:
-            continue
-        chunks = tss.iter_source_chunks(drive_root, task_id, rel, container_path=container_path)
-        _write_confined_stream(base, rel, chunks, row["sha256"], int(row["size"]), ValueError)
-        exported += 1
-    return exported
+    """Materialize active sources from ``sources.sqlite`` back to loose files atomically under lock."""
+    tid = validate_task_id(task_id)
+    db_path = tss._resolve_db_path(drive_root, tid, container_path)
+    if not os.path.lexists(db_path):
+        return 0
+    if db_path.is_symlink() or not db_path.is_file():
+        raise ValueError(f"unsafe source container: {db_path}")
+    with tss._container_lock(db_path, create_parent=False, anchor=drive_root):
+        tss._seal_container_unlocked(db_path, strict=True)
+        base, rel_prefix = (pathlib.Path(target_root), "") if target_root is not None else (pathlib.Path(drive_root), f"task_results/artifacts/{tid}/")
+        return _export_rows_locked(pathlib.Path(drive_root), tid, db_path, base, rel_prefix, categories, ValueError)
 
 
 def merge_child_container(
@@ -343,7 +410,7 @@ def _rewrite_conflict_manifest(
         for entry in files.values():
             if isinstance(entry, dict) and isinstance(entry.get("blob"), str) and entry["blob"]:
                 entry["blob"] = _verify_ref(entry["blob"], entry.get("sha256"), entry.get("size"))
-    return (json.dumps(doc, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8") if changed else raw_bytes
+    return (utils.json_dumps_utf8(doc, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8") if changed else raw_bytes
 
 
 def _merge_residual_conflict_group(
@@ -442,7 +509,7 @@ def _merge_child_container_inner(
         raise ValueError(f"unsafe child source container: {child_db}")
     retired_ledger = {
         (str(item.get("folder") or ""), str(item.get("name") or ""), item.get("sha256"))
-        for item in retired_lines(canonical, task_id)
+        for item in retired_lines(canonical, task_id, strict=True)
     }
     with tss._container_lock(child_db, create_parent=False):
         fence_publication()
@@ -451,14 +518,17 @@ def _merge_child_container_inner(
         merged = 0
         amp_totals: Dict[str, Tuple[int, int, int]] = {}
         residual_groups: Dict[Tuple[str, ...], List[Tuple[Dict[str, Any], List[str]]]] = {}
+        from ouroboros.source_retention import source_handle_digest
         for row in rows:
             parts = validate_container_namespace(row["path"], row["category"], ValueError)
             if row["category"] == "workspace_residual":
                 gkey = tuple(parts[:2]) if len(parts) >= 3 else tuple(parts)
                 residual_groups.setdefault(gkey, []).append((row, parts))
                 continue
+            if (d := source_handle_digest(row["path"])) and d != row["sha256"]:
+                raise ValueError(f"child checkpoint digest mismatch: {row['path']}")
             fence_publication()
-            if (parts[1], parts[2], row["sha256"]) in retired_ledger or (parts[1], parts[2], None) in retired_ledger:
+            if _is_retired_row(retired_ledger, row["path"], row["sha256"]):
                 continue
             try:
                 merged += _merge_single_row(canonical, drive, task_id, child_db, row, amp_totals)

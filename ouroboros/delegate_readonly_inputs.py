@@ -239,7 +239,7 @@ def _dispatch_read_binding(reader: Any, args: dict, *, defer_reads=None) -> Any:
     if root not in INPUT_FILE_ROOTS:
         raise ValueError("input_files needs an ordinary read_file root")
     return build_resolved_resource_binding(reader, root=root, operation="read", path=args.get("path") or ".",
-                                           defer_reads=defer_reads)
+                                           defer_reads=defer_reads, allow_virtual=False)
 
 
 def selected_read_binding(reader: Any, args: dict, *, exact: Optional[pathlib.Path] = None,
@@ -266,7 +266,7 @@ def selected_read_binding(reader: Any, args: dict, *, exact: Optional[pathlib.Pa
         raise PermissionError(PRESENCE_RESOURCE_BLOCKED)
     if historic and "path" not in fixed and bound.get("root") in ROOTS:
         binding = build_resolved_resource_binding(reader, root=bound["root"], operation="read", path=bound["path"],
-                                                  literal=True)
+                                                  literal=True, allow_virtual=False)
     else:
         binding = _dispatch_read_binding(reader, bound, defer_reads=defer_reads)
     if exact is None and bound != args:
@@ -857,7 +857,7 @@ def _lineage_copies(ctx: Any, root: pathlib.Path) -> List[Dict[str, Any]]:
                 relative = source.relative_to(base)
                 if source.is_symlink():
                     continue
-                binding = build_resolved_resource_binding(reader, root=label, operation="read", path=str(source))
+                binding = build_resolved_resource_binding(reader, root=label, operation="read", path=str(source), allow_virtual=False)
                 if runtime_check(binding.target_path):
                     continue
                 if block_reason_for_path(reader, binding.target_path, "read_bytes", binding):

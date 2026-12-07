@@ -511,20 +511,40 @@ def _export_wake_transitions(root: pathlib.Path) -> Dict[str, Any]:
 def _hand_off_stores(root: pathlib.Path) -> str:
     """Return the root and its retained drives to compatible journal and Project lock formats."""
     try:
-        from ouroboros import dialogue_store, evidence_packer, project_registry_recovery, store_journal, task_source_store
+        from ouroboros import dialogue_store, evidence_packer, project_registry_recovery, store_journal, task_source_export
 
         for drive in (root, *store_import.descendant_drives(root)):
             project_registry_recovery.hand_off(drive)
             store.hand_off(drive)
             dialogue_store.hand_off(drive)
-            task_source_store.seal_all_containers(drive)
+            task_source_export.seal_all_containers(drive, strict=True)
             store_journal.prepare_evidence_index(drive, handoff=True)  # a rebuildable cache: never refuses
             if drive != root:
                 evidence_packer.enroll_observed_child(drive, canonical=root)
         usage_store.hand_off(root)
-    except (OSError, sqlite3.OperationalError, store.StoreError, UsageAccountingError) as exc:
+    except (OSError, sqlite3.Error, store.StoreError, UsageAccountingError, ValueError) as exc:
         return f"{type(exc).__name__}: {exc}"
     return ""
+
+
+def checkout_needs_container_export(root: Any, repo_dir: Any) -> bool:
+    """True when the checked-out body lacks container readers (or HEAD/export state is unconfirmed)."""
+    if not repo_dir:
+        return False
+    root_p = pathlib.Path(root)
+    try:
+        head = rev_parse(repo_dir, "HEAD")
+    except Exception:
+        try:
+            return bool(_has_or_unreadable_containers(root_p))
+        except Exception:
+            return True
+    if head:
+        try:
+            return bool(lacks_source_container_reader(repo_dir, head))
+        except Exception:
+            return True
+    return bool(_has_or_unreadable_containers(root_p))
 
 
 def next_engine_pin(repo_dir: Any, target_sha: str):

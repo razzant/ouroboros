@@ -187,6 +187,18 @@ class ConfinedDirectory:
     def child(self, name: str) -> "ConfinedDirectory":
         return ConfinedDirectory(_parent=self, _name=name)
 
+    def sync_dir(self) -> None:
+        """Fsync the held POSIX directory descriptor so entry creation/replacement is durable."""
+        if self.api:
+            return
+        from ouroboros.utils import _FOLDER_SYNC_UNSUPPORTED
+
+        try:
+            os.fsync(self.handle)
+        except OSError as exc:
+            if exc.errno not in _FOLDER_SYNC_UNSUPPORTED:
+                raise
+
     def ensure_child(self, name: str, *, fsync_on_create: bool = False) -> "ConfinedDirectory":
         if not native_name(name):
             raise OSError(errno.EINVAL, "not a plain directory component")
@@ -205,12 +217,7 @@ class ConfinedDirectory:
             except FileExistsError:
                 pass
             if created and fsync_on_create:
-                from ouroboros.utils import _FOLDER_SYNC_UNSUPPORTED
-                try:
-                    os.fsync(self.handle)
-                except OSError as exc:
-                    if exc.errno not in _FOLDER_SYNC_UNSUPPORTED:
-                        raise
+                self.sync_dir()
             return self.child(name)
 
     def write_atomic_stream(
@@ -246,8 +253,6 @@ class ConfinedDirectory:
             finally:
                 os.close(fd)
             return
-        from ouroboros.utils import _FOLDER_SYNC_UNSUPPORTED
-
         with contextlib.suppress(FileNotFoundError):
             if not stat.S_ISREG(os.stat(name, dir_fd=self.handle, follow_symlinks=False).st_mode):
                 raise OSError(errno.EISDIR, "unexpected non-regular target")
@@ -260,11 +265,7 @@ class ConfinedDirectory:
             os.replace(tmp_name, name, src_dir_fd=self.handle, dst_dir_fd=self.handle)
             keep_tmp = False
             if fsync_dir:
-                try:
-                    os.fsync(self.handle)
-                except OSError as exc:
-                    if exc.errno not in _FOLDER_SYNC_UNSUPPORTED:
-                        raise
+                self.sync_dir()
         finally:
             if keep_tmp:
                 with contextlib.suppress(OSError):

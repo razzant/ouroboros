@@ -1009,7 +1009,7 @@ def _code_search(ctx: ToolContext, query: str, path: str = ".",
     # An admitted, absent path is an ordinary discovery miss: a typed warning
     # (parity with list_files/read_file), never a denial or an invalid query.
     from ouroboros import work_domain
-    from ouroboros.task_source_store import append_fallback_virtual_matches, has_virtual_source, merge_virtual_search
+    from ouroboros.task_source_views import append_fallback_virtual_matches, has_virtual_source, merge_virtual_search
 
     # A work root is searched by held descriptors only (``work_domain``): no service process opens its paths.
     work = work_domain.is_work(search_root)

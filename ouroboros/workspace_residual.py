@@ -8,9 +8,10 @@ and untracked files into ``sources.sqlite`` (SHA-256 verified) and release verif
 
 from __future__ import annotations
 
-import contextlib, hashlib, json, logging, os, pathlib, re, sqlite3, stat, subprocess, tempfile, time, zipfile
+import contextlib, hashlib, json, logging, os, pathlib, re, stat, tempfile, time, zipfile
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 
+from ouroboros import utils
 from ouroboros.workspace_residual_git import (
     _SAFE_GIT_FLAGS,
     ResidualCaptureRefused as ResidualCaptureRefused,
@@ -20,13 +21,8 @@ from ouroboros.workspace_residual_git import (
     is_initializing_worktree_lock as is_initializing_worktree_lock,
     readonly_patch_unsaved,
     safe_checkout_work,
-    safe_commit_header,
     safe_git_diffs,
-    safe_has_diff,
     safe_index_path,
-    safe_seat_ignored_and_tip as safe_seat_ignored_and_tip,
-    safe_seat_release_probe,
-    safe_seat_unanchored_count,
     safe_staged_diverging_paths,
     safe_work_fingerprint_index,
     scan_git_objects_for_secrets,
@@ -333,7 +329,7 @@ def _fingerprint_from_tokens(index_bytes: bytes, tip: Any, tokens: Mapping[str, 
     digest.update(index_bytes)
     digest.update(str(tip or "").encode("utf-8"))
     for rel in sorted(tokens):
-        digest.update(rel.encode("utf-8", "surrogateescape") + b"\0")
+        digest.update(os.fsencode(rel) + b"\0")
         digest.update(tokens[rel])
     return digest.hexdigest()
 
@@ -342,7 +338,7 @@ def _container_target(root: pathlib.Path, task_id: str, fallback_key: str) -> Tu
     tid = str(task_id or "").strip()
     if tid:
         return tid, None
-    key = hashlib.sha256(fallback_key.encode("utf-8", "replace")).hexdigest()[:16]
+    key = hashlib.sha256(os.fsencode(fallback_key)).hexdigest()[:16]
     return f"residual-{key}", pathlib.Path(root) / "task_results" / "artifacts" / f"residual-{key}" / "source_handles" / "sources.sqlite"
 
 
@@ -426,7 +422,7 @@ def capture_workspace_to_container(
             elif kind == "file":
                 raw_leaf = pathlib.PurePosixPath(rel.replace("\\", "/")).name
                 safe_leaf = re.sub(r"[^A-Za-z0-9._-]", "_", raw_leaf)[:64].rstrip(". ") or "blob"
-                blob_rel = f"{RESIDUAL_CATEGORY}/{source_tag}/blobs/{hashlib.sha256(rel.encode('utf-8', 'replace')).hexdigest()[:12]}-{safe_leaf}"
+                blob_rel = f"{RESIDUAL_CATEGORY}/{source_tag}/blobs/{hashlib.sha256(os.fsencode(rel)).hexdigest()[:12]}-{safe_leaf}"
                 staged_files.append((rel, info["stage_file"], blob_rel))
                 entries[rel] = {"type": "file", "mode": info["mode"], "blob": blob_rel, "sha256": info["sha256"], "size": info["size"]}
             else:
@@ -438,19 +434,19 @@ def capture_workspace_to_container(
         m_doc = {"schema": 1, "source_tag": source_tag, "path": str(path), "tip": work.get("tip"),
                  "commit_base": commit_base, **({"bundle": bundle_rel} if bundle_rel else {}), "files": entries}
         m_rel = f"{RESIDUAL_CATEGORY}/{source_tag}/manifest.json"
-        m_bytes = (json.dumps(m_doc, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+        m_bytes = (utils.json_dumps_utf8(m_doc, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
         r_bytes: Optional[bytes] = None
         receipt_rel = ""
         if record_receipt and caches:
             receipt = {"schema": 1, "policy": "fork_2a_rebuildable_caches", "path": str(path),
                        "released_caches": [{"path": rel, "size": (path / rel).lstat().st_size if (path / rel).is_file() else 0} for rel in caches]}
-            r_bytes = (json.dumps(receipt, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+            r_bytes = (utils.json_dumps_utf8(receipt, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
             receipt_rel = f"{RESIDUAL_CATEGORY}/{source_tag}/residual_receipt.json"
         if (
             any(_has_installation_secrets(buf, secret_values) for buf in (patch_bytes, staged_bytes, working_bytes, commits_bytes, m_bytes, r_bytes or b""))
-            or any(_has_installation_secrets(rel.encode("utf-8", "surrogateescape"), secret_values) for rel in all_paths)
-            or any(_has_installation_secrets(rel.encode("utf-8", "surrogateescape"), secret_values) for rel in caches)
-            or _has_installation_secrets(source_tag.encode("utf-8", "surrogateescape"), secret_values)
+            or any(_has_installation_secrets(os.fsencode(rel), secret_values) for rel in all_paths)
+            or any(_has_installation_secrets(os.fsencode(rel), secret_values) for rel in caches)
+            or _has_installation_secrets(os.fsencode(source_tag), secret_values)
             or scan_git_objects_for_secrets(path, rev_args, secret_values, git=git, include_staged_exclude=secret_paths)
         ):
             raise ResidualCaptureRefused("installation_secret", "workspace diff, metadata, or commit contains installation secret")
@@ -472,7 +468,7 @@ def capture_workspace_to_container(
             if raw_patch:
                 _put_verified_bytes(data_root, tid, f"{RESIDUAL_CATEGORY}/{source_tag}/{patch_name}", raw_patch, source_id=f"{source_tag}-{patch_name}", c_path=c_path, totals=totals)
         for rel, stage_file, blob_rel in staged_files:
-            sha, fsize = _put_verified_file(data_root, tid, blob_rel, stage_file, source_id=rel[:160], c_path=c_path, totals=totals)
+            sha, fsize = _put_verified_file(data_root, tid, blob_rel, stage_file, source_id=utils.path_for_prose(rel)[:160], c_path=c_path, totals=totals)
             if (sha, fsize) != (entries[rel]["sha256"], entries[rel]["size"]):
                 raise ValueError(f"staged blob mismatch after verification: {rel}")
         _put_verified_bytes(data_root, tid, m_rel, m_bytes, source_id=f"{source_tag}-manifest", c_path=c_path, totals=totals)
@@ -781,172 +777,6 @@ def discard_unsaved_copy(
     return bool(sw._retire_worktree(row, root, data_dir, str(row.get("branch") or ""), holds=holds, reasons=reasons))
 
 
-def verify_seat_ignored_before_release(
-    data_root: pathlib.Path, task_id: str, area: pathlib.Path, home: pathlib.Path, ignored: List[str],
-) -> bool:
-    """Before removing a receipted seat, verify live ignored/cache/commit custody in ``sources.sqlite``."""
-    from ouroboros import secret_masking, task_source_store as tss
-    from ouroboros.review_checking import EVIDENCE_DIRNAME, _IGNORED_EVIDENCE_DIRS
-
-    if not (area.exists() or area.is_symlink()):
-        return True
-    if area.is_symlink():
-        return False
-    try:
-        marker = json.loads((home / "checking.json").read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        marker = {}
-    except (OSError, ValueError):
-        return False
-    git_meta = marker.get("git") if isinstance(marker.get("git"), dict) else None
-    source = marker.get("source") if isinstance(marker.get("source"), dict) else {}
-    cap_id = str(marker.get("capture_id") or "")
-    if (area / ".git").is_symlink() and not (git_meta and git_meta.get("objects")):
-        return False
-    is_git_seat = bool(git_meta and git_meta.get("objects")) or source.get("kind") == "git_tree"
-    excl = {EVIDENCE_DIRNAME, *_IGNORED_EVIDENCE_DIRS}
-    cands = {r for rel in (ignored or ()) if (r := rel.rstrip("/")) and r.split("/", 1)[0] not in excl and os.path.lexists(area / r)}
-    has_git_dir = is_git_seat and ((area / ".git").exists() or (area / ".git").is_symlink() or bool(git_meta and git_meta.get("objects")))
-    probe: Optional[Dict[str, Any]] = None
-    if has_git_dir:
-        try:
-            probe = safe_seat_release_probe(area, git_meta, seed_tree=str(source.get("tree") or ""), parent=str(source.get("parent") or ""), is_git_tree=(source.get("kind") == "git_tree"))
-        except Exception:
-            return False
-        cands.update(r for rel in probe["ignored"] if (r := rel.rstrip("/")) and r.split("/", 1)[0] not in excl and os.path.lexists(area / r))
-    tip = probe["tip"] if probe else ""
-    caches, non_cache = ([], []) if not cands else classify_ignored_paths(area, sorted(cands))
-    if non_cache:
-        return False
-    commit_base = _seat_commit_base(area, {"tip": tip}, marker, probe=probe) if is_git_seat else ""
-    if commit_base is None:
-        return False
-    commits_bytes, bundle_bytes = (b"", b"")
-    staged_paths = probe["staged_paths"] if probe else []
-    staged_bytes = probe["staged_bytes"] if probe else b""
-    try:
-        s_vals = secret_masking.installation_secret_bytes()
-        rev_args: List[str] = []
-        if commit_base:
-            commits_bytes, bundle_bytes, rev_args = capture_git_commits(area, commit_base, tip, git=git_meta)
-        if (_has_installation_secrets(commits_bytes, s_vals) or _has_installation_secrets(staged_bytes, s_vals)
-                or _has_installation_secrets(cap_id.encode("utf-8", "surrogateescape"), s_vals)
-                or scan_git_objects_for_secrets(area, rev_args, s_vals, git=git_meta, include_staged_exclude=(() if staged_paths else None))):
-            return False
-    except Exception:
-        return False
-    if caches or commits_bytes or bundle_bytes or staged_bytes:
-        try:
-            tag = hashlib.sha256((f"seat:{home.name}:{area}:{cap_id}" if cap_id else f"seat:{home.name}:{area}").encode("utf-8", "replace")).hexdigest()[:12]
-            tid, c_path = _container_target(data_root, task_id, f"{area}:seat-{tag}")
-            r_bytes: Optional[bytes] = None
-            if caches:
-                receipt = {"schema": 1, "policy": "fork_2a_rebuildable_caches", "path": str(area),
-                           "released_caches": [{"path": rel, "size": (area / rel).lstat().st_size if (area / rel).is_file() else 0} for rel in caches]}
-                r_bytes = (json.dumps(receipt, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
-                if (_has_installation_secrets(r_bytes, s_vals)
-                        or any(_has_installation_secrets(rel.encode("utf-8", "surrogateescape"), s_vals) for rel in caches)):
-                    return False
-            totals = [0, 0, 0]
-            if r_bytes is not None:
-                _put_verified_bytes(data_root, tid, f"{RESIDUAL_CATEGORY}/seat-{tag}/residual_receipt.json",
-                                    r_bytes, source_id=f"seat-{tag}-receipt", c_path=c_path, totals=totals)
-            for pname, pbytes in (("staged.patch", staged_bytes), ("commits.patch", commits_bytes), ("commits.bundle", bundle_bytes)):
-                if pbytes:
-                    _put_verified_bytes(data_root, tid, f"{RESIDUAL_CATEGORY}/seat-{tag}/{pname}", pbytes, source_id=f"seat-{tag}-{pname.split('.')[0]}", c_path=c_path, totals=totals)
-            if totals[2]:
-                with contextlib.suppress(OSError, ValueError):
-                    tss.record_write_amp(data_root, logical_bytes=totals[0], stored_bytes=totals[1], category=RESIDUAL_CATEGORY, writes=totals[2])
-        except Exception:
-            log.debug("Seat %s residual custody write failed", home, exc_info=True)
-            return False
-    return True
-
-
-def _seat_commit_base(
-    area: pathlib.Path, work: Dict[str, Any], marker: Dict[str, Any], *, probe: Optional[Mapping[str, Any]] = None,
-) -> Optional[str]:
-    from ouroboros.review_checking import _EMPTY_TREE
-
-    source = marker.get("source") if isinstance(marker.get("source"), dict) else {}
-    git_meta = marker.get("git") if isinstance(marker.get("git"), dict) else None
-    if (area / ".git").is_symlink() and not (git_meta and git_meta.get("objects")):
-        return None
-    has_git = (area / ".git").exists() or (area / ".git").is_symlink() or bool(git_meta and git_meta.get("objects"))
-    if not has_git:
-        return ""
-    parent, tip = str(source.get("parent") or ""), str(work.get("tip") or "")
-    if not tip:
-        return None
-    if parent:
-        return parent if tip != parent else ""
-    try:
-        unanchored = probe.get("unanchored") if probe is not None else safe_seat_unanchored_count(area, tip, git=git_meta)
-        if unanchored is None:
-            return None
-        if unanchored == 0:
-            return ""
-        if unanchored == 1 and source.get("kind") == "git_tree":
-            hdr = probe.get("commit_header") if probe is not None else safe_commit_header(area, tip, git=git_meta)
-            if hdr == [_EMPTY_TREE, "", "ouroboros: empty base of a review seat"]:
-                return ""
-    except Exception:
-        return None
-    return "__root__" if source.get("kind") == "git_tree" else None
-
-
-def prepare_review_seat_release(
-    data_root: pathlib.Path, task_id: str, area: pathlib.Path, home: pathlib.Path, *, marker: Optional[Dict[str, Any]] = None,
-) -> Dict[str, Any]:
-    """Auto-capture uncaptured diffs/commits/files + disclose caches and write durable receipt."""
-    from ouroboros.review_checking import _capture_directory
-    from ouroboros.utils import atomic_write_json
-
-    if area.is_symlink():
-        return {"ok": False, "reason": CAPTURE_UNPROVEN}
-    if not area.is_dir():
-        return {"ok": True, "receipt": {"status": "retained", "auto_captured": True, "cleanup_error": ""}}
-    try:
-        if marker is None:
-            try:
-                marker = json.loads((home / "checking.json").read_text(encoding="utf-8"))
-            except FileNotFoundError:
-                marker = {}
-        git_meta = marker.get("git") if isinstance(marker.get("git"), dict) else None
-        if (area / ".git").is_symlink() and not (git_meta and git_meta.get("objects")):
-            return {"ok": False, "reason": CAPTURE_UNPROVEN}
-        work = safe_checkout_work(area, git_meta)
-        if not work.get("tip"):
-            return {"ok": False, "reason": CAPTURE_UNPROVEN}
-        commit_base = _seat_commit_base(area, work, marker)
-        if commit_base is None:
-            return {"ok": False, "reason": "commits_unprotected"}
-        caches, non_cache = classify_ignored_paths(area, work["ignored"])
-        if non_cache:
-            return {"ok": False, "reason": CAPTURE_UNPROVEN, "non_cache_ignored": non_cache}
-        capture: Optional[Dict[str, Any]] = None
-        cap_id = str(marker.get("capture_id") or "")
-        if safe_has_diff(area, git=git_meta) or work["tracked"] or work["untracked"] or caches or commit_base:
-            tag = hashlib.sha256((f"seat:{home.name}:{area}:{cap_id}" if cap_id else f"seat:{home.name}:{area}").encode("utf-8", "replace")).hexdigest()[:12]
-            capture = capture_workspace_to_container(
-                pathlib.Path(data_root), task_id, area, work, caches, source_tag=f"seat-{tag}", commit_base=commit_base, git=git_meta,
-            )
-        evidence_dir = _capture_directory(home, marker)
-        receipt = {
-            "status": "retained", "auto_captured": True, "evidence_dir": str(evidence_dir),
-            "source": dict(marker.get("source") or {}), **({"residual_capture": capture} if capture else {}),
-            "cleanup_error": "",
-        }
-        atomic_write_json(evidence_dir / "summary.json", receipt)
-        return {"ok": True, "receipt": receipt}
-    except ResidualCaptureRefused as exc:
-        log.debug("Seat %s release preparation refused (%s)", home, exc.reason, exc_info=True)
-        return {"ok": False, "reason": exc.reason}
-    except (OSError, sqlite3.Error, subprocess.SubprocessError, ValueError):
-        log.debug("Seat %s release preparation refused", home, exc_info=True)
-        return {"ok": False, "reason": CAPTURE_UNPROVEN}
-
-
 def try_adopt_unadopted_drive(
     canonical: pathlib.Path, drive: pathlib.Path, task_id: str,
     *, stop: Any = None, budget: Optional[Dict[str, Any]] = None,
@@ -954,20 +784,22 @@ def try_adopt_unadopted_drive(
     """Bounded adopt-first recovery returning ``'adopted' | 'deferred' | 'failed'``."""
     from ouroboros import headless
     from ouroboros.store import StoreBusy, StoreError
-    from ouroboros.task_custody import CustodyBusy, _copied_back
+    from ouroboros.task_custody import CustodyBusy, PublicationClosed, _copied_back
     from ouroboros.task_results import cancellation_blocks_child_result, load_task_result
     from ouroboros.task_status import SETTLED_STATUSES
 
     if stop is not None and stop():
         return "deferred"
     state = budget if budget is not None else {"attempts": 0, "limit": 10, "deadline": time.monotonic() + 30.0}
-    remaining = state["deadline"] - time.monotonic()
+    deadline = float(state["deadline"])
+    remaining = deadline - time.monotonic()
     if state["attempts"] >= state["limit"] or remaining <= 0:
         return "deferred"
     state["attempts"] += 1
+    bounded_stop = lambda: bool((stop is not None and stop()) or time.monotonic() >= deadline)  # noqa: E731
     try:
-        headless.adopt_child_drive(canonical, drive, task_id, stop=stop, timeout_sec=remaining)
-        if stop is not None and stop():
+        headless.adopt_child_drive(canonical, drive, task_id, stop=bounded_stop, timeout_sec=remaining)
+        if bounded_stop():
             return "deferred"
         now = load_task_result(canonical, task_id, strict=True) or {}
         if (
@@ -975,17 +807,17 @@ def try_adopt_unadopted_drive(
             and isinstance(now.get("child_ref_promotion"), dict)
             and str(now["child_ref_promotion"].get("status") or "") != "complete"
         ):
-            rem2 = state["deadline"] - time.monotonic()
-            if rem2 <= 0 or (stop is not None and stop()):
+            rem2 = deadline - time.monotonic()
+            if rem2 <= 0 or bounded_stop():
                 return "deferred"
-            headless.retry_child_task_refs(canonical, drive, task_id, stop=stop, timeout_sec=rem2)
+            headless.retry_child_task_refs(canonical, drive, task_id, stop=bounded_stop, timeout_sec=rem2)
             now = load_task_result(canonical, task_id, strict=True) or {}
         child_now = load_task_result(drive, task_id, strict=True) or {}
-    except (CustodyBusy, StoreBusy):
+    except (CustodyBusy, StoreBusy, PublicationClosed):
         return "deferred"
     except (headless.LateResultRetentionFailed, OSError, StoreError, ValueError):
         return "failed"
-    if stop is not None and stop():
+    if bounded_stop():
         return "deferred"
     if str(now.get("status") or "").lower() not in SETTLED_STATUSES:
         return "failed"

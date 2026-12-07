@@ -190,7 +190,7 @@ def worked_copy(folder: str, name: str):
 
 def holds_worked_copy(folder: pathlib.Path) -> bool:
     """Whether one task's folders or ``sources.sqlite`` hold a name ``worked_copy`` knows."""
-    from ouroboros import task_source_store as tss
+    from ouroboros import task_source_views as tsv
 
     for name in WORKED_COPY_FOLDERS:
         try:
@@ -202,14 +202,14 @@ def holds_worked_copy(folder: pathlib.Path) -> bool:
         except OSError:
             return True
     try:
-        return bool(tss.container_worked_copies(folder, worked_copy, set()))
+        return bool(tsv.container_worked_copies(folder, worked_copy, set()))
     except (OSError, sqlite3.Error, ValueError):
         return True
 
 
 def worked_copies_in(folder: pathlib.Path) -> list:
     """``[(path, kind, lstat)]`` of the worked copies in loose folders and ``sources.sqlite``."""
-    from ouroboros import task_source_store as tss
+    from ouroboros import task_source_views as tsv
 
     found, seen = [], set()
     for name in WORKED_COPY_FOLDERS:
@@ -226,7 +226,7 @@ def worked_copies_in(folder: pathlib.Path) -> list:
             if info is not None and stat.S_ISREG(info.st_mode):
                 seen.add((name, entry.name))
                 found.append((pathlib.Path(entry.path), kind, info))
-    found.extend(tss.container_worked_copies(folder, worked_copy, seen))
+    found.extend(tsv.container_worked_copies(folder, worked_copy, seen))
     return found
 
 
@@ -389,20 +389,33 @@ def _ledger(root: pathlib.Path, task_id: str) -> pathlib.Path:
     return root / "task_results" / "artifacts" / task_id / "source_handles" / RETIRED_COPIES
 
 
-def retired_lines(root: pathlib.Path, task_id: str) -> list:
-    """The task's record lines, oldest first (a torn or unreadable line is skipped; none when there is no file)."""
+def retired_lines(root: pathlib.Path, task_id: str, *, strict: bool = False) -> list:
+    """The task's record lines, oldest first (a torn or unreadable line is skipped unless ``strict=True``)."""
     lines = []
+    ledger = _ledger(pathlib.Path(root), task_id)
     try:
-        text = _ledger(pathlib.Path(root), task_id).read_text(encoding="utf-8")
+        if strict and ledger.is_symlink():
+            raise ValueError(f"retired_copies ledger may not be a symlink: {ledger}")
+        text = ledger.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return lines
     except (OSError, ValueError):
+        if strict:
+            raise
         return lines
     for raw in text.splitlines():
+        if strict and not raw.strip():
+            continue
         try:
             line = json.loads(raw)
         except ValueError:
+            if strict:
+                raise
             continue
         if isinstance(line, dict) and line.get("name"):
             lines.append(line)
+        elif strict and raw.strip():
+            raise ValueError(f"invalid retired_copies ledger entry in {ledger}")
     return lines
 
 
@@ -799,10 +812,10 @@ def _wait_attempt(path: pathlib.Path, task_id: str):
             with open(path, "rb") as handle:
                 raw = handle.read(_HEAD_BYTES)
         else:
-            from ouroboros import task_source_store as tss
+            from ouroboros import task_source_views as tsv
 
             folder = path.parents[2]
-            raw = tss.read_source_head(folder, f"source_handles/{path.parent.name}/{path.name}", _HEAD_BYTES)
+            raw = tsv.read_source_head(folder, f"source_handles/{path.parent.name}/{path.name}", _HEAD_BYTES)
         head = _WAIT_HEAD.match(raw)
     except (OSError, sqlite3.Error, ValueError):
         return None

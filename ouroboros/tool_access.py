@@ -802,7 +802,7 @@ def build_resolved_resource_binding(
     literal: bool = False,
     review_reference_only: bool = False,
     defer_reads=None,
-    allow_virtual: bool = False,
+    allow_virtual: bool | None = None,
 ) -> ResolvedResourceBinding:
     """Resolve policy, base and target. ``literal`` names a host-bound Git operand. ``defer_reads`` collects
     retained alias verification by target for a caller that still owes other admission decisions."""
@@ -935,6 +935,7 @@ def build_resolved_resource_binding(
         source = "project_room"
     else:
         base = resource_root_path(ctx, normalized)
+    effective_virtual = (operation in {"read", "list", "search"}) if allow_virtual is None else bool(allow_virtual)
     target = _resolve_target_in_selected_base(
         ctx,
         root=normalized,
@@ -943,7 +944,7 @@ def build_resolved_resource_binding(
         operation=operation,
         literal=literal,
         defer_reads=defer_reads,
-        allow_virtual=allow_virtual,
+        allow_virtual=effective_virtual,
     )
     asked = (_resolve_target_in_selected_base(ctx, root=normalized, base_path=base, path=path, operation=operation,
                                               alias=False)

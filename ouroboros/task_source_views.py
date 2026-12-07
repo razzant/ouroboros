@@ -90,18 +90,74 @@ def _translate_container_error(exc: BaseException, label: str) -> BaseException:
     return EvidenceCorrupt(f"evidence_corrupt: container handle {label}: {exc}")
 
 
+def _retired_ledger_path(root: Any, task_id: str) -> pathlib.Path:
+    return pathlib.Path(root) / "task_results" / "artifacts" / validate_task_id(task_id) / "source_handles" / "retired_copies.jsonl"
+
+
+def _parse_retired_keys(text: str) -> set:
+    import json
+
+    out = set()
+    for raw in text.splitlines():
+        if not raw.strip():
+            continue
+        line = json.loads(raw)
+        if not isinstance(line, dict) or not line.get("name"):
+            raise ValueError("invalid retired_copies ledger entry")
+        out.add((str(line.get("folder") or ""), str(line.get("name") or ""), line.get("sha256")))
+    return out
+
+
+def _retired_keys_for_ledger(ledger: pathlib.Path) -> set:
+    if not os.path.lexists(ledger):
+        return set()
+    if ledger.is_symlink():
+        raise ValueError(f"retired_copies ledger may not be a symlink: {ledger}")
+    from ouroboros import saved_state_retirement as ssr
+
+    if len(ledger.parts) >= 5 and ledger.parts[-5:-3] == ("task_results", "artifacts") and ledger.parts[-2] == "source_handles":
+        lines = ssr.retired_lines(ledger.parents[4], ledger.parents[1].name, strict=True)
+    else:
+        lines = []
+    return {(str(item.get("folder") or ""), str(item.get("name") or ""), item.get("sha256")) for item in lines}
+
+
+def _retired_keys(root: Any, task_id: str) -> set:
+    if root is None:
+        return set()
+    return _retired_keys_for_ledger(_retired_ledger_path(root, task_id))
+
+
+def _row_retired(retired: set, rel_path: Any, sha256: Any) -> bool:
+    if not retired:
+        return False
+    parts = pathlib.PurePosixPath(str(rel_path)).parts
+    if len(parts) != 3 or parts[0] != "source_handles" or parts[1] not in ("context_checkpoints", "working"):
+        return False
+    return (parts[1], parts[2], sha256) in retired or (parts[1], parts[2], None) in retired
+
+
 def container_handle_info(root: Any, task_id: str, rel_path: str) -> Optional[Dict[str, Any]]:
     try:
         info = tss.get_source_info(root, task_id, rel_path)
-    except (sqlite3.Error, ValueError) as exc:
+        if info is None:
+            return None
+        if _row_retired(_retired_keys(root, task_id), rel_path, info["sha256"]):
+            return None
+        return {"size": int(info["size"]), "sha256": info["sha256"], "loose": False}
+    except (OSError, sqlite3.Error, ValueError) as exc:
         raise _translate_container_error(exc, rel_path) from exc
-    return {"size": int(info["size"]), "sha256": info["sha256"], "loose": False} if info else None
 
 
-def container_handle_bytes(root: Any, task_id: str, rel_path: str) -> Optional[bytes]:
+def container_handle_bytes(root: Any, task_id: str, rel_path: str, *, max_bytes: Optional[int] = None) -> Optional[bytes]:
     try:
-        return tss.get_source_bytes(root, task_id, rel_path)
-    except (sqlite3.Error, ValueError) as exc:
+        info = tss.get_source_info(root, task_id, rel_path)
+        if info is None or _row_retired(_retired_keys(root, task_id), rel_path, info["sha256"]):
+            return None
+        return tss.get_source_bytes(root, task_id, rel_path, max_bytes=max_bytes)
+    except tss.SourceSizeExceeded:
+        raise
+    except (OSError, sqlite3.Error, ValueError) as exc:
         raise _translate_container_error(exc, rel_path) from exc
 
 
@@ -125,10 +181,11 @@ def container_loose_checkpoints(
     db_path = tss.container_path_for_task(root, task_id)
     if not db_path.is_file():
         return []
+    retired = _retired_keys(root, task_id)
     out: List[Dict[str, Any]] = []
     for row in tss.list_sources(root, task_id, category=CHECKPOINT_CATEGORY, container_path=db_path):
         parts = pathlib.PurePosixPath(row["path"]).parts
-        if len(parts) != 3:
+        if len(parts) != 3 or _row_retired(retired, row["path"], row["sha256"]):
             continue
         name = parts[2]
         if name in seen or (worked_copy_fn(CHECKPOINT_CATEGORY, name) is not None) != saved_states:
@@ -166,8 +223,13 @@ def has_packable_container(task_dir: Any) -> bool:
 
 
 def container_packed_handle_packs(root: Any, task_id: str) -> Dict[str, str]:
-    return {pathlib.PurePosixPath(r["path"]).name: tss.SOURCE_CONTAINER_NAME
-            for r in tss.list_sources(root, task_id, category=CHECKPOINT_CATEGORY)}
+    retired = _retired_keys(root, task_id)
+    out: Dict[str, str] = {}
+    for r in tss.list_sources(root, task_id, category=CHECKPOINT_CATEGORY):
+        parts = pathlib.PurePosixPath(r["path"]).parts
+        if len(parts) == 3 and not _row_retired(retired, r["path"], r["sha256"]):
+            out[parts[2]] = tss.SOURCE_CONTAINER_NAME
+    return out
 
 
 def _reconcile_corrupt_loose(drive_root: Any, task_id: str, rel_path: str, expected_sha: str, expected_size: int, fence: Callable[[], Any]) -> None:
@@ -190,30 +252,44 @@ def store_checkpoint_if_absent(
     drive_root: Any, task_id: str, rel_path: str, data: Optional[bytes] = None,
     *, source_id: str, fence: Callable[[], Any], file_path: Optional[pathlib.Path] = None,
 ) -> None:
-    """Write checkpoint into ``sources.sqlite`` unless verified readable copy already exists (repairs corrupt container/loose)."""
+    """Write checkpoint into ``sources.sqlite`` unless verified matching bytes already exist."""
     from ouroboros import evidence_packs as packs
+    from ouroboros.source_retention import source_handle_digest
+
+    if file_path is not None:
+        hasher, in_size = hashlib.sha256(), 0
+        with open(file_path, "rb") as stream:
+            while block := stream.read(1 << 20):
+                hasher.update(block)
+                in_size += len(block)
+        in_sha = hasher.hexdigest()
+    else:
+        raw_in = b"" if data is None else bytes(data)
+        in_sha, in_size = hashlib.sha256(raw_in).hexdigest(), len(raw_in)
+    if (path_digest := source_handle_digest(rel_path)) and path_digest != in_sha:
+        raise ValueError(f"checkpoint bytes sha256 {in_sha} does not match path digest {path_digest}")
 
     try:
         info = packs.handle_info(drive_root, task_id, rel_path)
     except packs.EvidenceCorrupt:
         tss.get_source_info(drive_root, task_id, rel_path)
         info = None
-    if info is not None:
+    if info is not None and info.get("sha256") == in_sha and int(info.get("size", -1)) == in_size:
         if tss.get_source_info(drive_root, task_id, rel_path) is None:
             if info.get("loose"):
                 return
             try:
                 raw = packs.handle_bytes(drive_root, task_id, rel_path)
-                if len(raw) == int(info["size"]) and hashlib.sha256(raw).hexdigest() == info["sha256"]:
+                if len(raw) == in_size and hashlib.sha256(raw).hexdigest() == in_sha:
                     return
             except Exception:
                 pass
         else:
             verified = False
             with contextlib.suppress(ValueError, OSError, sqlite3.Error):
-                verified = bool(tss.verify_source_sha256(drive_root, task_id, rel_path, info["sha256"], int(info["size"])))
+                verified = bool(tss.verify_source_sha256(drive_root, task_id, rel_path, in_sha, in_size))
             if verified:
-                _reconcile_corrupt_loose(drive_root, task_id, rel_path, info["sha256"], int(info["size"]), fence)
+                _reconcile_corrupt_loose(drive_root, task_id, rel_path, in_sha, in_size, fence)
                 return
     fence()
     if file_path is not None:
@@ -241,8 +317,10 @@ def virtual_entries_at(directory: pathlib.Path, *, include_packs: bool = True) -
         entries[name] = entries.get(name, False) or is_dir
 
     with contextlib.suppress(OSError, sqlite3.Error, ValueError):
+        retired = _retired_keys(root, task_id)
         for row in tss.list_sources(root, task_id, include_retired=False):
-            _add_rel(row["path"])
+            if not _row_retired(retired, row["path"], row["sha256"]):
+                _add_rel(row["path"])
     if include_packs:
         with contextlib.suppress(OSError, ValueError):
             for name in _packed_checkpoint_names(root, task_id):
@@ -306,12 +384,7 @@ def read_virtual_handle_bytes(target: pathlib.Path, *, max_bytes: Optional[int] 
     if not rest:
         return None
     rel = pathlib.PurePosixPath(*rest).as_posix()
-    try:
-        raw = tss.get_source_bytes(root, task_id, rel, max_bytes=max_bytes)
-    except tss.SourceSizeExceeded:
-        raise
-    except (sqlite3.Error, ValueError) as exc:
-        raise _translate_container_error(exc, rel) from exc
+    raw = container_handle_bytes(root, task_id, rel, max_bytes=max_bytes)
     if raw is not None:
         return raw
     if len(rest) == 3 and rest[:2] == packs.CHECKPOINTS_REL.parts:
@@ -385,11 +458,21 @@ def confined_container_handle(
                             time.sleep(0.01 * (attempt + 1))
                             continue
                         try:
+                            retired = set()
+                            try:
+                                rfh, _rst = directory.open_for_read("retired_copies.jsonl")
+                            except FileNotFoundError:
+                                rfh = None
+                            if rfh is not None:
+                                with rfh:
+                                    retired = _parse_retired_keys(rfh.read().decode("utf-8"))
+                            info = tss.get_source_info(None, task_id, rel_path, container_path=snap_db)
+                            if info is None or _row_retired(retired, rel_path, info["sha256"]):
+                                return None
                             if info_only:
-                                info = tss.get_source_info(None, task_id, rel_path, container_path=snap_db)
-                                return {"size": int(info["size"]), "sha256": info["sha256"], "loose": False} if info else None
+                                return {"size": int(info["size"]), "sha256": info["sha256"], "loose": False}
                             return tss.get_source_bytes(None, task_id, rel_path, container_path=snap_db)
-                        except (sqlite3.Error, ValueError) as exc:
+                        except (OSError, sqlite3.Error, ValueError) as exc:
                             raise _translate_container_error(exc, rel_path) from exc
                 finally:
                     with contextlib.suppress(OSError):
@@ -409,9 +492,13 @@ def container_worked_copies(
         raise OSError(errno.ELOOP, f"unsafe source container symlink: {db_path}")
     if not db_path.is_file():
         return []
+    retired = _retired_keys_for_ledger(pathlib.Path(folder) / "source_handles" / "retired_copies.jsonl")
     out: List[Tuple[pathlib.Path, str, ContainerEntryStat]] = []
     for row in tss.list_sources(None, pathlib.Path(folder).name, category=CHECKPOINT_CATEGORY, container_path=db_path):
-        name = pathlib.PurePosixPath(row["path"]).name
+        parts = pathlib.PurePosixPath(row["path"]).parts
+        if len(parts) != 3 or _row_retired(retired, row["path"], row["sha256"]):
+            continue
+        name = parts[2]
         kind = None if ("context_checkpoints", name) in seen_names else worked_copy_fn("context_checkpoints", name)
         if not kind:
             continue
@@ -553,12 +640,15 @@ def search_container_sources(
             break
         task_dir = db_path.parent.parent
         try:
+            retired = _retired_keys_for_ledger(task_dir / "source_handles" / "retired_copies.jsonl")
             rows = tss.list_sources(None, task_dir.name, include_retired=False, container_path=db_path)
         except (OSError, sqlite3.Error, ValueError):
             if dropped is not None:
                 dropped["read_error"] = int(dropped.get("read_error") or 0) + 1
             continue
         for row in rows:
+            if _row_retired(retired, row["path"], row["sha256"]):
+                continue
             if deadline is not None and time.monotonic() > deadline:
                 deadline_hit = True
                 break
@@ -691,7 +781,7 @@ def has_virtual_source(path: pathlib.Path) -> bool:
         return bool(virtual_entries_at(path))
     rel = pathlib.PurePosixPath(*rest).as_posix()
     try:
-        if tss.get_source_info(root, task_id, rel) is not None:
+        if container_handle_info(root, task_id, rel) is not None:
             return True
     except (OSError, sqlite3.Error, ValueError):
         return False

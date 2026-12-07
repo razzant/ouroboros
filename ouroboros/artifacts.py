@@ -817,7 +817,7 @@ def store_actor_source_bytes(
     from ouroboros.payload_release_state import check_source_release
     check_source_release(drive_root, task_id, relative.parts)
     if category == "context_checkpoints" and not loose:
-        from ouroboros.task_source_store import store_checkpoint_if_absent
+        from ouroboros.task_source_views import store_checkpoint_if_absent
         store_checkpoint_if_absent(drive_root, task_id, relative.as_posix(), bytes(data), source_id=source_id, fence=fence_publication)
         return ref
     target = task_artifact_dir_path(drive_root, task_id, create=True).joinpath(*relative.parts)

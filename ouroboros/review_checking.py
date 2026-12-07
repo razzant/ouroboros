@@ -114,12 +114,12 @@ def _persist_kept_summary(data_root: Any, summary: Dict[str, Any], area: pathlib
 
 def _release_unless_kept(data_root: Any, task_id: str, area: pathlib.Path, summary: Dict[str, Any],
                          git: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
-    """Release captured copy and seat scratch unless owner_keep or live non-cache ignored paths hold it."""
+    """Release captured copy and seat scratch unless owner_keep or live non-cache/uncaptured paths hold it."""
     from ouroboros.owner_keep import gate
     from ouroboros.session_scratch import release_seat_scratch
-    from ouroboros.workspace_residual import verify_seat_ignored_before_release
+    from ouroboros.workspace_residual_seat import verify_seat_ignored_before_release
     with gate(data_root, task_id, timeout_sec=0) as why:
-        if not why and not verify_seat_ignored_before_release(pathlib.Path(data_root), task_id, area, area.parent, list(summary.get("ignored_not_retained") or ())):
+        if not why and not verify_seat_ignored_before_release(pathlib.Path(data_root), task_id, area, area.parent, list(summary.get("ignored_not_retained") or ()), receipt=summary):
             return _persist_kept_summary(data_root, summary, area, "capture_unproven")
         released = summary if why else _release_area(area, summary, git)
         if not (why or "cleanup_error" in released):
@@ -410,24 +410,30 @@ def _prepare_locked(data_root: Any, task_id: str, operation_id: str, source: Map
             atomic_write_json(marker, recorded)
         return str(area)
     if area.exists():  # an interrupted materialization, or a copy its receipt already stands for
-        from ouroboros import owner_keep
-        from ouroboros.workspace_residual import verify_seat_ignored_before_release
-
-        with owner_keep.gate(data_root, task_id, timeout_sec=0.5) as why:
-            unverified = bool(not why and receipt and not verify_seat_ignored_before_release(
-                pathlib.Path(data_root), task_id, area, home, list(receipt.get("ignored_not_retained") or ()),
-            ))
-            if why or unverified:
-                if recorded and area.is_dir() and not recorded.get("materializing"):
-                    made_by = recorded.pop("allocated_by", None)
-                    if receipt:
-                        recorded.update(capture_id=uuid.uuid4().hex, created_at=utc_now_iso())
-                    if receipt or made_by:
-                        atomic_write_json(marker, recorded)
-                    return str(area)
-                msg = "owner keep blocks removal of checking area; copy retained" if why else "checking area holds unverified residual; copy retained"
-                raise CheckingAreaUnavailable(msg)
+        if recorded.get("materializing"):
             _remove_checking_area(area, recorded.get("git"))
+        else:
+            from ouroboros import owner_keep
+            from ouroboros.workspace_residual_seat import verify_seat_ignored_before_release
+
+            with owner_keep.gate(data_root, task_id, timeout_sec=0.5) as why:
+                if why == "busy":
+                    raise CheckingAreaUnavailable("task custody lock busy; checking area removal deferred")
+                unverified = bool(not why and receipt and not verify_seat_ignored_before_release(
+                    pathlib.Path(data_root), task_id, area, home, list(receipt.get("ignored_not_retained") or ()),
+                    receipt=receipt,
+                ))
+                if why or unverified:
+                    if recorded and area.is_dir():
+                        made_by = recorded.pop("allocated_by", None)
+                        if receipt:
+                            recorded.update(capture_id=uuid.uuid4().hex, created_at=utc_now_iso())
+                        if receipt or made_by:
+                            atomic_write_json(marker, recorded)
+                        return str(area)
+                    msg = "owner keep blocks removal of checking area; copy retained" if why else "checking area holds unverified residual; copy retained"
+                    raise CheckingAreaUnavailable(msg)
+                _remove_checking_area(area, recorded.get("git"))
     # The new copy's own generation is durable before the copy exists.
     capture_id = uuid.uuid4().hex if receipt else str(recorded.get("capture_id") or "")
     fresh = {"schema": 1, "created_at": utc_now_iso(), "task_id": task_id, "operation_id": operation_id,
@@ -865,6 +871,11 @@ def _capture_locked(data_root: Any, task_id: str, operation_id: str, *, hold: bo
                 from ouroboros.subagent_worktrees import _force_rmtree
                 _force_rmtree(evidence)
                 return prior
+        if physical.get("remote") and not errors:
+            from ouroboros.workspace_residual_seat import unverified_remote_ignored
+
+            if unverified_remote_ignored(summary.get("ignored_not_retained") or (), area, (EVIDENCE_DIRNAME, *_IGNORED_EVIDENCE_DIRS)):
+                summary = {**summary, "area": str(area), "kept_reason": "capture_unproven"}
         atomic_write_json(evidence / "summary.json", summary)  # the receipt precedes any deletion
         if marker.get("capture_id"):
             atomic_write_json(home / "checking.json", marker)
@@ -877,7 +888,7 @@ def _capture_locked(data_root: Any, task_id: str, operation_id: str, *, hold: bo
 
             _force_rmtree(evidence)  # copies keep read-only modes, which Windows refuses to unlink
         return {"status": "capture_failed", "area": str(area), "error": f"{type(exc).__name__}: {exc}"}
-    return summary if keep or errors or not release else _release_unless_kept(data_root, task_id, area, summary, marker.get("git"))
+    return summary if keep or errors or summary.get("kept_reason") or not release else _release_unless_kept(data_root, task_id, area, summary, marker.get("git"))
 
 
 def _receipt(data_root: Any, task_id: str, operation_id: str) -> Dict[str, Any]:
@@ -937,7 +948,7 @@ def thread_seat_area(data_root: Any, task_id: str, seat: str, source: Mapping[st
 def _retire_previous_turn(data_root: Any, task_id: str, previous: Mapping[str, Any], area: pathlib.Path) -> None:
     """Capture the turn that last used a thread copy, before the copy is replaced."""
     from ouroboros.owner_keep import gate
-    from ouroboros.workspace_residual import verify_seat_ignored_before_release
+    from ouroboros.workspace_residual_seat import verify_seat_ignored_before_release
 
     operation = str(previous.get("operation_id") or "")
     if not operation:
@@ -956,6 +967,7 @@ def _retire_previous_turn(data_root: Any, task_id: str, previous: Mapping[str, A
                 receipt = _persist_kept_summary(data_root, receipt, area, str(why))
             elif not verify_seat_ignored_before_release(
                 pathlib.Path(data_root), task_id, area, home, list(receipt.get("ignored_not_retained") or ()),
+                receipt=receipt,
             ):
                 receipt = _persist_kept_summary(data_root, receipt, area, "capture_unproven")
     if receipt.get("status") == "capture_failed" or receipt.get("kept_reason"):  # its bytes stay with that turn, never block this one

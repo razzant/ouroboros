@@ -87,7 +87,8 @@ def seat_capture_owed(data_root: Any, row: Any) -> bool:
     if not marker:
         return False
     holder = str(marker.get("holder_operation_id") or marker.get("operation_id") or "")  # a handed-on copy's holder
-    return _receipt(data_root, str(marker.get("task_id") or ""), holder).get("status") not in _RECEIPTED
+    receipt = _receipt(data_root, str(marker.get("task_id") or ""), holder)
+    return receipt.get("status") not in _RECEIPTED or bool(receipt.get("kept_reason"))
 
 
 def _last_use(path: pathlib.Path) -> float:
@@ -591,9 +592,9 @@ def prune_review_checkouts(data_root: Any, live_task_ids: Any, *, views_since: O
                         holds.note(held, home.name)
                         return True
                     ignored = list(receipt.get("ignored_not_retained") or ())
-                    from ouroboros.workspace_residual import verify_seat_ignored_before_release
+                    from ouroboros.workspace_residual_seat import verify_seat_ignored_before_release
 
-                    if not verify_seat_ignored_before_release(pathlib.Path(data_root), task_id, area, home, ignored):
+                    if not verify_seat_ignored_before_release(pathlib.Path(data_root), task_id, area, home, ignored, receipt=receipt):
                         from ouroboros.review_checking import _persist_kept_summary
 
                         _persist_kept_summary(data_root, receipt, area, "capture_unproven")
@@ -619,7 +620,7 @@ def prune_review_checkouts(data_root: Any, live_task_ids: Any, *, views_since: O
                         report["kept"] += 1
                         holds.note(held, home.name)
                         return True
-                    from ouroboros.workspace_residual import prepare_review_seat_release
+                    from ouroboros.workspace_residual_seat import prepare_review_seat_release
 
                     auto = prepare_review_seat_release(pathlib.Path(data_root), task_id, area, home, marker=marker)
                     if not auto.get("ok"):

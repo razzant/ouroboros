@@ -409,7 +409,7 @@ def _is_directory(path: pathlib.Path) -> bool:
 
 def _loose_task_ids(root: pathlib.Path, stop: Optional[Callable[[], bool]] = None, known=frozenset()) -> set:
     """The evidence folders, listed; those of KNOWN tasks are passed by name, unprobed."""
-    from ouroboros import task_source_store as tss
+    from ouroboros import task_source_views as tsv
 
     ids = set()
     for directory, checkpoints in ((root / "observability" / "calls", False), (root / "task_results" / "artifacts", True)):
@@ -419,7 +419,7 @@ def _loose_task_ids(root: pathlib.Path, stop: Optional[Callable[[], bool]] = Non
             for entry in entries:
                 if stop is not None and stop():
                     return ids
-                if entry.name not in known and entry.is_dir(follow_symlinks=False) and (not checkpoints or _is_directory(pathlib.Path(entry.path) / "source_handles" / "context_checkpoints") or tss.has_packable_container(entry.path)):
+                if entry.name not in known and entry.is_dir(follow_symlinks=False) and (not checkpoints or _is_directory(pathlib.Path(entry.path) / "source_handles" / "context_checkpoints") or tsv.has_packable_container(entry.path)):
                     ids.add(entry.name)
     return ids
 
@@ -457,12 +457,12 @@ def _record_swept(root: pathlib.Path, stamps: Dict[str, str]) -> None:
 
 def _task_loose(root: pathlib.Path, task_id: str) -> bool:
     """``_loose_task_ids``' rule for one task: calls, checkpoints folder, or ``sources.sqlite``."""
-    from ouroboros import task_source_store as tss
+    from ouroboros import task_source_views as tsv
     from ouroboros.artifacts import task_artifact_dir_path
 
     art = task_artifact_dir_path(root, task_id, create=False)
     try:
-        return _is_directory(root / "observability" / "calls" / task_id) or _is_directory(art.joinpath(*packs.CHECKPOINTS_REL.parts)) or tss.has_packable_container(art)
+        return _is_directory(root / "observability" / "calls" / task_id) or _is_directory(art.joinpath(*packs.CHECKPOINTS_REL.parts)) or tsv.has_packable_container(art)
     except (OSError, sqlite3.Error, ValueError):
         return True  # candidate, not an absence: the pass lists the task, retaining a fault by name
 

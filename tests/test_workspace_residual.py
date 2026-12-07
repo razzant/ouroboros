@@ -32,6 +32,7 @@ from ouroboros import (
     task_source_views as tsv,
     test_environment,
     workspace_residual as wr,
+    workspace_residual_seat as wrs,
 )
 from ouroboros.store import open_store
 from ouroboros.task_results import load_task_result
@@ -337,7 +338,7 @@ def test_fork_2a_caches_vs_held_residuals_and_seat_release(tmp_path, monkeypatch
     }), encoding="utf-8")
     _git(repo, "worktree", "add", "--detach", str(seat_area))
     (seat_area / "seat_note.txt").write_text("captured seat note\n", encoding="utf-8")
-    res = wr.prepare_review_seat_release(data, "t-seat", seat_area, seat_home)
+    res = wrs.prepare_review_seat_release(data, "t-seat", seat_area, seat_home)
     assert res["ok"] is True
     assert rcp.seat_capture_owed(data, SimpleNamespace(execution_root=str(seat_area))) is False
     seat_sources = tss.list_sources(data, "t-seat", category="workspace_residual")
@@ -416,7 +417,7 @@ def test_body_candidate_holds_ordinary_ignored_file_and_review_seat_cutoff(tmp_p
     seat_dir = tmp_path / "seat_area"
     seat_dir.mkdir()
     (seat_dir / "secret.bin").write_bytes(b"secret")
-    assert wr.verify_seat_ignored_before_release(data, "t-seat-ign", seat_dir, tmp_path / "h", ["secret.bin"]) is False
+    assert wrs.verify_seat_ignored_before_release(data, "t-seat-ign", seat_dir, tmp_path / "h", ["secret.bin"]) is False
 
 
 def test_large_stream_capture_bounded_memory_and_prepare_false_no_writes(tmp_path):
@@ -518,7 +519,8 @@ def test_saved_state_retirement_replay_no_unbound_and_no_false_sources_sqlite(tm
                                              source_id=f"owner-wait-{'b' * 32}", data=payload, extension="json")
     folder = artifacts.task_artifacts_dir(data, tid)
     vpath = folder / ref["path"]
-    info = tss.ContainerEntryStat(size=len(payload), mtime_ns=time.time_ns(),
+    from ouroboros import task_source_views as tsv
+    info = tsv.ContainerEntryStat(size=len(payload), mtime_ns=time.time_ns(),
                                   rel_path=ref["path"], sha256=ref["sha256"], container_path=tss.container_path_for_task(data, tid))
     # First retirement writes JSONL line and retires row in sources.sqlite; packed=[] because .xz doesn't hold it.
     ssr._retire(data, vpath, "owner-wait", info, task_id=tid, status="completed",
@@ -530,7 +532,7 @@ def test_saved_state_retirement_replay_no_unbound_and_no_false_sources_sqlite(tm
                 when={"finished_at": "2026-01-01T00:00:00+00:00"}, days=7, sources=["call1"], recorded=recorded, packed=[])
 
 
-def test_round3_safety_fixes_backslash_branch_seat_retirement_and_custody(tmp_path, monkeypatch):
+def test_backslash_branch_seat_retirement_and_custody_safety(tmp_path, monkeypatch):
     import tempfile
     from ouroboros import headless, store, task_custody, task_source_views as tsv
 
@@ -636,7 +638,7 @@ def test_round3_safety_fixes_backslash_branch_seat_retirement_and_custody(tmp_pa
     assert seam_res["status"] == "switched"
     assert (artifacts.task_artifacts_dir(data, "t-sw-both", create=False) / "workspace_residual/res.json").read_bytes() == b'{"w":1}'
 
-    # 9. Astra #1: prune_orphans keeps branch on capture_holds (detached HEAD) AND captures staged B != worktree C.
+    # 9. prune_orphans keeps branch on capture_holds (detached HEAD) AND captures staged B != worktree C.
     _git(repo, "config", "user.email", "t@e.com")
     _git(repo, "config", "user.name", "t")
     h_hold = sw.provision_worktree(repo_dir=repo, task_id="t-hkb", worktree_root=wtroot, data_dir=data)
@@ -689,7 +691,7 @@ def test_round3_safety_fixes_backslash_branch_seat_retirement_and_custody(tmp_pa
     staged_rows = [r for r in rows_st if r["path"].endswith("/staged.patch")]
     assert staged_rows and b"STAGED_B" in (tss.get_source_bytes(data, "t-staged", staged_rows[0]["path"]) or b"")
 
-    # 10. Astra #8: adopt_child_drive honors mid-copy stop() before mutating canonical & retry_child_task_refs honors timeout_sec.
+    # 10. adopt_child_drive honors mid-copy stop() before mutating canonical & retry_child_task_refs honors timeout_sec.
     drv_stop = data / "task_drives" / "t-ad-stop"
     seed_result(data, "t-ad-stop", {"id": "t-ad-stop", "task_id": "t-ad-stop", "status": "completed", "result": "old"})
     seed_result(drv_stop, "t-ad-stop", {"id": "t-ad-stop", "task_id": "t-ad-stop", "status": "completed", "result": "new"})
@@ -708,11 +710,11 @@ def test_round3_safety_fixes_backslash_branch_seat_retirement_and_custody(tmp_pa
 
 
 def test_sweep_refuses_foreign_locked_worktree_captures_detached_merge_bundle_and_rejects_git_symlink(tmp_path, monkeypatch):
-    """Astra #1 (foreign worktree protection), Astra #2 (detached merge bundle), Opus A4 (.git symlink)."""
-    from ouroboros import task_source_store as tss, workspace_residual as wr
+    """Foreign worktree protection, detached merge bundle recovery, and symlinked .git refusal."""
+    from ouroboros import task_source_store as tss, workspace_residual as wr, workspace_residual_seat as wrs
     from ouroboros.test_environment import PREFLIGHT_OWNER_MARKER, SCRATCH_CONTAINER_MARKER, SCRATCH_WORKSPACE
 
-    # 1. Astra #1: Repo B's sweep must NEVER delete Repo A's manually locked worktree, while gitless scratch IS deleted.
+    # 1. Repo B's sweep must NEVER delete Repo A's manually locked worktree, while gitless scratch IS deleted.
     repo_a = tmp_path / "repo_a"
     repo_b = tmp_path / "repo_b"
     for r in (repo_a, repo_b):
@@ -737,7 +739,7 @@ def test_sweep_refuses_foreign_locked_worktree_captures_detached_merge_bundle_an
     assert foreign_c.is_dir() and (foreign_c / SCRATCH_WORKSPACE / "repo").is_dir()
     assert not gitless_c.exists()
 
-    # 2. Astra #2: Detached review seat with merge-only resolution captures verified bundle and recovers resolved file.
+    # 2. Detached review seat with merge-only resolution captures verified bundle and recovers resolved file.
     data = tmp_path / "data"
     base_branch = _git(repo_a, "rev-parse", "--abbrev-ref", "HEAD").strip()
     base_sha = _git(repo_a, "rev-parse", "HEAD").strip()
@@ -762,7 +764,7 @@ def test_sweep_refuses_foreign_locked_worktree_captures_detached_merge_bundle_an
     _git(seat_area, "commit", "-q", "-m", "resolved merge")
     merge_tip = _git(seat_area, "rev-parse", "HEAD").strip()
     marker = {"source": {"kind": "git_tree", "parent": ours_sha}}
-    rel = wr.prepare_review_seat_release(data, "t-seat-merge", seat_area, seat_home, marker=marker)
+    rel = wrs.prepare_review_seat_release(data, "t-seat-merge", seat_area, seat_home, marker=marker)
     assert rel["ok"] and rel["receipt"]["residual_capture"]["bundle"]
     bundle_rel = rel["receipt"]["residual_capture"]["bundle"]
     bundle_bytes = tss.get_source_bytes(data, "t-seat-merge", bundle_rel)
@@ -778,21 +780,21 @@ def test_sweep_refuses_foreign_locked_worktree_captures_detached_merge_bundle_an
     assert _git(rec, "rev-parse", "HEAD").strip() == merge_tip
     assert (rec / "conflict.txt").read_text(encoding="utf-8") == "resolved-merge\n"
 
-    # 3. Opus A4: Symlinked .git fails closed everywhere without invoking git through the link.
+    # 3. Symlinked .git fails closed everywhere without invoking git through the link.
     bad_seat = tmp_path / "bad_seat"
     bad_area = bad_seat / "area"
     bad_area.mkdir(parents=True)
     (bad_area / ".git").symlink_to(repo_a / ".git")
-    assert wr.verify_seat_ignored_before_release(data, "t-sym", bad_area, bad_seat, []) is False
-    assert wr._seat_commit_base(bad_area, {"tip": base_sha}, marker) is None
-    assert wr.prepare_review_seat_release(data, "t-sym", bad_area, bad_seat, marker=marker) == {"ok": False, "reason": wr.CAPTURE_UNPROVEN}
+    assert wrs.verify_seat_ignored_before_release(data, "t-sym", bad_area, bad_seat, []) is False
+    assert wrs._seat_commit_base(bad_area, {"tip": base_sha}, marker) is None
+    assert wrs.prepare_review_seat_release(data, "t-sym", bad_area, bad_seat, marker=marker) == {"ok": False, "reason": wr.CAPTURE_UNPROVEN}
 
 
-def test_round6_secret_exclusion_hostile_git_seat_commits_and_kept_reason(tmp_path, monkeypatch):
-    """Astra B2/B3/B4: secret exclusion, hostile git config immunity, seat commit capture, kept_reason lifecycle."""
+def test_secret_exclusion_hostile_git_seat_commits_and_kept_reason(tmp_path, monkeypatch):
+    """Secret exclusion, hostile git config immunity, seat commit capture, and kept_reason lifecycle."""
     import hashlib
-    from ouroboros import body_candidate, review_checking, secret_masking, task_source_store as tss, workspace_residual as wr
-    from ouroboros.workspace_residual_git import safe_seat_ignored_and_tip
+    from ouroboros import body_candidate, review_checking, secret_masking, task_source_store as tss, workspace_residual as wr, workspace_residual_seat as wrs
+    from ouroboros.workspace_residual_seat import safe_seat_ignored_and_tip
 
     data, repo = tmp_path / "data", tmp_path / "repo"
     _init_repo(repo)
@@ -836,11 +838,11 @@ def test_round6_secret_exclusion_hostile_git_seat_commits_and_kept_reason(tmp_pa
     _ign, tip = safe_seat_ignored_and_tip(area)
     assert tip == _git(area, "rev-parse", "HEAD").strip()
     assert not pwned.exists()
-    assert wr.verify_seat_ignored_before_release(data, "t-seat-v", area, home, []) is True
+    assert wrs.verify_seat_ignored_before_release(data, "t-seat-v", area, home, []) is True
     assert not pwned.exists()
     tag = hashlib.sha256(f"seat:{home.name}:{area}".encode("utf-8", "replace")).hexdigest()[:12]
-    assert b"reviewer commit" in (tss.get_source_bytes(data, "t-seat-v", f"workspace_residual/seat-{tag}/commits.patch") or b"")
-    rel_safe = wr.prepare_review_seat_release(data, "t-seat-v", area, home)
+    assert b"reviewer commit" in (tss.get_source_bytes(data, "t-seat-v", f"workspace_residual/seat-verify-{tag}/commits.patch") or b"")
+    rel_safe = wrs.prepare_review_seat_release(data, "t-seat-v", area, home)
     assert rel_safe["ok"] is True and not pwned.exists()
 
     # 3. review_checking._release_unless_kept persists kept_reason, _prepare_locked preserves it, and real 2-turn thread replacement protects ignored files while releasing cache-only/commit turns.
@@ -888,14 +890,14 @@ def test_round6_secret_exclusion_hostile_git_seat_commits_and_kept_reason(tmp_pa
     assert not review_checking.unindexed(c1_home, "area").exists()
     assert c2_area.is_dir() and not (c2_area / "local_note.txt").exists()
     c_tag = hashlib.sha256(f"seat:{c1_home.name}:{c1_area}".encode("utf-8", "replace")).hexdigest()[:12]
-    assert b"thread turn 1 commit" in (tss.get_source_bytes(data, "t-th-clean", f"workspace_residual/seat-{c_tag}/commits.patch") or b"")
-    assert tss.get_source_bytes(data, "t-th-clean", f"workspace_residual/seat-{c_tag}/residual_receipt.json")
+    assert b"thread turn 1 commit" in (tss.get_source_bytes(data, "t-th-clean", f"workspace_residual/seat-verify-{c_tag}/commits.patch") or b"")
+    assert tss.get_source_bytes(data, "t-th-clean", f"workspace_residual/seat-verify-{c_tag}/residual_receipt.json")
 
 
-def test_round7_host_git_isolation_secret_blobs_and_symlink_recovery(tmp_path, monkeypatch):
-    """Round 7 Opus B1/A2, Astra #2/#3/#4: hostile gitdir config/filters, binary/non-ancestor secrets, symlinked .git commit recovery & tracked-ignored."""
+def test_host_git_isolation_secret_blobs_and_symlink_recovery(tmp_path, monkeypatch):
+    """Hostile gitdir config/filters, binary/non-ancestor secrets, symlinked .git commit recovery, and tracked-ignored handling."""
     import hashlib
-    from ouroboros import body_candidate, review_checking, secret_masking, task_source_store as tss, workspace_residual as wr
+    from ouroboros import body_candidate, review_checking, secret_masking, task_source_store as tss, workspace_residual as wr, workspace_residual_seat as wrs
     from ouroboros.utils import atomic_write_json
 
     data, repo = tmp_path / "data", tmp_path / "repo"
@@ -932,9 +934,9 @@ def test_round7_host_git_isolation_secret_blobs_and_symlink_recovery(tmp_path, m
     (evil_area / ".x" / "HEAD").write_text(signed_commit + "\n", encoding="utf-8")
     (evil_area / ".git").write_text("gitdir: .x\n", encoding="utf-8")
     atomic_write_json(evil_home / "checking.json", {"source": {"kind": "git_tree", "parent": base_sha}, "operation_id": "op-gpg"})
-    assert wr.verify_seat_ignored_before_release(data, "t-evil-gpg", evil_area, evil_home, []) is False
+    assert wrs.verify_seat_ignored_before_release(data, "t-evil-gpg", evil_area, evil_home, []) is False
     assert not gpg_pwned.exists()
-    assert wr.prepare_review_seat_release(data, "t-evil-gpg", evil_area, evil_home)["ok"] is False
+    assert wrs.prepare_review_seat_release(data, "t-evil-gpg", evil_area, evil_home)["ok"] is False
     assert not gpg_pwned.exists()
 
     # 2. filter.*.clean + .gitattributes on real linked worktree never runs filter during prepare_review_seat_release or plain_copy_verdict.
@@ -950,7 +952,7 @@ def test_round7_host_git_isolation_secret_blobs_and_symlink_recovery(tmp_path, m
     (f_area / ".gitattributes").write_text("*.py filter=evil\n", encoding="utf-8")
     (f_area / "app.py").write_text("print(2)\n", encoding="utf-8")
     atomic_write_json(f_home / "checking.json", {"source": {"kind": "git_tree", "parent": base_sha}, "operation_id": "op-filter"})
-    rel_f = wr.prepare_review_seat_release(data, "t-filter", f_area, f_home)
+    rel_f = wrs.prepare_review_seat_release(data, "t-filter", f_area, f_home)
     assert rel_f["ok"] is True, rel_f
     assert not filter_pwned.exists()
     pc_wt = tmp_path / "pc_filter"
@@ -999,7 +1001,7 @@ def test_round7_host_git_isolation_secret_blobs_and_symlink_recovery(tmp_path, m
     real_area = Path(review_checking.prepare_seat_area(data, "t-rec-sym", "op-sym", src_real))
     real_home = real_area.parent
     real_git = json.loads((real_home / "checking.json").read_text(encoding="utf-8"))["git"]
-    assert "tracked_ignored.log" not in wr.safe_seat_ignored_and_tip(real_area, real_git, seed_tree=src_real["tree"])[0]
+    assert "tracked_ignored.log" not in wrs.safe_seat_ignored_and_tip(real_area, real_git, seed_tree=src_real["tree"])[0]
     (real_area / "seat_extra.txt").write_text("recovered via host git_dir\n", encoding="utf-8")
     _git(real_area, "add", "seat_extra.txt")
     _git(real_area, "commit", "-q", "-m", "seat commit before symlink")
@@ -1007,21 +1009,21 @@ def test_round7_host_git_isolation_secret_blobs_and_symlink_recovery(tmp_path, m
     elsewhere.mkdir()
     (real_area / ".git").unlink()
     (real_area / ".git").symlink_to(elsewhere)
-    assert wr.verify_seat_ignored_before_release(data, "t-rec-sym", real_area, real_home, []) is True
+    assert wrs.verify_seat_ignored_before_release(data, "t-rec-sym", real_area, real_home, []) is True
     r_tag = hashlib.sha256(f"seat:{real_home.name}:{real_area}".encode("utf-8", "replace")).hexdigest()[:12]
-    assert b"seat commit before symlink" in (tss.get_source_bytes(data, "t-rec-sym", f"workspace_residual/seat-{r_tag}/commits.patch") or b"")
+    assert b"seat commit before symlink" in (tss.get_source_bytes(data, "t-rec-sym", f"workspace_residual/seat-verify-{r_tag}/commits.patch") or b"")
 
     partial_home = review_checking.seat_dir(data, "t-partial-sym", "op-ps")
     partial_area = partial_home / "area"
     partial_area.mkdir(parents=True)
     (partial_area / ".git").symlink_to(elsewhere)
     atomic_write_json(partial_home / "checking.json", {"git": {"objects": str(repo / ".git" / "objects")}, "source": {"kind": "git_tree", "parent": base_sha}})
-    assert wr.verify_seat_ignored_before_release(data, "t-partial-sym", partial_area, partial_home, []) is False
+    assert wrs.verify_seat_ignored_before_release(data, "t-partial-sym", partial_area, partial_home, []) is False
 
 
-def test_round8_residual_hardening_regressions(tmp_path: Path, monkeypatch):
+def test_residual_preimage_staged_assume_unchanged_and_secret_regressions(tmp_path: Path, monkeypatch):
     import hashlib, tempfile
-    from ouroboros import body_candidate, owner_keep, review_checking, secret_masking, task_source_store as tss
+    from ouroboros import body_candidate, owner_keep, review_checking, secret_masking, task_source_store as tss, workspace_residual_seat as wrs
 
     data = tmp_path / "data"
     repo = tmp_path / "repo"
@@ -1034,7 +1036,7 @@ def test_round8_residual_hardening_regressions(tmp_path: Path, monkeypatch):
     _git(repo, "commit", "-q", "-m", "init")
     base_sha = _git(repo, "rev-parse", "HEAD").strip()
 
-    secret = "sk-round8-secret-998877"
+    secret = "sk-hist-secret-998877"
     monkeypatch.setattr(secret_masking, "installation_secret_bytes", lambda: {secret.encode("utf-8")})
 
     # 1. Historical binary preimage in commit_base replaced in HEAD..base still caught via git log --raw preimage scan.
@@ -1058,16 +1060,16 @@ def test_round8_residual_hardening_regressions(tmp_path: Path, monkeypatch):
     (s_area / "tracked.txt").write_text("staged v1\n", encoding="utf-8")
     _git(s_area, "add", "tracked.txt")
     (s_area / "tracked.txt").write_text("work v2\n", encoding="utf-8")
-    assert wr.verify_seat_ignored_before_release(data, "t-staged-seat", s_area, s_home, []) is True
+    assert wrs.verify_seat_ignored_before_release(data, "t-staged-seat", s_area, s_home, []) is True
     s_tag = hashlib.sha256(f"seat:{s_home.name}:{s_area}".encode("utf-8", "replace")).hexdigest()[:12]
-    assert b"staged v1" in (tss.get_source_bytes(data, "t-staged-seat", f"workspace_residual/seat-{s_tag}/staged.patch") or b"")
+    assert b"staged v1" in (tss.get_source_bytes(data, "t-staged-seat", f"workspace_residual/seat-verify-{s_tag}/staged.patch") or b"")
 
     sec_area = Path(review_checking.prepare_seat_area(data, "t-staged-sec", "op-ss", src_r))
     (sec_area / "tracked.txt").write_text(f"token={secret}\n", encoding="utf-8")
     _git(sec_area, "add", "tracked.txt")
     (sec_area / "tracked.txt").write_text("clean work\n", encoding="utf-8")
-    assert wr.verify_seat_ignored_before_release(data, "t-staged-sec", sec_area, sec_area.parent, []) is False
-    assert wr.prepare_review_seat_release(data, "t-staged-sec", sec_area, sec_area.parent) == {"ok": False, "reason": "installation_secret"}
+    assert wrs.verify_seat_ignored_before_release(data, "t-staged-sec", sec_area, sec_area.parent, []) is False
+    assert wrs.prepare_review_seat_release(data, "t-staged-sec", sec_area, sec_area.parent) == {"ok": False, "reason": "installation_secret"}
 
     db_corrupt = tss.container_path_for_task(data, "t-seat-err")
     db_corrupt.parent.mkdir(parents=True, exist_ok=True)
@@ -1076,9 +1078,9 @@ def test_round8_residual_hardening_regressions(tmp_path: Path, monkeypatch):
     (err_area / "tracked.txt").write_text("edited\n", encoding="utf-8")
     _git(err_area, "add", "tracked.txt")
     (err_area / "tracked.txt").write_text("work after add\n", encoding="utf-8")
-    assert wr.verify_seat_ignored_before_release(data, "t-seat-err", err_area, err_area.parent, []) is False
+    assert wrs.verify_seat_ignored_before_release(data, "t-seat-err", err_area, err_area.parent, []) is False
     monkeypatch.undo()
-    assert wr.prepare_review_seat_release(data, "t-seat-err", err_area, err_area.parent) == {"ok": False, "reason": wr.CAPTURE_UNPROVEN}
+    assert wrs.prepare_review_seat_release(data, "t-seat-err", err_area, err_area.parent) == {"ok": False, "reason": wr.CAPTURE_UNPROVEN}
 
     # 3. assume-unchanged edit is still observed & captured; zero-write preview never calls tempfile.mkdtemp on benign repo.
     au_wt = tmp_path / "au_wt"
@@ -1186,9 +1188,9 @@ def test_round8_residual_hardening_regressions(tmp_path: Path, monkeypatch):
     assert kept_area.is_dir() and (kept_area / "reviewer_note.txt").read_text(encoding="utf-8") == "preserve me\n"
 
 
-def test_round9_residual_and_checking_hardening(tmp_path, monkeypatch):
+def test_submodule_gitlink_tamper_secret_cache_publish_race_and_keep_reuse(tmp_path, monkeypatch):
     import os as _os
-    from ouroboros import owner_keep, review_checking, secret_masking, task_source_store as tss
+    from ouroboros import owner_keep, review_checking, secret_masking, task_source_store as tss, workspace_residual_seat as wrs
 
     data = tmp_path / "data"
     data.mkdir()
@@ -1287,7 +1289,7 @@ def test_round9_residual_and_checking_hardening(tmp_path, monkeypatch):
         seat_home = tmp_path / "seat_sec_home"
         seat_home.mkdir()
         (seat_home / "checking.json").write_text("{}", encoding="utf-8")
-        assert wr.verify_seat_ignored_before_release(data, "t-seat-sec", seat_sec, seat_home, [".cache/tok-r9-secret-value-42"]) is False
+        assert wrs.verify_seat_ignored_before_release(data, "t-seat-sec", seat_sec, seat_home, [".cache/tok-r9-secret-value-42"]) is False
 
     # 4. Workspace modified during SQLite publication triggers post-publish fingerprint mismatch (fails closed).
     wt_post = tmp_path / "wt_post_edit"
@@ -1344,10 +1346,10 @@ def test_round9_residual_and_checking_hardening(tmp_path, monkeypatch):
     assert reused_nt == area_nt and (reused_nt / "seat_work.txt").read_text(encoding="utf-8") == "keep seat work\n"
 
 
-def test_round10_residual_regressions(tmp_path, monkeypatch):
+def test_filename_sanitization_discard_offer_capture_id_and_work_domain(tmp_path, monkeypatch):
     import hashlib
     import shutil
-    from ouroboros import owner_keep, task_source_store as tss, work_domain, workspace_residual as wr, workspace_residual_git as wrg
+    from ouroboros import owner_keep, task_source_store as tss, work_domain, workspace_residual as wr, workspace_residual_git as wrg, workspace_residual_seat as wrs
 
     data = tmp_path / "data"
     data.mkdir()
@@ -1361,7 +1363,7 @@ def test_round10_residual_regressions(tmp_path, monkeypatch):
     _git(parent_repo, "commit", "-m", "base")
     base_sha = _git(parent_repo, "rev-parse", "HEAD").strip()
 
-    # 1. Opus F1: Windows trailing dot/space filename sanitization avoids illegal leaf names.
+    # 1. Windows trailing dot/space filename sanitization avoids illegal leaf names.
     wt_f1 = tmp_path / "wt_f1_dots"
     _git(parent_repo, "worktree", "add", "-b", "f1-dots-br", str(wt_f1), base_sha)
     (wt_f1 / "trail.").write_bytes(b"trailing-dot-bytes")
@@ -1376,7 +1378,7 @@ def test_round10_residual_regressions(tmp_path, monkeypatch):
     assert tss.get_source_bytes(data, "t-r10-f1", b_trail) == b"trailing-dot-bytes"
     assert tss.get_source_bytes(data, "t-r10-f1", b_dots) == b"all-dots-bytes"
 
-    # 2. Astra #1: discard_offer on body_candidate forwards raw=work to body_candidate.unique_work.
+    # 2. discard_offer on body_candidate forwards raw=work to body_candidate.unique_work.
     wt_bc = tmp_path / "wt_bc_raw"
     _git(parent_repo, "worktree", "add", "-b", "bc-raw-br", str(wt_bc), base_sha)
     (wt_bc / ".gitignore").write_text("*.ign\n", encoding="utf-8")
@@ -1405,7 +1407,8 @@ def test_round10_residual_regressions(tmp_path, monkeypatch):
     assert offer["refusal"] == "" and len(seen_raw) == 1 and isinstance(seen_raw[0], dict) and "extra.txt" in (seen_raw[0].get("untracked") or [])
     assert offer["keep_branch"] is True
 
-    # 3. Astra #2: Keep-cleared receipted seat retry refuses deletion if non-cache ignored work remains.
+    # 3. Keep-cleared receipted seat retry refuses deletion if non-cache ignored work remains;
+    #    materializing=True remakes area even with Keep; non-materializing receipted copy under busy raises CheckingAreaUnavailable.
     seed_result(data, "t-r10-seat-keep", {"id": "t-r10-seat-keep", "task_id": "t-r10-seat-keep", "status": "completed"})
     src_s2 = review_checking.freeze_checking_source(parent_repo, data_root=data, subject=review_checking.SUBJECT_INDEX)
     area_s2 = Path(review_checking.prepare_seat_area(data, "t-r10-seat-keep", "op-s2", src_s2))
@@ -1420,16 +1423,38 @@ def test_round10_residual_regressions(tmp_path, monkeypatch):
         mp.setattr(review_checking, "_remove_checking_area", lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("must not delete unverified seat area")))
         reused_s2 = Path(review_checking.prepare_seat_area(data, "t-r10-seat-keep", "op-s2", src_s2))
     assert reused_s2 == area_s2 and (area_s2 / "unproven.ign").read_bytes() == b"keep-me\n"
-    # Materializing marker with active receipt raises CheckingAreaUnavailable when unverified.
+    # Materializing marker remakes area cleanly even when owner_keep is True.
     m_doc = json.loads(marker_s2.read_text(encoding="utf-8"))
-    ev_cur = review_checking._capture_directory(home_s2, m_doc)
-    ev_cur.mkdir(parents=True, exist_ok=True)
-    (ev_cur / "summary.json").write_text(json.dumps({"status": "retained", "ignored_not_retained": ["unproven.ign"]}), encoding="utf-8")
+    (area_s2 / "half_materialized.txt").write_bytes(b"incomplete")
+    assert owner_keep.set_owner_keep(data, "t-r10-seat-keep", keep=True, source={"basis": "test"})["keep"] is True
     marker_s2.write_text(json.dumps({**m_doc, "materializing": True}), encoding="utf-8")
-    with pytest.raises(review_checking.CheckingAreaUnavailable, match="unverified"):
-        review_checking.prepare_seat_area(data, "t-r10-seat-keep", "op-s2", src_s2)
+    remade_s2 = Path(review_checking.prepare_seat_area(data, "t-r10-seat-keep", "op-s2", src_s2))
+    assert remade_s2 == area_s2 and not (remade_s2 / "half_materialized.txt").exists()
+    # Non-materializing receipted copy under busy raises CheckingAreaUnavailable.
+    import threading
+    assert owner_keep.set_owner_keep(data, "t-r10-seat-keep", keep=False, source={"basis": "test"})["keep"] is False
+    m_doc2 = json.loads(marker_s2.read_text(encoding="utf-8"))
+    ev_cur = review_checking._capture_directory(home_s2, m_doc2)
+    ev_cur.mkdir(parents=True, exist_ok=True)
+    (ev_cur / "summary.json").write_text(json.dumps({"status": "retained", "ignored_not_retained": []}), encoding="utf-8")
+    locked_ev, release_ev = threading.Event(), threading.Event()
 
-    # 4. Astra #3: Transient disappearance during staging fails closed; secret omission preserves fp_token hash.
+    def _hold_custody_lock() -> None:
+        with task_custody.task_custody_lock(data, "t-r10-seat-keep"):
+            locked_ev.set()
+            release_ev.wait(timeout=5.0)
+
+    holder = threading.Thread(target=_hold_custody_lock, daemon=True)
+    holder.start()
+    try:
+        assert locked_ev.wait(timeout=2.0)
+        with pytest.raises(review_checking.CheckingAreaUnavailable, match="busy"):
+            review_checking.prepare_seat_area(data, "t-r10-seat-keep", "op-s2", src_s2)
+    finally:
+        release_ev.set()
+        holder.join(timeout=2.0)
+
+    # 4. Transient disappearance during staging fails closed; secret omission preserves fp_token hash.
     wt_race = tmp_path / "wt_race"
     _git(parent_repo, "worktree", "add", "-b", "race-br", str(wt_race), base_sha)
     (wt_race / "flaky.txt").write_bytes(b"flaky-content")
@@ -1448,7 +1473,7 @@ def test_round10_residual_regressions(tmp_path, monkeypatch):
     expected_sha = hashlib.sha256(b"prefix-tok-r10-secret-val-suffix").hexdigest()
     assert sec_info["fp_token"].decode("ascii").endswith(f":{expected_sha}")
 
-    # 5. Astra #6: Seat capture_id yields distinct source tags per generation and screens secret capture_id.
+    # 5. Seat capture_id yields distinct source tags per generation and screens secret capture_id.
     wt_seat = tmp_path / "wt_seat_cap"
     _git(parent_repo, "worktree", "add", "-b", "seat-cap-br", str(wt_seat), base_sha)
     (wt_seat / "review.txt").write_text("rev1\n", encoding="utf-8")
@@ -1456,10 +1481,10 @@ def test_round10_residual_regressions(tmp_path, monkeypatch):
     seat_h = tmp_path / "seat_cap_home"
     seat_h.mkdir()
     (seat_h / "checking.json").write_text(json.dumps({"capture_id": "11111111111111111111111111111111", "source": {"kind": "git_tree", "parent": base_sha, "tree": seat_tip}}), encoding="utf-8")
-    res1 = wr.prepare_review_seat_release(data, "t-r10-capid", wt_seat, seat_h)
+    res1 = wrs.prepare_review_seat_release(data, "t-r10-capid", wt_seat, seat_h)
     (wt_seat / "review.txt").write_text("rev2\n", encoding="utf-8")
     (seat_h / "checking.json").write_text(json.dumps({"capture_id": "22222222222222222222222222222222", "source": {"kind": "git_tree", "parent": base_sha, "tree": seat_tip}}), encoding="utf-8")
-    res2 = wr.prepare_review_seat_release(data, "t-r10-capid", wt_seat, seat_h)
+    res2 = wrs.prepare_review_seat_release(data, "t-r10-capid", wt_seat, seat_h)
     assert res1["ok"] is True and res2["ok"] is True
     assert res1["receipt"]["residual_capture"]["manifest"] != res2["receipt"]["residual_capture"]["manifest"]
 
@@ -1467,9 +1492,9 @@ def test_round10_residual_regressions(tmp_path, monkeypatch):
     with monkeypatch.context() as mp:
         mp.setattr(secret_masking, "installation_secret_bytes", lambda: [b"tok-r10-cap-secret"])
         (seat_h / "checking.json").write_text(json.dumps({"capture_id": "tok-r10-cap-secret"}), encoding="utf-8")
-        assert wr.verify_seat_ignored_before_release(data, "t-r10-capid", wt_seat, seat_h, []) is False
+        assert wrs.verify_seat_ignored_before_release(data, "t-r10-capid", wt_seat, seat_h, []) is False
 
-    # 6. Astra #8 + symlink cache guard: managed work_domain routes control ops through work_domain; symlinks never classify as caches.
+    # 6. Managed work_domain routes control ops through work_domain; symlinks never classify as caches.
     ctrl_dir = tmp_path / "wd_control_parent"
     wd_events: list[str] = []
     with monkeypatch.context() as mp:
@@ -1519,3 +1544,189 @@ def test_round10_residual_regressions(tmp_path, monkeypatch):
         (real_venv / "pyvenv.cfg").write_text("home = /usr\n", encoding="utf-8")
         (real_venv / "bin" / "python").symlink_to("/usr/bin/python3")
         assert wr.is_rebuildable_cache_path(wt_sym_c, "venv/bin/python") is True
+
+
+def test_remote_ignored_post_receipt_tamper_work_domain_batch_and_posix_bytes(tmp_path: Path, monkeypatch):
+    import hashlib
+    import shutil
+    from ouroboros import delegate_named_evidence, owner_keep, remote_workspace, work_domain, workspace_residual as wr, workspace_residual_seat as wrs
+    from ouroboros.task_custody import PublicationClosed
+    from ouroboros.utils import atomic_write_json
+
+    data = tmp_path / "data"
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    (repo / "tracked.txt").write_text("base\n", encoding="utf-8")
+    _git(repo, "add", "tracked.txt")
+    _git(repo, "commit", "-q", "-m", "base")
+    base_sha = _git(repo, "rev-parse", "HEAD").strip()
+
+    # 1. Remote seat with remote-only .venv/ fails verify, stamps kept_reason=capture_unproven (even with keep=True),
+    #    retains area & seat_capture_owed; remote-only .cache/ verifies and releases cleanly.
+    r_home = review_checking.seat_dir(data, "t-rem-venv", "op-rem-venv")
+    r_area = r_home / "area"
+    r_area.mkdir(parents=True)
+    atomic_write_json(r_home / "checking.json", {"remote": True, "task_id": "t-rem-venv", "operation_id": "op-rem-venv", "source": {"kind": "workspace"}})
+    assert wrs.verify_seat_ignored_before_release(data, "t-rem-venv", r_area, r_home, [".venv/lib/x.py"]) is False
+    assert wrs.verify_seat_ignored_before_release(data, "t-rem-venv", r_area, r_home, [".cache/pip/wheel.whl"]) is True
+
+    src_ws = {"kind": "workspace", "root": str(repo)}
+    for tid, op_id, keep_flag in (("t-rem-cap-no-keep", "op-rk0", False), ("t-rem-cap-keep", "op-rk1", True)):
+        seed_result(data, tid, {"id": tid, "task_id": tid, "status": "completed"})
+        area_p = Path(review_checking.prepare_seat_area(data, tid, op_id, src_ws, remote=True))
+        if keep_flag:
+            assert owner_keep.set_owner_keep(data, tid, keep=True, source={"basis": "test"})["keep"] is True
+        with monkeypatch.context() as mp:
+            mp.setattr(remote_workspace, "mirror_seat_result", lambda *_a, **_k: {"ignored_not_retained": [".venv/lib/site.py"]})
+            with review_checking._seat_locked(area_p.parent):
+                res = review_checking._capture_locked(data, tid, op_id, release=True)
+        assert res.get("kept_reason") == "capture_unproven"
+        assert area_p.is_dir()
+        assert json.loads((Path(res["evidence_dir"]) / "summary.json").read_text(encoding="utf-8")).get("kept_reason") == "capture_unproven"
+        assert rcp.seat_capture_owed(data, SimpleNamespace(execution_root=str(area_p))) is True
+
+    # 2. Receipted git_tree seat rejects post-receipt edits (ordinary untracked, tracked edit, fake .venv, new/tampered .review-evidence).
+    src_gt = review_checking.freeze_checking_source(repo, data_root=data, subject=review_checking.SUBJECT_INDEX)
+    gt_area = Path(review_checking.prepare_seat_area(data, "t-gt-tamper", "op-gt", src_gt))
+    gt_home = gt_area.parent
+    (gt_area / "tracked.txt").write_text("v1\n", encoding="utf-8")
+    ev_in = gt_area / ".review-evidence"
+    ev_in.mkdir(parents=True)
+    (ev_in / "report.txt").write_text("report-abcd\n", encoding="utf-8")
+    with review_checking._seat_locked(gt_home):
+        gt_receipt = review_checking._capture_locked(data, "t-gt-tamper", "op-gt", release=False)
+    assert wrs.verify_seat_ignored_before_release(data, "t-gt-tamper", gt_area, gt_home, [], receipt=gt_receipt) is True
+
+    (gt_area / "post_untracked.txt").write_text("new\n", encoding="utf-8")
+    assert wrs.verify_seat_ignored_before_release(data, "t-gt-tamper", gt_area, gt_home, [], receipt=gt_receipt) is False
+    (gt_area / "post_untracked.txt").unlink()
+
+    (gt_area / "tracked.txt").write_text("v2\n", encoding="utf-8")
+    assert wrs.verify_seat_ignored_before_release(data, "t-gt-tamper", gt_area, gt_home, [], receipt=gt_receipt) is False
+    (gt_area / "tracked.txt").write_text("v1\n", encoding="utf-8")
+
+    (gt_area / ".venv").mkdir()
+    (gt_area / ".venv" / "notes.txt").write_text("not a real venv\n", encoding="utf-8")
+    assert wrs.verify_seat_ignored_before_release(data, "t-gt-tamper", gt_area, gt_home, [], receipt=gt_receipt) is False
+    shutil.rmtree(gt_area / ".venv")
+
+    (ev_in / "extra.log").write_text("post-receipt\n", encoding="utf-8")
+    assert wrs.verify_seat_ignored_before_release(data, "t-gt-tamper", gt_area, gt_home, [], receipt=gt_receipt) is False
+    (ev_in / "extra.log").unlink()
+
+    (ev_in / "report.txt").write_text("report-WXYZ\n", encoding="utf-8")
+    assert wrs.verify_seat_ignored_before_release(data, "t-gt-tamper", gt_area, gt_home, [], receipt=gt_receipt) is False
+    (ev_in / "report.txt").write_text("report-abcd\n", encoding="utf-8")
+    assert wrs.verify_seat_ignored_before_release(data, "t-gt-tamper", gt_area, gt_home, [], receipt=gt_receipt) is True
+
+    # 3. Receipted directory seat rejects post-receipt file addition and same-size/same-mtime rewrite.
+    dir_src_root = tmp_path / "dir_subject"
+    dir_src_root.mkdir()
+    (dir_src_root / "item.txt").write_text("orig\n", encoding="utf-8")
+    src_dir = {"kind": "directory", "root": str(dir_src_root), "view": str(dir_src_root)}
+    d_area = Path(review_checking.prepare_seat_area(data, "t-dir-tamper", "op-dir", src_dir))
+    d_home = d_area.parent
+    (d_area / "item.txt").write_text("abcd\n", encoding="utf-8")
+    with review_checking._seat_locked(d_home):
+        d_receipt = review_checking._capture_locked(data, "t-dir-tamper", "op-dir", release=False)
+    assert wrs.verify_seat_ignored_before_release(data, "t-dir-tamper", d_area, d_home, [], receipt=d_receipt) is True
+
+    (d_area / "added_after.txt").write_text("extra\n", encoding="utf-8")
+    assert wrs.verify_seat_ignored_before_release(data, "t-dir-tamper", d_area, d_home, [], receipt=d_receipt) is False
+    (d_area / "added_after.txt").unlink()
+
+    target_item = d_area / "item.txt"
+    st_before = target_item.stat()
+    target_item.write_text("WXYZ\n", encoding="utf-8")
+    os.utime(target_item, ns=(st_before.st_atime_ns, st_before.st_mtime_ns))
+    assert wrs.verify_seat_ignored_before_release(data, "t-dir-tamper", d_area, d_home, [], receipt=d_receipt) is False
+    target_item.write_text("abcd\n", encoding="utf-8")
+    assert wrs.verify_seat_ignored_before_release(data, "t-dir-tamper", d_area, d_home, [], receipt=d_receipt) is True
+
+    # 4. scan_git_objects_batch routes through work_domain.run without calling subprocess.Popen on managed work roots.
+    wd_repo = tmp_path / "wd_batch_repo"
+    _init_repo(wd_repo)
+    (wd_repo / "sec.txt").write_text("needle-batch-secret-99\n", encoding="utf-8")
+    _git(wd_repo, "add", "sec.txt")
+    _git(wd_repo, "commit", "-q", "-m", "secret blob")
+    sec_oid = _git(wd_repo, "rev-parse", "HEAD:sec.txt").strip()
+    wd_runs: list[list[str]] = []
+    in_wd = [False]
+    real_popen = subprocess.Popen
+
+    def _fake_wd_run(cmd, **kw):
+        wd_runs.append(list(cmd))
+        in_wd[0] = True
+        try:
+            return subprocess.run(cmd, **kw)
+        finally:
+            in_wd[0] = False
+
+    def _checked_popen(*a, **kw):
+        if not in_wd[0]:
+            raise AssertionError("must not call Popen outside work_domain.run")
+        return real_popen(*a, **kw)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(work_domain, "is_work", lambda p: Path(p) == wd_repo)
+        mp.setattr(work_domain, "run", _fake_wd_run)
+        mp.setattr(subprocess, "Popen", _checked_popen)
+        hits = delegate_named_evidence.scan_git_objects_batch(wd_repo, [sec_oid], os.environ, [b"needle-batch-secret-99"])
+    assert sec_oid.encode("ascii") in hits and len(wd_runs) == 1
+
+    # 5. try_adopt_unadopted_drive propagates deadline-bounded stop and maps expired deadline or PublicationClosed to deferred.
+    child_drv = data / "task_drives" / "child-adopt"
+    child_drv.mkdir(parents=True, exist_ok=True)
+    with monkeypatch.context() as mp:
+        mp.setattr(headless, "adopt_child_drive", lambda *_a, **_k: (_ for _ in ()).throw(PublicationClosed("closed")))
+        assert wr.try_adopt_unadopted_drive(data, child_drv, "t-ad-pub") == "deferred"
+
+        called = []
+        mp.setattr(headless, "adopt_child_drive", lambda *_a, **_k: called.append(True))
+        assert wr.try_adopt_unadopted_drive(data, child_drv, "t-ad-exp", budget={"attempts": 0, "limit": 3, "deadline": time.monotonic() - 1.0}) == "deferred"
+        assert called == []
+
+        seen_stops: list[bool] = []
+        stop_flag = [False]
+
+        def _adopt_checks_stop(_c, _d, _t, *, stop=None, timeout_sec=None):
+            seen_stops.append(stop())
+            stop_flag[0] = True
+            seen_stops.append(stop())
+
+        mp.setattr(headless, "adopt_child_drive", _adopt_checks_stop)
+        assert wr.try_adopt_unadopted_drive(data, child_drv, "t-ad-stop2", stop=lambda: stop_flag[0]) == "deferred"
+        assert seen_stops == [False, True]
+
+    # 6. Non-UTF-8 POSIX byte filename hashes via os.fsencode(rel) and serializes losslessly via utils.json_dumps_utf8.
+    from ouroboros import utils
+    wt_raw = tmp_path / "wt_posix_bytes"
+    _git(repo, "worktree", "add", "-b", "posix-bytes-br", str(wt_raw), base_sha)
+    raw_rel_bytes = b"bad\xffname.txt"
+    raw_rel_str = os.fsdecode(raw_rel_bytes)
+    assert os.fsencode(raw_rel_str) == raw_rel_bytes
+    encoded = utils.json_dumps_utf8({"path": raw_rel_str})
+    assert json.loads(encoded)["path"] == raw_rel_str
+    w_raw = wr.safe_checkout_work(wt_raw)
+    w_raw["untracked"] = [raw_rel_str]
+    try:
+        (os.fsencode(wt_raw) + b"/" + raw_rel_bytes)
+        with open(os.fsencode(wt_raw) + b"/" + raw_rel_bytes, "wb") as fh:
+            fh.write(b"raw-byte-payload")
+        cap_raw = wr.capture_workspace_to_container(data, "t-posix-bytes", wt_raw, w_raw, [], source_tag="pb-real")
+    except OSError:
+        # macOS APFS rejects invalid UTF-8 names on disk; exercise container + manifest serialization directly.
+        raw_sha = hashlib.sha256(b"raw-byte-payload").hexdigest()
+        raw_tok = f"F:{0o644}:16:{raw_sha}".encode("ascii")
+        stage_tmp = tmp_path / "posix_stage.bin"
+        stage_tmp.write_bytes(b"raw-byte-payload")
+        w_raw["_expected_untracked"] = [raw_rel_str]
+        with monkeypatch.context() as mp:
+            mp.setattr(wr, "safe_checkout_work", lambda *_a, **_k: dict(w_raw))
+            mp.setattr(wr, "inspect_and_stage_workspace_path", lambda *_a, **_k: {
+                "type": "file", "mode": 0o644, "stage_file": stage_tmp, "sha256": raw_sha, "size": 16, "fp_token": raw_tok,
+            })
+            mp.setattr(wr, "update_digest_for_workspace_path", lambda _p, r, d: (d.update(os.fsencode(r) + b"\0"), d.update(raw_tok)))
+            cap_raw = wr.capture_workspace_to_container(data, "t-posix-bytes", wt_raw, w_raw, [], source_tag="pb-sym")
+    manifest_bytes = tss.get_source_bytes(data, "t-posix-bytes", cap_raw["manifest"])
+    assert manifest_bytes is not None and json.loads(manifest_bytes.decode("utf-8"))["files"][raw_rel_str]["sha256"] == hashlib.sha256(b"raw-byte-payload").hexdigest()
