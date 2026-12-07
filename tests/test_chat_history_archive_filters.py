@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 
 from ouroboros.memory import Memory
@@ -249,6 +250,60 @@ def test_chat_history_recognizes_legacy_memory_gap_block_without_gap_id(tmp_path
 
     assert "durable_consolidation_gap" in result
     assert "completeness unknown" in result
+
+
+def _durable(memory):
+    """The durable-gap part of one capture's coverage, and the coverage itself."""
+    from ouroboros.dialogue_recall import capture_coverage
+
+    coverage = capture_coverage(memory, upper=0, matched=0,
+                                imported={"pending": False, "mismatch": False, "imported": False})
+    return [gap for gap in coverage["gaps"] if gap["kind"] == "durable_consolidation_gap"], coverage
+
+
+def _gap_blocks(path, *gap_ids):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps([{"gap_id": gap_id, "content": "[MEMORY GAP] lost"} for gap_id in gap_ids]),
+                    encoding="utf-8")
+
+
+def test_durable_gap_blocks_are_parsed_once_per_file_identity_and_handed_out_as_copies(tmp_path, monkeypatch):
+    from ouroboros import utils
+
+    monkeypatch.setattr(utils, "_RACY_NS", -1)  # written just now: let the file identity alone decide
+    parses = []
+    load = Memory._load_json_blocks
+    monkeypatch.setattr(Memory, "_load_json_blocks", lambda self, path: parses.append(path) or load(self, path))
+    _gap_blocks(tmp_path / "memory" / "dialogue_blocks.json", "gap:a", "gap:b")
+    memory = Memory(tmp_path)
+    expected = memory._durable_dialogue_gaps()
+    parses.clear()
+
+    gaps, coverage = _durable(memory)
+    assert (gaps, coverage["durable_gap_ids"]) == expected
+    gaps[0]["gap_id"] = "mutated"
+    coverage["durable_gap_ids"].append("mutated")
+    gaps, coverage = _durable(memory)
+    assert (gaps, coverage["durable_gap_ids"]) == expected
+    assert len(parses) == 1
+
+
+def test_durable_gap_blocks_follow_every_change_of_the_file_at_once(tmp_path, monkeypatch):
+    from ouroboros import utils
+
+    monkeypatch.setattr(utils, "_RACY_NS", -1)
+    blocks = tmp_path / "memory" / "dialogue_blocks.json"
+    memory = Memory(tmp_path)
+    assert _durable(memory)[1]["durable_gap_ids"] == []
+    _gap_blocks(blocks, "gap:a")  # appears after a read that found none
+    assert _durable(memory)[1]["durable_gap_ids"] == ["gap:a"]
+    _gap_blocks(blocks, "gap:a", "gap:bb")  # rewritten in place
+    assert _durable(memory)[1]["durable_gap_ids"] == ["gap:a", "gap:bb"]
+    _gap_blocks(blocks.with_name("next.json"), "gap:c")
+    os.replace(blocks.with_name("next.json"), blocks)  # an atomic replace: a new inode
+    assert _durable(memory)[1]["durable_gap_ids"] == ["gap:c"]
+    blocks.unlink()
+    assert _durable(memory)[1]["durable_gap_ids"] == []
 
 
 def test_chat_history_tool_exposes_only_exact_filter_fields():
