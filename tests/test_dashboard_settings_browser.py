@@ -6,7 +6,9 @@ The real SPA in headless Chromium and WebKit over the shared fixture's endpoints
 tab a field the owner is in keeps its text and caret through the tab's own periodic refresh and a settings read, and
 leaving it shows the row's result line; the Updates channel keeps its focused choice through a status read; the
 Evolution choice "Every N tasks" posts both keys in one body and says itself in its own sentence; the doors of
-Consciousness and Costs lead where they say. The named shell capsule, Escape and the system's Back return each tab to Settings at every width, with the list's scroll preserved. At the 320 x 640 floor
+Consciousness and Costs lead where they say. Consciousness, Costs, Updates, Storage and Evolution are also rows of
+Settings: each opens the same page under Settings' list (one body, moved, with its reads, its Refresh and its place
+under each list), and in one column Escape, Back and the system's Back return to the list where it was. At the 320 x 640 floor
 each page's own Back reaches the list, and every tab and three-way choice fits. In two panes the open page's pane
 is the same flex column, its panel the same box, whether the page stands beside the list on its own or was chosen.
 
@@ -71,12 +73,12 @@ def _quota():
             "quota": [window("work", 0.2, 2), window("home", 1, 5)]}
 
 
-def _open(ui, *, tab=None, width=1087, height=740, consciousness=None):
+def _open(ui, *, tab=None, width=1087, height=740, consciousness=None, touch=False):
     """The app with the stored settings above; a save stores its body and answers the receipt. ``consciousness`` is
-    what ``GET /api/consciousness`` answers where a test reads its facts."""
+    what ``GET /api/consciousness`` answers where a test reads its facts; ``touch`` makes the window a finger's."""
     ui["settings"].update(STORED)
     ui["settings"]["_meta"] = {**ui["settings"]["_meta"], "effects": EFFECTS}
-    page = ui["new_page"](viewport={"width": width, "height": height})
+    page = ui["new_page"](viewport={"width": width, "height": height}, **({"has_touch": True} if touch else {}))
     saves, quota_reads = [], []
 
     def settings(route):
@@ -156,9 +158,13 @@ FIELDS = [
 ]
 
 
+@pytest.mark.parametrize("under", ["dashboard", "settings"])
 @pytest.mark.parametrize("tab,key,read,period,line", FIELDS, ids=[field[0] for field in FIELDS])
-def test_a_field_keeps_its_text_and_caret_through_the_tab_refresh_and_leaving_it_says_what_happened(ui, tab, key, read, period, line):
-    page, saves = _open(ui, tab=tab)
+def test_a_field_keeps_its_text_and_caret_through_the_tab_refresh_and_leaving_it_says_what_happened(ui, tab, key, read, period, line, under):
+    # The same page under either list (live_pages.js): its own refresh runs, and its field behaves, exactly alike.
+    page, saves = _open(ui, tab=tab if under == "dashboard" else None)
+    if under == "settings":
+        open_settings(page, tab)
     field = f"setting-{key}"
     page.wait_for_function("([id, value]) => document.getElementById(id)?.value === value", arg=[field, str(STORED[key])])
     page.fill(f"#{field}", "12")
@@ -598,83 +604,258 @@ def test_costs_back_ends_every_read_it_has_out_not_the_quota_alone_and_opening_i
     assert [_ended(page, name)[-1] for name in names] == [False] * 5, "opened again, each reads anew and none of the new transports is ended"
 
 
+# Consciousness, Costs, Updates, Storage and Evolution are one page each that both lists show (live_pages.js; owner
+# 07.12.2026: a Settings row opens its page under Settings' list). Where a page's one body stands, and whether a copy does.
+WHERE = """(tab) => { const bodies = [...document.querySelectorAll('.dashboard-body')].filter((body) =>
+        body.closest(`[data-settings-page="${tab}"], #dashboard-panel-${tab}`));
+    return { count: bodies.length, place: bodies[0]?.closest('.page')?.id, drawn: bodies.filter((body) => body.getClientRects().length).length,
+        active: document.querySelector('.page.active').id, jump: Boolean(window.__ouroLayers.returnPage()) }; }"""
+
+
 @pytest.mark.parametrize("width,height", [(1087, 740), (320, 640)])
-def test_a_tab_opened_from_settings_leads_back_to_settings_where_it_was(ui, width, height):
+def test_a_page_both_lists_show_opens_under_settings_where_its_row_was_pressed(ui, width, height):
     page, _ = _open(ui, width=width, height=height)
     open_settings(page)
     assert page.evaluate("(s) => { const el = document.querySelector(s); return el.scrollHeight > el.clientHeight + 100; }", HOME), \
         "the home scrolls at this size"
+    two = width >= 640
+    back = page.locator("#page-settings > .app-page-header [data-shell-back]")
 
-    # Two panes: whether the home row naming the page open beside it is in the list's view (None in one column).
-    named_shown = """(s) => { const box = document.querySelector(s), r = box.getBoundingClientRect();
-        const row = box.closest('[data-section-view="page"]') && box.querySelector('[aria-current="page"]');
-        const seen = (n) => { const b = n.getBoundingClientRect(); return b.top >= r.top - 1 && b.bottom <= r.bottom + 1; };
-        return row ? seen(row) : null; }"""
-
-    def leave_home(tab):
-        """Press the home row of a tab where it stands (no scroll of the test's own) and say where the home was."""
-        row = page.locator(f'{HOME} [data-settings-open="dashboard:{tab}"]')
+    def press(tab):
+        """Press the home row of a page where it stands (no scroll of the test's own) and say where the home was."""
+        assert page.locator(f'{HOME} [data-settings-open="dashboard:{tab}"]').count() == 0, "no door to the Dashboard"
+        row = page.locator(f'{HOME} [data-settings-open="{tab}"]')
+        # A row like any other: it leaves for no other place, so no ↗ and no destination in its name.
+        assert row.evaluate("(el) => [el.hasAttribute('data-section-out'), el.getAttribute('aria-label')]") == [False, None], tab
         row.evaluate("(el) => el.scrollIntoView({ block: 'center' })")
         page.wait_for_timeout(120)
         top = page.evaluate("(s) => document.querySelector(s).scrollTop", HOME)
-        named[tab] = page.evaluate(named_shown, HOME)
         row.evaluate("(el) => el.click()")
-        page.wait_for_selector(f"#dashboard-panel-{tab}.active")
-        return top
+        page.locator(f'#page-settings [data-settings-page="{tab}"] > .dashboard-body').wait_for(state="visible")
+        return row, top
 
-    def returned_where_it_was(tab, top, leave):
-        """The home is where it was. A row naming the open page beside it that was out of view comes in when it can
-        share the view with the pressed row (owner's critic, 16.11: a return does not leave the open page unnamed);
-        the pressed row keeps its view either way."""
-        now = page.evaluate("(s) => document.querySelector(s).scrollTop", HOME)
-        assert page.evaluate("""(s) => { const r = document.querySelector(s).getBoundingClientRect(),
-            b = document.activeElement.getBoundingClientRect(); return b.top >= r.top - 1 && b.bottom <= r.bottom + 1; }""", HOME), (tab, leave)
-        if named[tab] is False and now != top:
-            assert page.evaluate(named_shown, HOME) is True, f"{leave} from {tab} moved the home only to name the open page"
-            revealed.add(tab)
-        else:
-            assert now == top, f"{leave} from {tab} returns where Settings was"
-
-    def check_back(tab, leave):
-        back = page.locator("#page-dashboard > .app-page-header [data-shell-back]")
-        assert page.locator(f"#dashboard-panel-{tab} > .dashboard-back").count() == 0
-        assert _sideways(page) == [], (tab, leave)
+    for tab, leave in zip(TABS, ("Escape", "Back", "system Back", "Escape", "Back")):
+        row, top = press(tab)
+        assert page.evaluate(WHERE, tab) == {"count": 1, "place": "page-settings", "drawn": 1, "active": "page-settings", "jump": False}, tab
+        assert _sideways(page) == [], tab
+        if two:
+            # Beside its list: the row is the chosen one, the list keeps its place, and nothing leads back anywhere.
+            assert row.get_attribute("aria-current") == "page" and page.locator(HOME).is_visible()
+            assert page.evaluate("(s) => document.querySelector(s).scrollTop", HOME) == top, tab
+            assert back.count() == 0, tab
+            assert page.evaluate("() => document.activeElement?.dataset.settingsPage") == tab, "the keyboard is in the page at once"
+            continue
+        # One column: the page is a level over the list, with the ordinary Back to it.
+        assert not page.locator(HOME).is_visible()
         back.wait_for(state="visible")
-        assert back.get_attribute("aria-label").startswith("Back to Settings")
-        assert back.get_attribute("title") == back.get_attribute("aria-label")
-        assert page.locator("#page-dashboard [data-shell-back]").count() == 1
-        assert page.evaluate("() => Boolean(window.__ouroLayers.returnPage())")
+        assert back.get_attribute("aria-label") == back.get_attribute("title") == "Back to Settings"
         if leave == "Escape":
             page.keyboard.press("Escape")
         elif leave == "Back":
             back.click()
         else:
             page.go_back()
-        page.wait_for_selector("#page-settings.active")
-        assert back.count() == 0, leave
-        focus = page.evaluate("""() => ({row: document.activeElement?.dataset.settingsOpen,
-            ring: getComputedStyle(document.activeElement).outlineStyle,
-            input: document.activeElement?.dataset.returnFocus, html: document.activeElement?.outerHTML.slice(0, 500)})""")
-        assert focus['row'] == f'dashboard:{tab}', focus
-        assert focus['input'] == ('keyboard' if leave == 'Escape' else 'pointer'), focus
-        assert (focus['ring'] != 'none') == (leave == 'Escape'), focus
+        page.locator(HOME).wait_for(state="visible")
+        assert page.evaluate("(s) => document.querySelector(s).scrollTop", HOME) == top, f"{leave} from {tab} returns where the list was"
+        assert page.evaluate("() => document.activeElement?.dataset.settingsOpen") == tab, f"{leave} from {tab} returns to its row"
+        assert page.evaluate(WHERE, tab)["drawn"] == 0 and back.count() == 0
+    # The last page is this device's: Settings comes back on it.
+    assert page.evaluate("() => localStorage.getItem('ouroboros.settings.last-page')") == TABS[-1]
+    # Search finds a row of such a page and opens the page here, on that row.
+    open_settings(page)
+    page.fill("#settings-search", "Total budget")
+    result = page.locator('#page-settings [data-settings-result="TOTAL_BUDGET"]')
+    result.wait_for(state="visible")
+    assert result.evaluate("(el) => [el.dataset.settingsOpen, el.hasAttribute('data-section-out'), el.getAttribute('aria-label')]") == ["costs", False, None]
+    result.click()
+    page.wait_for_function("() => document.activeElement?.id === 'setting-TOTAL_BUDGET'")
+    assert page.evaluate(WHERE, "costs") == {"count": 1, "place": "page-settings", "drawn": 1, "active": "page-settings", "jump": False}
+    assert page.evaluate("""() => { const field = document.activeElement.getBoundingClientRect(), box = document.querySelector('#page-costs').getBoundingClientRect();
+        return field.top >= box.top && field.bottom <= box.bottom; }"""), "the matched row is in view"
 
-    tops, named, revealed = {}, {}, set()
-    for tab in TABS:
-        tops[tab] = leave_home(tab)
-        check_back(tab, "Escape")
-        returned_where_it_was(tab, tops[tab], "Escape")
-    assert tops["storage"] > 0 and tops["updates"] > 0, f"the home was scrolled when its last rows were pressed: {tops}"
-    assert (width < 640) == all(value is None for value in named.values()), named
-    assert (width < 640) == (not revealed), f"two panes bring the naming row in for a nearby pressed row: {revealed}, {named}"
-    for leave in ("Back", "system Back"):
-        top = leave_home("storage")
-        check_back("storage", leave)
-        assert top > 0
-        returned_where_it_was("storage", top, leave)
-    # The primary map clears returns and opens the section list.
-    _nav(page, "dashboard", width)
-    assert page.locator("#page-dashboard [data-shell-back]").count() == 0
+
+def test_one_body_serves_both_lists_with_its_reads_its_refresh_and_its_place_under_each(ui):
+    """Settings › Costs, Dashboard › Costs and back: the same node moves, each showing reads the page once, one press of
+    Refresh reads once (a second mount or a second set of listeners would double it), Refresh stands in the band of the
+    list that shows the page and in neither otherwise, and the page stands where it was scrolled under each list."""
+    page, _ = _open(ui, width=1087, height=740)
+    _record_reads(page)
+    # Costs' own reads: the totals, the 24 hours, its limits and the allowance (the passive quota view is also the
+    # Settings list's, read beside the page, so it tells nothing of Costs alone here).
+    names = ("totals", "period", "limits", "allowance")
+    asked = lambda: [_asked(page, name) for name in names]
+
+    def reads(expected, what):
+        for name, count in zip(names, expected):
+            page.wait_for_function(f"(n) => window.__reads.filter((read) => ({_READ[name]})(new URL(read.url, location.href), read)).length >= n", arg=count)
+        page.wait_for_timeout(150)
+        assert asked() == expected, what
+
+    band = lambda: page.evaluate("""() => { const refresh = document.querySelector('#btn-refresh-costs');
+        return [refresh.closest('.page').id, refresh.getClientRects().length > 0,
+            ...['settings', 'dashboard'].map((place) => document.querySelector(`#page-${place} > .app-page-header`).hasAttribute('data-controls'))]; }""")
+    scroll = lambda top: page.evaluate("""(top) => new Promise((done) => { const body = document.querySelector('#page-costs');
+        body.addEventListener('scroll', () => done(body.scrollTop), { once: true }); body.scrollTop = top; })""", top)
+    place = lambda: page.evaluate("() => [window.__costs === document.querySelector('#page-costs'), document.querySelectorAll('#page-costs').length, "
+                                  "document.querySelector('#page-costs').closest('.page').id, document.querySelector('#page-costs').scrollTop]")
+
+    open_settings(page, "costs")
+    reads([1, 1, 1, 1], "opened under Settings, the page reads each of its facts once")
+    page.evaluate("() => { window.__costs = document.querySelector('#page-costs'); }")
+    assert band() == ["page-settings", True, True, False], "Refresh stands in Settings' band over the page"
+    assert scroll(300) == 300
+    # The Dashboard shows the same page: the one body moves there, and that showing reads once.
+    _nav(page, "dashboard", 1087)
+    page.click('[data-dashboard-tab="costs"]')
+    page.wait_for_selector("#dashboard-panel-costs.active #page-costs")
+    reads([2, 2, 2, 2], "shown under the Dashboard, it reads each once more")
+    assert place() == [True, 1, "page-dashboard", 0], "the same node, at its top the first time under this list"
+    assert band() == ["page-dashboard", True, False, True], "Refresh moved with its page"
+    assert scroll(150) == 150
+    page.click("#btn-refresh-costs")
+    reads([3, 3, 2, 3], "one press of Refresh reads the totals, the period and the allowance once each")
+    # Settings still holds Costs as its open page: returning there takes the body back, where Settings left it.
+    _nav(page, "settings", 1087)
+    page.wait_for_selector('#page-settings [data-settings-page="costs"] #page-costs')
+    reads([4, 4, 3, 4], "and that showing reads once")
+    assert place() == [True, 1, "page-settings", 300]
+    assert band() == ["page-settings", True, True, False]
+    page.click("#btn-refresh-costs")
+    reads([5, 5, 3, 5], "Refresh works from Settings' band too")
+    # Another page of Settings: Costs is on screen nowhere, its Refresh is in no band, and nothing reads.
+    page.locator(f'{HOME} [data-settings-open="models"]').click()
+    page.locator('#page-settings [data-settings-page="models"]').wait_for(state="visible")
+    assert band() == ["page-settings", False, False, False], "no Refresh of Costs over Models"
+    page.evaluate(NOW)
+    page.wait_for_timeout(300)
+    assert asked() == [5, 5, 3, 5], "a save elsewhere reads nothing for a page no list shows"
+    _nav(page, "dashboard", 1087)
+    page.wait_for_selector("#dashboard-panel-costs.active #page-costs")
+    assert place() == [True, 1, "page-dashboard", 150], "the Dashboard has it where the Dashboard left it"
+
+
+def test_a_field_typed_under_one_list_is_left_and_saved_once_when_the_other_list_takes_its_page(ui):
+    page, saves = _open(ui, tab="evolution")
+    open_settings(page, "evolution")
+    field = f"setting-{BUDGET}"
+    page.wait_for_function("([id, value]) => document.querySelector(`#page-settings #${id}`)?.value === value", arg=[field, str(STORED[BUDGET])])
+    page.fill(f"#{field}", "12")
+    page.evaluate("(id) => { window.__field = document.getElementById(id); }", field)
+    assert saves == [], "typing saves nothing"
+    # The rail's Dashboard, pressed without moving the focus (as WebKit's own press of a button does): the Dashboard's
+    # open page is Evolution, so its list takes the body while the field still holds the focus.
+    page.evaluate("document.querySelector('[data-nav-page=dashboard]').click()")
+    page.wait_for_selector(f"#dashboard-panel-evolution.active #{field}")
+    page.wait_for_function("([id, words]) => document.getElementById(id)?.textContent === words",
+                           arg=[f"{field}-result", "Saved · applies to new tasks · was 5 · Undo"])
+    assert page.evaluate("(id) => [window.__field === document.getElementById(id), window.__field.value]", field) == [True, "12"], \
+        "the same field, with what was typed"
+    assert saves == [{BUDGET: 12}], "left before its page moved, so it was written once"
+
+
+@pytest.mark.parametrize("tab,read,period", [("consciousness", "/api/consciousness", 21_000), ("storage", "/api/storage", 1_500)])
+def test_a_page_refreshes_while_either_list_shows_it_and_stops_when_neither_does(ui, tab, read, period):
+    """One column, where a list alone holds its page undrawn: the page's own refresh runs while Settings shows it as it
+    does under the Dashboard, ends when its level closes, and neither list alone (Settings', then the Dashboard's with
+    the page still its selected one) starts a read; opening the page under the Dashboard reads again."""
+    page, _ = _open(ui, width=390, height=844, consciousness={} if tab == "consciousness" else None)
+    count = lambda: page.evaluate("(path) => window.__reads.filter((read) => new URL(read.url, location.href).pathname === path).length", read)
+    _nav(page, "dashboard", 390)
+    page.click(f'[data-dashboard-tab="{tab}"]')
+    page.wait_for_selector(f"#dashboard-panel-{tab}.active")
+    _record_reads(page)
+    open_settings(page, tab)
+    page.wait_for_function("(path) => window.__reads.some((read) => new URL(read.url, location.href).pathname === path)", arg=read)
+    with page.expect_response(_answers(read)) as refreshed:
+        page.clock.fast_forward(period)
+    _applied(page, refreshed)
+    page.locator("#page-settings > .app-page-header [data-shell-back]").click()
+    page.locator(HOME).wait_for(state="visible")
+    page.wait_for_timeout(100)
+    shown = count()
+    page.clock.fast_forward(period * 3)
+    page.wait_for_timeout(200)
+    assert count() == shown, "Settings' list alone: the page's refresh ended and nothing read"
+    _nav(page, "dashboard", 390)
+    assert page.locator("#page-dashboard").get_attribute("data-section-view") == "auto", "the Dashboard returns as its list"
+    assert page.locator(f"#dashboard-tab-{tab}").get_attribute("aria-selected") == "true"
+    page.clock.fast_forward(period * 3)
+    page.wait_for_timeout(200)
+    assert count() == shown, "the Dashboard's list alone, the page its selected one: still nothing read"
+    page.click(f'[data-dashboard-tab="{tab}"]')
+    page.wait_for_function("([path, n]) => window.__reads.filter((read) => new URL(read.url, location.href).pathname === path).length > n", arg=[read, shown])
+
+
+def test_doors_between_these_pages_stay_under_the_list_the_person_is_in_and_doors_from_outside_open_the_dashboard(ui):
+    page, _ = _open(ui, consciousness={})
+    open_settings(page, "consciousness")
+    settings_back = page.locator("#page-settings > .app-page-header [data-shell-back]")
+    # Under Settings, Consciousness' allowance door opens Costs on its row under Settings, with the way back.
+    page.click('#page-settings [data-setting-row="consciousness-allowance"]')
+    page.locator('#page-settings [data-settings-page="costs"] > .dashboard-body').wait_for(state="visible")
+    page.wait_for_function("(id) => document.activeElement?.id === id", arg=f"setting-{ALLOWANCE}")
+    assert page.evaluate(WHERE, "costs")["active"] == "page-settings"
+    assert settings_back.get_attribute("aria-label") == "Back to Settings › Consciousness"
+    settings_back.click()
+    page.locator('#page-settings [data-settings-page="consciousness"] > .dashboard-body').wait_for(state="visible")
+    # And Costs' own door to Consciousness stays under Settings too.
+    open_settings(page, "costs")
+    page.click("#page-costs [data-costs-consciousness]")
+    page.locator('#page-settings [data-settings-page="consciousness"] > .dashboard-body').wait_for(state="visible")
+    assert page.evaluate(WHERE, "consciousness")["active"] == "page-settings"
+    # A row of another Settings page that names such a page by its Dashboard door opens it here.
+    page.evaluate("""async () => { const app = [...document.scripts].find((script) => /app\\.js/.test(script.src)).src;
+        const pages = await import(new URL('modules/settings_pages.js', app).href);
+        pages.registerSettingsPage('test-door', { title: 'Door', mount(_body, { ctx }) { window.__door = ctx.openSettings; } }); }""")
+    open_settings(page, "test-door")
+    page.evaluate("() => window.__door('dashboard:storage')")
+    page.locator('#page-settings [data-settings-page="storage"] > .dashboard-body').wait_for(state="visible")
+    assert page.evaluate(WHERE, "storage") == {"count": 1, "place": "page-settings", "drawn": 1, "active": "page-settings", "jump": False}
+    # From outside these pages every door opens the Dashboard and takes the body back: the opener other callers use
+    # (a skill's `dashboard:costs`), Main's budget sum, and the event a place's sheet raises.
+    open_settings(page, "costs")
+    assert page.evaluate(WHERE, "costs")["place"] == "page-settings"
+    page.evaluate("() => window.__ouroSettings.open('dashboard:costs', { row: 'TOTAL_BUDGET' })")
+    page.wait_for_selector("#dashboard-panel-costs.active #page-costs")
+    page.wait_for_function("() => document.activeElement?.id === 'setting-TOTAL_BUDGET'")
+    assert page.evaluate(WHERE, "costs") == {"count": 1, "place": "page-dashboard", "drawn": 1, "active": "page-dashboard", "jump": True}
+    assert page.locator("#page-dashboard > .app-page-header [data-shell-back]").get_attribute("aria-label") == "Back to Settings › Costs"
+    open_settings(page, "costs")
+    _nav(page, "chat", 1087)
+    page.evaluate("() => document.querySelector('#chat-budget-pill').click()")
+    page.wait_for_selector("#dashboard-panel-costs.active #page-costs")
+    assert page.evaluate(WHERE, "costs")["place"] == "page-dashboard"
+    open_settings(page, "consciousness")
+    page.evaluate("() => window.dispatchEvent(new CustomEvent('ouro:open-dashboard', { detail: { tab: 'consciousness' } }))")
+    page.wait_for_selector("#dashboard-panel-consciousness.active .dashboard-body")
+    assert page.evaluate(WHERE, "consciousness")["place"] == "page-dashboard"
+
+
+@pytest.mark.parametrize("width,height", [(390, 844), (844, 390), (820, 1180), (1180, 820)])
+def test_on_a_phone_and_a_tablet_either_way_up_settings_shows_the_page_as_one_level_with_back_where_the_list_gives_way(ui, width, height):
+    page, _ = _open(ui, width=width, height=height, touch=True)
+    open_settings(page, "costs")
+    page.locator('#page-settings [data-settings-page="costs"] > .dashboard-body').wait_for(state="visible")
+    # The section's own box decides (ui.css @container sectionplace): from 40rem the list stands beside the page.
+    two = page.evaluate("() => document.querySelector('#page-settings').getBoundingClientRect().width >= 40 * parseFloat(getComputedStyle(document.documentElement).fontSize)")
+    assert two == {(390, 844): False, (1180, 820): True}.get((width, height), two), "a phone upright stacks; a tablet on its side holds two panes"
+    back = page.locator("#page-settings > .app-page-header [data-shell-back]")
+    refresh = page.locator("#btn-refresh-costs")
+    assert page.locator(HOME).is_visible() == two, "one level at a time where the list gives way"
+    assert refresh.is_visible(), "Refresh is reachable in Settings' band"
+    box = refresh.bounding_box()
+    assert box["x"] >= 0 and box["x"] + box["width"] <= width and box["y"] >= 0, box
+    assert _sideways(page) == []
+    if two:
+        assert back.count() == 0
+        return
+    back.wait_for(state="visible")
+    assert back.get_attribute("aria-label") == "Back to Settings"
+    line = back.bounding_box()
+    assert abs((line["y"] + line["height"] / 2) - (box["y"] + box["height"] / 2)) <= 2, "Back and Refresh share the band's one row"
+    back.click()
+    page.locator(HOME).wait_for(state="visible")
+    assert not refresh.is_visible(), "no Refresh over the list"
 
 
 # The open page's pane and its shown panel: how the pane lays the panel out, and the panel's box.

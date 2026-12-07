@@ -3442,8 +3442,9 @@ means and what a change did, and a paragraph waits behind `More`; before its val
 Reading… (Could not be read after a failed read) and the control waits. Settings is a section with pages (§10): its
 list is search, Ouroboros's card and groups of navigation rows (§10), each a page's name over its current answer;
 the list and an open page stand together, and a page is always open, Models the first time and later the last
-one. A row opens its page or is a door: what lives elsewhere (a Dashboard page beside its live state, Main's
-composer) shows its value here and leads there with ↗; its accessible name names the destination. A list of entries (agents, MCP servers, keys, fallbacks)
+one. A row opens its page or is a door: what lives elsewhere (Main's composer) shows its value here and leads there
+with ↗; its accessible name names the destination. Costs, Consciousness, Evolution, Updates and Storage open under the
+list that chose them: their fields and live state are one page in both places. A list of entries (agents, MCP servers, keys, fallbacks)
 is heads: a press opens the entry's page, Add an unsaved one. The card speaks in Ouroboros's voice: what it has
 read that waits for the owner here, each with its one action; a fact it has not read is said by the row it concerns,
 never on the card.

@@ -24,6 +24,7 @@ import { escapeHtmlAttr as esc } from './ui_primitives.js';
 import { CODECS, GUARDED_WRITERS, WRITERS, commitSetting } from './settings_controls.js';
 import { rowById } from './settings_rows.js';
 import { mountTabSettings } from './dashboard.js';
+import { liveDoor, livePageShown, mountLivePage, watchLivePage } from './live_pages.js';
 
 // ---- The campaign and consciousness --------------------------------------------------------------------------------
 
@@ -525,7 +526,7 @@ const press = (buttons, chosen) => buttons.forEach((button) => button.setAttribu
  * Mount the page. `stateSnapshots` is app.js's sequencer of every `/api/state` read on the page; app.js hands each of
  * its answers (and each failed read, as null) to the returned `hydrateStateSnapshot`.
  */
-export function initEvolution({ ws, state, mount, stateSnapshots = null, dialog = openConfirmDialog, openDashboardTab = null }) {
+export function initEvolution({ ws, state, mount, stateSnapshots = null, dialog = openConfirmDialog, openDashboardTab = null, openSettings = null }) {
     // One Dashboard tab body is the tab's root and scroller; its three objects are its cards.
     const page = element('div', 'dashboard-body scroll-fade-y', { id: 'page-evolution' });
 
@@ -549,7 +550,7 @@ export function initEvolution({ ws, state, mount, stateSnapshots = null, dialog 
     const mind = element('button', 'btn btn-ghost btn-sm ui-status evo-consciousness',
         { id: 'evo-consciousness', type: 'button', 'data-tone': 'neutral' });
     mind.hidden = true;
-    mind.addEventListener('click', () => openDashboardTab?.('consciousness'));
+    mind.addEventListener('click', () => liveDoor({ state, openSettings, openDashboardTab })('consciousness'));
     side.append(mind);
     const actions = element('div', 'evo-campaign-actions');
     const startBtn = element('button', 'btn btn-primary', { id: 'evo-start', type: 'button' }, 'Start campaign…');
@@ -588,6 +589,7 @@ export function initEvolution({ ws, state, mount, stateSnapshots = null, dialog 
     const cycles = element('div', 'dashboard-settings-cards', { 'data-evo-settings': '' });
     page.append(campaign, cycles, story);
     mount.appendChild(page);
+    const unmount = mountLivePage('evolution', { state, body: page });  // the one body both lists show (live_pages.js)
     const settings = mountTabSettings(cycles, 'evolution', { state, words: whenWords, onPaint: paintWhen,
         cards: [{ label: 'Cycles after your tasks' }, { label: 'What to work on', solo: true, rows: ['OUROBOROS_EVOLUTION_PERSISTENT_OBJECTIVE'] }],
         custom: (row) => `<div class="ui-segment-group" role="group" aria-labelledby="setting-${row.id}-name">${row.control.options.map((option) =>
@@ -631,7 +633,7 @@ export function initEvolution({ ws, state, mount, stateSnapshots = null, dialog 
     let resizeObserver = null;
     let painted = '';          // what the chart and the detail show: an equal answer repaints only the status line
 
-    const visible = () => !document.hidden && state.activePage === 'dashboard' && state.dashboardActiveSubtab === 'evolution';
+    const visible = () => Boolean(livePageShown('evolution'));
 
     // ---- Campaign ----
     function paintCampaign() {
@@ -981,11 +983,8 @@ export function initEvolution({ ws, state, mount, stateSnapshots = null, dialog 
     paintCampaign();
     paintHistory();
     const unsubscribeOpen = ws.on('open', loadAll);
-    const onPageShown = (event) => { if (event?.detail?.page === 'dashboard') loadAll(); };
-    const onSubtabShown = (event) => { if (event?.detail?.tab === 'evolution') loadAll(); };
+    const offShown = watchLivePage('evolution', state, { shown: loadAll });
     const onVisibilityChange = () => { if (!document.hidden) loadAll(); else clearTimeout(pollTimer); };
-    window.addEventListener('ouro:page-shown', onPageShown);
-    window.addEventListener('ouro:dashboard-subtab-shown', onSubtabShown);
     document.addEventListener('visibilitychange', onVisibilityChange);
     return {
         hydrateStateSnapshot,
@@ -999,8 +998,8 @@ export function initEvolution({ ws, state, mount, stateSnapshots = null, dialog 
             resizeObserver?.disconnect();
             settings.dispose();
             unsubscribeOpen();
-            window.removeEventListener('ouro:page-shown', onPageShown);
-            window.removeEventListener('ouro:dashboard-subtab-shown', onSubtabShown);
+            offShown();
+            unmount();
             document.removeEventListener('visibilitychange', onVisibilityChange);
         },
     };

@@ -71,7 +71,7 @@ def test_server_navigation_and_chat_static_contracts():
     assert 'request.query_params.get("force")' in control_source
     # The page-shown payload on forward navigation and Back is exercised in test_extensions_routes_browser.py.
     # Evolution names Consciousness once, as a pointer to its own tab (its detail is that tab's).
-    assert "openDashboardTab?.('consciousness')" in evo_source and "evo-consciousness-detail" not in evo_source
+    assert "liveDoor({ state, openSettings, openDashboardTab })('consciousness')" in evo_source and "evo-consciousness-detail" not in evo_source
     # A room's bar says consciousness and a running campaign by its chip (DESIGN "Page header"); no More menu repeats them.
     status_source = _read("web/modules/consciousness_status.js")
     assert "normalizeConsciousness(data.bg_consciousness_state || {}, { enabled: data.bg_consciousness_enabled })" in status_source

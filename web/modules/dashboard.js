@@ -1,6 +1,7 @@
 import { tr } from './i18n.js';
-import { bindTabStrip, renderPageHeader } from './page_header.js';
+import { bindTabStrip, markPageControls, renderPageHeader } from './page_header.js';
 import { sectionHoldsTwoPanes } from './layout.js';
+import { LIVE_PAGES, livePageShown, watchLivePage } from './live_pages.js';
 import { fluentIcon } from './page_icons.js';
 import { bindScrollFade } from './scroll_fade.js';
 import { bindSettingRows, paintWithRow, readSettings, settingsRow } from './settings_controls.js';
@@ -52,19 +53,19 @@ function rowHtml({ value, label }, active) {
 }
 
 /**
- * A tab's settings: its rows of settings_rows.js (page `dashboard:<tab>`), each saving itself, drawn once into `host`,
+ * A tab's settings: its rows of settings_rows.js (page `<tab>`), each saving itself, drawn once into `host`,
  * which lies outside every region the tab repaints. `cards` are the objects they stand in, `{ title, lead, label, rows,
  * fold, solo }`: `rows` names a card's rows by id (one card without it takes the rest), `fold` names the fold of its
  * rare rows, and a `solo` card is one row drawn as the card itself (its name the title, its meta the lead, its control
  * the body). Without `cards` the rows go straight into `host`, a part of a card the tab already has. The rows are read
- * when the tab is shown, painted after a save on any page and read again after one of their own. `custom(row)` draws a
- * custom control, `openDoor(row)` takes a door's press, `onSaved(rowId)` hears this tab's own saves, and
- * `words(settings)` says what a row adds from the last read: `{ [rowId]: { caption, value } }`, the caption in its meta
- * line and a door's value before its chevron. Answers `{ paint, dispose }`: `paint` says the words again from the
- * last settings read (a tab whose words also draw on its own read calls it after that read).
+ * when the tab comes on screen under either list (live_pages.js), painted after a save on any page and read again after
+ * one of their own. `custom(row)` draws a custom control, `openDoor(row)` takes a door's press, `onSaved(rowId)` hears
+ * this tab's own saves, and `words(settings)` says what a row adds from the last read: `{ [rowId]: { caption, value } }`,
+ * the caption in its meta line and a door's value before its chevron. Answers `{ paint, dispose }`: `paint` says the
+ * words again from the last settings read (a tab whose words also draw on its own read calls it after that read).
  */
 export function mountTabSettings(host, tab, { state, cards = null, custom = null, openDoor = null, words = null, onPaint = null, onSaved = null } = {}) {
-    const page = `dashboard:${tab}`;
+    const page = tab;
     const ctx = { custom, openDoor };
     const named = new Set((cards || []).flatMap((card) => card.rows || []));
     const draw = (card, inFold) => rowsOf(page, { fold: inFold }).filter((row) => (card.rows ? card.rows.includes(row.id) : !named.has(row.id)))
@@ -77,7 +78,6 @@ export function mountTabSettings(host, tab, { state, cards = null, custom = null
     };
     host.innerHTML = cards ? cards.map((card) => `<section class="ui-card dashboard-settings"${card.solo ? ' data-solo' : ''}`
         + ` aria-label="${escape(card.label || card.title)}">${body(card)}</section>`).join('') : body({});
-    const shown = () => !document.hidden && state?.activePage === 'dashboard' && state?.dashboardActiveSubtab === tab;
     let reads = 0;
     // A row's own words from the last read: made once, then only their text changes.
     const say = (node, kind, text) => {
@@ -111,25 +111,22 @@ export function mountTabSettings(host, tab, { state, cards = null, custom = null
         try { await readSettings(); } catch { /* each row keeps what it showed */ }
         if (mine === reads) paint();
     };
-    const onShown = () => (shown() ? void read() : rows.leave());
     const onUpdated = (event) => {
         const { source, page: home, row } = event.detail || {};
         if (source === 'settings-row' && home === page) { onSaved?.(row); paint(); void read(); }
         else if (source === 'settings-row') paint();
-        else if (shown()) void read();
+        else if (livePageShown(tab)) void read();
     };
-    window.addEventListener('ouro:dashboard-subtab-shown', onShown);
-    window.addEventListener('ouro:page-shown', onShown);
+    const offShown = watchLivePage(tab, state, { shown: () => void read(), hidden: () => rows.leave() });
     window.addEventListener('ouro:settings-updated', onUpdated);
     paint();
-    if (shown()) void read();
+    if (livePageShown(tab)) void read();
     return {
         paint,
         dispose() {
             rows.dispose();
             offFit.forEach((off) => off());
-            window.removeEventListener('ouro:dashboard-subtab-shown', onShown);
-            window.removeEventListener('ouro:page-shown', onShown);
+            offShown();
             window.removeEventListener('ouro:settings-updated', onUpdated);
         },
     };
@@ -203,6 +200,7 @@ export function initDashboard({ state, ws, layers = null, openSettings = null, s
     let level = false;   // an explicit choice stays open when two panes narrow to one
     let layered = false;
     let paneShown = false;   // the open page has a box: one column's list hides it
+    const controls = [];     // what the Dashboard's own pages keep in the band (setControls)
 
     function syncLayer() {
         if (!layers) return;
@@ -219,10 +217,10 @@ export function initDashboard({ state, ws, layers = null, openSettings = null, s
         const view = level ? 'page' : 'auto';
         page.dataset.sectionView = view;
         shell.dataset.sectionView = view;
-        const controls = header.querySelectorAll('[data-dashboard-controls]');
+        // A page of the Dashboard's own keeps its control in the band while it is the open one (Logs' filters); a page
+        // both lists show places its own (live_pages.js). Whether the band is empty in two panes is the sheets' (style.css).
         controls.forEach((node) => { node.hidden = node.dataset.dashboardControls !== state.dashboardActiveSubtab; });
-        // The one fact the band's layout reads; whether the band is empty in two panes is the sheets' (style.css).
-        header.toggleAttribute('data-controls', Array.from(controls).some((node) => !node.hidden));
+        markPageControls(header);
         const tab = DASHBOARD_TABS.find((each) => each.value === state.dashboardActiveSubtab);
         if (leadName) leadName.textContent = tab?.label || '';
         const wasShown = paneShown;
@@ -246,7 +244,7 @@ export function initDashboard({ state, ws, layers = null, openSettings = null, s
         try { answers = homeAnswers(facts); } catch { /* a row keeps what it showed */ }
         rows.forEach((row) => {
             const tab = row.dataset.dashboardTab;
-            const answer = answers[`dashboard:${tab}`];
+            const answer = answers[tab];
             const words = row.querySelector('[data-dashboard-answer]');
             const purpose = answer?.text ? '' : DASHBOARD_TABS.find((each) => each.value === tab)?.purpose;
             if (purpose) words.dataset.i18nFmt = `dashboard.purpose.${tab}`; else delete words.dataset.i18nFmt;
@@ -296,10 +294,11 @@ export function initDashboard({ state, ws, layers = null, openSettings = null, s
     // The memory arrives after the first paint (the boot read) or changes: the purposes, which the overlay leaves to
     // tr(), are said again at once.
     window.addEventListener('ouro:language-changed', onShownTab);
-    // Costs reads its own limits at a reconnect, as its page is drawn (costs.js): the list may hold it selected and undrawn.
+    // A reconnect reads the settings again for the page on screen, under either list (live_pages.js); Costs reads its own
+    // limits then (costs.js).
     const offReconnect = ws?.on?.('open', (event) => {
-        if (event?.previouslyConnected && state.activePage === 'dashboard' && !document.hidden && state.dashboardActiveSubtab !== 'costs'
-            && rowsOf(`dashboard:${state.dashboardActiveSubtab}`).some((row) => row.keys.length)) void readSettings().catch(() => {});
+        const shown = event?.previouslyConnected && LIVE_PAGES.find((name) => name !== 'costs' && livePageShown(name));
+        if (shown && rowsOf(shown).some((row) => row.keys.length)) void readSettings().catch(() => {});
     });
     // The answers follow the state the app already reads (every 20 s, faster while a room shows): no read of their own.
     const answerTimer = setInterval(() => { if (state.activePage === 'dashboard' && !document.hidden) paintAnswers(); }, 5000);
@@ -360,6 +359,7 @@ export function initDashboard({ state, ws, layers = null, openSettings = null, s
         activateTab,
         setControls(tab, node) {
             node.dataset.dashboardControls = tab;
+            controls.push(node);
             header.querySelector('.section-lead-page').appendChild(node);
             paint();
         },

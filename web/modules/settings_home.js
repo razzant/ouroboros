@@ -1,7 +1,7 @@
 /** The home of Settings (docs/DESIGN.md "Settings"): Ouroboros's card, search, then six groups of rows, each a
- * question with its current answer; a row opens its page, or leaves Settings by its door (↗). The shell
- * (settings.js) shows it alone, or beside the page opened from it in the wide layout, where the row of that page is
- * marked current.
+ * question with its current answer; a row opens its page (one of Settings' own, or one both lists show:
+ * live_pages.js), or leaves Settings by its door (↗). The shell (settings.js) shows it alone, or beside the page opened
+ * from it in the wide layout, where the row of that page is marked current.
  *
  * Every answer comes from a read that is already made or passive: the settings document, the app's own `/api/state`
  * snapshot, the shared accounts store as it stands, and the status reads of tool servers, skills, places, updates,
@@ -228,7 +228,7 @@ export function homeAnswers(facts = {}) {
     };
     say('models', settings, modelsAnswer);
     say('agents', settings, agentsWords);
-    say('dashboard:consciousness', state, (s) => {
+    say('consciousness', state, (s) => {
         const snapshot = normalizeConsciousness(s.bg_consciousness_state || {}, { enabled: s.bg_consciousness_enabled });
         // Its position by meaning (owner 15.11, 5A); the host's line while the next move is the owner's.
         const headline = headlineView(snapshot);
@@ -237,11 +237,11 @@ export function homeAnswers(facts = {}) {
         const position = snapshot.positionShort ? tr(snapshot.positionShort, snapshot.positionShort) : headline.position;
         return { text: owner || !position ? headline.text : position, owner };
     });
-    say('dashboard:evolution', state, (s) => fmt(s.evolution_enabled === true ? 'On' : s.evolution_enabled === false ? 'Off' : 'State unknown'));
+    say('evolution', state, (s) => fmt(s.evolution_enabled === true ? 'On' : s.evolution_enabled === false ? 'Off' : 'State unknown'));
     say('page:circles', places, (p) => (Array.isArray(p.places) ? count(p.places.length, '{n} place', '{n} places') : fmt(NOT_CHECKED)));
     say('rules', settings, (s) => fmt(String(s.OUROBOROS_SAFETY_OWNER_RULES ?? '').trim() ? 'Written' : 'Empty'));
     say('permissions', settings, accessWords);
-    say('dashboard:costs', state, (s) => {
+    say('costs', state, (s) => {
         const budget = headerBudgetPresentation(s);
         return { text: budget.label, owner: budget.attention === true };
     });
@@ -258,9 +258,9 @@ export function homeAnswers(facts = {}) {
     say('notifications', device.notify, (prefs) => fmt(!prefs.enabled ? 'Off on this device' : prefs.sound ? 'On, with sound' : 'On, silent'));
     say('voice', device.dictation, (engine) => (engine ? fmt('Dictation: {engine}', { engine }) : fmt('Dictation not chosen')));
     // Until the update status answers, the row says the version that runs, which the state snapshot already holds.
-    if (update === undefined && state?.version) out['dashboard:updates'] = { text: fmt('Version {version}', { version: String(state.version) }), owner: false };
-    else say('dashboard:updates', update, updateWords);
-    say('dashboard:storage', storage, (s) => (s.count ? formatBytes(s.count.bytes) : fmt('Not measured')));
+    if (update === undefined && state?.version) out.updates = { text: fmt('Version {version}', { version: String(state.version) }), owner: false };
+    else say('updates', update, updateWords);
+    say('storage', storage, (s) => (s.count ? formatBytes(s.count.bytes) : fmt('Not measured')));
     const computer = autostart === undefined ? undefined : computerWords(autostart, settings);
     if (computer !== undefined) out.computer = { text: computer, owner: false };
     return out;
