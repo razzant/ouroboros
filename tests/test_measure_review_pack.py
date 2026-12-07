@@ -369,8 +369,9 @@ def test_a_staged_deletion_is_parsed_like_the_host_parses_name_status(
     assert sorted(mrp._staged_entries(synthetic_repo)) == [("D", "old.py", "old.py"), ("M", "app.py", "app.py")]
     report = mrp.measure(synthetic_repo)
     assert sorted(report["staged_paths"]) == ["app.py", "old.py"]  # the triad's --name-only list, unchanged
-    # The deleted path has no body to pack — a zero-char pack fragment, not a missing row.
-    assert report["touched_pack"]["per_file"]["old.py"]["chars"] == 0
+    # The deleted path has no body to pack: its fragment is the line saying so, as a packet seat reads it.
+    assert report["touched_pack"]["per_file"]["old.py"]["chars"] == len(
+        "### old.py\n\n*(no file of this name after the change)*\n")
     assert report["touched_pack"]["per_file"]["app.py"]["chars"] > 0
 
 

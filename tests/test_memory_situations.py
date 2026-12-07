@@ -304,6 +304,28 @@ def test_only_positive_typed_routes_that_derive_their_rooms_match_claims(tmp_pat
     assert "unverified" not in reply
 
 
+def test_exact_witnesses_use_only_their_rooms_and_conversation_can_still_match_its_thread(tmp_path, monkeypatch):
+    exact = _append_witness(tmp_path, "exact", thread="", direction="out", state="accepted")
+    threaded = _append_witness(tmp_path, "only-a-thread", thread="17")
+    witness_calls, original = [], dialogue_store.transport_witnesses
+
+    def trace(root, *, skip_chat_ids, chat_ids=None):
+        witness_calls.append(None if chat_ids is None else set(chat_ids))
+        return original(root, skip_chat_ids=skip_chat_ids, chat_ids=chat_ids)
+
+    monkeypatch.setattr(dialogue_store, "transport_witnesses", trace)
+    live = [*exact[:2], *threaded]  # the unthreaded route has no thread name
+    reply = _write_claims(tmp_path, live)
+    assert _claim_diagnostic(reply, "Present situations holding this note: ") == ", ".join(live)
+    unthreaded = conversation_chat_id(conversation_key("chat", "T", "only-a-thread"))
+    assert witness_calls == [{int(exact[0][5:]), int(threaded[0][5:]), unthreaded}]
+
+    witness_calls.clear()
+    reply = _write_claims(tmp_path, [threaded[1]], topic="conversation-only")
+    assert _claim_diagnostic(reply, "Present situations holding this note: ") == threaded[1]
+    assert None in witness_calls  # the conversation is witnessed only by a thread, not its unthreaded hash
+
+
 def test_claim_receipt_distinguishes_unreadable_evidence_from_proved_absence(tmp_path, monkeypatch):
     connect_place(tmp_path, connector="fixture", provider="chat", account_id="T", place_id="team")
     place_path = places.places_path(tmp_path)

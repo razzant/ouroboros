@@ -11,6 +11,8 @@ import logging
 from dataclasses import InitVar, dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Callable, Dict, Iterator, Literal, Optional, Tuple, TypedDict
 
+from ouroboros.transport_custody import ProviderNotDispatched
+
 if TYPE_CHECKING:
     from ouroboros.context_window import WindowRecord
 
@@ -138,6 +140,40 @@ def with_wire_admission(check):
 def check_wire_admission(request, candidate, reservation) -> None:
     if check := _WIRE_ADMISSION.get():
         check(request, candidate, reservation)
+
+
+class LinkedRowsWithheld(ProviderNotDispatched):
+    """A prepared request whose queue wait outlasted its permission to show a linked conversation's rows: never sent;
+    its caller's next attempt withdraws them and prepares anew (``held_note_relay.queue_wait_admission``)."""
+    code = "linked_rows_withheld"
+
+
+_QUEUE_WAIT_ADMISSION = contextvars.ContextVar("physical_queue_wait_admission", default=None)
+
+
+@contextlib.contextmanager
+def with_queue_wait_admission(check):
+    """The same caller's admission of its prepared request once more after a queue wait that actually waited
+    (``model_concurrency``: the sender's slot, the built-in server's count before it); read-only, it raises a typed
+    not-dispatched error and the caller prepares its next attempt. A send that never queued never calls it."""
+    token = _QUEUE_WAIT_ADMISSION.set(check)
+    try:
+        yield
+    finally:
+        _QUEUE_WAIT_ADMISSION.reset(token)
+
+
+def queue_wait_admission():
+    """The check bound for this logical call, or ``None``: an async sender reads it before it leaves its loop."""
+    return _QUEUE_WAIT_ADMISSION.get()
+
+
+def rebind_queue_wait_admission(sent) -> None:
+    """A request prepared anew inside the same attempt (``loop_model_call._reprepare_waiting_main``) is admitted by
+    what it holds; a sender already handed off keeps the check its context carried when it was handed off."""
+    current = _QUEUE_WAIT_ADMISSION.get()
+    if callable(getattr(current, "for_send", None)):
+        _QUEUE_WAIT_ADMISSION.set(current.for_send(sent))  # the enclosing scope's reset ends it with the attempt
 
 
 def with_dispatch_stamp(request: Any, stamp: Tuple[int, str]) -> Any:

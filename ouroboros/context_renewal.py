@@ -207,12 +207,28 @@ def renewal_seed(messages: Sequence[Dict[str, Any]], *, usable_input: Any = None
     return kept, left
 
 
+def publish_reclaimed_transcript(ctx: Any, rebuilt: list, *, by: str = "compaction") -> None:
+    """Publish a reclaim candidate as the live transcript (the same seams every pass uses: a refusal pass,
+    ``loop_round_limits``, and a renewal). ``by`` names the rewrite for the next send's prefix record: a refusal pass or
+    a renewal is no fold."""
+    from ouroboros import loop
+    from ouroboros.loop_tool_execution import prune_reclaim_trace_refs
+    from ouroboros.transcript_prefix import sanction_rewrite
+    from ouroboros.usage_accounting import invalidate_task_cache_splits
+
+    invalidate_task_cache_splits(ctx.task_id)
+    ctx.messages[:] = rebuilt
+    sanction_rewrite(ctx.tools._ctx, by)
+    ctx.tools._ctx.messages = ctx.messages
+    loop.seal_task_transcript(ctx.messages)
+    prune_reclaim_trace_refs(ctx.tools._ctx, ctx.messages)
+
+
 def renew_after_refusal(limit_ctx: Any, tools: Any) -> bool:
     """Publish the renewal seed for a round that ended in a size refusal; False when renewal cannot help."""
     from ouroboros.context_fit import estimate_context_prompt_tokens
     from ouroboros.loop_llm_call import RESTORED_UNKNOWN_ROUND_KEY
     from ouroboros.loop_model_call import CONTEXT_REFUSAL_ROUND_KEY
-    from ouroboros.loop_round_limits import _publish_reclaimed_transcript
 
     usage = limit_ctx.accumulated_usage
     # This round's own size refusal decides, not the kind a configured fallback failed with afterwards
@@ -279,8 +295,8 @@ def renew_after_refusal(limit_ctx: Any, tools: Any) -> bool:
         return _cannot_help(limit_ctx, plan)
     if not record:
         return _cannot_help(limit_ctx, plan)
-    _publish_reclaimed_transcript(SimpleNamespace(messages=messages, task_id=limit_ctx.task_id, tools=tools), seed,
-                                  by="renewal")
+    publish_reclaimed_transcript(SimpleNamespace(messages=messages, task_id=limit_ctx.task_id, tools=tools), seed,
+                                 by="renewal")
     from ouroboros.loop import _emit_checkpoint_event
 
     _emit_checkpoint_event(limit_ctx.event_queue, limit_ctx.task_id, limit_ctx.drive_logs, {
@@ -605,6 +621,7 @@ def _cut_units(messages, *, usable_input=None, density=1.0):
                                          REPLY_SOURCE_SHA_KEY, RETURN_FACTS_KIND, host_row_intact)
     from ouroboros.context_source_view import _obsolete_host_rows, chosen_read_rows
     from ouroboros.main_context_authority import LATE_ANSWER_NOTES_NAME, PREDECESSOR_NOTES_NAME
+    from ouroboros.held_note_relay import HEAD_CHANGES_KIND
     from ouroboros.mark_anchors import MARK_CHANGES_KIND
     from ouroboros.review_history_view import REVIEW_HISTORY_MESSAGE_KEY
     from ouroboros.review_resident_rows import (REVIEW_CONTEXT_INDEX_KEY, concluded_parts,
@@ -654,7 +671,7 @@ def _cut_units(messages, *, usable_input=None, density=1.0):
     else:
         exchange = range(len(messages) - 1 if newest is None else newest + 1, len(messages))
     superseded = _obsolete_host_rows(messages)
-    restated = _restated_host_kinds() | {MARK_CHANGES_KIND, RETURN_CHANGES_NAME}
+    restated = _restated_host_kinds() | {HEAD_CHANGES_KIND, MARK_CHANGES_KIND, RETURN_CHANGES_NAME}
     protected = {i for i, row in enumerate(messages) if i <= first or i in turn or i in exchange or row.get('role') == 'system'
         or _is_note(row) or _restored_address(row)
         or row.get(HOST_CONTEXT_KIND_KEY) in {PREDECESSOR_NOTES_NAME, LATE_ANSWER_NOTES_NAME}
