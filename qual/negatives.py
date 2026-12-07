@@ -379,12 +379,18 @@ def _judge_held(got: dict) -> None:
     assert exact and set(exact) <= {w["server_pid"], *got["holders"]}, (
         f"held: after the kill 127.0.0.1:{port} was not the door's own listening row (creator pid {w['server_pid']} "
         f"or a holder): {w['rows_after_kill']}")
-    assert w.get("squatter_ready"), (
-        f"held: the second account's 0.0.0.0:{port} was not ready within 60 s, so the probe proves nothing: {w}")
-    pid = w.get("squatter_pid")
-    assert pid is not None and ["0.0.0.0", pid] in (w.get("rows_with_squatter") or []), (
-        f"held: before the probe no 0.0.0.0:{port} LISTEN row of the second account (pid {pid}) was in the table, "
-        f"nothing proven: {w.get('rows_with_squatter')}")
+    # Only the wait's stored outcome admitted the probe (_await_wildcard); the judge reads that and nothing else.
+    wait = w.get("squatter_wait") or {}
+    assert wait.get("ready") is True, (
+        f"held: the second account's 0.0.0.0:{port} was not confirmed in time, so no probe was made "
+        f"({wait.get('reason') or 'no wait outcome'}): {wait}")
+    pid, rows, in_time = wait.get("pid"), wait.get("rows") or [], wait.get("after_s", 1e9) < wait.get("timeout_s", 0)
+    assert isinstance(pid, int) and ["0.0.0.0", pid] in rows and in_time, (
+        f"held: the stored wait shows no 0.0.0.0:{port} LISTEN row of the .ready pid read before its deadline: {wait}")
+    door = [p for ip, p in rows if ip == "127.0.0.1"]
+    assert door and set(door) <= {w["server_pid"], *got["holders"]}, (
+        f"held: in the table read just before the probe 127.0.0.1:{port} was not the door's own row (creator pid "
+        f"{w['server_pid']} or a holder), so the probe tested another listener: {rows}")
     squatter, probe, control = w.get("squatter") or {}, w.get("probe") or {}, w.get("control") or {}
     accepted = list(squatter.get("accepted") or [])
     assert str(squatter.get("bound") or "").startswith("0.0.0.0"), (
@@ -417,18 +423,11 @@ def _held_stop(run, door_port: int, holders: set, owned: set, window: dict) -> d
             window["rows_after_kill"] = _listen_rows(door_port)
             window["holders_alive_after_kill"] = alive(holders)
             squat = acct.start("wild", str(door_port), "300")
-            ready = pathlib.Path(str(squat[1]) + ".ready")
-            deadline = time.monotonic() + 60
-            while not ready.exists() and time.monotonic() < deadline:
-                time.sleep(0.2)
-            try:
-                window["squatter_ready"] = ready.exists()  # a timeout fails the judge
-                window["squatter_pid"] = pid = _ready_pid(ready)
-                window["rows_with_squatter"] = rows = _listen_rows(door_port)
-                if pid is not None and ["0.0.0.0", pid] in rows:
-                    window["probe"] = _probe(door_port)
-                else:  # without the second account's wildcard listener the probe proves nothing; the judge fails it
-                    window["probe"] = {"skipped": f"no 0.0.0.0:{door_port} LISTEN row of pid {pid} before the probe"}
+            try:  # the helper is stopped and its result read whatever the wait raises
+                # Decided once: nothing below reads .ready again, so a helper ready after the deadline admits no probe.
+                window["squatter_wait"] = wait = _await_wildcard(pathlib.Path(str(squat[1]) + ".ready"), door_port)
+                # Without the second account's wildcard listener the probe proves nothing; the judge fails it.
+                window["probe"] = _probe(door_port) if wait["ready"] else {"skipped": wait["reason"]}
                 time.sleep(2)  # a connection the squatter could take is taken by now: it polls every 0.2 s
                 window["holders_alive_after_probe"] = alive(holders)
                 window["server_exit_code_after_probe"] = hold.server_exit_code()
@@ -449,6 +448,36 @@ def _held_stop(run, door_port: int, holders: set, owned: set, window: dict) -> d
         got = _sample_stop(run.win.stop, door_port, holders, owned, during=during)
     got["window"] = window
     return got
+
+
+def _await_wildcard(ready: pathlib.Path, door_port: int, timeout: float = 60) -> dict:
+    """Wait up to ``timeout`` s for the second account's ``wild`` helper (``_held_stop``) and decide once.
+
+    Ready: the pid its ``.ready`` names and that pid's 0.0.0.0:P LISTEN row were both read before a clock reading still
+    under the deadline, so both reads precede the deadline. A reading at or past the deadline ends the wait as a
+    failure with its reason, even when the reads just before it saw both. Nothing reads ``.ready`` afterwards, so a
+    helper that becomes ready later admits no probe. ``rows`` is the table of the last read, the one that admits it."""
+    start = time.monotonic()
+    deadline = start + timeout
+    while True:
+        pid = _ready_pid(ready)
+        rows = _listen_rows(door_port) if pid is not None else []
+        seen = time.monotonic()  # after the reads
+        confirmed = pid is not None and ["0.0.0.0", pid] in rows
+        out = {"ready": confirmed and seen < deadline, "timeout_s": timeout, "after_s": seen - start, "pid": pid,
+               "rows": rows}
+        if out["ready"]:
+            return out
+        if seen >= deadline:
+            if pid is None:
+                why = "the helper wrote no .ready with its pid"
+            elif confirmed:
+                why = f"the .ready pid {pid} and its 0.0.0.0:{door_port} LISTEN row were read only by {seen - start:.3f} s"
+            else:
+                why = f"the .ready pid {pid} had no 0.0.0.0:{door_port} LISTEN row"
+            out["reason"] = f"expired after {timeout:g} s: {why}"
+            return out
+        time.sleep(0.2)
 
 
 def _ready_pid(ready: pathlib.Path):
