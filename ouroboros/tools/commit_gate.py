@@ -1301,6 +1301,7 @@ def _review_ledger_facts(ctx: ToolContext, commit_message: str, *, goal: str, sc
                          combined_findings: Optional[list], dispatch_refusal: Optional[dict], pending: bool) -> Dict[str, Any]:
     """Everything the ledger record states about THIS attempt, read from the gate's own
     forensic fields (no second reading of any reviewer output)."""
+    from ouroboros.review_frames import frames_digest
     from ouroboros.review_records import RECORDED_REVIEW_AUTHORITY, ReviewRequest, resolve_review_wave
     from ouroboros.tools import git as git_mod
 
@@ -1326,6 +1327,7 @@ def _review_ledger_facts(ctx: ToolContext, commit_message: str, *, goal: str, sc
             retry_key=str(getattr(ctx, "_current_review_retry_key", "") or "")), {}, ""),
         "repo_dir": str(ctx.repo_dir), "goal": goal, "scope": scope, "commit_message": commit_message,
         "since_review": str(getattr(ctx, "_review_since", "") or ""),
+        "frames": frames_digest(getattr(ctx, "_commit_review_frames", None)),  # the author's frames, in the round's identity
         "binding": dict(pre_fingerprint.get("binding") or {}),
         "binding_fingerprint": str(pre_fingerprint.get("fingerprint") or ""),
         "review_contract_fingerprint": str(getattr(ctx, "_current_review_contract_fingerprint", "") or ""),
