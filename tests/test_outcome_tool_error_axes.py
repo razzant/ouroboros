@@ -382,11 +382,15 @@ def test_outcomes_recovery_uses_typed_artifact_flag():
 
     def classify(registered):
         later = {"tool": "run_command", "is_error": False, "status": "ok",
-                 "args": {"cmd": "build", "outputs": ["dist/app"]}, "result": "ok"}
+                 "args": {"cmd": "build", "outputs": ["dist/app"]}}
+        # Registered: the typed flag with a preview that has no marker. Unregistered: the marker text the
+        # legacy capture once read (``ARTIFACT_OUTPUTS``) in the preview, but no typed flag.
+        later = ({**later, "artifact_registered": True, "result": "ok"} if registered
+                 else {**later, "result": "ARTIFACT_OUTPUTS: dist/app"})
         return _classify_tool_errors({"tool_calls": [
             {"tool": "run_command", "is_error": True, "status": "artifact_output_error",
              "args": {"cmd": "build", "outputs": ["dist/app"]}, "result": "preview truncated, no marker here"},
-            {**later, "artifact_registered": True} if registered else later]})
+            later]})
 
     recovered, unregistered = classify(True), classify(False)
     assert recovered["recovered"] and not recovered["unresolved"]
