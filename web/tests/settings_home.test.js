@@ -419,6 +419,27 @@ test('the Extensions row keeps no count of a case that is gone, also before its 
     assert.equal(row.querySelector('.settings-door-mark').hidden, true);
 });
 
+test('a row whose fact is not read keeps what it shows: only Extensions drops a count that is gone', async (t) => {
+    const { content } = world(t);
+    // One account read through the real store; then the home's settings read is held while the next status read fails.
+    let ok = true, finish;
+    const payload = { daemon: { state: 'running' }, harnesses: [], quota: [], reads: { catalog: 'ok', accounts: 'ok', quota: 'ok' },
+        profiles: { profiles: [{ profile: { harness_id: 'codex', profile_id: 'fixture', enabled: true }, status: { verification: 'passed' }, identity: {} }] } };
+    const store = createClaudexorStatusStore({ fetchImpl: async () => ({ ok, status: ok ? 200 : 503, json: async () => payload }) });
+    const home = mountSettingsHome(content, { open() {}, store, ctx: { readSettings: () => new Promise((resolve) => { finish = resolve; }) } });
+    t.after(() => { home.dispose(); store.dispose(); });
+    await store.refresh();
+    const answer = () => content.querySelector('[data-settings-open="accounts"]').querySelector('[data-settings-answer]').textContent;
+    const pending = home.refresh(['settings']);
+    assert.equal(answer(), '1 account');
+    ok = false;
+    await store.refresh();
+    assert.equal(answer(), '1 account', 'the read failed and settings are not read yet: the row keeps its last words');
+    finish({ _meta: { connections: [] } });
+    await pending;
+    assert.equal(answer(), '0 API keys', 'and says the new fact once one is read');
+});
+
 test('after this page\'s Panic a skill that leaves takes its case off the card and the Extensions row', async (t) => {
     const { content } = world(t);
     const store = createClaudexorStatusStore({ fetchImpl: async () => ({ ok: false, status: 503, json: async () => ({}) }) });

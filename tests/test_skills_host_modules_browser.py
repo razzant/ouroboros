@@ -210,11 +210,16 @@ def test_facts_reach_skills_and_the_settings_home_already_on_screen(skills_brows
         assert home.locator('[data-being-count]').inner_text().strip() == "One thing needs you"
 
         # Settings' Open, by keyboard, lands on the affected skill's own card on Skills: the focus is on that card.
+        # A door from outside the Skills page reads the listing again (the skill may have changed since this page read
+        # it); only the case's own Open on the Skills card shows the card with nothing read.
         page.locator('#skills-installed-search').fill("nothing is called this")
+        listing = ("GET", "/api/extensions")
+        reads = skills.requests.count(listing)
         entry.locator('[data-need-action]').focus()
         page.keyboard.press("Enter")
         page.wait_for_function(f"() => !!document.activeElement?.closest({DEMO_CARD!r})", timeout=5_000)
         assert page.locator(DEMO_CARD).is_visible()
+        skills.wait_for_count(listing, reads + 1)  # the door from outside read the listing again
         page.locator('.toast', has_text="Demo module (Demo) stopped working").wait_for(state="detached", timeout=20_000)
         assert entry.is_visible(), "the notice left; the case stays"
         assert not skills.posts
