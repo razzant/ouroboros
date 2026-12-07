@@ -118,6 +118,21 @@ def test_the_managed_launch_adds_the_logits_default_and_keeps_every_explicit_cho
             assert env["PYTHONPATH"].split(os.pathsep)[0] == _REPO  # the child still imports this tree's server
 
 
+def test_the_managed_launch_names_the_saved_state_memory_limit(monkeypatch):
+    """The child reads how much memory its model's saved states may take (``local_model_checkpoints``): 160 MiB
+    unless the operator's environment names another whole number; 0 turns the reuse off. No vendor ``--cache``."""
+    from ouroboros.local_model_checkpoints import CACHE_MAX_MIB_ENV
+
+    for operator, child in ((None, "160"), ("0", "0"), ("64", "64"), ("a lot", "160")):
+        with monkeypatch.context() as patch:
+            patch.delenv(CACHE_MAX_MIB_ENV, raising=False)
+            if operator is not None:
+                patch.setenv(CACHE_MAX_MIB_ENV, operator)
+            _manager, [launch], _probes = _launch(patch)
+            assert launch["env"][CACHE_MAX_MIB_ENV] == child
+            assert not [argument for argument in launch["cmd"] if argument.startswith("--cache")]
+
+
 def _timeout():
     raise subprocess.TimeoutExpired("python", 15)
 
