@@ -3,6 +3,7 @@ declared deliverable). Flag-only: status stays pass; the structural fact reaches
 the verification summary a result review reads."""
 from __future__ import annotations
 
+import pathlib
 import sys
 
 import pytest
@@ -401,5 +402,13 @@ def test_verify_description_names_the_task_and_the_human_not_a_benchmark():
 
     description = next(entry.schema for entry in get_tools() if entry.name == "verify_and_record")["description"]
     assert "the task's own statement and materials, your human's words" in description
+    assert "A passing receipt attests only this check, not an outcome the check could have passed without." in description
     for benchmark_word in ("solution.sh", "hidden /tests/", "look up the answer online"):
         assert benchmark_word not in description, benchmark_word
+
+    system = (pathlib.Path(__file__).resolve().parents[1] / "prompts" / "SYSTEM.md").read_text(encoding="utf-8")
+    assert (
+        "A check that could pass while the asked outcome or mechanism is absent does not establish it: "
+        "I verify the exact asked behavior rather than a proxy or adjacent symptom, "
+        "and report what remains unverified instead of fitting the criterion to what I already have."
+    ) in system
