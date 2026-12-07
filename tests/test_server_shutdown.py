@@ -554,8 +554,9 @@ def test_main_graceful_restart_cleanup_avoids_port_sweep(monkeypatch, tmp_path, 
 
 
 @pytest.mark.parametrize("launcher_managed", [True, False])
-def test_main_refuses_restart_when_source_container_export_fails(monkeypatch, tmp_path, launcher_managed):
-    """A failed final source-container export prevents starting an incompatible older body."""
+def test_main_restarts_when_source_container_export_failed(monkeypatch, tmp_path, launcher_managed):
+    """A failed source-container export for an older checkout is a record in the outcome: the restart takes the
+    ordinary exit (42 under a launcher, the in-place restart on a direct install)."""
     import server
 
     class FakeServer:
@@ -581,7 +582,7 @@ def test_main_refuses_restart_when_source_container_export_fails(monkeypatch, tm
     monkeypatch.setattr(server, "_LAUNCHER_MANAGED", launcher_managed)
     census = {"worker_exits": {"unconfirmed": []}, "live_children": [], "owned_stop": {"state": "completed"}}
     monkeypatch.setattr(server, "_emergency_process_cleanup", lambda **kw: census)
-    monkeypatch.setattr(server.store_switch, "switch_at_restart", lambda *_a, **_kw: {"status": "failed", "source_containers_failed": "OSError: disk full"})
+    monkeypatch.setattr(server.store_switch, "switch_at_restart", lambda *_a, **_kw: {"status": "no_intent", "source_containers": {"status": "failed", "error": "OSError: disk full"}})
     restarts, exits = [], []
     monkeypatch.setattr(server, "_restart_current_process", lambda *a, **kw: restarts.append((a, kw)))
     monkeypatch.setattr(server.os, "_exit", exits.append)
@@ -591,8 +592,8 @@ def test_main_refuses_restart_when_source_container_export_fails(monkeypatch, tm
         server.main()
     finally:
         _stop_restart_watcher(server)
-    assert restarts == []
-    assert exits == [server.EXPORT_REFUSED_EXIT_CODE]
+    assert len(restarts) == (0 if launcher_managed else 1)
+    assert exits == [server.RESTART_EXIT_CODE]
 
 
 @pytest.mark.parametrize("launcher_managed", [True, False])
@@ -1925,68 +1926,30 @@ def test_supervisor_revival_clears_a_stale_stop_flag(monkeypatch):
         server._supervisor_stop.clear()
 
 
-@pytest.mark.parametrize("pre_set_restart", [False, True])
-def test_launcher_stops_immediately_on_export_refused_exit_code(monkeypatch, tmp_path, pre_set_restart):
-    """Exit code 43 stops agent_lifecycle_loop immediately even with pending recycle."""
-    import launcher
-    from ouroboros import config
-
-    assert config.EXPORT_REFUSED_EXIT_CODE == launcher.EXPORT_REFUSED_EXIT_CODE == 43
-    starts, sleeps = [], []
-
-    class FakeProc:
-        pid = 99999
-        returncode = launcher.EXPORT_REFUSED_EXIT_CODE
-
-        def wait(self):
-            return self.returncode
-
-    def fake_start(_port):
-        starts.append(1)
-        if pre_set_restart:
-            launcher._agent_restart_requested.set()
-        return FakeProc()
-
-    monkeypatch.setattr(launcher, "DATA_DIR", tmp_path)
-    monkeypatch.setattr(launcher, "_pre_generation_cleanup", lambda: [])
-    monkeypatch.setattr(launcher, "automatic_launch_allowed", lambda *_a, **_k: True)
-    monkeypatch.setattr(launcher, "_clear_port_file", lambda: True)
-    monkeypatch.setattr(launcher, "update_external_host", lambda *_a: {})
-    monkeypatch.setattr(launcher, "start_agent", fake_start)
-    monkeypatch.setattr(launcher, "_await_generation_endpoint", lambda *_a, **_k: 8765)
-    monkeypatch.setattr(launcher, "_update_server_process_record_port", lambda *_a: None)
-    monkeypatch.setattr(launcher, "_wait_for_server", lambda *_a, **_k: True)
-    monkeypatch.setattr(launcher, "_retire_agent", lambda *_a: None)
-    monkeypatch.setattr(launcher.time, "sleep", sleeps.append)
-    launcher._shutdown_event.clear()
-    launcher._agent_restart_requested.clear()
-    try:
-        launcher.agent_lifecycle_loop(8765)
-    finally:
-        launcher._shutdown_event.clear()
-        launcher._agent_restart_requested.clear()
-    assert starts == [1]
-    assert sleeps == [2]
-
-
 @pytest.mark.parametrize("launcher_managed", [True, False])
-def test_fault_exit_returns_43_when_checkout_lacks_container_reader(monkeypatch, tmp_path, launcher_managed):
-    import server
-    from ouroboros import server_process, store_switch
+def test_fault_exit_under_a_checkout_without_container_reader_recovers(monkeypatch, tmp_path, launcher_managed):
+    """A Fault while the checked-out tree lacks the source container reader and containers exist takes the
+    ordinary Fault exit: 1 for the launcher's restart, the in-place restart on a direct install."""
+    from ouroboros import server_process
 
+    repo = tmp_path / "older"
+    (repo / "ouroboros").mkdir(parents=True)
+    container = tmp_path / "data" / "task_results" / "artifacts" / "t1" / "source_handles" / "sources.sqlite"
+    container.parent.mkdir(parents=True)
+    container.write_bytes(b"")
+    restarts = []
     prev_source = server_process._stop_source
     was_set = server_process._restart_requested.is_set()
     server_process._stop_source = server_process.FAULT_BUS_LOST
     server_process._restart_requested.clear()
-    monkeypatch.setattr(store_switch, "checkout_needs_container_export", lambda d, r: True)
     try:
         code = server_process._decide_fault_exit(
-            "127.0.0.1", 8765, launcher_managed=launcher_managed, repo_dir=tmp_path,
-            cleanup=lambda: None, restart=lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("must not re-exec")),
-            data_dir=tmp_path,
+            "127.0.0.1", 8765, launcher_managed=launcher_managed, repo_dir=repo,
+            cleanup=lambda: None, restart=lambda *a, **kw: restarts.append(kw),
         )
     finally:
         server_process._stop_source = prev_source
         if was_set:
             server_process._restart_requested.set()
-    assert code == server.EXPORT_REFUSED_EXIT_CODE == 43
+    assert code == (1 if launcher_managed else 0)
+    assert len(restarts) == (0 if launcher_managed else 1)

@@ -39,7 +39,7 @@ from ouroboros.server_entrypoint import (ResetLaunch, ServerAdmissionRefused, ad
 from ouroboros.launcher_bootstrap import automatic_launch_allowed
 from ouroboros import body_adoption, consciousness_clock, display_projections, host_notice, places, process_scope, server_boot, store_switch
 from ouroboros.server_web import TEXT_COMPRESSION, ServedUI
-from ouroboros.config import EXPORT_REFUSED_EXIT_CODE, resolve_port_file
+from ouroboros.config import resolve_port_file
 from ouroboros.process_logging import configure_process_logging
 from ouroboros.task_finalization import host_operation_reply_kwargs
 from ouroboros import usage_store  # the boot import of the retired journal (run_startup_phase below)
@@ -1502,6 +1502,7 @@ def main() -> int:
             if _uvicorn_exited.is_set():
                 return
         log.info("Restart requested — closing WebSocket clients and shutting down server.")
+
         loop = _event_loop
         if loop:
             try:
@@ -1509,31 +1510,31 @@ def main() -> int:
                 future.result(timeout=3)
             except Exception:
                 pass
+
         server.should_exit = True
 
-        # Bounds graceful wait; owned-work stop below has its own deadline, then this thread exits.
+        # This bounds the graceful wait; the owned-work stop below has its own
+        # deadline inside the launcher's grace, then this thread exits.
         force_exit_timeout_sec = 5 if _LAUNCHER_MANAGED else 30
         if not _uvicorn_exited.wait(timeout=force_exit_timeout_sec):
-            log.warning("Uvicorn did not exit within %ss; finishing cleanup before restart", force_exit_timeout_sec)
+            log.warning("Uvicorn did not exit within %ss; finishing cleanup before restart",
+                        force_exit_timeout_sec)
         try:
             # Our listeners close on exit/exec; port sweeps add no ownership proof.
             cleanup = _emergency_process_cleanup()
             restart_drained = _uvicorn_exited.is_set() and not _exit_signalled.is_set() and not panic_termination_requested()
             outcome = store_switch.switch_at_restart(DATA_DIR, REPO_DIR, cleanup, restart_drained=restart_drained)
-            if isinstance(outcome, dict) and outcome.get("source_containers_failed"):
-                log.critical("Restart refused; source container export failed: %s", outcome["source_containers_failed"])
-                return exit_after_shutdown(EXPORT_REFUSED_EXIT_CODE)
             if not _LAUNCHER_MANAGED:
                 if reset_launch is not None:
                     reset_launch.select_reset_reexec(outcome)
                 if _planned_delegate_restart_transaction_id:
                     from ouroboros.delegate_recovery import PLANNED_RESTART_TRANSACTION_ENV
+
                     os.environ[PLANNED_RESTART_TRANSACTION_ENV] = _planned_delegate_restart_transaction_id
                 _restart_current_process(args.host, actual_port)
         except Exception:
             log.exception("Restart failed; cleanup or transfer is unconfirmed, custody retained")
-            need_export = store_switch.checkout_needs_container_export(DATA_DIR, REPO_DIR)
-            return exit_after_shutdown(EXPORT_REFUSED_EXIT_CODE if need_export else 1)  # Panic retains exit even when failed.
+            return exit_after_shutdown(1)  # Panic retains termination even when cleanup/transfer failed.
         exit_after_shutdown(RESTART_EXIT_CODE)
 
     restart_thread = threading.Thread(target=_check_restart, daemon=True)
@@ -1547,16 +1548,14 @@ def main() -> int:
             if reset_launch is not None:
                 app.app.state.reset_launch_protection = lambda root: reset_launch.approve(bound_host, root)
             write_port_file(PORT_FILE, actual_port)
-            bind_fault_exit(
-                args.host, actual_port, launcher_managed=_LAUNCHER_MANAGED, repo_dir=REPO_DIR,
-                cleanup=_emergency_process_cleanup, restart=_restart_current_process_impl, data_dir=DATA_DIR,
-            )  # the fault door: main's return and its backstop
+            bind_fault_exit(args.host, actual_port, launcher_managed=_LAUNCHER_MANAGED, repo_dir=REPO_DIR, cleanup=_emergency_process_cleanup, restart=_restart_current_process_impl)  # the fault door: main's return and its backstop
             log.info("Starting Ouroboros server on %s:%d", args.host, actual_port)
             server.run(sockets=[listener])
     finally:
         _uvicorn_exited.set()
         if _restart_requested.is_set():
             restart_thread.join()  # uvicorn returning does not complete cleanup or direct re-exec
+
     return fault_exit()  # the bound fault decision, taken once; 0 without a fault
 
 
