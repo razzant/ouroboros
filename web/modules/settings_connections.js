@@ -819,7 +819,7 @@ export function mountKeyPage(container, { path, ctx = {}, test = (body) => apiCl
         if (label || 'label' in original) value.label = label;
         for (const field of card().fields) {
             const text = typed(field);
-            if (text || field.rowField in original) value[field.rowField] = text;
+            if (text || (field.rowField in original && !field.options)) value[field.rowField] = text; else delete value[field.rowField];  // no choice, no word
         }
         return value;
     }

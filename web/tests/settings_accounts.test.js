@@ -1253,7 +1253,7 @@ test('how long Ollama keeps the model loaded is asked only of a key whose server
     assert.deepEqual([stored(), keep(world).value, offered(world)], ['30m', '30m', true]);
     await type('ollama_keep_alive', '');
     await press('[data-editor-save]');
-    assert.deepEqual([stored(), keep(world).value], ['', ''], 'given back to the server');
+    assert.deepEqual([stored(), keep(world).value], [undefined, ''], 'given back to the server, and the row keeps no word of it');
     await type('base_url', 'http://other.lan/v1');
     assert.equal(offered(world), false, 'what was read at the saved address says nothing of another');
 

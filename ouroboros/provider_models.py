@@ -913,8 +913,8 @@ def openai_api_surface(value: Any) -> str:
 
 
 def ollama_keep_alive(value: Any) -> str:
-    """A connection's stored choice as the ``keep_alive`` its native Ollama requests carry; '' for none and for a word
-    that is no choice: nothing is sent, and the server's own setting decides."""
+    """A connection's stored choice as the ``keep_alive`` its native Ollama chats carry; '' for none and for a word that
+    is no choice: nothing is sent, and the server's own setting decides."""
     text = str(value or "").strip().lower()
     return text if text in OLLAMA_KEEP_ALIVE else ""
 

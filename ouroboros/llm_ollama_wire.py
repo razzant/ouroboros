@@ -247,7 +247,6 @@ def payload_for(target, messages, tools, reasoning_effort, max_tokens, tool_choi
     from ouroboros.llm_attempt import bound_reply_allowance
     from ouroboros.local_role_order import NO_WALK, OLLAMA, REFUSED, ROUTED, template_caution, tool_rows
     from ouroboros.openai_chat_dispatch import sanitize_function_tools
-    from ouroboros.provider_models import ollama_keep_alive
     messages, rows = native_copy(target, messages, image_urls, alternating)
     logical = {"model": target["resolved_model"], "messages": messages, "max_tokens": max_tokens}
     if tools and tool_choice != "none":
@@ -267,8 +266,8 @@ def payload_for(target, messages, tools, reasoning_effort, max_tokens, tool_choi
                "truncate": False, "shift": False, "options": {"num_predict": logical["max_tokens"]}}
     if window:
         payload["options"]["num_ctx"] = window
-    if keep := ollama_keep_alive(target.get("ollama_keep_alive")):  # each request starts Ollama's unload timer anew
-        payload["keep_alive"] = keep
+    if target.get("ollama_keep_alive"):  # the owner's choice; each chat starts Ollama's unload timer anew
+        payload["keep_alive"] = target["ollama_keep_alive"]
     if temperature is not None:
         payload["options"]["temperature"] = temperature
     mode = target.get("ollama_thinking_mode")
