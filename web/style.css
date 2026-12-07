@@ -5262,7 +5262,9 @@ textarea:not(:placeholder-shown) + .chat-drop-hint {
     flex: none;
     width: calc(100% - 8px - var(--file-drop-covered, 0px));
     height: var(--space-4);
-    margin: calc(var(--space-1) - var(--space-2)) 4px 0;  /* half of the text row's upper padding is the line's */
+    /* Half of the text row's upper padding is the line's. What the panel covers is at the field's right in either
+       writing direction, as for the words over an empty field: the sides are physical. */
+    margin: calc(var(--space-1) - var(--space-2)) calc(4px + var(--file-drop-covered, 0px)) 0 4px;
     line-height: var(--space-4);
 }
 /* The composer rises by what that line adds to the field (its height less the padding it takes), into the air above

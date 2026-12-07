@@ -865,6 +865,7 @@ WINDOW_DRAG = """async ([x, y, how, name]) => {
                 line: input.getBoundingClientRect().top + parseFloat(words.paddingTop) + parseFloat(words.lineHeight) / 2 } : null,
             quote: quote ? quote.getBoundingClientRect().bottom : null,
             send: room ? room.querySelector('.chat-send-group').getBoundingClientRect().left : null,
+            sendEnd: room ? room.querySelector('.chat-send-group').getBoundingClientRect().right : null,
             composer: room ? room.querySelector('#chat-input-area, .chat-input-area').getBoundingClientRect().height : null,
             scrolled: room ? room.querySelector('#chat-messages, .chat-messages').scrollTop : null,
             ring: room ? getComputedStyle(room.querySelector('.chat-input-wrap')).boxShadow : null,
@@ -1017,14 +1018,15 @@ TRANSLATE = """(words) => import('/static/modules/i18n.js').then((i18n) => i18n.
 SNAPSHOT_SIDEBAR, SNAPSHOT_PANEL = "426px", "559px"  # widths an owner saved: a wide sidebar, a Project wider than Main's strip
 
 
-@pytest.mark.parametrize("scene", ["tablet-draft", "two-rooms-draft", "translated"])
+@pytest.mark.parametrize("scene", ["tablet-draft", "two-rooms-draft", "two-rooms-draft-rtl", "translated"])
 def test_the_field_names_its_room_where_the_sentence_does_not_fit(shell_ui, scene):
     """Where the sentence does not fit what shows of the field, the field says compact words that still name the
     room, drawn whole: beside a typed draft on a tablet whose owner keeps a wide sidebar (one small line); in Main's
-    strip beside a docked Project, with a draft in Main; and in an empty narrow field in a language whose sentence is
-    long. Where the sentence fits (a wide room, the same draft, the same language) the field says the sentence."""
+    strip beside a docked Project, with a draft in Main, in either writing direction (the panel covers the same side
+    of Main's field in both); and in an empty narrow field in a language whose sentence is long. Where the sentence
+    fits (a wide room, the same draft, the same language) the field says the sentence."""
     facts = {"engine": shell_ui["engine"], "scene": scene}
-    translated, docked = scene == "translated", scene == "two-rooms-draft"
+    translated, docked = scene == "translated", scene.startswith("two-rooms-draft")
     says, name = (GERMAN["compact"], GERMAN["name"]) if translated else ("Attach to Main", "Main")
     sentence = GERMAN["sentence"] if translated else "Drop files to attach to Main" if docked else ANYWHERE + "Main"
     narrow = dict(width=1230, height=838, sidebar=SNAPSHOT_SIDEBAR) if docked else dict(width=820, height=1180, touch=True,
@@ -1034,6 +1036,8 @@ def test_the_field_names_its_room_where_the_sentence_does_not_fit(shell_ui, scen
         for room, window, panel in (("narrow", narrow, SNAPSHOT_PANEL), ("wide", {}, "600px")):
             page = _desk(shell_ui, projects=[PROJECT] if docked else (), **window)
             pages.append(page)
+            if scene.endswith("-rtl"):
+                page.evaluate("() => { document.documentElement.dir = 'rtl'; }")
             if translated:
                 page.evaluate(TRANSLATE, GERMAN)
             else:
@@ -1056,7 +1060,8 @@ def test_the_field_names_its_room_where_the_sentence_does_not_fit(shell_ui, scen
         "the case: less of the field shows", facts)
     assert narrow["words"] == says and narrow["fit"]["whole"], ("compact words where the sentence does not fit", facts)
     assert _names(narrow, facts.get("narrow-edge")), ("the room's name is drawn whole in what shows of the field", facts)
-    assert narrow["hint"]["right"] <= narrow["send"] + 0.5, ("the words end before Send", facts)
+    assert narrow["hint"]["right"] <= narrow["send"] + 0.5 or narrow["hint"]["left"] >= narrow["sendEnd"] - 0.5, (
+        "the words keep clear of Send, on whichever side it stands", facts)
 
 
 def test_a_main_whose_field_cannot_show_its_words_gives_the_file_to_the_docked_project(shell_ui):
