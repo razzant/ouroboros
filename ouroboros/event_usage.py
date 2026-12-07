@@ -91,3 +91,43 @@ def anthropic_token_counts(raw: Any) -> dict[str, int | None]:
     return {"prompt_tokens": None if None in parts else sum(parts),
             "completion_tokens": token_count(raw.get("output_tokens")),
             "cached_tokens": parts[1], "cache_write_tokens": parts[2]}
+
+
+def format_cumulative_token_fact(usage: Any, *, baseline: Any = None, label: str = "own recorded tokens") -> str:
+    """A running total's reported tokens as facts-line words: prompt (cached, hit share, uncached), a nonzero
+    cache write and output; ``""`` when neither prompt nor output is known.
+
+    Reads only the cumulative ``reported_tokens`` fact ``llm_pricing.add_usage`` keeps, unknown per counter
+    once any summed call left it unreported, never the billing-shaped counters beside it, whose zero may stand
+    for an unreported count: an unknown counter is left out, never shown as 0. ``baseline`` is that fact as
+    it stood at an anchor and turns each counter into its growth since then, unknown where either end is.
+    Facts only: no threshold, advice or judgment rides here (owner 11 Oct: facts, no advice)."""
+    reported = usage.get(REPORTED_TOKENS_KEY) if isinstance(usage, dict) else None
+    if not isinstance(reported, dict):
+        return ""
+    base = baseline if isinstance(baseline, dict) else None
+    vals: dict[str, int | None] = {}
+    for key in ("prompt_tokens", "cached_tokens", "cache_write_tokens", "completion_tokens"):
+        cur = token_count(reported.get(key))
+        if base is None:
+            vals[key] = cur
+        else:
+            bval = token_count(base.get(key))
+            vals[key] = None if cur is None or bval is None else max(0, cur - bval)
+    p, c, cw, out = vals["prompt_tokens"], vals["cached_tokens"], vals["cache_write_tokens"], vals["completion_tokens"]
+    if p is None and out is None:
+        return ""
+    bits: list[str] = []
+    if p is not None:
+        if c is not None and p > 0:
+            uncached = max(0, p - c)
+            bits.append(f"Σprompt {p:,} (cached {c:,}, {100.0 * c / p:.0f}%; uncached {uncached:,})")
+        elif c is not None:
+            bits.append(f"Σprompt {p:,} (cached {c:,})")
+        else:
+            bits.append(f"Σprompt {p:,}")
+    if cw:
+        bits.append(f"cache_write {cw:,}")
+    if out is not None:
+        bits.append(f"Σoutput {out:,}")
+    return f"{label} {', '.join(bits)}"

@@ -292,7 +292,7 @@ ouroboros/ — agent core and shared runtime (§6)
   delegate_activity.py, delegate_feed.py — typed activity/cursor; body feed (§6 Delegated activity)
   delegate_containment.py — engine-derived isolation facts (§6 Access disclosure)
   delegate_progress.py — current run views, streamed activity (§6 Delegated subagents)
-  nanny_pacing.py — round/cost anchors (no reset on coordination) (§6 Supervision)
+  nanny_pacing.py — round/cost/token anchors (no reset on coordination) (§6 Supervision)
   delegate_interactions.py, delegate_shared.py — live nanny input (`waiting_on_user`, validated `_delegate_answer`, capability-gated `_delegate_message`); `_owned_run` control (§6 Delegated subagents)
   route_spec.py — neutral route/effort normalization
   configured_subagents.py, subagent_runtime.py — `OUROBOROS_SUBAGENTS` SSOT; task-start snapshots, exact `subagent_id` selection (§6 Delegated subagents)
