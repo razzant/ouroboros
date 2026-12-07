@@ -506,7 +506,10 @@ def test_a_store_state_during_the_lane_or_cold_check_never_passes_as_no_dependen
     assert len(calls) == read
 
 
-def test_an_ordinary_sleep_keeps_its_own_selected_status(tmp_path, monkeypatch):
+def test_an_ordinary_sleep_reads_an_end_as_the_effective_result_without_a_native_source(tmp_path, monkeypatch):
+    """An ordinary sleep never reads a native wait's source (``observe``), and since #4536 D4 it reads a named task's
+    end as a task wait reads it: a failed or interrupted predecessor whose retry still runs has not ended; the retry's
+    end is its end."""
     from ouroboros import model_sleep, native_task_wait
 
     monkeypatch.setattr(native_task_wait, "observe", lambda *_a, **_k: pytest.fail("an ordinary sleep read a native wait's source"))
@@ -514,8 +517,10 @@ def test_an_ordinary_sleep_keeps_its_own_selected_status(tmp_path, monkeypatch):
     _retried(tmp_path, successor_status="running")
     _retried(tmp_path, "kid-x", "kid-y", status="interrupted", successor_status="running")
     ctx = _ctx(tmp_path)
-    assert model_sleep.wake_reason(ctx, model_sleep.selectors(ctx, tasks=["kid-a"])) == "task:kid-a:failed"
+    assert model_sleep.wake_reason(ctx, model_sleep.selectors(ctx, tasks=["kid-a"])) == "", "its retry still runs"
     assert model_sleep.wake_reason(ctx, model_sleep.selectors(ctx, tasks=["kid-x"])) == ""
+    _child(tmp_path, "kid-b", "completed", supersedes_task_id="kid-a", original_task_id="kid-a", timeout_retry_from="kid-a")
+    assert model_sleep.wake_reason(ctx, model_sleep.selectors(ctx, tasks=["kid-a"])) == "task:kid-a:completed"
     with pytest.raises(ValueError, match="task ghost is unknown"):
         model_sleep.selectors(ctx, tasks=["ghost"])
 

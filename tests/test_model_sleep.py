@@ -730,23 +730,25 @@ def test_cold_clock_is_recorded_after_read_failure_but_owner_pause_still_vetoes(
 
 
 @pytest.mark.parametrize("status,expected", [("running", ""), ("completed", "task:selected:completed")])
-def test_selected_status_poll_never_reads_task_bodies(tmp_path, monkeypatch, status, expected):
+def test_a_live_selected_id_costs_its_status_column_and_a_final_one_its_effective_result(tmp_path, monkeypatch,
+                                                                                          status, expected):
+    """One indexed status read answers for every named id; only an id that column calls final is confirmed through
+    its effective result, the one body read a poll takes (#4536 D4): a live id never reads its evidence."""
     import sqlite3
     from contextlib import contextmanager
-    from ouroboros import model_sleep, owner_wait, task_store
+    from ouroboros import model_sleep, owner_wait, task_status, task_store
     from supervisor.sleep_wake import _readiness
 
     _result(tmp_path, "selected", status, result="large evidence" * 10000)
     _result(tmp_path, "other", "running")
-    original = task_store.open_store
-    reads = []
+    original, effective = task_store.open_store, task_status.load_effective_task_result
+    reads, confirmed = [], []
 
     @contextmanager
     def observed(*args, **kwargs):
         with original(*args, **kwargs) as txn:
             def authorize(action, table, column, _db, _trigger):
                 if action == sqlite3.SQLITE_READ:
-                    assert table != "task_bodies", "readiness needs status, never evidence"
                     reads.append((table, column))
                 return sqlite3.SQLITE_OK
             txn.conn.set_authorizer(authorize)
@@ -756,12 +758,41 @@ def test_selected_status_poll_never_reads_task_bodies(tmp_path, monkeypatch, sta
                 txn.conn.set_authorizer(lambda *_args: sqlite3.SQLITE_OK)
 
     monkeypatch.setattr(task_store, "open_store", observed)
+    monkeypatch.setattr(task_status, "load_effective_task_result",
+                        lambda root, task_id, **kw: confirmed.append(task_id) or effective(root, task_id, **kw))
     chosen = {"tasks": ["other", "selected"]}
     ctx = _ctx(tmp_path)
     assert model_sleep.wake_reason(ctx, chosen) == expected
     assert owner_wait._sleep_wake(ctx, {"sleep": chosen}) == expected
     assert _readiness(SimpleNamespace(DRIVE_ROOT=tmp_path), {"id": "sleeper"}, {"sleep": chosen}) == expected
     assert ("tasks", "status") in reads
+    assert confirmed == (["selected"] * 3 if expected else []), "a live id is never read past its status column"
+    assert any(table == "task_bodies" for table, _column in reads) is bool(expected)
+
+
+def test_a_named_tasks_end_waits_for_its_files_and_an_interrupted_one_follows_its_retry(tmp_path):
+    """#4536 D4 (#3747): a named task has ended once its effective result settled, as wait_task reads it. A child
+    whose files are still being captured reads running though its column says completed: no reader wakes on the
+    bare column; once captured, each does. An interrupted predecessor follows its retry, live or ended."""
+    from ouroboros import model_sleep, owner_wait, task_store
+    from supervisor.sleep_wake import _readiness
+
+    ctx, workspace = _ctx(tmp_path), str(tmp_path / "workspace")
+
+    def readers(chosen):  # the warm poll, the cold pass and the arming check read one rule
+        return {model_sleep.wake_reason(ctx, chosen), owner_wait._sleep_wake(ctx, {"sleep": chosen}),
+                _readiness(SimpleNamespace(DRIVE_ROOT=tmp_path), {"id": "sleeper"}, {"sleep": chosen})}
+
+    _result(tmp_path, "child", "completed", workspace_root=workspace, artifact_status="finalizing")
+    assert task_store.task_versions(tmp_path, ["child"])["child"][1] == "completed", "the column alone says ended"
+    assert readers({"tasks": ["child"]}) == {""}, "its files are still being captured"
+    _result(tmp_path, "child", "completed", workspace_root=workspace, artifact_status="ready")
+    assert readers({"tasks": ["child"]}) == {"task:child:completed"}
+    _result(tmp_path, "old", "interrupted", superseded_by="new", retry_task_id="new")
+    _result(tmp_path, "new", "running", supersedes_task_id="old", original_task_id="old", timeout_retry_from="old")
+    assert readers({"tasks": ["old"]}) == {""}, "its retry still runs"
+    _result(tmp_path, "new", "completed", supersedes_task_id="old", original_task_id="old", timeout_retry_from="old")
+    assert readers({"tasks": ["old"]}) == {"task:old:completed"}, "the end its retry reached"
 
 
 def test_busy_sleep_poll_logs_one_traceback_then_counts_and_resets(tmp_path, monkeypatch, caplog):

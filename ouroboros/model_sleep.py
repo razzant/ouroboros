@@ -32,8 +32,8 @@ If nothing is ready, an explicit source's original error reaches the caller
 (pollers keep sleeping; arming raises). Pollers and implicit question reads
 (open custody rows only) never wait on store contention; arming still does.
 Unavailable implicit observations are logged, not new prerequisites.
-A terminal counts once as the stable fact that the task settled, never as a
-later enrichment of its result. Readiness while the task cannot
+A terminal counts once as the stable fact that the task settled (its effective
+result: files captured, a retry followed), never as a later enrichment of its result. Readiness while the task cannot
 run (no capacity, a lease, money, an owner Pause or a Restart hold) stays
 recorded; readiness is never permission to bypass those.
 
@@ -455,9 +455,16 @@ IN_SLOT_HOLD_NOTE = ("An earlier call of this batch returned a held dependency t
 
 def terminal_readiness(ctx: Any, chosen: Dict[str, Any], seen: Any = (), *, ordinary_only: bool = False,
                        task_results: Any = None, review_entries: Any = ()) -> list:
-    """Peek selected terminal facts only: no mailbox materialization or acknowledgement."""
+    """Peek selected terminal facts only: no mailbox materialization or acknowledgement.
+
+    A named task has ended once its effective result settled, as ``wait_task`` reads it: its files captured, a
+    retry followed. The one indexed status read answers for live ids; an id that column calls final or
+    ``interrupted`` (and not yet delivered) is confirmed through ``task_status.load_effective_task_result``, so a
+    capture still running or a retry still owed keeps it unready, and one id's failed read hides no other. A
+    native task wait passes the effective rows its own answer reads (``task_results``)."""
     from ouroboros.delegate_custody import TERMINAL_STATES
-    from ouroboros.task_status import SETTLED_STATUSES
+    from ouroboros.task_results import STATUS_INTERRUPTED
+    from ouroboros.task_status import SETTLED_STATUSES, load_effective_task_result
     from ouroboros.task_store import task_versions
 
     ready, errors, delivered, named = [], [], set(seen), named_tasks(chosen)
@@ -465,9 +472,17 @@ def terminal_readiness(ctx: Any, chosen: Dict[str, Any], seen: Any = (), *, ordi
         versions = ({tid: (None, (task_results.get(tid) or {}).get("status"), None) for tid in chosen.get("tasks", ())}
                     if task_results is not None else task_versions(_canonical_root(ctx), named) if named else {})
         for task_id, (_, status, _) in versions.items():
-            status = str(status or "").strip().lower()
-            identity = f"task:{task_id}"
-            if status in SETTLED_STATUSES and identity not in delivered:
+            status, identity = str(status or "").strip().lower(), f"task:{task_id}"
+            if identity in delivered:
+                continue
+            if task_results is None and (status in SETTLED_STATUSES or status == STATUS_INTERRUPTED):
+                try:
+                    status = str(load_effective_task_result(_canonical_root(ctx), task_id, materialize_artifacts=False)
+                                 .get("status") or "").strip().lower()
+                except Exception as exc:
+                    errors.append(exc)
+                    continue
+            if status in SETTLED_STATUSES:
                 ready.append({"id": identity, "reason": f"{identity}:{status}"})
         if (chosen.get("task_wait") or {}).get("mode") == "all_terminal" and len(ready) < len(chosen.get("tasks") or ()):
             ready = []  # a native all_terminal wait wakes once every selected task settled
