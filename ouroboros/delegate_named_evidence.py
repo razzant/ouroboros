@@ -66,11 +66,72 @@ def _killed_after(seconds, process):
         deadline.cancel()
 
 
+def scan_git_objects_batch(
+    area, oids, env, secrets, *, flags=(), expect_blob=False, short_circuit=False, timeout_sec=600,
+):
+    """Scan immutable Git objects via ``git cat-file --batch`` once per OID."""
+    import subprocess
+    from ouroboros.review_checking import CheckingAreaUnavailable
+    from ouroboros.secret_masking import SecretScan
+
+    if not secrets:
+        return {}
+    oid_list, seen = [], set()
+    for oid in oids:
+        oid_b = oid if isinstance(oid, bytes) else oid.encode("ascii")
+        if oid_b and oid_b not in seen:
+            seen.add(oid_b)
+            oid_list.append(oid_b)
+    if not oid_list:
+        return {}
+    hits = {}
+    # Request one object at a time. Neither pipe can fill while the parent is writing the list.
+    # The reader keeps _git's 600 s bound: a stuck Git is killed, and its short read fails the capture.
+    cmd = ["git", *flags, "cat-file", "--batch"]
+    with subprocess.Popen(
+        cmd, cwd=area, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+    ) as git, _killed_after(timeout_sec, git):
+        try:
+            for oid_b in oid_list:
+                git.stdin.write(oid_b + b"\n")
+                git.stdin.flush()
+                header = git.stdout.readline().split()
+                if (
+                    len(header) != 3
+                    or header[0] != oid_b
+                    or (expect_blob and header[1] != b"blob")
+                    or not header[2].isdigit()
+                ):
+                    raise CheckingAreaUnavailable("Git could not read an evidence blob")
+                size = int(header[2])
+                scan = SecretScan(secrets)
+                while scan.size < size:
+                    chunk = git.stdout.read(min(1 << 20, size - scan.size))
+                    if not chunk:
+                        raise CheckingAreaUnavailable("Git truncated an evidence blob")
+                    scan.write(chunk)
+                    if short_circuit and scan.found:
+                        hits[oid_b] = size
+                        git.kill()
+                        return hits
+                if git.stdout.read(1) != b"\n":
+                    raise CheckingAreaUnavailable("Git did not finish an evidence blob")
+                if scan.found:
+                    hits[oid_b] = size
+            git.stdin.close()
+            if git.wait():
+                raise CheckingAreaUnavailable("Git failed to read the evidence blobs")
+        except BaseException:
+            if git.poll() is None:
+                git.kill()
+            raise
+    return hits
+
+
 def private_review_paths(area, trees, env):
     """Scan the immutable old and new sides of a review delta once per blob, through one Git reader."""
-    import subprocess
-    from ouroboros.review_checking import CheckingAreaUnavailable, _git
-    from ouroboros.secret_masking import SecretScan, installation_secret_bytes
+    from ouroboros.review_checking import _git
+    from ouroboros.secret_masking import installation_secret_bytes
 
     secrets = installation_secret_bytes()
     if not secrets:
@@ -85,31 +146,9 @@ def private_review_paths(area, trees, env):
     gaps = {}
     if not names:
         return gaps
-    # Request one object at a time. Neither pipe can fill while the parent is writing the list.
-    # The reader keeps _git's 600 s bound: a stuck Git is killed, and its short read fails the capture.
-    with subprocess.Popen(["git", "cat-file", "--batch"], cwd=area, env=env,
-                          stdin=subprocess.PIPE, stdout=subprocess.PIPE) as git, _killed_after(600, git):
-        for oid, paths in names.items():
-            git.stdin.write(oid + b"\n")
-            git.stdin.flush()
-            header = git.stdout.readline().split()
-            if len(header) != 3 or header[:2] != [oid, b"blob"]:
-                raise CheckingAreaUnavailable("Git could not read an evidence blob")
-            size = int(header[2])
-            scan = SecretScan(secrets)
-            while scan.size < size:
-                chunk = git.stdout.read(min(1 << 20, size - scan.size))
-                if not chunk:
-                    raise CheckingAreaUnavailable("Git truncated an evidence blob")
-                scan.write(chunk)
-            if git.stdout.read(1) != b"\n":
-                raise CheckingAreaUnavailable("Git did not finish an evidence blob")
-            if scan.found:
-                for path in paths:
-                    gaps[path] = {"path": path, "reason": "installation_settings", "size": size}
-        git.stdin.close()
-        if git.wait():
-            raise CheckingAreaUnavailable("Git failed to read the evidence blobs")
+    for oid, size in scan_git_objects_batch(area, names, env, secrets, expect_blob=True).items():
+        for path in names[oid]:
+            gaps[path] = {"path": path, "reason": "installation_settings", "size": size}
     return gaps
 
 

@@ -986,7 +986,6 @@ def test_round7_host_git_isolation_secret_blobs_and_symlink_recovery(tmp_path, m
         ["git", "-C", str(repo), "commit-tree", "4b825dc642cb6eb9a060e54bf8d69288fbee4904", "-m", "unrelated"],
         capture_output=True, text=True, check=True,
     ).stdout.strip()
-    _git(hist_wt, "merge", "--allow-unrelated-histories", "--no-edit", "-q", unrelated_base)
     with pytest.raises(wr.ResidualCaptureRefused) as hist_exc:
         wr.capture_workspace_to_container(
             data, "t-hist", hist_wt, body_candidate.checkout_work(hist_wt), [], source_tag="b2", commit_base=unrelated_base,
@@ -1018,3 +1017,145 @@ def test_round7_host_git_isolation_secret_blobs_and_symlink_recovery(tmp_path, m
     (partial_area / ".git").symlink_to(elsewhere)
     atomic_write_json(partial_home / "checking.json", {"git": {"objects": str(repo / ".git" / "objects")}, "source": {"kind": "git_tree", "parent": base_sha}})
     assert wr.verify_seat_ignored_before_release(data, "t-partial-sym", partial_area, partial_home, []) is False
+
+
+def test_round8_residual_hardening_regressions(tmp_path: Path, monkeypatch):
+    import hashlib, tempfile
+    from ouroboros import body_candidate, owner_keep, review_checking, secret_masking, task_source_store as tss
+
+    data = tmp_path / "data"
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-q")
+    _git(repo, "config", "user.email", "t@example.com")
+    _git(repo, "config", "user.name", "Test")
+    (repo / "tracked.txt").write_text("base\n", encoding="utf-8")
+    _git(repo, "add", "tracked.txt")
+    _git(repo, "commit", "-q", "-m", "init")
+    base_sha = _git(repo, "rev-parse", "HEAD").strip()
+
+    secret = "sk-round8-secret-998877"
+    monkeypatch.setattr(secret_masking, "installation_secret_bytes", lambda: {secret.encode("utf-8")})
+
+    # 1. Historical binary preimage in commit_base replaced in HEAD..base still caught via git log --raw preimage scan.
+    pre_wt = tmp_path / "pre_wt"
+    _git(repo, "worktree", "add", "--detach", str(pre_wt), base_sha)
+    (pre_wt / "pre.dat").write_bytes(b"\x00\xff" + secret.encode("utf-8") + b"\x00")
+    _git(pre_wt, "add", "pre.dat")
+    _git(pre_wt, "commit", "-q", "-m", "base with binary secret")
+    pre_base = _git(pre_wt, "rev-parse", "HEAD").strip()
+    (pre_wt / "pre.dat").write_bytes(b"\x00clean\x00")
+    _git(pre_wt, "add", "pre.dat")
+    _git(pre_wt, "commit", "-q", "-m", "overwrite secret")
+    with pytest.raises(wr.ResidualCaptureRefused) as pre_exc:
+        wr.capture_workspace_to_container(data, "t-pre", pre_wt, body_candidate.checkout_work(pre_wt), [], source_tag="p1", commit_base=pre_base)
+    assert pre_exc.value.reason == "installation_secret"
+
+    # 2. Staged-only diverging seat bytes capture staged.patch; staged secret refuses release; corrupt DB fails closed.
+    src_r = review_checking.freeze_checking_source(repo, data_root=data, subject=review_checking.SUBJECT_INDEX)
+    s_area = Path(review_checking.prepare_seat_area(data, "t-staged-seat", "op-st", src_r))
+    s_home = s_area.parent
+    (s_area / "tracked.txt").write_text("staged v1\n", encoding="utf-8")
+    _git(s_area, "add", "tracked.txt")
+    (s_area / "tracked.txt").write_text("work v2\n", encoding="utf-8")
+    assert wr.verify_seat_ignored_before_release(data, "t-staged-seat", s_area, s_home, []) is True
+    s_tag = hashlib.sha256(f"seat:{s_home.name}:{s_area}".encode("utf-8", "replace")).hexdigest()[:12]
+    assert b"staged v1" in (tss.get_source_bytes(data, "t-staged-seat", f"workspace_residual/seat-{s_tag}/staged.patch") or b"")
+
+    sec_area = Path(review_checking.prepare_seat_area(data, "t-staged-sec", "op-ss", src_r))
+    (sec_area / "tracked.txt").write_text(f"token={secret}\n", encoding="utf-8")
+    _git(sec_area, "add", "tracked.txt")
+    (sec_area / "tracked.txt").write_text("clean work\n", encoding="utf-8")
+    assert wr.verify_seat_ignored_before_release(data, "t-staged-sec", sec_area, sec_area.parent, []) is False
+    assert wr.prepare_review_seat_release(data, "t-staged-sec", sec_area, sec_area.parent) == {"ok": False, "reason": "installation_secret"}
+
+    db_corrupt = tss.container_path_for_task(data, "t-seat-err")
+    db_corrupt.parent.mkdir(parents=True, exist_ok=True)
+    db_corrupt.write_bytes(b"not a sqlite db")
+    err_area = Path(review_checking.prepare_seat_area(data, "t-seat-err", "op-se", src_r))
+    (err_area / "tracked.txt").write_text("edited\n", encoding="utf-8")
+    _git(err_area, "add", "tracked.txt")
+    (err_area / "tracked.txt").write_text("work after add\n", encoding="utf-8")
+    assert wr.verify_seat_ignored_before_release(data, "t-seat-err", err_area, err_area.parent, []) is False
+    monkeypatch.undo()
+    assert wr.prepare_review_seat_release(data, "t-seat-err", err_area, err_area.parent) == {"ok": False, "reason": wr.CAPTURE_UNPROVEN}
+
+    # 3. assume-unchanged edit is still observed & captured; zero-write preview never calls tempfile.mkdtemp on benign repo.
+    au_wt = tmp_path / "au_wt"
+    _git(repo, "worktree", "add", "-b", "au-br", str(au_wt), base_sha)
+    (au_wt / "tracked.txt").write_text("hidden edit\n", encoding="utf-8")
+    _git(au_wt, "update-index", "--assume-unchanged", "tracked.txt")
+    au_row = {"path": str(au_wt), "branch": "au-br", "base_sha": base_sha, "repo_dir": str(repo), "git_dir": str(repo), "task_id": "t-au"}
+    assert wr.plain_copy_verdict(au_row, data, prepare=False)["reason"] == "auto_capture_ready"
+    v_au = wr.plain_copy_verdict(au_row, data, prepare=True)
+    assert v_au["remove"] is True and v_au["reason"] == "auto_captured_residual"
+    assert b"hidden edit" in (tss.get_source_bytes(data, "t-au", v_au["capture"]["manifest"]) or b"") or b"hidden edit" in (
+        tss.get_source_bytes(data, "t-au", f"{v_au['capture']['manifest'].rsplit('/', 1)[0]}/working.patch") or b""
+    )
+
+    wt_root = tmp_path / "wt_root"
+    clean_wt = wt_root / "copies.noindex" / "clean_wt"
+    clean_wt.parent.mkdir(parents=True, exist_ok=True)
+    _git(repo, "worktree", "add", "-b", "clean-br", str(clean_wt), base_sha)
+    (clean_wt / "tracked.txt").write_text("dirty preview\n", encoding="utf-8")
+    seed_result(data, "t-clean", {"id": "t-clean", "task_id": "t-clean", "status": "completed"})
+    clean_row = {"path": str(clean_wt), "branch": "clean-br", "base_sha": base_sha, "repo_dir": str(repo), "git_dir": str(repo), "task_id": "t-clean"}
+    with monkeypatch.context() as mp:
+        mp.setattr(tempfile, "mkdtemp", lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("preview wrote temp dir")))
+        assert wr.plain_copy_verdict(clean_row, data, prepare=False)["remove"] is True
+        offer = wr.discard_offer(clean_row, data, lambda *_a: False, wt_root)
+        assert offer["refusal"] == "" and any(p == "tracked.txt" for p, _sz in offer["unsaved"])
+
+    # 4. Populated 160000 submodule holds checkout as nested_repository without touching submodule config.
+    sub_repo = tmp_path / "sub_repo"
+    sub_repo.mkdir()
+    _git(sub_repo, "init", "-q")
+    _git(sub_repo, "config", "user.email", "t@example.com")
+    _git(sub_repo, "config", "user.name", "Test")
+    (sub_repo / "s.txt").write_text("sub\n", encoding="utf-8")
+    _git(sub_repo, "add", "s.txt")
+    _git(sub_repo, "commit", "-q", "-m", "sub init")
+    sub_sha = _git(sub_repo, "rev-parse", "HEAD").strip()
+
+    sub_parent = tmp_path / "sub_parent"
+    sub_parent.mkdir()
+    _git(sub_parent, "init", "-q")
+    _git(sub_parent, "config", "user.email", "t@example.com")
+    _git(sub_parent, "config", "user.name", "Test")
+    _git(sub_parent, "update-index", "--add", "--cacheinfo", f"160000,{sub_sha},vendor_sub")
+    _git(sub_parent, "commit", "-q", "-m", "add gitlink")
+    sp_base = _git(sub_parent, "rev-parse", "HEAD").strip()
+    sp_wt = tmp_path / "sp_wt"
+    _git(sub_parent, "worktree", "add", "-b", "sp-br", str(sp_wt), sp_base)
+    (sp_wt / "vendor_sub").mkdir(exist_ok=True)
+    (sp_wt / "vendor_sub" / "dirty.txt").write_text("sub dirty\n", encoding="utf-8")
+    sp_row = {"path": str(sp_wt), "branch": "sp-br", "base_sha": sp_base, "repo_dir": str(sub_parent), "git_dir": str(sub_parent)}
+    sp_verdict = wr.plain_copy_verdict(sp_row, data, prepare=True)
+    assert sp_verdict["remove"] is False and sp_verdict["residual_class"] == "nested_repository"
+
+    # 5. Sticky-thread Keep activated during _materialize preserves Turn 1 area instead of deleting it.
+    seed_result(data, "t-race", {"id": "t-race", "task_id": "t-race", "status": "completed"})
+    src1 = review_checking.freeze_checking_source(repo, data_root=data, subject=review_checking.SUBJECT_INDEX)
+    (repo / "tracked.txt").write_text("v2 commit\n", encoding="utf-8")
+    _git(repo, "add", "tracked.txt")
+    _git(repo, "commit", "-q", "-m", "v2")
+    src2 = review_checking.freeze_checking_source(repo, data_root=data, subject=review_checking.SUBJECT_INDEX)
+    area1 = Path(review_checking.thread_seat_area(data, "t-race", "s1", src1, operation_id="op-r1"))
+    (area1 / "reviewer_note.txt").write_text("preserve me\n", encoding="utf-8")
+
+    real_materialize = review_checking._materialize
+    tripped = []
+
+    def _keep_during_materialize(staging, source):
+        facts = real_materialize(staging, source)
+        if not tripped:
+            tripped.append(True)
+            res = owner_keep.set_owner_keep(data, "t-race", keep=True, source={"basis": "test"})
+            assert res["keep"] is True
+        return facts
+
+    monkeypatch.setattr(review_checking, "_materialize", _keep_during_materialize)
+    area2 = Path(review_checking.thread_seat_area(data, "t-race", "s1", src2, operation_id="op-r2"))
+    assert tripped == [True] and area2.is_dir()
+    kept_area = review_checking.unindexed(review_checking.seat_dir(data, "t-race", "op-r1"), "area")
+    assert kept_area.is_dir() and (kept_area / "reviewer_note.txt").read_text(encoding="utf-8") == "preserve me\n"

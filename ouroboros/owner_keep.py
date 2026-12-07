@@ -34,6 +34,7 @@ import json
 import logging
 import os
 import pathlib
+import sqlite3
 from typing import Any, Dict, Iterator, List, Literal, Optional, Tuple
 
 try:  # Python 3.11+
@@ -220,7 +221,7 @@ def inventory(root: pathlib.Path, task_id: str, row: Dict[str, Any]) -> Tuple[Li
     try:  # the folders whose saved states for exact return ``saved_state_retirement.prune_worked_copies`` would retire
         places += sorted({SAVED_STATES_PLACE + str(path.parent)
                           for path, _kind, _info in worked_copies_in(root / "task_results" / "artifacts" / task_id)})
-    except OSError:
+    except (OSError, sqlite3.Error, ValueError):
         unknown.append("saved_states")
     from ouroboros.artifacts import iter_artifact_tree
     from ouroboros.payload_release_state import store_of
@@ -335,7 +336,8 @@ def _child_scratch_places(root: pathlib.Path, task_id: str, places: List[str], u
 
 def _saved_states_present(root: pathlib.Path, folder: pathlib.Path, *, keep_at: str = "",
                           pin: bool = False) -> Optional[bool]:
-    """Probe an exact folder. Under custody, a new Keep pins live rolling files; an existing Keep checks its first pin."""
+    """Probe an exact folder (and container checkpoints when loose files are absent)."""
+    from ouroboros import task_source_store as tss
     from ouroboros.confined_files import confined_directory
     from ouroboros.saved_state_retirement import first_kept_rolling_path, pin_rolling, worked_copy
 
@@ -354,10 +356,29 @@ def _saved_states_present(root: pathlib.Path, folder: pathlib.Path, *, keep_at: 
                             return None  # a seen rolling file could not be kept; don't claim its bytes
                     elif first_kept_rolling_path(rolling, keep_at).name not in names:
                         return None  # a prior failed pin is still unknown; do not pin an intermediate on repeat
-            return bool(names)
+            if names:
+                return True
+    except FileNotFoundError:
+        pass
+    except (OSError, RuntimeError):
+        return None
+    if folder.name != "context_checkpoints":
+        return False
+    try:
+        with confined_directory(root, folder.parent.relative_to(root).parts) as directory:
+            fh, _st = directory.open_for_read(tss.SOURCE_CONTAINER_NAME)
+            fh.close()
     except FileNotFoundError:
         return False
     except (OSError, RuntimeError):
+        return None
+    try:
+        rows = tss.list_sources(
+            None, folder.parent.parent.name, category=tss.CHECKPOINT_CATEGORY,
+            include_retired=False, container_path=folder.parent / tss.SOURCE_CONTAINER_NAME,
+        )
+        return any(worked_copy("context_checkpoints", pathlib.PurePosixPath(r["path"]).name) for r in rows)
+    except (OSError, sqlite3.Error, ValueError):
         return None
 
 

@@ -112,10 +112,15 @@ def _lock_box(db_path: pathlib.Path) -> _LockBox:
 
 
 @contextlib.contextmanager
-def _db_lock(db_path: pathlib.Path) -> Iterator[_LockBox]:
+def _db_lock(db_path: pathlib.Path, *, timeout_sec: Optional[float] = None) -> Iterator[_LockBox]:
     box = _lock_box(db_path)
-    with box.lock:
+    acquired = box.lock.acquire() if timeout_sec is None else box.lock.acquire(timeout=max(0.0, timeout_sec))
+    if not acquired:
+        raise ContainerLockBusy(errno.EAGAIN, f"source container thread lock unavailable ({db_path.name})")
+    try:
         yield box
+    finally:
+        box.lock.release()
 
 
 def _child_drive_target(db_path: pathlib.Path) -> Optional[Tuple[pathlib.Path, pathlib.Path, str]]:
@@ -144,16 +149,18 @@ def _container_lock(db_path: pathlib.Path, *, create_parent: bool = False, timeo
 
     lock_path = db_path.with_name(f"{db_path.name}.lock")
     custody = _child_drive_target(db_path)
+    deadline = time.monotonic() + max(0.0, float(timeout_sec))
     for attempt in range(2):
         with contextlib.ExitStack() as outer:
             if custody is not None and not holds_task_custody_lock(custody[0], custody[2]):
                 if attempt or create_parent or (db_path.parent.is_dir() and (db_path.exists() or lock_path.exists())):
                     existed_before = custody[1].is_dir()
-                    if not outer.enter_context(task_custody_lock(custody[0], custody[2], timeout_sec=timeout_sec)):
+                    rem = max(0.0, deadline - time.monotonic())
+                    if not outer.enter_context(task_custody_lock(custody[0], custody[2], timeout_sec=rem)):
                         raise ContainerLockBusy(errno.EAGAIN, f"source container custody lock unavailable ({custody[2]})")
                     if existed_before and not custody[1].is_dir():
                         raise FileNotFoundError(f"child drive settled before container lock: {custody[1]}")
-            with _db_lock(db_path) as box:
+            with _db_lock(db_path, timeout_sec=max(0.0, deadline - time.monotonic())) as box:
                 took_here = False
                 need_lock = box.depth == 0 and (create_parent or (db_path.parent.is_dir() and (db_path.exists() or lock_path.exists())))
                 if need_lock and custody is not None and not holds_task_custody_lock(custody[0], custody[2]):
@@ -168,17 +175,14 @@ def _container_lock(db_path: pathlib.Path, *, create_parent: bool = False, timeo
                         raise PermissionError(errno.EACCES, f"source container directory not writable: {db_path.parent}")
                     held: Dict[str, Any] = {}
                     fd = acquire_exclusive_file_lock(
-                        lock_path, timeout_sec=timeout_sec, stale_sec=120.0, poll_sec=0.01,
-                        owner_aware_stale=True, outcome=held,
+                        lock_path, timeout_sec=max(0.0, deadline - time.monotonic()), stale_sec=120.0,
+                        poll_sec=0.01, owner_aware_stale=True, outcome=held,
                     )
                     if fd is None:
-                        code = held.get("errno")
-                        reason = held.get("reason") or "unknown"
-                        msg = f"source container lock unavailable ({reason})"
-                        cls = ContainerLockBusy if reason == "contention" else OSError
+                        code, reason = held.get("errno"), held.get("reason") or "unknown"
+                        cls, msg = (ContainerLockBusy if reason == "contention" else OSError), f"source container lock unavailable ({reason})"
                         raise cls(code, msg) if isinstance(code, int) else cls(msg)
-                    box.fd = fd
-                    took_here = True
+                    box.fd, took_here = fd, True
                 box.depth += 1
                 try:
                     yield
@@ -670,28 +674,18 @@ def _iter_snapshot_chunks(
     conn: sqlite3.Connection, norm_rel: str, expected_sha: str, expected_size: int,
 ) -> Iterator[bytes]:
     cur = conn.execute(
-        """
-        SELECT s.piece_sha, p.codec, p.payload
-        FROM span s
-        LEFT JOIN piece p ON p.sha256 = s.piece_sha
-        WHERE s.rel_path = ?
-        ORDER BY s.seq ASC
-        """,
+        "SELECT s.piece_sha, p.codec, p.payload FROM span s LEFT JOIN piece p ON p.sha256 = s.piece_sha WHERE s.rel_path = ? ORDER BY s.seq ASC",
         (norm_rel,),
     )
-    hasher = hashlib.sha256()
-    total = 0
+    hasher, total = hashlib.sha256(), 0
     for row in cur:
         if row["payload"] is None:
             raise ValueError(f"source {norm_rel} failed sha256 verification: missing piece {row['piece_sha']}")
         raw = _decompress_piece(row["codec"], row["payload"], row["piece_sha"])
-        hasher.update(raw)
-        total += len(raw)
+        hasher.update(raw); total += len(raw)
         yield raw
     if total != expected_size or hasher.hexdigest() != expected_sha:
-        raise ValueError(
-            f"source {norm_rel} failed sha256 verification: size {total}/{expected_size}, sha {hasher.hexdigest()}/{expected_sha}"
-        )
+        raise ValueError(f"source {norm_rel} failed sha256 verification: size {total}/{expected_size}, sha {hasher.hexdigest()}/{expected_sha}")
 
 
 def _read_snapshot_chunks(

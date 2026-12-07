@@ -958,10 +958,12 @@ def restart_preflight(root: Any, repo_dir: Any) -> str:
     need_containers = bool(head and lacks_source_container_reader(repo_dir, head))
     if not need_bindings and not need_containers:
         return ""
+    exported_bindings = False
     if need_bindings:
         try:
             log.info("Task bindings for the checked-out older tree %s: %s", head[:12],
                      store_bindings.export_for_older_body(root, door="checkout").get("status"))
+            exported_bindings = True
         except Exception as exc:
             log.critical("Task bindings not exported for the checked-out older tree %s; the restart is refused", head[:12],
                          exc_info=True)
@@ -972,6 +974,11 @@ def restart_preflight(root: Any, repo_dir: Any) -> str:
         try:
             _export_source_containers(root)
         except Exception as exc:
+            if exported_bindings:
+                try:
+                    store_bindings.abandon_export(root)
+                except Exception:
+                    log.warning("Could not abandon bindings export after container export failure", exc_info=True)
             log.critical("Source containers not exported for the checked-out older tree %s; the restart is refused", head[:12], exc_info=True)
             return (f"Restart refused: the source containers could not be restored for the checked-out older version {head[:12]} "
                     f"({type(exc).__name__}: {exc}); this version keeps running; use Restore on the Updates page.")
@@ -1017,7 +1024,7 @@ def _export_for_checkout(root: pathlib.Path, repo_dir: Any, head: str, *, blocke
     return out
 
 
-def switch_at_restart(root: Any, repo_dir: Any, cleanup: Any, *, restart_drained: bool = False) -> Dict[str, Any]:
+def switch_at_restart(root: Any, repo_dir: Any, cleanup: Any, *, restart_drained: Optional[bool] = None) -> Dict[str, Any]:
     """The seam at the restart exit. ``cleanup`` is ``server._emergency_process_cleanup``'s
     census: ``worker_exits`` the pool's kill census (``supervisor.workers.last_worker_exit_census``),
     ``live_children`` the handles still alive after it, ``owned_stop`` ``stop_owned_work``'s
@@ -1036,6 +1043,7 @@ def switch_at_restart(root: Any, repo_dir: Any, cleanup: Any, *, restart_drained
         ("child_processes_alive", bool(facts.get("live_children"))),
         ("owned_work_unconfirmed", stop.get("state") != "completed" or bool(stop.get("unconfirmed"))),
         ("display_pass_alive", bool(facts.get("display_pass_alive"))),
+        ("shutdown_unconfirmed", restart_drained is False),
     ) if blocked]
     from supervisor.state_initialization import hand_off_runtime_reset
 
@@ -1043,7 +1051,8 @@ def switch_at_restart(root: Any, repo_dir: Any, cleanup: Any, *, restart_drained
     reset_blockers = blockers.copy()
     if (not restart_drained or not isinstance(facts.get("live_children"), list) or census is None
             or not isinstance(census.get("unconfirmed"), list) or not isinstance(stop.get("unconfirmed"), list)):
-        reset_blockers.append("shutdown_unconfirmed")
+        if "shutdown_unconfirmed" not in reset_blockers:
+            reset_blockers.append("shutdown_unconfirmed")
     if intent:
         reset_blockers.append("version_switch_pending")
     reset = hand_off_runtime_reset(root, reset_blockers)
@@ -1053,6 +1062,12 @@ def switch_at_restart(root: Any, repo_dir: Any, cleanup: Any, *, restart_drained
     try:
         if intent is None:
             head = rev_parse(repo_dir, "HEAD")
+            if repo_dir and not head:
+                from ouroboros import task_source_views as tsv
+
+                if any(tsv._iter_task_containers([root, *store_import.descendant_drives(root)], strict=False)):
+                    return {"status": "error", "source_containers_failed": "HEAD unreadable with active source containers"}
+                return {"status": "no_intent"}
             needs = switch_needs(repo_dir, head) if head else {}
             if not any(needs.get(name) for name in _DEFERRING):
                 return _export_for_checkout(root, repo_dir, head, blockers=blockers) if head else {"status": "no_intent"}
@@ -1072,12 +1087,24 @@ def switch_at_restart(root: Any, repo_dir: Any, cleanup: Any, *, restart_drained
         log.critical("Authority switch at the restart exit raised; the intent waits for the next boot", exc_info=True)
         outcome = {"status": "error", "error": f"{type(exc).__name__}: {exc}"}
     try:
-        head = rev_parse(repo_dir, "HEAD")
+        cur_head = rev_parse(repo_dir, "HEAD") if repo_dir else ""
     except Exception:
-        pass
-    if head and lacks_source_container_reader(repo_dir, head) and outcome.get("status") != "completed" and not outcome.get("source_containers_failed"):
-        rec = read_json_dict(root / RECEIPT_REL) or {}
-        if not (isinstance(rec.get("steps"), dict) and rec["steps"].get("source_containers") is not None):
-            outcome["source_containers_failed"] = str(outcome.get("error") or outcome.get("reason") or outcome.get("status") or "switch_failed")
+        cur_head = ""
+    head = cur_head or head
+    if repo_dir and outcome.get("status") != "switched" and not outcome.get("source_containers_failed"):
+        needs_export = False
+        if head:
+            try:
+                needs_export = lacks_source_container_reader(repo_dir, head)
+            except Exception:
+                needs_export = True
+        else:
+            from ouroboros import task_source_views as tsv
+
+            needs_export = any(tsv._iter_task_containers([root, *store_import.descendant_drives(root)], strict=False))
+        if needs_export:
+            outcome["source_containers_failed"] = str(
+                outcome.get("error") or outcome.get("reason") or outcome.get("message") or outcome.get("status") or "switch_failed"
+            )
     log.warning("Authority switch at the restart exit: %s", outcome)
     return outcome

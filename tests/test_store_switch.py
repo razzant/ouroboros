@@ -1147,3 +1147,41 @@ def test_a_checkout_moved_by_hand_gets_the_bindings_at_the_restart_exit(target_r
     monkeypatch.setattr(store_switch, "switch_needs", lambda *_a, **_k: {"facts": True, "money": False, "handles": False, "threads": False, "dialogue": False})
     t2_fail = store_switch.switch_at_restart(root3, repo, {"worker_exits": None, "live_children": [], "owned_stop": {"state": "completed"}})
     assert t2_fail["status"] == "refused" and "quiescence_unconfirmed" in t2_fail.get("source_containers_failed", "")
+
+
+def test_round8_store_switch_hardening(target_repo, tmp_path, monkeypatch):
+    from ouroboros import artifacts, store_bindings, task_source_views as tsv
+
+    repo, _old, new = target_repo
+    git(repo, "checkout", "-q", "--detach", new)
+
+    # 1. Stale switch_receipt.json does not hide ENOSPC failure under T2 switch_at_restart.
+    root_stale = _bound_root(tmp_path / "stale")
+    artifacts.store_actor_source_bytes(root_stale, "t-stale", category="context_checkpoints", source_id="c1", data=b"{}", extension="json")
+    receipt_p = root_stale / store_switch.RECEIPT_REL
+    receipt_p.parent.mkdir(parents=True, exist_ok=True)
+    receipt_p.write_text(json.dumps({"steps": {"source_containers": {"status": "restored"}}}), encoding="utf-8")
+    census = {"worker_exits": {"unconfirmed": []}, "live_children": [], "owned_stop": {"state": "completed"}}
+    with monkeypatch.context() as scoped:
+        scoped.setattr(store_switch, "switch_needs", lambda *_a, **_k: {"facts": True, "money": False, "handles": False, "threads": False, "dialogue": False})
+        scoped.setattr(tsv, "materialize_containers_for_older_body", lambda *_a, **_k: (_ for _ in ()).throw(OSError(28, "No space left on device")))
+        stale_out = store_switch.switch_at_restart(root_stale, repo, census, restart_drained=True)
+    assert stale_out["status"] == "failed" and stale_out.get("source_containers_failed")
+
+    # 2. restart_drained=False blocks switch_at_restart with shutdown_unconfirmed.
+    root_undrained = _bound_root(tmp_path / "undrained")
+    artifacts.store_actor_source_bytes(root_undrained, "t-ud", category="context_checkpoints", source_id="c2", data=b"{}", extension="json")
+    with monkeypatch.context() as scoped:
+        scoped.setattr(store_switch, "switch_needs", lambda *_a, **_k: {"facts": True, "money": False, "handles": False, "threads": False, "dialogue": False})
+        ud_out = store_switch.switch_at_restart(root_undrained, repo, census, restart_drained=False)
+    assert ud_out["status"] == "refused"
+    assert "shutdown_unconfirmed" in ud_out.get("blockers", []) and ud_out.get("source_containers_failed")
+
+    # 3. restart_preflight calls abandon_export when bindings exported and container export fails.
+    root_pre = _bound_root(tmp_path / "pre")
+    artifacts.store_actor_source_bytes(root_pre, "t-pre", category="context_checkpoints", source_id="c3", data=b"{}", extension="json")
+    with monkeypatch.context() as scoped:
+        scoped.setattr(tsv, "materialize_containers_for_older_body", lambda *_a, **_k: (_ for _ in ()).throw(OSError("disk full")))
+        msg = store_switch.restart_preflight(root_pre, repo)
+    assert "Restart refused" in msg
+    assert store_bindings.completed_export(root_pre) is None

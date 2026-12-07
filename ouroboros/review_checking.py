@@ -971,7 +971,19 @@ def _thread_locked(data_root: Any, task_id: str, seat: str, source: Mapping[str,
     staging = home.parent / f".next-{home.name}.{uuid.uuid4().hex}"
     try:
         facts = _materialize(staging, source)
-        if area.exists():
+        if area.exists() and previous:
+            from ouroboros.owner_keep import gate
+
+            with gate(data_root, task_id, timeout_sec=0) as why:
+                if why:
+                    op_id = str(previous.get("operation_id") or "")
+                    target = unindexed(seat_dir(data_root, task_id, op_id), "area")
+                    _move_area(area, target, previous.get("git"))
+                    if prev_receipt := _receipt(data_root, task_id, op_id):
+                        _persist_kept_summary(data_root, prev_receipt, target, str(why))
+                else:
+                    _remove_checking_area(area, previous.get("git"))
+        elif area.exists():
             _remove_checking_area(area, previous.get("git"))
         _move_area(staging, area, facts)
     finally:

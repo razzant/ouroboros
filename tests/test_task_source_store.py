@@ -666,3 +666,79 @@ def test_round6_fencing_vacuum_pending_loose_repair_and_confinement(tmp_path, mo
             mp.setattr(evidence_packer, "plan_reader_proof", lambda *_a, **_k: None)
             pack_out = evidence_packs.pack_task(data, tid_retry, sweep=swp_retry)
     assert int(pack_out.get("packed") or 0) >= 1 and evidence_packs.handle_bytes(data, tid_retry, rel_retry) == good_retry
+
+
+def test_round8_task_source_store_and_views_regressions(tmp_path: Path, monkeypatch):
+    import hashlib, os as _os, sqlite3, threading
+    from ouroboros import evidence_packs, task_source_store as tss, task_source_views as tsv
+
+    data = tmp_path / "data"
+
+    # 1. Dual-corrupt (corrupt container row + corrupt loose checkpoint) repairs container and removes corrupt loose file.
+    tid_dual = "task-dual-corrupt"
+    rel_dual = "source_handles/context_checkpoints/owner-wait-dual.json"
+    good_dual = b'{"dual": "healed"}\n'
+    tss.put_source(data, tid_dual, rel_dual, b"stale", category="context_checkpoints", source_id="dual-bad")
+    db_dual = tss.container_path_for_task(data, tid_dual)
+    with sqlite3.connect(db_dual) as conn:
+        conn.execute("UPDATE piece SET payload = X'DEADBEEF'")
+        conn.commit()
+    loose_dual = evidence_packs._handle_path(data, tid_dual, rel_dual)
+    loose_dual.parent.mkdir(parents=True, exist_ok=True)
+    loose_dual.write_bytes(b'{"corrupt_loose": ')
+    tsv.store_checkpoint_if_absent(data, tid_dual, rel_dual, good_dual, source_id="dual-fix", fence=lambda: None)
+    assert tss.get_source_bytes(data, tid_dual, rel_dual) == good_dual
+    assert not loose_dual.exists()
+
+    # 2. Propagated unlink OSError when removing corrupt loose checkpoint against valid container.
+    tid_unlink = "task-unlink-err"
+    good_u = b'{"ok": 1}\n'
+    rel_u = f"source_handles/context_checkpoints/owner-wait-{hashlib.sha256(good_u).hexdigest()}.json"
+    tss.put_source(data, tid_unlink, rel_u, good_u, category="context_checkpoints", source_id="u")
+    loose_u = evidence_packs._handle_path(data, tid_unlink, rel_u)
+    loose_u.parent.mkdir(parents=True, exist_ok=True)
+    loose_u.write_bytes(b"corrupt")
+    real_unlink = Path.unlink
+    with monkeypatch.context() as mp:
+        mp.setattr(Path, "unlink", lambda self, *a, **k: (_ for _ in ()).throw(PermissionError("eperm")) if self == loose_u else real_unlink(self, *a, **k))
+        with pytest.raises(PermissionError, match="eperm"):
+            tsv.store_checkpoint_if_absent(data, tid_unlink, rel_u, good_u, source_id="u", fence=lambda: None)
+
+    # 3. task_results symlink refusal in _iter_task_containers(..., strict=True) / materialize.
+    if hasattr(_os, "symlink"):
+        sym_root = tmp_path / "sym_tr_root"
+        sym_root.mkdir()
+        target_tr = tmp_path / "outside_tr"
+        target_tr.mkdir()
+        (sym_root / "task_results").symlink_to(target_tr)
+        with pytest.raises(PermissionError, match="unsafe artifacts symlink"):
+            list(tsv._iter_task_containers([sym_root], strict=True))
+        with pytest.raises(PermissionError, match="unsafe artifacts symlink"):
+            tsv.materialize_containers_for_older_body([sym_root], {"packs": 0, "handles": 0, "bytes": 0})
+
+    # 4. _container_lock enforces bounded timeout across competing threads via ContainerLockBusy.
+    tid_lock = "task-lock-busy"
+    tss.put_source(data, tid_lock, "workspace_residual/x.txt", b"x", category="workspace_residual", source_id="lk")
+    db_lock = tss.container_path_for_task(data, tid_lock)
+    entered, release = threading.Event(), threading.Event()
+    errors: list[Exception] = []
+
+    def _holder():
+        with tss._container_lock(db_lock, timeout_sec=5.0):
+            entered.set()
+            release.wait(timeout=5.0)
+
+    def _contender():
+        entered.wait(timeout=5.0)
+        try:
+            with tss._container_lock(db_lock, timeout_sec=0.05):
+                pass
+        except Exception as exc:
+            errors.append(exc)
+
+    t1, t2 = threading.Thread(target=_holder), threading.Thread(target=_contender)
+    t1.start(); t2.start()
+    t2.join(timeout=2.0)
+    release.set()
+    t1.join(timeout=2.0)
+    assert len(errors) == 1 and isinstance(errors[0], tss.ContainerLockBusy)

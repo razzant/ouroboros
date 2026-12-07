@@ -461,7 +461,7 @@ def _counted_hashing(monkeypatch):
     calls, real = [], sw._git_env
 
     def counted(repo, *args, **kwargs):
-        if args[0] == "hash-object":
+        if "hash-object" in args:
             calls.append(args)
         return real(repo, *args, **kwargs)
 

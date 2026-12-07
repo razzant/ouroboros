@@ -470,3 +470,31 @@ def test_a_legacy_registry_awaiting_the_startup_import_leaves_the_copies_unknown
     sw._legacy_registry_path(root).write_text('{"worktrees": []}', encoding="utf-8")
     places, unknown, _ = owner_keep.inventory(root, "finished", {})
     assert "private_copies" in unknown and str(folder.resolve()) not in places, "no folder is named by guess meanwhile"
+
+
+def test_round8_owner_keep_container_checkpoints(tmp_path):
+    import hashlib, os as _os
+    from ouroboros import artifacts, task_source_store as tss
+
+    root = tmp_path / "data"
+    root.mkdir()
+    tid_c = "task-container-only"
+    seed_result(root, tid_c, document(tid_c, "completed"))
+    payload = b'{"kept": 1}\n'
+    rel_c = f"source_handles/context_checkpoints/owner-wait-{'a' * 32}-{hashlib.sha256(payload).hexdigest()}.json"
+    tss.put_source(root, tid_c, rel_c, payload, category=tss.CHECKPOINT_CATEGORY, source_id="c1")
+    assert not (artifacts.task_artifacts_dir(root, tid_c, create=False) / "source_handles" / "context_checkpoints").exists()
+    answer = owner_keep.set_owner_keep(root, tid_c, keep=True, source=KEEP)
+    assert answer["status"] == "kept" and answer["retired"] == []
+    assert any(p.startswith(owner_keep.SAVED_STATES_PLACE) for p in answer["retained"])
+
+    if hasattr(_os, "symlink"):
+        tid_s = "task-symlink-container"
+        seed_result(root, tid_s, document(tid_s, "completed"))
+        sh = artifacts.task_artifacts_dir(root, tid_s, create=True) / "source_handles"
+        sh.mkdir(parents=True, exist_ok=True)
+        outside = tmp_path / "outside.sqlite"
+        outside.write_bytes(b"SQLite format 3\x00")
+        (sh / tss.SOURCE_CONTAINER_NAME).symlink_to(outside)
+        ans_sym = owner_keep.set_owner_keep(root, tid_s, keep=True, source=KEEP)
+        assert "saved_states" in ans_sym["unknown"]

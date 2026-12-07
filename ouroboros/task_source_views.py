@@ -6,9 +6,8 @@ import contextlib, errno, hashlib, os, pathlib, re, shutil, sqlite3, stat, tempf
 from datetime import datetime
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Tuple
 
-from ouroboros import task_source_store as tss
+from ouroboros import task_source_store as tss, utils
 from ouroboros.task_results import validate_task_id
-from ouroboros.utils import write_bytes_atomic
 
 CHECKPOINT_CATEGORY = tss.CHECKPOINT_CATEGORY
 
@@ -128,8 +127,7 @@ def container_has_packable_rows(root: Any, task_id: str) -> bool:
         if conn is None:
             return False
         with contextlib.closing(conn):
-            pend = conn.execute("SELECT 1 FROM meta WHERE key IN ('unlink_pending', 'vacuum_pending') AND value = '1'").fetchone()
-            return bool(pend)
+            return bool(conn.execute("SELECT 1 FROM meta WHERE key IN ('unlink_pending', 'vacuum_pending') AND value = '1'").fetchone())
     except (OSError, sqlite3.Error, ValueError):
         return True
 
@@ -138,16 +136,14 @@ def has_packable_container(task_dir: Any) -> bool:
     """True when ``task_dir/sources.sqlite`` holds active packable checkpoint rows or is unreadable."""
     try:
         parsed = _artifact_path_parts(pathlib.Path(task_dir))
-        if parsed is None:
-            return tss.has_source_container(task_dir)
-        return container_has_packable_rows(parsed[0], parsed[1])
+        return tss.has_source_container(task_dir) if parsed is None else container_has_packable_rows(parsed[0], parsed[1])
     except (OSError, sqlite3.Error, ValueError):
         return True
 
 
 def container_packed_handle_packs(root: Any, task_id: str) -> Dict[str, str]:
-    rows = tss.list_sources(root, task_id, category=CHECKPOINT_CATEGORY)
-    return {pathlib.PurePosixPath(r["path"]).name: tss.SOURCE_CONTAINER_NAME for r in rows}
+    return {pathlib.PurePosixPath(r["path"]).name: tss.SOURCE_CONTAINER_NAME
+            for r in tss.list_sources(root, task_id, category=CHECKPOINT_CATEGORY)}
 
 
 def _reconcile_corrupt_loose(drive_root: Any, task_id: str, rel_path: str, expected_sha: str, expected_size: int, fence: Callable[[], Any]) -> None:
@@ -159,8 +155,7 @@ def _reconcile_corrupt_loose(drive_root: Any, task_id: str, rel_path: str, expec
     h, size = hashlib.sha256(), 0
     with loose.open("rb") as fh:
         for chunk in iter(lambda: fh.read(1 << 20), b""):
-            size += len(chunk)
-            h.update(chunk)
+            size += len(chunk); h.update(chunk)
     if (size, h.hexdigest()) != (int(expected_size), expected_sha) and tss.verify_source_sha256(drive_root, task_id, rel_path, expected_sha, int(expected_size)):
         fence()
         loose.unlink(missing_ok=True)
@@ -173,12 +168,10 @@ def store_checkpoint_if_absent(
     """Write checkpoint into ``sources.sqlite`` unless verified readable copy already exists (repairs corrupt container/loose)."""
     from ouroboros import evidence_packs as packs
 
-    repaired_loose = False
     try:
         info = packs.handle_info(drive_root, task_id, rel_path)
     except packs.EvidenceCorrupt:
         tss.get_source_info(drive_root, task_id, rel_path)
-        repaired_loose = True
         info = None
     if info is not None:
         if tss.get_source_info(drive_root, task_id, rel_path) is None:
@@ -191,16 +184,18 @@ def store_checkpoint_if_absent(
             except Exception:
                 pass
         else:
+            verified = False
             with contextlib.suppress(ValueError, OSError, sqlite3.Error):
-                if tss.verify_source_sha256(drive_root, task_id, rel_path, info["sha256"], int(info["size"])):
-                    _reconcile_corrupt_loose(drive_root, task_id, rel_path, info["sha256"], int(info["size"]), fence)
-                    return
+                verified = bool(tss.verify_source_sha256(drive_root, task_id, rel_path, info["sha256"], int(info["size"])))
+            if verified:
+                _reconcile_corrupt_loose(drive_root, task_id, rel_path, info["sha256"], int(info["size"]), fence)
+                return
     fence()
     if file_path is not None:
         tss.put_source_file(drive_root, task_id, rel_path, file_path, category=CHECKPOINT_CATEGORY, source_id=source_id, verify_existing=True)
     else:
         tss.put_source(drive_root, task_id, rel_path, b"" if data is None else data, category=CHECKPOINT_CATEGORY, source_id=source_id, verify_existing=True)
-    if repaired_loose and (sinfo := tss.get_source_info(drive_root, task_id, rel_path)) is not None:
+    if (sinfo := tss.get_source_info(drive_root, task_id, rel_path)) is not None:
         _reconcile_corrupt_loose(drive_root, task_id, rel_path, sinfo["sha256"], int(sinfo["size"]), fence)
 
 
@@ -310,14 +305,6 @@ def _fstat_key(st: Any) -> Tuple[int, int]:
     return (int(st.st_size), int(getattr(st, "st_mtime_ns", 0)))
 
 
-def _has_hot_journal(directory: Any, name: str) -> bool:
-    try:
-        directory.identity(name)
-        return True
-    except FileNotFoundError:
-        return False
-
-
 def _wal_identity_or_none(directory: Any, name: str) -> Any:
     try:
         return directory.identity(name)
@@ -337,16 +324,14 @@ def confined_container_handle(
     except ValueError as exc:
         raise PermissionError(f"root escapes anchor: {root}") from exc
     dir_parts = (*rel_parts, "task_results", "artifacts", task_id, "source_handles")
-    journal_name = f"{tss.SOURCE_CONTAINER_NAME}-journal"
-    wal_name = f"{tss.SOURCE_CONTAINER_NAME}-wal"
+    journal_name, wal_name = f"{tss.SOURCE_CONTAINER_NAME}-journal", f"{tss.SOURCE_CONTAINER_NAME}-wal"
     try:
         with confined_directory(anchor, dir_parts) as directory:
             for attempt in range(6):
-                if _has_hot_journal(directory, journal_name):
+                if _wal_identity_or_none(directory, journal_name) is not None:
                     if attempt == 5:
                         raise EvidenceUnavailable(f"evidence_unavailable: container journal active: {rel_path}", reason="busy")
-                    time.sleep(0.01 * (attempt + 1))
-                    continue
+                    time.sleep(0.01 * (attempt + 1)); continue
                 handle, st_before = directory.open_for_read(tss.SOURCE_CONTAINER_NAME)
                 wal_handle, wal_before = None, None
                 try:
@@ -368,7 +353,7 @@ def confined_container_handle(
                             or (wal_before is not None and wal_after is not None and wal_live == directory.identity(held=wal_handle)
                                 and _fstat_key(wal_before) == _fstat_key(wal_after))
                         )
-                        if _has_hot_journal(directory, journal_name) or not db_same or _fstat_key(st_before) != _fstat_key(st_after) or not wal_same:
+                        if _wal_identity_or_none(directory, journal_name) is not None or not db_same or _fstat_key(st_before) != _fstat_key(st_after) or not wal_same:
                             if attempt == 5:
                                 raise EvidenceUnavailable(f"evidence_unavailable: container busy: {rel_path}", reason="busy")
                             time.sleep(0.01 * (attempt + 1))
@@ -396,10 +381,11 @@ def _iter_task_containers(
     for root in roots:
         if deadline is not None and time.monotonic() > deadline:
             return
-        art_dir = pathlib.Path(root) / "task_results" / "artifacts"
-        if art_dir.is_symlink():
+        tr_dir = pathlib.Path(root) / "task_results"
+        art_dir = tr_dir / "artifacts"
+        if tr_dir.is_symlink() or art_dir.is_symlink():
             if strict:
-                raise PermissionError(f"unsafe artifacts symlink: {art_dir}")
+                raise PermissionError(f"unsafe artifacts symlink: {tr_dir if tr_dir.is_symlink() else art_dir}")
             continue
         try:
             listing = os.scandir(art_dir)
@@ -466,10 +452,23 @@ def _confined_file_sha256(base: pathlib.Path, rel: str, error_cls: Any, *, prefi
         raise error_cls(f"{prefix}unsafe loose target {rel}: {exc}") from exc
 
 
-def _write_confined_atomic(base: pathlib.Path, rel: str, raw: bytes, error_cls: Any, *, prefix: str = "") -> None:
+def _stream_verified_chunks(chunks: Iterable[bytes], out: Any, expected_sha: str, expected_size: int, error_cls: Any, rel: str, prefix: str) -> None:
+    h, written = hashlib.sha256(), 0
+    for chunk in chunks:
+        h.update(chunk); written += len(chunk); out.write(chunk)
+    if (written, h.hexdigest()) != (int(expected_size), str(expected_sha)):
+        raise error_cls(f"{prefix}container handle {rel} unavailable")
+    out.flush(); os.fsync(out.fileno())
+
+
+def _write_confined_stream(
+    base: pathlib.Path, rel: str, chunks: Iterable[bytes], expected_sha: str, expected_size: int, error_cls: Any, *, prefix: str = "",
+) -> None:
     from ouroboros import confined_files as cf
 
     parts = _confined_parts(base, rel, error_cls, prefix)
+    utils.assert_test_data_path(base.joinpath(*parts))
+    tmp_name = f".{parts[-1]}.tmp.{os.getpid()}.{uuid.uuid4().hex[:12]}"
     if not cf.POSIX_CONFINED:
         cur = base
         for part in parts:
@@ -478,40 +477,50 @@ def _write_confined_atomic(base: pathlib.Path, rel: str, raw: bytes, error_cls: 
                 raise error_cls(f"{prefix}loose target traverses symlink: {cur}")
         if not cur.resolve(strict=False).is_relative_to(base.resolve(strict=False)):
             raise error_cls(f"{prefix}loose target escapes root: {cur}")
-        write_bytes_atomic(cur, raw)
+        with contextlib.suppress(FileNotFoundError):
+            if not stat.S_ISREG(cur.lstat().st_mode):
+                raise error_cls(f"{prefix}loose target is non-regular: {rel}")
+        cur.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = cur.with_name(tmp_name)
+        try:
+            with tmp_path.open("wb") as out:
+                _stream_verified_chunks(chunks, out, expected_sha, expected_size, error_cls, rel, prefix)
+            os.replace(tmp_path, cur); tmp_name = ""
+        finally:
+            if tmp_name:
+                with contextlib.suppress(OSError): tmp_path.unlink()
         return
     if not base.exists():
         base.mkdir(parents=True, exist_ok=True)
-    cur_fd, tmp_name = os.open(base, cf.DIR_FLAGS), ""
+    cur_fd, open_tmp = os.open(base, cf.DIR_FLAGS), ""
     try:
         for part in parts[:-1]:
             try:
                 nxt_fd = os.open(part, cf.DIR_FLAGS, dir_fd=cur_fd)
             except FileNotFoundError:
-                with contextlib.suppress(FileExistsError):
-                    os.mkdir(part, 0o755, dir_fd=cur_fd)
+                with contextlib.suppress(FileExistsError): os.mkdir(part, 0o755, dir_fd=cur_fd)
                 nxt_fd = os.open(part, cf.DIR_FLAGS, dir_fd=cur_fd)
-            os.close(cur_fd)
-            cur_fd = nxt_fd
+            os.close(cur_fd); cur_fd = nxt_fd
         leaf = parts[-1]
         with contextlib.suppress(FileNotFoundError):
             if not stat.S_ISREG(os.stat(leaf, dir_fd=cur_fd, follow_symlinks=False).st_mode):
                 raise error_cls(f"{prefix}loose target is non-regular: {rel}")
-        tmp_name = f".{leaf}.tmp.{os.getpid()}.{uuid.uuid4().hex[:12]}"
         fd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0), 0o644, dir_fd=cur_fd)
+        open_tmp = tmp_name
         with os.fdopen(fd, "wb") as out:
-            out.write(raw); out.flush(); os.fsync(out.fileno())
-        os.replace(tmp_name, leaf, src_dir_fd=cur_fd, dst_dir_fd=cur_fd)
-        tmp_name = ""
-        os.fsync(cur_fd)
+            _stream_verified_chunks(chunks, out, expected_sha, expected_size, error_cls, rel, prefix)
+        os.replace(open_tmp, leaf, src_dir_fd=cur_fd, dst_dir_fd=cur_fd); open_tmp = ""
+        try:
+            os.fsync(cur_fd)
+        except OSError as exc:
+            if exc.errno not in utils._FOLDER_SYNC_UNSUPPORTED: raise
     except OSError as exc:
-        if exc.errno in (errno.ELOOP, errno.ENOTDIR, errno.EISDIR, errno.EEXIST):
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR, errno.EISDIR, errno.EEXIST, errno.EMLINK):
             raise error_cls(f"{prefix}unsafe loose export target {rel}: {exc}") from exc
         raise
     finally:
-        if tmp_name:
-            with contextlib.suppress(OSError):
-                os.unlink(tmp_name, dir_fd=cur_fd)
+        if open_tmp:
+            with contextlib.suppress(OSError): os.unlink(open_tmp, dir_fd=cur_fd)
         os.close(cur_fd)
 
 
@@ -522,7 +531,7 @@ def _materialize_container_rows(
     from ouroboros.evidence_packs import EvidenceCorrupt
 
     allowed_cats = set(categories) if categories is not None else None
-    task_dir = root / "task_results" / "artifacts" / validate_task_id(task_id)
+    tid = validate_task_id(task_id)
     with tss._container_lock(db_path, create_parent=False):
         tss._seal_container_unlocked(db_path, strict=True)
         rows = tss.list_sources(root, task_id, include_retired=False, container_path=db_path)
@@ -532,15 +541,16 @@ def _materialize_container_rows(
             return
         report["packs"] += 1
         for row in rows:
-            if _confined_file_sha256(task_dir, row["path"], EvidenceCorrupt, prefix="evidence_corrupt: ") == row["sha256"]:
+            root_rel = f"task_results/artifacts/{tid}/{row['path']}"
+            if _confined_file_sha256(root, root_rel, EvidenceCorrupt, prefix="evidence_corrupt: ") == row["sha256"]:
                 continue
             try:
-                raw = tss.get_source_bytes(root, task_id, row["path"], container_path=db_path)
-            except ValueError as exc:
+                chunks = tss.iter_source_chunks(root, task_id, row["path"], container_path=db_path)
+                _write_confined_stream(root, root_rel, chunks, row["sha256"], int(row["size"]), EvidenceCorrupt, prefix="evidence_corrupt: ")
+            except EvidenceCorrupt:
+                raise
+            except (ValueError, sqlite3.Error) as exc:
                 raise EvidenceCorrupt(f"evidence_corrupt: container handle {row['path']}: {exc}") from exc
-            if raw is None or hashlib.sha256(raw).hexdigest() != row["sha256"]:
-                raise EvidenceCorrupt(f"evidence_corrupt: container handle {row['path']} unavailable")
-            _write_confined_atomic(task_dir, row["path"], raw, EvidenceCorrupt, prefix="evidence_corrupt: ")
             report["handles"] += 1
             report["bytes"] += int(row["size"])
 
@@ -549,11 +559,11 @@ def container_pending_restore_bytes(roots: Iterable[Any], *, categories: Optiona
     allowed_cats = set(categories) if categories is not None else None
     total = 0
     for root, task_id, db_path in _iter_task_containers(roots, strict=True):
-        task_dir = pathlib.Path(root) / "task_results" / "artifacts" / validate_task_id(task_id)
+        tid, root_p = validate_task_id(task_id), pathlib.Path(root)
         for row in tss.list_sources(root, task_id, include_retired=False, container_path=db_path):
             if allowed_cats is not None and row["category"] not in allowed_cats:
                 continue
-            if _confined_file_sha256(task_dir, row["path"], ValueError) != row["sha256"]:
+            if _confined_file_sha256(root_p, f"task_results/artifacts/{tid}/{row['path']}", ValueError) != row["sha256"]:
                 total += int(row["size"])
     return total
 
@@ -573,6 +583,8 @@ def container_worked_copies(
     folder: pathlib.Path, worked_copy_fn: Callable[[str, str], Optional[str]], seen_names: set,
 ) -> List[Tuple[pathlib.Path, str, ContainerEntryStat]]:
     db_path = pathlib.Path(folder) / "source_handles" / tss.SOURCE_CONTAINER_NAME
+    if db_path.parent.is_symlink() or db_path.is_symlink():
+        raise OSError(errno.ELOOP, f"unsafe source container symlink: {db_path}")
     if not db_path.is_file():
         return []
     out: List[Tuple[pathlib.Path, str, ContainerEntryStat]] = []
@@ -647,10 +659,9 @@ def export_sources_to_loose(
         rel = row["path"]
         if _confined_file_sha256(base, rel, ValueError) == row["sha256"]:
             continue
-        raw = tss.get_source_bytes(drive_root, task_id, rel, container_path=container_path)
-        if raw is not None:
-            _write_confined_atomic(base, rel, raw, ValueError)
-            exported += 1
+        chunks = tss.iter_source_chunks(drive_root, task_id, rel, container_path=container_path)
+        _write_confined_stream(base, rel, chunks, row["sha256"], int(row["size"]), ValueError)
+        exported += 1
     return exported
 
 
@@ -834,14 +845,11 @@ def search_container_sources(
             continue
         for row in rows:
             if deadline is not None and time.monotonic() > deadline:
-                deadline_hit = True
-                break
+                deadline_hit = True; break
             if files_searched >= MAX_SEARCH_FILES_SCANNED:
-                file_capped = True
-                break
+                file_capped = True; break
             if len(matches) >= max_results:
-                truncated = True
-                break
+                truncated = True; break
             rel = row["path"]
             virtual_path = task_dir / rel
             if root.name != tss.SOURCE_CONTAINER_NAME and not (virtual_path == root or virtual_path.is_relative_to(root)):
@@ -853,21 +861,18 @@ def search_container_sources(
             if not matches_include(virtual_path.name, include) or not _call_path_allowed(path_allowed, virtual_path, int(row.get("size") or 0)):
                 continue
             if int(row.get("size") or 0) > MAX_FILE_SIZE_BYTES:
-                if dropped is not None:
-                    dropped["oversized"] = int(dropped.get("oversized") or 0) + 1
+                if dropped is not None: dropped["oversized"] = int(dropped.get("oversized") or 0) + 1
                 continue
             try:
                 raw = tss.get_source_bytes(None, task_dir.name, rel, container_path=db_path)
             except (OSError, sqlite3.Error, ValueError):
-                if dropped is not None:
-                    dropped["read_error"] = int(dropped.get("read_error") or 0) + 1
+                if dropped is not None: dropped["read_error"] = int(dropped.get("read_error") or 0) + 1
                 continue
             if raw is None:
                 continue
             files_searched += 1
             if _scan_virtual_bytes(virtual_path, raw, pattern, max_results, matches):
-                truncated = True
-                break
+                truncated = True; break
         if truncated or file_capped or deadline_hit:
             break
     return matches, truncated, file_capped, deadline_hit, files_searched
@@ -885,7 +890,6 @@ def _pack_search_targets(search_root: pathlib.Path, *, deadline: Optional[float]
     targets: List[Tuple[pathlib.Path, str, Optional[str]]] = []
     for drive in _admitted_artifact_roots(search_root, deadline=deadline):
         from ouroboros import evidence_packs as packs
-
         if not packs.packs_dir(drive).is_dir():
             continue
         seen_tids = set()
@@ -894,8 +898,7 @@ def _pack_search_targets(search_root: pathlib.Path, *, deadline: Optional[float]
                 return targets
             tid = str(sidecar.get("task_id") or "")
             if tid and tid not in seen_tids:
-                seen_tids.add(tid)
-                targets.append((drive, tid, None))
+                seen_tids.add(tid); targets.append((drive, tid, None))
     return targets
 
 
@@ -926,13 +929,11 @@ def _search_pack_archives(search_root: pathlib.Path, pattern: "re.Pattern[str]",
                 if not _call_path_allowed(path_allowed, vpath, size):
                     continue
                 if size > MAX_FILE_SIZE_BYTES:
-                    if dropped is not None:
-                        dropped["oversized"] = int(dropped.get("oversized") or 0) + 1
+                    if dropped is not None: dropped["oversized"] = int(dropped.get("oversized") or 0) + 1
                     continue
                 raw = packs.handle_bytes(root, task_id, rel)
             except Exception:
-                if dropped is not None:
-                    dropped["read_error"] = int(dropped.get("read_error") or 0) + 1
+                if dropped is not None: dropped["read_error"] = int(dropped.get("read_error") or 0) + 1
                 continue
             files_searched += 1
             if _scan_virtual_bytes(vpath, raw, pattern, max_results, matches):

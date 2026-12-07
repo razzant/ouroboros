@@ -219,7 +219,7 @@ _PROCESS_KINDS = {
     "supervisor/git_ops.py::_run_git_process_bounded": "tracked command",
     "supervisor/git_ops_reset.py::sync_runtime_dependencies": "tracked command",
     "supervisor/update_merge.py::_run_update_smoke": "tracked command",
-    "ouroboros/delegate_named_evidence.py::private_review_paths": "waited helper",
+    "ouroboros/delegate_named_evidence.py::scan_git_objects_batch": "waited helper",
     "ouroboros/artifact_storage.py::_FirstClones._ask": "capture clone helper",
     "ouroboros/tools/github.py::_capture_stdout": "waited helper",
     "ouroboros/tools/vcs_read.py::_capture_read_git": "waited helper",
