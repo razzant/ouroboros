@@ -1844,7 +1844,7 @@ html[data-layout="docked"] .app-page-header[data-lead] {
    residual room floor the same row scrolls, so Paste cannot squeeze the rail to zero. */
 html[data-layout="docked"] .app-page-header[data-lead][data-return] { grid-template-columns: minmax(min(14rem, 40%), 1fr) auto; }
 /* A section place's band holds no actions (its page's controls stand in the page column's lead), so it keeps no end
-   column: Settings' search and Logs' Clear end where the cards end, with or without a return. */
+   column: Settings' search, Logs' Clear and Costs' Refresh end where the cards end, with or without a return. */
 html[data-layout="docked"] .section-place > .app-page-header[data-lead] { grid-template-columns: minmax(0, 1fr); grid-template-areas: "title"; }
 html[data-layout="docked"] .app-page-header[data-lead]::-webkit-scrollbar { display: none; }
 /* In the macOS window the row is the window's band, so its tabs and actions sit level with the traffic lights at every
@@ -7352,8 +7352,9 @@ details.storage-folder-fold > summary { display:grid; grid-template-columns:var(
 .dashboard-shell:not(.section-shell) { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
 .dashboard-row-mark[hidden] { display: none; }
 @container sectionplace (min-width: 40rem) {
-    /* Beside the list a page's first card stands on the line of the list's first row (ui.css --section-top). */
-    .dashboard-shell .dashboard-body { padding-top: var(--section-top); padding-inline-start: var(--space-4); }
+    /* Beside the list a page's first card stands on the line of the list's first row (ui.css --section-top), under
+       either list that shows it (Settings' floating band adds its row, settings.css). */
+    :is(.dashboard-shell, .settings-shell) .dashboard-body { padding-top: var(--section-top); padding-inline-start: var(--space-4); }
     /* An automatic page beside the list is shown by ui.css's shared rule, which draws a pane as a grid: the Dashboard's
        pane stays the flex column its panels fill (below), as on a chosen page. */
     .dashboard-shell[data-section-view="auto"] > .dashboard-panels { display: flex; }
@@ -7393,7 +7394,7 @@ details.storage-folder-fold > summary { display:grid; grid-template-columns:var(
    list, or to Settings) and the page's name in the header's title style, where ☰ and the place's name stood. Only a
    page that REPLACED the list gives ☰ up: a drawer-width window that still holds the list beside its page (40rem up
    to the shell's switch) has no Back, so there ☰ stays the way to every other destination. */
-html[data-layout="stack"] #page-settings > .app-page-header:not([data-return]) .app-page-lead {
+html[data-layout="stack"] #page-settings > .app-page-header:not([data-return]):not([data-controls]) .app-page-lead {
     position: absolute;
     width: 1px;
     height: 1px;

@@ -8,8 +8,10 @@ import {
     applyFailureText,
     updateVerdict,
     bindUpdateRefreshEvents,
+    initUpdates,
     restartStatusCanSettle,
 } from '../modules/updates.js';
+import { setup } from './dashboard_dom_fixture.js';
 
 
 test('update failure renders the rollback stash disclosure without losing diagnostics', () => {
@@ -460,6 +462,60 @@ test('all successful restart paths share one lifecycle entry', () => {
     // Definition plus rollback, ordinary apply, recovery replace, and Restart now.
     assert.equal((source.match(/enterRestarting\(\)/g) || []).length, 5);
     assert.doesNotMatch(source, /restartNeeded = false;\s*enterRestarting\(\)/);
+});
+
+
+test('a return to Updates reads again at rest, and never over a restart that is owed or asked for', async (t) => {
+    // The real panel on the seam that tells it when it is on screen (live_pages.js). The host's status offers an update
+    // throughout; Replace and Restart are answered here in memory, so nothing is updated and nothing restarts.
+    const { mount, window, document, ws, routes } = setup(t);
+    const reply = (data) => ({ ok: true, status: 200, json: async () => structuredClone(data) });
+    const asked = { status: 0, versions: 0, sent: [] };
+    const answer = (path, body) => routes.set(path, (_url, init = {}) => { asked.sent.push(`${init.method} ${path}`); return reply(body); });
+    routes.set('/api/settings', reply({ OUROBOROS_UPDATE_CHANNEL: 'stable' }));
+    routes.set('/api/update/status', () => { asked.status += 1; return reply({ managed: true, available: true, check_ok: true, safe_to_apply: true,
+        behind: 1, latest_version: '2.0', checked_at: '2026-12-07T00:00:00Z' }); });
+    routes.set('/api/git/log', () => { asked.versions += 1; return reply({ commits: [], tags: [] }); });
+    answer('/api/update/preflight', { merge_plan: { base_sha: 'a'.repeat(40), target_sha: 'b'.repeat(40) } });
+    answer('/api/update/apply', { status: 'restart_required' });
+    answer('/api/command', { ok: true });
+    const state = { activePage: 'dashboard', dashboardActiveSubtab: 'updates' };
+    initUpdates({ mount, ws, state });
+    const settle = async () => { for (let i = 0; i < 12; i += 1) await new Promise((resolve) => setImmediate(resolve)); };
+    const place = (page) => { state.activePage = page; window.dispatchEvent(new CustomEvent('ouro:page-shown', { detail: { page } })); };
+    const awayAndBack = async () => { place('chat'); await settle(); place('dashboard'); await settle(); };
+    const primary = mount.querySelector('#btn-update-primary');
+    const panel = () => [mount.querySelector('#updates-summary').textContent, primary.textContent, primary.disabled];
+    const reads = () => [asked.status, asked.versions];
+    window.dispatchEvent(new CustomEvent('ouro:dashboard-subtab-shown', { detail: { tab: 'updates' } }));
+    await settle();
+    const offer = panel();
+    assert.deepEqual([offer[1], offer[2], reads()], ['Update to 2.0', false, [1, 1]], 'at rest the panel offers the update the status names');
+
+    // At rest, leaving for Main and coming back reads the status and the versions again.
+    await awayAndBack();
+    assert.deepEqual([panel(), reads()], [offer, [2, 2]], 'an ordinary return reads again');
+
+    // Recovery's Replace is answered "landed, restart it yourself": the panel owes a restart and says how.
+    const replaced = mount.querySelector('#btn-update-replace').fire('click');
+    await settle();
+    const dialog = document.body.querySelector('[role="dialog"]');
+    await dialog.parentElement.fire('click', { target: dialog.querySelector('[data-confirm-ok]') });
+    await replaced;
+    await settle();
+    const owed = panel();
+    assert.deepEqual(owed, ['The update needs a restart that could not be requested automatically.', 'Restart now', false]);
+    await awayAndBack();
+    assert.deepEqual([panel(), reads()], [owed, [2, 2]], 'the instruction stays, and no read replaces it with the update offer');
+
+    // Restart now is asked for: the control waits, disabled, for the reconnect.
+    await primary.fire('click');
+    await settle();
+    const waiting = panel();
+    assert.deepEqual(waiting, ['Restarting the server…', 'Restarting…', true]);
+    await awayAndBack();
+    assert.deepEqual([panel(), reads()], [waiting, [2, 2]], 'a pending restart stays pending: no second Update or Restart is offered');
+    assert.deepEqual(asked.sent, ['POST /api/update/preflight', 'POST /api/update/apply', 'POST /api/command'], 'each action was asked once');
 });
 
 

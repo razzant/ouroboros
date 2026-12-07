@@ -14,13 +14,14 @@ import { mountCostProjectDays } from './cost_project_days.js';
 import { mountCostsWidgets } from './costs_widgets.js';
 import { READ_OK, STATUS_READ_LIFETIME_MS, accountRows, facetReadState } from './claudexor_status_store.js';
 import { humanizeResetAt, quotaSummary } from './harness_accounts.js';
+import { liveDoor, livePageShown, mountLivePage, watchLivePage } from './live_pages.js';
 import { controlIcon, doorSignHtml } from './page_icons.js';
 import { spendGapsWords } from './route_editor_primitives.js';
 
 // The limits card is rows of settings_rows.js (their home is this tab), drawn and written by settings_controls.js: each
 // saves itself and says what happened. The consciousness allowance has its one editor here (owner, 10 Nov 2026: moved
 // from Settings with the spend it counts); its 0 is a real choice (it may not spend).
-const LIMITS_PAGE = 'dashboard:costs';
+const LIMITS_PAGE = 'costs';
 const ALLOWANCE_KEY = 'OUROBOROS_CONSCIOUSNESS_DAILY_USD';
 // What else describes a limit's field: the note of how its limit counts, and for the allowance its spend and state.
 const LIMIT_NOTES = Object.freeze({
@@ -340,10 +341,10 @@ const routePreferenceRowHtml = (item) => `<li class="costs-pref-row" data-pref-r
         <button type="button" class="btn btn-default btn-sm costs-pref-clear" data-clear-route="${escapeHtmlAttr(item.route)}">Clear</button>
     </li>`;
 
-export function initCosts({ state, mount, openDashboardTab = null, openSettings = null, ws = null, setControls = null }) {
+export function initCosts({ state, mount, openDashboardTab = null, openSettings = null, ws = null }) {
     // The tab's one root and scroller (style.css "The Dashboard tab body"): the known spend of the limit leads, the
     // budget it is set against follows as the tab's action row, then where the money went. Refresh reads the whole page
-    // again, so the page's band holds it (setControls), as it holds Logs' Clear; a card keeps only its own door.
+    // again, so the band of the list that shows the page holds it (live_pages.js); a card keeps only its own door.
     const page = document.createElement('div');
     page.id = 'page-costs';
     page.className = 'dashboard-body scroll-fade-y';  // the page binds every .scroll-fade-y scroller once (app.js)
@@ -669,16 +670,15 @@ export function initCosts({ state, mount, openDashboardTab = null, openSettings 
     refresh.addEventListener('click', () => {
         loadCosts(); loadAllowance(); loadSubscriptions(); loadPeriod(); if (pageDrawn()) placed.refresh();
     });
-    setControls?.('costs', refresh);
     // Each door opens its Settings page, which leads back here.
     page.querySelector('.costs-subscriptions').addEventListener('click', (event) => {
         const path = event.target.closest?.('[data-costs-account]')?.dataset.costsAccount;
         if (path !== undefined) void openSettings?.(path);
     });
-    // The allowance's doors: a held wake's card in Main, and the Consciousness tab.
+    // The allowance's doors: a held wake's card in Main, and Consciousness under the list this page stands in.
     page.querySelector('.costs-meters').addEventListener('click', (event) => {
         if (openTaskReference(event)) return;
-        if (event.target.closest?.('[data-costs-consciousness]')) void openDashboardTab?.('consciousness');
+        if (event.target.closest?.('[data-costs-consciousness]')) void liveDoor({ state, openSettings, openDashboardTab })('consciousness');
     });
     page.querySelector('.costs-tables').addEventListener('click', (event) => {
         const more = event.target.closest?.('[data-costs-more]');
@@ -716,12 +716,8 @@ export function initCosts({ state, mount, openDashboardTab = null, openSettings 
         loadAllowance();
     }
 
-    // A return to the Dashboard is told twice in one transition (commitPage: its page, then the tab its `enter` restores, as
-    // a deep link or "Back to Dashboard › Costs" does): the second tells the visit that began with the first nothing new,
-    // and only until that transition ends.
-    let returned = false;
-    // A result the owner saw ends when the tab or the Dashboard is left, or when its page is hidden under the Dashboard's
-    // list (one column's Back): what the page has out ends, quietly, and what it painted stays.
+    // A result the owner saw ends when the page leaves the screen: its tab or its list is left, another list takes it, or
+    // it is hidden under a list (one column's Back). What the page has out ends, quietly, and what it painted stays.
     const leaveCosts = () => {
         limits.leave();
         const out = [...reads.values()];
@@ -730,39 +726,28 @@ export function initCosts({ state, mount, openDashboardTab = null, openSettings 
         periodCard.leave();
         roomsCard.leave();
         placed.leave();
-        returned = false;
     };
-    // A showing: the page is drawn anew (opened, its tab chosen, the window widened, the Dashboard returned to), so it reads
+    // A showing: the page is drawn anew (opened under either list, the window widened, its list returned to), so it reads
     // each of its facts, none of which is out already. What the last showing painted stays until the new answers come. The
-    // period is read when the tab is looked at.
-    function showing(byPage = false) {
-        if (!byPage && returned) { returned = false; return; }
-        returned = byPage && pageDrawn();
-        if (returned) queueMicrotask(() => { returned = false; });
+    // period is read when the page is looked at.
+    function showing() {
         for (const [kind, load] of [['totals', loadCosts], ['limits', loadLimits], ['allowance', loadAllowance], ['subscriptions', loadSubscriptions]]) {
             if (!reads.has(kind)) load();
         }
         loadPeriod({ ifIdle: true });
         if (pageDrawn()) placed.show();
     }
+    // The one body both lists show, the control its band holds, and what must end before the body may move: a frame told
+    // to stop stays in its card until it has answered (costs_widgets.js), and a moved frame would reload.
+    const unmount = mountLivePage('costs', { state, body: page, control: refresh, settle: placed.settled });
+    const offShown = watchLivePage('costs', state, { shown: showing, hidden: leaveCosts });
     const listeners = [];
     const listen = (type, handler) => { window.addEventListener(type, handler); listeners.push([type, handler]); };
-    listen('ouro:dashboard-subtab-hidden', (event) => { if (event.detail?.tab === 'costs') leaveCosts(); });
-    listen('ouro:dashboard-subtab-shown', (event) => {
-        if (event.detail?.tab !== 'costs') leaveCosts();
-        else if (state.activePage === 'dashboard') showing();
-    });
-    listen('ouro:page-shown', (event) => {
-        if (event.detail?.page !== 'dashboard') { leaveCosts(); return; }
-        // A two-pane return has no subtab event, and is a new visit all the same (the Dashboard's own page event, which
-        // runs first, has chosen list or page): one column's list holds Costs undrawn, and reads nothing.
-        if (state.dashboardActiveSubtab === 'costs') showing(true);
-    });
     // A reconnect reads the limits again, as the page's own read and only while it is drawn (`startRead`): the Dashboard asks
     // nothing for Costs. A read still out was asked on the connection that dropped and may never answer or answer for the
     // time before it; the new one replaces it (`startRead` ends it), so the visible limits are read once after every reconnect.
     const offReconnect = ws?.on?.('open', (event) => {
-        if (event?.previouslyConnected && state.activePage === 'dashboard' && !document.hidden) { loadLimits(); loadCosts(); }
+        if (event?.previouslyConnected && livePageShown('costs')) { loadLimits(); loadCosts(); }
     });
     const offFinished = ws?.on?.('conversation_finished', () => {
         if (pageDrawn() && !reads.has('totals')) loadCosts();
@@ -781,5 +766,5 @@ export function initCosts({ state, mount, openDashboardTab = null, openSettings 
         if (row === 'TOTAL_BUDGET') loadCosts();
         if (row === 'TOTAL_BUDGET' || row === ALLOWANCE_KEY) loadAllowance();
     });
-    return { destroy() { offReconnect?.(); offFinished?.(); offPrefsChanged?.(); offNotes(); listeners.forEach(([type, handler]) => window.removeEventListener(type, handler)); clearTimeout(allowanceExpiry); leaveCosts(); placed.destroy(); } };
+    return { destroy() { offShown(); unmount(); offReconnect?.(); offFinished?.(); offPrefsChanged?.(); offNotes(); listeners.forEach(([type, handler]) => window.removeEventListener(type, handler)); clearTimeout(allowanceExpiry); leaveCosts(); placed.destroy(); } };
 }

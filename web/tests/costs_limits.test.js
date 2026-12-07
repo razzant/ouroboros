@@ -99,8 +99,8 @@ test('the limits card is the data module\'s Costs rows, each with its name, its 
     assert.deepEqual([page.mount.querySelector('#setting-TOTAL_BUDGET-meta').textContent, page.field('TOTAL_BUDGET').disabled], ['Reading…', true]);
     await page.refresh();
     const ids = page.card.querySelectorAll('[data-setting-row]').map((row) => row.dataset.settingRow);
-    assert.deepEqual(ids, rowsOf('dashboard:costs').map((row) => row.id));
-    assert.deepEqual(rowsOf('dashboard:costs', { fold: true }).map((row) => row.id), ['OUROBOROS_MAX_ROUNDS', 'OUROBOROS_TASK_ABS_CEILING_SEC']);
+    assert.deepEqual(ids, rowsOf('costs').map((row) => row.id));
+    assert.deepEqual(rowsOf('costs', { fold: true }).map((row) => row.id), ['OUROBOROS_MAX_ROUNDS', 'OUROBOROS_TASK_ABS_CEILING_SEC']);
     const fold = page.card.querySelectorAll('details').find((details) => details.querySelector('summary').textContent === 'More limits');
     assert.deepEqual(fold.querySelectorAll('[data-setting-row]').map((row) => row.dataset.settingRow), ['OUROBOROS_MAX_ROUNDS', 'OUROBOROS_TASK_ABS_CEILING_SEC']);
     for (const [key, label, meta, notes] of [
