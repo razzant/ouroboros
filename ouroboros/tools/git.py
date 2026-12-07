@@ -1008,7 +1008,7 @@ def _commit_reviewed(ctx: ToolContext, commit_message: str = "", *args: Any, **k
         if manifest and any(kwargs.get(key) is not None for key in ("review_reference", "author_disposition", "continue_seats")):
             raise ValueError("frames_manifest attaches the author's frames to a review wave; collecting or continuing "
                              "by review_reference and an author continuation start none. Nothing was frozen: omit it here")
-        kwargs["frames"] = freeze_frames_manifest(tool_manifest_path(ctx, manifest), **tool_frames_admission(ctx))
+        kwargs["frames"] = freeze_frames_manifest(tool_manifest_path(ctx, manifest), **tool_frames_admission(ctx)) if manifest else {}
     except ValueError as exc:
         return publish_commit_delivery(ctx, _publish_tool_result(ctx, ToolResult(
             status="error", code="TOOL_ARG_ERROR", text=f"⚠️ TOOL_ARG_ERROR: {exc}")))

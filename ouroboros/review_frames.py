@@ -248,6 +248,8 @@ def tool_frames(ctx: Any, manifest: Any, supplied: Any = None) -> dict:
     (``reviewer_slot_config.PanelCompositionError``) before anything is staged or paid."""
     from ouroboros.reviewer_slot_config import PanelCompositionError
 
+    if supplied is None and not str(manifest or "").strip():
+        return {}  # a call that names no frames reads no boundary
     try:
         return dict(supplied) if supplied is not None else freeze_frames_manifest(
             tool_manifest_path(ctx, manifest), **tool_frames_admission(ctx))
