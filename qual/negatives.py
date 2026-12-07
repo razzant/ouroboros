@@ -86,8 +86,11 @@ elif mode == "wild":  # only the wildcard 0.0.0.0:P; records the client port of 
             s.bind(("0.0.0.0", port)); s.listen(16); res["bound"] = f"0.0.0.0 reuse={opt is not None}"; break
         except OSError as e:
             s.close(); res.setdefault("bind_errors", []).append(f"reuse={opt is not None}: {getattr(e, 'winerror', None)}")
-    if res["bound"]:
-        open(out + ".ready", "w").close()
+    if res["bound"]:  # .ready names the pid that issued the bind: the interpreter itself, behind any venv launcher
+        res["pid"] = os.getpid()
+        with open(out + ".ready.tmp", "w") as fh:
+            fh.write(str(res["pid"]))
+        os.replace(out + ".ready.tmp", out + ".ready")
         s.settimeout(0.2); end = time.monotonic() + seconds; stopping = None
         while time.monotonic() < end and (stopping is None or time.monotonic() < stopping):
             if stopping is None and os.path.exists(out + ".stop"):
@@ -376,6 +379,12 @@ def _judge_held(got: dict) -> None:
     assert exact and set(exact) <= {w["server_pid"], *got["holders"]}, (
         f"held: after the kill 127.0.0.1:{port} was not the door's own listening row (creator pid {w['server_pid']} "
         f"or a holder): {w['rows_after_kill']}")
+    assert w.get("squatter_ready"), (
+        f"held: the second account's 0.0.0.0:{port} was not ready within 60 s, so the probe proves nothing: {w}")
+    pid = w.get("squatter_pid")
+    assert pid is not None and ["0.0.0.0", pid] in (w.get("rows_with_squatter") or []), (
+        f"held: before the probe no 0.0.0.0:{port} LISTEN row of the second account (pid {pid}) was in the table, "
+        f"nothing proven: {w.get('rows_with_squatter')}")
     squatter, probe, control = w.get("squatter") or {}, w.get("probe") or {}, w.get("control") or {}
     accepted = list(squatter.get("accepted") or [])
     assert str(squatter.get("bound") or "").startswith("0.0.0.0"), (
@@ -413,8 +422,13 @@ def _held_stop(run, door_port: int, holders: set, owned: set, window: dict) -> d
             while not ready.exists() and time.monotonic() < deadline:
                 time.sleep(0.2)
             try:
-                window["rows_with_squatter"] = _listen_rows(door_port)
-                window["probe"] = _probe(door_port)
+                window["squatter_ready"] = ready.exists()  # a timeout fails the judge
+                window["squatter_pid"] = pid = _ready_pid(ready)
+                window["rows_with_squatter"] = rows = _listen_rows(door_port)
+                if pid is not None and ["0.0.0.0", pid] in rows:
+                    window["probe"] = _probe(door_port)
+                else:  # without the second account's wildcard listener the probe proves nothing; the judge fails it
+                    window["probe"] = {"skipped": f"no 0.0.0.0:{door_port} LISTEN row of pid {pid} before the probe"}
                 time.sleep(2)  # a connection the squatter could take is taken by now: it polls every 0.2 s
                 window["holders_alive_after_probe"] = alive(holders)
                 window["server_exit_code_after_probe"] = hold.server_exit_code()
@@ -435,6 +449,14 @@ def _held_stop(run, door_port: int, holders: set, owned: set, window: dict) -> d
         got = _sample_stop(run.win.stop, door_port, holders, owned, during=during)
     got["window"] = window
     return got
+
+
+def _ready_pid(ready: pathlib.Path):
+    """The pid a helper wrote (atomically) into its ``.ready`` file; ``None`` when it never became ready."""
+    try:
+        return int(ready.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
 
 
 def _first_true(pred, timeout: float):
