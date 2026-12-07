@@ -2,7 +2,8 @@
 
 Closed segments never change after their rename, so their stats are reused while the live
 file keeps its inode and ``archive/`` its mtime; the newest archive is re-stat'ed (an unlocked
-append can still grow it), and a rotation lists the chain afresh.
+append can still grow it). A rotation, of this chain or of another that shares ``archive/``,
+lists the names again and stats only that newest and the names it has not captured before.
 """
 
 from __future__ import annotations
@@ -43,13 +44,37 @@ def test_closed_segments_are_stat_once_until_the_chain_rotates(tmp_path, monkeyp
     assert _segments(live) == first
     archive_stats = [path for path in stats if "/archive/chat_" in path]
     assert len(archive_stats) <= 1, archive_stats  # only the newest, which a late append can grow
-    # A rotation renames the live file into the archive: the chain is listed again.
+    # A rotation renames the live file into the archive: the names are listed again, in order, and
+    # only the previous newest and the new segment are stat'ed.
     live.rename(tmp_path / "archive" / "chat_20261020T000000.jsonl")
     live.write_text('{"n": "new live"}\n')
     stats.clear()
     after = _segments(live)
-    assert after[-2] == "chat_20261020T000000.jsonl" and after[-1] == "chat.jsonl" and len(after) == 22
-    assert len([path for path in stats if "/archive/chat_" in path]) >= 21
+    assert after == [*first[:-1], "chat_20261020T000000.jsonl", "chat.jsonl"]
+    rotated = [pathlib.PurePosixPath(path).name for path in stats if "/archive/chat_" in path]
+    assert sorted(rotated) == [first[-2], "chat_20261020T000000.jsonl"], rotated
+
+
+def test_another_chains_rotation_in_the_same_archive_restats_only_this_chains_newest(tmp_path, monkeypatch):
+    live = _chain(tmp_path, 20)
+    other = tmp_path / "logs" / "events.jsonl"
+    other.write_text('{"n": "other live"}\n')
+    (tmp_path / "archive" / "events_20261001T000000.jsonl").write_text('{"n": "other"}\n')
+    first, others = _segments(live), _segments(other)
+    assert len(first) == 21 and others == ["events_20261001T000000.jsonl", "events.jsonl"]
+    stats = []
+    real = pathlib.Path.stat
+
+    def counted(self, *args, **kwargs):
+        stats.append(self.as_posix())
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(pathlib.Path, "stat", counted)
+    (tmp_path / "archive" / "events_20261002T000000.jsonl").write_text('{"n": "other, later"}\n')  # its mtime moves
+    assert _segments(live) == first
+    assert [pathlib.PurePosixPath(path).name for path in stats if "/archive/chat_" in path] in (
+        [], [first[-2]]), stats  # at most its newest, which a late append can grow
+    assert _segments(other) == ["events_20261001T000000.jsonl", "events_20261002T000000.jsonl", "events.jsonl"]
 
 
 def test_a_grown_newest_archive_and_a_removed_archive_are_seen(tmp_path):
