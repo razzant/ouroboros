@@ -14,7 +14,7 @@ import copy
 import hashlib
 import logging
 import pathlib
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 from ouroboros.utils import truncate_within_limit
 log = logging.getLogger(__name__)
@@ -240,9 +240,12 @@ def place_view_copy(repo_dir: Any, relative: Any, raw: bytes, *, private: bool =
 
 
 def materialize_commit_review_session_view(evidence: dict, repo_dir: Any, *, private: bool = False,
-                                           project: bool = False) -> dict:
+                                           project: bool = False, held: Optional[bytes] = None) -> dict:
     """Put exact canonical bytes inside this review's ``.review-drive`` view through its one writer
-    (``place_view_copy``, which reads ``private`` and ``project``)."""
+    (``place_view_copy``, which reads ``private`` and ``project``), read back from the store by their ref.
+    ``held``: the caller's own bytes of that source (a history page it has just stored). They stand in for a
+    read-back that fails only in an ordinary non-Git project workspace and only when their digest is the ref's; a
+    caller that holds only a ref, a Git project and a private copy keep the read-back mandatory."""
     if not evidence or not evidence.get("source_ref"):
         return evidence or {}
     from ouroboros.artifacts import read_actor_source_bytes
@@ -252,7 +255,13 @@ def materialize_commit_review_session_view(evidence: dict, repo_dir: Any, *, pri
     try:
         task_id = validate_task_id(evidence["task_id"])
         source_ref = evidence["source_ref"]
-        raw = read_actor_source_bytes(evidence["data_root"], task_id, source_ref)
+        try:
+            raw = read_actor_source_bytes(evidence["data_root"], task_id, source_ref)
+        except (OSError, ValueError):
+            if (held is None or not project or (pathlib.Path(repo_dir).resolve() / ".git").exists()
+                    or hashlib.sha256(held).hexdigest() != str(source_ref["sha256"])):
+                raise
+            raw = held
         relative = pathlib.Path(".review-drive") / task_id / (str(source_ref["sha256"]) + ".txt")
         path = place_view_copy(repo_dir, relative, raw, private=private, project=project)
         result.update(session_path=str(path), session_relative_path=relative.as_posix(), session_source_status="ready")

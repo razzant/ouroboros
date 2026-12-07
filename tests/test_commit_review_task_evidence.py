@@ -397,6 +397,36 @@ def test_a_holder_mark_is_one_letters_and_the_copies_tree_ignores_itself(evidenc
     assert ".review-drive" not in ((ctx.repo_dir / exclude).read_text(encoding="utf-8") if (ctx.repo_dir / exclude).exists() else "")
 
 
+def test_a_non_git_workspace_gets_its_history_page_from_the_bytes_its_caller_holds(evidence_context, tmp_path, monkeypatch):
+    """The page was stored and cannot be read back (a pack the host cannot open): in an ordinary non-Git workspace
+    the delegated seat's copy is placed from the caller's own bytes of that source, exact. A Git project keeps the
+    read-back mandatory, as before, and so does a caller that holds only the ref."""
+    from ouroboros import artifacts
+    from ouroboros.tools.review_brief_coupling import BriefInputs, _store_review_source
+
+    ctx, page = evidence_context, b"A PAGE OF A LONG BRIEF"
+    brief = BriefInputs(delegated=True, drive_root=ctx.budget_drive_root, task_id=ctx.task_id,
+                        source_root=str(ctx.budget_drive_root))
+    plain, other = tmp_path / "plain", tmp_path / "other"
+    plain.mkdir()
+    other.mkdir()
+
+    def unreadable(*_args, **_kwargs):
+        raise PermissionError(13, "Permission denied")
+    monkeypatch.setattr(artifacts, "read_actor_source_bytes", unreadable)
+    stored = _store_review_source(plain, brief, page, "page")
+    assert not stored.get("error") and (plain / stored["session_relative_path"]).read_bytes() == page, stored
+    assert _store_review_source(ctx.repo_dir, brief, page, "page") == {"error": "PermissionError"}
+    only_ref = materialize_commit_review_session_view(
+        {"source_ref": {key: stored[key] for key in ("kind", "root", "path", "size", "sha256")},
+         "task_id": ctx.task_id, "data_root": str(ctx.budget_drive_root)}, other, project=True)
+    assert only_ref["session_source_status"] == "unavailable" and not (other / ".review-drive" / ctx.task_id).exists()
+    wrong = materialize_commit_review_session_view(  # bytes that are not that source's stand in for nothing
+        {"source_ref": only_ref["source_ref"], "task_id": ctx.task_id, "data_root": str(ctx.budget_drive_root)},
+        other, project=True, held=b"OTHER BYTES")
+    assert wrong["session_source_status"] == "unavailable"
+
+
 def test_a_brief_that_fails_to_build_lets_go_of_its_readers_copies(evidence_context, monkeypatch):
     """Astra RA6D D10, both directions: the copy a delegated seat's reader took while its brief was being built leaves
     with that reader when the brief fails (nothing names it in any manifest); a brief that builds names it."""

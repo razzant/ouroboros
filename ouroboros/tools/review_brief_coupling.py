@@ -402,9 +402,11 @@ def _store_review_source(
         from ouroboros.review_evidence import materialize_commit_review_session_view
 
         # A project gets the view's own ignore file first, and an ordinary non-Git workspace the copy directly
-        # (``review_evidence.place_view_copy``, the one writer the author's frames share).
+        # (``review_evidence.place_view_copy``, the one writer the author's frames share), there from the bytes
+        # this caller holds when the source it has just stored cannot be read back (``held``).
         view = materialize_commit_review_session_view(
-            {"source_ref": ref, "task_id": task_id, "data_root": root}, repo_dir, private=private, project=not private)
+            {"source_ref": ref, "task_id": task_id, "data_root": root}, repo_dir, private=private, project=not private,
+            held=raw)
         if view.get("session_source_status") != "ready":
             return {"error": str(view.get("session_source_error") or "session_view_unavailable")}
         source["session_relative_path"] = view["session_relative_path"]
