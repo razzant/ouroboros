@@ -576,3 +576,106 @@ def test_settled_continued_api_work_keeps_convertible_to_project_on_replay_and_l
         by_wid = {w["work_id"]: w for w in snap_item["works"]}
         assert "api-ep1" in by_wid
         assert by_wid["api-ep1"]["convertible_to_project"] is False
+
+
+def test_three_episode_continue_middle_bound_keeps_parity_across_all_carriers(tmp_path, monkeypatch):
+    """In a 3-episode Continue family (ep1 -> ep2 -> ep3), binding only settled middle episode ep2
+    must make ep3 non-convertible across card_role_meta, history same_attempt_ending, live_terminal_event,
+    and /api/state works_snapshot (both live and upkeep, with supplied or omitted bindings map)."""
+    from ouroboros.post_task_checkpoint import release_post_task_synthesis, reserve_post_task_synthesis
+    from ouroboros.project_completion_facts import same_attempt_ending
+    from ouroboros.task_results import STATUS_CANCELLED, load_task_result, stamp_task_result_schema
+    from ouroboros.task_store import patch_document
+    from ouroboros.terminal_projection import live_terminal_event
+    from supervisor.continuation_admission import admit_continuation, verified_work_episodes
+    from tests._budget_pause_exact_helpers import _install_queue
+    from tests._owner_continue_helpers import NONCE
+
+    _install_queue(tmp_path, monkeypatch)
+    write_task_result(
+        tmp_path,
+        "tri-ep1",
+        STATUS_CANCELLED,
+        chat_id=1,
+        project_id="",
+        root_task_id="tri-ep1",
+        title="Three-hop migration",
+        description="Run the 3-hop migration.",
+        result="interrupted",
+        cancel_origin={"source": "snapshot_restore", "reason": "server_shutdown"},
+        deadline_at="2099-01-01T00:00:00+00:00",
+        billing_group={
+            "billing_group_id": "tri-ep1",
+            "billing_group_limit_usd": 20.0,
+            "billing_group_limit_source": "initial_task_admission",
+            "billing_group_limit_revision": "admission-1",
+        },
+        api_admission={"status": "accepted", "token": "adm-tri"},
+        metadata={"work_kind": "owner", "client_surface": {"channel": "api_task"}},
+    )
+    ack2 = admit_continuation("tri-ep1", action_nonce=NONCE)
+    assert ack2["ok"], ack2
+    ep2_id = ack2["successor_task_id"]
+    patch_document(
+        tmp_path,
+        ep2_id,
+        lambda cur: stamp_task_result_schema({
+            **cur,
+            "status": STATUS_CANCELLED,
+            "result": "interrupted",
+            "owner_mailbox": {"read_complete": True, "rows": []},
+            "cancel_origin": {"source": "snapshot_restore", "reason": "server_shutdown"},
+        }),
+    )
+    ack3 = admit_continuation(ep2_id, action_nonce="press-0002-abcdef")
+    assert ack3["ok"], ack3
+    ep3_id = ack3["successor_task_id"]
+    eps = verified_work_episodes(tmp_path, ep3_id)
+    assert eps[0] == "tri-ep1" and set(eps) == {"tri-ep1", ep2_id, ep3_id}
+
+    ep3 = load_task_result(tmp_path, ep3_id, strict=True)
+    assert ep3 is not None
+    # Before binding ep2, ep3 is convertible across all 4 carriers.
+    assert card_role_meta(ep3, drive_root=tmp_path)["convertible_to_project"] is True
+    snap_unbound = works_snapshot(
+        tmp_path,
+        [{"activity_id": ep3_id, "chat_id": 1, "kind": "managed_task", "phase": "working", "started_at": 300.0}],
+        {},
+        bindings={},
+    )
+    assert {w["work_id"]: w["convertible_to_project"] for w in snap_unbound["works"]}["tri-ep1"] is True
+
+    # Bind ONLY middle episode ep2 to a Project!
+    proj = create_project(tmp_path, "mid-bound", name="Middle Bound", origin="owner_ui")
+    bind_task_to_project(tmp_path, ep2_id, proj["id"], origin={"absent": "system"})
+    mid_bindings = {
+        ep2_id: {"project_id": proj["id"], "chat_id": proj["chat_id"], "project_name": proj["name"]},
+    }
+
+    assert card_role_meta(ep3, drive_root=tmp_path)["convertible_to_project"] is False
+    assert same_attempt_ending(ep3, {}, None, final=True, drive_root=tmp_path)["convertible_to_project"] is False
+    assert live_terminal_event(tmp_path, {"type": "chat_live", "task_id": ep3_id, "chat_id": 1}, ep3)["convertible_to_project"] is False
+
+    held_ep3 = reserve_post_task_synthesis(tmp_path, ep3_id)
+    assert held_ep3 is not None
+    try:
+        live_with_bindings = works_snapshot(
+            tmp_path,
+            [{"activity_id": ep3_id, "chat_id": 1, "kind": "managed_task", "phase": "working", "started_at": 305.0}],
+            {},
+            bindings=mid_bindings,
+        )
+        upkeep_with_bindings = works_snapshot(tmp_path, [], {}, bindings=mid_bindings)
+        live_no_bindings = works_snapshot(
+            tmp_path,
+            [{"activity_id": ep3_id, "chat_id": 1, "kind": "managed_task", "phase": "working", "started_at": 306.0}],
+            {},
+        )
+        upkeep_no_bindings = works_snapshot(tmp_path, [], {})
+    finally:
+        release_post_task_synthesis(held_ep3)
+
+    for snap_item in (live_with_bindings, upkeep_with_bindings, live_no_bindings, upkeep_no_bindings):
+        by_wid = {w["work_id"]: w for w in snap_item["works"]}
+        assert "tri-ep1" in by_wid
+        assert by_wid["tri-ep1"]["convertible_to_project"] is False

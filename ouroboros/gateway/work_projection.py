@@ -862,15 +862,31 @@ def _project(drive_root: Any, owners: List[Mapping[str, Any]], raw: Dict[str, Ma
             room_int = int(raw_room) if raw_room is not None and not isinstance(raw_room, bool) else None
         except (TypeError, ValueError):
             room_int = None
-        family_ids = (work_id, current_id, *entry["roots"])
+        family_ids = [work_id, current_id, *entry["roots"]]
+        if work_id != current_id:
+            try:
+                from supervisor.continuation_admission import verified_work_episodes
+
+                family_ids.extend(verified_work_episodes(drive_root, current_id))
+            except Exception:
+                pass
+            seen_walk: set[str] = set()
+            walk_cur = current_id
+            while walk_cur and walk_cur not in seen_walk:
+                seen_walk.add(walk_cur)
+                family_ids.append(walk_cur)
+                wsrc = raw.get(walk_cur) or obs.result(walk_cur) or {}
+                wcont = _continuation(wsrc)
+                walk_cur = str(wcont.get("predecessor_task_id") or wsrc.get("original_task_id") or "")
+        family_ids_unique = tuple(dict.fromkeys(tid for tid in family_ids if tid))
         family_bound = bool(work.get("project_id")) or any(
-            durable_binding({}, tid, bindings) for tid in family_ids
+            durable_binding({}, tid, bindings) for tid in family_ids_unique
         )
         if not family_bound and not bindings and work_id != current_id:
             try:
                 from ouroboros.projects_registry import project_binding_for_task
 
-                family_bound = any(bool(project_binding_for_task(drive_root, tid, strict=True)) for tid in family_ids)
+                family_bound = any(bool(project_binding_for_task(drive_root, tid, strict=True)) for tid in family_ids_unique)
             except Exception:
                 family_bound = True
         is_main_room = (not family_bound and not work.get("place_turn")
