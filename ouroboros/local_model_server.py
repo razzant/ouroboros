@@ -257,13 +257,9 @@ def install_served_formatter_call() -> None:
     text first and retries a failed render with objects, or, where its template's text render drops them, objects
     first (``served_formatter_call``), and every handler built from a formatter after this (a GGUF template,
     ``hf-tokenizer-config``) hands that formatter the served request's template arguments
-    (``formatter_with_request_arguments``) and serves a chat through its model's saved states where it has them
-    (``local_model_checkpoints.serve_chat``). The formats the vendor registers at import read no template arguments,
-    at count or at generation, and keep no states.
-
-    The handler returned is this wrapper for every formatter, and it holds the formatter under the name the vendor's
-    own handler does: ``measure_chat_input`` knows the generic handler by its code and reads ``chat_formatter`` from
-    its closure."""
+    (``formatter_with_request_arguments``). The formats the vendor registers at import read no template arguments, at
+    count or at generation. The handler stays the one the library builds: ``served_chat_formatter`` knows it by its
+    code."""
     from llama_cpp import llama_chat_format
 
     formatter = llama_chat_format.Jinja2ChatFormatter
@@ -272,15 +268,7 @@ def install_served_formatter_call() -> None:
     build = llama_chat_format.chat_formatter_to_chat_completion_handler
     if not getattr(build, "_ouroboros_served_call", False):
         def handler_with_request_arguments(chat_formatter):
-            chat_formatter = formatter_with_request_arguments(chat_formatter)
-            vendor = build(chat_formatter)
-            named = frozenset(inspect.signature(vendor).parameters)  # the rest of a call goes to the formatter
-
-            def chat_completion_handler(**kwargs):
-                return local_model_checkpoints.serve_chat(
-                    vendor, chat_formatter, named, _TEMPLATE_ARGUMENTS.get(), **kwargs)
-
-            return chat_completion_handler
+            return build(formatter_with_request_arguments(chat_formatter))
 
         handler_with_request_arguments._ouroboros_served_call = True
         llama_chat_format.chat_formatter_to_chat_completion_handler = handler_with_request_arguments
@@ -324,6 +312,50 @@ def _chat_handler(model, chat_format):
             or chat_format.get_chat_completion_handler(model.chat_format))
 
 
+def served_chat_formatter(model: Any):
+    """The formatter of ``model``'s selected chat handler when that is the library's generic single-completion
+    handler (known by its code; its formatter read from its closure), else none: a custom, multimodal or
+    multiple-generation handler is never called to guess what it renders."""
+    from llama_cpp import llama_chat_format
+
+    handler = _chat_handler(model, llama_chat_format)
+    generic = llama_chat_format.chat_formatter_to_chat_completion_handler(lambda **kwargs: None)
+    if getattr(handler, "__code__", None) is not generic.__code__:
+        return None
+    formatter = inspect.getclosurevars(handler).nonlocals.get("chat_formatter")
+    return formatter if callable(formatter) else None
+
+
+def install_checkpointed_chat(llama_class: Any = None) -> None:
+    """Patch this server process once: ``Llama.create_chat_completion`` serves a request of the generic handler
+    through its model's saved states (``local_model_checkpoints.serve_chat``), with the template arguments and the
+    formatter inputs that handler renders with. The handler itself is not wrapped or replaced; any other handler,
+    and a call that names its messages by position, is the vendor's alone."""
+    if llama_class is None:
+        import llama_cpp
+
+        llama_class = llama_cpp.Llama
+    vendor = llama_class.create_chat_completion
+    if getattr(vendor, "_ouroboros_checkpoints", False):
+        return
+
+    def create_chat_completion(self, *args, **kwargs):
+        try:
+            formatter = None if args else served_chat_formatter(self)
+        except Exception:
+            formatter = None
+        if formatter is None:
+            return vendor(self, *args, **kwargs)
+        return local_model_checkpoints.serve_chat(
+            lambda: vendor(self, **kwargs), formatter, _TEMPLATE_ARGUMENTS.get(), llama=self,
+            messages=kwargs.get("messages"), stream=bool(kwargs.get("stream")),
+            request={name: kwargs.get(name) for name in ("functions", "function_call", "tools", "tool_choice")})
+
+    create_chat_completion._ouroboros_checkpoints = True
+    create_chat_completion.__wrapped__ = vendor
+    llama_class.create_chat_completion = create_chat_completion
+
+
 def measure_chat_input(model: Any, payload: dict) -> dict:
     """Render through the selected provider formatter without running inference.
 
@@ -332,19 +364,14 @@ def measure_chat_input(model: Any, payload: dict) -> dict:
     ordinary requests but do not acquire a false count or output guarantee.
     """
     import llama_cpp
-    from llama_cpp import llama_chat_format
 
     result = {"supported": False, "input_is_exact": False, "input_tokens": None,
               "context_window": int(model.n_ctx()), "process_id": os.getpid(),
               "native_input_sha256": input_fingerprint(payload),
               "output_limit_enforced": False, "reasoning_included_in_limit": None,
               "reason": "selected_formatter_not_measurable"}
-    handler = _chat_handler(model, llama_chat_format)
-    generic = llama_chat_format.chat_formatter_to_chat_completion_handler(lambda **kwargs: None)
-    if getattr(handler, "__code__", None) is not generic.__code__:
-        return result
-    formatter = inspect.getclosurevars(handler).nonlocals.get("chat_formatter")
-    if not callable(formatter):
+    formatter = served_chat_formatter(model)
+    if formatter is None:
         return result
     try:
         with _bound_template_arguments(template_arguments(payload)):  # the one channel generation's formatter reads too
@@ -455,36 +482,19 @@ def with_measurement_route(app):
     return app
 
 
-def chat_routes(router) -> list:
-    """The chat route(s) under ``router``: its own, and those of a router it includes where FastAPI keeps the
-    included router itself (0.162.5 does, building what it serves from that router's routes on the first request;
-    earlier versions copy the routes in). Such a branch forgets what it built, so it builds from the route again."""
+def drop_chat_response_model() -> None:
+    """The vendor's chat route answers with the reply's ``usage`` as it was written. llama-cpp-python 0.3.38
+    declares a response model there, and FastAPI serializes through it, dropping ``prompt_tokens_details``, a field
+    that model does not name. Done on the vendor's own router before an app includes it: FastAPI 0.162.5 keeps the
+    included router and builds what it serves from this route on the first request, earlier versions copy the
+    route in; either way from the route as it then stands."""
     from fastapi.routing import APIRoute
+    from llama_cpp.server import app as server_app
 
-    found = []
-    for route in router.routes:
-        included = getattr(route, "original_router", None)
-        if included is not None:
-            found += chat_routes(included)
-            for built in ("_effective_candidates_version", "_effective_low_priority_routes_version"):
-                if hasattr(route, built):
-                    setattr(route, built, None)
-        elif isinstance(route, APIRoute) and route.path == CHAT_COMPLETIONS_PATH:
-            found.append(route)
-    return found
-
-
-def with_chat_usage_passthrough(app):
-    """``app`` answering a chat with the reply's ``usage`` as the handler wrote it. llama-cpp-python 0.3.38 declares
-    the route's response model, and FastAPI serializes through it, dropping ``prompt_tokens_details``, a field that
-    model does not name. The route keeps the field its handler was built with, so the handler is built again."""
-    from fastapi.routing import request_response
-
-    for route in chat_routes(app.router):
-        route.response_model = None
-        route.response_field = None
-        route.app = request_response(route.get_route_handler())
-    return app
+    for route in server_app.router.routes:
+        if isinstance(route, APIRoute) and route.path == CHAT_COMPLETIONS_PATH:
+            route.response_model = None
+            route.response_field = None
 
 
 def main():
@@ -493,10 +503,12 @@ def main():
 
     install_served_formatter_call()
     local_model_checkpoints.install_hybrid_checkpoints()
+    install_checkpointed_chat()
     install_validation_refusal()
+    drop_chat_response_model()  # before the vendor creates its app
     create_app = server.create_app
     server.create_app = lambda *args, **kwargs: with_template_arguments(
-        with_chat_usage_passthrough(with_measurement_route(create_app(*args, **kwargs))))
+        with_measurement_route(create_app(*args, **kwargs)))
     try:
         server.main()
     finally:

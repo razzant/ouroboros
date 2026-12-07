@@ -8,14 +8,13 @@ model, each at a boundary of the chat prompt: ``H0`` where the first user messag
 message and the tools) and ``G`` where the reply's opening starts. ``Llama.generate`` (``install_hybrid_checkpoints``)
 puts back the deepest state that is still a prefix of the live sequence and of the prompt, reads on from there and
 saves the states it passes. Whatever fails (a state that does not go back, a memory error, a prompt the vendor
-rendered differently, a call that is not a chat) drops the states and the vendor reads the whole prompt, as before.
+rendered differently, a generation that is not a chat) drops the states and the vendor reads the whole prompt, as before.
 
 Memory: one buffer a state, written in place, at most ``OUROBOROS_LOCAL_CACHE_MAX_MIB`` together (160 by default,
 0 turns the reuse off); short of memory the states shrink ``H0+G -> G -> none`` for the life of the process. Nothing
 is written to disk, and all of it ends with the server process."""
 
 import contextlib
-import contextvars
 import ctypes
 import hashlib
 import json
@@ -33,9 +32,6 @@ ROLES = ("H0", "G")  # the order they are given up in when memory is short
 _PROBES = ("\u2060__ob_probe__", "\u2061__ob_probe_alt__")  # two first characters: a content starts with one at most
 _CACHE_ATTRIBUTE = "_ouroboros_checkpoints"
 _STAT_FIELDS = ("cache_n", "prompt_n", "prompt_ms", "save_ms", "restore_ms", "tokenize_ms", "reason", "slots", "bytes")
-
-# The plan of the chat request being served; a generation without one is a foreign call (``/v1/completions``).
-_ACTIVE_PLAN: contextvars.ContextVar = contextvars.ContextVar("ouroboros_checkpoint_plan", default=None)
 
 
 def cache_max_mib(environ: Mapping[str, str]) -> int:
@@ -115,6 +111,10 @@ class PartialCheckpointCache:
         self.roles = list(ROLES)
         self.slots: dict[str, CheckpointSlot] = {}
         self.last: dict = {}
+        # The plan of the chat request being served, taken by its generation. It waits here, not in a context
+        # variable: a stream's generation starts at a later ``next()``, in another worker's copy of the context,
+        # while the server's lock on this model is held from the handler's call to the stream's end.
+        self.pending: CheckpointPlan | None = None
 
     def active(self, llama: Any) -> bool:
         """Whether this model's calls go through the states: a hybrid or recurrent model (not by the size of a partial
@@ -154,13 +154,17 @@ class PartialCheckpointCache:
         return max(fit, key=lambda slot: slot.n_tokens) if fit else None
 
     def restore_slot(self, llama: Any, slot: CheckpointSlot) -> bool:
-        """Put ``slot`` back: its whole buffer read by the library, then everything behind it trimmed (the recurrent
-        part now stands at ``n_tokens - 1``, so the trim is whole cells of the attention part)."""
+        """Put ``slot`` back: its whole buffer read by the library, then everything from its position on trimmed
+        (the recurrent part now stands at ``n_tokens - 1``, so the trim is whole cells of the attention part). False
+        when the tokens in front are not the slot's, the library read another size, or the trim is refused
+        (``Llama.eval`` would ignore that answer and decode on): the caller resets."""
         native, size = _native(), len(slot.buf)
+        if _ids(llama.input_ids[:slot.n_tokens]) != slot.ids.tolist():
+            return False
         source = (ctypes.c_uint8 * size).from_buffer(slot.buf)
         read = native.llama_state_seq_set_data_ext(
             llama.ctx, source, size, 0, native.LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY)
-        if read != size or not llama._ctx.kv_cache_seq_rm(0, slot.n_tokens, -1):
+        if read != size or not llama._ctx.kv_cache_seq_rm(-1, slot.n_tokens, -1):
             return False
         llama.n_tokens = slot.n_tokens
         llama._requires_eval = True  # the logits are not this position's: the suffix read refreshes them
@@ -363,36 +367,29 @@ def _generate_with_plan(vendor, llama, cache: PartialCheckpointCache, plan: Chec
 
 def install_hybrid_checkpoints(llama_class: Any = None) -> None:
     """Patch this server process once: ``Llama.generate`` puts back and saves partial states for the chat request
-    whose plan is bound (``serve_chat``), after the vendor's own checks of the window and of its cache
-    (``Llama._create_completion``); any other generation, and an embedding, drops the states first."""
+    whose plan waits on the model's cache (``serve_chat``), after the vendor's own checks of the window and of its
+    cache (``Llama._create_completion``); any other generation (``/v1/completions``) drops the states first. An
+    embedding calls no ``generate`` and ends in an empty sequence, which no state stands behind."""
     llama_class = llama_class or _native().Llama
     vendor = llama_class.generate
     if getattr(vendor, "_ouroboros_checkpoints", False):
         return
 
-    def generate(self, tokens, *args, **kwargs):
+    def generate(self, tokens, *args, **kwargs):  # a generator: each branch yields the vendor's tokens, then returns
         cache = getattr(self, _CACHE_ATTRIBUTE, None)
         if not isinstance(cache, PartialCheckpointCache):
-            return vendor(self, tokens, *args, **kwargs)
-        plan = _ACTIVE_PLAN.get()
+            yield from vendor(self, tokens, *args, **kwargs)
+            return
+        plan, cache.pending = cache.pending, None
         if plan is None or not cache.active(self):
             cache.invalidate_all("foreign_eval")
-            return vendor(self, tokens, *args, **kwargs)
-        return _generate_with_plan(vendor, self, cache, plan, tokens, args, kwargs)
+            yield from vendor(self, tokens, *args, **kwargs)
+            return
+        yield from _generate_with_plan(vendor, self, cache, plan, tokens, args, kwargs)
 
     generate._ouroboros_checkpoints = True
     generate.__wrapped__ = vendor
     llama_class.generate = generate
-    embed = getattr(llama_class, "embed", None)
-    if embed is not None:
-        def embed_dropping_states(self, *args, **kwargs):
-            cache = getattr(self, _CACHE_ATTRIBUTE, None)
-            if isinstance(cache, PartialCheckpointCache):
-                cache.invalidate_all("foreign_eval")
-            return embed(self, *args, **kwargs)
-
-        embed_dropping_states.__wrapped__ = embed
-        llama_class.embed = embed_dropping_states
 
 
 def _usage_chunk(last: Mapping, plan: CheckpointPlan) -> dict:
@@ -405,18 +402,12 @@ def _usage_chunk(last: Mapping, plan: CheckpointPlan) -> dict:
 
 
 def _stream(chunks, cache: PartialCheckpointCache, plan: CheckpointPlan):
-    """The vendor's chunks, each produced with the plan bound (every one may be asked for from another thread's copy
-    of the context), then one usage chunk in OpenAI's shape. A stream closed early ends the vendor's generator too."""
+    """The vendor's chunks, then one usage chunk in OpenAI's shape. A stream closed early ends the vendor's
+    generator too. A stream no one ever read leaves its plan waiting: the next chat replaces it, and any other
+    generation is not its prompt (``render_mismatch``) and reads whole."""
     last = None
     try:
-        while True:
-            token = _ACTIVE_PLAN.set(plan)
-            try:
-                chunk = next(chunks)
-            except StopIteration:
-                break
-            finally:
-                _ACTIVE_PLAN.reset(token)
+        for chunk in chunks:
             if isinstance(chunk, Mapping):
                 last = chunk
             yield chunk
@@ -425,39 +416,40 @@ def _stream(chunks, cache: PartialCheckpointCache, plan: CheckpointPlan):
     finally:
         with contextlib.suppress(Exception):
             chunks.close()
+        if cache.pending is plan:
+            cache.pending = None
         _finish(cache, plan)
 
 
-def serve_chat(handler, chat_formatter, formatter_arguments, template_arguments: Mapping, *, llama, messages,
-               **kwargs):
-    """The vendor's chat ``handler`` called for one request, through this model's states where it has them.
+def serve_chat(call, chat_formatter, template_arguments: Mapping, *, llama, messages, request: Mapping,
+               stream: bool = False):
+    """One chat request of ``llama`` served by ``call`` (the vendor's own chat completion, its handler untouched),
+    through this model's states where it has them. ``chat_formatter`` is the handler's formatter and ``request``
+    what the handler hands it beside the messages.
 
     The reply says how many prompt tokens were not read again in the standard
     ``usage.prompt_tokens_details.cached_tokens`` (in a stream: one last chunk carrying ``usage``), when this
     request's generation established it. A model without states, and a request whose plan cannot be made, get the
-    vendor's handler and reply unchanged."""
+    vendor's reply unchanged."""
     cache = cache_for(llama)
     if cache is None:
-        return handler(llama=llama, messages=messages, **kwargs)
+        return call()
     try:
-        plan = plan_boundaries(llama, chat_formatter, messages, template_arguments, cache,
-                               **{name: kwargs.get(name) for name in ("functions", "function_call", "tools",
-                                                                      "tool_choice")},
-                               **{name: value for name, value in kwargs.items() if name not in formatter_arguments})
+        plan = plan_boundaries(llama, chat_formatter, messages, template_arguments, cache, **request)
     except Exception:
-        return handler(llama=llama, messages=messages, **kwargs)  # the vendor's own render answers, as before
+        return call()  # the vendor's own render answers, as before
     with contextlib.suppress(Exception):
         _native().llama_perf_context_reset(llama.ctx)
-    token = _ACTIVE_PLAN.set(plan)
+    cache.pending = plan
     try:
-        reply = handler(llama=llama, messages=messages, **kwargs)
+        reply = call()
     except BaseException:
+        cache.pending = None
         _finish(cache, plan)
         raise
-    finally:
-        _ACTIVE_PLAN.reset(token)
-    if kwargs.get("stream") and not isinstance(reply, Mapping):
+    if stream and not isinstance(reply, Mapping):
         return _stream(iter(reply), cache, plan)
+    cache.pending = None
     _finish(cache, plan)
     usage = reply.get("usage") if isinstance(reply, dict) else None
     if isinstance(usage, dict) and plan.restored is not None:
