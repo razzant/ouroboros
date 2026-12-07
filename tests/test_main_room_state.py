@@ -457,3 +457,63 @@ def test_non_web_after_seen_bounds_sqlite_work_on_large_unstamped_history(tmp_pa
     res_large, ops_large = _measure(1000, "large")
     assert res_small is True and res_large is True
     assert ops_large <= max(ops_small * 2, ops_small + 10), f"Unbounded scan: 64->{ops_small}, 1000->{ops_large}"
+
+
+def test_newest_owner_in_chat_bounds_sqlite_work_on_large_inbound_history(tmp_path):
+    """_newest_owner_in_chat must stay O(1) when an owner row is newest above many excluded agent notes,
+    and must fail closed (resolved=False -> 'unknown') in bounded O(1) work when only excluded rows exist."""
+    from contextlib import contextmanager
+
+    from ouroboros import main_room_state as mrs
+    from ouroboros.projects_registry import RoomResolver
+
+    def _measure_inbound(note_count: int, sub: str, *, include_newest_owner: bool) -> tuple[object, bool, int]:
+        root = tmp_path / sub
+        root.mkdir()
+        for idx in range(note_count):
+            ds.append(
+                root,
+                "chat",
+                {
+                    "ts": f"2026-12-06T08:{idx // 60:02d}:{idx % 60:02d}Z",
+                    "chat_id": 1,
+                    "direction": "in",
+                    "text": f"Agent note {idx}",
+                    "system_type": "agent_note_received",
+                    "declared_author": {"kind": "agent", "name": "Peer"},
+                },
+            )
+        if include_newest_owner:
+            ds.append(root, "chat", {"ts": "2026-12-06T12:00:00Z", "chat_id": 1, "direction": "in", "text": "owner now"})
+        resolver = RoomResolver(root, strict=True, reserved={})
+        ticks = [0]
+        orig_tx = ds.transaction
+
+        @contextmanager
+        def _counted_tx(r, *, write=False, **kw):
+            with orig_tx(r, write=write, **kw) as conn:
+                conn.set_progress_handler(lambda: ticks.__setitem__(0, ticks[0] + 1) or 0, 100)
+                try:
+                    yield conn
+                finally:
+                    conn.set_progress_handler(None, 0)
+
+        ds.transaction = _counted_tx
+        try:
+            found, resolved = mrs._newest_owner_in_chat(root, 1, frozenset(), resolver)
+        finally:
+            ds.transaction = orig_tx
+        return found, resolved, ticks[0]
+
+    f_small, r_small, ops_small = _measure_inbound(64, "owner_64", include_newest_owner=True)
+    f_large, r_large, ops_large = _measure_inbound(1000, "owner_1000", include_newest_owner=True)
+    assert f_small is not None and r_small is True and f_small[1] == "2026-12-06T12:00:00Z"
+    assert f_large is not None and r_large is True and f_large[1] == "2026-12-06T12:00:00Z"
+    assert ops_large <= max(ops_small * 2, ops_small + 5), f"Unbounded owner lookup: 64->{ops_small}, 1000->{ops_large}"
+
+    # Window containing only excluded rows past 512 fails closed (resolved=False) in bounded work.
+    f_ex1, r_ex1, ops_ex1 = _measure_inbound(600, "excluded_600", include_newest_owner=False)
+    f_ex2, r_ex2, ops_ex2 = _measure_inbound(1400, "excluded_1400", include_newest_owner=False)
+    assert f_ex1 is None and r_ex1 is False
+    assert f_ex2 is None and r_ex2 is False
+    assert ops_ex2 <= max(ops_ex1 * 2, ops_ex1 + 10), f"Unbounded excluded lookup: 600->{ops_ex1}, 1400->{ops_ex2}"

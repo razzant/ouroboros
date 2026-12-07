@@ -541,8 +541,9 @@ def test_settled_continued_api_work_keeps_convertible_to_project_on_replay_and_l
         assert card_role_meta(succ, drive_root=tmp_path) == {"convertible_to_project": False}
     monkeypatch.undo()
 
-    # Once Episode 1 is bound to a Project, the settled successor loses convertibility—even when it
-    # inherits a valid origin_message_ref (ordinary Web/Telegram owner Continue)!
+    # Once Episode 1 is bound to a Project, the settled successor loses convertibility across ALL FOUR carriers
+    # (card_role_meta, same_attempt_ending, live_terminal_event, AND /api/state works_snapshot during live/upkeep)—
+    # even when it inherits a valid origin_message_ref (ordinary Web/Telegram owner Continue)!
     succ_with_ref = {**succ, "origin_message_ref": _VALID_REF}
     proj = create_project(tmp_path, "bound-api", name="Bound API", origin="owner_ui")
     bind_task_to_project(tmp_path, "api-ep1", proj["id"], origin={"absent": "system"})
@@ -550,3 +551,28 @@ def test_settled_continued_api_work_keeps_convertible_to_project_on_replay_and_l
     assert card_role_meta(succ_with_ref, drive_root=tmp_path)["convertible_to_project"] is False
     assert same_attempt_ending(succ_with_ref, {}, None, final=True, drive_root=tmp_path)["convertible_to_project"] is False
     assert live_terminal_event(tmp_path, {"type": "chat_live", "task_id": succ_id, "chat_id": 1}, succ_with_ref)["convertible_to_project"] is False
+
+    # /api/state works_snapshot with real bindings map AND while successor holds post-task synthesis upkeep:
+    from ouroboros.post_task_checkpoint import release_post_task_synthesis, reserve_post_task_synthesis
+
+    real_bindings = {
+        "api-ep1": {"project_id": proj["id"], "chat_id": proj["chat_id"], "project_name": proj["name"]},
+    }
+    held_succ = reserve_post_task_synthesis(tmp_path, succ_id)
+    assert held_succ is not None
+    try:
+        upkeep_bound = works_snapshot(tmp_path, [], {}, bindings=real_bindings)
+        live_bound = works_snapshot(
+            tmp_path,
+            [{"activity_id": succ_id, "chat_id": 1, "kind": "managed_task", "phase": "working", "started_at": 210.0}],
+            {},
+            bindings=real_bindings,
+        )
+        # Also when a caller omits bindings=, fallback binding check on Episode 1 keeps convertible_to_project=False.
+        no_bindings_bound = works_snapshot(tmp_path, [], {})
+    finally:
+        release_post_task_synthesis(held_succ)
+    for snap_item in (upkeep_bound, live_bound, no_bindings_bound):
+        by_wid = {w["work_id"]: w for w in snap_item["works"]}
+        assert "api-ep1" in by_wid
+        assert by_wid["api-ep1"]["convertible_to_project"] is False

@@ -94,7 +94,7 @@ def _is_main_owner_row(root: pathlib.Path, chat: Any, body: Any, project_chats: 
 def _newest_owner_in_chat(
     root: pathlib.Path, chat: int, project_chats: FrozenSet[int], resolver: Any,
 ) -> Tuple[Optional[Tuple[int, str, str, Optional[int]]], bool]:
-    """Newest verified Main owner inbound row in ``chat``, via indexed SQL pre-filtering non-owner notes.
+    """Newest verified Main owner inbound row in ``chat``, paging raw indexed rows before JSON inspection.
     Returns ``(match_or_None, resolved)``; ``resolved=False`` when a safety page cap stopped before EOF."""
     from ouroboros import dialogue_store as ds
 
@@ -103,10 +103,7 @@ def _newest_owner_in_chat(
         with ds.transaction(root, write=False) as conn:
             records = conn.execute(
                 f"{ds._SELECT} INDEXED BY dialogue_inbound "
-                "WHERE stream='chat' AND chat_id IS ? AND direction='in' AND kind IS NULL AND seq<? "
-                "AND json_extract(body, '$.system_type') IS NULL "
-                "AND json_extract(body, '$.declared_author.kind') IS NOT 'agent' "
-                "AND coalesce(json_extract(body, '$.source'), '') != 'skill_repair' "
+                "WHERE stream='chat' AND chat_id IS ? AND direction='in' AND seq<? "
                 "ORDER BY seq DESC LIMIT ?",
                 (chat, ds._bound(before), _INBOUND_PAGE_SIZE),
             ).fetchall()
@@ -115,6 +112,8 @@ def _newest_owner_in_chat(
         for rec in records:
             row = ds._row(rec)
             body = row.row
+            if body.get("type"):
+                continue
             if _is_main_owner_row(root, chat, body, project_chats, resolver):
                 ts = str(body.get("ts") or "").strip()
                 return (row.seq, ts, _inbound_channel(chat, body), _main_revision_of_row(body)), True
