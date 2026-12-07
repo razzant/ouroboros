@@ -177,7 +177,7 @@ def test_transient_source_io_retries_without_a_file_metadata_change(tmp_path, mo
 
 @pytest.mark.parametrize("backing", ["loose", "container"])
 def test_task_source_unavailable_memo_survives_absent_or_empty_wal_and_rewalks_on_repair(tmp_path, monkeypatch, backing):
-    """Opus B1: task_source refs watch sources.sqlite-wal; missing or 0-byte -wal preserves the memo."""
+    """Task-source refs watch ``sources.sqlite-wal``; a missing or 0-byte ``-wal`` preserves the memo."""
     from ouroboros import evidence_packs as packs, task_source_store as tss
 
     parent, child, task = tmp_path / "canonical", None, f"src-{backing}"

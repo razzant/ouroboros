@@ -1336,7 +1336,7 @@ def test_archive_locator_needs_freshness_and_durable_dispatch():
 
 
 def test_exact_resume_verifies_refreshed_pause_ref_off_lock_and_never_reads_under_queue_lock(tmp_path, monkeypatch):
-    """Astra #7: stale queued marker -> newer durable pause verifies off-Q; mid-race rotation refuses off-read."""
+    """Stale queued marker -> newer durable pause verifies off-Q; mid-race rotation refuses off-read."""
     from ouroboros import artifacts, budget_pause, owner_pause
     from ouroboros.control_actor import owner_door
     from supervisor import budget_resume, continuation_admission
@@ -1386,7 +1386,7 @@ def test_exact_resume_verifies_refreshed_pause_ref_off_lock_and_never_reads_unde
 
 
 def test_observe_exact_resume_prefers_nested_checkpoint_pause_id(tmp_path, monkeypatch):
-    """Astra #8: nested checkpoint.pause_id takes precedence over stale outer pause_id."""
+    """Nested checkpoint.pause_id takes precedence over stale outer pause_id."""
     from ouroboros import artifacts, budget_pause, owner_pause
     from supervisor import budget_resume, continuation_admission
 

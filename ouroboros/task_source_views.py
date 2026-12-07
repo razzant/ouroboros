@@ -69,6 +69,10 @@ def _translate_container_error(exc: BaseException, label: str) -> BaseException:
 
     if isinstance(exc, (EvidenceCorrupt, EvidenceUnavailable)):
         return exc
+    if isinstance(exc, (tss.ContainerLockBusy, tss.SourceContainerBusy)):
+        return EvidenceUnavailable(f"evidence_unavailable: container busy ({label}): {exc}", reason="busy")
+    if isinstance(exc, OSError):
+        return EvidenceUnavailable(f"evidence_unavailable: container unreadable ({label}): {exc}", reason="unreadable")
     if isinstance(exc, sqlite3.Error):
         if store.busy(exc):
             return EvidenceUnavailable(f"evidence_unavailable: container busy ({label}): {exc}", reason="busy")
@@ -82,16 +86,16 @@ def _retired_ledger_path(root: Any, task_id: str) -> pathlib.Path:
     return pathlib.Path(root) / "task_results" / "artifacts" / validate_task_id(task_id) / "source_handles" / "retired_copies.jsonl"
 
 
-def _parse_retired_keys(text: str) -> set:
+def _parse_retired_keys(raw_bytes: bytes) -> set:
     import json
 
     out = set()
-    for raw in text.splitlines():
-        if not raw.strip():
+    for raw_b in raw_bytes.splitlines():
+        if not raw_b.strip():
             continue
         try:
-            line = json.loads(raw)
-        except json.JSONDecodeError:
+            line = json.loads(raw_b.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
             continue
         if not isinstance(line, dict) or not line.get("name"):
             raise ValueError("invalid retired_copies ledger entry")
@@ -158,7 +162,7 @@ def container_member_bytes(root: Any, task_id: str, member: Dict[str, Any]) -> b
 
     try:
         raw = tss.get_source_bytes(root, task_id, member["path"], container_path=member["source"])
-    except (sqlite3.Error, ValueError) as exc:
+    except (OSError, sqlite3.Error, ValueError) as exc:
         raise _translate_container_error(exc, member["path"]) from exc
     if raw is None:
         raise EvidenceCorrupt(f"evidence_corrupt: container member missing: {member['path']}")
@@ -192,13 +196,10 @@ def container_has_packable_rows(root: Any, task_id: str) -> bool:
     if container_loose_checkpoints(root, task_id, worked_copy, False, set()):
         return True
     db_path = tss.container_path_for_task(root, task_id)
-    if not db_path.is_file():
-        return False
     try:
-        conn = tss._connect(db_path, create=False, readonly=True)
-        if conn is None:
-            return False
-        with contextlib.closing(conn):
+        with tss._ro_conn(root, task_id, db_path) as (conn, _db, _rel):
+            if conn is None:
+                return False
             return bool(conn.execute("SELECT 1 FROM meta WHERE key IN ('unlink_pending', 'vacuum_pending') AND value = '1'").fetchone())
     except (OSError, sqlite3.Error, ValueError):
         return True
@@ -231,29 +232,30 @@ def _reconcile_corrupt_loose(drive_root: Any, task_id: str, rel_path: str, expec
     parts = cf.relative_parts(str(rel_path).replace("\\", "/"))
     if not parts or not root_p.is_dir():
         return
-    with contextlib.ExitStack() as stack:
-        try:
-            directory = stack.enter_context(cf.ConfinedDirectory(root_p))
-            for part in ("task_results", "artifacts", tid, *parts[:-1]):
-                directory = stack.enter_context(directory.child(part))
-            fh, _st = directory.open(parts[-1])
-            with fh:
-                file_id = directory.identity(held=fh)
-                h, size = hashlib.sha256(), 0
-                for chunk in iter(lambda: fh.read(1 << 20), b""):
-                    size += len(chunk)
-                    h.update(chunk)
-        except (FileNotFoundError, NotADirectoryError):
-            return
-        except OSError as exc:
-            if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+    with tss._container_lock(tss.container_path_for_task(root_p, tid), create_parent=False, anchor=root_p):
+        with contextlib.ExitStack() as stack:
+            try:
+                directory = stack.enter_context(cf.ConfinedDirectory(root_p))
+                for part in ("task_results", "artifacts", tid, *parts[:-1]):
+                    directory = stack.enter_context(directory.child(part))
+                fh, _st = directory.open(parts[-1])
+                with fh:
+                    file_id = directory.identity(held=fh)
+                    h, size = hashlib.sha256(), 0
+                    for chunk in iter(lambda: fh.read(1 << 20), b""):
+                        size += len(chunk)
+                        h.update(chunk)
+            except (FileNotFoundError, NotADirectoryError):
                 return
-            raise
-        if (size, h.hexdigest()) != (int(expected_size), expected_sha) and tss.verify_source_sha256(
-            drive_root, task_id, rel_path, expected_sha, int(expected_size),
-        ):
-            fence()
-            directory.unlink_if_same(parts[-1], file_id)
+            except OSError as exc:
+                if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                    return
+                raise
+            if (size, h.hexdigest()) != (int(expected_size), expected_sha) and tss.verify_source_sha256(
+                drive_root, task_id, rel_path, expected_sha, int(expected_size),
+            ):
+                fence()
+                directory.unlink_if_same(parts[-1], file_id)
 
 
 def store_checkpoint_if_absent(
@@ -473,7 +475,7 @@ def confined_container_handle(
                                 rfh = None
                             if rfh is not None:
                                 with rfh:
-                                    retired = _parse_retired_keys(rfh.read().decode("utf-8"))
+                                    retired = _parse_retired_keys(rfh.read())
                             info = tss.get_source_info(None, task_id, rel_path, container_path=snap_db)
                             if info is None or _row_retired(retired, rel_path, info["sha256"]):
                                 return None
@@ -650,8 +652,12 @@ def search_container_sources(
         task_dir = db_path.parent.parent
         try:
             retired = _retired_keys_for_ledger(task_dir / "source_handles" / "retired_copies.jsonl")
-            rows = tss.list_sources(None, task_dir.name, include_retired=False, container_path=db_path)
-        except (OSError, sqlite3.Error, ValueError):
+            rem = max(0.0, deadline - time.monotonic()) if deadline is not None else 30.0
+            rows = tss.list_sources(None, task_dir.name, include_retired=False, container_path=db_path, lock_timeout_sec=rem)
+        except (OSError, sqlite3.Error, ValueError) as exc:
+            if isinstance(exc, tss.ContainerLockBusy) and deadline is not None and time.monotonic() >= deadline:
+                deadline_hit = True
+                break
             if dropped is not None:
                 dropped["read_error"] = int(dropped.get("read_error") or 0) + 1
             continue
@@ -682,8 +688,12 @@ def search_container_sources(
                     dropped["oversized"] = int(dropped.get("oversized") or 0) + 1
                 continue
             try:
-                raw = tss.get_source_bytes(None, task_dir.name, rel, container_path=db_path)
-            except (OSError, sqlite3.Error, ValueError):
+                rem = max(0.0, deadline - time.monotonic()) if deadline is not None else 30.0
+                raw = tss.get_source_bytes(None, task_dir.name, rel, container_path=db_path, lock_timeout_sec=rem)
+            except (OSError, sqlite3.Error, ValueError) as exc:
+                if isinstance(exc, tss.ContainerLockBusy) and deadline is not None and time.monotonic() >= deadline:
+                    deadline_hit = True
+                    break
                 if dropped is not None:
                     dropped["read_error"] = int(dropped.get("read_error") or 0) + 1
                 continue

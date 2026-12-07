@@ -760,7 +760,7 @@ def test_file_intake_answers_no_file_once_its_session_closes_or_without_its_toke
 
 
 def test_file_intake_rejects_oversized_container_checkpoint_without_decompression(tmp_path, monkeypatch):
-    """Opus A3 / Astra #11 / Carbon #1: virtual intake on ctx.task_id rejects oversized container checkpoints before decompression."""
+    """Virtual intake on ``ctx.task_id`` rejects oversized container checkpoints before decompression."""
     from ouroboros import task_source_store as tss
 
     ctx, _folder = _intake_world(tmp_path)

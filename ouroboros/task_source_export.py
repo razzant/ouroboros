@@ -13,7 +13,7 @@ import stat
 import time
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple
 
-from ouroboros import confined_files as cf, task_source_store as tss, utils
+from ouroboros import confined_files as cf, source_retention, task_source_store as tss, utils  # noqa: F401
 from ouroboros.task_results import validate_task_id
 
 CHECKPOINT_CATEGORY = tss.CHECKPOINT_CATEGORY
@@ -248,11 +248,11 @@ def _export_rows_locked(
         if existing is not None and not can_replace:
             raise error_cls(f"{prefix}conflicting loose file at {row['path']}; refusing overwrite")
         try:
-            chunks = tss.iter_source_chunks(drive_root, tid, row["path"], container_path=db_path)
-            _write_confined_stream(
-                base, target_rel, chunks, row["sha256"], int(row["size"]),
-                error_cls, prefix=prefix, replace=can_replace,
-            )
+            with contextlib.closing(tss.iter_source_chunks(drive_root, tid, row["path"], container_path=db_path)) as chunks:
+                _write_confined_stream(
+                    base, target_rel, chunks, row["sha256"], int(row["size"]),
+                    error_cls, prefix=prefix, replace=can_replace,
+                )
         except FileExistsError as exc:
             if _confined_file_sha256(base, target_rel, error_cls, prefix=prefix, sync_dirs=True) == row["sha256"]:
                 continue
@@ -318,7 +318,7 @@ def materialize_containers_for_older_body(roots: Iterable[Any], report: Dict[str
 
 
 def _container_disk_stamp(db_path: pathlib.Path) -> Any:
-    if db_path.parent.is_symlink():
+    if tss._is_link_or_junction(db_path.parent):
         raise ValueError(f"unsafe container parent symlink: {db_path.parent}")
     parts: List[Any] = []
     any_present = False
@@ -329,7 +329,7 @@ def _container_disk_stamp(db_path: pathlib.Path) -> Any:
         except FileNotFoundError:
             parts.append((p.name, None))
             continue
-        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        if stat.S_ISLNK(st.st_mode) or tss._is_link_or_junction(p) or not stat.S_ISREG(st.st_mode):
             raise ValueError(f"unsafe child source container: {p}")
         any_present = True
         parts.append((p.name, st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns))
@@ -345,7 +345,9 @@ def child_container_error_reason(exc: Exception) -> str:
     """Classify a child container exception into a ``task_custody`` retention reason."""
     from ouroboros import store as _store
 
-    if isinstance(exc, (tss.ContainerLockBusy, _store.StoreBusy)) or (isinstance(exc, sqlite3.OperationalError) and _store.busy(exc)):
+    if isinstance(exc, (tss.ContainerLockBusy, tss.SourceContainerBusy, _store.StoreBusy)) or (
+        isinstance(exc, sqlite3.OperationalError) and _store.busy(exc)
+    ):
         return "store_busy"
     if isinstance(exc, ValueError) and not isinstance(exc, tss.SourceContainerError):
         return "child_artifact_store_unsafe"
@@ -361,7 +363,7 @@ def export_sources_to_loose(
     db_path = tss._resolve_db_path(drive_root, tid, container_path)
     if not os.path.lexists(db_path):
         return 0
-    if db_path.is_symlink() or not db_path.is_file():
+    if tss._is_link_or_junction(db_path) or not db_path.is_file():
         raise ValueError(f"unsafe source container: {db_path}")
     with tss._container_lock(db_path, create_parent=False, anchor=drive_root):
         tss._seal_container_unlocked(db_path, strict=True)
@@ -473,7 +475,8 @@ def _merge_residual_conflict_group(
     for row, _parts in manifest_items:
         fence_publication()
         rel, cat = row["path"], row["category"]
-        raw_manifest = b"".join(tss.iter_source_chunks(drive, task_id, rel, container_path=child_db))
+        with contextlib.closing(tss.iter_source_chunks(drive, task_id, rel, container_path=child_db)) as manifest_chunks:
+            raw_manifest = b"".join(manifest_chunks)
         rewritten = _rewrite_conflict_manifest(raw_manifest, old_prefix, new_prefix, canonical, task_id, remapped)
         m_sha, m_size = hashlib.sha256(rewritten).hexdigest(), len(rewritten)
         target_rel = f"{new_prefix}manifest.json"
@@ -525,9 +528,9 @@ def _merge_child_container_inner(
         return 0
     if tss._is_link_or_junction(child_db) or not child_db.is_file():
         raise ValueError(f"unsafe child source container: {child_db}")
-    retired_ledger = _retired_set_for(canonical, task_id) | _retired_set_for(drive, task_id)
     with tss._container_lock(child_db, create_parent=False):
         fence_publication()
+        retired_ledger = _retired_set_for(canonical, task_id) | _retired_set_for(drive, task_id)
         tss._seal_container_unlocked(child_db, strict=True)
         rows = tss.list_sources(drive, task_id, include_retired=False, container_path=child_db)
         merged = 0

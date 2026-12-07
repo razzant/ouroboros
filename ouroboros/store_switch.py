@@ -49,7 +49,7 @@ from contextvars import ContextVar
 from functools import partial
 from typing import Any, Callable, Dict, List, NamedTuple, Optional, Sequence, Tuple
 
-from ouroboros import evidence_packs, store, store_bindings, store_import, usage_store
+from ouroboros import confined_files as cf, evidence_packs, store, store_bindings, store_import, task_source_export, task_source_store, usage_store  # noqa: F401
 from ouroboros.git_selection import selected_git
 from ouroboros.store import EXPORTING, GENERATION_KEY, PUBLISHED, RETIRED, supervisor_row, utc_stamp as _stamp
 from ouroboros.task_custody import HEADLESS_TASKS_DIR, TASK_DRIVES_DIR, own_child_drives
@@ -207,14 +207,35 @@ def _write_receipt(root: pathlib.Path, receipt: Dict[str, Any]) -> None:
         pass  # a retired or absent store: the file is the receipt
 
 
-def target_file_bytes(repo_dir: Any, sha: str, rel: str) -> Optional[bytes]:
-    """The bytes of ``rel`` in the target commit, ``None`` when the target lacks it."""
+_MISSING_OBJ_MARKERS = (
+    "does not exist in",
+    "Not a valid object name",
+    "exists on disk, but not in",
+    "Invalid object name",
+)
+
+
+def _target_file_bytes_probe(repo_dir: Any, sha: str, rel: str) -> Tuple[str, Optional[bytes]]:
+    """Return ``('present', bytes) | ('absent', None) | ('unknown', None)`` for ``sha:rel``."""
     try:
         result = subprocess.run([selected_git(), "cat-file", "-p", f"{sha}:{rel}"], cwd=str(repo_dir), capture_output=True,
                                 env={**os.environ, "LC_ALL": "C", "LANG": "C"}, timeout=30)
-    except subprocess.TimeoutExpired:
-        return None
-    return result.stdout if result.returncode == 0 else None
+    except (subprocess.TimeoutExpired, OSError):
+        return "unknown", None
+    if result.returncode == 0:
+        return "present", result.stdout
+    err = result.stderr.decode("utf-8", "replace")
+    if any(marker in err for marker in _MISSING_OBJ_MARKERS):
+        return "absent", None
+    return "unknown", None
+
+
+def target_file_bytes(repo_dir: Any, sha: str, rel: str) -> Optional[bytes]:
+    """The bytes of ``rel`` in the target commit, ``None`` when the target lacks it."""
+    return _target_file_bytes_probe(repo_dir, sha, rel)[1]
+
+
+_DEFAULT_TARGET_FILE_BYTES = target_file_bytes
 
 
 def switch_needs(repo_dir: Any, target_sha: str) -> Dict[str, bool]:
@@ -245,9 +266,15 @@ def lacks_bindings_reader(repo_dir: Any, target_sha: str) -> bool:
     return target_file_bytes(repo_dir, target_sha, "ouroboros/store_bindings.py") is None
 
 
+def _source_container_reader_state(repo_dir: Any, target_sha: str) -> str:
+    if target_file_bytes is not _DEFAULT_TARGET_FILE_BYTES:
+        return "absent" if target_file_bytes(repo_dir, target_sha, "ouroboros/task_source_store.py") is None else "present"
+    return _target_file_bytes_probe(repo_dir, target_sha, "ouroboros/task_source_store.py")[0]
+
+
 def lacks_source_container_reader(repo_dir: Any, target_sha: str) -> bool:
-    """Whether ``target_sha`` lacks ``task_source_store.py`` (requiring loose checkpoint export before moving)."""
-    return target_file_bytes(repo_dir, target_sha, "ouroboros/task_source_store.py") is None
+    """Whether ``target_sha`` lacks ``task_source_store.py`` (false on git probe timeout/unknown)."""
+    return _source_container_reader_state(repo_dir, target_sha) == "absent"
 
 
 def _strict_export_drive_roots(root: pathlib.Path) -> List[pathlib.Path]:
@@ -293,20 +320,16 @@ def _strict_export_drive_roots(root: pathlib.Path) -> List[pathlib.Path]:
 
 
 def _has_or_unreadable_containers(root: pathlib.Path) -> bool:
-    from ouroboros import task_source_export as tse
-
     try:
-        return any(tse._iter_task_containers(_strict_export_drive_roots(root), strict=True))
+        return any(task_source_export._iter_task_containers(_strict_export_drive_roots(root), strict=True))
     except Exception:
         return True
 
 
 def _export_source_containers(root: pathlib.Path, *, check_space: bool = False) -> Dict[str, Any]:
-    from ouroboros import task_source_export as tse
-
     drive_roots = _strict_export_drive_roots(root)
     if check_space:
-        need_bytes = tse.container_pending_restore_bytes(drive_roots)
+        need_bytes = task_source_export.container_pending_restore_bytes(drive_roots)
         try:
             free = shutil.disk_usage(root).free
         except OSError:
@@ -314,7 +337,7 @@ def _export_source_containers(root: pathlib.Path, *, check_space: bool = False) 
         if free < need_bytes:
             raise OSError(f"free space {free} below container restore {need_bytes} bytes")
     report = {"packs": 0, "handles": 0, "bytes": 0}
-    tse.materialize_containers_for_older_body(drive_roots, report)
+    task_source_export.materialize_containers_for_older_body(drive_roots, report)
     return {"status": "restored", **report}
 
 
@@ -521,7 +544,7 @@ def _export_wake_transitions(root: pathlib.Path) -> Dict[str, Any]:
 def _hand_off_stores(root: pathlib.Path, *, strict_containers: Optional[bool] = None) -> str:
     """Return the root and its retained drives to compatible journal and Project lock formats."""
     try:
-        from ouroboros import dialogue_store, evidence_packer, project_registry_recovery, store_journal, task_source_export
+        from ouroboros import dialogue_store, evidence_packer, project_registry_recovery, store_journal
 
         strict = _HANDOFF_STRICT_CONTAINERS.get() if strict_containers is None else bool(strict_containers)
         for drive in (root, *store_import.descendant_drives(root)):
@@ -539,23 +562,15 @@ def _hand_off_stores(root: pathlib.Path, *, strict_containers: Optional[bool] = 
 
 
 def checkout_needs_container_export(root: Any, repo_dir: Any) -> bool:
-    """True when the checked-out body lacks container readers (or HEAD/export state is unconfirmed)."""
+    """True when active/unreadable containers exist and the checked-out working tree lacks container readers."""
     if not repo_dir:
         return False
-    root_p = pathlib.Path(root)
+    if not _has_or_unreadable_containers(pathlib.Path(root)):
+        return False
     try:
-        head = rev_parse(repo_dir, "HEAD")
-    except Exception:
-        try:
-            return bool(_has_or_unreadable_containers(root_p))
-        except Exception:
-            return True
-    if head:
-        try:
-            return bool(lacks_source_container_reader(repo_dir, head))
-        except Exception:
-            return True
-    return bool(_has_or_unreadable_containers(root_p))
+        return not (pathlib.Path(repo_dir) / "ouroboros" / "task_source_store.py").is_file()
+    except OSError:
+        return True
 
 
 def next_engine_pin(repo_dir: Any, target_sha: str):
@@ -957,6 +972,8 @@ def start(root: Any, *, repo_dir: Any, request_restart: Callable[[], Any]) -> Di
     """Open the import window and hand ROOT to its one import owner (a thread): the pending
     switch, then the import, off the ready path. Returns ``{"status": "importing"}``; the
     outcome is ``wait_ready``'s."""
+    from ouroboros import saved_state_retirement as _saved_state_retirement  # noqa: F401
+
     root = pathlib.Path(root)
     boot = _Boot()
     store.begin_import(root)  # before the thread exists: no door finds the root idle in between
@@ -1176,13 +1193,16 @@ def switch_at_restart(root: Any, repo_dir: Any, cleanup: Any, *, restart_drained
         reset_blockers.append("version_switch_pending")
     reset = hand_off_runtime_reset(root, reset_blockers)
     if reset and not intent:
-        return {"status": reset}
+        out: Dict[str, Any] = {"status": reset}
+        if repo_dir and checkout_needs_container_export(root, repo_dir):
+            out["source_containers_failed"] = f"{reset}: checked-out body lacks source container reader"
+        return out
     head = ""
     try:
         if intent is None:
             head = rev_parse(repo_dir, "HEAD")
             if repo_dir and not head:
-                if _has_or_unreadable_containers(root):
+                if checkout_needs_container_export(root, repo_dir):
                     return {"status": "error", "source_containers_failed": "HEAD unreadable with active source containers"}
                 return {"status": "no_intent"}
             needs = switch_needs(repo_dir, head) if head else {}
@@ -1209,15 +1229,7 @@ def switch_at_restart(root: Any, repo_dir: Any, cleanup: Any, *, restart_drained
         cur_head = ""
     head = cur_head or head
     if repo_dir and outcome.get("status") != "switched" and not outcome.get("source_containers_failed"):
-        needs_export = False
-        if head:
-            try:
-                needs_export = lacks_source_container_reader(repo_dir, head)
-            except Exception:
-                needs_export = True
-        else:
-            needs_export = _has_or_unreadable_containers(root)
-        if needs_export:
+        if checkout_needs_container_export(root, repo_dir):
             outcome["source_containers_failed"] = str(
                 outcome.get("error") or outcome.get("reason") or outcome.get("message") or outcome.get("status") or "switch_failed"
             )

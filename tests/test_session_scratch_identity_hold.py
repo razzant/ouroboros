@@ -48,9 +48,9 @@ def _started(tmp_path, **kwargs):
 
 
 def _unverify(record: pathlib.Path) -> list:
-    """Mutate recorded identity (inode shift) so legacy fallback rejects it as identity_unverified."""
+    """Renumber the recorded device as a reboot can: same real directory, another recorded identity."""
     row = json.loads(record.read_text(encoding="utf-8"))
-    row["identity"] = [row["identity"][0] + 1, row["identity"][1] + 1]
+    row["identity"] = [row["identity"][0] + 1, row["identity"][1]]
     record.write_text(json.dumps(row), encoding="utf-8")
     return row["identity"]
 
@@ -271,7 +271,7 @@ def _nested_entry(tmp_path):
         owner = entry / "task_drives" / "child-1" / SESSION_SCRATCH_DIRNAME / key
         owner.mkdir(parents=True)
         (owner / "scratch.json").write_text(json.dumps({"schema_version": 1, "path": str(scratch),
-                                                       "identity": [seen.st_dev, seen.st_ino + renumber]}), encoding="utf-8")
+                                                       "identity": [seen.st_dev + renumber, seen.st_ino]}), encoding="utf-8")
         rows[key] = (scratch, (owner / "scratch.json").read_bytes())
     return data, entry, rows
 

@@ -477,7 +477,7 @@ def test_a_former_kept_gate_record_stays_v1_byte_for_byte_and_still_holds_a_devi
     record = data / "task_drives" / ctx.task_id / "session_scratch_owners" / root.name / "scratch.json"
     record.parent.mkdir(parents=True)
     seen = root.lstat()
-    row = {"schema_version": 1, "path": str(root), "identity": [seen.st_dev, seen.st_ino + mismatch],
+    row = {"schema_version": 1, "path": str(root), "identity": [seen.st_dev + mismatch, seen.st_ino],
            "kept": [{"path": str(root), "reasons": ["former facts"]}], "containment_tokens": ["old-token"]}
     test_evidence.write_record(record, row)  # the former writer's exact shape is the negative control
     before = record.read_bytes()

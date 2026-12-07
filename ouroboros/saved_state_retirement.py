@@ -390,7 +390,8 @@ def _ledger(root: pathlib.Path, task_id: str) -> pathlib.Path:
 
 
 def retired_lines(root: pathlib.Path, task_id: str, *, strict: bool = False) -> list:
-    """The task's record lines, oldest first (a torn or unreadable line is skipped unless ``strict=True``)."""
+    """The task's record lines, oldest first (torn UTF-8/JSON lines are skipped; non-object lines or
+    unreadable/symlink ledgers raise when ``strict=True``)."""
     lines = []
     ledger = _ledger(pathlib.Path(root), task_id)
     try:
@@ -399,19 +400,19 @@ def retired_lines(root: pathlib.Path, task_id: str, *, strict: bool = False) -> 
 
             if _is_link_or_junction(ledger):
                 raise ValueError(f"retired_copies ledger may not be a symlink: {ledger}")
-        text = ledger.read_text(encoding="utf-8")
+        raw_bytes = ledger.read_bytes()
     except FileNotFoundError:
         return lines
     except (OSError, ValueError):
         if strict:
             raise
         return lines
-    for raw in text.splitlines():
-        if not raw.strip():
+    for raw_b in raw_bytes.splitlines():
+        if not raw_b.strip():
             continue
         try:
-            line = json.loads(raw)
-        except json.JSONDecodeError:
+            line = json.loads(raw_b.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
             continue
         if isinstance(line, dict) and line.get("name"):
             lines.append(line)

@@ -1502,7 +1502,6 @@ def main() -> int:
             if _uvicorn_exited.is_set():
                 return
         log.info("Restart requested — closing WebSocket clients and shutting down server.")
-
         loop = _event_loop
         if loop:
             try:
@@ -1510,7 +1509,6 @@ def main() -> int:
                 future.result(timeout=3)
             except Exception:
                 pass
-
         server.should_exit = True
 
         # Bounds graceful wait; owned-work stop below has its own deadline, then this thread exits.
@@ -1549,14 +1547,16 @@ def main() -> int:
             if reset_launch is not None:
                 app.app.state.reset_launch_protection = lambda root: reset_launch.approve(bound_host, root)
             write_port_file(PORT_FILE, actual_port)
-            bind_fault_exit(args.host, actual_port, launcher_managed=_LAUNCHER_MANAGED, repo_dir=REPO_DIR, cleanup=_emergency_process_cleanup, restart=_restart_current_process_impl, data_dir=DATA_DIR)  # the fault door: main's return and its backstop
+            bind_fault_exit(
+                args.host, actual_port, launcher_managed=_LAUNCHER_MANAGED, repo_dir=REPO_DIR,
+                cleanup=_emergency_process_cleanup, restart=_restart_current_process_impl, data_dir=DATA_DIR,
+            )  # the fault door: main's return and its backstop
             log.info("Starting Ouroboros server on %s:%d", args.host, actual_port)
             server.run(sockets=[listener])
     finally:
         _uvicorn_exited.set()
         if _restart_requested.is_set():
             restart_thread.join()  # uvicorn returning does not complete cleanup or direct re-exec
-
     return fault_exit()  # the bound fault decision, taken once; 0 without a fault
 
 

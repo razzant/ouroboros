@@ -1118,7 +1118,7 @@ def test_checkpoint_repair_symlinks_export_guards_schema_and_retired_views(tmp_p
         assert tse.export_sources_to_loose(res_root, res_tid) == 0
         assert sync_calls > 1
 
-    # 6. store_switch.checkout_needs_container_export detects older HEAD without container reader & unreadable repo with container.
+    # 6. store_switch.checkout_needs_container_export detects older body without container reader when containers exist.
     switch_data = tmp_path / "switch_data"
     old_repo = tmp_path / "old_repo"
     old_repo.mkdir()
@@ -1129,10 +1129,12 @@ def test_checkpoint_repair_symlinks_export_guards_schema_and_retired_views(tmp_p
     subprocess.run(["git", "add", "README.md"], cwd=old_repo, check=True)
     subprocess.run(["git", "commit", "-q", "-m", "old commit"], cwd=old_repo, check=True)
     assert store_switch.checkout_needs_container_export(switch_data, None) is False
-    assert store_switch.checkout_needs_container_export(switch_data, old_repo) is True
+    assert store_switch.checkout_needs_container_export(switch_data, old_repo) is False
     cur_repo = Path(__file__).resolve().parents[1]
     assert store_switch.checkout_needs_container_export(switch_data, cur_repo) is False
     tss.put_source(switch_data, "t-sw", "workspace_residual/s/a.txt", b"x", category="workspace_residual", source_id="sw")
+    assert store_switch.checkout_needs_container_export(switch_data, old_repo) is True
+    assert store_switch.checkout_needs_container_export(switch_data, cur_repo) is False
     broken_repo = tmp_path / "not_a_git_repo"
     broken_repo.mkdir()
     assert store_switch.checkout_needs_container_export(switch_data, broken_repo) is True
@@ -1342,3 +1344,136 @@ def test_tier_name_vfs_wal_lifecycle_confined_export_and_ledger_recovery(tmp_pat
     leg_root_clean = tmp_path / "canon_clean"
     leg_root_clean.mkdir()
     assert tse.merge_child_container(leg_root_clean, c_drv, leg_tid) == 0
+
+
+def test_container_hardening_locks_races_bounds_and_linkless_export(tmp_path, monkeypatch):
+    import contextlib, errno, hashlib, json, os, threading, time, zlib
+    from ouroboros import artifacts, confined_files as cf, evidence_packs, saved_state_retirement as ssr, store, task_source_export as tse, task_source_views as tsv
+
+    # 1. Win32 collision errnos and NTSTATUS collision mapping.
+    assert cf._Win32Files._ERRNO[80] == errno.EEXIST and cf._Win32Files._ERRNO[183] == errno.EEXIST
+    win_stub = object.__new__(cf._Win32Files)
+    win_stub._nt_error = lambda _s: 183
+    err_coll = win_stub._status_error(0xC0000035)
+    assert isinstance(err_coll, FileExistsError) and err_coll.errno == errno.EEXIST
+
+    # 2. POSIX linkless volume fallback in ConfinedDirectory.write_atomic_stream(..., replace=False).
+    linkless_dir = tmp_path / "linkless"
+    linkless_dir.mkdir()
+    with cf.ConfinedDirectory(linkless_dir) as lcd:
+        with monkeypatch.context() as mp:
+            mp.setattr(os, "link", lambda *_a, **_k: (_ for _ in ()).throw(OSError(errno.ENOTSUP, "linkless")))
+            lcd.write_atomic_stream("a.txt", ".tmp-a", lambda out: out.write(b"first"), replace=False)
+            with pytest.raises(FileExistsError):
+                lcd.write_atomic_stream("a.txt", ".tmp-b", lambda out: out.write(b"dup"), replace=False)
+            mp.setattr(cf, "_rename_noreplace_dirfd", lambda *_a, **_k: False)
+            lcd.write_atomic_stream("b.txt", ".tmp-c", lambda out: out.write(b"fuse"), replace=False)
+            with pytest.raises(FileExistsError):
+                lcd.write_atomic_stream("b.txt", ".tmp-d", lambda out: out.write(b"fuse-dup"), replace=False)
+    assert (linkless_dir / "a.txt").read_bytes() == b"first" and (linkless_dir / "b.txt").read_bytes() == b"fuse"
+
+    # 3. container_has_packable_rows uses _ro_conn on TIER_NAME; unwritable dir fails closed (EvidenceUnavailable).
+    tier_root = tmp_path / "tier_name_packable"
+    tss.put_source(tier_root, "t-tnp", "workspace_residual/r.txt", b"x", category="workspace_residual", source_id="s1")
+    ro_hits = []
+    real_ro = tss._ro_conn
+    with monkeypatch.context() as mp:
+        mp.setattr(evidence_packs, "index_tier", lambda _r: store.TIER_NAME)
+
+        @contextlib.contextmanager
+        def _spy_ro(*args, **kwargs):
+            ro_hits.append(args[1])
+            with real_ro(*args, **kwargs) as res:
+                yield res
+
+        mp.setattr(tss, "_ro_conn", _spy_ro)
+        assert tsv.container_has_packable_rows(tier_root, "t-tnp") is False
+        assert ro_hits == ["t-tnp", "t-tnp"]
+        if os.name != "nt" and os.geteuid() != 0:
+            pdir = tss.container_path_for_task(tier_root, "t-tnp").parent
+            pdir.chmod(0o555)
+            try:
+                with pytest.raises(evidence_packs.EvidenceUnavailable) as exc_info:
+                    tsv.container_handle_info(tier_root, "t-tnp", "workspace_residual/r.txt")
+                assert exc_info.value.reason == "unreadable"
+            finally:
+                pdir.chmod(0o755)
+
+    # 4. Mid-stream generator failure inside outer _container_lock on TIER_NAME cleanly releases .lock.
+    lock_root = tmp_path / "lock_leak"
+    tss.put_source(lock_root, "t-leak", "workspace_residual/big.txt", b"chunk,row," * 5000, category="workspace_residual", source_id="lk")
+    db_ll = tss.container_path_for_task(lock_root, "t-leak")
+    with monkeypatch.context() as mp:
+        mp.setattr(evidence_packs, "index_tier", lambda _r: store.TIER_NAME)
+
+        def _fail_write(chunks, *_a, **_k):
+            next(iter(chunks))
+            raise OSError(errno.EIO, "simulated mid-stream write failure")
+
+        mp.setattr(tse, "_stream_verified_chunks", _fail_write)
+        with pytest.raises(OSError, match="simulated"):
+            tse.export_sources_to_loose(lock_root, "t-leak")
+        with tss._container_lock(db_ll, create_parent=False, timeout_sec=0.5, anchor=lock_root):
+            assert tss._lock_box(db_ll).depth == 1
+
+    # 5. _connect(create=False) never creates a 0-byte DB when missing/unlinked; busy classes translate to busy.
+    race_db = tmp_path / "race_missing" / "sources.sqlite"
+    race_db.parent.mkdir()
+    assert tss._connect(race_db, create=False, readonly=False) is None
+    assert not race_db.exists()
+    tr_l = tsv._translate_container_error(tss.ContainerLockBusy(errno.EAGAIN, "busy"), "x")
+    tr_w = tsv._translate_container_error(tss.SourceContainerBusy("wal busy"), "x")
+    assert isinstance(tr_l, evidence_packs.EvidenceUnavailable) and tr_l.reason == "busy"
+    assert isinstance(tr_w, evidence_packs.EvidenceUnavailable) and tr_w.reason == "busy"
+
+    # 6. search_container_sources respects deadline under contended TIER_NAME lock.
+    s_root = tmp_path / "search_deadline"
+    tss.put_source(s_root, "t-sd", "workspace_residual/f.txt", b"needle", category="workspace_residual", source_id="sd")
+    s_db = tss.container_path_for_task(s_root, "t-sd")
+    entered, release = threading.Event(), threading.Event()
+
+    def _hold_lock():
+        with tss._container_lock(s_db, create_parent=False, anchor=s_root):
+            entered.set()
+            release.wait(timeout=5.0)
+
+    holder = threading.Thread(target=_hold_lock, daemon=True)
+    holder.start()
+    try:
+        assert entered.wait(timeout=5.0)
+        with monkeypatch.context() as mp:
+            mp.setattr(evidence_packs, "index_tier", lambda _r: store.TIER_NAME)
+            t0 = time.monotonic()
+            matches, _t, _c, deadline_hit, _f = tsv.search_container_sources(s_root, "needle", regex=False, deadline=t0 + 0.12)
+            assert deadline_hit is True and matches == [] and (time.monotonic() - t0) < 2.0
+    finally:
+        release.set()
+        holder.join(timeout=5.0)
+
+    # 7. Bounded zlib decompression, assert_test_data_path guard before mutation, stream_actor_source sync, torn UTF-8.
+    bomb_raw = b"A" * (tss.MAX_CHUNK_BYTES + 1024)
+    with pytest.raises(ValueError, match="exceeds"):
+        tss._decompress_piece("zlib", zlib.compress(bomb_raw), hashlib.sha256(bomb_raw).hexdigest())
+
+    guarded_root = tmp_path / "guarded"
+    checked: list[Path] = []
+    with monkeypatch.context() as mp:
+        mp.setattr(tss, "assert_test_data_path", lambda p: (checked.append(Path(p)), (_ for _ in ()).throw(RuntimeError("guard_aborted"))))
+        with pytest.raises(RuntimeError, match="guard_aborted"):
+            tss.put_source(guarded_root, "t-guard", "workspace_residual/g.txt", b"hi", category="workspace_residual", source_id="g")
+    assert checked and not guarded_root.exists()
+
+    anc_root = tmp_path / "anc_stream"
+    anc_dirs: list[Path] = []
+    real_anc = tss._mkdir_and_sync_ancestors
+    with monkeypatch.context() as mp:
+        mp.setattr(tss, "_mkdir_and_sync_ancestors", lambda p, **k: (anc_dirs.append(Path(p)), real_anc(p, **k)))
+        artifacts.stream_actor_source(anc_root, "t-anc", category="context_checkpoints", source_id="a1", extension="json", fill=lambda s: s.write(b"{}"))
+    assert anc_dirs and anc_dirs[0].name == "source_handles"
+
+    utf_root = tmp_path / "torn_utf8"
+    utf_leg = ssr._ledger(utf_root, "t-utf8")
+    utf_leg.parent.mkdir(parents=True)
+    valid_entry = json.dumps({"folder": "context_checkpoints", "name": "ok.json", "sha256": "a" * 64}).encode("utf-8")
+    utf_leg.write_bytes(b"\xe2\x82\n" + valid_entry + b"\n")
+    assert [row["name"] for row in ssr.retired_lines(utf_root, "t-utf8", strict=True)] == ["ok.json"]

@@ -1,4 +1,4 @@
-"""Tests for Fork 2A residual custody, adopt-first recovery, packer census, maintenance order, worktree locks, #3010, and store switches."""
+"""Tests for Fork 2A residual custody, adopt-first recovery, packer census, maintenance order, worktree locks, and store switches."""
 
 from __future__ import annotations
 
@@ -1715,3 +1715,65 @@ def test_remote_ignored_post_receipt_tamper_work_domain_batch_and_posix_bytes(tm
             cap_raw = wr.capture_workspace_to_container(data, "t-posix-bytes", wt_raw, w_raw, [], source_tag="pb-sym")
     manifest_bytes = tss.get_source_bytes(data, "t-posix-bytes", cap_raw["manifest"])
     assert manifest_bytes is not None and json.loads(manifest_bytes.decode("utf-8"))["files"][raw_rel_str]["sha256"] == hashlib.sha256(b"raw-byte-payload").hexdigest()
+
+
+def test_secret_gap_replacement_refused_and_enospc_adopt_deferred(tmp_path, monkeypatch):
+    import errno
+    from ouroboros import secret_masking
+    from ouroboros.delegate_named_evidence import INSTALLATION_SETTINGS_GAP
+    from ouroboros.delegate_start_instructions import EVIDENCE_DIRNAME
+
+    # 1. Replaced INSTALLATION_SETTINGS_GAP file fails receipt verification (named evidence & directory seat).
+    area = tmp_path / "seat-area"
+    ev_dir = area / EVIDENCE_DIRNAME
+    ev_dir.mkdir(parents=True)
+    secret_bytes = b"token=sk-test-secret-value-12345\n"
+    secret_file = ev_dir / "leak.txt"
+    secret_file.write_bytes(secret_bytes)
+    gap_receipt = {
+        "evidence_dir": "",
+        "named_evidence": [],
+        "entries": {},
+        "gaps": [{"path": f"{EVIDENCE_DIRNAME}/leak.txt", "reason": INSTALLATION_SETTINGS_GAP, "size": len(secret_bytes)}],
+    }
+    view_dir = tmp_path / "seat-view"
+    view_dir.mkdir()
+    dir_gap = {
+        "evidence_dir": "",
+        "entries": {"cfg.txt": {"after": None}},
+        "gaps": [{"path": "cfg.txt", "reason": INSTALLATION_SETTINGS_GAP, "size": len(secret_bytes)}],
+    }
+    cfg_file = area / "cfg.txt"
+    cfg_file.write_bytes(secret_bytes)
+    with monkeypatch.context() as mp:
+        mp.setattr(secret_masking, "installation_secret_bytes", lambda: (b"sk-test-secret-value-12345",))
+        assert wrs._verify_named_evidence_matches_receipt(area, gap_receipt) is True
+        assert wrs._verify_directory_seat_matches_receipt(area, {"view": str(view_dir)}, dir_gap) is True
+        # Same-size non-secret replacement must fail both verifiers.
+        secret_file.write_bytes(b"public-harmless-report-content!!\n")
+        cfg_file.write_bytes(b"public-harmless-report-content!!\n")
+        assert len(secret_file.read_bytes()) == len(secret_bytes)
+        assert wrs._verify_named_evidence_matches_receipt(area, gap_receipt) is False
+        assert wrs._verify_directory_seat_matches_receipt(area, {"view": str(view_dir)}, dir_gap) is False
+
+    # 2. ENOSPC during child adoption returns "deferred" (even wrapped in LateResultRetentionFailed) so custody retries.
+    canon = tmp_path / "canon"
+    canon.mkdir()
+    drv = canon / "task_drives" / "child-enospc"
+    drv.mkdir(parents=True)
+    with monkeypatch.context() as mp:
+        mp.setattr(headless, "adopt_child_drive", lambda *_a, **_k: (_ for _ in ()).throw(OSError(errno.ENOSPC, "no space")))
+        assert wr.try_adopt_unadopted_drive(canon, drv, "t-enospc") == "deferred"
+
+        def _wrapped_enospc(*_a, **_k):
+            try:
+                raise OSError(errno.ENOSPC, "no space")
+            except OSError as exc:
+                raise headless.LateResultRetentionFailed(exc) from exc
+
+        mp.setattr(headless, "adopt_child_drive", _wrapped_enospc)
+        assert wr.try_adopt_unadopted_drive(canon, drv, "t-enospc-wrap") == "deferred"
+    rested: dict = {"t-enospc": {"layout": "td", "reason": "stale", "basis": "b0"}}
+    task_custody.record_rest(rested, "td", canon, "t-enospc", canon / "task_drives" / "child-enospc", drv,
+                             {"status": "retained", "reason": "custody_error:no_space"})
+    assert "t-enospc" not in rested

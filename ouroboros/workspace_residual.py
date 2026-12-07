@@ -8,7 +8,7 @@ and untracked files into ``sources.sqlite`` (SHA-256 verified) and release verif
 
 from __future__ import annotations
 
-import contextlib, hashlib, json, logging, os, pathlib, re, stat, tempfile, time, zipfile
+import contextlib, errno, hashlib, json, logging, os, pathlib, re, stat, tempfile, time, zipfile
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 from ouroboros import utils
@@ -777,6 +777,33 @@ def discard_unsaved_copy(
     return bool(sw._retire_worktree(row, root, data_dir, str(row.get("branch") or ""), holds=holds, reasons=reasons))
 
 
+def _is_transient_adopt_error(exc: BaseException) -> bool:
+    from ouroboros.store import StoreBusy
+    from ouroboros.task_custody import CustodyBusy, PublicationClosed
+    from ouroboros.task_source_store import ContainerLockBusy, SourceContainerBusy
+
+    retry_errnos = {
+        errno.ENOSPC,
+        getattr(errno, "EDQUOT", errno.ENOSPC),
+        errno.EAGAIN,
+        errno.EBUSY,
+        errno.EMFILE,
+        errno.ENFILE,
+        errno.ENOMEM,
+        errno.EINTR,
+    }
+    cur: Optional[BaseException] = exc
+    for _ in range(8):
+        if cur is None:
+            return False
+        if isinstance(cur, (CustodyBusy, StoreBusy, PublicationClosed, ContainerLockBusy, SourceContainerBusy, BlockingIOError)):
+            return True
+        if isinstance(cur, OSError) and cur.errno in retry_errnos:
+            return True
+        cur = cur.__cause__
+    return False
+
+
 def try_adopt_unadopted_drive(
     canonical: pathlib.Path, drive: pathlib.Path, task_id: str,
     *, stop: Any = None, budget: Optional[Dict[str, Any]] = None,
@@ -813,10 +840,8 @@ def try_adopt_unadopted_drive(
             headless.retry_child_task_refs(canonical, drive, task_id, stop=bounded_stop, timeout_sec=rem2)
             now = load_task_result(canonical, task_id, strict=True) or {}
         child_now = load_task_result(drive, task_id, strict=True) or {}
-    except (CustodyBusy, StoreBusy, PublicationClosed):
-        return "deferred"
-    except (headless.LateResultRetentionFailed, OSError, StoreError, ValueError):
-        return "failed"
+    except (CustodyBusy, StoreBusy, PublicationClosed, headless.LateResultRetentionFailed, OSError, StoreError, ValueError) as exc:
+        return "deferred" if _is_transient_adopt_error(exc) else "failed"
     if bounded_stop():
         return "deferred"
     if str(now.get("status") or "").lower() not in SETTLED_STATUSES:

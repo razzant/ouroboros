@@ -1230,9 +1230,11 @@ def test_forward_handoff_wal_only_and_git_command_timeouts(target_repo, tmp_path
     assert store_switch._hand_off_stores(root, strict_containers=False) == ""
     if os.name != "nt" and os.geteuid() != 0:
         fwd_db.chmod(0o444)
+        fwd_db.parent.chmod(0o555)
         try:
             assert store_switch._hand_off_stores(root, strict_containers=False) == ""
         finally:
+            fwd_db.parent.chmod(0o755)
             fwd_db.chmod(0o644)
 
     wal_reader = sqlite3.connect(str(fwd_db), isolation_level=None)
@@ -1250,3 +1252,40 @@ def test_forward_handoff_wal_only_and_git_command_timeouts(target_repo, tmp_path
     monkeypatch.setattr(subprocess, "run", lambda *_a, **_k: (_ for _ in ()).throw(subprocess.TimeoutExpired(["git"], 30)))
     assert store_switch.rev_parse(repo, "HEAD") == ""
     assert store_switch.target_file_bytes(repo, "HEAD", "ouroboros/store.py") is None
+
+
+def test_switch_at_restart_reset_interrupted_and_zero_git_export_probe(target_repo, tmp_path, monkeypatch):
+    import subprocess
+    from ouroboros import artifacts, task_source_export as tse
+    from supervisor import state_initialization
+
+    assert store_switch.task_source_export is tse
+
+    repo, old, new = target_repo
+    git(repo, "checkout", "-q", "--detach", new)
+
+    # 1. checkout_needs_container_export never spawns git and gates on active/unreadable containers.
+    data = _bound_root(tmp_path / "zero_git")
+    (repo / "ouroboros" / "task_source_store.py").write_text("# reader\n", encoding="utf-8")
+    try:
+        with monkeypatch.context() as mp:
+            mp.setattr(subprocess, "run", lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("unexpected git call")))
+            assert store_switch.checkout_needs_container_export(data, repo) is False
+            artifacts.store_actor_source_bytes(data, "t-zg", category="context_checkpoints", source_id="c1", data=b"{}", extension="json")
+            assert store_switch.checkout_needs_container_export(data, repo) is False
+    finally:
+        (repo / "ouroboros" / "task_source_store.py").unlink(missing_ok=True)
+
+    # 2. switch_at_restart still surfaces source_containers_failed on reset_interrupted if body lacks reader + containers exist.
+    git(repo, "checkout", "-q", "--detach", old)
+    assert not (repo / "ouroboros" / "task_source_store.py").exists()
+    with monkeypatch.context() as mp:
+        mp.setattr(subprocess, "run", lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("unexpected git call")))
+        assert store_switch.checkout_needs_container_export(data, repo) is True
+        empty_data = _bound_root(tmp_path / "empty_reset")
+        assert store_switch.checkout_needs_container_export(empty_data, repo) is False
+        mp.setattr(state_initialization, "hand_off_runtime_reset", lambda *_a, **_k: "reset_interrupted")
+        out_with = store_switch.switch_at_restart(data, repo, {"worker_exits": {"unconfirmed": []}, "live_children": [], "owned_stop": {"state": "completed", "unconfirmed": []}}, restart_drained=True)
+        out_without = store_switch.switch_at_restart(empty_data, repo, {"worker_exits": {"unconfirmed": []}, "live_children": [], "owned_stop": {"state": "completed", "unconfirmed": []}}, restart_drained=True)
+        assert out_with["status"] == "reset_interrupted" and "source_containers_failed" in out_with
+        assert out_without == {"status": "reset_interrupted"}

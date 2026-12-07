@@ -207,16 +207,42 @@ def _raise_walk(exc: OSError) -> None:
     raise exc
 
 
+def _file_matches_secret_gap(path: pathlib.Path, st: os.stat_result, gap: Mapping[str, Any], secrets: Sequence[bytes]) -> bool:
+    """Confirm regular ``INSTALLATION_SETTINGS_GAP`` file still matches recorded size and carries an installation secret."""
+    from ouroboros.secret_masking import SecretScan
+
+    exp_size = gap.get("size")
+    if exp_size is not None and int(st.st_size) != int(exp_size):
+        return False
+    if not secrets:
+        return False
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode) or (fst.st_dev, fst.st_ino) != (st.st_dev, st.st_ino):
+            return False
+        scan = SecretScan(secrets)
+        with os.fdopen(fd, "rb", closefd=False) as fh:
+            scan.read_from(fh)
+        return bool(scan.found) and (exp_size is None or int(scan.size) == int(exp_size))
+    finally:
+        with contextlib.suppress(OSError):
+            os.close(fd)
+
+
 def _verify_named_evidence_matches_receipt(area: pathlib.Path, receipt: Mapping[str, Any]) -> bool:
     from ouroboros import delegate_named_evidence
+    from ouroboros.secret_masking import installation_secret_bytes
 
     ev_dir = str(receipt.get("evidence_dir") or "")
     ev_files = (pathlib.Path(ev_dir) / "files") if ev_dir else None
     expected = {str(e["path"]): int(e["size"]) for e in (receipt.get("named_evidence") or ()) if isinstance(e, dict) and e.get("path")}
-    gap_reasons = {
-        str(g.get("path") or ""): str(g.get("reason") or "")
+    gap_entries = {
+        str(g.get("path") or ""): g
         for g in (receipt.get("gaps") or ()) if isinstance(g, dict) and g.get("path")
     }
+    gap_reasons = {rel: str(g.get("reason") or "") for rel, g in gap_entries.items()}
+    secrets: Optional[Sequence[bytes]] = None
     ev_root = area / EVIDENCE_DIRNAME
     try:
         root_st = ev_root.lstat()
@@ -242,6 +268,10 @@ def _verify_named_evidence_matches_receipt(area: pathlib.Path, receipt: Mapping[
                         return False
                 elif stat.S_ISREG(st.st_mode):
                     if gap_reasons.get(rel) == delegate_named_evidence.INSTALLATION_SETTINGS_GAP:
+                        if secrets is None:
+                            secrets = installation_secret_bytes()
+                        if not _file_matches_secret_gap(p, st, gap_entries[rel], secrets):
+                            return False
                         continue
                     if (rel not in expected or st.st_size != expected[rel]
                             or ev_files is None or not (ev_files / rel).is_file() or not _same_bytes(ev_files / rel, p)):
@@ -258,16 +288,19 @@ def _is_evidence_path(rel: str) -> bool:
 
 def _verify_directory_seat_matches_receipt(area: pathlib.Path, source: Mapping[str, Any], receipt: Mapping[str, Any]) -> bool:
     from ouroboros import delegate_named_evidence
+    from ouroboros.secret_masking import installation_secret_bytes
 
     view = pathlib.Path(str(source.get("view") or ""))
     entries = receipt.get("entries")
     if not view.is_dir() or not isinstance(entries, dict):
         return False
-    gap_reasons = {
-        rel: str(g.get("reason") or "")
+    gap_entries = {
+        rel: g
         for g in (receipt.get("gaps") or ())
         if isinstance(g, dict) and (rel := str(g.get("path") or "")) and not _is_evidence_path(rel)
     }
+    gap_reasons = {rel: str(g.get("reason") or "") for rel, g in gap_entries.items()}
+    secrets: Optional[Sequence[bytes]] = None
     ev_dir = str(receipt.get("evidence_dir") or "")
     ev_files = (pathlib.Path(ev_dir) / "files") if ev_dir else None
     seen: set[str] = set()
@@ -293,6 +326,10 @@ def _verify_directory_seat_matches_receipt(area: pathlib.Path, source: Mapping[s
                             return False
                     elif stat.S_ISREG(st.st_mode):
                         if reason != delegate_named_evidence.INSTALLATION_SETTINGS_GAP:
+                            return False
+                        if secrets is None:
+                            secrets = installation_secret_bytes()
+                        if not _file_matches_secret_gap(p, st, gap_entries[rel], secrets):
                             return False
                     else:
                         return False

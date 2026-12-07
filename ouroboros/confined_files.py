@@ -49,6 +49,60 @@ import stat
 import sys
 from typing import Any, BinaryIO, Optional, Tuple
 
+_LIBC: Any = None
+
+
+def _rename_noreplace_dirfd(dir_fd: int, tmp_name: str, name: str) -> bool:
+    """Attempt native dirfd no-replace rename (macOS ``renameatx_np`` / Linux ``renameat2``)."""
+    import ctypes
+
+    global _LIBC
+    if _LIBC is None:
+        _LIBC = ctypes.CDLL(None, use_errno=True)
+    if sys.platform == "darwin":
+        fn = getattr(_LIBC, "renameatx_np", None)
+        flag = 4  # RENAME_EXCL
+    elif sys.platform.startswith("linux"):
+        fn = getattr(_LIBC, "renameat2", None)
+        flag = 1  # RENAME_NOREPLACE
+    else:
+        return False
+    if fn is None:
+        return False
+    fn.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+    fn.restype = ctypes.c_int
+    ctypes.set_errno(0)
+    rc = fn(dir_fd, os.fsencode(tmp_name), dir_fd, os.fsencode(name), flag)
+    if rc == 0:
+        return True
+    err = ctypes.get_errno()
+    if err == errno.EEXIST:
+        raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), name)
+    if err in (errno.ENOSYS, errno.ENOTSUP, errno.EOPNOTSUPP, errno.EINVAL):
+        return False
+    raise OSError(err, os.strerror(err) if err else "rename_noreplace failed", name)
+
+
+def _link_or_noreplace_posix(dir_fd: int, tmp_name: str, name: str) -> None:
+    """Publish ``tmp_name`` to ``name`` without overwriting on POSIX, including linkless filesystems."""
+    try:
+        os.link(tmp_name, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        with contextlib.suppress(OSError):
+            os.unlink(tmp_name, dir_fd=dir_fd)
+        return
+    except OSError as exc:
+        if exc.errno not in (errno.EOPNOTSUPP, errno.ENOTSUP, errno.ENOSYS, errno.EPERM):
+            raise
+    if _rename_noreplace_dirfd(dir_fd, tmp_name, name):
+        return
+    try:
+        os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        os.replace(tmp_name, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+    else:
+        raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), name)
+
+
 IS_WINDOWS = sys.platform == "win32"
 POSIX_CONFINED = bool(os.open in os.supports_dir_fd and os.stat in os.supports_dir_fd
                       and hasattr(os, "O_NOFOLLOW") and hasattr(os, "O_DIRECTORY"))
@@ -283,10 +337,8 @@ class ConfinedDirectory:
                 os.replace(tmp_name, name, src_dir_fd=self.handle, dst_dir_fd=self.handle)
                 keep_tmp = False
             else:
-                os.link(tmp_name, name, src_dir_fd=self.handle, dst_dir_fd=self.handle)
+                _link_or_noreplace_posix(self.handle, tmp_name, name)
                 keep_tmp = False
-                with contextlib.suppress(OSError):
-                    os.unlink(tmp_name, dir_fd=self.handle)
             if fsync_dir:
                 self.sync_dir()
         finally:
@@ -594,7 +646,7 @@ class _Win32Files:
     ATTRIBUTE_DIRECTORY = 0x10
     ATTRIBUTE_REPARSE_POINT = 0x400
     FILE_TYPE_DISK = 1
-    _ERRNO = {2: errno.ENOENT, 3: errno.ENOENT, 5: errno.EACCES, 32: errno.EACCES, 123: errno.EINVAL}
+    _ERRNO = {2: errno.ENOENT, 3: errno.ENOENT, 5: errno.EACCES, 32: errno.EACCES, 80: errno.EEXIST, 123: errno.EINVAL, 183: errno.EEXIST}
 
     @classmethod
     def load(cls) -> "_Win32Files":
@@ -676,6 +728,8 @@ class _Win32Files:
             number = errno.ENOTDIR
         elif code == 0xC00000BA:
             number = errno.EISDIR
+        elif code == 0xC0000035:
+            number = errno.EEXIST
         else:
             number = self._ERRNO.get(self._nt_error(status), errno.EIO)
         cls = FileExistsError if number == errno.EEXIST else OSError

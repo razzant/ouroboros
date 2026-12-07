@@ -472,7 +472,7 @@ def test_a_legacy_registry_awaiting_the_startup_import_leaves_the_copies_unknown
     assert "private_copies" in unknown and str(folder.resolve()) not in places, "no folder is named by guess meanwhile"
 
 
-def test_round8_owner_keep_container_checkpoints(tmp_path):
+def test_owner_keep_container_checkpoints(tmp_path):
     import hashlib, os as _os
     from ouroboros import artifacts, task_source_store as tss
 
@@ -500,7 +500,7 @@ def test_round8_owner_keep_container_checkpoints(tmp_path):
         assert "saved_states" in ans_sym["unknown"]
 
 
-def test_round9_owner_keep_ignores_sqlite_sidecars(tmp_path):
+def test_owner_keep_ignores_sqlite_sidecars(tmp_path):
     from ouroboros import artifacts, task_source_store as tss
 
     root = tmp_path / "data"
