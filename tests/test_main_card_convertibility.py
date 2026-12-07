@@ -633,9 +633,11 @@ def test_three_episode_continue_middle_bound_keeps_parity_across_all_carriers(tm
     eps = verified_work_episodes(tmp_path, ep3_id)
     assert eps[0] == "tri-ep1" and set(eps) == {"tri-ep1", ep2_id, ep3_id}
 
+    ep1 = load_task_result(tmp_path, "tri-ep1", strict=True)
     ep3 = load_task_result(tmp_path, ep3_id, strict=True)
-    assert ep3 is not None
-    # Before binding ep2, ep3 is convertible across all 4 carriers.
+    assert ep1 is not None and ep3 is not None
+    # Before binding ep2, both ep1 and ep3 are convertible across all carriers.
+    assert card_role_meta(ep1, drive_root=tmp_path)["convertible_to_project"] is True
     assert card_role_meta(ep3, drive_root=tmp_path)["convertible_to_project"] is True
     snap_unbound = works_snapshot(
         tmp_path,
@@ -652,6 +654,9 @@ def test_three_episode_continue_middle_bound_keeps_parity_across_all_carriers(tm
         ep2_id: {"project_id": proj["id"], "chat_id": proj["chat_id"], "project_name": proj["name"]},
     }
 
+    # Both ep1 (via continued_by forward claim) and ep3 lose convertibility on every carrier!
+    assert card_role_meta(ep1, drive_root=tmp_path)["convertible_to_project"] is False
+    assert same_attempt_ending(ep1, {}, None, final=True, drive_root=tmp_path)["convertible_to_project"] is False
     assert card_role_meta(ep3, drive_root=tmp_path)["convertible_to_project"] is False
     assert same_attempt_ending(ep3, {}, None, final=True, drive_root=tmp_path)["convertible_to_project"] is False
     assert live_terminal_event(tmp_path, {"type": "chat_live", "task_id": ep3_id, "chat_id": 1}, ep3)["convertible_to_project"] is False

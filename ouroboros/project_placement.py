@@ -112,16 +112,16 @@ def convertible_to_project(
             or schedule_report_run(record) or metadata.get("schedule_occurrence") or record.get("schedule_name")):
         return False
     is_continuation = bool(metadata.get("continuation") or record.get("continuation_admission"))
-    if is_continuation and drive_root is not None:
+    if (is_continuation or record.get("continued_by")) and drive_root is not None:
         task_id = str(record.get("task_id") or record.get("id") or "").strip()
         if task_id:
             try:
                 from supervisor.continuation_admission import verified_work_episodes
 
                 episodes = verified_work_episodes(drive_root, task_id)
+                if len(episodes) > 1 and _work_binding(drive_root, task_id, episodes).get("project_id"):
+                    return False
                 if episodes and episodes[0] != task_id:
-                    if _work_binding(drive_root, task_id, episodes).get("project_id"):
-                        return False
                     from ouroboros.task_results import load_task_result
 
                     first_rec = load_task_result(drive_root, episodes[0], strict=False)
