@@ -753,3 +753,76 @@ def test_an_unreadable_catalog_never_turns_an_older_engines_answer_into_a_pair(t
     actor, fact = _collect(_session_run(), tmp_path, _ctx(tmp_path))
     assert fact == "collected" and actor["usage"]["verdict_method"] == "parse_unavailable"
     assert "earlier_transcript_gap" not in actor["usage"]["verdict_provenance"]
+
+
+@pytest.mark.parametrize("earlier", [False, True])
+def test_an_unreadable_original_receipt_stays_a_retryable_gap_and_is_never_re_read_from_the_session(
+        tmp_path, forbid_effects, monkeypatch, earlier):
+    """#3418 R5: the original producer receipt exists but does not read now (an I/O error, not a missing file). Its dead
+    session worker's finished run is NOT observed: that re-read parses without the original extraction and its cold
+    receipt would overwrite the original one. The seat is the typed ``review_outcome_unread`` gap, retried at $0; with an
+    earlier answer still pending too. A genuinely absent receipt keeps the existing attach-only observation."""
+    from ouroboros.review_operation import UNREAD_OUTCOME
+
+    detail = {"summary": {"state": "succeeded", "outputConformance": ""},
+              "primaryOutput": {"text": PASS, "truncated": False}}
+    calls, observed = _observe(monkeypatch, detail), []
+    real_observe = review_operation._observe_delegated_review
+    monkeypatch.setattr(review_operation, "_observe_delegated_review",
+                        lambda *args, **kw: (observed.append(args[4]), real_observe(*args, **kw))[1])
+    _started(tmp_path, run_id="run-done")
+    run = _session_run()
+    if earlier:
+        run["actors"][0]["usage"]["earlier_answer_read_pending"] = True
+
+    def unreadable(*_args, **_kwargs):
+        raise PermissionError(13, "Permission denied", "op-session_response")
+
+    monkeypatch.setattr(review_operation, "recover_review_producer", unreadable)
+    actor, fact = _collect(run, tmp_path, _ctx(tmp_path))
+    assert (fact, actor["failure_code"], actor["operation_state"]) == ("unavailable", UNREAD_OUTCOME, "custody_lost")
+    assert actor["late_result_pending"] and observed == [] and calls == [], "no session re-read over the original"
+    monkeypatch.setattr(review_operation, "recover_review_producer", lambda *_args, **_kwargs: None)  # truly absent
+    actor, fact = _collect(run, tmp_path, _ctx(tmp_path))
+    assert observed == ["op-session"] and ("get_run", "run-done") in calls, "a missing receipt still attaches"
+    assert actor["failure_code"] != UNREAD_OUTCOME
+
+
+_NEON_ASKED = {'harness_id': 'agy', 'requested_model': 'family/gemini-4-neon'}  # every engine attempt records its request
+
+
+@pytest.mark.parametrize('target,attempt,reasons,member', [
+    ('agy=family/gemini-4-neon', {**_NEON_ASKED, 'observed_model': 'gemini-4-neon-high',
+                                  'processing': {'submittedNative': 'gemini-4-neon-high'}}, set(), 'gemini-4-neon-high'),
+    ('agy=family/gemini-4-neon', {**_NEON_ASKED, 'observed_model': 'gemini-4-flash',
+                                  'processing': {'submittedNative': 'gemini-4-neon-high'}},
+     {'family_member_differs'}, 'gemini-4-neon-high'),
+    ('agy=family/gemini-4-neon', {**_NEON_ASKED, 'observed_model': 'gemini-4-neon-high'},
+     {'family_member_not_recorded'}, ''),
+    # A fallback attempt asked for its own model: submitted and observed agree, the family is still not credited.
+    ('agy=family/gemini-4-neon', {**_NEON_ASKED, 'requested_model': 'gemini-4-flash', 'observed_model': 'gemini-4-flash',
+                                  'processing': {'submittedNative': 'gemini-4-flash'}},
+     {'family_request_differs'}, 'gemini-4-flash'),
+    # Ordinary controls: a Claude or Codex receipt's processing mode is never a model.
+    ('claude=claude-opus-5-5', {'harness_id': 'claude', 'observed_model': 'claude-opus-5-5',
+                                'processing': {'submittedNative': 'fast'}}, set(), ''),
+    ('codex=gpt-6-astra', {'harness_id': 'codex', 'observed_model': 'gpt-6-astra',
+                           'processing': {'submittedNative': 'priority'}}, set(), ''),
+])
+def test_cold_collection_compares_a_family_through_its_submitted_member(tmp_path, forbid_effects, monkeypatch,
+                                                                        target, attempt, reasons, member):
+    final = tmp_path / 'run' / 'final'
+    final.mkdir(parents=True)
+    (final / 'telemetry.yaml').write_text(json.dumps({'run_id': 'run-live', 'final_attempt_id': 'a01', 'attempts': [
+        {'attempt_id': 'a01', 'profile_id': 'p', **attempt}]}), encoding='utf-8')
+    detail = {'summary': {'state': 'succeeded', 'runDir': str(final.parent), 'model': target.split('=')[1]},
+              'primaryOutput': {'text': PASS, 'truncated': False}}
+    _observe(monkeypatch, detail)
+    _started(tmp_path, run_id='run-live')
+    run = _session_run()
+    run['slot_roster'][0].update(model=target, session_target=target)
+    actor, _fact = _collect(run, tmp_path, _ctx(tmp_path))
+    usage = actor['usage']
+    assert usage['observed_attempt'].get('submitted_model', '') == member
+    assert usage['resolved_model'] == attempt['observed_model'], 'the raw observation stays the resolved model'
+    assert {delta['reason'] for delta in usage['capability_delta']} - {'session_ran_off_pinned_route'} == reasons

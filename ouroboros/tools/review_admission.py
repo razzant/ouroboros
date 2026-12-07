@@ -136,17 +136,53 @@ def triad_fit_note() -> str:
             "\"Changed files\"; all added/deleted lines remain in the staged diff.")
 
 
-def pack_carries(review_root, touched_paths, pack: dict, build=None):
-    """This packet's touched-file pack and ``governance_context``'s ``full_files`` over it. Each path's entry is read
-    once, as ``build`` (``build_touched_file_pack``; the gate passes its patchable name) renders it over ``review_root``
+def index_moved(review_root, tree: str) -> str:
+    """The refusal naming both trees once ``review_root``'s staged index no longer writes ``tree``, else "". A staged
+    index is read live (its diff, its file list, its -U0 rung) while the full files come from ``tree``: this check
+    after those reads keeps them one candidate, never B's diff beside C's files (an index that returns to ``tree``
+    between two reads is not seen)."""
+    from ouroboros.tools.review_binary_context import StagedDiffUnavailable
+    from ouroboros.tools.review_subject import _real_index_tree
+
+    try:
+        now = _real_index_tree(review_root)
+    except StagedDiffUnavailable as exc:
+        now = f"(not writable as a tree: {exc})"
+    if now == tree:
+        return ""
+    return (f"⚠️ REVIEW_BLOCKED: the staged index changed while this review read it — reviewed tree {tree}, index now "
+            f"{now}. Its diff, file list and full files would not describe one candidate, so nothing was reviewed. "
+            "Re-stage the intended candidate and retry.")
+
+
+def index_compact_diff(review_root, tree: str):
+    """The fit ladder's -U0 rung of a staged index (``fit_triad_prompt``'s ``compact_diff``): captured live like its
+    full diff, and refused with ``StagedDiffUnavailable`` once the index no longer writes ``tree``, so the ladder keeps
+    the full diff of the reviewed tree."""
+    def compact() -> str:
+        from ouroboros.tools.review_binary_context import StagedDiffUnavailable, capture_staged_diff
+
+        text = capture_staged_diff(pathlib.Path(review_root), unified=0)
+        if moved := index_moved(review_root, tree):
+            raise StagedDiffUnavailable(moved)
+        return text
+    return compact
+
+
+def pack_carries(review_root, touched_paths, pack: dict, build=None, *, tree: Optional[str] = None):
+    """This packet's touched-file pack and ``governance_context``'s ``full_files`` over it. ``tree`` is the reviewed
+    tree ("" the staged index): its copy of every touched file is read once here (``pack["files"]``), so the pack and
+    each decision about it hold the change the diff shows, never a later edit of ``review_root``. Each path's entry is
+    made once, as ``build`` (``build_touched_file_pack``; the gate passes its patchable name) renders it
     with the ``pack`` arguments (a path withheld once the selection names it becomes its marker), and
     ``carries.section()`` joins the files section the packet sends from those same entries. ``carries(path, text)``:
     whether ``path``'s own entry is its whole text, exactly ``text``. A touched name is no such fact: a file withheld,
     unreadable or differing from the installed rule carries none of that rule."""
-    from ouroboros.tools.review_file_pack import build_touched_file_pack
+    from ouroboros.tools.review_file_pack import build_touched_file_pack, read_reviewed_files
     from ouroboros.tools.review_prompt_text import format_prompt_code_block
 
     entries, build = {}, build or build_touched_file_pack
+    pack["files"] = None if tree is None else read_reviewed_files(pathlib.Path(review_root), tree, touched_paths)
 
     def entry(path: str) -> tuple:
         if path in pack["exclude_paths"] or path not in entries:
@@ -999,12 +1035,12 @@ def build_two_part_brief(frozen_subject: Any, seat: Any, *, layer: Optional[str]
     managed = frozen_subject.managed
     pack = {"represent_binary": managed is not None, "m0_tree": getattr(managed, "m0_tree", "") or "",
             "staged_tree": getattr(managed, "staged_tree", "") or "", "exclude_paths": set()}
-    carries = pack_carries(review_root, touched_paths, pack)
+    carries = pack_carries(review_root, touched_paths, pack, tree=frozen_subject.tree_sha)
     governance = _rv._triad_governance_context(
         None, touched_paths, checklist_section, [model], [slot], governance_root=governance_root, layer=layer,
         subject_root=review_root if layer != "body" else None, review_words=words, full_files=carries)
     pack["exclude_paths"], exclusion_note = (set(), "") if managed is not None else triad_pack_exclusions(
-        review_root, touched_paths, prefix_texts=dict(governance.inline_whole_documents))
+        review_root, touched_paths, prefix_texts=dict(governance.inline_whole_documents), files=pack["files"])
     files_section, omitted = carries.section()
     if omitted:
         files_section += f"\n\n{pack_omission_note(omitted)}"
@@ -1044,7 +1080,8 @@ def build_two_part_brief(frozen_subject: Any, seat: Any, *, layer: Optional[str]
     prompt, stable_len, fit_error = fit_triad_prompt(
         [model], _assemble, files_section, frozen_subject.diff_text, changed, str(review_root), ctx=None,
         subject=managed, slots=[slot],
-        compact_diff=(lambda: frozen_subject.render_prompt_diff(0)) if not frozen_subject.is_system_index else None)
+        compact_diff=index_compact_diff(review_root, frozen_subject.tree_sha) if frozen_subject.is_system_index
+        else lambda: frozen_subject.render_prompt_diff(0))
     if fit_error:
         raise ValueError(fit_error)
     messages, _bible = triad_api_messages(prompt, stable_len, TRIAD_USER_TURN, layer=layer)

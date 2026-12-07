@@ -314,10 +314,15 @@ def send_main_message(ctx, text: str, origin: dict, request_id: str = "") -> str
             if not _main_contact_recorded(root, event):
                 raise ValueError("earlier private Main contact could not be verified; this retry sent nothing")
             state = "recorded in Main; transport acknowledgment no longer kept"
+        ctx._owner_message_sent = ctx._main_message_sent = True
         return f"OK: rejoined existing Main delivery {key} ({state}); source work {ctx.task_id}."
     size = reply_scope.get("size") if isinstance(reply_scope, dict) else None
     revision = size if size is not None and owner_reply_scope(ctx, prefix_size=size) == reply_scope else None
+    prev_latest = getattr(ctx, "_main_message_sent_latest", False)
     mode = deliver_owner_event(ctx, event, retain_dialogue=isinstance(reply_scope, dict), reply_revision=revision)
+    ctx._owner_message_sent = ctx._main_message_sent = True
+    if rejoined and not retrying_refusal:
+        ctx._main_message_sent_latest = prev_latest
     if rejoined:
         return f"OK: rejoined existing Main delivery {key}; source work {ctx.task_id}."
     return f"OK: Main message {key} {'accepted' if mode == 'live' else 'queued'} for delivery; source work {ctx.task_id}."

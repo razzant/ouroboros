@@ -1343,6 +1343,7 @@ const CARD_META_KEYS = [
     'coordinator_route', 'coordinator_billing', 'coordinator_provenance', 'use_local_model',
     'executor_observation', 'model_execution', 'tool_calls', 'model', 'ts', 'task_attempt', 'initiator', 'continue_requester', 'cancel_origin',
     'delegated_activity', 'outcome_axes', 'delegated_runs_unreconciled', 'task_completion', 'effort_level', 'effort_requested', 'effort_source', 'reasoning', 'place_origin', 'notice',
+    'convertible_to_project', 'main_message_sent', 'schedule_report_only', 'schedule_name',
 ];
 export function cardMetaKeys(src) {
     return Object.fromEntries(CARD_META_KEYS.map((key) => [key, src?.[key]]));

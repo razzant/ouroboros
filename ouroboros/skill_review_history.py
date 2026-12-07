@@ -219,7 +219,7 @@ def _render_ledger_review_detail(drive_root: pathlib.Path, skill_name: str, reco
     projection is redacted; the record and the tool's return keep the reviewers' text."""
     from ouroboros.cost_projection import usd_text
     from ouroboros.review_price import skill_result_usage
-    from ouroboros.review_state import load_state
+    from ouroboros.review_state import load_state, review_participation
     from ouroboros.skill_review import render_skill_review_block
     from ouroboros.tools.review_change import review_result
     from ouroboros.tools.review_skill import legacy_actor_records, outcome_status, reviewer_models
@@ -238,12 +238,19 @@ def _render_ledger_review_detail(drive_root: pathlib.Path, skill_name: str, reco
                "record_id": str(record.get("record_id") or ""), "panel": dict(record.get("panel") or {})}
     markdown = sanitize_tool_result_for_log(render_skill_review_block(outcome))
     accounting = []
-    if record.get("dispatch_refusal"):
-        accounting.append("no panel was dispatched: " + str((record.get("dispatch_refusal") or {}).get("kind") or "refused"))
-    elif (any(row.get("status") == "responded" for row in record.get("rows") or [])
-          or any(row.paid and row.review_record_id == record["record_id"] for row in
-                 load_state(drive_root).filter_attempts(tool_name="review_skill", task_id=record.get("task_id")))):
+    # Only the whole wave's participation says whether the panel was dispatched (an answer, a malformed reply, an observed
+    # or superseded operation) or proven unsent; a reservation says neither. The write-ahead paid stamp is the Max Review
+    # Cycles debit alone: it can land for an unresolved start request before any POST. The price stays its own fact below.
+    participation = review_participation(record)
+    if participation in {"answered", "sent"}:
         accounting.append("paid panel dispatch (counts toward Max Review Cycles)")
+    else:
+        refusal = record.get("dispatch_refusal") or {}
+        accounting.append("no panel was dispatched" + (": " + str(refusal.get("kind") or "refused") if refusal else "")
+                          if participation in {"refused", "prepared", "paused"} else "panel dispatch not confirmed")
+        if any(row.paid and row.review_record_id == record["record_id"] for row in
+               load_state(drive_root).filter_attempts(tool_name="review_skill", task_id=record.get("task_id"))):
+            accounting.append("counts toward Max Review Cycles")
     subtotal = usage.get("priced_usd")
     if subtotal is not None:
         accounting.append(f"{usd_text(subtotal)} for the priced calls")

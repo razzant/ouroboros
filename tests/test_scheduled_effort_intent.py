@@ -72,7 +72,7 @@ def runtime(tmp_path, monkeypatch, _rebind_runtime_roots_between_tests):
 
 
 def _event(runtime, monkeypatch, *, effort=_OMITTED, pin="", kind="api_model",
-           target="openai/effort-fixture-model"):
+           target="openai/effort-fixture-model", work="high", **fields):
     from ouroboros.tools.control_scheduling import _schedule_task
     from ouroboros.tools.registry import ToolContext
     from tests._shared import configure_test_subagent
@@ -80,10 +80,10 @@ def _event(runtime, monkeypatch, *, effort=_OMITTED, pin="", kind="api_model",
     sid = configure_test_subagent(monkeypatch, kind=kind, target=target, effort=pin)
     parent = ToolContext(repo_dir=runtime.repo, drive_root=runtime.drive, task_id="parent",
                          task_depth=0, current_chat_id=7, task_metadata={"root_task_id": "parent"})
-    parent.active_model, parent.active_effort, parent.active_use_local = "openai/parent", "high", False
+    parent.active_model, parent.active_effort, parent.active_use_local = "openai/parent", work, False
     kwargs = {} if effort is _OMITTED else {"effort": effort}
     reply = _schedule_task(parent, subagent_id=sid, objective="Inspect this source",
-                           expected_output="One finding", memory_mode="empty", **kwargs)
+                           expected_output="One finding", memory_mode="empty", **kwargs, **fields)
     assert len(parent.pending_events) == 1, reply
     event = parent.pending_events[0]
     assert event["type"] == "schedule_subagent"
@@ -148,21 +148,41 @@ def test_every_raw_tier_reaches_dispatch_from_the_real_child_event(runtime, monk
     assert dispatch.effort_fact == {"requested": effort, "applied": effort, "source": "auto"}
 
 
-@pytest.mark.parametrize("effort", [_OMITTED, "", None], ids=["omitted", "blank", "null"])
-def test_no_public_request_keeps_the_recommended_default(runtime, monkeypatch, effort):
+def test_an_openrouter_childs_serving_choice_and_work_level_share_the_persisted_snapshot(runtime, monkeypatch):
+    """#4995's per-child serving choice and an Auto child's work level ride one configured snapshot through
+    admission and the persisted queue; neither replaces the other."""
     from ouroboros.agent_dispatch import resolve_dispatch_axes
 
-    _, event = _event(runtime, monkeypatch, effort=effort)
+    monkeypatch.setattr("ouroboros.pricing.read_openrouter_endpoint_catalog", lambda *_a, **_k: ({}, ""))
+    monkeypatch.setattr("ouroboros.tools.control_models.cyber_pro", lambda _ctx: False)
+    _, event = _event(runtime, monkeypatch, target="openrouter::z-ai/glm-5.3", work="low", route_options={})
+    chosen = {"work_effort": "low", "route_options": {}, "route_options_route": "openrouter::z-ai/glm-5.3"}
+    assert {key: event["configured_subagent"].get(key) for key in chosen} == chosen
+    _admit(runtime, event)
+    task = _restore(runtime)
+    assert {key: task["configured_subagent"].get(key) for key in chosen} == chosen
+    assert resolve_dispatch_axes(task).effort_fact == {"requested": "", "applied": "low", "source": "auto"}
+
+
+@pytest.mark.parametrize("effort", [_OMITTED, "", None], ids=["omitted", "blank", "null"])
+@pytest.mark.parametrize("work,applied", [("high", "high"), ("", "xhigh")], ids=["work-level", "no-work-level"])
+def test_no_public_request_starts_at_the_works_level(runtime, monkeypatch, effort, work, applied):
+    """Auto starts at the level the scheduling work ran at (captured on the row), else the recommended default."""
+    from ouroboros.agent_dispatch import resolve_dispatch_axes
+
+    _, event = _event(runtime, monkeypatch, effort=effort, work=work)
+    assert event["configured_subagent"].get("work_effort", "") == work
     task = _admit(runtime, event)
     assert task["requested_effort"] == task["metadata"]["requested_effort"] == ""
-    assert resolve_dispatch_axes(task).effort_fact == {"requested": "", "applied": "xhigh", "source": "auto"}
+    assert resolve_dispatch_axes(task).effort_fact == {"requested": "", "applied": applied, "source": "auto"}
 
 
 def test_old_event_without_request_survives_restore_without_inventing_one(runtime, monkeypatch):
     from ouroboros.agent_dispatch import resolve_dispatch_axes
 
     _, event = _event(runtime, monkeypatch)
-    del event["requested_effort"]  # Shape of a pre-request scheduling event.
+    del event["requested_effort"]  # Shape of a pre-request scheduling event, written before the work level was captured.
+    del event["configured_subagent"]["work_effort"]
     task = _admit(runtime, event)
     assert "requested_effort" not in task and "requested_effort" not in task["metadata"]
     task = _restore(runtime)

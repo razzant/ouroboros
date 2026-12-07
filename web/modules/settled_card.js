@@ -285,7 +285,7 @@ export function syncClosingSentence(record, detail) {
 
 // The words a settled card reads from its ending: its sentence and line, the host's word on whether that sentence
 // named the run, its name, schedule and place.
-const ENDING_WORDS = ['wake_summary', 'wake_line', 'named_by_summary', 'suggested_name', 'title', 'schedule_name', 'place_origin'];
+const ENDING_WORDS = ['wake_summary', 'wake_line', 'named_by_summary', 'suggested_name', 'title', 'schedule_name', 'place_origin', 'convertible_to_project', 'main_message_sent', 'schedule_report_only'];
 
 /** The terminal facts a replayed history row froze for its card (chat.js `historicalTerminals`, settled through
  *  `noteTaskDetails`): its durable terminal, the current outcome's phase, and its ending's words. */

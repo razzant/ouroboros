@@ -505,7 +505,7 @@ def test_local_readonly_verify_is_typed_zero_run_only(tmp_path, monkeypatch):
 
 def test_ordinary_fresh_start_ignores_actor_first_zero_run_receipt_surface(tmp_path):
     from ouroboros.outcomes import verification_receipts_path
-    from ouroboros.tools.delegate_integration import claimed_start_request
+    from ouroboros.delegate_start_claims import claimed_start_request
     from ouroboros.tools.registry import ToolContext
 
     data = tmp_path / "data"

@@ -2699,3 +2699,33 @@ def test_a_shrinking_telegram_composer_keeps_its_visible_caret(shell_ui, project
         else:
             assert visible(after), (scenario, before, capped, after)
     facts(f'composer-caret-{"project" if project_room else "main"}-{shell_ui["engine"]}', samples)
+
+
+# The feed's end reserve for focus against what floats over its end, with the keyboard up and a draft in the field.
+END_RESERVE = """() => { const feed = document.querySelector('#chat-messages'), button = document.querySelector('#page-chat .chat-scroll-bottom-btn');
+    const area = document.querySelector('#chat-input-area');
+    return { open: document.body.classList.contains('keyboard-open'), shown: getComputedStyle(button).visibility === 'visible',
+        reserve: feed.getBoundingClientRect().bottom - parseFloat(getComputedStyle(feed).scrollPaddingBottom),
+        button: button.getBoundingClientRect().top, composer: area.getBoundingClientRect().top,
+        air: [getComputedStyle(feed).getPropertyValue('--composer-air').trim(), getComputedStyle(area).getPropertyValue('--composer-air').trim()] }; }"""
+
+
+@pytest.mark.parametrize('height,draft', [(508, 'short'), (380, 'long'), (238, 'short')])
+def test_the_feeds_end_reserve_clears_a_floating_scroll_to_latest_while_typing(shell_ui, height, draft):
+    """While the keyboard is up the composer keeps only its typing air, and ↓ floats above its capsule row: the feed reads
+    the same air as the composer (the room's), so its end reserve for keyboard focus begins at or above both, at every
+    visual viewport and draft length (DESIGN "A room's edges")."""
+    texts = ['Review note ' + str(i) + '. ' + 'words ' * (i % 14 + 1) for i in range(56)]
+    page, field, _ = loaded_browser_room(shell_ui, False, texts, addressed=True)
+    field.fill('notes' if draft == 'short' else '\n'.join(['unfinished draft'] * 12))
+    field.focus()
+    page.evaluate('h => window.__viewport(h)', height)
+    page.wait_for_function("document.body.classList.contains('keyboard-open')")
+    still(page)
+    page.locator('#chat-messages').evaluate("f => { f.scrollTop = f.scrollHeight - 1450; f.dispatchEvent(new Event('scroll')); }")
+    page.wait_for_selector('#page-chat .chat-scroll-bottom-btn.visible', timeout=3000)
+    still(page)
+    state = page.evaluate(END_RESERVE)
+    assert state['open'] and state['shown'], ('the case: typing with ↓ shown', state)
+    assert state['air'][0] == state['air'][1], ('the feed reads the composer\'s air', state)
+    assert state['reserve'] <= min(state['button'], state['composer']) + 0.5, ('the end reserve clears ↓ and the composer', state)

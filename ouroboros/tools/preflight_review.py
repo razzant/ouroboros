@@ -8,7 +8,7 @@ code waves and the commit panel. A ``surface=preflight`` record never answers th
 commit panel (the reuse key carries the surface). ``deterministic_only`` keeps the
 free release metadata and labelled worktree book balance (``commit_gate.release_diagnostics``);
 ``advisory_review`` stays callable under the old name. ``review_status`` is the
-read-only diagnostic of commit attempts and the checkout's preflight freshness.
+read-only diagnostic of commit attempts and review waves and the checkout's preflight freshness.
 """
 
 from __future__ import annotations
@@ -55,26 +55,30 @@ def _next_step() -> str:
             "allowance as the panel (a new panel wave keeps the last one; a matching earlier look is reused free).")
 
 
-def _predecessor_commit_rows(ctx, canonical, repo_key, task_filter, tool_name=""):
-    """``(rows, dropped ids, gap, unread ids)``: this checkout's commit attempts of the tasks the owner's recorded
-    Continue chain leads from to this one, each read from that task's own admitted drives
-    (``review_collection.commit_attempt_roots``), never from another task's fork. Optional history: a read that fails is
-    named once in ``gap`` and leaves this drive's own rows and any rows already proven on higher-priority drives alone.
-    ``dropped`` are the known predecessors whose copies on this fork are no source: the verified ones (their rows
-    replace the copies) and the ones that could not be read or verified. An empty ``repo_key`` (another checkout's
-    filter) lists and reads no drive, so nothing replaces a copy there; only the drive this call reads is asked whether
-    it is a predecessor's own source (the shared canonical drive, or its retained drive by the existing placement check,
-    ``source_retention.retained_child_root``), and the rows it holds of such a predecessor stay as ``unread`` history,
-    never evidence. A tool filter no commit attempt answers walks no chain and no drive."""
+def _predecessor_attempt_rows(ctx, canonical, repo_key, task_filter, tool_name="", wave_key=""):
+    """``(rows, dropped ids, gap, unread ids)``: this checkout's commit attempts and review waves of the tasks the
+    owner's recorded Continue chain leads from to this one, each read from that task's own admitted drives
+    (``review_collection.commit_attempt_roots``), never from another task's fork. The first admitted drive holding an
+    identity wins it, except that a wave row's custody (the canonical root, ``review_change_custody.review_state_root``)
+    wins its identity and still answers past an unreadable drive. Optional history: a read that fails is named once in
+    ``gap`` and leaves this drive's own rows and any rows already proven on higher-priority drives alone. ``dropped``
+    are the known predecessors whose copies on this fork are no source: the verified ones (their rows replace the
+    copies) and the ones that could not be read or verified. An empty ``repo_key`` (another checkout's filter) lists
+    and reads no drive of the task: its waves of the checkout the filter targets (``wave_key``) are read only where
+    their custody is, nothing replaces a commit copy there, and only the drive this call reads is asked whether it is a
+    predecessor's own source (the shared canonical drive, or its retained drive by the existing placement check,
+    ``source_retention.retained_child_root``); the commit rows it holds of such a predecessor stay as ``unread``
+    history, never evidence. A tool filter neither a commit attempt nor a wave answers walks no chain and no drive."""
     from ouroboros.owner_continue import continuation_chain
     from ouroboros.review_state import _load_state_unlocked
     from ouroboros.review_state_records import _attempt_identity_tuple
+    from ouroboros.review_status_projection import PREDECESSOR_TOOLS, WAVE_RECORD_TOOLS
     from ouroboros.source_retention import retained_child_root
     from ouroboros.task_results import load_task_result
     from ouroboros.tools.review_collection import commit_attempt_roots
 
-    own, tools = str(getattr(ctx, "task_id", "") or ""), {"commit_reviewed", "vcs_commit_reviewed"}
-    if not own or task_filter == own or (tool_name and tool_name not in tools):
+    own, wanted = str(getattr(ctx, "task_id", "") or ""), ({tool_name} if tool_name else PREDECESSOR_TOOLS)
+    if not own or task_filter == own or not wanted <= PREDECESSOR_TOOLS:
         return [], set(), "", set()
     gaps, linked, seen, unreadable_link = [], [], {own}, ""
     current = own
@@ -110,11 +114,29 @@ def _predecessor_commit_rows(ctx, canonical, repo_key, task_filter, tool_name=""
         gaps.append("the recorded Continue of " + ", ".join(unverified) + " is not verified or could not be read")
 
     rows, reads, unread = [], {}, set()  # one read per physical drive for the whole call
+
+    def attempts(root):
+        key = str(pathlib.Path(root).resolve(strict=False))
+        if key not in reads:
+            try:
+                reads[key] = _load_state_unlocked(root, strict_attempt_authority=True).attempts
+            except Exception as exc:
+                reads[key] = exc
+        if isinstance(reads[key], Exception):
+            gaps.append(f"{root} could not be read ({type(reads[key]).__name__})")
+        return reads[key]
+
     drive = pathlib.Path(ctx.drive_root).resolve(strict=False) if getattr(ctx, "drive_root", None) else None
+    custody = str(pathlib.Path(canonical).resolve(strict=False))
+    waves, commits = (wanted & WAVE_RECORD_TOOLS if wave_key else set()), wanted - WAVE_RECORD_TOOLS
     targets = ([task_filter] if task_filter in verified else ()) if task_filter else sorted(verified)
     for task in targets:
         if not repo_key:  # another checkout's filter lists no drive of the task: only the one this call reads is asked
-            if drive is not None:
+            found = attempts(canonical) if waves else ()  # that checkout's waves, read only where their custody is
+            if not isinstance(found, Exception):
+                rows.extend(row for row in found
+                            if row.task_id == task and row.repo_key == wave_key and row.tool_name in waves)
+            if drive is not None and commits:
                 try:
                     if (drive == pathlib.Path(canonical).resolve(strict=False)
                             or retained_child_root(canonical, drive, task, strict=True)):
@@ -122,7 +144,11 @@ def _predecessor_commit_rows(ctx, canonical, repo_key, task_filter, tool_name=""
                 except Exception as exc:
                     gaps.append(f"{drive} could not be read ({type(exc).__name__})")
             continue
-        held = {}
+        held, blocked = {}, False
+        found = attempts(canonical) if waves else ()  # a wave's custody row first: a busy retained drive hides none
+        for row in () if isinstance(found, Exception) else found:  # (#3418); retained drives stay legacy fallback
+            if row.task_id == task and row.repo_key == repo_key and row.tool_name in waves:
+                held[_attempt_identity_tuple(row)] = row
         try:
             roots = commit_attempt_roots(
                 ctx, task, verified_canonical=canonical,
@@ -130,19 +156,22 @@ def _predecessor_commit_rows(ctx, canonical, repo_key, task_filter, tool_name=""
             )
         except Exception as exc:
             gaps.append(f"the drives of {task} could not be listed ({type(exc).__name__})")
+            rows.extend(held.values())
             continue
         for root in roots:
-            key = str(pathlib.Path(root).resolve(strict=False))
-            if key not in reads:
-                try:
-                    reads[key] = _load_state_unlocked(root, strict_attempt_authority=True).attempts
-                except Exception as exc:
-                    reads[key] = exc
-            if isinstance(reads[key], Exception):
-                gaps.append(f"{root} could not be read ({type(reads[key]).__name__})")
-                break  # keep rows already proven on higher-priority drives; stop before any staler fallback
-            for row in reads[key]:  # this task's own rows only; the first admitted drive holding an identity wins
-                if row.task_id == task and row.repo_key == repo_key and row.tool_name in tools:
+            kept = str(pathlib.Path(root).resolve(strict=False)) == custody
+            if blocked and not (kept and waves):
+                continue  # keep rows already proven on higher-priority drives; read no staler commit fallback
+            found = attempts(root)
+            if isinstance(found, Exception):
+                blocked = True
+                continue
+            for row in found:  # this task's own rows only; the first admitted drive holding an identity wins
+                if row.task_id != task or row.repo_key != repo_key:
+                    continue
+                if row.tool_name in waves and kept:
+                    held[_attempt_identity_tuple(row)] = row  # a wave's custody row wins its identity
+                elif not blocked and row.tool_name in commits | waves:
                     held.setdefault(_attempt_identity_tuple(row), row)
         rows.extend(held.values())
     dropped = verified | set(linked)
@@ -165,9 +194,11 @@ def _handle_review_status(
     canonical = ledger_root(ctx)
     repo_dir = getattr(ctx, "repo_dir", "")
     checkout = make_repo_key(pathlib.Path(repo_dir)) if repo_dir else ""
-    # A filter on this drive does not open a different checkout on a predecessor's drive.
-    rows, predecessors, gap, unread = _predecessor_commit_rows(
-        ctx, canonical, checkout if not repo_key or repo_key == checkout else "", task_id, tool_name)
+    # A filter on this drive does not open a different checkout on a predecessor's drive; that checkout's waves are
+    # read only where their custody is (the canonical root, which keeps this drive's own waves too).
+    rows, predecessors, gap, unread = _predecessor_attempt_rows(
+        ctx, canonical, checkout if not repo_key or repo_key == checkout else "", task_id, tool_name,
+        wave_key=repo_key or checkout)
     projection = build_review_projection(
         ctx.drive_root, repo_dir=repo_dir, repo_key=repo_key, tool_name=tool_name,
         task_id=task_id, attempt=attempt,
@@ -188,7 +219,17 @@ def _handle_review_status(
         # or another task reads nothing more for it.
         projection.update(allowance_field(ctx, resolve_root_task_id(ctx), "commit_reviewed"))
     payload = build_review_status_payload(projection, next_step=_next_step(), include_raw=include_raw)
-    return json.dumps(payload, ensure_ascii=False, indent=2)
+    text = json.dumps(payload, ensure_ascii=False, indent=2)
+    wave = payload.get("wave_record") or {}
+    if (payload.get("review_reference") or {}).get("surface") == "result" and wave.get("aggregate"):
+        # This text names a result record's settled verdict, so a whole response tells the author that verdict
+        # (``review_result._told_last``). It names no row's words: no receipt, ACK or wait cursor.
+        from ouroboros.tools.tool_result import ToolResult, _classify_legacy_text, _publish_tool_result
+
+        status, code, meta = _classify_legacy_text(text)
+        return _publish_tool_result(ctx, ToolResult(status=status, code=code, text=text, meta={
+            **meta, "wave_record_verdict": {"record_id": str(wave["record_id"]), "verdict": str(wave["aggregate"])}}))
+    return text
 
 
 def _param(param_type: str, description: str, **extra: Any) -> Dict[str, Any]:
@@ -229,8 +270,10 @@ _PREFLIGHT_DESCRIPTION = (
 )
 
 _REVIEW_STATUS_DESCRIPTION = (
-    "Read-only diagnostic of reviewed commits: attempts for this checkout, including recorded Continue predecessors "
-    "(`predecessor_attempts_gap` names any not read), with the last matching attempt's block reason and guidance; the newest preflight look (`preflight`) and whether the worktree "
+    "Read-only checkout review status; a change, result or skill attempt adds its own record (`wave_record`) "
+    "and its $0 read (`wave_reader`). Includes recorded Continue predecessors "
+    "(`predecessor_attempts_gap` names any not read), the last matching attempt's block reason and guidance; "
+    "the newest preflight look (`preflight`) and whether the worktree "
     "moved since it (`stale_from_edit`, its editor when a tool recorded the edit); where this drive keeps the "
     "retired advisory lane's and obligation layer's rows (`advisory_run_archive`, `obligation_archive`, history "
     "only); beside the current task's code-review status in this checkout (no task_id, or its own), this work's paid "

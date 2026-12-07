@@ -16,8 +16,9 @@ from __future__ import annotations
 import copy
 import logging
 import pathlib
-from typing import Any, Dict, Iterable, Optional
+from typing import Any, Callable, Dict, Iterable, List, Optional
 
+from ouroboros.review_owner_custody import OPENED_SURFACES, durable_outcome
 from ouroboros.utils import utc_now_iso
 
 log = logging.getLogger(__name__)
@@ -233,10 +234,64 @@ def arm_rejoin(ctx: Any, wave: Any) -> None:
     ctx._current_review_attempt_number = int(rejoin.attempt or 0)
 
 
+def opened_reservation(ctx: Any, wave: Any, reserve: Callable[[], None],
+                       withdraw: Optional[Callable[[str], List[Dict[str, Any]]]] = None) -> Callable[[], None]:
+    """``reserve`` (the wave's roster row, written before any worker starts) that also opens the wave's
+    one ledger record (#3418): revision 0, each reserved seat under its operation with its send unproven,
+    readable by its id before any seat can be sent. A reservation is neither a send nor a spend; the wave's settlement
+    writes its outcome over the record under the same id. A record that cannot be written fails the reservation as an
+    attempt row that cannot: no worker starts, so the reserved row is ``withdraw``n as the proved no-send it is (its
+    seats ``not_dispatched`` at $0, never an open operation the next identical request would wait on), and a record
+    the failed write still left readable by its id closes from those seats. A rejoin opens none."""
+    if getattr(wave, "rejoin", None) is not None or wave.request.surface not in OPENED_SURFACES:
+        return reserve
+
+    def opened() -> None:
+        from ouroboros import review_ledger as ledger
+        from ouroboros.tools import review_change
+
+        reserve()
+        drive = ledger.ledger_root(ctx)
+        try:
+            forensic = review_change._forensic(ctx)
+            forensic["triad_raw"] = [{**row, **({"status": "pending", "operation_state": "pending_dispatch"}
+                                                if row.get("operation_state") == "in_flight" else {})}
+                                     for row in (ctx._review_reserved_roster or {}).get("multi_model_review") or []]
+            record = ledger.build_wave_record(review_change.wave_facts(ctx, wave, outcome={}, forensic=forensic),
+                                              surface=wave.request.surface, record_id=wave.record_id, drive_root=drive)
+            review_change._finish_record(record, wave, {}, reuse_key=wave.reuse_key)
+            record.revision = 0
+            ledger.write_record(drive, record)
+        except Exception as exc:
+            if withdraw is not None:
+                _withdraw_opened(ctx, wave, drive, withdraw(f"{type(exc).__name__}: {exc}"))
+            raise
+    return opened
+
+
+def _withdraw_opened(ctx: Any, wave: Any, drive: pathlib.Path, unsent: List[Dict[str, Any]]) -> None:
+    """A record the failed open still left readable (its file written, its index not) closes from the withdrawn
+    seats (``review_pause._settle_left_record``): a NOT_DISPATCHED wave, never one pending on seats nobody sent.
+    Best effort: a record still unreadable here is closed by the next collection, which reads the same rows."""
+    from ouroboros import review_ledger as ledger
+    from ouroboros import review_pause
+
+    try:
+        if not unsent or not ledger.load_record(drive, wave.record_id):
+            return
+        review_pause._settle_left_record(
+            {"record_id": wave.record_id, "task_id": str(getattr(ctx, "task_id", "") or ""), "retry_key": wave.retry_key,
+             "canonical_root": str(drive), "drive_root": str(drive)},
+            [review_pause._left_seat("multi_model_review", str(row.get("slot_id") or ""), row, row) for row in unsent],
+            final=False)
+    except Exception:
+        log.warning("review record %s of a withdrawn reservation stays as written", wave.record_id, exc_info=True)
+
+
 def install_paid_stamp(ctx: Any, wave: Any) -> Dict[str, int]:
     """The wave's attempt row, keyed by the REVIEWED root so the shared per-task-tree
-    ceiling of (this root, ``review_change``) counts it: the reservation writes the
-    roster before any worker starts, unpaid; the first physical dispatch merges the
+    ceiling of (this root, ``review_change``) counts it: the reservation writes the roster and opens the
+    wave's record (``opened_reservation``) before any worker starts, unpaid; the first physical dispatch merges the
     write-ahead paid fact onto that row (``review_state_custody.mark_review_attempt_paid``);
     the delegated start token is checkpointed onto its reserved seat
     (``checkpoint_pending_review_invocation``), so a restart finds the exact invocation
@@ -286,7 +341,30 @@ def install_paid_stamp(ctx: Any, wave: Any) -> Dict[str, int]:
             drive, attempt=holder["attempt"], review_retry_key=wave.retry_key, surface=surface, slot_id=slot_id,
             operation_id=operation_id, invocation_id=invocation_id, **identity)
 
-    ctx._review_paid_stamp = ReviewPaidStamp(_write, fail_closed=True, reserve=lambda: _record(paid=False))
+    def _withdraw(cause: str) -> List[Dict[str, Any]]:
+        """The reserved, still unpaid row of a wave whose record could not be opened: no worker started, so each seat
+        is ``not_dispatched`` at $0 and the attempt a closed infra failure (``opened_reservation``). ``[]`` when there
+        is no such row or its write fails: then it stays as reserved, for its owner's proven death to close."""
+        if not holder["attempt"] or holder["paid"]:
+            return []
+        words = f"its review record could not be opened ({cause}); no seat was sent"
+        reserved = getattr(ctx, "_review_reserved_roster", None)
+        unsent = [{**row, "status": "not_dispatched", "operation_state": "not_dispatched", "late_result_pending": False,
+                   "failure_code": "", "error": words, "reported_cause": words, "cost_usd": 0.0}
+                  for row in copy.deepcopy(list((reserved if isinstance(reserved, dict) else {}).get("multi_model_review") or []))]
+        try:
+            update_state(drive, lambda state: state.record_attempt(attempt_record(
+                wave, ctx, status="failed", phase="infra", paid=False, attempt=holder["attempt"],
+                late_result_pending=False, block_reason="infra_failure",
+                block_details=f"The review record could not be opened before any seat was sent ({cause}).",
+                triad_raw_results=unsent)))
+        except Exception:
+            log.warning("review attempt %s of an unopened record stays reserved", holder["attempt"], exc_info=True)
+            return []
+        return unsent
+
+    ctx._review_paid_stamp = ReviewPaidStamp(_write, fail_closed=True, reserve=opened_reservation(
+        ctx, wave, lambda: _record(paid=False), _withdraw))
     ctx._review_pending_invocation_checkpoint = _checkpoint
     return holder
 
@@ -419,17 +497,20 @@ def collect_recorded_commit_actor(ctx, surface: str, slot_id: str, retry_key: st
     if getattr(ctx, "_review_read_only", False) and row and not _row_is_pending(row):
         return dict(row)
     identity = _recorded_commit_identity(ctx, surface, row, retry_key)
-    root = custody_root(ctx)
+    root, owner = custody_root(ctx), getattr(ctx, "_pending_review_attempt", None)
     try:
         request, slot = recorded_review_assignment(root, **identity)
     except FileNotFoundError:
         assignment = preparing_live_review_assignment(**identity)
         if assignment is None:
-            return collect_recorded_review_actor(root, **identity, usage_ctx=ctx)
+            return collect_recorded_review_actor(root, **identity, usage_ctx=ctx, attempt=owner)
         request, slot = assignment
     except (OSError, ValueError, KeyError, TypeError):
-        return collect_recorded_review_actor(root, **identity, usage_ctx=ctx)
-    recovered = recover_review_producer(root, request, slot, row)
+        return collect_recorded_review_actor(root, **identity, usage_ctx=ctx, attempt=owner)
+    try:
+        recovered = recover_review_producer(root, request, slot, row, raise_unread=True)
+    except OSError:  # saved bytes that did not read now stay a gap (``_collect_pending_row``), never a lost seat
+        return collect_recorded_review_actor(root, **identity, usage_ctx=ctx, attempt=owner)
     if recovered is not None and recovered.operation_state != "in_flight" and recovered.failure_code != "review_continuation_handoff_unknown":
         from ouroboros.review_seat_outcome import publish_seat_execution
         publish_seat_execution(request, slot, recovered, ctx)
@@ -442,7 +523,7 @@ def collect_recorded_commit_actor(ctx, surface: str, slot_id: str, retry_key: st
     foreign = identity["task_id"] != str(getattr(ctx, "task_id", "") or "")
     if live is None and ((foreign and not continuation) or getattr(ctx, "_review_read_only", False)
                          or not invocation or invocation.get("state") != "pending"):
-        return collect_recorded_review_actor(root, **identity, usage_ctx=ctx)
+        return collect_recorded_review_actor(root, **identity, usage_ctx=ctx, attempt=owner)
     if continuation and foreign and invocation.get("handoff") != HANDOFF_UNSENT:
         bound, actor = lookup_recorded_continuation_start(root, request, slot, row, token)
         if not bound:
@@ -617,9 +698,9 @@ def settled_seats(ledger, attempt, record=None):
     already read it) confirms closed, each under the operation its record seat names: ``(record, seats)``. A seat the
     row already closed stands as it is. One the row still holds open (a row write an earlier collection's busy
     shared-state lock deferred, #2779) stands only with its own operation's durable terminal outcome, never on the
-    record's word alone: its producer's retained outcome (``_durable_outcome``), else, for a delegated seat whose
-    outcome still names its start, that start's own custody record (``custody_closed_seats``). Every counted seat must
-    stand; an additional seat that does not (a running adviser) keeps its custody and is left out. ``None`` when the
+    record's word alone: its producer's retained outcome (``review_owner_custody.durable_outcome``), else, for a delegated seat
+    whose outcome still names its start, that start's own custody record (``custody_closed_seats``). Every counted seat
+    must stand; an additional seat that does not (a running adviser) keeps its custody and is left out. ``None`` when the
     record proves nothing, a counted seat does not stand, or the attempt keeps no rows of its own."""
     from ouroboros.review_custody import _row_is_pending
     from ouroboros.review_ledger import seat_open
@@ -645,7 +726,7 @@ def settled_seats(ledger, attempt, record=None):
             if row in counted:
                 return None
             continue
-        seat = row if not _row_is_pending(row) else _durable_outcome(ledger, attempt, row)
+        seat = row if not _row_is_pending(row) else durable_outcome(ledger, attempt, row)
         if seat is None:
             held.add(seat_key(row))
         else:
@@ -657,36 +738,6 @@ def settled_seats(ledger, attempt, record=None):
     if not (counted or rows) or any(seat_key(row) not in standing for row in counted):
         return None
     return record, seats
-
-
-_DURABLY_TERMINAL = frozenset({"settled", "late_settled", "not_dispatched"})
-
-
-def _durable_outcome(ledger, attempt, row):
-    """The terminal outcome a seat its attempt row still holds open has on disk: the producer's own retained outcome
-    under the seat's recorded assignment (``review_operation.recover_review_producer``, read as
-    ``review_pause._left_roster_settled`` reads it), the very actor its wave's collection merges, terminal under the
-    row's own operation. Local reads only, never a send, a join or a remote poll; ``None`` for a missing, unreadable,
-    differently bound, lost or still running outcome."""
-    from dataclasses import asdict
-
-    from ouroboros.review_operation import recorded_review_assignment, recover_review_producer
-
-    surface, own = row["surface"], {key: value for key, value in row.items() if key != "surface"}
-    try:
-        request, slot = recorded_review_assignment(
-            ledger, task_id=str(attempt.task_id or ""), surface=surface, row=own,
-            retry_key=str(attempt.review_retry_key or ""), root_task_id=str(attempt.root_task_id or ""),
-            review_contract=str(attempt.review_contract_fingerprint or ""))
-        actor = recover_review_producer(ledger, request, slot, own)
-    except Exception:
-        log.debug("review seat %s: its durable outcome is unreadable; the row stays held", own.get("slot_id"),
-                  exc_info=True)
-        return None
-    if (actor is None or str(actor.operation_state or "") not in _DURABLY_TERMINAL
-            or str(actor.operation_id or "") != str(own.get("operation_id") or "")):
-        return None
-    return {**asdict(actor), "surface": surface, "slot_id": str(own.get("slot_id") or own.get("slot") or "")}
 
 
 def late_write_check(ctx, phase, record_id, triad, scope):

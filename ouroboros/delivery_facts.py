@@ -1,9 +1,9 @@
 """One-shot facts at the finish door and the answer they returned (leaf of ``loop_delivery``).
 
-The pre-delivery notice, a red check, children's results and a non-blocking result review's outcome each return an
-answer once. Like an owner follow-up they leave the next answer fresh: prose after them is delivered as written,
-without a selection only ``finish_task`` could make (on the stand Qwen3.5-9B repeated its report instead, and its
-turn never ended). Three rules keep that honest for every model:
+The pre-delivery notice, a red check, children's results and a result review's outcome each return an answer once.
+Like an owner follow-up they leave the next answer fresh: prose after them is delivered as written, without a
+selection only ``finish_task`` could make (on the stand Qwen3.5-9B repeated its report instead, and its turn never
+ended). Three rules keep that honest for every model:
 
 * the text the model wrote to the person never disappears: when a later final (prose, a selection or a forced
   answer) replaces the answer the facts returned, that answer is shown as an interim message first, unless the new
@@ -14,8 +14,8 @@ turn never ended). Three rules keep that honest for every model:
 * work after the facts (evidence changed) leaves the next prose a fresh answer bound to the new evidence; a selection
   by ``answer_sha256`` names the old answer with its old evidence, so changed evidence returns once and a repeated
   selection then delivers until new work.
-Real debts (owner mail, a blocking review, a skill action, handover, plan, services) and an armed episode hold as
-before.
+Real debts (owner mail, a skill action, handover, plan, services) and an armed episode hold as before; a result
+review holds none since Blocking left the product (#3418).
 """
 from __future__ import annotations
 
@@ -94,9 +94,7 @@ def evidence_notice_control(revision: int, fingerprint: str) -> str:
     return f"evidence_changed:{revision}:{fingerprint}"
 
 
-def note_shown_review(tools: Any, limit_ctx: Any, llm_trace: Dict[str, Any], shown: list, cause: str) -> None:
-    """An outcome shown once is a one-shot fact; a blocking hold is a debt, and nothing is noted for it."""
-    from ouroboros.tools.review_result import BLOCKING_REFUSAL_CAUSE, _blocking_enforcement
-
-    if shown and cause != BLOCKING_REFUSAL_CAUSE and not _blocking_enforcement():
+def note_shown_review(tools: Any, limit_ctx: Any, llm_trace: Dict[str, Any], shown: list) -> None:
+    """A result review's outcome shown once is a one-shot fact; a hold that showed nothing is noted as nothing."""
+    if shown:
         note_delivery_facts(tools, limit_ctx, llm_trace)

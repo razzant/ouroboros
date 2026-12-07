@@ -1382,7 +1382,7 @@ def _no_tool_final_answer(
         record_review_decision(llm_trace, "author_stop", ctx=tools._ctx)
     if not stopping and result_review_at_delivery(tools._ctx, content or "", llm_trace, _hold_for_review):
         cause = _hold_cause(tools._ctx)
-        note_shown_review(tools, limit_ctx, llm_trace, shown_review, cause)
+        note_shown_review(tools, limit_ctx, llm_trace, shown_review)
         return held("result_review", cause)
     candidate = getattr(tools._ctx, "_delivery_candidate", None)
 
@@ -1517,7 +1517,8 @@ def _no_tool_final_answer(
     for key, value in (getattr(tools._ctx, "_completion_selected", None) or {}).items():
         if (key in {"wake_summary", "about_work_task_id"} and value) or (key == "fold_read" and value is True):
             limit_ctx.accumulated_usage[key] = value
-    if getattr(tools._ctx, "_owner_message_sent", False): limit_ctx.accumulated_usage["owner_message_sent"] = True
+    for _flag in ("owner_message_sent", "main_message_sent", "main_message_sent_latest"):
+        if getattr(tools._ctx, f"_{_flag}", False): limit_ctx.accumulated_usage[_flag] = True
     from ouroboros.swarm_receipt import retain_comparison
     retain_comparison(tools._ctx)
     accept_handover_selection(tools._ctx, llm_trace)

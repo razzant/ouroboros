@@ -676,3 +676,55 @@ def test_the_row_switch_and_the_list_level_switch_are_independent():
     )
     assert list_on.enabled is True
     assert [row.enabled for row in list_on.items] == [True, False]
+
+
+# --- a ``family/<key>`` model (owner decision 2026-12-03): saved and reopened as the row's own bytes ---
+
+
+def _family_setting(target, effort=None, review=False):
+    row = {"subagent_id": "neon", "recommended_use": "Review.", "enabled": True, "access": "full",
+           "route": {"kind": "agent_session", "target_id": target}}
+    if effort is not None:
+        row["effort"] = effort
+    if review:
+        row["review_eligible"] = True
+    return {"enabled": True, "items": [row]}
+
+
+@pytest.mark.parametrize("target", ["agy=family/gemini-4-neon", "cursor=family/grok-4.7"])
+@pytest.mark.parametrize("effort", [None, "low"])
+def test_a_family_row_round_trips_byte_for_byte_with_inherited_or_pinned_effort(target, effort):
+    config = parse_configured_subagents(_family_setting(target, effort))
+    [row] = config.items
+    assert (row.route.target_id, row.effort) == (target, effort or "")
+    text = serialize_configured_subagents(config)
+    again = json.loads(text)["items"][0]
+    assert again["route"]["target_id"] == target
+    assert again.get("effort", "") == (effort or "")
+    assert normalize_configured_subagents(json.loads(text))[1] == text, "reopen and save change no byte"
+
+
+@pytest.mark.parametrize("target", ["agy=gemini-4-neon-high", "cursor=grok-4.7-xhigh-fast"])
+def test_saved_exact_pins_reopen_unchanged(target):
+    [row] = parse_configured_subagents(_family_setting(target)).items
+    assert row.route.target_id == target
+    with pytest.raises(ValueError, match="conflicts with compound route effort"):
+        parse_configured_subagents(_family_setting(target, "low"))
+
+
+@pytest.mark.parametrize("model", ["family/", "\ufefffamily/grok-4.7", "family/\ufeffgrok-4.7", "family/grok-4.7\ufeff"])
+def test_a_selector_without_a_family_is_refused_at_save(model):
+    """What the page refuses to reopen (``/\\s/`` on the whole target, U+FEFF included, which Python's
+    ``isspace`` misses) is never saved."""
+    with pytest.raises(ValueError, match=f"{SUBAGENTS_SETTING}: .* which is not a family selector"):
+        parse_configured_subagents(_family_setting(f"cursor={model}"))
+
+
+def test_a_family_row_and_an_ordinary_agent_save_and_reopen_together():
+    rows = {"enabled": True, "items": [_family_setting("cursor=family/grok-4.7")["items"][0], {
+        "subagent_id": "plain", "recommended_use": "Work.", "enabled": True, "access": "readonly",
+        "route": {"kind": "agent_session", "target_id": "claude=claude-opus-5-5"}}]}
+    text = serialize_configured_subagents(parse_configured_subagents(rows))
+    assert [row["route"]["target_id"] for row in json.loads(text)["items"]] == [
+        "cursor=family/grok-4.7", "claude=claude-opus-5-5"]
+    assert normalize_configured_subagents(json.loads(text))[1] == text

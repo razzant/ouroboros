@@ -40,7 +40,11 @@ from ouroboros.config import (
 )
 from ouroboros.effort_evidence import validated_effort_resolution, validated_prompt_cache_ttl
 from ouroboros.gateways import claudexor_metadata as metadata
-from ouroboros.gateways.claudexor_identity import validated_catalog_match
+from ouroboros.gateways.claudexor_metadata import (  # noqa: F401 -- operation-catalog predicates, re-exported
+    account_catalog_supported, account_resource_capabilities, model_failure_evidence_supported,
+    operation_query_supported,
+)
+from ouroboros.gateways.claudexor_identity import submitted_model_argument, validated_catalog_match
 from ouroboros.gateways.claudexor_maintenance import ClaudexorMaintenanceGateway
 from ouroboros.gateways.claudexor_observation import (
     ClaudexorObservationGateway,
@@ -376,40 +380,6 @@ def _is_loopback(host: str) -> bool:
         return ipaddress.ip_address(candidate).is_loopback
     except ValueError:
         return False
-
-
-def operation_query_supported(operations: list[dict], *, method: str, path: str,
-                              name: str, value: str) -> bool:
-    """Negotiate an exact query value from the serving operation's descriptor."""
-    return any(
-        operation.get("method") == method and operation.get("path") == path
-        and any(parameter.get("name") == name and parameter.get("location") == "query"
-                and isinstance(parameter.get("enum"), list) and value in parameter["enum"]
-                for parameter in (operation.get("parameters") or []) if isinstance(parameter, dict))
-        for operation in operations if isinstance(operation, dict)
-    )
-
-
-def account_catalog_supported(operations: list[dict], path: str) -> bool:
-    """Opt in only when this exact operation declares the accounts query view."""
-    return operation_query_supported(operations, method="GET", path=path, name="view", value="accounts")
-
-
-def account_resource_capabilities(operations: list[dict]) -> dict[str, bool]:
-    """Negotiate resource presentation and direct controls from the serving catalog."""
-    def resource_view(method):
-        return operation_query_supported(operations, method=method, path="/v2/quota",
-                                         name="view", value="resources")
-
-    ids = {row.get("id") for row in operations if isinstance(row, dict)}
-    return {"read": resource_view("GET"), "refresh": resource_view("POST"),
-            "reset": "post:account-resets" in ids,
-            "inspect_reset": "get:account-resets.id" in ids}
-
-
-def model_failure_evidence_supported(operations: list[dict]) -> bool:
-    return operation_query_supported(operations, method="POST", path="/v2/model-operations",
-                                     name="captureFailureEvidence", value="true")
 
 
 # The engine's typed live-message outcomes (``LiveMessageOutcome``): the two
@@ -1243,14 +1213,18 @@ class ClaudexorGateway(ClaudexorUploadGateway, ClaudexorMaintenanceGateway, Clau
 
     def harness_model_catalog(self, harness_id: str, *,
                               credential_profile_id: Optional[str] = None,
-                              view: Optional[str] = None) -> Dict[str, Any]:
-        """Retain the catalog envelope for an explicitly negotiated view."""
+                              view: Optional[str] = None,
+                              include_model_families: bool = False) -> Dict[str, Any]:
+        """Retain the catalog envelope for an explicitly negotiated view; families only where the serving operation
+        declares them (``claudexor_metadata.model_families_declaration``)."""
         path = f"/v2/harnesses/{quote(str(harness_id), safe='')}/models"
         query = {}
         if view is not None:
             query["view"] = view
         if credential_profile_id is not None:
             query["credentialProfileId"] = credential_profile_id
+        if include_model_families:
+            query["includeModelFamilies"] = "true"
         if query:
             path += "?" + urlencode(query)
         return _model_object(self._request("GET", path))
@@ -1293,8 +1267,7 @@ class ClaudexorGateway(ClaudexorUploadGateway, ClaudexorMaintenanceGateway, Clau
     def operations(self, *, timeout_sec: Optional[float] = None) -> List[Dict[str, Any]]:
         """The engine's implemented-route catalog, immutable per descriptor generation."""
         body = metadata.operations(self, lambda: self._request("GET", "/v2/operations", timeout_sec=timeout_sec), timeout_sec=timeout_sec)
-        ops = body.get("operations") if isinstance(body, dict) else None
-        return [row for row in (ops or []) if isinstance(row, dict)]
+        return metadata.listed_operations(body)
 
     def get_settings(self) -> Dict[str, Any]:
         """GET /v2/settings — the daemon's effective settings snapshot.
@@ -1572,6 +1545,10 @@ def final_attempt_facts(detail: Dict[str, Any], run_id: str) -> Dict[str, Any]:
             ("model", "observed_model"), ("profile_id", "profile_id"),
         )
     }
+    if submitted := submitted_model_argument(row):  # agy/cursor's sent ``--model``; a tier elsewhere is no model
+        facts["submitted_model"] = submitted
+    if isinstance(row.get("requested_model"), str) and row["requested_model"]:
+        facts["requested_model"] = row["requested_model"]  # this attempt's own request (a fallback names its own)
     if "effort_resolution" in row:
         facts["effort_resolution"] = validated_effort_resolution(row["effort_resolution"])
     if "prompt_cache_ttl" in row:

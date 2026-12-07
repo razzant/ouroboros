@@ -464,8 +464,10 @@ class AdvisoryReviewState:
                 "The process-local review owner was confirmed dead; "
                 "delegated rows remain available for exact reconciliation."
                 if still_pending
-                else "Confirmed owner death proved every tokenless review worker was lost; "
-                "the paid attempt failed without a review verdict."
+                # An attempt fact for every kind of attempt: a commit attempt's status carries no wave record, so the
+                # pointer to one is ``review_status``'s own, beside the record it read (``status_summary``).
+                else "The process coordinating the review was confirmed dead; "
+                "this attempt records no verdict of its own."
             )
             item.late_result_pending = still_pending
             if not still_pending:
