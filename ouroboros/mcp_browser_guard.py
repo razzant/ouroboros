@@ -26,14 +26,15 @@ asks) sends one UTF-8 JSON line per TCP connection and gets one line back:
   resource ceiling, runtime-data and protected paths) of its symlink-resolved target, with ``read_file``'s
   root inference (an absolute path selects the root holding it, else ``active_workspace``) and its
   own optional selectors (``bucket``/``skill_name`` of a ``skill_payload`` file, ``""`` when absent);
-  each must open no-follow as a regular file through the store's raw reader or read directly
-  from ``sources.sqlite`` / ``.xz`` packs without loose extraction (a WAL index refused unopened, no
-  descriptor closed under this process's SQLite locks), a managed work path through ``read_file``'s
+  each must open no-follow as a regular file through the store's raw reader as ``read_file`` reads
+  (``ConfinedDirectory.open_for_read`` of a folder held for search alone: a WAL index refused unopened, no
+  descriptor closed under this process's SQLite locks; an absent checkpoint handle read from its task's
+  ``sources.sqlite`` or ``.xz`` pack without writing it back), a managed work path through ``read_file``'s
   own ``work_domain.read_bytes`` (never a service open of its spelling). Intake does not invoke the
-  ``read_file`` tool or inherit its availability; the calling MCP tool retains its own dispatch
-  checks. At most ``FILE_INTAKE_FILES`` files and ``FILE_INTAKE_BYTES`` (20 MiB) together are selected,
-  a growing or packed/container source exceeding that bound is refused without full read or disk
-  write. Selected bytes are retained by ``store_actor_source_bytes``
+  ``read_file`` tool or inherit its availability; the calling MCP tool retains its own dispatch checks. At
+  most ``FILE_INTAKE_FILES`` files and ``FILE_INTAKE_BYTES`` (20 MiB) together are selected, a growing file
+  only to that bound; a packed or container source larger than what is left of the bound is refused without
+  a full read or a disk write. Selected bytes are retained by ``store_actor_source_bytes``
   and answered by absolute ``path``, original basename ``name`` (the selected spelling's),
   ``size`` and ``sha256``, never inline. Any refusal, or the session closing meanwhile,
   answers no file at all; bytes already retained stay, unanswered, under their digest name.
@@ -355,7 +356,11 @@ class BrowserGuard:
 
     @staticmethod
     def _plain_read(target: pathlib.Path, left: int) -> Optional[bytes]:
-        """Read at most ``left + 1`` bytes via shared ``ConfinedDirectory`` fd; None if larger, refusing symlinks/FIFOs/WALs."""
+        """At most ``left + 1`` bytes of a resolved non-work file, ``None`` when it is larger than ``left``. A link
+        swapped in as the final component fails and a FIFO never blocks. Read as read_file reads (the store's raw
+        reader): a WAL index is refused unopened and every other file is read through this process's shared
+        descriptor, whose close drops no lock of its SQLite connections. Its folder is held for search alone, as
+        read_file's path read crosses one it may not list (``--x``)."""
         from ouroboros.confined_files import ConfinedDirectory
 
         with ConfinedDirectory(target.parent, search_only=True) as directory:
