@@ -22,7 +22,7 @@ from ouroboros.utils import utc_now_iso
 
 log = logging.getLogger(__name__)
 # Facts of one ``observe_exact_resume`` read: the grant decides on them and records none of them.
-_OBSERVATION_ONLY = ("resume_fence_id", "local_resume_blockers", "start_money_refusal", "wake_allowance")
+_OBSERVATION_ONLY = ("resume_fence_id", "local_resume_blockers", "start_money_refusal", "wake_allowance", "verified_source_ref")
 
 
 def observe_exact_resume(q, task, task_id, result_root, *, gaps):
@@ -45,20 +45,26 @@ def observe_exact_resume(q, task, task_id, result_root, *, gaps):
     reason = str(task["_budget_pause"].get("reason") or "")
     closed = fence_closed(fence)
     owner_paused = closed or reason == "owner"  # the owner's fence can overlay a budget/sleep checkpoint
-    external = observe_task_runs(result_root, task_id, reason="budget_resume_uncovered_cost",
-                                 request_stop=not (owner_paused or reason in RETAINED_REASONS))
+    external = observe_task_runs(result_root, task_id, reason="budget_resume_uncovered_cost", request_stop=not (owner_paused or reason in RETAINED_REASONS))
     fence_id = str(fence.get("fence_id") or "")
     external["resume_fence_id"] = fence_id
+    cp = task["_budget_pause"].get("checkpoint")
+    if isinstance(cp, dict) and cp.get("source_ref"):
+        from ouroboros.artifacts import read_actor_source_bytes
+        try:
+            read_actor_source_bytes(result_root, task_id, cp["source_ref"])
+            ok = True
+        except Exception:
+            ok = False
+        external["verified_source_ref"] = (cp["source_ref"], ok)
     # A saved loop is not proof that its handed tools/processes ended.
     try:
-        blockers = action_writers(q, tree, drive_root=result_root, gaps=gaps if owner_paused else None,
-                                  owner_pause_fence_id=fence_id if closed else "")
+        blockers = action_writers(q, tree, drive_root=result_root, gaps=gaps if owner_paused else None, owner_pause_fence_id=fence_id if closed else "")
     except Exception as exc:
         return None, {"ok": False, "error": "owner_pause_custody_unreadable", "detail": type(exc).__name__}
     # A global checkpoint can also hold an ordinary start. Its decision spends
     # the tree's authority just as a root-scoped Resume does.
-    if (any(isinstance(run, dict) and run.get("ordinary_start") for run in external.get("runs") or ())
-            or (closed and any(b.get("ordinary_start") for b in blockers))):
+    if (any(isinstance(r, dict) and r.get("ordinary_start") for r in external.get("runs") or ()) or (closed and any(b.get("ordinary_start") for b in blockers))):
         external["start_money_refusal"] = _root_money_refusal(result_root, task, tree)
     if owner_paused:
         external["owner_pause_tree"] = {"fence": fence, "blockers": blockers}
@@ -66,8 +72,7 @@ def observe_exact_resume(q, task, task_id, result_root, *, gaps):
         return external, None  # the grant revalidates the fence before using the observation
     # After the fence reopens, a selected child's own local sender still owns its call.
     observed_separately = {"running_member", "dispatchable_member", "delegated_run"}
-    local = [b for b in blockers if not b.get("task_id") or
-             (b["task_id"] == task_id and b.get("kind") not in observed_separately and not b.get("review_owned"))]
+    local = [b for b in blockers if not b.get("task_id") or (b["task_id"] == task_id and b.get("kind") not in observed_separately and not b.get("review_owned"))]
     if local:
         external["local_resume_blockers"] = local
     if allowance := _observe_wake_allowance(q, task, result_root):
@@ -161,18 +166,13 @@ def _wake_allowance_at_grant(q, root, task, row, external, *, explicit):
         "additional_usd", "ceiling_usd", "source", "available_now_usd") if key in renewal}}, None
 
 
-def grant_exact_budget_resume(task: Dict[str, Any], pause: Dict[str, Any],
-                              *, selected_by: str = "",
-                              external: Optional[Dict[str, Any]] = None, panic_only: bool = False,
-                              panic_money=None) -> Dict[str, Any]:
+def grant_exact_budget_resume(task: Dict[str, Any], pause: Dict[str, Any], *, selected_by: str = "", external: Optional[Dict[str, Any]] = None, panic_only: bool = False, panic_money=None) -> Dict[str, Any]:
     if selected_by in {"sleep_wake", "authority_readable"}:
         return {"ok": False, "error": "sleep_policy_required"}
-    return _grant_exact_resume(task, pause, selected_by=selected_by, external=external,
-                               panic_only=panic_only, panic_money=panic_money)
+    return _grant_exact_resume(task, pause, selected_by=selected_by, external=external, panic_only=panic_only, panic_money=panic_money)
 
 
-def grant_exact_sleep_resume(task: Dict[str, Any], pause: Dict[str, Any],
-                             *, external: Dict[str, Any], batch=None) -> Dict[str, Any]:
+def grant_exact_sleep_resume(task: Dict[str, Any], pause: Dict[str, Any], *, external: Dict[str, Any], batch=None) -> Dict[str, Any]:
     """Readiness acts through the host regardless of which caller observed it."""
     from ouroboros.control_actor import host_control
     with host_control():
@@ -196,39 +196,35 @@ def _resume_custody_refusal(result_root, task_id, row, external, owner_paused=Fa
     from ouroboros.budget_pause import EXTERNAL_STOP_CONFIRMED, set_budget_pause
     from ouroboros.sleep_custody import RETAINED_REASONS, return_allowed
 
-    try:
-        read_actor_source_bytes(result_root, task_id, row["source_ref"])
-    except Exception:
+    vsrc = external.pop("verified_source_ref", None) if isinstance(external, dict) else None
+    if isinstance(vsrc, tuple) and len(vsrc) == 2 and vsrc[0] == row["source_ref"] and not vsrc[1]:
         return {"ok": False, "error": "pause_source_unreadable", "action": "cancel_or_new_run"}
+    if not (isinstance(vsrc, tuple) and len(vsrc) == 2 and vsrc[0] == row["source_ref"]):
+        try:
+            read_actor_source_bytes(result_root, task_id, row["source_ref"])
+        except Exception:
+            return {"ok": False, "error": "pause_source_unreadable", "action": "cancel_or_new_run"}
     # Custody observed outside the queue lock by the caller, else read now.
     if not isinstance(external, dict):
         return {"ok": False, "error": "custody_observation_required"}
     if external.get("custody_read") != "ok":
-        return {"ok": False, "error": "external_custody_unreadable",
-                "detail": str(external.get("error") or ""), "action": "retry_or_cancel"}
+        return {"ok": False, "error": "external_custody_unreadable", "detail": str(external.get("error") or ""), "action": "retry_or_cancel"}
     # ``stop_confirmed`` is the only terminal fact; every other run stays under custody.
     # An owner Pause's started critic is not the member's own writer: it finishes separately, its result collected
     # later (owner 2026-10-08, full variant), whatever saved row the Pause's closed fence overlays; an authority park
     # leaves a started panel's run to its controller. A review that cannot apply to the work is never a writer.
     reason = str(row.get("reason") or "")
     panel_owned = owner_paused or reason in {"owner", "authority"}
-    unsettled = [run for run in (external.get("runs") or [])
-                 if isinstance(run, dict) and str(run.get("state") or "") != EXTERNAL_STOP_CONFIRMED
-                 and not (panel_owned and run.get("review_owned")) and run.get("independent_review") is not True]
+    unsettled = [r for r in (external.get("runs") or []) if isinstance(r, dict) and str(r.get("state") or "") != EXTERNAL_STOP_CONFIRMED and not (panel_owned and r.get("review_owned")) and r.get("independent_review") is not True]
     if unsettled and reason in RETAINED_REASONS:
         if return_allowed(task_id, row, external if reason == "sleep" else {**external, "runs": unsettled}):
             unsettled = []  # same author's retained dependency, not a stop receipt
     if unsettled:
         try:
-            set_budget_pause(result_root, task_id, {**row, "external_runs": external},
-                             expected_pause_id=str(row.get("pause_id") or ""), expected_state=str(row.get("state") or ""))
+            set_budget_pause(result_root, task_id, {**row, "external_runs": external}, expected_pause_id=str(row.get("pause_id") or ""), expected_state=str(row.get("state") or ""))
         except Exception:
             log.debug("Fresh custody observation could not be recorded on %s", task_id, exc_info=True)
-        return {"ok": False, "error": "external_runs_unsettled",
-                "runs": [{key: run[key] for key in ("run_id", "state", "stop_outcome", "task_id", "invocation_id",
-                                                    "ordinary_start", "resume_decisions") if key in run} for run in unsettled],
-                "action": ("wait_for_delegated_runs_to_settle" if reason in RETAINED_REASONS
-                           else "wait_for_delegated_runs_to_settle_or_cancel_them")}
+        return {"ok": False, "error": "external_runs_unsettled", "runs": [{k: r[k] for k in ("run_id", "state", "stop_outcome", "task_id", "invocation_id", "ordinary_start", "resume_decisions") if k in r} for r in unsettled], "action": ("wait_for_delegated_runs_to_settle" if reason in RETAINED_REASONS else "wait_for_delegated_runs_to_settle_or_cancel_them")}
     return None
 
 
@@ -288,8 +284,10 @@ def _exact_custody_refusal(root, tree, task_id, row, external, fence_id, tree_re
 
     if not isinstance(external, dict):
         return {"ok": False, "error": "custody_observation_required"}
-    observed_id, local = external.get("resume_fence_id"), external.get("local_resume_blockers", [])
+    observed_id, local, vsrc = external.get("resume_fence_id"), external.get("local_resume_blockers", []), external.get("verified_source_ref")
     external = {k: v for k, v in external.items() if k not in _OBSERVATION_ONLY}
+    if vsrc is not None:
+        external["verified_source_ref"] = vsrc
     own = _resume_custody_refusal(root, task_id, row, external, bool(fence_id))
     if own and own["error"] != "external_runs_unsettled":
         return own

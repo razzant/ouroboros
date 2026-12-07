@@ -69,8 +69,10 @@ def test_sealed_observations_survive_copyback_and_recovery_without_global_attrib
     assert any(row["tool"] == "send_photo" for row in observations["delivery_results"])
     assert observations["delivery_receipt_coverage"] == "not_observed_by_tool_trace"
     assert "not action attribution" in observations["skill_state_scope"]
+    from tests._source_store_helpers import read_retained_source_bytes, retained_source_exists
+
     ref = observations["source_ref"]
-    raw = (task_artifact_dir_path(canonical, "observation") / ref["path"]).read_bytes()
+    raw = read_retained_source_bytes(canonical, "observation", ref)
     assert hashlib.sha256(raw).hexdigest() == ref["sha256"]
     assert len(json.loads(raw)["delivery_results"]) == 41
     expected = "ready" if user_file else "not_applicable"
@@ -85,12 +87,12 @@ def test_sealed_observations_survive_copyback_and_recovery_without_global_attrib
             assert response.status_code == 200 and response.content == raw
     download()  # canonical custody exists before any child artifact copy-back
     if source_root != canonical:
-        assert not (task_artifact_dir_path(source_root, "observation") / ref["path"]).exists()
+        assert not retained_source_exists(source_root, "observation", ref)
         copied = copy_child_task_result(canonical, {"id": "observation", "drive_root": str(source_root)})
         remove_store_tree(source_root)
     else:
         copied = stored
-    assert (task_artifact_dir_path(canonical, "observation") / ref["path"]).read_bytes() == raw
+    assert read_retained_source_bytes(canonical, "observation", ref) == raw
     for materialize in (False, True):
         effective = load_effective_task_result(canonical, "observation", materialize_artifacts=materialize)
         assert effective["artifact_bundle"]["status"] == expected

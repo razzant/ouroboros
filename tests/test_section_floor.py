@@ -560,8 +560,10 @@ def test_same_route_window_and_core_render_identical_blocks_for_every_caller(tmp
 
 
 def test_retained_host_source_is_exact_immutable_and_readable(tmp_path, monkeypatch):
-    from ouroboros.artifacts import read_actor_source_bytes, task_artifact_dir_path
+    from ouroboros import task_source_store as tss
+    from ouroboros.artifacts import read_actor_source_bytes
     from ouroboros.tools.registry import ToolContext, ToolRegistry
+    from tests._source_store_helpers import read_retained_source_bytes
 
     monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "light")
     repo, root = tmp_path / "repo", tmp_path / "data"
@@ -571,8 +573,8 @@ def test_retained_host_source_is_exact_immutable_and_readable(tmp_path, monkeypa
     row = _host_facts(plan)[0]
     ref = row["source_ref"]
     assert read_actor_source_bytes(root, "task-1", ref).decode() == section.full_text
-    path = task_artifact_dir_path(root, "task-1") / ref["path"]
-    stamp = path.stat().st_mtime_ns
+    stored_at = tss.get_source_info(root, "task-1", ref["path"])["stored_at"]
+    stamp = tss.container_path_for_task(root, "task-1").stat().st_mtime_ns
     ctx = ToolContext(repo_dir=repo, drive_root=root, task_id="task-1")
     registry = ToolRegistry(repo_dir=repo, drive_root=root)
     registry.set_context(ctx)
@@ -580,11 +582,13 @@ def test_retained_host_source_is_exact_immutable_and_readable(tmp_path, monkeypa
     assert result.status == "ok", result.text
     assert section.full_text.splitlines()[-1] in result.text
     again = _plan(plan.core, 12_000)
-    assert _host_facts(again)[0]["source_ref"] == ref and path.stat().st_mtime_ns == stamp
+    assert _host_facts(again)[0]["source_ref"] == ref
+    assert tss.get_source_info(root, "task-1", ref["path"])["stored_at"] == stored_at
+    assert tss.container_path_for_task(root, "task-1").stat().st_mtime_ns == stamp
     changed = dataclasses.replace(section, full_text=section.full_text + "\nA new capture.")
     later = _host_facts(_plan(_core(root, [changed]), 12_000))[0]
     assert later["source_ref"]["path"] != ref["path"]
-    assert path.read_text(encoding="utf-8") == section.full_text
+    assert read_retained_source_bytes(root, "task-1", ref).decode("utf-8") == section.full_text
 
 
 def test_failed_retention_keeps_the_whole_section(tmp_path, monkeypatch):

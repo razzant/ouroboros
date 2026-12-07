@@ -32,7 +32,7 @@ def author(tmp_path):
     repo.mkdir()
     for args in (("init", "-q"), ("config", "user.email", "a@b"), ("config", "user.name", "a")):
         _git(repo, *args)
-    (repo / ".gitignore").write_text(".review-drive/\nbuild/\n")
+    (repo / ".gitignore").write_text(".review-drive/\nbuild/\n.cache/\n")
     (repo / "f.txt").write_text("v0\n")
     _git(repo, "add", "-A")
     _git(repo, "commit", "-qm", "init")
@@ -139,19 +139,37 @@ def test_terminal_evidence_keeps_patch_named_files_and_ignored_listing_then_rele
     source = rc.freeze_checking_source(author, data_root=data, subject=rc.SUBJECT_INDEX)
     area = pathlib.Path(rc.prepare_seat_area(data, "task", "op-1", source))
     (area / "new_test.py").write_bytes(b"print(1)\n")
-    (area / "build").mkdir()
-    (area / "build" / "out.bin").write_bytes(b"\x00\x01")
+    (area / ".cache").mkdir()
+    (area / ".cache" / "out.bin").write_bytes(b"\x00\x01")
     (area / rc.EVIDENCE_DIRNAME).mkdir()
     (area / rc.EVIDENCE_DIRNAME / "log.txt").write_text("pytest: 1 failed\n")
     evidence = rc.capture_seat_evidence(data, "task", "op-1")
     assert evidence["status"] == "retained" and not area.exists()
     assert "A\tnew_test.py" in evidence["changed"]
     assert all(".review-drive" not in row for row in evidence["changed"])  # host evidence is not reviewer work
-    assert evidence["ignored_not_retained"] == ["build/"]
+    assert evidence["ignored_not_retained"] == [".cache/"]
     assert [row["path"] for row in evidence["named_evidence"]] == [f"{rc.EVIDENCE_DIRNAME}/log.txt"]
     patch = pathlib.Path(evidence["evidence_dir"], "delta.patch").read_bytes()
     assert b"new_test.py" in patch and b"f.txt" not in patch  # the subject itself is not the reviewer's delta
     assert rc.capture_seat_evidence(data, "task", "op-1")["status"] == "retained"  # replayed, not recomputed
+
+    # Non-cache ignored file keeps seat across capture_seat_evidence (including RECEIPTED retry & release=False)
+    # and review_checking_prune, then releases cleanly once removed from disk.
+    from ouroboros import review_checking_prune as rcp
+    area2 = pathlib.Path(rc.prepare_seat_area(data, "task", "op-2", source))
+    (area2 / "build").mkdir()
+    (area2 / "build" / "out.bin").write_bytes(b"secret")
+    with rc._seat_locked(rc.seat_dir(data, "task", "op-2")):
+        ev2_norel = rc._capture_locked(data, "task", "op-2", release=False)
+    assert ev2_norel["status"] == "retained" and area2.exists()
+    ev2_rec = rc.capture_seat_evidence(data, "task", "op-2")
+    assert ev2_rec["status"] == "retained" and area2.exists()
+    shutil.rmtree(area2 / "build")
+    with rc._seat_locked(rc.seat_dir(data, "task", "op-2")):
+        ev2_rel = rc._capture_locked(data, "task", "op-2", release=False)
+    assert area2.exists() and ev2_rel["status"] == "retained"
+    pruned = rcp.prune_review_checkouts(data, lambda: set(), retention_days=0)
+    assert not area2.exists() and pruned["released"] >= 1
 
 
 @pytest.mark.skipif(os.name == "nt" or os.geteuid() == 0, reason="an unlistable folder needs POSIX modes, not root")

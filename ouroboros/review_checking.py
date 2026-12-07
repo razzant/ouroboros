@@ -93,8 +93,7 @@ def _worktree(common: Optional[pathlib.Path], *args: str) -> bool:
 
 
 def _remove_checking_area(path: pathlib.Path, git: Optional[Mapping[str, Any]] = None) -> None:
-    """Reuse read-only-file recovery, but require proof of deletion before reuse. A linked
-    worktree's registration then goes through ``git worktree remove`` of its now missing path."""
+    """Reuse read-only-file recovery, requiring deletion proof before git worktree deregistration."""
     from ouroboros.subagent_worktrees import _force_rmtree
 
     common = _common_dir(path, git)  # read before the files, and a copy's own pointer, go
@@ -106,12 +105,13 @@ def _remove_checking_area(path: pathlib.Path, git: Optional[Mapping[str, Any]] =
 
 def _release_unless_kept(data_root: Any, task_id: str, area: pathlib.Path, summary: Dict[str, Any],
                          git: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
-    """Release a captured copy, and its seat's scratch (``session_scratch.release_seat_scratch``), unless the owner
-    keeps its task (``owner_keep``): the receipt stands either way, a kept copy goes at a later pass. Seat-locked."""
+    """Release captured copy and seat scratch unless owner_keep or live non-cache ignored paths hold it."""
     from ouroboros.owner_keep import gate
     from ouroboros.session_scratch import release_seat_scratch
-
+    from ouroboros.workspace_residual import verify_seat_ignored_before_release
     with gate(data_root, task_id, timeout_sec=0) as why:
+        if not why and not verify_seat_ignored_before_release(pathlib.Path(data_root), task_id, area, area.parent, list(summary.get("ignored_not_retained") or ())):
+            return {**summary, "area": str(area), "kept_reason": "capture_unproven"}
         released = summary if why else _release_area(area, summary, git)
         if not (why or "cleanup_error" in released):
             release_seat_scratch(data_root, task_id, area.parent)
@@ -788,7 +788,7 @@ def _capture_locked(data_root: Any, task_id: str, operation_id: str, *, hold: bo
             "status": "capture_failed", "area": str(area), "error": "the checking copy no longer belongs to this operation"}
     keep = thread_copy or hold or bool(physical.get("held_for_continuation"))
     if prior.get("status") in _RECEIPTED:
-        return prior if keep else _release_unless_kept(data_root, task_id, area, prior, marker.get("git"))
+        return prior if keep or not release else _release_unless_kept(data_root, task_id, area, prior, marker.get("git"))
     if os.path.lexists(area) and delegate_named_evidence._linked_stat(os.lstat(area)):  # a junction too
         return {"status": "capture_failed", "area": str(area),
                 "error": "checking area was replaced by a symlink; target was not read"}

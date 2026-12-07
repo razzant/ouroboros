@@ -495,10 +495,13 @@ def _forked_parent_sources(geo):
                                     n=1, ts="2026-11-02T15:39:11+00:00"),
             "reply": retain_text_source(geo.canonical, PARENT, record_id="rl2645", seat_id="critic", role="answer",
                                         text="UNIQUE_REVIEW_REPLY\n")["ref"]}
+    from ouroboros import artifacts
+    from tests._source_store_helpers import retained_source_exists
+
     advertised = pathlib.Path(filesystem_affordance_map(ctx)["root_paths"]["artifact_store"])
     canonical = geo.canonical / "task_results" / "artifacts" / PARENT
     for ref in refs.values():  # the reported geometry: absent where advertised, present where written
-        assert not (advertised / ref["path"]).exists() and (canonical / ref["path"]).is_file()
+        assert not (advertised / ref["path"]).exists() and retained_source_exists(geo.canonical, PARENT, ref)
     return ctx, registry, refs, advertised, canonical
 
 
@@ -506,37 +509,44 @@ def _forked_parent_sources(geo):
 def test_a_child_reads_its_parents_advertised_source_where_its_writer_kept_it(geometry, source, root):
     """The reported handoff: the parent gave its child the absolute path built from its advertised root.
     The child's read delivers the writer's exact bytes and names the placement it opened."""
+    from ouroboros import artifacts
+
     _parent, _registry, refs, advertised, canonical = _forked_parent_sources(geometry)
     path, real = advertised / refs[source]["path"], (canonical / refs[source]["path"]).resolve()
     registry, ctx = child_registry(geometry)
 
     out = registry.execute("read_file", {"path": str(path), **({"root": root} if root else {})})
 
-    assert real.read_text(encoding="utf-8").strip() in out, out
+    expected = artifacts.read_actor_source_bytes(geometry.canonical, PARENT, refs[source]).decode("utf-8").strip()
+    assert expected in out, out
     assert ctx.last_read_view["target"] == str(real)
 
 
 def test_the_forked_parent_reads_its_own_advertised_sources_by_every_spelling(geometry):
+    from ouroboros import artifacts
+
     ctx, registry, refs, advertised, canonical = _forked_parent_sources(geometry)
     for ref in refs.values():
         real = (canonical / ref["path"]).resolve()
+        expected = artifacts.read_actor_source_bytes(geometry.canonical, PARENT, ref).decode("utf-8").strip()
         for args in (ref["read"]["arguments"], {"root": "runtime_data", "path": str(advertised / ref["path"])},
                      {"path": str(advertised / ref["path"])}, {"root": "artifact_store", "path": str(advertised / ref["path"])}):
             out = registry.execute("read_file", args)
-            assert real.read_text(encoding="utf-8").strip() in out, (args, out)
+            assert expected in out, (args, out)
             assert ctx.last_read_view["target"] == str(real), args
 
 
 def test_input_files_retain_the_exact_bytes_of_an_advertised_source(geometry):
+    from ouroboros import artifacts
     from ouroboros.delegate_readonly_inputs import schedule_selected_inputs
 
-    ctx, _registry, refs, advertised, canonical = _forked_parent_sources(geometry)
+    ctx, _registry, refs, advertised, _canonical = _forked_parent_sources(geometry)
     ref = refs["reply"]
 
     [row] = schedule_selected_inputs(ctx, [{"root": "runtime_data", "path": str(advertised / ref["path"])}], CHILD)
 
     assert row["status"] == "prepared" and row["sha256"] == ref["sha256"], row
-    assert pathlib.Path(row["local"]).read_bytes() == (canonical / ref["path"]).read_bytes()
+    assert pathlib.Path(row["local"]).read_bytes() == artifacts.read_actor_source_bytes(geometry.canonical, PARENT, ref)
 
 
 def test_the_source_alias_never_shadows_redirects_or_reroots(geometry):
@@ -544,6 +554,7 @@ def test_the_source_alias_never_shadows_redirects_or_reroots(geometry):
     bytes, another task's handle and an ordinary artifact stay where they were asked for, a named wrong root
     stays refused, and tampered retained bytes are refused, never delivered."""
     from ouroboros.review_ledger import retain_text_source
+    from tests._source_store_helpers import corrupt_retained_source
 
     _parent, _registry, refs, advertised, canonical = _forked_parent_sources(geometry)
     registry, ctx = child_registry(geometry)
@@ -566,7 +577,7 @@ def test_the_source_alias_never_shadows_redirects_or_reroots(geometry):
     wrong = registry.execute("read_file", {"root": "task_drive", "path": str(path)})
     assert "UNIQUE_REVIEW_REPLY" not in wrong and "outside selected root=task_drive" in wrong, wrong
 
-    (canonical / refs["reply"]["path"]).write_text("TAMPERED_REPLY\n", encoding="utf-8")
+    corrupt_retained_source(geometry.canonical, PARENT, refs["reply"], b"TAMPERED_REPLY\n")
     tampered = registry.execute("read_file", {"root": "runtime_data", "path": str(path)})
     assert tampered.startswith("⚠️") and "TAMPERED_REPLY" not in tampered and "sha256" in tampered, tampered
 

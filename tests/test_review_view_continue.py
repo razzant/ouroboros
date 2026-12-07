@@ -133,7 +133,9 @@ def test_continue_lost_notes_source_is_a_typed_gap_row_without_copying_authority
                           _field_projector=lambda existing, _new: {'status': existing.get('status'),
                                                                    WORKING_NOTES_FIELD: None})
         ref = receipt['selected_review_history_view']['source_ref']
-    (task_artifact_dir_path(ctx.drive_root, ctx.task_id, create=False) / ref['path']).unlink()
+    from tests._source_store_helpers import delete_retained_source
+
+    delete_retained_source(ctx.drive_root, ctx.task_id, ref)
     gate = deepcopy(load_plan_review_state(ctx.drive_root, task['id']))
     runtime = _task_authority_projection(env, task)
     assert 'historical_review_context' not in json.dumps(runtime)

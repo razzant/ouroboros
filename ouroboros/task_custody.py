@@ -68,18 +68,7 @@ file's location, and refuses a conflicting identity instead of downgrading it.
 
 from __future__ import annotations
 
-import contextlib
-import contextvars
-import copy
-import errno
-import hashlib
-import json
-import logging
-import os
-import pathlib
-import shutil
-import time
-import uuid
+import contextlib, contextvars, copy, errno, hashlib, json, logging, os, pathlib, shutil, sqlite3, threading, time, uuid
 from typing import Any, Callable, ContextManager, Dict, Iterator, List, Optional, Tuple
 
 from ouroboros.task_results import load_task_result, validate_task_id, write_task_result
@@ -173,6 +162,15 @@ def canonical_owner_root(drive_root: Any) -> pathlib.Path:
     return root
 
 
+_HELD_CUSTODY_PATHS = threading.local()
+
+
+def holds_task_custody_lock(drive_root: Any, task_id: str) -> bool:
+    """True when this thread already holds ``task_id``'s custody lock under ``drive_root``."""
+    tid = validate_task_id(task_id)
+    return bool(getattr(_HELD_CUSTODY_PATHS, "counts", {}).get(os.path.abspath(str(custody_anchor(drive_root, tid) / "task_results" / f"{tid}.custody.lock"))))
+
+
 @contextlib.contextmanager
 def _task_lock(drive_root: Any, task_id: str, suffix: str, timeout_sec: float) -> Iterator[bool]:
     from ouroboros.platform_layer import acquire_exclusive_file_lock, release_exclusive_file_lock
@@ -187,9 +185,19 @@ def _task_lock(drive_root: Any, task_id: str, suffix: str, timeout_sec: float) -
     if fd is None and held.get("reason") != "contention":
         code, text = held.get("errno"), f"{suffix} lock of {tid} was not taken: platform outcome {held.get('reason') or 'unknown'}"
         raise CustodyBusy(code, f"{text} ({os.strerror(code)})") if isinstance(code, int) else CustodyBusy(text)
+    key = os.path.abspath(str(path))
+    counts = _HELD_CUSTODY_PATHS.__dict__.setdefault("counts", {}) if (suffix == "custody" and fd is not None) else None
+    if counts is not None:
+        counts[key] = counts.get(key, 0) + 1
     try:
         yield fd is not None
     finally:
+        if counts is not None:
+            left = counts.get(key, 1) - 1
+            if left > 0:
+                counts[key] = left
+            else:
+                counts.pop(key, None)
         if fd is not None:
             release_exclusive_file_lock(path, fd)
 
@@ -806,7 +814,7 @@ def _obligations(source: pathlib.Path, current: Dict[str, Any], child: Dict[str,
 
 def _listed(source: pathlib.Path) -> Dict[str, pathlib.Path]:
     """The regular files SOURCE holds outside its bookkeeping and input subtrees."""
-    from ouroboros.artifacts import SOURCE_CONTAINER_FILES, iter_artifact_tree
+    from ouroboros.artifacts import iter_artifact_tree
     from ouroboros.store import is_wal_index  # a leftover WAL index: shared memory, never read nor copied
 
     if not (source.exists() or source.is_symlink()):
@@ -817,9 +825,8 @@ def _listed(source: pathlib.Path) -> Dict[str, pathlib.Path]:
     try:
         for path in iter_artifact_tree(source):
             rel = path.relative_to(source).as_posix()
-            if path.is_symlink() or not path.is_file() or path.name in _STORE_BOOKKEEPING \
-                    or ("/" not in rel and path.name in SOURCE_CONTAINER_FILES) \
-                    or rel.split("/", 1)[0] in _STORE_INPUT_SUBTREES or is_wal_index(path):
+            if (path.is_symlink() or not path.is_file() or path.name in _STORE_BOOKKEEPING
+                    or rel.split("/", 1)[0] in _STORE_INPUT_SUBTREES or is_wal_index(path)):
                 continue
             listed[rel] = path
     except OSError as exc:
@@ -1158,9 +1165,9 @@ def _secure_occupant(canonical: pathlib.Path, drive: pathlib.Path, prepared: Dic
     if carried is None:
         raise _Retained("raw_evidence_uncustodied")  # the gap is on the row, the retry owner's now
     fence()
-    from ouroboros.task_source_views import merge_child_container
+    from ouroboros.task_source_views import child_container_error_reason, merge_child_container
     c_stamps: List[Any] = []
-    carried += merge_child_container(canonical, drive, task_id, stamp_out=c_stamps, error_cls=lambda _e: _Retained("child_artifact_store_unreadable"))
+    carried += merge_child_container(canonical, drive, task_id, stamp_out=c_stamps, error_cls=lambda exc: _Retained(child_container_error_reason(exc)))
     prepared["container_stamp"] = c_stamps[0] if c_stamps else None
     source = drive / _ARTIFACTS_DIR / task_id
     published = _publish(canonical, task_id, prepared["plan"])
@@ -1209,9 +1216,12 @@ def _recheck_occupant(canonical: pathlib.Path, drive: pathlib.Path, prepared: Di
         raise _Retained("child_refs_pending")
     if _calls_revision(drive, task_id) != prepared["call_inventory_mtime_ns"]:
         raise _Retained("call_inventory_changed")  # The next pass re-arms retention outside the queue lock.
-    from ouroboros.task_source_views import child_container_stamp
-    if child_container_stamp(drive, task_id) != prepared.get("container_stamp"):
-        raise _Retained("child_artifact_store_unreadable")
+    from ouroboros.task_source_views import child_container_error_reason, child_container_stamp
+    try:
+        if child_container_stamp(drive, task_id) != prepared.get("container_stamp"):
+            raise _Retained("child_container_changed")
+    except (ValueError, OSError) as exc:
+        raise _Retained(child_container_error_reason(exc)) from exc
 
 
 def _require_not_live(task_ids: List[str], live: LiveProbe) -> None:
@@ -1225,11 +1235,7 @@ def _require_not_live(task_ids: List[str], live: LiveProbe) -> None:
 # Retentions a later pass would meet again until an input of the settlement changes; the rest
 # (a live or unknown owner, a busy lock, a closed generation, a race, an unreadable row, an
 # I/O error) is attempted again on the next pass.
-TRANSIENT_RETENTIONS = frozenset({
-    "liveness_unknown", "task_live", "generation_closed", "custody_busy", "mailbox_busy", "store_busy", "canonical_changed",
-    "drive_occupant_changed", "copy_source_in_use", "call_inventory_changed", "task_result_unreadable", "review_environment_held",
-    "copy_records_unreadable", "copy_records_changed", "review_custody_active", "review_state_unreadable", "kept_service_capture_owed",
-    "service_logs_uncustodied", "adoption_deferred"})
+TRANSIENT_RETENTIONS = frozenset({"liveness_unknown", "task_live", "generation_closed", "custody_busy", "mailbox_busy", "store_busy", "canonical_changed", "drive_occupant_changed", "copy_source_in_use", "call_inventory_changed", "task_result_unreadable", "review_environment_held", "copy_records_unreadable", "copy_records_changed", "review_custody_active", "review_state_unreadable", "kept_service_capture_owed", "service_logs_uncustodied", "adoption_deferred", "child_container_changed"})
 
 
 def settlement_basis(parent: pathlib.Path, task_id: str, task_dir: pathlib.Path, drive: pathlib.Path) -> list:
@@ -1248,11 +1254,8 @@ def settlement_basis(parent: pathlib.Path, task_id: str, task_dir: pathlib.Path,
             return type(exc).__name__
         return [stat.st_ino, stat.st_size, stat.st_mtime_ns]
 
-    return json.loads(json.dumps([
-        signature(parent, task_id), identity(task_dir), identity(drive / "state" / "current.sqlite"),
-        log_identity(drive / "state" / "current.sqlite"),
-        identity(drive / "observability" / "calls" / task_id), identity(_mailbox_path(parent, task_id)),
-        identity(_mailbox_path(drive, task_id)), str(__version__)], default=str))
+    c_db = drive / _ARTIFACTS_DIR / task_id / "source_handles" / "sources.sqlite"
+    return json.loads(json.dumps([signature(parent, task_id), identity(task_dir), identity(drive / "state" / "current.sqlite"), log_identity(drive / "state" / "current.sqlite"), identity(c_db), log_identity(c_db), identity(drive / "observability" / "calls" / task_id), identity(_mailbox_path(parent, task_id)), identity(_mailbox_path(drive, task_id)), str(__version__)], default=str))
 
 
 def layout_basis(parent: pathlib.Path, base: pathlib.Path, days: int) -> Dict[str, Any]:
@@ -1442,7 +1445,7 @@ def settle_child_drive(canonical_root: Any, task_id: str, drive: Any, *, live: O
         outcome["reason"] = "generation_closed" if closed() else str(retained)
     except StoreBusy:
         outcome["reason"] = "generation_closed" if closed() else "store_busy"
-    except (OSError, ValueError, TimeoutError, StoreError) as exc:
+    except (OSError, ValueError, TimeoutError, StoreError, sqlite3.Error) as exc:
         outcome["reason"] = "generation_closed" if closed() else f"custody_error: {type(exc).__name__}"
         if not closed():
             log.warning("Child drive %s kept: custody could not be proven", drive, exc_info=True)

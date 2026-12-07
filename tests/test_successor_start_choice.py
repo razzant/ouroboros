@@ -1079,7 +1079,9 @@ def test_a_continue_resumed_and_stopped_again_before_its_worker_keeps_its_saved_
     saved, decisions = row["_working_recovery"]["source_ref"], _decisions(tmp_path)
     assert row["admitted_dispatch"] == "possible" and not row.get("_project_admission_restore_hold"), row
     if case == "damaged_source":
-        (artifacts.task_artifact_dir_path(tmp_path, successor) / saved["path"]).write_bytes(b"broken")
+        from tests._source_store_helpers import corrupt_retained_source
+
+        corrupt_retained_source(tmp_path, successor, saved, b"broken")
     elif case == "owner_restart":
         delegate_recovery.prepare_owner_restart(tmp_path, legacy=True)
     restore = functools.partial(queue.restore_pending_from_snapshot, max_age_sec=-1)

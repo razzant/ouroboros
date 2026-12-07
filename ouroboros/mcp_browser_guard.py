@@ -313,7 +313,7 @@ class BrowserGuard:
         try:
             root = entry.get("root") or _root_containing_absolute_path(self._ctx, "read_file", path) or "active_workspace"
             _root, binding, refusal = read_admission(self._ctx, root, path, bucket=entry.get("bucket", ""),
-                                                     skill_name=entry.get("skill_name", ""))
+                                                     skill_name=entry.get("skill_name", ""), allow_virtual=True)
         except Exception as exc:
             log.warning("MCP browser guard could not admit a selected upload file", exc_info=True)
             return f"could not be admitted ({type(exc).__name__})", "", b""
@@ -330,15 +330,14 @@ class BrowserGuard:
             try:
                 data = self._plain_read(target, left)
             except FileNotFoundError:
-                from ouroboros.evidence_packs import materialize_path
-                try:  # a packed checkpoint handle is written back beside its name first, as read_file does
-                    restored = materialize_path(target)
-                except Exception as exc:  # noqa: BLE001 - a damaged pack restores nothing; the file stays absent
+                from ouroboros.task_source_views import read_virtual_handle_bytes
+                try:  # read virtual checkpoint bytes from sources.sqlite or .xz pack without extracting to disk
+                    data = read_virtual_handle_bytes(target)
+                except Exception as exc:  # noqa: BLE001 - a damaged container/pack restores nothing; the file stays absent
                     log.warning("MCP browser guard could not restore a packed upload file", exc_info=True)
                     return f"could not be restored from its evidence pack ({type(exc).__name__})", "", b""
-                if restored is None:
+                if data is None:
                     raise
-                data = self._plain_read(target, left)
         except FileNotFoundError:
             return "does not exist", "", b""
         except WalIndexRefused:

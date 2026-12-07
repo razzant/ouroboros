@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import json
 import os
@@ -31,8 +32,6 @@ from ouroboros.preflight_probe import (  # the gate's plugin in the candidate ru
 # by name so tests/operators can stub `preflight_runner.run_node_tests`.
 from ouroboros.preflight_node import run_node_tests
 from ouroboros.test_environment import gate_root
-
-
 DEFAULT_PYTEST_ARGS = ["tests/", "-q", "--tb=line", "--no-header"]
 
 # SSOT for the costly marker lanes that never belong in a local/gate run. It is
@@ -1108,7 +1107,8 @@ def _open_preflight_root(evidence) -> pathlib.Path:
     temp_root = gate_root(evidence=evidence)
     from ouroboros.workspace_residual import stamp_preflight_owner
 
-    stamp_preflight_owner(temp_root.parent)
+    with contextlib.suppress(OSError):
+        stamp_preflight_owner(temp_root.parent)
     return temp_root
 
 

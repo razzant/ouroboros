@@ -515,10 +515,10 @@ def test_index_keeps_heavy_fields_for_a_row_whose_source_does_not_resolve(tmp_pa
     payload = rl.write_record(tmp_path, record)
     hot = rl.index_path(tmp_path).read_text(encoding="utf-8").splitlines()
     assert json.loads(hot[-1])["heavy_stripped"] is True and "critical_findings" not in json.loads(hot[-1])["verdict"]
+    from tests._source_store_helpers import delete_retained_source
+
     lost = [ref for row in payload["rows"] for ref in row["source_refs"] if ref["role"] == "response"][0]
-    from ouroboros.artifacts import task_artifact_dir_path
-    target = task_artifact_dir_path(tmp_path, "task-1").joinpath(*pathlib.PurePosixPath(lost["ref"]["path"]).parts)
-    target.unlink()
+    delete_retained_source(tmp_path, "task-1", lost["ref"])
     assert not rl.record_sources_resolvable(tmp_path, payload)
     row = rl.index_row(tmp_path, payload)
     assert row["heavy_stripped"] is False and row["verdict"]["critical_findings"] == [CRITICAL]

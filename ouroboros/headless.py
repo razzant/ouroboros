@@ -521,9 +521,9 @@ def adopt_child_drive(
 ) -> Optional[Dict[str, Any]]:
     """Copy a child-drive task result back to ``parent_drive_root`` under the task's custody lock."""
     from ouroboros.observability import child_ref_promotion_scope
-    from ouroboros.task_custody import CustodyBusy, task_custody_lock
+    from ouroboros.task_custody import CustodyBusy, publication_fence, task_custody_lock
 
-    with child_ref_promotion_scope():
+    with child_ref_promotion_scope(), publication_fence(stop):
         if stop is not None and stop():
             raise CustodyBusy(f"adoption of {task_id} stopped")
         canonical_existing = load_task_result(parent_drive_root, task_id) or {}
@@ -538,10 +538,8 @@ def adopt_child_drive(
             canonical_existing = load_task_result(parent_drive_root, task_id) or {}
             if cancellation_blocks_child_result(canonical_existing):
                 return canonical_existing
-            effective_task = task if task is not None else {
-                **(load_task_result(child_drive, task_id) or {}), **canonical_existing, "id": task_id,
-            }
-            return _copy_child_task_result_locked(parent_drive_root, effective_task, task_id, canonical_existing, child_drive)
+            effective_task = task if task is not None else {**(load_task_result(child_drive, task_id) or {}), **canonical_existing, "id": task_id}
+            return _copy_child_task_result_locked(parent_drive_root, effective_task, task_id, canonical_existing, child_drive, stop=stop)
 
 
 def copy_child_task_result(parent_drive_root: pathlib.Path, task: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -553,13 +551,14 @@ def copy_child_task_result(parent_drive_root: pathlib.Path, task: Dict[str, Any]
     if cancellation_blocks_child_result(canonical_existing):
         return canonical_existing
     child_drive = _child_drive_from_task(task)
-    if child_drive is None:
-        return None
-    return adopt_child_drive(parent_drive_root, child_drive, task_id, task=task)
+    return None if child_drive is None else adopt_child_drive(parent_drive_root, child_drive, task_id, task=task)
 
 
 def _copy_child_task_result_locked(parent_drive_root: pathlib.Path, task: Dict[str, Any], task_id: str,
-                                   canonical_existing: Dict[str, Any], child_drive: pathlib.Path) -> Optional[Dict[str, Any]]:
+                                   canonical_existing: Dict[str, Any], child_drive: pathlib.Path, *, stop: Any = None) -> Optional[Dict[str, Any]]:
+    from ouroboros.task_custody import CustodyBusy
+    if stop is not None and stop():
+        raise CustodyBusy(f"adoption of {task_id} stopped")
     child_result = load_task_result(child_drive, task_id)
     if not isinstance(child_result, dict):
         return None
@@ -592,17 +591,13 @@ def _copy_child_task_result_locked(parent_drive_root: pathlib.Path, task: Dict[s
             if (native_capture_owner(parent_drive_root, task_id, _workspace_root_from_task(canonical_existing))
                     and any(row.get("kind") == "workspace_patch_manifest" for row in canonical_existing.get("artifacts", []))):
                 incoming = _capture_history(incoming)
-            child_result["artifacts"] = _merge_artifacts(
-                list(canonical_existing.get("artifacts") or []), incoming)
-            child_result.update({key: canonical_existing[key] for key in _ARTIFACT_LIFECYCLE_FIELDS
-                            if key in canonical_existing})
+            child_result["artifacts"] = _merge_artifacts(list(canonical_existing.get("artifacts") or []), incoming)
+            child_result.update({key: canonical_existing[key] for key in _ARTIFACT_LIFECYCLE_FIELDS if key in canonical_existing})
         else:
             child_result["artifact_status"] = ARTIFACT_STATUS_FINALIZING
         child_result["child_status"] = child_status
 
-    return _retry_child_task_refs_locked(parent_drive_root, child_drive, task_id,
-                                         replica={**child_result, "task_id": task_id, "status": child_status},
-                                         late_source=late_source)
+    return _retry_child_task_refs_locked(parent_drive_root, child_drive, task_id, replica={**child_result, "task_id": task_id, "status": child_status}, stop=stop, late_source=late_source)
 
 
 def _ended(row: Any) -> bool:
@@ -627,13 +622,14 @@ class LateResultRetentionFailed(Exception):
 
 
 def retry_child_task_refs(parent: pathlib.Path, child: pathlib.Path, task_id: str,
-                          *, replica: Optional[Dict[str, Any]] = None, stop: Any = None) -> Dict[str, Any]:
+                          *, replica: Optional[Dict[str, Any]] = None, stop: Any = None, timeout_sec: Optional[float] = None) -> Dict[str, Any]:
     """One optimistic publisher for pending CURRENT refs and prepared copyback, under the task's custody
     lock (``CustodyBusy`` when held). ``stop()`` fences every file it promotes (``publication_fence``) and is
     re-asked at the commit: a closed generation starts no further write and returns CURRENT."""
     from ouroboros.task_custody import CustodyBusy, publication_fence, task_custody_lock
 
-    with task_custody_lock(parent, task_id, timeout_sec=PUBLICATION_LOCK_SEC) as locked, publication_fence(stop):
+    wait = PUBLICATION_LOCK_SEC if timeout_sec is None else max(0.05, min(PUBLICATION_LOCK_SEC, float(timeout_sec)))
+    with task_custody_lock(parent, task_id, timeout_sec=wait) as locked, publication_fence(stop):
         if not locked:
             raise CustodyBusy(f"custody lock of {task_id} is held by another publisher")
         return _retry_child_task_refs_locked(parent, child, task_id, replica=replica, stop=stop)

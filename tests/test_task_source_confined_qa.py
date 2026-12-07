@@ -233,6 +233,7 @@ def test_trusted_placement_selection_cannot_reopen_swapped_pack_directory(tmp_pa
 
 
 def test_confined_container_refuses_symlink_directory(tmp_path):
+    from ouroboros import task_source_store as tss
     from tests.test_task_download_confinement import _junction_or_link
 
     root = tmp_path / "data"
@@ -242,9 +243,9 @@ def test_confined_container_refuses_symlink_directory(tmp_path):
     assert packs.handle_bytes(root, "wanted", ref["path"], anchor=root) == raw
 
     outside = tmp_path / "outside"
-    outside.mkdir()
+    (outside / "source_handles").mkdir(parents=True)
     task_art = artifacts.task_artifact_dir_path(root, "wanted", create=False)
-    (outside / "sources.sqlite").write_bytes((task_art / "sources.sqlite").read_bytes())
+    (outside / "source_handles" / "sources.sqlite").write_bytes(tss.container_path_for_task(root, "wanted").read_bytes())
     task_art.rename(tmp_path / "real_task")
     _junction_or_link(task_art, outside)
     with pytest.raises(OSError):

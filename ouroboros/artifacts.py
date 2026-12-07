@@ -700,7 +700,7 @@ def artifact_store_path_block_reason(
     if any(part in {_ARTIFACT_MANIFEST, _ARTIFACT_MANIFEST + ".lock", SCRATCH_MANIFEST_NAME}
            for part in parts):
         return "artifact_store task metadata paths are reserved"
-    if len(parts) == 1 and parts[0] in SOURCE_CONTAINER_FILES:
+    if len(parts) == 2 and parts[0] == _SOURCE_HANDLES_SUBDIR and parts[1] in SOURCE_CONTAINER_FILES:
         return "artifact_store source container paths are reserved"
     if parts == ("verification_receipts.jsonl",):
         return "artifact_store verification receipt authority path is reserved"
@@ -755,7 +755,7 @@ def stream_actor_source(drive_root: Union[pathlib.Path, str], task_id: str, *, c
     bytes match ``expected`` (``size``/``sha256`` where given). ``admit_target`` can refuse the exact measured
     address before publication or reuse. A mismatch, denial or failed ``fill`` publishes nothing."""
     base_dir = task_artifact_dir_path(drive_root, task_id, create=True)
-    folder = base_dir if category == "context_checkpoints" else base_dir / _SOURCE_HANDLES_SUBDIR / str(category)
+    folder = base_dir / _SOURCE_HANDLES_SUBDIR if category == "context_checkpoints" else base_dir / _SOURCE_HANDLES_SUBDIR / str(category)
     folder.mkdir(parents=True, exist_ok=True)
     temporary = temporary_sibling(folder / f"{validate_task_id(task_id)}.stream")
     try:
@@ -803,6 +803,7 @@ def store_actor_source_bytes(
     data: bytes,
     extension: str,
     fsync: bool = False,
+    loose: bool = False,
 ) -> Dict[str, Any]:
     """Persist exact bytes inside this task's existing actor-readable artifact root (``fsync``: flushed to disk
     before publication, for a caller about to let its only other copy go)."""
@@ -811,7 +812,7 @@ def store_actor_source_bytes(
     relative = pathlib.PurePosixPath(ref["path"])
     from ouroboros.payload_release_state import check_source_release
     check_source_release(drive_root, task_id, relative.parts)
-    if category == "context_checkpoints":
+    if category == "context_checkpoints" and not loose:
         from ouroboros.task_source_store import store_checkpoint_if_absent
         store_checkpoint_if_absent(drive_root, task_id, relative.as_posix(), bytes(data), source_id=source_id, fence=fence_publication)
         return ref
@@ -1280,7 +1281,7 @@ def store_task_artifact_bytes(
     safe_name = pathlib.Path(str(name or "")).name
     if not safe_name or safe_name in {".", ".."} or safe_name != str(name):
         raise ValueError("task artifact name must be one plain filename")
-    if safe_name in SOURCE_CONTAINER_FILES or artifact_store_path_block_reason(pathlib.Path(safe_name)):
+    if artifact_store_path_block_reason(pathlib.Path(safe_name)):
         raise ValueError("task artifact name is reserved")
     artifact_dir = task_artifact_dir_path(drive_root, task_id, create=True)
     path = artifact_dir / safe_name
@@ -1458,11 +1459,8 @@ def copy_file_to_task_artifacts(ctx: Any, source_path: Union[pathlib.Path, str],
         dest = artifact_dir / immutable_artifact_name(source, source_identity["sha256"])
     if captured and not immutable:
         dest, reused_existing_source = pathlib.Path(captured["path"]), True
-    from ouroboros.task_source_store import SOURCE_CONTAINER_FILES
-
     if (
         is_verification_receipts_path(drive_root, task_id, dest)
-        or (dest.parent == artifact_dir and dest.name in SOURCE_CONTAINER_FILES)
         or (dest.exists() and dest.resolve(strict=False) != source.resolve(strict=False)
             and not reused_existing_source and not immutable)
     ):
@@ -1516,7 +1514,6 @@ def collect_task_artifact_records(
         for name, is_directory in sorted(directory.entries()):
             path = store.joinpath(*relative, name)
             if (name in {_ARTIFACT_MANIFEST, SCRATCH_MANIFEST_NAME}
-                    or (not relative and name in SOURCE_CONTAINER_FILES)
                     or path in {receipts, store / (_ARTIFACT_MANIFEST + ".lock")}
                     or not relative and name in {_ATTACHMENTS_SUBDIR, _CHAT_MEDIA_SUBDIR, _SOURCE_HANDLES_SUBDIR}
                     or not is_directory and is_atomic_temp(name) and (relative or name not in manifest)):

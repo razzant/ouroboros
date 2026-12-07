@@ -162,8 +162,10 @@ def test_lost_selected_source_restores_full_and_names_gap_without_buying_review(
     ctx, _ = _three(harness)
     sub = harness.install({})
     _, receipt, _ = _apply(ctx, _capture(ctx))
+    from tests._source_store_helpers import delete_retained_source
+
     ref = receipt["selected_review_history_view"]["source_ref"]
-    (task_artifact_dir_path(ctx.drive_root, ctx.task_id, create=False) / ref["path"]).unlink()
+    delete_retained_source(ctx.drive_root, ctx.task_id, ref)
     cold = _capture(harness.make_ctx())
     assert RAW_REASON in str(cold) and "REVIEW_HISTORY_VIEW_SOURCE_UNAVAILABLE" in str(cold)
     assert _index(cold)[-1]["status"] == "source_unavailable"

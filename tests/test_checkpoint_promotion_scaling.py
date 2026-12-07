@@ -312,6 +312,7 @@ def test_a_child_checkpoint_held_only_in_its_pack_is_copied_without_a_second_dec
     assert evidence_packer.run_pass(child)["packed"] == 1  # the child's own root holds its checkpoints packed
     damaged = artifacts.task_artifact_dir_path(child, task) / refs[0]["path"]
     assert not damaged.exists()
+    damaged.parent.mkdir(parents=True, exist_ok=True)
     damaged.write_bytes(b"a damaged loose name beside the healthy pack member")
     links, link = [], source_retention.os.link
 
@@ -335,16 +336,24 @@ def test_a_child_checkpoint_held_only_in_its_pack_is_copied_without_a_second_dec
 
 
 def test_a_loose_child_checkpoint_is_still_linked_once_its_own_bytes_compare_equal(tmp_path):
+    from tests._source_store_helpers import retained_source_exists
+
     parent, task = tmp_path / "canonical", "loose-child"
     parent.mkdir()
     child = headless.prepare_task_drive(parent, task, "empty")
     refs = _checkpoint_chain(child, task, 3)
+    loose_non_ckpt = artifacts.store_actor_source_bytes(
+        child, task, category="tool_results", source_id="loose-note", data=b"loose-tool-source", extension="txt",
+    )
     _rewritten, state = observability.promote_child_task_refs(
-        parent, child, task, {"review_evidence": {"source_refs": [refs[-1]]}})
-    assert state["status"] == "complete" and state["promoted_source_handle_count"] == len(refs), state
+        parent, child, task, {"review_evidence": {"source_refs": [refs[-1], loose_non_ckpt]}})
+    assert state["status"] == "complete" and state["promoted_source_handle_count"] == len(refs) + 1, state
     for ref in refs:
-        source = artifacts.task_artifact_dir_path(child, task) / ref["path"]
-        assert (artifacts.task_artifact_dir_path(parent, task) / ref["path"]).stat().st_ino == source.stat().st_ino
+        assert not (artifacts.task_artifact_dir_path(parent, task) / ref["path"]).exists()
+        assert retained_source_exists(parent, task, ref)
+        assert artifacts.read_actor_source_bytes(parent, task, ref) == artifacts.read_actor_source_bytes(child, task, ref)
+    source = artifacts.task_artifact_dir_path(child, task) / loose_non_ckpt["path"]
+    assert (artifacts.task_artifact_dir_path(parent, task) / loose_non_ckpt["path"]).stat().st_ino == source.stat().st_ino
 
 
 def test_historical_manifest_keeps_exact_bytes_without_a_second_packed_read(tmp_path, monkeypatch):

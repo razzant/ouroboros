@@ -475,7 +475,7 @@ def _retire(root: pathlib.Path, path: pathlib.Path, kind: str, info, *, task_id:
         recorded.add(key)
     from ouroboros import task_source_store as tss
 
-    if getattr(info, "is_container", False) or (path.parent.name == "context_checkpoints" and (path.parents[2] / tss.SOURCE_CONTAINER_NAME).is_file()):
+    if getattr(info, "is_container", False) or (path.parent.name == "context_checkpoints" and tss.has_source_container(path.parents[2])):
         rel_p = info.rel_path if getattr(info, "is_container", False) else f"source_handles/{path.parent.name}/{path.name}"
         c_p = getattr(info, "container_path", None)
         tss.retire_source(root, task_id, rel_p, reason=status, note=rebuild, container_path=c_p)

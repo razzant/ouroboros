@@ -10,17 +10,7 @@ disclosed residual receipts, while non-cache ignored residuals remain held.
 
 from __future__ import annotations
 
-import contextlib
-import hashlib
-import json
-import logging
-import os
-import pathlib
-import stat
-import subprocess
-import tempfile
-import time
-import zipfile
+import contextlib, hashlib, json, logging, os, pathlib, stat, subprocess, tempfile, time, zipfile
 from typing import Any, Dict, List, Optional, Tuple
 
 log = logging.getLogger(__name__)
@@ -363,7 +353,7 @@ def _container_target(root: pathlib.Path, task_id: str, fallback_key: str) -> Tu
     if tid:
         return tid, None
     key = hashlib.sha256(fallback_key.encode("utf-8", "replace")).hexdigest()[:16]
-    return f"residual-{key}", pathlib.Path(root) / "task_results" / "artifacts" / f"residual-{key}" / "sources.sqlite"
+    return f"residual-{key}", pathlib.Path(root) / "task_results" / "artifacts" / f"residual-{key}" / "source_handles" / "sources.sqlite"
 
 
 def _put_verified_bytes(
@@ -439,18 +429,9 @@ def capture_workspace_to_container(
             raise ResidualCaptureRefused(CAPTURE_UNPROVEN, f"special file cannot be captured: {rel}")
 
     totals = [0, 0, 0]
-    for patch_name, raw_patch in (
-        ("tracked.patch", patch_bytes),
-        ("staged.patch", staged_bytes),
-        ("working.patch", working_bytes),
-        ("commits.patch", commits_bytes),
-    ):
+    for patch_name, raw_patch in (("tracked.patch", patch_bytes), ("staged.patch", staged_bytes), ("working.patch", working_bytes), ("commits.patch", commits_bytes)):
         if raw_patch:
-            _put_verified_bytes(
-                data_root, tid, f"{RESIDUAL_CATEGORY}/{source_tag}/{patch_name}", raw_patch,
-                source_id=f"{source_tag}-{patch_name}", c_path=c_path, totals=totals,
-            )
-
+            _put_verified_bytes(data_root, tid, f"{RESIDUAL_CATEGORY}/{source_tag}/{patch_name}", raw_patch, source_id=f"{source_tag}-{patch_name}", c_path=c_path, totals=totals)
     entries: Dict[str, Dict[str, Any]] = {}
     for rel in all_paths:
         target = _confined_workspace_path(path, rel)
@@ -463,9 +444,7 @@ def capture_workspace_to_container(
             entries[rel] = {"type": "symlink", "target": os.readlink(target)}
         elif stat.S_ISREG(st.st_mode):
             blob_rel = f"{RESIDUAL_CATEGORY}/{source_tag}/blobs/{hashlib.sha256(rel.encode('utf-8', 'replace')).hexdigest()[:12]}-{pathlib.PurePosixPath(rel).name}"
-            sha, fsize = _put_verified_file(
-                data_root, tid, blob_rel, target, source_id=rel[:160], c_path=c_path, totals=totals,
-            )
+            sha, fsize = _put_verified_file(data_root, tid, blob_rel, target, source_id=rel[:160], c_path=c_path, totals=totals)
             entries[rel] = {"type": "file", "mode": stat.S_IMODE(st.st_mode), "size": fsize, "sha256": sha, "blob": blob_rel}
         else:
             raise ResidualCaptureRefused(CAPTURE_UNPROVEN, f"unsupported file type during capture: {rel}")
@@ -496,6 +475,13 @@ def capture_workspace_to_container(
     ):
         raise ValueError("workspace modified during auto-capture")
     return {"manifest": m_rel, "receipt": receipt_rel, "captured_count": len(entries), "released_caches": len(caches)}
+
+
+def _staged_diverging_paths(path: pathlib.Path) -> List[str]:
+    from ouroboros import subagent_worktrees as sw
+
+    raw = sw._git_env(path, "status", "--porcelain", "-z", "--untracked-files=no", "--no-renames", env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"}).stdout
+    return [c[3:].decode("utf-8", "surrogateescape") for c in raw.split(b"\0") if len(c) > 3 and c[0:1] not in (b" ", b"?") and c[1:2] != b" "]
 
 
 def plain_copy_verdict(row: Dict[str, Any], data_dir: Optional[Any] = None, *, prepare: bool = False) -> Dict[str, Any]:
@@ -550,13 +536,13 @@ def plain_copy_verdict(row: Dict[str, Any], data_dir: Optional[Any] = None, *, p
                 return {**keep, "residual_class": "nested_repository"}
             if not (stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode)):
                 return {**keep, "residual_class": CAPTURE_UNPROVEN}
+        staged_div = _staged_diverging_paths(path)
         if not prepare:
-            if not has_commits and unique_paths and not caches and base and _captured_readonly_holds(path, row, unique_paths, base, data_dir):
-                return {"remove": True, "keep_branch": False, "reason": "capture_holds"}
-            return {"remove": True, "keep_branch": kb,
-                    "reason": "auto_capture_ready" if unique_paths or caches else "commits_only", "residual_caches": caches}
-        if not has_commits and unique_paths and not caches and base and not _unsaved_paths(path, row, unique_paths, base, data_dir):
-            return {"remove": True, "keep_branch": False, "reason": "capture_holds"}
+            if not has_commits and unique_paths and not caches and base and not staged_div and _captured_readonly_holds(path, row, unique_paths, base, data_dir):
+                return {"remove": True, "keep_branch": kb, "reason": "capture_holds"}
+            return {"remove": True, "keep_branch": kb, "reason": "auto_capture_ready" if unique_paths or caches else "commits_only", "residual_caches": caches}
+        if not has_commits and unique_paths and not caches and base and not staged_div and not _unsaved_paths(path, row, unique_paths, base, data_dir):
+            return {"remove": True, "keep_branch": kb, "reason": "capture_holds"}
         tag = hashlib.sha256(f"{path}:{row.get('branch') or ''}".encode("utf-8", "replace")).hexdigest()[:12]
         c_base = "__root__" if (has_commits and not base) else (base if has_commits else "")
         capture = capture_workspace_to_container(resolved_data, str(row.get("task_id") or ""), path, work, caches, source_tag=f"copy-{tag}", commit_base=c_base)
@@ -714,7 +700,7 @@ def discard_offer(row: Dict[str, Any], data_dir: Optional[Any], live: Any, root:
             base = str(row.get("base_sha") or "")
             caches, _ = classify_ignored_paths(path, work["ignored"])
             all_unsaved = _unsaved_paths_readonly(path, row, [*work["tracked"], *work["untracked"], *work["ignored"]], base, data_dir)
-            unsaved = sorted(set(all_unsaved) - set(caches))
+            unsaved = sorted((set(all_unsaved) | set(_staged_diverging_paths(path))) - set(caches))
             keep_branch = _keeps_commits(row, work["tip"], base)
             if keep_branch is None:
                 return {"refusal": "commits_unprotected"}
@@ -785,12 +771,23 @@ def discard_unsaved_copy(
 def verify_seat_ignored_before_release(
     data_root: pathlib.Path, task_id: str, area: pathlib.Path, home: pathlib.Path, ignored: List[str],
 ) -> bool:
-    """Before removing a receipted seat, hold non-cache ignored files and disclose rebuildable caches."""
+    """Before removing a receipted seat, hold live non-cache ignored files and disclose rebuildable caches."""
     from ouroboros import task_source_store as tss
+    from ouroboros.body_candidate import checkout_work
+    from ouroboros.review_checking import EVIDENCE_DIRNAME, _IGNORED_EVIDENCE_DIRS
 
-    if not ignored:
+    if not (area.exists() or area.is_symlink()):
         return True
-    caches, non_cache = classify_ignored_paths(area, ignored)
+    excl = {EVIDENCE_DIRNAME, *_IGNORED_EVIDENCE_DIRS}
+    cands = {r for rel in (ignored or ()) if (r := rel.rstrip("/")) and r.split("/", 1)[0] not in excl and os.path.lexists(area / r)}
+    if not (area / ".git").is_symlink() and (area / ".git").exists():
+        try:
+            cands.update(r for rel in (checkout_work(area).get("ignored") or ()) if (r := rel.rstrip("/")) and r.split("/", 1)[0] not in excl and os.path.lexists(area / r))
+        except Exception:
+            return False
+    if not cands:
+        return True
+    caches, non_cache = classify_ignored_paths(area, sorted(cands))
     if non_cache:
         return False
     if caches:
@@ -800,14 +797,10 @@ def verify_seat_ignored_before_release(
                    "released_caches": [{"path": rel, "size": (area / rel).lstat().st_size if (area / rel).is_file() else 0} for rel in caches]}
         r_bytes = (json.dumps(receipt, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
         totals = [0, 0, 0]
-        _put_verified_bytes(
-            data_root, tid, f"{RESIDUAL_CATEGORY}/seat-{tag}/residual_receipt.json", r_bytes,
-            source_id=f"seat-{tag}-receipt", c_path=c_path, totals=totals,
-        )
+        _put_verified_bytes(data_root, tid, f"{RESIDUAL_CATEGORY}/seat-{tag}/residual_receipt.json", r_bytes, source_id=f"seat-{tag}-receipt", c_path=c_path, totals=totals)
         if totals[2]:
             with contextlib.suppress(OSError, ValueError):
-                tss.record_write_amp(data_root, logical_bytes=totals[0], stored_bytes=totals[1],
-                                     category=RESIDUAL_CATEGORY, writes=totals[2])
+                tss.record_write_amp(data_root, logical_bytes=totals[0], stored_bytes=totals[1], category=RESIDUAL_CATEGORY, writes=totals[2])
     return True
 
 
@@ -815,7 +808,7 @@ def _seat_commit_base(area: pathlib.Path, work: Dict[str, Any], marker: Dict[str
     from ouroboros import subagent_worktrees as sw
 
     source = marker.get("source") if isinstance(marker.get("source"), dict) else {}
-    if not (area / ".git").exists():
+    if (area / ".git").is_symlink() or not (area / ".git").exists():
         return ""
     parent = str(source.get("parent") or "")
     tip = str(work.get("tip") or "")
@@ -973,9 +966,10 @@ def try_adopt_unadopted_drive(
             and isinstance(now.get("child_ref_promotion"), dict)
             and str(now["child_ref_promotion"].get("status") or "") != "complete"
         ):
-            if time.monotonic() >= state["deadline"] or (stop is not None and stop()):
+            rem2 = state["deadline"] - time.monotonic()
+            if rem2 <= 0 or (stop is not None and stop()):
                 return "deferred"
-            headless.retry_child_task_refs(canonical, drive, task_id, stop=stop)
+            headless.retry_child_task_refs(canonical, drive, task_id, stop=stop, timeout_sec=rem2)
             now = load_task_result(canonical, task_id, strict=True) or {}
         child_now = load_task_result(drive, task_id, strict=True) or {}
     except (CustodyBusy, StoreBusy):

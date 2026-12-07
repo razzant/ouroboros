@@ -20,12 +20,7 @@ from ouroboros import evidence_index_retry as index_retry
 from ouroboros import evidence_pack_publication as publication
 from ouroboros.evidence_index_retry import IndexRebuildBlocked as IndexRebuildBlocked
 from ouroboros import store
-from ouroboros.evidence_part_cache import (
-    PART_CACHE_BYTES as PART_CACHE_BYTES,
-    active_part_cache,
-    part_cache_scope as part_cache_scope,
-    remember_part as remember_part,
-)
+from ouroboros.evidence_part_cache import PART_CACHE_BYTES as PART_CACHE_BYTES, active_part_cache, part_cache_scope as part_cache_scope, remember_part as remember_part
 from ouroboros.evidence_xz import FRAME_KEY, ORIGIN, frame_at, frame_map, verified_bytes, verify_frames
 from ouroboros.evidence_xz import EvidenceCorrupt as EvidenceCorrupt
 from ouroboros.evidence_xz import PackReader as _PackReader
@@ -1159,7 +1154,7 @@ def restore_checkpoint_handles(root: Any) -> Dict[str, Any]:
                         report["handles"] += 1
                         report["bytes"] += int(member["size"])
         tss.container_restore_checkpoint_handles([pathlib.Path(root), *descendant_drives(pathlib.Path(root))], report)
-    except (ValueError, KeyError, TypeError) as exc:
+    except (ValueError, KeyError, TypeError, sqlite3.Error) as exc:
         raise OSError(f"evidence pack restore failed: {exc}") from exc
     if report["packs"]:
         report["status"] = "restored"
@@ -1433,14 +1428,14 @@ def unlink_loose(root: Any, task_id: str, sidecars: List[Dict[str, Any]], *, rev
     def unlink(member: Dict[str, Any]) -> None:
         from ouroboros import task_source_store as tss
         try:
-            removed = tss.delete_source(root, task_id, member["path"], container_path=member["source"]) if member.get("container") else (os.unlink(member["source"]) or True)
+            removed = tss.delete_source(root, task_id, member["path"], container_path=member["source"], lock_timeout_sec=1.0) if member.get("container") else (os.unlink(member["source"]) or True)
             if removed:
                 report["unlinked"] += 1
             elif member.get("container"):
                 report["busy"] += 1
         except FileNotFoundError:
             pass
-        except PermissionError:
+        except (PermissionError, tss.ContainerLockBusy):
             report["busy"] += 1
 
     with task_custody_lock(root, task_id) as acquired:
@@ -1495,9 +1490,11 @@ def pack_task(root: Any, task_id: str, *, revision: Optional[str] = None, sweep=
                               "missing_bytes": sum(size for _, _, size in missing)}
     loose = {_member_key(m) for m in members if m.get("container") or m["source"].is_file()}
     if not fresh and not loose:
-        if missing:  # nothing to pack, but the gap is a fact of this task: recorded, never silent
+        from ouroboros.task_source_views import retry_pending_container_unlink
+        retry_pending_container_unlink(root, task_id, revision=revision, sweep=sweep, report=report, unlink_phase=_unlink_phase, task_packable=task_packable)
+        if missing or report.get("unlinked"):  # nothing to pack, record gap or unlinked retry cleanly
             record_storage_pack(root, phase="packed", **report)
-        return report  # nothing can be unlinked: do not decompress historical generations
+        return report
     relied = [s for s in generations if any(_member_key(m) in loose for m in s["members"])]
     directory, marker = packs_dir(root), None
     if publication.waits_for(directory, str(task_id)):

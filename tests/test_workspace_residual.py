@@ -455,10 +455,10 @@ def test_child_settlement_merges_container_and_store_switch_downgrade(tmp_path):
     tid = "task-child-merge"
     drive = canonical / "task_drives" / tid
     (drive / "task_results" / "artifacts" / tid / "export").mkdir(parents=True)
-    # Legitimate nested export/sources.sqlite IS collected while root sources.sqlite is reserved.
-    (drive / "task_results" / "artifacts" / tid / "export" / "sources.sqlite").write_bytes(b"USER_SQLITE")
-    with pytest.raises(ValueError, match="reserved"):
-        artifacts.store_task_artifact_bytes(canonical, tid, "sources.sqlite", b"overwrite")
+    # Pre-existing/user root sources.sqlite IS collected while source_handles/sources.sqlite is reserved.
+    (drive / "task_results" / "artifacts" / tid / "sources.sqlite").write_bytes(b"USER_SQLITE")
+    assert artifacts.artifact_store_path_block_reason(Path("source_handles/sources.sqlite")) != ""
+    assert artifacts.artifact_store_path_block_reason(Path("sources.sqlite")) == ""
     assert artifacts.artifact_store_path_block_reason(Path("export/sources.sqlite")) == ""
 
     tss.put_source(
@@ -471,9 +471,7 @@ def test_child_settlement_merges_container_and_store_switch_downgrade(tmp_path):
     settled = task_custody.settle_child_drive(canonical, tid, drive, live=lambda _t: False)
     assert settled["status"] == "removed", settled
     assert tss.get_source_bytes(canonical, tid, "workspace_residual/copy-1/manifest.json") == b'{"ok":true}'
-    assert (canonical / "task_results" / "artifacts" / tid / "export" / "sources.sqlite").read_bytes() == b"USER_SQLITE"
-    canonical_names = {a.get("name") for a in (load_task_result(canonical, tid) or {}).get("artifacts") or []}
-    assert not any(n and n.startswith("sources.") for n in canonical_names)
+    assert (canonical / "task_results" / "artifacts" / tid / "sources.sqlite").read_bytes() == b"USER_SQLITE"
     assert not list((canonical / "task_results" / "artifacts" / tid).glob("sources.*.sqlite*"))
 
     # store_switch materialization across checkpoints + residuals + switch_or_reset failure safety.
@@ -521,7 +519,7 @@ def test_saved_state_retirement_replay_no_unbound_and_no_false_sources_sqlite(tm
     folder = artifacts.task_artifacts_dir(data, tid)
     vpath = folder / ref["path"]
     info = tss.ContainerEntryStat(size=len(payload), mtime_ns=time.time_ns(),
-                                  rel_path=ref["path"], sha256=ref["sha256"], container_path=folder / "sources.sqlite")
+                                  rel_path=ref["path"], sha256=ref["sha256"], container_path=tss.container_path_for_task(data, tid))
     # First retirement writes JSONL line and retires row in sources.sqlite; packed=[] because .xz doesn't hold it.
     ssr._retire(data, vpath, "owner-wait", info, task_id=tid, status="completed",
                 when={"finished_at": "2026-01-01T00:00:00+00:00"}, days=7, sources=["call1"], recorded=set(), packed=[])
@@ -533,9 +531,8 @@ def test_saved_state_retirement_replay_no_unbound_and_no_false_sources_sqlite(tm
 
 
 def test_round3_safety_fixes_backslash_branch_seat_retirement_and_custody(tmp_path, monkeypatch):
-    import inspect
     import tempfile
-    from ouroboros import headless, review_checking_prune as rcp, store, task_custody, task_source_views as tsv
+    from ouroboros import headless, store, task_custody, task_source_views as tsv
 
     data, repo, wtroot = tmp_path / "data", tmp_path / "repo", tmp_path / "wtroot"
     _init_repo(repo)
@@ -599,23 +596,30 @@ def test_round3_safety_fixes_backslash_branch_seat_retirement_and_custody(tmp_pa
     monkeypatch.undo()
     assert wr.try_adopt_unadopted_drive(data, data / "d", "t-kb", stop=lambda: True) == "deferred"
 
-    # 7. Task custody _recheck_occupant detects late child container writes under real settle_child_drive.
+    # 7. Two-pass settle/prune retains late child container writes transiently without resting verdict, then converges.
     drive_c = data / "task_drives" / "t-cust"
     tss.put_source(drive_c, "t-cust", "workspace_residual/m.json", b"{}", category="workspace_residual", source_id="m1")
     seed_result(data, "t-cust", {"id": "t-cust", "task_id": "t-cust", "status": "completed", "result": "ok", "drive_root": str(drive_c)})
     seed_result(drive_c, "t-cust", {"id": "t-cust", "task_id": "t-cust", "status": "completed", "result": "ok"})
     real_merge = tsv.merge_child_container
+    fired = [False]
 
     def _merge_then_dirty(canon, drv, tid_arg, *, error_cls=None, stamp_out=None):
         cnt = real_merge(canon, drv, tid_arg, error_cls=error_cls, stamp_out=stamp_out)
-        if tid_arg == "t-cust":
+        if tid_arg == "t-cust" and not fired[0]:
+            fired[0] = True
             tss.put_source(drv, tid_arg, "workspace_residual/late.json", b'{"late":1}', category="workspace_residual", source_id="m2")
         return cnt
 
     monkeypatch.setattr(tsv, "merge_child_container", _merge_then_dirty)
-    res_cust = task_custody.settle_child_drive(data, "t-cust", drive_c, live=lambda _t: False)
+    rested = {}
+    out1 = task_custody.settle_child_drive(data, "t-cust", drive_c, live=lambda _t: False)
+    task_custody.record_rest(rested, "task_drives", data, "t-cust", data / "task_results", drive_c, out1)
+    assert out1["status"] == "retained" and out1["reason"] == "child_container_changed"
+    assert "t-cust" not in rested
+    out2 = task_custody.settle_child_drive(data, "t-cust", drive_c, live=lambda _t: False)
     monkeypatch.undo()
-    assert res_cust["status"] == "retained" and res_cust["reason"] == "child_artifact_store_unreadable"
+    assert out2["status"] == "removed" and tss.get_source_bytes(data, "t-cust", "workspace_residual/late.json") == b'{"late":1}'
 
     # 8. Deferred store_switch with needs["handles"]=True AND lacks_source_container_reader exports residuals too.
     with store.open_store(data, write=True):
@@ -628,7 +632,76 @@ def test_round3_safety_fixes_backslash_branch_seat_retirement_and_custody(tmp_pa
     monkeypatch.setattr(store_switch, "lacks_wake_chain_reader", lambda *_a: False)
     monkeypatch.setattr(store_switch, "lacks_bindings_reader", lambda *_a: False)
     monkeypatch.setattr(store_switch, "lacks_source_container_reader", lambda *_a: True)
-    seam_res = store_switch.run_switch_seam(data, repo_dir=repo, restore_handles=lambda _r: {"status": "restored", "packs": 0, "handles": 0, "bytes": 0})
-    assert seam_res["status"] in ("switched", "completed", "done") or (artifacts.task_artifacts_dir(data, "t-sw-both", create=False) / "workspace_residual/res.json").exists()
+    seam_res = store_switch.run_switch_seam(data, repo_dir=repo, owner=lambda _i: (True, "ok"), restore_handles=lambda _r: {"status": "restored", "packs": 0, "handles": 0, "bytes": 0})
+    assert seam_res["status"] == "switched"
     assert (artifacts.task_artifacts_dir(data, "t-sw-both", create=False) / "workspace_residual/res.json").read_bytes() == b'{"w":1}'
-    assert "release" in inspect.signature(rcp._capture_locked).parameters
+
+    # 9. Astra #1: prune_orphans keeps branch on capture_holds (detached HEAD) AND captures staged B != worktree C.
+    _git(repo, "config", "user.email", "t@e.com")
+    _git(repo, "config", "user.name", "t")
+    h_hold = sw.provision_worktree(repo_dir=repo, task_id="t-hkb", worktree_root=wtroot, data_dir=data)
+    seed_result(data, "t-hkb", {"id": "t-hkb", "task_id": "t-hkb", "status": "completed"})
+    ph = Path(h_hold.path)
+    (ph / "b.txt").write_text("branch commit\n", encoding="utf-8")
+    _git(ph, "add", "b.txt")
+    _git(ph, "commit", "-m", "branch c")
+    h_base = sw._record_at(h_hold.path, data)["base_sha"]
+    _git(ph, "checkout", "--detach", h_base)
+    _git(ph, "checkout", h_hold.branch)  # create tracked delta matching workspace.patch on detached HEAD
+    _git(ph, "checkout", "--detach", h_base)
+    (ph / "tracked.txt").write_text("v1\n", encoding="utf-8")
+    art_h = artifacts.task_artifacts_dir(data, "t-hkb")
+    (art_h / "workspace.patch").write_bytes(b"diff --git a/tracked.txt b/tracked.txt\nnew file mode 100644\nindex 0000000..83db48f\n--- /dev/null\n+++ b/tracked.txt\n@@ -0,0 +1 @@\n+v1\n")
+    p_info = artifacts.stream_artifact_file(art_h / "workspace.patch")
+    (art_h / "workspace_patch.json").write_text(json.dumps({
+        "status": "ready_with_changes", "workspace_root": str(ph), "base_head": h_base, "current_head": h_base,
+        "patch_name": "workspace.patch", "patch_size": p_info["size"], "sha256": p_info["sha256"],
+    }), encoding="utf-8")
+    sw.prune_orphans(retention_days=0, live=lambda _tid: False, data_dir=data, worktree_root=wtroot)
+    assert not ph.exists() and h_hold.branch in _git(repo, "branch", "--list", h_hold.branch)
+
+    # Staged B vs saved worktree C captures staged.patch containing B instead of capture_holds shortcut.
+    h_st = sw.provision_worktree(repo_dir=repo, task_id="t-staged", worktree_root=wtroot, data_dir=data)
+    seed_result(data, "t-staged", {"id": "t-staged", "task_id": "t-staged", "status": "completed"})
+    ps = Path(h_st.path)
+    (ps / "s.txt").write_text("STAGED_B\n", encoding="utf-8")
+    _git(ps, "add", "s.txt")
+    (ps / "s.txt").write_text("WORKTREE_C\n", encoding="utf-8")
+    art_s = artifacts.task_artifacts_dir(data, "t-staged")
+    (art_s / "workspace.patch").write_bytes(b"diff --git a/s.txt b/s.txt\nnew file mode 100644\nindex 0000000..f1f2f3f\n--- /dev/null\n+++ b/s.txt\n@@ -0,0 +1 @@\n+WORKTREE_C\n")
+    _git(ps, "hash-object", "-w", str(ps / "s.txt"))
+    # Recompute exact patch for WORKTREE_C
+    real_patch = subprocess.run(["git", "diff", "--no-index", "/dev/null", str(ps / "s.txt")], capture_output=True).stdout
+    real_patch = real_patch.replace(b"/dev/null", b"a/s.txt", 1).replace(str(ps / "s.txt").encode(), b"b/s.txt", 1)
+    real_patch = b"diff --git a/s.txt b/s.txt\nnew file mode 100644\nindex 0000000.." + subprocess.run(["git", "hash-object", str(ps / "s.txt")], capture_output=True, text=True).stdout.strip()[:7].encode() + b"\n--- /dev/null\n+++ b/s.txt\n@@ -0,0 +1 @@\n+WORKTREE_C\n"
+    (art_s / "workspace.patch").write_bytes(real_patch)
+    ps_info = artifacts.stream_artifact_file(art_s / "workspace.patch")
+    s_base = sw._record_at(h_st.path, data)["base_sha"]
+    (art_s / "workspace_patch.json").write_text(json.dumps({
+        "status": "ready_with_changes", "workspace_root": str(ps), "base_head": s_base, "current_head": s_base,
+        "patch_name": "workspace.patch", "patch_size": ps_info["size"], "sha256": ps_info["sha256"],
+    }), encoding="utf-8")
+    offer = wr.discard_offer(sw._record_at(h_st.path, data), data, lambda _t: False, wtroot)
+    assert offer["refusal"] == "" and any(p == "s.txt" for p, _sz in offer["unsaved"])
+    sw.prune_orphans(retention_days=0, live=lambda _tid: False, data_dir=data, worktree_root=wtroot)
+    assert not ps.exists()
+    rows_st = tss.list_sources(data, "t-staged", category="workspace_residual")
+    staged_rows = [r for r in rows_st if r["path"].endswith("/staged.patch")]
+    assert staged_rows and b"STAGED_B" in (tss.get_source_bytes(data, "t-staged", staged_rows[0]["path"]) or b"")
+
+    # 10. Astra #8: adopt_child_drive honors mid-copy stop() before mutating canonical & retry_child_task_refs honors timeout_sec.
+    drv_stop = data / "task_drives" / "t-ad-stop"
+    seed_result(data, "t-ad-stop", {"id": "t-ad-stop", "task_id": "t-ad-stop", "status": "completed", "result": "old"})
+    seed_result(drv_stop, "t-ad-stop", {"id": "t-ad-stop", "task_id": "t-ad-stop", "status": "completed", "result": "new"})
+    calls = [0]
+
+    def _mid_stop():
+        calls[0] += 1
+        return calls[0] >= 3
+
+    with pytest.raises(task_custody.CustodyBusy):
+        headless.adopt_child_drive(data, drv_stop, "t-ad-stop", stop=_mid_stop)
+    assert (load_task_result(data, "t-ad-stop") or {}).get("result") == "old"
+    with task_custody.task_custody_lock(data, "t-ad-stop"):
+        with pytest.raises(task_custody.CustodyBusy):
+            headless.retry_child_task_refs(data, drv_stop, "t-ad-stop", timeout_sec=0.05)

@@ -285,30 +285,65 @@ def test_partial_containers_concurrent_confined_reads_and_reserved_copy(tmp_path
 
     data, repo = tmp_path / "data", tmp_path / "repo"
     repo.mkdir()
-    (data / "task_results" / "artifacts" / "t-zero").mkdir(parents=True)
-    (data / "task_results" / "artifacts" / "t-zero" / "sources.sqlite").write_bytes(b"")
-    (data / "task_results" / "artifacts" / "t-app").mkdir(parents=True)
-    with sqlite3.connect(str(data / "task_results" / "artifacts" / "t-app" / "sources.sqlite")) as c:
+    z_db = tss.container_path_for_task(data, "t-zero")
+    z_db.parent.mkdir(parents=True)
+    z_db.write_bytes(b"")
+    a_db = tss.container_path_for_task(data, "t-app")
+    a_db.parent.mkdir(parents=True)
+    with sqlite3.connect(str(a_db)) as c:
         c.execute(f"PRAGMA application_id = {tss._CONTAINER_APP_ID}")
         c.commit()
 
     # Global retirement hold & packer walk & rollback must never crash on 0-byte or app-id-only containers.
-    assert ssr.holds_worked_copy(data / "task_results" / "artifacts" / "t-zero") is True
+    assert ssr.holds_worked_copy(data / "task_results" / "artifacts" / "t-zero") is False
     assert ssr.holds_worked_copy(data / "task_results" / "artifacts" / "t-app") is True
     assert evidence_packer._task_loose(data, "t-app") is True
+    # 0-byte container reads as absent, repairs cleanly on checkpoint write, and never blocks store_switch or custody.
+    assert tss.get_source_info(data, "t-zero", "source_handles/context_checkpoints/c.json") is None
+    assert tss.list_sources(data, "t-zero") == []
+    from ouroboros import task_custody
+    z_drive = data / "task_drives" / "t-zdrv"
+    (tss.container_path_for_task(z_drive, "t-zdrv").parent).mkdir(parents=True)
+    tss.container_path_for_task(z_drive, "t-zdrv").write_bytes(b"")
+    (z_drive / "task_results").mkdir(parents=True, exist_ok=True)
+    (data / "task_results").mkdir(parents=True, exist_ok=True)
+    from ouroboros.task_results import write_task_result
+    write_task_result(data, "t-zdrv", "cancelled", result="done", child_drive_root=str(z_drive))
+    write_task_result(z_drive, "t-zdrv", "cancelled", result="done")
+    assert task_custody.settle_child_drive(data, "t-zdrv", z_drive, live=lambda _t: False)["status"] == "removed"
     monkeypatch.setattr(store_switch, "switch_needs", lambda *_a: {"facts": False, "money": False, "handles": False, "threads": False, "dialogue": False})
     monkeypatch.setattr(store_switch, "lacks_wake_chain_reader", lambda *_a: False)
     monkeypatch.setattr(store_switch, "lacks_bindings_reader", lambda *_a: False)
     monkeypatch.setattr(store_switch, "lacks_source_container_reader", lambda *_a: True)
+    # App-id-only corrupt container refuses switch, whereas 0-byte container alone succeeds and later accepts writes.
     res_sw = store_switch.switch_or_reset(data, repo, target_sha="0" * 40, target_ref="HEAD", reason="t", door="ui_rollback", reset=lambda: (True, "ok"))
     assert res_sw[0] is False
+    a_db.unlink()
+    res_zero_sw = store_switch.switch_or_reset(data, repo, target_sha="0" * 40, target_ref="HEAD", reason="t", door="ui_rollback", reset=lambda: (True, "ok"))
+    assert res_zero_sw[0] is True
+    z_ref = artifacts.store_actor_source_bytes(data, "t-zero", category="context_checkpoints", source_id="z1", data=b'{"zero":1}', extension="json")
+    assert tss.get_source_bytes(data, "t-zero", z_ref["path"]) == b'{"zero":1}'
 
-    # copy_file_to_task_artifacts redirects user file named sources.sqlite without colliding.
+    # Pre-upgrade user-named sources.sqlite stays listed/readable alongside source_handles/sources.sqlite & rollback.
     src_user = tmp_path / "sources.sqlite"
     src_user.write_bytes(b"SQLite format 3\0user")
-    ctx = ToolContext(repo_dir=repo, drive_root=data, task_id="t-copy")
-    rec = artifacts.copy_file_to_task_artifacts(ctx, src_user)
-    assert rec is not None and Path(rec["path"]).name != "sources.sqlite"
+    ctx_user = ToolContext(repo_dir=repo, drive_root=data, task_id="t-copy")
+    rec = artifacts.copy_file_to_task_artifacts(ctx_user, src_user)
+    assert rec is not None and Path(rec["path"]).name == "sources.sqlite"
+    assert artifacts.artifact_store_path_block_reason(Path("source_handles/sources.sqlite")) != ""
+    legacy_user = artifacts.task_artifacts_dir(data, "t-legacy-u") / "sources.sqlite"
+    legacy_user.write_bytes(b"SQLite format 3\0legacy_user_db")
+    listed_u = artifacts.collect_task_artifact_records(data, "t-legacy-u")
+    assert any(r["name"] == "sources.sqlite" for r in listed_u)
+    ctx_u = ToolContext(repo_dir=repo, drive_root=data, task_id="t-legacy-u")
+    from ouroboros.tools.registry import ToolRegistry
+    monkeypatch.setenv("OUROBOROS_DATA_DIR", str(data))
+    reg_u = ToolRegistry(repo_dir=repo, drive_root=data)
+    reg_u._ctx = ctx_u
+    assert "legacy_user_db" in reg_u.execute("read_file", {"root": "artifact_store", "path": "sources.sqlite"})
+    u_ref = artifacts.store_actor_source_bytes(data, "t-legacy-u", category="context_checkpoints", source_id="u1", data=b'{"u":1}', extension="json")
+    assert tss.get_source_bytes(data, "t-legacy-u", u_ref["path"]) == b'{"u":1}'
+    assert legacy_user.read_bytes() == b"SQLite format 3\0legacy_user_db"
 
     # Concurrent confined reads vs writer loop never leak raw sqlite3.Error.
     tid_r = "t-race"
@@ -335,3 +370,75 @@ def test_partial_containers_concurrent_confined_reads_and_reserved_copy(tmp_path
     finally:
         t.join(timeout=10)
     assert not errors
+
+
+def test_round4_registry_virtual_read_search_unlink_retry_and_corrupt_xz_repair(tmp_path, monkeypatch):
+    import os
+    from ouroboros import evidence_packer, store, task_source_views as tsv
+    from ouroboros.tools.registry import ToolRegistry
+    from ouroboros.utils import utc_now_iso
+
+    data, repo = tmp_path / "data", tmp_path / "repo"
+    repo.mkdir()
+    tid = "task-reg-v"
+    payload = b'{"registry_token": "REG_ZERO_EXTRACT"}\n'
+    ref = artifacts.store_actor_source_bytes(data, tid, category="context_checkpoints", source_id="reg1", data=payload, extension="json")
+    with store.open_store(data, write=True) as txn:
+        txn.store_task({"task_id": tid, "status": "completed", "_schema_version": 1, "updated_at": utc_now_iso()})
+    loose = artifacts.task_artifacts_dir(data, tid, create=False) / ref["path"]
+    ctx = ToolContext(repo_dir=repo, drive_root=data, task_id=tid)
+    monkeypatch.setenv("OUROBOROS_DATA_DIR", str(data))
+    reg = ToolRegistry(repo_dir=repo, drive_root=data)
+    reg._ctx = ctx
+
+    # 1. Registry-dispatched read_file + search_code on container-only and xz-only handles NEVER extract loose files.
+    out_r = reg.execute("read_file", {"root": "artifact_store", "path": ref["path"]})
+    out_s = reg.execute("search_code", {"root": "artifact_store", "path": ref["path"], "query": "REG_ZERO_EXTRACT"})
+    assert "REG_ZERO_EXTRACT" in out_r and "REG_ZERO_EXTRACT" in out_s and not loose.exists()
+
+    with evidence_packer.pack_sweep(data) as swp:
+        swp.unknown = False
+        monkeypatch.setattr(evidence_packer, "plan_reader_proof", lambda *_a, **_k: None)
+        evidence_packs.pack_task(data, tid, sweep=swp)
+    assert not tss.container_path_for_task(data, tid).exists()
+    out_r_xz = reg.execute("read_file", {"root": "artifact_store", "path": ref["path"]})
+    out_s_xz = reg.execute("search_code", {"root": "artifact_store", "path": ref["path"], "query": "REG_ZERO_EXTRACT"})
+    assert "REG_ZERO_EXTRACT" in out_r_xz and "REG_ZERO_EXTRACT" in out_s_xz and not loose.exists()
+
+    # 2. store_checkpoint_if_absent repairs corrupt .xz member when .members.json exists without container row.
+    xz_file = evidence_packs.packs_dir(data) / evidence_packs.pack_name(tid, 1)
+    assert xz_file.is_file()
+    orig_xz = xz_file.read_bytes()
+    xz_file.write_bytes(b"corrupt_xz")
+    tsv.store_checkpoint_if_absent(data, tid, ref["path"], payload, source_id="reg1", fence=lambda: None)
+    assert tss.get_source_bytes(data, tid, ref["path"]) == payload
+    xz_file.write_bytes(orig_xz)
+
+    # 3. unlink_pending='1' retry in pack_task + container_has_packable_rows when _connect returns None.
+    with monkeypatch.context() as mp:
+        mp.setattr(tss, "_unlink_with_retry", lambda *_a, **_k: False)
+        with evidence_packer.pack_sweep(data) as swp2:
+            swp2.unknown = False
+            r1 = evidence_packs.pack_task(data, tid, sweep=swp2)
+    assert r1.get("busy", 0) >= 1 and tss.container_path_for_task(data, tid).exists()
+    assert tsv.container_has_packable_rows(data, tid) is True
+    with evidence_packer.pack_sweep(data) as swp3:
+        swp3.unknown = False
+        r2 = evidence_packs.pack_task(data, tid, sweep=swp3)
+    assert r2.get("unlinked", 0) >= 1 and not tss.container_path_for_task(data, tid).exists()
+    monkeypatch.setattr(tss, "_connect", lambda *_a, **_k: None)
+    fake_db = tss.container_path_for_task(data, "t-gone")
+    fake_db.parent.mkdir(parents=True, exist_ok=True)
+    fake_db.write_bytes(b"x")
+    assert tsv.container_has_packable_rows(data, "t-gone") is False
+
+    # 4. strict _iter_task_containers raises on PermissionError.
+    if os.name != "nt" and os.geteuid() != 0:
+        sh_p = artifacts.task_artifacts_dir(data, "t-perm") / "source_handles"
+        sh_p.mkdir(parents=True)
+        sh_p.chmod(0o000)
+        try:
+            with pytest.raises(PermissionError):
+                list(tsv._iter_task_containers((data,), strict=True))
+        finally:
+            sh_p.chmod(0o755)

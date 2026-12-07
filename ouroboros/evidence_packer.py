@@ -169,7 +169,7 @@ def _hold_legacy_waves(root: pathlib.Path, rows: dict, tasks, stamps: Dict[str, 
         waiting = None if body is None else _legacy_wave_readers(root, task, body)
         if body is None or waiting is not None:
             rows[task] = (*row[:4], _LEGACY_WAVE)
-            folders = json.loads(stamps[task])[-2:]  # a stamp ends in ``_folders``
+            folders = json.loads(stamps[task])[-4:]  # a stamp ends in ``_folders``
             (deferred if body is None else held)[task] = _hold_snapshot(folders, *(waiting or ([], True)))
     return held, deferred
 
@@ -340,17 +340,15 @@ def _folders(root: pathlib.Path, task_id: str) -> list:
     from ouroboros.artifacts import task_artifact_dir_path
 
     art = task_artifact_dir_path(root, task_id, create=False)
-    return [_entry(root, path) for path in (
-        root / "observability" / "calls" / task_id,
-        art.joinpath(*packs.CHECKPOINTS_REL.parts),
-        art / "sources.sqlite")]
+    sh = art / "source_handles"
+    return [_entry(root, path) for path in (root / "observability" / "calls" / task_id, art.joinpath(*packs.CHECKPOINTS_REL.parts), sh / "sources.sqlite", sh / "sources.sqlite-wal")]
 
 
 def _entry(root: pathlib.Path, path: pathlib.Path) -> list:
     """PATH's identity under ROOT: ``[name, inode, size, mtime_ns]``, or ``[name, 0]`` when not there or not statted."""
     try:
         stat = path.stat()
-        return [str(path.relative_to(root)), stat.st_ino, stat.st_size, stat.st_mtime_ns]
+        return [str(path.relative_to(root)), 0] if path.name.endswith("-wal") and stat.st_size == 0 else [str(path.relative_to(root)), stat.st_ino, stat.st_size, stat.st_mtime_ns]
     except OSError:
         return [str(path.relative_to(root)), 0]
 

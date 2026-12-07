@@ -330,9 +330,9 @@ def _path_fact(path):
     """Cheap repair evidence includes in-place writes, not only directory changes."""
     try:
         stat = path.lstat()
-        return (*file_identity(stat), stat.st_mode)  # the stamp a descriptor's failed_stamp shares
+        return ("empty_wal",) if path.name.endswith("-wal") and stat.st_size == 0 else (*file_identity(stat), stat.st_mode)
     except OSError as exc:
-        return (type(exc).__name__, exc.errno)
+        return ("empty_wal",) if path.name.endswith("-wal") and isinstance(exc, FileNotFoundError) else (type(exc).__name__, exc.errno)
 
 
 def _unavailable_basis(parent, child, task_id, result):
@@ -390,7 +390,7 @@ def _unavailable_basis(parent, child, task_id, result):
             locator = pathlib.PurePosixPath(str(ref["path"]))
             if locator.is_absolute() or ".." in locator.parts:
                 return None
-            watched.update(root / "task_results" / "artifacts" / owner / str(locator) for root in (parent, child))
+            watched.update(t for r in (parent, child) for t in (r / "task_results" / "artifacts" / owner / str(locator), r / "task_results" / "artifacts" / owner / "source_handles" / "sources.sqlite", r / "task_results" / "artifacts" / owner / "source_handles" / "sources.sqlite-wal"))
         elif re.fullmatch(r"[0-9a-f]{64}", digest) and kind in {"json", "txt", "bin"}:
             watched.update(root / "observability" / "blobs" / f"{digest}.{kind}.gz" for root in (parent, child))
         elif ref.get("call_id") and re.fullmatch(r"[A-Za-z0-9_.-]+", str(ref["call_id"])):
@@ -666,7 +666,7 @@ class RetentionWalk:
         _check_open()
         try:
             destination = artifacts.task_artifact_dir_path(self.parent, task) / ref["path"]
-            if not destination.exists():
+            if rel.parts[1] != "context_checkpoints" and not destination.exists():
                 directory = artifacts.task_artifact_dir_path(self.child, task)
                 source = directory / ref["path"]
                 try:

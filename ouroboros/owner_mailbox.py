@@ -624,11 +624,7 @@ def promote_owner_attachments(parent: Any, child: Any, task_id: str, state: Dict
     promotion retains the mailbox through existing child-ref custody, so retry
     can read every source again even after its transcript acknowledgement.
     """
-    from ouroboros.artifacts import (
-        copy_artifact_file,
-        materialize_inherited_attachment_manifest,
-        task_artifact_dir_path,
-    )
+    from ouroboros.artifacts import copy_artifact_file, materialize_inherited_attachment_manifest, read_actor_source_bytes, store_actor_source_bytes, task_artifact_dir_path
 
     refs: List[Dict[str, Any]] = []
     try:
@@ -639,13 +635,16 @@ def promote_owner_attachments(parent: Any, child: Any, task_id: str, state: Dict
         if error:
             raise OSError(error)
         for ref in refs:
-            # The reader verified the exact body and confined its path.
-            # Keep that body byte-identical: existing references survive.
-            copy_artifact_file(
-                task_artifact_dir_path(child, task_id) / ref["path"],
-                task_artifact_dir_path(parent, task_id) / ref["path"],
-                expected=ref,
-            )
+            rel = pathlib.PurePosixPath(str(ref["path"]))
+            src = task_artifact_dir_path(child, task_id) / ref["path"]
+            if len(rel.parts) == 3 and rel.parts[:2] == ("source_handles", "context_checkpoints") and not src.exists():
+                source_id, ext = rel.name.rsplit(f"-{ref['sha256']}.", 1)
+                raw = read_actor_source_bytes(child, task_id, ref, retained=False)
+                stored = store_actor_source_bytes(parent, task_id, category=rel.parts[1], source_id=source_id, data=raw, extension=ext)
+                if stored["sha256"] != ref["sha256"] or stored["path"] != ref["path"]:
+                    raise ValueError("immutable attachment manifest retention changed source identity")
+            else:
+                copy_artifact_file(src, task_artifact_dir_path(parent, task_id) / ref["path"], expected=ref)
             state["promoted_source_handle_count"] += 1
     except (OSError, ValueError, TypeError) as exc:
         failure = {

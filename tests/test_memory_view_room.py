@@ -674,7 +674,9 @@ def test_an_earlier_roots_line_names_its_kept_notes_beside_a_reader_that_returns
     registry.set_context(reader)
     result = registry.execute_result("read_file", read)
     assert result.status == "ok" and NOTE in result.text, result.text  # the named reader returns the words
-    (task_artifact_dir_path(tmp_path, "root1") / ref["path"]).unlink()
+    from tests._source_store_helpers import delete_retained_source
+
+    delete_retained_source(tmp_path, "root1", ref)
     assert _lane2_by_task(_view(tmp_path, MAIN_TASK)[1])["root1"] == after["root1"]
     missing = registry.execute_result("read_file", read)
     assert "DATA_NOT_YET_CREATED" in missing.text and NOTE not in missing.text  # the reader reports the missing source

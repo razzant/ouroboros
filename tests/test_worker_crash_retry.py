@@ -1299,7 +1299,6 @@ def test_a_refused_exact_continuation_load_parks_the_same_id_again(tmp_path, mon
     import queue as stdqueue
     import supervisor.queue as q
     from ouroboros import budget_pause
-    from ouroboros.artifacts import task_artifact_dir_path
     from ouroboros.task_results import STATUS_RUNNING, load_task_result, write_task_result
     from supervisor.worker_health import recover_confirmed_dead_worker
     from tests._budget_pause_exact_helpers import _install_queue, _parked
@@ -1310,7 +1309,8 @@ def test_a_refused_exact_continuation_load_parks_the_same_id_again(tmp_path, mon
     assert queue.resume_budget_paused_task("f4")["ok"] is True
     granted = budget_pause.budget_pause_row(tmp_path, "f4")
     if refusal == "source_removed":
-        (task_artifact_dir_path(tmp_path, "f4") / granted["source_ref"]["path"]).unlink()
+        from ouroboros import task_source_store as tss
+        tss.delete_source(tmp_path, "f4", granted["source_ref"]["path"])
     else:  # a newer writer revoked the grant before the worker could load it
         budget_pause.set_budget_pause(
             tmp_path, "f4", {**granted, "state": budget_pause.STATE_PAUSED,

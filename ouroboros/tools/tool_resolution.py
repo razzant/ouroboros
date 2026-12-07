@@ -619,7 +619,7 @@ def _build_builtin_target_binding(ctx: Any, name: str, args: dict[str, Any], *, 
     bucket = str(args.get("bucket") or "")
     skill_name = str(args.get("skill_name") or "")
 
-    def _one(path: str, selected_operation: str = operation) -> Any:
+    def _one(path: str, selected_operation: str = operation, *, allow_virtual: bool = False) -> Any:
         binding = _registry().build_resolved_resource_binding(
             ctx,
             root=root,
@@ -627,6 +627,7 @@ def _build_builtin_target_binding(ctx: Any, name: str, args: dict[str, Any], *, 
             path=path or ".",
             bucket=bucket,
             skill_name=skill_name,
+            allow_virtual=allow_virtual,
         )
         return replace(binding, checked_write_entry=True) if path in checked_entries else binding
 
@@ -678,7 +679,7 @@ def _build_builtin_target_binding(ctx: Any, name: str, args: dict[str, Any], *, 
             for item in args.get("edits") or []
             if isinstance(item, dict)
         )
-    return _one(str(args.get("path") or "."))
+    return _one(str(args.get("path") or "."), allow_virtual=(name in {"read_file", "list_files", "search_code"}))
 
 
 def _binding_items(binding: Any) -> tuple[Any, ...]:

@@ -2,16 +2,7 @@
 
 from __future__ import annotations
 
-import contextlib
-import hashlib
-import os
-import pathlib
-import re
-import shutil
-import sqlite3
-import stat
-import tempfile
-import time
+import contextlib, hashlib, os, pathlib, re, shutil, sqlite3, stat, tempfile, time
 from datetime import datetime
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Tuple
 
@@ -136,9 +127,10 @@ def container_has_packable_rows(root: Any, task_id: str) -> bool:
     if not db_path.is_file():
         return False
     try:
-        with contextlib.closing(tss._connect(db_path, create=False, readonly=True)) as conn:
-            if conn is None:
-                return False
+        conn = tss._connect(db_path, create=False, readonly=True)
+        if conn is None:
+            return False
+        with contextlib.closing(conn):
             pend = conn.execute("SELECT value FROM meta WHERE key = 'unlink_pending'").fetchone()
             return bool(pend and pend[0] == "1")
     except (OSError, sqlite3.Error, ValueError):
@@ -166,15 +158,23 @@ def store_checkpoint_if_absent(
     *, source_id: str, fence: Callable[[], Any], file_path: Optional[pathlib.Path] = None,
 ) -> None:
     """Write checkpoint into ``sources.sqlite`` unless verified readable copy already exists (repairs corrupt container)."""
-    from ouroboros.evidence_packs import handle_info
+    from ouroboros import evidence_packs as packs
 
-    info = handle_info(drive_root, task_id, rel_path)
+    info = packs.handle_info(drive_root, task_id, rel_path)
     if info is not None:
         if tss.get_source_info(drive_root, task_id, rel_path) is None:
-            return
-        with contextlib.suppress(ValueError, OSError, sqlite3.Error):
-            if tss.verify_source_sha256(drive_root, task_id, rel_path, info["sha256"], int(info["size"])):
+            if info.get("loose"):
                 return
+            try:
+                raw = packs.handle_bytes(drive_root, task_id, rel_path)
+                if len(raw) == int(info["size"]) and hashlib.sha256(raw).hexdigest() == info["sha256"]:
+                    return
+            except Exception:
+                pass
+        else:
+            with contextlib.suppress(ValueError, OSError, sqlite3.Error):
+                if tss.verify_source_sha256(drive_root, task_id, rel_path, info["sha256"], int(info["size"])):
+                    return
     fence()
     if file_path is not None:
         tss.put_source_file(
@@ -276,7 +276,7 @@ def parse_patch_index_entries(patch_bytes: bytes) -> Dict[str, Tuple[str, str]]:
         rel, mode, new_oid = "", "", ""
         for raw_line in head.splitlines():
             line = raw_line.decode("utf-8", "surrogateescape")
-            if line.startswith("new file mode "):
+            if line.startswith(("new file mode ", "new mode ")):
                 mode = line.split()[-1]
             elif line.startswith("deleted file mode "):
                 mode, new_oid = line.split()[-1], "deleted"
@@ -288,9 +288,9 @@ def parse_patch_index_entries(patch_bytes: bytes) -> Dict[str, Tuple[str, str]]:
                 if len(parts) > 1 and not mode:
                     mode = parts[1]
             elif line.startswith(("+++ b/", '+++ "b/')) and not rel:
-                rel = _unquote_patch_path(line[4:], "b/")
+                rel = _unquote_patch_path(line[4:].rstrip("\t"), "b/")
             elif line.startswith(("--- a/", '--- "a/')) and new_oid == "deleted":
-                rel = _unquote_patch_path(line[4:], "a/")
+                rel = _unquote_patch_path(line[4:].rstrip("\t"), "a/")
         if not rel:
             first = head.splitlines()[0].decode("utf-8", "surrogateescape") if head.splitlines() else ""
             if " b/" in first:
@@ -422,7 +422,7 @@ def confined_container_handle(
         rel_parts = pathlib.Path(root).relative_to(anchor).parts
     except ValueError as exc:
         raise PermissionError(f"root escapes anchor: {root}") from exc
-    dir_parts = (*rel_parts, "task_results", "artifacts", task_id)
+    dir_parts = (*rel_parts, "task_results", "artifacts", task_id, "source_handles")
     journal_name = f"{tss.SOURCE_CONTAINER_NAME}-journal"
     wal_name = f"{tss.SOURCE_CONTAINER_NAME}-wal"
     try:
@@ -436,10 +436,8 @@ def confined_container_handle(
                 handle, st_before = directory.open_for_read(tss.SOURCE_CONTAINER_NAME)
                 wal_handle, wal_before = None, None
                 try:
-                    wal_handle, wal_before = directory.open_for_read(wal_name)
-                except FileNotFoundError:
-                    pass
-                try:
+                    with contextlib.suppress(FileNotFoundError):
+                        wal_handle, wal_before = directory.open_for_read(wal_name)
                     with tempfile.TemporaryDirectory(prefix="ob_csrc_") as tmp_dir:
                         snap_db = pathlib.Path(tmp_dir) / tss.SOURCE_CONTAINER_NAME
                         with open(snap_db, "wb") as dst:
@@ -479,28 +477,49 @@ def confined_container_handle(
 
 
 def _iter_task_containers(
-    roots: Iterable[Any], *, deadline: Optional[float] = None,
+    roots: Iterable[Any], *, deadline: Optional[float] = None, strict: bool = False,
 ) -> Iterator[Tuple[pathlib.Path, str, pathlib.Path]]:
     for root in roots:
         if deadline is not None and time.monotonic() > deadline:
             return
         art_dir = pathlib.Path(root) / "task_results" / "artifacts"
-        if not art_dir.is_dir() or art_dir.is_symlink():
+        if art_dir.is_symlink():
+            if strict:
+                raise PermissionError(f"unsafe artifacts symlink: {art_dir}")
             continue
-        with contextlib.suppress(OSError), os.scandir(art_dir) as listing:
+        try:
+            listing = os.scandir(art_dir)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            if strict:
+                raise
+            continue
+        with listing:
             for entry in listing:
                 if deadline is not None and time.monotonic() > deadline:
                     return
                 if not entry.is_dir(follow_symlinks=False):
                     continue
-                db_path = pathlib.Path(entry.path) / tss.SOURCE_CONTAINER_NAME
-                if db_path.is_file() and not db_path.is_symlink():
+                sh_dir = pathlib.Path(entry.path) / "source_handles"
+                db_path = sh_dir / tss.SOURCE_CONTAINER_NAME
+                if strict:
+                    if sh_dir.is_symlink():
+                        raise PermissionError(f"unsafe source_handles symlink: {sh_dir}")
+                    try:
+                        st = db_path.lstat()
+                    except (FileNotFoundError, NotADirectoryError):
+                        continue
+                    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                        raise PermissionError(f"unsafe source container: {db_path}")
+                    yield pathlib.Path(root), entry.name, db_path
+                elif db_path.is_file() and not db_path.is_symlink():
                     yield pathlib.Path(root), entry.name, db_path
 
 
 def seal_all_containers(drive_root: Any, *, strict: bool = False) -> None:
     """Seal every ``sources.sqlite`` under ``drive_root`` before a body handoff."""
-    for _root, _task_id, db_path in _iter_task_containers((drive_root,)):
+    for _root, _task_id, db_path in _iter_task_containers((drive_root,), strict=strict):
         tss.seal_container(db_path, strict=strict)
 
 
@@ -543,7 +562,7 @@ def _materialize_container_rows(
 def container_pending_restore_bytes(roots: Iterable[Any], *, categories: Optional[Iterable[str]] = None) -> int:
     allowed_cats = set(categories) if categories is not None else None
     total = 0
-    for root, task_id, db_path in _iter_task_containers(roots):
+    for root, task_id, db_path in _iter_task_containers(roots, strict=True):
         for row in tss.list_sources(root, task_id, include_retired=False, container_path=db_path):
             if allowed_cats is not None and row["category"] not in allowed_cats:
                 continue
@@ -558,20 +577,20 @@ def container_pending_restore_bytes(roots: Iterable[Any], *, categories: Optiona
 
 
 def container_restore_checkpoint_handles(roots: Iterable[Any], report: Dict[str, Any]) -> None:
-    for root, task_id, db_path in _iter_task_containers(roots):
+    for root, task_id, db_path in _iter_task_containers(roots, strict=True):
         _materialize_container_rows(root, task_id, db_path, report, categories=(CHECKPOINT_CATEGORY,))
 
 
 def materialize_containers_for_older_body(roots: Iterable[Any], report: Dict[str, Any]) -> None:
     """Materialize all active container sources (checkpoints + residuals) before rolling back."""
-    for root, task_id, db_path in _iter_task_containers(roots):
+    for root, task_id, db_path in _iter_task_containers(roots, strict=True):
         _materialize_container_rows(root, task_id, db_path, report, categories=None)
 
 
 def container_worked_copies(
     folder: pathlib.Path, worked_copy_fn: Callable[[str, str], Optional[str]], seen_names: set,
 ) -> List[Tuple[pathlib.Path, str, ContainerEntryStat]]:
-    db_path = pathlib.Path(folder) / tss.SOURCE_CONTAINER_NAME
+    db_path = pathlib.Path(folder) / "source_handles" / tss.SOURCE_CONTAINER_NAME
     if not db_path.is_file():
         return []
     out: List[Tuple[pathlib.Path, str, ContainerEntryStat]] = []
@@ -580,16 +599,13 @@ def container_worked_copies(
         kind = None if ("context_checkpoints", name) in seen_names else worked_copy_fn("context_checkpoints", name)
         if not kind:
             continue
-        info = ContainerEntryStat(
-            size=int(row["size"]), mtime_ns=_parse_iso_ns(row["stored_at"]),
-            rel_path=row["path"], sha256=row["sha256"], container_path=db_path,
-        )
+        info = ContainerEntryStat(size=int(row["size"]), mtime_ns=_parse_iso_ns(row["stored_at"]), rel_path=row["path"], sha256=row["sha256"], container_path=db_path)
         out.append((pathlib.Path(folder) / pathlib.PurePosixPath(row["path"]), kind, info))
     return out
 
 
 def read_source_head(folder: pathlib.Path, rel_path: str, size: int) -> bytes:
-    db_path = pathlib.Path(folder) / tss.SOURCE_CONTAINER_NAME
+    db_path = pathlib.Path(folder) / "source_handles" / tss.SOURCE_CONTAINER_NAME
     chunks = tss.iter_source_chunks(None, pathlib.Path(folder).name, rel_path, container_path=db_path)
     buf = bytearray()
     for chunk in chunks:
@@ -599,16 +615,71 @@ def read_source_head(folder: pathlib.Path, rel_path: str, size: int) -> bytes:
     return bytes(buf[:size])
 
 
+def _container_disk_stamp(db_path: pathlib.Path) -> Any:
+    if db_path.parent.is_symlink():
+        raise ValueError(f"unsafe container parent symlink: {db_path.parent}")
+    parts: List[Any] = []
+    any_present = False
+    for suffix in ("", "-wal", "-journal"):
+        p = pathlib.Path(f"{db_path}{suffix}")
+        try:
+            st = p.lstat()
+        except FileNotFoundError:
+            parts.append((p.name, None))
+            continue
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"unsafe child source container: {p}")
+        any_present = True
+        parts.append((p.name, st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns))
+    return tuple(parts) if any_present else "absent"
+
+
 def child_container_stamp(drive: pathlib.Path, task_id: str) -> Any:
-    """Immutable snapshot of active rows in ``drive``'s ``sources.sqlite`` (``None`` when absent)."""
-    child_db = tss.container_path_for_task(drive, task_id)
-    if not child_db.exists():
-        return None
-    if child_db.is_symlink() or not child_db.is_file():
-        raise ValueError(f"unsafe child source container: {child_db}")
-    with tss._container_lock(child_db, create_parent=False):
-        rows = tss.list_sources(drive, task_id, include_retired=False, container_path=child_db)
-    return tuple((row["path"], row["sha256"], int(row["size"])) for row in rows)
+    """Zero-SQLite ``lstat`` stamp over ``drive``'s container + WAL/journal (``'absent'`` when none)."""
+    return _container_disk_stamp(tss.container_path_for_task(drive, task_id))
+
+
+def child_container_error_reason(exc: Exception) -> str:
+    """Classify a child container exception into a ``task_custody`` retention reason."""
+    from ouroboros import store as _store
+
+    if isinstance(exc, (tss.ContainerLockBusy, _store.StoreBusy)) or (isinstance(exc, sqlite3.OperationalError) and _store.busy(exc)):
+        return "store_busy"
+    if isinstance(exc, ValueError) and not isinstance(exc, tss.SourceContainerError):
+        return "child_artifact_store_unsafe"
+    return "child_artifact_store_unreadable"
+
+
+def retry_pending_container_unlink(
+    root: Any, task_id: str, *, revision: str, sweep: Any, report: Dict[str, Any], unlink_phase: Any, task_packable: Any,
+) -> None:
+    """Retry unlinking an empty ``unlink_pending='1'`` container under custody/store barriers."""
+    from ouroboros.evidence_packer import plan_reader_proof, task_stamps
+    from ouroboros.task_custody import task_custody_lock
+
+    db_path = tss.container_path_for_task(root, task_id)
+    if not db_path.is_file() or not container_has_packable_rows(root, task_id):
+        return
+    plan_proof = plan_reader_proof(sweep.portion.get(task_id))
+    with task_custody_lock(root, task_id) as acquired:
+        if not acquired:
+            report["deferred"] = 1
+            return
+        with unlink_phase(root) as (allowed, txn):
+            packable = txn is not None and task_packable(txn, task_id, **({} if plan_proof is None else {"plan_proof": plan_proof}))
+            if not (allowed and packable and task_stamps(root, task_id, txn=txn, plan_proof=plan_proof) == revision):
+                report["deferred"] = 1
+                return
+            try:
+                res = tss.retry_unlink_empty_container(db_path, lock_timeout_sec=1.0)
+            except (PermissionError, tss.ContainerLockBusy):
+                res = False
+        if res is True:
+            report["unlinked"] = int(report.get("unlinked") or 0) + 1
+        elif res is False:
+            report["busy"] = int(report.get("busy") or 0) + 1
+        else:
+            report["deferred"] = 1
 
 
 def merge_child_container(canonical: pathlib.Path, drive: pathlib.Path, task_id: str, *, error_cls: Any = None,
@@ -627,17 +698,13 @@ def _merge_child_container_inner(canonical: pathlib.Path, drive: pathlib.Path, t
     child_db = tss.container_path_for_task(drive, task_id)
     if not child_db.exists():
         if stamp_out is not None:
-            stamp_out[:] = [None]
+            stamp_out[:] = [_container_disk_stamp(child_db)]
         return 0
     if child_db.is_symlink() or not child_db.is_file():
         raise ValueError(f"unsafe child source container: {child_db}")
     with tss._container_lock(child_db, create_parent=False):
         tss._seal_container_unlocked(child_db, strict=True)
         rows = tss.list_sources(drive, task_id, include_retired=False, container_path=child_db)
-        if stamp_out is not None:
-            stamp_out[:] = [tuple((row["path"], row["sha256"], int(row["size"])) for row in rows)]
-        if not rows:
-            return 0
         merged, amp_totals = 0, {}
         for row in rows:
             rel, sha, size, cat = row["path"], row["sha256"], int(row["size"]), row["category"]
@@ -653,6 +720,8 @@ def _merge_child_container_inner(canonical: pathlib.Path, drive: pathlib.Path, t
             logical, stored, cnt = amp_totals.get(cat, (0, 0, 0))
             amp_totals[cat] = (logical + size, stored + int(res["stored_delta"]), cnt + 1)
             merged += 1
+        if stamp_out is not None:
+            stamp_out[:] = [_container_disk_stamp(child_db)]
     for cat, (logical, stored, cnt) in amp_totals.items():
         with contextlib.suppress(OSError, ValueError):
             tss.record_write_amp(canonical, logical_bytes=logical, stored_bytes=stored, category=cat, writes=cnt)
@@ -690,7 +759,7 @@ def _admitted_artifact_roots(search_root: pathlib.Path, *, deadline: Optional[fl
 def _container_targets(search_root: pathlib.Path, *, deadline: Optional[float] = None) -> List[pathlib.Path]:
     root = pathlib.Path(search_root)
     if (parsed := _artifact_path_parts(root)) is not None:
-        cand = parsed[0] / "task_results" / "artifacts" / parsed[1] / tss.SOURCE_CONTAINER_NAME
+        cand = tss.container_path_for_task(parsed[0], parsed[1])
         return [cand] if cand.is_file() and not cand.is_symlink() else []
     targets: List[pathlib.Path] = []
     for _drive, _tid, db_path in _iter_task_containers(_admitted_artifact_roots(root, deadline=deadline), deadline=deadline):
@@ -707,10 +776,7 @@ def _call_path_allowed(path_allowed: Any, vpath: pathlib.Path, size: Optional[in
         return bool(path_allowed(vpath))
 
 
-def _scan_virtual_bytes(
-    virtual_path: pathlib.Path, raw: bytes, pattern: "re.Pattern[str]",
-    max_results: int, matches: List[Any],
-) -> bool:
+def _scan_virtual_bytes(virtual_path: pathlib.Path, raw: bytes, pattern: "re.Pattern[str]", max_results: int, matches: List[Any]) -> bool:
     from ouroboros.code_search_rg import MATCH_WINDOW_CHARS, RgMatch, match_window, search_text
 
     text, decodable = search_text(raw)
@@ -718,12 +784,8 @@ def _scan_virtual_bytes(
         found = pattern.search(line)
         if not found:
             continue
-        shown = (
-            line.rstrip() if len(line) <= MATCH_WINDOW_CHARS
-            else match_window(line, found.start(), found.end(),
-                              count=sum(1 for _ in pattern.finditer(line)),
-                              read_line=lineno if decodable else 0)
-        )
+        shown = (line.rstrip() if len(line) <= MATCH_WINDOW_CHARS
+                 else match_window(line, found.start(), found.end(), count=sum(1 for _ in pattern.finditer(line)), read_line=lineno if decodable else 0))
         matches.append(RgMatch(path=virtual_path, line=lineno, text=shown))
         if len(matches) >= max_results:
             return True
@@ -732,9 +794,8 @@ def _scan_virtual_bytes(
 
 def search_container_sources(
     search_root: pathlib.Path, query: str, *, regex: bool, include: str = "", max_results: int = 200,
-    path_allowed: Any = None, deadline: Optional[float] = None,
-    dropped: Optional[Dict[str, int]] = None, skip_existing: bool = False,
-    seen_handles: Optional[set] = None,
+    path_allowed: Any = None, deadline: Optional[float] = None, dropped: Optional[Dict[str, int]] = None,
+    skip_existing: bool = False, seen_handles: Optional[set] = None,
 ) -> Tuple[List[Any], bool, bool, bool, int]:
     """Streamingly search admitted ``sources.sqlite`` containers without disk extraction."""
     from ouroboros.code_search_rg import MAX_FILE_SIZE_BYTES, MAX_SEARCH_FILES_SCANNED, RgMatch, matches_include
@@ -743,19 +804,17 @@ def search_container_sources(
         pattern = re.compile(query if regex else re.escape(query))
     except re.error as exc:
         raise ValueError(f"invalid regex: {exc}") from exc
-
     matches: List[RgMatch] = []
     files_searched = 0
     truncated = file_capped = deadline_hit = False
     root = pathlib.Path(search_root)
-
     for db_path in _container_targets(root, deadline=deadline):
         if deadline is not None and time.monotonic() > deadline:
             deadline_hit = True
             break
         if files_searched >= MAX_SEARCH_FILES_SCANNED or len(matches) >= max_results:
             break
-        task_dir = db_path.parent
+        task_dir = db_path.parent.parent
         try:
             rows = tss.list_sources(None, task_dir.name, include_retired=False, container_path=db_path)
         except (OSError, sqlite3.Error, ValueError):
@@ -780,12 +839,9 @@ def search_container_sources(
                 seen_handles.add(str(virtual_path))
             if skip_existing and virtual_path.exists():
                 continue
-            if not matches_include(virtual_path.name, include):
+            if not matches_include(virtual_path.name, include) or not _call_path_allowed(path_allowed, virtual_path, int(row.get("size") or 0)):
                 continue
-            size = int(row.get("size") or 0)
-            if not _call_path_allowed(path_allowed, virtual_path, size):
-                continue
-            if size > MAX_FILE_SIZE_BYTES:
+            if int(row.get("size") or 0) > MAX_FILE_SIZE_BYTES:
                 if dropped is not None:
                     dropped["oversized"] = int(dropped.get("oversized") or 0) + 1
                 continue
@@ -832,12 +888,7 @@ def _pack_search_targets(search_root: pathlib.Path, *, deadline: Optional[float]
     return targets
 
 
-def _search_pack_archives(
-    search_root: pathlib.Path, pattern: "re.Pattern[str]",
-    *, include: str, max_results: int, path_allowed: Any,
-    deadline: Optional[float], dropped: Optional[Dict[str, int]], matches: List[Any],
-    files_searched: int, seen_handles: set,
-) -> Tuple[bool, bool, bool, int]:
+def _search_pack_archives(search_root: pathlib.Path, pattern: "re.Pattern[str]", *, include: str, max_results: int, path_allowed: Any, deadline: Optional[float], dropped: Optional[Dict[str, int]], matches: List[Any], files_searched: int, seen_handles: set) -> Tuple[bool, bool, bool, int]:
     from ouroboros import evidence_packs as packs
     from ouroboros.code_search_rg import MAX_FILE_SIZE_BYTES, MAX_SEARCH_FILES_SCANNED, matches_include
 
@@ -911,45 +962,31 @@ def has_virtual_source(path: pathlib.Path) -> bool:
     if not rest:
         return bool(virtual_entries_at(path))
     rel = pathlib.PurePosixPath(*rest).as_posix()
-    if tss.get_source_info(root, task_id, rel) is not None:
-        return True
+    try:
+        if tss.get_source_info(root, task_id, rel) is not None:
+            return True
+    except (OSError, sqlite3.Error, ValueError):
+        return False
     if rest[:2] == ("source_handles", "context_checkpoints") and len(rest) == 3:
         return rest[2] in _packed_checkpoint_names(root, task_id)
     return bool(virtual_entries_at(path))
 
 
-def merge_virtual_search(
-    rg_result: Any, search_root: pathlib.Path, query: str,
-    *, regex: bool, include: str = "", max_results: int = 200,
-    path_allowed: Any = None, deadline: Optional[float] = None, dropped: Optional[Dict[str, int]] = None,
-) -> Any:
+def merge_virtual_search(rg_result: Any, search_root: pathlib.Path, query: str, *, regex: bool, include: str = "", max_results: int = 200, path_allowed: Any = None, deadline: Optional[float] = None, dropped: Optional[Dict[str, int]] = None) -> Any:
     """Append virtual source search hits into an ``RgSearchResult`` without disk extraction."""
     from ouroboros.code_search_rg import RgSearchResult
 
     if rg_result.truncated or len(rg_result.matches) >= max_results:
         return rg_result
     remaining = max(0, max_results - len(rg_result.matches))
-    v_matches, v_trunc, v_capped, v_dead, v_files = search_virtual_sources(
-        search_root, query, regex=regex, include=include, max_results=remaining,
-        path_allowed=path_allowed, deadline=deadline, dropped=dropped, skip_existing=True,
-    )
+    v_matches, v_trunc, v_capped, v_dead, v_files = search_virtual_sources(search_root, query, regex=regex, include=include, max_results=remaining, path_allowed=path_allowed, deadline=deadline, dropped=dropped, skip_existing=True)
     selected = (rg_result.files_selected or 0) + v_files if rg_result.files_selected is not None or v_files else None
-    return RgSearchResult(
-        [*rg_result.matches, *v_matches], rg_result.truncated or v_trunc,
-        rg_result.file_capped or v_capped, rg_result.deadline_hit or v_dead, selected,
-    )
+    return RgSearchResult([*rg_result.matches, *v_matches], rg_result.truncated or v_trunc, rg_result.file_capped or v_capped, rg_result.deadline_hit or v_dead, selected)
 
 
-def append_fallback_virtual_matches(
-    matches: List[str], search_root: pathlib.Path, root_path: pathlib.Path,
-    display_fn: Callable[[str], str], query: str, *, regex: bool, include: str, max_results: int,
-    path_allowed: Any, deadline: Optional[float], dropped: Optional[Dict[str, int]],
-) -> Tuple[int, bool, bool, bool]:
+def append_fallback_virtual_matches(matches: List[str], search_root: pathlib.Path, root_path: pathlib.Path, display_fn: Callable[[str], str], query: str, *, regex: bool, include: str, max_results: int, path_allowed: Any, deadline: Optional[float], dropped: Optional[Dict[str, int]]) -> Tuple[int, bool, bool, bool]:
     """Append formatted virtual hits to fallback ``search_code`` output; return ``(files, trunc, capped, dead)``."""
-    v_matches, v_trunc, v_capped, v_dead, v_files = search_virtual_sources(
-        search_root, query, regex=regex, include=include, max_results=max(0, max_results - len(matches)),
-        path_allowed=path_allowed, deadline=deadline, dropped=dropped, skip_existing=True,
-    )
+    v_matches, v_trunc, v_capped, v_dead, v_files = search_virtual_sources(search_root, query, regex=regex, include=include, max_results=max(0, max_results - len(matches)), path_allowed=path_allowed, deadline=deadline, dropped=dropped, skip_existing=True)
     for m in v_matches:
         matches.append(f"{display_fn(m.path.relative_to(root_path).as_posix())}:{m.line}: {m.text}")
     return v_files, v_trunc, v_capped, v_dead

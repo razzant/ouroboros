@@ -496,7 +496,7 @@ def own_source_retention(root: pathlib.Path, task_id: str) -> Callable[[bytes], 
 
     def retain(raw: bytes) -> dict:
         ref = store_actor_source_bytes(root, task_id, category="context_checkpoints", source_id="plan-evidence",
-                                       data=raw, extension="txt")
+                                       data=raw, extension="txt", loose=True)
         held = {"ref": ref, "file": str(task_artifact_dir_path(root, task_id, create=False) / ref["path"])}
         if b"\r" in raw:  # read_file shows CR as LF: a native reader gets the same text with every CR visible
             held["exact_ref"] = store_actor_source_bytes(root, task_id, category="context_checkpoints",

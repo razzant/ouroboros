@@ -976,7 +976,7 @@ def _code_search(ctx: ToolContext, query: str, path: str = ".",
     try:
         binding = _direct_resource_binding(
             ctx, _resolved_binding, root=normalized, operation="search", path=path,
-            bucket=bucket, skill_name=skill_name,
+            bucket=bucket, skill_name=skill_name, allow_virtual=True,
         )
     except UserFilesPathBlockedError as exc:
         return f"⚠️ USER_FILES_PATH_BLOCKED: {exc}"

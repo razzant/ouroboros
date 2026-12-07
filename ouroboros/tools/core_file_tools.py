@@ -961,7 +961,7 @@ def _list_files(
     try:
         binding = _direct_resource_binding(
             ctx, _resolved_binding, root=normalized, operation="list", path=path,
-            bucket=bucket, skill_name=skill_name,
+            bucket=bucket, skill_name=skill_name, allow_virtual=True,
         )
     except UserFilesPathBlockedError as exc:
         return _publish_tool_result(ctx, ToolResult(

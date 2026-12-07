@@ -590,17 +590,13 @@ def prune_review_checkouts(data_root: Any, live_task_ids: Any, *, views_since: O
                         report["kept"] += 1
                         holds.note(held, home.name)
                         return True
-                    ignored = set(receipt.get("ignored_not_retained") or ())
-                    if (area / ".git").exists():
-                        from ouroboros.body_candidate import checkout_work
-                        ignored.update(checkout_work(area).get("ignored") or ())
-                    if ignored:
-                        from ouroboros.workspace_residual import verify_seat_ignored_before_release
+                    ignored = list(receipt.get("ignored_not_retained") or ())
+                    from ouroboros.workspace_residual import verify_seat_ignored_before_release
 
-                        if not verify_seat_ignored_before_release(pathlib.Path(data_root), task_id, area, home, sorted(ignored)):
-                            report["kept"] += 1
-                            holds.note("capture_unproven", home.name)
-                            return True
+                    if not verify_seat_ignored_before_release(pathlib.Path(data_root), task_id, area, home, ignored):
+                        report["kept"] += 1
+                        holds.note("capture_unproven", home.name)
+                        return True
                     receipt = _release_area(area, receipt, marker.get("git"))
                     if not receipt.get("cleanup_error"):
                         scratch(home, task_id)  # the seat's scratch goes with its copy (#2706, #2707)

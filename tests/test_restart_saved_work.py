@@ -528,8 +528,10 @@ def test_restart_does_not_return_a_saved_successor_without_current_admission(tmp
     elif control == "stop":
         request_cancel(tmp_path, "saved-root", reason="owner stop", source="owner", requested_by="owner")
     elif control == "bad_source":
+        from tests._source_store_helpers import corrupt_retained_source
+
         source = successor["_working_recovery"]["source_ref"]
-        (task_artifact_dir_path(tmp_path, "saved-root") / source["path"]).write_bytes(b"broken")
+        corrupt_retained_source(tmp_path, "saved-root", source, b"broken")
     else:
         write_task_result(tmp_path, "saved-root", "running", admitted_dispatch="possible",
                           admitted_dispatch_attempt=2, task_attempt=2)

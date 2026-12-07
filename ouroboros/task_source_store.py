@@ -2,15 +2,7 @@
 
 from __future__ import annotations
 
-import contextlib
-import hashlib
-import os
-import pathlib
-import sqlite3
-import threading
-import time
-import weakref
-import zlib
+import contextlib, errno, hashlib, os, pathlib, sqlite3, stat, threading, time, uuid, weakref, zlib
 from datetime import datetime, timezone
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple
 
@@ -40,6 +32,8 @@ _FILE_READ_BLOCK = MAX_CHUNK_BYTES
 _VIEW_EXPORTS = frozenset({
     "ContainerEntryStat",
     "append_fallback_virtual_matches",
+    "child_container_error_reason",
+    "child_container_stamp",
     "confined_container_handle",
     "container_handle_bytes",
     "container_handle_info",
@@ -57,6 +51,7 @@ _VIEW_EXPORTS = frozenset({
     "merge_virtual_search",
     "read_source_head",
     "read_virtual_handle_bytes",
+    "retry_pending_container_unlink",
     "seal_all_containers",
     "search_container_sources",
     "search_virtual_sources",
@@ -68,6 +63,10 @@ _VIEW_EXPORTS = frozenset({
 
 class SourceContainerError(ValueError):
     """Raised when an existing SQLite file is not a valid Ouroboros source container."""
+
+
+class ContainerLockBusy(OSError):
+    """Raised when ``_container_lock`` or its enclosing custody lock times out on contention."""
 
 
 class _LockBox:
@@ -135,27 +134,58 @@ def _db_lock(db_path: pathlib.Path) -> Iterator[_LockBox]:
         yield box
 
 
+def _child_drive_target(db_path: pathlib.Path) -> Optional[Tuple[pathlib.Path, pathlib.Path, str]]:
+    """Return ``(canonical_owner, child_drive, task_id)`` when ``db_path`` sits inside a child drive."""
+    parts = db_path.parts
+    if len(parts) < 6 or parts[-2:] != ("source_handles", SOURCE_CONTAINER_NAME) or parts[-5:-3] != ("task_results", "artifacts"):
+        return None
+    from ouroboros.task_custody import canonical_owner_root
+
+    drive = db_path.parents[4]
+    owner = canonical_owner_root(drive)
+    if owner == drive.resolve(strict=False):
+        return None
+    try:
+        tid = validate_task_id(parts[-3])
+    except ValueError:
+        return None
+    return owner, drive, tid
+
+
 @contextlib.contextmanager
-def _container_lock(db_path: pathlib.Path, *, create_parent: bool = False) -> Iterator[None]:
+def _container_lock(db_path: pathlib.Path, *, create_parent: bool = False, timeout_sec: float = 30.0) -> Iterator[None]:
     """Serialize container lifecycle across threads AND processes without leaking lazy directories."""
     from ouroboros.platform_layer import acquire_exclusive_file_lock, release_exclusive_file_lock
+    from ouroboros.task_custody import holds_task_custody_lock, task_custody_lock
 
     lock_path = db_path.with_name(f"{db_path.name}.lock")
-    with _db_lock(db_path) as box:
+    with _db_lock(db_path) as box, contextlib.ExitStack() as stack:
         took_here = False
-        if box.depth == 0 and (create_parent or (db_path.parent.is_dir() and (db_path.exists() or lock_path.exists()))):
+        need_lock = box.depth == 0 and (create_parent or (db_path.parent.is_dir() and (db_path.exists() or lock_path.exists())))
+        if need_lock and (child := _child_drive_target(db_path)) is not None:
+            owner, drive, tid = child
+            if not holds_task_custody_lock(owner, tid):
+                existed_before = drive.is_dir()
+                if not stack.enter_context(task_custody_lock(owner, tid, timeout_sec=timeout_sec)):
+                    raise ContainerLockBusy(errno.EAGAIN, f"source container custody lock unavailable ({tid})")
+                if existed_before and not drive.is_dir():
+                    raise FileNotFoundError(f"child drive settled before container lock: {drive}")
+        if need_lock:
             if create_parent:
                 db_path.parent.mkdir(parents=True, exist_ok=True)
+            if db_path.parent.is_dir() and not os.access(db_path.parent, os.W_OK | os.X_OK):
+                raise PermissionError(errno.EACCES, f"source container directory not writable: {db_path.parent}")
             held: Dict[str, Any] = {}
             fd = acquire_exclusive_file_lock(
-                lock_path, timeout_sec=30.0, stale_sec=120.0, poll_sec=0.01,
+                lock_path, timeout_sec=timeout_sec, stale_sec=120.0, poll_sec=0.01,
                 owner_aware_stale=True, outcome=held,
             )
             if fd is None:
                 code = held.get("errno")
                 reason = held.get("reason") or "unknown"
                 msg = f"source container lock unavailable ({reason})"
-                raise OSError(code, msg) if isinstance(code, int) else OSError(msg)
+                cls = ContainerLockBusy if reason == "contention" else OSError
+                raise cls(code, msg) if isinstance(code, int) else cls(msg)
             box.fd = fd
             took_here = True
         box.depth += 1
@@ -177,9 +207,9 @@ def _normalize_rel_path(rel_path: Any) -> str:
 
 
 def container_path_for_task(drive_root: Any, task_id: str) -> pathlib.Path:
-    """Return ``<drive_root>/task_results/artifacts/<task_id>/sources.sqlite`` without creating it."""
+    """Return ``<drive_root>/task_results/artifacts/<task_id>/source_handles/sources.sqlite`` without creating it."""
     tid = validate_task_id(task_id)
-    return pathlib.Path(drive_root) / "task_results" / "artifacts" / tid / SOURCE_CONTAINER_NAME
+    return pathlib.Path(drive_root) / "task_results" / "artifacts" / tid / "source_handles" / SOURCE_CONTAINER_NAME
 
 
 def _resolve_db_path(drive_root: Any, task_id: str, container_path: Any = None) -> pathlib.Path:
@@ -215,10 +245,12 @@ def _verify_container_identity(conn: sqlite3.Connection, db_path: pathlib.Path) 
         raise SourceContainerError(f"missing schema_version in Ouroboros source container: {db_path}")
 
 
-def _configure_conn(conn: sqlite3.Connection) -> sqlite3.Connection:
+def _configure_conn(conn: sqlite3.Connection, *, readonly: bool = False) -> sqlite3.Connection:
     conn.row_factory = sqlite3.Row
     conn.execute(f"PRAGMA busy_timeout = {_BUSY_TIMEOUT_MS}")
     conn.execute("PRAGMA foreign_keys = ON")
+    if not readonly:
+        conn.execute("PRAGMA synchronous = FULL")
     return conn
 
 
@@ -255,15 +287,24 @@ def _unlink_partial_container(db_path: pathlib.Path) -> None:
 def _connect(
     db_path: pathlib.Path, *, create: bool, readonly: bool = False, drive_root: Any = None,
 ) -> Optional[sqlite3.Connection]:
-    """Open ``db_path``; return None when absent and ``create`` is False."""
-    if not create and not db_path.is_file():
-        return None
+    """Open ``db_path``; return None when absent (or 0-byte) and ``create`` is False."""
+    if not create:
+        try:
+            st = db_path.lstat()
+        except FileNotFoundError:
+            return None
+        if stat.S_ISLNK(st.st_mode):
+            raise ValueError(f"source container may not be a symlink: {db_path}")
+        if not stat.S_ISREG(st.st_mode):
+            raise SourceContainerError(f"source container is not a regular file: {db_path}")
+        if st.st_size == 0:
+            return None
     if db_path.is_symlink():
         raise ValueError(f"source container may not be a symlink: {db_path}")
     if create:
         db_path.parent.mkdir(parents=True, exist_ok=True)
     if readonly and db_path.is_file():
-        conn = _configure_conn(_open_sqlite(f"{db_path.resolve().as_uri()}?mode=ro", db_path, uri=True))
+        conn = _configure_conn(_open_sqlite(f"{db_path.resolve().as_uri()}?mode=ro", db_path, uri=True), readonly=True)
         try:
             _verify_container_identity(conn, db_path)
             return conn
@@ -271,7 +312,7 @@ def _connect(
             conn.close()
             if not os.access(db_path.parent, os.W_OK | os.X_OK):
                 raise
-            conn = _configure_conn(_open_sqlite(str(db_path), db_path))
+            conn = _configure_conn(_open_sqlite(f"{db_path.resolve().as_uri()}?mode=rw", db_path, uri=True), readonly=False)
             try:
                 _verify_container_identity(conn, db_path)
                 return conn
@@ -282,21 +323,39 @@ def _connect(
             conn.close()
             raise
     preexisting = db_path.is_file() and db_path.stat().st_size > 0
-    fresh = create and not preexisting
-    conn = _configure_conn(_open_sqlite(str(db_path), db_path))
+    if create and not preexisting:
+        tmp_path = db_path.with_name(f".{db_path.name}.tmp.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}")
+        tmp_conn = _configure_conn(_open_sqlite(str(tmp_path), tmp_path), readonly=False)
+        try:
+            _init_container_schema(tmp_conn)
+        except Exception:
+            tmp_conn.close()
+            _unlink_partial_container(tmp_path)
+            raise
+        tmp_conn.close()
+        for suffix in ("-wal", "-shm", "-journal"):
+            with contextlib.suppress(OSError):
+                os.unlink(f"{tmp_path}{suffix}")
+        try:
+            os.replace(tmp_path, db_path)
+        except Exception:
+            _unlink_partial_container(tmp_path)
+            raise
+        with contextlib.suppress(OSError):
+            dfd = os.open(db_path.parent, os.O_RDONLY)
+            try:
+                os.fsync(dfd)
+            finally:
+                os.close(dfd)
+    conn = _configure_conn(_open_sqlite(str(db_path), db_path), readonly=False)
     try:
-        if fresh:
-            _init_container_schema(conn)
-        else:
-            _verify_container_identity(conn, db_path)
+        _verify_container_identity(conn, db_path)
         if create:
             with contextlib.suppress(sqlite3.Error):
                 conn.execute(f"PRAGMA journal_mode = {_desired_journal_mode(db_path, drive_root)}")
         return conn
     except Exception:
         conn.close()
-        if fresh:
-            _unlink_partial_container(db_path)
         raise
 
 
@@ -645,7 +704,7 @@ def _iter_snapshot_chunks(
         yield raw
     if total != expected_size or hasher.hexdigest() != expected_sha:
         raise ValueError(
-            f"source integrity mismatch for {norm_rel}: size {total}/{expected_size}, sha {hasher.hexdigest()}/{expected_sha}"
+            f"source integrity verification mismatch (sha256) for {norm_rel}: size {total}/{expected_size}, sha {hasher.hexdigest()}/{expected_sha}"
         )
 
 
@@ -788,16 +847,17 @@ def _unlink_with_retry(path: pathlib.Path, *, attempts: int = 5) -> bool:
 
 
 def _seal_container_unlocked(target: pathlib.Path, *, strict: bool = False) -> None:
-    if not target.is_file():
+    if not target.is_file() or target.stat().st_size == 0:
         return
     try:
         with contextlib.closing(_open_sqlite(str(target), target)) as conn:
             conn.execute(f"PRAGMA busy_timeout = {_BUSY_TIMEOUT_MS}")
+            _verify_container_identity(conn, target)
             mode = conn.execute("PRAGMA journal_mode").fetchone()
             if mode and str(mode[0]).lower() == "wal":
                 conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
             conn.execute("PRAGMA journal_mode = DELETE")
-    except sqlite3.Error:
+    except (sqlite3.Error, ValueError):
         if strict:
             raise
 
@@ -833,13 +893,32 @@ def unlink_container(db_path: pathlib.Path) -> bool:
         return _unlink_container_unlocked(target)
 
 
+def retry_unlink_empty_container(db_path: pathlib.Path, *, lock_timeout_sec: float = 1.0) -> Optional[bool]:
+    """Retry unlinking an empty ``unlink_pending='1'`` container; ``None`` if active rows arrived."""
+    target = pathlib.Path(db_path)
+    with _container_lock(target, create_parent=False, timeout_sec=lock_timeout_sec):
+        if not target.exists():
+            return True
+        conn = _connect(target, create=False, readonly=True)
+        if conn is None:
+            return _unlink_container_unlocked(target)
+        with contextlib.closing(conn):
+            active = conn.execute("SELECT COUNT(*) FROM source WHERE retired_at IS NULL").fetchone()[0]
+            if active > 0:
+                return None
+            pend = conn.execute("SELECT value FROM meta WHERE key = 'unlink_pending'").fetchone()
+            if not (pend and pend[0] == "1"):
+                return None
+        return _unlink_container_unlocked(target)
+
+
 def delete_source(
-    drive_root: Any, task_id: str, rel_path: Any, *, container_path: Any = None,
+    drive_root: Any, task_id: str, rel_path: Any, *, container_path: Any = None, lock_timeout_sec: float = 30.0,
 ) -> bool:
     """Delete one source row, GC orphan pieces, and unlink DB when zero active rows remain."""
     norm_rel = _normalize_rel_path(rel_path)
     db_path = _resolve_db_path(drive_root, task_id, container_path)
-    with _container_lock(db_path, create_parent=False):
+    with _container_lock(db_path, create_parent=False, timeout_sec=lock_timeout_sec):
         conn = _connect(db_path, create=False)
         if conn is None:
             return False
@@ -900,8 +979,8 @@ def export_sources_to_loose(
 
 
 def has_source_container(task_dir: Any) -> bool:
-    """Return True if ``task_dir`` contains a live ``sources.sqlite`` container."""
-    return (pathlib.Path(task_dir) / SOURCE_CONTAINER_NAME).is_file()
+    """Return True if ``task_dir`` contains a live ``source_handles/sources.sqlite`` container."""
+    return (pathlib.Path(task_dir) / "source_handles" / SOURCE_CONTAINER_NAME).is_file()
 
 
 def __getattr__(name: str) -> Any:

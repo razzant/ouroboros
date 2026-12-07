@@ -246,13 +246,14 @@ def test_missing_or_mismatched_source_never_recaptures_live_input(main_loop, dam
             manifest.write_bytes(b"{}")
         with pytest.raises((OSError, ValueError)):
             read_call_manifest_ref(f.ctx.drive_root, manifest_ref, task_id=f.ctx.task_id)
-    path = task_artifact_dir_path(f.ctx.drive_root, f.ctx.task_id) / ref["path"]
+    from tests._source_store_helpers import corrupt_retained_source, delete_retained_source, read_retained_source_bytes, read_retained_source_bytes_unverified, retained_source_exists
+
     if damage == "missing":
-        path.unlink()
+        delete_retained_source(f.ctx.drive_root, f.ctx.task_id, ref)
     else:
-        raw = path.read_bytes()
+        raw = read_retained_source_bytes(f.ctx.drive_root, f.ctx.task_id, ref)
         corrupted = bytes([raw[0] ^ 1]) + raw[1:]
-        path.write_bytes(corrupted)
+        corrupt_retained_source(f.ctx.drive_root, f.ctx.task_id, ref, corrupted)
     f.ctx.messages = [{"role": "system", "content": "TODAYS_ROOM_INPUT"}]
     with pytest.raises((FileNotFoundError, ValueError)):
         read_actor_source_bytes(f.ctx.drive_root, f.ctx.task_id, ref)
@@ -262,9 +263,9 @@ def test_missing_or_mismatched_source_never_recaptures_live_input(main_loop, dam
     identity = lambda anchor: (anchor.get("source_ref"), anchor.get("view_sha256"))
     assert list(map(identity, unavailable["anchors"])) == list(map(identity, original["anchors"]))
     if damage == "missing":
-        assert not path.exists()
+        assert not retained_source_exists(f.ctx.drive_root, f.ctx.task_id, ref)
     else:
-        assert path.read_bytes() == corrupted
+        assert read_retained_source_bytes_unverified(f.ctx.drive_root, f.ctx.task_id, ref) == corrupted
 
 
 def test_usable_logical_input_does_not_invent_missing_physical_projection(main_loop, monkeypatch):

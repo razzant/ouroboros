@@ -666,15 +666,15 @@ def test_a_projection_without_its_retained_source_is_never_delivered(tmp_path, m
     leaves the whole input the only delivery: Max and Low name the impossible start, owner-Nano keeps its exact
     input pointer, and nothing claims the observation is stored whole."""
     from ouroboros import context_fit
-    from ouroboros.artifacts import task_artifact_dir_path
+    from tests._source_store_helpers import corrupt_retained_source, delete_retained_source, read_retained_source_bytes
 
     env, memory, task, _observation, registry = _start_wake(tmp_path, monkeypatch)
     wake = task["metadata"]["wake_observation"]
-    stored = task_artifact_dir_path(env.drive_root, task["id"], create=False) / wake["source"]["path"]
     if damage == "missing":
-        stored.unlink()
+        delete_retained_source(env.drive_root, task["id"], wake["source"])
     elif damage == "corrupt":
-        stored.write_bytes(b"{}\n" + stored.read_bytes()[3:])  # the same size, other bytes
+        raw = read_retained_source_bytes(env.drive_root, task["id"], wake["source"])
+        corrupt_retained_source(env.drive_root, task["id"], wake["source"], b"{}\n" + raw[3:])  # same size, other bytes
     else:  # the producer's own failure record (``bind_wake_observation``): no source, no projection
         task["metadata"]["wake_observation"] = {"source_error": "OSError: store unavailable",
                                                 "composition": {"task_terminal": 30_000}}

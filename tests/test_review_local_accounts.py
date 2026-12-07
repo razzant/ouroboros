@@ -13,7 +13,7 @@ import pytest
 
 from ouroboros import review_history_view as view
 from ouroboros import review_resident_rows as resident
-from ouroboros.artifacts import read_actor_source_bytes, task_artifact_dir_path
+from ouroboros.artifacts import read_actor_source_bytes
 from ouroboros.context_compaction import context_units, unit_kind
 from ouroboros.loop_round_limits import _run_authored_context_view
 from ouroboros.loop_tool_execution import process_tool_results
@@ -218,10 +218,11 @@ def test_grouped_closed_history_keeps_current_open_fact_and_exact_paid_artifacts
 
 
 def test_multiple_note_selection_loss_restores_sources_with_gap(harness):
+    from ouroboros import task_source_store as tss
     ctx, _ = _three(harness)
     before, _, _, _, receipt, _ = two_folds(ctx)
     ref = receipt["selected_review_history_view"]["source_ref"]
-    (task_artifact_dir_path(ctx.drive_root, ctx.task_id, create=False) / ref["path"]).unlink()
+    tss.delete_source(ctx.drive_root, ctx.task_id, ref["path"])
     cold = _capture(harness.make_ctx())
     assert "REVIEW_HISTORY_VIEW_SOURCE_UNAVAILABLE" in str(cold)
     assert [row for row in cold if view.REVIEW_HISTORY_MESSAGE_KEY in row] == [
