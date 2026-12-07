@@ -37,7 +37,8 @@ NANO_STANDING_SET = frozenset(NANO_STANDING_SEED) | frozenset({SCHEDULE_DOOR})
 STANDARD_STANDING_SET = frozenset(STANDARD_STANDING_SEED) | frozenset({SCHEDULE_DOOR})
 NANO_RESIDENT_SCHEMA_NAMES = NANO_STANDING_SET
 NANO_RESIDENT_SCHEMA_TOKENS = 8_600
-STANDARD_STANDING_SCHEMA_TOKENS = 37_500
+# The measured 51-tool seed (38,786 tokens on Main's registry) with the earlier headroom of about 1%.
+STANDARD_STANDING_SCHEMA_TOKENS = 39_300
 
 
 def parse_standing_tools(raw: Any) -> tuple[str, ...]:

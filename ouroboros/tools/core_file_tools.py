@@ -778,8 +778,8 @@ def _root_display_path(root: str, path: str) -> str:
 
 
 def _not_text_error(root: str, path: str, target: Any, exc: UnicodeDecodeError, selectors: str = "") -> ToolResult:
-    """A file that is not UTF-8 text stays a read error, naming what its first bytes say it is and the
-    reader that opens that kind (``read_archive`` loads on demand; ``selectors``: a skill payload's own)."""
+    """A file that is not UTF-8 text stays a read error, naming what its first bytes say it is and the reader that
+    opens that kind (``selectors``: a skill payload's own); how a cold reader is reached is the connections map's."""
     from ouroboros.archive_reader import file_kind
 
     try:  # a work file through the confined intake, as its text read was (``work_domain.read_bytes``)
@@ -788,7 +788,7 @@ def _not_text_error(root: str, path: str, target: Any, exc: UnicodeDecodeError, 
         kind = ""
     where = json.dumps(str(target))
     reader = {"a ZIP archive": f"read_archive(root={json.dumps(root)}, path={json.dumps(path)}{selectors}) lists it "
-                               "and reads one member's text (enable_tools(tools=\"read_archive\") loads it)",
+                               "and reads one member's text",
               "a PDF": f"extract_pdf_text(path={where}) reads its text layer",
               **dict.fromkeys(("a PNG image", "a JPEG image", "a GIF image"), f"view_image(path={where}) shows it")}
     return ToolResult(status="error", code="LEGACY_TOOL_ERROR", text=(

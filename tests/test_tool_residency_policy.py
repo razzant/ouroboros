@@ -48,9 +48,9 @@ def test_standing_seeds_are_exact_valid_and_within_token_budgets(tmp_path):
     visible = set(_names(reg.schemas()))
 
     assert len(NANO_STANDING_SEED) == 13
-    assert len(STANDARD_STANDING_SEED) == 46
+    assert len(STANDARD_STANDING_SEED) == 51
     assert len(set(NANO_STANDING_SEED)) == 13
-    assert len(set(STANDARD_STANDING_SEED)) == 46
+    assert len(set(STANDARD_STANDING_SEED)) == 51
     assert set(NANO_STANDING_SEED) < set(STANDARD_STANDING_SEED) <= visible
     assert CORE_TOOL_NAMES == frozenset(STANDARD_STANDING_SEED)
 
@@ -59,10 +59,26 @@ def test_standing_seeds_are_exact_valid_and_within_token_budgets(tmp_path):
     nano_schemas = initial_tool_schemas(reg, context_mode="nano")
 
     assert _names(max_schemas) == _names(low_schemas)
-    assert len(max_schemas) == 46
+    assert len(max_schemas) == 51
     assert len(nano_schemas) == 13
     assert tool_schema_tokens(nano_schemas) <= NANO_RESIDENT_SCHEMA_TOKENS
     assert tool_schema_tokens(max_schemas) <= STANDARD_STANDING_SCHEMA_TOKENS
+
+
+def test_paired_reads_stand_in_low_and_max_and_stay_mapped_on_demand_in_nano(tmp_path):
+    """The reads whose writers or neighbours already stood (read_archive beside read_file, chat_history and
+    journal_read beside journal_write, inspect_route beside switch_model, tree_read beside tree_note) start in
+    Low and Max without a load, so Block B no longer lists them as cold; Nano keeps its floor and names them."""
+    paired = {"read_archive", "chat_history", "journal_read", "inspect_route", "tree_read"}
+    assert paired <= set(STANDARD_STANDING_SEED) and not paired & set(NANO_STANDING_SEED)
+    reg = _make_registry(tmp_path)
+    for mode in ("max", "low"):
+        assert paired <= set(_names(initial_tool_schemas(reg, context_mode=mode))), mode
+    assert not paired & set(_names(initial_tool_schemas(reg, context_mode="nano")))
+    low_max, nano = connection_views(reg, helper=False)
+    cold = low_max.split("### Additional built-in tools", 1)[1]
+    assert not [name for name in paired if f"\n- {name}:" in cold]
+    assert all(name in nano for name in paired)
 
 
 def test_new_builtin_tool_defaults_to_on_demand_mapped_in_block_b_and_callable(tmp_path):
@@ -544,7 +560,7 @@ def test_legacy_mcp_history_continuation_migration_and_128_failover_keep_custom_
     projected_msgs = project_messages_for_openai_custom(messages, projected.catalog)
     assert projected_msgs is not None
 
-    # Failover to 128-cap with 46 standing + 90 called pinned extensions retains ALL 90 historical names:
+    # Failover to 128-cap with 51 standing + 90 called pinned extensions retains ALL 90 historical names:
     standing = initial_tool_schemas(reg, context_mode="max")
     exts = [
         {"type": "function", "function": {"name": f"ext_10_skill_op_{i}", "description": f"Op {i}.", "parameters": {"type": "object"}}}

@@ -422,7 +422,9 @@ def test_read_file_names_the_archive_reader_and_read_archive_keeps_read_file_adm
     refused = registry.execute("read_file", {"path": "bundle.zip"})
     assert refused.startswith("⚠️ READ_FILE_ERROR: active_workspace:bundle.zip is not UTF-8 text (it is a ZIP archive); ")
     assert 'read_archive(root="active_workspace", path="bundle.zip")' in refused
-    assert 'enable_tools(tools="read_archive")' in refused
+    # The reader is named; how a tool outside the request's list is reached is the connections map's to say, since
+    # read_archive stands in Low and Max and stays on demand in Nano.
+    assert "enable_tools" not in refused and "loads it" not in refused
     assert "extract_pdf_text(path=" in registry.execute("read_file", {"path": "note.pdf"})
 
     outside = tmp_path / "outside.zip"
@@ -437,14 +439,15 @@ def test_read_file_names_the_archive_reader_and_read_archive_keeps_read_file_adm
         '⚠️ ARCHIVE_UNAVAILABLE: "note.pdf" is not a ZIP archive (it looks like a PDF)')
 
 
-def test_read_archive_is_a_read_only_on_demand_tool_wherever_tools_are_catalogued(world):
+def test_read_archive_is_a_read_only_tool_wherever_tools_are_catalogued(world):
     from ouroboros import tool_capabilities as caps
     from ouroboros.consciousness_authority import disabled_tools_for
 
     _repo, registry, _ctx = world
     entry = registry._entries["read_archive"]
     assert entry.safety_policy == "skip" and not entry.mutates_worktree and not entry.is_code_tool
-    assert "read_archive" not in caps.CORE_TOOL_NAMES  # loaded on demand, as read_file's refusal says
+    # Standing in Low and Max beside read_file; Nano keeps its floor and reaches it on demand.
+    assert "read_archive" in caps.CORE_TOOL_NAMES and "read_archive" not in caps.NANO_STANDING_SEED
     for group in (caps.LOCAL_READONLY_SUBAGENT_TOOL_NAMES, caps.ACTING_SUBAGENT_TOOL_NAMES,
                   caps.READ_ONLY_PARALLEL_TOOLS, caps.PURE_READ_TOOLS):
         assert "read_archive" in group
