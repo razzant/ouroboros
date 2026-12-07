@@ -1860,7 +1860,7 @@ test('a first install asks nothing; an install over an installed runtime is an u
     assert.deepEqual([questions[0].title, questions[0].confirmLabel, questions[0].bodyParams],
         ['Update the local runtime?', 'Update', { installed: '0.3.19', verified: '0.3.38' }]);
     // It says what pip takes and what follows if that is newer than the verified version; the newest may be the verified one.
-    assert.match(questions[0].body, /^This installs the newest llama-cpp-python release\. Installed now: \{installed\}\. Verified with Ouroboros: \{verified\}\. If the newest release is newer than \{verified\}, Ouroboros has not checked it, and /);
+    assert.match(questions[0].body, /^This installs the newest llama-cpp-python release pip finds\. Installed now: \{installed\}\. Verified with Ouroboros: \{verified\}\. If it is newer than \{verified\}, Ouroboros has not checked it, and /);
     assert.doesNotMatch(questions[0].body, /which Ouroboros has not checked/);
     assert.deepEqual([page.asked, page.install.disabled, page.action()], [[], false, '']);
     answer = true;
@@ -1881,6 +1881,8 @@ test('a first install asks nothing; an install over an installed runtime is an u
     assert.equal(localModelStatusWords(started('loading', { runtime_package_version: '0.3.40' })).text,
         'Loading · runtime 0.3.40 installed · Ouroboros is verified with 0.3.38');
     assert.equal(localModelStatusWords(started('ready', { started_after_install: false })).text, 'Ready · context 80000 · on the GPU', 'a plain start says no install');
+    const missing = { error: 'Model file not found: /models/none.gguf', started_after_install: true };
+    assert.equal(localModelStatusWords(started('error', missing)).text, 'Error · Model file not found: /models/none.gguf · runtime 0.3.38 installed', 'a start the install asked for and that failed still names the engine');
 });
 
 test('a server that outlived its kill is still offered Stop, and a later Stop that ends it takes Stop away', async (t) => {
