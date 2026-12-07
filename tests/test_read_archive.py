@@ -437,6 +437,48 @@ def test_read_file_names_the_archive_reader_and_read_archive_keeps_read_file_adm
         '⚠️ ARCHIVE_UNAVAILABLE: "note.pdf" is not a ZIP archive (it looks like a PDF)')
 
 
+def test_read_files_pointer_names_a_reader_only_where_its_caller_holds_it(world):
+    """K14: the kind comes from the first bytes (``archive_reader.byte_kind``), never the name, and a reader is named
+    only where the caller may call it (``arg_feedback.repair_call_available``). The ordinary author keeps its calls and
+    the enable_tools clause; a read-only actor whose task withholds enable_tools (a native reviewer's shape) gets
+    read_archive with its root and no clause; one whose task withholds the readers gets each kind and no call. WebP,
+    BMP and TIFF point at view_image, a film at extract_video_frames; a sound file is only named; an unknown kind keeps
+    the decoder's own words."""
+    from ouroboros.contracts.task_constraint import TaskConstraint
+
+    repo, registry, ctx = world
+    _zip(repo / "bundle.dat", [("a.txt", "a")])  # the name says nothing: the bytes do
+    kinds = {"note.bin": (b"%PDF-1.4\n\xff\xfe binary", "a PDF", "extract_pdf_text"),
+             "shot.png": (b"RIFF\xff\xff\xff\xffWEBPVP8 ", "a WebP image", "view_image"),  # WebP bytes, PNG name
+             "scan.dat": (b"BM\xff\xff" + b"\x00" * 10 + (40).to_bytes(4, "little"), "a BMP image", "view_image"),
+             "page.dat": (b"II*\x00\xff\xfe", "a TIFF image", "view_image"),
+             "clip.dat": (b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isomiso2\xff\xfe", "an MP4 video",
+                          "extract_video_frames"),
+             "voice.dat": (b"RIFF\xff\xff\xff\xffWAVEfmt ", "a WAV sound file", "")}
+    for name, (data, _kind, _reader) in kinds.items():
+        (repo / name).write_bytes(data)
+    (repo / "blob.dat").write_bytes(b"\xff\xfe unknown")
+    readers = ["read_archive", "extract_pdf_text", "view_image", "extract_video_frames"]
+    readonly = {"enable": ["enable_tools"], "readers": ["enable_tools", *readers]}
+    for label, withheld in (("author", None), *readonly.items()):
+        if withheld is not None:
+            registry.set_context(ToolContext(repo_dir=repo, drive_root=ctx.drive_root, task_id=f"ro-{label}",
+                                             task_constraint=TaskConstraint(mode="local_readonly_subagent"),
+                                             task_contract={"disabled_tools": withheld}))
+        for name, (_data, kind, reader) in kinds.items():
+            said = registry.execute("read_file", {"path": name})
+            head = f"⚠️ READ_FILE_ERROR: active_workspace:{name} is not UTF-8 text (it is {kind})"
+            if reader and label != "readers":
+                assert said.startswith(f"{head}; {reader}(path="), (label, said)
+            else:
+                assert said == head + ".", (label, said)
+        zipped = registry.execute("read_file", {"path": "bundle.dat"})
+        assert ('read_archive(root="active_workspace", path="bundle.dat") lists it' in zipped) == (label != "readers")
+        assert ('enable_tools(tools="read_archive") loads it' in zipped) == (label == "author"), (label, zipped)
+        assert "(UnicodeDecodeError: 'utf-8' codec can't decode byte 0xff" in registry.execute(
+            "read_file", {"path": "blob.dat"})
+
+
 def test_read_archive_is_a_read_only_on_demand_tool_wherever_tools_are_catalogued(world):
     from ouroboros import tool_capabilities as caps
     from ouroboros.consciousness_authority import disabled_tools_for

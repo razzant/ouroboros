@@ -77,6 +77,10 @@ def test_extract_video_frames_accepts_space_separated_timestamps(tmp_path, monke
     assert len(calls) == 2
     assert calls[0][5] == "0"
     assert calls[1][5] == "1.5"
+    import pathlib
+
+    # An author's frames are its own task's derived output: under artifact_store/video_frames, one folder per call.
+    assert {pathlib.Path(cmd[-1]).parent.parent for cmd in calls} == {(out_root / "video_frames").resolve()}
 
 
 def test_extract_json_array_handles_nested():
@@ -262,6 +266,21 @@ def test_extract_video_frames_unavailable_hints_cv2_workaround(monkeypatch):
     out = media._extract_video_frames(None, "clip.mp4")
     assert "EXTRACT_VIDEO_FRAMES_UNAVAILABLE" in out
     assert "cv2" in out and "view_image" in out
+
+
+def test_no_ffmpeg_names_the_run_script_workaround_only_to_a_caller_that_holds_run_script(tmp_path, monkeypatch):
+    """K14: a read-only child holds extract_video_frames and no run_script, so its notice names no door."""
+    from ouroboros.contracts.task_constraint import TaskConstraint
+    from ouroboros.tools.registry import ToolContext
+
+    monkeypatch.setattr(media, "_resolve_ffmpeg", lambda: None)
+    author = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id="author")
+    child = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id="child",
+                        task_constraint=TaskConstraint(mode="local_readonly_subagent"))
+    assert "cv2.VideoCapture" in media._extract_video_frames(author, "clip.mp4")
+    assert "via run_script" in media._extract_video_frames(author, "clip.mp4")
+    assert media._extract_video_frames(child, "clip.mp4") == (
+        "⚠️ EXTRACT_VIDEO_FRAMES_UNAVAILABLE: no ffmpeg found (venv/bundled bin, imageio-ffmpeg, or PATH).")
 
 
 def test_harbor_agent_prefix_installs_imageio_ffmpeg():

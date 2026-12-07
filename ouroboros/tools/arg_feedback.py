@@ -118,6 +118,32 @@ def repair_call_available(ctx: Any, tool: str) -> bool:
         return False
 
 
+def not_text_refusal(ctx: Any, shown: str, root: str, path: str, target: Any, exc: UnicodeDecodeError,
+                     selectors: str = "") -> str:
+    """read_file's published refusal of a file that is not UTF-8 text (``shown``, as read_file names it): what its first
+    bytes say it is (``archive_reader.byte_kind``) and, only where this caller may call it, the reader that opens that
+    kind; the ZIP call keeps the read's ``root``, ``path`` and a skill payload's ``selectors``, and says that
+    ``enable_tools`` loads it only where that is the caller's too."""
+    from ouroboros import work_domain
+    from ouroboros.archive_reader import byte_kind
+
+    try:  # a work file through the confined intake, as its text read was (``work_domain.read_bytes``)
+        kind, media = byte_kind(work_domain.read_bytes(target, limit=64))
+    except OSError:
+        kind = media = ""
+    where = json.dumps(str(target))
+    loads = ' (enable_tools(tools="read_archive") loads it)' if repair_call_available(ctx, "enable_tools") else ""
+    readers = {"a ZIP archive": ("read_archive", f"read_archive(root={json.dumps(root)}, path={json.dumps(path)}"
+                                                 f"{selectors}) lists it and reads one member's text{loads}"),
+               "a PDF": ("extract_pdf_text", f"extract_pdf_text(path={where}) reads its text layer"),
+               "image": ("view_image", f"view_image(path={where}) shows it"),
+               "video": ("extract_video_frames", f"extract_video_frames(path={where}) cuts still frames from it")}
+    tool, call = readers.get(kind) or readers.get(media) or ("", "")
+    named = f"; {call}" if tool and repair_call_available(ctx, tool) else ""
+    return _publish_tool_result(ctx, ToolResult(status="error", code="LEGACY_TOOL_ERROR", text=(
+        f"⚠️ READ_FILE_ERROR: {shown} is not UTF-8 text"
+        + (f" (it is {kind}){named}." if kind else f" ({type(exc).__name__}: {exc})."))))
+
 
 ABSENT: Any = object()  # a handler default that tells an omitted key from an explicit null
 

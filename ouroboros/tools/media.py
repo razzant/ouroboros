@@ -156,11 +156,12 @@ def _select_pages(spec: str, total: int) -> tuple[List[int], str, str]:
 
 def _ocr_pdf(ctx: ToolContext, path: str = "", max_pages: int = 0, pages: str = "", start_char: int = 0) -> str:
     """Extract the embedded TEXT layer of selected PDF pages (shared by ocr_pdf and
-    extract_pdf_text). This is not OCR: a page without a text layer is a named gap, and
-    a selection with no text at all is the typed OCR_PDF_SCANNED_UNAVAILABLE notice
-    (view_image/vlm_query a rendered page instead). Every page the result does not
-    deliver is named; a partly delivered page can resume with ``pages`` and
-    ``start_char``. Reuses the view_image local-file trust boundary."""
+    extract_pdf_text). This is not OCR: a page without a text layer is a named gap whose
+    content was not read, and a selection with no text at all is the typed
+    OCR_PDF_SCANNED_UNAVAILABLE notice; neither names another tool, since nothing in the
+    product renders a page. Every page the result does not deliver is named; a partly
+    delivered page can resume with ``pages`` and ``start_char``. Reuses the view_image
+    local-file trust boundary."""
     fp, err = _resolve_local_file(ctx, path, max_bytes=_OCR_PDF_MAX_BYTES)
     if err:
         return err
@@ -225,7 +226,8 @@ def _ocr_pdf(ctx: ToolContext, path: str = "", max_pages: int = 0, pages: str = 
         gaps.append(f"page {cut_in}: text cut at the {_OCR_PDF_MAX_CHARS}-char cap; the rest of this page is not delivered; "
                     f"continue with pages=\"{cut_in}\", start_char={next_char}")
     if empty and delivered:
-        gaps.append(f"{counted(empty)}: no text layer (scanned/image-only?); render and view_image/vlm_query them")
+        gaps.append(f"{counted(empty)}: no text layer (scanned/image-only?); this tool reads only that layer (no OCR), "
+                    "so their content was not read")
     gaps += [f"{counted(numbers)}: extraction failed ({kind})" for kind, numbers in failed.items()]
     if unread := selected[attempted:]:
         why = " and ".join(([f"max_pages={cap}"] if len(selected) > cap else [])
@@ -241,8 +243,8 @@ def _ocr_pdf(ctx: ToolContext, path: str = "", max_pages: int = 0, pages: str = 
         return f"{head}\n\n" + "\n\n".join(sections) + tail
     if empty:
         return (f"⚠️ OCR_PDF_SCANNED_UNAVAILABLE: no extractable text layer on {counted(empty)} of {total} "
-                "(likely scanned/image-only). This tool reads the embedded text layer only; it does not OCR — "
-                "render a page to an image and view_image it (or vlm_query it) instead." + tail)
+                "(likely scanned/image-only). This tool reads the embedded text layer only; it does not OCR, "
+                "so their content was not read." + tail)
     return (f"⚠️ OCR_PDF_UNAVAILABLE: text extraction failed on each of the {counted(selected[:attempted])} "
             f"attempted (of {total}); no text was delivered." + tail)
 
@@ -341,14 +343,17 @@ def _resolve_ffmpeg() -> str | None:
 
 
 def _extract_video_frames(ctx: ToolContext, path: str = "", timestamps: str = "", max_frames: int = 5) -> str:
-    """Extract selected video frames with ffmpeg when available."""
+    """Extract selected video frames with ffmpeg when available; without it, the typed notice names the
+    run_script workaround only to a caller that may call run_script (``arg_feedback.repair_call_available``)."""
+    from ouroboros.tools.arg_feedback import repair_call_available
+
     ffmpeg = _resolve_ffmpeg()
     if not ffmpeg:
         return (
-            "⚠️ EXTRACT_VIDEO_FRAMES_UNAVAILABLE: no ffmpeg found (venv/bundled bin, "
-            "imageio-ffmpeg, or PATH). Workaround: extract frames yourself with "
-            "python+cv2 (`cv2.VideoCapture` + `cv2.imwrite`) via run_script, then "
-            "inspect the saved frames with view_image."
+            "⚠️ EXTRACT_VIDEO_FRAMES_UNAVAILABLE: no ffmpeg found (venv/bundled bin, imageio-ffmpeg, or PATH)."
+            + (" Workaround: extract frames yourself with python+cv2 (`cv2.VideoCapture` + `cv2.imwrite`) via "
+               "run_script, then inspect the saved frames with view_image." if repair_call_available(ctx, "run_script")
+               else "")
         )
     fp, err = _resolve_local_file(ctx, path, max_bytes=_VIDEO_MAX_BYTES)
     if err:
@@ -415,8 +420,8 @@ def _pdf_text_schema(name: str, lead: str) -> dict:
         "name": name,
         "description": (
             lead + " Reports every omitted page and its reason. Resume a partial page with pages and the returned "
-            "start_char; reads use current PDF bytes. This is not OCR: no text layer returns "
-            "OCR_PDF_SCANNED_UNAVAILABLE. Render scanned pages and use view_image or vlm_query."
+            "start_char; reads use current PDF bytes. This is not OCR: a page without a text layer is named "
+            "and its content is not read; no text layer at all returns OCR_PDF_SCANNED_UNAVAILABLE."
         ),
         "parameters": {
             "type": "object",

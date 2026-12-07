@@ -522,6 +522,21 @@ def test_pdf_whole_scanned_document_keeps_the_compatibility_marker(tmp_path, mon
     assert LegacyTextResultAdapter.from_text("extract_pdf_text", out).status == "unavailable"
 
 
+def test_pdf_pages_without_a_text_layer_are_stated_with_their_numbers_and_no_door(pdf):
+    """K14 (Fable O-1): nothing in the product renders a PDF page, so the schema and both no-text-layer replies state
+    the fact with the pages and name no tool a caller might not hold."""
+    mixed = media._ocr_pdf(None, "doc.pdf")
+    assert ("- 1 page(s) 2: no text layer (scanned/image-only?); this tool reads only that layer (no OCR), so their "
+            "content was not read") in mixed.splitlines()
+    scanned = media._ocr_pdf(None, "doc.pdf", pages="2")
+    assert scanned.startswith("⚠️ OCR_PDF_SCANNED_UNAVAILABLE: no extractable text layer on 1 page(s) 2 of 4 (likely "
+                              "scanned/image-only). This tool reads the embedded text layer only; it does not OCR, so "
+                              "their content was not read.")
+    schemas = [entry.schema["description"] for entry in media.get_tools() if entry.name in ("ocr_pdf", "extract_pdf_text")]
+    for text in (mixed, scanned, *schemas):
+        assert not any(door in text for door in ("view_image", "vlm_query", "render", "run_script")), text
+
+
 class _Page:
     def __init__(self, text=None, error=None):
         self._text, self._error = text, error

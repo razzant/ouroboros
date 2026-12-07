@@ -92,6 +92,28 @@ def file_kind(head: bytes) -> str:
     return next((kind for magic, kind in _MAGIC if head.startswith(magic)), "")
 
 
+# The media types the detectors below can name from bytes alone (no file name), in ``file_kind``'s words.
+_MEDIA_WORDS = {"image/webp": "a WebP image", "image/avif": "an AVIF image", "image/heic": "a HEIC image",
+                "image/heif": "a HEIF image", "image/bmp": "a BMP image", "image/tiff": "a TIFF image",
+                "video/mp4": "an MP4 video", "video/quicktime": "a QuickTime video", "video/3gpp": "a 3GP video",
+                "video/webm": "a WebM video", "audio/wav": "a WAV sound file", "audio/mp4": "an M4A sound file",
+                "audio/ogg": "an Ogg sound file", "audio/flac": "a FLAC sound file", "audio/mpeg": "an MP3 sound file"}
+
+
+def byte_kind(head: bytes) -> tuple[str, str]:
+    """``(words, media)`` for a file already known not to be text: what its first 64 bytes say it is, in
+    ``file_kind``'s words (``""``: unknown), and ``image``, ``video`` or ``audio`` where a media detector names it.
+    Never its name: ``file_kind``, then the chat media detector (WebP, AVIF/HEIC, film, sound), then the image
+    detector (BMP, TIFF). Real text may begin with a short signature (BMP's ``BM``), so text never comes here."""
+    from ouroboros.chat_uploads import detect_media
+    from ouroboros.image_preparation import image_mime
+
+    mime, media = detect_media(head, "")
+    if media == "file" and (mime := image_mime(head)):
+        media = "image"
+    return file_kind(head) or _MEDIA_WORDS.get(mime, ""), "" if media == "file" else media
+
+
 def declared_directory(path: pathlib.Path) -> tuple[int, int] | None:
     """Bounds from the same bounded end-record parser ZipFile uses before reading its directory.
 
