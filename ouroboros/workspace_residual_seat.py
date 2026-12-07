@@ -14,6 +14,7 @@ import subprocess
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 from ouroboros import utils
+from ouroboros.delegate_start_instructions import EVIDENCE_DIRNAME
 from ouroboros.workspace_residual import (
     CAPTURE_UNPROVEN,
     RESIDUAL_CATEGORY,
@@ -33,6 +34,7 @@ from ouroboros.workspace_residual_git import (
     _resolve_host_git_layout,
     _write_ctrl_bytes,
     capture_git_commits,
+    find_changed_gitlinks,
     host_git_capture_env,
     safe_checkout_work,
     safe_has_diff,
@@ -40,6 +42,33 @@ from ouroboros.workspace_residual_git import (
 )
 
 log = logging.getLogger(__name__)
+_IGNORED_EVIDENCE_DIRS = (".review-drive",)
+_EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+
+
+def _same_bytes(left: pathlib.Path, right: pathlib.Path) -> bool:
+    def _open_reg(path: pathlib.Path) -> Any:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0))
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode) or path.is_symlink():
+                raise OSError(f"{path} is not a regular file")
+            return os.fdopen(fd, "rb")
+        except BaseException:
+            os.close(fd)
+            raise
+
+    with _open_reg(left) as one, _open_reg(right) as two:
+        for chunk in iter(lambda: one.read(1 << 20), b""):
+            if chunk != two.read(1 << 20):
+                return False
+        return not two.read(1)
+
+
+def _capture_dir(home: pathlib.Path, marker: Mapping[str, Any]) -> pathlib.Path:
+    capture_id = str(marker.get("capture_id") or "")
+    if capture_id and (len(capture_id) != 32 or any(c not in "0123456789abcdef" for c in capture_id)):
+        raise ValueError("invalid checking evidence capture identity")
+    return home / (f"evidence-{capture_id}" if capture_id else "evidence")
 
 
 def safe_seat_ignored_and_tip(
@@ -76,22 +105,45 @@ def safe_seat_release_probe(
 
     if _resolve_host_git_layout(area, git) is None:
         return {"ignored": [], "tip": "", "unanchored": None, "commit_header": [], "staged_paths": [],
-                "staged_bytes": b"", "after_modified": False, "after_untracked": []}
+                "staged_bytes": b"", "staged_base": "", "after_modified": False, "after_untracked": [], "after_gitlinks": []}
     with host_git_capture_env(area, git=git, preserve_index=True, include_refs=not bool(parent)) as (op_env, layout):
         is_work = work_domain.is_work(area)
         tip = str(layout["head_sha"] or "")
-        st_raw = _git_run(area, *_SAFE_GIT_FLAGS, "status", "--porcelain", "-z", "--untracked-files=no", "--no-renames", "--ignore-submodules=all", env=op_env).stdout
-        staged_paths = _parse_staged_diverging(area, st_raw)
-        staged_bytes = (
-            _git_run(area, *_SAFE_GIT_FLAGS, "diff", "--binary", "--no-ext-diff", "--no-textconv", "--no-color", "--ignore-submodules=all", "--cached", "HEAD", env=op_env).stdout
-            if (staged_paths and tip) else b""
-        )
         unanchored: Optional[int] = None
         commit_header: List[str] = []
         if not parent and tip:
             unanchored = int(_git_run(area, *_SAFE_GIT_FLAGS, "rev-list", "--count", tip, "--not", "--branches", env=op_env).stdout.strip() or "0")
             if unanchored == 1 and is_git_tree:
                 commit_header = _git_run(area, *_SAFE_GIT_FLAGS, "show", "-s", "--no-show-signature", "--format=%T%n%P%n%s", tip, env=op_env).stdout.decode("utf-8", "replace").splitlines()
+        no_seat_commits = bool(tip) and (
+            (bool(parent) and tip == parent)
+            or (not parent and (unanchored == 0 or (unanchored == 1 and is_git_tree and commit_header == [_EMPTY_TREE, "", "ouroboros: empty base of a review seat"])))
+        )
+        if no_seat_commits and seed_tree:
+            staged_base = str(seed_tree)
+            c_raw = _git_run(area, *_SAFE_GIT_FLAGS, "diff", "--cached", "--name-only", "-z", "--no-renames", "--ignore-submodules=all", staged_base, env=op_env).stdout
+            cached_changed = {os.fsdecode(r) for r in c_raw.split(b"\0") if r}
+            staged_paths_set: set[str] = set()
+            if cached_changed:
+                _git_run(area, *_SAFE_GIT_FLAGS, "update-index", "-q", "--ignore-submodules", "--refresh", env=op_env, check=False)
+                w_raw = _git_run(area, *_SAFE_GIT_FLAGS, "diff-files", "--name-only", "-z", "--ignore-submodules=all", env=op_env).stdout
+                wt_div = {os.fsdecode(r) for r in w_raw.split(b"\0") if r}
+                staged_paths_set |= (cached_changed & wt_div)
+                d_raw = _git_run(area, *_SAFE_GIT_FLAGS, "diff", "--cached", "--diff-filter=D", "--name-only", "-z", "--no-renames", "--ignore-submodules=all", staged_base, env=op_env).stdout
+                staged_paths_set |= {p for r in d_raw.split(b"\0") if r and os.path.lexists(area / (p := os.fsdecode(r)))}
+            staged_paths = sorted(staged_paths_set)
+            staged_bytes = (
+                _git_run(area, *_SAFE_GIT_FLAGS, "diff", "--binary", "--no-ext-diff", "--no-textconv", "--no-color", "--ignore-submodules=all", "--cached", staged_base, env=op_env).stdout
+                if staged_paths else b""
+            )
+        else:
+            staged_base = "HEAD" if tip else ""
+            st_raw = _git_run(area, *_SAFE_GIT_FLAGS, "status", "--porcelain", "-z", "--untracked-files=no", "--no-renames", "--ignore-submodules=all", env=op_env).stdout
+            staged_paths = _parse_staged_diverging(area, st_raw)
+            staged_bytes = (
+                _git_run(area, *_SAFE_GIT_FLAGS, "diff", "--binary", "--no-ext-diff", "--no-textconv", "--no-color", "--ignore-submodules=all", "--cached", "HEAD", env=op_env).stdout
+                if (staged_paths and tip) else b""
+            )
         seed_idx = pathlib.Path(op_env["GIT_INDEX_FILE"]).with_name("index.seed")
         _write_ctrl_bytes(seed_idx, b"", is_work, mode=0o600)
         ign_env = {**op_env, "GIT_INDEX_FILE": str(seed_idx)}
@@ -100,6 +152,7 @@ def safe_seat_release_probe(
         ignored = sorted({r for raw in inv.stdout.split(b"\0") if raw and (r := os.fsdecode(raw).rstrip("/"))})
         after_modified = False
         after_untracked: List[str] = []
+        after_gitlinks: List[str] = []
         if check_tree:
             after_idx = seed_idx.with_name("index.after")
             _write_ctrl_bytes(after_idx, b"", is_work, mode=0o600)
@@ -118,12 +171,13 @@ def safe_seat_release_probe(
             )
             after_modified = diff_res.returncode != 0
             oth_args = ["ls-files", "--others", "--exclude-standard", "-z"]
-            oth_args.extend(f"--exclude=/{name}/" for name in sorted(set(top_exclude_dirs)))
+            oth_args.extend(arg for name in sorted(set(top_exclude_dirs)) for arg in (f"--exclude=/{name}/", f"--exclude=/{name}"))
             oth_raw = _git_run(area, *_SAFE_GIT_FLAGS, *oth_args, env=after_env).stdout
             after_untracked = sorted({os.fsdecode(raw) for raw in oth_raw.split(b"\0") if raw})
+            after_gitlinks = find_changed_gitlinks(area, after_env)
     return {"ignored": ignored, "tip": tip, "unanchored": unanchored, "commit_header": commit_header,
-            "staged_paths": staged_paths, "staged_bytes": staged_bytes,
-            "after_modified": after_modified, "after_untracked": after_untracked}
+            "staged_paths": staged_paths, "staged_bytes": staged_bytes, "staged_base": staged_base,
+            "after_modified": after_modified, "after_untracked": after_untracked, "after_gitlinks": after_gitlinks}
 
 
 def is_remote_standard_cache_entry(rel: str) -> bool:
@@ -155,19 +209,25 @@ def _raise_walk(exc: OSError) -> None:
 
 def _verify_named_evidence_matches_receipt(area: pathlib.Path, receipt: Mapping[str, Any]) -> bool:
     from ouroboros import delegate_named_evidence
-    from ouroboros.review_checking import EVIDENCE_DIRNAME, _same_bytes
 
-    ev_root = area / EVIDENCE_DIRNAME
-    if ev_root.is_symlink():
-        return False
-    if not ev_root.exists():
-        return True
-    if not ev_root.is_dir():
-        return False
     ev_dir = str(receipt.get("evidence_dir") or "")
     ev_files = (pathlib.Path(ev_dir) / "files") if ev_dir else None
     expected = {str(e["path"]): int(e["size"]) for e in (receipt.get("named_evidence") or ()) if isinstance(e, dict) and e.get("path")}
-    gaps = {str(g.get("path") or "") for g in (receipt.get("gaps") or ()) if isinstance(g, dict) and g.get("path")}
+    gap_reasons = {
+        str(g.get("path") or ""): str(g.get("reason") or "")
+        for g in (receipt.get("gaps") or ()) if isinstance(g, dict) and g.get("path")
+    }
+    ev_root = area / EVIDENCE_DIRNAME
+    try:
+        root_st = ev_root.lstat()
+    except FileNotFoundError:
+        return not expected
+    except OSError:
+        return False
+    if delegate_named_evidence._linked_stat(root_st) or not stat.S_ISDIR(root_st.st_mode):
+        reason = gap_reasons.get(EVIDENCE_DIRNAME, "")
+        return not expected and bool(reason) and reason != delegate_named_evidence.INSTALLATION_SETTINGS_GAP
+    seen_files: set[str] = set()
     try:
         for current, dirs, files in os.walk(ev_root, onerror=_raise_walk, followlinks=False):
             for name in list(dirs) + files:
@@ -177,42 +237,68 @@ def _verify_named_evidence_matches_receipt(area: pathlib.Path, receipt: Mapping[
                 if delegate_named_evidence._linked_stat(st) or (not stat.S_ISDIR(st.st_mode) and not stat.S_ISREG(st.st_mode)):
                     if name in dirs:
                         dirs.remove(name)
-                    if rel not in gaps:
+                    reason = gap_reasons.get(rel, "")
+                    if not reason or reason == delegate_named_evidence.INSTALLATION_SETTINGS_GAP:
                         return False
                 elif stat.S_ISREG(st.st_mode):
-                    if rel not in gaps and (
-                        rel not in expected or st.st_size != expected[rel]
-                        or ev_files is None or not (ev_files / rel).is_file() or not _same_bytes(ev_files / rel, p)
-                    ):
+                    if gap_reasons.get(rel) == delegate_named_evidence.INSTALLATION_SETTINGS_GAP:
+                        continue
+                    if (rel not in expected or st.st_size != expected[rel]
+                            or ev_files is None or not (ev_files / rel).is_file() or not _same_bytes(ev_files / rel, p)):
                         return False
+                    seen_files.add(rel)
     except OSError:
         return False
-    return True
+    return seen_files == set(expected)
+
+
+def _is_evidence_path(rel: str) -> bool:
+    return rel == EVIDENCE_DIRNAME or rel.startswith(f"{EVIDENCE_DIRNAME}/")
 
 
 def _verify_directory_seat_matches_receipt(area: pathlib.Path, source: Mapping[str, Any], receipt: Mapping[str, Any]) -> bool:
     from ouroboros import delegate_named_evidence
-    from ouroboros.review_checking import EVIDENCE_DIRNAME, _same_bytes
 
     view = pathlib.Path(str(source.get("view") or ""))
     entries = receipt.get("entries")
     if not view.is_dir() or not isinstance(entries, dict):
         return False
-    gaps = {str(g.get("path") or "") for g in (receipt.get("gaps") or ()) if isinstance(g, dict) and g.get("path")}
+    gap_reasons = {
+        rel: str(g.get("reason") or "")
+        for g in (receipt.get("gaps") or ())
+        if isinstance(g, dict) and (rel := str(g.get("path") or "")) and not _is_evidence_path(rel)
+    }
     ev_dir = str(receipt.get("evidence_dir") or "")
     ev_files = (pathlib.Path(ev_dir) / "files") if ev_dir else None
+    seen: set[str] = set()
     try:
         for current, dirs, files in os.walk(area, onerror=_raise_walk, followlinks=False):
-            if pathlib.Path(current) == area and EVIDENCE_DIRNAME in dirs:
+            in_area_root = pathlib.Path(current) == area
+            if in_area_root and EVIDENCE_DIRNAME in dirs:
                 dirs.remove(EVIDENCE_DIRNAME)
             for name in list(dirs) + files:
+                if in_area_root and name == EVIDENCE_DIRNAME:
+                    continue
                 p = pathlib.Path(current) / name
                 rel = p.relative_to(area).as_posix()
-                if rel in gaps:
-                    if name in dirs:
-                        dirs.remove(name)
+                if _is_evidence_path(rel):
                     continue
                 st = p.lstat()
+                if rel in gap_reasons:
+                    reason = gap_reasons[rel]
+                    if delegate_named_evidence._linked_stat(st) or (not stat.S_ISDIR(st.st_mode) and not stat.S_ISREG(st.st_mode)):
+                        if name in dirs:
+                            dirs.remove(name)
+                        if reason == delegate_named_evidence.INSTALLATION_SETTINGS_GAP:
+                            return False
+                    elif stat.S_ISREG(st.st_mode):
+                        if reason != delegate_named_evidence.INSTALLATION_SETTINGS_GAP:
+                            return False
+                    else:
+                        return False
+                    seen.add(rel)
+                    continue
+                seen.add(rel)
                 exp = entries[rel].get("after") if rel in entries else None
                 if rel in entries and exp is None:
                     return False
@@ -262,16 +348,37 @@ def _verify_directory_seat_matches_receipt(area: pathlib.Path, source: Mapping[s
                             return False
                 else:
                     return False
+        view_paths: set[str] = set()
+        for current, dirs, files in os.walk(view, onerror=_raise_walk, followlinks=False):
+            in_view_root = pathlib.Path(current) == view
+            if in_view_root and EVIDENCE_DIRNAME in dirs:
+                dirs.remove(EVIDENCE_DIRNAME)
+            for name in list(dirs) + files:
+                if in_view_root and name == EVIDENCE_DIRNAME:
+                    continue
+                p = pathlib.Path(current) / name
+                if delegate_named_evidence._linked_stat(p.lstat()) and name in dirs:
+                    dirs.remove(name)
+                rel_v = p.relative_to(view).as_posix()
+                if not _is_evidence_path(rel_v):
+                    view_paths.add(rel_v)
     except OSError:
         return False
-    return True
+    deleted = {rel for rel, d in entries.items() if not _is_evidence_path(rel) and isinstance(d, dict) and d.get("after") is None}
+    created_or_kept = {rel for rel, d in entries.items() if not _is_evidence_path(rel) and isinstance(d, dict) and d.get("after") is not None}
+    expected_present = ((view_paths - deleted) | created_or_kept) - set(gap_reasons)
+    return expected_present <= seen
 
 
 def _verify_seat_matches_receipt(
     area: pathlib.Path, source: Mapping[str, Any], git_meta: Optional[Mapping[str, Any]],
     receipt: Mapping[str, Any], excl: Iterable[str], probe: Optional[Mapping[str, Any]],
 ) -> bool:
+    from ouroboros import delegate_named_evidence
+
     if receipt.get("auto_captured"):
+        return True
+    if "named_evidence" not in receipt and not any(k in receipt for k in ("entries", "patch_sha256", "after_tree", "retained_bytes")):
         return True
     if not _verify_named_evidence_matches_receipt(area, receipt):
         return False
@@ -279,11 +386,16 @@ def _verify_seat_matches_receipt(
     if kind == "git_tree":
         disclosed_gaps = {
             str(g.get("path") or "") for g in (receipt.get("gaps") or ())
-            if isinstance(g, dict) and g.get("reason") in ("unsupported_entry_type", "installation_secret") and g.get("path")
+            if isinstance(g, dict) and g.get("reason") in ("unsupported_entry_type", delegate_named_evidence.INSTALLATION_SETTINGS_GAP) and g.get("path")
+        }
+        gitlink_gaps = {
+            str(g.get("path") or "") for g in (receipt.get("gaps") or ())
+            if isinstance(g, dict) and g.get("reason") in ("nested_git_worktree_not_captured", "unsupported_entry_type", delegate_named_evidence.INSTALLATION_SETTINGS_GAP) and g.get("path")
         }
         if probe is not None and source.get("tree"):
             remaining = [u for u in (probe.get("after_untracked") or ()) if u not in disclosed_gaps]
-            return not probe.get("after_modified") and not remaining
+            remaining_gitlinks = [gl for gl in (probe.get("after_gitlinks") or ()) if gl not in gitlink_gaps]
+            return not probe.get("after_modified") and not remaining and not remaining_gitlinks
         work = safe_checkout_work(area, git_meta)
         excl_set = set(excl)
         return not work.get("tracked") and not [u for u in (work.get("untracked") or ()) if u.split("/", 1)[0] not in excl_set and u not in disclosed_gaps]
@@ -299,8 +411,7 @@ def verify_seat_ignored_before_release(
     *, receipt: Optional[Mapping[str, Any]] = None,
 ) -> bool:
     """Before removing a receipted seat, verify live ignored/cache/commit/working custody in ``sources.sqlite``."""
-    from ouroboros import secret_masking, task_source_store as tss
-    from ouroboros.review_checking import EVIDENCE_DIRNAME, _IGNORED_EVIDENCE_DIRS
+    from ouroboros import delegate_named_evidence, secret_masking, task_source_store as tss
     from ouroboros.workspace_patch_rules import _ANY_SEGMENT_EXCLUDE_DIRS, _TOP_LEVEL_EXCLUDE_DIRS
 
     if not (area.exists() or area.is_symlink()):
@@ -338,7 +449,7 @@ def verify_seat_ignored_before_release(
             check_tree = str(source.get("tree") or "")
             diff_gaps = [
                 str(g.get("path") or "") for g in (receipt.get("gaps") or ())
-                if isinstance(g, dict) and g.get("reason") in ("installation_secret", "unsupported_entry_type") and g.get("path")
+                if isinstance(g, dict) and g.get("reason") in (delegate_named_evidence.INSTALLATION_SETTINGS_GAP, "unsupported_entry_type") and g.get("path")
             ]
             if "patch_sha256" in receipt:
                 ev_dir = str(receipt.get("evidence_dir") or "")
@@ -389,7 +500,7 @@ def verify_seat_ignored_before_release(
             commits_bytes, bundle_bytes, rev_args = capture_git_commits(area, commit_base, tip, git=git_meta)
         if (_has_installation_secrets(commits_bytes, s_vals) or _has_installation_secrets(staged_bytes, s_vals)
                 or _has_installation_secrets(os.fsencode(cap_id), s_vals)
-                or scan_git_objects_for_secrets(area, rev_args, s_vals, git=git_meta, include_staged_exclude=(() if staged_paths else None))):
+                or scan_git_objects_for_secrets(area, rev_args, s_vals, git=git_meta, include_staged_exclude=(() if staged_paths else None), staged_base=(probe.get("staged_base") if probe else None))):
             return False
     except Exception:
         return False
@@ -428,8 +539,6 @@ def verify_seat_ignored_before_release(
 def _seat_commit_base(
     area: pathlib.Path, work: Dict[str, Any], marker: Dict[str, Any], *, probe: Optional[Mapping[str, Any]] = None,
 ) -> Optional[str]:
-    from ouroboros.review_checking import _EMPTY_TREE
-
     source = marker.get("source") if isinstance(marker.get("source"), dict) else {}
     git_meta = marker.get("git") if isinstance(marker.get("git"), dict) else None
     if (area / ".git").is_symlink() and not (git_meta and git_meta.get("objects")):
@@ -461,7 +570,6 @@ def prepare_review_seat_release(
     data_root: pathlib.Path, task_id: str, area: pathlib.Path, home: pathlib.Path, *, marker: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Auto-capture uncaptured diffs/commits/files + disclose caches and write durable receipt."""
-    from ouroboros.review_checking import _capture_directory
     from ouroboros.utils import atomic_write_json
 
     if area.is_symlink():
@@ -493,7 +601,7 @@ def prepare_review_seat_release(
             capture = capture_workspace_to_container(
                 pathlib.Path(data_root), task_id, area, work, caches, source_tag=f"seat-{tag}", commit_base=commit_base, git=git_meta,
             )
-        evidence_dir = _capture_directory(home, marker)
+        evidence_dir = _capture_dir(home, marker)
         receipt = {
             "status": "retained", "auto_captured": True, "evidence_dir": str(evidence_dir),
             "source": dict(marker.get("source") or {}), **({"residual_capture": capture} if capture else {}),

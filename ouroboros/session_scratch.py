@@ -23,7 +23,6 @@ import os
 import pathlib
 import re
 import stat
-import sys
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
@@ -224,27 +223,17 @@ def _recorded_scratch(record: pathlib.Path, row: Dict[str, Any]) -> pathlib.Path
         problem = _marker_matches(path, recorded)
         if problem:
             raise ScratchIdentityMismatch(record, path, recorded, problem, basis="marker")
-    elif not _legacy_identity_matches(seen, recorded, parent_dev=work_domain.lstat(path.parent).st_dev):
+    elif not _legacy_identity_matches(seen, recorded):
         raise ScratchIdentityMismatch(record, path, recorded, [seen.st_dev, seen.st_ino])
     return path
 
 
-def _legacy_identity_matches(
-    seen: Any, recorded: List[int], *,
-    windows: bool = os.name == "nt", darwin: bool = sys.platform == "darwin",
-    parent_dev: Optional[int] = None,
-) -> bool:
-    """A schema-1 ``[st_dev, st_ino]``. Accepts Windows 32-bit serial widening and macOS APFS
-    reboot minor-device shifts when ``st_ino``, ``parent.st_dev`` and major device match."""
+def _legacy_identity_matches(seen: Any, recorded: List[int], *, windows: bool = os.name == "nt") -> bool:
+    """A schema-1 ``[st_dev, st_ino]``. On Windows CPython 3.12+ reports the volume's 64-bit serial and 3.10 its
+    low 32 bits, and a record may come from either side of the move: there the low halves are compared."""
     if [seen.st_dev, seen.st_ino] == recorded:
         return True
-    if windows and [seen.st_dev & 0xFFFFFFFF, seen.st_ino] == [recorded[0] & 0xFFFFFFFF, recorded[1]]:
-        return True
-    major = getattr(os, "major", lambda dev: (dev >> 24) & 0xFF)
-    return bool(
-        darwin and parent_dev is not None and seen.st_ino == recorded[1]
-        and seen.st_dev == parent_dev and major(seen.st_dev) == major(recorded[0])
-    )
+    return windows and [seen.st_dev & 0xFFFFFFFF, seen.st_ino] == [recorded[0] & 0xFFFFFFFF, recorded[1]]
 
 
 def recorded_scratch(record: pathlib.Path) -> pathlib.Path:

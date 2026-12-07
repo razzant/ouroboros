@@ -441,9 +441,10 @@ def host_git_capture_env(
         cap_env["GIT_INDEX_FILE"] = str(index)
         op_env = cap_env
         control_git = control / ".git"
+        info_dir = control_git / "info"
+        work_domain.make_dirs(info_dir) if is_work else info_dir.mkdir(parents=True, exist_ok=True)
+        _write_ctrl_bytes(info_dir / "attributes", b"* -text -eol -crlf -ident -filter -working-tree-encoding\n", is_work)
         if exc_text := _read_regular_text(layout["common_dir"] / "info" / "exclude", limit=1024 * 1024):
-            info_dir = control_git / "info"
-            work_domain.make_dirs(info_dir) if is_work else info_dir.mkdir(parents=True, exist_ok=True)
             _write_ctrl_bytes(info_dir / "exclude", exc_text.encode("utf-8"), is_work)
         head_sha = str(layout["head_sha"] or "")
         if head_sha:
@@ -672,6 +673,7 @@ def _run_git_bytes(area: pathlib.Path, args: Iterable[str], env: Dict[str, str],
 def scan_git_objects_for_secrets(
     area: pathlib.Path, rev_args: Iterable[str], secret_values: Any,
     *, git: Optional[Mapping[str, Any]] = None, include_staged_exclude: Optional[Iterable[str]] = None,
+    staged_base: Optional[str] = None,
 ) -> bool:
     """Stream commits, trees, preimages, and blobs across ``rev_args`` + staged deltas via ``scan_git_objects_batch``."""
     if not secret_values:
@@ -697,8 +699,11 @@ def scan_git_objects_for_secrets(
                 )
                 _collect_raw_diff_oids(log_raw, oids)
             if include_staged_exclude is not None:
-                diff_cmds = [("diff", "--cached", "--raw", "--no-abbrev", "-z", "--no-renames", "--ignore-submodules=all", "HEAD")] if layout.get("head_sha") else []
-                diff_cmds.append(("diff", "--raw", "--no-abbrev", "-z", "--no-renames", "--ignore-submodules=all"))
+                if staged_base:
+                    diff_cmds = [("diff", "--cached", "--raw", "--no-abbrev", "-z", "--no-renames", "--ignore-submodules=all", str(staged_base))]
+                else:
+                    diff_cmds = [("diff", "--cached", "--raw", "--no-abbrev", "-z", "--no-renames", "--ignore-submodules=all", "HEAD")] if layout.get("head_sha") else []
+                    diff_cmds.append(("diff", "--raw", "--no-abbrev", "-z", "--no-renames", "--ignore-submodules=all"))
                 for d_cmd in diff_cmds:
                     _collect_raw_diff_oids(_run_git_bytes(area, d_cmd, op_env), oids, excl)
             if not oids:

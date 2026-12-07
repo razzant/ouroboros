@@ -152,6 +152,19 @@ def same_store_object(target: Any, source: Any, *, strict: bool = False) -> bool
         return False
 
 
+def sync_file(fh: Any) -> None:
+    """Fsync an open regular file descriptor on POSIX before source container deletion."""
+    if IS_WINDOWS:
+        return
+    from ouroboros.utils import _FOLDER_SYNC_UNSUPPORTED
+
+    try:
+        os.fsync(fh.fileno())
+    except OSError as exc:
+        if exc.errno not in _FOLDER_SYNC_UNSUPPORTED:
+            raise
+
+
 class ConfinedDirectory:
     """Held directory, descended only by plain names. The root is host-owned and may
     be a configured junction; descendants never follow links. No path is reopened.
@@ -210,26 +223,24 @@ class ConfinedDirectory:
         try:
             return self.child(name)
         except FileNotFoundError:
-            created = False
             try:
                 os.mkdir(name, 0o755, dir_fd=self.handle)
-                created = True
             except FileExistsError:
                 pass
-            if created and fsync_on_create:
+            if fsync_on_create:
                 self.sync_dir()
             return self.child(name)
 
     def write_atomic_stream(
-        self, name: str, tmp_name: str, writer: Any, *, fsync_dir: bool = True,
+        self, name: str, tmp_name: str, writer: Any, *, fsync_dir: bool = True, replace: bool = True,
     ) -> None:
         if not native_name(name) or not native_name(tmp_name):
             raise OSError(errno.EINVAL, "not a plain file component")
         if self.api:
-            try:
+            with contextlib.suppress(FileNotFoundError):
                 self.api.identity(self.handle, name)
-            except FileNotFoundError:
-                pass
+                if not replace:
+                    raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), name)
             raw = self.api.create_relative_file(self.handle, tmp_name)
             try:
                 fd = self.api.to_fd(raw, flags=os.O_RDWR | getattr(os, "O_BINARY", 0))
@@ -243,7 +254,7 @@ class ConfinedDirectory:
             renamed = False
             try:
                 writer(_FdWriter(fd))
-                self.api.rename_handle(raw, self.handle, name, replace=True)
+                self.api.rename_handle(raw, self.handle, name, replace=replace)
                 renamed = True
             except BaseException:
                 if not renamed:
@@ -253,8 +264,14 @@ class ConfinedDirectory:
             finally:
                 os.close(fd)
             return
-        with contextlib.suppress(FileNotFoundError):
-            if not stat.S_ISREG(os.stat(name, dir_fd=self.handle, follow_symlinks=False).st_mode):
+        try:
+            st = os.stat(name, dir_fd=self.handle, follow_symlinks=False)
+        except FileNotFoundError:
+            pass
+        else:
+            if not replace:
+                raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), name)
+            if not stat.S_ISREG(st.st_mode):
                 raise OSError(errno.EISDIR, "unexpected non-regular target")
         flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
         fd = os.open(tmp_name, flags, 0o644, dir_fd=self.handle)
@@ -262,14 +279,49 @@ class ConfinedDirectory:
         try:
             with os.fdopen(fd, "wb") as out:
                 writer(out)
-            os.replace(tmp_name, name, src_dir_fd=self.handle, dst_dir_fd=self.handle)
-            keep_tmp = False
+            if replace:
+                os.replace(tmp_name, name, src_dir_fd=self.handle, dst_dir_fd=self.handle)
+                keep_tmp = False
+            else:
+                os.link(tmp_name, name, src_dir_fd=self.handle, dst_dir_fd=self.handle)
+                keep_tmp = False
+                with contextlib.suppress(OSError):
+                    os.unlink(tmp_name, dir_fd=self.handle)
             if fsync_dir:
                 self.sync_dir()
         finally:
             if keep_tmp:
                 with contextlib.suppress(OSError):
                     os.unlink(tmp_name, dir_fd=self.handle)
+
+    def unlink_if_same(self, name: str, expected_identity: tuple) -> bool:
+        """Unlink plain regular entry ``name`` only if its non-following identity matches ``expected_identity``."""
+        if not native_name(name):
+            raise OSError(errno.EINVAL, "not a plain file component")
+        if self.api:
+            try:
+                handle = self.api.open_relative(self.handle, name, directory=False, metadata=True, for_rename=True)
+            except FileNotFoundError:
+                return False
+            try:
+                if self.api._identity(handle) != expected_identity:
+                    return False
+                self.api.mark_delete(handle)
+                return True
+            finally:
+                self.api.close(handle)
+        try:
+            st = os.stat(name, dir_fd=self.handle, follow_symlinks=False)
+        except FileNotFoundError:
+            return False
+        if not stat.S_ISREG(st.st_mode) or (st.st_dev, st.st_ino) != expected_identity:
+            return False
+        try:
+            os.unlink(name, dir_fd=self.handle)
+        except FileNotFoundError:
+            return False
+        self.sync_dir()
+        return True
 
     def revision(self) -> tuple:
         """Held directory identity/mtime for read caches; never stat its pathname again."""
@@ -626,7 +678,8 @@ class _Win32Files:
             number = errno.EISDIR
         else:
             number = self._ERRNO.get(self._nt_error(status), errno.EIO)
-        return OSError(number, f"confined NT read failed (NTSTATUS 0x{code:08X})")
+        cls = FileExistsError if number == errno.EEXIST else OSError
+        return cls(number, f"confined NT read failed (NTSTATUS 0x{code:08X})")
 
     def open_root(self, path: str, *, search_only: bool = False) -> int:
         """Only the host-configured anchor follows junctions, once, on acquisition. ``search_only``: a root that

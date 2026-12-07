@@ -1112,19 +1112,19 @@ def test_a_checkout_moved_by_hand_gets_the_bindings_at_the_restart_exit(target_r
     rows = [json.loads(line) for line in (root / "logs" / "supervisor.jsonl").read_text(encoding="utf-8").splitlines()]
     assert any(row.get("type") == "bindings_export_failed" for row in rows)
 
-    # Astra #6: checkpoint arriving after preflight + failed final container export returns failed status & logs loudly.
-    from ouroboros import artifacts, task_source_views as tsv
+    # A checkpoint arriving after preflight + failed final container export returns failed status & logs loudly.
+    from ouroboros import artifacts, task_source_export as tse
 
     artifacts.store_actor_source_bytes(root, "t-late-ckpt", category="context_checkpoints", source_id="c1", data=b"{}", extension="json")
     with monkeypatch.context() as scoped:
         scoped.setattr(store_bindings, "export_for_older_body", lambda *_a, **_kw: {"status": "completed"})
-        scoped.setattr(tsv, "materialize_containers_for_older_body", lambda *_a, **_kw: (_ for _ in ()).throw(OSError("disk full")))
+        scoped.setattr(tse, "materialize_containers_for_older_body", lambda *_a, **_kw: (_ for _ in ()).throw(OSError("disk full")))
         c_fail = store_switch.switch_at_restart(root, repo, census)
     assert c_fail["status"] == "failed" and "disk full" in c_fail["source_containers_failed"]
     rows2 = [json.loads(line) for line in (root / "logs" / "supervisor.jsonl").read_text(encoding="utf-8").splitlines()]
     assert any(row.get("type") == "source_containers_export_failed" for row in rows2)
 
-    # Round 6/7 Astra #6: blockers still attempt container export in _export_for_checkout while holding switch refusal.
+    # Blockers still attempt container export in _export_for_checkout while holding switch refusal.
     root2 = _bound_root(tmp_path / "r2")
     artifacts.store_actor_source_bytes(root2, "t-blk", category="context_checkpoints", source_id="c2", data=b'{"x":1}', extension="json")
     exported_with_blockers = store_switch._export_for_checkout(root2, repo, new, blockers=["worker_exits_unconfirmed"])
@@ -1133,7 +1133,7 @@ def test_a_checkout_moved_by_hand_gets_the_bindings_at_the_restart_exit(target_r
     assert "quiescence_unconfirmed" in exported_with_blockers.get("source_containers_failed", "")
     assert (root2 / "task_results" / "artifacts" / "t-blk" / "source_handles" / "context_checkpoints").is_dir()
 
-    # Round 7 Astra #5: ENOSPC in record_switch_intent under T2 returns source_containers_failed instead of raising.
+    # ENOSPC in record_switch_intent under T2 returns source_containers_failed instead of raising.
     root_enospc = _bound_root(tmp_path / "r-enospc")
     artifacts.store_actor_source_bytes(root_enospc, "t-enospc", category="context_checkpoints", source_id="c4", data=b"{}", extension="json")
     with monkeypatch.context() as scoped:
@@ -1149,8 +1149,8 @@ def test_a_checkout_moved_by_hand_gets_the_bindings_at_the_restart_exit(target_r
     assert t2_fail["status"] == "refused" and "quiescence_unconfirmed" in t2_fail.get("source_containers_failed", "")
 
 
-def test_round8_store_switch_hardening(target_repo, tmp_path, monkeypatch):
-    from ouroboros import artifacts, store_bindings, task_source_views as tsv
+def test_store_switch_hardening_and_preflight_abandonment(target_repo, tmp_path, monkeypatch):
+    from ouroboros import artifacts, store_bindings, task_source_export as tse
 
     repo, _old, new = target_repo
     git(repo, "checkout", "-q", "--detach", new)
@@ -1164,7 +1164,7 @@ def test_round8_store_switch_hardening(target_repo, tmp_path, monkeypatch):
     census = {"worker_exits": {"unconfirmed": []}, "live_children": [], "owned_stop": {"state": "completed"}}
     with monkeypatch.context() as scoped:
         scoped.setattr(store_switch, "switch_needs", lambda *_a, **_k: {"facts": True, "money": False, "handles": False, "threads": False, "dialogue": False})
-        scoped.setattr(tsv, "materialize_containers_for_older_body", lambda *_a, **_k: (_ for _ in ()).throw(OSError(28, "No space left on device")))
+        scoped.setattr(tse, "materialize_containers_for_older_body", lambda *_a, **_k: (_ for _ in ()).throw(OSError(28, "No space left on device")))
         stale_out = store_switch.switch_at_restart(root_stale, repo, census, restart_drained=True)
     assert stale_out["status"] == "failed" and stale_out.get("source_containers_failed")
 
@@ -1181,13 +1181,13 @@ def test_round8_store_switch_hardening(target_repo, tmp_path, monkeypatch):
     root_pre = _bound_root(tmp_path / "pre")
     artifacts.store_actor_source_bytes(root_pre, "t-pre", category="context_checkpoints", source_id="c3", data=b"{}", extension="json")
     with monkeypatch.context() as scoped:
-        scoped.setattr(tsv, "materialize_containers_for_older_body", lambda *_a, **_k: (_ for _ in ()).throw(OSError("disk full")))
+        scoped.setattr(tse, "materialize_containers_for_older_body", lambda *_a, **_k: (_ for _ in ()).throw(OSError("disk full")))
         msg = store_switch.restart_preflight(root_pre, repo)
     assert "Restart refused" in msg
     assert store_bindings.completed_export(root_pre) is None
 
 
-def test_round9_strict_export_drive_discovery_and_head_unreadable(target_repo, tmp_path):
+def test_strict_export_drive_discovery_and_head_unreadable(target_repo, tmp_path):
     from ouroboros import artifacts, task_custody
 
     repo, _old, new = target_repo
@@ -1210,3 +1210,43 @@ def test_round9_strict_export_drive_discovery_and_head_unreadable(target_repo, t
         census = {"worker_exits": {"unconfirmed": []}, "live_children": [], "owned_stop": {"state": "completed"}}
         out = store_switch.switch_at_restart(root, repo, census, restart_drained=True)
         assert out["status"] == "error" and "HEAD unreadable" in out.get("source_containers_failed", "")
+
+
+def test_forward_handoff_wal_only_and_git_command_timeouts(target_repo, tmp_path, monkeypatch):
+    import contextlib
+    import os
+    import sqlite3
+    import subprocess
+    from ouroboros import artifacts, task_source_store as tss
+
+    repo, _old, new = target_repo
+    git(repo, "checkout", "-q", "--detach", new)
+
+    # 1. Forward handoff uses wal_only=True so non-WAL containers in read-only dirs do not block; rollback stays strict.
+    root = _bound_root(tmp_path / "fwd-handoff")
+    artifacts.store_actor_source_bytes(root, "t-fwd", category="context_checkpoints", source_id="c1", data=b"{}", extension="json")
+    fwd_db = tss.container_path_for_task(root, "t-fwd")
+    tss.seal_container(fwd_db, strict=True, anchor=root)
+    assert store_switch._hand_off_stores(root, strict_containers=False) == ""
+    if os.name != "nt" and os.geteuid() != 0:
+        fwd_db.chmod(0o444)
+        try:
+            assert store_switch._hand_off_stores(root, strict_containers=False) == ""
+        finally:
+            fwd_db.chmod(0o644)
+
+    wal_reader = sqlite3.connect(str(fwd_db), isolation_level=None)
+    try:
+        wal_reader.execute("PRAGMA journal_mode = WAL")
+        wal_reader.execute("BEGIN")
+        wal_reader.execute("SELECT COUNT(*) FROM source").fetchone()
+        assert store_switch._hand_off_stores(root, strict_containers=True)
+    finally:
+        with contextlib.suppress(sqlite3.Error):
+            wal_reader.execute("ROLLBACK")
+        wal_reader.close()
+
+    # 2. rev_parse and target_file_bytes handle subprocess.TimeoutExpired cleanly.
+    monkeypatch.setattr(subprocess, "run", lambda *_a, **_k: (_ for _ in ()).throw(subprocess.TimeoutExpired(["git"], 30)))
+    assert store_switch.rev_parse(repo, "HEAD") == ""
+    assert store_switch.target_file_bytes(repo, "HEAD", "ouroboros/store.py") is None

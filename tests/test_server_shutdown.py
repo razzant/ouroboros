@@ -555,7 +555,7 @@ def test_main_graceful_restart_cleanup_avoids_port_sweep(monkeypatch, tmp_path, 
 
 @pytest.mark.parametrize("launcher_managed", [True, False])
 def test_main_refuses_restart_when_source_container_export_fails(monkeypatch, tmp_path, launcher_managed):
-    """Astra #6: a failed final source-container export prevents starting an incompatible older body."""
+    """A failed final source-container export prevents starting an incompatible older body."""
     import server
 
     class FakeServer:
@@ -1927,7 +1927,7 @@ def test_supervisor_revival_clears_a_stale_stop_flag(monkeypatch):
 
 @pytest.mark.parametrize("pre_set_restart", [False, True])
 def test_launcher_stops_immediately_on_export_refused_exit_code(monkeypatch, tmp_path, pre_set_restart):
-    """Astra B1/B5 / Opus A1 / Carbon #2: exit code 43 stops agent_lifecycle_loop immediately even with pending recycle."""
+    """Exit code 43 stops agent_lifecycle_loop immediately even with pending recycle."""
     import launcher
     from ouroboros import config
 
@@ -1967,3 +1967,26 @@ def test_launcher_stops_immediately_on_export_refused_exit_code(monkeypatch, tmp
         launcher._agent_restart_requested.clear()
     assert starts == [1]
     assert sleeps == [2]
+
+
+@pytest.mark.parametrize("launcher_managed", [True, False])
+def test_fault_exit_returns_43_when_checkout_lacks_container_reader(monkeypatch, tmp_path, launcher_managed):
+    import server
+    from ouroboros import server_process, store_switch
+
+    prev_source = server_process._stop_source
+    was_set = server_process._restart_requested.is_set()
+    server_process._stop_source = server_process.FAULT_BUS_LOST
+    server_process._restart_requested.clear()
+    monkeypatch.setattr(store_switch, "checkout_needs_container_export", lambda d, r: True)
+    try:
+        code = server_process._decide_fault_exit(
+            "127.0.0.1", 8765, launcher_managed=launcher_managed, repo_dir=tmp_path,
+            cleanup=lambda: None, restart=lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("must not re-exec")),
+            data_dir=tmp_path,
+        )
+    finally:
+        server_process._stop_source = prev_source
+        if was_set:
+            server_process._restart_requested.set()
+    assert code == server.EXPORT_REFUSED_EXIT_CODE == 43

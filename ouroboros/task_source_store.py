@@ -116,6 +116,15 @@ def _child_drive_target(db_path: pathlib.Path) -> Optional[Tuple[pathlib.Path, p
     return owner, drive, tid
 
 
+def _is_link_or_junction(path: pathlib.Path) -> bool:
+    if path.is_symlink():
+        return True
+    if os.name == "nt":
+        with contextlib.suppress(OSError):
+            return bool(getattr(os.lstat(path), "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400))
+    return False
+
+
 def _infer_drive_root(target: pathlib.Path, anchor: Any = None) -> Optional[pathlib.Path]:
     abs_t = pathlib.Path(os.path.abspath(os.fspath(target)))
     if anchor is not None:
@@ -132,7 +141,7 @@ def _check_ancestors_no_symlink(target: pathlib.Path, *, anchor: Any = None) -> 
         return None
     cur = pathlib.Path(os.path.abspath(os.fspath(target)))
     while cur != stop and cur.parent != cur:
-        if cur.is_symlink():
+        if _is_link_or_junction(cur):
             raise ValueError(f"source container ancestor may not be a symlink: {cur}")
         cur = cur.parent
     return stop
@@ -145,15 +154,16 @@ def _mkdir_and_sync_ancestors(target: pathlib.Path, *, anchor: Any = None) -> No
     while cur.parent != cur and not os.path.lexists(cur):
         missing.append(cur)
         cur = cur.parent
-    if cur.is_symlink() and (stop is None or (cur != stop and not stop.is_relative_to(cur))):
+    if _is_link_or_junction(cur) and (stop is None or (cur != stop and not stop.is_relative_to(cur))):
         raise ValueError(f"source container ancestor may not be a symlink: {cur}")
     for folder in reversed(missing):
         try:
             folder.mkdir(exist_ok=False)
             fsync_folder(folder.parent)
         except FileExistsError:
-            if folder.is_symlink() and (stop is None or (folder != stop and not stop.is_relative_to(folder))):
+            if _is_link_or_junction(folder) and (stop is None or (folder != stop and not stop.is_relative_to(folder))):
                 raise ValueError(f"source container ancestor may not be a symlink: {folder}")
+            fsync_folder(folder.parent)
 
 
 @contextlib.contextmanager
@@ -228,14 +238,20 @@ def _resolve_db_path(drive_root: Any, task_id: str, container_path: Any = None) 
     return pathlib.Path(container_path) if container_path is not None else container_path_for_task(drive_root, task_id)
 
 
-def _desired_journal_mode(db_path: pathlib.Path, drive_root: Any = None) -> str:
-    """Use WAL only when core store certifies this runtime + filesystem for safe WAL, else DELETE."""
+def _storage_tier(db_path: pathlib.Path, drive_root: Any = None) -> str:
     try:
         from ouroboros import evidence_packs, store
-
         eff = pathlib.Path(drive_root) if drive_root else _infer_drive_root(db_path)
-        tier = evidence_packs.index_tier(eff) if eff else store.TIER_ENFORCED
-        return "WAL" if store._journal_mode(db_path, tier) == "WAL" else "DELETE"
+        return evidence_packs.index_tier(eff) if eff else store.TIER_ENFORCED
+    except Exception:
+        return "enforced"
+
+
+def _desired_journal_mode(db_path: pathlib.Path, drive_root: Any = None, tier: Optional[str] = None) -> str:
+    """Use WAL only when core store certifies this runtime + filesystem for safe WAL, else DELETE."""
+    try:
+        from ouroboros import store
+        return "WAL" if store._journal_mode(db_path, tier or _storage_tier(db_path, drive_root)) == "WAL" else "DELETE"
     except Exception:
         return "DELETE"
 
@@ -258,29 +274,41 @@ def _verify_container_identity(conn: sqlite3.Connection, db_path: pathlib.Path) 
 
 
 def _enforce_delete_journal(conn: sqlite3.Connection, db_path: pathlib.Path, *, error_cls: Any = SourceContainerError) -> None:
-    mode = conn.execute("PRAGMA journal_mode").fetchone()
-    if mode and str(mode[0]).lower() == "wal":
-        ckpt = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
-        if ckpt and int(ckpt[0]) != 0:
-            raise error_cls(f"source container WAL checkpoint busy: {db_path}")
-    actual = conn.execute("PRAGMA journal_mode = DELETE").fetchone()
-    if not actual or str(actual[0]).lower() != "delete":
-        got = actual[0] if actual else None
-        raise error_cls(f"source container journal remained {got!r} instead of DELETE: {db_path}")
+    prev_busy = conn.execute("PRAGMA busy_timeout").fetchone()
+    conn.execute("PRAGMA busy_timeout = 0")
+    try:
+        mode = conn.execute("PRAGMA journal_mode").fetchone()
+        if mode and str(mode[0]).lower() == "wal":
+            ckpt = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+            if ckpt and int(ckpt[0]) != 0:
+                raise error_cls(f"source container WAL checkpoint busy: {db_path}")
+        actual = conn.execute("PRAGMA journal_mode = DELETE").fetchone()
+        if not actual or str(actual[0]).lower() != "delete":
+            got = actual[0] if actual else None
+            raise error_cls(f"source container journal remained {got!r} instead of DELETE: {db_path}")
+    except sqlite3.OperationalError as exc:
+        raise error_cls(f"source container WAL conversion failed ({exc}): {db_path}") from exc
+    finally:
+        with contextlib.suppress(sqlite3.Error):
+            conn.execute(f"PRAGMA busy_timeout = {int(prev_busy[0]) if prev_busy else _BUSY_TIMEOUT_MS}")
 
 
-def _configure_conn(conn: sqlite3.Connection, *, readonly: bool = False) -> sqlite3.Connection:
+def _configure_conn(conn: sqlite3.Connection, *, readonly: bool = False, tier: Optional[str] = None) -> sqlite3.Connection:
+    from ouroboros import store
     conn.row_factory = sqlite3.Row
-    conn.execute(f"PRAGMA busy_timeout = {_BUSY_TIMEOUT_MS}")
+    conn.execute(f"PRAGMA busy_timeout = {0 if tier == store.TIER_NAME else _BUSY_TIMEOUT_MS}")
     conn.execute("PRAGMA foreign_keys = ON")
     if not readonly:
         conn.execute("PRAGMA synchronous = FULL")
     return conn
 
 
-def _open_sqlite(target: str, db_path: pathlib.Path, *, uri: bool = False) -> sqlite3.Connection:
+def _open_sqlite(target: str, db_path: pathlib.Path, *, uri: bool = False, tier: Optional[str] = None) -> sqlite3.Connection:
     from ouroboros import store
-
+    if tier == store.TIER_NAME:
+        vfs = "win32-none" if os.name == "nt" else "unix-none"
+        open_target = f"{target}&vfs={vfs}" if uri else f"{pathlib.Path(os.path.abspath(target)).as_uri()}?mode=rwc&vfs={vfs}"
+        return store.counted_connect(open_target, db_path, uri=True, timeout=0.0, isolation_level=None)
     return store.counted_connect(target, db_path, uri=uri, timeout=30.0, isolation_level=None)
 
 
@@ -318,30 +346,42 @@ def _connect(
             st = db_path.lstat()
         except FileNotFoundError:
             return None
-        if stat.S_ISLNK(st.st_mode):
+        if stat.S_ISLNK(st.st_mode) or _is_link_or_junction(db_path):
             raise ValueError(f"source container may not be a symlink: {db_path}")
         if not stat.S_ISREG(st.st_mode):
             raise SourceContainerError(f"source container is not a regular file: {db_path}")
         if st.st_size == 0:
             return None
-    if db_path.is_symlink():
+    if _is_link_or_junction(db_path):
         raise ValueError(f"source container may not be a symlink: {db_path}")
-    desired = _desired_journal_mode(db_path, drive_root)
+    tier = _storage_tier(db_path, drive_root)
+    desired = _desired_journal_mode(db_path, drive_root, tier)
     if create:
         _mkdir_and_sync_ancestors(db_path.parent, anchor=drive_root)
     if readonly and db_path.is_file():
         from ouroboros import store
-        if desired == "DELETE" and (store.wal_file(db_path) or os.path.lexists(f"{db_path}-wal")):
-            raise SourceContainerError(f"WAL source container requires sealing on DELETE-only runtime: {db_path}")
-        conn = _configure_conn(_open_sqlite(f"{db_path.resolve().as_uri()}?mode=ro", db_path, uri=True), readonly=True)
+        has_wal = store.wal_file(db_path) or os.path.lexists(f"{db_path}-wal")
+        can_write = os.access(db_path.parent, os.W_OK | os.X_OK) and os.access(db_path, os.W_OK)
+        if desired == "DELETE" and has_wal:
+            if not can_write:
+                raise SourceContainerError(f"WAL source container requires sealing on DELETE-only runtime: {db_path}")
+            conn = _configure_conn(_open_sqlite(f"{db_path.resolve().as_uri()}?mode=rw", db_path, uri=True, tier=tier), readonly=False, tier=tier)
+            try:
+                _verify_container_identity(conn, db_path)
+                _enforce_delete_journal(conn, db_path)
+                return conn
+            except Exception:
+                conn.close()
+                raise
+        conn = _configure_conn(_open_sqlite(f"{db_path.resolve().as_uri()}?mode=ro", db_path, uri=True, tier=tier), readonly=True, tier=tier)
         try:
             _verify_container_identity(conn, db_path)
             return conn
         except sqlite3.OperationalError:
             conn.close()
-            if not os.access(db_path.parent, os.W_OK | os.X_OK):
+            if not can_write:
                 raise
-            conn = _configure_conn(_open_sqlite(f"{db_path.resolve().as_uri()}?mode=rw", db_path, uri=True), readonly=False)
+            conn = _configure_conn(_open_sqlite(f"{db_path.resolve().as_uri()}?mode=rw", db_path, uri=True, tier=tier), readonly=False, tier=tier)
             try:
                 _verify_container_identity(conn, db_path)
                 if desired == "DELETE":
@@ -356,7 +396,7 @@ def _connect(
     preexisting = db_path.is_file() and db_path.stat().st_size > 0
     if create and not preexisting:
         tmp_path = db_path.with_name(f".{db_path.name}.tmp.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}")
-        tmp_conn = _configure_conn(_open_sqlite(str(tmp_path), tmp_path), readonly=False)
+        tmp_conn = _configure_conn(_open_sqlite(str(tmp_path), tmp_path, tier=tier), readonly=False, tier=tier)
         try:
             _init_container_schema(tmp_conn)
         except Exception:
@@ -373,7 +413,7 @@ def _connect(
             _unlink_partial_container(tmp_path)
             raise
         fsync_folder(db_path.parent)
-    conn = _configure_conn(_open_sqlite(str(db_path), db_path), readonly=False)
+    conn = _configure_conn(_open_sqlite(str(db_path), db_path, tier=tier), readonly=False, tier=tier)
     try:
         _verify_container_identity(conn, db_path)
         if desired == "DELETE":
@@ -477,36 +517,25 @@ def record_write_amp(
         stored = int(doc.get("stored_bytes") or 0) + max(0, int(stored_bytes))
         cats = dict(doc.get("by_category") or {}) if isinstance(doc.get("by_category"), dict) else {}
         ce = dict(cats.get(category) or {}) if isinstance(cats.get(category), dict) else {}
-        ce.update(
-            logical_bytes=int(ce.get("logical_bytes") or 0) + max(0, int(logical_bytes)),
-            stored_bytes=int(ce.get("stored_bytes") or 0) + max(0, int(stored_bytes)),
-            writes=int(ce.get("writes") or 0) + inc,
-        )
-        cats[str(category)] = ce
-        return {
-            "schema": 1, "logical_bytes": logical, "stored_bytes": stored,
-            "ratio": round(stored / logical, 4) if logical > 0 else 0.0,
-            "writes": int(doc.get("writes") or 0) + inc, "by_category": cats, "updated_at": _utc_now_iso(),
+        cats[str(category)] = {
+            "logical_bytes": int(ce.get("logical_bytes") or 0) + max(0, int(logical_bytes)),
+            "stored_bytes": int(ce.get("stored_bytes") or 0) + max(0, int(stored_bytes)),
+            "writes": int(ce.get("writes") or 0) + inc,
         }
+        return {"schema": 1, "logical_bytes": logical, "stored_bytes": stored, "ratio": round(stored / logical, 4) if logical > 0 else 0.0,
+                "writes": int(doc.get("writes") or 0) + inc, "by_category": cats, "updated_at": _utc_now_iso()}
 
     return update_json_locked(path, _update)
 
 
 def read_write_amp(drive_root: Any) -> Optional[Dict[str, Any]]:
     """Read persisted write-amplification summary without creating state files."""
-    if not drive_root:
-        return None
-    path = pathlib.Path(drive_root) / WRITE_AMP_RELPATH
-    if not path.is_file():
-        return None
-    data = read_json_dict(path)
+    path = pathlib.Path(drive_root) / WRITE_AMP_RELPATH if drive_root else None
+    data = read_json_dict(path) if (path and path.is_file()) else None
     if not isinstance(data, dict) or not data.get("writes"):
         return None
-    return {
-        "logical_bytes": int(data.get("logical_bytes") or 0), "stored_bytes": int(data.get("stored_bytes") or 0),
-        "ratio": float(data.get("ratio") or 0.0), "writes": int(data.get("writes") or 0),
-        "updated_at": str(data.get("updated_at") or ""),
-    }
+    return {"logical_bytes": int(data.get("logical_bytes") or 0), "stored_bytes": int(data.get("stored_bytes") or 0),
+            "ratio": float(data.get("ratio") or 0.0), "writes": int(data.get("writes") or 0), "updated_at": str(data.get("updated_at") or "")}
 
 
 def _store_chunk_iter(
@@ -547,13 +576,10 @@ def _store_chunk_iter(
     if seen_size != size or hasher.hexdigest() != digest:
         raise ValueError(f"source bytes changed during write for {norm_rel}")
     conn.execute(
-        "INSERT INTO source(rel_path, category, source_id, sha256, size, stored_at, "
-        "retired_at, retired_reason, retired_note) VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, NULL) "
-        "ON CONFLICT(rel_path) DO UPDATE SET category=excluded.category, source_id=excluded.source_id, "
-        "sha256=excluded.sha256, size=excluded.size, stored_at=excluded.stored_at, "
-        "retired_at=NULL, retired_reason=NULL, retired_note=NULL",
-        (norm_rel, str(category), str(source_id), digest, size, now),
-    )
+        "INSERT INTO source(rel_path, category, source_id, sha256, size, stored_at, retired_at, retired_reason, retired_note) "
+        "VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, NULL) ON CONFLICT(rel_path) DO UPDATE SET category=excluded.category, "
+        "source_id=excluded.source_id, sha256=excluded.sha256, size=excluded.size, stored_at=excluded.stored_at, "
+        "retired_at=NULL, retired_reason=NULL, retired_note=NULL", (norm_rel, str(category), str(source_id), digest, size, now))
     conn.execute("DELETE FROM meta WHERE key = 'unlink_pending'")
     return stored_delta, repaired
 
@@ -620,27 +646,14 @@ def _put_with_chunks(
             "sha256": digest, "size": size, "stored_delta": stored_delta, "container": str(db_path)}
 
 
-def put_source(
-    drive_root: Any, task_id: str, rel_path: Any, data: bytes,
-    *, category: str, source_id: str, container_path: Any = None,
-    record_amp: bool = True, verify_existing: bool = False,
-) -> Dict[str, Any]:
+def put_source(drive_root: Any, task_id: str, rel_path: Any, data: bytes, *, category: str, source_id: str, container_path: Any = None, record_amp: bool = True, verify_existing: bool = False) -> Dict[str, Any]:
     """Store ``data`` inside ``sources.sqlite`` with chunk-level deduplication."""
-    norm_rel = _normalize_rel_path(rel_path)
-    raw_bytes = bytes(data)
-    return _put_with_chunks(
-        drive_root, task_id, norm_rel, lambda: _chunk_bytes(raw_bytes),
-        digest=hashlib.sha256(raw_bytes).hexdigest(), size=len(raw_bytes),
-        category=category, source_id=source_id, container_path=container_path,
-        record_amp=record_amp, verify_existing=verify_existing,
-    )
+    norm_rel, raw_bytes = _normalize_rel_path(rel_path), bytes(data)
+    return _put_with_chunks(drive_root, task_id, norm_rel, lambda: _chunk_bytes(raw_bytes), digest=hashlib.sha256(raw_bytes).hexdigest(),
+                            size=len(raw_bytes), category=category, source_id=source_id, container_path=container_path, record_amp=record_amp, verify_existing=verify_existing)
 
 
-def put_source_file(
-    drive_root: Any, task_id: str, rel_path: Any, file_path: pathlib.Path,
-    *, category: str, source_id: str, container_path: Any = None,
-    record_amp: bool = True, verify_existing: bool = False,
-) -> Dict[str, Any]:
+def put_source_file(drive_root: Any, task_id: str, rel_path: Any, file_path: pathlib.Path, *, category: str, source_id: str, container_path: Any = None, record_amp: bool = True, verify_existing: bool = False) -> Dict[str, Any]:
     """Stream ``file_path`` into ``sources.sqlite`` in bounded memory."""
     norm_rel = _normalize_rel_path(rel_path)
     src = pathlib.Path(file_path)
@@ -658,42 +671,45 @@ def put_source_file(
 
 
 def _row_to_info(row: sqlite3.Row, db_path: pathlib.Path) -> Dict[str, Any]:
-    return {
-        "path": row["rel_path"], "category": row["category"], "source_id": row["source_id"],
-        "sha256": row["sha256"], "size": int(row["size"]), "stored_at": row["stored_at"],
-        "retired_at": row["retired_at"], "retired_reason": row["retired_reason"],
-        "retired_note": row["retired_note"], "container": str(db_path),
-    }
+    return {"path": row["rel_path"], "category": row["category"], "source_id": row["source_id"], "sha256": row["sha256"],
+            "size": int(row["size"]), "stored_at": row["stored_at"], "retired_at": row["retired_at"],
+            "retired_reason": row["retired_reason"], "retired_note": row["retired_note"], "container": str(db_path)}
 
 
 @contextlib.contextmanager
 def _ro_conn(
     drive_root: Any, task_id: str, container_path: Any = None, rel_path: Any = None, *, txn: bool = False,
 ) -> Iterator[Tuple[Optional[sqlite3.Connection], pathlib.Path, str]]:
+    from ouroboros import store
     norm_rel = _normalize_rel_path(rel_path) if rel_path is not None else ""
     db_path = _resolve_db_path(drive_root, task_id, container_path)
-    with _db_lock(db_path):
-        conn = _connect(db_path, create=False, readonly=True, drive_root=drive_root)
-        if conn is None:
-            yield None, db_path, norm_rel
-            return
-        with contextlib.closing(conn):
-            if not txn:
-                yield conn, db_path, norm_rel
+    _check_ancestors_no_symlink(db_path.parent, anchor=drive_root)
+    if _is_link_or_junction(db_path):
+        raise ValueError(f"source container may not be a symlink: {db_path}")
+    tier = _storage_tier(db_path, drive_root)
+    desired = _desired_journal_mode(db_path, drive_root, tier)
+    has_wal = db_path.is_file() and (store.wal_file(db_path) or os.path.lexists(f"{db_path}-wal"))
+    need_proc_lock = (tier == store.TIER_NAME or (desired == "DELETE" and has_wal)) and db_path.parent.is_dir() and os.access(db_path.parent, os.W_OK | os.X_OK)
+    with _container_lock(db_path, create_parent=False, anchor=drive_root) if need_proc_lock else contextlib.nullcontext():
+        with _db_lock(db_path):
+            conn = _connect(db_path, create=False, readonly=True, drive_root=drive_root)
+            if conn is None:
+                yield None, db_path, norm_rel
                 return
-            conn.execute("BEGIN")
-            try:
-                yield conn, db_path, norm_rel
-            finally:
-                with contextlib.suppress(sqlite3.Error):
-                    if conn.in_transaction:
-                        conn.execute("ROLLBACK")
+            with contextlib.closing(conn):
+                if not txn:
+                    yield conn, db_path, norm_rel
+                    return
+                conn.execute("BEGIN")
+                try:
+                    yield conn, db_path, norm_rel
+                finally:
+                    with contextlib.suppress(sqlite3.Error):
+                        if conn.in_transaction:
+                            conn.execute("ROLLBACK")
 
 
-def get_source_info(
-    drive_root: Any, task_id: str, rel_path: Any,
-    *, include_retired: bool = False, container_path: Any = None,
-) -> Optional[Dict[str, Any]]:
+def get_source_info(drive_root: Any, task_id: str, rel_path: Any, *, include_retired: bool = False, container_path: Any = None) -> Optional[Dict[str, Any]]:
     """Return metadata for ``rel_path`` in ``sources.sqlite``, or None if absent."""
     with _ro_conn(drive_root, task_id, container_path, rel_path) as (conn, db_path, norm_rel):
         if conn is None:
@@ -703,19 +719,15 @@ def get_source_info(
         return _row_to_info(row, db_path) if row else None
 
 
-def list_sources(
-    drive_root: Any, task_id: str,
-    *, category: Optional[str] = None, include_retired: bool = False, container_path: Any = None,
-) -> List[Dict[str, Any]]:
+def list_sources(drive_root: Any, task_id: str, *, category: Optional[str] = None, include_retired: bool = False, container_path: Any = None) -> List[Dict[str, Any]]:
     """List source entries stored in ``sources.sqlite`` (returns ``[]`` if DB absent)."""
     with _ro_conn(drive_root, task_id, container_path) as (conn, db_path, _):
         if conn is None:
             return []
         wheres: List[str] = [] if include_retired else ["retired_at IS NULL"]
-        params: List[Any] = []
+        params: List[Any] = [str(category)] if category is not None else []
         if category is not None:
             wheres.append("category = ?")
-            params.append(str(category))
         where_sql = f"WHERE {' AND '.join(wheres)}" if wheres else ""
         return [_row_to_info(r, db_path) for r in conn.execute(f"SELECT * FROM source {where_sql} ORDER BY rel_path", params).fetchall()]
 
@@ -750,26 +762,19 @@ def _read_snapshot_chunks(
     return expected_size, expected_sha, _iter_snapshot_chunks(conn, norm_rel, expected_sha, expected_size)
 
 
-def iter_source_chunks(
-    drive_root: Any, task_id: str, rel_path: Any,
-    *, include_retired: bool = False, container_path: Any = None,
-) -> Iterator[bytes]:
+def iter_source_chunks(drive_root: Any, task_id: str, rel_path: Any, *, include_retired: bool = False, container_path: Any = None) -> Iterator[bytes]:
     """Stream chunks of ``rel_path`` in one snapshot transaction and verify piece + whole SHA-256."""
     with _ro_conn(drive_root, task_id, container_path, rel_path, txn=True) as (conn, _db, norm_rel):
         if conn is not None and (snap := _read_snapshot_chunks(conn, norm_rel, include_retired=include_retired)) is not None:
             yield from snap[2]
 
 
-def verify_source_sha256(
-    drive_root: Any, task_id: str, rel_path: Any, expected_sha: str, expected_size: int,
-    *, container_path: Any = None,
-) -> bool:
+def verify_source_sha256(drive_root: Any, task_id: str, rel_path: Any, expected_sha: str, expected_size: int, *, container_path: Any = None) -> bool:
     """Streamingly verify ``rel_path`` chunks against ``expected_sha`` and ``expected_size``."""
     with _ro_conn(drive_root, task_id, container_path, rel_path, txn=True) as (conn, _db, norm_rel):
-        if conn is None:
+        if conn is None or (snap := _read_snapshot_chunks(conn, norm_rel, include_retired=False)) is None:
             return False
-        snap = _read_snapshot_chunks(conn, norm_rel, include_retired=False)
-        if snap is None or snap[0] != int(expected_size) or snap[1] != str(expected_sha):
+        if snap[0] != int(expected_size) or snap[1] != str(expected_sha):
             return False
         for _ in snap[2]:
             pass
@@ -803,10 +808,7 @@ def _vacuum_container(conn: sqlite3.Connection, *, max_pages: int = 4096) -> boo
     return rem == 0
 
 
-def get_source_bytes(
-    drive_root: Any, task_id: str, rel_path: Any,
-    *, include_retired: bool = False, container_path: Any = None, max_bytes: Optional[int] = None,
-) -> Optional[bytes]:
+def get_source_bytes(drive_root: Any, task_id: str, rel_path: Any, *, include_retired: bool = False, container_path: Any = None, max_bytes: Optional[int] = None) -> Optional[bytes]:
     """Read complete verified bytes for ``rel_path`` in a single snapshot transaction, or None if absent."""
     with _ro_conn(drive_root, task_id, container_path, rel_path, txn=True) as (conn, _db, norm_rel):
         if conn is None or (snap := _read_snapshot_chunks(conn, norm_rel, include_retired=include_retired)) is None:
@@ -821,10 +823,7 @@ def get_source_bytes(
         return bytes(buf)
 
 
-def retire_source(
-    drive_root: Any, task_id: str, rel_path: Any,
-    *, reason: str, note: str = "", container_path: Any = None,
-) -> bool:
+def retire_source(drive_root: Any, task_id: str, rel_path: Any, *, reason: str, note: str = "", container_path: Any = None) -> bool:
     """Logically retire ``rel_path``, free unreferenced chunks, and incrementally vacuum."""
     norm_rel = _normalize_rel_path(rel_path)
     db_path = _resolve_db_path(drive_root, task_id, container_path)
@@ -874,15 +873,21 @@ def _unlink_with_retry(path: pathlib.Path, *, attempts: int = 5) -> bool:
     return not path.exists()
 
 
-def _seal_container_unlocked(target: pathlib.Path, *, strict: bool = False) -> None:
-    _check_ancestors_no_symlink(target.parent)
-    if target.is_symlink():
+def _seal_container_unlocked(
+    target: pathlib.Path, *, strict: bool = False, anchor: Any = None, wal_only: bool = False,
+) -> None:
+    from ouroboros import store
+    _check_ancestors_no_symlink(target.parent, anchor=anchor)
+    if _is_link_or_junction(target):
         raise ValueError(f"source container may not be a symlink: {target}")
     if not target.is_file() or target.stat().st_size == 0:
         return
+    if wal_only and not (store.wal_file(target) or os.path.lexists(f"{target}-wal")):
+        return
+    tier = _storage_tier(target, anchor)
     try:
-        with contextlib.closing(_open_sqlite(str(target), target)) as conn:
-            conn.execute(f"PRAGMA busy_timeout = {_BUSY_TIMEOUT_MS}")
+        with contextlib.closing(_open_sqlite(str(target), target, tier=tier)) as conn:
+            conn.execute(f"PRAGMA busy_timeout = {0 if tier == store.TIER_NAME else _BUSY_TIMEOUT_MS}")
             _verify_container_identity(conn, target)
             _enforce_delete_journal(conn, target, error_cls=sqlite3.OperationalError)
     except (sqlite3.Error, ValueError):
@@ -890,16 +895,16 @@ def _seal_container_unlocked(target: pathlib.Path, *, strict: bool = False) -> N
             raise
 
 
-def seal_container(db_path: pathlib.Path, *, strict: bool = False) -> None:
+def seal_container(db_path: pathlib.Path, *, strict: bool = False, anchor: Any = None, wal_only: bool = False) -> None:
     """Checkpoint WAL (if present) and convert ``db_path`` to standalone DELETE mode."""
     target = pathlib.Path(db_path)
-    _check_ancestors_no_symlink(target.parent)
-    if target.is_symlink():
+    _check_ancestors_no_symlink(target.parent, anchor=anchor)
+    if _is_link_or_junction(target):
         raise ValueError(f"source container may not be a symlink: {target}")
     if not target.is_file():
         return
-    with _container_lock(target, create_parent=False):
-        _seal_container_unlocked(target, strict=strict)
+    with _container_lock(target, create_parent=False, anchor=anchor):
+        _seal_container_unlocked(target, strict=strict, anchor=anchor, wal_only=wal_only)
 
 
 def _unlink_container_unlocked(target: pathlib.Path) -> bool:
@@ -909,12 +914,7 @@ def _unlink_container_unlocked(target: pathlib.Path) -> bool:
         return False
     if target.exists() and not _unlink_with_retry(target):
         return False
-    ok = True
-    for suffix in ("-wal", "-shm", "-journal"):
-        sidecar = pathlib.Path(f"{target}{suffix}")
-        if sidecar.exists() and not _unlink_with_retry(sidecar):
-            ok = False
-    return ok
+    return all(not (p.exists() and not _unlink_with_retry(p)) for p in (pathlib.Path(f"{target}{s}") for s in ("-wal", "-shm", "-journal")))
 
 
 def unlink_container(db_path: pathlib.Path) -> bool:
@@ -934,11 +934,8 @@ def retry_unlink_empty_container(db_path: pathlib.Path, *, lock_timeout_sec: flo
         if conn is None:
             return _unlink_container_unlocked(target)
         with contextlib.closing(conn):
-            active = conn.execute("SELECT COUNT(*) FROM source WHERE retired_at IS NULL").fetchone()[0]
-            if active > 0:
-                return None
             pend = conn.execute("SELECT value FROM meta WHERE key = 'unlink_pending'").fetchone()
-            if not (pend and pend[0] == "1"):
+            if conn.execute("SELECT COUNT(*) FROM source WHERE retired_at IS NULL").fetchone()[0] > 0 or not (pend and pend[0] == "1"):
                 return None
         return _unlink_container_unlocked(target)
 
@@ -952,14 +949,10 @@ def vacuum_pending_container(db_path: pathlib.Path, *, lock_timeout_sec: float =
             return None
         with contextlib.closing(conn):
             pend = conn.execute("SELECT value FROM meta WHERE key = 'vacuum_pending'").fetchone()
-            if not (pend and pend[0] == "1"):
-                return None
-            return _vacuum_container(conn, max_pages=max_pages)
+            return _vacuum_container(conn, max_pages=max_pages) if (pend and pend[0] == "1") else None
 
 
-def delete_source(
-    drive_root: Any, task_id: str, rel_path: Any, *, container_path: Any = None, lock_timeout_sec: float = 30.0,
-) -> bool:
+def delete_source(drive_root: Any, task_id: str, rel_path: Any, *, container_path: Any = None, lock_timeout_sec: float = 30.0) -> bool:
     """Delete one source row, GC orphan pieces, and unlink DB when zero active rows remain."""
     norm_rel = _normalize_rel_path(rel_path)
     db_path = _resolve_db_path(drive_root, task_id, container_path)
@@ -972,16 +965,12 @@ def delete_source(
             conn.execute("BEGIN IMMEDIATE")
             try:
                 conn.execute("DELETE FROM span WHERE rel_path = ?", (norm_rel,))
-                cur = conn.execute("DELETE FROM source WHERE rel_path = ?", (norm_rel,))
-                if not cur.rowcount:
+                if not conn.execute("DELETE FROM source WHERE rel_path = ?", (norm_rel,)).rowcount:
                     conn.execute("ROLLBACK")
                     return False
                 _delete_orphan_pieces(conn)
-                if conn.execute("SELECT COUNT(*) FROM source").fetchone()[0] == 0:
-                    conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('unlink_pending', '1')")
-                    empty = True
-                else:
-                    conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('vacuum_pending', '1')")
+                empty = conn.execute("SELECT COUNT(*) FROM source").fetchone()[0] == 0
+                conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES (?, '1')", ("unlink_pending" if empty else "vacuum_pending",))
                 conn.execute("COMMIT")
             except Exception:
                 with contextlib.suppress(sqlite3.Error):

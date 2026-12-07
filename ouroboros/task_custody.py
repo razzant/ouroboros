@@ -1165,7 +1165,7 @@ def _secure_occupant(canonical: pathlib.Path, drive: pathlib.Path, prepared: Dic
     if carried is None:
         raise _Retained("raw_evidence_uncustodied")  # the gap is on the row, the retry owner's now
     fence()
-    from ouroboros.task_source_views import child_container_error_reason, merge_child_container
+    from ouroboros.task_source_export import child_container_error_reason, merge_child_container
     c_stamps: List[Any] = []
     carried += merge_child_container(canonical, drive, task_id, stamp_out=c_stamps, error_cls=lambda exc: _Retained(child_container_error_reason(exc)))
     prepared["container_stamp"] = c_stamps[0] if c_stamps else None
@@ -1216,7 +1216,7 @@ def _recheck_occupant(canonical: pathlib.Path, drive: pathlib.Path, prepared: Di
         raise _Retained("child_refs_pending")
     if _calls_revision(drive, task_id) != prepared["call_inventory_mtime_ns"]:
         raise _Retained("call_inventory_changed")  # The next pass re-arms retention outside the queue lock.
-    from ouroboros.task_source_views import child_container_error_reason, child_container_stamp
+    from ouroboros.task_source_export import child_container_error_reason, child_container_stamp
     try:
         if child_container_stamp(drive, task_id) != prepared.get("container_stamp"):
             raise _Retained("child_container_changed")

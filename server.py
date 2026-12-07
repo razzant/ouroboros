@@ -1534,7 +1534,8 @@ def main() -> int:
                 _restart_current_process(args.host, actual_port)
         except Exception:
             log.exception("Restart failed; cleanup or transfer is unconfirmed, custody retained")
-            return exit_after_shutdown(EXPORT_REFUSED_EXIT_CODE if store_switch.checkout_needs_container_export(DATA_DIR, REPO_DIR) else 1)  # Panic retains termination even when cleanup/transfer failed.
+            need_export = store_switch.checkout_needs_container_export(DATA_DIR, REPO_DIR)
+            return exit_after_shutdown(EXPORT_REFUSED_EXIT_CODE if need_export else 1)  # Panic retains exit even when failed.
         exit_after_shutdown(RESTART_EXIT_CODE)
 
     restart_thread = threading.Thread(target=_check_restart, daemon=True)
@@ -1548,7 +1549,7 @@ def main() -> int:
             if reset_launch is not None:
                 app.app.state.reset_launch_protection = lambda root: reset_launch.approve(bound_host, root)
             write_port_file(PORT_FILE, actual_port)
-            bind_fault_exit(args.host, actual_port, launcher_managed=_LAUNCHER_MANAGED, repo_dir=REPO_DIR, cleanup=_emergency_process_cleanup, restart=_restart_current_process_impl)  # the fault door: main's return and its backstop
+            bind_fault_exit(args.host, actual_port, launcher_managed=_LAUNCHER_MANAGED, repo_dir=REPO_DIR, cleanup=_emergency_process_cleanup, restart=_restart_current_process_impl, data_dir=DATA_DIR)  # the fault door: main's return and its backstop
             log.info("Starting Ouroboros server on %s:%d", args.host, actual_port)
             server.run(sockets=[listener])
     finally:

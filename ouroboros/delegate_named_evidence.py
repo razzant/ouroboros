@@ -22,6 +22,8 @@ from ouroboros.delegate_capture_attempt import POLICY, failure_retry
 from ouroboros.delegate_start_instructions import EVIDENCE_DIRNAME
 from ouroboros.utils import atomic_write_json
 
+INSTALLATION_SETTINGS_GAP = "installation_settings"
+
 
 def _linked_stat(info):
     """A source that is a link by its own lstat: a symlink, or a Windows junction or other name-surrogate reparse
@@ -188,7 +190,7 @@ def private_review_paths(area, trees, env):
         return gaps
     for oid, size in scan_git_objects_batch(area, names, env, secrets, expect_blob=True).items():
         for path in names[oid]:
-            gaps[path] = {"path": path, "reason": "installation_settings", "size": size}
+            gaps[path] = {"path": path, "reason": INSTALLATION_SETTINGS_GAP, "size": size}
     return gaps
 
 
@@ -216,7 +218,7 @@ def _private_evidence_paths(root, paths):
         elif kind == "link":
             scan.write(os.fsencode(work_domain.readlink(path)))
         if scan.found:
-            private[rel] = {"path": rel, "reason": "installation_settings", "size": scan.size}
+            private[rel] = {"path": rel, "reason": INSTALLATION_SETTINGS_GAP, "size": scan.size}
     return private
 
 
@@ -242,7 +244,7 @@ def workspace_evidence_exclusions(root, host_evidence, paths, products, destinat
     held, summary = _held_named_evidence(root, host_evidence, paths, products,
                                         destination, previous)
     excluded = {name: {"path": name, "reason": NAMED_EVIDENCE_EXCLUSION} for name in held}
-    excluded.update((gap["path"], gap) for gap in (summary or {}).get("gaps", []) if gap["reason"] == "installation_settings")
+    excluded.update((gap["path"], gap) for gap in (summary or {}).get("gaps", []) if gap["reason"] == INSTALLATION_SETTINGS_GAP)
     return excluded, summary
 
 
@@ -271,7 +273,7 @@ def retain_files(area, paths, files_dir, *, gaps, preserve_mode=True):
                     shutil.copyfileobj(src, scan, 1 << 20)
         if scan.found:
             target.unlink()
-            gaps.append({"path": relative, "reason": "installation_settings", "size": scan.size})
+            gaps.append({"path": relative, "reason": INSTALLATION_SETTINGS_GAP, "size": scan.size})
             continue
         if not work:
             measured = {"size": scan.size, "sha256": _sha(target)}

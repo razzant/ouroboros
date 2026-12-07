@@ -17,18 +17,6 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from ouroboros import task_source_store as tss
 from ouroboros.task_results import validate_task_id
-from ouroboros.task_source_export import (
-    _iter_task_containers as _iter_task_containers,
-    child_container_error_reason as child_container_error_reason,
-    child_container_stamp as child_container_stamp,
-    container_pending_restore_bytes as container_pending_restore_bytes,
-    container_restore_checkpoint_handles as container_restore_checkpoint_handles,
-    export_sources_to_loose as export_sources_to_loose,
-    materialize_containers_for_older_body as materialize_containers_for_older_body,
-    merge_child_container as merge_child_container,
-    seal_all_containers as seal_all_containers,
-    validate_container_namespace as validate_container_namespace,
-)
 
 CHECKPOINT_CATEGORY = tss.CHECKPOINT_CATEGORY
 
@@ -101,7 +89,10 @@ def _parse_retired_keys(text: str) -> set:
     for raw in text.splitlines():
         if not raw.strip():
             continue
-        line = json.loads(raw)
+        try:
+            line = json.loads(raw)
+        except json.JSONDecodeError:
+            continue
         if not isinstance(line, dict) or not line.get("name"):
             raise ValueError("invalid retired_copies ledger entry")
         out.add((str(line.get("folder") or ""), str(line.get("name") or ""), line.get("sha256")))
@@ -111,7 +102,7 @@ def _parse_retired_keys(text: str) -> set:
 def _retired_keys_for_ledger(ledger: pathlib.Path) -> set:
     if not os.path.lexists(ledger):
         return set()
-    if ledger.is_symlink():
+    if tss._is_link_or_junction(ledger):
         raise ValueError(f"retired_copies ledger may not be a symlink: {ledger}")
     from ouroboros import saved_state_retirement as ssr
 
@@ -233,19 +224,36 @@ def container_packed_handle_packs(root: Any, task_id: str) -> Dict[str, str]:
 
 
 def _reconcile_corrupt_loose(drive_root: Any, task_id: str, rel_path: str, expected_sha: str, expected_size: int, fence: Callable[[], Any]) -> None:
-    from ouroboros import evidence_packs as packs
+    from ouroboros import confined_files as cf
 
-    loose = packs._handle_path(drive_root, task_id, rel_path)
-    if not (loose.is_file() and not loose.is_symlink()):
+    tid = validate_task_id(task_id)
+    root_p = pathlib.Path(drive_root)
+    parts = cf.relative_parts(str(rel_path).replace("\\", "/"))
+    if not parts or not root_p.is_dir():
         return
-    h, size = hashlib.sha256(), 0
-    with loose.open("rb") as fh:
-        for chunk in iter(lambda: fh.read(1 << 20), b""):
-            size += len(chunk)
-            h.update(chunk)
-    if (size, h.hexdigest()) != (int(expected_size), expected_sha) and tss.verify_source_sha256(drive_root, task_id, rel_path, expected_sha, int(expected_size)):
-        fence()
-        loose.unlink(missing_ok=True)
+    with contextlib.ExitStack() as stack:
+        try:
+            directory = stack.enter_context(cf.ConfinedDirectory(root_p))
+            for part in ("task_results", "artifacts", tid, *parts[:-1]):
+                directory = stack.enter_context(directory.child(part))
+            fh, _st = directory.open(parts[-1])
+            with fh:
+                file_id = directory.identity(held=fh)
+                h, size = hashlib.sha256(), 0
+                for chunk in iter(lambda: fh.read(1 << 20), b""):
+                    size += len(chunk)
+                    h.update(chunk)
+        except (FileNotFoundError, NotADirectoryError):
+            return
+        except OSError as exc:
+            if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                return
+            raise
+        if (size, h.hexdigest()) != (int(expected_size), expected_sha) and tss.verify_source_sha256(
+            drive_root, task_id, rel_path, expected_sha, int(expected_size),
+        ):
+            fence()
+            directory.unlink_if_same(parts[-1], file_id)
 
 
 def store_checkpoint_if_absent(
@@ -492,11 +500,10 @@ def container_worked_copies(
         raise OSError(errno.ELOOP, f"unsafe source container symlink: {db_path}")
     if not db_path.is_file():
         return []
-    retired = _retired_keys_for_ledger(pathlib.Path(folder) / "source_handles" / "retired_copies.jsonl")
     out: List[Tuple[pathlib.Path, str, ContainerEntryStat]] = []
     for row in tss.list_sources(None, pathlib.Path(folder).name, category=CHECKPOINT_CATEGORY, container_path=db_path):
         parts = pathlib.PurePosixPath(row["path"]).parts
-        if len(parts) != 3 or _row_retired(retired, row["path"], row["sha256"]):
+        if len(parts) != 3:
             continue
         name = parts[2]
         kind = None if ("context_checkpoints", name) in seen_names else worked_copy_fn("context_checkpoints", name)
@@ -581,6 +588,8 @@ def _admitted_artifact_roots(search_root: pathlib.Path, *, deadline: Optional[fl
 
 
 def _container_targets(search_root: pathlib.Path, *, deadline: Optional[float] = None) -> List[pathlib.Path]:
+    from ouroboros.task_source_export import _iter_task_containers
+
     root = pathlib.Path(search_root)
     if (parsed := _artifact_path_parts(root)) is not None:
         cand = tss.container_path_for_task(parsed[0], parsed[1])

@@ -559,3 +559,88 @@ def test_git_checking_delta_obeys_same_settings_floor(author, tmp_path, monkeypa
     assert b"sample result application/json, token sample-fixture-value" in patch  # a mention is evidence
     assert (b'"Authorization": "Bearer sample-fixture-value"' in patch) != configured
     assert b"byproduct.pyc" not in patch
+
+
+def test_secret_gap_gitlink_directory_completeness_and_kept_summary_clearing(author, tmp_path, monkeypatch):
+    import os
+    from ouroboros import config, review_checking as rc, review_checking_prune as rcp, workspace_residual_seat as wrs
+
+    assert wrs.verify_seat_ignored_before_release.__name__ == "verify_seat_ignored_before_release"
+    settings = {"MCP_SERVERS": [{"headers": {"Authorization": "Bearer sample-secret-gap-tok"}}]}
+    monkeypatch.setattr(config, "load_settings", lambda **kw: settings)
+    data = tmp_path / "data"
+    copied = json.dumps(settings, indent=2).encode("utf-8")
+
+    # 1. Secret gap in git + .review-evidence/ verifies for release; symlink holding secret gap refuses.
+    source = rc.freeze_checking_source(author, data_root=data, subject=rc.SUBJECT_INDEX)
+    area = pathlib.Path(rc.prepare_seat_area(data, "task-gap", "op-gap", source))
+    (area / "secret.json").write_bytes(copied)
+    ev_dir = area / rc.EVIDENCE_DIRNAME
+    ev_dir.mkdir()
+    (ev_dir / "note.txt").write_text("public note\n", encoding="utf-8")
+    (ev_dir / "secret_ev.json").write_bytes(copied)
+    receipt = rc.capture_seat_evidence(data, "task-gap", "op-gap", hold=True)
+    assert receipt["status"] == "partial"
+    home = rc.seat_dir(data, "task-gap", "op-gap")
+    assert wrs.verify_seat_ignored_before_release(data, "task-gap", area, home, [], receipt=receipt) is True
+
+    # Tampering .review-evidence to miss expected file fails verification.
+    (ev_dir / "note.txt").unlink()
+    assert wrs.verify_seat_ignored_before_release(data, "task-gap", area, home, [], receipt=receipt) is False
+    (ev_dir / "note.txt").write_text("public note\n", encoding="utf-8")
+    if hasattr(os, "symlink"):
+        (ev_dir / "secret_ev.json").unlink()
+        (ev_dir / "secret_ev.json").symlink_to("/etc/passwd")
+        assert wrs.verify_seat_ignored_before_release(data, "task-gap", area, home, [], receipt=receipt) is False
+        (ev_dir / "secret_ev.json").unlink()
+        (ev_dir / "secret_ev.json").write_bytes(copied)
+
+    # 2. Dirty seed_tree seat with 0 commits produces no false staged.patch; genuine staged change is captured.
+    monkeypatch.setattr(config, "load_settings", lambda **kw: {})
+    (author / "seeded.txt").write_text("seeded staged line\n", encoding="utf-8")
+    _git(author, "add", "seeded.txt")
+    src_dirty = rc.freeze_checking_source(author, data_root=data, subject=rc.SUBJECT_INDEX)
+    area_dirty = pathlib.Path(rc.prepare_seat_area(data, "task-dirty", "op-dirty", src_dirty))
+    probe_clean = wrs.safe_seat_release_probe(area_dirty, seed_tree=str(src_dirty["tree"]), parent=str(src_dirty["parent"]), is_git_tree=True)
+    assert probe_clean["staged_paths"] == [] and probe_clean["staged_bytes"] == b""
+    (area_dirty / "seeded.txt").write_text("changed after freeze\n", encoding="utf-8")
+    _git(area_dirty, "add", "seeded.txt")
+    (area_dirty / "seeded.txt").write_text("worktree edit after staging\n", encoding="utf-8")
+    probe_staged = wrs.safe_seat_release_probe(area_dirty, seed_tree=str(src_dirty["tree"]), parent=str(src_dirty["parent"]), is_git_tree=True)
+    assert "seeded.txt" in probe_staged["staged_paths"] and probe_staged["staged_bytes"]
+
+    # 3. Post-receipt submodule gitlink population fails release verification.
+    sub_repo = tmp_path / "sub_repo"
+    sub_repo.mkdir()
+    _git(sub_repo, "init")
+    _git(sub_repo, "config", "user.email", "t@example.com")
+    _git(sub_repo, "config", "user.name", "T")
+    (sub_repo / "s.txt").write_text("s\n", encoding="utf-8")
+    _git(sub_repo, "add", "s.txt")
+    _git(sub_repo, "commit", "-q", "-m", "sub")
+    _git(author, "-c", "protocol.file.allow=always", "submodule", "add", str(sub_repo), "submod")
+    _git(author, "commit", "-q", "-m", "add-sub")
+    src_sub = rc.freeze_checking_source(author, data_root=data, subject=rc.SUBJECT_INDEX)
+    area_sub = pathlib.Path(rc.prepare_seat_area(data, "task-sub", "op-sub", src_sub))
+    rec_sub = rc.capture_seat_evidence(data, "task-sub", "op-sub", hold=True)
+    (area_sub / "submod").mkdir(parents=True, exist_ok=True)
+    (area_sub / "submod" / "post_receipt.txt").write_text("dirty\n", encoding="utf-8")
+    assert wrs.verify_seat_ignored_before_release(data, "task-sub", area_sub, rc.seat_dir(data, "task-sub", "op-sub"), [], receipt=rec_sub) is False
+
+    # 4. Post-receipt deletion in directory seat fails verification; kept_reason clears on release & seat_capture_owed updates.
+    dir_subj = tmp_path / "dir_subject"
+    dir_subj.mkdir()
+    (dir_subj / "keep.txt").write_text("important\n", encoding="utf-8")
+    src_dir = {"kind": "directory", "root": str(dir_subj), "view": str(rc._retained_view(dir_subj, data))}
+    area_dir = pathlib.Path(rc.prepare_seat_area(data, "task-dir", "op-dir", src_dir))
+    rec_dir = rc.capture_seat_evidence(data, "task-dir", "op-dir", hold=True)
+    assert wrs.verify_seat_ignored_before_release(data, "task-dir", area_dir, rc.seat_dir(data, "task-dir", "op-dir"), [], receipt=rec_dir) is True
+    (area_dir / "keep.txt").unlink()
+    assert wrs.verify_seat_ignored_before_release(data, "task-dir", area_dir, rc.seat_dir(data, "task-dir", "op-dir"), [], receipt=rec_dir) is False
+    (area_dir / "keep.txt").write_text("important\n", encoding="utf-8")
+    held = rc._persist_kept_summary(data, rec_dir, area_dir, "capture_unproven")
+    row = type("Row", (), {"execution_root": str(area_dir)})()
+    assert rcp.seat_capture_owed(data, row) is True
+    rel_out = rc._release_unless_kept(data, "task-dir", area_dir, held)
+    assert "kept_reason" not in rel_out
+    assert rcp.seat_capture_owed(data, row) is False

@@ -599,7 +599,7 @@ def test_a_generation_closed_inside_a_mailbox_cleanup_writes_and_unlinks_nothing
 
 
 def test_promote_owner_attachments_propagates_publication_closed_on_staged_and_container_refs(tmp_path, monkeypatch):
-    """Neon / Opus A2 / Astra #4 / artifacts.py:468: PublicationClosed propagates past error wrapping in manifest & mailbox promotion."""
+    """PublicationClosed propagates past error wrapping in manifest & mailbox promotion."""
     from ouroboros import observability
 
     data = tmp_path / "data"

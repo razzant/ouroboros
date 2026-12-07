@@ -63,6 +63,7 @@ RECEIPT_REL = pathlib.Path("state/switch_receipt.json")
 PROGRESS_REL = pathlib.Path("state/switch_progress.json")
 DOORS = ("ui_rollback", "vcs_rollback", "boot_smoke_rollback", "update_replace")
 _NOTICE_PHASES = ("refused", "switch_failed", "switch_not_performed")
+_HANDOFF_STRICT_CONTAINERS: ContextVar[bool] = ContextVar("handoff_strict_containers", default=True)
 Owner = Callable[[Dict[str, Any]], Tuple[bool, str]]
 
 
@@ -208,8 +209,11 @@ def _write_receipt(root: pathlib.Path, receipt: Dict[str, Any]) -> None:
 
 def target_file_bytes(repo_dir: Any, sha: str, rel: str) -> Optional[bytes]:
     """The bytes of ``rel`` in the target commit, ``None`` when the target lacks it."""
-    result = subprocess.run([selected_git(), "cat-file", "-p", f"{sha}:{rel}"], cwd=str(repo_dir), capture_output=True,
-                            env={**os.environ, "LC_ALL": "C", "LANG": "C"})
+    try:
+        result = subprocess.run([selected_git(), "cat-file", "-p", f"{sha}:{rel}"], cwd=str(repo_dir), capture_output=True,
+                                env={**os.environ, "LC_ALL": "C", "LANG": "C"}, timeout=30)
+    except subprocess.TimeoutExpired:
+        return None
     return result.stdout if result.returncode == 0 else None
 
 
@@ -289,20 +293,20 @@ def _strict_export_drive_roots(root: pathlib.Path) -> List[pathlib.Path]:
 
 
 def _has_or_unreadable_containers(root: pathlib.Path) -> bool:
-    from ouroboros import task_source_views as tsv
+    from ouroboros import task_source_export as tse
 
     try:
-        return any(tsv._iter_task_containers(_strict_export_drive_roots(root), strict=True))
+        return any(tse._iter_task_containers(_strict_export_drive_roots(root), strict=True))
     except Exception:
         return True
 
 
 def _export_source_containers(root: pathlib.Path, *, check_space: bool = False) -> Dict[str, Any]:
-    from ouroboros import task_source_views as tsv
+    from ouroboros import task_source_export as tse
 
     drive_roots = _strict_export_drive_roots(root)
     if check_space:
-        need_bytes = tsv.container_pending_restore_bytes(drive_roots)
+        need_bytes = tse.container_pending_restore_bytes(drive_roots)
         try:
             free = shutil.disk_usage(root).free
         except OSError:
@@ -310,7 +314,7 @@ def _export_source_containers(root: pathlib.Path, *, check_space: bool = False) 
         if free < need_bytes:
             raise OSError(f"free space {free} below container restore {need_bytes} bytes")
     report = {"packs": 0, "handles": 0, "bytes": 0}
-    tsv.materialize_containers_for_older_body(drive_roots, report)
+    tse.materialize_containers_for_older_body(drive_roots, report)
     return {"status": "restored", **report}
 
 
@@ -419,14 +423,20 @@ def switch_or_reset(root: Any, repo_dir: Any, *, target_sha: str, target_ref: st
         except Exception as exc:
             log.warning("Task bindings not exported; the %s switch is refused", door, exc_info=True)
             return _bindings_refused(door, exc)
-    if lacks_source_container_reader(repo_dir, target_sha):
+    needs_container_export = lacks_source_container_reader(repo_dir, target_sha)
+    if needs_container_export:
         try:
             _export_source_containers(root, check_space=True)
         except (OSError, sqlite3.Error, ValueError, evidence_packs.EvidenceCorrupt) as exc:
             _abandon_bindings(root, bindings_out)
             return UnappliedSwitch(False, f"switch refused: source containers could not be restored ({type(exc).__name__}: {exc})", False)
     handoff = handoff if handoff is not None else current_history_handoff()
-    if refusal := handoff.prepare(root) or _hand_off_stores(root):
+    strict_tok = _HANDOFF_STRICT_CONTAINERS.set(needs_container_export)
+    try:
+        handoff_refusal = handoff.prepare(root) or _hand_off_stores(root)
+    finally:
+        _HANDOFF_STRICT_CONTAINERS.reset(strict_tok)
+    if refusal := handoff_refusal:
         handoff.resume_inline(restored=True)  # the checkout never ran
         _abandon_bindings(root, bindings_out)
         return UnappliedSwitch(False, f"switch refused: a store could not be handed off ({refusal})", False)
@@ -508,16 +518,17 @@ def _export_wake_transitions(root: pathlib.Path) -> Dict[str, Any]:
         return {"status": "failed", "error": f"{type(exc).__name__}: {exc}"}
 
 
-def _hand_off_stores(root: pathlib.Path) -> str:
+def _hand_off_stores(root: pathlib.Path, *, strict_containers: Optional[bool] = None) -> str:
     """Return the root and its retained drives to compatible journal and Project lock formats."""
     try:
         from ouroboros import dialogue_store, evidence_packer, project_registry_recovery, store_journal, task_source_export
 
+        strict = _HANDOFF_STRICT_CONTAINERS.get() if strict_containers is None else bool(strict_containers)
         for drive in (root, *store_import.descendant_drives(root)):
             project_registry_recovery.hand_off(drive)
             store.hand_off(drive)
             dialogue_store.hand_off(drive)
-            task_source_export.seal_all_containers(drive, strict=True)
+            task_source_export.seal_all_containers(drive, strict=strict, wal_only=not strict)
             store_journal.prepare_evidence_index(drive, handoff=True)  # a rebuildable cache: never refuses
             if drive != root:
                 evidence_packer.enroll_observed_child(drive, canonical=root)
@@ -601,8 +612,11 @@ def _unbound(recorded: str, intent: Dict[str, Any], what: str) -> Optional[Tuple
 
 def rev_parse(repo_dir: Any, ref: str) -> str:
     """The commit ``ref`` names in ``repo_dir``, ``""`` when it names none."""
-    result = subprocess.run([selected_git(), "rev-parse", "--verify", f"{ref}^{{commit}}"], cwd=str(repo_dir),
-                            capture_output=True, text=True, env={**os.environ, "LC_ALL": "C", "LANG": "C"})
+    try:
+        result = subprocess.run([selected_git(), "rev-parse", "--verify", f"{ref}^{{commit}}"], cwd=str(repo_dir),
+                                capture_output=True, text=True, env={**os.environ, "LC_ALL": "C", "LANG": "C"}, timeout=30)
+    except subprocess.TimeoutExpired:
+        return ""
     return result.stdout.strip() if result.returncode == 0 else ""
 
 
@@ -690,17 +704,17 @@ def _preflight_container_export(
     if not (repo_dir and target_sha and lacks_source_container_reader(repo_dir, target_sha)):
         return ""
     export_roots = _strict_export_drive_roots(root)
-    from ouroboros import task_source_views as tsv
+    from ouroboros import task_source_export as tse
 
     if needs["handles"]:
         base_keys = {os.path.abspath(str(p)) for p in (root, *store_import.descendant_drives(root))}
         extra = [p for p in export_roots if os.path.abspath(str(p)) not in base_keys]
-        extra_bytes = tsv.container_pending_restore_bytes(extra) if extra else 0
+        extra_bytes = tse.container_pending_restore_bytes(extra) if extra else 0
         if extra_bytes <= 0:
             return ""
         handles_bytes = evidence_packs.pending_restore_bytes(root) + extra_bytes
     else:
-        handles_bytes = tsv.container_pending_restore_bytes(export_roots)
+        handles_bytes = tse.container_pending_restore_bytes(export_roots)
         if handles_bytes <= 0:
             return ""
     money = root / usage_store.STORE_REL
@@ -843,7 +857,8 @@ def run_switch_seam(root: Any, *, repo_dir: Any, owner: Optional[Owner] = None, 
             _progress(root, "bindings")
             steps["bindings"] = store_bindings.export_for_older_body(root, door=intent["door"])
             _write_receipt(root, receipt)
-        if lacks_source_container_reader(repo_dir, intent["target_sha"]):
+        needs_container_export = lacks_source_container_reader(repo_dir, intent["target_sha"])
+        if needs_container_export:
             steps["source_containers"] = _export_source_containers(root)
             _write_receipt(root, receipt)
     except (OSError, store.StoreError, UsageAccountingError, sqlite3.Error, ValueError, evidence_packs.EvidenceCorrupt) as exc:
@@ -856,7 +871,11 @@ def run_switch_seam(root: Any, *, repo_dir: Any, owner: Optional[Owner] = None, 
         with store.open_store(drive, write=True, service=True) as txn:
             txn.set_meta("export", receipt["export"])
     _write_receipt(root, receipt)
-    refusal = _hand_off_stores(root)  # the older body also gets no WAL file (``switch_or_reset``)
+    strict_tok = _HANDOFF_STRICT_CONTAINERS.set(needs_container_export)
+    try:
+        refusal = _hand_off_stores(root)  # the older body also gets no WAL file (``switch_or_reset``)
+    finally:
+        _HANDOFF_STRICT_CONTAINERS.reset(strict_tok)
     if refusal:
         return _refuse(root, intent, receipt, f"store hand-off: {refusal}")
     after_switch = _prepare_remote_switch(root, repo_dir, intent["target_sha"], intent["door"])

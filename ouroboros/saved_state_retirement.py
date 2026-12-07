@@ -394,8 +394,11 @@ def retired_lines(root: pathlib.Path, task_id: str, *, strict: bool = False) -> 
     lines = []
     ledger = _ledger(pathlib.Path(root), task_id)
     try:
-        if strict and ledger.is_symlink():
-            raise ValueError(f"retired_copies ledger may not be a symlink: {ledger}")
+        if strict:
+            from ouroboros.task_source_store import _is_link_or_junction
+
+            if _is_link_or_junction(ledger):
+                raise ValueError(f"retired_copies ledger may not be a symlink: {ledger}")
         text = ledger.read_text(encoding="utf-8")
     except FileNotFoundError:
         return lines
@@ -404,17 +407,15 @@ def retired_lines(root: pathlib.Path, task_id: str, *, strict: bool = False) -> 
             raise
         return lines
     for raw in text.splitlines():
-        if strict and not raw.strip():
+        if not raw.strip():
             continue
         try:
             line = json.loads(raw)
-        except ValueError:
-            if strict:
-                raise
+        except json.JSONDecodeError:
             continue
         if isinstance(line, dict) and line.get("name"):
             lines.append(line)
-        elif strict and raw.strip():
+        elif strict:
             raise ValueError(f"invalid retired_copies ledger entry in {ledger}")
     return lines
 

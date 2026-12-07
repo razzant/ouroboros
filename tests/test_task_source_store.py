@@ -388,7 +388,7 @@ def test_partial_containers_concurrent_confined_reads_and_reserved_copy(tmp_path
 
 def test_registry_virtual_read_search_unlink_retry_and_corrupt_xz_repair(tmp_path, monkeypatch):
     import os
-    from ouroboros import evidence_packer, store, task_source_views as tsv
+    from ouroboros import evidence_packer, store, task_source_export as tse, task_source_views as tsv
     from ouroboros.tools.registry import ToolRegistry
     from ouroboros.utils import utc_now_iso
 
@@ -453,14 +453,14 @@ def test_registry_virtual_read_search_unlink_retry_and_corrupt_xz_repair(tmp_pat
         sh_p.chmod(0o000)
         try:
             with pytest.raises(PermissionError):
-                list(tsv._iter_task_containers((data,), strict=True))
+                list(tse._iter_task_containers((data,), strict=True))
         finally:
             sh_p.chmod(0o755)
 
 
 def test_fences_locks_repairs_piece_classification_and_vacuum_followup(tmp_path, monkeypatch):
     import os as _os, sqlite3, threading, time
-    from ouroboros import delegate_output, observability, task_custody, task_finalization, task_source_views as tsv
+    from ouroboros import delegate_output, observability, task_custody, task_finalization, task_source_export as tse, task_source_views as tsv
     from ouroboros.utils import write_bytes_atomic
 
     data = tmp_path / "data"
@@ -490,7 +490,7 @@ def test_fences_locks_repairs_piece_classification_and_vacuum_followup(tmp_path,
 
     with task_custody.publication_fence(lambda: tss.get_source_bytes(data, tid_f, r1["path"]) is not None):
         with pytest.raises(task_custody.PublicationClosed):
-            tsv.merge_child_container(data, child, tid_f)
+            tse.merge_child_container(data, child, tid_f)
     assert tss.get_source_bytes(data, tid_f, r1["path"]) == b"one"
     assert tss.get_source_bytes(data, tid_f, r2["path"]) is None
     assert (amp_path.read_text(encoding="utf-8") if amp_path.exists() else "") == amp_before
@@ -513,7 +513,7 @@ def test_fences_locks_repairs_piece_classification_and_vacuum_followup(tmp_path,
         th.start()
         entered.set()
         time.sleep(0.05)  # writer waits on task_custody_lock first, NOT _db_lock
-        assert tsv.merge_child_container(data, child_l, tid_l) == 1
+        assert tse.merge_child_container(data, child_l, tid_l) == 1
     th.join(timeout=5)
     assert not th.is_alive()
     assert not w_err
@@ -579,7 +579,7 @@ def test_fences_locks_repairs_piece_classification_and_vacuum_followup(tmp_path,
 def test_fencing_vacuum_pending_loose_repair_and_confinement(tmp_path, monkeypatch):
     """Pre-mkdir fence, vacuum_pending meta, loose repair unlink, zero-decomp verify, and confined export."""
     import hashlib, os as _os, sqlite3
-    from ouroboros import evidence_packs, task_custody, task_source_views as tsv
+    from ouroboros import evidence_packs, task_custody, task_source_export as tse, task_source_views as tsv
 
     data = tmp_path / "data"
 
@@ -640,12 +640,12 @@ def test_fencing_vacuum_pending_loose_repair_and_confinement(tmp_path, monkeypat
         (task_dir / "workspace_residual").mkdir(parents=True, exist_ok=True)
         (task_dir / "workspace_residual" / "sub").symlink_to(outside)
         with pytest.raises(ValueError, match="unsafe"):
-            tsv.container_pending_restore_bytes([data])
+            tse.container_pending_restore_bytes([data])
         with pytest.raises(ValueError, match="unsafe"):
-            tsv.export_sources_to_loose(data, tid_sym)
+            tse.export_sources_to_loose(data, tid_sym)
         report = {"packs": 0, "handles": 0, "bytes": 0}
         with pytest.raises(evidence_packs.EvidenceCorrupt, match="unsafe"):
-            tsv.materialize_containers_for_older_body([data], report)
+            tse.materialize_containers_for_older_body([data], report)
 
     # 6. Crash-interrupted loose repair self-heals on retry and pack_task succeeds.
     tid_retry = "task-repair-retry"
@@ -672,7 +672,7 @@ def test_fencing_vacuum_pending_loose_repair_and_confinement(tmp_path, monkeypat
 
 def test_container_export_merge_and_views_edge_cases(tmp_path: Path, monkeypatch):
     import hashlib, os as _os, sqlite3, threading
-    from ouroboros import evidence_packs, task_source_store as tss, task_source_views as tsv
+    from ouroboros import evidence_packs, task_source_export as tse, task_source_store as tss, task_source_views as tsv
 
     data = tmp_path / "data"
 
@@ -700,9 +700,9 @@ def test_container_export_merge_and_views_edge_cases(tmp_path: Path, monkeypatch
     loose_u = evidence_packs._handle_path(data, tid_unlink, rel_u)
     loose_u.parent.mkdir(parents=True, exist_ok=True)
     loose_u.write_bytes(b"corrupt")
-    real_unlink = Path.unlink
+    real_unlink = _os.unlink
     with monkeypatch.context() as mp:
-        mp.setattr(Path, "unlink", lambda self, *a, **k: (_ for _ in ()).throw(PermissionError("eperm")) if self == loose_u else real_unlink(self, *a, **k))
+        mp.setattr(_os, "unlink", lambda p, *a, **k: (_ for _ in ()).throw(PermissionError("eperm")) if str(p) == loose_u.name else real_unlink(p, *a, **k))
         with pytest.raises(PermissionError, match="eperm"):
             tsv.store_checkpoint_if_absent(data, tid_unlink, rel_u, good_u, source_id="u", fence=lambda: None)
 
@@ -714,9 +714,9 @@ def test_container_export_merge_and_views_edge_cases(tmp_path: Path, monkeypatch
         target_tr.mkdir()
         (sym_root / "task_results").symlink_to(target_tr)
         with pytest.raises(PermissionError, match="unsafe artifacts symlink"):
-            list(tsv._iter_task_containers([sym_root], strict=True))
+            list(tse._iter_task_containers([sym_root], strict=True))
         with pytest.raises(PermissionError, match="unsafe artifacts symlink"):
-            tsv.materialize_containers_for_older_body([sym_root], {"packs": 0, "handles": 0, "bytes": 0})
+            tse.materialize_containers_for_older_body([sym_root], {"packs": 0, "handles": 0, "bytes": 0})
 
     # 4. _container_lock enforces bounded timeout across competing threads via ContainerLockBusy.
     tid_lock = "task-lock-busy"
@@ -748,13 +748,13 @@ def test_container_export_merge_and_views_edge_cases(tmp_path: Path, monkeypatch
 
 
 def test_merge_conflict_retired_preservation_and_namespace(tmp_path, monkeypatch):
-    from ouroboros import artifacts, task_source_views as tsv
+    from ouroboros import artifacts, task_source_export as tse
 
     canonical = tmp_path / "canonical"
     child = tmp_path / "child"
     canonical.mkdir()
     child.mkdir()
-    tid = "t-r9-merge"
+    tid = "t-merge"
 
     # 1. Retired checkpoint on canonical stays retired when merged from child with matching payload.
     cp_bytes = b'{"checkpoint": "retired"}\n'
@@ -769,27 +769,27 @@ def test_merge_conflict_retired_preservation_and_namespace(tmp_path, monkeypatch
     child_res = b'{"owner": "child-newer"}\n'
     tss.put_source(child, tid, res_rel, child_res, category="workspace_residual", source_id="ch-res")
 
-    merged = tsv.merge_child_container(canonical, child, tid)
+    merged = tse.merge_child_container(canonical, child, tid)
     assert merged == 1
     cp_info = tss.get_source_info(canonical, tid, cp_rel, include_retired=True)
     assert cp_info is not None and cp_info["retired_at"] is not None
     assert tss.get_source_bytes(canonical, tid, res_rel) == b'{"owner": "canonical"}\n'
     conflicts = [r for r in tss.list_sources(canonical, tid) if r["path"].startswith("workspace_residual/conflicts/")]
     assert len(conflicts) == 1 and tss.get_source_bytes(canonical, tid, conflicts[0]["path"]) == child_res
-    assert tsv.merge_child_container(canonical, child, tid) == 0
+    assert tse.merge_child_container(canonical, child, tid) == 0
 
     # 3. Invalid container namespaces / reserved names are rejected on merge and export.
     bad_child = tmp_path / "bad_child"
     bad_child.mkdir()
     tss.put_source(bad_child, tid, "source_handles/sources.sqlite", b"bad", category="workspace_residual", source_id="bad")
     with pytest.raises(ValueError, match="reserved source container path"):
-        tsv.merge_child_container(canonical, bad_child, tid)
+        tse.merge_child_container(canonical, bad_child, tid)
     with pytest.raises(ValueError, match="reserved source container path"):
-        tsv.export_sources_to_loose(bad_child, tid)
+        tse.export_sources_to_loose(bad_child, tid)
     with pytest.raises(ValueError, match="checkpoint path outside"):
-        tsv.validate_container_namespace("workspace_residual/cp.json", tss.CHECKPOINT_CATEGORY)
+        tse.validate_container_namespace("workspace_residual/cp.json", tss.CHECKPOINT_CATEGORY)
     with pytest.raises(ValueError, match="unsupported container category"):
-        tsv.validate_container_namespace("workspace_residual/x.json", "other_cat")
+        tse.validate_container_namespace("workspace_residual/x.json", "other_cat")
 
     # 4. Mixed-case source_handles/sources.sqlite is refused by artifact_store_path_block_reason.
     from ouroboros import config
@@ -806,7 +806,7 @@ def test_store_export_and_confined_regressions(tmp_path, monkeypatch):
     import errno
     import os
     import stat
-    from ouroboros import artifacts, config, confined_files as cf, saved_state_retirement as ssr, task_source_export as tse, task_source_views as tsv
+    from ouroboros import artifacts, config, confined_files as cf, saved_state_retirement as ssr, task_source_export as tse
 
     canonical = tmp_path / "canonical"
     child = tmp_path / "child"
@@ -814,13 +814,13 @@ def test_store_export_and_confined_regressions(tmp_path, monkeypatch):
     child.mkdir()
 
     # 1. Residual conflict manifest remaps both blobs and receipt consistently.
-    tid_c = "t-r10-conflict"
+    tid_c = "t-conflict"
     tss.put_source(canonical, tid_c, "workspace_residual/copy-a/manifest.json", b'{"schema":1,"files":{}}\n', category="workspace_residual", source_id="c-man")
     tss.put_source(child, tid_c, "workspace_residual/copy-a/blobs/h1-app.py", b"print('hi')\n", category="workspace_residual", source_id="ch-blob")
     tss.put_source(child, tid_c, "workspace_residual/copy-a/residual_receipt.json", b'{"schema":1,"released_caches":[]}\n', category="workspace_residual", source_id="ch-rec")
     ch_man = {"schema": 1, "source_tag": "copy-a", "files": {"app.py": {"type": "file", "blob": "workspace_residual/copy-a/blobs/h1-app.py"}}}
     tss.put_source(child, tid_c, "workspace_residual/copy-a/manifest.json", json.dumps(ch_man).encode("utf-8"), category="workspace_residual", source_id="ch-man")
-    assert tsv.merge_child_container(canonical, child, tid_c) == 3
+    assert tse.merge_child_container(canonical, child, tid_c) == 3
     c_rows = [r for r in tss.list_sources(canonical, tid_c) if r["path"].startswith("workspace_residual/conflicts/")]
     c_manifests = [r for r in c_rows if r["path"].endswith("/manifest.json")]
     c_blobs = [r for r in c_rows if r["path"].endswith("/blobs/h1-app.py")]
@@ -834,13 +834,13 @@ def test_store_export_and_confined_regressions(tmp_path, monkeypatch):
     cp_conf_rel = "source_handles/context_checkpoints/cp-conflict.json"
     tss.put_source(canonical, tid_c, cp_conf_rel, b'{"canonical":true}\n', category=tss.CHECKPOINT_CATEGORY, source_id="c-cp")
     tss.put_source(child, tid_c, cp_conf_rel, b'{"child":true}\n', category=tss.CHECKPOINT_CATEGORY, source_id="ch-cp")
-    assert tsv.merge_child_container(canonical, child, tid_c) == 1
+    assert tse.merge_child_container(canonical, child, tid_c) == 1
     assert tss.get_source_bytes(canonical, tid_c, cp_conf_rel) == b'{"canonical":true}\n'
     cp_conflicts = [r for r in tss.list_sources(canonical, tid_c) if r["path"].startswith("source_handles/context_checkpoints/conflicts/")]
     assert len(cp_conflicts) == 1 and tss.get_source_bytes(canonical, tid_c, cp_conflicts[0]["path"]) == b'{"child":true}\n'
 
     # 2. delete_source preserves retired tombstones; retirement ledger blocks post-unlink resurrection.
-    tid_ret = "t-r10-retire"
+    tid_ret = "t-retire"
     cp1 = "source_handles/context_checkpoints/cp-keep-tombstone.json"
     res1 = "workspace_residual/tmp/one.txt"
     tss.put_source(canonical, tid_ret, cp1, b'{"retired":1}\n', category=tss.CHECKPOINT_CATEGORY, source_id="cp1")
@@ -855,7 +855,7 @@ def test_store_export_and_confined_regressions(tmp_path, monkeypatch):
     ssr._append_line(ssr._ledger(canonical, tid_ret), {"folder": "context_checkpoints", "name": "cp-ledger-only.json"})
     db_ret.unlink()
     tss.put_source(child, tid_ret, cp2, b'{"retired":2}\n', category=tss.CHECKPOINT_CATEGORY, source_id="cp2-child")
-    assert tsv.merge_child_container(canonical, child, tid_ret) == 0
+    assert tse.merge_child_container(canonical, child, tid_ret) == 0
     assert tss.get_source_bytes(canonical, tid_ret, cp2) is None
 
     # 3. New deep container syncs created ancestors, rejects symlinked ancestor, and propagates fsync EIO.
@@ -863,14 +863,14 @@ def test_store_export_and_confined_regressions(tmp_path, monkeypatch):
     real_fsync = tss.fsync_folder
     with monkeypatch.context() as mp:
         mp.setattr(tss, "fsync_folder", lambda p: (synced.append(Path(p)), real_fsync(p)))
-        tss.put_source(canonical, "t-r10-ancestors", "workspace_residual/a/b.txt", b"ok", category="workspace_residual", source_id="anc")
-    assert any(p.name == "source_handles" for p in synced) and any(p.name == "t-r10-ancestors" for p in synced)
+        tss.put_source(canonical, "t-ancestors", "workspace_residual/a/b.txt", b"ok", category="workspace_residual", source_id="anc")
+    assert any(p.name == "source_handles" for p in synced) and any(p.name == "t-ancestors" for p in synced)
     with monkeypatch.context() as mp:
         def _fail_eio(p):
             raise OSError(errno.EIO, "simulated disk error", str(p))
         mp.setattr(tss, "fsync_folder", _fail_eio)
         with pytest.raises(OSError) as exc_eio:
-            tss.put_source(canonical, "t-r10-eio", "workspace_residual/a/b.txt", b"fail", category="workspace_residual", source_id="eio")
+            tss.put_source(canonical, "t-eio", "workspace_residual/a/b.txt", b"fail", category="workspace_residual", source_id="eio")
         assert exc_eio.value.errno == errno.EIO
 
     # 4. Symlinked task artifact dir refused in strict iteration; broken child DB symlink refused.
@@ -881,24 +881,24 @@ def test_store_export_and_confined_regressions(tmp_path, monkeypatch):
         outside.mkdir()
         (sym_root / "task_results" / "artifacts" / "t-sym").symlink_to(outside)
         with pytest.raises(PermissionError, match="symlink"):
-            list(tsv._iter_task_containers([sym_root], strict=True))
+            list(tse._iter_task_containers([sym_root], strict=True))
 
         bad_child_sym = tmp_path / "bad_child_sym"
         c_db_dir = bad_child_sym / "task_results" / "artifacts" / "t-broken-db" / "source_handles"
         c_db_dir.mkdir(parents=True)
         (c_db_dir / "sources.sqlite").symlink_to(tmp_path / "nonexistent_target.sqlite")
         with pytest.raises((OSError, PermissionError, ValueError), match="unsafe child source container|symlink"):
-            tsv.merge_child_container(canonical, bad_child_sym, "t-broken-db")
+            tse.merge_child_container(canonical, bad_child_sym, "t-broken-db")
 
         with pytest.raises(ValueError, match="symlink"):
             tss._mkdir_and_sync_ancestors(sym_root / "task_results" / "artifacts" / "t-sym" / "source_handles")
 
     # 5. 240-byte long filename exports via bounded atomic_temp_path without ENAMETOOLONG.
-    tid_long = "t-r10-longname"
+    tid_long = "t-longname"
     long_leaf = "x" * 240 + ".txt"
     long_rel = f"workspace_residual/long/{long_leaf}"
     tss.put_source(canonical, tid_long, long_rel, b"long-ok", category="workspace_residual", source_id="lng")
-    assert tsv.export_sources_to_loose(canonical, tid_long) == 1
+    assert tse.export_sources_to_loose(canonical, tid_long) == 1
     assert (artifacts.task_artifacts_dir(canonical, tid_long, create=False) / long_rel).read_bytes() == b"long-ok"
 
     # 6. Reserved manifest/ledger names and nested sources.sqlite/<file>; Win32 confined write mock.
@@ -1018,7 +1018,7 @@ def test_checkpoint_repair_symlinks_export_guards_schema_and_retired_views(tmp_p
     child_drv = tmp_path / "task_drives" / "child-bad-digest"
     tss.put_source(child_drv, tid, ckpt_rel, b'{"tampered":"child"}\n', category=tss.CHECKPOINT_CATEGORY, source_id="c-bad")
     with pytest.raises(ValueError, match="digest"):
-        tsv.merge_child_container(data, child_drv, tid)
+        tse.merge_child_container(data, child_drv, tid)
 
     # 2. Symlinked task artifact dir with existing source_handles/ fails read, write, and strict seal (including broken symlinks).
     if hasattr(os, "symlink"):
@@ -1182,8 +1182,7 @@ def test_checkpoint_repair_symlinks_export_guards_schema_and_retired_views(tmp_p
 
     child_merge_src = tmp_path / "task_drives" / "child-torn"
     tss.put_source(child_merge_src, ret_tid, "workspace_residual/m/ok.txt", b"ok", category="workspace_residual", source_id="ok")
-    with pytest.raises(ValueError):
-        tsv.merge_child_container(ret_root, child_merge_src, ret_tid)
+    assert tse.merge_child_container(ret_root, child_merge_src, ret_tid) == 1
 
     ledger.write_text(json.dumps({"folder": "context_checkpoints", "name": f"{ret_sha}.json", "sha256": ret_sha}) + "\n", encoding="utf-8")
     vpath = ret_root / "task_results" / "artifacts" / ret_tid / ret_rel
@@ -1193,3 +1192,153 @@ def test_checkpoint_repair_symlinks_export_guards_schema_and_retired_views(tmp_p
     assert tsv.read_virtual_handle_bytes(vpath) is None
     assert tsv.confined_container_handle(ret_root, ret_root, ret_tid, ret_rel) is None
     assert tsv.search_container_sources(ret_root, "unique-retired-needle-xyz", regex=False)[0] == []
+
+
+def test_tier_name_vfs_wal_lifecycle_confined_export_and_ledger_recovery(tmp_path: Path, monkeypatch):
+    import hashlib
+    import os
+    import sqlite3
+    import time
+    from ouroboros import (
+        confined_files as cf,
+        evidence_packs,
+        saved_state_retirement as ssr,
+        store,
+        task_source_export as tse,
+        task_source_views as tsv,
+    )
+
+    # 1. task_source_views no longer re-exports task_source_export symbols.
+    for sym in ("merge_child_container", "seal_all_containers", "export_sources_to_loose", "materialize_containers_for_older_body"):
+        assert not hasattr(tsv, sym)
+
+    # 2. TIER_NAME routes _open_sqlite through unix-none/win32-none with timeout=0.0 across write, read, and seal.
+    name_root = tmp_path / "name_root"
+    seen_opens: list[tuple[str, bool, float]] = []
+    real_counted = store.counted_connect
+
+    def _spy_counted(target, db_path, *, uri=False, timeout=0.0, **kw):
+        seen_opens.append((str(target), bool(uri), float(timeout)))
+        return real_counted(target, db_path, uri=uri, timeout=timeout, **kw)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(evidence_packs, "index_tier", lambda _root: store.TIER_NAME)
+        mp.setattr(store, "counted_connect", _spy_counted)
+        tss.put_source(name_root, "t-name", "workspace_residual/a.txt", b"tier-name-payload", category="workspace_residual", source_id="n1")
+        assert tss.get_source_bytes(name_root, "t-name", "workspace_residual/a.txt") == b"tier-name-payload"
+        tss.seal_container(tss.container_path_for_task(name_root, "t-name"), strict=True, anchor=name_root)
+    vfs_tok = "vfs=win32-none" if os.name == "nt" else "vfs=unix-none"
+    assert seen_opens and all(u and t == 0.0 and vfs_tok in tgt for tgt, u, t in seen_opens)
+
+    # 3. Quiescent WAL auto-seals on DELETE runtime; read-only WAL refuses preflight; busy WAL fails fast.
+    q_root = tmp_path / "wal_auto_seal"
+    tss.put_source(q_root, "t-qwal", "workspace_residual/q.txt", b"quiescent", category="workspace_residual", source_id="q1")
+    q_db = tss.container_path_for_task(q_root, "t-qwal")
+    with contextlib.closing(sqlite3.connect(str(q_db), isolation_level=None)) as wc:
+        wc.execute("PRAGMA journal_mode = WAL")
+        wc.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('q', '1')")
+    with monkeypatch.context() as mp:
+        mp.setattr(tss, "_desired_journal_mode", lambda *_a, **_k: "DELETE")
+        assert tss.get_source_bytes(q_root, "t-qwal", "workspace_residual/q.txt") == b"quiescent"
+    with contextlib.closing(sqlite3.connect(str(q_db))) as ck:
+        assert str(ck.execute("PRAGMA journal_mode").fetchone()[0]).lower() == "delete"
+
+    if os.name != "nt" and os.geteuid() != 0:
+        ro_wal_root = tmp_path / "ro_wal"
+        tss.put_source(ro_wal_root, "t-rowal", "workspace_residual/r.txt", b"ro", category="workspace_residual", source_id="r1")
+        ro_db = tss.container_path_for_task(ro_wal_root, "t-rowal")
+        with contextlib.closing(sqlite3.connect(str(ro_db), isolation_level=None)) as rwc:
+            rwc.execute("PRAGMA journal_mode = WAL")
+        ro_db.parent.chmod(0o555)
+        try:
+            with monkeypatch.context() as mp:
+                mp.setattr(tss, "_desired_journal_mode", lambda *_a, **_k: "DELETE")
+                with pytest.raises(tss.SourceContainerError, match="sealing"):
+                    tss.get_source_info(ro_wal_root, "t-rowal", "workspace_residual/r.txt")
+        finally:
+            ro_db.parent.chmod(0o755)
+
+    busy_root = tmp_path / "busy_wal_fast"
+    tss.put_source(busy_root, "t-bwal", "workspace_residual/b.txt", b"busy", category="workspace_residual", source_id="b1")
+    b_db = tss.container_path_for_task(busy_root, "t-bwal")
+    b_reader = sqlite3.connect(str(b_db), isolation_level=None)
+    try:
+        b_reader.execute("PRAGMA journal_mode = WAL")
+        b_reader.execute("BEGIN")
+        b_reader.execute("SELECT COUNT(*) FROM source").fetchone()
+        t0 = time.monotonic()
+        with pytest.raises(sqlite3.OperationalError):
+            tss.seal_container(b_db, strict=True, anchor=busy_root)
+        assert (time.monotonic() - t0) < 5.0
+    finally:
+        with contextlib.suppress(sqlite3.Error):
+            b_reader.execute("ROLLBACK")
+        b_reader.close()
+
+    # 4. Confined export collision detection (replace=False + cf.sync_file + ensure_child FileExistsError sync).
+    exp_root = tmp_path / "exp_collide"
+    tss.put_source(exp_root, "t-col", "workspace_residual/sub/f.txt", b"expected-bytes", category="workspace_residual", source_id="c1")
+    exp_base = exp_root / "task_results" / "artifacts" / "t-col"
+    with cf.ConfinedDirectory(exp_base) as root_cd:
+        with root_cd.ensure_child("workspace_residual", fsync_on_create=True) as ws_cd:
+            with ws_cd.ensure_child("sub", fsync_on_create=True) as sub_cd:
+                sub_cd.write_atomic_stream("f.txt", ".tmp-a", lambda out: out.write(b"expected-bytes"), replace=False)
+                with pytest.raises(FileExistsError):
+                    sub_cd.write_atomic_stream("f.txt", ".tmp-b", lambda out: out.write(b"other"), replace=False)
+                assert sub_cd.unlink_if_same("f.txt", (0, 0)) is False
+    synced_files: list[int] = []
+    real_sync_file = cf.sync_file
+    with monkeypatch.context() as mp:
+        mp.setattr(cf, "sync_file", lambda fh: (synced_files.append(fh.fileno()), real_sync_file(fh)))
+        assert tse.export_sources_to_loose(exp_root, "t-col") == 0
+    assert synced_files
+
+    # 5. _reconcile_corrupt_loose confines ancestors & refuses unlink if inode swapped.
+    good_cp = b'{"ok":1}\n'
+    good_sha = hashlib.sha256(good_cp).hexdigest()
+    cp_rel = f"source_handles/context_checkpoints/c-{good_sha}.json"
+    rec_root = tmp_path / "rec_root"
+    tss.put_source(rec_root, "t-rec", cp_rel, good_cp, category=tss.CHECKPOINT_CATEGORY, source_id="rc")
+    loose_cp = rec_root / "task_results" / "artifacts" / "t-rec" / cp_rel
+    loose_cp.parent.mkdir(parents=True, exist_ok=True)
+    loose_cp.write_bytes(b"corrupt")
+    with monkeypatch.context() as mp:
+        real_verify = tss.verify_source_sha256
+
+        def _swap_during_verify(*args, **kwargs):
+            ok = real_verify(*args, **kwargs)
+            loose_cp.unlink()
+            loose_cp.write_bytes(good_cp)
+            return ok
+
+        mp.setattr(tss, "verify_source_sha256", _swap_during_verify)
+        tsv._reconcile_corrupt_loose(rec_root, "t-rec", cp_rel, good_sha, len(good_cp), lambda: None)
+    assert loose_cp.read_bytes() == good_cp
+
+    # 6. Torn ledger tail skips cleanly under strict=True while malformed complete JSON still raises;
+    #    interrupted retirement remains visible in container_worked_copies; child ledger blocks merge resurrection.
+    leg_root = tmp_path / "ledger_rec"
+    leg_tid = "t-leg"
+    leg_cp = b'{"v":1}\n'
+    leg_sha = hashlib.sha256(leg_cp).hexdigest()
+    leg_rel = f"source_handles/context_checkpoints/{leg_sha}.json"
+    tss.put_source(leg_root, leg_tid, leg_rel, leg_cp, category=tss.CHECKPOINT_CATEGORY, source_id="l1")
+    leg_path = leg_root / "task_results" / "artifacts" / leg_tid / "source_handles" / "retired_copies.jsonl"
+    leg_path.parent.mkdir(parents=True, exist_ok=True)
+    leg_path.write_text(json.dumps({"folder": "context_checkpoints", "name": f"{leg_sha}.json", "sha256": leg_sha}) + "\n{torn\n", encoding="utf-8")
+    assert len(ssr.retired_lines(leg_root, leg_tid, strict=True)) == 1
+    wc = tsv.container_worked_copies(leg_root / "task_results" / "artifacts" / leg_tid, lambda _f, _n: "owner-wait", set())
+    assert len(wc) == 1
+    leg_path.write_text('["not-a-dict"]\n', encoding="utf-8")
+    with pytest.raises(ValueError, match="invalid"):
+        ssr.retired_lines(leg_root, leg_tid, strict=True)
+
+    c_drv = leg_root / "task_drives" / "child-retired"
+    tss.put_source(c_drv, leg_tid, leg_rel, leg_cp, category=tss.CHECKPOINT_CATEGORY, source_id="c1")
+    c_leg = c_drv / "task_results" / "artifacts" / leg_tid / "source_handles" / "retired_copies.jsonl"
+    c_leg.parent.mkdir(parents=True, exist_ok=True)
+    c_leg.write_text(json.dumps({"folder": "context_checkpoints", "name": f"{leg_sha}.json", "sha256": leg_sha}) + "\n", encoding="utf-8")
+    leg_path.unlink()
+    leg_root_clean = tmp_path / "canon_clean"
+    leg_root_clean.mkdir()
+    assert tse.merge_child_container(leg_root_clean, c_drv, leg_tid) == 0

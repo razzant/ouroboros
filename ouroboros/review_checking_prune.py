@@ -88,7 +88,7 @@ def seat_capture_owed(data_root: Any, row: Any) -> bool:
         return False
     holder = str(marker.get("holder_operation_id") or marker.get("operation_id") or "")  # a handed-on copy's holder
     receipt = _receipt(data_root, str(marker.get("task_id") or ""), holder)
-    return receipt.get("status") not in _RECEIPTED or bool(receipt.get("kept_reason"))
+    return receipt.get("status") not in _RECEIPTED or (bool(receipt.get("kept_reason")) and _checking_area_present(pathlib.Path(root)))
 
 
 def _last_use(path: pathlib.Path) -> float:
@@ -603,6 +603,9 @@ def prune_review_checkouts(data_root: Any, live_task_ids: Any, *, views_since: O
                         return True
                     receipt = _release_area(area, receipt, marker.get("git"))
                     if not receipt.get("cleanup_error"):
+                        from ouroboros.review_checking import _clear_kept_summary
+
+                        receipt = _clear_kept_summary(data_root, receipt)
                         scratch(home, task_id)  # the seat's scratch goes with its copy (#2706, #2707)
                 if receipt.get("cleanup_error"):
                     report["errors"].append(receipt["cleanup_error"])

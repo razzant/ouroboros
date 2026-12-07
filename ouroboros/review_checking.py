@@ -112,6 +112,17 @@ def _persist_kept_summary(data_root: Any, summary: Dict[str, Any], area: pathlib
     return held
 
 
+def _clear_kept_summary(data_root: Any, summary: Dict[str, Any]) -> Dict[str, Any]:
+    if "kept_reason" not in summary and "cleanup_error" not in summary:
+        return summary
+    cleaned = {k: v for k, v in summary.items() if k not in ("kept_reason", "area", "cleanup_error")}
+    if ev := summary.get("evidence_dir"):
+        ev_path = pathlib.Path(ev)
+        if ev_path.is_dir() and ev_path.resolve(strict=False).is_relative_to(pathlib.Path(data_root).resolve(strict=False)):
+            atomic_write_json(ev_path / "summary.json", cleaned)
+    return cleaned
+
+
 def _release_unless_kept(data_root: Any, task_id: str, area: pathlib.Path, summary: Dict[str, Any],
                          git: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
     """Release captured copy and seat scratch unless owner_keep or live non-cache/uncaptured paths hold it."""
@@ -123,6 +134,7 @@ def _release_unless_kept(data_root: Any, task_id: str, area: pathlib.Path, summa
             return _persist_kept_summary(data_root, summary, area, "capture_unproven")
         released = summary if why else _release_area(area, summary, git)
         if not (why or "cleanup_error" in released):
+            released = _clear_kept_summary(data_root, released)
             release_seat_scratch(data_root, task_id, area.parent)
         return released
 

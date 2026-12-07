@@ -24,10 +24,10 @@ from ouroboros import (
     review_checking,
     review_checking_prune as rcp,
     saved_state_retirement as ssr,
-    session_scratch,
     store_switch,
     subagent_worktrees as sw,
     task_custody,
+    task_source_export as tse,
     task_source_store as tss,
     task_source_views as tsv,
     test_environment,
@@ -267,20 +267,6 @@ def test_opt_in_shared_qa_caches(tmp_path):
     assert shared_env["PLAYWRIGHT_BROWSERS_PATH"] == str(shared_pw.resolve())
 
 
-@pytest.mark.skipif(not hasattr(os, "makedev"), reason="POSIX os.makedev required")
-def test_schema1_macos_apfs_reboot_shift_3010():
-    dev_before = os.makedev(1, 15)
-    dev_after = os.makedev(1, 14)
-    other_major = os.makedev(2, 14)
-    seen = SimpleNamespace(st_dev=dev_after, st_ino=4773647818)
-
-    assert session_scratch._legacy_identity_matches(seen, [dev_before, 4773647818], darwin=True, windows=False, parent_dev=dev_after)
-    assert not session_scratch._legacy_identity_matches(seen, [dev_before, 9999999], darwin=True, windows=False, parent_dev=dev_after)
-    assert not session_scratch._legacy_identity_matches(seen, [dev_before, 4773647818], darwin=True, windows=False, parent_dev=other_major)
-    assert not session_scratch._legacy_identity_matches(seen, [other_major, 4773647818], darwin=True, windows=False, parent_dev=dev_after)
-    assert not session_scratch._legacy_identity_matches(seen, [dev_before, 4773647818], darwin=True, windows=False, parent_dev=None)
-
-
 def test_fork_2a_caches_vs_held_residuals_and_seat_release(tmp_path, monkeypatch):
     data, repo, wtroot = tmp_path / "data", tmp_path / "repo", tmp_path / "wtroot"
     _init_repo(repo)
@@ -477,13 +463,13 @@ def test_child_settlement_merges_container_and_store_switch_downgrade(tmp_path):
 
     # store_switch materialization across checkpoints + residuals + switch_or_reset failure safety.
     report = {"packs": 0, "handles": 0, "bytes": 0}
-    tsv.materialize_containers_for_older_body([canonical], report)
+    tse.materialize_containers_for_older_body([canonical], report)
     assert report["handles"] >= 1
     assert (canonical / "task_results" / "artifacts" / tid / "workspace_residual/copy-1/manifest.json").read_bytes() == b'{"ok":true}'
 
     # Simulated switch_or_reset container materialization error returns UnappliedSwitch cleanly.
     res_err = None
-    orig_mat = tsv.materialize_containers_for_older_body
+    orig_mat = tse.materialize_containers_for_older_body
     orig_needs = store_switch.switch_needs
     orig_wake = store_switch.lacks_wake_chain_reader
     orig_bind = store_switch.lacks_bindings_reader
@@ -492,7 +478,7 @@ def test_child_settlement_merges_container_and_store_switch_downgrade(tmp_path):
         def _boom(*_a, **_k):
             raise OSError("disk full")
 
-        tsv.materialize_containers_for_older_body = _boom
+        tse.materialize_containers_for_older_body = _boom
         store_switch.switch_needs = lambda *_a: {"facts": False, "money": False, "handles": False, "threads": False, "dialogue": False}
         store_switch.lacks_wake_chain_reader = lambda *_a: False
         store_switch.lacks_bindings_reader = lambda *_a: False
@@ -502,7 +488,7 @@ def test_child_settlement_merges_container_and_store_switch_downgrade(tmp_path):
             reason="test", door="ui_rollback", reset=lambda: (True, "ok"),
         )
     finally:
-        tsv.materialize_containers_for_older_body = orig_mat
+        tse.materialize_containers_for_older_body = orig_mat
         store_switch.switch_needs = orig_needs
         store_switch.lacks_wake_chain_reader = orig_wake
         store_switch.lacks_bindings_reader = orig_bind
@@ -519,7 +505,6 @@ def test_saved_state_retirement_replay_no_unbound_and_no_false_sources_sqlite(tm
                                              source_id=f"owner-wait-{'b' * 32}", data=payload, extension="json")
     folder = artifacts.task_artifacts_dir(data, tid)
     vpath = folder / ref["path"]
-    from ouroboros import task_source_views as tsv
     info = tsv.ContainerEntryStat(size=len(payload), mtime_ns=time.time_ns(),
                                   rel_path=ref["path"], sha256=ref["sha256"], container_path=tss.container_path_for_task(data, tid))
     # First retirement writes JSONL line and retires row in sources.sqlite; packed=[] because .xz doesn't hold it.
@@ -534,7 +519,7 @@ def test_saved_state_retirement_replay_no_unbound_and_no_false_sources_sqlite(tm
 
 def test_backslash_branch_seat_retirement_and_custody_safety(tmp_path, monkeypatch):
     import tempfile
-    from ouroboros import headless, store, task_custody, task_source_views as tsv
+    from ouroboros import headless, store, task_custody, task_source_export as tse
 
     data, repo, wtroot = tmp_path / "data", tmp_path / "repo", tmp_path / "wtroot"
     _init_repo(repo)
@@ -603,7 +588,7 @@ def test_backslash_branch_seat_retirement_and_custody_safety(tmp_path, monkeypat
     tss.put_source(drive_c, "t-cust", "workspace_residual/m.json", b"{}", category="workspace_residual", source_id="m1")
     seed_result(data, "t-cust", {"id": "t-cust", "task_id": "t-cust", "status": "completed", "result": "ok", "drive_root": str(drive_c)})
     seed_result(drive_c, "t-cust", {"id": "t-cust", "task_id": "t-cust", "status": "completed", "result": "ok"})
-    real_merge = tsv.merge_child_container
+    real_merge = tse.merge_child_container
     fired = [False]
 
     def _merge_then_dirty(canon, drv, tid_arg, *, error_cls=None, stamp_out=None):
@@ -613,7 +598,7 @@ def test_backslash_branch_seat_retirement_and_custody_safety(tmp_path, monkeypat
             tss.put_source(drv, tid_arg, "workspace_residual/late.json", b'{"late":1}', category="workspace_residual", source_id="m2")
         return cnt
 
-    monkeypatch.setattr(tsv, "merge_child_container", _merge_then_dirty)
+    monkeypatch.setattr(tse, "merge_child_container", _merge_then_dirty)
     rested = {}
     out1 = task_custody.settle_child_drive(data, "t-cust", drive_c, live=lambda _t: False)
     task_custody.record_rest(rested, "task_drives", data, "t-cust", data / "task_results", drive_c, out1)
@@ -1254,7 +1239,7 @@ def test_submodule_gitlink_tamper_secret_cache_publish_race_and_keep_reuse(tmp_p
     assert tss.get_source_bytes(data, "t-rm-cached", f"{tag_prefix}/staged.patch") is not None
 
     # 3. Installation secrets in untracked filename, symlink target, and cache path are refused.
-    secret_tok = b"tok-r9-secret-value-42"
+    secret_tok = b"tok-secret-value-42"
     with monkeypatch.context() as mp:
         mp.setattr(secret_masking, "installation_secret_bytes", lambda: (secret_tok,))
         for label in ("fname", "symtarget", "cachepath"):
@@ -1264,19 +1249,19 @@ def test_submodule_gitlink_tamper_secret_cache_publish_race_and_keep_reuse(tmp_p
             seed_result(data, tid_s, {"id": tid_s, "task_id": tid_s, "status": "completed"})
             caches_list: list[str] = []
             if label == "fname":
-                (wt_sec / "file-tok-r9-secret-value-42.txt").write_text("clean body\n", encoding="utf-8")
+                (wt_sec / "file-tok-secret-value-42.txt").write_text("clean body\n", encoding="utf-8")
             elif label == "symtarget":
                 if not hasattr(_os, "symlink"):
                     continue
-                (wt_sec / "link.txt").symlink_to("../tok-r9-secret-value-42")
+                (wt_sec / "link.txt").symlink_to("../tok-secret-value-42")
             else:
                 (wt_sec / ".gitignore").write_text(".cache/\n", encoding="utf-8")
                 _git(wt_sec, "add", ".gitignore")
                 _git(wt_sec, "commit", "-q", "-m", "ign")
-                cdir = wt_sec / ".cache" / "tok-r9-secret-value-42"
+                cdir = wt_sec / ".cache" / "tok-secret-value-42"
                 cdir.mkdir(parents=True, exist_ok=True)
                 (cdir / "x.bin").write_bytes(b"1")
-                caches_list = [".cache/tok-r9-secret-value-42"]
+                caches_list = [".cache/tok-secret-value-42"]
             w_s = wr.safe_checkout_work(wt_sec)
             with pytest.raises(wr.ResidualCaptureRefused) as exc_info:
                 wr.capture_workspace_to_container(data, tid_s, wt_sec, w_s, caches_list, source_tag=f"s-{label}")
@@ -1284,12 +1269,12 @@ def test_submodule_gitlink_tamper_secret_cache_publish_race_and_keep_reuse(tmp_p
 
         seat_sec = tmp_path / "seat_sec_area"
         seat_sec.mkdir()
-        (seat_sec / ".cache" / "tok-r9-secret-value-42").mkdir(parents=True)
-        (seat_sec / ".cache" / "tok-r9-secret-value-42" / "a.bin").write_bytes(b"1")
+        (seat_sec / ".cache" / "tok-secret-value-42").mkdir(parents=True)
+        (seat_sec / ".cache" / "tok-secret-value-42" / "a.bin").write_bytes(b"1")
         seat_home = tmp_path / "seat_sec_home"
         seat_home.mkdir()
         (seat_home / "checking.json").write_text("{}", encoding="utf-8")
-        assert wrs.verify_seat_ignored_before_release(data, "t-seat-sec", seat_sec, seat_home, [".cache/tok-r9-secret-value-42"]) is False
+        assert wrs.verify_seat_ignored_before_release(data, "t-seat-sec", seat_sec, seat_home, [".cache/tok-secret-value-42"]) is False
 
     # 4. Workspace modified during SQLite publication triggers post-publish fingerprint mismatch (fails closed).
     wt_post = tmp_path / "wt_post_edit"
@@ -1369,14 +1354,14 @@ def test_filename_sanitization_discard_offer_capture_id_and_work_domain(tmp_path
     (wt_f1 / "trail.").write_bytes(b"trailing-dot-bytes")
     (wt_f1 / "....").write_bytes(b"all-dots-bytes")
     w_f1 = wr.safe_checkout_work(wt_f1)
-    cap_f1 = wr.capture_workspace_to_container(data, "t-r10-f1", wt_f1, w_f1, [], source_tag="f1-copy", commit_base=base_sha)
-    man_f1 = json.loads(tss.get_source_bytes(data, "t-r10-f1", cap_f1["manifest"]).decode("utf-8"))
+    cap_f1 = wr.capture_workspace_to_container(data, "t-blob-trail", wt_f1, w_f1, [], source_tag="f1-copy", commit_base=base_sha)
+    man_f1 = json.loads(tss.get_source_bytes(data, "t-blob-trail", cap_f1["manifest"]).decode("utf-8"))
     b_trail = man_f1["files"]["trail."]["blob"]
     b_dots = man_f1["files"]["...."]["blob"]
     assert not b_trail.endswith(".") and not b_trail.endswith(" ")
     assert b_dots.endswith("-blob")
-    assert tss.get_source_bytes(data, "t-r10-f1", b_trail) == b"trailing-dot-bytes"
-    assert tss.get_source_bytes(data, "t-r10-f1", b_dots) == b"all-dots-bytes"
+    assert tss.get_source_bytes(data, "t-blob-trail", b_trail) == b"trailing-dot-bytes"
+    assert tss.get_source_bytes(data, "t-blob-trail", b_dots) == b"all-dots-bytes"
 
     # 2. discard_offer on body_candidate forwards raw=work to body_candidate.unique_work.
     wt_bc = tmp_path / "wt_bc_raw"
@@ -1391,9 +1376,9 @@ def test_filename_sanitization_discard_offer_capture_id_and_work_domain(tmp_path
         "base_sha": base_sha,
         "repo_dir": str(parent_repo),
         "git_dir": str(parent_repo),
-        "task_id": "t-r10-bc",
+        "task_id": "t-bc-raw",
     }
-    seed_result(data, "t-r10-bc", {"id": "t-r10-bc", "task_id": "t-r10-bc", "status": "completed"})
+    seed_result(data, "t-bc-raw", {"id": "t-bc-raw", "task_id": "t-bc-raw", "status": "completed"})
     seen_raw: list[dict] = []
     real_unique_work = body_candidate.unique_work
 
@@ -1409,30 +1394,30 @@ def test_filename_sanitization_discard_offer_capture_id_and_work_domain(tmp_path
 
     # 3. Keep-cleared receipted seat retry refuses deletion if non-cache ignored work remains;
     #    materializing=True remakes area even with Keep; non-materializing receipted copy under busy raises CheckingAreaUnavailable.
-    seed_result(data, "t-r10-seat-keep", {"id": "t-r10-seat-keep", "task_id": "t-r10-seat-keep", "status": "completed"})
+    seed_result(data, "t-seat-keep-retry", {"id": "t-seat-keep-retry", "task_id": "t-seat-keep-retry", "status": "completed"})
     src_s2 = review_checking.freeze_checking_source(parent_repo, data_root=data, subject=review_checking.SUBJECT_INDEX)
-    area_s2 = Path(review_checking.prepare_seat_area(data, "t-r10-seat-keep", "op-s2", src_s2))
+    area_s2 = Path(review_checking.prepare_seat_area(data, "t-seat-keep-retry", "op-s2", src_s2))
     (area_s2 / "unproven.ign").write_bytes(b"keep-me\n")
-    home_s2 = review_checking.seat_dir(data, "t-r10-seat-keep", "op-s2")
+    home_s2 = review_checking.seat_dir(data, "t-seat-keep-retry", "op-s2")
     marker_s2 = home_s2 / "checking.json"
     ev_s2 = review_checking._capture_directory(home_s2, json.loads(marker_s2.read_text(encoding="utf-8")))
     ev_s2.mkdir(parents=True, exist_ok=True)
     (ev_s2 / "summary.json").write_text(json.dumps({"status": "retained", "ignored_not_retained": ["unproven.ign"]}), encoding="utf-8")
-    assert owner_keep.set_owner_keep(data, "t-r10-seat-keep", keep=False, source={"basis": "test"})["keep"] is False
+    assert owner_keep.set_owner_keep(data, "t-seat-keep-retry", keep=False, source={"basis": "test"})["keep"] is False
     with monkeypatch.context() as mp:
         mp.setattr(review_checking, "_remove_checking_area", lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("must not delete unverified seat area")))
-        reused_s2 = Path(review_checking.prepare_seat_area(data, "t-r10-seat-keep", "op-s2", src_s2))
+        reused_s2 = Path(review_checking.prepare_seat_area(data, "t-seat-keep-retry", "op-s2", src_s2))
     assert reused_s2 == area_s2 and (area_s2 / "unproven.ign").read_bytes() == b"keep-me\n"
     # Materializing marker remakes area cleanly even when owner_keep is True.
     m_doc = json.loads(marker_s2.read_text(encoding="utf-8"))
     (area_s2 / "half_materialized.txt").write_bytes(b"incomplete")
-    assert owner_keep.set_owner_keep(data, "t-r10-seat-keep", keep=True, source={"basis": "test"})["keep"] is True
+    assert owner_keep.set_owner_keep(data, "t-seat-keep-retry", keep=True, source={"basis": "test"})["keep"] is True
     marker_s2.write_text(json.dumps({**m_doc, "materializing": True}), encoding="utf-8")
-    remade_s2 = Path(review_checking.prepare_seat_area(data, "t-r10-seat-keep", "op-s2", src_s2))
+    remade_s2 = Path(review_checking.prepare_seat_area(data, "t-seat-keep-retry", "op-s2", src_s2))
     assert remade_s2 == area_s2 and not (remade_s2 / "half_materialized.txt").exists()
     # Non-materializing receipted copy under busy raises CheckingAreaUnavailable.
     import threading
-    assert owner_keep.set_owner_keep(data, "t-r10-seat-keep", keep=False, source={"basis": "test"})["keep"] is False
+    assert owner_keep.set_owner_keep(data, "t-seat-keep-retry", keep=False, source={"basis": "test"})["keep"] is False
     m_doc2 = json.loads(marker_s2.read_text(encoding="utf-8"))
     ev_cur = review_checking._capture_directory(home_s2, m_doc2)
     ev_cur.mkdir(parents=True, exist_ok=True)
@@ -1440,7 +1425,7 @@ def test_filename_sanitization_discard_offer_capture_id_and_work_domain(tmp_path
     locked_ev, release_ev = threading.Event(), threading.Event()
 
     def _hold_custody_lock() -> None:
-        with task_custody.task_custody_lock(data, "t-r10-seat-keep"):
+        with task_custody.task_custody_lock(data, "t-seat-keep-retry"):
             locked_ev.set()
             release_ev.wait(timeout=5.0)
 
@@ -1449,7 +1434,7 @@ def test_filename_sanitization_discard_offer_capture_id_and_work_domain(tmp_path
     try:
         assert locked_ev.wait(timeout=2.0)
         with pytest.raises(review_checking.CheckingAreaUnavailable, match="busy"):
-            review_checking.prepare_seat_area(data, "t-r10-seat-keep", "op-s2", src_s2)
+            review_checking.prepare_seat_area(data, "t-seat-keep-retry", "op-s2", src_s2)
     finally:
         release_ev.set()
         holder.join(timeout=2.0)
@@ -1462,15 +1447,15 @@ def test_filename_sanitization_discard_offer_capture_id_and_work_domain(tmp_path
     with monkeypatch.context() as mp:
         mp.setattr(wr, "inspect_and_stage_workspace_path", lambda *_a, **_k: {"type": "missing", "fp_token": b"M"})
         with pytest.raises(ValueError, match="workspace modified during auto-capture"):
-            wr.capture_workspace_to_container(data, "t-r10-race", wt_race, w_race, [], source_tag="race-tag")
-    assert not tss.container_path_for_task(data, "t-r10-race").exists()
+            wr.capture_workspace_to_container(data, "t-race-mod", wt_race, w_race, [], source_tag="race-tag")
+    assert not tss.container_path_for_task(data, "t-race-mod").exists()
 
     stage_tmp = tmp_path / "secret_stage.bin"
-    (wt_race / "sec.txt").write_bytes(b"prefix-tok-r10-secret-val-suffix")
-    sec_info = wrg.inspect_and_stage_workspace_path(wt_race, "sec.txt", stage_tmp, [b"tok-r10-secret-val"])
+    (wt_race / "sec.txt").write_bytes(b"prefix-tok-secret-val-suffix")
+    sec_info = wrg.inspect_and_stage_workspace_path(wt_race, "sec.txt", stage_tmp, [b"tok-secret-val"])
     assert sec_info["type"] == "omitted_installation_secret"
     assert not stage_tmp.exists()
-    expected_sha = hashlib.sha256(b"prefix-tok-r10-secret-val-suffix").hexdigest()
+    expected_sha = hashlib.sha256(b"prefix-tok-secret-val-suffix").hexdigest()
     assert sec_info["fp_token"].decode("ascii").endswith(f":{expected_sha}")
 
     # 5. Seat capture_id yields distinct source tags per generation and screens secret capture_id.
@@ -1481,18 +1466,18 @@ def test_filename_sanitization_discard_offer_capture_id_and_work_domain(tmp_path
     seat_h = tmp_path / "seat_cap_home"
     seat_h.mkdir()
     (seat_h / "checking.json").write_text(json.dumps({"capture_id": "11111111111111111111111111111111", "source": {"kind": "git_tree", "parent": base_sha, "tree": seat_tip}}), encoding="utf-8")
-    res1 = wrs.prepare_review_seat_release(data, "t-r10-capid", wt_seat, seat_h)
+    res1 = wrs.prepare_review_seat_release(data, "t-seat-capid", wt_seat, seat_h)
     (wt_seat / "review.txt").write_text("rev2\n", encoding="utf-8")
     (seat_h / "checking.json").write_text(json.dumps({"capture_id": "22222222222222222222222222222222", "source": {"kind": "git_tree", "parent": base_sha, "tree": seat_tip}}), encoding="utf-8")
-    res2 = wrs.prepare_review_seat_release(data, "t-r10-capid", wt_seat, seat_h)
+    res2 = wrs.prepare_review_seat_release(data, "t-seat-capid", wt_seat, seat_h)
     assert res1["ok"] is True and res2["ok"] is True
     assert res1["receipt"]["residual_capture"]["manifest"] != res2["receipt"]["residual_capture"]["manifest"]
 
     from ouroboros import secret_masking
     with monkeypatch.context() as mp:
-        mp.setattr(secret_masking, "installation_secret_bytes", lambda: [b"tok-r10-cap-secret"])
-        (seat_h / "checking.json").write_text(json.dumps({"capture_id": "tok-r10-cap-secret"}), encoding="utf-8")
-        assert wrs.verify_seat_ignored_before_release(data, "t-r10-capid", wt_seat, seat_h, []) is False
+        mp.setattr(secret_masking, "installation_secret_bytes", lambda: [b"tok-cap-secret"])
+        (seat_h / "checking.json").write_text(json.dumps({"capture_id": "tok-cap-secret"}), encoding="utf-8")
+        assert wrs.verify_seat_ignored_before_release(data, "t-seat-capid", wt_seat, seat_h, []) is False
 
     # 6. Managed work_domain routes control ops through work_domain; symlinks never classify as caches.
     ctrl_dir = tmp_path / "wd_control_parent"

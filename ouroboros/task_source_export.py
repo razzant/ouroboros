@@ -58,9 +58,9 @@ def _iter_task_containers(
             return
         tr_dir = pathlib.Path(root) / "task_results"
         art_dir = tr_dir / "artifacts"
-        if tr_dir.is_symlink() or art_dir.is_symlink():
+        if tss._is_link_or_junction(tr_dir) or tss._is_link_or_junction(art_dir):
             if strict:
-                raise PermissionError(f"unsafe artifacts symlink: {tr_dir if tr_dir.is_symlink() else art_dir}")
+                raise PermissionError(f"unsafe artifacts symlink: {tr_dir if tss._is_link_or_junction(tr_dir) else art_dir}")
             continue
         try:
             listing = os.scandir(art_dir)
@@ -74,7 +74,7 @@ def _iter_task_containers(
             for entry in listing:
                 if deadline is not None and time.monotonic() > deadline:
                     return
-                if entry.is_symlink():
+                if entry.is_symlink() or tss._is_link_or_junction(pathlib.Path(entry.path)):
                     if strict:
                         raise PermissionError(f"unsafe task artifacts symlink: {entry.path}")
                     continue
@@ -83,23 +83,23 @@ def _iter_task_containers(
                 sh_dir = pathlib.Path(entry.path) / "source_handles"
                 db_path = sh_dir / tss.SOURCE_CONTAINER_NAME
                 if strict:
-                    if sh_dir.is_symlink():
+                    if tss._is_link_or_junction(sh_dir):
                         raise PermissionError(f"unsafe source_handles symlink: {sh_dir}")
                     try:
                         st = db_path.lstat()
                     except (FileNotFoundError, NotADirectoryError):
                         continue
-                    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                    if stat.S_ISLNK(st.st_mode) or tss._is_link_or_junction(db_path) or not stat.S_ISREG(st.st_mode):
                         raise PermissionError(f"unsafe source container: {db_path}")
                     yield pathlib.Path(root), entry.name, db_path
-                elif db_path.is_file() and not db_path.is_symlink():
+                elif db_path.is_file() and not tss._is_link_or_junction(db_path):
                     yield pathlib.Path(root), entry.name, db_path
 
 
-def seal_all_containers(drive_root: Any, *, strict: bool = False) -> None:
+def seal_all_containers(drive_root: Any, *, strict: bool = False, wal_only: bool = False) -> None:
     """Seal every ``sources.sqlite`` under ``drive_root`` before a body handoff."""
-    for _root, _task_id, db_path in _iter_task_containers((drive_root,), strict=strict):
-        tss.seal_container(db_path, strict=strict)
+    for root, _task_id, db_path in _iter_task_containers((drive_root,), strict=strict):
+        tss.seal_container(db_path, strict=strict, anchor=root, wal_only=wal_only)
 
 
 def _confined_parts(base: pathlib.Path, rel: str, error_cls: Any, prefix: str = "") -> List[str]:
@@ -127,6 +127,8 @@ def _confined_file_sha256(
                 for chunk in iter(lambda: fh.read(1 << 20), b""):
                     h.update(chunk)
                 digest = h.hexdigest()
+                if sync_dirs:
+                    cf.sync_file(fh)
             if sync_dirs:
                 for d in reversed(dirs):
                     d.sync_dir()
@@ -154,7 +156,7 @@ def _stream_verified_chunks(
 
 def _write_confined_stream(
     base: pathlib.Path, rel: str, chunks: Iterable[bytes], expected_sha: str, expected_size: int, error_cls: Any,
-    *, prefix: str = "",
+    *, prefix: str = "", replace: bool = True,
 ) -> None:
     from ouroboros.temp_sweep import atomic_temp_path
 
@@ -166,12 +168,21 @@ def _write_confined_stream(
             tss._mkdir_and_sync_ancestors(base, anchor=base)
         with contextlib.ExitStack() as stack:
             directory = stack.enter_context(cf.ConfinedDirectory(base))
+            dirs = [directory]
             for part in parts[:-1]:
                 directory = stack.enter_context(directory.ensure_child(part, fsync_on_create=True))
+                dirs.append(directory)
             directory.write_atomic_stream(
                 parts[-1], tmp_name,
                 lambda out: _stream_verified_chunks(chunks, out, expected_sha, expected_size, error_cls, rel, prefix),
+                replace=replace,
             )
+            for d in reversed(dirs[:-1]):
+                d.sync_dir()
+    except FileExistsError:
+        if not replace:
+            raise
+        raise error_cls(f"{prefix}unsafe loose export target {rel}: target exists")
     except OSError as exc:
         if exc.errno in (errno.ELOOP, errno.ENOTDIR, errno.EISDIR, errno.EEXIST, errno.EMLINK, errno.EACCES):
             raise error_cls(f"{prefix}unsafe loose export target {rel}: {exc}") from exc
@@ -233,11 +244,19 @@ def _export_rows_locked(
         existing = _confined_file_sha256(base, target_rel, error_cls, prefix=prefix, sync_dirs=True)
         if existing == row["sha256"]:
             continue
-        if existing is not None and not _can_replace_differing_loose(row["path"], row["category"], row["sha256"]):
+        can_replace = _can_replace_differing_loose(row["path"], row["category"], row["sha256"])
+        if existing is not None and not can_replace:
             raise error_cls(f"{prefix}conflicting loose file at {row['path']}; refusing overwrite")
         try:
             chunks = tss.iter_source_chunks(drive_root, tid, row["path"], container_path=db_path)
-            _write_confined_stream(base, target_rel, chunks, row["sha256"], int(row["size"]), error_cls, prefix=prefix)
+            _write_confined_stream(
+                base, target_rel, chunks, row["sha256"], int(row["size"]),
+                error_cls, prefix=prefix, replace=can_replace,
+            )
+        except FileExistsError as exc:
+            if _confined_file_sha256(base, target_rel, error_cls, prefix=prefix, sync_dirs=True) == row["sha256"]:
+                continue
+            raise error_cls(f"{prefix}conflicting loose file at {row['path']}; refusing overwrite: {exc}") from exc
         except error_cls:
             raise
         except (ValueError, sqlite3.Error) as exc:
@@ -497,7 +516,6 @@ def _merge_child_container_inner(
     canonical: pathlib.Path, drive: pathlib.Path, task_id: str, *,
     stamp_out: Optional[List[Any]] = None,
 ) -> int:
-    from ouroboros.saved_state_retirement import retired_lines
     from ouroboros.task_custody import fence_publication
 
     child_db = tss.container_path_for_task(drive, task_id)
@@ -505,12 +523,9 @@ def _merge_child_container_inner(
         if stamp_out is not None:
             stamp_out[:] = [_container_disk_stamp(child_db)]
         return 0
-    if child_db.is_symlink() or not child_db.is_file():
+    if tss._is_link_or_junction(child_db) or not child_db.is_file():
         raise ValueError(f"unsafe child source container: {child_db}")
-    retired_ledger = {
-        (str(item.get("folder") or ""), str(item.get("name") or ""), item.get("sha256"))
-        for item in retired_lines(canonical, task_id, strict=True)
-    }
+    retired_ledger = _retired_set_for(canonical, task_id) | _retired_set_for(drive, task_id)
     with tss._container_lock(child_db, create_parent=False):
         fence_publication()
         tss._seal_container_unlocked(child_db, strict=True)

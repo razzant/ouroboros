@@ -951,7 +951,9 @@ def _confined_handle(root: Any, task_id: str, rel_path: str, anchor: Any, *, inf
             held.__exit__(None, None, None)
     if failure is not None:
         raise failure
-    return None if info_only else (_ for _ in ()).throw(FileNotFoundError(str(loose)))
+    if info_only:
+        return None
+    raise FileNotFoundError(str(loose))
 
 
 def handle_bytes(root: Any, task_id: str, rel_path: str, *, anchor: Any = None) -> bytes:
@@ -1138,7 +1140,7 @@ def _absent_checkpoints(root: Any, sidecar: Dict[str, Any]) -> Iterator[tuple]:
 
 def restore_checkpoint_handles(root: Any) -> Dict[str, Any]:
     """Write packed/container checkpoint handles back loose; ``OSError`` on ANY failure."""
-    from ouroboros import task_source_views as tsv
+    from ouroboros import task_source_export as tse
     from ouroboros.store_import import descendant_drives
 
     report = {"status": "no_packs", "handles": 0, "bytes": 0, "packs": 0}
@@ -1153,7 +1155,7 @@ def restore_checkpoint_handles(root: Any) -> Dict[str, Any]:
                     if _restore_handle(target, b"".join(parts), member["sha256"]):
                         report["handles"] += 1
                         report["bytes"] += int(member["size"])
-        tsv.container_restore_checkpoint_handles([pathlib.Path(root), *descendant_drives(pathlib.Path(root))], report)
+        tse.container_restore_checkpoint_handles([pathlib.Path(root), *descendant_drives(pathlib.Path(root))], report)
     except (ValueError, KeyError, TypeError, sqlite3.Error) as exc:
         raise OSError(f"evidence pack restore failed: {exc}") from exc
     if report["packs"]:
@@ -1163,7 +1165,7 @@ def restore_checkpoint_handles(root: Any) -> Dict[str, Any]:
 
 def pending_restore_bytes(root: Any) -> int:
     """Raw bytes of packed/container checkpoint handles whose loose file is absent."""
-    from ouroboros import task_source_views as tsv
+    from ouroboros import task_source_export as tse
     from ouroboros.store_import import descendant_drives
 
     total = 0
@@ -1171,7 +1173,7 @@ def pending_restore_bytes(root: Any) -> int:
         for _, s in list_sidecars(c):
             for m, _ in _absent_checkpoints(c, s):
                 total += int(m["size"])
-    return total + tsv.container_pending_restore_bytes([pathlib.Path(root), *descendant_drives(pathlib.Path(root))])
+    return total + tse.container_pending_restore_bytes([pathlib.Path(root), *descendant_drives(pathlib.Path(root))])
 
 
 def row_packable(status: Any, review_pending: Any, plan_pending: Any) -> bool:
