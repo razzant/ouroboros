@@ -63,7 +63,12 @@ export function localModelStatusWords(d = {}, { setup = false } = {}) {
             else parts.push(model);
         }
     }
-    if (d.runtime_status === 'install_ok') parts.push(tx('runtime installed'));
+    if (d.runtime_status === 'install_ok') {
+        // Which llama-cpp-python the install left, and the one Ouroboros's checks run against when it is another.
+        const facts = { version: d.runtime_version, verified: d.runtime_verified_version };
+        parts.push(facts.version ? fmt('runtime {version} installed', facts) : tx('runtime installed'));
+        if (facts.version && facts.verified && facts.version !== facts.verified) parts.push(fmt('Ouroboros is verified with {verified}', facts));
+    }
     if (d.runtime_status === 'install_error') parts.push(tx('the runtime install failed'));
     if (d.runtime_status === 'missing') {
         const offer = Object.hasOwn(RUNTIME_WORDS.missing, d.runtime_install) ? d.runtime_install : '';

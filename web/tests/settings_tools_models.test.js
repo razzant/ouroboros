@@ -1844,6 +1844,35 @@ test("an install's own record outranks the last start's error, in its words, its
     assert.equal(page.container.querySelector('#local-model-diagnostics').hidden, true, 'no Details of the earlier start');
 });
 
+test('a first install asks nothing; an install over an installed runtime is an update the person confirms or cancels', async (t) => {
+    const page = await localModelPage(t);
+    const questions = [];
+    let answer = false;
+    page.ctx.ask = async (question) => { questions.push(question); return answer; };
+    // No runtime is installed: the server takes the verified version, and the press goes straight to it.
+    await page.status(state('offline', 'missing', { runtime_version: '', runtime_verified_version: '0.3.38' }));
+    await page.press(page.install);
+    assert.deepEqual([questions.length, page.asked.splice(0)], [0, [{ start_after_install: LAUNCH }]]);
+    // One is installed and could not read the file: the same press would take the newest release. Cancel sends nothing.
+    await page.status({ ...REFUSED, runtime_version: '0.3.19', runtime_verified_version: '0.3.38' });
+    await page.press(page.install);
+    assert.equal(questions.length, 1);
+    assert.deepEqual([questions[0].title, questions[0].confirmLabel, questions[0].bodyParams],
+        ['Update the local runtime?', 'Update', { installed: '0.3.19', verified: '0.3.38' }]);
+    assert.match(questions[0].body, /newest llama-cpp-python release, which Ouroboros has not checked\. Installed now: \{installed\}\. Verified with Ouroboros: \{verified\}\./);
+    assert.deepEqual([page.asked, page.install.disabled, page.action()], [[], false, '']);
+    answer = true;
+    await page.press(page.install);
+    assert.deepEqual([questions.length, page.asked], [2, [{ start_after_install: LAUNCH }]]);
+    // The result names the version the install left, and the verified one when it is another.
+    for (const [version, text] of [['0.3.38', 'Offline · runtime 0.3.38 installed'],
+        ['0.3.40', 'Offline · runtime 0.3.40 installed · Ouroboros is verified with 0.3.38'], ['', 'Offline · runtime installed']]) {
+        const installed = state('offline', 'install_ok', { runtime_version: version, runtime_verified_version: '0.3.38' });
+        assert.equal(localModelStatusWords(installed).text, text);
+        assert.equal(localModelStatusWords(installed, { setup: true }).text, text, 'setup says the same');
+    }
+});
+
 test('a server that outlived its kill is still offered Stop, and a later Stop that ends it takes Stop away', async (t) => {
     const page = await localModelPage(t);
     const stop = page.container.querySelector('#btn-local-stop');
