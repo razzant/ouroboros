@@ -5553,10 +5553,12 @@ html[data-layout="stack"] .chat-page-header > .app-page-actions {
     max-width: min(220px, 56vw);
 }
 
-/* The words' box between "+" and Send: the textarea, and over it what the field says during a file drag. */
+/* The words' box between "+" and Send: the textarea, and over it what the field says during a file drag. The textarea
+   keeps its own height in it, never the box's: chat_input_sizing.js holds the box's height while it measures the words. */
 .chat-text-box {
     position: relative;
     display: flex;
+    align-items: flex-end;
     flex: 1 1 auto;
     min-width: 0;
     container: fieldwords / inline-size;
