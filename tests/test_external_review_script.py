@@ -1065,6 +1065,7 @@ def test_contributor_proposal_checks_each_duplicate_installer_link(
     [
         "ouroboros/review_substrate.py",
         "ouroboros/utils.py",
+        "ouroboros/review_frames.py",  # the author's frames are part of what every seat is handed
         "scripts/run_external_review.py",
     ],
 )

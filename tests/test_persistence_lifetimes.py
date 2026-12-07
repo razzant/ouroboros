@@ -151,3 +151,10 @@ def test_the_authors_frames_name_their_lifetimes():
     assert lifetime(view[1]) == ("disposable", "ouroboros.review_evidence.release_commit_review_session_view")
     assert "review_frames.release_frames_session_view" in view[1]
     assert resolves("ouroboros.review_frames.release_frames_session_view")
+    # The other places an attached frame's bytes are kept, each under its own row's lifetime, and what does not go.
+    assert "state/review_checkouts/views/<digest>/<task>/frames/<sha256>.<ext>" in view[0]
+    assert "`observability/{calls,blobs,salvaged}/**` row" in store and "one blob per distinct message" in store
+    assert [path for path in rows if path.startswith("`observability/{calls,blobs,salvaged}/**`")], "the row it names"
+    assert "never removes it" in store and "ouroboros-external-review-*" in store  # the script's default drive
+    assert "review_frames.release_recorded_frames" in view[1] and resolves("ouroboros.review_frames.release_recorded_frames")
+    assert "in a project read in place nothing else removes it" in view[1]

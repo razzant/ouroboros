@@ -1090,12 +1090,15 @@ def commit_gate_paid_seats(prepared, exited) -> list:
     profiles, local, tiers = (list(row_plan.get(key) or [])
                               for key in ("session_profiles", "use_local", "processing_preferences"))
     seats, packet_chars = [], None
+    # A packet seat's send also carries the author's frozen frames as images (``review_frames.frames_for_send``);
+    # the text measured below does not hold them, so such a seat says how many its bound leaves out.
+    frame_images = sum(frame.get("status") == "frozen" for frame in (prepared.get("authored_frames") or {}).get("frames") or ())
     for index, model in enumerate(models):
         route = routes[index] if index < len(routes) else "api_chat"
         slot_id = str(slot_ids[index] if index < len(slot_ids) else f"slot_{index + 1}")
         if str(getattr(route, "value", route) or "") == ReviewRouteKind.AGENT_SESSION.value:
             continue
-        if row_plan_retrieves({**row_plan, "routes": routes}, index):
+        if retrieving := row_plan_retrieves({**row_plan, "routes": routes}, index):
             task = str(tasks[index] if index < len(tasks) else "") or str(prepared.get("session_task") or "")
             if prepared.get("task_evidence"):
                 task += "\n\n" + commit_review_evidence_section(prepared["task_evidence"], delivery="native")
@@ -1119,6 +1122,7 @@ def commit_gate_paid_seats(prepared, exited) -> list:
         assigned = row_plan.get("parts") or []
         surface = panel_reporting_surface(assigned[index] if index < len(assigned) else [])
         seats.append({"surface": surface, "slot_id": slot_id, "model": str(model or ""), "prompt_chars": chars,
+                      **({"frame_images": frame_images} if frame_images and not retrieving else {}),
                       "max_completion_tokens": review_output_allowance(str(model or ""), **binding),
                       **review_seat_envelope(slot_id, str(model or ""), use_local=local[index] if index < len(local) else None,
                                              processing_preference=tiers[index] if index < len(tiers) else None)})
@@ -1140,6 +1144,7 @@ def admit_commit_gate_wave(ctx, seats) -> str | None:
     from ouroboros.review_substrate import review_usage_category
     from ouroboros.tools import review_helpers as rh
 
+    uncounted = {f"{seat['surface']}:{seat['slot_id']}": seat["frame_images"] for seat in seats if seat.get("frame_images")}
     # Each seat is priced under the usage scope its substrate will SEND under
     # (surface category + slot), so its bound reads the seat's own observed
     # cache split — never the caller's warm transcript split.
@@ -1152,7 +1157,8 @@ def admit_commit_gate_wave(ctx, seats) -> str | None:
         slot_ids=[seat["slot_id"] for seat in seats],
         processing_preferences=[seat.get("processing_preference", "") for seat in seats],
         use_local=[seat.get("use_local") for seat in seats],
-        extra={"seats": [f"{seat['surface']}:{seat['slot_id']}" for seat in seats]},
+        extra={"seats": [f"{seat['surface']}:{seat['slot_id']}" for seat in seats],
+               **({"uncounted_frame_images": uncounted} if uncounted else {})},
     )
     if admission is None:
         return None
@@ -1191,7 +1197,10 @@ def admit_commit_gate_wave(ctx, seats) -> str | None:
         "⚠️ REVIEW_BLOCKED: Review wave declined before dispatch ($0 spent). "
         f"Known spend has reached {fence}. The wave's reservation upper bound would have been {usd(wave)} ("
         + "; ".join(f"{s['surface']}:{s['slot_id']} {s['model']} {usd(bounds[i])}" for i, s in enumerate(seats))
-        + f"). No reviewer seat of the wave was dispatched: {remedy}, then retry this review."
+        + ")." + (" That bound prices the packet's text: the images of the author's frames these seats would also be "
+                  f"sent are not counted in it ({', '.join(f'{seat}: {count}' for seat, count in uncounted.items())})."
+                  if uncounted else "")
+        + f" No reviewer seat of the wave was dispatched: {remedy}, then retry this review."
     )
 
 
