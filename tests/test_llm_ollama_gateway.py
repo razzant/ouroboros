@@ -1105,6 +1105,20 @@ def test_the_built_in_keys_test_checks_the_consent_its_form_shows(install_http, 
     assert saved["OPENAI_COMPATIBLE_CONTINUE_UNCONFIRMED"] == ("" if ticked else address)
 
 
+@pytest.mark.parametrize("drafted", ["30m", ""], ids=["another-time", "taken-back"])
+def test_the_built_in_keys_test_sends_the_keep_alive_its_form_shows(install_http, monkeypatch, drafted):
+    """The draft's choice over the saved one, as the consent above; the Test saves neither."""
+    import ouroboros.gateway.models as provider_api
+
+    saved = _test_settings(OPENAI_COMPATIBLE_OLLAMA_KEEP_ALIVE="15m")
+    monkeypatch.setattr(provider_api, "load_settings", lambda: dict(saved))
+    server = install_http(OllamaHTTP())
+    assert provider_api._run_provider_test("openai-compatible", {"OPENAI_COMPATIBLE_OLLAMA_KEEP_ALIVE": drafted}, "",
+                                           "OPENAI_COMPATIBLE_API_KEY") == {"ok": True}
+    assert [body.get("keep_alive", "") for body in server.posts] == [drafted]
+    assert saved["OPENAI_COMPATIBLE_OLLAMA_KEEP_ALIVE"] == "15m"
+
+
 def test_signs_of_ollama_beside_another_programs_document_still_withhold(install_http, world):
     """A version and a model list in Ollama's shape with llama.cpp's own /props: contradictory, so nothing is sent."""
     from ouroboros.llm_ollama import OllamaRouteUnsettledError

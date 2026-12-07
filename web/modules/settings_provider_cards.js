@@ -34,6 +34,8 @@ function providerCard(card, body) {
 // `credential`: a plain field Remove clears on the built-in key besides its secrets; `required`: an added
 // key cannot be saved without it. `choices`: a field that is one of a few stored words, chosen and never typed
 // (the key choices below); a card's `testNote` says what its Test sends when that differs from the common sentence.
+// `options`: a select asked only of a key whose server is Ollama. It is drawn hidden, as the consent box is, and
+// `paintServerCheck` (connection_server_check.js) shows it; where nothing shows it, the stored word travels as loaded.
 export const PROVIDER_CARDS = [
     {
         id: 'openrouter', kind: 'openrouter', title: 'OpenRouter', icon: '../providers/openrouter.ico', hint: 'Default multi-model router', open: true,
@@ -66,6 +68,11 @@ export const PROVIDER_CARDS = [
         fields: [
             { id: 's-openai-compatible-base-url', rowField: 'base_url', settingKey: 'OPENAI_COMPATIBLE_BASE_URL', label: 'Base URL', placeholder: 'https://provider.example/v1', credential: true, required: true },
             { id: 's-openai-compatible-key', rowField: 'api_key', settingKey: 'OPENAI_COMPATIBLE_API_KEY', secret: true, label: 'API key', placeholder: 'No key' },
+            // Nothing stored leaves it to the server's own setting (ouroboros/provider_models.py `OLLAMA_KEEP_ALIVE`).
+            { id: 's-openai-compatible-keep-alive', rowField: 'ollama_keep_alive', settingKey: 'OPENAI_COMPATIBLE_OLLAMA_KEEP_ALIVE', credential: true,
+                label: 'Keep the model loaded after a reply',
+                options: [{ value: '', label: 'As the server decides' }, { value: '15m', label: '15 minutes' }, { value: '30m', label: '30 minutes' }],
+                help: 'By default Ollama unloads the model after 5 idle minutes, and the next reply waits for it to load. A longer time keeps the model’s memory in use.' },
         ],
         // The owner's consent to send to a private server that names no program (ouroboros/llm_ollama_guard.py). It is
         // stored as the id of the endpoint it covers, so a key whose address changes asks again; drawn on the key's own
@@ -132,8 +139,16 @@ const TEST_TITLE = 'Runs a short, bounded test. Provider charges may apply.';
 function connectionFieldHtml(card, field, { stem, value, builtin, keyName }) {
     const id = builtin ? field.id : `${stem}-${field.rowField.replace(/_/g, '-')}`;
     // The visible label stays short inside its card; the field's accessible name says whose key it is.
+    const accessible = escapeHtml([card.title, keyName, field.label].filter(Boolean).join(' '));
+    if (field.options) {
+        const shown = optionShown(field, value);
+        return `<div class="form-field ui-field" data-connection-ollama hidden><label for="${id}">${field.label}</label>`
+            + `<select id="${id}" class="ui-control" data-connection-field="${field.rowField}" data-applied-value="${escapeHtml(value)}" aria-label="${accessible}" aria-describedby="${id}-note">${
+                field.options.map((option) => `<option value="${option.value}"${option.value === shown ? ' selected' : ''}>${option.label}</option>`).join('')}</select>`
+            + `<div class="ui-field-help" id="${id}-note">${field.help}</div></div>`;
+    }
     const attrs = `id="${id}" name="${builtin && field.secret ? field.settingKey : id}"${builtin && field.secret ? ` data-secret-setting="${field.settingKey}"` : ''}`
-        + ` data-connection-field="${field.rowField}" placeholder="${escapeHtml(field.placeholder)}" aria-label="${escapeHtml([card.title, keyName, field.label].filter(Boolean).join(' '))}"`
+        + ` data-connection-field="${field.rowField}" placeholder="${escapeHtml(field.placeholder)}" aria-label="${accessible}"`
         + `${builtin ? '' : ` value="${escapeHtml(value)}" data-applied-value="${escapeHtml(value)}"`} autocomplete="off" spellcheck="false"`;
     if (!field.secret) return `<div class="form-field ui-field"><label for="${id}">${field.label}</label><input ${attrs} type="text" class="ui-control"></div>`;
     return `
@@ -148,6 +163,13 @@ function connectionFieldHtml(card, field, { stem, value, builtin, keyName }) {
 }
 
 const text = (value) => (value === undefined || value === null ? '' : String(value));
+
+/** The option a select field shows for a stored word: that word, or nothing chosen for one that is none of them, which
+ *  is how the send reads it. */
+export function optionShown(field, stored) {
+    const word = text(stored).trim().toLowerCase();
+    return field.options.some((option) => option.value === word) ? word : '';
+}
 
 /* ---- A choice among a key's fields (OpenAI's API) -------------------------------------------------------------------
    Drawn as the strip (docs/DESIGN.md "Controls and editable choices") over a hidden input that holds what travels, so a

@@ -17,7 +17,7 @@ import { bindSecretInputs, resetSecretReveals } from './settings_secrets.js';
 import { CONSENT_REVOKED, consentEdit, guardChip, markTestCode, nextOutcome, paintServerCheck, providerTestNetworkErrorStatus,
     providerTestStatusText, providerTestTone, restoreConsent, retargetConsent, testVerdict } from './connection_server_check.js';
 import { PROVIDER_CARDS, choiceWords, connectionConsentHtml, connectionFieldsHtml, connectionRowHtml, paintConnectionChoices, pressConnectionChoice,
-    seedConnectionChoices } from './settings_provider_cards.js';
+    optionShown, seedConnectionChoices } from './settings_provider_cards.js';
 import { revealNewRow, setInlineStatus } from './ui_helpers.js';
 import { setResult } from './ui_primitives.js';
 import { escapeHtmlAttr as escapeHtml } from './utils.js';
@@ -774,9 +774,9 @@ export function mountKeyPage(container, { path, ctx = {}, test = (body) => apiCl
             if (!input) continue;
             // The fields show what is stored: a secret as its mask, which never travels unless it is replaced.
             const value = String((builtin ? settings?.[field.settingKey] : stored?.[field.rowField]) ?? '');
-            Object.assign(input, { value }).dataset.appliedValue = value;
+            Object.assign(input, { value: field.options ? optionShown(field, value) : value }).dataset.appliedValue = value;
             const held = fixed || (builtin && checkerReads(deployment, field.settingKey));
-            input.readOnly = held;
+            input[field.options ? 'disabled' : 'readOnly'] = held;
             if (held) input.closest('.form-field')?.querySelector('.secret-clear')?.setAttribute('hidden', '');
         }
         const borrowed = builtin && !fixed ? card().fields.filter((field) => checkerReads(deployment, field.settingKey)) : [];

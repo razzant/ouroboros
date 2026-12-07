@@ -945,8 +945,8 @@ async def api_local_model_test(request: Request) -> JSONResponse:
         return json_exception(e)
 
 
-_DEDICATED_KEY, _DEDICATED_URL, _COMPATIBLE_CONSENT = (
-    PROVIDER_KINDS["openai-compatible"].flat_key(field) for field in ("api_key", "base_url", "continue_unconfirmed"))
+_DEDICATED_KEY, _DEDICATED_URL, *_COMPATIBLE_CHOICES = (
+    flat for _field, flat, _secret in PROVIDER_KINDS["openai-compatible"].fields)
 # The built-in compatible connection's two pairs, key setting → address setting (``compatible_endpoint``).
 # Discovery and Test name the pair a draft reaches, since both may be saved, even for one address: a kept
 # key is read from the named pair and never guessed from an address.
@@ -1226,7 +1226,7 @@ def _pair_test_settings(settings: dict, overrides: dict[str, str], key_setting: 
     draft reaches (``compatible_endpoint``), with no historical fallback and no key from the other pair."""
     pair = (key_setting, _COMPATIBLE_PAIRS[key_setting])
     other = [key for item in _COMPATIBLE_PAIRS.items() if item != pair for key in item]
-    carried = (*pair, _COMPATIBLE_CONSENT)  # the key's consent belongs to either pair
+    carried = (*pair, *_COMPATIBLE_CHOICES)  # the key's own choices (its consent, Ollama's keep-alive) belong to either pair
     return {**settings, **{key: value for key, value in overrides.items() if key in carried}, **dict.fromkeys(other, "")}
 
 

@@ -396,6 +396,16 @@ def test_a_named_rows_consent_is_saved_as_the_id_of_its_address_and_never_with_t
     assert prepared.get("OPENAI_COMPATIBLE_CONTINUE_UNCONFIRMED", "") == ""
 
 
+def test_setup_keeps_how_long_ollama_holds_the_model_loaded():
+    """Chosen on the key's page in Settings and no field of setup: a later Start keeps it, on the built-in connection
+    and in the row a client posts back."""
+    key, row = "OPENAI_COMPATIBLE_OLLAMA_KEEP_ALIVE", {"kind": "openai-compatible", "name": "lab",
+                                                       "base_url": "http://lab.lan/v1", "ollama_keep_alive": "30m"}
+    assert key not in {field["settingKey"] for field in build_setup_contract("web")["providerFields"]}
+    prepared, error = prepare_onboarding_settings({**_base_payload(), "OUROBOROS_CONNECTIONS": [row]}, {key: "15m"})
+    assert error is None and (prepared[key], prepared["OUROBOROS_CONNECTIONS"]) == ("15m", [row])
+
+
 def test_prepare_onboarding_settings_accepts_empty_light():
     """Role-model (v6.39): only Main is required; empty Light falls back to Main, so
     the owner is not forced to fill every slot (mirrors the relaxed JS validateModelsStep
