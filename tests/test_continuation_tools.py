@@ -496,7 +496,9 @@ def test_cold_resume_refreshes_only_visible_stale_omission_guidance(tmp_path, mo
     else:
         purpose = ("Read a summary." if scenario == "legacy"
                    else "Export a report. Its author's second sentence travels with it (#4833).")
-        assert f"- {name}: {purpose}" in added[-1]["content"].splitlines()
+        # A names-only checkpoint gets one fresh notice; the row it would repeat still stands in the transcript.
+        row = f"Still left out, as described above: {name}." if scenario == "legacy" else f"- {name}: {purpose}"
+        assert row in added[-1]["content"].splitlines()
         assert len(added) == 1 + (scenario == "called_and_ended")
         if scenario == "called_and_ended":
             assert f"not offered now: {gone}." in added[0]["content"]

@@ -36,8 +36,8 @@ from ouroboros.tool_policy import (
     format_capability_omissions as _format_omissions,
     initial_tool_schemas,
     miss_label,
+    omission_rows_in_view,
     route_omitted_names,
-    route_omitted_purposes,
     route_tool_omission_details,
     route_tool_omission_purposes,
     routine_capability_omissions,
@@ -420,7 +420,7 @@ def enable_tools(
         return _publish_tool_result(ctx, ToolResult(
             status="error", code="TOOL_ARG_ERROR", text="No tools specified."))
     wanted, servers, hidden, not_found, partial = _load_set(registry, names)
-    parts, left_out, limit, unfit, told = [], (), None, False, {}
+    parts, left_out, limit, unfit = [], (), None, False
     present, shown = {schema["function"]["name"] for schema in resident or ()}, {}
     callable_doors = _callable_schema_names(registry, set(GATEWAY_TOOL_NAMES)) if gateway else set()
     if gateway and TOOL_GATEWAY_NAME in present and TOOL_GATEWAY_NAME in callable_doors:
@@ -458,7 +458,7 @@ def enable_tools(
                 protect=history_tool_names(getattr(ctx, "messages", None) or []))
             invalidate_task_cache_splits(getattr(ctx, "task_id", ""))
             fitted = {schema["function"]["name"] for schema in resident}
-            purposes, told = route_tool_omission_purposes(left_out, prefit), dict(route_omitted_purposes(ctx))
+            purposes = route_tool_omission_purposes(left_out, prefit)
             adopt_route_omissions(ctx, (earlier | set(left_out)) - fitted, purposes=purposes)
             loaded = [name for name in new if name in fitted]
             unfit = not loaded
@@ -469,8 +469,9 @@ def enable_tools(
         if already := [name for name in wanted if name in present]:
             parts.append("Already loaded: " + _named(already, servers))
         if left_out:
-            details = route_tool_omission_details(left_out, selectors=usable_selectors(registry, resident),
-                                                  schemas=prefit, purposes=purposes, told=told)
+            details = route_tool_omission_details(
+                left_out, selectors=usable_selectors(registry, resident), schemas=prefit, purposes=purposes,
+                in_view=omission_rows_in_view(left_out, purposes, getattr(ctx, "messages", None) or []))
             parts.append(f"⚠️ This route carries at most {limit} tool schemas per request, so the next request "
                          f"leaves out:\n{details}")
     if partial:
