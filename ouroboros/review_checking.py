@@ -410,7 +410,19 @@ def _prepare_locked(data_root: Any, task_id: str, operation_id: str, source: Map
             atomic_write_json(marker, recorded)
         return str(area)
     if area.exists():  # an interrupted materialization, or a copy its receipt already stands for
-        _remove_checking_area(area, recorded.get("git"))
+        from ouroboros import owner_keep
+
+        with owner_keep.gate(data_root, task_id, timeout_sec=0) as why:
+            if why:
+                if recorded and area.is_dir() and not recorded.get("materializing"):
+                    made_by = recorded.pop("allocated_by", None)
+                    if receipt:
+                        recorded.update(capture_id=uuid.uuid4().hex, created_at=utc_now_iso())
+                    if receipt or made_by:
+                        atomic_write_json(marker, recorded)
+                    return str(area)
+                raise CheckingAreaUnavailable("owner keep blocks removal of checking area; copy retained")
+            _remove_checking_area(area, recorded.get("git"))
     # The new copy's own generation is durable before the copy exists.
     capture_id = uuid.uuid4().hex if receipt else str(recorded.get("capture_id") or "")
     fresh = {"schema": 1, "created_at": utc_now_iso(), "task_id": task_id, "operation_id": operation_id,

@@ -498,3 +498,20 @@ def test_round8_owner_keep_container_checkpoints(tmp_path):
         (sh / tss.SOURCE_CONTAINER_NAME).symlink_to(outside)
         ans_sym = owner_keep.set_owner_keep(root, tid_s, keep=True, source=KEEP)
         assert "saved_states" in ans_sym["unknown"]
+
+
+def test_round9_owner_keep_ignores_sqlite_sidecars(tmp_path):
+    from ouroboros import artifacts, task_source_store as tss
+
+    root = tmp_path / "data"
+    root.mkdir()
+    tid = "task-sidecar-keep"
+    seed_result(root, tid, document(tid, "completed"))
+    sh = artifacts.task_artifacts_dir(root, tid, create=True) / "source_handles"
+    sh.mkdir(parents=True, exist_ok=True)
+    for fname in tss.SOURCE_CONTAINER_FILES:
+        if fname != tss.SOURCE_CONTAINER_NAME:
+            (sh / fname).write_bytes(b"transient-sidecar")
+    places, unknown, _ = owner_keep.inventory(root, tid, {})
+    assert not unknown
+    assert not any(str(sh) in p and any(p.endswith(s) for s in ("-wal", "-shm", "-journal", ".lock")) for p in places)

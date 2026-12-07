@@ -2,12 +2,30 @@
 
 from __future__ import annotations
 
-import contextlib, errno, hashlib, os, pathlib, re, shutil, sqlite3, stat, tempfile, time, uuid
+import contextlib, errno, hashlib, os, pathlib, re, shutil, sqlite3, tempfile, time
 from datetime import datetime
-from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from ouroboros import task_source_store as tss, utils
+from ouroboros import task_source_store as tss
 from ouroboros.task_results import validate_task_id
+from ouroboros.task_source_export import (
+    _confined_file_sha256 as _confined_file_sha256,
+    _confined_parts as _confined_parts,
+    _container_disk_stamp as _container_disk_stamp,
+    _iter_task_containers as _iter_task_containers,
+    _materialize_container_rows as _materialize_container_rows,
+    _stream_verified_chunks as _stream_verified_chunks,
+    _write_confined_stream as _write_confined_stream,
+    child_container_error_reason as child_container_error_reason,
+    child_container_stamp as child_container_stamp,
+    container_pending_restore_bytes as container_pending_restore_bytes,
+    container_restore_checkpoint_handles as container_restore_checkpoint_handles,
+    export_sources_to_loose as export_sources_to_loose,
+    materialize_containers_for_older_body as materialize_containers_for_older_body,
+    merge_child_container as merge_child_container,
+    seal_all_containers as seal_all_containers,
+    validate_container_namespace as validate_container_namespace,
+)
 
 CHECKPOINT_CATEGORY = tss.CHECKPOINT_CATEGORY
 
@@ -155,7 +173,8 @@ def _reconcile_corrupt_loose(drive_root: Any, task_id: str, rel_path: str, expec
     h, size = hashlib.sha256(), 0
     with loose.open("rb") as fh:
         for chunk in iter(lambda: fh.read(1 << 20), b""):
-            size += len(chunk); h.update(chunk)
+            size += len(chunk)
+            h.update(chunk)
     if (size, h.hexdigest()) != (int(expected_size), expected_sha) and tss.verify_source_sha256(drive_root, task_id, rel_path, expected_sha, int(expected_size)):
         fence()
         loose.unlink(missing_ok=True)
@@ -331,7 +350,8 @@ def confined_container_handle(
                 if _wal_identity_or_none(directory, journal_name) is not None:
                     if attempt == 5:
                         raise EvidenceUnavailable(f"evidence_unavailable: container journal active: {rel_path}", reason="busy")
-                    time.sleep(0.01 * (attempt + 1)); continue
+                    time.sleep(0.01 * (attempt + 1))
+                    continue
                 handle, st_before = directory.open_for_read(tss.SOURCE_CONTAINER_NAME)
                 wal_handle, wal_before = None, None
                 try:
@@ -375,210 +395,6 @@ def confined_container_handle(
         return None
 
 
-def _iter_task_containers(
-    roots: Iterable[Any], *, deadline: Optional[float] = None, strict: bool = False,
-) -> Iterator[Tuple[pathlib.Path, str, pathlib.Path]]:
-    for root in roots:
-        if deadline is not None and time.monotonic() > deadline:
-            return
-        tr_dir = pathlib.Path(root) / "task_results"
-        art_dir = tr_dir / "artifacts"
-        if tr_dir.is_symlink() or art_dir.is_symlink():
-            if strict:
-                raise PermissionError(f"unsafe artifacts symlink: {tr_dir if tr_dir.is_symlink() else art_dir}")
-            continue
-        try:
-            listing = os.scandir(art_dir)
-        except FileNotFoundError:
-            continue
-        except OSError:
-            if strict:
-                raise
-            continue
-        with listing:
-            for entry in listing:
-                if deadline is not None and time.monotonic() > deadline:
-                    return
-                if not entry.is_dir(follow_symlinks=False):
-                    continue
-                sh_dir = pathlib.Path(entry.path) / "source_handles"
-                db_path = sh_dir / tss.SOURCE_CONTAINER_NAME
-                if strict:
-                    if sh_dir.is_symlink():
-                        raise PermissionError(f"unsafe source_handles symlink: {sh_dir}")
-                    try:
-                        st = db_path.lstat()
-                    except (FileNotFoundError, NotADirectoryError):
-                        continue
-                    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
-                        raise PermissionError(f"unsafe source container: {db_path}")
-                    yield pathlib.Path(root), entry.name, db_path
-                elif db_path.is_file() and not db_path.is_symlink():
-                    yield pathlib.Path(root), entry.name, db_path
-
-
-def seal_all_containers(drive_root: Any, *, strict: bool = False) -> None:
-    """Seal every ``sources.sqlite`` under ``drive_root`` before a body handoff."""
-    for _root, _task_id, db_path in _iter_task_containers((drive_root,), strict=strict):
-        tss.seal_container(db_path, strict=strict)
-
-
-def _confined_parts(base: pathlib.Path, rel: str, error_cls: Any, prefix: str = "") -> List[str]:
-    from ouroboros import confined_files as cf
-
-    if base.is_symlink():
-        raise error_cls(f"{prefix}export base is a symlink: {base}")
-    parts = cf.relative_parts(rel)
-    if not parts:
-        raise error_cls(f"{prefix}unsafe relative export path: {rel}")
-    return parts
-
-
-def _confined_file_sha256(base: pathlib.Path, rel: str, error_cls: Any, *, prefix: str = "") -> Optional[str]:
-    from ouroboros import confined_files as cf
-
-    parts = _confined_parts(base, rel, error_cls, prefix)
-    try:
-        with cf.confined_directory(base, parts[:-1]) as directory:
-            fh, _st = directory.open(parts[-1])
-            with fh:
-                h = hashlib.sha256()
-                for chunk in iter(lambda: fh.read(1 << 20), b""):
-                    h.update(chunk)
-                return h.hexdigest()
-    except FileNotFoundError:
-        return None
-    except OSError as exc:
-        raise error_cls(f"{prefix}unsafe loose target {rel}: {exc}") from exc
-
-
-def _stream_verified_chunks(chunks: Iterable[bytes], out: Any, expected_sha: str, expected_size: int, error_cls: Any, rel: str, prefix: str) -> None:
-    h, written = hashlib.sha256(), 0
-    for chunk in chunks:
-        h.update(chunk); written += len(chunk); out.write(chunk)
-    if (written, h.hexdigest()) != (int(expected_size), str(expected_sha)):
-        raise error_cls(f"{prefix}container handle {rel} unavailable")
-    out.flush(); os.fsync(out.fileno())
-
-
-def _write_confined_stream(
-    base: pathlib.Path, rel: str, chunks: Iterable[bytes], expected_sha: str, expected_size: int, error_cls: Any, *, prefix: str = "",
-) -> None:
-    from ouroboros import confined_files as cf
-
-    parts = _confined_parts(base, rel, error_cls, prefix)
-    utils.assert_test_data_path(base.joinpath(*parts))
-    tmp_name = f".{parts[-1]}.tmp.{os.getpid()}.{uuid.uuid4().hex[:12]}"
-    if not cf.POSIX_CONFINED:
-        cur = base
-        for part in parts:
-            cur = cur / part
-            if cur.is_symlink():
-                raise error_cls(f"{prefix}loose target traverses symlink: {cur}")
-        if not cur.resolve(strict=False).is_relative_to(base.resolve(strict=False)):
-            raise error_cls(f"{prefix}loose target escapes root: {cur}")
-        with contextlib.suppress(FileNotFoundError):
-            if not stat.S_ISREG(cur.lstat().st_mode):
-                raise error_cls(f"{prefix}loose target is non-regular: {rel}")
-        cur.parent.mkdir(parents=True, exist_ok=True)
-        tmp_path = cur.with_name(tmp_name)
-        try:
-            with tmp_path.open("wb") as out:
-                _stream_verified_chunks(chunks, out, expected_sha, expected_size, error_cls, rel, prefix)
-            os.replace(tmp_path, cur); tmp_name = ""
-        finally:
-            if tmp_name:
-                with contextlib.suppress(OSError): tmp_path.unlink()
-        return
-    if not base.exists():
-        base.mkdir(parents=True, exist_ok=True)
-    cur_fd, open_tmp = os.open(base, cf.DIR_FLAGS), ""
-    try:
-        for part in parts[:-1]:
-            try:
-                nxt_fd = os.open(part, cf.DIR_FLAGS, dir_fd=cur_fd)
-            except FileNotFoundError:
-                with contextlib.suppress(FileExistsError): os.mkdir(part, 0o755, dir_fd=cur_fd)
-                nxt_fd = os.open(part, cf.DIR_FLAGS, dir_fd=cur_fd)
-            os.close(cur_fd); cur_fd = nxt_fd
-        leaf = parts[-1]
-        with contextlib.suppress(FileNotFoundError):
-            if not stat.S_ISREG(os.stat(leaf, dir_fd=cur_fd, follow_symlinks=False).st_mode):
-                raise error_cls(f"{prefix}loose target is non-regular: {rel}")
-        fd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0), 0o644, dir_fd=cur_fd)
-        open_tmp = tmp_name
-        with os.fdopen(fd, "wb") as out:
-            _stream_verified_chunks(chunks, out, expected_sha, expected_size, error_cls, rel, prefix)
-        os.replace(open_tmp, leaf, src_dir_fd=cur_fd, dst_dir_fd=cur_fd); open_tmp = ""
-        try:
-            os.fsync(cur_fd)
-        except OSError as exc:
-            if exc.errno not in utils._FOLDER_SYNC_UNSUPPORTED: raise
-    except OSError as exc:
-        if exc.errno in (errno.ELOOP, errno.ENOTDIR, errno.EISDIR, errno.EEXIST, errno.EMLINK):
-            raise error_cls(f"{prefix}unsafe loose export target {rel}: {exc}") from exc
-        raise
-    finally:
-        if open_tmp:
-            with contextlib.suppress(OSError): os.unlink(open_tmp, dir_fd=cur_fd)
-        os.close(cur_fd)
-
-
-def _materialize_container_rows(
-    root: pathlib.Path, task_id: str, db_path: pathlib.Path, report: Dict[str, Any], *,
-    categories: Optional[Iterable[str]] = None,
-) -> None:
-    from ouroboros.evidence_packs import EvidenceCorrupt
-
-    allowed_cats = set(categories) if categories is not None else None
-    tid = validate_task_id(task_id)
-    with tss._container_lock(db_path, create_parent=False):
-        tss._seal_container_unlocked(db_path, strict=True)
-        rows = tss.list_sources(root, task_id, include_retired=False, container_path=db_path)
-        if allowed_cats is not None:
-            rows = [row for row in rows if row["category"] in allowed_cats]
-        if not rows:
-            return
-        report["packs"] += 1
-        for row in rows:
-            root_rel = f"task_results/artifacts/{tid}/{row['path']}"
-            if _confined_file_sha256(root, root_rel, EvidenceCorrupt, prefix="evidence_corrupt: ") == row["sha256"]:
-                continue
-            try:
-                chunks = tss.iter_source_chunks(root, task_id, row["path"], container_path=db_path)
-                _write_confined_stream(root, root_rel, chunks, row["sha256"], int(row["size"]), EvidenceCorrupt, prefix="evidence_corrupt: ")
-            except EvidenceCorrupt:
-                raise
-            except (ValueError, sqlite3.Error) as exc:
-                raise EvidenceCorrupt(f"evidence_corrupt: container handle {row['path']}: {exc}") from exc
-            report["handles"] += 1
-            report["bytes"] += int(row["size"])
-
-
-def container_pending_restore_bytes(roots: Iterable[Any], *, categories: Optional[Iterable[str]] = None) -> int:
-    allowed_cats = set(categories) if categories is not None else None
-    total = 0
-    for root, task_id, db_path in _iter_task_containers(roots, strict=True):
-        tid, root_p = validate_task_id(task_id), pathlib.Path(root)
-        for row in tss.list_sources(root, task_id, include_retired=False, container_path=db_path):
-            if allowed_cats is not None and row["category"] not in allowed_cats:
-                continue
-            if _confined_file_sha256(root_p, f"task_results/artifacts/{tid}/{row['path']}", ValueError) != row["sha256"]:
-                total += int(row["size"])
-    return total
-
-
-def container_restore_checkpoint_handles(roots: Iterable[Any], report: Dict[str, Any]) -> None:
-    for root, task_id, db_path in _iter_task_containers(roots, strict=True):
-        _materialize_container_rows(root, task_id, db_path, report, categories=(CHECKPOINT_CATEGORY,))
-
-
-def materialize_containers_for_older_body(roots: Iterable[Any], report: Dict[str, Any]) -> None:
-    """Materialize all active container sources (checkpoints + residuals) before rolling back."""
-    for root, task_id, db_path in _iter_task_containers(roots, strict=True):
-        _materialize_container_rows(root, task_id, db_path, report, categories=None)
-
-
 def container_worked_copies(
     folder: pathlib.Path, worked_copy_fn: Callable[[str, str], Optional[str]], seen_names: set,
 ) -> List[Tuple[pathlib.Path, str, ContainerEntryStat]]:
@@ -607,62 +423,6 @@ def read_source_head(folder: pathlib.Path, rel_path: str, size: int) -> bytes:
         if len(buf) >= size:
             break
     return bytes(buf[:size])
-
-
-def _container_disk_stamp(db_path: pathlib.Path) -> Any:
-    if db_path.parent.is_symlink():
-        raise ValueError(f"unsafe container parent symlink: {db_path.parent}")
-    parts: List[Any] = []
-    any_present = False
-    for suffix in ("", "-wal", "-journal"):
-        p = pathlib.Path(f"{db_path}{suffix}")
-        try:
-            st = p.lstat()
-        except FileNotFoundError:
-            parts.append((p.name, None))
-            continue
-        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
-            raise ValueError(f"unsafe child source container: {p}")
-        any_present = True
-        parts.append((p.name, st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns))
-    return tuple(parts) if any_present else "absent"
-
-
-def child_container_stamp(drive: pathlib.Path, task_id: str) -> Any:
-    """Zero-SQLite ``lstat`` stamp over ``drive``'s container + WAL/journal (``'absent'`` when none)."""
-    return _container_disk_stamp(tss.container_path_for_task(drive, task_id))
-
-
-def child_container_error_reason(exc: Exception) -> str:
-    """Classify a child container exception into a ``task_custody`` retention reason."""
-    from ouroboros import store as _store
-
-    if isinstance(exc, (tss.ContainerLockBusy, _store.StoreBusy)) or (isinstance(exc, sqlite3.OperationalError) and _store.busy(exc)):
-        return "store_busy"
-    if isinstance(exc, ValueError) and not isinstance(exc, tss.SourceContainerError):
-        return "child_artifact_store_unsafe"
-    return "child_artifact_store_unreadable"
-
-
-def export_sources_to_loose(
-    drive_root: Any, task_id: str, *, target_root: Any = None,
-    container_path: Any = None, categories: Optional[Iterable[str]] = None,
-) -> int:
-    """Materialize active sources from ``sources.sqlite`` back to loose files atomically."""
-    allowed_cats = set(categories) if categories is not None else None
-    rows = tss.list_sources(drive_root, task_id, include_retired=False, container_path=container_path)
-    base = pathlib.Path(target_root) if target_root is not None else pathlib.Path(drive_root) / "task_results" / "artifacts" / validate_task_id(task_id)
-    exported = 0
-    for row in rows:
-        if allowed_cats is not None and row["category"] not in allowed_cats:
-            continue
-        rel = row["path"]
-        if _confined_file_sha256(base, rel, ValueError) == row["sha256"]:
-            continue
-        chunks = tss.iter_source_chunks(drive_root, task_id, rel, container_path=container_path)
-        _write_confined_stream(base, rel, chunks, row["sha256"], int(row["size"]), ValueError)
-        exported += 1
-    return exported
 
 
 def retry_pending_container_unlink(
@@ -697,57 +457,6 @@ def retry_pending_container_unlink(
             report["busy"] = int(report.get("busy") or 0) + 1
         else:
             report["deferred"] = 1
-
-
-def merge_child_container(canonical: pathlib.Path, drive: pathlib.Path, task_id: str, *, error_cls: Any = None,
-                          stamp_out: Optional[List[Any]] = None) -> int:
-    """Merge all active rows from child drive's ``sources.sqlite`` into ``canonical`` under child container lock."""
-    from ouroboros.task_custody import PublicationClosed
-
-    try:
-        return _merge_child_container_inner(canonical, drive, task_id, stamp_out=stamp_out)
-    except PublicationClosed:
-        raise
-    except Exception as exc:
-        if error_cls is not None:
-            raise error_cls(exc) from exc
-        raise
-
-
-def _merge_child_container_inner(canonical: pathlib.Path, drive: pathlib.Path, task_id: str, *,
-                                 stamp_out: Optional[List[Any]] = None) -> int:
-    from ouroboros.task_custody import fence_publication
-
-    child_db = tss.container_path_for_task(drive, task_id)
-    if not child_db.exists():
-        if stamp_out is not None:
-            stamp_out[:] = [_container_disk_stamp(child_db)]
-        return 0
-    if child_db.is_symlink() or not child_db.is_file():
-        raise ValueError(f"unsafe child source container: {child_db}")
-    with tss._container_lock(child_db, create_parent=False):
-        fence_publication()
-        tss._seal_container_unlocked(child_db, strict=True)
-        rows = tss.list_sources(drive, task_id, include_retired=False, container_path=child_db)
-        merged, amp_totals = 0, {}
-        for row in rows:
-            fence_publication()
-            rel, sha, size, cat = row["path"], row["sha256"], int(row["size"]), row["category"]
-            if tss.verify_source_sha256(canonical, task_id, rel, sha, size):
-                continue
-            res = tss._put_with_chunks(canonical, task_id, rel, lambda r=rel: tss.iter_source_chunks(drive, task_id, r, container_path=child_db), digest=sha, size=size, category=cat, source_id=row["source_id"], record_amp=False, verify_existing=True)
-            if not tss.verify_source_sha256(canonical, task_id, rel, sha, size):
-                raise ValueError(f"canonical container readback verification failed: {rel}")
-            logical, stored, cnt = amp_totals.get(cat, (0, 0, 0))
-            amp_totals[cat] = (logical + size, stored + int(res["stored_delta"]), cnt + 1)
-            merged += 1
-        if stamp_out is not None:
-            stamp_out[:] = [_container_disk_stamp(child_db)]
-    fence_publication()
-    for cat, (logical, stored, cnt) in amp_totals.items():
-        with contextlib.suppress(OSError, ValueError):
-            tss.record_write_amp(canonical, logical_bytes=logical, stored_bytes=stored, category=cat, writes=cnt)
-    return merged
 
 
 def _admitted_artifact_roots(search_root: pathlib.Path, *, deadline: Optional[float] = None) -> List[pathlib.Path]:
@@ -845,11 +554,14 @@ def search_container_sources(
             continue
         for row in rows:
             if deadline is not None and time.monotonic() > deadline:
-                deadline_hit = True; break
+                deadline_hit = True
+                break
             if files_searched >= MAX_SEARCH_FILES_SCANNED:
-                file_capped = True; break
+                file_capped = True
+                break
             if len(matches) >= max_results:
-                truncated = True; break
+                truncated = True
+                break
             rel = row["path"]
             virtual_path = task_dir / rel
             if root.name != tss.SOURCE_CONTAINER_NAME and not (virtual_path == root or virtual_path.is_relative_to(root)):
@@ -861,18 +573,21 @@ def search_container_sources(
             if not matches_include(virtual_path.name, include) or not _call_path_allowed(path_allowed, virtual_path, int(row.get("size") or 0)):
                 continue
             if int(row.get("size") or 0) > MAX_FILE_SIZE_BYTES:
-                if dropped is not None: dropped["oversized"] = int(dropped.get("oversized") or 0) + 1
+                if dropped is not None:
+                    dropped["oversized"] = int(dropped.get("oversized") or 0) + 1
                 continue
             try:
                 raw = tss.get_source_bytes(None, task_dir.name, rel, container_path=db_path)
             except (OSError, sqlite3.Error, ValueError):
-                if dropped is not None: dropped["read_error"] = int(dropped.get("read_error") or 0) + 1
+                if dropped is not None:
+                    dropped["read_error"] = int(dropped.get("read_error") or 0) + 1
                 continue
             if raw is None:
                 continue
             files_searched += 1
             if _scan_virtual_bytes(virtual_path, raw, pattern, max_results, matches):
-                truncated = True; break
+                truncated = True
+                break
         if truncated or file_capped or deadline_hit:
             break
     return matches, truncated, file_capped, deadline_hit, files_searched
@@ -898,7 +613,8 @@ def _pack_search_targets(search_root: pathlib.Path, *, deadline: Optional[float]
                 return targets
             tid = str(sidecar.get("task_id") or "")
             if tid and tid not in seen_tids:
-                seen_tids.add(tid); targets.append((drive, tid, None))
+                seen_tids.add(tid)
+                targets.append((drive, tid, None))
     return targets
 
 

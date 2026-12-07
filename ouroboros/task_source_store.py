@@ -11,11 +11,8 @@ from ouroboros.utils import read_json_dict, update_json_locked
 
 SOURCE_CONTAINER_NAME = "sources.sqlite"
 SOURCE_CONTAINER_FILES = frozenset({
-    SOURCE_CONTAINER_NAME,
-    f"{SOURCE_CONTAINER_NAME}-wal",
-    f"{SOURCE_CONTAINER_NAME}-shm",
-    f"{SOURCE_CONTAINER_NAME}-journal",
-    f"{SOURCE_CONTAINER_NAME}.lock",
+    SOURCE_CONTAINER_NAME, f"{SOURCE_CONTAINER_NAME}-wal", f"{SOURCE_CONTAINER_NAME}-shm",
+    f"{SOURCE_CONTAINER_NAME}-journal", f"{SOURCE_CONTAINER_NAME}.lock",
 })
 WRITE_AMP_RELPATH = pathlib.PurePosixPath("state/storage_write_amp.json")
 SCHEMA_VERSION = 1
@@ -49,6 +46,10 @@ class SourceSizeExceeded(ValueError):
     """Raised when a container read exceeds a caller-provided ``max_bytes`` budget."""
 
 
+class SourcePathConflict(ValueError):
+    """Raised when merging a source whose path already differs in canonical storage."""
+
+
 class ContainerLockBusy(OSError):
     """Raised when ``_container_lock`` or its enclosing custody lock times out on contention."""
 
@@ -66,32 +67,17 @@ _DB_LOCKS_GUARD = threading.Lock()
 _DB_LOCKS: "weakref.WeakValueDictionary[str, _LockBox]" = weakref.WeakValueDictionary()
 
 _SCHEMA_SQL = """
-CREATE TABLE IF NOT EXISTS meta (
-    key TEXT PRIMARY KEY,
-    value TEXT NOT NULL
-);
+CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS source (
-    rel_path TEXT PRIMARY KEY,
-    category TEXT NOT NULL,
-    source_id TEXT NOT NULL,
-    sha256 TEXT NOT NULL,
-    size INTEGER NOT NULL,
-    stored_at TEXT NOT NULL,
-    retired_at TEXT,
-    retired_reason TEXT,
-    retired_note TEXT
+    rel_path TEXT PRIMARY KEY, category TEXT NOT NULL, source_id TEXT NOT NULL,
+    sha256 TEXT NOT NULL, size INTEGER NOT NULL, stored_at TEXT NOT NULL,
+    retired_at TEXT, retired_reason TEXT, retired_note TEXT
 );
 CREATE TABLE IF NOT EXISTS piece (
-    sha256 TEXT PRIMARY KEY,
-    raw_size INTEGER NOT NULL,
-    codec TEXT NOT NULL,
-    payload BLOB NOT NULL
+    sha256 TEXT PRIMARY KEY, raw_size INTEGER NOT NULL, codec TEXT NOT NULL, payload BLOB NOT NULL
 );
 CREATE TABLE IF NOT EXISTS span (
-    rel_path TEXT NOT NULL,
-    seq INTEGER NOT NULL,
-    piece_sha TEXT NOT NULL,
-    PRIMARY KEY(rel_path, seq)
+    rel_path TEXT NOT NULL, seq INTEGER NOT NULL, piece_sha TEXT NOT NULL, PRIMARY KEY(rel_path, seq)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS idx_span_piece ON span(piece_sha);
 """
@@ -424,16 +410,13 @@ def _decompress_piece(codec: str, payload: bytes, expected_sha: str) -> bytes:
         raw = bytes(payload)
     else:
         raise ValueError(f"piece failed sha256 verification (unsupported codec {codec!r})")
-    actual = hashlib.sha256(raw).hexdigest()
-    if actual != expected_sha:
-        raise ValueError(f"piece failed sha256 verification: expected {expected_sha}, got {actual}")
+    if hashlib.sha256(raw).hexdigest() != expected_sha:
+        raise ValueError(f"piece failed sha256 verification: expected {expected_sha}")
     return raw
 
 
 def _delete_orphan_pieces(conn: sqlite3.Connection) -> int:
-    cur = conn.execute(
-        "DELETE FROM piece WHERE NOT EXISTS (SELECT 1 FROM span WHERE span.piece_sha = piece.sha256)"
-    )
+    cur = conn.execute("DELETE FROM piece WHERE NOT EXISTS (SELECT 1 FROM span WHERE span.piece_sha = piece.sha256)")
     return int(cur.rowcount or 0)
 
 
@@ -451,9 +434,11 @@ def record_write_amp(
         stored = int(doc.get("stored_bytes") or 0) + max(0, int(stored_bytes))
         cats = dict(doc.get("by_category") or {}) if isinstance(doc.get("by_category"), dict) else {}
         ce = dict(cats.get(category) or {}) if isinstance(cats.get(category), dict) else {}
-        ce.update(logical_bytes=int(ce.get("logical_bytes") or 0) + max(0, int(logical_bytes)),
-                  stored_bytes=int(ce.get("stored_bytes") or 0) + max(0, int(stored_bytes)),
-                  writes=int(ce.get("writes") or 0) + inc)
+        ce.update(
+            logical_bytes=int(ce.get("logical_bytes") or 0) + max(0, int(logical_bytes)),
+            stored_bytes=int(ce.get("stored_bytes") or 0) + max(0, int(stored_bytes)),
+            writes=int(ce.get("writes") or 0) + inc,
+        )
         cats[str(category)] = ce
         return {
             "schema": 1, "logical_bytes": logical, "stored_bytes": stored,
@@ -475,10 +460,8 @@ def read_write_amp(drive_root: Any) -> Optional[Dict[str, Any]]:
     if not isinstance(data, dict) or not data.get("writes"):
         return None
     return {
-        "logical_bytes": int(data.get("logical_bytes") or 0),
-        "stored_bytes": int(data.get("stored_bytes") or 0),
-        "ratio": float(data.get("ratio") or 0.0),
-        "writes": int(data.get("writes") or 0),
+        "logical_bytes": int(data.get("logical_bytes") or 0), "stored_bytes": int(data.get("stored_bytes") or 0),
+        "ratio": float(data.get("ratio") or 0.0), "writes": int(data.get("writes") or 0),
         "updated_at": str(data.get("updated_at") or ""),
     }
 
@@ -536,6 +519,7 @@ def _put_with_chunks(
     drive_root: Any, task_id: str, norm_rel: str, chunks_factory: Any, *,
     digest: str, size: int, category: str, source_id: str,
     container_path: Any = None, record_amp: bool = True, verify_existing: bool = False,
+    preserve_retired: bool = False, conflict_on_diff: bool = False,
 ) -> Dict[str, Any]:
     from ouroboros.task_custody import fence_publication
     db_path = _resolve_db_path(drive_root, task_id, container_path)
@@ -548,6 +532,18 @@ def _put_with_chunks(
             conn.execute("BEGIN IMMEDIATE")
             try:
                 existing = conn.execute("SELECT sha256, size, retired_at FROM source WHERE rel_path = ?", (norm_rel,)).fetchone()
+                if existing is not None:
+                    same_payload = existing["sha256"] == digest and int(existing["size"]) == size
+                    is_retired = existing["retired_at"] is not None
+                    if is_retired and preserve_retired and same_payload:
+                        conn.execute("ROLLBACK")
+                        return {
+                            "path": norm_rel, "category": str(category), "source_id": str(source_id),
+                            "sha256": digest, "size": size, "stored_delta": 0, "container": str(db_path),
+                            "preserved_retired": True,
+                        }
+                    if conflict_on_diff and (not same_payload or (is_retired and not preserve_retired)):
+                        raise SourcePathConflict(f"conflicting source already exists at {norm_rel}")
                 reuse = bool(existing and existing["sha256"] == digest and int(existing["size"]) == size and existing["retired_at"] is None)
                 broken_existing = False
                 if reuse and verify_existing:
@@ -682,7 +678,8 @@ def _iter_snapshot_chunks(
         if row["payload"] is None:
             raise ValueError(f"source {norm_rel} failed sha256 verification: missing piece {row['piece_sha']}")
         raw = _decompress_piece(row["codec"], row["payload"], row["piece_sha"])
-        hasher.update(raw); total += len(raw)
+        hasher.update(raw)
+        total += len(raw)
         yield raw
     if total != expected_size or hasher.hexdigest() != expected_sha:
         raise ValueError(f"source {norm_rel} failed sha256 verification: size {total}/{expected_size}, sha {hasher.hexdigest()}/{expected_sha}")

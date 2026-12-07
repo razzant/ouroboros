@@ -52,6 +52,8 @@ from typing import Any, Callable, Dict, List, NamedTuple, Optional, Sequence, Tu
 from ouroboros import evidence_packs, store, store_bindings, store_import, usage_store
 from ouroboros.git_selection import selected_git
 from ouroboros.store import EXPORTING, GENERATION_KEY, PUBLISHED, RETIRED, supervisor_row, utc_stamp as _stamp
+from ouroboros.task_custody import HEADLESS_TASKS_DIR, TASK_DRIVES_DIR, own_child_drives
+from ouroboros.task_results import task_results_dir
 from ouroboros.usage_ledger import LEDGER_REL, UsageAccountingError
 from ouroboros.utils import atomic_write_json, read_json_dict, utc_now_iso
 
@@ -245,10 +247,61 @@ def lacks_source_container_reader(repo_dir: Any, target_sha: str) -> bool:
     return target_file_bytes(repo_dir, target_sha, "ouroboros/task_source_store.py") is None
 
 
+def _strict_export_drive_roots(root: pathlib.Path) -> List[pathlib.Path]:
+    pending, roots, seen = [pathlib.Path(root)], [], set()
+    while pending:
+        cur = pending.pop(0)
+        key = os.path.abspath(str(cur))
+        if key in seen:
+            continue
+        seen.add(key)
+        roots.append(cur)
+        ids: set[str] = set()
+        tr = task_results_dir(cur, create=False)
+        if tr.is_symlink() or (tr.exists() and not tr.is_dir()):
+            raise PermissionError(f"unsafe task_results entry: {tr}")
+        if tr.exists():
+            with os.scandir(tr) as listing:
+                for entry in listing:
+                    if entry.name.endswith(".json"):
+                        if entry.is_symlink():
+                            raise PermissionError(f"unsafe task result symlink: {entry.path}")
+                        if entry.is_file(follow_symlinks=False):
+                            ids.add(pathlib.Path(entry.name).stem)
+        for base in (cur / HEADLESS_TASKS_DIR, cur / TASK_DRIVES_DIR):
+            if base.is_symlink() or (base.exists() and not base.is_dir()):
+                raise PermissionError(f"unsafe task drives entry: {base}")
+            if base.exists():
+                with os.scandir(base) as listing:
+                    for entry in listing:
+                        if entry.is_symlink():
+                            raise PermissionError(f"unsafe child drive symlink: {entry.path}")
+                        if entry.is_dir(follow_symlinks=False):
+                            ids.add(entry.name)
+        for task_id in sorted(ids):
+            for candidate in (cur / HEADLESS_TASKS_DIR / task_id, cur / HEADLESS_TASKS_DIR / task_id / "data", cur / TASK_DRIVES_DIR / task_id):
+                if candidate.is_symlink():
+                    raise PermissionError(f"unsafe child drive symlink: {candidate}")
+            try:
+                pending.extend(own_child_drives(cur, task_id, strict=True))
+            except ValueError:
+                continue
+    return roots
+
+
+def _has_or_unreadable_containers(root: pathlib.Path) -> bool:
+    from ouroboros import task_source_views as tsv
+
+    try:
+        return any(tsv._iter_task_containers(_strict_export_drive_roots(root), strict=True))
+    except Exception:
+        return True
+
+
 def _export_source_containers(root: pathlib.Path, *, check_space: bool = False) -> Dict[str, Any]:
     from ouroboros import task_source_views as tsv
 
-    drive_roots = [root, *store_import.descendant_drives(root)]
+    drive_roots = _strict_export_drive_roots(root)
     if check_space:
         need_bytes = tsv.container_pending_restore_bytes(drive_roots)
         try:
@@ -1063,9 +1116,7 @@ def switch_at_restart(root: Any, repo_dir: Any, cleanup: Any, *, restart_drained
         if intent is None:
             head = rev_parse(repo_dir, "HEAD")
             if repo_dir and not head:
-                from ouroboros import task_source_views as tsv
-
-                if any(tsv._iter_task_containers([root, *store_import.descendant_drives(root)], strict=False)):
+                if _has_or_unreadable_containers(root):
                     return {"status": "error", "source_containers_failed": "HEAD unreadable with active source containers"}
                 return {"status": "no_intent"}
             needs = switch_needs(repo_dir, head) if head else {}
@@ -1099,9 +1150,7 @@ def switch_at_restart(root: Any, repo_dir: Any, cleanup: Any, *, restart_drained
             except Exception:
                 needs_export = True
         else:
-            from ouroboros import task_source_views as tsv
-
-            needs_export = any(tsv._iter_task_containers([root, *store_import.descendant_drives(root)], strict=False))
+            needs_export = _has_or_unreadable_containers(root)
         if needs_export:
             outcome["source_containers_failed"] = str(
                 outcome.get("error") or outcome.get("reason") or outcome.get("message") or outcome.get("status") or "switch_failed"

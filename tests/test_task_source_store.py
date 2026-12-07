@@ -742,3 +742,57 @@ def test_round8_task_source_store_and_views_regressions(tmp_path: Path, monkeypa
     release.set()
     t1.join(timeout=2.0)
     assert len(errors) == 1 and isinstance(errors[0], tss.ContainerLockBusy)
+
+
+def test_round9_merge_conflict_retired_preservation_and_namespace(tmp_path, monkeypatch):
+    from ouroboros import artifacts, task_source_views as tsv
+
+    canonical = tmp_path / "canonical"
+    child = tmp_path / "child"
+    canonical.mkdir()
+    child.mkdir()
+    tid = "t-r9-merge"
+
+    # 1. Retired checkpoint on canonical stays retired when merged from child with matching payload.
+    cp_bytes = b'{"checkpoint": "retired"}\n'
+    cp_rel = "source_handles/context_checkpoints/cp-1.json"
+    tss.put_source(canonical, tid, cp_rel, cp_bytes, category=tss.CHECKPOINT_CATEGORY, source_id="cp1")
+    assert tss.retire_source(canonical, tid, cp_rel, reason="packed") is True
+    tss.put_source(child, tid, cp_rel, cp_bytes, category=tss.CHECKPOINT_CATEGORY, source_id="cp1-child")
+
+    # 2. Differing residual content at same rel_path redirects deterministically instead of clobbering canonical.
+    res_rel = "workspace_residual/copy-1/manifest.json"
+    tss.put_source(canonical, tid, res_rel, b'{"owner": "canonical"}\n', category="workspace_residual", source_id="c-res")
+    child_res = b'{"owner": "child-newer"}\n'
+    tss.put_source(child, tid, res_rel, child_res, category="workspace_residual", source_id="ch-res")
+
+    merged = tsv.merge_child_container(canonical, child, tid)
+    assert merged == 1
+    cp_info = tss.get_source_info(canonical, tid, cp_rel, include_retired=True)
+    assert cp_info is not None and cp_info["retired_at"] is not None
+    assert tss.get_source_bytes(canonical, tid, res_rel) == b'{"owner": "canonical"}\n'
+    conflicts = [r for r in tss.list_sources(canonical, tid) if r["path"].startswith("workspace_residual/conflicts/")]
+    assert len(conflicts) == 1 and tss.get_source_bytes(canonical, tid, conflicts[0]["path"]) == child_res
+    assert tsv.merge_child_container(canonical, child, tid) == 0
+
+    # 3. Invalid container namespaces / reserved names are rejected on merge and export.
+    bad_child = tmp_path / "bad_child"
+    bad_child.mkdir()
+    tss.put_source(bad_child, tid, "source_handles/sources.sqlite", b"bad", category="workspace_residual", source_id="bad")
+    with pytest.raises(ValueError, match="reserved source container path"):
+        tsv.merge_child_container(canonical, bad_child, tid)
+    with pytest.raises(ValueError, match="reserved source container path"):
+        tsv.export_sources_to_loose(bad_child, tid)
+    with pytest.raises(ValueError, match="checkpoint path outside"):
+        tsv.validate_container_namespace("workspace_residual/cp.json", tss.CHECKPOINT_CATEGORY)
+    with pytest.raises(ValueError, match="unsupported container category"):
+        tsv.validate_container_namespace("workspace_residual/x.json", "other_cat")
+
+    # 4. Mixed-case source_handles/sources.sqlite is refused by artifact_store_path_block_reason.
+    from ouroboros import config
+
+    with monkeypatch.context() as mp:
+        mp.setattr(config, "get_runtime_mode", lambda: "restricted")
+        base_art = artifacts.task_artifacts_dir(canonical, tid, create=False)
+        reason = artifacts.artifact_store_path_block_reason(base_art / "SOURCE_HANDLES" / "Sources.SQLite", base_path=base_art)
+        assert "reserved" in reason

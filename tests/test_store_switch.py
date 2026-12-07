@@ -1185,3 +1185,28 @@ def test_round8_store_switch_hardening(target_repo, tmp_path, monkeypatch):
         msg = store_switch.restart_preflight(root_pre, repo)
     assert "Restart refused" in msg
     assert store_bindings.completed_export(root_pre) is None
+
+
+def test_round9_strict_export_drive_discovery_and_head_unreadable(target_repo, tmp_path):
+    from ouroboros import artifacts, task_custody
+
+    repo, _old, new = target_repo
+    git(repo, "checkout", "-q", "--detach", new)
+
+    if hasattr(os, "symlink"):
+        root = _bound_root(tmp_path / "sym-drive")
+        artifacts.store_actor_source_bytes(root, "t-root", category="context_checkpoints", source_id="c0", data=b"{}", extension="json")
+        outside = tmp_path / "outside_drive"
+        outside.mkdir()
+        (root / task_custody.HEADLESS_TASKS_DIR / "t-sym").parent.mkdir(parents=True, exist_ok=True)
+        (root / task_custody.HEADLESS_TASKS_DIR / "t-sym").symlink_to(outside)
+
+        with pytest.raises(PermissionError, match="unsafe child drive symlink"):
+            store_switch._strict_export_drive_roots(root)
+        assert store_switch._has_or_unreadable_containers(root) is True
+
+        # Unreadable HEAD refuses switch_at_restart cleanly when strict discovery hits symlinked child drive.
+        (repo / ".git" / "HEAD").write_text("ref: refs/heads/missing-branch\n", encoding="utf-8")
+        census = {"worker_exits": {"unconfirmed": []}, "live_children": [], "owned_stop": {"state": "completed"}}
+        out = store_switch.switch_at_restart(root, repo, census, restart_drained=True)
+        assert out["status"] == "error" and "HEAD unreadable" in out.get("source_containers_failed", "")

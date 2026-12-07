@@ -18,6 +18,7 @@ from ouroboros.workspace_residual_git import (
     ResidualCaptureRefused as ResidualCaptureRefused,
     capture_git_commits,
     host_git_capture_env,
+    inspect_and_stage_workspace_path,
     is_initializing_worktree_lock as is_initializing_worktree_lock,
     readonly_patch_unsaved,
     safe_checkout_work,
@@ -32,6 +33,7 @@ from ouroboros.workspace_residual_git import (
     scan_git_objects_for_secrets,
     stamp_preflight_owner as stamp_preflight_owner,
     sweep_abandoned_preflight_trees as sweep_abandoned_preflight_trees,
+    update_digest_for_workspace_path,
 )
 
 log = logging.getLogger(__name__)
@@ -314,24 +316,9 @@ def _work_fingerprint(path: pathlib.Path, work: Dict[str, Any], *, git: Optional
     digest = hashlib.sha256()
     digest.update(safe_work_fingerprint_index(path, git=git))
     digest.update(str(work.get("tip") or "").encode("utf-8"))
-    for rel in sorted(set(work.get("tracked") or []) | set(work.get("untracked") or [])):
-        target = _confined_workspace_path(path, rel)
-        digest.update(rel.encode("utf-8", "surrogateescape") + b"\0")
-        try:
-            st = target.lstat()
-            if stat.S_ISLNK(st.st_mode):
-                digest.update(b"L" + os.fsencode(os.readlink(target)))
-            elif stat.S_ISREG(st.st_mode):
-                digest.update(f"F:{st.st_mode}:{st.st_size}:{st.st_mtime_ns}".encode("ascii"))
-                with open(target, "rb") as stream:
-                    while block := stream.read(1 << 20):
-                        digest.update(block)
-            elif stat.S_ISDIR(st.st_mode):
-                digest.update(b"D")
-            else:
-                digest.update(b"X")
-        except OSError:
-            digest.update(b"M")
+    all_paths = sorted(set(work.get("tracked") or []) | set(work.get("untracked") or []) | set(work.get("held_gitlinks") or []))
+    for rel in all_paths:
+        update_digest_for_workspace_path(path, rel, digest)
     return digest.hexdigest()
 
 
@@ -387,31 +374,6 @@ def _has_installation_secrets(payload: bytes, secret_values: Any) -> bool:
     return scan.found
 
 
-def _stage_and_scan_file(target: pathlib.Path, stage_path: pathlib.Path, secret_values: Any) -> bool:
-    """Stream ``target`` into ``stage_path`` once while scanning for installation secrets."""
-    from ouroboros.secret_masking import SecretScan
-
-    scan = SecretScan(secret_values) if secret_values else None
-    fd = os.open(stage_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-    try:
-        with os.fdopen(fd, "wb") as dst, open(target, "rb") as src:
-            while block := src.read(1 << 20):
-                if scan is not None:
-                    scan.write(block)
-                    if scan.found:
-                        return True
-                dst.write(block)
-    except Exception:
-        with contextlib.suppress(OSError):
-            stage_path.unlink()
-        raise
-    if scan is not None and scan.found:
-        with contextlib.suppress(OSError):
-            stage_path.unlink()
-        return True
-    return False
-
-
 def capture_workspace_to_container(
     data_root: pathlib.Path, task_id: str, path: pathlib.Path, work: Dict[str, Any], caches: List[str],
     *, source_tag: str, record_receipt: bool = True, commit_base: str = "", git: Optional[Mapping[str, Any]] = None,
@@ -428,6 +390,8 @@ def capture_workspace_to_container(
     all_paths = sorted(set(work.get("tracked") or []) | set(work.get("untracked") or []))
     if special := _find_special_file(path):
         raise ResidualCaptureRefused(CAPTURE_UNPROVEN, f"special file cannot be captured: {special}")
+    if held_gitlinks := work.get("held_gitlinks"):
+        raise ResidualCaptureRefused("nested_repository", f"changed or populated gitlink cannot be captured: {held_gitlinks[0]}")
     secret_values = secret_masking.installation_secret_bytes()
     secret_paths: set[str] = set()
     staged_files: List[Tuple[str, pathlib.Path, str]] = []
@@ -436,32 +400,27 @@ def capture_workspace_to_container(
     with tempfile.TemporaryDirectory(prefix="obo-residual-stage-") as stage_dir:
         stage_root = pathlib.Path(stage_dir)
         for idx, rel in enumerate(all_paths):
-            target = _confined_workspace_path(path, rel)
-            try:
-                st = target.lstat()
-            except FileNotFoundError:
-                entries[rel] = {"type": "missing"}; continue
-            if stat.S_ISDIR(st.st_mode):
-                raise ResidualCaptureRefused("nested_repository", f"nested repository or directory cannot be captured: {rel}")
-            if stat.S_ISLNK(st.st_mode):
-                entries[rel] = {"type": "symlink", "target": os.readlink(target)}; continue
-            if not stat.S_ISREG(st.st_mode):
-                raise ResidualCaptureRefused(CAPTURE_UNPROVEN, f"special file cannot be captured: {rel}")
             stage_file = stage_root / f"blob-{idx}"
-            if _stage_and_scan_file(target, stage_file, secret_values):
-                secret_paths.add(rel); entries[rel] = {"type": "omitted_installation_secret"}
-                with contextlib.suppress(OSError): stage_file.unlink()
-            else:
+            info = inspect_and_stage_workspace_path(path, rel, stage_file, secret_values)
+            kind = info["type"]
+            if kind == "omitted_installation_secret":
+                secret_paths.add(rel)
+                entries[rel] = {"type": "omitted_installation_secret"}
+            elif kind == "file":
                 safe_leaf = re.sub(r"[^A-Za-z0-9._-]", "_", pathlib.PurePosixPath(rel.replace("\\", "/")).name)[:64] or "blob"
                 blob_rel = f"{RESIDUAL_CATEGORY}/{source_tag}/blobs/{hashlib.sha256(rel.encode('utf-8', 'replace')).hexdigest()[:12]}-{safe_leaf}"
-                staged_files.append((rel, stage_file, blob_rel))
-                entries[rel] = {"type": "file", "mode": stat.S_IMODE(st.st_mode), "blob": blob_rel}
+                staged_files.append((rel, info["stage_file"], blob_rel))
+                entries[rel] = {"type": "file", "mode": info["mode"], "blob": blob_rel, "sha256": info["sha256"], "size": info["size"]}
+            else:
+                entries[rel] = info
 
         patch_bytes, staged_bytes, working_bytes = safe_git_diffs(path, secret_paths, git=git)
         commits_bytes, bundle_bytes, rev_args = capture_git_commits(path, commit_base, str(work.get("tip") or ""), git=git)
-        if (any(_has_installation_secrets(buf, secret_values) for buf in (patch_bytes, staged_bytes, working_bytes, commits_bytes))
-                or scan_git_objects_for_secrets(path, rev_args, secret_values, git=git, include_staged_exclude=secret_paths)):
-            raise ResidualCaptureRefused("installation_secret", "workspace diff or commit contains installation secret")
+        bundle_rel = f"{RESIDUAL_CATEGORY}/{source_tag}/commits.bundle" if bundle_bytes else ""
+        m_doc = {"schema": 1, "source_tag": source_tag, "path": str(path), "tip": work.get("tip"),
+                 "commit_base": commit_base, **({"bundle": bundle_rel} if bundle_rel else {}), "files": entries}
+        m_rel = f"{RESIDUAL_CATEGORY}/{source_tag}/manifest.json"
+        m_bytes = (json.dumps(m_doc, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
         r_bytes: Optional[bytes] = None
         receipt_rel = ""
         if record_receipt and caches:
@@ -469,6 +428,14 @@ def capture_workspace_to_container(
                        "released_caches": [{"path": rel, "size": (path / rel).lstat().st_size if (path / rel).is_file() else 0} for rel in caches]}
             r_bytes = (json.dumps(receipt, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
             receipt_rel = f"{RESIDUAL_CATEGORY}/{source_tag}/residual_receipt.json"
+        if (
+            any(_has_installation_secrets(buf, secret_values) for buf in (patch_bytes, staged_bytes, working_bytes, commits_bytes, m_bytes, r_bytes or b""))
+            or any(_has_installation_secrets(rel.encode("utf-8", "surrogateescape"), secret_values) for rel in all_paths)
+            or any(_has_installation_secrets(rel.encode("utf-8", "surrogateescape"), secret_values) for rel in caches)
+            or _has_installation_secrets(source_tag.encode("utf-8", "surrogateescape"), secret_values)
+            or scan_git_objects_for_secrets(path, rev_args, secret_values, git=git, include_staged_exclude=secret_paths)
+        ):
+            raise ResidualCaptureRefused("installation_secret", "workspace diff, metadata, or commit contains installation secret")
 
         # Verify workspace immutability BEFORE publishing a single row or blob into sources.sqlite.
         after_work = safe_checkout_work(path, git=git)
@@ -484,14 +451,18 @@ def capture_workspace_to_container(
                 _put_verified_bytes(data_root, tid, f"{RESIDUAL_CATEGORY}/{source_tag}/{patch_name}", raw_patch, source_id=f"{source_tag}-{patch_name}", c_path=c_path, totals=totals)
         for rel, stage_file, blob_rel in staged_files:
             sha, fsize = _put_verified_file(data_root, tid, blob_rel, stage_file, source_id=rel[:160], c_path=c_path, totals=totals)
-            entries[rel].update({"size": fsize, "sha256": sha})
-        bundle_rel = f"{RESIDUAL_CATEGORY}/{source_tag}/commits.bundle" if bundle_bytes else ""
-        m_doc = {"schema": 1, "source_tag": source_tag, "path": str(path), "tip": work.get("tip"),
-                 "commit_base": commit_base, **({"bundle": bundle_rel} if bundle_rel else {}), "files": entries}
-        m_rel = f"{RESIDUAL_CATEGORY}/{source_tag}/manifest.json"
-        _put_verified_bytes(data_root, tid, m_rel, (json.dumps(m_doc, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8"), source_id=f"{source_tag}-manifest", c_path=c_path, totals=totals)
+            if (sha, fsize) != (entries[rel]["sha256"], entries[rel]["size"]):
+                raise ValueError(f"staged blob mismatch after verification: {rel}")
+        _put_verified_bytes(data_root, tid, m_rel, m_bytes, source_id=f"{source_tag}-manifest", c_path=c_path, totals=totals)
         if r_bytes is not None:
             _put_verified_bytes(data_root, tid, receipt_rel, r_bytes, source_id=f"{source_tag}-receipt", c_path=c_path, totals=totals)
+
+        # Re-verify workspace immutability AFTER SQLite writes complete.
+        final_work = safe_checkout_work(path, git=git)
+        if ((set(final_work["tracked"]), set(final_work["untracked"]), set(final_work["ignored"]), final_work["tip"])
+                != (set(work.get("tracked") or []), set(exp_untracked or []), set(work.get("ignored") or []), work.get("tip"))
+                or _work_fingerprint(path, final_work, git=git) != before_fp):
+            raise ValueError("workspace modified during auto-capture")
 
     if totals[2]:
         with contextlib.suppress(OSError, ValueError):
@@ -540,6 +511,8 @@ def plain_copy_verdict(row: Dict[str, Any], data_dir: Optional[Any] = None, *, p
         unique_paths = [*work["tracked"], *work["untracked"]]
         if _find_special_file(path):
             return {**keep, "residual_class": CAPTURE_UNPROVEN}
+        if work.get("held_gitlinks"):
+            return {**keep, "residual_class": "nested_repository"}
         if not unique_paths and not caches and not has_commits and not kb:
             return {"remove": True, "keep_branch": False, "reason": "no_unique_work"}
         for rel in unique_paths:
@@ -704,6 +677,8 @@ def discard_offer(row: Dict[str, Any], data_dir: Optional[Any], live: Any, root:
     keep_branch, commits_alone = False, False
     try:
         work = safe_checkout_work(path, readonly=True)
+        if work.get("held_gitlinks"):
+            return {"refusal": "nested_repository"}
         if row.get("kind") == sw._KIND_BODY_CANDIDATE:
             unique = body_candidate.unique_work(row)
             _, unsaved = classify_ignored_paths(path, list(unique.get("excluded") or []))
@@ -838,12 +813,20 @@ def verify_seat_ignored_before_release(
         try:
             tag = hashlib.sha256(f"seat:{home.name}:{area}".encode("utf-8", "replace")).hexdigest()[:12]
             tid, c_path = _container_target(data_root, task_id, f"{area}:seat-{tag}")
-            totals = [0, 0, 0]
+            r_bytes: Optional[bytes] = None
             if caches:
                 receipt = {"schema": 1, "policy": "fork_2a_rebuildable_caches", "path": str(area),
                            "released_caches": [{"path": rel, "size": (area / rel).lstat().st_size if (area / rel).is_file() else 0} for rel in caches]}
+                r_bytes = (json.dumps(receipt, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+                if (
+                    _has_installation_secrets(r_bytes, s_vals)
+                    or any(_has_installation_secrets(rel.encode("utf-8", "surrogateescape"), s_vals) for rel in caches)
+                ):
+                    return False
+            totals = [0, 0, 0]
+            if r_bytes is not None:
                 _put_verified_bytes(data_root, tid, f"{RESIDUAL_CATEGORY}/seat-{tag}/residual_receipt.json",
-                                    (json.dumps(receipt, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8"), source_id=f"seat-{tag}-receipt", c_path=c_path, totals=totals)
+                                    r_bytes, source_id=f"seat-{tag}-receipt", c_path=c_path, totals=totals)
             for pname, pbytes in (("staged.patch", staged_bytes), ("commits.patch", commits_bytes), ("commits.bundle", bundle_bytes)):
                 if pbytes:
                     _put_verified_bytes(data_root, tid, f"{RESIDUAL_CATEGORY}/seat-{tag}/{pname}", pbytes, source_id=f"seat-{tag}-{pname.split('.')[0]}", c_path=c_path, totals=totals)
