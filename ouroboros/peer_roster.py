@@ -127,9 +127,12 @@ def _sleep_facts(sleep: Any) -> Dict[str, Any]:
     """A sleep's recorded mode and wake sources: names and ids only, never pins.
 
     ``model_sleep.selectors`` already bounds each list, so nothing is cut here.
-    A service is named by its own name; its pinned start (pid, pgid) is
-    execution custody, not a wake condition.
+    Its named tasks are one list (``model_sleep.named_tasks``: an older row's
+    senders read in). A service is named by its own name; its pinned start
+    (pid, pgid) is execution custody, not a wake condition.
     """
+    from ouroboros.model_sleep import named_tasks
+
     if not isinstance(sleep, dict):
         return {}
     facts: Dict[str, Any] = {}
@@ -137,8 +140,8 @@ def _sleep_facts(sleep: Any) -> Dict[str, Any]:
         facts["mode"] = str(sleep["mode"]).strip()
     if _iso_text(sleep.get("wake_at")):
         facts["wake_at"] = _iso_text(sleep.get("wake_at"))
-    for key in ("senders", "tasks", "runs"):
-        ids = [item.strip() for item in sleep.get(key) or [] if isinstance(item, str) and item.strip()]
+    for key, listed in (("tasks", named_tasks(sleep)), ("runs", sleep.get("runs"))):
+        ids = [item.strip() for item in listed or [] if isinstance(item, str) and item.strip()]
         if ids:
             facts[key] = ids
     services = [str(pin["name"]) for pin in sleep.get("services") or []
@@ -738,7 +741,7 @@ def roster_fingerprint(roster: Dict[str, Any], *, exclude: str = "") -> tuple:
 _WAIT_LABELS = {"owner": "owner answer", "review": "review", "model": "model access", "budget": "budget pause",
                 "authority": "technical wait", "sleep": "sleep", "owner_pause": "Pause", "hold": "held", "unknown": "unknown wait"}
 _WAIT_DETAILS = ("quiz_id", "reason", "text", "by", "release", "role", "mode", "retained", "state", "settlement", "rail", "until",
-                 "reset_at", "wake_at", "senders", "tasks", "runs", "services", "any_mail")
+                 "reset_at", "wake_at", "tasks", "runs", "services", "any_mail")
 # What a source this read could not open (``row["unavailable"]``) leaves unknown on its row, never absent.
 _UNAVAILABLE_MEANS = {"task_result": "its waits, open questions and settlement are unknown, not ended",
                       "unbound_starts": "the list of unconfirmed delegate starts could not be read, whole or at all",

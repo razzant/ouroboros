@@ -47,7 +47,8 @@ def _note(root):
 
 
 def _sleep(mode):
-    """The selected sources as ``model_sleep.request_sleep`` arms them (a service pin included)."""
+    """The selected sources as an older ``model_sleep.request_sleep`` saved them (a service pin included): its
+    ``senders`` beside ``tasks``, which the roster reads as one named list."""
     return {"sleep_id": f"s-{mode}", "mode": mode, "senders": ["sender-a"], "tasks": ["child-1", "child-2"],
             "runs": ["run-9"], "wake_at": _WAKE_AT, "any_mail": False,
             "services": [{"name": "api", "service_id": "warm:api", "started_at": 1790400000.0,
@@ -81,7 +82,7 @@ def test_a_warm_sleep_is_a_sleep_with_its_recorded_wake_sources_not_an_owner_ans
     waits = _waits(tmp_path)
     sleep = waits["sleeper"][0]
     assert sleep["kind"] == "sleep" and sleep["mode"] == "warm"
-    assert sleep["senders"] == ["sender-a"] and sleep["tasks"] == ["child-1", "child-2"] and sleep["runs"] == ["run-9"]
+    assert sleep["tasks"] == ["child-1", "child-2", "sender-a"] and "senders" not in sleep and sleep["runs"] == ["run-9"]
     assert sleep["wake_at"] == _WAKE_AT and sleep["services"] == ["api"] and "any_mail" not in sleep
     assert "quiz_id" not in sleep and "until" not in sleep and sleep["since"]
     assert waits["asker"][0]["kind"] == "owner" and waits["asker"][0]["quiz_id"] == "q7"
@@ -89,7 +90,7 @@ def test_a_warm_sleep_is_a_sleep_with_its_recorded_wake_sources_not_an_owner_ans
 
     note = _note(tmp_path)
     sleeper_line = next(line for line in note.splitlines() if line.startswith("  waiting") and "sleep (" in line)
-    assert ("sleep (mode=warm, wake_at=2026-09-26T09:30:00+00:00, senders=sender-a, tasks=child-1,child-2, "
+    assert ("sleep (mode=warm, wake_at=2026-09-26T09:30:00+00:00, tasks=child-1,child-2,sender-a, "
             "runs=run-9, services=api, since=") in sleeper_line
     assert "owner answer" not in sleeper_line
     assert "owner answer (quiz_id=q7, since=" in note and "review (since=unknown)" in note
@@ -208,7 +209,7 @@ def test_a_restart_retained_warm_sleep_keeps_its_warm_mode_and_says_it_was_retai
     assert len(waits) == 1
     kept = waits[0]
     assert kept["kind"] == "sleep" and kept["mode"] == "warm" and kept["retained"] is True
-    assert kept["state"] == "paused" and kept["tasks"] == ["child-1", "child-2"] and kept["since"] == _PAUSED_ISO
+    assert kept["state"] == "paused" and kept["tasks"] == ["child-1", "child-2", "sender-a"] and kept["since"] == _PAUSED_ISO
     assert "sleep (mode=warm, retained=true, state=paused, wake_at=" in _note(tmp_path)
 
 

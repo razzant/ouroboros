@@ -3,10 +3,11 @@
 A wait whose mode the mind does not name sleeps (``request_default_sleep``, owner Q2=A):
 cold once nothing live keeps its process, else warm with what kept it named; an explicit
 ``in_slot`` keeps the bounded slot wait, and warm/cold stay the model's choice, never a
-duration threshold. It selects senders, readable task terminals, own run terminals, own
-service exits (warm only) and/or a wake time, any number of each. Without selectors, any
-addressed mail wakes it. Owner words/controls and typed descendant escalations bypass
-sender filters; ordinary unselected mail waits.
+duration threshold. It names readable tasks (a named task's letter, its end or the host's
+notice about it wakes it; ``named_tasks``), own run terminals, own service exits (warm only)
+and/or a wake time, any number of each. Without selectors, any addressed mail wakes it.
+Owner words/controls and typed descendant escalations bypass the selection; mail from
+tasks it did not name waits.
 A sleeping ``wait_task``/``wait_tasks`` adds its descriptor (``task_wait``,
 ``native_task_wait``): its all/any mode decides the task terminal over the effective
 result its answer reads, a selected child's unseen attention beacon wakes it too and
@@ -52,6 +53,7 @@ import logging
 import pathlib
 import time
 import uuid
+from collections.abc import Mapping
 from typing import Any, Dict, Iterator, List
 
 log = logging.getLogger(__name__)
@@ -96,25 +98,32 @@ def _canonical_root(ctx: Any) -> pathlib.Path:
     return pathlib.Path(getattr(ctx, "budget_drive_root", None) or ctx.drive_root)
 
 
+def named_tasks(sleep: Any) -> List[str]:
+    """The tasks a sleep names, each once: its ``tasks``, then the ``senders`` a sleep saved before one list read
+    into the same set. Every reader of a saved sleep reads its named tasks here."""
+    sleep = sleep if isinstance(sleep, Mapping) else {}
+    return [str(task) for task in dict.fromkeys([*(sleep.get("tasks") or ()), *(sleep.get("senders") or ())]) if task]
+
+
 def selectors(ctx: Any, *, senders: Any = None, tasks: Any = None, runs: Any = None, services: Any = None,
               wake_at: Any = None, wake_after_sec: Any = None, reviewers: Any = None, selected_runs: list | None = None) -> Dict[str, Any]:
     """Validate the selected sources; ``ValueError`` names the first bad one.
 
-    Senders and tasks must be tasks this installation knows (a readable result);
-    runs must be delegated runs THIS task owns (its custody rows); services must be
-    this task's own, pinned to their current start. ``selected_runs`` receives checked custody, not part of the sleep.
+    Named tasks must be tasks this installation knows (a readable result): ``tasks``, with an older call's
+    ``senders`` read into the same list, each checked once; runs must be delegated runs THIS task owns (its
+    custody rows); services must be this task's own, pinned to their current start. ``selected_runs``
+    receives checked custody, not part of the sleep.
     """
     from ouroboros.task_results import load_task_result, validate_task_id
 
-    chosen = {"senders": _ids(senders, "senders"), "tasks": _ids(tasks, "tasks"), "runs": _ids(runs, "runs"),
+    chosen = {"tasks": list(dict.fromkeys(_ids(tasks, "tasks") + _ids(senders, "senders"))), "runs": _ids(runs, "runs"),
               "wake_at": _wake_at(wake_at, wake_after_sec)}
-    if chosen["senders"] or chosen["tasks"]:  # the root is read only when a task id needs checking
+    if chosen["tasks"]:  # the root is read only when a task id needs checking
         root = _canonical_root(ctx)
-        for key in ("senders", "tasks"):
-            for task_id in chosen[key]:
-                validate_task_id(task_id)
-                if not load_task_result(root, task_id, strict=True):
-                    raise ValueError(f"{key}: task {task_id} is unknown")
+        for task_id in chosen["tasks"]:
+            validate_task_id(task_id)
+            if not load_task_result(root, task_id, strict=True):
+                raise ValueError(f"tasks: task {task_id} is unknown")
     if chosen["runs"]:
         owned = _owned_runs(ctx)
         missing = [run_id for run_id in chosen["runs"] if run_id not in owned]
@@ -125,7 +134,7 @@ def selectors(ctx: Any, *, senders: Any = None, tasks: Any = None, runs: Any = N
     pins = _service_pins(ctx, _ids(services, "services"))
     if pins:  # absent otherwise: a sleep without services keeps its existing shape
         chosen["services"] = pins
-    chosen["any_mail"] = not (chosen["senders"] or chosen["tasks"] or chosen["runs"] or pins)
+    chosen["any_mail"] = not (chosen["tasks"] or chosen["runs"] or pins)
     if reviewers is not None:
         chosen.update(reviewer_slots=_ids(reviewers, "reviewers"), reviewers=[])
         chosen["any_mail"] = chosen["any_mail"] and not chosen["reviewer_slots"]
@@ -403,7 +412,7 @@ def credit_hold_source(ctx: Any, row: Dict[str, Any], view: Dict[str, Any]) -> N
 
 def withdraw_for_new_holds(ctx: Any, messages: list) -> bool:
     """At the actual park of an armed sleep (warm ``owner_wait.wait_after_tools``, cold ``enter_cold_sleep``):
-    one addressed read of each selected task and sender. A stop this actor was not shown, begun since arming
+    one addressed read of each named task. A stop this actor was not shown, begun since arming
     (a later call of the batch, another process), withdraws the sleep and reaches the mind as one complete
     notice that records it, so the same request then sleeps. No wake source: a stop that begins after the
     park wakes nothing. A failed read is logged and that task parks unrefreshed, as before."""
@@ -413,7 +422,7 @@ def withdraw_for_new_holds(ctx: Any, messages: list) -> bool:
     sleep, rows = getattr(ctx, "_model_sleep", None), {}
     if not isinstance(sleep, dict) or is_detach(sleep):
         return False
-    for task_id in dict.fromkeys([*(sleep.get("tasks") or ()), *(sleep.get("senders") or ())]):
+    for task_id in named_tasks(sleep):
         try:
             rows[task_id] = load_effective_task_result(_canonical_root(ctx), task_id, materialize_artifacts=False)
         except Exception:
@@ -451,11 +460,10 @@ def terminal_readiness(ctx: Any, chosen: Dict[str, Any], seen: Any = (), *, ordi
     from ouroboros.task_status import SETTLED_STATUSES
     from ouroboros.task_store import task_versions
 
-    ready, errors, delivered = [], [], set(seen)
+    ready, errors, delivered, named = [], [], set(seen), named_tasks(chosen)
     try:
         versions = ({tid: (None, (task_results.get(tid) or {}).get("status"), None) for tid in chosen.get("tasks", ())}
-                    if task_results is not None else
-                    task_versions(_canonical_root(ctx), chosen["tasks"]) if chosen.get("tasks") else {})
+                    if task_results is not None else task_versions(_canonical_root(ctx), named) if named else {})
         for task_id, (_, status, _) in versions.items():
             status = str(status or "").strip().lower()
             identity = f"task:{task_id}"
@@ -508,7 +516,7 @@ def wake_reason(ctx: Any, chosen: Dict[str, Any], *, seen: Any = (), review_entr
                 log.debug("Sleep readiness source unreadable for %s", ctx.task_id, exc_info=True)
             return None
 
-    entries = read_source(_wait_entries, ctx) or ()
+    entries, named = read_source(_wait_entries, ctx) or (), named_tasks(chosen)
     # A later control/owner input outranks an earlier ordinary message.
     owner_kinds = {KIND_OWNER_TEXT, KIND_QUIZ_ANSWER, KIND_QUIZ_CLOSED, KIND_CARD_INPUT}
     for entry in sorted(entries, key=lambda row: 2 if row.get("kind") == KIND_TASK_MESSAGE
@@ -530,11 +538,11 @@ def wake_reason(ctx: Any, chosen: Dict[str, Any], *, seen: Any = (), review_entr
         attention = attention if isinstance(attention, dict) else {}
         if (entry.get("provenance") == "system" and attention.get("kind") in {"silence", "deadline_expired"}
                 and attention.get("task_id") == source and attention.get("episode_id")
-                and attention.get("waiting_for_task_id") in chosen.get("tasks", [])):
+                and attention.get("waiting_for_task_id") in named):
             return f"work_attention:{source}"
         if (entry.get("provenance") == "descendant_task" or chosen.get("any_mail")
-                or source in chosen.get("senders", [])):
-            return f"mail:{source or 'unknown'}"
+                or source in named and entry.get("provenance") != "system"):  # a named task's own letter: host mail
+            return f"mail:{source or 'unknown'}"  # about it wakes as its end or the typed notice above, never as a letter
     from ouroboros.sleep_custody import seen_interactions
 
     # Questions need their responsible author, even when it selected another
@@ -704,14 +712,35 @@ class ColdSleepBlocked(ValueError):
                          + " — sleep warm, wait for them, or stop them first")
 
 
+def _named_rows(ctx: Any, chosen: Dict[str, Any]) -> tuple:
+    """``(rows, unread, ended)`` at arming: each named task's effective row, read once for its end and its holds (the
+    first failed read kept for the holds check), and the named tasks that already ended (settled, the end
+    ``terminal_readiness`` wakes on), by id and status. A native task wait keeps its own all/any rule: none ended."""
+    from ouroboros.task_status import SETTLED_STATUSES, load_effective_task_result
+
+    rows, unread = {}, None
+    for task_id in named_tasks(chosen):
+        try:
+            rows[task_id] = load_effective_task_result(_canonical_root(ctx), task_id, materialize_artifacts=False)
+        except Exception as exc:
+            unread = unread or exc
+    ended = [] if isinstance(chosen.get("task_wait"), dict) else [
+        {"task_id": task_id, "status": status} for task_id, row in rows.items()
+        if (status := str((row or {}).get("status") or "").strip().lower()) in SETTLED_STATUSES]
+    return rows, unread, ended
+
+
 def request_sleep(ctx: Any, chosen: Dict[str, Any], mode: str) -> Dict[str, Any]:
     """Check, then arm the sleep: warm parks after this tool batch
     (``wait_after_tools``), cold at the next round boundary (``enter_cold_sleep``).
 
     Already ready (selected mail unread, a selected terminal reached, the time
-    passed, owner input waiting): answered at once, nothing parks. A selected
-    task or sender held by a current stop this actor was not shown yet, or a
-    hold an earlier call of this batch returned, is answered the same way
+    passed, owner input waiting): answered at once, nothing parks. A named task
+    that already ended is told in the answer (``ended``) and left out of the
+    saved sleep, which arms on what can still happen (its unread letter still
+    answers at once); only when nothing else is left to wait on does its end
+    answer at once. A named task held by a current stop this actor was not shown
+    yet, or a hold an earlier call of this batch returned, is answered the same way
     (``dependency_held``; its caller's ``hold_notice`` withdraws a sleep this
     batch armed): the mind sees it before any park; the same request then arms. A cold request proposes
     transfer of exact bound external work; other live writers and services
@@ -721,19 +750,25 @@ def request_sleep(ctx: Any, chosen: Dict[str, Any], mode: str) -> Dict[str, Any]
         raise ValueError("services wake only a warm sleep: a cold sleep ends the process that holds them")
     from ouroboros.model_detach import is_detach
 
-    ready = wake_reason(ctx, chosen)
-    if ready and (not is_detach(chosen) or ready.startswith("control:")):
+    detach = is_detach(chosen)
+    rows, unread, ended = ({}, None, []) if detach else _named_rows(ctx, chosen)
+    told, seen, armed = ({"ended": ended} if ended else {}), (), chosen
+    live = [task_id for task_id in named_tasks(chosen) if task_id not in {row["task_id"] for row in ended}]
+    if ended and (live or any(chosen.get(key) for key in ("runs", "services", "reviewer_slots", "wake_at"))):
+        seen = [f"task:{row['task_id']}" for row in ended]  # told now: its end wakes no sleep, its letter still does
+        armed = {**{key: value for key, value in chosen.items() if key != "senders"}, "tasks": live}
+    ready = wake_reason(ctx, chosen, seen=seen)
+    if ready and (not detach or ready.startswith("control:")):
         questions = [] if ready.startswith("control:") else question_sources(ctx)
         return {"reason": "ready", "woke_by": ready, "slept": False, "mode": mode,
-                **({"questions": questions} if questions else {})}
-    if not is_detach(chosen):
-        from ouroboros.task_status import load_effective_task_result
-
-        holds = unshown_holds(ctx, {task_id: load_effective_task_result(
-            _canonical_root(ctx), task_id, materialize_artifacts=False)
-            for task_id in dict.fromkeys(chosen.get("tasks", []) + chosen.get("senders", []))})
+                **({"questions": questions} if questions else {}), **told}
+    if not detach:
+        if unread is not None:
+            raise unread
+        holds = unshown_holds(ctx, rows)
         if holds:
-            return {"reason": "dependency_held", "slept": False, "mode": mode, "held": holds, "note": HOLD_NOTE}
+            return {"reason": "dependency_held", "slept": False, "mode": mode, "held": holds, "note": HOLD_NOTE, **told}
+    chosen = armed
     from ouroboros.sleep_custody import transferable_pairs
     from ouroboros.task_carrier import LANE_CONVERSATION, execution_owner
     retains_lane = mode == MODE_WARM and execution_owner(ctx).get("lane") != LANE_CONVERSATION  # a turn holds none
@@ -754,7 +789,7 @@ def request_sleep(ctx: Any, chosen: Dict[str, Any], mode: str) -> Dict[str, Any]
             selected_rows = lane_rows(ctx, chosen.get("tasks") or ()) if project_id else {}
         else:
             selected_rows = {selected: load_task_result(_canonical_root(ctx), selected, strict=True) or {}
-                             for selected in set(chosen.get("tasks", []) + chosen.get("senders", []))}
+                             for selected in named_tasks(chosen)}
         queued = {selected: str(row.get("task_id") or selected) for selected, row in selected_rows.items()
                   if project_id and row.get("status") in {"requested", "scheduled"}
                   and str(row.get("root_task_id") or selected) != tree_id}
@@ -782,11 +817,13 @@ def request_sleep(ctx: Any, chosen: Dict[str, Any], mode: str) -> Dict[str, Any]
     ctx._owner_wait_deadline_at = chosen.get("wake_at") or ""
     return {"reason": "sleep_armed", "sleep_id": sleep_id, "mode": mode, "slept": False,
             "note": ("The sleep begins after this tool batch completes; you wake at the next round with the "
-                     "reason. Selected mail wakes you" if not chosen.get("any_mail")
+                     "reason. What you selected wakes you" if not chosen.get("any_mail")
                      else "The sleep begins after this tool batch completes; any addressed mail wakes you")
                     + "; owner input and a new question from your own executors always do."
+                    + (" The named tasks under ended had already ended: read their results; this sleep does not "
+                       "wait for them." if ended else "")
                     + gap_words(unwatched, "This cold sleep does not watch"),
-            **({"membership_gaps": unwatched} if unwatched else {})}
+            **({"membership_gaps": unwatched} if unwatched else {}), **told}
 
 
 def request_default_sleep(ctx: Any, chosen: Dict[str, Any]) -> Dict[str, Any]:
