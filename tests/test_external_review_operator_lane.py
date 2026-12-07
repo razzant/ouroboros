@@ -227,8 +227,9 @@ def test_operator_lane_is_the_commit_gate_dry_run_in_an_isolated_checkout(tmp_pa
 
 def test_operator_lane_freezes_the_authors_frames_before_its_checkout_and_every_seat_gets_them(tmp_path, monkeypatch):
     """``--frames-manifest`` resolves against the caller's folder before the isolated checkout is entered; the images
-    are frozen once into the review drive, each seat's request carries the exhibit and its brief names the frames, and
-    the settled custody leaves no project copy behind. Without it, no seat's request carries frames."""
+    are frozen once into the review drive, each seat's request carries the exhibit and its brief names the frames (the
+    session's as project copies, in a checkout that ignores nothing of ours), and the settled custody leaves no
+    project copy behind. Without it, no seat's request carries frames."""
     import hashlib
 
     import ouroboros.review_substrate as substrate
@@ -256,7 +257,12 @@ def test_operator_lane_freezes_the_authors_frames_before_its_checkout_and_every_
     for request in requests:
         given = request.session_task or json.dumps(request.messages, ensure_ascii=False)
         assert frame["sha256"] in given and "no WebKit engine on this install" in given
-    assert not list((tmp_path / "drive").rglob("*.holders"))
+    copy = f"project file .review-drive/{frames['task_id']}/frames/{frame['sha256']}.png"
+    assert any(copy in (request.session_task or "") for request in requests), "the session seat reads its project copy"
+    # The review's own checkout keeps no copy or holder mark; the snapshot a seat's retained view took at its
+    # freeze (``state/review_checkouts/views``) goes with the views' own pruning.
+    views = tmp_path / "drive" / "state" / "review_checkouts" / "views"
+    assert not [mark for mark in (tmp_path / "drive").rglob("*.holders") if views not in mark.parents]
 
 
 def test_operator_lane_runs_the_named_preflight_through_review_change(tmp_path, monkeypatch, capsys):

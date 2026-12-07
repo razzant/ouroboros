@@ -262,6 +262,7 @@ def collect_wave(ctx, root, attempt, record, continue_seats=None, *, reissue, re
     dispatches nothing. Already-settled records are read after reconciling any deferred attempt row (#2779)."""
     from ouroboros import review_pause
     from ouroboros.review_custody import _row_is_pending, prepare_frozen_review_reconciliation
+    from ouroboros.review_frames import release_recorded_frames
     from ouroboros.review_ledger import ledger_root, load_record, open_additional_seats
     from ouroboros.review_state_records import ReviewStateLockError
     from ouroboros.store import StoreError
@@ -299,6 +300,7 @@ def collect_wave(ctx, root, attempt, record, continue_seats=None, *, reissue, re
             reconcile_collected_attempt(root, ledger_root(ctx), attempt, record)
         except ReviewStateLockError as exc:
             result["attempt_row"] = _row_deferred(exc)
+        release_recorded_frames(ctx, attempt, record)  # settled while its author was away: the frames' copies go
         return result
     collector = copy.copy(ctx)
     collector._pending_review_attempt = attempt
@@ -339,6 +341,7 @@ def collect_wave(ctx, root, attempt, record, continue_seats=None, *, reissue, re
         if not foreign:
             raise
         row_deferred = _row_deferred(exc, "source_attempt_unavailable")
+    release_recorded_frames(ctx, attempt, settled, seats)  # the final settlement: no seat still reads the frames
     ctx._review_detached_operations = collector._review_detached_operations
     surface = reference_for(record, attempt)["surface"]
     handoff = {"record_id": record["record_id"], "state": settled.get("state")}

@@ -970,6 +970,39 @@ def test_real_packet_assembly_carries_the_frames_section_and_nothing_else_change
     assert framed["authored_frames"] == frames
 
 
+def test_a_wave_its_packet_seats_cannot_take_lets_go_of_the_frame_copies_it_made(evidence_context, tmp_path, monkeypatch):
+    """The preparation makes the session seat's copies before the packet is fitted. When that fit ends the wave with
+    nothing sent, the copies go with it; a wave that goes on to its seats keeps them for the seats to read."""
+    from ouroboros.review_frames import release_frames_session_view
+    from ouroboros.review_records import ReviewRouteKind
+    from ouroboros.tools import review, review_admission
+
+    ctx = evidence_context
+    (ctx.repo_dir / "README.md").write_text("SNAPSHOT\n")
+    subprocess.run(["git", "add", "README.md"], cwd=ctx.repo_dir, check=True)
+    monkeypatch.setattr(review, "_preflight_check", lambda *a: None)
+    monkeypatch.setattr(review, "_load_checklist_section", lambda *_a, **_k: "CHECKLIST_MARKER")
+    monkeypatch.setattr("ouroboros.reviewer_slot_config.commit_triad_delivery", lambda: {
+        "models": ["fixture", "harness=model"], "routes": [ReviewRouteKind.API_CHAT, ReviewRouteKind.AGENT_SESSION],
+        "slot_ids": ["triad-one", "triad-two"], "session_profiles": ["", ""], "subagent_ids": ["", ""],
+        "use_local": [False, False]})
+    monkeypatch.setattr(review_admission, "prepare_retrieving_seats", lambda ctx, row_plan, *a, **k: (row_plan, [], {}, None))
+    frames = _frozen(ctx, _frames_manifest(tmp_path / "shots"))
+
+    def prepare(fit_error):
+        monkeypatch.setattr(review, "_fit_triad_prompt", lambda *a, **k: ("PACKET", 0, fit_error))
+        ctx._commit_review_frames = dict(frames)
+        prepared, _early, exited = review._prepare_unified_review(ctx, "candidate", goal="INTENT_MARKER")
+        [view] = ctx._commit_review_frames["session_views"]
+        return prepared, exited, pathlib.Path(view["session_path"])
+    prepared, exited, copy = prepare("")
+    assert not exited and prepared["authored_frames"]["session_views"] and copy.is_file()
+    release_frames_session_view(prepared["authored_frames"])  # that wave's own settlement
+    prepared, exited, copy = prepare("⚠️ REVIEW_BLOCKED: the packet cannot be reduced to this seat's window")
+    assert exited and prepared is None and ctx._last_review_block_reason == "fixed_overflow"
+    assert not copy.exists()
+
+
 def test_two_reviews_hold_their_own_frame_copies_and_settling_one_leaves_the_other_readable(evidence_context, tmp_path):
     from ouroboros.review_frames import materialize_frames_session_view, release_frames_session_view
 
@@ -986,6 +1019,53 @@ def test_two_reviews_hold_their_own_frame_copies_and_settling_one_leaves_the_oth
     release_frames_session_view(second)
     assert not path.exists()
     assert read_actor_source_bytes(ctx.budget_drive_root, ctx.task_id, frames["frames"][0]["ref"]) == raw
+
+
+def test_the_first_framed_review_of_any_project_gets_its_project_copies(evidence_context, tmp_path):
+    """A project that ignores nothing of ours and an ordinary non-Git folder: the view's own ignore file comes first
+    (the history copies' setup), so the session reads the bytes and the project's status stays clean; a linked
+    ``.review-drive`` is never written through."""
+    from ouroboros.review_frames import frames_section, materialize_frames_session_view
+
+    ctx, raw = evidence_context, _png("red")
+    frames = _frozen(ctx, _frames_manifest(tmp_path / "shots", {"after.png": raw}))
+    fresh, plain = tmp_path / "fresh", tmp_path / "plain"
+    subprocess.run(["git", "init", "-q", str(fresh)], check=True)  # no ignore rule anywhere
+    plain.mkdir()
+    for project in (fresh, plain):
+        viewed = materialize_frames_session_view(frames, project)
+        [view] = viewed["session_views"]
+        assert (project / view["relative"]).read_bytes() == raw
+        assert f"project file {view['relative']}" in frames_section(viewed, delivery="session")
+    status = subprocess.run(["git", "status", "--porcelain", "--untracked-files=all"], cwd=fresh, check=True,
+                            capture_output=True, text=True)
+    assert status.stdout == ""
+    linked, elsewhere = tmp_path / "linked", tmp_path / "elsewhere"
+    linked.mkdir()
+    elsewhere.mkdir()
+    (linked / ".review-drive").symlink_to(elsewhere, target_is_directory=True)
+    refused = materialize_frames_session_view(frames, linked)
+    assert refused["session_views"] == [] and not list(elsewhere.iterdir())
+    assert "no project copy could be made" in frames_section(refused, delivery="session")
+
+
+def test_a_review_prepared_again_keeps_its_one_holder_mark_and_its_release_empties_the_folders(evidence_context, tmp_path):
+    from ouroboros.review_frames import materialize_frames_session_view, release_frames_session_view
+
+    ctx, raw = evidence_context, _png("red")
+    frames = _frozen(ctx, _frames_manifest(tmp_path / "shots", {"after.png": raw}))
+    first = materialize_frames_session_view(frames, ctx.repo_dir)
+    again = materialize_frames_session_view(first, ctx.repo_dir)  # a rejoin prepares its recorded exhibit again
+    path = pathlib.Path(again["session_views"][0]["session_path"])
+    assert [mark.name for mark in pathlib.Path(f"{path}.holders").iterdir()] == [first["session_views"][0]["holder"]]
+    task_folder = path.parent.parent
+    neighbour = task_folder / ("0" * 64 + ".txt")  # another retained source of the same task lives beside ``frames``
+    neighbour.write_text("a paged source", encoding="utf-8")
+    release_frames_session_view(again)  # the one mark goes, and the copy and its emptied ``frames`` folder with it
+    assert not path.exists() and not path.parent.exists() and neighbour.is_file()  # never a folder that holds anything
+    neighbour.unlink()
+    release_frames_session_view(materialize_frames_session_view(frames, ctx.repo_dir))
+    assert not task_folder.exists() and (ctx.repo_dir / ".review-drive" / ".gitignore").is_file()
 
 
 @pytest.mark.parametrize("pending", [False, True])

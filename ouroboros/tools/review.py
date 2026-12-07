@@ -830,6 +830,7 @@ def _prepare_unified_review(ctx: ToolContext, commit_message: str,
                 # already IN the fit terminal — fit_triad_prompt replaces the
                 # split clause for a managed subject, never appends below it.
                 ctx._last_review_block_reason = "fixed_overflow"
+                release_frames_session_view(frames)  # nothing is sent
                 return None, fit_error, True
 
     # Every retrieving seat receives ITS OWN two-part brief; one seat's missing

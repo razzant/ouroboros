@@ -280,15 +280,19 @@ def frames_section(exhibit: Any, *, delivery: str) -> str:
 
 
 def materialize_frames_session_view(exhibit: Any, repo_dir: Any) -> Any:
-    """Project copies of the frozen frames in the review checkout's ignored ``.review-drive`` view, each held by this
-    review (``.holders``, the history copies' rule): ``release_frames_session_view`` lets go of them when it settles,
-    and a copy another review still holds stays."""
+    """Project copies of the frozen frames in the ``.review-drive`` view of the tree a session reads, placed by the
+    view's one writer as the history copies are (``review_evidence.place_view_copy``: the view's own ignore file
+    first, an ordinary non-Git workspace directly) and never through a linked ``.review-drive`` or component. Each
+    is held by this review (``.holders``, the history copies' rule): ``release_frames_session_view`` lets go of
+    them when it settles, and a copy another review still holds stays. A preparation repeated for the same review
+    (a rejoin prepares its recorded exhibit again) keeps its holder mark, so no earlier mark is left behind."""
     if not exhibit or not exhibit.get("frames"):
         return exhibit
     from ouroboros.artifacts import read_actor_source_bytes
-    from ouroboros.utils import run_cmd, write_bytes_atomic
+    from ouroboros.review_evidence import place_view_copy
 
-    repo, holder, views = pathlib.Path(repo_dir).resolve(), uuid.uuid4().hex, []
+    repo, views = pathlib.Path(repo_dir).resolve(), []
+    holder = next((str(view["holder"]) for view in exhibit.get("session_views") or () if view.get("holder")), "") or uuid.uuid4().hex
     for frame in exhibit["frames"]:
         if frame.get("status") != "frozen":
             continue
@@ -297,9 +301,9 @@ def materialize_frames_session_view(exhibit: Any, repo_dir: Any) -> Any:
         path = repo.joinpath(*relative.parts)
         try:
             raw = read_actor_source_bytes(exhibit["data_root"], exhibit["task_id"], frame["ref"])
-            run_cmd(["git", "check-ignore", "--quiet", "--", relative.as_posix()], cwd=repo)
-            if not path.is_file() or path.read_bytes() != raw:
-                write_bytes_atomic(path, raw)
+            if any(part.is_symlink() for part in (path, *list(path.parents)[:3])):
+                raise OSError(f"{relative.as_posix()} is linked")  # never written through, the ignore file neither
+            place_view_copy(repo, relative, raw, project=True)
             (holders := pathlib.Path(f"{path}.holders")).mkdir(parents=True, exist_ok=True)
             (holders / holder).touch()
         except (OSError, ValueError, RuntimeError):
@@ -310,10 +314,38 @@ def materialize_frames_session_view(exhibit: Any, repo_dir: Any) -> Any:
 
 
 def release_frames_session_view(exhibit: Any) -> None:
-    """This review's project copies go with its settled custody; the frozen store copy stays with the task."""
+    """This review's project copies go with its settled custody, each with its last holder, and with the last copy
+    the ``frames`` folder and the task folder it emptied (never one that still holds anything); the frozen store
+    copy stays with the task."""
     from ouroboros.tools.review_brief_coupling import release_history_views
 
-    release_history_views((exhibit or {}).get("session_views"))
+    views = [view for view in (exhibit or {}).get("session_views") or () if view.get("session_path")]
+    release_history_views(views)
+    for folder in {pathlib.Path(view["session_path"]).parent for view in views}:
+        try:
+            folder.rmdir() if folder.is_dir() else None
+            folder.parent.rmdir()
+        except OSError:
+            continue  # another copy, another review's mark or a neighbouring source still lives there
+
+
+def release_recorded_frames(ctx: Any, attempt: Any, record: Any, seats: Any = ()) -> None:
+    """A wave finally settled through its reference lets go of the project copies its seats' recorded requests name
+    (``review_evidence.pending_commit_review_evidence``: the attempt's own record, never a new manifest). Only once
+    ``record`` is settled and no seat, on the record or among the ``seats`` just collected, is open or still owed:
+    a partial collection never takes a running reader's pictures."""
+    import copy
+
+    from ouroboros.review_custody import _row_is_pending
+    from ouroboros.review_evidence import pending_commit_review_evidence
+    from ouroboros.review_ledger import seat_open
+
+    rows = [row for row in (*((record or {}).get("rows") or ()), *seats) if isinstance(row, dict)]
+    if (record or {}).get("state") != "settled" or any(seat_open(row) or _row_is_pending(row) for row in rows):
+        return
+    reader = copy.copy(ctx)
+    reader._pending_review_attempt, reader._current_review_retry_key = attempt, attempt.review_retry_key
+    release_frames_session_view(pending_commit_review_evidence(reader, FRAMES_KEY))
 
 
 def frames_for_send(executor: Any) -> list:

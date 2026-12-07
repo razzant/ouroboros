@@ -1054,6 +1054,7 @@ def _materialize_checkout(root: str, checkout_root: pathlib.Path, checkout: path
 
 
 _DRIVE_POINTER = r"\.review-drive/([A-Za-z0-9_.-]+)/([0-9a-f]{64})\.txt"
+_FRAME_POINTER = r"\.review-drive/([A-Za-z0-9_.-]+)/frames/([0-9a-f]{64})\.([a-z0-9]+)"  # an author's frame (``review_frames``)
 
 
 def readonly_scope_root(body: Dict[str, Any]) -> str:
@@ -1100,7 +1101,7 @@ def released_subject(data_root: Any, record: Dict[str, Any], root: str, invocati
     """What a released read-only checkout held, from records only, never today's index or worktree (#2796): the
     subject its review record names (recorded parent and tree; their patch must give the recorded diff) and the exact
     ref of every ``.review-drive`` view the seat's original request names, transitively (a paged turn names the paged
-    brief, which names the paged diff and evidence). The mapping rides the successor's START row (``review_continuation.RESTORE_KEY``),
+    brief, which names the paged diff and evidence; an author's frame comes from its frozen store copy and names none). The mapping rides the successor's START row (``review_continuation.RESTORE_KEY``),
     so every send of it, a crash replay included, restores from these refs alone (``restore_released_subject``).
     ``owner``: the task deciding the continuation. Raises ``ValueError``."""
     import json
@@ -1126,14 +1127,18 @@ def released_subject(data_root: Any, record: Dict[str, Any], root: str, invocati
     sources: Dict[str, Dict[str, Any]] = {}
     pending = [json.dumps(invocation.get("request") or {}, ensure_ascii=False)]
     while pending:
-        for task, digest in re.findall(_DRIVE_POINTER, pending.pop()):
-            relative = f".review-drive/{task}/{digest}.txt"
+        text = pending.pop()
+        named = [(task, digest, f"{digest}.txt") for task, digest in re.findall(_DRIVE_POINTER, text)] + [
+            (task, digest, f"frames/{digest}.{extension}") for task, digest, extension in re.findall(_FRAME_POINTER, text)]
+        for task, digest, name in named:
+            relative = f".review-drive/{task}/{name}"
             if relative not in sources:
                 ref = _source_ref(data_root, validate_task_id(task), digest, recorded)
                 if not ref:
                     raise ValueError(f"the retained source {relative} its request names is no longer held")
                 sources[relative] = {**ref, "task_id": task}
-                pending.append(read_actor_source_bytes(data_root, task, ref).decode("utf-8", "replace"))
+                if name.endswith(".txt"):  # a text source may name further views
+                    pending.append(read_actor_source_bytes(data_root, task, ref).decode("utf-8", "replace"))
     return {"root": root, "owner_task": str(owner or record.get("task_id") or ""),
             "subject": {"root": repo, "base": parent, "tree_sha": tree, "diff_sha": diff_sha},
             "sources": [{"relative": relative, **ref} for relative, ref in sorted(sources.items())]}

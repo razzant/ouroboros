@@ -878,6 +878,51 @@ def test_a_released_read_only_checkout_is_materialized_again_from_its_record_bef
     assert marker["task_id"] == a.ctx.task_id, "the checkout pass retires it as any checkout of this task"
 
 
+def test_a_continued_read_only_seat_gets_the_authors_frames_back_with_its_sources(stopped_wave, monkeypatch, tmp_path):
+    """The seat's original request names the author's frames as project files of its released checkout. Its
+    continuation puts each back at that path from the frozen store copy, byte for byte, before the successor START
+    is POSTed, though the author's own files are gone by then."""
+    import hashlib
+    import pathlib
+    import shutil
+
+    from ouroboros.review_frames import freeze_frames_manifest, materialize_frames_session_view
+    from ouroboros.tools import review
+    from tests.test_commit_review_task_evidence import _frames_manifest, _png
+
+    a, raw = stopped_wave, _png("red")
+    digest = hashlib.sha256(raw).hexdigest()
+    exhibit = freeze_frames_manifest(_frames_manifest(tmp_path / "shots", {"after.png": raw}), data_root=a.data,
+                                     task_id=a.ctx.task_id)
+    (a.repo / ".gitignore").write_text("/.review-drive/\n", encoding="utf-8")  # the reviewed tree ignores the view
+    _git(a.repo, "add", ".gitignore")
+    inner = review._prepare_unified_review
+
+    def framed(ctx, *args, **kwargs):  # the real preparation's step for a session seat (tools/review.py)
+        prepared, early, exited = inner(ctx, *args, **kwargs)
+        ctx._commit_review_frames = prepared["authored_frames"] = materialize_frames_session_view(
+            exhibit, prepared["target_repo"])
+        return prepared, early, exited
+    monkeypatch.setattr(review, "_prepare_unified_review", framed)
+    first, original = _released_range_wave(a, monkeypatch)
+    root = pathlib.Path(original["scope"]["root"])
+    relative = f".review-drive/{a.ctx.task_id}/frames/{digest}.png"
+    assert not root.exists() and first["continuable_seats"], first
+    shutil.rmtree(tmp_path / "shots")
+    seen, real = [], a.engine.start
+
+    def start(gateway, request, key):
+        here = pathlib.Path(request["scope"]["root"]) / relative
+        seen.append(hashlib.sha256(here.read_bytes()).hexdigest() if here.is_file() else "the frame is not there")
+        return real(gateway, request, key)
+    a.engine.start = start
+    out = _call(a, review_reference=first["review_reference"], continue_seats=[
+        {"seat_id": "second", "operation_id": first["continuable_seats"][0]["operation_id"]}])
+    assert out.get("status") not in {"refused", "decided_unsent"}, out
+    assert seen == [digest], "the continued seat reads the frame its original brief names"
+    assert SESSION_ANSWER in json.dumps(_seat(a, first["record_id"]))
+
+
 def test_a_released_checkout_whose_sources_are_gone_is_refused_before_any_choice(stopped_wave, monkeypatch):
     """The negative control: a retained source the original request names is no longer held, so the subject cannot be
     restored; the choice is refused typed at $0 before it is recorded, and nothing is POSTed."""

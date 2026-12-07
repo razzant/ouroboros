@@ -832,6 +832,60 @@ def test_review_change_hears_mail_and_the_same_unchanged_call_collects_its_wave(
     assert _commit_count(a) == 1
 
 
+def test_a_wave_collected_by_its_reference_lets_go_of_its_frame_copies_only_once_no_seat_reads(author, monkeypatch, tmp_path):
+    """A review that returned pending keeps the project copies of the author's frames: a seat may still read them.
+    A collection through the reference that leaves while a seat is still owed takes nothing; the final settlement
+    through the reference releases them, from the views the seats' own recorded requests name."""
+    from ouroboros.review_frames import freeze_frames_manifest, materialize_frames_session_view
+    from ouroboros.tools import review
+    from ouroboros.tools.review_change import _handle_review_change
+    from tests.review_pool_rosters import pool_roster, pool_seat, set_review_pool
+    from tests.test_commit_review_task_evidence import _frames_manifest
+
+    set_review_pool(monkeypatch, pool_roster(pool_seat("first", "test/m1", delivery="native"),
+                                             pool_seat("second", "test/m2", delivery="native")))
+    a, outcome = author, {}
+    exhibit = freeze_frames_manifest(_frames_manifest(tmp_path / "shots"), data_root=a.data, task_id=TASK)
+    (a.repo / ".git" / "info" / "exclude").write_text("/.review-drive/\n", encoding="utf-8")
+    inner = review._prepare_unified_review
+
+    def framed(ctx, *args, **kwargs):  # the real preparation's step for a session seat, in a project read in place
+        prepared, early, exited = inner(ctx, *args, **kwargs)
+        ctx._commit_review_frames = prepared["authored_frames"] = materialize_frames_session_view(
+            dict(getattr(ctx, "_commit_review_frames", None) or exhibit), a.repo)
+        return prepared, early, exited
+    monkeypatch.setattr(review, "_prepare_unified_review", framed)
+    _git(a.repo, "add", "change.py")
+    thread = _review_change(a, outcome)
+    assert a.reviewer.sent["m1"].wait(60) and a.reviewer.preparing_m2.wait(60)
+    write_owner_message(a.data, "Is the review done?", TASK)
+    _join(thread)
+    first = _payload(outcome["result"])
+    copies = a.repo / ".review-drive" / TASK
+    [copy] = (copies / "frames").glob("*.png")
+    assert first["state"] != "settled" and copy.is_file()
+
+    def collect(key):
+        def run():
+            with _parent(a):
+                outcome[key] = _handle_review_change(a.ctx, review_reference=first["review_reference"])
+        return _produce(a, run)
+    _read_mail(a)
+    partial = collect("partial")  # joins the wave while both seats are still owed, and leaves on the next message
+    write_owner_message(a.data, "And now?", TASK)
+    _join(partial)
+    assert _payload(outcome["partial"])["state"] != "settled", outcome["partial"]
+    assert copy.is_file() and list(pathlib.Path(f"{copy}.holders").iterdir()), "a running reader keeps its pictures"
+    _read_mail(a)
+    final = collect("final")
+    a.reviewer.release()
+    _join(final)
+    settled = _payload(outcome["final"])
+    assert settled["state"] == "settled" and settled["record_id"] == first["record_id"], outcome["final"]
+    assert not copies.exists(), "the settled wave lets go of the frames' project copies and the folders they emptied"
+    assert sorted(a.reviewer.rounds) == ["m1", "m2"], "no second paid send"
+
+
 def test_negative_without_frozen_custody_detection_another_candidate_gets_no_panel(author, monkeypatch):
     """Negative control for f4: read A's open custody as live-index reading (the old overlap
     guard) and B's call is never reviewed while A is open: it is refused or folded into A's

@@ -212,30 +212,49 @@ def pending_skill_review_origin(ctx: Any) -> tuple[dict, str]:
     return execution, wave_id
 
 
-def materialize_commit_review_session_view(evidence: dict, repo_dir: Any, *, private: bool = False) -> dict:
-    """Put exact canonical bytes inside this review's already-ignored project. ``private``: a seat's host-made copy,
-    whose capture leaves ``.review-drive/`` out: no ignore rule is consulted, and a linked placement refuses."""
+def place_view_copy(repo_dir: Any, relative: Any, raw: bytes, *, private: bool = False, project: bool = False) -> pathlib.Path:
+    """The one writer of a disposable ``.review-drive`` copy, at ``relative`` inside ``repo_dir``; raises when it
+    cannot place it. By default the tree must already ignore the path (a review checkout). ``project``: a tree the
+    review did not prepare (a reader's own project): the view's own ignore file is written first, so nothing of ours
+    can enter a contributor's index whatever the project ignores (Astra RA6D D5), and an ordinary non-Git workspace,
+    where no ignore check is meaningful, takes the copy directly. ``private``: a seat's host-made copy, whose
+    capture leaves ``.review-drive/`` out: no ignore rule is consulted or written, and a linked placement refuses."""
+    from ouroboros.utils import run_cmd, write_bytes_atomic
+
+    repo, relative = pathlib.Path(repo_dir).resolve(), pathlib.PurePath(relative)
+    path = repo / relative
+    if private:
+        if any(part.is_symlink() for part in (path.parent.parent, path.parent, path)):
+            raise OSError(f"{relative.as_posix()} is linked in the private copy")  # never written through
+    else:
+        if project and not (ignore := repo / ".review-drive" / ".gitignore").is_file():
+            write_bytes_atomic(ignore, b"# Ouroboros review copies: disposable, never part of the project\n*\n")
+        try:
+            run_cmd(["git", "check-ignore", "--quiet", "--", relative.as_posix()], cwd=repo)
+        except (OSError, RuntimeError):
+            if not project or (repo / ".git").exists():
+                raise
+    if not path.is_file() or path.read_bytes() != raw:
+        write_bytes_atomic(path, raw)
+    return path
+
+
+def materialize_commit_review_session_view(evidence: dict, repo_dir: Any, *, private: bool = False,
+                                           project: bool = False) -> dict:
+    """Put exact canonical bytes inside this review's ``.review-drive`` view through its one writer
+    (``place_view_copy``, which reads ``private`` and ``project``)."""
     if not evidence or not evidence.get("source_ref"):
         return evidence or {}
     from ouroboros.artifacts import read_actor_source_bytes
     from ouroboros.task_results import validate_task_id
-    from ouroboros.utils import run_cmd, write_bytes_atomic
 
     result = dict(evidence)
     try:
         task_id = validate_task_id(evidence["task_id"])
         source_ref = evidence["source_ref"]
-        digest = str(source_ref["sha256"])
         raw = read_actor_source_bytes(evidence["data_root"], task_id, source_ref)
-        relative = pathlib.Path(".review-drive") / task_id / (digest + ".txt")
-        repo = pathlib.Path(repo_dir).resolve()
-        if not private:
-            run_cmd(["git", "check-ignore", "--quiet", "--", relative.as_posix()], cwd=repo)
-        path = repo / relative
-        if private and any(part.is_symlink() for part in (path.parent.parent, path.parent, path)):
-            raise OSError(f"{relative.as_posix()} is linked in the private copy")  # never written through
-        if not path.is_file() or path.read_bytes() != raw:
-            write_bytes_atomic(path, raw)
+        relative = pathlib.Path(".review-drive") / task_id / (str(source_ref["sha256"]) + ".txt")
+        path = place_view_copy(repo_dir, relative, raw, private=private, project=project)
         result.update(session_path=str(path), session_relative_path=relative.as_posix(), session_source_status="ready")
     except (OSError, ValueError, TypeError, KeyError, RuntimeError) as exc:
         result.update(session_source_status="unavailable", session_source_error=type(exc).__name__)
