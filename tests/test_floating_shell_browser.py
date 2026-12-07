@@ -27,6 +27,17 @@ def shell_ui(request, monkeypatch):
     return ui
 
 
+@pytest.fixture
+def chromium_ui(request, monkeypatch):
+    # Only Chromium's protocol drives a real file drag (WebKit has no such door), so those cases are collected there
+    # alone: a case skipped in the other engine is a red one in the lane.
+    monkeypatch.setenv("OUROBOROS_UI_BROWSER_ENGINE", "chromium")
+    ui = request.getfixturevalue("subscription_ui")
+    ui["engine"] = "chromium"
+    ui["engine_version"] = ui["page"].context.browser.version
+    return ui
+
+
 def _gap_history(page, transport):
     reads = []
 
@@ -981,7 +992,8 @@ def test_with_two_rooms_on_screen_the_file_goes_to_the_room_under_the_pointer(sh
 def test_mains_words_stand_whole_in_the_part_of_its_field_a_docked_project_leaves(shell_ui, panel, small):
     """Main's field runs under a docked Project's panel. While Main receives, its words keep to the part of the field
     that shows and are read whole there: on one line at the placeholder's size where that fits (a wide strip), and in
-    small lines where it does not (a narrow strip), never cut by the panel or by an ellipsis."""
+    small lines where it does not (a narrow strip), or in the compact words where the fonts leave no room for those
+    either; never cut by the panel or by an ellipsis."""
     page = _desk(shell_ui, projects=[PROJECT])
     facts = {"engine": shell_ui["engine"], "panel": panel}
     try:
@@ -993,10 +1005,14 @@ def test_mains_words_stand_whole_in_the_part_of_its_field_a_docked_project_leave
         record(f"window-drop-shown-part-{panel}-{shell_ui['engine']}", facts)
         page.close()
     held = facts["strip"]["held"]
-    assert held["lit"] == ["page-chat"] and held["words"] == "Drop files to attach to Main", ("the case: Main receives", facts)
+    # In the narrow strip the fonts decide whether the sentence still fits in small lines; where it does not (the Linux
+    # runner's faces are wider), the field says its compact words there, as it does beside a draft. Either way whole.
+    sentence, compact = "Drop files to attach to Main", "Attach to Main"
+    assert held["lit"] == ["page-chat"] and held["words"] in ((sentence, compact) if small else (sentence,)), ("the case: Main receives", facts)
     assert held["field"]["right"] > facts["edge"], ("the case: the field runs under the panel", facts)
     assert held["hint"]["right"] <= facts["edge"] + 0.5, ("the words keep to the part that shows", facts)
-    assert held["fit"] == {"small": small, "whole": True}, ("whole: one line where it fits, small lines where not", facts)
+    assert held["fit"]["whole"] and (held["fit"]["small"] == small or held["words"] == compact), (
+        "whole: one line where it fits, small lines where not, compact words where even those do not", facts)
     assert _names(held, facts["edge"]), ("the room's name is drawn in the part that shows", facts)
     assert held["field"]["height"] == facts["strip"]["after"]["field"]["height"], ("no height moves", facts)
 
@@ -1192,18 +1208,16 @@ def test_a_typed_draft_stays_whole_under_the_words_of_a_file_drag(shell_ui):
     assert reply["hint"]["top"] >= reply["quote"] - 0.5, ("with a staged reply the words are below its quote", reply)
 
 
-def test_a_real_file_drag_ends_at_a_frame_and_at_the_windows_edge(shell_ui, tmp_path):
+def test_a_real_file_drag_ends_at_a_frame_and_at_the_windows_edge(chromium_ui, tmp_path):
     """The synthetic drags above send the events the tests choose; this one lets the engine send its own for a file its
     protocol drags (Chromium only: WebKit has no such door). Held over the sidebar, Main's field lights. A skill's frame
     is another document the page cannot see into: at its boundary the light leaves, and comes back when the file returns
     over the page; past the window's edge it leaves again. Let go over the sidebar, the file is staged in Main; let go
     over Settings, nobody takes it and the page stays where it was."""
-    if shell_ui["engine"] != "chromium":
-        pytest.skip("only Chromium's protocol drives a real file drag")
     dropped = tmp_path / "dropped.txt"
     dropped.write_text("a real file", encoding="utf-8")
-    page = _desk(shell_ui)
-    facts = {"engine": shell_ui["engine"]}
+    page = _desk(chromium_ui)
+    facts = {"engine": chromium_ui["engine"]}
     drag = page.context.new_cdp_session(page)
 
     def send(kind, point):
@@ -1246,25 +1260,23 @@ def test_a_real_file_drag_ends_at_a_frame_and_at_the_windows_edge(shell_ui, tmp_
         facts["settings"] = {"lit": receives(None), "stayed": page.url == url and page.locator("#page-settings.active").count() == 1,
                              "staged": page.locator(".attach-badge").count()}
     finally:
-        record(f"window-drop-real-{shell_ui['engine']}", facts)
+        record(f"window-drop-real-{chromium_ui['engine']}", facts)
         page.close()
     assert facts["sidebar"] == ["chat-input-area"] and facts["back"] == ["chat-input-area"], ("over the page Main's field lights", facts)
     assert facts["frame"] == [] and facts["edge"] == [] and facts["dropped"] == [], ("a frame, the edge and the drop end it", facts)
     assert facts["settings"] == {"lit": [], "stayed": True, "staged": 1}, ("over Settings nobody takes it, the page stays", facts)
 
 
-def test_a_real_file_drag_that_ends_without_a_word_leaves_nothing_softened(shell_ui, tmp_path):
+def test_a_real_file_drag_that_ends_without_a_word_leaves_nothing_softened(chromium_ui, tmp_path):
     """What the engine itself sends for a file its protocol drags (Chromium only). Held over a row of the feed that is
     then taken out of the document (a row redrawn, a notice gone) and carried past the window's edge: the leave no
     longer reaches the window, and the light and the softening still leave with it. A drag cancelled without a word to
     the page (Escape, the file let go elsewhere): the pointer coming back with no button down ends what it left, and
     so does a key, so the keyboard's way to Settings finds nothing softened."""
-    if shell_ui["engine"] != "chromium":
-        pytest.skip("only Chromium's protocol drives a real file drag")
     dropped = tmp_path / "dropped.txt"
     dropped.write_text("a real file", encoding="utf-8")
-    page = _desk(shell_ui)
-    facts = {"engine": shell_ui["engine"]}
+    page = _desk(chromium_ui)
+    facts = {"engine": chromium_ui["engine"]}
     drag = page.context.new_cdp_session(page)
 
     def send(kind, point):
@@ -1312,7 +1324,7 @@ def test_a_real_file_drag_that_ends_without_a_word_leaves_nothing_softened(shell
         page.wait_for_selector("#page-settings.active")
         facts["cancelled, the keyboard to Settings"] = state(None)
     finally:
-        record(f"window-drop-silent-end-{shell_ui['engine']}", facts)
+        record(f"window-drop-silent-end-{chromium_ui['engine']}", facts)
         page.close()
     assert facts["held"] == lit and facts["again"] == lit, ("the case: the drag lights Main's field and softens the window", facts)
     for end in ("row gone, then past the edge", "cancelled, the pointer back with no press", "cancelled, the keyboard to Settings"):
