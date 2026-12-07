@@ -474,7 +474,7 @@ def persist_physical_candidate(
     except Exception:
         log.debug('Prepared request inventory unavailable', exc_info=True)
         inventory = {'status': 'unavailable'}
-    lead_rule = delivered_lead_rule(candidate, layout)
+    lead_rule = delivered_lead_rule(candidate, layout, contribution_input[0] if contribution_input else ())
     projected = physical_custody_projection(candidate)
     custody_projected = projected != candidate
     persisted = persist_call(

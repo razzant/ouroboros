@@ -2,7 +2,9 @@
 
 Only the host's own description of the chronicle tool, where the host delivered it, proves delivery: a schema of
 the final host projection, or the host's own entry for it in the built-in subsection of the connections map the
-request's verified layout locates in the sent text (an MCP tool of the same short name proves nothing). For an
+request's verified layout locates in the sent text (an MCP tool of the same short name proves nothing), or a
+tool result of this request whose producer rendered that schema in its own reply (``enable_tools``, a schema-only read,
+the gateway's schema note) and recorded it typed (``LEAD_FACT``), delivered whole and read back as recorded. For an
 external engine that projection is what is handed to its interface; its own internal transformations are unobserved.
 No instruction in messages proves this fact.
 """
@@ -12,6 +14,7 @@ from collections.abc import Iterable, Mapping
 log = logging.getLogger(__name__)
 
 LEAD_RULE_VERSION = 1
+LEAD_FACT = "chronicle_lead_rule"
 LEAD_RULE = (
     "A note's, page's or part's first sentence is its lead, my shortest telling of it: "
     "in a tight window my later self and my other foci read that sentence in place of "
@@ -19,9 +22,20 @@ LEAD_RULE = (
 )
 
 
-def delivered_lead_rule(candidate: Mapping, layout: Iterable = ()) -> int | None:
+def shows_lead_rule(schema) -> bool:
+    """Whether a rendered schema is the host's chronicle tool carrying the current rule in its description."""
+    return (isinstance(schema, Mapping) and schema.get("name") == "chronicle_write"
+            and LEAD_RULE in str(schema.get("description") or ""))
+
+
+def lead_fact(schemas: Iterable) -> dict:
+    """The typed fact a producer that rendered these schemas in its reply publishes in its result's ``meta``."""
+    return {LEAD_FACT: LEAD_RULE_VERSION} if any(shows_lead_rule(schema) for schema in schemas) else {}
+
+
+def delivered_lead_rule(candidate: Mapping, layout: Iterable = (), rows: Iterable = ()) -> int | None:
     """The revision delivered by this attempt, or None; missing delivery never forbids a write. ``layout``: the
-    request's ``context_assembly_trace.verified_layout``."""
+    request's ``context_assembly_trace.verified_layout``; ``rows``: its bound rows (``contribution_input``)."""
     projections = [candidate]
     for event in candidate.get("events") or ():
         if isinstance(event, Mapping):
@@ -33,15 +47,23 @@ def delivered_lead_rule(candidate: Mapping, layout: Iterable = ()) -> int | None
                 continue
             if "functionDeclarations" in tool:
                 schemas.extend(tool["functionDeclarations"])
-            schema = tool.get("function") or tool.get("custom") or tool
-            if (isinstance(schema, Mapping) and schema.get("name") == "chronicle_write"
-                    and LEAD_RULE in str(schema.get("description") or "")):
+            if shows_lead_rule(tool.get("function") or tool.get("custom") or tool):
                 return LEAD_RULE_VERSION
     try:
-        return LEAD_RULE_VERSION if _in_connections(candidate, layout) else None
-    except Exception:  # an unreadable layout proves nothing and never stops the seal
-        log.debug("Block B lead delivery not read", exc_info=True)
+        return LEAD_RULE_VERSION if _in_connections(candidate, layout) or _in_schema_reply(rows) else None
+    except Exception:  # an unreadable layout or row proves nothing and never stops the seal
+        log.debug("Block B or schema-reply lead delivery not read", exc_info=True)
         return None
+
+
+def _in_schema_reply(rows: Iterable) -> bool:
+    """Whether a tool row of this request carries the producer's fact and still reads back as recorded: the same
+    call occurrence, the same delivered text (``read_tool_result_record``); the fact is kept only for a whole view."""
+    from ouroboros.tool_result_record import read_tool_result_record
+
+    return any(isinstance(row, Mapping) and row.get("role") == "tool"
+               and (record := read_tool_result_record(row))["state"] == "recorded"
+               and record["facts"].get(LEAD_FACT) == LEAD_RULE_VERSION for row in rows or ())
 
 
 def _in_connections(candidate: Mapping, layout: Iterable) -> bool:
