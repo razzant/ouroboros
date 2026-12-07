@@ -2844,7 +2844,7 @@ def test_a_first_install_takes_the_verified_runtime_and_an_installed_one_is_upda
     """Which llama-cpp-python the install asks pip for follows the real install record on this interpreter's own
     import path (``importlib.metadata`` of the Python the server runs, 3.10 in the packaged app): none installed takes
     exactly ``VERIFIED_RUNTIME_VERSION`` without ``--upgrade``, an installed one upgrades to the newest. The line to
-    type by hand is that argv, and the status says both versions (``runtime_version``, ``runtime_verified_version``)
+    type by hand is that argv, and the status says both versions (``runtime_package_version``, ``runtime_verified_version``)
     from the same name. A ``--user`` install is found in the user site also where that folder is not on the path."""
     import asyncio  # noqa: F401  (with the next two: loaded before the import path below holds nothing else)
     import importlib.metadata  # noqa: F401
@@ -2877,7 +2877,7 @@ def test_a_first_install_takes_the_verified_runtime_and_an_installed_one_is_upda
     manager = local_model.LocalModelManager()
     manager._runtime_status = "ok" if installed else "missing"
     status = _status_answer(monkeypatch, manager)
-    assert (status["runtime_version"], status["runtime_verified_version"]) == (installed, "0.3.38")
+    assert (status["runtime_package_version"], status["runtime_verified_version"]) == (installed, "0.3.38")
     # The packaged interpreter installs with --user: its record is read where pip wrote it.
     user_site = tmp_path / "userbase" / "site-packages"
     record(user_site, "0.3.38")

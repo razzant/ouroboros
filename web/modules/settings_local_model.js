@@ -1,7 +1,7 @@
 /** Settings › Models › Local model (docs/DESIGN.md "Settings"): what Start launches, as rows that save themselves, and
  *  the local model's own Start, Stop, Test and Install, which is also the update of a runtime that could not read the
  *  model file; the status says on every answer whether this server installs it (`runtime_install`). A first install
- *  takes the version Ouroboros is verified with; where a runtime is installed (`runtime_version`) the same press
+ *  takes the version Ouroboros is verified with; where a runtime is installed (`runtime_package_version`) the same press
  *  updates it to the newest release, and asks first (`UPDATE_QUESTION`). A saved change
  *  applies when the local model is stopped and started again (its row says so); nothing here asks for a restart of
  *  Ouroboros. The status is read while this page is on screen. The server owns any start requested with the install. */
@@ -94,7 +94,7 @@ function mountLocalModel(container, { path, ctx }) {
     let reads = 0;  // every status read's number: the newest answer that arrives is shown, an older one never
     let shown = 0;
     let refused = null;  // a Start's 412: its pip line, for the first status read begun after it (`readStatus`)
-    let versions = { installed: '', verified: '' };  // the last status read's `runtime_version` and `runtime_verified_version`
+    let versions = { installed: '', verified: '' };  // the last status read's `runtime_package_version` and `runtime_verified_version`
     const onScreen = () => alive && ctx.state?.activePage === 'settings' && ctx.state?.settingsPath === path && !globalThis.document?.hidden;
     // What Start launches: the fields as they stand now (a field commits when it is left, so these are the saved ones).
     const typed = (key) => String(container.querySelector(`[data-setting-row="${key}"] [data-setting-control]`)?.value ?? '').trim();
@@ -142,7 +142,7 @@ function mountLocalModel(container, { path, ctx }) {
         // (`runtime_check_error`) is checked again by Start, never upgraded on a guess.
         const runtime = d.runtime_status;
         const offer = d.runtime_install;
-        versions = { installed: d.runtime_version || '', verified: d.runtime_verified_version || '' };
+        versions = { installed: d.runtime_package_version || '', verified: d.runtime_verified_version || '' };
         const refusal = localModelRefusal(d);
         showNote(refusal);
         installWord(runtime === 'missing' && d.runtime_load_error ? 'unloadable' : runtime);

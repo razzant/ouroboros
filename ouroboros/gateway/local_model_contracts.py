@@ -80,7 +80,7 @@ class LocalModelStatusResponse(TypedDict, total=False):
     pending_start: Optional[LocalModelStartRequest]  # accepted click-time fields until spawn, failure or Stop
     stoppable: bool  # a process it started is still its own, also one a Stop could not end or see end: Stop again
     runtime_install_log: str  # the last 500 characters, with why the install's import check failed
-    runtime_version: str  # the installed llama-cpp-python; "" when none is installed
+    runtime_package_version: str  # the installed llama-cpp-python; "" when none is installed
     runtime_verified_version: str  # the release Ouroboros's checks run against: what a first install takes
     settings_application: Dict[str, Any]  # {status, pending_keys, unknown_keys, summary}
 

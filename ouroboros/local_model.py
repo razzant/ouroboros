@@ -291,7 +291,7 @@ class LocalModelManager:
             "runtime_check_error": self._runtime_check_error if runtime == "missing" else "",
             "runtime_install_log": self._runtime_install_log[-500:] if self._runtime_install_log else "",
             # The installed llama-cpp-python ("" when none is) and the one Ouroboros's checks run against.
-            "runtime_version": local_model_launch.installed_runtime_version(),
+            "runtime_package_version": local_model_launch.installed_runtime_version(),
             "runtime_verified_version": local_model_launch.VERIFIED_RUNTIME_VERSION,
             "pending_start": None if self._install_cancelled.is_set() else self._pending_start,
             # A process this manager started is still its own, also one a Stop could not end: Stop can be pressed again.

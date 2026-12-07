@@ -1850,11 +1850,11 @@ test('a first install asks nothing; an install over an installed runtime is an u
     let answer = false;
     page.ctx.ask = async (question) => { questions.push(question); return answer; };
     // No runtime is installed: the server takes the verified version, and the press goes straight to it.
-    await page.status(state('offline', 'missing', { runtime_version: '', runtime_verified_version: '0.3.38' }));
+    await page.status(state('offline', 'missing', { runtime_package_version: '', runtime_verified_version: '0.3.38' }));
     await page.press(page.install);
     assert.deepEqual([questions.length, page.asked.splice(0)], [0, [{ start_after_install: LAUNCH }]]);
     // One is installed and could not read the file: the same press would take the newest release. Cancel sends nothing.
-    await page.status({ ...REFUSED, runtime_version: '0.3.19', runtime_verified_version: '0.3.38' });
+    await page.status({ ...REFUSED, runtime_package_version: '0.3.19', runtime_verified_version: '0.3.38' });
     await page.press(page.install);
     assert.equal(questions.length, 1);
     assert.deepEqual([questions[0].title, questions[0].confirmLabel, questions[0].bodyParams],
@@ -1867,7 +1867,7 @@ test('a first install asks nothing; an install over an installed runtime is an u
     // The result names the version the install left, and the verified one when it is another.
     for (const [version, text] of [['0.3.38', 'Offline · runtime 0.3.38 installed'],
         ['0.3.40', 'Offline · runtime 0.3.40 installed · Ouroboros is verified with 0.3.38'], ['', 'Offline · runtime installed']]) {
-        const installed = state('offline', 'install_ok', { runtime_version: version, runtime_verified_version: '0.3.38' });
+        const installed = state('offline', 'install_ok', { runtime_package_version: version, runtime_verified_version: '0.3.38' });
         assert.equal(localModelStatusWords(installed).text, text);
         assert.equal(localModelStatusWords(installed, { setup: true }).text, text, 'setup says the same');
     }
