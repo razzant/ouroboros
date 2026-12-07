@@ -24,7 +24,7 @@ from urllib.parse import urlparse
 
 import pytest
 
-from tests.settings_browser_helpers import HOME, open_settings
+from tests.settings_browser_helpers import HOME, SETTLED, open_settings
 from tests.test_segmented_layout_browser import _MEASURE as STRIP_MEASURE
 from tests.test_subscription_setup_browser import PROFILE_FRAME, capture, subscription_ui as subscription_ui
 from tests.ui_chat_viewport_smoke import wait_drawer_closed
@@ -672,6 +672,60 @@ def test_a_page_both_lists_show_opens_under_settings_where_its_row_was_pressed(u
     assert page.evaluate(WHERE, "costs") == {"count": 1, "place": "page-settings", "drawn": 1, "active": "page-settings", "jump": False}
     assert page.evaluate("""() => { const field = document.activeElement.getBoundingClientRect(), box = document.querySelector('#page-costs').getBoundingClientRect();
         return field.top >= box.top && field.bottom <= box.bottom; }"""), "the matched row is in view"
+
+
+# Whether a node lies wholly inside the visible box of Costs' one body (the page's own scroller).
+SEEN = """(node) => { const at = node.getBoundingClientRect(), box = document.querySelector('#page-costs').getBoundingClientRect();
+    return at.height > 0 && at.top >= box.top && at.bottom <= box.bottom; }"""
+
+
+def test_a_row_found_on_a_page_settings_showed_before_is_on_screen_and_a_return_without_a_row_keeps_the_place(ui):
+    """Settings showed Costs before, so its level still holds the page's body where Settings left it. A jump that names
+    a row puts the page back there first and reveals the row last: the field under the focus is inside the page's
+    visible box, for a folded row found from the page's top and for a row near the top found after the page was
+    scrolled away from it. A return that names no row keeps the place."""
+    page, _ = _open(ui, width=1087, height=600)
+    costs = page.locator('#page-settings [data-settings-page="costs"] > .dashboard-body')
+    top = lambda: page.evaluate("() => document.querySelector('#page-costs').scrollTop")
+    scroll = lambda to: page.evaluate("""(to) => new Promise((done) => { const body = document.querySelector('#page-costs');
+        body.addEventListener('scroll', () => done(body.scrollTop), { once: true }); body.scrollTop = to; })""", to)
+    seen = lambda selector: page.locator(selector).evaluate(SEEN)
+
+    def away():
+        """Another page of Settings: Costs' level is put away with its body in it."""
+        page.fill("#settings-search", "")
+        page.locator(f'{HOME} [data-settings-open="models"]').click()
+        page.locator('#page-settings [data-settings-page="models"]').wait_for(state="visible")
+
+    def found(words, row):
+        """Search for a row of Costs from that other page and open its result; whether the focused field is on screen."""
+        away()
+        page.fill("#settings-search", words)
+        result = page.locator(f'#page-settings [data-settings-result="{row}"]')
+        result.wait_for(state="visible")
+        result.click()
+        costs.wait_for(state="visible")
+        page.wait_for_function("(id) => document.activeElement?.id === id", arg=f"setting-{row}")
+        page.evaluate(SETTLED)
+        return page.evaluate(f"() => ({SEEN})(document.activeElement)")
+
+    open_settings(page, "costs")
+    costs.wait_for(state="visible")
+    fold = "#page-costs details:has(#setting-OUROBOROS_MAX_ROUNDS)"
+    page.locator(fold).wait_for(state="attached")
+    assert top() == 0 and not seen(f"{fold} > summary"), "the fold starts below the first screen at this size"
+    assert found("Max rounds per task", "OUROBOROS_MAX_ROUNDS"), "a folded row found from the page's top is on screen"
+    assert page.locator(fold).evaluate("(el) => el.open")
+    low = page.evaluate("() => { const body = document.querySelector('#page-costs'); return body.scrollHeight - body.clientHeight; }")
+    assert scroll(low) == low and not seen("#setting-TOTAL_BUDGET"), "scrolled away from the row near the top"
+    assert found("Total budget", "TOTAL_BUDGET"), "a row near the top found after the page was scrolled away is on screen"
+    # No row named: the page comes back where Settings left it.
+    assert scroll(low) == low
+    away()
+    page.locator(f'{HOME} [data-settings-open="costs"]').click()
+    costs.wait_for(state="visible")
+    page.evaluate(SETTLED)
+    assert top() == low, "a return without a row restores the page's place"
 
 
 def test_one_body_serves_both_lists_with_its_reads_its_refresh_and_its_place_under_each(ui):

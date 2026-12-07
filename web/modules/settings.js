@@ -300,6 +300,9 @@ export function initSettings(ctx = {}) {
         // A chosen row is revealed; a quiet layout change (including a section shown again) keeps the rail's passage.
         if ((opened && beside()) || (overview && !quiet)) revealInRail();
         syncLayers();
+        // A page both lists show is put back where Settings left it before a row of it is revealed: the reveal has the
+        // last word on the page's place, as under the Dashboard (dashboard.js showTab).
+        tellLive();
         if (!quiet) {
             if (row && level) revealRow(level, row);
             else if (opened) {  // beside the home too: a keyboard reaches the page at once, and Back returns to the row
@@ -312,7 +315,6 @@ export function initSettings(ctx = {}) {
             }
             announce();
         }
-        tellLive();
     }
 
     function revealInRail() {
