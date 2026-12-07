@@ -66,25 +66,46 @@ def _unsafe_win_part(part):
             or re.search(r'[<>:"\\|?*\x00-\x1f\ud800-\udfff]', part) is not None)
 
 
+def reader_root(reader, root, path):
+    """A receiving ``reader``'s own name for the place its selecting caller names ``root``. The two repository roots
+    are each reader's own spelling (a body candidate is its author's ``system_repo`` and its scheduled child's folder);
+    every other root names one place for both. The label stays wherever this reader's root of that name holds ``path``
+    (one folder can carry both names, and a grant may name one of them); elsewhere the deepest of this reader's
+    repository roots that holds it answers, as its own reads (inherited folders included) would reach it."""
+    from ouroboros.tool_access import path_is_relative_to, profile_readable_root_paths
+
+    if root not in ROOTS:
+        return root
+    holders = [(label, base) for label, base in profile_readable_root_paths(reader)
+               if label in ROOTS and path_is_relative_to(path, base)]
+    if any(label == root for label, _base in holders):
+        return root
+    if not holders:
+        own = ", ".join(dict.fromkeys(f"{label}={base}" for label, base in profile_readable_root_paths(reader)
+                                      if label in ROOTS))
+        raise ValueError(f"{path} (the selector's {root}) is in no repository root the receiving child reads "
+                         f"({own or 'none'}); start it with workspace_root=<that folder>, or select a copy it can read")
+    return max(holders, key=lambda holder: len(holder[1].parts))[0]
+
+
 def _admit_path(readers, source, name, admission):
     from ouroboros.presence_authority import presence_ceiling_from_context
     from ouroboros.tool_access import build_resolved_resource_binding, decide_tool_access
     from ouroboros.tools.registry_core import PRESENCE_RESOURCE_BLOCKED, _presence_binding_allowed
 
-    binding, fixed_scopes = source
+    binding, scopes = source
     repo = binding.repository_path
     entry = repo / _relative_entry(name)
     physical = entry.resolve(strict=False)
     if not physical.is_relative_to(repo):
         raise ValueError("git_range path escapes the selected repository")
-    args = {"root": binding.root, "path": str(entry)}
-    for reader, fixed in zip(readers, fixed_scopes):
-        read = admission.read_binding(reader, args, exact=physical, historic=True)
+    for reader, (root, fixed) in zip(readers, scopes):
+        read = admission.read_binding(reader, {"root": root, "path": str(entry)}, exact=physical, historic=True)
         # A range carries inherited source bytes, not a VCS grant for the
         # recipient. In the absence of fixed VCS args, its read address supplies
         # the scope coordinates, including any inherited workspace.
-        coords = fixed or (read if read.root == binding.root else build_resolved_resource_binding(
-            reader, root=binding.root, operation="read", path=str(entry), literal=True))
+        coords = fixed or (read if read.root == root else build_resolved_resource_binding(
+            reader, root=root, operation="read", path=str(entry), literal=True))
         vcs = replace(coords, operation="vcs", repository_path=repo, target_path=entry)
         decision = decide_tool_access(profile=vcs.profile, root=vcs.root, operation="vcs")
         if not decision.allow:
@@ -136,14 +157,14 @@ def range_binding(readers, spec, admission):
     entry = repo / _relative_entry(path)
     scopes = []
     for reader, fixed in zip(readers, bindings):
-        selected = None
+        selected, own = None, root if reader is ctx else reader_root(reader, root, repo)  # each reader's own name
         if fixed:
             selected = _build_builtin_target_binding(reader, "vcs_read", {
-                **comparison, "root": root, "repository": str(repo), "path": str(entry) if path else "", **fixed,
+                **comparison, "root": own, "repository": str(repo), "path": str(entry) if path else "", **fixed,
             })
             if selected.repository_path != repo or selected.target_path != entry:
                 raise PermissionError(PRESENCE_RESOURCE_BLOCKED)
-        scopes.append(selected)
+        scopes.append((selected.root if selected is not None else own, selected))  # a fixed root is its own name
     source = (binding, scopes)
     # Admit the scope itself, not every protected descendant: changed entries are checked individually below.
     _admit_path(readers, source, path, admission)
@@ -222,7 +243,7 @@ def materialize_range(readers, source, spec, dest, admission):
     from ouroboros.artifacts import stream_artifact_file
     from ouroboros.tools.vcs_read import _capture_read_git, _object
 
-    binding, _fixed_scopes = source
+    binding, _scopes = source
     repo = binding.repository_path
     found = _capture_read_git(repo, ["rev-parse", "--show-toplevel"])
     terminator = b"\r\n" if os.name == "nt" and found.stdout.endswith(b"\r\n") else b"\n"
@@ -272,5 +293,6 @@ def materialize_range(readers, source, spec, dest, admission):
             view, info["text_view"] = text_view
             products.append(view)
         out.write('\n], "patch": ' + json.dumps(info) + '}\n')
-    return [{"root": binding.root, "path": product.name, "source": str(repo),
-             "git_range": {**commits, "path": path}, "_origin": product} for product in products]
+    read_as = source[1][-1][0]  # the receiving reader's own name for the repository (``reader_root``)
+    return [{"root": binding.root, "path": product.name, "source": str(repo), "git_range": {**commits, "path": path},
+             **({"read_as": read_as} if read_as != binding.root else {}), "_origin": product} for product in products]

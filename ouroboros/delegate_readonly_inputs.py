@@ -354,8 +354,10 @@ def _agreed_input_identity(*requirements: dict) -> dict:
     return expected
 
 
-def _admit_file_selection(readers: tuple, row: dict, *, scheduled: bool) -> tuple[Any, dict]:
-    """Two readers admit one physical address before integrity checks or materialization."""
+def _admit_file_selection(readers: tuple, row: dict, *, scheduled: bool) -> tuple[Any, dict, str]:
+    """Two readers admit one physical address before integrity checks or materialization; the third value is the
+    receiving reader's own root for it where that differs from the selector's (``reader_root``), else ``""``."""
+    from ouroboros.delegate_git_range import reader_root
     from ouroboros.tool_access import placed_source_handle_digest
 
     caller, reader = readers
@@ -363,11 +365,13 @@ def _admit_file_selection(readers: tuple, row: dict, *, scheduled: bool) -> tupl
     args = {key: value for key, value in row.items() if value}
     source = selected_read_binding(caller, args, defer_reads=retained_checks)
     admit_selected_source(caller, source, copy_checks=copy_checks)
+    own = source.root
     if scheduled:
-        # A relative selector belongs to the caller. Pin its (possibly
-        # re-anchored) original address before the recipient resolves its read.
-        args = {**({"root": source.root} if "root" in args else {}),
-                "path": str(source.requested_path or source.target_path)}
+        # A selector is the caller's spelling. Pin its (possibly re-anchored) original
+        # address under the recipient's own root before the recipient resolves its read.
+        address = source.requested_path or source.target_path
+        own = reader_root(reader, source.root, address) if "root" in args else source.root
+        args = {**({"root": own} if "root" in args else {}), "path": str(address)}
     received = selected_read_binding(reader, args, exact=source.target_path, defer_reads=retained_checks)
     admit_selected_source(reader, received, copy_checks=copy_checks)
     retained = retained_checks.get(source.target_path, {})
@@ -380,7 +384,7 @@ def _admit_file_selection(readers: tuple, row: dict, *, scheduled: bool) -> tupl
         raise PermissionError(PRESENCE_RESOURCE_BLOCKED)
     for verify in retained.values():
         expected = _agreed_input_identity(expected, verify())
-    return source, expected
+    return source, expected, (own if own != source.root else "")
 
 
 def _prepared_copy_identity(ctx: Any, binding: Any) -> Optional[dict]:
@@ -445,7 +449,7 @@ def resolve_selection(ctx: Any, entries: List[Dict[str, Any]], receiving: Any = 
                 results.append({**row, "status": "unsupported_root",
                                 "detail": f"input_files reads ordinary files from {', '.join(INPUT_FILE_ROOTS)}"})
                 continue
-            binding, expected = _admit_file_selection(readers, row, scheduled=receiving is not None)
+            binding, expected, read_as = _admit_file_selection(readers, row, scheduled=receiving is not None)
             row["root"] = binding.root
             target = binding.target_path
         except Exception as exc:  # an escape, policy or resolver refusal: all are denials
@@ -464,7 +468,8 @@ def resolve_selection(ctx: Any, entries: List[Dict[str, Any]], receiving: Any = 
             results.append({**row, "status": "not_a_file", "source": str(target),
                             "detail": "only regular files are copied; select each file, or bind one directory with workspace_root"})
             continue
-        resolved.append({**row, "source": str(target), **({"_expected": expected} if expected else {})})
+        resolved.append({**row, "source": str(target), **({"read_as": read_as} if read_as else {}),
+                         **({"_expected": expected} if expected else {})})
         results.append({**row, "status": "checked", "source": str(target)})
     if any(row["status"] not in {"checked", "deferred"} for row in results):
         raise InputSelectionError("input_files_unavailable", (
@@ -485,7 +490,7 @@ def copy_selection(rows: List[Dict[str, Any]], root: Optional[pathlib.Path], *, 
 
     def identity(row: Dict[str, Any]) -> Dict[str, Any]:
         """What a row selected: a range product's immutable range included, whether copied or not."""
-        return {key: row[key] for key in ("root", "path", "source", "git_range") if key in row}
+        return {key: row[key] for key in ("root", "path", "source", "git_range", "read_as") if key in row}
 
     receipt: List[Dict[str, Any]] = []
     for index, row in enumerate(rows):
@@ -750,10 +755,12 @@ def _write_manifest(root: pathlib.Path, lineage: List[Dict[str, Any]], receipt: 
 
 
 def selection_label(row):
+    """A selection as its receiver reads it: where the receiver names the place otherwise than the selector did (a
+    body candidate is its author's ``system_repo`` and the child's folder), its own root and the source's exact path."""
     if spec := row.get("git_range"):
-        return (f"{row['root']}:{row['source']} {spec['base']}..{spec['head']} "
+        return (f"{row.get('read_as') or row['root']}:{row['source']} {spec['base']}..{spec['head']} "
                 f"{json.dumps(spec['path'])} -> {row['path']}")
-    return f"{row['root']}:{row['path']}"
+    return f"{row['read_as']}:{row['source']}" if row.get("read_as") else f"{row['root']}:{row['path']}"
 
 
 def _selection_rows(rows: List[Dict[str, Any]], scope: Optional[pathlib.Path] = None) -> str:

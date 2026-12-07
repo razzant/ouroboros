@@ -1826,6 +1826,12 @@ def test_a_fixed_vcs_repository_names_one_physical_scope_in_both_reader_folders(
         with pytest.raises(InputSelectionError) as restricted:
             schedule_selected_inputs(ctx, [entry], f"restricted-{index}", workspace_root=str(ctx.repo_dir))
         assert "PRESENCE_RESOURCE_BLOCKED" in restricted.value.results[0]["detail"], (name, value)
+    # A grant that fixes vcs_read's root names the place in that reader's own spelling: one folder carries both names
+    # here, and a range selected as its system_repo is read where the grant points, not refused under the other name.
+    fix(argument("root", "active_workspace"))
+    tied = schedule_selected_inputs(ctx, [{"git_range": {**entry["git_range"], "root": "system_repo"}}], "fixed-root",
+                                    workspace_root=str(ctx.repo_dir))
+    assert all(row["status"] == "prepared" for row in tied) and {row["source"] for row in tied} == {str(repo)}
     fix()
     monkeypatch.setattr(delegate_git_range, "materialize_range", lambda *_a: pytest.fail("range not admitted"))
     with pytest.raises(InputSelectionError) as refused:
@@ -2028,8 +2034,10 @@ def test_a_scheduled_reader_has_the_serving_body_its_worker_binds_beside_a_paren
     """A parent authoring a body candidate moved its own repo_dir/system_repo_dir (``body_candidate.bind``); its
     scheduled child's worker binds the serving body (``restore`` skips subagents). The receiver is checked in the
     child's roots, with the parent's contract from either carrier under the child's policy and the child's own
-    resource intent; a source passes only where both readers name the same file."""
-    from ouroboros.delegate_readonly_inputs import InputSelectionError, receiving_reader, schedule_selected_inputs
+    resource intent; a source passes only where both readers name the same file, each under its own root: the parent's
+    ``system_repo`` is the child's folder there (#4924), never the serving file of the same name."""
+    from ouroboros.delegate_readonly_inputs import (InputSelectionError, receiving_reader, schedule_selected_inputs,
+                                                    selection_label)
     from ouroboros.tools.tool_resolution import system_repo_dir_for
 
     ctx, _selected, _drive = _scheduler(tmp_path, monkeypatch)
@@ -2055,11 +2063,56 @@ def test_a_scheduled_reader_has_the_serving_body_its_worker_binds_beside_a_paren
     [handed] = schedule_selected_inputs(ctx, [{"root": "active_workspace", "path": "same.md"}], "candidate-folder",
                                         workspace_root=str(candidate), resource_intent=intent)
     assert pathlib.Path(handed["local"]).read_bytes() == b"candidate\n"
+    [named] = schedule_selected_inputs(ctx, [{"root": "system_repo", "path": "same.md"}], "body-name",
+                                       workspace_root=str(candidate), resource_intent=intent)
+    assert pathlib.Path(named["local"]).read_bytes() == b"candidate\n" and named["root"] == "system_repo"
+    # The child is told the place in its own words: its folder and the exact source, not ``system_repo:same.md``,
+    # which in the child's world is the serving file. A selection both readers spell alike keeps its label.
+    assert named["read_as"] == "active_workspace" and selection_label(named) == f"active_workspace:{named['source']}"
+    assert pathlib.Path(named["source"]) == (candidate / "same.md").resolve() and "read_as" not in handed
+    assert selection_label(handed) == "active_workspace:same.md"
+    # A child none of whose roots holds the candidate is still refused before anything is retained: a parent working
+    # in a project folder hands its children that folder, not its candidate.
+    project = tmp_path / "project"
+    project.mkdir()
+    ctx.workspace_root, ctx.workspace_mode = project, "read_only"
     with pytest.raises(InputSelectionError) as refused:
-        schedule_selected_inputs(ctx, [{"root": "system_repo", "path": "same.md"}], "other-body",
-                                 workspace_root=str(candidate), resource_intent=intent)
-    assert refused.value.results[0]["status"] == "denied", refused.value.results
-    assert not (_retained_home(ctx) / "scheduled-other-body").exists()
+        schedule_selected_inputs(ctx, [{"root": "system_repo", "path": "same.md"}], "project-child",
+                                 workspace_root=str(project))
+    assert "is in no repository root the receiving child reads" in refused.value.results[0]["detail"]
+    assert not (_retained_home(ctx) / "scheduled-project-child").exists()
+
+
+@pytest.mark.parametrize("child_folder", ["candidate", "inherited"])
+def test_a_candidate_authors_range_reaches_its_child_under_the_childs_own_root(tmp_path, monkeypatch, child_folder):
+    """#4924: a parent bound to a body candidate selects two of the candidate's commits as ``system_repo`` (its own
+    name for the candidate); the scheduled child, whose ``system_repo`` is the serving checkout, holds the same
+    repository as its folder or its inherited parent folder. The range is admitted there and frozen from the
+    candidate; a child that holds it under no root is refused before anything is retained."""
+    from ouroboros.delegate_readonly_inputs import InputSelectionError, schedule_selected_inputs, selection_label
+
+    ctx, _selected, _drive = _scheduler(tmp_path, monkeypatch)
+    serving, candidate = ctx.repo_dir, tmp_path / "candidate"
+    commits, _trees = _range_fixture(candidate)
+    ctx.serving_repo_dir, ctx.repo_dir, ctx.system_repo_dir = serving, candidate, candidate
+    entry = {"git_range": {"root": "system_repo", "base": "before", "head": "after"}}
+    folder = {"workspace_root": str(candidate)} if child_folder == "candidate" else {}
+    rows = schedule_selected_inputs(ctx, [entry], "range-child", **folder)
+    manifest = json.loads(pathlib.Path(next(row["local"] for row in rows if row["path"] == "range.json")).read_bytes())
+    assert manifest["repository"] == str(candidate) and manifest["commits"] == commits
+    patch = next(row for row in rows if row["path"] == "range.patch")
+    assert pathlib.Path(patch["local"]).read_bytes() == _expected_range(candidate, commits)
+    assert {row["root"] for row in rows} == {"system_repo"}  # the receipt keeps the caller's own name
+    assert {row["read_as"] for row in rows} == {"active_workspace"}  # and tells the child its own
+    assert selection_label(patch).startswith(f"active_workspace:{candidate.resolve()} ")
+
+    project = tmp_path / "project"
+    project.mkdir()
+    ctx.workspace_root, ctx.workspace_mode = project, "read_only"
+    with pytest.raises(InputSelectionError) as refused:
+        schedule_selected_inputs(ctx, [entry], "project-child", workspace_root=str(project))
+    assert "is in no repository root the receiving child reads" in refused.value.results[0]["detail"]
+    assert not (_retained_home(ctx) / "scheduled-project-child").exists()
 
 
 @pytest.mark.skipif(os.name != "posix", reason="a padded historic name is a literal directory entry on POSIX")
