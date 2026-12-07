@@ -1,0 +1,249 @@
+# One-off qualification harness. It is not a product change and not a repository workflow.
+# Substitute (literal text, nothing else in this file changes):
+#   fcbf66ca9aee50c840ef729642c5f154be19bf84  40-hex commit under test
+#   c95f50193ab604e83869a023cbc06ad8cc477a2c     40-hex first parent of that commit
+#   3060630a81a8bfcd46571259f61c14dd3a94b4c5     40-hex tree of that commit
+#   qual/review-windows-3060630a81a8   the full name of the temporary QA branch (appears once, in on.push.branches)
+# Commit this file alone as .github/workflows/qual-review-windows.yml on top of fcbf66ca9aee50c840ef729642c5f154be19bf84 and push it to qual/review-windows-3060630a81a8.
+# Runs: one windows-latest job, the 13 named cases, no full suite, no paid or model-calling check.
+name: Qualify the review fixture cases on native Windows
+on:
+  push:
+    branches: ['qual/review-windows-3060630a81a8']
+permissions:
+  contents: read
+jobs:
+  review-cases:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Bind product, base, tree and the QA-only delta, then check out the product
+        shell: bash
+        run: |
+          set -eu
+          for id in 'fcbf66ca9aee50c840ef729642c5f154be19bf84' 'c95f50193ab604e83869a023cbc06ad8cc477a2c' '3060630a81a8bfcd46571259f61c14dd3a94b4c5'; do [[ $id =~ ^[0-9a-f]{40}$ ]] || exit 1; done
+          test "$(git rev-list --parents -n 1 HEAD)" = "$GITHUB_SHA fcbf66ca9aee50c840ef729642c5f154be19bf84"
+          test "$(git rev-parse 'fcbf66ca9aee50c840ef729642c5f154be19bf84^1')" = 'c95f50193ab604e83869a023cbc06ad8cc477a2c'
+          test "$(git rev-parse 'fcbf66ca9aee50c840ef729642c5f154be19bf84^{tree}')" = '3060630a81a8bfcd46571259f61c14dd3a94b4c5'
+          test "$(git diff --name-status --no-renames 'fcbf66ca9aee50c840ef729642c5f154be19bf84' HEAD)" = "$(printf 'A\t.github/workflows/qual-review-windows.yml')"
+          git checkout --detach 'fcbf66ca9aee50c840ef729642c5f154be19bf84'
+          test "$(git rev-parse HEAD)" = 'fcbf66ca9aee50c840ef729642c5f154be19bf84'
+          test -z "$(git status --porcelain=v1 --untracked-files=all)"
+      # Same temp placement as the main Windows lane in ci.yml: the runner's work disk, not the profile disk.
+      - name: Put Windows test temp on the work disk
+        shell: bash
+        run: |
+          echo "TEMP=$RUNNER_TEMP" >> "$GITHUB_ENV"
+          echo "TMP=$RUNNER_TEMP" >> "$GITHUB_ENV"
+      # The product's own action, used as it stands (it now exists in the checked-out product tree).
+      - uses: ./.github/actions/setup-python-env
+        with:
+          interpreter: setup-python
+          profile: test
+          install-project: 'false'
+      - name: Run exactly thirteen cases through safe_test and verify the whole outcome
+        shell: python
+        run: |
+          import hashlib
+          import json
+          import os
+          import subprocess
+          import sys
+          from collections import Counter
+          from pathlib import Path
+
+          PRODUCT, TREE = 'fcbf66ca9aee50c840ef729642c5f154be19bf84', '3060630a81a8bfcd46571259f61c14dd3a94b4c5'
+          IDS_SHA256 = '052375495bbeef3b90e3113e27408ceefaa69474e62fe6613a9a175fd8360241'
+          IDS = [
+              'tests/test_git_review_preflight_gate.py::TestSyntaxPreflightHelper::test_an_unreadable_staged_version_blocks_unchecked',
+              *(f'tests/test_review_checkout_retirement.py::test_a_known_refusal_clears_its_own_preparation_and_the_identical_call_prepares[{kind}-{case}]'
+                for kind in ('restore', 'wave')
+                for case in ('add_never_started', 'another_tree', 'never_started', 'returned_error')),
+              'tests/test_two_part_brief.py::test_a_line_feed_in_a_name_never_brings_in_the_neighbour_its_tail_names[brief]',
+              'tests/test_two_part_brief.py::test_a_line_feed_in_a_name_never_brings_in_the_neighbour_its_tail_names[gate_frozen]',
+              'tests/test_two_part_brief.py::test_a_line_feed_in_a_name_never_brings_in_the_neighbour_its_tail_names[gate_live_index]',
+              'tests/test_two_part_brief.py::test_names_and_kinds_the_tree_holds_keep_their_own_answer']
+          N = 13
+
+          repo = Path(os.environ['GITHUB_WORKSPACE'])
+          temp = Path(os.environ['RUNNER_TEMP'])
+          work = temp / 'review-w'
+          tester = repo / '.venv' / 'Scripts' / 'python.exe'
+          proof, public = work / 'proof', work / 'public'
+
+
+          def end(verdict, why):
+              print(f'QUALIFICATION {verdict}: {why}', flush=True)
+              sys.exit(0 if verdict == 'PASS' else 1)
+
+
+          def git(*args):
+              return subprocess.run(['git', *args], cwd=repo, check=True, capture_output=True).stdout
+
+
+          def checkout_fault():
+              if git('rev-parse', 'HEAD', 'HEAD^{tree}').decode().split() != [PRODUCT, TREE]:
+                  return 'HEAD or its tree is not the product'
+              if git('status', '--porcelain=v1', '--untracked-files=all'):
+                  return 'the checkout is not clean'
+              return ''
+
+
+          listed = ''.join(case + '\n' for case in IDS).encode()
+          if sys.platform != 'win32' or len(set(IDS)) != N or len(IDS) != N or hashlib.sha256(listed).hexdigest() != IDS_SHA256:
+              end('NO_RUN', 'not native Windows, or the ids differ from the recorded list')
+          if fault := checkout_fault():
+              end('NO_RUN', fault)
+          if not (Path(os.environ.get('TEMP', '')) == temp == Path(os.environ.get('TMP', ''))):
+              end('NO_RUN', 'TEMP and TMP are not the runner work-disk temp')
+          if not tester.is_file() or not Path(sys.executable).samefile(tester):
+              end('NO_RUN', 'the active interpreter is not the repository .venv python')
+
+          # Python 3.10, a venv, and no installed product copy (the project is not installed).
+          TESTER_PROBE = (
+              'import importlib.util, os, sys, pytest; '
+              'assert os.name == "nt" and sys.version_info[:2] == (3, 10) and sys.prefix != sys.base_prefix; '
+              'assert importlib.util.find_spec("ouroboros") is None; '
+              'print(sys.version.split()[0], pytest.__version__)')
+          probe = subprocess.run([str(tester), '-I', '-c', TESTER_PROBE], cwd=temp, capture_output=True, text=True)
+          if probe.returncode:
+              end('NO_RUN', 'the test interpreter is not a Python 3.10 venv without the installed project')
+          print(f'test env Python, pytest: {probe.stdout.strip()}', flush=True)
+
+          work.mkdir()
+          command = [str(tester), '-I', '-S', 'scripts/safe_test.py', '--temp-parent', str(temp),
+                     '--evidence-dir', str(proof), '--timeout', '900', '--',
+                     str(tester), '-m', 'pytest', '-p', 'no:cacheprovider', '-p', 'no:xdist', '-o', 'addopts=', '-q',
+                     '-rA', f'--ci-evidence-dir={public}', *IDS]
+          # Raw output stays on the runner. Only the fixed summary below reaches the job log.
+          with (work / 'command.log').open('xb') as output:
+              code = subprocess.run(command, cwd=repo, stdout=output, stderr=subprocess.STDOUT).returncode
+          print(f'exit code {code}', flush=True)
+
+
+          def load(path):
+              try:
+                  return json.loads(path.read_bytes())
+              except (OSError, ValueError):
+                  end('INCOMPLETE', f'{path.name} is missing or unreadable')
+
+
+          runs = list(proof.glob('run-*'))
+          if len(runs) != 1:
+              end('NO_RUN', f'{len(runs)} safe_test evidence folders')
+          result = load(runs[0] / 'result.json')
+          if result.get('execution') == 'not_run':
+              end('NO_RUN', 'the test command never started')
+          source = load(runs[0] / 'source' / 'source.json')
+          report = load(public / 'results.json')
+
+          NOTES = ('stopped', 'launch_error', 'containment_error', 'evidence_error', 'evidence_fallback',
+                   'source_gap', 'interrupt_escalation')
+          gaps = [f'safe_test reported {key}' for key in NOTES if result.get(key)]
+          if result.get('execution') != 'executed':
+              gaps.append('execution is not confirmed')
+          cleanup = result.get('cleanup')
+          if not isinstance(cleanup, dict) or cleanup.get('retained'):
+              gaps.append('scratch was not released')
+          clean = {'source_snapshot': 'complete', 'head': PRODUCT, 'diff_sha256': hashlib.sha256(b'').hexdigest(),
+                   'untracked': [], 'excluded_outputs': [], 'gaps': []}
+          source_ok = not (any(source.get(key) != value for key, value in clean.items())
+                           or (source.get('base') or {}).get('tree') != TREE or (source.get('index') or {}).get('tree') != TREE
+                           or not source.get('repository') or not Path(source['repository']).samefile(repo))
+          print(f'release-source proof: {"clean product" if source_ok else "does not show the clean product"}', flush=True)
+          if not source_ok:
+              gaps.append('the source record does not show the clean product')
+
+          rows = report.get('reports') or []
+          if not code == result.get('returncode') == report.get('session_exit_code'):
+              gaps.append('exit statuses differ between the command, safe_test and the pytest record')
+          if report.get('collection_failures') or report.get('collection_skips'):
+              gaps.append('collection failures or skips')
+          if report.get('tests_collected') != N or Counter(report.get('selected_nodeids') or []) != Counter(IDS):
+              gaps.append(f'the selection is not exactly the {N} ids')
+          phases = Counter((row['nodeid'], row['phase']) for row in rows)
+          if any(row['is_subtest'] for row in rows) or phases != Counter(
+                  (case, phase) for case in IDS for phase in ('setup', 'call', 'teardown')):
+              gaps.append('not exactly one setup, call and teardown report for each id')
+
+          # One fixed line per known id: only its three phase statuses, never raw output.
+          KNOWN = {'passed', 'failed', 'skipped', 'error'}
+          status = {}
+          for row in rows:
+              if row.get('nodeid') in IDS:
+                  word = row['outcome'] if row['outcome'] in KNOWN else 'other'
+                  status.setdefault(row['nodeid'], {})[row['phase']] = word + ('+wasxfail' if 'wasxfail' in row else '')
+          for number, case in enumerate(IDS, 1):
+              got = status.get(case, {})
+              print(f'case {number:02d} | ' + ' '.join(f'{p}={got.get(p, "missing")}' for p in ('setup', 'call', 'teardown')), flush=True)
+
+          bad = [row for row in rows if row['outcome'] != 'passed' or 'wasxfail' in row]
+          if fault := checkout_fault():
+              gaps.append(f'after the run: {fault}')
+          if any(row['outcome'] == 'failed' for row in rows):
+              end('FAIL', 'at least one case failed' + (f'; also: {"; ".join(gaps)}' if gaps else ''))
+          if bad:
+              gaps.append('a case was skipped, errored, xfailed or xpassed')
+          if code:
+              gaps.append(f'the command exited {code}')
+          if gaps:
+              end('INCOMPLETE', '; '.join(gaps))
+          end('PASS', f'{N} named cases, each with passed setup, call and teardown; exit codes and source record agree')
+      # A separate short record of what this Git does with two names. It changes no name protection and is no test verdict.
+      - name: Record whether this Git enters a line-feed name and a trailing-space name
+        if: ${{ !cancelled() }}
+        shell: python
+        run: |
+          import os
+          import subprocess
+          import sys
+          import tempfile
+          from pathlib import Path
+
+          root = Path(tempfile.mkdtemp(dir=os.environ['RUNNER_TEMP'], prefix='names-'))
+
+
+          def git(*args, data=None):
+              return subprocess.run(['git', *args], cwd=root, input=data, capture_output=True)
+
+
+          def stop(why):
+              print(f'RECORD INCOMPLETE: {why}; no conclusion about the two names', flush=True)
+              sys.exit(1)
+
+
+          if git('init', '-q').returncode:
+              stop('git init failed')
+          made = git('hash-object', '-w', '--stdin', data=b'fictional\n')
+          oid = made.stdout.strip()
+          if made.returncode or len(oid) != 40:
+              stop('hash-object failed')
+          version = git('--version')
+          protect = git('config', '--get', 'core.protectNTFS').stdout.decode(errors='replace').strip()
+          print('git', version.stdout.decode(errors='replace').strip() if not version.returncode else 'version unknown',
+                '| core.protectNTFS:', protect if protect in ('true', 'false') else 'unset (default)', flush=True)
+
+          # Same operation as _stage in tests/test_two_part_brief.py: update-index -z --add --index-info
+          # with "100644 <oid> 0<TAB><name>", then ls-files -z. The plain name is the control; rc 0 with the
+          # exact name absent from the raw list is "ignored", not staged.
+          cases = (('control', b'plain.txt'), ('line_feed', b'lf\nmod1.py'), ('trailing_space', b'base.txt '))
+          for label, name in cases:
+              done = git('update-index', '-z', '--add', '--index-info', data=b'100644 %s 0\t%s\0' % (oid, name))
+              files = git('ls-files', '-z')
+              if files.returncode:
+                  stop(f'ls-files failed after the {label} case')
+              names = set(files.stdout.split(b'\0')) - {b''}
+              if done.returncode:
+                  outcome = 'REFUSED (update-index exit nonzero)'
+              elif name in names:
+                  outcome = 'ENTERED'
+              else:
+                  outcome = 'IGNORED (exit 0, exact name absent)'
+              print(f'  {label}: {outcome}; index holds {len(names)} name(s)', flush=True)
+              if label == 'control' and outcome != 'ENTERED':
+                  stop('the plain control name did not enter the index')
+          print('RECORD DONE')
