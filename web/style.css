@@ -5215,14 +5215,15 @@ html[data-layout="stack"] .chat-page-header > .app-page-actions {
 
 /* A file dragged from the desktop (window_file_drop.js; DESIGN "Composer owner controls"). Only the receiving room's
    field lights, in the soft crimson of a choice, and says where the file goes: where the placeholder stands in an empty
-   field (in two small lines there, where one line does not fit: the module measures it and marks the words), and
-   beside a typed draft in a small line of its own, the field's first line: under a staged reply and above the draft,
-   whose box it never enters. The field grows by that line while the drag runs; the draft, "+" and Send keep their
-   places. The words keep to the part of the field that shows (--file-drop-covered: what a docked Project's panel
-   covers of Main's) and end before Send. */
+   field (in two small lines there, where one line does not fit), and beside a typed draft in a small line of its own,
+   the field's first line: under a staged reply and above the draft, whose box it never enters. The field grows by
+   that line while the drag runs; the draft, "+" and Send keep their places. The module measures the words and writes
+   the ones that show whole, so they are laid out at rest too, unseen: it can ask before a field lights. The words
+   keep to the part of the field that shows (--file-drop-covered: what a docked Project's panel covers of Main's) and
+   end before Send. */
 :is(#chat-input-area, .chat-input-area).drag-active .chat-field { background: var(--tone-crimson-soft); }
 .chat-drop-hint {
-    display: none;
+    visibility: hidden;
     position: absolute;
     inset: 5px 4px auto;  /* the words' own padding (#chat-input) */
     right: calc(4px + var(--file-drop-covered, 0px));
@@ -5234,9 +5235,9 @@ html[data-layout="stack"] .chat-page-header > .app-page-actions {
     white-space: nowrap;
     pointer-events: none;
 }
-.drag-active .chat-drop-hint { display: block; }
+.drag-active .chat-drop-hint { visibility: visible; }
 :is(#chat-input-area, .chat-input-area).drag-active textarea::placeholder { color: transparent; }
-.drag-active textarea:placeholder-shown + .chat-drop-hint[data-wraps] {
+textarea:placeholder-shown + .chat-drop-hint[data-wraps] {
     display: -webkit-box;
     -webkit-box-orient: vertical;
     -webkit-line-clamp: 2;
@@ -5247,6 +5248,10 @@ html[data-layout="stack"] .chat-page-header > .app-page-actions {
     line-height: var(--line-meta);
     white-space: normal;
 }
+textarea:not(:placeholder-shown) + .chat-drop-hint {
+    font-size: var(--type-meta);
+    line-height: var(--line-meta);
+}
 .drag-active .chat-text-box { flex-wrap: wrap; }
 .drag-active textarea:not(:placeholder-shown) + .chat-drop-hint {
     position: static;
@@ -5254,8 +5259,6 @@ html[data-layout="stack"] .chat-page-header > .app-page-actions {
     flex: none;
     width: calc(100% - 8px - var(--file-drop-covered, 0px));
     margin: calc(var(--space-1) - var(--space-2)) 4px 0;  /* half of the text row's upper padding is the line's */
-    font-size: var(--type-meta);
-    line-height: var(--line-meta);
 }
 /* Meanwhile the window softens around that field (DESIGN principle 2): what the sidebar and the rooms show, and the
    other room's field, take the disabled opacity. No layer is added, so nothing stands between the pointer and the

@@ -1056,6 +1056,41 @@ def test_the_field_names_its_room_where_the_sentence_does_not_fit(shell_ui, scen
     assert narrow["hint"]["right"] <= narrow["send"] + 0.5, ("the words end before Send", facts)
 
 
+def test_a_main_whose_field_cannot_show_its_words_gives_the_file_to_the_docked_project(shell_ui):
+    """Main beside a docked Project, at the widths an owner saved, in a window that is then made narrower. While what
+    the panel leaves of Main's field still shows words that name Main, Main takes a file over its strip. Narrower, the
+    panel covers those words: the strip's file goes to the Project, whose lit field says so with "anywhere", and is
+    staged there. Narrower still, the panel covers Main whole: over the sidebar the Project says "anywhere" too."""
+    page = _desk(shell_ui, width=1230, height=838, sidebar=SNAPSHOT_SIDEBAR, projects=[PROJECT])
+    facts = {"engine": shell_ui["engine"]}
+    try:
+        project = facts["project"] = _dock_project(page, SNAPSHOT_PANEL)
+        for width in (1230, 1070, 1010):
+            page.set_viewport_size({"width": width, "height": 838})
+            page.wait_for_timeout(400)
+            strip = page.evaluate(STRIP)
+            strip["words"] = page.evaluate("() => document.querySelector('#page-chat .chat-text-box').getBoundingClientRect().left")
+            place = strip["at"] if strip["edge"] - strip["left"] > 1 else "#primary-sidebar"
+            facts[str(width)] = {**strip, "over": place, **_window_drag(page, place, "drop", "Main")}
+    finally:
+        record(f"window-drop-covered-main-{shell_ui['engine']}", facts)
+        page.close()
+    shown, covered, gone = (facts[width] for width in ("1230", "1070", "1010"))
+    assert shown["left"] < shown["words"] < shown["edge"], ("the case: part of Main's words' box shows", facts)
+    held = shown["held"]
+    assert shown["at"] == "project-panel-backdrop" and held["lit"] == ["page-chat"] and held["receives"] == "main", facts
+    assert _names(held, shown["edge"]), ("a Main whose field shows its words takes the strip's file", facts)
+    assert shown["staged"] == {"page-chat": 1, project: 0}, facts
+    assert covered["left"] < covered["edge"] <= covered["words"] and covered["at"] == "project-panel-backdrop", (
+        "the case: a strip of Main still shows, its words' box under the panel", facts)
+    assert gone["edge"] <= gone["left"] + 1 and gone["over"] == "#primary-sidebar", ("the case: nothing of Main shows", facts)
+    for seen in (covered, gone):
+        held = seen["held"]
+        assert all(seen["taken"]) and held["lit"] == [project] and held["receives"] == "project", ("the Project takes it", seen)
+        assert held["words"] == ANYWHERE + "this project" and held["fit"]["whole"], ("and says so, from anywhere", seen)
+    assert gone["staged"] == {"page-chat": 1, project: 2}, ("each file is staged in the room that was lit", facts)
+
+
 def test_where_nobody_receives_a_file_the_window_still_keeps_it_from_the_browser(shell_ui):
     """With no room on screen (Settings) or a dialog over the room, a file dragged anywhere in the window, the sidebar
     included, lights and softens nothing and is staged nowhere, and every event is still the page's own, so the browser

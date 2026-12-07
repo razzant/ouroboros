@@ -10,8 +10,10 @@
  * Who receives: the room under the pointer (a Project's bar stands beside its page in the panel, so the panel is the
  * Project's reach; a room leaving under the pointer takes nothing, and nobody takes it in its place); the Project
  * panel's scrim over Main is Main; anywhere else (the sidebar, shared chrome) the one room on screen, and with Main and
- * a docked Project both on screen the Project, whose row the sidebar shows as chosen. Nobody receives while no room is
- * on screen or a dialog owns the window: nothing lights and the drop effect is "none".
+ * a docked Project both on screen the Project, whose row the sidebar shows as chosen. Beside a docked Project a Main
+ * whose field cannot say where the file goes (the panel covers its words) is covered: it takes nothing and is no second
+ * room, so the Project takes the file from anywhere. Nobody receives while no room is on screen or a dialog owns the
+ * window: nothing lights and the drop effect is "none".
  *
  * A file drag is never left to the browser, which would open the file in place of the app; a place with its own drop
  * (Files) cancels the event before it reaches the window and keeps it, and a drag that carries no files (words, a link,
@@ -58,7 +60,7 @@ function fieldWords(main, alone) {
 /** Write into `room`'s field the first of its words that shows whole there, and say whether any does. The words keep
  *  to the part of the field that shows (Main's field runs under a docked Project's panel); each is tried on one line
  *  and then in two small lines (style.css draws both where the placeholder stands, and one small line beside a typed
- *  draft). Measured as rendered: another interface language's words are as long as they are. */
+ *  draft). Measured as rendered, lit or not: another interface language's words are as long as they are. */
 function say({ hint, main }, alone) {
     const box = hint.parentElement.getBoundingClientRect();
     const panel = main ? document.querySelector('#project-panel.open')?.getBoundingClientRect() : null;
@@ -78,9 +80,11 @@ const onScreen = (room) => room.page.getClientRects().length > 0 && !room.page.c
 /** The room that takes a file let go at `at`, and whether it is the only room on screen. */
 function receiver(at) {
     if (modalSurfaces(document).length) return {};
-    const shown = [...rooms].filter(onScreen);
+    const live = [...rooms].filter(onScreen);
+    // Beside a docked Project, a Main whose field cannot say even its compact words is covered.
+    const shown = live.length > 1 ? live.filter((room) => !room.main || say(room, false)) : live;
     const aimed = [...rooms].filter((room) => room.reach.contains(at));
-    const room = aimed.length ? aimed.find(onScreen)
+    const room = aimed.length ? aimed.find((each) => shown.includes(each))
         : (at.closest?.('#project-panel-backdrop') && shown.find((each) => each.main)) || shown.find((each) => !each.main) || shown[0];
     return { room, alone: shown.length < 2 };
 }

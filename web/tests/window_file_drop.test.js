@@ -125,6 +125,35 @@ test('with two rooms on screen the room under the pointer receives, and elsewher
     } finally { for (const each of [main, project, kept]) each.release(); sh.restore(); }
 });
 
+test('beside a docked Project a Main whose field cannot say its words takes nothing and is no second room', () => {
+    const sh = shell();
+    const panel = projectPanel();
+    const main = room({ main: true }), project = room({ panel });
+    try {
+        const strip = chrome('project-panel-backdrop'), sidebar = chrome();
+        const takes = (at) => { const over = sh.fire('dragover', at);
+            return [over.dataTransfer.dropEffect, main.lit(), project.lit(), sh.receives(), project.hint.textContent]; };
+        // The panel covers Main's words: not even the compact ones show whole in what is left of its field.
+        main.hint.fits = () => false;
+        const anywhere = ['copy', false, true, 'project', 'Drop files anywhere to attach to this project'];
+        assert.deepEqual(takes(strip), anywhere, "a file over Main's strip goes to the Project, whose field says so");
+        assert.deepEqual(takes(sidebar), anywhere, 'and from the sidebar: the Project is the one room that takes files');
+        sh.fire('drop', strip, { files: [FILE] });
+        assert.deepEqual([main.staged.length, project.staged.length], [0, 1]);
+        // A Main whose field shows its words, the compact ones at least, takes the strip's file and is the second room.
+        main.hint.fits = (words) => words === 'Attach to Main';
+        assert.deepEqual(takes(strip).slice(0, 4), ['copy', true, false, 'main']);
+        assert.equal(main.hint.textContent, 'Attach to Main');
+        assert.deepEqual(takes(sidebar), ['copy', false, true, 'project', 'Drop files to attach to this project']);
+        sh.fire('drop', strip, { files: [FILE] });
+        assert.deepEqual([main.staged.length, project.staged.length], [1, 1]);
+        // Alone on screen, Main takes the file whatever its field can say: nobody else could.
+        project.page.shown = false;
+        main.hint.fits = () => false;
+        assert.deepEqual(takes(sidebar).slice(0, 4), ['copy', true, false, 'main']);
+    } finally { main.release(); project.release(); sh.restore(); }
+});
+
 test('nobody receives while no room is on screen or a dialog owns the window, and the browser never opens the file', () => {
     const sh = shell();
     const main = room({ main: true });
