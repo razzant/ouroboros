@@ -155,8 +155,8 @@ def test_the_registered_finish_schema_does_not_claim_an_owner_only_reader(tmp_pa
                 if s["function"]["name"] == "finish_task"]
     answer = schema["function"]["parameters"]["properties"]["answer"]["description"]
     assert "a root's owner reads it as your reply" not in answer
-    assert "a child's parent reads it as your report" in answer
-    assert "the conversation a Presence root answers" in answer
+    assert "a child reports to its parent" in answer
+    assert "a root replies in its owner chat or Presence conversation, as context names" in answer
 
 
 GUIDANCE = "## This place's guidance now (host-authored facts)"

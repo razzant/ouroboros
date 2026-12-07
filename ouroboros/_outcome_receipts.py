@@ -191,6 +191,24 @@ def plan_review_awaiting(*records: Any) -> bool:
     return False
 
 
+def author_finish_over(run: Dict[str, Any]) -> Dict[str, Any]:
+    """What an author's finish went over, as it received it (``outcomes._review_axis``): no verdict yet, an earlier
+    version's verdict beside a revised answer, or this answer's (a PASS or FAIL its run already holds stays that, even
+    when a continued seat is still pending); a later verdict is no choice, and receipts own delivery. ``unsent`` only
+    when the bound wave was proven to send nothing (``review_result._unsent``), beside its verdict."""
+    judged = str(run.get("aggregate_signal") or "").upper() in {"PASS", "FAIL"}
+    kind = ("before_verdict" if run.get("pending_finish") and not judged else
+            "earlier_version" if run.get("earlier_revision") else "same_answer")
+    return {"kind": kind, "verdict": str(run.get("aggregate") or ""), **({"unsent": True} if run.get("unsent") is True else {})}
+
+
+def required_not_sent(review: Dict[str, Any]) -> str:
+    """The objective warning of a result review Required owed and never sent, by the delivery's recorded trigger
+    (``review_result``), else "": no run is bound to it."""
+    return "" if review.get("run_count") else {"deadline_reserve": "review_skipped_deadline_reserve",
+                                               "not_dispatched": "result_review_not_dispatched"}.get(str(review.get("trigger")), "")
+
+
 def review_runs_only_awaited(runs: List[Dict[str, Any]]) -> bool:
     """Whether the runs lack a verdict ONLY because reviewers had not answered yet.
 

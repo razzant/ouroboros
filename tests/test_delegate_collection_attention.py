@@ -354,6 +354,25 @@ def test_a_catalog_hole_never_blocks_the_old_read(tmp_path, runtime):
     assert instance.observation(entry.run_id)["run_state"] == "running" and instance._compact_wait is False
 
 
+def test_an_unread_catalog_in_the_pass_switches_nothing_off_and_is_asked_again(tmp_path, runtime, caplog):
+    """The gateway raises ``malformed_response`` for a catalog that is not a list of operation objects (Astra r3):
+    the compact pass reads it as "not supported this beat", never as the wait route's refusal."""
+    instance, step = runtime
+    entry = started(tmp_path)
+    Engine.details[entry.run_id] = {"summary": {"runId": entry.run_id, **RUNNING}, "lastSeq": 1,
+                                    "pendingInteractions": []}
+    Engine.catalog.append(ClaudexorUnavailable("malformed_response", "operation catalog is not a list of objects",
+                                               status_code=200))
+    caplog.set_level(logging.WARNING, logger=body.__name__)
+    step()
+    assert obs._SUPPORT == {} and run_events._SUPPORT == {}, "nothing remembered of a catalog that was not read"
+    assert instance._compact_wait is False and Engine.probes == [] and Engine.requests == []
+    assert not any("compact wait unusable" in record.message for record in caplog.records)
+    step()  # the old read runs and asks the question again: the readable catalog and the probe answer it
+    assert Engine.detail_reads == [entry.run_id] and Engine.probes == [0]
+    assert obs._SUPPORT.get(("4.8.1", "sha-attention")) is True and instance._compact_wait is True
+
+
 @pytest.mark.parametrize("refusal", [_retryable("store_closed"),
                                      ClaudexorUnavailable("conflict", "another writer", status_code=409)],
                          ids=["503-retryable", "409"])

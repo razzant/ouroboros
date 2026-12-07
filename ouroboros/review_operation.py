@@ -35,6 +35,8 @@ from types import SimpleNamespace
 from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
 from ouroboros.model_wait import TaskModelWait, control_probe_requires_current, control_probe_active
+# Seat gaps are built by the seat-outcome owner; their names stay importable here.
+from ouroboros.review_seat_outcome import UNREAD_OUTCOME, row_gap_actor as _row_actor, unread_outcome_actor  # noqa: F401
 from ouroboros.utils import utc_now_iso
 from ouroboros.store import StoreBusy
 
@@ -130,6 +132,22 @@ def controller_state(identity: Any, *, observer: dict | None = None) -> str:
         live_birth = process_start_time(pid)
         same = True if live_birth and live_birth == birth else same_birth(live_birth, birth)
     return "unknown" if same is None else "alive" if same else "dead"
+
+
+def attempt_owner_controller(attempt: Any) -> Optional[dict]:
+    """The process that reserved ``attempt`` (``review_owner_custody.stamp_paid_review_owner``) as the controller of a seat
+    row that stamped none of its own: another pid reads dead only once provably gone, else unknown; this process by its
+    session is ``local``; another session on this pid is an earlier holder, gone (``None``: the row's own reading)."""
+    pid = int(getattr(attempt, "review_owner_pid", 0) or 0)
+    if pid <= 0:
+        return None
+    session = str(getattr(attempt, "review_owner_session_id", "") or "")
+    if pid != os.getpid():
+        return {"pid": pid, "session": session}
+    own = controller_identity()
+    if session and own["session"]:
+        return dict(own) if session == own["session"] else None
+    return {"pid": pid, "session": session}
 
 
 def operation_stop_state(root: pathlib.Path, task_id: str) -> str:
@@ -811,8 +829,11 @@ def recorded_review_assignment(root: Any, *, task_id: str = "", surface: str = "
 
 def collect_recorded_review_actor(root: Any, *, task_id: str, surface: str, row: dict,
                                   retry_key: str, usage_ctx: Any = None, root_task_id: str = "",
-                                  review_contract: str = "") -> dict:
-    """Collect a frozen consumer row using its recorded assignment, never current slots."""
+                                  review_contract: str = "", attempt: Any = None) -> dict:
+    """Collect a frozen consumer row using its recorded assignment, never current slots. A seat whose operation has
+    nothing durable yet (``_nothing_durable``) keeps the state its row records: not yet reached is no loss. A reserved
+    seat that stamped no controller of its own is read under its ``attempt``'s owner (``attempt_owner_controller``):
+    a reader in another process never takes an owner still working for dead."""
     from ouroboros.review_records import ReviewSlot
 
     try:
@@ -821,13 +842,25 @@ def collect_recorded_review_actor(root: Any, *, task_id: str, surface: str, row:
         try:
             request, slot = recorded_review_assignment(root, **address)
         except FileNotFoundError:
+            from ouroboros.review_custody import _frozen_actor
             from ouroboros.review_wave import pending_without_prompt
 
             pending = pending_without_prompt(root, **address, nudge=usage_ctx is not None)
             if pending is not None:
                 return asdict(pending)
-            request, slot = recorded_review_assignment(root, **address)  # the writer may have just published
-        actor, fact = _collect_pending_row(root, request, slot, row, usage_ctx, None)
+            nothing = _nothing_durable(root, task_id, row)  # read before the prompt again: the prompt is written first
+            try:
+                request, slot = recorded_review_assignment(root, **address)  # the writer may have just published
+            except FileNotFoundError:
+                if not nothing:
+                    raise
+                held = asdict(_frozen_actor(row, ReviewSlot(slot_id=str(row.get("slot_id") or row.get("slot") or ""),
+                                                            model=str(row.get("model") or row.get("model_id") or ""))))
+                return {**held, **({"cost_usd": row["cost_usd"]} if row.get("cost_usd") is not None else {})}
+        unstamped = (not (row.get("usage") or {}).get("review_controller")
+                     and str(row.get("operation_state") or "") in {"in_flight", "pending_dispatch"})
+        actor, fact = _collect_pending_row(root, request, slot, row, usage_ctx,
+                                           attempt_owner_controller(attempt) if unstamped else None)
         if fact == COLLECTED:
             from ouroboros.review_seat_outcome import publish_seat_execution
 
@@ -835,15 +868,42 @@ def collect_recorded_review_actor(root: Any, *, task_id: str, surface: str, row:
     except (OSError, ValueError, KeyError, TypeError) as exc:
         slot = ReviewSlot(slot_id=str(row.get("slot_id") or row.get("slot") or ""),
                           model=str(row.get("model") or row.get("model_id") or ""))
-        actor = _row_actor(slot, str(row.get("operation_id") or ""), row, state="custody_lost",
-                           reason=f"Original review assignment unavailable: {exc}")
+        actor = (unread_outcome_actor(slot, str(row.get("operation_id") or ""), row, exc)
+                 if isinstance(exc, OSError) and not isinstance(exc, FileNotFoundError) else
+                 _row_actor(slot, str(row.get("operation_id") or ""), row, state="custody_lost",
+                            reason=f"Original review assignment unavailable: {exc}"))
     return asdict(actor)
 
 
-def recover_review_producer(root: Any, request: Any, slot: Any, row: dict) -> Any:
+def _nothing_durable(root: Any, task_id: str, row: dict) -> bool:
+    """Whether this tokenless seat's operation has left nothing durable: no producer outcome (``_response``/``_error``)
+    and no delegated start, its row still unreached (``in_flight``/``pending_dispatch``, a read at its reservation) or a
+    proven zero-send (``not_dispatched``). Its prompt precedes both, so its absence is no loss: the row's own state stands
+    until its owner's proven death closes it (``review_owner_custody``). Anything there, even unreadable, keeps the gap."""
+    from ouroboros.observability import read_call_payload
+    from ouroboros.review_dispatch import recorded_invocation_tokens
+
+    operation = str(row.get("operation_id") or "")
+    if (not operation or recorded_invocation_tokens(row)
+            or str(row.get("operation_state") or "") not in {"in_flight", "pending_dispatch", "not_dispatched"}):
+        return False
+    for suffix in ("response", "error"):
+        try:
+            read_call_payload(root, task_id=task_id or "review", call_id=f"{operation}_{suffix}")
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+        return False
+    return True
+
+
+def recover_review_producer(root: Any, request: Any, slot: Any, row: dict, *, raise_unread: bool = False) -> Any:
     """Read complete, bound producer CAS; the caller owns aggregation, never a new send.
     Missing is pending; unreadable/differently bound is custody loss with its
     full source, never PASS. Positive pre-start evidence needs no invocation.
+    ``raise_unread``: saved bytes that cannot be read now (an ``OSError`` other than a missing file) raise
+    instead, for a caller that keeps that seat's gap open rather than closing it as lost.
     """
     from ouroboros.observability import read_call_payload
     from ouroboros.review_custody import finalize_review_actor
@@ -912,6 +972,8 @@ def recover_review_producer(root: Any, request: Any, slot: Any, row: dict) -> An
         finalize_seat_outcome(original_request, original_slot, actor)
         return actor
     except (OSError, ValueError, KeyError, TypeError) as exc:
+        if raise_unread and isinstance(exc, OSError) and not isinstance(exc, FileNotFoundError):
+            raise
         actor = _row_actor(slot, operation, row, state="custody_lost",
                            reason=f"Exact persisted review result unavailable: {exc}")
         actor.response_ref = refs or actor.response_ref
@@ -1083,23 +1145,6 @@ def _kept_final_gap_filled(root: Any, task_id: str, run: Any, invocation: dict, 
         text, words = read
         earlier = {key: value for key, value in earlier.items() if not key.startswith("official_final_")}
     return text, words, earlier
-
-
-def _row_actor(slot: Any, operation_id: str, row: Optional[dict], *, state: str, reason: str) -> Any:
-    """A typed gap (``custody_lost``) or a proven zero-send row (``not_dispatched``)."""
-    from ouroboros.review_records import ReviewActorRecord
-
-    row = row or {}
-    lost = state == "custody_lost"
-    usage = copy.deepcopy(dict(row.get("usage") or {}))
-    if lost and row.get("pending_invocation_id"):
-        usage.setdefault("pending_invocation_id", row["pending_invocation_id"])
-    return ReviewActorRecord(
-        slot_id=slot.slot_id, model=slot.model, status="error" if lost else "not_dispatched", error=reason,
-        failure_code="review_custody_lost" if lost else "", operation_id=operation_id,
-        operation_state=state, late_result_pending=lost, usage=usage,
-        prompt_ref=dict(row.get("prompt_ref") or {}), response_ref=dict(row.get("response_ref") or {}),
-        recovery_binding=dict(row.get("recovery_binding") or {}))
 
 
 def _invocation_for_operation(root: Any, slot: Any, operation_id: str, row: dict) -> Optional[Dict[str, Any]]:
@@ -1362,7 +1407,7 @@ def _attach_only_run(root: Any, request: Any, slot: Any, operation_id: str, run_
                  delegated_route=observed.get("harness_id", ""), requested_route=requested_route,
                  applied_profile=observed.get("profile_id", ""))
     usage["capability_delta"] = session_identity_deltas(slot, {
-        "model": usage["resolved_model"], "route_id": requested_route,
+        "model": usage["resolved_model"], "observed_attempt": observed, "route_id": requested_route,
         "effective_route_ids": [usage["delegated_route"]] if usage["delegated_route"] else []})
     binding = review_operation_binding(request, slot, operation_id)
     if invocation.get("invocation_id"):
@@ -1445,20 +1490,28 @@ def _collect_pending_row(root: Any, request: Any, slot: Any, row: dict, usage_ct
     cached = (getattr(usage_ctx, "_review_settled_attempts", None) or {}).get(key)
     if cached is not None and str(getattr(cached, "operation_id", "") or "") == operation_id:
         return copy.deepcopy(cached), COLLECTED
-    recovered = recover_review_producer(root, request, slot, row)
+    try:
+        recovered, unread = recover_review_producer(root, request, slot, row, raise_unread=True), None
+    except OSError as exc:  # saved bytes that did not read now: a worker that may still own them is waited on below
+        recovered, unread = None, exc
     if recovered is not None and recovered.operation_state != "in_flight":
         if recovered.operation_state != "custody_lost":
             _observe_retained_observation_usage(root, request, slot, recovered, usage_ctx)
         return recovered, UNAVAILABLE if recovered.operation_state == "custody_lost" else COLLECTED
-    if earlier_pending or (recovered is not None and (recovered.usage or {}).get("earlier_answer_read_pending")):
-        # The producer already returned B; this is an explicit attach-only read of A,
-        # even if its parent process is alive. No second review or extraction is sent.
-        return _observe_delegated_review(root, request, slot, row, operation_id, usage_ctx=usage_ctx)
     identity = controller if isinstance(controller, dict) else (row.get("usage") or {}).get("review_controller")
     # A row with no controller on record keeps the pre-operation reading (its
     # worker's custody is gone); a recorded controller that cannot be verified
     # is not presumed dead.
     state = controller_state(identity) if isinstance(identity, dict) and identity else "dead"
+    if unread is not None:
+        # The original receipt exists but did not read now: a session observation would re-read the run without
+        # its extraction and overwrite that receipt (``retain_collected_outcome``). Its gap is retried at $0.
+        return ((_frozen_actor(row, slot), DEFERRED) if state in {"alive", "unknown"}
+                else (unread_outcome_actor(slot, operation_id, row, unread), UNAVAILABLE))
+    if earlier_pending or (recovered is not None and (recovered.usage or {}).get("earlier_answer_read_pending")):
+        # The producer already returned B; this is an explicit attach-only read of A,
+        # even if its parent process is alive. No second review or extraction is sent.
+        return _observe_delegated_review(root, request, slot, row, operation_id, usage_ctx=usage_ctx)
     if state != "alive" and str(getattr(slot.route, "value", slot.route) or "") == "agent_session":
         return _observe_delegated_review(root, request, slot, row, operation_id,
                                          controller_known=state != "unknown", usage_ctx=usage_ctx)

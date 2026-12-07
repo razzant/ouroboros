@@ -128,12 +128,18 @@ def test_a_commit_that_reuses_an_earlier_look_names_it_and_claims_no_send(h: Har
     assert commit_preflight_words({"preflight": reused}) == "earlier look reused, answered"
 
 
-@pytest.mark.parametrize("replay", ["reference", "same_subject"])
+@pytest.mark.parametrize("replay", ["reference", "same_subject", "row_gone"])
 def test_a_free_replay_places_the_head_a_settlement_stop_cut_off(h: Harness, monkeypatch, replay) -> None:  # noqa: F811
     """A late settlement replaces the answered record, then its checkout head: a stop between them leaves the older
-    look as the head. Collecting the reference again (its dispute input already saved) or a same-subject look returns
-    the answer free without writing the record; the replay places the head, and a clean replay writes nothing."""
-    from ouroboros.review_state import preflight_head_keys
+    look as the head. Collecting the reference again (its dispute input already saved), the same after its attempt row
+    was evicted (the record alone answers, #3418), or a same-subject look returns the answer free without writing the
+    record; the replay places the head, and a clean replay writes nothing."""
+    from ouroboros.review_cycles import UNKNOWN_CHECKOUT
+    from ouroboros.review_state import ReviewStateMutation, load_state, preflight_head_keys, update_state
+
+    def evict(state):
+        state.attempts = [row for row in state.attempts if row.review_record_id != newer["record_id"]]
+        return ReviewStateMutation(None, changed=True)
 
     _roster(monkeypatch)
     _edit(h)
@@ -148,23 +154,40 @@ def test_a_free_replay_places_the_head_a_settlement_stop_cut_off(h: Harness, mon
         return json.JSONDecoder().raw_decode(text[text.index("{"):])[0]
 
     def again():
-        return collect() if replay == "reference" else _look(h, "api-scout")
+        if replay == "row_gone":
+            update_state(h.drive, evict)
+        return _look(h, "api-scout") if replay == "same_subject" else collect()
 
     def head_ids():
         return {rl.latest_preflight_record(h.drive, repo_key=key)["record_id"] for key in keys}
 
-    collect()  # saves the dispute input, which the record a late settlement replaces already holds
+    with_row = collect()  # saves the dispute input, which the record a late settlement replaces already holds
     heads.write_bytes(stale)  # that settlement's head write was cut off after its record was replaced
     keys = preflight_head_keys(rl.load_record(h.drive, newer["record_id"])["subject"]["root"])
     assert head_ids() == {older["record_id"]}
     index, calls = rl.index_path(h.drive).read_bytes(), len(h.wave.calls)
     revision = rl.load_record(h.drive, newer["record_id"])["revision"]
+    gone = [row for row in load_state(h.drive).attempts if row.review_record_id == newer["record_id"]]
     replayed = again()
     assert (replayed["record_id"], replayed["reused"], replayed["aggregate"]) == (newer["record_id"], True,
                                                                                   newer["aggregate"])
     assert len(h.wave.calls) == calls and rl.index_path(h.drive).read_bytes() == index, "free, no new history"
     assert rl.load_record(h.drive, newer["record_id"])["revision"] == revision, "the answer is not rewritten"
     assert head_ids() == {newer["record_id"]}
+    if replay == "row_gone":  # the record-only read, with the allowance a collection over the row states
+        assert not [row for row in load_state(h.drive).attempts if row.review_record_id == newer["record_id"]]
+        # The allowance itself, not its presence: the same work, cap and checkout (the look's saved root, never "unknown
+        # checkout") and an honest lineage. ``note_paid_code_wave`` keeps no copy of a canonical row, so the evicted row
+        # took its own paid trace with it; the older look's row is the work's other real paid trace and still counts.
+        fact, prior = replayed.get("code_review_allowance"), with_row.get("code_review_allowance")
+        assert fact and prior, (replayed.keys(), with_row.keys())
+        assert fact["checkout"] == prior["checkout"] != UNKNOWN_CHECKOUT, (fact["checkout"], prior["checkout"])
+        assert {key: fact.get(key) for key in ("scope", "root_task_id", "continues", "cap", "cap_source", "lineage")} == {
+            key: prior.get(key) for key in ("scope", "root_task_id", "continues", "cap", "cap_source", "lineage")}
+        assert "lineage" not in fact and not fact.get("floor"), fact
+        [row] = gone
+        assert fact["paid"] == prior["paid"] - int(row.paid) >= 1, (fact, prior, row.paid)
+        assert fact["checkout_paid"] == prior["checkout_paid"] - int(row.paid), (fact, prior)
     placed = heads.stat().st_ino, heads.read_bytes()
     again()
     assert (heads.stat().st_ino, heads.read_bytes()) == placed, "a clean replay writes nothing"

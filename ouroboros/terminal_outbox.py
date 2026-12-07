@@ -162,10 +162,14 @@ def matches_recovered_receipt(item: dict, identity: tuple[str, str, str, int], r
 
 
 def reconcile_recovered_answer_bindings(root: Any, bindings: dict[str, dict]) -> None:
-    """Apply already-sent evidence without needing publication readiness or re-entering the sender."""
+    """Apply already-sent evidence without needing publication readiness or re-entering the sender: a recovered
+    answer's binding, or the sending an author's finish's card states (``finish_receipt_owed``, #3418). A receipt is
+    retired once applied or checked inapplicable; a reading that failed now keeps it for the next pass."""
     from ouroboros.install_identity import require_task_roots
     from ouroboros.task_results import load_task_result
-    from ouroboros.terminal_projection import _settled, _unbound_identity, bind_recovered_answer_delivery
+    from ouroboros.terminal_projection import (
+        _settled, _unbound_identity, bind_recovered_answer_delivery, finish_receipt_owed,
+    )
 
     applied = {}
     for did, receipt in bindings.items():
@@ -179,8 +183,11 @@ def reconcile_recovered_answer_bindings(root: Any, bindings: dict[str, dict]) ->
             fact = {**receipt, "delivery_id": did}
             current = bind_recovered_answer_delivery(root, current, receipts={"delivered": [fact]})
             identity = _unbound_identity(current)
-            if identity is None or not matches_recovered_receipt(fact, identity, current):
-                applied[did] = receipt
+            if identity is not None and matches_recovered_receipt(fact, identity, current):
+                continue
+            if identity is None and finish_receipt_owed(root, tid, current, fact):
+                continue  # its card's marker still reads it from the registry
+            applied[did] = receipt
         except InvalidAnswerSource:
             applied[did] = receipt  # checked and different, not merely unavailable at this tick
         except Exception:

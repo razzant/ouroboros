@@ -85,6 +85,8 @@ class TaskReads:
         self.replica_results: set[str] = set()  # effective reads that loaded a noncanonical task document
         self._view_seqs: Dict[Tuple[str, str], Optional[int]] = {}  # (root, task id) -> the revision its view was read at
         self._ending_words: Dict[Tuple[str, str], Optional[str]] = {}  # one dropped field, read back by address
+        self._answer_sources: Dict[str, Tuple[str, str]] = {}  # task id -> the replica view that lent its answer
+        self._replica_roots: Dict[str, str] = {}  # task id -> the child root its last replica view was read from
         self._successors: Dict[str, str] = {}  # canonical task id -> the successor its projection overlays
         self.store_reads = 0  # store transactions this read opened (cost evidence for tests)
         self.failed = False  # a read the store could not answer: what this page shows is not known to be current
@@ -195,6 +197,7 @@ class TaskReads:
         text = self._documents.get((str(root), str(task_id)))
         if root != self.root and text is not None:
             self.replica_results.add(str(task_id))
+            self._replica_roots[str(task_id)] = str(root)  # the spelling its view and revision are kept under
         return _normalize_swarm_efficiency(json.loads(text)) if text is not None else None
 
     def absent(self, task_id: str) -> bool:
@@ -246,7 +249,47 @@ class TaskReads:
             overlay.pop("result", None)  # a field injected to settle an ending is no page content
         if "_result_text_present" in overlay and canonical_keeps_replica_ending(*pair):
             overlay.pop("_result_text_present", None)  # the answer's existence follows the ending that won
+        self._note_answer_source(canonical, replica, overlay, replica_root)
         return overlay
+
+    def _note_answer_source(self, canonical: Dict[str, Any], replica: Dict[str, Any],
+                            overlay: Dict[str, Any], replica_root: Any) -> None:
+        """Which document's words are the effective answer this overlay gives: the replica's when it lends the
+        answer (its presence bit or the words) and is itself settled, since ``effective_task_result`` keeps the
+        canonical answer over a non-final replica (a stale copy, a live pause); the canonical one otherwise."""
+        from ouroboros.task_status import FINAL_STATUSES
+
+        task_id = str(canonical.get("task_id") or "")
+        if not task_id:
+            return
+        if ("_result_text_present" in overlay or "result" in overlay) and replica.get("status") in FINAL_STATUSES:
+            root = self._replica_roots.get(task_id, str(pathlib.Path(replica_root)))  # an admitted drive's own spelling
+            self._answer_sources[task_id] = (root, task_id)  # fetched under this id
+        else:
+            self._answer_sources.pop(task_id, None)
+
+    def answer_pin(self, task_id: str, attempt: Any) -> Optional[Tuple[str, str, int]]:
+        """``(root, task id, revision)`` of the stored words that are ``task_id``'s effective answer on this page: the
+        canonical view's, or the replica view whose answer its effective read lent (``replica_overlay``), each at the
+        revision its own view was read at, so ``task_store.result_text_at`` returns those bytes or nothing once the row
+        moved. ``None`` where that view's revision was not captured or the view records another attempt than
+        ``attempt`` (the card's): never another document's revision or another attempt's words in its place."""
+        from ouroboros.project_completion_facts import recorded_attempt
+
+        tid = str(task_id or "")
+        root, view_id = self._answer_sources.get(tid, (str(self.root), tid))
+        seq = self._view_seqs.get((root, view_id))
+        if not tid or seq is None or recorded_attempt(self._peek(root, view_id) or {"task_id": view_id}) != attempt:
+            return None
+        return root, view_id, seq
+
+    def answer_words_at(self, pin: Tuple[str, str, int]) -> Optional[str]:
+        """The words ``answer_pin`` names, read at most once per page (shared with ``replica_overlay``'s own read of
+        the same view); ``None`` when the row moved or the store cannot answer."""
+        root, task_id, seq = pin
+        if self._view_seqs.get((root, task_id)) != seq:
+            return None  # a pin this read did not take
+        return self._answer_words(root, {"task_id": task_id})
 
     def _views_may_contradict(self, canonical: Dict[str, Any], replica: Dict[str, Any]) -> bool:
         """Whether the answer's words could still change this pair's ending: a display pair the views

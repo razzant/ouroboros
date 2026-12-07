@@ -526,7 +526,8 @@ def publish_skill_review_refusal(ctx: Any, code: str, text: str) -> str:
 
 
 def _installed_review_files(ctx: Any, binding: ResolvedResourceBinding, digest: str) -> str:
-    """Compare current files only as an annotation to an already qualified record."""
+    """Sample the current files once, after any collection ends, to annotate an already qualified record.
+    The sample grants nothing on those files."""
     from ouroboros.skill_loader import SkillPayloadUnreadable
     from ouroboros.skill_payload_binding import MissingSkillPayload
 
@@ -546,13 +547,15 @@ def _installed_review_files(ctx: Any, binding: ResolvedResourceBinding, digest: 
 
 def read_skill_review(ctx: Any, skill_name: str, reference: Any, *, binding: ResolvedResourceBinding,
                       rejoin: bool = False) -> str:
-    """Read the exact wave, including after the installed version changed. Never enter its lifecycle."""
-    from ouroboros.review_ledger import ledger_root, load_record
+    """Read the exact wave, including after its files changed or were uninstalled, under the original
+    reference's task authority. Never enter its lifecycle. A recorded Continue's read first collects what an
+    outstanding original operation's producer saved since (``collect_change``)."""
+    from ouroboros.review_ledger import ledger_root, load_record, open_additional_seats
     from ouroboros.review_waiting import publish_delivery
     from ouroboros.skill_review_runner import read_review_job
     from ouroboros.tools.review_collection import continued_review_author
     from ouroboros.tools.review_skill import reviewer_access_refusal
-    from ouroboros.tools.review_change import review_result
+    from ouroboros.tools.review_change import _result_with_stopped_offers
     from ouroboros.tools.tool_result import ToolResult, _publish_tool_result
 
     name = binding.skill_name
@@ -595,13 +598,17 @@ def read_skill_review(ctx: Any, skill_name: str, reference: Any, *, binding: Res
         from ouroboros.review_waiting import saved_selection, wake_reason
         from ouroboros.skill_review_runner import _running_job_interrupt_reason
         from ouroboros.store import StoreError
-        from ouroboros.tools.review_collection import collect_wave, resolve_reference
+        from ouroboros.tools.review_collection import collect_wave, record_read, resolve_reference
 
         try:
-            root, attempt, record = resolve_reference(ctx, {"record_id": record_id})
+            wave_ref = {"record_id": record_id}
+            root, attempt, record = resolve_reference(ctx, wave_ref)
             live = read_review_job(binding.state_drive_root, name)
             if live.get("job_id") == job_id and live.get("pid") == os.getpid():
-                result = collect_wave(ctx, root, attempt, record, read_only=True, reissue=f"skill_review({name!r})")
+                if attempt is None:
+                    result = record_read(ctx, record, wave_ref)
+                else:
+                    result = collect_wave(ctx, root, attempt, record, read_only=True, reissue=f"skill_review({name!r})")
                 record = load_record(ledger_root(ctx), record_id) or record
             else:
                 # A seat in a different live process has no local future. Its owner publishes the answer.
@@ -612,13 +619,28 @@ def read_skill_review(ctx: Any, skill_name: str, reference: Any, *, binding: Res
                     time.sleep(review_pause.DETACH_POLL_SEC)
                     record = load_record(ledger_root(ctx), record_id) or record
                     live = read_review_job(binding.state_drive_root, name)
-                result = review_result(record, reused=True)
+                result = _result_with_stopped_offers(ctx, record, reused=True)
         except (ValueError, LookupError, OSError, StoreError) as exc:
             return _publish_tool_result(ctx, ToolResult(status="unavailable", code="LEGACY_UNAVAILABLE", text=(
                 f"The recorded review could not be joined: {exc}. Read it with review_reference="
                 + json.dumps(ref, ensure_ascii=False))))
-    else:
-        result = review_result(record, reused=True)
+    elif not rejoin and (own_record or issued_reuse) and (record.get("state") == "pending" or open_additional_seats(record)):
+        from ouroboros.store import StoreError
+        from ouroboros.tools.review_collection import collect_change, record_read
+
+        try:  # read-only (``collect_wave(read_only)``, ``attached_collection``, ``record_read``): the original author's own
+            # late seat first, then a Continue's; no send, continuation, setup or grant. An issued reuse of another
+            # task's wave reads only that wave's verified original producers, never its attempt row.
+            result = (collect_change(ctx, {"record_id": record_id, "task_id": str(record.get("task_id") or ""),
+                                           "surface": "skill"}, read=True) if own_record
+                      else record_read(ctx, record, {"record_id": record_id}))
+            record = load_record(ledger_root(ctx), record_id) or record
+        except (ValueError, LookupError, OSError, StoreError) as exc:  # a busy review-state lock is an OSError
+            return _publish_tool_result(ctx, ToolResult(status="unavailable", code="LEGACY_UNAVAILABLE", text=(
+                f"The recorded review's original operations could not be collected now: {exc}. Nothing was sent; "
+                "read it again with review_reference=" + json.dumps(ref, ensure_ascii=False))))
+    else:  # a stopped seat is offered, checked on its roster, only to the task that can continue it
+        result = _result_with_stopped_offers(ctx, record, reused=True)
     progress = skill_result_usage(skill_review_usage_root(ctx, binding.state_drive_root), name, result, custody_root=ledger_root(ctx))
     usd = progress.get("total_usd")
     result.update(total_tokens=progress.get("total_tokens"), wave_cost={"usd": progress.get("priced_usd") if usd is None else usd, "unknown": usd is None},

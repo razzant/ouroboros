@@ -80,3 +80,44 @@ def _drain(ctx, messages=None):
 def _copies(text, words=ASKED):
     """Whole bodies in a model input, the JSON contract's escaped objective included."""
     return text.count(words) + text.count(json.dumps(words)[1:-1])
+
+
+# --- a configured agent-session row, the chosen supervisor's API row, and one root that schedules through them ---
+
+
+def _session_row(row_id="session-builder", target="codex=gpt-5.6-sol", effort="high"):
+    return {
+        "subagent_id": row_id,
+        "name": "Session builder",
+        "recommended_use": "Subscription-backed implementation.",
+        "route": {
+            "kind": "agent_session",
+            "target_id": target,
+            "credential_profile_id": "profile-1",
+        },
+        "effort": effort,
+    }
+
+
+def cognition_row():
+    row = _api_row("cognition", "claudexor::codex=gpt-5.6-sol", "high")
+    row["route"]["credential_profile_id"] = "account-a"
+    row["processing_preference"] = "economy"
+    return row
+
+
+def root_context(tmp_path, settings, monkeypatch):
+    from tests._shared import saved_settings
+
+    monkeypatch.setattr(control, "load_settings", lambda: settings)
+    saved_settings(monkeypatch, tmp_path, **settings)  # route keys (a row's key) read the saved document
+    monkeypatch.setenv("OUROBOROS_MAX_SUBAGENT_DEPTH", "4")
+    ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id="root")
+    ctx.active_model, ctx.active_effort, ctx.active_use_local = "openai::parent", "xhigh", False
+    ctx.task_metadata = {"root_task_id": "root"}
+    return ctx
+
+
+def schedule(ctx, **extra):
+    return _schedule_task(ctx, subagent_id="session-builder", objective="Inspect the assigned files",
+                          expected_output="Findings", memory_mode="empty", **extra)

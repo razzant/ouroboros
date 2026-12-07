@@ -1,4 +1,8 @@
-"""Causal owner-death reconciliation for process-local review workers."""
+"""Causal owner-death reconciliation for process-local review workers. The write that records a proven death settles
+the dead owner's attempt rows with what is proven (``_settle_lost_rows``, each seat's producer outcome read by
+``durable_outcome``), and the ledger record the wave opened at its reservation (``review_change_custody.opened_reservation``)
+closes from those rows through the left-wave reducer (``review_pause``), which owns the seat projection. Imports run one
+way: this module reads ``review_operation`` and ``review_pause``; neither imports it."""
 
 from __future__ import annotations
 
@@ -6,7 +10,7 @@ import logging
 import os
 import pathlib
 from contextlib import contextmanager
-from typing import Any, Callable, Dict, Iterator, Set
+from typing import Any, Callable, Dict, Iterable, Iterator, Set, Tuple
 
 
 log = logging.getLogger(__name__)
@@ -21,6 +25,143 @@ def stamp_paid_review_owner(attempt: Any, *, paid: bool) -> None:
 
     attempt.review_owner_session_id = str(current_custody_session_id() or "")
     attempt.review_owner_pid = os.getpid()
+
+
+# Opening a preflight record is not an answered look; review_ledger decides which one heads its checkout.
+OPENED_SURFACES = {"change": "review_change", "preflight": "review_change",
+                   "result": "review_result", "skill": "review_skill"}
+
+
+_UNSENT = "its process ended before this wave's write-ahead paid stamp: no seat was sent"
+
+
+_DURABLY_TERMINAL = frozenset({"settled", "late_settled", "not_dispatched"})
+
+
+def read_seat_outcome(ledger: pathlib.Path, attempt: Any, row: Dict[str, Any]) -> Tuple[Dict[str, Any] | None, str]:
+    """``(outcome, unread)`` for a seat its attempt row still holds open: the producer's own retained outcome under the
+    seat's recorded assignment (``review_operation.recover_review_producer``, read as ``review_pause._left_roster_settled``
+    reads it), the very actor its wave's collection merges, terminal under the row's own operation. Local reads only,
+    never a send, a join or a remote poll. ``unread`` names saved bytes this read could not read now (an ``OSError``
+    other than a missing file): a gap a later read may close, never a loss. Otherwise ``(None, "")`` for a missing,
+    differently bound, lost or still running outcome."""
+    from dataclasses import asdict
+
+    from ouroboros.review_operation import recorded_review_assignment, recover_review_producer
+
+    surface, own = row["surface"], {key: value for key, value in row.items() if key != "surface"}
+    try:
+        request, slot = recorded_review_assignment(
+            ledger, task_id=str(attempt.task_id or ""), surface=surface, row=own,
+            retry_key=str(attempt.review_retry_key or ""), root_task_id=str(attempt.root_task_id or ""),
+            review_contract=str(attempt.review_contract_fingerprint or ""))
+        actor = recover_review_producer(ledger, request, slot, own, raise_unread=True)
+    except OSError as exc:
+        if not isinstance(exc, FileNotFoundError):
+            return None, f"{type(exc).__name__}: {exc}"
+        return None, ""
+    except Exception:
+        log.debug("review seat %s: its durable outcome does not hold; the row stays held", own.get("slot_id"),
+                  exc_info=True)
+        return None, ""
+    if (actor is None or str(actor.operation_state or "") not in _DURABLY_TERMINAL
+            or str(actor.operation_id or "") != str(own.get("operation_id") or "")):
+        return None, ""
+    return {**asdict(actor), "surface": surface, "slot_id": str(own.get("slot_id") or own.get("slot") or "")}, ""
+
+
+def durable_outcome(ledger: pathlib.Path, attempt: Any, row: Dict[str, Any]) -> Dict[str, Any] | None:
+    """The terminal outcome alone (``read_seat_outcome``); an unread one is ``None`` here, so its row stays held. A dead
+    owner's settlement and a deferred row's (``review_change_custody.settled_seats``) read it, below the left-wave reducer."""
+    return read_seat_outcome(ledger, attempt, row)[0]
+
+
+def _retained_outcomes(root: pathlib.Path, attempts: Iterable[Any]) -> Tuple[Dict[str, Dict[str, Any]], Dict[str, str]]:
+    """By operation, the outcome each open tokenless seat of these paid opened-surface attempts retained with its
+    producer, and the cause for each whose saved bytes could not be read now (``read_seat_outcome``: local reads under
+    its recorded assignment, never a send or a remote read). Their owner is proven dead, so a read outcome is final;
+    read outside every lock, for the write that records the death."""
+    from ouroboros import review_pause
+    from ouroboros.review_custody import _row_is_pending
+
+    outcomes: Dict[str, Dict[str, Any]] = {}
+    unread: Dict[str, str] = {}
+    for attempt in attempts:
+        if attempt.paid and attempt.tool_name in OPENED_SURFACES.values():
+            for surface, _slot_id, row in review_pause._left_rows(attempt):
+                if _row_is_pending(row) and not str(row.get("pending_invocation_id") or "").strip():
+                    outcome, cause = read_seat_outcome(root, attempt, {**row, "surface": surface})
+                    if outcome:
+                        outcomes[str(row.get("operation_id") or "")] = outcome
+                    elif cause:
+                        unread[str(row.get("operation_id") or "")] = cause
+    return outcomes, unread
+
+
+def _settle_lost_rows(attempt: Any, outcomes: Dict[str, Dict[str, Any]], unread: Dict[str, str] | None = None) -> None:
+    """In the very write that records its owner's death, an opened-surface attempt's rows take what is proven (#3418):
+    before the fail-closed write-ahead paid stamp nothing was sent (each seat a known $0); a paid seat that death closed
+    keeps the outcome its producer retained under its own operation, else its loss. A seat whose saved outcome could not
+    be read now (``unread``) is neither: its row stays an open gap (``custody_lost``, late) that the wave's collection by
+    reference reads at $0 once the bytes read, while the attempt itself stays closed, with no worker said to be live.
+    Every later reader of the row (a Continue read, a restart's duty, the record's close) then reads the same seat."""
+    from ouroboros.review_custody import _row_is_pending
+    from ouroboros.review_operation import UNREAD_OUTCOME
+    from ouroboros.review_state_custody import _attempt_review_roster_rows
+
+    if attempt.tool_name not in OPENED_SURFACES.values():
+        return
+    kept = lost = gaps = 0
+    for row in _attempt_review_roster_rows(attempt):
+        if not attempt.paid and not _row_is_pending(row):
+            if "not_dispatched" not in (str(row.get("status") or ""), str(row.get("operation_state") or "")):
+                row.update(status="not_dispatched", operation_state="not_dispatched", failure_code="", error=_UNSENT,
+                           reported_cause=_UNSENT, late_result_pending=False)  # a typed refusal keeps its own words
+            if row.get("cost_usd") is None:
+                row["cost_usd"] = 0.0
+        elif row.get("failure_code") == "process_local_review_worker_lost":
+            operation = str(row.get("operation_id") or "")
+            if outcome := outcomes.get(operation):
+                row.update({key: value for key, value in outcome.items() if key != "surface"})
+                kept += 1
+            elif cause := (unread or {}).get(operation):
+                words = f"its producer's saved outcome could not be read now ({cause}); a read by reference retries at $0"
+                row.update(status="error", operation_state="custody_lost", late_result_pending=True,
+                           failure_code=UNREAD_OUTCOME, error=words, reported_cause=words)
+                gaps += 1
+            else:
+                lost += 1
+    if not attempt.paid:
+        attempt.block_details = "The review owner process ended before the write-ahead paid stamp; no seat was sent."
+    elif (kept or gaps) and not attempt.late_result_pending:  # "every worker was lost" no longer holds for this row
+        attempt.block_details = (f"The review owner process was confirmed dead; {kept} seat(s) kept the outcome their "
+                                 f"producer saved, {gaps} seat(s) keep a saved outcome not readable yet and {lost} "
+                                 "worker(s) were lost. This attempt has no verdict of its own; its wave record carries "
+                                 "the kept seats and stays open for the unread ones.")
+
+
+def _close_opened_records(root: pathlib.Path, attempts: Iterable[Any]) -> None:
+    """The record each of these closed attempts opened at its reservation, at any revision while a seat of it is open (a
+    collector's or the wave's own revision leaves its closed seats as they are), settled from the attempt's own rows as
+    its owner's death wrote them (``_settle_lost_rows``), never a send or a remote read; a seat still recoverable stays
+    open. A record that cannot be closed here stays open for a collection by its reference, which reads those rows."""
+    from ouroboros import review_ledger as ledger
+    from ouroboros import review_pause
+    from ouroboros.review_custody import _row_is_pending
+
+    for attempt in attempts:
+        try:
+            opened = (ledger.load_record(root, attempt.review_record_id) or {}
+                      if attempt.tool_name in OPENED_SURFACES.values() else {})
+            if not any(map(ledger.seat_open, opened.get("rows") or ())):
+                continue
+            seats = [review_pause._left_seat(surface, slot_id, row, row)
+                     for surface, slot_id, row in review_pause._left_rows(attempt) if not _row_is_pending(row)]
+            review_pause._settle_left_record({"record_id": attempt.review_record_id, "task_id": attempt.task_id,
+                                              "retry_key": attempt.review_retry_key, "canonical_root": str(root),
+                                              "drive_root": str(root)}, seats, final=False)
+        except Exception:
+            log.warning("review record %s of a dead owner stays open", attempt.review_record_id, exc_info=True)
 
 
 def _recoverable_review_invocations(drive_root: pathlib.Path) -> Dict[str, str]:
@@ -87,20 +228,26 @@ def _reconcile_review_owners(
             if expired:
                 review_state._save_state_unlocked(root, state)
             return {"reconciled": [], "expired": expired}
+        owned = [item for item in state.attempts if int(getattr(item, "review_owner_pid", 0) or 0) in dead_pids
+                 and review_state._attempt_has_active_review_custody(item)]
 
     # Archive I/O must not hold the review-state lock. A concurrent checkpoint
     # or late result owns its current row; never write this earlier view back.
     recoverable = _recoverable_review_invocations(root)
+    retained, unread = _retained_outcomes(root, owned)
     with _locked_review_state(root) as state:
         stamp = review_state._utc_now()
         reconciled = state.reconcile_process_local_review_custody_after_owner_loss(
             now_ts=stamp, recoverable_invocations=recoverable,
             confirmed_dead_owner_pids=dead_pids & eligible_pids(state),
         )
+        for attempt in reconciled:
+            _settle_lost_rows(attempt, retained, unread)
         expired = state.expire_stale_attempts(now_ts=stamp) if expire_unpaid else []
         if reconciled or expired:
             review_state._save_state_unlocked(root, state)
-        return {"reconciled": reconciled, "expired": expired}
+    _close_opened_records(root, reconciled)
+    return {"reconciled": reconciled, "expired": expired}
 
 
 def reconcile_review_custody_on_process_start(drive_root: pathlib.Path) -> Dict[str, Any]:

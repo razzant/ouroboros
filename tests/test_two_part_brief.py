@@ -1233,6 +1233,21 @@ def _write(repo, files: dict) -> None:
         (repo / name).write_bytes(text.encode("utf-8"))
 
 
+def _stage(repo, files: dict) -> None:
+    """Declare ``files`` (bytes names to bytes) in the index without the folder: a name the OS cannot create still
+    reaches Git, which applies its own path rules (it ignores a refused path)."""
+    def blob(data: bytes) -> bytes:
+        return subprocess.run(["git", "-C", str(repo), "hash-object", "-w", "--stdin"], input=data,
+                              capture_output=True, check=True).stdout.strip()
+    subprocess.run(["git", "-C", str(repo), "update-index", "-z", "--add", "--index-info"], check=True,
+                   input=b"".join(b"100644 %s 0\t%s\0" % (blob(data), name) for name, data in files.items()))
+
+
+def _staged_names(repo) -> set:
+    listed = subprocess.run(["git", "-C", str(repo), "ls-files", "-z"], capture_output=True, check=True).stdout
+    return set(listed.split(b"\0")) - {b""}
+
+
 def _entry(name: str, text: str) -> str:
     return f"### {name}\n{format_prompt_code_block(text, pathlib.PurePosixPath(name).suffix.lstrip('.'))}\n"
 
@@ -1301,13 +1316,22 @@ def test_every_packet_door_sends_the_reviewed_files_whole(tmp_path, monkeypatch,
 @pytest.mark.parametrize("door", DOORS)
 def test_a_line_feed_in_a_name_never_brings_in_the_neighbour_its_tail_names(tmp_path, monkeypatch, door):
     """``lf\\nmod1.py`` is staged new beside an untouched ``mod1.py``. Split at its line feed, the name would send the
-    neighbour's text as part of the change and call the staged file absent; it stays one name with its own text."""
+    neighbour's text as part of the change and call the staged file absent; it stays one name with its own text.
+
+    The name is declared in the index, which every door reads, not created in the folder: Windows cannot create such
+    a file. Git for Windows also refuses the name in its index (``core.protectNTFS``); there the change holds only
+    ``catalog/mod1.py``, staged beside it with the same tail, and the absent name is never read as the neighbour."""
     repo = _repo(tmp_path, {"mod1.py": "NEIGHBOUR_TEXT = 1\n"})
-    _write(repo, {"lf\nmod1.py": "LF_STAGED = 2\n"})
+    _write(repo, {"catalog/mod1.py": "CATALOG_STAGED = 3\n"})
     _git(repo, "add", "-A")
+    _stage(repo, {b"lf\nmod1.py": b"LF_STAGED = 2\n"})
     section = _files_section(_packet(door, repo, tmp_path / "drive", monkeypatch))
     assert "NEIGHBOUR_TEXT" not in section and "### lf\n\n" not in section
-    assert section.count(_entry("lf\nmod1.py", "LF_STAGED = 2\n")) == 1
+    assert section.count(_entry("catalog/mod1.py", "CATALOG_STAGED = 3\n")) == 1
+    if b"lf\nmod1.py" in _staged_names(repo):
+        assert section.count(_entry("lf\nmod1.py", "LF_STAGED = 2\n")) == 1
+    else:
+        assert "### lf\nmod1.py" not in section and "LF_STAGED" not in section
 
 
 @pytest.mark.parametrize("door", ["gate_frozen", "gate_live_index"])
@@ -1444,8 +1468,12 @@ def test_names_and_kinds_the_tree_holds_keep_their_own_answer(tmp_path):
     paths = ["crlf.txt", "empty.sh", "raw", "big.txt", ".env", "link", "unmerged", "�.txt", "base.txt ", "base.txt"]
     pack, omitted = file_pack.build_touched_file_pack(repo, paths, files=file_pack.read_reviewed_files(repo, "", paths))
     assert omitted == ["raw", "big.txt", ".env", "link", "unmerged", "�.txt"]
-    for name, text in (("crlf.txt", "hi\nyou\n"), ("empty.sh", ""), ("base.txt ", "spaced"), ("base.txt", "base\n")):
+    for name, text in (("crlf.txt", "hi\nyou\n"), ("empty.sh", ""), ("base.txt", "base\n")):
         assert _entry(name, text) in pack, name
+    if b"base.txt " in _staged_names(repo):
+        assert _entry("base.txt ", "spaced") in pack
+    else:  # Git for Windows refuses a trailing space (``core.protectNTFS``): the name is absent, never its neighbour
+        assert "### base.txt \n\n*(no file of this name after the change)*\n" in pack
     pack.encode("utf-8")  # what a seat is sent and the record stores: no surrogate from an undecodable name
     assert "SECRET" not in pack and "byte limit" in pack and pack.count("no single version under this name") == 1
     assert pack.count(file_pack.UNADDRESSABLE_NAME) == 1

@@ -9,10 +9,9 @@ exact text is retained and its sha is the wave's identity, so the same reply, ma
 record at $0. What the task produced, with each file's retained exact copy and the excerpts a packet seat reads
 inline, is ``result_material``'s; retrieving seats read those copies, never a live path that may have changed since.
 
-At delivery the author decides on the review it actually received (owner, 8 Nov 2026): under Advisory a revised
-result is not reviewed again unless the author asks, and delivering it is the author's own acceptance of exactly
-that subject beside the reviewers' verdict of the version they saw; Blocking holds any completed review of the
-delivered result that did not pass it, whoever called it.
+At delivery the author decides on the review it actually received (owner, 8 Nov 2026): a revised result is not
+reviewed again unless the author asks, and delivering it is the author's own acceptance of exactly that subject beside
+the reviewers' verdict of the version they saw. No review holds a delivery: Blocking left the product (#3296, #3418).
 """
 
 from __future__ import annotations
@@ -31,9 +30,8 @@ log = logging.getLogger(__name__)
 RESULT_LAYER = "result"
 RESULT_KIND = "result"
 RESULT_ROOT_KIND = "task_result"
-# The hold cause of a Blocking refusal: a debt the delivery owner keeps, never a one-shot fact (``delivery_facts``).
-BLOCKING_REFUSAL_CAUSE = "blocking_refusal"
 RESULT_USER_TURN = "Review the task result against its request, as the instructions above describe."
+RECEIVED = "result_review_received"  # llm_trace: {record id: outcome states a hold showed its author} (``_show``)
 # The rules a result wave is judged by: this section of docs/CHECKLISTS.md, read from the install as every
 # other review surface reads its own section (owner, 18.10: the rubric lives with the other checklists).
 RESULT_CHECKLIST_SECTION = "Result Review Checklist"
@@ -201,18 +199,31 @@ def earlier_request_subject(ctx: Any, subject: Any, rows: Optional[List[Dict[str
     """This task's newest result record of exactly this answer (the same ``tree_sha``: reply, produced material,
     verification) that judged an earlier request, in ``state`` ("pending": a review still running, collected at
     $0; "settled": a review of this answer before the owner's words changed), with its own frozen subject rebuilt
-    from its retained text. A refusal is no review of anything; an unreadable text yields nothing."""
+    from its retained text. A NOT_DISPATCHED one stands here as its record proves (``_refusal_stands``: a seat that may
+    have been sent, or its own standing refusal), never a revised answer; one proven unsent that no longer stands is
+    scanned past, and one unreadable now is still this answer's known review (``_earlier_request_record`` names it),
+    never scanned past to seat a wave. A settled one whose retained text cannot be read keeps its indexed ``diff_sha``
+    (its record is found by it; ``_request_changed_text`` then names every row of my human); a pending one cannot be
+    rejoined without its text, so it yields ``(row, None)``: that same running review is still the one owed (its record
+    id read at $0, a failed rejoin's explicit choice in ``_owed_wave``), never a reason to seat a second wave."""
     import dataclasses
 
     for row in rows if rows is not None else _result_rows(ctx):
         recorded = row.get("subject") or {}
         if (str(recorded.get("tree_sha") or "") != subject.tree_sha or row.get("state") != state
-                or str(recorded.get("diff_sha") or "") == subject.diff_sha
-                or str((row.get("verdict") or {}).get("aggregate") or "") == "NOT_DISPATCHED"):
+                or str(recorded.get("diff_sha") or "") == subject.diff_sha):
             continue
+        if str((row.get("verdict") or {}).get("aggregate") or "") == "NOT_DISPATCHED":
+            found = _read(ctx, str(row.get("record_id") or ""))
+            if found is not None and not _refusal_stands(found):
+                continue
         text = _retained_subject_text(ctx, str(recorded.get("diff_sha") or ""))
         if text.startswith(_SUBJECT_HEAD):
             return row, dataclasses.replace(subject, diff_text=text, diff_sha=hashlib.sha256(text.encode("utf-8")).hexdigest())
+        if state == "settled" and recorded.get("diff_sha"):
+            return row, dataclasses.replace(subject, diff_text="", diff_sha=str(recorded["diff_sha"]))
+        if state == "pending" and row.get("record_id"):
+            return row, None
     return None
 
 
@@ -232,7 +243,9 @@ def _request_changed_text(ctx: Any, record: Dict[str, Any], *, outcome: bool = F
     earlier = _retained_subject_text(ctx, str((record.get("subject") or {}).get("diff_sha") or ""))
     words = _words_since(ctx, earlier)
     aggregate = str((record.get("verdict") or {}).get("aggregate") or "")
-    lines = [f"[Result review] This exact result was reviewed (record {record.get('record_id')}: {aggregate}) before "
+    said = ("was reviewed" if aggregate != "NOT_DISPATCHED" else "had a review that was not sent" if _unsent(record)
+            else "had a review that formed no verdict")  # a collected NOT_DISPATCHED is never said to be a review
+    lines = [f"[Result review] This exact result {said} (record {record.get('record_id')}: {aggregate}) before "
              "what was asked last changed; its reviewers did not receive these owner input records:"]
     lines += [f"- {text}".replace("\n", "\n  ") for text in words] or [  # each whole and dated, every one
         "- (the request changed: its claims, contract, readings or the room's late reviews; no row of your human is new "
@@ -248,9 +261,9 @@ def _request_changed_text(ctx: Any, record: Dict[str, Any], *, outcome: bool = F
 
 def running_earlier_request(ctx: Any, subject: Any) -> Any:
     """The mind's own call of an unchanged answer whose review is still running under an earlier request
-    collects that review at $0 (its frozen subject); else the live subject stands."""
+    collects that review at $0 (its frozen subject); else, its text lost too, the live subject stands (its own call)."""
     found = earlier_request_subject(ctx, subject, state="pending")
-    return found[1] if found is not None else subject
+    return found[1] if found is not None and found[1] is not None else subject
 
 def result_subject(ctx: Any, request: Any, *, governance_root: Any, answer: Optional[str] = None,
                    produced: Optional[Dict[str, Any]] = None) -> Any:
@@ -404,9 +417,10 @@ def required_material(ctx: Any, llm_trace: Dict[str, Any], content: str,
 def _result_rows(ctx: Any) -> List[Dict[str, Any]]:
     from ouroboros import review_ledger as ledger
     from ouroboros.review_ledger import advisers_only
-    try:  # advisers alone (Cyber Pro) are heard by their caller and kept, never a review a delivery binds or awaits
+    try:  # advisers alone (Cyber Pro) are heard by their caller and kept, never a review a delivery binds or awaits;
+        # this task's own records alone, before the window (a child's under this root is never this answer's review)
         return [row for row in ledger.recent_records(ledger.ledger_root(ctx), str(getattr(ctx, "task_id", "") or ""),
-                limit=50, hot_only=True, surface="result") if not advisers_only(row)]
+                limit=50, hot_only=True, surface="result", exact_task=True) if not advisers_only(row)]
     except Exception:
         log.debug("result records of %s unreadable", getattr(ctx, "task_id", ""), exc_info=True)
         return []
@@ -415,17 +429,50 @@ def _result_rows(ctx: Any) -> List[Dict[str, Any]]:
 def settled_result_record(ctx: Any, subject_sha: str, rows: Optional[List[Dict[str, Any]]] = None, *,
                           refusal: bool = False) -> Optional[Dict[str, Any]]:
     """This task's settled result review of exactly this subject (by the mind or the host), else ``None``; with
-    ``refusal``, its retained $0 refusal instead (no allowance could buy it: a review of nothing, yet its outcome)."""
-    from ouroboros import review_ledger as ledger
-
+    ``refusal``, its retained NOT_DISPATCHED record instead (no allowance could buy it, or no counted verdict formed): the
+    newest that still stands (``_refusal_stands``), else the newest, so an obsolete unsent one never hides an older one.
+    One lookup, three answers: the record; ``None`` with the record id the index names but whose record cannot be read
+    now (``_read``) left in ``ctx._result_review_unread`` (a known review, ``_unread_review``'s, never bought again: a
+    mind's call and the host's floor may hold different rounds of the same content; never looked up a second time);
+    ``None`` and ``""`` when this task holds none. An unreadable newer one is never passed over for an older one."""
+    stale, ctx._result_review_unread = None, ""
     for row in rows if rows is not None else _result_rows(ctx):
         if (str((row.get("subject") or {}).get("diff_sha") or "") == subject_sha and row.get("state") == "settled"
                 and (str((row.get("verdict") or {}).get("aggregate") or "") == "NOT_DISPATCHED") is refusal):
-            try:
-                return ledger.load_record(ledger.ledger_root(ctx), str(row.get("record_id") or ""))
-            except ValueError:
+            record_id = str(row.get("record_id") or "")
+            found = _read(ctx, record_id)
+            if found is None:
+                ctx._result_review_unread = record_id
                 return None
+            if not refusal or _refusal_stands(found):
+                return found
+            stale = stale or found
+    return stale
+
+
+def _read(ctx: Any, record_id: str) -> Optional[Dict[str, Any]]:
+    """The record of a known id, read again once when a read fails (torn mid-write, its file briefly away), else
+    ``None``: the id stays known (``_unread``), its absence is never concluded from one read."""
+    from ouroboros import review_ledger as ledger
+
+    for _ in range(2):
+        try:
+            found = ledger.load_record(ledger.ledger_root(ctx), record_id)
+        except ValueError:
+            found = None
+        if found is not None:
+            return found
     return None
+
+
+def _unread(ctx: Any) -> str:
+    """The known record the last ``settled_result_record`` (or ``_other_version``) lookup could not read, else ``""``."""
+    return str(getattr(ctx, "_result_review_unread", "") or "")
+
+
+def _indexed(rows: List[Dict[str, Any]], record_id: str) -> Dict[str, Any]:
+    """The index row of ``record_id`` (its subject and verdict), else the bare id."""
+    return next((row for row in rows if str(row.get("record_id") or "") == record_id), {"record_id": record_id})
 
 
 def running_result_review(rows: List[Dict[str, Any]], subject_sha: str) -> str:
@@ -439,20 +486,26 @@ def running_result_review(rows: List[Dict[str, Any]], subject_sha: str) -> str:
 
 def _collect_running(ctx: Any, content: str, record_id: str, subject: Any) -> Dict[str, Any]:
     """Rejoin the running result review ``record_id`` at $0: the same brief and frozen subject, under its
-    recorded round (the record's identity never moves to material its seats did not see)."""
-    from ouroboros import review_ledger as ledger
-    from ouroboros.tools.review_change import run_review_change
-
+    recorded round (the record's identity never moves to material its seats did not see). A record unread now, or
+    one naming no round, is a typed collection gap (``_owed_wave``), never an empty key that could seat a new wave."""
     from ouroboros.review_continuation import ContinuationRefused
+    from ouroboros.tools.review_change import ReviewChangeArgumentError, run_review_change
 
-    record = ledger.load_record(ledger.ledger_root(ctx), record_id)
+    if subject is None:  # its frozen subject's retained text does not read now (``earlier_request_subject``)
+        raise ReviewChangeArgumentError(f"the review named for collection (record {record_id}) cannot be rejoined: "
+                                        "its retained subject does not read now")
+    record = _read(ctx, record_id) or {}
+    retry_key = str((record.get("fingerprints") or {}).get("retry_key") or "")
+    if not retry_key:
+        raise ReviewChangeArgumentError(f"the review named for collection (record {record_id}) cannot be read "
+                                        "with its recorded round now")
     brief = dict(record.get("brief") or {})
     try:  # a continuation chosen on this round is sent first (``review_collection.repair_round``)
         return run_review_change(ctx, subject="result", answer=str(content or ""), goal=str(brief.get("goal") or ""),
                                  scope=str(brief.get("scope") or ""),
                                  author_questions=list(brief.get("author_questions") or []),
                                  reason="Collect the running review of this result", _frozen_result=subject,
-                                 _rejoin_retry_key=str((record.get("fingerprints") or {}).get("retry_key") or ""))
+                                 _rejoin_retry_key=retry_key)
     except ContinuationRefused as exc:  # recorded, not sent now: the review stays pending, never a new wave
         return {"state": "pending", "record_id": record_id, "continuation": exc.payload()}
 
@@ -473,27 +526,36 @@ def _supersede_other_result_runs(llm_trace: Dict[str, Any], subject_sha: str) ->
             run["superseded_by_revision"] = subject_sha
 
 
+def _verdict_facts(record: Dict[str, Any]) -> Dict[str, Any]:
+    """A bound run's verdict facts as ``record`` (or its index row) states them; a detail the snapshot does not carry
+    (an index row keeps no reason and, beside resolvable sources, no findings) is unknown (``None``), never a zero."""
+    verdict = dict(record.get("verdict") or {})
+    aggregate = str(verdict.get("aggregate") or "")
+    signal = aggregate if aggregate in {"PASS", "FAIL"} else "DEGRADED"
+    return {"aggregate_signal": signal, "aggregate": aggregate, "degraded": signal == "DEGRADED",
+            "reason": str(verdict["reason"] or "") if "reason" in verdict else None,
+            "critical_count": len(verdict["critical_findings"] or []) if "critical_findings" in verdict else None,
+            "dispatch_refusal": str((record.get("dispatch_refusal") or {}).get("kind") or ""),
+            **({"unsent": True} if _unsent(record) else {})}  # beside the counted verdict, never instead of it
+
+
 def _bind_review_run(llm_trace: Dict[str, Any], record: Dict[str, Any], subject_sha: str,
                      enforcement: str, *, earlier_request: bool = False, earlier_revision: bool = False) -> Dict[str, Any]:
     """The result review bound to the delivered answer, in the task's review runs the outcome axes read.
     ``earlier_request``: the mind judged that the owner's words since this review do not change what was
     asked, so the review of this exact answer stands for the current request too. ``earlier_revision``: the
     review judged an earlier version of this result and stands beside the delivered one as that version's
-    (``reviewed_subject_sha``), never as a review of the delivered bytes (owner, 8 Nov 2026)."""
+    (``reviewed_subject_sha``), never as a review of the delivered bytes (owner, 8 Nov 2026). ``unsent``: ``_unsent``."""
     from ouroboros.review_seat_outcome import outcome_identity
 
     runs = llm_trace.setdefault("review_runs", [])
     record_id = str(record.get("record_id") or "")
     bound = next((run for run in runs if isinstance(run, dict) and run.get("panel_id") == record_id), None)
-    verdict, outcomes = dict(record.get("verdict") or {}), outcome_identity(record)
-    aggregate = str(verdict.get("aggregate") or "")
+    facts, outcomes = _verdict_facts(record), outcome_identity(record)
+    aggregate = facts["aggregate"]
     for refused in (run for run in runs if aggregate != "NOT_DISPATCHED" and not earlier_revision and isinstance(run, dict)):
         if refused.get("aggregate") == "NOT_DISPATCHED" and refused.get("binding_hash") == subject_sha:
             refused["superseded_by_revision"] = record_id  # a review that ran answers what its $0 refusal could not
-    signal = aggregate if aggregate in {"PASS", "FAIL"} else "DEGRADED"
-    facts = {"aggregate_signal": signal, "aggregate": aggregate, "degraded": signal == "DEGRADED",
-             "reason": str(verdict.get("reason") or ""), "critical_count": len(verdict.get("critical_findings") or []),
-             "dispatch_refusal": str((record.get("dispatch_refusal") or {}).get("kind") or "")}
     reviewed = str((record.get("subject") or {}).get("diff_sha") or "")
     if bound is not None:
         if earlier_request or earlier_revision or reviewed == subject_sha:
@@ -511,81 +573,98 @@ def _bind_review_run(llm_trace: Dict[str, Any], record: Dict[str, Any], subject_
             bound.pop("pending_finish", None)  # the review an earlier delivery left running has settled
         # A genuinely new outcome under the same record (a continued seat, a late answer under the same
         # operation) refreshes the binding; the author's earlier informed finish read the old outcome.
-        known = bound.get("outcomes")
-        if (known != outcomes) if known is not None else any(bound.get(k) != facts[k] for k in ("aggregate", "critical_count", "reason")):
-            bound.update(facts)
+        known, at = bound.get("outcomes"), len(llm_trace.get("tool_calls") or [])  # ``_told_last`` orders by ``at``
+        if (known != outcomes) if known is not None else any(
+                facts[k] is not None and bound.get(k) != facts[k] for k in ("aggregate", "critical_count", "reason")):
+            bound.pop("unsent", None)
+            bound.update(facts, verdict_at_call=at)
             bound.pop("informed_finish", None)
         bound["outcomes"] = outcomes
         return bound
     bound = {"surface": RESULT_KIND, "authority": "host_root", "panel_id": record_id, "record_id": record_id,
              "binding_hash": subject_sha, **facts, "enforcement": enforcement, "outcomes": outcomes,
+             "verdict_at_call": len(llm_trace.get("tool_calls") or []),
              **({"earlier_request": True} if earlier_request else {}),
              **({"earlier_revision": True, "reviewed_subject_sha": reviewed} if earlier_revision else {})}
     runs.append(bound)
     return bound
 
 
-def _blocking_enforcement() -> bool:
-    """Blocking left the product (step 4); the branches below are removed with the hold code after 25.11."""
-    return False
-
-
 def pending_review_choice_offered(ctx: Any) -> bool:
-    """While a result review of this answer is still running, a nonblocking install lets the mind
-    choose ``pending_review=finish``: deliver now, the reviewers settle later."""
-    return bool(getattr(ctx, "_result_review_pending", "")) and not _blocking_enforcement()
+    """While a result review of this answer is still running, a root's mind may choose ``pending_review=finish``:
+    deliver now, the reviewers settle later (``finish_task`` accepts that choice on a root only)."""
+    return bool(getattr(ctx, "_result_review_pending", "")) and _is_root(ctx)
 
 
-def _outcome_lines(ctx: Any, record: Dict[str, Any]) -> List[str]:
+def _finishes_before_verdict(ctx: Any, content: str) -> bool:
+    """The author chose to deliver while its review still runs: a root by the offered ``pending_review=finish``, a child,
+    never offered it, by its reasoned finish of this answer (``_decided``); never the default."""
+    if pending_review_choice_offered(ctx):
+        return str(getattr(ctx, "_acceptance_pending_review_choice", "") or "") == "finish"
+    return bool(getattr(ctx, "_result_review_pending", "")) and _decided(ctx, content)
+
+
+def _finish_now(ctx: Any) -> str:
+    """How this author delivers before the verdict (``_finishes_before_verdict``), in its handback."""
+    return "pending_review=finish and a rationale" if pending_review_choice_offered(ctx) else "a rationale"
+
+
+def _outcome_lines(ctx: Any, record: Dict[str, Any], fresh: Optional[set] = None) -> List[str]:
     """A review's outcome, whole: every finding in the record's order (critical, advisory, then an added
-    reviewer's, heard and never counted) and why no verdict formed when none did. Nothing is cut."""
+    reviewer's, heard and never counted) and why no verdict formed when none did. Nothing is cut; with ``fresh``
+    (``_fresh_seats``), the findings of seats already received are not repeated (one naming no seat still is)."""
     verdict = dict(record.get("verdict") or {})
     aggregate = str(verdict.get("aggregate") or "")
     lines = [f"- {finding.get('severity') or 'advisory'} ({finding.get('seat_id') or 'reviewer'}{note}): "
              f"{finding.get('item') or ''} {finding.get('reason') or ''}".rstrip()
              for name, note in (("critical_findings", ""), ("advisory_findings", ""),
                                 ("additional_findings", "; added reviewer, heard, not counted"))
-             for finding in verdict.get(name) or [] if isinstance(finding, dict)]
+             for finding in verdict.get(name) or [] if isinstance(finding, dict)
+             and (fresh is None or not finding.get("seat_id") or str(finding["seat_id"]) in fresh)]
     from ouroboros.tools.review_change import _result_with_stopped_offers
 
     if offers := _result_with_stopped_offers(ctx, record, reused=True)["continuable_seats"]:
         lines.append("Stopped reviewers you may continue: review_change(review_reference="
                      + json.dumps({"record_id": record.get("record_id"), "task_id": record.get("task_id"), "surface": "result"})
                      + ", continue_seats=" + json.dumps([{k: o[k] for k in ("seat_id", "operation_id")} for o in offers]) + ").")
-    if aggregate == "NOT_DISPATCHED":
-        lines.append(str((record.get("dispatch_refusal") or {}).get("message") or "No review was dispatched."))
+    refusal = str((record.get("dispatch_refusal") or {}).get("message") or "")
+    if aggregate == "NOT_DISPATCHED" and _unsent(record):
+        lines.append(refusal or "No review was dispatched.")
+    elif aggregate == "NOT_DISPATCHED":  # the counted verdict alone; the whole wave says whether anything was sent
+        from ouroboros.review_state import review_participation
+
+        sent = {"answered": ", though a reviewer answered", "sent": ", though it was sent to a reviewer"}.get(
+            review_participation(record), ", and whether it reached a reviewer is unknown")
+        lines += [*([refusal] if refusal else []), f"No verdict was formed{sent}; the record names each seat's state."]
     elif aggregate not in {"PASS", "FAIL"}:
         lines.append(f"No verdict was formed ({verdict.get('reason') or 'unknown'}); the record names each seat's state.")
     return lines
 
 
-def _findings_text(ctx: Any, record: Dict[str, Any], *, blocking: bool, required: bool = True, revised: bool = False,
-                   raised: Optional[bool] = None) -> str:
-    """Hand back the whole outcome and its actual recovery. Advisory leaves another wave to the author;
-    Blocking needs PASS, Required alone adds a host wave; a raised cycle cap permits the author's explicit retry."""
-    aggregate = str((record.get("verdict") or {}).get("aggregate") or "")
-    capped = (record.get("dispatch_refusal") or {}).get("kind") == "review_cycles_exhausted"
-    raised = (capped and _ceiling(record) != _ceiling()) if raised is None else bool(raised and capped)
-    lines = [(f"[Result review] An earlier version of your result was reviewed (record {record.get('record_id')}): "
-              f"{aggregate}. Your current result differs and was not reviewed; this verdict stays that version's."
-              if revised else
-              f"[Result review] Your result {'was not reviewed' if aggregate == 'NOT_DISPATCHED' else 'was reviewed before delivery'} (record {record.get('record_id')}): {aggregate}."),
-             *_outcome_lines(ctx, record)]
-    lines.append(("Blocking enforcement: no review of this result can be bought until your human raises the review "
-                  "ceiling, and it is not delivered unreviewed; stop the task explicitly, or wait for that."
-                  if capped and not raised else
-                  "Blocking enforcement: this result is not delivered until a review passes it; " + (
-                      "the review ceiling was raised since its refusal: ask for that review again" if raised else
-                      "resolve the recorded refusal and ask for its review" if aggregate == "NOT_DISPATCHED" else
-                      "revise the result" + ("" if required else " and ask for its review"))
-                  + ("" if required and not raised else " with review_change(subject=\"result\")")
-                  + " or stop the task explicitly.") if blocking else
-                 f"You decide: deliver it, or revise it ({'a revision is not delivered until a review passes it' if _blocking_enforcement() else 'a revision is not reviewed again unless you ask'}); nothing is delivered until you answer again."
+def _findings_text(ctx: Any, record: Dict[str, Any], *, revised: bool = False, fresh: Optional[set] = None) -> str:
+    """Hand back the whole outcome and what the author may do next (another wave is its own call); only a PASS or FAIL is
+    said as a verdict: a wave proven unsent says so (``_unsent``), another NOT_DISPATCHED that no verdict formed without
+    saying it was reviewed (an adviser may have answered, a send may be unknown), any other outcome that no verdict formed.
+    ``fresh``: only the outcomes not shown before (``_outcome_lines``), said so."""
+    aggregate, rid = str((record.get("verdict") or {}).get("aggregate") or ""), record.get("record_id")
+    judged, version = aggregate in {"PASS", "FAIL"}, "an earlier version of your result" if revised else "your result"
+    said = f": {aggregate}." if judged else f", but no verdict formed: {aggregate}."
+    head = (f"[Result review] The review of {version} was not sent (record {rid}): {aggregate}." if _unsent(record)
+            else f"[Result review] No verdict formed on the review of {version} (record {rid}): {aggregate}."
+            if aggregate == "NOT_DISPATCHED"
+            else f"[Result review] {version[0].upper() + version[1:]} was reviewed{'' if revised else ' before delivery'} (record {rid}){said}")
+    if revised:
+        head += " Your current result differs and was not reviewed" + ("; this verdict stays that version's." if judged else ".")
+    if fresh is not None:
+        head += " Below are only the outcomes that reached it since you last saw this review."
+    lines = [head, *_outcome_lines(ctx, record, fresh)]
+    lines.append("You decide: deliver it, or revise it (a revision is not reviewed again unless you ask); nothing is "
+                 "delivered until you answer again."
                  if aggregate == "PASS" and not revised else
                  "You decide: revise the result, deliver it as it is" + ("" if aggregate == "PASS" else " with your reasons")
                  + " (finish_task rationale), or ask for another review with review_change(subject=\"result\"), which "
                  "may spend a paid review; a revised result is not reviewed again unless you ask, and delivering it is your own "
-                 "acceptance beside this verdict. Nothing is delivered until you answer again.")
+                 "acceptance beside this " + ("verdict" if judged else "outcome") + ". Nothing is delivered until you answer again.")
     return "\n".join(lines)
 
 
@@ -605,48 +684,143 @@ def _outcome_received(ctx: Any, llm_trace: Dict[str, Any], record: Dict[str, Any
     return _outcome_keys(record) <= _received_states(ctx, llm_trace, str(record.get("record_id") or ""))
 
 
+def _fresh_seats(ctx: Any, llm_trace: Dict[str, Any], record: Dict[str, Any]) -> Optional[set]:
+    """The seats whose closed outcome (each row's own ``outcome_states``) its author has not received, once some outcome
+    of this record already reached it; ``None`` when none did (all of it is new). Received is never shown again."""
+    from ouroboros.review_waiting import outcome_states
+
+    seen = _received_states(ctx, llm_trace, str(record.get("record_id") or ""))
+    if not seen & _outcome_keys(record):
+        return None
+    return {str(row.get("seat_id") or "") for row in record.get("rows") or () if isinstance(row, dict)
+            and not set(outcome_states({**record, "rows": [row]})) <= seen}
+
+
 def _received_states(ctx: Any, llm_trace: Dict[str, Any], record_id: str) -> set:
-    seen = set(getattr(ctx, "_result_review_shown", None) or ())
+    """This step's shown states, every record's (readers compare them with one record's own), and this record's own."""
+    return set(getattr(ctx, "_result_review_shown", None) or ()) | _own_receipts(llm_trace, record_id)
+
+
+def _own_receipts(llm_trace: Dict[str, Any], record_id: str) -> set:
+    """The outcome states of this record alone that reached its author whole: a review tool's ``review_delivery``
+    receipt naming it, or a hold's kept under its id (``RECEIVED``; an older trace kept them on its bound run's
+    ``received_states``). Another wave's never count. States prove that an answer arrived, never which verdict it
+    carried: the verdict told is ``_told_last``'s (a hold, a bound run, or a receipt's own rendered ``verdict``)."""
+    held = llm_trace.get(RECEIVED)
+    entry = held.get(record_id) if isinstance(held, dict) else None
+    seen = set(map(str, entry.get("states") or ())) if isinstance(entry, dict) else set(map(str, entry or ()))
     for call in llm_trace.get("tool_calls") or []:
         meta = call.get("tool_result_meta") if isinstance(call, dict) else None
         receipt = meta.get("review_delivery") if isinstance(meta, dict) else None
         if isinstance(receipt, dict) and not call.get("result_partial") and str(receipt.get("record_id") or "") == record_id:
             seen.update([*map(str, receipt.get("outcome_states") or ()), record_id])
+    for run in llm_trace.get("review_runs") or ():
+        if isinstance(run, dict) and run.get("panel_id") == record_id:
+            seen.update(map(str, run.get("received_states") or ()))
     return seen
 
 
-def _ready_first(ctx: Any, llm_trace: Dict[str, Any], record_id: str, hold: Any) -> bool:
-    """Before a reasoned pending finish (owner, 8 Nov 2026), what reviewers of the running review answered since its
-    author last received it is handed back whole, once, and the author decides again; nothing new, no hold."""
+def _shown_verdict(llm_trace: Dict[str, Any], record_id: str) -> str:
+    """The settled verdict a handback of this record named last (``_show``: its findings, a question about changed
+    words, or a body unread now): ``""`` when the author saw it pending or never saw it whole. A review tool's whole
+    response and a bound run name theirs apart; which was told last is ``_told_last``'s."""
+    held = llm_trace.get(RECEIVED)
+    entry = held.get(record_id) if isinstance(held, dict) else None
+    return str(entry.get("verdict") or "") if isinstance(entry, dict) else ""
+
+
+def _told_last(llm_trace: Dict[str, Any], record_id: str, run: Optional[Dict[str, Any]] = None) -> str:
+    """The settled verdict of ``record_id`` its author was told last: a hold's (``_shown_verdict``), its bound run's,
+    or a review tool's whole response (the ``verdict`` its ``review_delivery`` receipt rendered, or a ``review_status``
+    that named this settled record's ``wave_record_verdict``, no row's words; a partial, older or verdict-less one
+    names none), ordered by how many tool calls the trace held when each was set; a hold or run kept before that order
+    existed precedes every ordered one, the run before the hold as before."""
+    held = llm_trace.get(RECEIVED)
+    told = [(-1, 0, "")]
+    for rank, source, key in ((1, held.get(record_id) if isinstance(held, dict) else None, "verdict"),
+                              (2, run, "aggregate")):
+        if isinstance(source, dict) and source.get(key):
+            at = source.get("verdict_at_call")
+            told.append((at if isinstance(at, int) else -1, rank, str(source[key])))
+    for index, call in enumerate(llm_trace.get("tool_calls") or ()):
+        meta = call.get("tool_result_meta") if isinstance(call, dict) else None
+        for key in ("review_delivery", "wave_record_verdict"):
+            receipt = meta.get(key) if isinstance(meta, dict) else None
+            if (isinstance(receipt, dict) and receipt.get("verdict") and not call.get("result_partial")
+                    and str(receipt.get("record_id") or "") == record_id):
+                told.append((index, 3, str(receipt["verdict"])))
+    return max(told)[2]
+
+
+def _verdict_received(ctx: Any, llm_trace: Dict[str, Any], record: Dict[str, Any]) -> bool:
+    """Whether ``record``'s outcome reached its author whole (``_outcome_received``) and, but for a PASS, its verdict
+    is the one told last (``_told_last``; read before a delivery binds it): a list of seat answers names no verdict,
+    so no decision is taken over a FAIL its author was never told."""
+    record_id = str(record.get("record_id") or "")
+    run = next((item for item in llm_trace.get("review_runs") or () if isinstance(item, dict)
+                and item.get("panel_id") == record_id), None)
+    aggregate = str((record.get("verdict") or {}).get("aggregate") or "")
+    return _outcome_received(ctx, llm_trace, record) and aggregate in {"PASS", _told_last(llm_trace, record_id, run)}
+
+
+def _ready_first(ctx: Any, llm_trace: Dict[str, Any], record_id: str, hold: Any, record: Dict[str, Any], *,
+                 uncollected: bool = False) -> bool:
+    """Show the outcomes of ``record`` (one snapshot, read once by the caller) not yet received before a reasoned
+    pending finish. A failed rejoin (``uncollected``) hands back its record snapshot and the collection gap even without
+    new outcomes; an open seat does not prove a live reviewer."""
     from ouroboros import review_ledger as ledger
     from ouroboros.review_waiting import outcome_states
 
-    try:
-        record = ledger.load_record(ledger.ledger_root(ctx), record_id) or {}
-    except ValueError:
-        record = {}
-    seen, closed = _received_states(ctx, llm_trace, record_id), [r for r in record.get("rows") or [] if not ledger.seat_open(r)]
-    if not (ready := [row for row, state in zip(closed, outcome_states(record)) if state not in seen]):
+    seen = _received_states(ctx, llm_trace, record_id)
+    rows = record.get("rows") or []
+    closed = [row for row in rows if not ledger.seat_open(row)]
+    ready = [row for row, state in zip(closed, outcome_states(record)) if state not in seen]
+    if not ready and not uncollected:
         return False
-    ctx._acceptance_pending_review_choice = ""  # chosen before these answers: the author chooses again after them
-    return _show(ctx, hold, f"[Result review] Reviewers answered while the review of your result still runs (record "
-                 f"{record_id}; {len(record.get('rows') or []) - len(closed)} still answering), not yet read by you:\n"
-                 + json.dumps(ready, ensure_ascii=False, indent=2, default=str) + "\nFinish again with "
-                 "pending_review=finish and your rationale to deliver now (the rest settle later and are kept), or "
-                 "wait: your next delivery collects the same review at $0.", record, "pending_ready")
+    ctx._acceptance_pending_review_choice = ""  # the author chooses after this handback
+    lead = (f"[Result review] Could not rejoin collection of the original review (record {record_id}). "
+            "Unconfirmed reviewer outcomes remain unknown."
+            if uncollected else
+            f"[Result review] Review record {record_id}; unresolved seats: {len(rows) - len(closed)}.")
+    detail = ("\nRecorded outcomes not yet shown to you:\n" + json.dumps(ready, ensure_ascii=False, indent=2, default=str)
+              if ready else "")
+    return _show(ctx, hold, lead + detail + f"\nFinish with {_finish_now(ctx)} to deliver now, "
+                 "or try collecting this same review again at $0. Any late outcome remains owed.",
+                 record, "pending_ready" if ready else "pending", outcome=bool(ready), llm_trace=llm_trace,
+                 names_verdict=False)  # this text lists seat answers, not a panel verdict
 
 
-def _show(ctx: Any, hold: Any, text: str, record: Dict[str, Any], cause: str, *, outcome: bool = True) -> bool:
-    """Insert the handback, then stage its receipt for the transcript checkpoint, like a whole tool return.
-    A question about changed owner words alone certifies no newly rendered outcome."""
+def _show(ctx: Any, hold: Any, text: str, record: Dict[str, Any], cause: str, *, outcome: bool = True,
+          llm_trace: Optional[Dict[str, Any]] = None, names_verdict: bool = True) -> bool:
+    """Deliver the handback before recording what it showed under this wave's id: the outcome states it rendered
+    (``outcome``) and, apart from them, the settled verdict its text named (``names_verdict``), which is then the one
+    its author was told last, a bound run's included. A list of seat outcomes does not show the panel's verdict, nor
+    erase one the author saw earlier. A question about changed owner words, or a verdict whose record cannot be read
+    now, names that verdict and certifies no newly rendered outcome."""
     ctx._completion_hold_cause = cause  # each hold names its cause to the delivery owner
     hold(text)
+    rid = str(record.get("record_id") or "")
+    settled = names_verdict and record.get("state") == "settled"
+    said = str((record.get("verdict") or {}).get("aggregate") or "") if settled else ""
+    if llm_trace is not None and (outcome or said):
+        received = llm_trace.setdefault(RECEIVED, {})
+        entry = received.get(rid) if isinstance(received.get(rid), dict) else {}
+        at = len(llm_trace.get("tool_calls") or []) if said else entry.get("verdict_at_call")  # ``_told_last``'s order
+        received[rid] = {"states": sorted({*(entry.get("states") or ()), *(_outcome_keys(record) if outcome else ())}),
+                         "verdict": said or str(entry.get("verdict") or ""),
+                         **({"verdict_at_call": at} if isinstance(at, int) else {})}
+        for run in llm_trace.get("review_runs") or ():  # a run bound to an earlier verdict now holds the one told
+            if said and isinstance(run, dict) and run.get("panel_id") == rid and run.get("aggregate") not in {
+                    "", None, said}:
+                run.pop("unsent", None)
+                run.pop("informed_finish", None)  # that finish read the earlier verdict
+                run.update(_verdict_facts(record), verdict_at_call=at)
     if outcome:
         from ouroboros.review_waiting import acknowledge_delivery, outcome_states
 
         shown = getattr(ctx, "_result_review_shown", None) or []
         ctx._result_review_shown = list(dict.fromkeys([*shown, *sorted(_outcome_keys(record))]))
-        acknowledge_delivery(ctx, {"record_id": str(record.get("record_id") or ""),
+        acknowledge_delivery(ctx, {"record_id": rid,
                                    "outcome_states": outcome_states(record)})
     return True
 
@@ -657,23 +831,76 @@ def _ceiling(refusal: Optional[Dict[str, Any]] = None) -> Optional[int]:
     return (refusal.get("dispatch_refusal") or {}).get("cap", review_max_cycles()) if refusal else review_max_cycles()
 
 
-def _acceptance(ctx: Any, subject_sha: str, record: Optional[Dict[str, Any]], *, pending: bool = False) -> Dict[str, Any]:
+def _unsent(record: Dict[str, Any]) -> bool:
+    """Whether a settled NOT_DISPATCHED record proves its whole wave sent nothing: its own refusal, or a close with nothing
+    dispatched over a retained roster, and no operation of any seat (an adviser's, one a Continue superseded) sent,
+    answered or unresolved (``review_state.review_participation``). A counted verdict alone never proves it."""
+    from ouroboros.review_state import review_participation
+
+    verdict = record.get("verdict") or {}
+    witnessed = bool(record.get("dispatch_refusal")) or (verdict.get("reason") == "nothing_dispatched" and any(
+        isinstance(row, dict) for row in record.get("rows") or ()))
+    return (record.get("state") == "settled" and verdict.get("aggregate") == "NOT_DISPATCHED" and witnessed
+            and review_participation(record) == "refused")
+
+
+def _refusal_stands(record: Dict[str, Any]) -> bool:
+    """Whether a settled record of this subject still answers a Required finish. One whose wave may have sent anything (an
+    adviser answered, a send observed or unresolved) stands as recorded, as does every verdict: never a second paid wave.
+    Of a wave proven unsent (``_unsent``): a paid-cycle refusal while its ceiling is in force and any other refusal of its
+    own stand; an earlier deadline reserve's is read anew and a reservation closed with nothing dispatched never stands."""
+    if not _unsent(record):
+        return True
+    refusal = record.get("dispatch_refusal") or {}
+    if refusal.get("kind") == "review_cycles_exhausted":
+        return _ceiling(record) == _ceiling()
+    return bool(refusal) and refusal.get("kind") != "deadline_reserve"
+
+
+def _reserve_refused(ctx: Any, llm_trace: Dict[str, Any], outcome: Optional[Dict[str, Any]] = None) -> bool:
+    """The deadline reserve began before the host's own wave (read now) or while it was prepared (its typed answer,
+    ``review_change._refuse_deadline_reserve``; never a record reused at $0): nothing was asked. The ledger keeps that
+    $0 record; root and Presence record this delivery's decision, never a reviewers' outcome bound, held or re-asked."""
+    from ouroboros.deadline_utils import review_deadline_reserve_exhausted
+
+    hit = review_deadline_reserve_exhausted(ctx) if outcome is None else None
+    refusal = {} if outcome is None or outcome.get("reused") else outcome.get("dispatch_refusal") or {}
+    words = (f"{hit['remaining_sec']:.1f}s remained before the deadline, inside the {hit['reserve_sec']:.0f}s finalization "
+             "reserve") if hit else str(refusal.get("message") or "")
+    if hit is None and refusal.get("kind") != "deadline_reserve":
+        return False
+    record_review_decision(llm_trace, "deadline_reserve", words, ctx=ctx)
+    return True
+
+
+def _acceptance(ctx: Any, subject_sha: str, record: Optional[Dict[str, Any]], *, pending: bool = False,
+                unread_received: Optional[set] = None) -> Dict[str, Any]:
     """The author's own acceptance of the delivered result (owner, 8 Nov 2026): bound to its exact subject (the ask,
     the reply, the files and effects, the verification) and to the outcome it actually received, with the reason its
-    completion gave. Exposure, never agreement; never a reviewer verdict and never carried to another subject."""
+    completion gave. Exposure, never agreement; never a reviewer verdict and never carried to another subject.
+    ``unread_received``: the record cannot be read now (``_unread_review``), so its outcomes are only the states that
+    reached the author (possibly none) and ``outcome_detail`` says the rest of that record was not read."""
     rationale = str((getattr(ctx, "_completion_selected", None) or {}).get("rationale") or "").strip()
+    outcomes = sorted(unread_received) if unread_received is not None else sorted(_outcome_keys(record)) if record else []
     return {"subject_sha": subject_sha, "record_ids": [str(record.get("record_id") or "")] if record else [],
-            "outcomes": sorted(_outcome_keys(record)) if record else [],
+            "outcomes": outcomes, **({"outcome_detail": "unread"} if unread_received is not None else {}),
             **({"rationale": rationale} if rationale else {}), **({"pending": True} if pending else {})}
 
 
-def _after_refusal(ctx: Any, llm_trace: Dict[str, Any], subject_sha: str) -> bool:
-    """A $0 refusal of this result's review (its allowance is spent) was already shown, and the mind delivers: its
-    own informed decision. (Blocking holds until a review passes; a raised ceiling lets only Required's floor run.)"""
+def _after_refusal(ctx: Any, llm_trace: Dict[str, Any], subject_sha: str, refusal: Dict[str, Any],
+                   shown: Optional[Dict[str, Any]] = None) -> bool:
+    """A $0 refusal of this result's review (its allowance is spent; ``refusal`` as this step kept it) was already shown,
+    and the mind delivers: its own informed decision, on that refusal's own run only, bound to the outcome it received
+    when that record (``shown``, read now) is the run's."""
+    refused_id = str(refusal.get("record_id") or "")
     run = next((item for item in llm_trace.get("review_runs") or [] if isinstance(item, dict)
                 and item.get("surface") == RESULT_KIND and item.get("binding_hash") == subject_sha
-                and not item.get("superseded_by_revision")), None)
-    if run is not None:
+                and not item.get("superseded_by_revision") and (not refused_id or item.get("record_id") == refused_id)),
+               None)
+    if run is not None and shown is not None and run.get("record_id") == shown.get("record_id"):
+        run = _bind_review_run(llm_trace, shown, subject_sha, "advisory")  # its outcome as received, not a stale copy
+        run["informed_finish"] = _acceptance(ctx, subject_sha, shown)
+    elif run is not None:
         run["informed_finish"] = _acceptance(ctx, subject_sha, {"record_id": run.get("record_id")})
     return False
 
@@ -692,46 +919,184 @@ def record_review_decision(llm_trace: Dict[str, Any], trigger: str, reason: str 
         decision.pop("reason", None)
 
 
-def _other_version(ctx: Any, subject: Any, rows: List[Dict[str, Any]], *, state: str) -> Any:
-    """This task's newest result review of another version of its result (another answer or material), in ``state``: a
-    pending one as ``(row, its frozen subject)`` from its retained text (collectable at $0), a settled one as its record,
-    its $0 refusal too (a revision keeps the review chosen for it, as after a FAIL; root, 9 Nov). Never a child's."""
+def _other_version(ctx: Any, subject: Any, rows: List[Dict[str, Any]], *, state: str, required: bool = False) -> Any:
+    """This task's newest result review of another version of its result, in ``state``: a pending one as ``(row, its
+    frozen subject)`` from its retained text (collectable at $0), or ``(row, None)`` when that text cannot be read now
+    (as ``earlier_request_subject``'s: still the review owed, never a second wave); a settled one of other bytes (another
+    ``tree_sha``; the same bytes under changed words are ``earlier_request_subject``'s) as its record, its $0 refusal too
+    (a revision keeps the review chosen for it, as after a FAIL; root, 9 Nov). An obsolete unsent record
+    (``_refusal_stands``) never hides an older one, and answers only when nothing older does, never for Required. A settled
+    one unreadable now is that known review: ``None`` with its id left in ``ctx._result_review_unread``
+    (``_unread_review``), never a floor bought over it. Never a child's (``_result_rows``)."""
     import dataclasses
 
-    from ouroboros import review_ledger as ledger
-
-    task_id = str(getattr(ctx, "task_id", "") or "")
+    stale = None
+    if state == "settled":
+        ctx._result_review_unread = ""
     for row in rows:
         recorded = row.get("subject") or {}
-        if (row.get("state") != state or str(row.get("task_id") or task_id) != task_id
-                or str(recorded.get("diff_sha") or "") == subject.diff_sha):
+        if (row.get("state") != state or str(recorded.get("diff_sha") or "") == subject.diff_sha
+                or (state == "settled" and str(recorded.get("tree_sha") or "") == subject.tree_sha)):
             continue
         if state == "settled":
-            try:
-                return ledger.load_record(ledger.ledger_root(ctx), str(row.get("record_id") or ""))
-            except ValueError:
+            found = _read(ctx, str(row.get("record_id") or ""))
+            if found is None:
+                ctx._result_review_unread = str(row.get("record_id") or "")
                 return None
+            if _refusal_stands(found):
+                return found
+            stale = stale or found
+            continue
         text = _retained_subject_text(ctx, str(recorded.get("diff_sha") or ""))
         if not text.startswith(_SUBJECT_HEAD):
-            return None  # not collectable under its own subject: no duty this delivery can rejoin at $0
+            return row, None  # the running review still owed; rejoining it is a collection gap (``_owed_wave``)
         return row, dataclasses.replace(subject, diff_text=text, diff_sha=hashlib.sha256(text.encode("utf-8")).hexdigest(),
                                         tree_sha=str(recorded.get("tree_sha") or subject.tree_sha))
-    return None
+    return None if required else stale
 
 
-def _finish_pending(ctx: Any, llm_trace: Dict[str, Any], record_id: str, subject: Any) -> bool:
-    """A reasoned Advisory finish while the owed review still runs (owner, 8 Nov 2026; never the default): the author's
-    acceptance of the exact subject beside no conclusion yet (Done with warnings); the late outcome stays owed."""
+def _earlier_request_record(ctx: Any, frozen: Any, rows: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """The settled record behind ``earlier_request_subject``'s frozen subject: its verdict, else its NOT_DISPATCHED record
+    while that stands (``_refusal_stands``). One unread now stays named in ``ctx._result_review_unread`` (``_unread``)."""
+    ctx._result_review_unread = ""
+    found = settled_result_record(ctx, frozen.diff_sha, rows)
+    if found is None and not _unread(ctx):
+        found = settled_result_record(ctx, frozen.diff_sha, rows, refusal=True)
+    return found if found and _refusal_stands(found) else None
+
+
+def _standing_older(ctx: Any, subject: Any) -> Optional[Dict[str, Any]]:
+    """Read again once a collected round settled proven unsent and no longer standing: the review it hid, as the lookups
+    find it without that round (of exactly this answer under earlier words, else of another version: a revision keeps
+    the review chosen for it), so Required's floor is seated only when none stands; one of exactly this answer unread now
+    stays named (``_unread``)."""
+    ctx._result_review_unread = ""
+    rows = _result_rows(ctx)
+    found = earlier_request_subject(ctx, subject, rows, state="settled")
+    if found is not None:
+        return _earlier_request_record(ctx, found[1], rows)
+    return _other_version(ctx, subject, rows, state="settled", required=True)
+
+
+def _finish_or_ready(ctx: Any, llm_trace: Dict[str, Any], record_id: str, hold: Any, subject: Any,
+                     reviewed: Dict[str, Any]) -> bool:
+    """The author chose to finish while its review runs: ONE read of that record shows what reached it unseen
+    (``_ready_first``, which holds), else that same snapshot is what the acceptance names (``_finish_pending``); an
+    outcome that lands after this read stays owed, never named as received. A snapshot that settled since the index
+    was read runs no longer: until its verdict reached the author (``_verdict_received``) it is handed back whole,
+    naming that verdict, and the author decides after it; a list of its seats never stands for that verdict."""
+    record = _read(ctx, record_id)
+    if record and record.get("state") == "settled" and not _verdict_received(ctx, llm_trace, record):
+        ctx._acceptance_pending_review_choice = ""  # the author chooses after this handback
+        aggregate = str((record.get("verdict") or {}).get("aggregate") or "")
+        tree = str(getattr(subject, "tree_sha", "") or "")
+        revised = bool(tree) and str((record.get("subject") or {}).get("tree_sha") or tree) != tree
+        fresh = _fresh_seats(ctx, llm_trace, record) if aggregate == "NOT_DISPATCHED" else None
+        return _show(ctx, hold, _findings_text(ctx, record, revised=revised, fresh=fresh), record,
+                     "revision" if revised else "pass" if aggregate == "PASS" else "findings", llm_trace=llm_trace)
+    return (_ready_first(ctx, llm_trace, record_id, hold, record or {})
+            or _finish_pending(ctx, llm_trace, record_id, subject, record, reviewed=reviewed))
+
+
+def _finish_pending(ctx: Any, llm_trace: Dict[str, Any], record_id: str, subject: Any,
+                    record: Optional[Dict[str, Any]] = None, *, reviewed: Optional[Dict[str, Any]] = None) -> bool:
+    """A reasoned finish while the owed review still runs (owner, 8 Nov 2026; never the default): the author's
+    acceptance of the exact subject beside no conclusion yet (Done with warnings); the late outcome stays owed. The PASS
+    or FAIL told last is the run's (``_told_last``: one bound before a seat was continued, a handback's, or a review
+    tool's whole response; its details unknown here), and the acceptance names the outcomes
+    ``record`` (the snapshot ``_ready_first`` read) closed, never the bare id over them. The run keeps which version its
+    reviewers judged (``record``'s subject, else ``reviewed``, its indexed one): another version's review stands beside
+    the delivered one as that version's, a review of it under earlier words as that request's (``_bind_review_run``)."""
     runs = llm_trace.setdefault("review_runs", [])
     run = next((item for item in runs if isinstance(item, dict) and item.get("panel_id") == record_id), None)
     if run is None:
         run = {"surface": RESULT_KIND, "authority": "host_root", "panel_id": record_id, "record_id": record_id,
                "aggregate_signal": "", "aggregate": "", "degraded": False, "enforcement": "advisory"}
         runs.append(run)
-    run.update(binding_hash=subject.diff_sha, pending_finish=True)
-    run.pop("superseded_by_revision", None)
-    run["informed_finish"] = _acceptance(ctx, subject.diff_sha, {"record_id": record_id}, pending=True)
+    told = _told_last(llm_trace, record_id, run)
+    if told in {"PASS", "FAIL"} and told != run.get("aggregate"):  # a later handback or tool response told another
+        for key in ("reason", "critical_count", "unsent"):  # what was told states the verdict alone
+            run.pop(key, None)
+        run.update(aggregate_signal=told, aggregate=told, degraded=False,
+                   verdict_at_call=len(llm_trace.get("tool_calls") or []))
+    seen, tree = (record or {}).get("subject") or reviewed or {}, str(getattr(subject, "tree_sha", "") or "")
+    judged = str(seen.get("diff_sha") or subject.diff_sha)
+    for key in ("superseded_by_revision", "earlier_revision", "reviewed_subject_sha", "earlier_request"):
+        run.pop(key, None)
+    run.update(binding_hash=subject.diff_sha, pending_finish=True, **(
+        {"earlier_revision": True, "reviewed_subject_sha": judged} if str(seen.get("tree_sha") or tree) != tree
+        else {"earlier_request": True} if judged != subject.diff_sha else {}))
+    run["informed_finish"] = _acceptance(ctx, subject.diff_sha, record or {"record_id": record_id}, pending=True)
     record_review_decision(llm_trace, "pending_finish", ctx=ctx)
+    return False
+
+
+def _unread_review(ctx: Any, hold: Any, llm_trace: Dict[str, Any], subject: Any, row: Dict[str, Any], *,
+                   content: str, speech: bool = False) -> bool:
+    """A settled review the index names (``row``: its id, subject and verdict) whose record cannot be read now
+    (``_read``): still the known review of this answer, of it under earlier words, or of an earlier version, never an
+    absent one (no wave is bought, Required's floor included) and never a running one (nothing settles it later: no
+    late verdict is promised and no mark owed). Its indexed verdict is put before its author unless it is the one told
+    last (``_told_last``: a handback's, its bound run's or a review tool's whole response naming a settled
+    verdict), so one that settled anew is told even when its words were asked about already; the owner words its
+    reviewers did not see are asked about once (``_result_review_request_asked``). A reasoned finish taken without it is
+    no receipt, so the verdict is told once, then the next delivery decides. It then binds by that verdict, the outcome
+    identities its run was received with kept,
+    with the author's acceptance over only this record's states that reached it (``_own_receipts``, never another wave's;
+    ``_acceptance(unread_received=)``; Presence ``speech``: bound, nothing put before it or held)."""
+    record_id, recorded = str(row.get("record_id") or ""), row.get("subject") or {}
+    aggregate, reviewed = str((row.get("verdict") or {}).get("aggregate") or ""), str(recorded.get("diff_sha") or "")
+    revised = str(recorded.get("tree_sha") or subject.tree_sha) != subject.tree_sha
+    run = next((item for item in llm_trace.get("review_runs") or [] if isinstance(item, dict)
+                and item.get("panel_id") == record_id), None)
+    same, pair = reviewed in {"", subject.diff_sha}, [record_id, subject.diff_sha]
+    asked = getattr(ctx, "_result_review_request_asked", None) or []
+    told_before = _told_last(llm_trace, record_id, run)
+    told = aggregate == told_before if aggregate else pair in asked  # no indexed verdict: its gap is told once
+    words_owed = not same and pair not in asked
+    if not speech and (not told or words_owed):
+        if pair not in asked:
+            ctx._result_review_request_asked = [*asked, pair]  # asked once, as the readable record's question is
+        anew = aggregate and not told and told_before
+        gone = (f"It settled anew since you were told {told_before}. " if anew else "") + (
+            "That review's record cannot be read now, so its findings cannot be shown here; this delivery "
+            "awaits no later verdict from it.")
+        settled = {**row, "state": "settled"}  # what this handback names is the verdict told last (``_show``)
+        if words_owed and not revised:
+            return _show(ctx, hold, _request_changed_text(ctx, row) + "\n" + gone, settled, "unread", outcome=False,
+                         llm_trace=llm_trace)
+        said = (f": {aggregate}." if aggregate in {"PASS", "FAIL"}
+                else f", which formed no verdict: {aggregate or 'unknown'}.")  # a verdict only for a PASS or FAIL
+        words = _words_since(ctx, _retained_subject_text(ctx, reviewed)) if words_owed else []
+        lines = [f"[Result review] {'An earlier version of your result' if revised else 'Your result'} has a settled "
+                 f"review (record {record_id}){said} {gone}" + (" Your current result differs and was not reviewed."
+                                                               if revised else ""),
+                 *(["Its reviewers did not see these words of your human; do they change what was asked?"]
+                   if words else []),
+                 *(f"- {text}".replace("\n", "\n  ") for text in words),
+                 "You decide: revise the result, deliver it with your reasons (finish_task rationale), or ask for "
+                 "another review with review_change(subject=\"result\"), which may spend a paid review. Nothing is "
+                 "delivered until you answer again."]
+        return _show(ctx, hold, "\n".join(lines), settled, "unread", outcome=False, llm_trace=llm_trace)
+    signal = aggregate if aggregate in {"PASS", "FAIL"} else "DEGRADED"
+    if run is None:
+        run = {"surface": RESULT_KIND, "authority": "host_root", "panel_id": record_id, "record_id": record_id,
+               "enforcement": "advisory"}
+        llm_trace.setdefault("review_runs", []).append(run)
+    if not run.get("aggregate") or (told and aggregate and run["aggregate"] != aggregate):  # the verdict told last
+        for key in ("reason", "critical_count", "unsent"):  # this index row states none of them
+            run.pop(key, None)
+        run.update(aggregate_signal=signal, aggregate=aggregate, degraded=signal == "DEGRADED",
+                   verdict_at_call=len(llm_trace.get("tool_calls") or []))
+    run.update(binding_hash=subject.diff_sha, **({"earlier_revision": True, "reviewed_subject_sha": reviewed}
+                                                 if revised else {"earlier_request": True} if not same else {}))
+    for key in ("superseded_by_revision", "pending_finish"):
+        run.pop(key, None)
+    if not speech:  # the outcome states that actually reached it, never the bare id over findings it never read
+        prior = run.get("informed_finish") if isinstance(run.get("informed_finish"), dict) else {}
+        kept = set(prior.get("outcomes") or ()) if prior.get("subject_sha") == subject.diff_sha else set()
+        run["informed_finish"] = _acceptance(ctx, subject.diff_sha, {"record_id": record_id},
+                                             unread_received=(_own_receipts(llm_trace, record_id) | kept) - {record_id})
     return False
 
 
@@ -744,18 +1109,14 @@ def _decided(ctx: Any, content: str) -> bool:
 
 
 def _revised(ctx: Any, hold: Any, llm_trace: Dict[str, Any], subject: Any, record: Dict[str, Any], *,
-             blocking: bool, required: bool, content: str = "", speech: bool = False) -> bool:
-    """Deliver a result whose review judged an earlier version of it (owner, 8 Nov 2026). Advisory: an unreceived
-    outcome is shown first, owner words its reviewers did not see are asked about once (owner, 18.10), and a non-PASS
-    one is put before the author once more unless its reasoned finish of this answer already chose (``_decided``);
-    then that review is bound beside the delivered subject as an earlier version's, with the author's acceptance (an
-    earlier PASS so accepted is Done with that label; Presence ``speech`` departed: nothing shown, asked or held).
-    Rewording reminders share the review-cycle ceiling via the existing saved question list.
-    Blocking holds until a review passes the delivered version."""
-    received, record_id = _outcome_received(ctx, llm_trace, record), str(record.get("record_id") or "")
-    if blocking:
-        return _show(ctx, hold, _findings_text(ctx, record, blocking=True, required=required, revised=True), record,
-                     "revision", outcome=not received)
+             content: str = "", speech: bool = False) -> bool:
+    """Deliver a result whose review judged an earlier version of it (owner, 8 Nov 2026): an unreceived outcome is
+    shown first, owner words its reviewers did not see are asked about once (owner, 18.10), and a non-PASS one is put
+    before the author once more unless its reasoned finish of this answer already chose (``_decided``); then that
+    review is bound beside the delivered subject as an earlier version's, with the author's acceptance (an earlier
+    PASS so accepted is Done with that label; Presence ``speech`` departed: nothing shown, asked or held). Rewording
+    reminders share the review-cycle ceiling via the existing saved question list."""
+    received, record_id = _verdict_received(ctx, llm_trace, record), str(record.get("record_id") or "")
     pair, aggregate = [record_id, subject.diff_sha], str((record.get("verdict") or {}).get("aggregate") or "")
     asked, words_asked = (getattr(ctx, name, None) or [] for name in ("_result_review_revision_asked",
                                                                       "_result_review_request_asked"))
@@ -770,8 +1131,8 @@ def _revised(ctx: Any, hold: Any, llm_trace: Dict[str, Any], subject: Any, recor
         ctx._result_review_request_asked = [*words_asked, pair] if words else words_asked
         said = ["Its reviewers did not see these words of your human; do they change what was asked?",
                 *(f"- {text}".replace("\n", "\n  ") for text in words)] if words else []
-        return _show(ctx, hold, "\n".join([_findings_text(ctx, record, blocking=False, revised=True), *said]), record,
-                     "revision", outcome=not received)
+        return _show(ctx, hold, "\n".join([_findings_text(ctx, record, revised=True), *said]), record,
+                     "revision", outcome=not received, llm_trace=llm_trace)
     run = _bind_review_run(llm_trace, record, subject.diff_sha, "advisory", earlier_revision=True)
     run["informed_finish"] = _acceptance(ctx, subject.diff_sha, record)
     return False
@@ -800,21 +1161,29 @@ def _presence_result_review(ctx: Any, content: str, llm_trace: Dict[str, Any], s
         from ouroboros import review_pause
         from ouroboros.tools.review_change import ReviewChangeArgumentError, run_review_change
 
+        if _reserve_refused(ctx, llm_trace):  # read before any request; its speech leaves
+            return False
         try:
             with review_pause.receptive_author(review_pause.departed_binding(ctx)):
                 outcome = run_review_change(ctx, subject="result", answer=str(content or ""), _frozen_result=subject,
                                             reason="Required: the host's review of a Presence result with produced work",
                                             _chosen_by="host")
-        except ReviewChangeArgumentError as exc:
+        except ReviewChangeArgumentError as exc:  # its speech still leaves; the decision names why nothing was sent
             log.warning("Required result review of Presence %s not dispatched: %s", getattr(ctx, "task_id", ""), exc)
+            record_review_decision(llm_trace, "not_dispatched", str(exc), ctx=ctx)
+            return False
+        if _reserve_refused(ctx, llm_trace, outcome):  # the reserve began while it was sending: its speech leaves
             return False
         record = settled_result_record(ctx, subject.diff_sha) or (  # else its $0 refusal, read as delivery reads it
-            settled_result_record(ctx, subject.diff_sha, refusal=True) if outcome.get("state") != "pending" else None)
+            settled_result_record(ctx, subject.diff_sha, refusal=True)
+            if outcome.get("state") != "pending" and not _unread(ctx) else None)
+        if record is None and _unread(ctx):  # settled, unread now: bound by its indexed verdict, nothing owed
+            return _unread_review(ctx, None, llm_trace, subject, _indexed(_result_rows(ctx), _unread(ctx)),
+                                  content=str(content or ""), speech=True)
     if record is not None:
         earlier = str((record.get("subject") or {}).get("diff_sha") or "") != subject.diff_sha
-        _bind_review_run(llm_trace, record, subject.diff_sha, "blocking" if _blocking_enforcement() else "advisory",
-                         earlier_request=earlier)
-        if str((record.get("verdict") or {}).get("aggregate") or "") == "NOT_DISPATCHED":
+        _bind_review_run(llm_trace, record, subject.diff_sha, "advisory", earlier_request=earlier)
+        if _unsent(record) and _refusal_stands(record):  # an outcome a seat may have given owes its mark below
             ctx._result_review_refused = {**(getattr(ctx, "_result_review_refused", None) or {}), subject.diff_sha: {
                 "ceiling": _ceiling(record), "record_id": str(record.get("record_id") or "")}}
         elif not _outcome_received(ctx, llm_trace, record):
@@ -831,8 +1200,13 @@ def _owed_wave(ctx: Any, content: str, llm_trace: Dict[str, Any], hold: Any, sub
                *, required: str, other: Any) -> Tuple[Optional[bool], Optional[Dict[str, Any]]]:
     """The one wave a delivery owes, through the same machinery as a mind's call: the running review (of this result or
     an earlier version, ``collect``) collected at $0, else Required's floor seated by the host. ``(decision, None)`` when
-    the delivery ends here (nothing dispatched; still running unless its author chose ``pending_review=finish``), else
-    ``(None, its settled record)``, a $0 refusal included (the allowance is spent): only Blocking holds it."""
+    the delivery ends here (nothing dispatched; unresolved unless its author chose ``pending_review=finish``), else
+    ``(None, its settled record)``, a $0 refusal included (the allowance is spent). A collected round no longer running
+    (collected, or settled or out of custody after the lookup) is read again: one proven unsent that no longer stands
+    (``_refusal_stands``) leaves Required's floor owed, seated once, unless a review it hid stands (``_standing_older``);
+    after a failed rejoin, an unsettled or unreadable record is a collection gap, never re-bought. A collected record read
+    settled is the one returned, never looked up again; a settled one the index names but that cannot be read now
+    (``_unread``) is ``_unread_review``'s known review, never a wave and never awaited."""
     from ouroboros import review_pause
     from ouroboros.tools.review_change import ReviewChangeArgumentError, run_review_change
 
@@ -840,6 +1214,7 @@ def _owed_wave(ctx: Any, content: str, llm_trace: Dict[str, Any], hold: Any, sub
         return run_review_change(ctx, subject="result", answer=str(content or ""), _frozen_result=subject,
                                  reason="Required: the host's review of a result with produced work", _chosen_by="host")
 
+    target, found = (collect if running else subject), None
     try:
         with review_pause.receptive_author(review_pause.receptive_binding(ctx)):
             try:
@@ -847,32 +1222,55 @@ def _owed_wave(ctx: Any, content: str, llm_trace: Dict[str, Any], hold: Any, sub
             except ReviewChangeArgumentError:
                 if not running:
                     raise
-                # The round settled (or left custody) after the lookup: its record is read again below,
-                # and a Required result that no settled review covers gets the host's own review.
-                covered = settled_result_record(ctx, collect.diff_sha) is not None
-                outcome = dispatch() if required and not covered and other is None else {"state": "settled"}
+                outcome = {}  # collection could not rejoin; read the original record
+            if running and outcome.get("state") != "pending":
+                collected = _read(ctx, running) or {}
+                settled = collected.get("state") == "settled"
+                if not outcome and not settled:
+                    return _ready_first(ctx, llm_trace, running, hold, collected, uncollected=True), None
+                rejoined, outcome = bool(outcome), outcome or {"state": "settled", "record_id": running}
+                if required and other is None and settled and not _refusal_stands(collected):
+                    if (older := _standing_older(ctx, subject)) is not None:  # it binds as it would have without it
+                        ctx._result_review_pending = ""
+                        return None, older
+                    if gap := _unread(ctx):  # the review it hid is known, unread now: never the floor
+                        ctx._result_review_pending = ""
+                        return _unread_review(ctx, hold, llm_trace, subject, _indexed(_result_rows(ctx), gap),
+                                              content=str(content or "")), None
+                    if _reserve_refused(ctx, llm_trace):  # read before the floor's own request
+                        return False, None
+                    outcome, target = dispatch(), subject
+                elif settled and not rejoined:  # the known record itself, read once: never a lookup that loses it
+                    found = collected
     except ReviewChangeArgumentError as exc:
         log.warning("Required result review of %s not dispatched: %s", getattr(ctx, "task_id", ""), exc)
         record_review_decision(llm_trace, "not_dispatched", str(exc), ctx=ctx)
         return False, None
     if outcome.get("state") == "pending":
-        ctx._result_review_pending = str(outcome.get("record_id") or "pending")
-        if (pending_review_choice_offered(ctx)
-                and str(getattr(ctx, "_acceptance_pending_review_choice", "") or "") == "finish"):
-            return (_ready_first(ctx, llm_trace, ctx._result_review_pending, hold)
-                    or _finish_pending(ctx, llm_trace, ctx._result_review_pending, subject)), None
+        pending = ctx._result_review_pending = str(outcome.get("record_id") or "pending")
+        if _finishes_before_verdict(ctx, str(content or "")):  # the version its reviewers judge: the wave's subject
+            return _finish_or_ready(ctx, llm_trace, pending, hold, subject, {
+                "diff_sha": getattr(target, "diff_sha", ""), "tree_sha": getattr(target, "tree_sha", "")}), None
         ctx._completion_hold_cause = "pending"
         unsent = (outcome.get("continuation") or {}).get("message")
         hold((f"[Result review] The continuation you chose for this review is recorded but was not sent ({unsent}). "
               "Your next delivery sends that same recorded choice; nothing is decided again."
               if unsent else "[Result review] The review of your result is still running (an addressed message or a "
               "seat still answering). Read what reached you; your next delivery collects the same review at $0.")
-             + (" You may instead finish with pending_review=finish and a rationale; the reviewers then settle later."
-                if pending_review_choice_offered(ctx) else ""))
+             + f" You may instead finish with {_finish_now(ctx)}; the reviewers then settle later.")
         return True, None
     ctx._result_review_pending = ""
-    return None, settled_result_record(ctx, collect.diff_sha) or (
-        settled_result_record(ctx, collect.diff_sha, refusal=True) if outcome.get("record_id") else None)
+    if _reserve_refused(ctx, llm_trace, outcome):  # the reserve began while the host's wave was prepared: it delivers
+        return False, None
+    if found is None:
+        ctx._result_review_unread = ""
+        found = settled_result_record(ctx, target.diff_sha)
+        if found is None and not _unread(ctx) and outcome.get("record_id"):  # else its $0 refusal
+            found = settled_result_record(ctx, target.diff_sha, refusal=True)
+        if found is None and (gap := _unread(ctx)):
+            return _unread_review(ctx, hold, llm_trace, subject, _indexed(_result_rows(ctx), gap),
+                                  content=str(content or "")), None
+    return None, found
 
 
 def result_review_at_delivery(ctx: Any, content: str, llm_trace: Dict[str, Any],
@@ -884,14 +1282,14 @@ def result_review_at_delivery(ctx: Any, content: str, llm_trace: Dict[str, Any],
     effect, a host-observed production whose capture failed, an answer its contract requires reviewed, an adapter's
     answer line) that nobody reviewed yet is reviewed by the host (``chosen_by="host"``) through the same wave as a
     mind's own call. An outcome the mind has not received whole, a PASS included, is shown once with every finding
-    (``hold(text)``, ``_outcome_received``). Then a PASS delivers; Advisory and Cyber Pro deliver on the mind's next
-    decision, its acceptance bound to this exact subject; Blocking holds any review of the delivered result short of
-    PASS, whoever called it (its $0 refusal too), until one passes it or the task stops. A revised result: ``_revised``.
-    The wave a delivery owes (``_owed_wave``): a review still running, of this result or an earlier version, collected
-    at $0 unless a nonblocking install's mind chose ``pending_review=finish``, else Required's floor; a raised ceiling
-    never buys an author's own refused review again. When the only review of this exact answer judged an earlier
-    request, the new words are asked about once (owner, 18.10). A child is never forced a review; Presence speech is
-    never held (``_presence_result_review``). Each delivery records why it reviewed or did not (``record_review_decision``)."""
+    (``hold(text)``, ``_outcome_received``). Then a PASS delivers, and any other outcome delivers on the mind's next
+    decision, its acceptance bound to this exact subject. A revised result: ``_revised``. The wave a delivery owes
+    (``_owed_wave``): a review still running, of this result or an earlier version, collected at $0 unless the mind
+    chose to finish before its verdict (``_finishes_before_verdict``), else Required's floor; a settled review the index
+    names but that cannot be read now is still the known one (``_unread_review``); a raised ceiling never buys an
+    author's own refused review again. When the only review of this exact answer judged an earlier request, the new words are asked about once
+    (owner, 18.10). A child is never forced a review; Presence speech is never held (``_presence_result_review``). Each
+    delivery records why it reviewed or did not (``record_review_decision``)."""
     from ouroboros.config import get_task_review_mode
 
     if get_task_review_mode() == "off":
@@ -914,53 +1312,62 @@ def result_review_at_delivery(ctx: Any, content: str, llm_trace: Dict[str, Any],
         return False
     record_review_decision(llm_trace, required or "review_run", ctx=ctx)
     _supersede_other_result_runs(llm_trace, subject.diff_sha)
-    blocking, refused = _blocking_enforcement(), getattr(ctx, "_result_review_refused", None) or {}
+    refused = getattr(ctx, "_result_review_refused", None) or {}
+    ctx._result_review_unread = ""
     record = settled_result_record(ctx, subject.diff_sha, rows)
+    gap = _unread(ctx)  # a known review of exactly this subject, unread now: one lookup, never a second discovery
     # A $0 refusal of exactly this subject not met yet (the mind's own call; a sibling spent the allowance) is bound below
     # like the host's own. A raised ceiling lets Required's floor run; an author's own review it never buys (root, 9 Nov).
-    met = None if record or subject.diff_sha in refused else settled_result_record(ctx, subject.diff_sha, rows, refusal=True)
-    record = met if met and (not required or _ceiling(met) == _ceiling()) else record
-    if record is None and subject.diff_sha in refused:
-        standing = refused[subject.diff_sha]["ceiling"] == _ceiling()
-        if _presence_turn_speech(ctx):
-            if standing:
-                record = settled_result_record(ctx, subject.diff_sha, rows, refusal=True)
-        elif not blocking:
-            return _after_refusal(ctx, llm_trace, subject.diff_sha)
-        elif standing or not required:  # still spent, or an author's own review: held until a review passes it
-            ctx._completion_hold_cause = BLOCKING_REFUSAL_CAUSE  # each hold names its cause to the delivery owner
-            hold(_findings_text(ctx, settled_result_record(ctx, subject.diff_sha, rows, refusal=True) or {"verdict": {
-                "aggregate": "NOT_DISPATCHED"}}, blocking=True, required=bool(required), raised=not standing))
-            return True
+    # One already shown (kept only for a wave proven unsent) answers the next delivery as the mind's decision while that
+    # same record is what stands: a record read now whose wave may have sent anything (a mixed wave's adviser answering
+    # late, an older step's keeping) is delivered by its own outcome identities instead.
+    met = None if record or gap else settled_result_record(ctx, subject.diff_sha, rows, refusal=True)
+    gap, shown = gap or _unread(ctx), None
+    kept = refused.get(subject.diff_sha) if record is None else None
+    if kept and not gap and (met is None or _unsent(met)) and str(kept.get("record_id") or "") in {
+            "", str((met or kept).get("record_id") or "")}:  # a known review unread now outranks it, same id or not
+        shown, met = met, None
+    else:
+        kept = None
+    record = met if met and (not required or _refusal_stands(met)) else record
+    if kept:
+        if not _presence_turn_speech(ctx):
+            return _after_refusal(ctx, llm_trace, subject.diff_sha, kept, shown)
+        if kept.get("ceiling") == _ceiling():  # still spent: bound as it stands
+            record = shown
     # The only review of this exact answer may have judged an earlier request (the owner's words changed since): one
     # running is collected at $0 under its own subject, a settled one asked about once (owner, 18.10). A review of an
     # earlier version still running is the one duty awaited (never a parallel wave); a settled one is ``_revised``'s.
-    running = running_result_review(rows, subject.diff_sha) if record is None else ""
+    # A settled review the index names but that cannot be read now (``gap``: of this answer, of it under earlier words, or
+    # of an earlier version) is ``_unread_review``'s known review: never bought again and never awaited.
+    speech = _presence_turn_speech(ctx)
+    running = running_result_review(rows, subject.diff_sha) if record is None and not gap else ""
     collect, earlier, other = subject, None, None
-    if record is None and not running:
+    if record is None and not running and not gap:
         if (pending := earlier_request_subject(ctx, subject, rows, state="pending")) is not None:
             running, collect = str(pending[0].get("record_id") or ""), pending[1]
         elif (settled := earlier_request_subject(ctx, subject, rows, state="settled")) is not None:
-            earlier = settled_result_record(ctx, settled[1].diff_sha, rows)
+            earlier = _earlier_request_record(ctx, settled[1], rows)
+            gap = "" if earlier is not None else _unread(ctx)
         elif (in_flight := _other_version(ctx, subject, rows, state="pending")) is not None:
             running, collect = str(in_flight[0].get("record_id") or ""), in_flight[1]
         else:
-            other = _other_version(ctx, subject, rows, state="settled")
-    if _presence_turn_speech(ctx):  # its speech never waits for an outcome: the floor stands, nothing holds it
-        if other is not None and not blocking and _outcome_received(ctx, llm_trace, other):  # Advisory: its author's
-            return _revised(ctx, hold, llm_trace, subject, other, blocking=False, required=bool(required), speech=True)
+            other = _other_version(ctx, subject, rows, state="settled", required=bool(required))
+            gap = "" if other is not None else _unread(ctx)
+    if gap:
+        return _unread_review(ctx, hold, llm_trace, subject, _indexed(rows, gap), content=str(content or ""),
+                              speech=speech)
+    if speech:  # its speech never waits for an outcome: the floor stands, nothing holds it
+        if other is not None and _outcome_received(ctx, llm_trace, other):  # its author's
+            return _revised(ctx, hold, llm_trace, subject, other, speech=True)
         return _presence_result_review(ctx, content, llm_trace, subject, record or earlier,
                                        owed=bool(required) and not running and earlier is None)
     if running:
         ctx._result_review_pending = running
-        if (pending_review_choice_offered(ctx)
-                and str(getattr(ctx, "_acceptance_pending_review_choice", "") or "") == "finish"):
-            return _ready_first(ctx, llm_trace, running, hold) or _finish_pending(ctx, llm_trace, running, subject)
-    if record is None and earlier is None and (required and (other is None or blocking) or running):
-        from ouroboros.deadline_utils import review_deadline_reserve_exhausted
-
-        if not running and not blocking and review_deadline_reserve_exhausted(ctx) is not None:
-            record_review_decision(llm_trace, "deadline_reserve", ctx=ctx)
+        if _finishes_before_verdict(ctx, str(content or "")):
+            return _finish_or_ready(ctx, llm_trace, running, hold, subject, _indexed(rows, running).get("subject") or {})
+    if record is None and earlier is None and ((required and other is None) or running):
+        if not running and _reserve_refused(ctx, llm_trace):  # read before any request
             return False
         decision, record = _owed_wave(ctx, content, llm_trace, hold, subject, collect, running, required=required, other=other)
         if decision is not None:
@@ -969,8 +1376,7 @@ def result_review_at_delivery(ctx: Any, content: str, llm_trace: Dict[str, Any],
     if record is not None and str((record.get("subject") or {}).get("tree_sha") or subject.tree_sha) != subject.tree_sha:
         other, record = record, None  # the collected review judged another version of this result
     if record is None:
-        return (_revised(ctx, hold, llm_trace, subject, other, blocking=blocking, required=bool(required),
-                         content=str(content or "")) if other is not None else False)
+        return _revised(ctx, hold, llm_trace, subject, other, content=str(content or "")) if other is not None else False
     stands_for_earlier = str((record.get("subject") or {}).get("diff_sha") or "") not in {"", subject.diff_sha}
     record_id = str(record.get("record_id") or "")
     # What this step put before the mind is plain JSON (ids, [record, subject] pairs, refusals by subject), so a
@@ -981,20 +1387,20 @@ def result_review_at_delivery(ctx: Any, content: str, llm_trace: Dict[str, Any],
             # The one question carries that review's outcome too when its author has not received it yet.
             outcome = not _outcome_received(ctx, llm_trace, record)
             text = _request_changed_text(ctx, record, outcome=outcome)
-            _show(ctx, hold, text, record, "earlier_request", outcome=outcome)
+            _show(ctx, hold, text, record, "earlier_request", outcome=outcome, llm_trace=llm_trace)
             ctx._result_review_request_asked = [*asked, [record_id, subject.diff_sha]]
             return True
         # Delivered again: the mind judged the new words leave what was asked as it was.
-    run = _bind_review_run(llm_trace, record, subject.diff_sha, "blocking" if blocking else "advisory",
-                           earlier_request=stands_for_earlier)
+    received = _verdict_received(ctx, llm_trace, record)  # read before this binding moves its run
+    run = _bind_review_run(llm_trace, record, subject.diff_sha, "advisory", earlier_request=stands_for_earlier)
     aggregate = str((record.get("verdict") or {}).get("aggregate") or "")
-    received = _outcome_received(ctx, llm_trace, record)
     if aggregate == "PASS":  # a PASS its author has not received is handed back once too (owner, 2 Nov)
-        return False if received else _show(ctx, hold, _findings_text(ctx, record, blocking=False), record, "pass")
-    if aggregate == "NOT_DISPATCHED":
+        return False if received else _show(ctx, hold, _findings_text(ctx, record), record, "pass", llm_trace=llm_trace)
+    if aggregate == "NOT_DISPATCHED" and _unsent(record):  # kept only for a wave proven to have sent nothing
         ctx._result_review_refused = {**(getattr(ctx, "_result_review_refused", None) or {}), subject.diff_sha: {
             "ceiling": _ceiling(record), "record_id": record_id}}
-    if not received or blocking:  # Blocking holds any completed review of this result that did not pass it
-        return _show(ctx, hold, _findings_text(ctx, record, blocking=blocking, required=bool(required)), record, "findings")
+    if not received:  # a late adviser of a mixed wave adds its own outcome, never the ones already received again
+        fresh = _fresh_seats(ctx, llm_trace, record) if aggregate == "NOT_DISPATCHED" else None
+        return _show(ctx, hold, _findings_text(ctx, record, fresh=fresh), record, "findings", llm_trace=llm_trace)
     run["informed_finish"] = _acceptance(ctx, subject.diff_sha, record)  # the mind received it and delivered
     return False

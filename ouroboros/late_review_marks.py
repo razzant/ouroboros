@@ -462,28 +462,34 @@ def current_outcome(row: Mapping[str, Any], delivery: Optional[Mapping[str, Any]
             "outcome_phase": outcome_phase(dict(row), {}), "revision": str(row.get("updated_at") or "")}
 
 
-def late_current_outcome(drive_root: Any, row: Optional[Mapping[str, Any]]) -> Optional[Dict[str, Any]]:
+def late_current_outcome(drive_root: Any, row: Optional[Mapping[str, Any]], *, rooms=None) -> Optional[Dict[str, Any]]:
     """The current outcome of an ended task a late review revised (``late_verdict``), with its answer's delivery
     as it stands (``terminal_projection._delivery_disposition``), else ``None``: the card's and a reload's one
     reading (``announce_current_outcome``; history's task carriers and replay evidence)."""
     review = ((row or {}).get("outcome_axes") or {}).get("review") if isinstance((row or {}).get("outcome_axes"), dict) else None
     if not isinstance(review, dict) or not isinstance(review.get("late_verdict"), dict):
         return None
-    return current_card_outcome(drive_root, row)
+    return current_card_outcome(drive_root, row, rooms=rooms)
 
 
-def current_card_outcome(drive_root, row, recorded_delivery=None):
+def current_card_outcome(drive_root, row, recorded_delivery=None, *, rooms=None):
     """Read the current task's outbox disposition once when projecting its revised ending.
 
     A historical receipt may outlive the bounded registry. A failed read remains unknown,
-    and unbound exhaustion can only speak for the task.
+    and unbound exhaustion can only speak for the task. Beside an author's finish without sign-off, the sending its
+    card states (``project_completion_facts.with_stated_finish``) is merged as a history read merges it, unless an
+    exhausted or unknown delivery already speaks for that answer; ``rooms``: a history page's one strict resolver.
     """
+    from ouroboros.project_completion_facts import with_stated_finish
     from ouroboros.terminal_projection import current_answer_delivery  # D15->D17 is lazy-only
 
     try:
-        delivery = current_answer_delivery(drive_root, row, recorded_delivery or row.get("terminal_delivery"))
+        delivery = current_answer_delivery(drive_root, row, recorded_delivery or row.get("terminal_delivery"),
+                                           rooms=rooms)
     except Exception:  # the projection failed; only the registry reader can identify an unreadable registry
         delivery = {"state": "unknown"}
+    if (delivery or {}).get("state") not in ("exhausted", "unknown") and isinstance(row.get("outcome_axes"), dict):
+        row = with_stated_finish(drive_root, row, rooms=rooms)
     return current_outcome(row, delivery)
 
 

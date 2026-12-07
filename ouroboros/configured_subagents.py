@@ -13,6 +13,7 @@ from ouroboros.route_spec import (
     ROUTE_KIND_AGENT_SESSION,
     ROUTE_KIND_API_MODEL,
     RouteSpec,
+    model_family_selector_error,
     parse_route_spec,
     route_spec_dict,
     validate_compound_session_effort,
@@ -171,6 +172,8 @@ def _validate_session_target(route: RouteSpec, where: str) -> None:
         )
     if separator and not model:
         raise ValueError(f"{SUBAGENTS_SETTING}: {where} session model is empty")
+    if (family_error := model_family_selector_error(model)):
+        raise ValueError(f"{SUBAGENTS_SETTING}: {where} {family_error}")
 
 
 def _parse_payload(raw: Any) -> Mapping[str, Any]:
