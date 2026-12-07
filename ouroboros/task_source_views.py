@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import errno
 import hashlib
+import logging
 import os
 import pathlib
 import re
@@ -19,6 +20,8 @@ from ouroboros import task_source_store as tss
 from ouroboros.task_results import validate_task_id
 
 CHECKPOINT_CATEGORY = tss.CHECKPOINT_CATEGORY
+log = logging.getLogger(__name__)
+_UNREADABLE_LOGGED: set = set()
 
 
 class ContainerEntryStat:
@@ -169,29 +172,41 @@ def container_loose_checkpoints(
     return out
 
 
+def _log_unreadable_once(key: Any, exc: BaseException) -> None:
+    if str(key) not in _UNREADABLE_LOGGED:
+        _UNREADABLE_LOGGED.add(str(key))
+        log.warning("Source container %s is unreadable; the packer skips it until it reads: %s", key, exc)
+
+
 def container_has_packable_rows(root: Any, task_id: str) -> bool:
-    """True when ``sources.sqlite`` for ``task_id`` has active non-saved-state checkpoint rows or pending cleanup."""
+    """True when ``sources.sqlite`` for ``task_id`` has active non-saved-state checkpoint rows or pending cleanup.
+
+    An unreadable container is not packable (logged once per container per process); the next readable pass
+    picks it up.
+    """
     from ouroboros.saved_state_retirement import worked_copy
 
-    if container_loose_checkpoints(root, task_id, worked_copy, False, set()):
-        return True
     db_path = tss.container_path_for_task(root, task_id)
     try:
+        if container_loose_checkpoints(root, task_id, worked_copy, False, set()):
+            return True
         with tss._ro_conn(root, task_id, db_path) as (conn, _db, _rel):
             if conn is None:
                 return False
             return bool(conn.execute("SELECT 1 FROM meta WHERE key IN ('unlink_pending', 'vacuum_pending') AND value = '1'").fetchone())
-    except (OSError, sqlite3.Error, ValueError):
-        return True
+    except (OSError, sqlite3.Error, ValueError) as exc:
+        _log_unreadable_once(db_path, exc)
+        return False
 
 
 def has_packable_container(task_dir: Any) -> bool:
-    """True when ``task_dir/sources.sqlite`` holds active packable checkpoint rows or is unreadable."""
+    """True when ``task_dir/sources.sqlite`` holds active packable checkpoint rows; False when it is unreadable."""
     try:
         parsed = _artifact_path_parts(pathlib.Path(task_dir))
         return tss.has_source_container(task_dir) if parsed is None else container_has_packable_rows(parsed[0], parsed[1])
-    except (OSError, sqlite3.Error, ValueError):
-        return True
+    except (OSError, sqlite3.Error, ValueError) as exc:
+        _log_unreadable_once(pathlib.Path(task_dir) / "source_handles" / tss.SOURCE_CONTAINER_NAME, exc)
+        return False
 
 
 def container_packed_handle_packs(root: Any, task_id: str) -> Dict[str, str]:

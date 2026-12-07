@@ -147,6 +147,23 @@ def test_malformed_ledger_lines_are_skipped_and_a_retirement_line_still_hides_it
     assert [name for name, _d in tsv.virtual_entries_at(data / "task_results" / "artifacts" / tid / "source_handles" / "context_checkpoints")] == [kept_rel.rsplit("/", 1)[1]]
 
 
+def test_unreadable_container_is_not_packable_and_a_readable_one_is(tmp_path):
+    import hashlib
+
+    from ouroboros import task_source_views as tsv
+
+    data = tmp_path / "data"
+    payload = b'{"packable":1}\n'
+    rel = f"source_handles/context_checkpoints/{hashlib.sha256(payload).hexdigest()}.json"
+    for tid in ("task-readable", "task-broken"):
+        tss.put_source(data, tid, rel, payload, category=tss.CHECKPOINT_CATEGORY, source_id=tid)
+    assert tsv.container_has_packable_rows(data, "task-readable") is True
+    assert tsv.has_packable_container(data / "task_results" / "artifacts" / "task-readable") is True
+    tss.container_path_for_task(data, "task-broken").write_bytes(b"not a sqlite database" * 64)
+    assert tsv.container_has_packable_rows(data, "task-broken") is False
+    assert tsv.has_packable_container(data / "task_results" / "artifacts" / "task-broken") is False
+
+
 def test_streaming_code_search_finds_virtual_checkpoint_without_materializing(tmp_path, monkeypatch):
     data = tmp_path / "data"
     repo = tmp_path / "repo"
