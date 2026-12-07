@@ -527,6 +527,35 @@ def test_a_state_is_put_back_only_behind_a_beginning_of_the_live_sequence(stand_
     assert _text(back) == _text(stand_in.chat(stand_in.Llama(), _conversation("second")))
 
 
+def _planned(model, tokens, bps):
+    """One generation of ``tokens`` under a hand-made plan, as a chat whose prompt has these boundaries."""
+    checkpoints.cache_for(model)
+    plan = checkpoints.CheckpointPlan(prompt=list(tokens), bps=dict(bps), epoch=("fixture",))
+    token = checkpoints._ACTIVE_PLAN.set(plan)
+    try:
+        return model.create_completion(tokens, max_tokens=4)["choices"][0]["text"], plan
+    finally:
+        checkpoints._ACTIVE_PLAN.reset(token)
+
+
+def test_a_state_left_behind_by_an_older_prompt_is_dropped_before_the_live_sequence_grows_past_it(stand_in):
+    """The state saved at 12 tokens of prompt A stays in memory when the next prompt has no boundary there. Prompt
+    B leaves A after 5 tokens and the model reads on past 12: from then on the 12 tokens in front of that state are
+    not the live ones, and a prompt C that starts as B does must never get A's state back."""
+    first = list(range(100, 120))
+    second = first[:5] + list(range(200, 220))
+    third = second[:13] + list(range(300, 310))
+    model = stand_in.Llama()
+    _planned(model, first, {"H0": 5, "G": 12})
+    cache = getattr(model, checkpoints._CACHE_ATTRIBUTE)
+    assert cache.valid_slots() == {"H0": 5, "G": 12}
+    _text_b, plan = _planned(model, second, {"H0": 5})
+    assert plan.restored == 5 and cache.valid_slots() == {"H0": 5}
+    text, plan = _planned(model, third, {"H0": 5})
+    assert plan.restored == 5 and plan.stats["reason"] == "slot:H0"
+    assert text == stand_in.Llama().create_completion(third, max_tokens=4)["choices"][0]["text"]
+
+
 @pytest.mark.parametrize("foreign", ["completion", "embedding"])
 def test_a_foreign_call_between_two_chats_drops_the_states(stand_in, foreign):
     """A completion (or an embedding) that is not a chat leaves a live sequence the states were not saved in front
