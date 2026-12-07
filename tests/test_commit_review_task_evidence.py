@@ -1049,23 +1049,38 @@ def test_the_first_framed_review_of_any_project_gets_its_project_copies(evidence
     assert "no project copy could be made" in frames_section(refused, delivery="session")
 
 
-def test_a_review_prepared_again_keeps_its_one_holder_mark_and_its_release_empties_the_folders(evidence_context, tmp_path):
+def test_a_review_prepared_again_keeps_its_one_holder_mark(evidence_context, tmp_path):
     from ouroboros.review_frames import materialize_frames_session_view, release_frames_session_view
 
-    ctx, raw = evidence_context, _png("red")
-    frames = _frozen(ctx, _frames_manifest(tmp_path / "shots", {"after.png": raw}))
+    ctx = evidence_context
+    frames = _frozen(ctx, _frames_manifest(tmp_path / "shots"))
     first = materialize_frames_session_view(frames, ctx.repo_dir)
     again = materialize_frames_session_view(first, ctx.repo_dir)  # a rejoin prepares its recorded exhibit again
     path = pathlib.Path(again["session_views"][0]["session_path"])
     assert [mark.name for mark in pathlib.Path(f"{path}.holders").iterdir()] == [first["session_views"][0]["holder"]]
+    release_frames_session_view(again)  # its one mark goes, and the copy with it: no earlier mark is left to hold it
+    assert not path.exists()
+    other = materialize_frames_session_view(frames, ctx.repo_dir)  # another review of the same frames holds its own
+    assert other["session_views"][0]["holder"] != first["session_views"][0]["holder"]
+    release_frames_session_view(other)
+
+
+def test_the_last_frame_copy_takes_the_folders_it_emptied_and_never_one_that_holds_anything(evidence_context, tmp_path):
+    from ouroboros.review_frames import materialize_frames_session_view, release_frames_session_view
+
+    ctx = evidence_context
+    frames = _frozen(ctx, _frames_manifest(tmp_path / "shots"))
+    viewed = materialize_frames_session_view(frames, ctx.repo_dir)
+    path = pathlib.Path(viewed["session_views"][0]["session_path"])
     task_folder = path.parent.parent
     neighbour = task_folder / ("0" * 64 + ".txt")  # another retained source of the same task lives beside ``frames``
     neighbour.write_text("a paged source", encoding="utf-8")
-    release_frames_session_view(again)  # the one mark goes, and the copy and its emptied ``frames`` folder with it
-    assert not path.exists() and not path.parent.exists() and neighbour.is_file()  # never a folder that holds anything
+    release_frames_session_view(viewed)
+    assert not path.parent.exists() and neighbour.is_file()  # the emptied ``frames`` goes; the task folder holds a source
     neighbour.unlink()
     release_frames_session_view(materialize_frames_session_view(frames, ctx.repo_dir))
-    assert not task_folder.exists() and (ctx.repo_dir / ".review-drive" / ".gitignore").is_file()
+    assert not task_folder.exists(), "the last copy takes the task folder it emptied"
+    assert (ctx.repo_dir / ".review-drive" / ".gitignore").is_file()  # the view's own ignore file stays
 
 
 @pytest.mark.parametrize("pending", [False, True])
