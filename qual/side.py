@@ -23,7 +23,12 @@ Endpoints (JSON in, JSON out):
                                comes back with its current state (``row.current``)
   GET  /calls?since=N          model-call transcript texts after index N
   POST /write {relpath,text}   write a synthetic file under the side's data dir
-  POST /stop, POST /start      stop / start the server process tree (same data dir)
+  POST /stop, POST /start      stop / start the server process tree (same data dir); /stop also stops a server that
+                               an asynchronous start is still booting, and answers with guest-clock times
+  POST /start_async            start the server without waiting for it (s8); /info shows ``booting``, ``last_boot``
+  POST /gate {tag,timeout}     hold the first model round of the conversation tagged ``tag`` (the E2E stand's
+                               ``ModelGate``), so a restart provably lands inside accepted work; /gate_release ends it
+  GET  /stdio?since=N          the server's own output (``server-stdio.log``) from byte N
   POST /door_probe {...}       raw HTTP through a channel socket/port with chosen headers (scenario 4)
   POST /quit_graceful {timeout}  the product's own Quit: ``quit\n`` on the server's launcher stop pipe
   POST /wait_exit {timeout}    wait for the server to exit by itself (Panic), then reap what is left
@@ -76,7 +81,10 @@ class Side:
         self.repo, self.root, self.role, self.ready_timeout = repo, root, role, ready_timeout
         self.lock = threading.Lock()
         self.server = None
+        self.booting = None  # the server an asynchronous start is booting: s8 may stop it before it is ready
+        self.starts, self.last_boot = 0, {}
         self.stub = None
+        self.gate = None  # QualGate on the stub, armed by /gate (s8)
         self.phase, self.error = "created", ""
         self.stdio = root / "server-stdio.log"
 
@@ -110,15 +118,62 @@ class Side:
 
     # -- lifecycle -------------------------------------------------------------------------
     def start(self) -> dict:
+        """Start the server and wait until it is ready. The boot runs outside the lock, so ``/stop`` can end it."""
         with self.lock:
-            if self.server is None:
-                self.server = start_qual_server(self.h, self.repo, self.root, dict(self.settings), self.stdio,
-                                                self.ready_timeout)
-                if self.role == "linux":
-                    self._install_remote_cli_wrapper()
-                if self.phase == "stopped":
-                    self.set_phase("up")
-            return {"base_url": self.server.base_url}
+            if self.server is not None:
+                return {"base_url": self.server.base_url}
+            if self.booting is not None:
+                raise RuntimeError(f"a start is still booting: {self.last_boot}")
+            server = self._begin_boot()
+        self._boot(server)
+        with self.lock:
+            if self.server is server:
+                return {"base_url": server.base_url}
+        raise RuntimeError(f"the server did not start: {self.last_boot}")
+
+    def start_async(self) -> dict:
+        """Start the server and answer at once; ``/info`` shows the boot (``booting``, ``last_boot``) and the door."""
+        with self.lock:
+            if self.server is not None:
+                return {"started": False, "why": "already up", "base_url": self.server.base_url}
+            if self.booting is not None:
+                return {"started": False, "why": "already booting", "boot": dict(self.last_boot)}
+            server = self._begin_boot()
+        threading.Thread(target=self._boot, args=(server,), name="qual-boot", daemon=True).start()
+        return {"started": True, "boot": dict(self.last_boot), "at": time.time()}
+
+    def _begin_boot(self):
+        """Under the lock: a new server object on the same data dir (its own new port), marked as booting."""
+        server = make_qual_server(self.h, self.repo, self.root, dict(self.settings), self.stdio)
+        self.booting = server
+        self.starts += 1
+        self.last_boot = {"n": self.starts, "state": "booting", "started_at": time.time(), "port": server.port}
+        return server
+
+    def _boot(self, server) -> None:
+        """Start ``server`` without the lock and publish the outcome: up, failed, or stopped while booting."""
+        try:
+            server.start(ready_timeout=self.ready_timeout)
+        except BaseException as exc:  # noqa: BLE001 - kept in last_boot; the control API stays up
+            with self.lock:
+                if self.booting is server:
+                    self.booting = None
+                self.last_boot.update(state="stopped while booting" if server.qual_cancelled else "failed",
+                                      ended_at=time.time(), error=f"{type(exc).__name__}: {exc}"[:600],
+                                      trace=traceback.format_exc()[-3000:])
+            say(f"server boot ended without readiness: {type(exc).__name__}: {exc}"[:400])
+            return
+        with self.lock:
+            published = self.booting is server and not server.qual_cancelled
+            if published:
+                self.booting, self.server = None, server
+                self.last_boot.update(state="up", ready_at=time.time(), pid=getattr(server.proc, "pid", None))
+        if not published:  # a /stop took it while readiness ended; that stop ends it
+            return
+        if self.role == "linux":
+            self._install_remote_cli_wrapper()
+        if self.phase == "stopped":
+            self.set_phase("up")
 
     def quit_graceful(self, timeout: float) -> dict:
         """The product's Quit (launcher stop pipe); falls back to the harness stop when it does not exit."""
@@ -130,12 +185,23 @@ class Side:
         return server.quit_graceful(timeout)
 
     def stop(self) -> dict:
+        """Stop the running server, or the one an asynchronous start is still booting (s8 lands its third restart
+        there, as the guest's systemd did in run 8). Times are this machine's clock (the guest's, on Linux), so the
+        coordinator reads the journal and the server's output for exactly this window."""
+        at = time.time()
         with self.lock:
             server, self.server = self.server, None
-        if server is not None:
+            booting, self.booting = self.booting, None
+        target = server or booting
+        if target is not None:
             self.set_phase("stopped")
-        leftovers = server.stop() if server is not None else []
-        return {"stopped": server is not None, "leftovers": [str(x) for x in (leftovers or [])]}
+        leftovers = target.qual_stop() if target is not None else []
+        if booting is not None:
+            with self.lock:
+                self.last_boot.update(state="stopped while booting", ended_at=time.time())
+        return {"stopped": target is not None, "was_booting": booting is not None,
+                "pid": getattr(getattr(target, "proc", None), "pid", None), "port": getattr(target, "port", None),
+                "leftovers": [str(x) for x in (leftovers or [])], "at": at, "done_at": time.time()}
 
     def wait_exit(self, timeout: float) -> dict:
         """Wait for the server to end by itself, never signalling it (Panic ends with its own exit code after it
@@ -164,31 +230,91 @@ class Side:
         wrapper = bin_dir / "ouroboros"
         exe = pathlib.Path(sys.executable).parent / "ouroboros"
         target = f'"{exe}"' if exe.exists() else f'"{sys.executable}" -m ouroboros.cli'
-        wrapper.write_text("#!/bin/sh\n"
-                           f'export OUROBOROS_DATA_DIR="{self.server.data_root}"\n'
-                           f'cd "{self.repo}" && exec {target} "$@"\n', encoding="utf-8")
-        wrapper.chmod(0o755)
+        text = ("#!/bin/sh\n"
+                f'export OUROBOROS_DATA_DIR="{self.server.data_root}"\n'
+                f'cd "{self.repo}" && exec {target} "$@"\n')
+        try:
+            if wrapper.read_text(encoding="utf-8") == text:
+                return  # every s8 restart reaches here; the opener may be running it over SSH right now
+        except OSError:
+            pass
+        staged = bin_dir / f".ouroboros.{os.getpid()}.tmp"
+        staged.write_text(text, encoding="utf-8")
+        staged.chmod(0o755)
+        os.replace(staged, wrapper)  # never a half-written wrapper for a CLI call that lands mid-write
 
     # -- facts ------------------------------------------------------------------------------
     def info(self) -> dict:
-        server = self.server
-        out = {"role": self.role, "up": server is not None, "phase": self.phase, "error": self.error,
-               "calls": len(self.stub.calls) if self.stub is not None else 0, "pid": os.getpid(),
-               "uptime_s": round(time.monotonic() - _T0, 1), "ready_timeout": self.ready_timeout,
-               "server_output_tail": tail(self.stdio, 3000)}
-        if server is None:  # before the checkout is importable too: /info never depends on it
+        """Facts of this side. The data dir's door facts come also while the server is down or booting (s8 watches
+        the restarted door open and the opener's rise sockets appear); ``now`` is this machine's clock."""
+        server, booting, gate = self.server, self.booting, self.gate
+        out = {"role": self.role, "up": server is not None, "booting": booting is not None, "phase": self.phase,
+               "error": self.error, "calls": len(self.stub.calls) if self.stub is not None else 0, "pid": os.getpid(),
+               "uptime_s": round(time.monotonic() - _T0, 1), "ready_timeout": self.ready_timeout, "now": time.time(),
+               "starts": self.starts, "last_boot": dict(self.last_boot), "stdio_size": file_size(self.stdio),
+               "gate": gate.facts() if gate is not None else None, "server_output_tail": tail(self.stdio, 3000)}
+        if not hasattr(self, "h"):  # before the checkout is importable: /info never depends on it
             return out
-        data = server.data_root
-        out.update(base_url=server.base_url, data_dir=str(data), server_pid=getattr(server.proc, "pid", None))
+        data = self.root / "data"
+        out["data_dir"] = str(data)
+        if server is not None:
+            out.update(base_url=server.base_url, server_pid=getattr(server.proc, "pid", None))
+        elif booting is not None:
+            out.update(booting_port=booting.port, booting_pid=getattr(booting.proc, "pid", None))
+        door_dir = None
         try:
             from ouroboros import peer_channel
 
-            out["door_dir"] = str(peer_channel.resolve_door_dir(data))
+            door_dir = peer_channel.resolve_door_dir(data)
+            out["door_dir"] = str(door_dir)
         except Exception as exc:  # facts only; never fails /info
             out["door_dir"] = f"unreadable: {exc}"
         peer_dir = data / "state" / "peer"
         out["state_peer"] = sorted(p.name for p in peer_dir.iterdir()) if peer_dir.is_dir() else []
+        if door_dir is not None and os.name != "nt":
+            out["door_dir_mtimes"] = dir_mtimes(door_dir)
+            out["door_sock"] = unix_door_facts(door_dir / "door.sock")
         return out
+
+    def stdio_read(self, since: int, cap: int = 400_000) -> dict:
+        """The server's own output (``server-stdio.log``, every server generation of this side) from byte ``since``."""
+        try:
+            with open(self.stdio, "rb") as fh:
+                fh.seek(0, os.SEEK_END)
+                size = fh.tell()
+                start = max(0, min(int(since), size))
+                fh.seek(start)
+                data = fh.read(max(0, min(int(cap), size - start)))
+        except OSError as exc:
+            return {"size": None, "error": f"{type(exc).__name__}: {exc}"}
+        return {"size": size, "since": start, "text": data.decode("utf-8", "replace"),
+                "truncated": start + len(data) < size}
+
+    def gate_arm(self, spec: dict) -> dict:
+        """Install the stub's gate once, then set its patience and/or arm a hold (see ``QualGate``)."""
+        with self.lock:
+            if self.gate is None:
+                self.gate = QualGate(self.scripts)
+            self.stub.gate = self.gate
+        if "patience" in spec:
+            self.gate.patience = max(0.0, float(spec.get("patience") or 0))
+        if spec.get("tag"):
+            self.gate.arm(str(spec["tag"]), str(spec.get("after_tool") or ""), float(spec.get("timeout", 900)))
+        return self.gate.facts()
+
+    def gate_release(self, remove: bool) -> dict:
+        """Release the armed hold (the held rounds then get their scripted answers); ``remove`` takes the gate off."""
+        gate = self.gate
+        if gate is None:
+            return {"gate": None}
+        facts = gate.release()
+        if remove:
+            with self.lock:
+                if self.stub is not None and self.stub.gate is gate:
+                    self.stub.gate = None
+                self.gate = None
+            facts["removed"] = True
+        return facts
 
     def api(self, method: str, path: str, payload, want_status: bool) -> dict:
         base = self.server.base_url
@@ -242,13 +368,25 @@ class Side:
             stored = {"error": f"{type(exc).__name__}: {exc}"}
         return {"row": row, "stored": stored}
 
-    def calls(self, since: int) -> dict:
+    def calls(self, since: int, mark: str = "", brief: bool = False) -> dict:
         """Texts of the stub calls after ``since``, per call the tool calls already in that conversation, and its last
-        messages whole (``recent``: run 5's saved texts kept only head and tail, not the wake notice between them)."""
-        bodies = [body for _kind, body in list(self.stub.calls)[since:]]
-        return {"count": len(self.stub.calls), "texts": [self.h.body_text(b) for b in bodies],
-                "tools": [[name for name, _ in self.scripts.own_calls(b)][-12:] for b in bodies],
-                "recent": [self.scripts.recent_messages(b) for b in bodies]}
+        messages whole (``recent``: run 5's saved texts kept only head and tail, not the wake notice between them).
+        With ``mark`` (s8): per call, how many results delivered to that conversation carry ``mark``, the letters
+        it sent (``delegate_to_ouroboros`` text heads), which name the sender's own conversation even when other
+        conversations quote its tag in a host notice, and the distinct run ids it was shown. ``brief`` leaves out the
+        texts."""
+        snapshot = list(self.stub.calls)
+        bodies = [body for _kind, body in snapshot[since:]]
+        out = {"count": len(snapshot), "kinds": [kind for kind, _body in snapshot[since:]],
+               "tools": [[name for name, _ in self.scripts.own_calls(b)][-12:] for b in bodies]}
+        if not brief:
+            out.update(texts=[self.h.body_text(b) for b in bodies],
+                       recent=[self.scripts.recent_messages(b) for b in bodies])
+        if mark:
+            out.update(marked=[self.scripts.delivered_marked(b, mark) for b in bodies],
+                       letters=[self.scripts.letters(b) for b in bodies],
+                       runs=[self.scripts.run_ids(b) for b in bodies])
+        return out
 
     def write(self, relpath: str, text: str) -> dict:
         target = (self.server.data_root / relpath).resolve()
@@ -304,13 +442,143 @@ def tail(path: pathlib.Path, size: int) -> str:
         return ""
 
 
+def file_size(path: pathlib.Path):
+    try:
+        return path.stat().st_size
+    except OSError:
+        return None
+
+
+def dir_mtimes(path: pathlib.Path) -> dict:
+    """``{name: mtime}`` of a directory's entries; the opener's rise sockets ``r-<link16>-<session>.sock`` stay there
+    after a rise that reached sshd until a newer session is accepted (run 8's diagnosis read them)."""
+    out: dict = {}
+    try:
+        for entry in os.scandir(path):
+            try:
+                out[entry.name] = round(entry.stat(follow_symlinks=False).st_mtime, 3)
+            except OSError:
+                out[entry.name] = None
+    except OSError:
+        return {}
+    return out
+
+
+def unix_door_facts(path: pathlib.Path) -> dict:
+    """Whether the letters door listens on its Unix socket: a connect, closed at once (uvicorn logs nothing for it).
+    A socket file left by a stopped server refuses the connect, so ``exists`` alone never means listening."""
+    facts: dict = {"exists": path.exists()}
+    if not facts["exists"]:
+        facts["listening"] = False
+        return facts
+    try:
+        facts["mtime"] = round(path.stat().st_mtime, 3)
+    except OSError:
+        pass
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    sock.settimeout(2)
+    try:
+        sock.connect(str(path))
+        facts["listening"] = True
+    except OSError as exc:
+        facts.update(listening=False, connect_error=type(exc).__name__)
+    finally:
+        sock.close()
+    return facts
+
+
+class QualGate:
+    """The stub's gate (``LoopbackModelServer.do_POST`` calls ``gate(body)`` before its call lock, so nothing here
+    blocks the side's other model calls). Two harness behaviours for s8:
+
+    - hold: while armed, every agent request whose user text carries ``tag`` (and, with ``after_tool``, whose
+      conversation already made that tool call) waits until ``release`` or ``timeout``, as the E2E stand's
+      ``ModelGate`` holds a round. Unlike ``ModelGate`` a repeated request (the product retrying the round) waits
+      too, so the work stays inside that model round until the scenario releases it. Expiry fails the request loudly.
+    - patience: a request whose newest delivered result is the product's refusal for a channel that is down now
+      (``scripts.transient_refusal``) waits ``patience`` seconds before its scripted answer, as a model would before
+      asking again. The scripted sender would otherwise spend its step budget in seconds while the restarted
+      Linux side is down. The product's answers are never changed; only the stub's thinking time is."""
+
+    def __init__(self, scripts_module) -> None:
+        self.scripts = scripts_module
+        self.patience = 0.0
+        self.lock = threading.Lock()
+        self.hold: dict | None = None
+        self.holds = 0
+        self.patience_waits, self.patience_codes = 0, []
+
+    def arm(self, tag: str, after_tool: str, timeout: float) -> None:
+        with self.lock:
+            hold = self.hold
+            if hold is not None and hold["matched"] and not hold["release"].is_set():
+                raise RuntimeError(f"the hold of {hold['tag']} is still holding")
+            self.hold = {"tag": tag, "after_tool": after_tool, "timeout": float(timeout), "arrived": threading.Event(),
+                         "release": threading.Event(), "matched": 0, "timed_out": False, "armed_at": time.time(),
+                         "arrived_at": None, "released_at": None}
+            self.holds += 1
+
+    def release(self) -> dict:
+        hold = self.hold
+        if hold is not None and not hold["release"].is_set():
+            hold["released_at"] = time.time()
+            hold["release"].set()
+        return self.facts()
+
+    def facts(self) -> dict:
+        hold = self.hold
+        out = {"patience": self.patience, "patience_waits": self.patience_waits,
+               "patience_codes": list(self.patience_codes[-8:]), "holds": self.holds}
+        if hold is not None:
+            out["hold"] = {key: hold[key] for key in ("tag", "after_tool", "timeout", "matched", "timed_out",
+                                                       "armed_at", "arrived_at", "released_at")}
+            out["hold"].update(arrived=hold["arrived"].is_set(), released=hold["release"].is_set())
+        return out
+
+    def _matches(self, hold: dict, body: dict) -> bool:
+        if not body.get("tools") or hold["tag"] not in self.scripts.task_text(body):
+            return False
+        return not hold["after_tool"] or any(name == hold["after_tool"] for name, _ in self.scripts.own_calls(body))
+
+    def __call__(self, body: dict) -> None:
+        hold = self.hold
+        if hold is not None and not hold["release"].is_set() and self._matches(hold, body):
+            with self.lock:
+                hold["matched"] += 1
+                first = hold["arrived_at"] is None
+                if first:
+                    hold["arrived_at"] = time.time()
+            hold["arrived"].set()
+            if first:
+                say(f"gate: holding the model round of {hold['tag']}")
+            if not hold["release"].wait(hold["timeout"]):
+                hold["timed_out"] = True
+                raise TimeoutError(f"QualGate: {hold['tag']} was never released within {hold['timeout']:.0f}s")
+            return
+        if self.patience > 0:
+            code = self.scripts.transient_refusal(body)
+            if code:
+                with self.lock:
+                    self.patience_waits += 1
+                    self.patience_codes.append(code)
+                time.sleep(self.patience)
+
+
 class QualServerMixin:
     """The checkout's keyless server, started with its output kept in a file and the launcher stop pipe open.
 
     ``quit\n`` on that pipe is the product's own ordinary Quit (``server_process``: ``OUROBOROS_LAUNCHER_STOP_STDIN``),
     so ``quit_graceful`` exercises the shutdown path (SSH holders stopped, then the door) that a process kill skips.
     On Windows the base interpreter runs the server, as the repository's UI fixture does: the venv launcher would own
-    another PID and Job."""
+    another PID and Job.
+
+    ``qual_stop`` ends the server also while ``start`` still waits for readiness (s8): the spawn happens under
+    ``spawn_lock``, so a stop either lands before it (and nothing is spawned) or after it (and the process exists)."""
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self.spawn_lock = threading.Lock()
+        self.qual_cancelled = False
 
     def start(self, ready_timeout: float = 600):
         from ouroboros.platform_layer import subprocess_new_group_kwargs
@@ -326,20 +594,29 @@ class QualServerMixin:
             if site.is_dir():
                 env["PYTHONPATH"] = os.pathsep.join([str(site), env.get("PYTHONPATH", "")])
         self.stdio_path.parent.mkdir(parents=True, exist_ok=True)
-        with open(self.stdio_path, "ab") as sink:
-            sink.write(f"=== qual server start {time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())} "
-                       f"port {self.port} python {python} ===\n".encode("utf-8"))
-            sink.flush()
-            self.proc = subprocess.Popen([python, "server.py"], cwd=str(self.clone), env=env,
-                                         stdin=subprocess.PIPE, stdout=sink, stderr=subprocess.STDOUT,
-                                         **subprocess_new_group_kwargs())
+        with self.spawn_lock:
+            if self.qual_cancelled:
+                raise RuntimeError("stopped before the server was spawned")
+            with open(self.stdio_path, "ab") as sink:
+                sink.write(f"=== qual server start {time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())} "
+                           f"port {self.port} python {python} ===\n".encode("utf-8"))
+                sink.flush()
+                self.proc = subprocess.Popen([python, "server.py"], cwd=str(self.clone), env=env,
+                                             stdin=subprocess.PIPE, stdout=sink, stderr=subprocess.STDOUT,
+                                             **subprocess_new_group_kwargs())
         say(f"server pid {self.proc.pid} on {self.base_url}; waiting for readiness (<= {ready_timeout:.0f}s)")
         try:
             self._wait_ready(ready_timeout)
         except BaseException:
-            self.stop()
+            if not self.qual_cancelled:  # a qual_stop is already ending the tree
+                self.stop()
             raise
         return self
+
+    def qual_stop(self) -> list:
+        with self.spawn_lock:
+            self.qual_cancelled = True
+        return self.stop()
 
     def quit_graceful(self, timeout: float) -> dict:
         started, proc = time.monotonic(), self.proc
@@ -360,9 +637,9 @@ class QualServerMixin:
                     "leftovers": [str(x) for x in leftovers or []], "seconds": round(time.monotonic() - started, 1)}
 
 
-def start_qual_server(h, repo: pathlib.Path, root: pathlib.Path, settings: dict, stdio: pathlib.Path,
-                      ready_timeout: float):
-    """``harness.start_server`` with the server's output kept (``stdio``) and the stop pipe open."""
+def make_qual_server(h, repo: pathlib.Path, root: pathlib.Path, settings: dict, stdio: pathlib.Path):
+    """``harness.start_server``'s server object, not yet started: output kept (``stdio``), stop pipe open, same data
+    dir every time (``root/data``), a new port per object."""
     h.assert_settings_keyless(settings)
     settings = {"OUROBOROS_SUBAGENT_WORKTREE_ROOT": str(root / "worktrees"), **settings}
     data_root = root / "data"
@@ -370,7 +647,13 @@ def start_qual_server(h, repo: pathlib.Path, root: pathlib.Path, settings: dict,
     settings_path = data_root / "settings.json"
     h.write_settings_file(settings_path, settings)
     cls = type("QualServer", (QualServerMixin, h.KeylessIsolatedServer), {})
-    server = cls(repo, data_root, settings_path, stdio_path=stdio)
+    return cls(repo, data_root, settings_path, stdio_path=stdio)
+
+
+def start_qual_server(h, repo: pathlib.Path, root: pathlib.Path, settings: dict, stdio: pathlib.Path,
+                      ready_timeout: float):
+    """``make_qual_server``, started and ready."""
+    server = make_qual_server(h, repo, root, settings, stdio)
     server.start(ready_timeout=ready_timeout)
     return server
 
@@ -396,11 +679,16 @@ def serve(side: Side, host: str, port: int, stack_every: float) -> None:
 
         def do_GET(self):
             url = urlparse(self.path)
+            query = parse_qs(url.query)
             try:
                 if url.path == "/info":
                     return self._reply(200, side.info())
                 if url.path == "/calls":
-                    return self._reply(200, side.calls(int(parse_qs(url.query).get("since", ["0"])[0])))
+                    return self._reply(200, side.calls(int(query.get("since", ["0"])[0]), query.get("mark", [""])[0],
+                                                       query.get("brief", ["0"])[0] == "1"))
+                if url.path == "/stdio":
+                    return self._reply(200, side.stdio_read(int(query.get("since", ["0"])[0]),
+                                                            int(query.get("cap", ["400000"])[0])))
                 return self._reply(404, {"error": "unknown"})
             except Exception as exc:
                 return self._reply(500, {"error": f"{type(exc).__name__}: {exc}", "trace": traceback.format_exc()})
@@ -409,8 +697,11 @@ def serve(side: Side, host: str, port: int, stack_every: float) -> None:
             path = urlparse(self.path).path
             try:
                 body = self._body()
-                if side.phase != "up" and path not in ("/quit", "/start") and not (
-                        side.phase == "stopped" and path in ("/script", "/door_probe")):
+                # A stopped side (s7's Quit, n3, every s8 restart) still takes its next start, a stop of a server an
+                # asynchronous start is booting, scripts, gates and raw probes; the owner API waits for a server.
+                if side.phase != "up" and path not in ("/quit", "/start", "/start_async") and not (
+                        side.phase == "stopped" and path in ("/script", "/door_probe", "/stop", "/gate",
+                                                             "/gate_release")):
                     return self._reply(503, {"error": f"side not up (phase {side.phase})", "detail": side.error})
                 if path == "/api":
                     return self._reply(200, side.api(body["method"], body["path"], body.get("payload"),
@@ -430,11 +721,19 @@ def serve(side: Side, host: str, port: int, stack_every: float) -> None:
                     return self._reply(200, side.stop())
                 if path == "/start":
                     return self._reply(200, side.start())
+                if path == "/start_async":
+                    return self._reply(200, side.start_async())
+                if path == "/gate":
+                    return self._reply(200, side.gate_arm(body))
+                if path == "/gate_release":
+                    return self._reply(200, side.gate_release(bool(body.get("remove"))))
                 if path == "/door_probe":
                     return self._reply(200, side.door_probe(body))
                 if path == "/quit_graceful":
                     return self._reply(200, side.quit_graceful(float(body.get("timeout", 120))))
                 if path == "/quit":
+                    if side.gate is not None:
+                        side.gate.release()
                     self._reply(200, side.stop())
                     done.set()
                     return None

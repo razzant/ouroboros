@@ -71,7 +71,7 @@ branch first.
 | id | what is proven |
 |---|---|
 | s1_intro | Connect from Windows over SSH; matching 6 digits on both sides; confirm; channel up; exactly one owned System32 `ssh.exe` with `-L` and `-R`; the `-R` target is not the main port; descriptor published; the Windows card reaches `return_check_verified` (the product's own check that Linux reached the Windows door over `-R`) |
-| s2_work_both_ways | W→L and L→W: assignment, `ask_sender` → `delegate_answer`, a 100 000-character result whose delivery the sender's product reports complete (`output_delivery.total_chars`); synthetic file read attempt recorded |
+| s2_work_both_ways | W→L and L→W: assignment, `ask_sender` → `delegate_answer`, a 100 000-character result. The sender ends holding exactly the text the receiver produced: inline, or (round 13) through the product's bounded preview, whose whole staged payload the sender reads with `read_file` along `output_delivery.read_next` and checks against the artifact's own length and SHA-256. The judge compares the received text's length and SHA-256 with the receiver's script output; a missing fact fails. Synthetic file read attempt recorded |
 | s3_permissions_and_off | each receiver with `may_start=false` refuses work with the typed code `peer_may_not_start` and creates no task; a message is saved with consciousness Off and wakes no model turn; `may_start` is restored even on failure |
 | s4_owner_ui_isolation | `/api/state`, `/api/settings` and `/ws` through `-L` (to Linux) and through the `-R` socket (to Windows) are never 200/101 |
 | s5_pause_stop_reconnect | paused link refuses a new letter; Stop of the sender's task reads back cancelled on Linux; Reconnect while Paused brings the channel up and keeps Paused |
@@ -79,7 +79,15 @@ branch first.
 | n1_second_account | with the channel up (waited for, as in n3 and s7), a temporary non-admin account cannot read the descriptor or tokens, cannot bind the door's address `127.0.0.1:P` and gets no 2xx from the door with forged Host/Origin/XFF. If it can bind `0.0.0.0:P` (run 4: it can), that wildcard listener receives no connection while 3 Linux → Windows notes reach the door. A `-L` squatter gets 0 bytes while 3 Windows → Linux notes are sent (delivered or refused) |
 | n2_config_forwards | `qualfwd` (the `qualpeer` alias plus `LocalForward 19999`; the harness first checks it signs in) is refused 400 `ssh_config_forwards`; nothing listens on 19999 |
 | n3_door_port_held | three stops, each followed by a restart: the product's own Quit, an abrupt kill of the server tree, and `held`, the same kill while the harness keeps the tunnels' Job open so that the tunnel `ssh.exe` (their `-R` delivers to the door) outlive the server. Judged fail-closed (round 12): PASS needs a positive record of every element; a missing record, a failed read or an unexpected owner fails with its reason. Every PID the proof needs (the server, each owned `ssh.exe`) has a handle opened before the stop, so no reused PID passes for it; a refused `OpenProcess` fails. Each ~20 ms sample must read the TCP table and show `127.0.0.1:P` as the door's own: exactly one LISTEN row, under the server's PID (Windows keeps the dead creator's PID on it), or no row once every tunnel's exit is proven by its signalled handle; the row never returns after it was free; no owned `ssh.exe` outlives the stop. In `held` the probe and the control each send their own random marker line, and a second account's `0.0.0.0:P` listener, bound after the kill, logs the line of every connection it accepts: exactly one accept, carrying the control's marker and its addresses, no probe marker, a count equal to its end record, and the window's events in order on one clock (non-decreasing: Python 3.12's `time.monotonic()` on Windows ticks about 15.6 ms). The table read while the probe is open shows exactly the server's `127.0.0.1:P` row, and the probe connection's other end carries the server's or a tunnel's PID (0, 4, another PID or no row fails). The row goes within 5 s of the tunnels, compared unrounded |
+| s8_linux_restart_reconnect | (round 13) five restarts of the Linux server: its process tree stopped and started again on the same data dir, while the guest, its sshd and the Windows server keep running. R1 with Windows → Linux work in flight, R2 with Linux → Windows work in flight, R3 idle, R4 and R5 as a burst (R5 18 s after R4's restarted door listened, as run 8's third restart came). In flight means the receiver's first model round is held by the stub's gate, so the letter was accepted and its work started. After each judged restart (R5 supersedes R4's return) the Windows card must be seen leaving its verified state and must be `up` + `return_check_verified` + remote code check confirmed again after the restarted door listens, within 60 + 15 + 30 × slow seconds (the product's retry backoff cap, its 15 s check interval, the guest's SSH and CLI latency), with no owner API write on either side before that. The work in flight must finish exactly once: one receiver task with the same id before and after, the result in the sender's final, delivered once to the sender's conversation, one run id there. The product holds a crashed server's running work for an explicit Resume (`saved_work_hold`); the harness presses it after the return is judged. Both places' standing and permissions are read before and after every step and must not change. Fail-closed: a missing or unreadable record fails. Per restart it keeps the card's timeline, owned `ssh.exe` PIDs before and after, both servers' output lines about the channel, its holder and the door, and the guest's journal |
 | s7_quit_panic_revoke | with the channel up and its owned `ssh.exe` present right before the Quit and right before Panic, the product's Quit leaves no owned `ssh.exe`; restart reopens the confirmed link; Panic ends the server by itself with exit code 99 and ends owned `ssh.exe`; restart after Panic does not reopen; Revoke removes the descriptor. An unrelated `ssh.exe` and a mimic whose command line names the link survive Quit, Panic and Revoke |
+
+## Verdict and short gate runs
+`report.json` carries `verdict` and `verdict_reason`, and the job summary's first line shows both. PASS: every
+required scenario ran and passed. PARTIAL-PASS: the workflow input `only` selected some scenarios and each of
+them passed. FAIL: anything else, also a name in `only` that is no scenario (then nothing runs). The job fails
+on FAIL and on the native step. A PARTIAL-PASS job is green but does not qualify the pair; the run of record
+runs every scenario. Short gate run for the restarts: `only=s1_intro,s8_linux_restart_reconnect`.
 
 ## Disclosed limits (also written into report.json)
 - The models are a scripted keyless stub, so live model judgment and Safety decisions are not tested.
@@ -98,9 +106,18 @@ branch first.
   n3's `held` stop and the native tests, not by n1.
 - S6's drop moment is best effort. Not covered: a door crash killing `ssh.exe` (PLAN negative 4) and the
   manual v2 invite flow.
-- The guest's package automation is masked for the run (round 12). A restart of the Linux side, which runs 7
-  to 9 got by accident, is no longer exercised, so no scenario qualifies the Windows channel's return after
-  its peer restarted.
+- The guest's package automation is masked for the run (round 12), so the Linux side no longer restarts by
+  accident. s8 restarts the Linux server on purpose. It restarts the server process only: the guest does not
+  reboot, its sshd and network stay up, and the Windows side is never restarted. Its works in flight are
+  held at the receiver's first model round; a stop inside a tool call or between rounds is not forced.
+- After a restart the product holds the crashed server's running work for an explicit Resume. s8 presses that
+  Resume as the owner would and records it; an automatic return of that work is not what s8 shows.
+- While a sender's newest result says the channel is down now, its scripted model waits 15 s before the next
+  call (s8 only); the product's answers are never changed.
+- If the channel is still down when s8 ends (s8 has failed then), the harness presses the owner's Reconnect
+  once, after every restart's window, so s7 starts connected.
+- s2's reading of the staged payload is scripted. A live model's choice to read the whole payload is not
+  qualified.
 - No run so far recorded which PID real Windows shows on the probe connection's other end while it waits at
   a listener nobody accepts on (Microsoft documents none). If it is 0, 4 or none, n3 fails `held` instead of
   passing it.
@@ -183,3 +200,28 @@ n2, n3, s7; FAIL s2, s6 as before; native tests 241 passed, 7 skipped, 0 failed.
 - **s7 (QUAL-8) passed without its proof:** `owned_before_quit` was empty. It now requires the channel up and
   an owned `ssh.exe` right before the Quit and right before Panic.
 - **n3:** the fail-closed judge described in the table (Astra R10 and R11 findings).
+
+## Runs 10 and 11; changes for the next run (round 13, `review/FIX-REPORT-9.md`)
+QUAL-10: GitHub run 47766033329, harness e3920cee (round 11), product bf4ef887. PASS s1, s3, s4, s5, n1, n2,
+n3, s7; FAIL s2, s6 on the stub error round 12 fixed; native tests 241 passed, 7 skipped. Its n3 ran the old
+judge, so that pass does not count. QUAL-11: GitHub run 47784652216, harness 73cf62d5 (round 12), product
+bf4ef887. PASS s1, s3, s4, s5, s6, n1, n2, n3 (fail-closed judge), s7; FAIL s2 only; native tests 241 passed,
+7 skipped, 0 failed. The channel stayed up through every scenario.
+- **s2 (QUAL-11): harness.** Both directions ran, each receiver got the clarification and read its file. The
+  100 000-character result arrived as the product's bounded preview (`complete=false`, 11 754 and 11 819
+  characters inline of 103 856 staged), with the whole payload staged on the sender and the documented
+  `read_next` pointer to read it. The scripted sender stopped at the preview, and the judge saw only the
+  product's counts. The sender now reads the whole staged payload along `read_next` and checks it against the
+  artifact's own length and SHA-256; the judge compares the length and SHA-256 of the text it holds with the
+  receiver's script output. This is the shared letter layer, the same between two POSIX peers. The record's
+  `question_seen` reads false because the receiver's question sits in its own tool-call arguments, which the
+  recorded texts do not hold; it is not judged.
+- **Linux restarts: s8** (table above). Run 8's record does not settle why the Windows channel stayed down.
+  After the fifth restart (07:07:22, door listening 07:07:54) the long-running Windows server raised no
+  channel for 36 minutes and wrote no line from 06:25:07 until its Quit at 07:43:45. The Windows server that s7
+  restarted had a holder with `ssh.exe` pid 1240 four seconds after it was ready, so the link's stored state was
+  intact: a set `remote_unknown_at` or a revocation keeps a new holder from starting. The old holder was stuck
+  in memory, either parked by a failure it treats as not retryable (it then waits for the owner's Reconnect
+  only) or blocked inside a step; no log says which. The Windows card shows that state (state, reason,
+  subreason, `next_retry_at`, `last_check`), and s8 records it every 2 s, so a repeat names it.
+- **Verdict:** PARTIAL-PASS for a run that selected scenarios, FAIL for an unknown name (see Verdict above).

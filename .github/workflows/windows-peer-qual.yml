@@ -159,7 +159,7 @@ jobs:
   qual:
     needs: guest-image
     runs-on: windows-2025
-    timeout-minutes: 330
+    timeout-minutes: 360
     env:
       PYTHONUTF8: '1'
       QUAL_SHA: ${{ needs.guest-image.outputs.sha }}
@@ -328,11 +328,13 @@ jobs:
           --budget linux:starting-the-scripted=900 --budget linux:starting-the-server=3900
           --timeout 7200 --every 240 --poll 15
 
+      # s8 adds five Linux server restarts (about 1-2 minutes of TCG boot each, the channel's return, two works in
+      # flight). A short gate run: only=s1_intro,s8_linux_restart_reconnect (verdict PARTIAL-PASS at best).
       - name: Scenarios
         id: scenarios
         continue-on-error: true
         shell: pwsh
-        timeout-minutes: 150
+        timeout-minutes: 180
         env:
           QUAL_REPO: ${{ github.workspace }}\ouroboros
           ONLY: ${{ inputs.only || '' }}
