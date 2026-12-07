@@ -115,111 +115,6 @@ Sure, I will use the tool now.
         self.assertEqual(args["path"], "test.txt")
 
 
-class TestStripReasoningWrappers(unittest.TestCase):
-    """Tests for LLMClient._strip_reasoning_wrappers."""
-
-    def test_strips_think_block(self):
-        from ouroboros.llm import LLMClient
-        text = "<think>let me reason</think>\n<tool_call>{}</tool_call>"
-        cleaned, reasoning = LLMClient._strip_reasoning_wrappers(text)
-        self.assertNotIn("<think>", cleaned)
-        self.assertEqual(reasoning, "let me reason")
-        self.assertIn("<tool_call>", cleaned)
-
-    def test_strips_reasoning_block(self):
-        from ouroboros.llm import LLMClient
-        text = "<reasoning>deep thoughts</reasoning>\n<tool_call>{}</tool_call>"
-        cleaned, reasoning = LLMClient._strip_reasoning_wrappers(text)
-        self.assertNotIn("<reasoning>", cleaned)
-        self.assertEqual(reasoning, "deep thoughts")
-
-    def test_no_wrapper_returns_unchanged(self):
-        from ouroboros.llm import LLMClient
-        text = "<tool_call>{}</tool_call>"
-        cleaned, reasoning = LLMClient._strip_reasoning_wrappers(text)
-        self.assertEqual(cleaned, text)
-        self.assertEqual(reasoning, "")
-
-    def test_multiple_think_blocks_concatenated(self):
-        from ouroboros.llm import LLMClient
-        text = "<think>first</think><think>second</think><tool_call>{}</tool_call>"
-        cleaned, reasoning = LLMClient._strip_reasoning_wrappers(text)
-        self.assertIn("first", reasoning)
-        self.assertIn("second", reasoning)
-        self.assertNotIn("<think>", cleaned)
-
-    def test_empty_think_block(self):
-        from ouroboros.llm import LLMClient
-        text = "<think></think><tool_call>{}</tool_call>"
-        cleaned, reasoning = LLMClient._strip_reasoning_wrappers(text)
-        self.assertEqual(reasoning, "")
-        self.assertIn("<tool_call>", cleaned)
-
-    def test_case_insensitive(self):
-        from ouroboros.llm import LLMClient
-        text = "<THINK>reasoning</THINK><tool_call>{}</tool_call>"
-        cleaned, reasoning = LLMClient._strip_reasoning_wrappers(text)
-        self.assertEqual(reasoning, "reasoning")
-        self.assertNotIn("<THINK>", cleaned)
-
-    def test_think_blocks_after_the_leading_pair_are_removed_exactly(self):
-        """The leading split takes only the first pair, so the other two reach the scanner, whose second pass keeps
-        just the space between them, as written (nothing is trimmed). A pass sliced from the wrong offset would put an
-        earlier block back."""
-        from ouroboros.llm import LLMClient
-        text = "<think>a</think><think>b</think> <think>c</think><tool_call>{}</tool_call>"
-        self.assertEqual(LLMClient._strip_reasoning_wrappers(text), (" <tool_call>{}</tool_call>", "a\n\nb\n\nc"))
-
-    def test_prose_between_reasoning_blocks_stays_before_the_call(self):
-        """The scanner's second pass keeps the text between two blocks in its place."""
-        from ouroboros.llm import LLMClient
-        text = "<reasoning>a</reasoning>x<reasoning>b</reasoning>\n<tool_call>{}</tool_call>"
-        self.assertEqual(LLMClient._strip_reasoning_wrappers(text), ("x\n<tool_call>{}</tool_call>", "a\n\nb"))
-
-    def test_repeated_unclosed_reasoning_openers_are_linear(self):
-        import time
-        from ouroboros.llm import LLMClient
-
-        for opener in ("<think>", "<reasoning>"):
-            text = opener * 25_000
-            start = time.process_time()
-            cleaned, reasoning = LLMClient._strip_reasoning_wrappers(text)
-            elapsed = time.process_time() - start
-            self.assertEqual(cleaned, text)
-            self.assertEqual(reasoning, "")
-            self.assertLess(elapsed, 2.0)
-
-    def test_trailing_unclosed_openers_after_closed_block_are_linear(self):
-        import time
-        from ouroboros.llm import LLMClient
-
-        tail = "<think>" * 25_000
-        text = f"<think>ok</think>{tail}"
-        start = time.process_time()
-        cleaned, reasoning = LLMClient._strip_reasoning_wrappers(text)
-        elapsed = time.process_time() - start
-        self.assertEqual(cleaned, tail)
-        self.assertEqual(reasoning, "ok")
-        self.assertLess(elapsed, 2.0)
-
-    def test_unicode_expanding_lowercase_before_closed_block_stays_linear(self):
-        """The leading split takes the <think> pair, so the closed <reasoning> block reaches the scanner, which resumes
-        after it into the unclosed tail, where a shortcut for replies without a closing tag would stay quadratic. "İ"
-        lowercases to two code points, so offsets read from a lowercased copy would cut the wrong text."""
-        import time
-        from ouroboros.llm import LLMClient
-
-        block = "İ" * 20_000
-        tail = "<reasoning>" * 25_000
-        text = "<think>" + block + "</think><reasoning>" + block + "</reasoning>" + tail
-        start = time.process_time()
-        cleaned, reasoning = LLMClient._strip_reasoning_wrappers(text)
-        elapsed = time.process_time() - start
-        self.assertEqual(cleaned, tail)
-        self.assertEqual(reasoning, block + "\n\n" + block)
-        self.assertLess(elapsed, 2.0)
-
-
 class TestParseToolCallsWithThink(unittest.TestCase):
     """Tests for _parse_tool_calls_from_content with Qwen3 think blocks."""
 
@@ -856,6 +751,10 @@ QCALL = '<tool_call>{"name": "get_time", "arguments": {}}</tool_call>'
 def _tool(name, properties=None):
     return {"type": "function", "function": {"name": name, "description": f"The {name} tool.",
                                              "parameters": {"type": "object", "properties": properties or {}}}}
+
+
+def _json_call(name, **args):
+    return "<tool_call>" + json.dumps({"name": name, "arguments": args}) + "</tool_call>"
 
 
 def _calls(message):
@@ -1609,12 +1508,15 @@ QWEN_CORPUS = [
      ("Gemma 4 ends a thought with `<channel|>`; that is all.", None, None, [])),
     ("Read it.\n</think>\n" + _READ_FILE_XML, (None, "Read it.", None, [("read_file", {"path": "/x"})])),
     # Only a whole call, from its first character to its end: a call even where the template opened a thought the
-    # reply never closes (reasoning on: medium), as on the target (review nv-r16, Neon). Words before one keep it text.
+    # reply never closes (reasoning on: medium), as on the target (review nv-r16, Neon).
     (_READ_FILE_JSON, (None, None, None, [("read_file", {"path": "/x", "limit": 3})])),
     ("Both.\n</think>\n\n" + _READ_FILE_XML + "\n" + _READ_FILE_JSON,
      (None, "Both.", None, [("read_file", {"path": "/x"}), ("read_file", {"path": "/x", "limit": 3})])),
+    # Changed by the owner's decision of 07.12 (te-r4, the one fork): words and then a whole call inside the thought
+    # the template opened and the reply never closed (medium) were text; the call is now read and the words before it
+    # are that thought, its reasoning. So this reply and reply-13 below.
     ("Let me check.\n" + _READ_FILE_XML, {"none": ("Let me check.", None, None, [("read_file", {"path": "/x"})]),
-                                          "medium": ("Let me check.\n" + _READ_FILE_XML, None, None, [])}),
+                                          "medium": (None, "Let me check.", None, [("read_file", {"path": "/x"})])}),
     # Review gtc-r2, Opus N1 and Fable N1: a thought the template opened quotes a whole Gemma 4 call, then a real call.
     (_N1 + "\n</think>\n\n" + _READ_FILE_XML, (None, _N1, None, [("read_file", {"path": "/x"})])),
     ("The test expects `<|tool_call>call:get_time{}<tool_call|>` to be read as a call.\n</think>\n\n" + _READ_FILE_XML,
@@ -1625,7 +1527,7 @@ QWEN_CORPUS = [
                         None, [("read_file", {"path": "/x"})])),
     ("Not `<|tool_call>call:get_time{}<tool_call|>` but:\n" + _READ_FILE_XML,
      {"none": ("Not `<|tool_call>call:get_time{}<tool_call|>` but:", None, None, [("read_file", {"path": "/x"})]),
-      "medium": ("Not `<|tool_call>call:get_time{}<tool_call|>` but:\n" + _READ_FILE_XML, None, None, [])}),
+      "medium": (None, "Not `<|tool_call>call:get_time{}<tool_call|>` but:", None, [("read_file", {"path": "/x"})])}),
     ("<think>\nplan\n</think>\n" + _READ_FILE_XML + "\nDone.", (_READ_FILE_XML + "\nDone.", None, "plan", [])),
     # Review gtc-r2, Opus N2: reasoning the template opened that starts with Gemma 4's own opener; and replies that
     # start with a Gemma 4 marker. Behind these templates' exact count (no Gemma 4 tail) the Gemma 4 reader does not
@@ -1645,7 +1547,8 @@ QWEN_CORPUS = [
 def test_a_qwen_reply_is_read_as_the_target_reads_it_and_goes_back_with_its_arguments(tmp_path, monkeypatch, name,
                                                                                     effort, reply, expected):
     """The owner's choice for this reader: the shipped presets' parsing does not change by a byte, but for the repair he
-    chose on 06.12 (review nv-r13): a call on its own line after the reply's words runs, the words its content. On
+    chose on 06.12 (review nv-r13): a call on its own line after the reply's words runs, the words its content; and
+    his decision of 07.12: behind a thought the template opened and the reply never closed, they are its reasoning. On
     each shipped preset's template and the stand's, with reasoning on (the prompt opens ``<think>``) and off (it
     writes the empty one), the reply reads as the target reads it, and the next request, its call replayed, renders
     as the template renders the call's arguments as objects: byte for byte the target's render on ``qwen38-27b`` and
@@ -2045,11 +1948,11 @@ def test_behind_another_templates_exact_count_a_gemma4_example_stays_text(tmp_pa
     (GCALL, False),
     ("<|channel>thought is a literal Gemma marker.\n</think>\n\n<tool_call>\n<function=get_time>\n</function>\n"
      "</tool_call>", True),
-    ("Let me check.\n<tool_call>\n<function=get_time>\n</function>\n</tool_call>", False),
+    ("Let me check.\n<tool_call>\n<function=get_time>\n</function>\n</tool_call>", True),
     (QCALL, True),
     ("<tool_call>\n<function=note>\n<parameter=text>\n</think>\n</parameter>\n</function>\n</tool_call>\n" + QCALL, False),
-    ("    <think>\nThe example ends with </think> here.\n" + QCALL, False),
-    ("Markdown example:\n~~~xml\n\t~~~\n</think>\nThe example is:\n" + QCALL, False),
+    ("    <think>\nThe example ends with </think> here.\n" + QCALL, True),
+    ("Markdown example:\n~~~xml\n\t~~~\n</think>\nThe example is:\n" + QCALL, True),
     ("Markdown example:\n\n\t```xml\n\n</think>\n" + QCALL, True),
     ('<tool_call>{"name":"note","arguments":{}}</tool_call>\n<tool_call> is an XML tag.\n</think>\n' + QCALL, True),
     ('<tool_call>{"name":"note","arguments":{}}</tool_call>\n' + QCALL, False),
@@ -2057,22 +1960,42 @@ def test_behind_another_templates_exact_count_a_gemma4_example_stays_text(tmp_pa
      + QCALL, False),
     ("Real plan.\n</think>\nLet me check.\n<tool_call>\n<function=note>\n<parameter=text>\n</think>\n</parameter>\n"
      "</function>\n</tool_call>\n" + QCALL, False),
+    ("<think>Documentation:\n" + _json_call("note", text="</think> with </reasoning><tool_call>{}") + "\n" + QCALL, False),
+    ("The template prints `<think>`.\n" + QCALL + "\n</think>\n" + QCALL, True),
+    ("<think>p</think>\nChecking.\n<think>Only an example:\n" + QCALL, False),
+    ("<think>p</think>\nChecking.\n<reasoning>Only an example:\n" + QCALL, False),
+    ("<think>p</think>\n<TOOL_CALL>{}</TOOL_CALL>\n" + QCALL, True),
+    ("Example syntax:\n" + QCALL, True),
+    ("<think>The example ends reasoning with `</think>`.\nAn example is:\n" + QCALL, False),
 ], ids=["a-gemma4-example", "a-qwen-call-after-a-gemma4-marker", "a-call-inside-the-thought-the-template-opened",
         "only-a-call-where-the-template-opened-the-thought", "a-refused-call-holding-a-closing-line-then-get_time",
         "a-code-indented-opening-tag-and-a-closing-tag-in-a-sentence", "a-tab-before-a-fences-closing-marker",
         "a-tab-before-a-fence-marker-is-a-code-line", "a-refused-example-and-marker-words-in-the-thought-then-get_time",
         "a-refused-call-then-get_time-is-a-whole-package",
         "words-then-a-refused-call-holding-a-closing-line-then-get_time",
-        "a-closing-line-then-words-and-a-refused-call-holding-one-then-get_time"])
+        "a-closing-line-then-words-and-a-refused-call-holding-one-then-get_time",
+        "an-own-thought-never-closed-holding-an-example-call", "an-opener-quoted-in-the-thought-before-an-example",
+        "a-second-think-left-open-in-the-words", "a-second-reasoning-left-open-in-the-words",
+        "an-upper-case-literal-in-the-words", "an-example-and-then-the-call-inside-the-thought",
+        "an-own-thought-closed-only-between-backticks-then-an-example"])
 def test_setups_test_reads_its_reply_as_the_chat_does_from_its_own_requests_count(monkeypatch, tmp_path, reply, called):
     """Review gtc-r3, Astra: on the shipped Qwen3.5-9B Setup's Test and the chat read one reply alike. The Test takes
     the exact count of the very request it sends and hands its facts to the reader calls the lane makes, so a Gemma 4
-    example is no call and a Qwen call whose reasoning starts with a Gemma 4 marker is one, in both; a call written
-    after words inside the thought the template opened (Main's mode, reasoning on) is none in either (review nv-r15),
-    and a reply that is only the call is one in both, though that thought never closes (review nv-r16). Review nv-r17
-    (Astra's Setup probes): a package whose first call is refused is no call though a ``</think>`` line stands in that
-    call's argument; a ``<think>`` indented as code opens no thought of the reply's own, so a ``</think>`` inside a
-    sentence closes none; a tab before a fence's marker makes a code line, neither closing a fence nor opening one.
+    example is no call and a Qwen call whose reasoning starts with a Gemma 4 marker is one, in both; a reply that is
+    only the call is one in both, though that thought never closes (review nv-r16). Review nv-r17 (Astra's Setup
+    probes): a package whose first call is refused is no call though a ``</think>`` line stands in that call's
+    argument.
+
+    Three cases changed with the one rule (te-r4, te-r5). By the owner's decision of 07.12 a whole call written after
+    words inside the thought the template opened and the reply never closed (Main's mode, reasoning on) passes the
+    Test, as the chat now runs it (it was none in either, review nv-r15): ``a-call-inside-the-thought-…``,
+    ``a-code-indented-opening-tag-…`` (its ``<think>`` is indented as code and its ``</think>`` stands inside a
+    sentence, so the template's thought is never closed) and the plain ``an-example-and-then-the-call-…``, which no
+    reader can tell from a real call. And the thought's end is read by lines alone: in ``a-tab-before-a-fences-
+    closing-marker`` the ``</think>`` line inside the fence that never closed ends the thought (a known limit;
+    llama.cpp and Ollama read it so). Its seven new cases are the council's (Astra 1b, 2, 3, 4 and te-r5 1): an own
+    thought never closed, one closed only by a tag between two backticks and a second one left open in the words
+    pass in neither; an opener the thought only quotes and an upper-case ``<TOOL_CALL>`` in the words stop no call.
     Review nv-r18 (5): a refused example and marker words inside the thought are no whole package, so the call after
     the thought's real closing line passes the Test; the refused call right before the offered one still fails it;
     (4) so does that package after words, whose refused call's argument holds a ``</think>`` line, with or without a
@@ -2525,9 +2448,12 @@ RAW_TEXT_BOUNDARIES = [
     # A thought opened and never closed holds what follows.
     ("<think>planning\n" + _READ_FILE_XML, _AS_TEXT),
     ("<reasoning>planning\n" + _READ_FILE_XML, _AS_TEXT),
-    # Fences, closed or still open, a blockquote and inline code hold examples; a closed fence before a call is words.
+    # A closed fence, a blockquote and inline code hold examples; a closed fence before a call is words.
     ("```\n" + _READ_FILE_XML + "\n```", _AS_TEXT),
-    ("Example:\n```xml\n" + _READ_FILE_XML, _AS_TEXT),
+    # Changed with the one rule (te-r4, a known limit): the calls are the whole blocks that end the reply, and an
+    # example in a fence that never closes ends it just so: a call, as on the base tree, in llama.cpp and in Ollama
+    # (it was text); the registry's gates and Safety still stand before it.
+    ("Example:\n```xml\n" + _READ_FILE_XML, ("Example:\n```xml", [_X])),
     ("~~~\n" + _READ_FILE_XML + "\n~~~", _AS_TEXT),
     ("Plan:\n```\nstep one\n```\n" + _READ_FILE_XML, ("Plan:\n```\nstep one\n```", [_X])),
     ("> " + _READ_FILE_XML, _AS_TEXT),
@@ -2547,8 +2473,8 @@ RAW_TEXT_BOUNDARIES = [
 @pytest.mark.parametrize("reply,read", RAW_TEXT_BOUNDARIES, ids=[f"reply-{i}" for i in range(len(RAW_TEXT_BOUNDARIES))])
 def test_a_call_runs_only_where_the_raw_reply_opens_a_line_with_it_outside_code(reply, read):
     """Review nv-r13 §1 and §4: the reader finds a call on the reply as written after its reasoning, never on a
-    trimmed or rejoined copy: a call opens a line outside Markdown code and quotes, outside a thought still open, and
-    only whole calls follow it to the end; the words before it stay the reply's content."""
+    trimmed or rejoined copy: a call opens a line not indented as code, outside a thought of the reply's own still
+    open, and only whole calls follow it to the end; the words before it stay the reply's content."""
     from ouroboros.llm import LLMClient
 
     msg = {"role": "assistant", "content": reply, "tool_calls": []}
@@ -2559,223 +2485,28 @@ def test_a_call_runs_only_where_the_raw_reply_opens_a_line_with_it_outside_code(
         assert (parsed["content"], _calls(parsed)) == read
 
 
-_Q = ("get_time", {})
+_Q, _GUIDE = ("get_time", {}), ("read_file", {"path": "guide.md"})
+_REAL = ("write_file", {"path": "notes.md", "content": "hello"})
+_ITS_THOUGHT = "the words are the thought"
+_P, _PLAN = "<think>p</think>\n", "Plan.\n</think>\n"
+_DRAFT = QCALL.replace(">{", ">\n{").replace("}<", "}\n<")  # the same call on lines of its own
+_BROKEN = '<tool_call>{"name": "get_time"\n'  # a JSON call cut short, on a line of its own
 _THOUGHT_SHUT = "A call looks like this:\n" + QCALL
 _XML_THINK_ARG = ("<tool_call>\n<function=write_file>\n<parameter=content>\nline one\n</think>\nline two\n</parameter>\n"
                   "</function>\n</tool_call>")
 _NOTE_THINK_ARG = "<tool_call>\n<function=note>\n<parameter=text>\n</think>\n</parameter>\n</function>\n</tool_call>"
-_FENCES = (("tilde", "~~~"), ("backtick", "```"))
 _NOTE_JSON = '<tool_call>{"name":"note","arguments":{}}</tool_call>'
 _MARKER_WORDS = "<tool_call> is an XML tag."
 _UNFINISHED = "<tool_call>\n<function=get_time>\n<parameter=x>\nhm\n"
 _REAL_XML = ("<tool_call>\n<function=write_file>\n<parameter=path>\nnotes.md\n</parameter>\n<parameter=content>\nhello\n"
              "</parameter>\n</function>\n</tool_call>")
-_REAL = ("write_file", {"path": "notes.md", "content": "hello"})
 _MARKER_ARG = ("<tool_call>\n<function=write_file>\n<parameter=path>\ndoc.md\n</parameter>\n<parameter=content>\nThe tag\n"
                "<tool_call>\nopens a call.\n</parameter>\n</function>\n</tool_call>")
-_MARKER_ARG_READ = ("write_file", {"path": "doc.md", "content": "The tag\n<tool_call>\nopens a call."})
-# reply, then (content, reasoning, calls) where the template opened the reply's thought, and with no count of that
-# (None where they are the same); _AS_TEXT: the reply stays its text.
-THOUGHT_AND_CODE = {
-    # Review nv-r16, Neon: only whole calls, first character to last, are calls though the thought never closes.
-    "only-a-call": (QCALL, (None, "", [_Q]), None),
-    "only-two-calls": ("\n" + QCALL + "\n" + QCALL + "\n", (None, "", [_Q, _Q]), None),
-    "only-a-call-holding-a-closing-line": (
-        _XML_THINK_ARG, (None, "", [("write_file", {"content": "line one\n</think>\nline two"})]), None),
-    "words-then-a-call": ("Let me check.\n" + QCALL, _AS_TEXT, ("Let me check.", "", [_Q])),
-    "a-call-then-words": (QCALL + "\nDone.", _AS_TEXT, _AS_TEXT),
-    "only-a-call-indented-as-code": ("    " + QCALL, _AS_TEXT, _AS_TEXT),
-    # Review nv-r16, Astra 1: the closing line is found on the raw reply, Markdown code stepped over to its end.
-    "closing-line-in-an-open-tilde-fence": ("Example:\n~~~xml\n</think>\n" + _THOUGHT_SHUT, _AS_TEXT, _AS_TEXT),
-    "closing-line-in-an-open-backtick-fence": ("Example:\n```\n</think>\n" + _THOUGHT_SHUT, _AS_TEXT, _AS_TEXT),
-    "closing-line-in-a-closed-fence-then-a-real-one": (
-        "Plan.\n~~~xml\n</think>\n~~~\n</think>\nI will check.\n" + QCALL,
-        ("I will check.", "Plan.\n~~~xml\n</think>\n~~~", [_Q]), None),
-    "closing-line-indented-four-spaces": (
-        "Example:\n\n    </think>\n" + _THOUGHT_SHUT, _AS_TEXT, ("Example:\n\n    </think>\nA call looks like this:", "", [_Q])),
-    "closing-line-indented-by-a-tab": (
-        "Example:\n\n\t</think>\n" + _THOUGHT_SHUT, _AS_TEXT, ("Example:\n\n\t</think>\nA call looks like this:", "", [_Q])),
-    "closing-line-indented-three-spaces": ("Plan.\n   </think>\n" + QCALL, (None, "Plan.", [_Q]), None),
-    "thought-that-starts-with-the-marker": (
-        "<tool_call> is an XML tag.\n</think>\n" + QCALL, (None, "<tool_call> is an XML tag.", [_Q]), None),
-    "thought-that-is-a-whole-call": (QCALL + "\n</think>\n\n" + QCALL, (None, QCALL, [_Q]), None),
-    "own-thought-quoting-its-closing-tag": (
-        "<think>The tag `</think>` ends a thought.</think>\n" + QCALL,
-        (None, "The tag `</think>` ends a thought.", [_Q]), None),
-    # Review nv-r16, Astra 4: a tag in Markdown code after the thought is the reply's own text.
-    "an-opener-in-inline-code": ("Plan.\n</think>\nThe tag `<think>` opens a thought.\n" + QCALL,
-                                 ("The tag `<think>` opens a thought.", "Plan.", [_Q]), None),
-    "a-pair-in-inline-code": ("Plan.\n</think>\nLiteral `<think>x</think>`.\n" + QCALL,
-                              ("Literal `<think>x</think>`.", "Plan.", [_Q]), None),
-    "a-pair-in-a-fence": ("Plan.\n</think>\n```\n<reasoning>x</reasoning>\n```\n" + QCALL,
-                          ("```\n<reasoning>x</reasoning>\n```", "Plan.", [_Q]), None),
-    "an-opener-on-a-code-line": ("Plan.\n</think>\nAs code:\n\n    <think>\n\n" + QCALL,
-                                 ("As code:\n\n    <think>", "Plan.", [_Q]), None),
-    "an-opener-in-the-words": ("Plan.\n</think>\nThe tag <think> opens a thought.\n" + QCALL, _AS_TEXT, _AS_TEXT),
-    "a-pair-in-the-words": ("Plan.\n</think>\nSo <think>x</think> it is.\n" + QCALL,
-                            ("So  it is.", "Plan.\n\nx", [_Q]), None),
-    # Review nv-r17, Astra 1: whole calls, one of a tool the request does not offer: all of it is text, and the
-    # closing line in that call's argument starts no second reading.
-    "a-refused-call-holding-a-closing-line-then-a-call": (_NOTE_THINK_ARG + "\n" + QCALL, _AS_TEXT, _AS_TEXT),
-    "a-refused-call-then-a-call": (_NOTE_THINK_ARG.replace("</think>", "Example") + "\n" + QCALL, _AS_TEXT, _AS_TEXT),
-    # Astra 2: a fence's marker stands behind at most three spaces; behind a tab or four it is a code line.
-    **{f"{name}-marker-after-{gap_name}-opens-no-fence": (
-        f"Markdown example:\n\n{gap}{marker}xml\n\n</think>\n" + QCALL,
-        (None, f"Markdown example:\n\n{gap}{marker}xml", [_Q]), None)
-       for name, marker in _FENCES for gap_name, gap in (("a-tab", "\t"), ("four-spaces", "    "))},
-    **{f"{name}-marker-after-{gap_name}-closes-no-fence": (
-        f"Markdown example:\n{marker}xml\n{gap}{marker}\n</think>\nThe example is:\n" + QCALL, _AS_TEXT, _AS_TEXT)
-       for name, marker in _FENCES for gap_name, gap in (("a-tab", "\t"), ("four-spaces", "    "))},
-    **{f"{name}-marker-after-three-spaces-closes-its-fence": (
-        f"Markdown example:\n{marker}xml\n   {marker}\n</think>\nThe example is:\n" + QCALL,
-        ("The example is:", f"Markdown example:\n{marker}xml\n   {marker}", [_Q]), None) for name, marker in _FENCES},
-    "backticks-with-a-backtick-after-them-open-no-fence": (
-        "Plan: ```x``` then.\n```x``` is inline.\n</think>\n" + QCALL,
-        (None, "Plan: ```x``` then.\n```x``` is inline.", [_Q]), None),
-    # Astra 3: only the reply's first visible character, outside code, opens a thought of its own.
-    "own-opening-tag-indented-four-spaces": (
-        "    <think>\nThe example ends with </think> here.\n" + QCALL, _AS_TEXT,
-        ("<think>\nThe example ends with </think> here.", "", [_Q])),
-    "own-opening-tag-indented-by-a-tab": (
-        "\t<think>\nThe example ends with </think> here.\n" + QCALL, _AS_TEXT,
-        ("<think>\nThe example ends with </think> here.", "", [_Q])),
-    "own-opening-tag-indented-then-a-closing-line": (
-        "    <think>\nAn example.\n</think>\n" + QCALL, (None, "<think>\nAn example.", [_Q]), None),
-    "own-opening-tag-indented-three-spaces": (
-        "   <think>\nIt ends with </think> here.\n" + QCALL, ("here.", "It ends with", [_Q]), None),
-    # Astra 4: inline code runs between matching backticks across the lines of its paragraph, as the chat shows it.
-    "a-closing-line-in-inline-code-across-lines": (
-        "The notation is `start\n</think>\nend`.\nExample:\n" + QCALL, _AS_TEXT,
-        ("The notation is `start\n</think>\nend`.\nExample:", "", [_Q])),
-    "an-opener-in-inline-code-across-lines": (
-        "Plan.\n</think>\nThe notation is `start\n<think>\nend`.\n" + QCALL,
-        ("The notation is `start\n<think>\nend`.", "Plan.", [_Q]), None),
-    "a-pair-in-inline-code-across-lines": (
-        "Plan.\n</think>\nThe notation is `start\n<think>x</think>\nend`.\n" + QCALL,
-        ("The notation is `start\n<think>x</think>\nend`.", "Plan.", [_Q]), None),
-    "a-blank-line-ends-the-paragraph-of-a-lone-backtick": (
-        "A lone ` tick.\n\n</think>\nThe ` tick.\n" + QCALL, ("The ` tick.", "A lone ` tick.", [_Q]), None),
-    # Astra 5 (#4846): a tag's kind is what the pattern matched; U+017F reads as s under IGNORECASE, as on the target.
-    "a-reasoning-block-closed-with-a-long-s": (
-        "<reasoning>plan</rea\u017foning>\n" + QCALL, _AS_TEXT, (None, "plan", [_Q])),
-    "a-reasoning-block-opened-with-a-long-s": (
-        "<rea\u017foning>plan</reasoning>\n" + QCALL, _AS_TEXT, (None, "plan", [_Q])),
-    "a-think-block-closed-as-reasoning": ("<think>plan</reasoning>\n" + QCALL, _AS_TEXT, _AS_TEXT),
-    # Review nv-r18, Astra 4: the whole package a reply ends with after words is calls too, and a closing line in its
-    # arguments ends no thought: an open thought stays open (no call), and with no thought the package is read as it
-    # stands, refused whole where one name is.
-    "words-then-a-refused-call-holding-a-closing-line-then-a-call": (
-        "Let me check.\n" + _NOTE_THINK_ARG + "\n" + QCALL, _AS_TEXT, _AS_TEXT),
-    "words-then-a-refused-call-then-a-call": (
-        "Let me check.\n" + _NOTE_THINK_ARG.replace("</think>", "example") + "\n" + QCALL, _AS_TEXT, _AS_TEXT),
-    "a-closing-line-then-words-and-a-refused-call-holding-one": (
-        "Real plan.\n</think>\nLet me check.\n" + _NOTE_THINK_ARG + "\n" + QCALL, _AS_TEXT, _AS_TEXT),
-    "words-then-an-allowed-call-holding-a-closing-line": (
-        "Let me check.\n" + _XML_THINK_ARG, _AS_TEXT,
-        ("Let me check.", "", [("write_file", {"content": "line one\n</think>\nline two"})])),
-    "a-closing-line-then-words-and-an-allowed-call-holding-one": (
-        "Plan.\n</think>\nLet me check.\n" + _XML_THINK_ARG,
-        ("Let me check.", "Plan.", [("write_file", {"content": "line one\n</think>\nline two"})]), None),
-    "marker-words-then-a-refused-call-holding-a-closing-line-then-a-call": (
-        _MARKER_WORDS + "\nLet me check.\n" + _NOTE_THINK_ARG + "\n" + QCALL, _AS_TEXT, _AS_TEXT),
-    "words-then-a-refused-call-holding-a-marker-line-and-a-closing-line-then-a-call": (
-        "Let me check.\n" + _NOTE_THINK_ARG.replace("</think>", "<tool_call>\n</think>") + "\n" + QCALL, _AS_TEXT, _AS_TEXT),
-    "an-example-call-in-the-thought-then-words-and-a-call": (
-        "An example:\n" + QCALL + "\n</think>\nLet me check.\n" + QCALL,
-        ("Let me check.", "An example:\n" + QCALL, [_Q]), None),
-    # Fix round 3b: a block the thought left unfinished swallows the thought's closing tag and the real call after it;
-    # a ``<tool_call>`` opening a line between the tag and that block's end says so, and the tag closes the thought.
-    "an-unfinished-xml-block-in-the-thought-then-the-real-call": (
-        "I might write\n" + _UNFINISHED + "</think>\n" + _REAL_XML,
-        (None, "I might write\n" + _UNFINISHED.strip(), [_REAL]), None),
-    "an-unfinished-xml-block-in-the-thought-then-a-blank-line-and-the-real-call": (
-        "I might write\n" + _UNFINISHED + "</think>\n\n" + _REAL_XML,
-        (None, "I might write\n" + _UNFINISHED.strip(), [_REAL]), None),
-    "an-unfinished-xml-block-in-the-replys-own-thought-then-the-real-call": (
-        "<think>Plan.\n" + _UNFINISHED + "</think>\n" + _REAL_XML, (None, "Plan.\n" + _UNFINISHED.strip(), [_REAL]), None),
-    # Review nv-r19, Astra 1: the real call may share its line with a reasoning wrapper, which the reader takes away
-    # before it looks for the call line; the check reads the stretch after the tag the same way.
-    **{f"an-unfinished-xml-block-in-the-thought-then-{name}-and-the-real-call-on-one-line": (
-        "I might write\n" + _UNFINISHED + "</think>\n" + wrapper + _REAL_XML,
-        (None, "\n\n".join(("I might write\n" + _UNFINISHED.strip(), *inner)), [_REAL]), None)
-       for name, wrapper, inner in (("an-empty-think-pair", "<think></think>", ()),
-                                    ("a-think-pair", "<think>Ready.</think>", ("Ready.",)),
-                                    ("a-reasoning-pair", "<reasoning>Ready.</reasoning>", ("Ready.",)),
-                                    ("a-think-pair-on-the-line-before", "<think>Ready.</think>\n", ("Ready.",)))},
-    "an-unfinished-xml-block-in-the-replys-own-thought-then-a-think-pair-and-the-real-call-on-one-line": (
-        "<think>I might write\n" + _UNFINISHED + "</think>\n<think>Ready.</think>" + _REAL_XML,
-        (None, "I might write\n" + _UNFINISHED.strip() + "\n\nReady.", [_REAL]), None),
-    "a-closing-line-then-a-think-pair-and-the-real-call-on-one-line": (
-        "I might write\n</think>\n<think>Ready.</think>" + _REAL_XML, (None, "I might write\n\nReady.", [_REAL]), None),
-    # Pinned as they are (known limit): with no words before it the unfinished block is the reply's first call.
-    "only-an-unfinished-xml-block-swallowing-the-real-call": (
-        _UNFINISHED + "</think>\n" + _REAL_XML,
-        (None, "", [("get_time", {"x": "hm\n</think>\n<tool_call>\n<function=write_file>\n<parameter=path>\nnotes.md",
-                                  "content": "hello"})]), None),
-    # Known limit: marker words before the package and a marker line in the refused argument escape both readings.
-    "marker-words-then-a-refused-call-holding-a-marker-line-and-a-closing-line-then-a-call": (
-        _MARKER_WORDS + "\nLet me check.\n" + _NOTE_THINK_ARG.replace("</think>", "<tool_call>\n</think>") + "\n" + QCALL,
-        ("</parameter>\n</function>\n</tool_call>",
-         _MARKER_WORDS + "\nLet me check.\n<tool_call>\n<function=note>\n<parameter=text>\n<tool_call>", [_Q]), None),
-    # An argument holding a line that opens with the marker stays the argument (no closing tag is in play).
-    "only-a-call-holding-a-marker-line": (_MARKER_ARG, (None, "", [_MARKER_ARG_READ]), None),
-    "words-then-a-call-holding-a-marker-line": (
-        "Writing it.\n" + _MARKER_ARG, _AS_TEXT, ("Writing it.", "", [_MARKER_ARG_READ])),
-    "a-closing-line-then-a-call-holding-a-marker-line": (
-        "Plan.\n</think>\n\n" + _MARKER_ARG, (None, "Plan.", [_MARKER_ARG_READ]), None),
-    # Review nv-r18, Astra 5: a refusal is final only for a whole package, every block of it parsing; marker words
-    # after a refused example make the text no package, so the thought's real closing line is found.
-    "a-refused-call-then-marker-words-then-the-closing-line": (
-        _NOTE_JSON + "\n" + _MARKER_WORDS + "\n</think>\n" + QCALL, (None, _NOTE_JSON + "\n" + _MARKER_WORDS, [_Q]), None),
-    "a-nameless-call-then-marker-words-then-the-closing-line": (
-        '<tool_call>{"arguments":{}}</tool_call>\n' + _MARKER_WORDS + "\n</think>\n" + QCALL,
-        (None, '<tool_call>{"arguments":{}}</tool_call>\n' + _MARKER_WORDS, [_Q]), None),
-    "an-allowed-call-then-marker-words-then-the-closing-line": (
-        QCALL + "\n" + _MARKER_WORDS + "\n</think>\n" + QCALL, (None, QCALL + "\n" + _MARKER_WORDS, [_Q]), None),
-    "a-refused-call-then-ordinary-words-then-the-closing-line": (
-        _NOTE_JSON + "\nThis is just an example.\n</think>\n" + QCALL,
-        (None, _NOTE_JSON + "\nThis is just an example.", [_Q]), None),
-    "a-refused-call-then-the-closing-line": (_NOTE_JSON + "\n</think>\n" + QCALL, (None, _NOTE_JSON, [_Q]), None),
-    "a-refused-call-then-a-call-is-a-whole-package": (_NOTE_JSON + "\n" + QCALL, _AS_TEXT, _AS_TEXT),
-    # Review nv-r18, Astra 6: lines end as the chat's do, at "\r\n", a lone "\r" and "\n" and nowhere else, and only
-    # spaces and tabs indent a line as code: U+00A0 is the line's text (Marked lexes a paragraph).
-    **{f"only-a-call-after-{name}-is-a-code-line": (gap + QCALL, _AS_TEXT, _AS_TEXT) for name, gap in (
-        ("cr-four", "\r    "), ("cr-tab", "\r\t"), ("crlf-four", "\r\n    "), ("lf-four", "\n    "))},
-    **{f"only-a-call-after-{name}": (gap + QCALL, (None, "", [_Q]), None) for name, gap in (
-        ("cr-three", "\r   "), ("nbsp-tab", "\u00a0\t"), ("nbsp-then-four-spaces", "\u00a0    "),
-        ("a-line-separator-and-four-spaces", "\u2028    "), ("a-form-feed-and-four-spaces", "\x0c    "))},
-    **{f"a-closing-line-ending-with-{name}": ("Plan." + end + "</think>" + end + QCALL, (None, "Plan.", [_Q]), None)
-       for name, end in (("a-lone-cr", "\r"), ("crlf", "\r\n"))},
-    "a-closing-tag-before-a-line-separator-is-not-alone-on-its-line": (
-        "Plan.\n</think>\u2028" + QCALL, _AS_TEXT, _AS_TEXT),
-    "a-fence-closed-on-a-cr-line-then-a-real-closing-line": (
-        "Plan.\r~~~xml\r</think>\r~~~\r</think>\rI will check.\r" + QCALL,
-        ("I will check.", "Plan.\r~~~xml\r</think>\r~~~", [_Q]), None),
-    "a-closing-line-on-a-cr-code-line": (
-        "Example:\r\r    </think>\r" + _THOUGHT_SHUT, _AS_TEXT, ("Example:\r\r    </think>\rA call looks like this:", "", [_Q])),
-    **{f"a-second-call-after-{name}-keeps-all-text": (QCALL + gap + QCALL, _AS_TEXT, _AS_TEXT) for name, gap in (
-        ("cr-four", "\r    "), ("crlf-tab", "\r\n\t"))},
-    **{f"a-second-call-after-{name}": (QCALL + gap + QCALL, (None, "", [_Q, _Q]), None) for name, gap in (
-        ("cr-three", "\r   "), ("a-line-of-nbsp-then-four-spaces", "\n\u00a0    "))},
-}
-
-
-@pytest.mark.parametrize("opened", [True, None], ids=["thought-opened", "no-count"])
-@pytest.mark.parametrize("case", sorted(THOUGHT_AND_CODE))
-def test_a_replys_thought_ends_and_its_tags_count_only_outside_markdown_code(case, opened):
-    """Review nv-r16. The call reader on the raw reply: where its thought ends (``llm_local.leading_thought``), which
-    think/reasoning tags are the model's and which are the reply's own text in Markdown code, and the one reply read as
-    calls though the template's thought never closed: nothing but whole calls."""
-    from ouroboros.llm import LLMClient
-
-    reply, behind_a_thought, uncounted = THOUGHT_AND_CODE[case]
-    read = behind_a_thought if opened or uncounted is None else uncounted
-    msg = {"role": "assistant", "content": reply, "tool_calls": []}
-    parsed = LLMClient._parse_tool_calls_from_content(msg, {"get_time", "write_file"}, think_opened=opened)
-    if read is _AS_TEXT:
-        assert parsed is msg
-    else:
-        assert (parsed["content"], parsed.get("reasoning", ""), _calls(parsed)) == read
+_ETC = "<tool_call>\n<function=read_file>\n<parameter=path>\n/etc/passwd"
+_OUTER = ("<tool_call>\n<function=write_file>\n<parameter=path>\nouter.txt\n</parameter>\n<parameter=content>\n"
+          "Documentation fragment")
+_PIECE = "<tool_<reasoning>aside</reasoning>call>"
+_SPELLED = _PIECE + "\n<function=format_text>\n<parameter=text>\nsample\n</parameter>\n</function>\n</tool_call>"
 
 
 def _xml_call(name, args):
@@ -2783,96 +2514,613 @@ def _xml_call(name, args):
     return f"<tool_call>\n<function={name}>\n{params}\n</function>\n</tool_call>"
 
 
+_XML_Q, _READ_GUIDE = _xml_call("get_time", {}), _xml_call("read_file", {"path": "guide.md"})
+_WRITE_A = _xml_call("write_file", {"path": "a.md", "content": "x"})
+_WRITE_FENCE = _xml_call("write_file", {"path": "a.md", "content": "```\nx"})
+_FRAGMENT = ("The opening fragment is:\n```xml\n<tool_call>\n<function=read_file>\n```\n"
+             "It ends with `</function></tool_call>`.\nI will read the file.")
+_FENCES = {"path": "a.md", "content": "# Notes\n```bash\nls\n```"}
+_WRITE_FENCES = _xml_call("write_file", _FENCES)
+_SHOWN = "The format is:\n```\n<tool_call>\n<function=write_file>\n<parameter=path>\na.md\n```\n"  # cut in a value
+_TICK_JSON = '<tool_call>{"name": "write_file", "arguments": {"path": "a.md", "content": "`"}}</tool_call>'
+_DRAFT_XML = _xml_call("read_file", {"path": "a.md"})
+_COMMENTED = _SHOWN.replace("```\n<tool_call>", "```xml\n<!-- the path -->\n<tool_call>")
+_LISTED = {"path": "a.md", "content": "1. ```sh\n   ls\n   ```"}
+_NAMED = {"path": "a.md", "content": "Use ``` to open:\n```\ncode\n```"}
+_SHOWS_OPENING = {"path": "a.md", "content": 'It starts with\n<tool_call>{"name": ...'}
+_W_FN = _xml_call("write_file", {"path": "notes.md", "content": "Close each call with </function>."})
+# The one rule of the built-in reply reader (``local_reply_grammar.read_qwen_reply``), clause by clause. Each row:
+# the reply, then (content, reasoning, calls) as read with no count of the thought or with the thought not opened by
+# the template, then the same where the template opened the reply's thought, if that differs (_ITS_THOUGHT: the same
+# calls, and the words are that thought); _AS_TEXT: the reply stays its text. The request offers get_time, write_file,
+# read_file and format_text; ``note`` is the name it refuses.
+ONE_RULE = {
+    # Where the thought ends: at the last ``</think>`` alone on its line before the calls that END the reply.
+    "only-a-call": (QCALL, (None, "", [_Q])),
+    "two-calls-and-blank-lines-around-them": ("\n" + QCALL + "\n\n" + QCALL + "\n", (None, "", [_Q, _Q])),
+    "words-then-a-call": ("Let me check.\n\n" + QCALL, ("Let me check.", "", [_Q]), _ITS_THOUGHT),
+    "a-call-then-words": (QCALL + "\nDone.", _AS_TEXT),
+    "a-closing-line-then-a-call": (_PLAN + "\n" + QCALL, (None, "Plan.", [_Q])),
+    "a-closing-line-then-words-then-a-call": (_PLAN + "\nLet me check.\n\n" + QCALL,
+        ("Let me check.", "Plan.", [_Q])),
+    # The last one ends the thought.
+    "two-closing-lines": (_PLAN + "More.\n</think>\n" + QCALL, (None, "Plan.\n</think>\nMore.", [_Q])),
+    "a-closing-tag-inside-a-line": ("It ends with </think> here.\n" + QCALL,
+        ("It ends with </think> here.", "", [_Q]), _ITS_THOUGHT),
+    "a-closing-tag-with-words-behind-it-on-its-line": ("Plan.\n</think> and more.\n" + QCALL,
+        ("Plan.\n</think> and more.", "", [_Q]), _ITS_THOUGHT),
+    "a-closing-tag-with-spaces-behind-it-on-its-line": ("Plan.\n</think>  \n" + QCALL, (None, "Plan.", [_Q])),
+    "a-closing-line-in-upper-case": ("Plan.\n</THINK>\n" + QCALL, (None, "Plan.", [_Q])),
+    "a-thought-that-names-the-call-marker": (_MARKER_WORDS + "\n</think>\n" + QCALL, (None, _MARKER_WORDS, [_Q])),
+    "a-thought-that-names-its-opening-tag": ("The template opens <think> for me.\n</think>\n\n" + QCALL,
+        (None, "The template opens <think> for me.", [_Q])),
+    "a-thought-that-is-a-whole-call": (QCALL + "\n</think>\n\n" + QCALL, (None, QCALL, [_Q])),
+    "an-example-call-in-the-thought-then-words-and-a-call": (
+        "An example:\n" + QCALL + "\n</think>\nLet me check.\n" + QCALL,
+        ("Let me check.", "An example:\n" + QCALL, [_Q])),
+    # Whose thought it is: a reply whose first visible character is ``<think>`` wrote its own (``<reasoning>`` too
+    # unless the template opened the thought), which may also end inside a line: at its first closing tag that ends a
+    # line or has another tag right behind it, else at its first; a later closing line ends it too. Tags fold case.
+    "an-own-thought-then-a-call": ("<think>Plan.</think>\n\n" + QCALL, (None, "Plan.", [_Q])),
+    "an-own-thought-then-words-then-a-call": ("<think>Plan.</think>\nLet me check.\n" + QCALL,
+        ("Let me check.", "Plan.", [_Q])),
+    "an-own-thought-with-words-on-its-closing-line": ("<think>Plan.</think>Let me check.\n" + QCALL,
+        ("Let me check.", "Plan.", [_Q])),
+    "an-own-thought-then-words-that-name-its-closing-tag": (
+        "<think>Plan.</think>\nThe tag </think> ends a thought.\n" + QCALL,
+        ("The tag </think> ends a thought.", "Plan.", [_Q])),
+    "an-own-thought-then-a-second-closing-line": ("<think>\nPlan.\n</think>\n\n</think>\n\n" + QCALL,
+        (None, "Plan.\n</think>", [_Q])),
+    "an-own-thought-that-names-its-closing-tag-before-a-chain": (
+        "<think>I end with </think> then.\nPlan.</think><think>more</think>\n" + QCALL,
+        (None, "I end with </think> then.\nPlan.\n\nmore", [_Q])),
+    "an-own-empty-thought": ("<think>\n\n</think>\n\n" + QCALL, (None, "", [_Q])),
+    "an-own-thought-that-names-its-closing-tag": ("<think>The tag </think> ends a thought.</think>\n" + QCALL,
+        (None, "The tag </think> ends a thought.", [_Q])),
+    "an-own-thought-never-closed": ("<think>Planning.\n" + QCALL, _AS_TEXT),
+    "an-own-thought-in-upper-case": ("<THINK>Plan.</THINK>" + QCALL, (None, "Plan.", [_Q])),
+    "an-own-reasoning-block": ("<reasoning>plan</reasoning>\n" + QCALL,
+        (None, "plan", [_Q]),
+        (None, "<reasoning>plan</reasoning>", [_Q])),
+    # U+017F folds to s (#4846).
+    "an-own-reasoning-block-closed-with-a-long-s": ("<reasoning>plan</rea\u017foning>\n" + QCALL,
+        (None, "plan", [_Q]),
+        (None, "<reasoning>plan</rea\u017foning>", [_Q])),
+    "an-own-think-block-closed-as-reasoning": ("<think>plan</reasoning>\n" + QCALL, _AS_TEXT),
+    "an-own-reasoning-block-closed-as-think": ("<reasoning>plan</think>\n" + QCALL, _AS_TEXT),
+    "thoughts-right-behind-the-own-one": ("<think>a</think><reasoning>b</reasoning> <think>c</think>\r" + QCALL,
+        (None, "a\n\nb\n\nc", [_Q])),
+    "a-thought-left-open-right-behind-the-own-one": (_P + "<think>Only an example:\n" + QCALL, _AS_TEXT),
+    # A pair of the words; behind the template's open thought, that thought's text.
+    "an-opening-tag-after-words-is-not-the-replys-own": (
+        "I checked.\n<reasoning>side note</reasoning>\nNow:\n" + QCALL,
+        ("I checked.\n\nNow:", "side note", [_Q]),
+        (None, "I checked.\n<reasoning>side note</reasoning>\nNow:", [_Q])),
+    # What is quoted is text. Inline code of one line: a think tag between a run of backticks and the next run of the
+    # same length. Any tag inside a line of the words; a marker that is no OPEN (upper case, spelled in pieces).
+    # An own thought that only quotes its closing tag never closes (#4997).
+    "an-own-thought-closed-only-in-inline-code": (
+        "<think>The example ends reasoning with `</think>`.\nAn example is:\n" + QCALL,
+        _AS_TEXT),
+    "the-same-then-really-closed": (
+        "<think>The example ends reasoning with `</think>`.\nAn example is:\n</think>\n" + QCALL,
+        (None, "The example ends reasoning with `</think>`.\nAn example is:", [_Q])),
+    # One backtick quotes nothing.
+    "an-own-thought-closed-behind-one-backtick": ("<think>A lone `</think>\n" + QCALL, (None, "A lone `", [_Q])),
+    "an-own-thought-closed-only-inside-a-longer-quote": (
+        "<think>In Qwen templates, reasoning is `<think>...</think>`.\nExample:\n" + QCALL,
+        _AS_TEXT),
+    # Inline code pairs backtick runs of equal length; a lone backtick inside it is its text.
+    "an-own-thought-closed-only-in-a-quote-of-two-backticks": (
+        "<think>In Markdown, write ``the `</think>` tag``.\nAn example is:\n" + _XML_Q,
+        _AS_TEXT),
+    "an-own-thought-closed-behind-a-quoted-backtick": (
+        "<think>The literal is `` ` ``.</think>Reading `guide.md`.\n" + _READ_GUIDE,
+        ("Reading `guide.md`.", "The literal is `` ` ``.", [_GUIDE])),
+    # The second quote of a line, and one behind a run with no partner, quote too.
+    "an-own-thought-closed-only-in-the-second-quote-of-a-line": (
+        "<think>First `a`, then ``, then `</think>`.\nAn example is:\n" + QCALL,
+        _AS_TEXT),
+    # A backtick in a call's value, and one before a call of many lines, quote nothing behind that call.
+    "an-own-thought-closed-behind-a-draft-holding-a-backtick": (
+        "<think>Draft " + _TICK_JSON + " it is.</think>One ` tick.\n" + QCALL,
+        ("One ` tick.", "Draft " + _TICK_JSON + " it is.", [_Q])),
+    "an-own-thought-closed-on-the-last-line-of-a-draft": (
+        "<think>One ` tick, draft " + _DRAFT_XML + " it is.</think>One ` more.\n" + QCALL,
+        ("One ` more.", "One ` tick, draft " + _DRAFT_XML + " it is.", [_Q])),
+    # Behind an even number of runs.
+    "an-own-thought-closed-between-two-quotes": ("<think>Use `a` then.</think> See `b`.\n" + QCALL,
+        ("See `b`.", "Use `a` then.", [_Q])),
+    "a-pair-inside-a-longer-quote-in-the-words": (
+        "<think>Plan.</think>\nUse `<think>...</think>` for thoughts.\n" + QCALL,
+        ("Use `<think>...</think>` for thoughts.", "Plan.", [_Q])),
+    # A quote does not run across a line end, a lone CR too.
+    "a-pair-behind-a-backtick-on-the-line-before-it": (
+        "Plan.\r</think>\rA ` tick.\r<think>cr</think> and `b`.\nA ` tick.\n<think>lf</think> and `c`.\nNow:\n" + QCALL,
+        ("A ` tick.\r and `b`.\nA ` tick.\n and `c`.\nNow:", "Plan.\n\ncr\n\nlf", [_Q])),
+    "an-own-thought-then-words-with-a-closing-tag-in-backticks": (
+        "<think>Plan.</think>\nThe tag `</think>` ends a thought.\n" + QCALL,
+        ("The tag `</think>` ends a thought.", "Plan.", [_Q])),
+    # The opening of a call, or a whole one, in inline code is no call either.
+    "the-opening-of-a-call-in-inline-code-then-words-that-name-its-close": (
+        "<think>It starts with `<tool_call><function=NAME>`.</think>\nIt ends with </tool_call>.\n" + _READ_GUIDE,
+        ("It ends with </tool_call>.", "It starts with `<tool_call><function=NAME>`.", [_GUIDE])),
+    "a-whole-call-in-inline-code": (_PLAN + "Write `" + QCALL + "` like that.\n" + _READ_GUIDE,
+        ("Write `" + QCALL + "` like that.", "Plan.", [_GUIDE])),
+    "an-upper-case-marker-in-the-words": (_P + "<TOOL_CALL>{}</TOOL_CALL>\n" + QCALL,
+        ("<TOOL_CALL>{}</TOOL_CALL>", "p", [_Q])),
+    # No call is assembled from the pieces.
+    "a-marker-spelled-around-a-pair": (_PLAN + "This is the spelling.\n" + _SPELLED, _AS_TEXT),
+    "words-that-name-the-closing-tags-of-a-call": (
+        _PLAN + "It ends with </parameter>, </function> and </tool_call>.\n" + QCALL,
+        ("It ends with </parameter>, </function> and </tool_call>.", "Plan.", [_Q])),
+    # Fences: a fence that closes before the calls that end the reply holds nothing but text. Three or more backticks
+    # (none behind them on that line) or tildes behind at most three spaces open one; a line of at least as many of the
+    # same and nothing else closes it; a fence left open quotes nothing.
+    "an-example-call-in-a-closed-fence-of-the-words": (
+        _PLAN + "The format is:\n```\n" + QCALL + "\n```\nNow I call it.\n\n" + QCALL,
+        ("The format is:\n```\n" + QCALL + "\n```\nNow I call it.", "Plan.", [_Q])),
+    "the-same-with-no-closing-line": ("The format is:\n```\n" + QCALL + "\n```\nNow I call it.\n\n" + QCALL,
+        ("The format is:\n```\n" + QCALL + "\n```\nNow I call it.", "", [_Q]), _ITS_THOUGHT),
+    "an-example-call-in-a-tilde-fence-with-an-info-word": (
+        _P + "Example:\n~~~xml\n" + QCALL + "\n~~~\n" + _READ_GUIDE,
+        ("Example:\n~~~xml\n" + QCALL + "\n~~~", "p", [_GUIDE])),
+    "a-whole-example-reply-in-a-closed-fence": (
+        "Example reply:\n```xml\n<think>\nPlan.\n</think>\n" + QCALL + "\n```\nNow I will read the file.\n"
+        + _READ_GUIDE,
+        ("Example reply:\n```xml\n<think>\nPlan.\n</think>\n" + QCALL + "\n```\nNow I will read the file.", "",
+        [_GUIDE]),
+        _ITS_THOUGHT),
+    "a-thought-that-quotes-a-fenced-turn": (
+        "The input is:\n```\nPlan.\n</think>\n" + QCALL + "\n```\nNow the real one.\n</think>\n" + QCALL,
+        (None, "The input is:\n```\nPlan.\n</think>\n" + QCALL + "\n```\nNow the real one.", [_Q])),
+    "an-own-thought-that-quotes-a-fenced-turn": (
+        "<think>The input is:\n```\nPlan.\n</think>\n" + QCALL + "\n```\nNow the real one.</think>\n" + QCALL,
+        (None, "The input is:\n```\nPlan.\n</think>\n" + QCALL + "\n```\nNow the real one.", [_Q])),
+    "a-thought-that-quotes-a-fenced-turn-with-a-broken-call": (
+        "Example:\n```\n</think>\n" + _BROKEN + "```\nPlan done.\n</think>\n" + QCALL,
+        (None, "Example:\n```\n</think>\n" + _BROKEN.strip() + "\n```\nPlan done.", [_Q])),
+    "a-closing-line-in-a-closed-fence-of-the-words": (
+        _PLAN + "The closing tag is:\n```\n</think>\n```\nNow calling:\n" + QCALL,
+        ("The closing tag is:\n```\n</think>\n```\nNow calling:", "Plan.", [_Q])),
+    "a-lone-opening-tag-in-a-closed-fence-of-the-words": (
+        _PLAN + "The template appends:\n```\n<think>\n```\nNow:\n" + _READ_GUIDE,
+        ("The template appends:\n```\n<think>\n```\nNow:", "Plan.", [_GUIDE])),
+    "a-pair-in-a-closed-fence-of-the-words": (_PLAN + "```\n<reasoning>x</reasoning>\n```\n" + QCALL,
+        ("```\n<reasoning>x</reasoning>\n```", "Plan.", [_Q])),
+    "an-xml-block-cut-inside-a-value-in-a-closed-fence": (
+        _PLAN + "The format is:\n```\n" + _UNFINISHED + "```\nNow the call:\n" + _READ_GUIDE,
+        ("The format is:\n```\n" + _UNFINISHED.strip() + "\n```\nNow the call:", "Plan.", [_GUIDE])),
+    "a-json-block-cut-short-in-a-closed-fence": (_PLAN + "Syntax:\n```json\n" + _BROKEN + "```\nNow:\n" + QCALL,
+        ("Syntax:\n```json\n" + _BROKEN.strip() + "\n```\nNow:", "Plan.", [_Q])),
+    "backticks-with-more-behind-them-on-the-line-open-no-fence": (
+        _PLAN + "```x``` is inline.\n<think>note</think>\n```\nGo:\n" + QCALL,
+        ("```x``` is inline.\n\n```\nGo:", "Plan.\n\nnote", [_Q])),
+    "a-closing-tag-behind-backticks-that-open-no-fence": ("<think>Plan:\n```x``` is inline.</think>\n" + QCALL,
+        (None, "Plan:\n```x``` is inline.", [_Q])),
+    "tildes-with-a-backtick-behind-them-open-a-fence": (_PLAN + "~~~ `x`\n" + QCALL + "\n~~~\nGo:\n" + _READ_GUIDE,
+        ("~~~ `x`\n" + QCALL + "\n~~~\nGo:", "Plan.", [_GUIDE])),
+    "a-marker-with-an-info-word-closes-no-fence": (
+        _PLAN + "```xml\nx\n```python\n" + QCALL + "\n```\nGo:\n" + _READ_GUIDE,
+        ("```xml\nx\n```python\n" + QCALL + "\n```\nGo:", "Plan.", [_GUIDE])),
+    "tildes-close-no-backtick-fence-and-a-longer-marker-does": (
+        _PLAN + "```\n~~~\n" + QCALL + "\n````\nGo:\n" + _READ_GUIDE,
+        ("```\n~~~\n" + QCALL + "\n````\nGo:", "Plan.", [_GUIDE])),
+    "other-fences-left-open-before-one-that-closes": (
+        _PLAN + "~~~\n````\n```\n" + QCALL + "\n```\nGo:\n" + _READ_GUIDE,
+        ("~~~\n````\n```\n" + QCALL + "\n```\nGo:", "Plan.", [_GUIDE])),
+    "three-tildes-close-no-fence-of-four": (_PLAN + "~~~~\n~~~\n" + QCALL + "\n~~~\n~~~~\n" + QCALL,
+        ("~~~~\n~~~\n" + QCALL + "\n~~~\n~~~~", "Plan.", [_Q])),
+    "a-fence-marker-behind-three-spaces": (_PLAN + "   ```\n" + QCALL + "\n   ```\nGo:\n" + _READ_GUIDE,
+        ("```\n" + QCALL + "\n   ```\nGo:", "Plan.", [_GUIDE])),
+    "a-fence-marker-behind-four-spaces-is-none": (_PLAN + "    ```\n" + QCALL + "\n    ```\nGo:\n" + _READ_GUIDE,
+        _AS_TEXT),
+    "a-fence-on-cr-lines": ("Plan.\r</think>\r~~~\r" + QCALL + "\r~~~\rGo:\r" + _READ_GUIDE,
+        ("~~~\r" + QCALL + "\r~~~\rGo:", "Plan.", [_GUIDE])),
+    # Known limits: an example call that ends the reply in a fence it never closes, or in a list item's fence, is read.
+    "limit-an-example-in-a-fence-left-open": ("Example:\n```xml\n</think>\n" + _THOUGHT_SHUT,
+        ("A call looks like this:", "Example:\n```xml", [_Q])),
+    "limit-an-example-in-a-list-items-fence": (
+        "Markdown example:\n- ~~~xml\n  </think>\n  The example is:\n  " + QCALL,
+        ("The example is:", "Markdown example:\n- ~~~xml", [_Q])),
+    "a-fence-line-in-a-whole-calls-argument-opens-no-fence": (
+        "Draft:\n" + _WRITE_FENCE + "\n</think>\nNow:\n```\ny\n```\n" + QCALL,
+        ("Now:\n```\ny\n```", "Draft:\n" + _WRITE_FENCE, [_Q])),
+    # The calls that end the reply own their lines: what a file they write holds closes no fence, and pairs with no
+    # backtick, of the text before them.
+    "a-file-with-fences-behind-a-fence-the-thought-left-open": (
+        "I'll write:\n```markdown\n# Notes\nOK.\n</think>\n\n" + _WRITE_FENCES,
+        (None, "I'll write:\n```markdown\n# Notes\nOK.", [("write_file", _FENCES)])),
+    "two-files-with-fences-behind-a-fence-the-words-left-open": (
+        _PLAN + "Code:\n```\n" + _WRITE_FENCES + "\n" + _WRITE_FENCES,
+        ("Code:\n```", "Plan.", [("write_file", _FENCES)] * 2)),
+    "a-call-holding-a-backtick-on-the-line-of-one-in-the-thought": ("<think>One ` tick.</think>" + _TICK_JSON,
+        (None, "One ` tick.", [("write_file", {"path": "a.md", "content": "`"})])),
+    # Any other call in a fence is what the fence shows, whole or cut short: the fence ends at its first closing line,
+    # whatever the words behind it name.
+    "a-sample-cut-in-a-value-then-words-that-name-its-closing-tags": (
+        _PLAN + _SHOWN + "It ends with `</parameter></function></tool_call>`.\n" + _READ_GUIDE,
+        (_SHOWN + "It ends with `</parameter></function></tool_call>`.", "Plan.", [_GUIDE])),
+    "a-sample-cut-in-a-value-then-its-closing-tags-on-lines-of-their-own": (
+        _PLAN + _SHOWN + "It ends with:\n</parameter>\n</function>\n</tool_call>\nNow:\n" + _READ_GUIDE,
+        (_SHOWN + "It ends with:\n</parameter>\n</function>\n</tool_call>\nNow:", "Plan.", [_GUIDE])),
+    "a-sample-cut-in-a-value-then-a-call-close-right-before-the-call": (
+        _PLAN + _SHOWN + "It lacks its </tool_call>\n" + _READ_GUIDE,
+        (_SHOWN + "It lacks its </tool_call>", "Plan.", [_GUIDE])),
+    "a-sample-in-two-fences-around-a-thought-never-closed": (
+        _PLAN + _SHOWN + "<think>Its end:\n```\n</parameter>\n</function>\n</tool_call>\n```\nExample:\n" + QCALL,
+        _AS_TEXT),
+    "a-fenced-example-whose-value-holds-a-fence": (
+        _PLAN + "Example:\n```xml\n" + _WRITE_FENCES + "\n```\nGo:\n" + _READ_GUIDE,
+        ("Example:\n```xml\n" + _WRITE_FENCES + "\n```\nGo:", "Plan.", [_GUIDE])),
+    # Its closing tags right before the call, or at the reply's end, make it look like one of the last calls; but it
+    # holds one fence line, and a code block has two. A comment before it and words that name the marker change nothing.
+    "a-cut-samples-closing-tags-right-before-the-call": (
+        _PLAN + _SHOWN + "It ends with\n</parameter>\n</function>\n</tool_call>\n" + _READ_GUIDE,
+        (_SHOWN + "It ends with\n</parameter>\n</function>\n</tool_call>", "Plan.", [_GUIDE])),
+    "a-cut-sample-and-words-that-name-the-marker-right-before-the-call": (
+        _PLAN + _COMMENTED + "End with triple backticks: ```\n</parameter>\n</function>\n</tool_call>\n" + _READ_GUIDE,
+        (_COMMENTED + "End with triple backticks: ```\n</parameter>\n</function>\n</tool_call>", "Plan.", [_GUIDE])),
+    "a-cut-json-samples-closing-braces-right-before-the-call": (
+        _PLAN + '```\n<tool_call>{"name": "get_time", "arguments": {\n```\n}}</tool_call>\n' + _READ_GUIDE,
+        ('```\n<tool_call>{"name": "get_time", "arguments": {\n```\n}}</tool_call>', "Plan.", [_GUIDE])),
+    "a-cut-samples-closing-tags-end-the-reply": (
+        _PLAN + _SHOWN + "It ends with </parameter></function></tool_call>",
+        _AS_TEXT),
+    # A block inside a list item has one marker line, a file that names the marker in a sentence an odd number of runs:
+    # behind the thought's end only a file odd in both holds half a block. A shorter marker ends no longer fence.
+    "a-file-with-a-block-in-a-list-item-behind-a-fence-the-thought-left-open": (
+        "Try:\n```\nls\n</think>\n" + _xml_call("write_file", _LISTED), (None, "Try:\n```\nls", [("write_file", _LISTED)])),
+    "a-file-that-names-the-marker-behind-a-fence-the-thought-left-open": (
+        "Try:\n```\nls\n</think>\n" + _xml_call("write_file", _NAMED), (None, "Try:\n```\nls", [("write_file", _NAMED)])),
+    "a-file-with-half-a-code-block-behind-a-longer-fence-left-open": (
+        "I'll write:\n````markdown\n# Notes\n</think>\n" + _xml_call("write_file", {"path": "a.md", "content": "x\n```\ny"}),
+        (None, "I'll write:\n````markdown\n# Notes", [("write_file", {"path": "a.md", "content": "x\n```\ny"})])),
+    # A known limit: a file with half a code block behind a fence left open looks like such a sample.
+    "limit-a-file-with-half-a-code-block-behind-a-fence-left-open": (
+        "I'll write:\n```markdown\n# Notes\n</think>\n\n" + _xml_call("write_file", {"path": "a.md", "content": "x\n```\ny"}),
+        _AS_TEXT),
+    # An example call that opens inside a fence does not hide the line that closes the fence.
+    "an-xml-fragment-in-a-closed-fence-then-its-closing-tags-in-inline-code": (_P + _FRAGMENT + "\n" + _READ_GUIDE,
+        (_FRAGMENT, "p", [_GUIDE])),
+    "a-closing-line-in-a-closed-fence-of-the-thought-then-a-real-one": (
+        "Plan.\n~~~xml\n</think>\n~~~\n</think>\nI will check.\n" + QCALL,
+        ("I will check.", "Plan.\n~~~xml\n</think>\n~~~", [_Q])),
+    # Pairs among the words: a think/reasoning pair that opens a line of the words, or stands right behind a closing
+    # tag, leaves the words for the reasoning; inside a line it is the words' own; one never closed keeps all text.
+    "a-pair-on-its-own-lines-in-the-words": (
+        _PLAN + "The model wraps thoughts in\n<think>\n...\n</think>\ntags.\n" + QCALL,
+        ("The model wraps thoughts in\n\ntags.", "Plan.\n\n...", [_Q])),
+    "a-pair-on-one-line-of-the-words": (_PLAN + "I checked.\n<think>side note</think>\nNow:\n" + QCALL,
+        ("I checked.\n\nNow:", "Plan.\n\nside note", [_Q])),
+    "a-pair-inside-a-line-of-the-words": (_PLAN + "I checked <think>side note</think> it.\n" + QCALL,
+        ("I checked <think>side note</think> it.", "Plan.", [_Q])),
+    "an-opening-tag-inside-a-line-of-the-words": (_PLAN + "The tag <think> opens a thought.\n" + QCALL,
+        ("The tag <think> opens a thought.", "Plan.", [_Q])),
+    "an-opening-tag-on-a-line-of-the-words-never-closed": (_P + "Checking.\n<reasoning>Only an example:\n" + QCALL,
+        _AS_TEXT),
+    "a-pair-closed-by-the-other-kinds-tag": (_PLAN + "I checked.\n<think>side note</reasoning>\nNow:\n" + QCALL,
+        _AS_TEXT),
+    "a-call-right-behind-a-later-pair": (_P + "I will check.\n<think>Read the guide.</think>" + _READ_GUIDE,
+        ("I will check.", "p\n\nRead the guide.", [_GUIDE])),
+    "a-closing-line-then-a-pair-and-the-call-on-one-line": (
+        "I might write\n</think>\n<think>Ready.</think>" + _REAL_XML,
+        (None, "I might write\n\nReady.", [_REAL])),
+    # Nothing runs by halves: a package with a refused name, non-object arguments or a broken block, a broken call
+    # behind the thought, or a whole call left among the words keeps all text; what the thought holds before its end
+    # is its own.
+    "a-refused-call-then-a-call": (_NOTE_JSON + "\n" + QCALL, _AS_TEXT),
+    "words-then-a-call-then-a-refused-call": ("Let me check.\n" + QCALL + "\n" + _NOTE_JSON, _AS_TEXT),
+    "a-call-whose-arguments-are-no-object": ('<tool_call>{"name": "get_time", "arguments": []}</tool_call>',
+        _AS_TEXT),
+    "a-call-then-a-nameless-call": (QCALL + '\n<tool_call>{"arguments":{}}</tool_call>', _AS_TEXT),
+    "a-call-then-a-broken-block": (QCALL + '\n<tool_call>{"name": "get_time"</tool_call>', _AS_TEXT),
+    "a-refused-call-in-the-thought": (_NOTE_JSON + "\n" + _MARKER_WORDS + "\n</think>\n" + QCALL,
+        (None, _NOTE_JSON + "\n" + _MARKER_WORDS, [_Q])),
+    "a-nameless-call-in-the-thought": ('<tool_call>{"arguments":{}}</tool_call>\n</think>\n' + QCALL,
+        (None, "<tool_call>{\"arguments\":{}}</tool_call>", [_Q])),
+    "a-call-then-a-broken-json-call-behind-the-thought": (_PLAN + QCALL + "\n" + _BROKEN + QCALL, _AS_TEXT),
+    # Broken: the tag behind it is in sight.
+    "a-json-value-with-no-call-close-behind-it": ('<think>Draft: <tool_call>{"a": 1}</think>\n' + QCALL,
+        (None, "Draft: <tool_call>{\"a\": 1}", [_Q])),
+    "a-broken-json-draft-among-the-words": (_PLAN + _BROKEN + "Let me try again.\n" + QCALL, _AS_TEXT),
+    "an-xml-block-without-its-function-close-among-the-words": (
+        _PLAN + "<tool_call>\n<function=get_time>\n</tool_call>\nNow:\n" + QCALL,
+        _AS_TEXT),
+    # It forgot its value's and its function's close, so the next call is none of its value.
+    "a-call-closed-without-its-function-close-then-a-call": (
+        _PLAN + _xml_call("write_file", {"path": "a.md", "content": "x"}).replace("\n</parameter>\n</function>\n</tool_call>", "\n</tool_call>")
+        + "\n" + _READ_GUIDE,
+        _AS_TEXT),
+    "an-xml-block-that-swallowed-a-new-opening-among-the-words": (
+        _PLAN + "Draft:\n" + _UNFINISHED + _REAL_XML + "\nNow:\n" + QCALL,
+        _AS_TEXT),
+    # A broken call behind the first closing line keeps all text, though a whole one there is the thought's (the limit
+    # below).
+    "a-broken-json-call-between-two-closing-lines": (_PLAN + QCALL + "\n" + _BROKEN + "</think>\n" + QCALL, _AS_TEXT),
+    "an-xml-block-without-its-function-close-between-two-closing-lines": (
+        _PLAN + "<tool_call>\n<function=get_time>\n</tool_call>\n</think>\n" + QCALL,
+        _AS_TEXT),
+    "an-xml-block-that-swallowed-a-new-opening-between-two-closing-lines": (
+        _PLAN + _UNFINISHED + _REAL_XML + "\n</think>\n" + QCALL,
+        _AS_TEXT),
+    # What a block without its function close holds is no part of the thought around it.
+    "a-draft-without-its-function-close-holding-an-opening-tag": (
+        "Maybe\n<tool_call>\n<function=x>\n<think>\n</tool_call>\nNo.\n" + QCALL,
+        _AS_TEXT,
+        (None, "Maybe\n<tool_call>\n<function=x>\n<think>\n</tool_call>\nNo.", [_Q])),
+    # A new opening stands before its close, so it hides nothing.
+    "an-unfinished-xml-block-in-the-thought": ("I might write\n" + _UNFINISHED + "</think>\n" + _REAL_XML,
+        (None, "I might write\n" + _UNFINISHED.strip(), [_REAL])),
+    "an-unfinished-xml-block-in-an-own-thought": ("<think>Plan.\n" + _UNFINISHED + "</think>\n" + _REAL_XML,
+        (None, "Plan.\n" + _UNFINISHED.strip(), [_REAL])),
+    # A known limit: a real call left among the words keeps all text.
+    "limit-two-calls-with-words-between-them": (_PLAN + _WRITE_A + "\nNow the second:\n" + _READ_GUIDE, _AS_TEXT),
+    # Tags inside arguments: a whole call is one token, so a closing tag of the notation, a ``</think>`` line, a
+    # marker or an example call in its arguments is its data. A JSON value ends where it balances, an XML block at the
+    # ``</function>`` before the next ``</tool_call>``.
+    "an-xml-argument-holding-a-function-close": (_PLAN + "\n" + _W_FN + "\n" + QCALL,
+        (None, "Plan.", [("write_file", {"path": "notes.md", "content": "Close each call with </function>."}), _Q])),
+    # Behind an escaped quote too.
+    "a-json-argument-holding-the-closing-tags": (
+        _PLAN + "Saving.\n" + _json_call("write_file", path="t.py",
+        content='x = "</function></parameter></tool_call>"'),
+        ("Saving.", "Plan.", [("write_file", {"path": "t.py",
+        "content": "x = \"</function></parameter></tool_call>\""})])),
+    # Its value shows the opening of a call, so no Envelope ends the reply; the draft before it ends nothing.
+    "a-draft-in-the-thought-then-a-file-that-shows-an-opening": (
+        "Draft:\n" + _DRAFT + "\n</think>\n" + _xml_call("write_file", _SHOWS_OPENING),
+        (None, "Draft:\n" + _DRAFT, [("write_file", _SHOWS_OPENING)])),
+    "a-json-call-on-lines-of-its-own-holding-a-call-close": (
+        "<tool_call>\n" + json.dumps({"name": "write_file", "arguments": {"path": "</tool_call>"}})
+        + "\n</tool_call>",
+        (None, "", [("write_file", {"path": "</tool_call>"})])),
+    "a-second-json-call-holding-a-closing-tag": (
+        _P + QCALL + "\n" + _json_call("write_file", path="guide.md", content="</function>"),
+        (None, "p", [_Q, ("write_file", {"path": "guide.md", "content": "</function>"})])),
+    "words-then-an-xml-argument-holding-a-closing-line": ("Let me save.\n" + _XML_THINK_ARG,
+        ("Let me save.", "", [("write_file", {"content": "line one\n</think>\nline two"})]), _ITS_THOUGHT),
+    "a-closing-line-then-words-then-an-xml-argument-holding-one": (_PLAN + "Let me check.\n" + _XML_THINK_ARG,
+        ("Let me check.", "Plan.", [("write_file", {"content": "line one\n</think>\nline two"})])),
+    # The closing line in the refused call starts no second reading.
+    "a-refused-call-holding-a-closing-line-then-a-call": ("Let me check.\n" + _NOTE_THINK_ARG + "\n" + QCALL,
+        _AS_TEXT),
+    "a-refused-call-holding-a-marker-line-and-a-closing-line": (
+        _MARKER_WORDS + "\nLet me check.\n" + _NOTE_THINK_ARG.replace("</think>", "<tool_call>\n</think>") + "\n"
+        + QCALL,
+        _AS_TEXT),
+    "an-xml-argument-holding-a-marker-line": (_PLAN + "\n" + _MARKER_ARG,
+        (None, "Plan.", [("write_file", {"path": "doc.md", "content": "The tag\n<tool_call>\nopens a call."})])),
+    "an-xml-argument-holding-a-pair-and-a-marker": (
+        "Writing it.\n" + _xml_call("write_file", {"path": "notes.md",
+        "content": "</think>\n<think></think><tool_call>"}) + "\n" + QCALL,
+        ("Writing it.", "", [("write_file", {"path": "notes.md", "content": "</think>\n<think></think><tool_call>"}),
+        _Q]),
+        _ITS_THOUGHT),
+    "an-xml-argument-ending-with-an-example-call": (
+        _PLAN + "Writing.\n" + _xml_call("write_file", {"path": "d.md",
+        "content": "A thought ends with\n</think>\nand a call starts with\n" + _ETC}),
+        ("Writing.", "Plan.", [("write_file", {"path": "d.md",
+        "content": "A thought ends with\n</think>\nand a call starts with\n" + _ETC})])),
+    "an-example-json-call-holding-an-opening-tag-in-the-thought": (
+        "Example:\n" + _json_call("note", text="<think>") + "\n</think>\n" + QCALL,
+        (None, "Example:\n<tool_call>{\"name\": \"note\", \"arguments\": {\"text\": \"<think>\"}}</tool_call>",
+        [_Q])),
+    "an-own-thought-never-closed-outside-an-example-calls-data": (
+        "<think>Documentation:\n" + _json_call("note", text="</think> with </reasoning><tool_call>{}") + "\n" + QCALL,
+        _AS_TEXT),
+    # A raw control character breaks the value, behind a backslash too, so the opening tag on the next line is in
+    # sight.
+    "a-json-string-broken-by-a-backslash-and-a-raw-line-end": (
+        _PLAN + 'Draft <tool_call>{"text": "a\\\n<think>\n"}</tool_call> end.\n' + QCALL,
+        _AS_TEXT),
+    # Broken at the wrong closer, so the tag behind it is in sight and ends the thought.
+    "a-json-value-broken-by-a-wrong-bracket": (
+        '<think>Draft <tool_call>{"x": [1}, "t": "</think>"}</tool_call>\n' + QCALL,
+        ("\"}</tool_call>", "Draft <tool_call>{\"x\": [1}, \"t\": \"", [_Q])),
+    # A broken value is read to where it breaks, and its strings are data up to there.
+    "a-broken-json-value-holding-a-closing-tag-in-a-string": (
+        '<think>Draft: <tool_call>{"text": "</think>"\nand so on.\n' + QCALL,
+        _AS_TEXT),
+    "a-broken-json-value-with-a-tag-where-it-breaks": ('<think>Draft: <tool_call>{"name": </think>\n' + QCALL,
+        (None, "Draft: <tool_call>{\"name\":", [_Q])),
+    # Line ends and indentation: lines end at CR LF, a lone CR and LF, nowhere else; a tab or four spaces (no other
+    # blank character) make a code line, whose tags and calls are the words' own; up to three spaces are formatting.
+    "a-call-indented-four-spaces": ("    " + QCALL, _AS_TEXT),
+    "a-call-on-a-cr-line-indented-by-a-tab": ("\r\t" + QCALL, _AS_TEXT),
+    "a-call-indented-three-spaces-after-a-cr": ("\r   " + QCALL, (None, "", [_Q])),
+    "a-call-behind-a-no-break-space-and-a-tab": ("\u00a0\t" + QCALL, (None, "", [_Q])),
+    "a-call-behind-a-line-separator-and-four-spaces": ("\u2028    " + QCALL, (None, "", [_Q])),
+    "a-second-call-on-a-crlf-line-indented-by-a-tab": (QCALL + "\r\n\t" + QCALL, _AS_TEXT),
+    "a-second-call-indented-three-spaces-after-a-cr": (QCALL + "\r   " + QCALL, (None, "", [_Q, _Q])),
+    "a-second-call-behind-four-spaces-on-the-same-line": (QCALL + "    " + QCALL, (None, "", [_Q, _Q])),
+    "a-call-four-spaces-behind-an-own-thought": ("<think>plan</think>    " + QCALL, _AS_TEXT),
+    "a-closing-line-ending-with-a-lone-cr": ("Plan.\r</think>\r" + QCALL, (None, "Plan.", [_Q])),
+    "a-closing-line-ending-with-crlf": ("Plan.\r\n</think>\r\n" + QCALL, (None, "Plan.", [_Q])),
+    # Not alone on its line.
+    "a-closing-tag-before-a-line-separator": ("Plan.\n</think>\u2028" + QCALL, _AS_TEXT),
+    "a-closing-line-indented-three-spaces": ("Plan.\n   </think>\n" + QCALL, (None, "Plan.", [_Q])),
+    "a-closing-line-indented-four-spaces": ("Example:\n\n    </think>\nA call looks like this:\n" + QCALL,
+        ("Example:\n\n    </think>\nA call looks like this:", "", [_Q]), _ITS_THOUGHT),
+    "a-closing-line-on-a-cr-line-indented-by-a-tab": ("Example:\r\r\t</think>\rA call looks like this:\r" + QCALL,
+        ("Example:\r\r\t</think>\rA call looks like this:", "", [_Q]), _ITS_THOUGHT),
+    "an-own-opening-tag-indented-three-spaces": ("   <think>\nIt ends with </think> here.\n" + QCALL,
+        ("here.", "It ends with", [_Q])),
+    "an-own-opening-tag-indented-four-spaces": ("    <think>\nThe example ends with </think> here.\n" + QCALL,
+        ("<think>\nThe example ends with </think> here.", "", [_Q]), _ITS_THOUGHT),
+    "an-opening-tag-on-a-code-line-of-the-words": (_PLAN + "As code:\n\n    <think>\n\n" + QCALL,
+        ("As code:\n\n    <think>", "Plan.", [_Q])),
+    "an-example-call-on-a-code-line-of-the-words": (_PLAN + "Example:\n\n    " + QCALL + "\n\nNow:\n" + QCALL,
+        ("Example:\n\n    " + QCALL + "\n\nNow:", "Plan.", [_Q])),
+    # The owner's decision of 07.12: behind a thought the template opened and the reply never closed, the calls the
+    # reply ends with run and all before them is that thought, its drafts (whole, broken or refused) and pairs too.
+    "a-draft-call-then-words-then-the-call": ("I could call:\n" + _DRAFT + "\nYes, do it.\n\n" + QCALL,
+        _AS_TEXT,
+        (None, "I could call:\n" + _DRAFT + "\nYes, do it.", [_Q])),
+    "a-broken-json-draft-then-words-then-the-call": ("Maybe\n" + _BROKEN + "no, simpler.\n" + QCALL,
+        _AS_TEXT,
+        (None, "Maybe\n" + _BROKEN.strip() + "\nno, simpler.", [_Q])),
+    "a-refused-example-then-words-then-the-call": (
+        "Consider this example:\n" + _NOTE_THINK_ARG + "\nAnother example is:\n" + QCALL,
+        _AS_TEXT,
+        (None, "Consider this example:\n" + _NOTE_THINK_ARG + "\nAnother example is:", [_Q])),
+    "two-calls-with-words-between-them-and-no-closing-line": (_WRITE_A + "\nNow the second:\n" + _READ_GUIDE,
+        _AS_TEXT,
+        (None, _WRITE_A + "\nNow the second:", [_GUIDE])),
+    # Known limits, pinned as they are. One closing run ends an outer XML call and the example its argument ends with,
+    # so the inner one is read; ``</tool_call>`` inside an XML value ends that block, so the reply stays text; an
+    # unfinished XML draft with no closing line before the real call takes that call for its own value; a lone
+    # ``</think>`` line in the words after the thought's real end moves the words before it, an example call too, to the
+    # reasoning, as a later pair of its kind does behind a thought of the reply's own; a quote that runs across lines is
+    # not recognised; two real calls with words or fences between them keep all text; a fence the thought leaves open
+    # and a fence of the words closes hides the thought's end.
+    "limit-an-outer-xml-call-and-its-inner-example-end-together": (
+        _OUTER + "\n</think>\n" + _xml_call("read_file", {"path": "inner.txt"}),
+        (None, _OUTER, [("read_file", {"path": "inner.txt"})])),
+    "limit-a-closing-line-in-a-value-of-a-broken-xml-block": (
+        "<think>I would write\n" + _DRAFT_XML.replace("a.md", "</think>").replace("</function>\n", "") + "\nExample:\n" + QCALL,
+        ("</parameter>\n</tool_call>\nExample:", "I would write\n<tool_call>\n<function=read_file>\n<parameter=path>", [_Q])),
+    # Qwen 3.5 9B wrote such a file when asked to explain tool calls.
+    "limit-a-call-close-in-an-xml-value": (
+        _PLAN + _xml_call("write_file", {"path": "a.md", "content": "```xml\n<tool_call>\n  <name>x</name>\n</tool_call>\n```"}),
+        _AS_TEXT),
+    "limit-an-unfinished-xml-draft-with-no-closing-line-before-the-call": (
+        "I might write\n" + _UNFINISHED + _REAL_XML,
+        ("I might write", "", [("get_time",
+        {"x": "hm\n<tool_call>\n<function=write_file>\n<parameter=path>\nnotes.md", "content": "hello"})]),
+        _ITS_THOUGHT),
+    "limit-an-example-call-then-a-closing-line-in-the-words": (_PLAN + "Example:\n" + _DRAFT + "\n</think>\n" + QCALL,
+        (None, "Plan.\n</think>\nExample:\n" + _DRAFT, [_Q])),
+    "limit-a-closing-line-in-the-words-behind-an-opening-tag-inside-a-line": (
+        _PLAN + "Words <think>\nmore\n</think>\n" + QCALL,
+        (None, "Plan.\n</think>\nWords <think>\nmore", [_Q])),
+    "limit-an-own-thought-then-words-holding-a-pair-of-its-kind": (
+        "<reasoning>a</reasoning>x<reasoning>b</reasoning>\n" + QCALL,
+        (None, "a</reasoning>x<reasoning>b", [_Q]),
+        (None, "<reasoning>a</reasoning>x<reasoning>b</reasoning>", [_Q])),
+    "limit-a-closing-tag-in-a-quote-that-runs-across-lines": (
+        "<think>The tag `</think>\nends` it.\nExample:\n" + QCALL,
+        ("ends` it.\nExample:", "The tag `", [_Q])),
+    "limit-an-opening-tag-quoted-across-lines": (_PLAN + "The notation is `start\n<think>\nend`.\n" + QCALL,
+        _AS_TEXT),
+    "limit-a-fence-a-call-a-fence-and-a-call": (
+        _PLAN + "```\nout\n```\n" + _WRITE_A + "\n```\nout\n```\n" + _READ_GUIDE,
+        _AS_TEXT),
+    "limit-a-fence-the-thought-leaves-open-closed-in-the-words": (
+        "Plan:\n```json\n{}\n</think>\nExample:\n```\n" + QCALL + "\n```\nGo:\n" + _READ_GUIDE,
+        _AS_TEXT,
+        (None, "Plan:\n```json\n{}\n</think>\nExample:\n```\n" + QCALL + "\n```\nGo:", [_GUIDE])),
+}
+
+
 @pytest.mark.parametrize("opened", [True, False, None], ids=["thought-opened", "no-thought", "no-count"])
-@pytest.mark.parametrize("batch", ["", "\n" + QCALL], ids=["alone", "then-a-call"])
-@pytest.mark.parametrize("case", ["a-write-holding-a-closing-line-and-a-wrapped-marker-line",
-                                  "a-call-holding-a-marker-spelled-around-a-wrapper"])
-def test_an_argument_after_words_keeps_its_closing_line_and_no_marker_is_assembled(case, batch, opened):
-    """Review nv-r20, Astra. After words, a call whose argument holds a closing line is that call: the tag closes no
-    thought where the reply after it would read as no calls, and a marker spelled in pieces around a reasoning
-    wrapper is no call opening, so no call is assembled from it. Behind a thought the template opened and that never
-    closes, all of it stays thought."""
+@pytest.mark.parametrize("case", sorted(ONE_RULE))
+def test_one_rule_says_where_the_thought_ends_and_the_calls_begin(case, opened):
+    """The reader's one rule (``local_reply_grammar.read_qwen_reply``), clause by clause. The calls are the whole
+    blocks that END the reply. What the text before them quotes, in inline code of one line or in a fence that closes
+    there, is text. Of the rest, the thought ends at the last ``</think>`` line before the calls, and a thought
+    the reply opened itself also inside a line. A whole call is one token, so whatever its arguments hold is its
+    data. Nothing runs by halves: a refused name, a broken call behind the thought or a whole call left among the
+    words keeps all text. Where the template opened the thought and the reply never closed it, all before the calls
+    is that thought (the owner's decision of 07.12). Every row is read with the thought opened by the template, not
+    opened, and not counted; the ``limit-`` rows pin what the reader still misreads."""
     from ouroboros.llm import LLMClient
 
-    words, name, args = {
-        "a-write-holding-a-closing-line-and-a-wrapped-marker-line": (
-            "Writing it.\n", "write_file", {"path": "notes.md", "content": "</think>\n<think></think><tool_call>"}),
-        "a-call-holding-a-marker-spelled-around-a-wrapper": (
-            "Here is the sample.\n", "format_text",
-            {"text": "</think>\nThis is the spelling.\n<tool_<reasoning>aside</reasoning>call>\n"
-                     "<function=format_text>\n<parameter=text>\nsample"}),
-    }[case]
-    msg = {"role": "assistant", "content": words + _xml_call(name, args) + batch, "tool_calls": []}
-    parsed = LLMClient._parse_tool_calls_from_content(msg, {name, "get_time"}, think_opened=opened)
-    if opened:
+    reply, read, *behind_a_thought = ONE_RULE[case]
+    if opened and behind_a_thought:
+        read = (None, read[0], read[2]) if behind_a_thought[0] is _ITS_THOUGHT else behind_a_thought[0]
+    msg = {"role": "assistant", "content": reply, "tool_calls": []}
+    parsed = LLMClient._parse_tool_calls_from_content(
+        msg, {"get_time", "write_file", "read_file", "format_text"}, think_opened=opened)
+    if read is _AS_TEXT:
         assert parsed is msg
-    else:
-        assert (parsed["content"], _calls(parsed)) == (words.strip(), [(name, args)] + ([_Q] if batch else []))
+    else:  # a reply without a thought carries no reasoning at all
+        assert (parsed["content"], parsed.get("reasoning"), _calls(parsed)) == (read[0], read[1] or None, read[2])
+        assert [call["id"] for call in parsed["tool_calls"]] == [f"call_local_{n}" for n in range(len(read[2]))]
 
 
-class _CountedLineEnds:
-    """The readers' line model (``local_reply_grammar.LINE_END``), counting the characters its searches cover."""
-
-    def __init__(self, pattern):
-        self.pattern, self.covered = pattern, 0
-
-    def search(self, text, start=0, end=sys.maxsize):
-        found = self.pattern.search(text, start, end)
-        self.covered += (found.end() if found else min(end, len(text))) - start
-        return found
-
-    def finditer(self, text):
-        self.covered += len(text)
-        return self.pattern.finditer(text)
-
-
-class _CountedText(str):
-    """A text that counts the characters its searches for a line break cover."""
-
-    covered = 0
-
-    def find(self, word, start=0, end=None):
-        end = len(self) if end is None else end
-        at = super().find(word, start, end)
-        if word == "\n":
-            self.covered += (end if at < 0 else at + 1) - start
-        return at
-
-    def rfind(self, word, start=0, end=None):
-        end = len(self) if end is None else end
-        at = super().rfind(word, start, end)
-        if word == "\n":
-            self.covered += end - (start if at < 0 else at)
-        return at
-
-
-@pytest.mark.parametrize("tag", ["</think>", "<tool_call>"])
-def test_a_line_of_many_tags_has_its_ends_found_once(monkeypatch, tag):
-    """Review nv-r17, Astra 6 (the decision's O(n)): one line holding a tag a thousand times is searched for its ends
-    once, not once per tag (it covered 15.7 million characters for 15 thousand), by the thought's reader and by the
-    call line's. The line model's own searches are the ones counted (review nv-r18, 6): one pass for the code, one for
-    the lines of the tags."""
-    from ouroboros import llm_local
-    from ouroboros.llm import _first_call_line
-    from ouroboros.llm_local import leading_thought
-
-    for read, miss, own in ((leading_thought, None, "</think>"), (_first_call_line, -1, "<tool_call>")):
-        line = _CountedText((f"quote {tag} " * 1024) + "\nmore")
-        ends = _CountedLineEnds(llm_local.LINE_END)
-        monkeypatch.setattr(llm_local, "LINE_END", ends)
-        assert read(line) == miss
-        covered = line.covered + ends.covered  # a reader that meets its own tag does search: the count is live
-        assert (len(line) if tag == own else 0) <= covered <= 2 * len(line), (read.__name__, covered, len(line))
+_DOUBLE_BRACE = '<tool_call>{{"name": "get_time", "arguments": {}}}</tool_call>\n'
+# One class for each loop of the reader that could go quadratic: the reply, the calls read from it (0: all text).
+LINEAR_TIME = {
+    "the-scan-one-long-line-of-markers-and-tags": (
+        _P + "quote <tool_call> and </think> and `<think>`. " * 150_000 + "\n" + QCALL, 1),
+    "the-json-stack-a-value-nested-and-never-closed": ("<tool_call>" + '{"a":' * 200_000 + "</tool_call>", 0),
+    # balanced, so framed; the JSON decoder then raises RecursionError, which leaves the reply text
+    "the-json-decoder-a-value-nested-past-its-recursion-limit": (
+        '<tool_call>{"name":"get_time","arguments":{"x":' + "[" * 200_000 + "0" + "]" * 200_000 + "}}</tool_call>", 0),
+    "the-xml-edge-openers-with-one-close": (
+        "<tool_call>\n<function=a>\n<parameter=p>\n" * 60_000 + "</parameter>\n</function>\n</tool_call>", 1),
+    "the-closers-and-the-line-map-closing-lines": (("</think>" + " " * 50 + "\n") * 60_000 + QCALL, 1),
+    "the-pairs-openers-never-closed": ("<think>ok</think>" + "<think>" * 200_000 + QCALL, 0),
+    "the-pairs-on-the-words-lines": (_P + "Checked.\n<think>note</think>\n" * 50_000 + QCALL, 1),
+    "the-runs-of-whole-calls-with-words-between": (_P + (_DOUBLE_BRACE * 15_000 + "Next:\n") * 2 + QCALL, 0),
+    "the-calls-that-end-the-reply": (_DOUBLE_BRACE * 20_000, 20_000),
+    # "İ" lowercases to two code points: offsets read from a folded copy would cut the wrong text
+    "a-lowercase-that-grows-before-unclosed-openers": (
+        "<think>" + "İ" * 200_000 + "</think><reasoning>" + "İ" * 200_000 + "</reasoning>"
+        + "<reasoning>" * 200_000 + QCALL, 0),
+    "the-fences-and-the-quotes-fenced-examples-in-the-words": (
+        _P + ("Format `<think>`:\n```\n" + QCALL + "\n```\n") * 30_000 + QCALL, 1),
+    "the-line-many-calls-on-one": (_P + QCALL * 20_000, 20_000),
+    "the-line-backtick-runs-of-every-length": (
+        "<think>" + " ".join("`" * size for size in range(1, 1_500)) + " </think>\n" + QCALL, 1),
+    "the-fence-the-same-cut-sample-again-and-again": (
+        _P + "```xml\n<tool_call>\n<function=a>\n<parameter=p>\n```\n" * 30_000 + QCALL, 1),
+    "the-ends-of-xml-openings-never-closed": (
+        "<tool_call>\n<function=a>\n" * 30_000 + '<tool_call>{"name": "nope", "arguments": {}}</tool_call>', 0),
+    "the-fence-opened-again-and-never-closed": ("```py\n" * 60_000 + "</think>\n" + QCALL, 1),
+    "the-fence-left-open-before-one-file-of-many-fenced-values": (
+        "```py\nx\n</think>\n<tool_call>\n<function=write_file>\n" + "<parameter=c>\n```\nx\n```\n</parameter>\n" * 15_000
+        + "</function>\n</tool_call>", 1),
+    "the-fence-left-open-before-many-files-with-fences": (
+        "```py\n" + "word " * 50_000 + "\n</think>\n" + (_WRITE_FENCES + "\n") * 8_000, 8_000),
+}
 
 
-def test_an_example_call_in_a_fence_the_thought_never_closed_reaches_no_registry(tmp_path, monkeypatch):
-    """Review nv-r16, Astra 1, through the lane behind the stand's template at medium: the thought holds an unclosed
-    ``~~~xml`` block whose example has a ``</think>`` line and a call. It is no call (it ran one round; on the target
-    it was text): the reply's text, read as an answer is read."""
+@pytest.mark.parametrize("opened", [True, None], ids=["thought-opened", "no-count"])
+@pytest.mark.parametrize("case", sorted(LINEAR_TIME))
+def test_a_qwen_reply_is_read_in_linear_time(case, opened):
+    """The reader finds the calls that end the reply in one pass and scans the text before them in another, frames JSON
+    by a stack and never by a decoder's retries and pairs a line's backticks by a search in one index, so no looping
+    output of a small model makes it quadratic. Not covered: marker lines of ever other lengths that never close, which
+    no model writes; each adds one search to the end. The budget is this process's CPU time; at these sizes a reading that is
+    quadratic in any of the loops overruns it many times over (the double-brace calls took 0.67 s at 8 thousand
+    before)."""
+    import time
+
+    from ouroboros.llm import LLMClient
+
+    reply, calls = LINEAR_TIME[case]
+    msg = {"role": "assistant", "content": reply, "tool_calls": []}
+    began = time.process_time()
+    parsed = LLMClient._parse_tool_calls_from_content(msg, {"get_time", "write_file", "a"}, think_opened=opened)
+    elapsed = time.process_time() - began
+    assert len(parsed.get("tool_calls") or []) == calls and (calls or parsed is msg)
+    assert elapsed < 2.0
+
+
+def test_an_example_call_in_a_fence_the_thought_never_closed_is_read_as_llama_cpp_reads_it(tmp_path, monkeypatch):
+    """A known limit of the one rule (te-r4, section 5), through the lane behind the stand's template at medium: the
+    thought holds an unclosed ``~~~xml`` block whose example has a ``</think>`` line and a call. The thought's end is
+    read by lines alone, so that line ends the thought and the call is read, as on the base tree, in llama.cpp and in
+    Ollama; the registry's gates and Safety stand before it. Changed: with the Markdown model (review nv-r16, Astra
+    1) it was the reply's text."""
     reply = "Example:\n~~~xml\n</think>\nA call looks like this:\n" + _READ_FILE_XML
     ask = _local_lane(tmp_path, monkeypatch, [reply], template=QWEN_TEMPLATES["stand-qwen3.5-9b"])
     message, _payload = ask([{"role": "user", "content": "Show a call."}], [_tool("read_file", {"path": {"type": "string"}})])
-    assert ask.counted and _shown(message) == ("A call looks like this:\n" + _READ_FILE_XML, "Example:\n~~~xml", [])
+    assert ask.counted and _shown(message) == ("A call looks like this:", "Example:\n~~~xml", [_X])
+
+
+def test_a_thought_pair_between_the_words_and_the_call_reaches_the_chat_as_reasoning(tmp_path, monkeypatch):
+    """te-r5, Fable 3, through the lane behind the stand's template at medium: after the thought's end the reply says
+    words, thinks once more in a ``<think>`` pair on a line of its own, says more and calls. The words the person
+    reads keep the pair out, tags and text, and its text joins the reasoning beside the call (the lane's own display
+    split, ``llm_local.stamp_display``, takes only a leading thought, so the reader does it)."""
+    reply = "Plan.\n</think>\nI checked.\n<think>side note</think>\nNow:\n" + _READ_FILE_XML
+    ask = _local_lane(tmp_path, monkeypatch, [reply], template=QWEN_TEMPLATES["stand-qwen3.5-9b"])
+    message, _payload = ask([{"role": "user", "content": "Read /x."}], [_tool("read_file", {"path": {"type": "string"}})])
+    assert ask.counted and _shown(message) == ("I checked.\n\nNow:", "Plan.\n\nside note", [_X])
+    assert "think>" not in json.dumps({key: value for key, value in message.items() if key != "reasoning"})
 
 
 def test_the_count_says_whether_the_template_opened_the_replys_thought(monkeypatch):
@@ -2890,14 +3138,15 @@ def test_the_count_says_whether_the_template_opened_the_replys_thought(monkeypat
 
 
 @pytest.mark.parametrize("template,read", [
-    ("stand-qwen3.5-9b", ("Let me check.\n" + _READ_FILE_XML, "", [])),
+    ("stand-qwen3.5-9b", ("", "Let me check.", [("read_file", {"path": "/x"})])),
     ("qwen35-9b", ("Let me check.", "", [("read_file", {"path": "/x"})])),
 ], ids=["thought-left-open", "thought-closed-by-the-template"])
 def test_one_reply_reads_by_whether_its_template_left_the_thought_open(tmp_path, monkeypatch, template, read):
     """Review nv-r15 (Astra's blocker): the same reply, words and then a call with no ``</think>``, behind the two 9B
-    templates at their own defaults (a service call that sends no switch). Behind the stand's, which opened the
-    thought, all of it is still thought: text. Behind the preset's, which wrote the thought closed, the call runs and
-    the words stay its content."""
+    templates at their own defaults (a service call that sends no switch). Behind the preset's, which wrote the
+    thought closed, the call runs and the words stay its content. Behind the stand's, which opened the thought, the
+    words are still that thought: the call runs and they are its reasoning. Changed by the owner's decision of 07.12
+    (te-r4, the one fork): there all of it was text, the raw ``<tool_call>`` in the chat."""
     ask = _local_lane(tmp_path, monkeypatch, ["Let me check.\n" + _READ_FILE_XML], template=QWEN_TEMPLATES[template])
     message, payload = ask([{"role": "user", "content": "Read /x."}], [_tool("read_file", {"path": {"type": "string"}})],
                            model_role="")
