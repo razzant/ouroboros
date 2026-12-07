@@ -1,0 +1,231 @@
+# One-off qualification harness. It is not a product change and not a repository workflow.
+# 1. Substitute b6d7db2b0facac3f77e025ce7ee3c4d5f1c182a8 (commit under test), ac5bfa5f6c8d252a3e7328eee7a0cbaf434c58b2 (its first parent), 4a15a019daa32656fc0627dc75f04dc8d7882663 (its tree)
+#    and 4a15a019daa3 (a prefix of that tree, 7 characters or more).
+# 2. Commit this file alone as .github/workflows/qual-g29-commit-index-windows.yml on top of the product.
+# 3. Push that commit to the branch qual/g29-w-4a15a019daa3.
+# TEST_SHA256 below pins tests/test_commit_index.py of the qualified composition; a product that
+# changes that file again needs a new pin.
+name: Qualify the commit-index test inputs on native Windows
+on:
+  push:
+    branches: ['qual/g29-w-4a15a019daa3']
+permissions:
+  contents: read
+jobs:
+  commit-index:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Bind product, base, tree and the QA-only delta, then check out the product
+        shell: bash
+        run: |
+          set -eu
+          for id in 'b6d7db2b0facac3f77e025ce7ee3c4d5f1c182a8' 'ac5bfa5f6c8d252a3e7328eee7a0cbaf434c58b2' '4a15a019daa32656fc0627dc75f04dc8d7882663'; do [[ $id =~ ^[0-9a-f]{40}$ ]] || exit 1; done
+          [[ '4a15a019daa32656fc0627dc75f04dc8d7882663' == '4a15a019daa3'* && '4a15a019daa3' =~ ^[0-9a-f]{7,40}$ ]] || exit 1
+          test "$(git rev-list --parents -n 1 HEAD)" = "$GITHUB_SHA b6d7db2b0facac3f77e025ce7ee3c4d5f1c182a8"
+          test "$(git rev-parse 'b6d7db2b0facac3f77e025ce7ee3c4d5f1c182a8^1')" = 'ac5bfa5f6c8d252a3e7328eee7a0cbaf434c58b2'
+          test "$(git rev-parse 'b6d7db2b0facac3f77e025ce7ee3c4d5f1c182a8^{tree}')" = '4a15a019daa32656fc0627dc75f04dc8d7882663'
+          test "$(git diff --name-status --no-renames 'b6d7db2b0facac3f77e025ce7ee3c4d5f1c182a8' HEAD)" = "$(printf 'A\t.github/workflows/qual-g29-commit-index-windows.yml')"
+          git checkout --detach 'b6d7db2b0facac3f77e025ce7ee3c4d5f1c182a8'
+          test "$(git rev-parse HEAD)" = 'b6d7db2b0facac3f77e025ce7ee3c4d5f1c182a8'
+          test -z "$(git status --porcelain=v1 --untracked-files=all)"
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.10'
+      - uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9
+        with:
+          version: '0.12.1'
+          enable-cache: false
+      - name: Fetch the shipped interpreter and sync the locked test dependencies
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $work = Join-Path $env:RUNNER_TEMP 'g29-w'
+          $download = Join-Path $work 'download'
+          New-Item -ItemType Directory -Path $download | Out-Null
+          # The pinned script unpacks into a relative _python_tmp, so it runs from an empty folder outside the checkout.
+          Push-Location $download
+          & (Join-Path $env:GITHUB_WORKSPACE 'scripts/download_python_standalone.ps1') -Dest (Join-Path $work 'shipped-python') -InterpreterOnly
+          Pop-Location
+          $shipped = Join-Path $work 'shipped-python/python.exe'
+          if (-not (Test-Path -LiteralPath $shipped -PathType Leaf)) { throw 'NO_RUN: the shipped interpreter is missing' }
+          $env:UV_PROJECT_ENVIRONMENT = Join-Path $work 'test-env'
+          $env:UV_PYTHON_DOWNLOADS = 'never'
+          uv sync --locked --extra browser --group dev --no-install-project --python $shipped
+          if ($LASTEXITCODE -ne 0) { throw 'NO_RUN: the locked dependency sync failed' }
+      - name: Run exactly ten cases through safe_test and verify the whole outcome
+        shell: python
+        run: |
+          import hashlib
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+          import xml.etree.ElementTree as ET
+          from collections import Counter
+          from pathlib import Path
+
+          PRODUCT, TREE = 'b6d7db2b0facac3f77e025ce7ee3c4d5f1c182a8', '4a15a019daa32656fc0627dc75f04dc8d7882663'
+          TEST_FILE = 'tests/test_commit_index.py'
+          TEST_SHA256 = '03ac6fb0fbb0d76bdd0b5970ad44e28af33d442384860cf622528bc89a1f08be'
+          IDS_SHA256 = 'c3c5ef6ead73bda3f75ded7bbff882c85d1dbcbbc309fbeeeffb12c90d70853a'
+          IDS = [f'{TEST_FILE}::{case}' for case in (
+              'test_a_refused_commit_undoes_only_the_calls_staging[OSError]',
+              'test_a_refused_commit_undoes_only_the_calls_staging[RuntimeError]',
+              'test_a_returned_outcome_names_the_staging_a_foreign_lock_kept[commit]',
+              'test_a_returned_outcome_names_the_staging_a_foreign_lock_kept[review_only]',
+              'test_an_exact_rejoin_syncs_and_adds_nothing[moved]',
+              'test_an_exit_that_cannot_prove_its_staging_leaves_the_index[foreign_lock]',
+              'test_an_exit_that_cannot_prove_its_staging_leaves_the_index[head_moved]',
+              'test_equal_bytes_staged_after_the_wave_closed_stay_the_hand_s[rows0]',
+              'test_equal_bytes_staged_after_the_wave_closed_stay_the_hand_s[rows1]',
+              'test_flags_intents_and_binaries_stay_and_a_later_hand_wins')]
+
+          repo = Path(os.environ['GITHUB_WORKSPACE'])
+          temp = Path(os.environ['RUNNER_TEMP'])
+          work = temp / 'g29-w'
+          shipped = work / 'shipped-python' / 'python.exe'
+          tester = work / 'test-env' / 'Scripts' / 'python.exe'
+          proof, public, junit = work / 'proof', work / 'public', work / 'junit.xml'
+
+
+          def end(verdict, why):
+              print(f'QUALIFICATION {verdict}: {why}', flush=True)
+              sys.exit(0 if verdict == 'PASS' else 1)
+
+
+          def git(*args):
+              return subprocess.run(['git', *args], cwd=repo, check=True, capture_output=True).stdout
+
+
+          def checkout_fault():
+              if git('rev-parse', 'HEAD', 'HEAD^{tree}').decode().split() != [PRODUCT, TREE]:
+                  return 'HEAD or its tree is not the product'
+              if git('status', '--porcelain=v1', '--untracked-files=all'):
+                  return 'the checkout is not clean'
+              data = (repo / TEST_FILE).read_bytes()
+              if data != git('cat-file', 'blob', f'{PRODUCT}:{TEST_FILE}'):
+                  return f'{TEST_FILE} differs from the product blob'
+              if hashlib.sha256(data).hexdigest() != TEST_SHA256:
+                  return f'{TEST_FILE} is not the qualified composition'
+              return ''
+
+
+          listed = ''.join(case + '\n' for case in IDS).encode()
+          if sys.platform != 'win32' or len(set(IDS)) != 10 or hashlib.sha256(listed).hexdigest() != IDS_SHA256:
+              end('NO_RUN', 'not native Windows, or the ten ids differ from the recorded list')
+          if fault := checkout_fault():
+              end('NO_RUN', fault)
+
+          # No fallback interpreter: the shipped 3.12.15, an environment built on it, and no installed product copy.
+          SHIPPED_PROBE = 'import os, sys; assert os.name == "nt" and sys.version_info[:3] == (3, 12, 15); print(sys.base_prefix)'
+          TESTER_PROBE = (
+              'import importlib.util, os, sys, sqlite3, pytest; from pathlib import Path; '
+              'assert os.name == "nt" and sys.prefix != sys.base_prefix and Path(sys.base_prefix).samefile(sys.argv[1]); '
+              'assert importlib.util.find_spec("ouroboros") is None; '
+              'print(sys.version.split()[0], sqlite3.sqlite_version, pytest.__version__)')
+          try:
+              home = subprocess.run([str(shipped), '-I', '-S', '-c', SHIPPED_PROBE],
+                                    check=True, capture_output=True, text=True).stdout.strip()
+              seen = subprocess.run([str(tester), '-I', '-c', TESTER_PROBE, home],
+                                    check=True, capture_output=True, text=True).stdout.strip()
+          except (OSError, subprocess.CalledProcessError) as error:
+              end('NO_RUN', f'interpreter check failed: {(getattr(error, "stderr", None) or str(error))[-600:]}')
+          print(f'shipped interpreter {home}; Python, SQLite, pytest of the test env: {seen}; '
+                + git('--version').decode().strip(), flush=True)
+
+          command = [str(shipped), '-I', '-S', 'scripts/safe_test.py', '--temp-parent', str(temp),
+                     '--evidence-dir', str(proof), '--timeout', '900', '--',
+                     str(tester), '-m', 'pytest', '-p', 'no:cacheprovider', '-p', 'no:xdist', '-o', 'addopts=', '-q',
+                     '-rA', f'--ci-evidence-dir={public}', f'--junitxml={junit}', *IDS]
+          # Raw output stays on the runner. Only the bounded summary below reaches the job log.
+          with (work / 'command.log').open('xb') as output:
+              code = subprocess.run(command, cwd=repo, stdout=output, stderr=subprocess.STDOUT).returncode
+
+
+          def load(path):
+              try:
+                  return json.loads(path.read_bytes())
+              except (OSError, ValueError) as error:
+                  end('INCOMPLETE', f'exit {code}; {path.name} is missing or unreadable ({type(error).__name__})')
+
+
+          runs = list(proof.glob('run-*'))
+          if len(runs) != 1:
+              end('NO_RUN', f'exit {code}; {len(runs)} safe_test evidence folders')
+          result = load(runs[0] / 'result.json')
+          NOTES = ('stopped', 'launch_error', 'containment_error', 'evidence_error', 'evidence_fallback',
+                   'source_gap', 'interrupt_escalation')
+          print(f'exit {code}; execution {result.get("execution")}; '
+                + str({key: str(result[key])[:300] for key in NOTES if result.get(key)}), flush=True)
+          if result.get('execution') == 'not_run':
+              end('NO_RUN', 'the test command never started')
+          source = load(runs[0] / 'source' / 'source.json')
+          report = load(public / 'results.json')
+          try:
+              cases = ET.parse(junit).getroot().findall('.//testcase')
+          except (OSError, ET.ParseError) as error:
+              end('INCOMPLETE', f'exit {code}; JUnit is missing or unreadable ({type(error).__name__})')
+
+          gaps = [key for key in NOTES if result.get(key)]
+          if result.get('execution') != 'executed':
+              gaps.append('execution is not confirmed')
+          cleanup = result.get('cleanup')
+          if not isinstance(cleanup, dict) or cleanup.get('retained'):
+              gaps.append('scratch was not released')
+          clean = {'source_snapshot': 'complete', 'head': PRODUCT, 'diff_sha256': hashlib.sha256(b'').hexdigest(),
+                   'untracked': [], 'excluded_outputs': [], 'gaps': []}
+          if (any(source.get(key) != value for key, value in clean.items())
+                  or (source.get('base') or {}).get('tree') != TREE or (source.get('index') or {}).get('tree') != TREE
+                  or not source.get('repository') or not Path(source['repository']).samefile(repo)):
+              gaps.append('the source record does not show the clean product')
+
+          rows = report.get('reports') or []
+          if not code == result.get('returncode') == report.get('session_exit_code'):
+              gaps.append(f'exit statuses differ: {code}, {result.get("returncode")}, {report.get("session_exit_code")}')
+          if report.get('collection_failures') or report.get('collection_skips'):
+              gaps.append('collection failures or skips')
+          if report.get('tests_collected') != 10 or Counter(report.get('selected_nodeids') or []) != Counter(IDS):
+              gaps.append('the selection is not exactly the ten ids')
+          phases = Counter((row['nodeid'], row['phase']) for row in rows)
+          if any(row['is_subtest'] for row in rows) or phases != Counter(
+                  (case, phase) for case in IDS for phase in ('setup', 'call', 'teardown')):
+              gaps.append('not exactly one setup, call and teardown report for each id')
+
+
+          def junit_key(nodeid):
+              head = nodeid.split('[', 1)[0]
+              parts = head.split('::')
+              return ('.'.join([parts[0][:-3].replace('/', '.'), *parts[1:-1]]), parts[-1] + nodeid[len(head):])
+
+
+          if Counter((c.get('classname'), c.get('name')) for c in cases) != Counter(map(junit_key, IDS)):
+              gaps.append('the JUnit cases are not exactly the ten ids')
+
+          # Every skipped row carries wasxfail (None for a plain skip): any skip, xfail or xpass is not a pass here.
+          bad = [row for row in rows if row['outcome'] != 'passed' or 'wasxfail' in row]
+          marked = [(c, child) for c in cases for child in c if child.tag in ('failure', 'error', 'skipped')]
+          for row in bad[:20]:
+              print(f'  {row["outcome"]} in {row["phase"]}: {row["nodeid"]} {row.get("error_type") or ""}')
+          for case, child in marked[:20]:
+              if child.tag != 'skipped':
+                  spots = re.findall(r'^(?:tests|ouroboros|scripts)[\\/][\w./\\-]+\.py:\d+:', child.text or '', re.M)
+                  print(f'  {case.get("name")}: {spots[-1] if spots else "location not found"}')
+          if fault := checkout_fault():
+              gaps.append(f'after the run: {fault}')
+
+          if any(row['outcome'] == 'failed' for row in rows) or any(child.tag != 'skipped' for _, child in marked):
+              end('FAIL', 'at least one case failed' + (f'; also: {"; ".join(gaps)}' if gaps else ''))
+          if bad or marked:
+              gaps.append('a case was skipped, xfailed or xpassed')
+          if code:
+              gaps.append(f'the command exited {code}')
+          if gaps:
+              end('INCOMPLETE', '; '.join(gaps))
+          end('PASS', 'ten named cases, each with passed setup, call and teardown; exits, JUnit and source record agree')
