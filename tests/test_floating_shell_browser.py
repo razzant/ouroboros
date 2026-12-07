@@ -827,8 +827,8 @@ def test_a_file_dropped_on_the_bar_while_a_project_leaves_goes_to_the_room_shown
 # the point as a desktop's drag reaches it, then let go (or, with "leave", taken out of the window). While it is held and
 # after: the rooms whose field is lit and what the field says, which room the root names, how much of itself each part
 # shows (its own opacity times every box it lies in: 1 is untouched), the field's colour beside the soft crimson, the
-# ring round the composer, the Project's scrim, where the words stand against the field's first line and Send, and
-# whether they are said small and stand whole in their box.
+# ring round the composer, the Project's scrim, where the words stand against the field, the draft's visible box, a
+# staged reply and Send, and whether they are said small and stand whole in their box.
 WINDOW_DRAG = """async ([x, y, how]) => {
     const at = document.elementFromPoint(x, y), transfer = new DataTransfer();
     if (how === 'words') transfer.setData('text/plain', 'notes');
@@ -842,17 +842,19 @@ WINDOW_DRAG = """async ([x, y, how]) => {
     probe.style.background = 'var(--tone-crimson-soft)';
     const soft = getComputedStyle(probe).backgroundColor;
     probe.remove();
+    const box = (el) => { const b = el.getBoundingClientRect(); return { left: b.left, top: b.top, bottom: b.bottom, right: b.right, height: b.height }; };
     const picture = () => { const lit = rooms().filter((r) => r.querySelector('.drag-active'));
         const room = lit[0] || rooms().find((r) => r.getClientRects().length && !r.closest('[inert]'));
         const field = room?.querySelector('.chat-field'), input = room?.querySelector('textarea'), hint = lit[0]?.querySelector('.chat-drop-hint');
-        const box = (el) => { const b = el.getBoundingClientRect(); return { top: b.top, bottom: b.bottom, right: b.right, height: b.height }; };
-        const words = input && getComputedStyle(input);
+        const words = input && getComputedStyle(input), quote = room?.querySelector('.chat-quote--composer');
         return { lit: lit.map((r) => r.id), receives: document.documentElement.dataset.fileDrop || null,
-            words: hint && getComputedStyle(hint).display !== 'none' ? hint.textContent : '', hint: hint ? box(hint) : null,
-            fit: hint ? { small: 'wraps' in hint.dataset, whole: hint.scrollWidth <= hint.clientWidth && hint.scrollHeight <= hint.clientHeight + 1 } : null,
+            words: hint && getComputedStyle(hint).visibility === 'visible' ? hint.textContent : '', hint: hint ? box(hint) : null,
+            fit: hint ? { small: hint.hasAttribute('data-wraps'), whole: hint.scrollWidth <= hint.clientWidth && hint.scrollHeight <= hint.clientHeight } : null,
             field: field ? { shows: shows(field), lit: getComputedStyle(field).backgroundColor === soft, ...box(field) } : null,
-            draft: input ? { value: input.value, shows: shows(input),
+            draft: input ? { value: input.value, shows: shows(input), scrolled: input.scrollTop,
+                top: input.getBoundingClientRect().top + (input.scrollTop ? 0 : parseFloat(words.paddingTop)),
                 line: input.getBoundingClientRect().top + parseFloat(words.paddingTop) + parseFloat(words.lineHeight) / 2 } : null,
+            quote: quote ? quote.getBoundingClientRect().bottom : null,
             send: room ? room.querySelector('.chat-send-group').getBoundingClientRect().left : null,
             ring: room ? getComputedStyle(room.querySelector('.chat-input-wrap')).boxShadow : null,
             sidebar: shows(document.querySelector('#primary-sidebar')),
@@ -1024,29 +1026,50 @@ def test_where_nobody_receives_a_file_the_window_still_keeps_it_from_the_browser
 
 
 def test_a_typed_draft_stays_whole_under_the_words_of_a_file_drag(shell_ui):
-    """In an empty field the words stand where the placeholder stands, on its line. With a typed draft they stand above
-    the draft's first line, inside the field, and the draft stays whole and shown as it was; either way the field keeps
-    its height."""
+    """In an empty field the words stand where the placeholder stands, on its line, and no height moves. Beside a typed
+    draft they have a line of their own inside the field, above the top of the draft's visible box: one line of tall
+    letters and marks, a draft that scrolls at the field's cap (its box starts at its edge), and under a staged reply's
+    quote. The draft stays whole, shown and scrolled as it was, and it, Send and the field's lower edge keep their
+    places while the drag runs."""
     page = _desk(shell_ui)
     facts = {"engine": shell_ui["engine"]}
     try:
         facts["empty"] = _window_drag(page, "#chat-messages", "leave")
-        page.fill("#chat-input", "A typed draft stays whole")
-        facts["draft"] = _window_drag(page, "#chat-messages", "leave")
+        page.fill("#chat-input", "ЙЁÉÅ tall letters and marks")
+        facts["line"] = _window_drag(page, "#chat-messages", "leave")
+        page.fill("#chat-input", "\n".join(f"Line {row} of a draft that scrolls at the cap" for row in range(1, 13)))
+        page.evaluate("() => { const input = document.querySelector('#chat-input'); input.scrollTop = input.scrollHeight; }")
+        facts["scrolled"] = _window_drag(page, "#chat-messages", "leave")
+        page.fill("#chat-input", "A draft under a reply")
+        page.locator("#chat-messages .chat-message-reply").last.click()
+        # The strip opens by its fold (chat_reply.js marks the motion): measure where it rests.
+        page.wait_for_function("""() => { const strip = document.querySelector('#page-chat .chat-quote--composer');
+            return strip && !strip.hasAttribute('data-motion') && !strip.hasAttribute('data-hold'); }""")
+        page.wait_for_timeout(300)
+        facts["reply"] = _window_drag(page, "#chat-messages", "leave")
     finally:
         record(f"window-drop-draft-{shell_ui['engine']}", facts)
         page.close()
-    empty, draft = facts["empty"], facts["draft"]
-    for seen in (empty, draft):
-        held, rest = seen["held"], seen["after"]
-        assert held["words"] == ANYWHERE + "Main" and held["field"]["height"] == rest["field"]["height"], ("no height moves", seen)
-        assert held["hint"]["top"] >= held["field"]["top"] and held["hint"]["bottom"] <= held["field"]["bottom"], (
-            "the words stand inside the field", seen)
+    empty = facts["empty"]
     words = empty["held"]["hint"]
+    assert empty["held"]["words"] == ANYWHERE + "Main", empty
     assert abs((words["top"] + words["bottom"]) / 2 - empty["held"]["draft"]["line"]) <= 1.5, ("on the placeholder's line", empty)
-    held = draft["held"]
-    assert held["draft"] == {**draft["after"]["draft"], "value": "A typed draft stays whole", "shows": 1}, ("the draft stays whole", draft)
-    assert held["hint"]["bottom"] <= held["draft"]["line"], ("the words stand above the draft's first line", draft)
+    assert empty["held"]["field"]["height"] == empty["after"]["field"]["height"], ("an empty field moves nothing", empty)
+    for case in ("line", "scrolled", "reply"):
+        seen = facts[case]
+        held, rest = seen["held"], seen["after"]
+        assert held["words"] == ANYWHERE + "Main", (case, seen)
+        assert held["hint"]["top"] >= held["field"]["top"] and held["hint"]["bottom"] <= held["field"]["bottom"], (
+            "the words stand inside the field", case, seen)
+        assert held["hint"]["bottom"] <= held["draft"]["top"] + 0.5, ("above the top of the draft's visible box", case, seen)
+        assert held["draft"] == {**rest["draft"], "shows": 1} and held["draft"]["value"], (
+            "the draft stays whole, in its place, scrolled as it was", case, seen)
+        assert abs(held["field"]["bottom"] - rest["field"]["bottom"]) <= 0.5 and held["send"] == rest["send"], (
+            "the field's lower edge and Send keep their places", case, seen)
+    assert facts["scrolled"]["held"]["draft"]["scrolled"] > 0, ("the case: a draft scrolled at the cap", facts["scrolled"])
+    reply = facts["reply"]["held"]
+    assert reply["quote"] and facts["line"]["held"]["quote"] is None, ("the case: a staged reply", facts)
+    assert reply["hint"]["top"] >= reply["quote"] - 0.5, ("with a staged reply the words are below its quote", reply)
 
 
 def test_a_real_file_drag_ends_at_a_frame_and_at_the_windows_edge(shell_ui, tmp_path):

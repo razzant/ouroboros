@@ -5215,10 +5215,11 @@ html[data-layout="stack"] .chat-page-header > .app-page-actions {
 
 /* A file dragged from the desktop (window_file_drop.js; DESIGN "Composer owner controls"). Only the receiving room's
    field lights, in the soft crimson of a choice, and says where the file goes: where the placeholder stands in an empty
-   field (in two small lines there, where one line does not fit: the module measures it and marks the words), and in a
-   small line above the first line of a typed draft, which stays in its place and whole. The words keep to the part of
-   the field that shows (--file-drop-covered: what a docked Project's panel covers of Main's). Nothing changes a height,
-   and the words end before Send. */
+   field (in two small lines there, where one line does not fit: the module measures it and marks the words), and
+   beside a typed draft in a small line of its own, the field's first line: under a staged reply and above the draft,
+   whose box it never enters. The field grows by that line while the drag runs; the draft, "+" and Send keep their
+   places. The words keep to the part of the field that shows (--file-drop-covered: what a docked Project's panel
+   covers of Main's) and end before Send. */
 :is(#chat-input-area, .chat-input-area).drag-active .chat-field { background: var(--tone-crimson-soft); }
 .chat-drop-hint {
     display: none;
@@ -5246,8 +5247,13 @@ html[data-layout="stack"] .chat-page-header > .app-page-actions {
     line-height: var(--line-meta);
     white-space: normal;
 }
+.drag-active .chat-text-box { flex-wrap: wrap; }
 .drag-active textarea:not(:placeholder-shown) + .chat-drop-hint {
-    inset-block-start: calc(var(--space-1) / 2 - var(--space-2));  /* in the text row's upper padding */
+    position: static;
+    order: -1;
+    flex: none;
+    width: calc(100% - 8px - var(--file-drop-covered, 0px));
+    margin: calc(var(--space-1) - var(--space-2)) 4px 0;  /* half of the text row's upper padding is the line's */
     font-size: var(--type-meta);
     line-height: var(--line-meta);
 }
