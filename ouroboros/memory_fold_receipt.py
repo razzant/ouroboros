@@ -16,16 +16,29 @@ CLOSE = ("Originals remain readable by address; this task's view is unchanged by
          "story as it stands now; an integrating start whose gate prices a shortest telling shows it in its facts.")
 
 
+UNMARKED = ("written without a verified lead mark: the host could not verify that the request that wrote it carried "
+            "the lead instruction (in the tool's schema, or in its entry of my connections map), so this record stays "
+            "whole where a marked one would stand as its first sentence, and its opening can stand for it only as an "
+            "emergency form")
+
+
+def unmarked_fact(record: Mapping[str, Any]) -> List[str]:
+    """A page's, part's or note's fact line when it carries no ``metadata.lead_rule`` (``chronicle_lead``); else none."""
+    meta = record.get("metadata") if isinstance(record.get("metadata"), dict) else {}
+    return [UNMARKED] if record.get("kind") in ("page", "part", "note") and "lead_rule" not in meta else []
+
+
 def fold_receipt(saved: Optional[Mapping[str, Any]], build: Callable[[], List[str]]) -> str:
-    """The receipt of a saved write: ``build``'s lines (every read the receipt needs happens inside it), then where the
-    effect is read. A receipt that cannot be read back still answers saved, with the record's id."""
+    """The receipt of a saved write: ``build``'s lines (every read the receipt needs happens inside it), the committed
+    record's unmarked fact, then where the effect is read. A receipt that cannot be read back still answers saved, with
+    the record's id."""
     try:
         lines = build()
     except Exception as exc:  # the write is saved: its receipt says so, never an error
         saved = saved or {}
         lines = [f"saved: {saved.get('kind') or 'record'} {saved.get('id')}; the rest of this receipt could not be read "
                  f"back ({type(exc).__name__})"]
-    return "\n".join([*lines, CLOSE])
+    return "\n".join([*lines, *unmarked_fact(saved or {}), CLOSE])
 
 
 def _n(count: int, noun: str) -> str:
