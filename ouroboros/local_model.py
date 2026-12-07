@@ -591,6 +591,8 @@ class LocalModelManager:
         is this launch's status and error (none of the last start's stays); one while a server runs is that server's."""
         if self._proc is not None and self._proc.poll() is None:  # the status stays that launch's own (Astra r6 A5)
             raise RuntimeError("The local model is already starting or running. Stop it first.")
+        with self._lock:
+            self._started_after_install = after_install  # also of a start that ends here, before the server starts
         try:
             return self._find_or_fetch(source, filename, progress_cb, after_install)
         except Exception as e:
@@ -947,6 +949,7 @@ class LocalModelManager:
         """Forget the launch: no process, offline, nothing of it shown (the caller holds the lock)."""
         self._proc = None
         self._status = "offline"
+        self._started_after_install = False
         self._applied_settings = {}
         self._error = None
         self._context_length = 0
