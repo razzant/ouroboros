@@ -50,7 +50,7 @@ log = logging.getLogger("ouroboros.llm")
 #   them");
 # - <|tool_response> ends generation (src/llama-vocab.cpp's end-of-generation list, "gemma4") before it joins the
 #   text, so a reply ends at its last <tool_call|>;
-# - the built-in runtime installs the newest llama-cpp-python (local_model.py); 0.3.38's generic handler parses no
+# - the built-in runtime installs llama-cpp-python 0.3.38 (local_model_launch.py); its generic handler parses no
 #   call (llama_chat_format.py).
 # Stale support: a build whose markers are CONTROL tokens prints none of them, so its calls stay text and Setup's Test
 # says tool calling failed. Stale absence: a vendor that parses the calls itself returns tool_calls, and the lane then
