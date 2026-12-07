@@ -1229,7 +1229,7 @@ def _forward_to_worker(
     Descendants receive ancestor/relayed context; contributions inside one tree
     (parent, sibling, any task sharing the root) retain their relation. Listed
     roots and inline Presence receive independent task context. Receipts prove
-    persistence, not a read, in the recipient's drive."""
+    persistence, not a read, in the recipient's drive, and say when its own sleep will not wake on it (``letter_waits``)."""
     from ouroboros.owner_mailbox import (
         PEER_RELATION_LABELS, PROVENANCE_INDEPENDENT_TASK, PROVENANCE_PEER_TASK, TASK_MESSAGE_MAX_CHARS,
         write_task_message,
@@ -1355,6 +1355,8 @@ def _forward_to_worker(
     except Exception:
         drain_ended = False
     receipt = mail_write_receipt(status, drain_ended=drain_ended)["receipt"]
+    from ouroboros.model_sleep import letter_waits  # the recipient record this call read: no further read
+    waits = "" if receipt == MAIL_RETAINED_UNREAD else letter_waits(data, current_task_id, provenance)
     if receipt == MAIL_RETAINED_UNREAD:
         return (f"Message forwarded to task {tid}: written to its mailbox ({MAIL_RETAINED_UNREAD}); task {tid}'s "
                 "own drain has already ended, so no checkpoint will read it: its result keeps it as unread mail. "
@@ -1377,18 +1379,18 @@ def _forward_to_worker(
                    if listed_root is not None else "")
         return (f"Message forwarded to task {tid}: written to its mailbox{as_from} ({MAIL_QUEUED}). "
                 "Read status is unconfirmed. If the task ends before reading the message, its result keeps it "
-                f"as unread mail.{observed} Files cannot be attached to messages between tasks.")
+                f"as unread mail.{observed}{waits} Files cannot be attached to messages between tasks.")
     if provenance == PROVENANCE_PEER_TASK:
         # A Presence turn may already be over: persistence is proven, a read is not.
         read_note = ("This proves persistence, not that its model read it; if the turn continues, "
                      "its checkpoint can read it." if observed else "it reads it at its next checkpoint.")
         return (f"Message forwarded to task {tid}: written to its mailbox as a message from a peer task "
                 f"({as_peer}; never owner text or an ancestor's steering){'.' if observed else ';'} "
-                f"{read_note}{observed} Files cannot be attached to messages between tasks.")
+                f"{read_note}{observed}{waits} Files cannot be attached to messages between tasks.")
     if listed_root is not None:
         return (f"Message forwarded to task {tid}: written to its mailbox as a message from this task "
-                "(never owner text); it reads it at its next checkpoint. Files cannot be attached to messages between tasks.")
-    return f"Message forwarded to task {tid}"
+                f"(never owner text); it reads it at its next checkpoint.{waits} Files cannot be attached to messages between tasks.")
+    return f"Message forwarded to task {tid}" + (f".{waits}" if waits else "")
 
 
 def get_tools() -> List[ToolEntry]:

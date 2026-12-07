@@ -105,7 +105,7 @@ def named_tasks(sleep: Any) -> List[str]:
     return [str(task) for task in dict.fromkeys([*(sleep.get("tasks") or ()), *(sleep.get("senders") or ())]) if task]
 
 
-# What a sleep waits for, said once for the mind (its arming answer) and the owner (the work line,
+# What a sleep waits for, said once for the mind (its arming answer, a writer's receipt) and the owner (the work line,
 # ``gateway.work_status``): one short clause per kind of its selection, in this order and joined by "or" after
 # "Sleeping until", its chosen time last. A named task's letter and end are one clause; a task wait says its own
 # terminal rule; a sleep that chose only a time also wakes on any message and says so. A record that saved no selection
@@ -157,6 +157,29 @@ def sleep_text(wake: List[Dict[str, Any]], mark: Any = str) -> str:
         return phrase.format(name=mark(clause.get("name")), count=clause.get("count"), time=clause.get("at"))
 
     return "Sleeping until " + " or ".join(map(said, wake)) if wake else ""
+
+
+def letter_waits(recipient: Any, writer: str, provenance: str = "") -> str:
+    """A writer's receipt (``tools.core._forward_to_worker``): the sentence saying that this letter waits for its
+    recipient's wake, ``""`` when the recipient is not asleep in its own model sleep or the letter wakes it.
+
+    Read from the recipient's effective record the writer already loaded, no further read: a warm sleep's selection
+    rides its waiting ``owner_wait``, a cold one's its paused ``budget_pause``. A letter wakes a sleep that takes any
+    mail or names the writer, and a typed escalation wakes any (owner words never come this way)."""
+    from ouroboros.model_detach import is_detach
+
+    row = recipient if isinstance(recipient, Mapping) else {}
+    wait, pause = row.get("owner_wait"), row.get("budget_pause")
+    sleep = (wait.get("sleep") if isinstance(wait, Mapping) and wait.get("reason") == "sleep"
+             and wait.get("state") == "waiting" and not wait.get("wait_ended_at") else
+             pause.get("sleep") if isinstance(pause, Mapping) and pause.get("reason") == "sleep"
+             and pause.get("state") == "paused" else None)
+    if (not isinstance(sleep, Mapping) or is_detach(sleep) or sleep.get("any_mail") is True
+            or provenance == "descendant_task" or str(writer or "") in named_tasks(sleep)):
+        return ""
+    said = sleep_text(sleep_wake(sleep, {task: task for task in named_tasks(sleep)})).removeprefix("Sleeping until ")
+    return (f" Task {row.get('task_id') or ''} is asleep" + (f" until {said}" if said else "")
+            + "; this message waits until it wakes.")
 
 
 def selectors(ctx: Any, *, senders: Any = None, tasks: Any = None, runs: Any = None, services: Any = None,
