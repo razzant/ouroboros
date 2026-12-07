@@ -392,3 +392,103 @@ def test_dispatched_transport_failure_never_claims_visual_inspection(tmp_path, s
     image = facts["native_tool_receipts"][0]["image_attachment"]
     assert image["status"] == "unconfirmed" and image["delivered"] is False and not image.get("deliveries")
     assert facts["native_transcript_chars"] == native._wire_size(llm.calls[1]["messages"], llm.calls[1]["tools"])
+
+
+# --- K14: the readers a native seat is pointed at are the seat's own ------------------------------------------------
+
+def _tool_replies(call):
+    return {m["tool_call_id"]: str(m["content"]) for m in call["messages"] if m["role"] == "tool"}
+
+
+@pytest.mark.parametrize("vision_route", [True, False])
+def test_a_change_review_seat_holds_the_text_readers_on_any_route(tmp_path, monkeypatch, vision_route):
+    """One inspection set for every native surface: a change review's seat is offered the PDF and ZIP readers beside
+    view_image, on an image-incapable route too, and reads with them; their registered alias (ocr_pdf) is offered to
+    no seat, and enable_tools stays withheld."""
+    from tests.test_tool_usability_slice import _write_pdf
+
+    monkeypatch.setattr("ouroboros.vision_routing.supports_vision", lambda *a, **kw: vision_route)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _write_pdf(repo / "spec.pdf", ["Spec text"], binary=True)
+    llm = _ScriptedLLM([{"tool_calls": [_tool_call("extract_pdf_text", {"path": "spec.pdf"}, "pdf"),
+                                        _tool_call("ocr_pdf", {"path": "spec.pdf"}, "alias"),
+                                        _tool_call("enable_tools", {"tools": "run_script"}, "load")]},
+                        {"content": _VERDICT}])
+    assert native.NativeToolRoundReviewExecutor(_assignment(repo, llm), llm=llm).execute().raw_text == _VERDICT
+    offered = {tool["function"]["name"] for tool in llm.calls[0]["tools"]}
+    assert {"read_file", "view_image", "extract_pdf_text", "read_archive"} <= offered
+    assert not offered & {"ocr_pdf", "enable_tools", "extract_video_frames"}
+    replies = _tool_replies(llm.calls[1])
+    assert "Spec text" in replies["pdf"]
+    assert replies["alias"].startswith("⚠️") and replies["load"].startswith("⚠️"), replies
+
+
+def test_the_inspection_registry_never_withholds_a_held_reader_through_its_alias(tmp_path):
+    """The seam of the disabled set (``inspection_registry``): the dispatch guard withholds ocr_pdf and
+    extract_pdf_text together, so the set keeps a held reader's registered alias out of disabled_tools. Both ways:
+    the held reader dispatches, and the same context with the alias withheld refuses it; tools outside the set stay
+    withheld."""
+    from tests.test_tool_usability_slice import _write_pdf
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _write_pdf(repo / "spec.pdf", ["Spec text"], binary=True)
+    registry, ctx, _schemas = native.inspection_registry(str(repo), str(tmp_path))
+    disabled = ctx.task_contract["disabled_tools"]
+    assert "ocr_pdf" not in disabled and "enable_tools" in disabled
+    assert "Spec text" in registry.execute("extract_pdf_text", {"path": "spec.pdf"})
+    assert registry.execute("enable_tools", {"tools": "run_script"}).startswith("⚠️")
+    ctx.task_contract = {**ctx.task_contract, "disabled_tools": [*disabled, "ocr_pdf"]}
+    assert "Spec text" not in registry.execute("extract_pdf_text", {"path": "spec.pdf"})
+
+
+def test_a_result_seat_reads_produced_pdf_and_deck_text_from_their_exact_copies(tmp_path, monkeypatch, screenshot):
+    """A real result review (``review_change(subject="result")``: parts ["result"] through the common fan-out to a
+    native api seat). The seat reads a two-page PDF (a text page and one without a text layer) and a deck's slide
+    member from their retained copies; the empty page is stated with its number and no tool; read_file on each copy
+    names the reader the seat holds, never enable_tools, which nothing sent to the seat names."""
+    import zipfile
+
+    from ouroboros.tools import review as review_mod
+    from ouroboros.tools.review_change import run_review_change
+    from ouroboros.tools.review_result import produced_material
+    from tests.review_pool_rosters import pool_roster, pool_seat, set_review_pool
+    from tests.test_review_change_end_to_end import _foreign_project
+    from tests.test_tool_usability_slice import _write_pdf
+
+    ctx, _project = _foreign_project(tmp_path, monkeypatch)
+    set_review_pool(monkeypatch, pool_roster(pool_seat("t1", "openai/fake-reviewer", delivery="native")))
+    monkeypatch.setenv("OPENROUTER_API_KEY", "fixture-review-key")
+    deck = io.BytesIO()
+    with zipfile.ZipFile(deck, "w", zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("[Content_Types].xml", "<Types/>")
+        archive.writestr("ppt/slides/slide1.xml", "<p:sld><a:t>Quarter results: 42</a:t></p:sld>")
+    pdf = _write_pdf(tmp_path / "report.pdf", ["Revenue grew 42 percent", ""], binary=True).read_bytes()
+    for name, data in (("report.pdf", pdf), ("deck.pptx", deck.getvalue()), ("cover.png", screenshot)):
+        store_task_artifact_bytes(ctx.drive_root, ctx.task_id, name, data)
+    copies = {pathlib.Path(row["path"]).name: row["retained"] for row in produced_material(ctx)["files"]}
+    assert sorted(copies) == ["cover.png", "deck.pptx", "report.pdf"]
+    reviewer = _ScriptedLLM([
+        {"tool_calls": [_tool_call("extract_pdf_text", {"path": copies["report.pdf"]}, "pdf"),
+                        _tool_call("read_archive", {"path": copies["deck.pptx"], "member": "ppt/slides/slide1.xml"},
+                                   "slide"),
+                        *(_tool_call("read_file", {"path": copy}, f"raw {name}") for name, copy in copies.items())]},
+        {"content": "[]"}])
+    monkeypatch.setattr(review_mod, "LLMClient", lambda *_a, **_k: reviewer)
+    outcome = run_review_change(ctx, subject="result", answer="The report, the deck and its cover are ready.")
+    assert outcome["aggregate"] == "PASS" and len(reviewer.calls) == 2, outcome
+    offered = {tool["function"]["name"] for tool in reviewer.calls[0]["tools"]}
+    assert {"extract_pdf_text", "read_archive", "view_image"} <= offered and not offered & {"ocr_pdf", "enable_tools"}
+    replies = _tool_replies(reviewer.calls[1])
+    assert "Revenue grew 42 percent" in replies["pdf"]
+    assert ("- 1 page(s) 2: no text layer (scanned/image-only?); this tool reads only that layer (no OCR), so their "
+            "content was not read") in replies["pdf"].splitlines()
+    assert not any(door in replies["pdf"] for door in ("view_image", "vlm_query", "render"))
+    assert "Quarter results: 42" in replies["slide"]
+    assert "(it is a PDF); extract_pdf_text(path=" in replies["raw report.pdf"]
+    assert "(it is a ZIP archive); read_archive(" in replies["raw deck.pptx"]
+    assert "(it is a PNG image); view_image(path=" in replies["raw cover.png"]
+    sent = json.dumps([[m for m in call["messages"] if m["role"] != "assistant"] for call in reviewer.calls]
+                      + [reviewer.calls[0]["tools"]], ensure_ascii=False)
+    assert "enable_tools" not in sent

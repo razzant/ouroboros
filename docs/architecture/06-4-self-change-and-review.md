@@ -10,7 +10,7 @@ This part gives me safe self-change and my immune system. `prepare_self_change` 
 
 #### Native tool-round episode
 
-`review_native_episode.py::NativeToolRoundReviewExecutor` serves native API and deep self-review rows: reads stay on canonical roots under `local_readonly_subagent` with network off. `review_native_images.py` stages `view_image` pixels by hash (docstring). Commit/change/preflight use two-part briefs; assignment and source manifest share one cache marker.
+`review_native_episode.py::NativeToolRoundReviewExecutor` serves native API and deep self-review rows: reads stay on canonical roots under `local_readonly_subagent` with network off, with one tool set on every surface (`_INSPECTION_TOOL_NAMES`, the PDF text and ZIP readers among them; a held reader's alias is never withheld, since dispatch withholds a spelling pair together). None of them draws a page, slide or web page, cuts a film or plays sound: the seat is told that what a person would see or hear there stays "not seen". `review_native_images.py` stages `view_image` pixels by hash (docstring). Commit/change/preflight use two-part briefs; assignment and source manifest share one cache marker.
 
 P13 permits no round or character cap; deadlines, timeouts, ledger and provider limits still bound sends, and layout hints choose inline versus paged sources, never execution. `native_context` records serialized characters, window evidence, previous usage and output allowance, never free tokens. Image receipts separate source hash, delivered pixels and unavailable input; attachment or captions prove no inspection. `compact_context` keeps authored views. Receipts record `ctx.last_read_view` / `display_map` ranges, not coverage (§6 The coupling question).
 

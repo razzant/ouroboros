@@ -452,8 +452,9 @@ def test_run_script_preparation_failure_cites_an_existing_dispatch_record(script
 # PDF text layer
 # ---------------------------------------------------------------------------
 
-def _write_pdf(path: pathlib.Path, page_texts: list[str]) -> pathlib.Path:
-    """A minimal PDF: a page with text has a text layer; an empty page has none."""
+def _write_pdf(path: pathlib.Path, page_texts: list[str], *, binary: bool = False) -> pathlib.Path:
+    """A minimal PDF: a page with text has a text layer; an empty page has none. ``binary`` adds the comment of
+    high bytes real writers put after the header, so the file is no longer UTF-8 text."""
     objects: list[bytes] = [b"", b"", b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"]
     kids = []
     for text in page_texts:
@@ -464,7 +465,7 @@ def _write_pdf(path: pathlib.Path, page_texts: list[str]) -> pathlib.Path:
         kids.append(len(objects))
     objects[0] = b"<< /Type /Catalog /Pages 2 0 R >>"
     objects[1] = f"<< /Type /Pages /Kids [{' '.join(f'{k} 0 R' for k in kids)}] /Count {len(kids)} >>".encode()
-    out, offsets = bytearray(b"%PDF-1.4\n"), []
+    out, offsets = bytearray(b"%PDF-1.4\n" + (b"%\xe2\xe3\xcf\xd3\n" if binary else b"")), []
     for number, body in enumerate(objects, 1):
         offsets.append(len(out))
         out += f"{number} 0 obj\n".encode() + body + b"\nendobj\n"

@@ -180,14 +180,16 @@ def native_or_packet_attempt_rail(slot: Any, two_send_surface: bool) -> Any:
 
 _INSPECTION_TOOL_NAMES = (
     "read_file", "list_files", "search_code", "query_code", "query_data",
-    "vcs_read", "compact_context", "view_image",
+    "vcs_read", "compact_context", "view_image", "extract_pdf_text", "read_archive",
 )
 
 _NATIVE_REVIEW_INSTRUCTIONS = (
     "You are an independent Ouroboros reviewer running a bounded read-only "
     "inspection episode. Retrieve the evidence yourself with the tools you are "
     "given over the bound repository and admitted retained evidence. You cannot "
-    "modify anything and have no shell. Read LARGE files in bounded chunks "
+    "modify anything and have no shell. None of your tools draws a page, a slide or a web page, cuts a film's "
+    "frames or plays sound: what a person would see or hear there and you could not is \"not seen\", never judged "
+    "from source, file names or bytes. Read LARGE files in bounded chunks "
     "(read_file supports start_line/max_lines and start_char for long lines) instead of requesting a whole large "
     "document at once. The full required review surface may need several working views. "
     "compact_context(inspect=true) reports the observed view, complete units, window "
@@ -295,7 +297,10 @@ def inspection_registry(root: str, drive_root: Any, task_id: str = "") -> tuple[
     Reuses the existing capability machinery wholesale instead of a new
     allowlist mechanism: the ``local_readonly_subagent`` constraint gives
     the read-only operation/root matrix, ``disabled_tools`` trims its
-    broader name allowlist down to inspection tools, and the resource
+    broader name allowlist down to inspection tools (a held tool's registered
+    alias stays: the dispatch guard withholds a spelling pair together, so a
+    withheld ``ocr_pdf`` would withhold ``extract_pdf_text``; the schemas name
+    the held tools only), and the resource
     contract keeps extension/MCP discovery off. ``registry._ctx`` is
     per-instance, so the worker's own registry/context is never touched.
     ``drive_root`` is the data plane the inspection tools may read: an
@@ -312,6 +317,8 @@ def inspection_registry(root: str, drive_root: Any, task_id: str = "") -> tuple[
     from ouroboros.tools.review_helpers import REPO_ROOT
 
     registry = ToolRegistry(repo_dir=_pathlib.Path(root), drive_root=_pathlib.Path(drive_root))
+    held = {*_INSPECTION_TOOL_NAMES, *(entry.name for entry in registry._entries.values()
+                                       if entry.alias_for in _INSPECTION_TOOL_NAMES)}
     ctx = ToolContext(
         repo_dir=_pathlib.Path(root),
         system_repo_dir=REPO_ROOT,
@@ -321,9 +328,7 @@ def inspection_registry(root: str, drive_root: Any, task_id: str = "") -> tuple[
         task_constraint={"mode": "local_readonly_subagent"},
         task_contract={
             "allowed_resources": {"network": False, "web": False},
-            "disabled_tools": sorted(
-                set(LOCAL_READONLY_SUBAGENT_TOOL_NAMES) - set(_INSPECTION_TOOL_NAMES)
-            ),
+            "disabled_tools": sorted(set(LOCAL_READONLY_SUBAGENT_TOOL_NAMES) - held),
         },
     )
     from ouroboros.usage_accounting import current_usage_scope
