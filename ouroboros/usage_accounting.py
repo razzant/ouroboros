@@ -27,7 +27,7 @@ from ouroboros.physical_attempt_context import PhysicalAttemptContext, dispatche
 from ouroboros.pricing import estimate_cost_optional
 from ouroboros._usage_response import (
     _normalized_input_token_usage, _reported_token_count, chat_usage_fields, observed_processing_mode, usage_from_failure, usage_from_response,
-    _plain, _provider_exception_facts, failure_settlement_price, physical_failure_evidence, refusal_failure_payload, provider_cost_value, refusal_conflicts,
+    _plain, _provider_exception_facts, failure_settlement_price, physical_failure_evidence, physical_timing_fields, refusal_failure_payload, provider_cost_value, refusal_conflicts,
 )
 from ouroboros.review_dispatch import invoke_bound_api_review_paid_stamp
 from ouroboros.transport_custody import ProcessingNotStarted, release_pre_dispatch_attempt, report_attempt_end, single_send_claim
@@ -1106,7 +1106,7 @@ def mark_unresolved(reservation: AttemptReservation, reason: str, *, token_sourc
     except Exception:
         safe_reason = "provider_outcome_unknown:redaction_failed"
     _transition(reservation, "unresolved", reason=safe_reason[:500],
-                **chat_usage_fields(token_source, reservation.attempt_id))
+                **chat_usage_fields(token_source, reservation.attempt_id), **physical_timing_fields(token_source, reservation.attempt_id))
 
 
 def terminalize_abandoned_attempt(
@@ -1160,27 +1160,25 @@ def settle_attempt(
 def apply_provider_price_receipt(drive_root, attempt_id: str, receipt: dict, *, expected_revision=None) -> dict:
     """Apply a provider-validated exact-attempt fact, preserving other observations.
 
-    Provider leaves prove source bytes before calling this writer. Binding is
-    opaque here: only its exact equality with the attempt's binding matters.
-    Callers own live task/review custody checks; price evidence grants no right
-    to take over an active send or continue its response.
-    Final identity/price repeats are duplicates; a different final price conflicts.
-    Stale nonfinal revisions never report an applied effect. No network runs here.
+    Provider leaves prove source bytes before calling this writer. Binding is opaque here: only its exact equality
+    with the attempt's binding matters. Callers own live task/review custody checks; price evidence grants no right
+    to take over an active send or continue its response. Final identity/price repeats are duplicates; a different
+    final price conflicts. Stale nonfinal revisions never report an applied effect. No network runs here. The price
+    settles money only: the receipt's ``prior`` keeps the send's own recorded outcome (an answer's settlement, or
+    none), which ``route_inspection`` reads as that answer's.
     """
     from ouroboros.usage_ledger import provider_price_refinable
     from ouroboros._usage_money import amount
 
     root = _drive_root(drive_root)
     cost = provider_cost_value(receipt.get("cost_usd")) if isinstance(receipt, dict) else None
-    if (cost is None or receipt.get("attempt_id") != attempt_id
-            or not receipt.get("evidence_ref") or not isinstance(receipt.get("binding"), dict)
-            or not receipt["binding"]):
+    if (cost is None or receipt.get("attempt_id") != attempt_id or not receipt.get("evidence_ref")
+            or not isinstance(receipt.get("binding"), dict) or not receipt["binding"]):
         return {"status": "ineligible", "reason": "invalid_price_fact"}
     with _locked(root, migrate=False) as view:
         current = view.attempt(attempt_id)
         binding = (current or {}).get("provider_receipt_binding")
-        if (binding is None or receipt["binding"] != binding
-                or receipt.get("provider") != current.get("provider")):
+        if binding is None or receipt["binding"] != binding or receipt.get("provider") != current.get("provider"):
             return {"status": "ineligible", "reason": "binding_mismatch"}
         if current.get("cost_final") is True:
             return {"status": "duplicate" if amount(current.get("cost_usd")) == amount(cost) else "conflict", "row": current}
@@ -1189,8 +1187,9 @@ def apply_provider_price_receipt(drive_root, attempt_id: str, receipt: dict, *, 
         if expected_revision is not None and current["revision"] != expected_revision:
             return {"status": "stale", "row": current}
         row = {key: value for key, value in current.items() if key not in {"seq", "ts", "revision", "pre_compaction_seq"}}
+        prior = {key: current.get(key) for key in ("state", "settle_reason")}
         row.update(state="settled", cost_usd=cost, cost_final=True, settle_reason="late_receipt",
-                   provider_price_receipt=copy.deepcopy(receipt))
+                   provider_price_receipt={**copy.deepcopy(receipt), "prior": prior})
         stored = view.write(row, current)
         from ouroboros.usage_admission import row_accounting_stash
 
@@ -1346,7 +1345,7 @@ def _terminalize_failed_attempt(reservation: AttemptReservation, exc: BaseExcept
     if isinstance(exc, ProcessingNotStarted) and not tier_conflict and not (reservation.opencode_go and priced):
         _transition(reservation, "settled", cost_usd=priced[1] if priced else None,
                     cost_final=priced is not None, settle_reason="processing_not_started",
-                    **chat_usage_fields(exc, reservation.attempt_id))
+                    **chat_usage_fields(exc, reservation.attempt_id), **physical_timing_fields(exc, reservation.attempt_id))
         return "settled"
     if priced:
         # A reconciled provider bill settles, a reported zero included, even with work evidence.
@@ -1356,7 +1355,7 @@ def _terminalize_failed_attempt(reservation: AttemptReservation, exc: BaseExcept
     if provider == "openrouter" and not reservation.provider_reported_cost_only and not tier_conflict:
         for reason, predicate in (("pre_routing_rejection", _is_pre_routing_rejection), ("tos_rejection", _is_tos_rejection)):
             if predicate(exc) and not refusal_conflicts(exc, retained_payload=payload):
-                _transition(reservation, "settled", cost_usd=0.0, cost_final=True, settle_reason=reason)
+                _transition(reservation, "settled", cost_usd=0.0, cost_final=True, settle_reason=reason, **physical_timing_fields(exc, reservation.attempt_id))
                 return "settled"
     if not tier_conflict and isinstance(stream_usage, dict) and stream_usage:
         _, _, billed = usage_from_response({"usage": stream_usage}, provider=provider, opencode_go=reservation.opencode_go)

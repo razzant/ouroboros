@@ -388,6 +388,25 @@ test('a caption follows the newest message only for a reader who is there', () =
     assert.equal(feed.scrollTop, 100);
 });
 
+test('an empty non-final bind to an earlier phrase neither revives it nor moves or doubles it', () => {
+    const { cards, lines, card } = feedFixture();
+    const say = (item, text, extra = {}) => cards.update({ call_id: 'c1', speaker: 'ouroboros', item_id: item, text, final: false, ...extra });
+    const states = () => card().querySelector('.call-card-lines').children.map(n => [n.dataset.callCaption, n.lastChild.textContent]);
+    say('a', 'Alpha');
+    say('b', 'Beta');  // a new utterance of the same speaker cuts Alpha short
+    assert.deepEqual(states(), [['final', 'Alpha'], ['streaming', 'Beta']]);
+    say('a', '', { replace: false });  // the audio's bind to Alpha
+    assert.deepEqual(states(), [['final', 'Alpha'], ['streaming', 'Beta']]);
+    say('c', '', { replace: false });  // a bind before any words shows nothing
+    say('c', '', { replace: true });
+    assert.equal(states().length, 2);
+    say('b', 'Beta fixed', { replace: true });  // a text correction stays
+    assert.deepEqual(states(), [['final', 'Alpha'], ['streaming', 'Beta fixed']]);
+    say('b', '', { final: true });  // an empty final keeps its old meaning: the line goes
+    assert.deepEqual(states(), [['final', 'Alpha']]);
+    assert.equal(lines().length, 1);
+});
+
 function lightFixture({ reduce = false, shown = true } = {}) {
     let time = 0;
     const frames = [];

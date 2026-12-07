@@ -143,7 +143,8 @@ def _event_from_task(task: Mapping[str, Any]) -> PresenceTurnEvent:
 
 
 def record_call_utterance(drive_root: Path, task: Mapping[str, Any], *, direction: str, text: str,
-                          speaker_label: str = "", utterance_id: str = "") -> bool:
+                          speaker_label: str = "", utterance_id: str = "", played_ms: int = 0,
+                          played_peer: str = "", version_of: Mapping[str, Any] | None = None) -> str:
     """Retain one finalized utterance of a live call as a Presence dialogue row.
 
     The driver calls this for every finalized correspondent utterance (``direction="in"``,
@@ -154,12 +155,16 @@ def record_call_utterance(drive_root: Path, task: Mapping[str, Any], *, directio
     by the event and its ``utterance_id`` (the engine's item id; a fresh name without
     one): the store keeps one inbound row per name, so the event's own name would keep
     only the call's opening row, while the same item recorded twice stays one row.
-    False means the row could not be retained; the host ends the call with
+    It answers the retained row's name; "" means the row could not be retained, and the host ends the call with
     ``history_write`` instead of continuing with a missing canonical utterance.
+    An outgoing utterance is ``authored``, words released and never proven said, unless the meeting peer reported its
+    whole audio played (``played_ms`` and that peer's opaque ``played_peer`` id, passed only for that): then its
+    receipt is ``delivered`` by that playback. A later version of an utterance (``version_of``: the first row's
+    address and this version's number) is a row of its own, its name ending ``:v<number>``; earlier rows stay.
     """
     text = str(text or "").strip()
     if direction not in {"in", "out"} or not text:
-        return False
+        return ""
     event = _event_from_task(task)
     if direction == "in":  # what the connector reported with the opening (a change, its files, its send time and order)
         event = replace(event, message={})  # stays the opening row's, never a heard utterance's (``call_utterance``)
@@ -171,13 +176,17 @@ def record_call_utterance(drive_root: Path, task: Mapping[str, Any], *, directio
         speaker = {"display_name": label, "platform_actor_id": f"meeting-audio:{label}"}
         user_id = _stable_numeric_id("presence-actor-log", speaker["platform_actor_id"])
     name = f"{event.source_event_id}:{'heard' if direction == 'in' else 'spoken'}:{utterance_id or secrets.token_hex(8)}"
+    name += f":v{int(version_of['version'])}" if version_of else ""
     try:
         _log_dialogue(Path(drive_root), direction=direction, chat_id=chat_id, user_id=user_id, text=text,
-                      event=event, task=task, task_id=str(task["id"]), speaker=speaker, client_message_id=name)
+                      event=event, task=task, task_id=str(task["id"]), speaker=speaker, client_message_id=name,
+                      delivery={"state": "delivered", "evidence": "meeting_playback", "played_ms": int(played_ms),
+                                "peer_id": str(played_peer)} if direction == "out" and played_ms > 0 and played_peer else None,
+                      version_of=version_of)
     except PresenceTurnError:
         log.warning("Presence call %s: a %s utterance could not be retained", task.get("id"), direction)
-        return False
-    return True
+        return ""
+    return name
 
 
 def call_utterance(row: Mapping[str, Any]) -> bool:

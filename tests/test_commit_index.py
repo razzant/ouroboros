@@ -1230,7 +1230,7 @@ def test_flags_intents_and_binaries_stay_and_a_later_hand_wins(task, monkeypatch
     held = index_entries(repo, ["intent.txt", "gone.txt", "old.txt", "native.so"])
 
     def late_hand(*_a, **_kw):
-        (repo / "a.txt").write_text("the owner's later version\n", encoding="utf-8")
+        (repo / "a.txt").write_bytes(b"the owner's later version\n")
         _git(repo, "add", "a.txt")
         _git(repo, "update-index", "--assume-unchanged", "b.txt")
         return "1 failed"
@@ -1263,7 +1263,7 @@ def test_an_exact_rejoin_syncs_and_adds_nothing(task, monkeypatch, case):
         _git(repo, "add", "maybe.txt")
         attribution = {"candidates": ["own.txt"], "uncertain": ["maybe.txt"], "selection": {"explicit_uncertain": []}}
     if case != "peer":
-        (repo / "own.txt").write_text("moved after the peer was matched\n", encoding="utf-8")
+        (repo / "own.txt").write_bytes(b"moved after the peer was matched\n")
     task._own_staging_tail = OwnStaging(_head_identity(repo), "open-wave", {"own.txt": (orig, held, held)})
     _wave_rows(task, "open-wave", "reviewing")  # the tail's own wave, still open
     task._review_resume_pending = case == "resumed"
@@ -1299,7 +1299,7 @@ def test_an_exit_that_cannot_prove_its_staging_leaves_the_index(task, monkeypatc
     """A red tests gate undoes nothing once HEAD moved under the call (another file committed during the tests), and a
     foreign ``index.lock`` is neither removed nor written around: the call's staging stays."""
     repo, lock = task.repo_dir, task.repo_dir / ".git" / "index.lock"
-    (repo / "own.txt").write_text("the call's change\n", encoding="utf-8")
+    (repo / "own.txt").write_bytes(b"the call's change\n")
 
     def tests(*_a, **_kw):
         if case == "head_moved":
@@ -1339,7 +1339,7 @@ def test_a_returned_outcome_names_the_staging_a_foreign_lock_kept(task, monkeypa
     review-only cycle (``scripts/run_external_review.py``; public ``review_change`` stages nothing) builds its index
     sentence from that cleanup, never saying the index was unstaged."""
     repo, lock = task.repo_dir, task.repo_dir / ".git" / "index.lock"
-    (repo / "own.txt").write_text("the call's change\n", encoding="utf-8")
+    (repo / "own.txt").write_bytes(b"the call's change\n")
     from ouroboros.tools import git_review_cycle
 
     settle = git._settle_own_staging  # the lock appears after the reviewed bytes were fingerprinted (``write-tree``)
@@ -1450,7 +1450,7 @@ def test_a_refused_commit_undoes_only_the_calls_staging(task, monkeypatch, failu
     """Git refusing the reviewed commit (its run raises RuntimeError) undoes this call's staging and keeps the owner's
     staged version; an unknown outcome (an OSError at the boundary) undoes nothing, since the commit may have run."""
     repo, real = task.repo_dir, git.run_cmd
-    (repo / "own.txt").write_text("staged B\n", encoding="utf-8")
+    (repo / "own.txt").write_bytes(b"staged B\n")
     _git(repo, "add", "own.txt")
     (repo / "a.txt").write_text("the call's change\n", encoding="utf-8")
     head = _git(repo, "rev-parse", "HEAD")
@@ -1665,7 +1665,7 @@ def test_equal_bytes_staged_after_the_wave_closed_stay_the_hand_s(task, monkeypa
     It stays staged through the call and its red exit, never replaced by the newer working file nor undone."""
     repo = task.repo_dir
     orig = index_entries(repo, ["own.txt"])["own.txt"]
-    (repo / "own.txt").write_text("reviewed\n", encoding="utf-8")
+    (repo / "own.txt").write_bytes(b"reviewed\n")
     _git(repo, "add", "own.txt")  # the hand's add, equal to what the closed wave once held
     held = index_entries(repo, ["own.txt"])["own.txt"]
     task._own_staging_tail = OwnStaging(_head_identity(repo), "closed-wave", {"own.txt": (orig, held, held)})

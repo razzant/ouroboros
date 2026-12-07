@@ -872,8 +872,12 @@ def _log_dialogue(
     client_message_id: str = "",
     ts: str = "",
     historical_import: Mapping[str, Any] | None = None,
+    delivery: Mapping[str, Any] | None = None,
+    version_of: Mapping[str, Any] | None = None,
 ) -> Any:
-    """Write one room row; an inbound one returns its store receipt. ``ts``/``historical_import``:
+    """Write one room row; an inbound one returns its store receipt. ``delivery``: an outgoing row's own receipt
+    when it has one (a call's playback), else ``authored``; ``version_of``: the row it is a later version of (a call's
+    corrected or proven words, ``presence_call.record_call_utterance``). ``ts``/``historical_import``:
     an imported earlier message keeps its provider send time and immutable marker (``presence_history``).
     Every new arrival, live or imported, keeps its provider send time and order (``source_order``)."""
     from ouroboros import chat_chain
@@ -910,7 +914,7 @@ def _log_dialogue(
             "actor": dict(speaker or event.actor),
             "conversation": dict(event.conversation),
             "message": dict(event.message),
-            **({"delivery": {"state": "authored"}} if direction == "out" else {}),
+            **({"delivery": dict(delivery or {"state": "authored"})} if direction == "out" else {}),
         },
         "presence_provenance": presence_provenance_from_task(task),
         "task_id": task_id,
@@ -919,6 +923,7 @@ def _log_dialogue(
         **{key: task[key] for key in ("attachment_manifest", "attachment_manifest_ref") if key in task},
         **({"historical_import": dict(historical_import)} if historical_import is not None else {}),
         **({"source_order": block} if block is not None else {}),
+        **({"version_of": dict(version_of)} if version_of else {}),
     }
     if direction == "in" and (identity := getattr(event, "identity", None)) is not None:
         row["transport"]["identity"] = identity

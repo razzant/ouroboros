@@ -354,7 +354,9 @@ def read_context_observation_exposure(ctx, messages, ref, *, source_task_id=None
 
                 observe_answered_request(ctx, atoms, attempt_id=answered_attempt_id)
             if (proof := _manifest_context_exposure(root, manifest, task_id=task_id, messages=messages)) is not None:
-                return proof
+                carriers = [b["carrier_sha256"] for b in manifest.get("assembly_source_map") or () if isinstance(b, dict)
+                            and b.get("status") == "located" and isinstance(b.get("carrier_sha256"), str)]
+                return (*proof, carriers)
         except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
             log.debug("Physical context source unavailable", exc_info=True)
     return None

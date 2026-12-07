@@ -76,9 +76,8 @@ def unread_mail_line(entry: Mapping[str, Any], *, preview_chars: int, default_so
 
 
 def non_owner_author(row: Any) -> bool:
-    """The downward exclusion every owner reader shares: a row whose recorded author is an agent is never my human's,
-    whatever door it came through (each reader keeps its own positive conditions)."""
-    return bool(declared_author(row))
+    """An agent's note and the host's later transcription are not independently authored owner words."""
+    return bool(declared_author(row) or _mapping(_mapping(row).get("host_fact")).get("kind") == "call_transcript_revision")
 
 
 def admission_note(record: Any) -> dict:
@@ -1076,8 +1075,8 @@ def row_author(row: Mapping[str, Any], *, pos: int | None = None, lineage_epoch:
     """
     if author := declared_author(row):  # a program's note is its declared author's data, whichever role/direction it is stored under
         return {"kind": AGENT_AUTHOR, "label": author_words(author), "basis": author["basis"]}
-    if _mapping(row.get("host_fact")).get("kind") == "call_open":
-        return {"kind": "host", "label": "host", "type": "call_open"}
+    if (kind := _mapping(row.get("host_fact")).get("kind")) in {"call_open", "call_transcript_revision"}:
+        return {"kind": "host", "label": "host", "type": kind}
     if row.get("type") in {"quiz_answer", "quiz_closed"} and (quiz := _mapping(row.get("quiz"))).get("secret_request") and isinstance(quiz.get("secret_outcome"), Mapping):
         return {"kind": "host", "label": _with_transport("host", row), "type": row["type"], "via": "secret_request"}  # its form outcome, never anyone's words
     if row.get("type") == "quiz_answer" or (row.get("type") == "quiz_closed"
@@ -1304,16 +1303,16 @@ def quote_words(row: Mapping[str, Any], root: Any = None) -> str:
 
 def memory_row_header(address: Mapping[str, Any], row: Mapping[str, Any], *, author: Mapping[str, Any]) -> str:
     """The shared ``[<author label>; row:<chat_id>@<ts>#<sha12>]`` header for memory views,
-    ``memory_read`` and page input. ``author`` is ``row_author``'s answer.
-    The address prints time once at its original resolution. Lead with the row's recorded time
-    if spelled differently from the address, or a label when no time was recorded."""
+    ``memory_read`` and page input. ``author`` is ``row_author``'s answer. The address prints time once at
+    its original resolution. Lead with the row's recorded time if spelled differently from the address, or a
+    label when no time was recorded; a call's later version of earlier words names their first row (``version_of``)."""
     from ouroboros.chat_chain import format_address
 
-    label = _text(_mapping(author).get("label")) or "author not recorded"
-    address = dict(address)
+    label, address = _text(_mapping(author).get("label")) or "author not recorded", dict(address)
     stamp = "" if row.get("ts") is None else str(row["ts"])
     when = "" if stamp and stamp == str(address.get("ts")) else f"{stamp or 'time not recorded'}; "
-    return f"[{when}{label}; {format_address(address)}]"
+    first = _text(_mapping(row.get("version_of")).get("address"))
+    return f"[{when}{label}; {format_address(address)}{f'; later version of {first}' if first else ''}]"
 
 
 def render_memory_row(address: Mapping[str, Any], row: Mapping[str, Any], *, author: Mapping[str, Any],

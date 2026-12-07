@@ -122,11 +122,28 @@ class ContinuationStart(NamedTuple):
     words: str = ""                  # my human's rows of the starter's set, all of them (``continuation_words``)
     owner_rows: Dict[str, Any] = {}  # what ``words`` printed, for its START_REQUESTED (``start_owner_evidence``)
     folder: Optional[str] = None    # fixed read scope: thread folder ("" if unknown) or payload target
+    heads: Optional[list] = None    # a continuation's: the held heads its instructions hand to its prompt
 
 
 NO_CONTINUATION = ContinuationStart()
 CUSTODY_KEYS = ("continuation_of", "capture_id", "snapshot_task_id", "thread_id",
                 "execution_mode", "effective_access", "authority_ceiling", "promotion")
+
+
+def earlier_held_heads(drive: Any, token: str) -> bool:
+    """Only this continuation line's indexed STARTs can establish heads to retire."""
+    from ouroboros.delegate_custody_current import run
+
+    seen = set()
+    while token and token not in seen:
+        seen.add(token)
+        row = run(drive, token)
+        if row is None:
+            break
+        if row.request_event.get("held_heads"):
+            return True
+        token = row.continuation_of
+    return False
 
 
 def _task_line(ctx: Any, drive: Any, state: Dict[str, Any], entry: Any) -> str:
@@ -531,7 +548,8 @@ def continuation_words(ctx: Any, evidence: Optional[Dict[str, Any]] = None) -> s
     one, and ``packet`` always starts one, that reads only the line's earlier prompts, cut to the engine's index budget
     and without their instructions; a plan thread re-briefs a new lane from earlier prompts the same way. A START of
     the line, or a live frame, may have given a row already: it rides again (in a resumed history a duplicate is the
-    cheaper error). "" when the set holds none."""
+    cheaper error). Linked conversation rows are separate: the final request takes them with its held heads
+    after preparation, not with this owner-word evidence."""
     from ouroboros.subagent_work_order import continuation_words_tail
 
     return continuation_words_tail(ctx, evidence)
@@ -562,7 +580,8 @@ def run_start_evidence(root: Any, run_id: str) -> Optional[Tuple[set, set, list]
 
 
 def with_run_binding(start: ContinuationStart, authority: Any, binding: str, workdir: str,
-                     inputs: str = "", *, named_notes: str = "") -> ContinuationStart:
+                     inputs: str = "", *, named_notes: str = "", linked_rows: str = "",
+                     selection: Any = None, prior_held: bool = False, linked_notice_only: bool = False) -> ContinuationStart:
     """Restate THIS run's access and workspace in an ordinary continuation's prompt (#2513).
 
     The engine's ``auto`` carrier may resume a native session that keeps an earlier
@@ -571,9 +590,12 @@ def with_run_binding(start: ContinuationStart, authority: Any, binding: str, wor
     not only a changed root, so carries the exact text its own instructions got from the
     same renderers after provisioning, or, where none applies, the directory it starts
     in, plus this run's own selected ``input_files`` note. A new named-note selection
-    is sent only in the current prompt, which is read by both the native and packet carriers.
-    A plan-thread turn (no ``workspace`` fact) keeps its own contract, plus my human's rows (``words``)
-    and that note, even when the caller's text is empty. A turn owing either, or a
+    and the heads its situation holds now (``start.heads``, whole, as its instructions were prepared and only name
+    them: no earlier start proves one held) are sent only in the current prompt, which is read by both the native
+    and packet carriers. A shared turn states a read problem or retirement of proven earlier heads: retained
+    instructions are historical, not evidence that their notes are still held. Declared input supplies no selection.
+    A plan-thread turn (no ``workspace`` fact) keeps its own contract, plus my human's rows (``words``),
+    those heads and that note, even when the caller's text is empty. A turn owing any of them, or a
     promotion (whose access the thread's first instructions do not hold), restates this turn's typed
     access, without inventing a new binding or cwd; one owing none is returned untouched, as a fresh
     start (``NO_CONTINUATION``, no facts) always is.
@@ -582,19 +604,33 @@ def with_run_binding(start: ContinuationStart, authority: Any, binding: str, wor
 
     if not start.facts:
         return start
+    heads = "".join(start.heads or ())
+    status = ""
+    if selection is not None and not heads:
+        problem = bool(selection.problem or selection.entries)
+        if problem or prior_held:
+            state = "could not be read" if problem else "is empty"
+            status = (f"[Host: the current linked or room-claiming note selection {state}. Any earlier automatically "
+                      "held note heads remain history only and are not current on this turn.]")
+    # The state of held notes is host context. Keep the owner's heading and the caller's final direction intact.
     if "workspace" not in start.facts:
-        if not (start.words or inputs or named_notes or start.facts.get("promotion")):
-            return start
+        if not ((linked_rows and not linked_notice_only) or start.words or inputs or named_notes or heads
+                or start.facts.get("promotion")):
+            # Notices may annotate a real turn, but not turn silence into a clarification or add ACCESS.
+            if not start.prompt or not (status or linked_rows):
+                return start
+            return start._replace(prompt="\n\n".join(filter(None, (start.prompt, status, linked_rows))))
         current = access_instruction(authority.access, investigation=authority.investigation).strip() if authority else ""
-        prompt = "\n\n".join(part for part in (start.prompt, start.words, current, inputs) if part)
+        prompt = "\n\n".join(part for part in (start.prompt, status, linked_rows, start.words, current, inputs) if part)
     else:
         current = (access_instruction(authority.access, investigation=authority.investigation)
                    + (binding or no_copy_binding_instruction(workdir)) + inputs)
-        prompt = continuation_prompt(start.facts, start.note, current, start.words)
-    if named_notes:
+        words = "\n\n".join(part for part in (status, linked_rows, start.words) if part)
+        prompt = continuation_prompt(start.facts, start.note, current, words)
+    if named_notes or heads:
         from ouroboros.held_notes import HELPER_NOTE
 
-        prompt = "\n\n".join(part for part in (prompt, named_notes, HELPER_NOTE) if part)
+        prompt = "\n\n".join(part for part in (prompt, heads, named_notes, HELPER_NOTE) if part)
     return start._replace(prompt=prompt)
 
 
@@ -645,7 +681,7 @@ def start_binding(ctx: Any, drive: Any, token: str, *, gateway: Any, actor: Dict
 
                 inherit_source_obligations(prior, source_binding)
             owner_rows: Dict[str, Any] = {}
-            return bound._replace(words=continuation_words(ctx, owner_rows), owner_rows=owner_rows), None
+            return bound._replace(words=continuation_words(ctx, owner_rows), owner_rows=owner_rows, heads=[]), None
         except ClaudexorUnavailable as exc:
             code, detail = exc.code, str(exc)
     adopted = None
@@ -689,7 +725,7 @@ def start_binding(ctx: Any, drive: Any, token: str, *, gateway: Any, actor: Dict
     return ContinuationStart(
         facts=facts, prompt=continuation_prompt(facts, caller), request=request, custody=record, snapshot=adopted,
         note=caller, words=continuation_words(ctx, owner_rows), owner_rows=owner_rows,
-        folder=read_scope), None
+        folder=read_scope, heads=[]), None
 
 
 def replayed_custody(record: Dict[str, Any]) -> ContinuationStart:
@@ -700,12 +736,12 @@ def replayed_custody(record: Dict[str, Any]) -> ContinuationStart:
 
 
 def retry_matches_caller_text(record: Dict[str, Any], text: str) -> bool:
-    """A continuation's recorded prompt is host facts plus the caller's text, so its
-    retry names the caller's own text, whose digest the start recorded as its brief."""
+    """A recorded prompt may hold more than its caller's text (a continuation's host facts, a fresh start's rows of
+    the sources its held notes link), so its retry may name the caller's own text, whose digest the start recorded
+    as its brief: a recorded fact, never a comparison of the two texts."""
     from hashlib import sha256
 
-    return bool(record.get("continuation_of")) and str(record.get("work_order_fingerprint") or "") == sha256(
-        str(text).encode("utf-8")).hexdigest()
+    return str(record.get("work_order_fingerprint") or "") == sha256(str(text).encode("utf-8")).hexdigest()
 
 
 def _handover_refusal(drive: Any, row: Dict[str, Any]) -> Dict[str, Any]:
