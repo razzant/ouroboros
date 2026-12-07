@@ -560,6 +560,34 @@ def test_the_delivery_note_counts_what_the_routes_preparation_left_as_an_image(t
     assert alone._frames_sent is False  # no pixels went: a later refusal is never read as a refusal of images
 
 
+def test_a_framed_send_prepares_the_image_blocks_the_packet_itself_carried(tmp_path, monkeypatch):
+    """A caller's own BMP in the packet's user turn beside one authored PNG, on a route that takes no BMP (the direct
+    Anthropic endpoint): the adapter receives no BMP, and the note counts the authored frame alone. The same request
+    without frames goes as it is, as before."""
+    from tests.test_commit_review_task_evidence import _png
+
+    raw = io.BytesIO()
+    Image.new("RGB", (2, 2)).save(raw, format="BMP")
+    own = {"type": "image_url", "image_url": {"url": "data:image/bmp;base64," + base64.b64encode(raw.getvalue()).decode("ascii")}}
+    monkeypatch.setattr("ouroboros.llm.LLMClient._resolve_remote_target",
+                        lambda self, model: {"provider": "anthropic", "base_url": "https://api.anthropic.com/v1"})
+
+    def send(exhibit):
+        llm = _ScriptedLLM([{"content": _VERDICT}])
+        executor = _packet(exhibit, llm)
+        request = dataclasses.replace(executor.assignment.request, messages=[
+            {"role": "user", "content": [{"type": "text", "text": "PACKET"}, own]}])
+        executor.assignment = dataclasses.replace(executor.assignment, request=request)
+        assert executor.execute().raw_text == _VERDICT
+        return llm.calls[0], executor
+    call, executor = send(_authored(tmp_path, tmp_path / "data", {"after.png": _png("red")}))
+    media = [part["image_url"]["url"].split(";")[0] for part in _parts(call)]
+    assert media == ["data:image/png", "data:image/png"], "the packet's own BMP reached a route that takes none"
+    assert "1 of 1 frozen frames are attached" in str(call["messages"][-1]) and executor._frames_sent is True
+    plain, executor = send({})
+    assert plain["messages"] == executor.assignment.request.messages and executor._frames_sent is False
+
+
 def test_frames_on_a_request_without_a_user_turn_leave_its_messages_as_they_are(tmp_path):
     from ouroboros.review_frames import frames_for_send
     from tests.test_commit_review_task_evidence import _png

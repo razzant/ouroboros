@@ -356,8 +356,10 @@ def frames_for_send(executor: Any) -> list:
     to the last user turn as label and image pairs when the route takes images, otherwise (or after a provider
     refused them, ``executor._frames_refused``) a plain statement of what it could not open and why. What is said
     to be attached is what the route's own preparation left as an image (``prepare_route_images``); a frame whose
-    image it replaced is named with that reason. The prompt record keeps the text messages;
-    ``executor._frames_sent`` says whether any pixels go."""
+    image it replaced is named with that reason. When a frame's image goes, the image blocks the packet itself
+    carried pass that preparation too, each block once; the count and the notes are the authored frames' alone, and
+    a request without frames goes as it is. The prompt record keeps the text messages; ``executor._frames_sent``
+    says whether any pixels go."""
     from ouroboros.artifacts import read_actor_source_bytes
     from ouroboros.review_native_images import route_image_gap
     from ouroboros.vision_image_limits import prepare_route_images
@@ -393,6 +395,8 @@ def frames_for_send(executor: Any) -> list:
     tail = [WORDING["sent_heading"], WORDING["sent_count"].format(sent=sent, frozen=len(frames))]
     if notes:
         tail += [WORDING["sent_gaps"], *notes]
+    if executor._frames_sent:
+        messages = prepare_route_images(messages, slot.model)
     content = messages[last].get("content")
     head = content if isinstance(content, list) else [{"type": "text", "text": str(content or "")}]
     return [*messages[:last], {**messages[last], "content": [*head, {"type": "text", "text": "\n".join(tail)}, *blocks]},
