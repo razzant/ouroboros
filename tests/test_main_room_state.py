@@ -722,3 +722,98 @@ def test_round1_real_message_ingress_o1_vm_ticks_dm_notes_and_question_pill_pari
         },
     )
     assert main_room_snapshot(r_quiz)["unconfirmed_answers"] == "0"
+
+
+def test_round2_o1_deep_tail_16_excluded_rooms_and_exact_512_cap(tmp_path, monkeypatch):
+    """Covers Round 2 review findings (Astra R2-01, R2-06 + Neon R2-F1):
+    - O(1) SQLite VM ticks at K=1/30/100 across 65 Main replies (Web & transport newest), K rooms AFTER Web,
+      and Telegram-only installs with 70 TG rows + K older rooms.
+    - 15, 16, and 17 single-note rooms above 65 Main replies preserve the proven Web owner (no 16-room false unknown).
+    - Exact 511/512/513 cap boundary in _non_web_after_seen via real message_ingress.
+    """
+    from ouroboros import dialogue_store as ds
+    from ouroboros.main_room_state import _last_human_in_main
+    from ouroboros.projects_registry import RoomResolver
+    from supervisor import message_bus, message_ingress
+
+    def _measure_vm(root):
+        ticks = [0]
+        orig_tx = ds.transaction
+
+        class _Tx:
+            def __init__(self, cm):
+                self._cm = cm
+
+            def __enter__(self):
+                conn = self._cm.__enter__()
+                conn.set_progress_handler(lambda: ticks.__setitem__(0, ticks[0] + 1) or 0, 10)
+                return conn
+
+            def __exit__(self, *a):
+                return self._cm.__exit__(*a)
+
+        monkeypatch.setattr(ds, "transaction", lambda *a, **kw: _Tx(orig_tx(*a, **kw)))
+        try:
+            res = _last_human_in_main(root, frozenset(), frozenset(), RoomResolver(root, strict=True, reserved={}))
+        finally:
+            monkeypatch.setattr(ds, "transaction", orig_tx)
+        return ticks[0], res
+
+    # 1. 65 Main replies (Web newest & transport newest) + K rooms AFTER Web + Telegram-only install: strictly O(1)!
+    for mode in ("replies65_web", "replies65_tg", "k_after_web", "tg_only_70"):
+        measured = []
+        for k in (1, 30, 100):
+            root = tmp_path / f"{mode}_{k}"
+            root.mkdir()
+            if mode in ("replies65_web", "replies65_tg"):
+                for i in range(k):
+                    ds.append(root, "chat", {"ts": f"2026-12-06T08:{i // 60:02d}:{i % 60:02d}Z", "chat_id": 600000 + i, "direction": "in", "text": f"old {i}"})
+                ds.append(root, "chat", {"ts": "2026-12-06T10:00:00Z", "chat_id": 1, "direction": "in", "text": "web"})
+                if mode == "replies65_tg":
+                    ds.append(root, "chat", {"ts": "2026-12-06T10:01:00Z", "chat_id": 777001, "direction": "in", "text": "tg"})
+                for j in range(65):
+                    ds.append(root, "chat", {"ts": f"2026-12-06T11:{j // 60:02d}:{j % 60:02d}Z", "chat_id": 1, "direction": "out", "text": f"r{j}"})
+            elif mode == "k_after_web":
+                ds.append(root, "chat", {"ts": "2026-12-06T09:00:00Z", "chat_id": 1, "direction": "in", "text": "web"})
+                for i in range(k):
+                    ds.append(root, "chat", {"ts": f"2026-12-06T10:{i // 60:02d}:{i % 60:02d}Z", "chat_id": 600000 + i, "direction": "in", "text": f"dm {i}"})
+            else:  # tg_only_70
+                for i in range(k):
+                    ds.append(root, "chat", {"ts": f"2026-12-06T08:{i // 60:02d}:{i % 60:02d}Z", "chat_id": 600000 + i, "direction": "in", "text": f"old {i}"})
+                for j in range(70):
+                    ds.append(root, "chat", {"ts": f"2026-12-06T10:{j // 60:02d}:{j % 60:02d}Z", "chat_id": 777001, "direction": "in", "text": f"tg {j}"})
+            vm, res = _measure_vm(root)
+            measured.append(vm)
+            expected_ch = "web" if mode == "replies65_web" else "non_web"
+            assert res[1] == expected_ch, (mode, k, res)
+        assert measured[2] <= measured[0] + 10, (mode, measured)
+
+    # 2. 15, 16, 17 single-note rooms above 65 Main replies keep the proven Web owner (no 16-room false unknown).
+    r_notes = tmp_path / "notes_17_rooms"
+    r_notes.mkdir()
+    ds.append(r_notes, "chat", {"ts": "2026-12-06T10:00:00Z", "chat_id": 1, "direction": "in", "text": "web"})
+    for j in range(65):
+        ds.append(r_notes, "chat", {"ts": "2026-12-06T10:04:00Z", "chat_id": 1, "direction": "out", "text": "reply"})
+    for i in range(17):
+        ds.append(r_notes, "chat", {
+            "ts": "2026-12-06T11:00:00Z", "chat_id": 888000 + i, "direction": "in",
+            "system_type": "agent_note_received", "declared_author": {"kind": "agent", "name": "Peer"}, "text": "note",
+        })
+        if i in (14, 15, 16):
+            res_n = _last_human_in_main(r_notes, frozenset(), frozenset(), RoomResolver(r_notes, strict=True, reserved={}))
+            assert res_n[:2] == ("2026-12-06T10:00:00Z", "web"), (i + 1, res_n)
+
+    # 3. R2-06: exact 511 / 512 / 513 row boundary after real Telegram DM -> stale / stale / unknown.
+    r_cap = tmp_path / "cap_512"
+    r_cap.mkdir()
+    monkeypatch.setattr(message_bus, "DATA_DIR", r_cap)
+    message_ingress.log_chat("out", 1, 1, "seen", feed=True)
+    message_ingress.accept_chat(555501, 1, "DM after seen", source="skill:telegram", client_message_id="tg:555501:4")
+    message_ingress.log_chat("out", 1, 1, "unread", feed=True)
+    _write_prefs(r_cap, {"main_seen_revision": 1})
+    seen_cap = {}
+    for i in range(513):
+        if i in (510, 511, 512):
+            seen_cap[i + 1] = main_room_snapshot(r_cap)["web_unread"]
+        ds.append(r_cap, "chat", {"direction": "system", "chat_id": 1, "type": "task_summary", "text": "card", "ts": "2026-12-06T18:00:00Z"})
+    assert seen_cap == {511: "stale_non_web_activity", 512: "stale_non_web_activity", 513: "unknown"}, seen_cap

@@ -148,8 +148,14 @@ def convertible_to_project(
     is_continuation = bool(metadata.get("continuation") or record.get("continuation_admission"))
     if task_id and drive_root is not None:
         try:
-            if check_binding and _work_binding(drive_root, task_id).get("project_id"):
-                return False
+            if check_binding:
+                seen_ids: set[str] = set()
+                for cand in (task_id, record.get("parent_task_id"), record.get("root_task_id"), record.get("original_task_id")):
+                    cid = str(cand or "").strip()
+                    if cid and cid not in seen_ids:
+                        seen_ids.add(cid)
+                        if _work_binding(drive_root, cid).get("project_id"):
+                            return False
             if is_continuation or record.get("continued_by"):
                 from supervisor.continuation_admission import verified_work_episodes
 
@@ -236,6 +242,48 @@ def card_role_meta(
     if had_main_delivery(record):
         facts["main_message_sent"] = True
     return facts
+
+
+def live_card_origin_meta(task: Any = None, metadata: Any = None) -> dict:
+    """Immutable origin/schedule facts plus live-only ``convertible_to_project`` for first narration/tool frames.
+
+    Emits ``convertible_to_project`` only when definitively known from task/metadata (never guessing ``False``
+    for untitled direct Main turns or ``True`` for unverified non-Web rooms); ``message_bus.send_with_budget``
+    strips ``convertible_to_project`` before persisting rows to disk.
+    """
+    from collections.abc import Mapping
+    from ouroboros.consciousness_authority import is_focus_wake, is_own_clock_wake
+    from ouroboros.dialogue_provenance import is_presence_task
+    from ouroboros.subagent_messages import initiator_meta, place_origin
+    from ouroboros.task_finalization import schedule_report_run
+
+    tmap = dict(task) if isinstance(task, Mapping) else {}
+    tmeta = tmap.get("metadata") if isinstance(tmap.get("metadata"), Mapping) else {}
+    mmap = {**tmeta, **(dict(metadata) if isinstance(metadata, Mapping) else {})}
+    merged = {**tmap, "metadata": mmap}
+    out = dict(initiator_meta(merged))
+    sched = str(merged.get("schedule_name") or mmap.get("schedule_name") or "").strip()
+    if sched:
+        out["schedule_name"] = sched
+    bound = bool(merged.get("project_id") or mmap.get("project_id"))
+    subagent = bool(
+        str(merged.get("delegation_role") or mmap.get("delegation_role") or "").strip().lower() == "subagent"
+        or merged.get("parent_task_id") or mmap.get("parent_task_id") or merged.get("subagent_task_id")
+    )
+    definitely_non_convertible = (
+        bound or subagent or bool(out.get("place_origin")) or bool(place_origin(mmap))
+        or is_presence_task(merged) or is_presence_task({"metadata": mmap})
+        or is_own_clock_wake(mmap) or is_focus_wake(mmap)
+        or schedule_report_run(merged) or bool(mmap.get("schedule_occurrence")) or bool(sched)
+    )
+    if definitely_non_convertible:
+        out["convertible_to_project"] = False
+    else:
+        chat = merged.get("chat_id")
+        web_or_unscoped = chat is None or (isinstance(chat, int) and not isinstance(chat, bool) and chat == 1)
+        if web_or_unscoped and convertible_to_project(merged, main_room=True, bound=False):
+            out["convertible_to_project"] = True
+    return out
 
 
 def move_task_to_project(drive_root: Any, task_id: str, project_id: str, *, name: str = "",

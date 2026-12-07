@@ -701,7 +701,7 @@ def _project_row(tid: str, row: dict, event: dict, ready: dict, *, delivery: dic
         "_result_text_present": (isinstance(row.get("result"), str) and bool(row["result"]))
         if "result" in row else row.get("_result_text_present") is True,
         "terminal_origin": str(row.get("terminal_origin") or ""),
-        **{key: dict(row[key]) for key in ("cancel_origin", "finalization_recovery") if isinstance(row.get(key), dict)},
+        **{key: dict(row[key]) for key in ("cancel_origin", "finalization_recovery", "review_overrides") if isinstance(row.get(key), dict) and row[key]},
         "result_ref": {"kind": "task_result", "task_id": tid, "reader": "get_task_result"}, "text": text, **work_label(row),
         **({"reason_detail": verdict} if verdict else {}),
         "completion_notice": notice,

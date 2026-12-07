@@ -206,14 +206,14 @@ def _card_role_facts(result: dict, rooms, drive_root) -> dict:
         checked_strict = False
         bound = bool(result.get("project_id"))
         if not bound and rooms is not None and tid:
-            if hasattr(rooms, "binding_chat"):
+            if hasattr(rooms, "binding_chat") and getattr(rooms, "strict", True):
                 checked_strict = True
-                for candidate in (tid, result.get("parent_task_id"), result.get("root_task_id")):
+                for candidate in (tid, result.get("parent_task_id"), result.get("root_task_id"), result.get("original_task_id")):
                     key = str(candidate or "").strip()
                     if key and rooms.binding_chat(key):
                         bound = True
                         break
-            elif rooms(tid):
+            elif callable(rooms) and rooms(tid):
                 bound = True
         chat = result.get("chat_id")
         if bound:
@@ -222,14 +222,16 @@ def _card_role_facts(result: dict, rooms, drive_root) -> dict:
             if chat == 1:
                 main_room = True
             else:
-                reserved_map = getattr(rooms, "reserved", None) if rooms is not None else None
-                if reserved_map is None and role_root is not None:
-                    from ouroboros.project_admission import reserved_rooms
+                reserved_chats = getattr(rooms, "reserved_chats", None) if rooms is not None else None
+                if reserved_chats is None:
+                    reserved_map = getattr(rooms, "reserved", None) if rooms is not None else None
+                    if reserved_map is None and role_root is not None:
+                        from ouroboros.project_admission import reserved_rooms
 
-                    reserved_map = {str(p["id"]): p for p in reserved_rooms(role_root)}
-                reserved_chats = frozenset(
-                    int(p["chat_id"]) for p in (reserved_map or {}).values() if p.get("chat_id") is not None
-                )
+                        reserved_map = {str(p["id"]): p for p in reserved_rooms(role_root)}
+                    reserved_chats = frozenset(
+                        int(p["chat_id"]) for p in (reserved_map or {}).values() if p.get("chat_id") is not None
+                    )
                 placed_chats = getattr(rooms, "placed", None) if rooms is not None else None
                 if placed_chats is None and role_root is not None:
                     from ouroboros.place_arrivals import place_room_chats
@@ -413,11 +415,11 @@ class PageRooms:
     nothing reads neither. A failed snapshot builds nothing, and the next question reads again. ``reads`` (the page's
     ``TaskReads``) and ``answer_ids`` share each pinned answer's words and id among its cards (``current_answer``)."""
 
-    __slots__ = ("root", "_resolve", "_placed", "reads", "answer_ids", "role_cache")
+    __slots__ = ("root", "_resolve", "_reserved_chats", "_placed", "reads", "answer_ids", "role_cache")
 
     def __init__(self, root) -> None:
-        self.root, self._resolve, self._placed, self.reads, self.answer_ids, self.role_cache = (
-            root, None, None, None, {}, {}
+        self.root, self._resolve, self._reserved_chats, self._placed, self.reads, self.answer_ids, self.role_cache = (
+            root, None, None, None, None, {}, {}
         )
 
     def _ensure_resolver(self):
@@ -427,11 +429,19 @@ class PageRooms:
         if self._resolve is None:
             reserved = {str(row["id"]): row for row in reserved_rooms(self.root)}
             self._resolve = RoomResolver(self.root, strict=True, reserved=reserved)
+            self._reserved_chats = frozenset(
+                int(p["chat_id"]) for p in reserved.values() if p.get("chat_id") is not None
+            )
         return self._resolve
 
     @property
     def reserved(self):
         return self._ensure_resolver().reserved
+
+    @property
+    def reserved_chats(self):
+        self._ensure_resolver()
+        return self._reserved_chats
 
     @property
     def placed(self):
@@ -638,10 +648,13 @@ def recorded_ending_labels(row: dict) -> dict:
 def recorded_ending_details(row: dict) -> dict:
     """Only the publication owns its explanation. Its small lifecycle stamp can also ride on narration."""
     keys = ("reason_code", "terminal_origin", "outcome_axes", "finalization_recovery", "cancel_origin",
-            "delegated_runs_unreconciled", "review_projection")
+            "delegated_runs_unreconciled", "review_projection", "review_overrides")
     details = {key: row[key] for key in keys if key in row}
     if type(row.get("_result_text_present")) is bool:
         details["_result_text_present"] = row["_result_text_present"]
+    notice = row.get("completion_notice")
+    if isinstance(notice, dict) and notice.get("review_gate"):
+        details["completion_notice"] = dict(notice)
     return details
 
 
@@ -675,9 +688,11 @@ def remember_terminal(latest: dict, row: dict) -> dict:
     # so sparse receipt-only pages never fold a card with material warnings.
     material_ending = False
     if row.get("summary_kind") == "terminal_root_projection":
-        if (isinstance(row.get("review_overrides"), dict) and row["review_overrides"]) or (
-            isinstance(row.get("delegated_runs_unreconciled"), list) and row["delegated_runs_unreconciled"]
-        ):
+        notice = row.get("completion_notice")
+        has_review_gate = isinstance(notice, dict) and bool(notice.get("review_gate"))
+        if ((isinstance(row.get("review_overrides"), dict) and row["review_overrides"])
+                or has_review_gate
+                or (isinstance(row.get("delegated_runs_unreconciled"), list) and row["delegated_runs_unreconciled"])):
             material_ending = True
         elif row.get("outcome_axes") or row.get("reason_code"):
             from ouroboros import project_dialogue as dialogue
@@ -689,8 +704,6 @@ def remember_terminal(latest: dict, row: dict) -> dict:
             )
     if row.get("summary_kind") == "terminal_result_projection" or row.get("finalization_recovery") or material_ending:
         receipt.update(recorded_ending_details(row))
-        if material_ending and isinstance(row.get("review_overrides"), dict):
-            receipt["review_overrides"] = dict(row["review_overrides"])
     _copy_recorded_outcomes(receipt, row)
     return receipt
 

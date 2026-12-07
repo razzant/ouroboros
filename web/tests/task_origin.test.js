@@ -8,6 +8,7 @@ import test from 'node:test';
 import { createChatInstance } from '../modules/chat.js';
 import { applyPayload, createTranslator, setMissTransport } from '../modules/i18n.js';
 import { summarizeChatLiveEvent } from '../modules/log_events.js';
+import { syncReviewGateItem } from '../modules/review_gate_card.js';
 import { noteOrigin, paintOrigin, placeOriginParts } from '../modules/task_origin.js';
 import { ElementStub, installDom, PREVIEW_SCOPE, restoreDom, walkCard } from './chat_dom_fixture.js';
 import { installCardDom } from './helpers/card_dom.js';
@@ -658,4 +659,11 @@ test('isCardConvertible fails closed and syncBackgroundFoldable folds clean back
     const convertibleQuiet = makeRec({ convertibleToProject: true, quietEffective: true });
     syncBackgroundFoldable(convertibleQuiet, true);
     assert.equal(convertibleQuiet.root.dataset.bgFoldable, undefined);
+
+    // R2-03: legacy sparse replay with only completion_notice.review_gate (no structured review_overrides) stays unstacked!
+    const legacyOverride = makeRec({ initiator: 'consciousness', quietEffective: true });
+    assert.equal(syncReviewGateItem(legacyOverride, { completion_notice: { review_gate: 'Review: FAIL or no verdict 1× (latest: critical findings)' } }), true);
+    assert.equal(legacyOverride.reviewGateLine, 'Review: FAIL or no verdict 1× (latest: critical findings)');
+    syncBackgroundFoldable(legacyOverride, true);
+    assert.equal(legacyOverride.root.dataset.bgFoldable, undefined);
 });

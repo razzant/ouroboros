@@ -320,6 +320,8 @@ class ChatHistoryMessage(HostNoticeField, AgentNoteFields, CompletionLineFields,
     delegated_runs_unreconciled: List[str]
     peer_letter_card: PeerLetterCardFact  # a letter's card, a progress row of its own (never the task's carrier)
     review_projection: Dict[str, Any]
+    review_overrides: Dict[str, Any]
+    completion_notice: Dict[str, Any]
     suggested_name: str
     schedule_name: str
     initiator: str

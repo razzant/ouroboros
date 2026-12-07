@@ -212,6 +212,38 @@ def _seed_main_quiet_feed(root: Path) -> None:
         summary_fields={"initiator": "consciousness", "wake_silent": True, "quiet_effective": True},
     )
 
+    # 4. Genuine unfinished Presence turn (Bug #3, R2-07): seeded AFTER boot as a real running result + chat anchor
+    #    + tools.jsonl row (zero competing progress/summary rows) so real GET /api/chat/history synthesizes
+    #    system_type='task_evidence', task_phase='unfinished', convertible_to_project=False, and place_origin.
+    live_tid = "bg-presence-live-1"
+    live_ts = (start + timedelta(minutes=25)).isoformat()
+    seed_result(root, live_tid, {
+        "task_id": live_tid,
+        "status": "scheduled",
+        "chat_id": 1,
+        "title": "Checking reply in Abstract Ouroboros Chat",
+        "metadata": presence_meta,
+    })
+    ds.append(root, "chat", {
+        "chat_id": 1,
+        "ts": live_ts,
+        "role": "assistant",
+        "direction": "out",
+        "type": "proactive_message",
+        "task_id": live_tid,
+        "text": "Checking the group thread now.",
+    }, feed=True)
+    (root / "logs").mkdir(exist_ok=True)
+    with (root / "logs" / "tools.jsonl").open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps({
+            "task_id": live_tid,
+            "ts": live_ts,
+            "type": "tool_call",
+            "tool": "read_file",
+            "invocation_id": "presence-live-tool-1",
+            "is_error": False,
+        }) + "\n")
+
 
 def _save_shot(page, tmp_path: Path, name: str) -> None:
     dest = producer_evidence_dir(tmp_path, "main-background-deck")
@@ -234,58 +266,36 @@ def test_main_unified_background_deck_and_convert_gating(direct_server_with_data
         page.on("console", lambda msg: msg.type == "error" and errors.append({
             "kind": "console", "text": msg.text, "location": msg.location,
         }))
-        page.on("response", lambda resp: resp.status >= 400 and http_errors.append({
-            "url": resp.url, "status": resp.status,
-        }))
-        try:
-            # Intercept /api/chat/history to append one genuinely unfinished live Presence task_evidence row
-            # (exact wire shape produced by history.py:615 for a running Presence turn without boot-recovery failure).
-            def _augment_history(route):
-                resp = route.fetch()
-                body = json.loads(resp.text())
-                if isinstance(body, dict) and isinstance(body.get("messages"), list):
-                    body["messages"].append({
-                        "task_id": "bg-presence-live-1",
-                        "ts": "2026-10-22T10:25:00+00:00",
-                        "role": "system",
-                        "system_type": "task_evidence",
-                        "text": "",
-                        "is_progress": False,
-                        "narration": False,
-                        "task_phase": "unfinished",
-                        "outcome_final": False,
-                        "convertible_to_project": False,
-                        "place_origin": {
-                            "place_id": "tg:abstract-chat",
-                            "place_label": "Abstract Ouroboros Chat",
-                            "provider": "Telegram",
-                            "wakes": ["reply"],
-                            "labels": {"reply": "reply to it"},
-                            "actor": {"label": "Wernisag"},
-                        },
-                        "tool_evidence": {
-                            "observations": [{
-                                "key": "tool:bg-presence-live-1:ev-live-1",
-                                "tool": "read_file",
-                                "receipt": False,
-                                "fact": "started",
-                                "live": False,
-                                "hostError": False,
-                                "ts": "2026-10-22T10:25:00+00:00",
-                                "status": "unknown",
-                            }],
-                            "legacy": {"calls": 0, "errors": 0, "wait_ended": False, "unknown": False},
-                            "coverage": {"matched": 1, "shown": 1, "gaps": []},
-                        },
-                    })
-                route.fulfill(response=resp, body=json.dumps(body))
+        history_payloads: list[dict] = []
 
-            page.route("**/api/chat/history*", _augment_history)
+        def _capture_history(resp):
+            if resp.status >= 400:
+                http_errors.append({"url": resp.url, "status": resp.status})
+            if urlsplit(resp.url).path == "/api/chat/history" and resp.status == 200:
+                try:
+                    history_payloads.append(resp.json())
+                except Exception:
+                    pass
+
+        page.on("response", _capture_history)
+        try:
             _open(page, direct_server_with_data["url"])
             page.locator(f'{MAIN} .chat-live-card[data-task-id="bg-speaking-wake-1"][data-deck="closed"]').wait_for(
                 state="visible", timeout=10000
             )
             page.evaluate(_FRAMES)
+
+            # 0. Verify real GET /api/chat/history itself synthesized unfinished task_evidence for bg-presence-live-1 (no route stub!).
+            live_rows = [
+                row
+                for payload in history_payloads
+                for row in (payload.get("messages") or [])
+                if row.get("task_id") == "bg-presence-live-1" and row.get("system_type") == "task_evidence"
+            ]
+            assert live_rows, history_payloads
+            assert live_rows[-1].get("task_phase") == "unfinished", live_rows[-1]
+            assert live_rows[-1].get("convertible_to_project") is False, live_rows[-1]
+            assert (live_rows[-1].get("place_origin") or {}).get("place_id") == "tg:abstract-chat", live_rows[-1]
 
             # 1. Owner task anchor: NOT stacked, keeps visible Turn into project button AND row-menu item.
             owner_card = page.locator(f'{MAIN} .chat-live-card[data-task-id="owner-task-1"]')

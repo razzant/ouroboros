@@ -19,7 +19,8 @@ log = logging.getLogger(__name__)
 _PREFIX = "main_room (partial facts, not proof): "
 _INBOUND_PAGE_SIZE = 32
 _INBOUND_MAX_PAGES = 16
-_TAIL_FAST_PATH_LIMIT = 64
+_TAIL_FAST_PATH_PAGE = 64
+_TAIL_FAST_PATH_PAGES = 8
 _NON_WEB_FEED_SCAN_CAP = 512
 _STAMP_LOOKBACK_CAP = 64
 # Non-feed chat row kinds on chat_id=1 that never advance rooms.revision (message_bus.py:1351-1355).
@@ -147,29 +148,49 @@ def _last_human_in_main(
             unresolved = not resolved
             floor_seq = newest[0] if newest is not None else -1
 
-            # O(1) primary-key tail fast-path: inspect at most 64 chat rows newer than chat 1's owner row.
-            tail = conn.execute(
-                "SELECT seq, chat_id, direction, kind, client_message_id FROM dialogue "
-                "WHERE stream='chat' AND seq>? ORDER BY seq DESC LIMIT ?",
-                (floor_seq, _TAIL_FAST_PATH_LIMIT + 1),
-            ).fetchall()
-            if len(tail) <= _TAIL_FAST_PATH_LIMIT:
-                for seq_val, chat_val, dir_val, kind_val, cmid_val in tail:
-                    if (dir_val != "in" or kind_val is not None or not isinstance(chat_val, int)
-                            or chat_val == WEB_UI_CHAT_ID or not (OWNER_ROOMS[0] <= chat_val <= OWNER_ROOMS[1])
-                            or chat_val in placed):
-                        continue
-                    is_colliding = chat_val in project_chats
-                    if is_colliding and not (isinstance(cmid_val, str) and cmid_val.startswith("tg:")):
-                        continue
-                    rec = conn.execute(f"{ds._SELECT} WHERE stream='chat' AND seq=?", (int(seq_val),)).fetchone()
-                    if rec is not None and (hit := _match_owner_record(root, rec, project_chats, resolver)):
-                        newest = (hit[0], hit[1], "non_web" if is_colliding else hit[2], hit[3])
-                        break
-            else:
-                # Deep fallback when >64 rows landed in other rooms since chat 1's last owner row:
+            # O(1) primary-key tail scan: stream up to 8*64=512 newest chat rows strictly above ``floor_seq``.
+            # Streaming lazily avoids materializing 64 rows when the newest row already matches; because rows arrive
+            # in descending seq order, the first verified owner row is globally newest, and reaching ``floor_seq``
+            # within 512 rows proves no newer transport owner exists with zero ``rooms`` scans.
+            tail_before: Optional[int] = None
+            tail_resolved = False
+            for _ in range(_TAIL_FAST_PATH_PAGES):
+                cur = conn.execute(
+                    "SELECT seq, chat_id, direction, kind, client_message_id FROM dialogue "
+                    "WHERE stream='chat' AND seq>? AND seq<? ORDER BY seq DESC LIMIT ?",
+                    (floor_seq, ds._bound(tail_before), _TAIL_FAST_PATH_PAGE),
+                )
+                seen_in_page = 0
+                last_seq_in_page: Optional[int] = None
+                try:
+                    for seq_val, chat_val, dir_val, kind_val, cmid_val in cur:
+                        seen_in_page += 1
+                        last_seq_in_page = int(seq_val)
+                        if (dir_val != "in" or kind_val is not None or not isinstance(chat_val, int)
+                                or chat_val == WEB_UI_CHAT_ID or not (OWNER_ROOMS[0] <= chat_val <= OWNER_ROOMS[1])
+                                or chat_val in placed):
+                            continue
+                        is_colliding = chat_val in project_chats
+                        if is_colliding and not (isinstance(cmid_val, str) and cmid_val.startswith("tg:")):
+                            continue
+                        rec = conn.execute(f"{ds._SELECT} WHERE stream='chat' AND seq=?", (last_seq_in_page,)).fetchone()
+                        if rec is not None and (hit := _match_owner_record(root, rec, project_chats, resolver)):
+                            newest = (hit[0], hit[1], "non_web" if is_colliding else hit[2], hit[3])
+                            tail_resolved = True
+                            break
+                finally:
+                    cur.close()
+                if tail_resolved or seen_in_page < _TAIL_FAST_PATH_PAGE or last_seq_in_page is None:
+                    tail_resolved = True
+                    break
+                if tail_before is not None and last_seq_in_page >= tail_before:
+                    break
+                tail_before = last_seq_in_page
+
+            if not tail_resolved:
+                # Deep fallback when >512 rows landed above chat 1's last owner row with no verified owner hit:
                 # probe active non-Project/non-Place owner rooms and page up to 512 rows per candidate room.
-                for _ in range(_INBOUND_MAX_PAGES):
+                for step in range(_INBOUND_MAX_PAGES + 1):
                     excluded_json = json.dumps(sorted(excluded_set))
                     row_win = conn.execute(
                         "SELECT chat_id, s FROM (SELECT r.chat_id AS chat_id, ("
@@ -183,6 +204,9 @@ def _last_human_in_main(
                         (floor_seq, OWNER_ROOMS[0], OWNER_ROOMS[1], excluded_json, floor_seq),
                     ).fetchone()
                     if row_win is None:
+                        break
+                    if step == _INBOUND_MAX_PAGES:
+                        unresolved = True
                         break
                     win_chat, cand_seq = int(row_win[0]), int(row_win[1])
                     rec = conn.execute(f"{ds._SELECT} WHERE stream='chat' AND seq=?", (cand_seq,)).fetchone()
@@ -199,8 +223,6 @@ def _last_human_in_main(
                         newest = room_hit
                         floor_seq = room_hit[0]
                     excluded_set.add(win_chat)
-                else:
-                    unresolved = True
 
                 # Colliding Project chat IDs: probe ONLY telegram inbound index strictly above ``floor_seq``.
                 if project_owner_chats:
@@ -293,10 +315,10 @@ def _non_web_after_seen(
             "FROM dialogue INDEXED BY dialogue_room "
             "WHERE stream='chat' AND chat_id=1 AND seq>? "
             "ORDER BY seq DESC LIMIT ?",
-            (last_human_seq, raw_cap),
+            (last_human_seq, raw_cap + 1),
         ).fetchall()
-        raw_after_truncated = len(rows_after) >= raw_cap
-        for seq_val, dir_val, kind_val, parent_val, body_raw in rows_after:
+        raw_after_truncated = len(rows_after) > raw_cap
+        for seq_val, dir_val, kind_val, parent_val, body_raw in rows_after[:raw_cap]:
             body = ds.decode(body_raw) if isinstance(body_raw, str) else {}
             if not isinstance(body, Mapping):
                 continue
@@ -327,10 +349,10 @@ def _non_web_after_seen(
                 "  WHERE key='room:1' AND stream='chat' AND seq>? "
                 "  ORDER BY seq DESC LIMIT ?"
                 ") a JOIN dialogue d ON d.stream=a.stream AND d.seq=a.seq",
-                (last_human_seq, raw_cap),
+                (last_human_seq, raw_cap + 1),
             ).fetchall()
-            app_after_truncated = len(app_after) >= raw_cap
-            for seq_val, rev1 in app_after:
+            app_after_truncated = len(app_after) > raw_cap
+            for seq_val, rev1 in app_after[:raw_cap]:
                 if isinstance(rev1, int):
                     after_feed_seqs.add(int(seq_val))
                     rev_after_vals.append(rev1)
