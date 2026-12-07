@@ -1407,7 +1407,7 @@ def _attach_only_run(root: Any, request: Any, slot: Any, operation_id: str, run_
                  delegated_route=observed.get("harness_id", ""), requested_route=requested_route,
                  applied_profile=observed.get("profile_id", ""))
     usage["capability_delta"] = session_identity_deltas(slot, {
-        "model": usage["resolved_model"], "route_id": requested_route,
+        "model": usage["resolved_model"], "observed_attempt": observed, "route_id": requested_route,
         "effective_route_ids": [usage["delegated_route"]] if usage["delegated_route"] else []})
     binding = review_operation_binding(request, slot, operation_id)
     if invocation.get("invocation_id"):

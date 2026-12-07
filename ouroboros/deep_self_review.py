@@ -864,10 +864,16 @@ def _run_retrieving_review(
     response_ref = keep_response()
     if not usage.get("capability_delta"):
         usage.pop("capability_delta", None)  # an empty list is not a disclosure
-    if not usage.get("resolved_model"):
+    # A family request names no model that ran: its member stays unreported until the engine observes one.
+    from ouroboros.route_spec import is_model_family_selector
+    from ouroboros.subagents import parse_subagent_harness
+
+    family = is_model_family_selector(sendable) or bool(row.session_target) and is_model_family_selector(
+        str(parse_subagent_harness(row.session_target).model or ""))
+    if not usage.get("resolved_model") and not family:
         usage["resolved_model"] = sendable
     incomplete = _delivery_incomplete(delivery, usage)
-    model = str(usage.get("resolved_model") or sendable)
+    model = str(usage.get("resolved_model") or ("unreported" if family else sendable))
     # Every external value on the HUMAN line is bounded and sanitized too.
     shown_model, shown_reason = _header_value(model), _header_value(incomplete)
     shown_target = _header_value(row.session_target or row.target_id)

@@ -696,3 +696,29 @@ def test_an_inactive_workspace_is_refused_even_when_the_root_is_set(tmp_path):
     assert refusal, "an inactive workspace must be refused"
     assert "workspace_not_active" in refusal.text, refusal
     assert record == {}
+
+
+def test_the_one_computer_card_names_the_call_and_recipient_never_the_works_captured_level(monkeypatch):
+    """A queued Auto row carries the delegating work's level (``work_effort``), captured by the host after the
+    recipient was chosen: a repeat of the same call after the work's level moved opens the same card; a change of
+    the recipient itself (its route) is another card."""
+    from types import SimpleNamespace
+
+    from ouroboros import delegate_start_claims as claims, presence_owner_contact
+
+    keys = []
+
+    def capture(_task, _kind, _payload, key):
+        keys.append(key)
+        raise LookupError("captured")
+
+    monkeypatch.setattr(claims, "_choice_context", lambda _ctx: ("root", 1))
+    monkeypatch.setattr(presence_owner_contact, "contact_identity", capture)
+    row = {"subagent_id": "builder", "route": {"kind": "agent_session", "target_id": "codex=gpt-5.6-sol"},
+           "placement": {"recipient_digest": "r"}, "selected_at": "2026-12-06T10:00:00Z"}
+    for snapshot in ({**row, "work_effort": "low"}, {**row, "work_effort": "xhigh"}, row,
+                     {**row, "route": {**row["route"], "target_id": "codex=gpt-6-astra"}}):
+        with pytest.raises(LookupError):
+            claims.confirm_computer(SimpleNamespace(), snapshot, "Studio", door="schedule_subagent", args={},
+                                    geometry=("", "", ""))
+    assert keys[0] == keys[1] == keys[2] != keys[3]

@@ -185,7 +185,7 @@ One row per key (`settings_defaults.py`). `unset`-default and `Env-only` rows ha
 | OUROBOROS_STARTER_SKILLS_TURN_ON | true | Enable starter installs when ready (owner Off persists) |
 | OUROBOROS_PROMPT_CACHE_TTL | 1h | Prompt-cache tier `default`/`5m`/`1h` stamped at send |
 | OUROBOROS_EFFORT_MIN | low | Main helper floor (`settings_scales.effort_range`) |
-| OUROBOROS_EFFORT_TASK | medium | Main/project primary effort (Auto helpers clamp) |
+| OUROBOROS_EFFORT_TASK | medium | Main/project primary effort (Auto helpers: when the work's level is unknown) |
 | OUROBOROS_EFFORT_MAX | high | Main helper ceiling; Auto reviewers, evolution and wakes |
 | OUROBOROS_EFFORT_REVIEW | (migrated) | Fills missing triad-seat effort |
 | OUROBOROS_EFFORT_SCOPE_REVIEW | (migrated) | Consumed into scope reviewer rows |
