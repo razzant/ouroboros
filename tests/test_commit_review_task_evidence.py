@@ -1018,3 +1018,23 @@ def test_commit_reviewed_freezes_the_named_frames_before_anything_is_staged(evid
     (ctx.repo_dir / "shots" / "frames.json").write_text('{"frames": "not a list"}', encoding="utf-8")
     refused = git_module._commit_reviewed(ctx, "msg", frames_manifest=str(manifest))
     assert "TOOL_ARG_ERROR" in refused and "frames manifest" in refused and len(seen) == 2
+
+
+def test_frames_named_on_a_collection_or_an_author_continuation_are_refused_before_anything_is_frozen(
+        evidence_context, monkeypatch):
+    from ouroboros.tools import git as git_module
+
+    ctx = evidence_context
+    _frames_manifest(ctx.repo_dir / "shots")
+    reached = []
+    monkeypatch.setattr(git_module, "_repo_commit_push", lambda c, message, *a, **k: reached.append(k) or "REACHED THE CYCLE")
+    reference = {"surface": "commit", "attempt": 1}
+    for named in ({"review_reference": reference}, {"review_reference": reference, "continue_seats": [{"seat_id": "s"}]},
+                  {"review_reference": reference, "author_disposition": {"decision": "accept"}}):
+        refused = git_module._commit_reviewed(ctx, "msg", frames_manifest="shots/frames.json", **named)
+        assert "TOOL_ARG_ERROR" in refused and "review wave" in refused, refused
+    assert not reached and not (pathlib.Path(ctx.budget_drive_root) / "task_results").exists()  # nothing written
+    # The working case: a call that asks for a review wave freezes its frames and carries them into the cycle.
+    assert "REACHED THE CYCLE" in git_module._commit_reviewed(ctx, "msg", frames_manifest="shots/frames.json")
+    assert reached[0]["frames"]["frames"][0]["status"] == "frozen"
+    assert "REACHED THE CYCLE" in git_module._commit_reviewed(ctx, "msg", review_reference=reference)  # and a plain collection

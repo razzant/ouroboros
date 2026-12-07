@@ -1003,9 +1003,12 @@ def _commit_reviewed(ctx: ToolContext, commit_message: str = "", *args: Any, **k
     if refusal := default_commit_continuation(ctx, kwargs):  # the review comes first, its outcome shown (owner 11.10)
         return publish_commit_delivery(ctx, _publish_tool_result(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR", text=refusal)))
     from ouroboros.review_frames import freeze_frames_manifest, tool_frames_admission, tool_manifest_path
+    manifest = str(kwargs.pop("frames_manifest", "") or "").strip()
     try:  # the author's frames, frozen once here with this commit's subject: their bytes are read now, never again
-        kwargs["frames"] = freeze_frames_manifest(tool_manifest_path(ctx, kwargs.pop("frames_manifest", "")),
-                                                  **tool_frames_admission(ctx))
+        if manifest and any(kwargs.get(key) is not None for key in ("review_reference", "author_disposition", "continue_seats")):
+            raise ValueError("frames_manifest attaches the author's frames to a review wave; collecting or continuing "
+                             "by review_reference and an author continuation start none. Nothing was frozen: omit it here")
+        kwargs["frames"] = freeze_frames_manifest(tool_manifest_path(ctx, manifest), **tool_frames_admission(ctx))
     except ValueError as exc:
         return publish_commit_delivery(ctx, _publish_tool_result(ctx, ToolResult(
             status="error", code="TOOL_ARG_ERROR", text=f"⚠️ TOOL_ARG_ERROR: {exc}")))

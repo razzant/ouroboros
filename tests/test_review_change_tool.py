@@ -705,6 +705,30 @@ def test_the_authors_frames_are_frozen_at_intake_and_make_their_own_round(
     assert plain["reused"] is False
 
 
+def test_the_registered_review_change_takes_a_frames_manifest_and_a_call_without_one(
+        h: Harness, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The public entry itself, as the registry calls it: the author's manifest reaches the wave frozen, and a call
+    that names none runs as before."""
+    from tests.test_commit_review_task_evidence import _frames_manifest
+
+    [entry] = rc.get_tools()
+    seen: List[Dict[str, Any]] = []
+
+    def wave(ctx: Any, *args: Any, **kwargs: Any):
+        seen.append(dict(getattr(ctx, "_commit_review_frames", None) or {}))
+        return h.wave(ctx, *args, **kwargs)
+    monkeypatch.setattr(rc, "run_parallel_review", wave)
+    _stage(h.project, "a.py", "a = 1\n")
+    manifest = _frames_manifest(h.project / "shots")
+    plain = entry.handler(h.ctx, subject="index", goal="Show the row")
+    framed = entry.handler(h.ctx, subject="index", goal="Show the row", frames_manifest=str(manifest))
+    assert "TOOL_ARG_ERROR" not in plain + framed and len(h.wave.calls) == 2, (plain, framed)
+    assert seen[0] == {} and seen[1]["frames"][0]["status"] == "frozen"
+    assert seen[1]["not_taken"] == [{"what": "WebKit", "reason": "no WebKit engine on this install"}]
+    refused = entry.handler(h.ctx, review_reference={"surface": "change"}, frames_manifest=str(manifest))
+    assert "TOOL_ARG_ERROR" in refused and len(h.wave.calls) == 2  # a collection takes no frames; nothing ran
+
+
 def test_an_undecided_record_is_not_reused(h: Harness) -> None:
     _stage(h.project, "a.py", "a = 1\n")
     h.wave.status = "error"

@@ -1367,7 +1367,7 @@ def _handle_new_review_change(
     author_questions: Optional[List[str]] = None, reviewers: Optional[List[str]] = None, reason: str = "",
     coupling_only: Optional[List[str]] = None, reviewer_effort: str = "", review_rebuttal: str = "",
     treat_as_body: bool = False, answer: str = "", since_review: str = "", _resolved_binding: Any = None,
-    wake_on: Any = None,
+    wake_on: Any = None, frames_manifest: str = "",
 ) -> str:
     from ouroboros import review_pause
     from ouroboros.review_continuation import ContinuationRefused
@@ -1391,7 +1391,7 @@ def _handle_new_review_change(
                 ctx, root=root, workspace_root=workspace_root, subject=subject, base=base, head=head, surface=surface,
                 goal=goal, scope=scope, author_questions=author_questions, reviewers=reviewers, reason=reason,
                 coupling_only=coupling_only, reviewer_effort=reviewer_effort, review_rebuttal=review_rebuttal,
-                treat_as_body=treat_as_body, answer=answer, since_review=since_review,
+                treat_as_body=treat_as_body, answer=answer, since_review=since_review, frames_manifest=frames_manifest,
                 _resolved_binding=_resolved_binding, _preflight_execution=exhibit if exhibit.get("status") == "passed" or exhibit.get("observed") else None,
                 _public_execution=True)
     except ContinuationRefused as exc:  # a choice recorded on this round that could not be sent now
