@@ -731,7 +731,7 @@ def test_the_round_appends_the_change_row_before_its_facts(monkeypatch, tmp_path
         raise Reached
     monkeypatch.setattr(loop_messages, "append_context_facts", facts)
     monkeypatch.setattr(loop_mod, "_retire_main_reasoning", lambda _ctx: None)
-    ctx = SimpleNamespace(messages=[], tools=SimpleNamespace(_ctx=work))
+    ctx = SimpleNamespace(messages=[], tools=SimpleNamespace(_ctx=work), accumulated_usage={}, round_idx=1)  # no send started yet
     with pytest.raises(Reached):
         _dispatch_round_model(ctx, None, attempt_cap=None)
     assert kinds == [[breakage.CHANGE_KIND]]  # the change row stands before the round's facts

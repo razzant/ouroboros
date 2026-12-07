@@ -8,6 +8,12 @@ import time
 from tests._usage_store_testing import ledger_rows
 
 
+def _get_time_call():
+    """The call the probe asks the model for: one ``get_time``, as the SDK returns it."""
+    return types.SimpleNamespace(id="call_0", type="function",
+                                 function=types.SimpleNamespace(name="get_time", arguments="{}"))
+
+
 def _queue_records(root, suffix):
     return list((root / "state" / "model_concurrency").glob(f"*/*.{suffix}"))
 
@@ -44,7 +50,7 @@ def test_local_capability_probes_take_the_builtin_servers_slot_and_keep_its_coun
             with mc.measurement_slot(wait=False) as admitted:  # the server's own count, now
                 counted.append(admitted)
             if payload.get("tools"):
-                message = types.SimpleNamespace(content="", tool_calls=[object()])
+                message = types.SimpleNamespace(content="", tool_calls=[_get_time_call()])
             else:
                 message = types.SimpleNamespace(content="hello", tool_calls=[])
             return types.SimpleNamespace(
@@ -89,7 +95,7 @@ def test_local_model_capability_checks_are_accounted_and_inherit_task_scope(
         def create(self, **payload):
             provider_calls.append(payload)
             if payload.get("tools"):
-                message = types.SimpleNamespace(content="", tool_calls=[object()])
+                message = types.SimpleNamespace(content="", tool_calls=[_get_time_call()])
             else:
                 message = types.SimpleNamespace(content="hello", tool_calls=[])
             usage = types.SimpleNamespace(completion_tokens=1)
@@ -194,7 +200,7 @@ def test_the_settings_probe_queues_at_the_endpoint_its_own_client_reaches(monkey
                 # held that queue instead ends here as ModelSlotTimeout, never as an unbounded wait.
                 other_entered.append("entered")
             if payload.get("tools"):
-                message = types.SimpleNamespace(content="", tool_calls=[object()])
+                message = types.SimpleNamespace(content="", tool_calls=[_get_time_call()])
             else:
                 message = types.SimpleNamespace(content="hello", tool_calls=[])
             return types.SimpleNamespace(

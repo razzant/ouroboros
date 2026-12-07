@@ -376,14 +376,15 @@ def delivery_ready(ctx, state):
     return ready
 
 
-def publish_delivery(ctx, text, record, rendered_rows=None):
+def publish_delivery(ctx, text, record, rendered_rows=None, rendered_verdict=""):
     """Publish exact receipt metadata beside the result; producing it is not an ACK.
 
     A receipt names only what this response carries. ``rendered_rows`` are the record's rows as ``text`` renders
     them (a review payload's own ``rows``): their outcomes go on the wait's cursor and their states are certified,
     never what a later read of ``record`` holds, so a seat that settled after the text was rendered stays
     unreceived. A response that renders no ledger rows (a commit's own report) certifies no outcome state, and its
-    cursor keeps naming ``record``'s outcomes."""
+    cursor keeps naming ``record``'s outcomes. ``rendered_verdict`` is the settled verdict that same text names (a
+    result review's whole payload); a receipt without it names no verdict (``review_result._told_last``)."""
     from ouroboros.tools.tool_result import ToolResult, _publish_tool_result, _published_tool_result, _classify_legacy_text
 
     record_id = str(record.get("record_id") or "")
@@ -401,7 +402,8 @@ def publish_delivery(ctx, text, record, rendered_rows=None):
     receipt = {"record_id": record_id, "helpers": [row["id"] for row in helpers if not row["id"].startswith("review:")],
                "outcomes": sorted({_outcome_token(identity) for identity in outcome_ids(shown)}
                                   | {row["id"] for row in helpers if row["id"].startswith("review:")}),
-               "questions": questions, "outcome_states": [] if rendered_rows is None else outcome_states(shown)}
+               "questions": questions, "outcome_states": [] if rendered_rows is None else outcome_states(shown),
+               **({"verdict": rendered_verdict} if rendered_verdict and rendered_rows is not None else {})}
     suffix = "\n\n[Selected results] " + json.dumps(helpers) if helpers else ""
     if questions:
         suffix += "\n\n[Responsible child questions] " + json.dumps(questions)

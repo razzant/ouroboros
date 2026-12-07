@@ -27,7 +27,9 @@ write, the attempts that custody still holds whose seats are proven closed (#271
 of an old writer is released by its own proof, never by age. Its owner is the task its ``checkout.json`` names;
 a checkout made before the marker is owned only through a recorded round of that state, and goes
 only once older than the retention period. Targeted ``git worktree remove`` retires only this
-checkout's registration. A rejoin rebuilds a retired checkout at its frozen tree. Before every POST of a read-only
+checkout's registration. One whose marker still says ``preparing`` and that has no ``.git`` stays whatever
+its task (``preparation_unconfirmed``): Git shows nothing that could prove its writer ended. A rejoin rebuilds
+a retired checkout at its frozen tree. Before every POST of a read-only
 seat's explicit continuation (``review_subject.restore_released_subject``) its checkout is put back under the
 custody locks of its marker's task and the deciding task, the locks this removal takes (``owner_keep.gate``), with a
 marker naming the deciding task (a live Continue successor holds it as ``task_live``); a removal re-reads the
@@ -231,6 +233,8 @@ def _checkout_hold(data_root: Any, entry: pathlib.Path, *, rounds: tuple, source
         return "marker_unreadable"
     task_id = str(marker.get("task_id") or "") if marker is not None else owners.get(entry.name, "")
     repo = unindexed(entry, "repo").resolve(strict=False)
+    if marker is not None and marker.get("preparing") and not (repo / ".git").is_file():
+        return "preparation_unconfirmed"  # its writer may still run, and no .git lets Git show or end it (#2602)
     if not task_id:
         return "owner_unknown"
     if is_kept(data_root, task_id):
@@ -305,9 +309,10 @@ def _remove_unless_kept(data_root: Any, entry: pathlib.Path, rounds: tuple, judg
 
 
 def _remove_checkout(entry: pathlib.Path) -> str:
-    """Remove this checkout after Git unregisters it or its registration is already gone."""
+    """Remove this checkout after Git unregisters it or its registration is already gone. One with no ``.git`` whose
+    marker does not say its preparation ended stays: Git shows nothing that could prove its writer ended."""
     from ouroboros.subagent_worktrees import _force_rmtree
-    from ouroboros.tools.review_subject import _git_bytes
+    from ouroboros.tools.review_subject import _git_bytes, _preparation_left
 
     repo, common = unindexed(entry, "repo"), None
     if (repo / ".git").is_file():
@@ -328,6 +333,8 @@ def _remove_checkout(entry: pathlib.Path) -> str:
                     rc, _out, err = _git_bytes(common, ["--git-dir", str(common), "worktree", "remove", "--force", "--force", str(repo)])
             if rc:
                 return f"{entry.name}: Git worktree removal failed: {err.strip()}"
+    elif left := _preparation_left(entry):
+        return f"{entry.name}: no .git, and {left}"
     _force_rmtree(entry)
     if entry.exists() or entry.is_symlink():
         return f"{entry.name}: the checkout survived its removal"

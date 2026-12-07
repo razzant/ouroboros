@@ -13,9 +13,10 @@ from __future__ import annotations
 import logging
 import re
 from collections import OrderedDict, deque
+from itertools import chain
 from contextlib import nullcontext
 from threading import Lock
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 from ouroboros._usage_response import _bounded_response_metadata_label, preserve_round_finish, sdk_choice_has_finish_reason
 from ouroboros.deadline_utils import physical_dispatch_timeout
@@ -24,7 +25,7 @@ from ouroboros.model_concurrency import limit_physical_send, measurement_slot
 from ouroboros.context_budget import LocalContextTooLargeError  # the typed overflow lives with the overflow vocabulary
 from ouroboros.llm_messages import (
     ALTERNATING_TURNS_KEY, DISPLAY_KEY, alternating_turns, normalize_replayed_tool_call_arguments,
-    project_local_system_prefix,
+    project_local_system_prefix, strip_empty_sdk_fields,
 )
 from ouroboros.local_role_order import (
     COUNT, alternating_route, exchange_refused, fact_key, note_accepted, note_render, ordinary_accepted,
@@ -32,7 +33,7 @@ from ouroboros.local_role_order import (
 )
 from ouroboros.llm_stream import LATER_OUTPUT_LIMIT_USAGE_KEY
 from ouroboros.local_model_server import TEMPLATE_REFUSED
-from ouroboros.local_reply_grammar import read_gemma4_reply
+from ouroboros.local_reply_grammar import LINE_END, code_indent, named_tool_choice, read_gemma4_reply
 from ouroboros.llm_attempt import (
     _attempt_request,
     _candidate_before_dispatch,
@@ -97,6 +98,14 @@ def counted_gemma4_tail(target: Dict[str, Any], payload: Dict[str, Any]) -> Opti
     server, a server process started before this field, a count that failed or measured another input)."""
     tail = _exact_local_measurement(target, payload).get("gemma4_tail")
     return tail if isinstance(tail, str) else None
+
+
+def counted_think_opened(target: Dict[str, Any], payload: Dict[str, Any]) -> Optional[bool]:
+    """Whether the exact count of ``payload`` says its rendered prompt ended with ``<think>`` opened, so the reply starts
+    inside that thought (``local_model_server.measure_chat_input``), or None where no exact count of it says so (as for
+    ``counted_gemma4_tail``)."""
+    opened = _exact_local_measurement(target, payload).get("think_opened")
+    return opened if isinstance(opened, bool) else None
 
 
 def _endpoint_port(base_url: Optional[str]) -> Optional[int]:
@@ -241,6 +250,121 @@ def split_message_reasoning(message: Dict[str, Any]) -> None:
             message["reasoning"] = reasoning
 
 
+_FENCE = re.compile(r" {0,3}(`{3,}|~{3,})")  # a fence's marker: up to three spaces before it, never a tab (CommonMark)
+_BACKTICKS = re.compile(r"`+")
+_THINK_TAG = re.compile(r"<(/?)think>", re.IGNORECASE)
+
+
+def _inline_code(text: str, start: int, end: int, ranges: List[Tuple[int, int]]) -> None:
+    """Add to ``ranges`` the inline code of the paragraph ``text[start:end]``: each run of backticks to the next run of
+    the same length, across its lines, as the chat shows it (``web/modules/chat_markdown.js`` ``INLINE_CODE``); a run
+    with no such partner is literal text. Linear, as ``_code_spans`` pairs a line's."""
+    runs = list(_BACKTICKS.finditer(text, start, end))
+    later: Dict[int, deque] = {}
+    for index, run in enumerate(runs):
+        later.setdefault(run.end() - run.start(), deque()).append(index)
+    index = 0
+    while index < len(runs):
+        partners = later[runs[index].end() - runs[index].start()]
+        while partners and partners[0] <= index:
+            partners.popleft()
+        if partners:
+            close = partners.popleft()
+            ranges.append((runs[index].start(), runs[close].end()))
+            index = close + 1
+        else:
+            index += 1
+
+
+def code_ranges(text: str) -> List[Tuple[int, int]]:
+    """``(start, end)`` of the Markdown code in a reply, in order and in linear time: the one model the call reader's
+    scans share (where the thought ends, which think tags are the model's, where a call opens a line).
+
+    A fenced block runs from its marker line, three or more backticks (no backtick after them on that line) or tildes
+    behind at most three spaces, to a closing line of at least as many of the same behind at most three spaces, or to
+    the end of ``text`` where none closes it. Outside fences, a line indented four spaces or by a tab is a code line
+    (``local_reply_grammar.code_indent``). The other lines up to a blank one form a paragraph, whose inline code runs
+    between matching backtick runs, across its lines (``_inline_code``). Lines end as the chat's do
+    (``local_reply_grammar.LINE_END``). ``_code_spans`` stays the plain answer's."""
+    ranges: List[Tuple[int, int]] = []
+    fence, fence_start, offset, paragraph = "", 0, 0, -1
+    for line_end in chain(LINE_END.finditer(text), (None,)):
+        end = line_end.start() if line_end else len(text)
+        line = text[offset:end]
+        marker = _FENCE.match(line)
+        if fence:
+            if marker and marker.group(1)[0] == fence[0] and len(marker.group(1)) >= len(fence) \
+                    and not line[marker.end():].strip():
+                ranges.append((fence_start, end))
+                fence = ""
+        else:
+            opens = marker is not None and not (marker.group(1)[0] == "`" and "`" in line[marker.end():])
+            code_line = bool(line.strip()) and code_indent(line)
+            if opens or code_line or not line.strip():
+                if paragraph >= 0:
+                    _inline_code(text, paragraph, offset, ranges)
+                    paragraph = -1
+                if opens:
+                    fence, fence_start = marker.group(1), offset
+                elif code_line:
+                    ranges.append((offset, end))
+            elif paragraph < 0:
+                paragraph = offset
+        offset = line_end.end() if line_end else end
+    if paragraph >= 0:
+        _inline_code(text, paragraph, len(text), ranges)
+    if fence:
+        ranges.append((fence_start, len(text)))
+    return ranges
+
+
+def outside_code(text: str, pattern: "re.Pattern[str]") -> Iterator[Tuple["re.Match[str]", int, int]]:
+    """``(match, first, last)`` for the matches of ``pattern`` in ``text`` that start outside its Markdown code
+    (``code_ranges``), in order: ``first`` and ``last`` bound the visible characters of the line the match starts on
+    (``local_reply_grammar.LINE_END`` ends a line), found once per line, so one pass serves any number of matches on a
+    line."""
+    ranges: Optional[List[Tuple[int, int]]] = None
+    at, line_start, line_end, following, first, last = 0, 0, -1, 0, 0, 0
+    for match in pattern.finditer(text):
+        if ranges is None:
+            ranges = code_ranges(text)
+        while at < len(ranges) and ranges[at][1] <= match.start():
+            at += 1
+        if at < len(ranges) and ranges[at][0] <= match.start():
+            continue
+        if line_end < match.start():
+            while line_end < match.start():
+                line_start, ending = following, LINE_END.search(text, following)
+                line_end, following = (ending.start(), ending.end()) if ending else (len(text), len(text))
+            line = text[line_start:line_end]
+            first, last = line_start + len(line) - len(line.lstrip()), line_start + len(line.rstrip())
+        yield match, first, last
+
+
+def leading_thought(text: str) -> Optional[Tuple[str, int]]:
+    """``(reasoning, start)`` of a reply whose thought comes first and is closed, the visible reply being
+    ``text[start:]`` as written, or None where no thought closes; for the reader of a reply's calls.
+
+    The two shapes of ``_split_leading_reasoning``, found on the raw text with every tag in Markdown code stepped over
+    (``code_ranges``). A reply whose first visible character opens ``<think>`` outside code wrote its own thought: the
+    first ``</think>`` closes it. Any other thought is one the template opened: a ``</think>`` alone on its line closes
+    it, and only if no opening tag comes first. So a closing tag in a fence the thought never closed, in inline code or
+    on a code-indented line closes nothing, an opening tag indented as code opens nothing, and a thought may start
+    with any words, ``<tool_call>`` among them."""
+    lead, own = len(text) - len(text.lstrip()), None
+    for tag, first, last in outside_code(text, _THINK_TAG):
+        if own is not None:
+            if tag.group(1):
+                return text[own.end():tag.start()].strip(), tag.end()
+        elif not tag.group(1):
+            if tag.start() != lead:
+                return None
+            own = tag
+        elif first == tag.start() and last == tag.end():
+            return text[:first].strip(), tag.end()
+    return None
+
+
 def _code_spans(text: str) -> List[Tuple[int, int]]:
     """``(start, end)`` of closed fenced blocks and one-line inline code spans, in order and in linear time.
 
@@ -318,8 +442,10 @@ class _LocalLaneMixin:
         _ctx_len, local_max = local_context_limits(max_tokens, evidence)
         for index, msg in enumerate(clean_messages):
             content = msg.get("content")
-            if content is None and msg.get("role") == "assistant":
-                msg["content"] = ""
+            if msg.get("role") == "assistant":  # a row an older history kept with the SDK's nulls goes without them
+                strip_empty_sdk_fields(msg)
+                if content is None:
+                    msg["content"] = ""
             if isinstance(content, list):
                 texts = [b.get("text", "") for b in content if isinstance(b, dict) and b.get("type") == "text"]
                 if (notice and index == notice["message"] and notice.get("part") == "own" and len(texts) > 1
@@ -535,22 +661,31 @@ class _LocalLaneMixin:
         if reported is not None and reported != LOCAL_WIRE_MODEL:
             usage["reported_model"] = reported
         choices = resp_dict.get("choices") or [{}]
-        msg = (choices[0] if choices else {}).get("message") or {}
+        # The SDK's own nulls never reach history, whichever reader reads the reply (a copy: the dump stays as it came).
+        msg = strip_empty_sdk_fields(dict((choices[0] if choices else {}).get("message") or {}))
 
         # A Gemma 4 reply is read whole (``local_reply_grammar``): behind a prompt its exact count says ended as Gemma
         # 4's own templates end one, by that reader alone (no call admitted: text), or, without such a count, by its
-        # first marker. Any other reply as before, except that a request which forbids tools (``tool_choice`` none, as
-        # llama.cpp's parsers take it) reads no call from the text.
+        # first marker. Any other reply by the Qwen reader. One name policy for both: a request with no tools, or one
+        # that forbids them (``tool_choice`` none, as llama.cpp's parsers take it), reads no call from the text; one
+        # naming a function reads only it; the text loop's own request (its marked schemas, read from ``tools`` as
+        # given: ``clean_tools`` are plain rows) reads a call of any tool, which its registry then admits, refuses or
+        # calls unknown, the catalog's schema typing its values; any other (a direct call, voice) only its own tools.
+        from ouroboros.tools.tool_discovery import local_catalog_schema_lookup
+
         tail = counted_gemma4_tail(local_target, candidate)
-        gemma4 = read_gemma4_reply(msg, clean_tools, tail=tail, tool_choice=candidate.get("tool_choice"))
+        choice = candidate.get("tool_choice")
+        named = named_tool_choice(choice)
+        catalog = None if named else local_catalog_schema_lookup(tools)
+        gemma4 = read_gemma4_reply(msg, clean_tools, tail=tail, tool_choice=choice, allow_undeclared=catalog is not None)
         if gemma4 is not None:
             msg = gemma4
-        elif (not msg.get("tool_calls") and msg.get("content") and clean_tools
-              and candidate.get("tool_choice") != "none"):
+        elif not msg.get("tool_calls") and msg.get("content") and clean_tools and choice != "none":
             functions = [t.get("function") or {} for t in clean_tools if isinstance(t, dict)]
-            allowed_tool_names = {str(f.get("name", "")).strip() for f in functions}
             schemas = {str(f.get("name", "")).strip(): f.get("parameters") for f in functions}
-            msg = self._parse_tool_calls_from_content(msg, allowed_tool_names, schemas)
+            msg = self._parse_tool_calls_from_content(
+                msg, {named} if named else None if catalog is not None else set(schemas), schemas,
+                schema_lookup=catalog, think_opened=counted_think_opened(local_target, candidate))
         msg = stamp_display(dict(msg))
         if gemma4 is None and not msg.get("tool_calls") and msg.get("content") and not msg.get("reasoning_content"):
             # A plain answer's leading reasoning is the model's own, not the reply: keep it beside the answer. An empty

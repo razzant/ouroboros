@@ -245,6 +245,7 @@ def _session_evidence(
     mismatches: list[str],
 ) -> None:
     from ouroboros.gateways.claudexor_identity import validated_catalog_match
+    from ouroboros.route_spec import is_model_family_selector
     from ouroboros.subagents import parse_subagent_harness
 
     expected = parse_subagent_harness(str(route.get("target_id") or ""))
@@ -258,16 +259,41 @@ def _session_evidence(
     expected_model = str(getattr(expected, "model", "") or "")
     attempt = usage.get("observed_attempt")
     attempt = attempt if isinstance(attempt, dict) else {}
-    match = validated_catalog_match(attempt.get("observed_model_catalog_match"), attempt)
-    if any(attempt.get(key) != actual for key, actual in (
+    # The nested attempt speaks for this seat only when it is the observation the receipt records (same model,
+    # harness and profile); otherwise none of its identity facts (catalog match, submitted member) is used.
+    coherent = all(attempt.get(key) == actual for key, actual in (
         ("model", observed_model), ("harness_id", delegated_route),
         ("profile_id", usage.get("applied_profile")),
-    )):
-        match = None
+    ))
+    match = validated_catalog_match(attempt.get("observed_model_catalog_match"), attempt) if coherent else None
     if match:
         receipt["observed"]["observed_model_catalog_match"] = match
     compared_model = match["id"] if match else observed_model
-    if expected_model and observed_model:
+    family = expected_model if is_model_family_selector(expected_model) else ""
+    if family:
+        # The engine chose a member of the requested family: that member, as the attempt recorded sending it, is
+        # what the observation must be; the selector itself is never compared with a native model.
+        receipt["requested_family"] = family
+        member = str(attempt.get("submitted_model") or "") if coherent else ""
+        if member:
+            receipt["submitted_member"] = member
+        # Only an attempt that itself asked for this family is credited to it: a fallback names its own request.
+        asked = attempt.get("requested_model")
+        expected_model = member if asked == family else ""
+    if family and coherent and asked != family:
+        if isinstance(asked, str) and asked:
+            receipt["attempt_requested_model"] = asked
+            receipt["model_verification"] = "family_request_differs"
+            mismatches.append(f"model_mismatch:{surface}:{slot_id}:{family}->{asked}")
+        else:
+            receipt["model_verification"] = "family_request_unrecorded"
+            mismatches.append(f"model_identity_unverified:{surface}:{slot_id}:{family}->{observed_model or 'absent'}")
+    elif family and not expected_model:
+        unproven = "family_member_unrecorded" if coherent else "family_member_incoherent"
+        receipt["model_verification"] = unproven if observed_model else "absent"
+        if observed_model:
+            mismatches.append(f"model_identity_unverified:{surface}:{slot_id}:{family}->{observed_model}")
+    elif expected_model and observed_model:
         exact = (expected_model == compared_model if match else
                  _api_model_identity(expected_model) == _api_model_identity(observed_model))
         if exact:

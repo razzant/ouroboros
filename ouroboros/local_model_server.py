@@ -2,7 +2,10 @@
 arguments when a model's chat template fails on the JSON text the OpenAI wire carries (Qwen3.8's does) or prints that
 text without the arguments (Qwen3.5's, #4775), and always for a call the built-in Gemma 4 reader read, a request's own
 template arguments handed to the template
-(``TemplateArgumentsCarrier``), and the environment its managed launch starts with (last-position logits only)."""
+(``TemplateArgumentsCarrier``), a request its own request model refuses answered 422 without its input
+(``install_validation_refusal``), the environment its managed launch starts with (last-position logits only), and
+a hybrid model's saved states, so a chat call reads again only what changed (``local_model_checkpoints``; the reply's
+``usage.prompt_tokens_details.cached_tokens`` and ``GET /extras/cache_stats`` say how much it kept)."""
 
 import contextlib
 import contextvars
@@ -14,11 +17,13 @@ import traceback
 from collections.abc import Mapping
 from typing import Any
 
+from ouroboros import local_model_checkpoints
 from ouroboros.local_reply_grammar import gemma4_tail, is_gemma4_call_id
 
 LOCAL_WIRE_MODEL = "local-model"
 LOCAL_WIRE_API_KEY = "local"  # The built-in client's placeholder, not a discovered credential.
 MEASURE_CHAT_PATH = "/extras/measure_chat"
+CACHE_STATS_PATH = "/extras/cache_stats"
 TEMPLATE_REFUSED = "formatter_measurement_failed:raise_exception"  # ``measure_chat_input``: the template's own raise
 
 # The template arguments of the request being served (``TemplateArgumentsCarrier``); never mutated, only read.
@@ -252,7 +257,8 @@ def install_served_formatter_call() -> None:
     first (``served_formatter_call``), and every handler built from a formatter after this (a GGUF template,
     ``hf-tokenizer-config``) hands that formatter the served request's template arguments
     (``formatter_with_request_arguments``). The formats the vendor registers at import read no template arguments, at
-    count or at generation."""
+    count or at generation. The handler stays the one the library builds: ``served_chat_formatter`` knows it by its
+    code."""
     from llama_cpp import llama_chat_format
 
     formatter = llama_chat_format.Jinja2ChatFormatter
@@ -266,10 +272,87 @@ def install_served_formatter_call() -> None:
         handler_with_request_arguments._ouroboros_served_call = True
         llama_chat_format.chat_formatter_to_chat_completion_handler = handler_with_request_arguments
 
+def install_validation_refusal() -> None:
+    """Patch this server process once: a request its own request model refuses (FastAPI's ``RequestValidationError`` or
+    a pydantic ``ValidationError``) is answered 422 ``invalid_request_error``, as the count route answers one, not with
+    the 500 llama-cpp-python 0.3.38 makes of every exception it does not recognize (``server/errors.py``), which the
+    loop retries as an outage. The words name each refused field by its location, words and type (``errors()``), never
+    its input: the vendor's text quotes whole rows, tool arguments included, into ``events.jsonl``, and a row's words
+    ("maximum context length is 80128 tokens") would read as a size refusal, since 422 is one of
+    ``context_budget.SIZE_REFUSAL_STATUSES`` and the built-in lane reads size words at any status. An answer the vendor
+    gives itself other than its 500, every other error, and a vendor without this wrapper stay the vendor's."""
+    try:
+        from fastapi.exceptions import RequestValidationError
+        from llama_cpp.server.errors import RouteErrorHandler
+        from pydantic import ValidationError
+    except ImportError:
+        return
+    vendor = RouteErrorHandler.error_message_wrapper
+    if getattr(vendor, "_ouroboros_validation_refusal", False):
+        return
+
+    def error_message_wrapper(self, error, body=None):
+        status, answer = vendor(self, error=error, body=body)
+        if status != 500 or not isinstance(error, (RequestValidationError, ValidationError)):
+            return status, answer
+        rows = list(error.errors())
+        words = "; ".join(f"{'.'.join(map(str, row.get('loc') or ()))}: {row.get('msg')} ({row.get('type')})"
+                          for row in rows)
+        return 422, {"message": f"{len(rows)} validation errors: {words}", "type": "invalid_request_error",
+                     "param": None, "code": None}
+
+    error_message_wrapper._ouroboros_validation_refusal = True
+    RouteErrorHandler.error_message_wrapper = error_message_wrapper
+
+
 def _chat_handler(model, chat_format):
     # Match Llama.create_chat_completion's handler precedence without calling it.
     return (model.chat_handler or model._chat_handlers.get(model.chat_format)
             or chat_format.get_chat_completion_handler(model.chat_format))
+
+
+def served_chat_formatter(model: Any):
+    """The formatter of ``model``'s selected chat handler when that is the library's generic single-completion
+    handler (known by its code; its formatter read from its closure), else none: a custom, multimodal or
+    multiple-generation handler is never called to guess what it renders."""
+    from llama_cpp import llama_chat_format
+
+    handler = _chat_handler(model, llama_chat_format)
+    generic = llama_chat_format.chat_formatter_to_chat_completion_handler(lambda **kwargs: None)
+    if getattr(handler, "__code__", None) is not generic.__code__:
+        return None
+    formatter = inspect.getclosurevars(handler).nonlocals.get("chat_formatter")
+    return formatter if callable(formatter) else None
+
+
+def install_checkpointed_chat(llama_class: Any = None) -> None:
+    """Patch this server process once: ``Llama.create_chat_completion`` serves a request of the generic handler
+    through its model's saved states (``local_model_checkpoints.serve_chat``), with the template arguments and the
+    formatter inputs that handler renders with. The handler itself is not wrapped or replaced; any other handler,
+    and a call that names its messages by position, is the vendor's alone."""
+    if llama_class is None:
+        import llama_cpp
+
+        llama_class = getattr(llama_cpp, "Llama", None)
+    vendor = getattr(llama_class, "create_chat_completion", None)
+    if vendor is None or getattr(vendor, "_ouroboros_checkpoints", False):
+        return  # installed already, or a vendor without the method: its own chat stays
+
+    def create_chat_completion(self, *args, **kwargs):
+        try:
+            formatter = None if args else served_chat_formatter(self)
+        except Exception:
+            formatter = None
+        if formatter is None:
+            return vendor(self, *args, **kwargs)
+        return local_model_checkpoints.serve_chat(
+            lambda: vendor(self, **kwargs), formatter, _TEMPLATE_ARGUMENTS.get(), llama=self,
+            messages=kwargs.get("messages"), stream=bool(kwargs.get("stream")),
+            request={name: kwargs.get(name) for name in ("functions", "function_call", "tools", "tool_choice")})
+
+    create_chat_completion._ouroboros_checkpoints = True
+    create_chat_completion.__wrapped__ = vendor
+    llama_class.create_chat_completion = create_chat_completion
 
 
 def measure_chat_input(model: Any, payload: dict) -> dict:
@@ -280,19 +363,14 @@ def measure_chat_input(model: Any, payload: dict) -> dict:
     ordinary requests but do not acquire a false count or output guarantee.
     """
     import llama_cpp
-    from llama_cpp import llama_chat_format
 
     result = {"supported": False, "input_is_exact": False, "input_tokens": None,
               "context_window": int(model.n_ctx()), "process_id": os.getpid(),
               "native_input_sha256": input_fingerprint(payload),
               "output_limit_enforced": False, "reasoning_included_in_limit": None,
               "reason": "selected_formatter_not_measurable"}
-    handler = _chat_handler(model, llama_chat_format)
-    generic = llama_chat_format.chat_formatter_to_chat_completion_handler(lambda **kwargs: None)
-    if getattr(handler, "__code__", None) is not generic.__code__:
-        return result
-    formatter = inspect.getclosurevars(handler).nonlocals.get("chat_formatter")
-    if not callable(formatter):
+    formatter = served_chat_formatter(model)
+    if formatter is None:
         return result
     try:
         with _bound_template_arguments(template_arguments(payload)):  # the one channel generation's formatter reads too
@@ -309,6 +387,9 @@ def measure_chat_input(model: Any, payload: dict) -> dict:
             # Whether the prompt ended as Gemma 4's own templates end one, and how (``local_reply_grammar``): a fixed
             # tail of template markers, never the prompt's own text.
             "gemma4_tail": gemma4_tail(formatted.prompt),
+            # Whether the template opened the reply's thought: the reply starts inside it (Qwen3.5 and later with
+            # reasoning on; ``llm_local.counted_think_opened``).
+            "think_opened": formatted.prompt.rstrip(" \t\r\n").endswith("<think>"),
             "tokenizer_template_provenance": {
                 "source": "serving_llama_formatter", "library_version": llama_cpp.__version__,
                 "chat_format": str(model.chat_format or ""),
@@ -384,6 +465,13 @@ def with_measurement_route(app):
                 lock.release()
         return {"process_id": os.getpid(), "model": LOCAL_WIRE_MODEL, "chat_readiness": status}
 
+    @app.get(CACHE_STATS_PATH, dependencies=[Depends(server_app.authenticate)], include_in_schema=False)
+    async def cache_stats():
+        # The last chat request's reuse, read behind a running generation (the inner lock), never interrupting it.
+        async with server_app.llama_inner_lock:
+            model = getattr(server_app._llama_proxy, "_current_model", None)
+            return {"process_id": os.getpid(), **local_model_checkpoints.cache_stats(model)}
+
     @app.post(MEASURE_CHAT_PATH, dependencies=[Depends(server_app.authenticate)])
     async def measure(body: CreateChatCompletionRequest, proxy=Depends(measurement_model)):
         # The vendor model drops the template's own arguments; the count takes them as the carrier bound them.
@@ -393,11 +481,30 @@ def with_measurement_route(app):
     return app
 
 
+def name_cached_tokens_in_usage() -> None:
+    """The vendor's own usage type names one more field, the optional ``prompt_tokens_details.cached_tokens`` a
+    reply of the saved states carries. Its chat route declares a response model built from that type, and FastAPI
+    serializes through it: the field must be named before the vendor's server module builds its routes, and the
+    model then goes on converting, filtering and describing the rest of the reply."""
+    try:
+        from llama_cpp import llama_types
+        from typing_extensions import NotRequired, TypedDict
+
+        details = TypedDict("PromptTokensDetails", {"cached_tokens": int})
+        llama_types.CompletionUsage.__annotations__.setdefault("prompt_tokens_details", NotRequired[details])
+    except (ImportError, AttributeError):
+        pass  # a vendor without that type answers as it does
+
+
 def main():
     """Use the vendor's CLI/configuration/uvicorn lifecycle without a second server."""
+    name_cached_tokens_in_usage()  # before the vendor's server module is imported: it builds its routes there
     from llama_cpp.server import __main__ as server
 
     install_served_formatter_call()
+    local_model_checkpoints.install_hybrid_checkpoints()
+    install_checkpointed_chat()
+    install_validation_refusal()
     create_app = server.create_app
     server.create_app = lambda *args, **kwargs: with_template_arguments(
         with_measurement_route(create_app(*args, **kwargs)))

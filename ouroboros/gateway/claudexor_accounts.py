@@ -718,17 +718,21 @@ def _read_status_payload(include_models: bool) -> Dict[str, Any]:
     return payload
 
 
-def _harness_models(gateway, harness_id, per_account, profile_id=""):
-    """The native program inventory for one agent session, on Auto or its exact credential."""
+def _harness_models(gateway, harness_id, per_account, profile_id="", families="unread"):
+    """The native program inventory for one agent session, on Auto or its exact credential. ``families`` is the
+    serving catalog's ``model_families_declaration``, returned as the row's ``model_families``: only ``declared``
+    asks each account catalog for the ``family/<key>`` selectors the engine resolves for it (``[]`` = none, an
+    account without the field = not read); ``undeclared`` is an engine without families; ``unread`` says nothing."""
     from ouroboros.gateway.models import account_catalog_models
     from ouroboros.gateways.claudexor import ClaudexorUnavailable
 
     if not per_account:
         if profile_id:
             raise ClaudexorUnavailable("profile_catalog_unsupported", "This engine cannot list models for a pinned agent account.")
-        return {"models": gateway.harness_models(harness_id)}
+        return {"models": gateway.harness_models(harness_id), "model_families": families}
     catalog = gateway.harness_model_catalog(harness_id, view="accounts",
-                                           **({"credential_profile_id": profile_id} if profile_id else {}))
+                                           **({"credential_profile_id": profile_id} if profile_id else {}),
+                                           **({"include_model_families": True} if families == "declared" else {}))
     models = [
         {**model, "credential_profile_id": account.get("credentialProfileId"),
          "availability": account.get("availability"), "problem": account.get("problem"),
@@ -736,15 +740,17 @@ def _harness_models(gateway, harness_id, per_account, profile_id=""):
          "catalog_source": source.get("source")}
         for account, source, model in account_catalog_models(catalog)
     ]
-    return {"models": models, "model_catalog": catalog}
+    return {"models": models, "model_catalog": catalog, "model_families": families}
 
 
 def session_model_catalog(harness_id, profile_id):
     """Read one native session inventory on demand, without asking other programs or waking the engine."""
     from ouroboros.claudexor_daemon import read_owned_gateway
-    from ouroboros.gateways.claudexor import account_catalog_supported
+    from ouroboros.gateways.claudexor_metadata import (
+        HARNESS_MODELS_PATH, account_catalog_supported, model_families_declaration,
+    )
 
-    row = {"id": harness_id}
+    row = {"id": harness_id, "model_families": "unread"}
     result = {"items": [], "model_sources": [], "errors": [], "session_catalog": row}
     try:
         with read_owned_gateway() as gateway:
@@ -752,8 +758,10 @@ def session_model_catalog(harness_id, profile_id):
                 operations = gateway.operations()
             except Exception:
                 operations = []  # An engine without account-view support can still serve its native Auto catalog.
+            # What the operation catalog declares about families is its own fact: a failed model read keeps it.
+            row["model_families"] = model_families_declaration(operations)
             row.update(_harness_models(gateway, harness_id,
-                account_catalog_supported(operations, "/v2/harnesses/:id/models"), profile_id))
+                account_catalog_supported(operations, HARNESS_MODELS_PATH), profile_id, row["model_families"]))
             if row.get("model_catalog", {}).get("partial"):
                 result["partial"] = True
     except Exception as exc:
@@ -773,19 +781,23 @@ def _attach_model_catalogs(gateway: Any, rows: List[Dict[str, Any]], operations:
     every read ends while the client is open, and the rows are filled in catalog
     order. A refused read stays that row's ``models_error``; any other failure
     leaves the status read."""
-    from ouroboros.gateways.claudexor import ClaudexorUnavailable, account_catalog_supported
+    from ouroboros.gateways.claudexor import ClaudexorUnavailable
+    from ouroboros.gateways.claudexor_metadata import (
+        HARNESS_MODELS_PATH, account_catalog_supported, model_families_declaration,
+    )
 
     targets = [row for row in rows if row["id"]]
     if not targets:
         return
-    per_account = account_catalog_supported(operations, "/v2/harnesses/:id/models")
+    per_account = account_catalog_supported(operations, HARNESS_MODELS_PATH)
+    families = model_families_declaration(operations)
     with ThreadPoolExecutor(max_workers=len(targets)) as pool:
-        calls = [(row, pool.submit(_harness_models, gateway, row["id"], per_account)) for row in targets]
+        calls = [(row, pool.submit(_harness_models, gateway, row["id"], per_account, "", families)) for row in targets]
     for row, call in calls:
         try:
             row.update(call.result())
-        except ClaudexorUnavailable as exc:
-            row.update(models=[], models_error=exc.code)
+        except ClaudexorUnavailable as exc:  # the catalog's family declaration stays: only the model list failed
+            row.update(models=[], models_error=exc.code, model_families=families)
 
 
 

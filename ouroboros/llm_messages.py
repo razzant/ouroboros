@@ -652,6 +652,22 @@ def whole_system_blocks(blocks: Any, parts: Any) -> Any:
         return blocks
 
 
+# The message fields the OpenAI SDK's ``model_dump()`` writes on every reply, None when the reply has none of them.
+SDK_EMPTY_FIELDS = ("refusal", "annotations", "audio", "function_call", "tool_calls")
+
+
+def strip_empty_sdk_fields(message: Dict[str, Any]) -> Dict[str, Any]:
+    """``message`` without the ``SDK_EMPTY_FIELDS`` that are None, in place, returned. A strict server refuses them
+    when the message goes back as history: llama-cpp-python 0.3.38's request model answered ``function_call: None``
+    with seven validation errors and HTTP 500 on the built-in model's second round. A field with a value (a real
+    ``function_call``, calls) and every other field stay; the response's other parts are not this helper's (a whole
+    ``model_dump(exclude_none=True)`` would also drop usage facts such as ``cached_tokens: None``)."""
+    for field in SDK_EMPTY_FIELDS:
+        if field in message and message[field] is None:
+            del message[field]
+    return message
+
+
 class _MessageShapingMixin:
     """Send-copy message transforms and reasoning-artifact predicates."""
 

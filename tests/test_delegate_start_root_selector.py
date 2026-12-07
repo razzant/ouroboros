@@ -9,22 +9,8 @@ import json
 
 import pytest
 
+from tests._delegate_start_shared import _registry
 from tests.test_delegated_skill_payload import _payload_ctx, _seed_skill
-
-
-def _registry(tmp_path, monkeypatch, ctx):
-    import ouroboros.claudexor_daemon as daemon
-    import ouroboros.safety as safety
-    from ouroboros.tools.registry import ToolRegistry
-
-    def _no_gateway():
-        raise AssertionError("a refused or recorded start must not reach the daemon")
-
-    monkeypatch.setattr(safety, "check_safety", lambda *a, **k: (True, ""))
-    monkeypatch.setattr(daemon, "ensure_owned_gateway", _no_gateway)
-    registry = ToolRegistry(repo_dir=tmp_path / "repo", drive_root=tmp_path / "data")
-    registry.set_context(ctx)
-    return registry
 
 
 def _start_blocked_reasons(ctx):

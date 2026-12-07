@@ -544,18 +544,10 @@ html[data-layout="docked"] #primary-sidebar {
     box-sizing: border-box;
     padding-top: var(--window-chrome-row);
 }
-/* Each room's header floats over its transcript and lets a press between its groups through to the row beneath, a
-   link or button the owner cannot see: inside the header's row this strip takes such a press for the title bar. The
-   header's groups stay above it; the feed keeps its scrollbar (the global 6px ::-webkit-scrollbar). */
+/* In the band a room's bar strip (A room's edges) is the title bar's too: it spans at least the band's row, so a press
+   there between the bar's groups drags the window. */
 :root[data-window-chrome="integrated"] :is(.chat-page-header, .project-panel-bar)::after {
-    content: "";
-    position: absolute;
-    top: 0;
-    left: 0;
-    right: 6px;
-    height: var(--window-chrome-row);
-    z-index: -1;
-    pointer-events: auto;
+    height: max(var(--window-chrome-row), var(--edge-chips-end));
 }
 /* On a desk a room's bar (Main's, a docked Project's) is the band's row too, as every page's header is
    (.app-page-header[data-lead] below): its capsules are centred on the lights' line at every Interface size, the
@@ -2462,8 +2454,15 @@ html[data-layout="stack"] :is(.project-panel, .chat-instance-panel) {
     overflow-x: hidden;
     /* A feed mounted outside a room (the card gallery's stand) keeps the ordinary inset. */
     padding-inline: var(--room-gutter, var(--space-4)) calc(var(--room-gutter, var(--space-4)) - var(--chat-feed-lane, 0px));
-    /* The room's bar, its edge and its note, and while its search is open what the sheet covers below them (chat_reply.js). */
-    padding-top: calc(var(--chat-top-reserve, var(--chat-header-reserve, 56px)) + var(--chat-find-reserve, 0px));
+    /* The room's bar, its edge and its note, and while its search is open what the sheet covers below them (chat_reply.js);
+       a control reached by the keyboard is scrolled clear of the same reserve (one value, --chat-feed-top, wherever a
+       room sets its feed's top), and at the feed's end of the composer and of ↓ where it floats above the composer's
+       capsule row (its height and gap past the composer's air), whichever reaches higher (--chat-input-reserve). */
+    --chat-feed-top: calc(var(--chat-top-reserve, var(--chat-header-reserve, 56px)) + var(--chat-find-reserve, 0px));
+    padding-top: var(--chat-feed-top);
+    scroll-padding-top: var(--chat-feed-top);
+    scroll-padding-bottom: max(var(--chat-input-reserve, 108px),
+        var(--chat-composer-height, 92px) + var(--control-h-float) + var(--space-2) - var(--composer-air, 24px));
     padding-bottom: 0;
     display: flex;
     flex-direction: column;
@@ -5143,7 +5142,7 @@ html[data-layout="stack"] .chat-page-header > .app-page-actions {
     display: flex;
     flex-direction: column;
     gap: 4px;
-    --composer-air: 24px;  /* above the capsule row: the room's bottom edge clears at its end */
+    /* --composer-air (the room's, so its feed reserves the same): above the capsule row, the bottom edge clears at its end */
     padding: var(--composer-air) var(--room-gutter, var(--space-4)) max(16px, var(--inset-bottom));
     align-items: stretch;
     position: absolute;
@@ -9479,7 +9478,7 @@ html[data-layout="stack"] .chat-send-inline {
 
 /* Main's transcript clears the taller phone header and the absolute composer. */
 html[data-layout="stack"] #chat-messages {
-    padding-top: calc(var(--chat-top-reserve, var(--chat-header-reserve, 80px)) + var(--chat-find-reserve, 0px));
+    --chat-feed-top: calc(var(--chat-top-reserve, var(--chat-header-reserve, 80px)) + var(--chat-find-reserve, 0px));
     padding-bottom: 0;
     overflow-x: hidden;
 }
@@ -9497,9 +9496,11 @@ html[data-layout="stack"] #chat-messages::after {
    drops its composer air, keeps one field line and leaves the rest to the feed. While typing the composer keeps only
    its typing air, and the feed's end clears the measured composer: the newest line and its time rest just above it.
    The composer never rises above the bar's reading band: its staged files give way first (their strip scrolls). */
-body.keyboard-open :is(#chat-input-area, .chat-input-area) {
+body.keyboard-open :is(#page-chat, .chat-instance-panel) {
     --composer-typing-pad: var(--space-2);
     --composer-air: var(--composer-typing-pad);
+}
+body.keyboard-open :is(#chat-input-area, .chat-input-area) {
     padding-top: var(--composer-air);
     padding-bottom: var(--composer-typing-pad);
     max-height: calc(var(--vvh) - var(--chat-top-reserve, 56px));
@@ -9585,8 +9586,8 @@ body.keyboard-open :is(#chat-input-area, .chat-input-area) .chat-input-wrap {
 body.keyboard-open :is(#chat-input-area, .chat-input-area) .chat-text-row {
     padding-block: var(--space-2);
 }
+body.keyboard-open :is(#page-chat, .chat-instance-panel)[data-short-room] { --composer-typing-pad: var(--space-1); }
 body.keyboard-open :is(#page-chat, .chat-instance-panel, .project-panel)[data-short-room] :is(#chat-input-area, .chat-input-area) {
-    --composer-typing-pad: var(--space-1);
     --message-field-max-height: calc(1.45em + 10px);
 }
 body.keyboard-open :is(#page-chat, .chat-instance-panel, .project-panel)[data-short-room] .chat-input-wrap {
@@ -10518,10 +10519,10 @@ html[data-layout="stack"] .nav-project-row { height: 52px; }
     flex: 1;
     overflow-y: auto;
     min-height: 0;
-    padding-top: 8px;
+    --chat-feed-top: 8px;
 }
 .project-panel .chat-instance-panel .chat-messages {
-    padding-top: calc(var(--chat-feed-reserve, var(--chat-top-reserve, var(--chat-header-reserve, 56px))) + var(--chat-find-reserve, 0px));
+    --chat-feed-top: calc(var(--chat-feed-reserve, var(--chat-top-reserve, var(--chat-header-reserve, 56px))) + var(--chat-find-reserve, 0px));
     /* Reserve the real scrollbar lane from the first layout: WebKit's auto-overflow transition can leave rows
        wider than the content box until a resize, covering the focus corners. Overlay scrollbars take no space. */
     overflow-y: scroll;
@@ -12939,6 +12940,72 @@ html[data-layout="stack"] .project-panel {
 .chat-relay-note .chat-relay-more:hover { background: none; box-shadow: none; }
 .chat-relay-note .chat-relay-more:focus-visible { outline: 2px solid var(--focus-accent-border); outline-offset: 2px; }
 
+/* Clean completed background root cards stacked in Main (chat_relay_deck.js; DESIGN "Replies"):
+   reuses the relay deck's exact face, bottom ledges, native card surface, and reduced-motion rules
+   without shrinking text or overriding open-card reading/selection behavior. */
+.chat-live-card.chat-bg-deck-card[data-deck] {
+    --relay-reserve: 0px;
+    position: relative;
+    isolation: isolate;
+    overflow: visible;
+    padding: 0 0 var(--relay-reserve) 0;
+    border: 0;
+    background: transparent;
+    box-shadow: none;
+}
+.chat-live-card.chat-bg-deck-card[data-deck-edges="1"] { --relay-reserve: 8px; }
+.chat-live-card.chat-bg-deck-card[data-deck-edges="2"] { --relay-reserve: 16px; }
+.chat-live-card.chat-bg-deck-card[data-deck-tucked="1"] { display: none !important; }
+.chat-live-card.chat-bg-deck-card[data-deck="open"]:not([data-deck-first="1"]) { margin-top: -6px; }
+.chat-live-card.chat-bg-deck-card[data-deck][data-deck-span="1"] [data-live-when] { display: none; }
+.chat-live-card.chat-bg-deck-card[data-deck]:not(.subagent):not([data-portal="1"]):is([data-deck-edges], [data-deck-first="1"]) > .chat-live-foot,
+.chat-live-card.chat-bg-deck-card[data-deck]:not(.subagent):not([data-portal="1"]):is([data-deck-edges], [data-deck-first="1"]) > .chat-live-foot > .chat-live-foot-end { display: flex; }
+.chat-live-card.chat-bg-deck-card[data-deck]:not(.subagent):not([data-portal="1"]):is([data-deck-edges], [data-deck-first="1"]) > .chat-live-summary-button { padding-bottom: var(--space-3); }
+.chat-live-card.chat-bg-deck-card > .chat-relay-words-inside { margin: 0 20px var(--space-3); }
+.chat-live-card.chat-bg-deck-card:not([data-deck]) > :is(.chat-relay-face, .chat-relay-ledge) { display: none; }
+.chat-live-card.chat-bg-deck-card[data-deck] > :is(.chat-relay-face, .chat-relay-ledge) {
+    position: absolute;
+    border-radius: var(--radius-object);
+    background: var(--voice-ouroboros-card);
+    box-shadow: var(--elev-rest);
+    pointer-events: none;
+}
+.chat-live-card.chat-bg-deck-card[data-deck] > .chat-relay-face { inset: 0 0 var(--relay-reserve) 0; z-index: -1; transition: var(--motion-tone); }
+.chat-live-card.chat-bg-deck-card[data-deck] > .chat-relay-ledge {
+    display: none;
+    left: 12px;
+    right: 12px;
+    top: 24px;
+    bottom: calc(var(--relay-reserve) - 8px);
+    z-index: -2;
+    background: var(--relay-ledge-1);
+    transform-origin: 50% 0;
+}
+.chat-live-card.chat-bg-deck-card[data-deck] > .chat-relay-ledge[data-level="2"] {
+    left: 24px;
+    right: 24px;
+    top: 48px;
+    bottom: 0;
+    z-index: -3;
+    background: var(--relay-ledge-2);
+}
+.chat-live-card.chat-bg-deck-card[data-deck-edges="1"] > .chat-relay-ledge[data-level="1"],
+.chat-live-card.chat-bg-deck-card[data-deck-edges="2"] > .chat-relay-ledge { display: block; }
+@media (hover: hover) {
+    .chat-live-card.chat-bg-deck-card[data-deck="closed"] { cursor: pointer; }
+    .chat-live-card.chat-bg-deck-card[data-deck="closed"]:hover > .chat-relay-face { filter: brightness(1.06); }
+    html[data-theme="light"] .chat-live-card.chat-bg-deck-card[data-deck="closed"]:hover > .chat-relay-face { filter: none; background: var(--voice-ouroboros); }
+}
+.chat-live-card.chat-bg-deck-card[data-deck="closed"]:active > .chat-relay-face:not(:has(button:active)) { filter: var(--press); }
+.chat-live-card.chat-bg-deck-card[data-deck].is-quote-target { animation: none; }
+.chat-live-card.chat-bg-deck-card[data-deck].is-quote-target > .chat-relay-face { animation: chat-relay-target 1.4s ease-out; }
+@media (prefers-reduced-motion: reduce) {
+    .chat-live-card.chat-bg-deck-card[data-deck].is-quote-target > .chat-relay-face { animation: none; box-shadow: var(--elev-rest), 0 0 0 3px var(--accent-25); }
+}
+.chat-live-card.chat-bg-deck-card[data-deck][data-row-press] { box-shadow: none; }
+.chat-live-card.chat-bg-deck-card[data-deck][data-row-press] > .chat-relay-face { box-shadow: var(--elev-rest), 0 0 0 100vmax transparent; transition: box-shadow 0.24s ease-out; }
+.chat-live-card.chat-bg-deck-card[data-deck][data-row-press="lift"] > .chat-relay-face { box-shadow: var(--elev-float), 0 0 0 100vmax var(--scrim); }
+
 /* His words lie in tucked cards: the blue mark after the excerpt says so, on the closed front card. */
 .chat-relay-words-inside {
     display: flex;
@@ -13213,10 +13280,11 @@ html[data-telegram-fullscreen][data-layout="docked"] #primary-sidebar { --sideba
    no edge (room_work.js), and its measured reserve stands alone. */
 :is(#page-chat, .chat-instance-panel) {
     --chat-input-reserve: max(92px, var(--chat-composer-height, 92px) + 16px);
+    --composer-air: 24px;  /* the composer's air above its capsule row, read by the composer and the feed's end reserve */
     --chat-top-reserve: max(var(--chat-header-reserve, 56px), var(--chat-header-bar, 56px) + var(--edge-reach, 0px));
 }
 /* Each side of a room is three nodes (page_header.js ROOM_EDGE_HTML, in the bar and in the composer's area; the bar's
-   ::after is the native title band's hit target), direct children of the bar or area, no holder that could become
+   ::after is the capsule row's strip that takes its presses), direct children of the bar or area, no holder that could become
    their backdrop root: the two blur steps, then the tint above them (a blur samples what is painted before it). Each is
    --edge-curve over its far run beside a solid part that overlaps it by a pixel, so no seam and no end line show. The
    soft step clears over the outer half of the taper; the deep one, full where the taper begins, has cleared by the time
@@ -13267,6 +13335,20 @@ html[data-telegram-fullscreen][data-layout="docked"] #primary-sidebar { --sideba
 :is(.chat-page-header, .project-panel-bar) {
     --edge-taper: var(--control-h-float);
     --edge-chips-end: var(--edge-chips-measured, calc(50% + var(--control-h-float) / 2));
+}
+/* A room's bar floats over its transcript and would let a press between its capsules through to the row beneath, a
+   link or button the owner cannot see: this strip across the capsule row takes it for the bar, from the top down to the
+   capsules' lower side and no further, so a control just below them, in the bar's padding, keeps its press. The bar's
+   groups stand above it; the feed keeps its scrollbar lane at the inline end: the lane the room measures
+   (--chat-feed-lane, chat.js), at least the global 6px ::-webkit-scrollbar (an overlay scrollbar measures none). */
+:is(.chat-page-header, .project-panel-bar)::after {
+    content: "";
+    position: absolute;
+    inset-block-start: 0;
+    inset-inline: 0 max(6px, var(--chat-feed-lane, 0px));
+    height: var(--edge-chips-end);
+    z-index: -1;
+    pointer-events: auto;
 }
 :is(.chat-page-header, .project-panel-bar) > .room-edge[data-edge="tint"] { --edge-run: var(--edge-taper); }
 :is(.chat-page-header, .project-panel-bar) > .room-edge {

@@ -29,7 +29,7 @@ import { boundActivityPreview, refitCollapsedActivity, renderCollapsedActivity, 
 import { DURABLE_RECEIPTS, receiptNotice } from './project_handoff.js';
 import { nameProjectReference, projectReference } from './project_reference.js';
 import { admittedSuccessor } from './task_episodes.js';
-import { noteOrigin } from './task_origin.js';
+import { isCardConvertible, noteOrigin, syncBackgroundFoldable } from './task_origin.js';
 import { continueControlSuccessor, READ_EPOCH } from './task_continue.js';
 import { acceptLiveFrame, attemptOf, closingLine, observePortalOutcome, readCardDetail } from './settled_card.js';
 import { deliveredAnswerCause, taskReasonPhrase } from './task_reason_words.js';
@@ -545,6 +545,14 @@ export function createWorkPortals({ isMain, feed, records, card, onDomWrite, isC
                 if (!isPortal(record) && projectId) {
                     changed = bind(record, { id: projectId, name: key(row?.project_name) }) || changed;
                 } else changed = present(record) || changed;
+                const work = projectedEpisodes?.get(record.groupId);
+                if (record.turnProjectBtn && !isCardConvertible(record, work)) {
+                    changed = syncConvert(record, false) || changed;
+                } else if (!record.turnProjectBtn && work?.convertible_to_project === true && card.hasWork?.(record)) {
+                    changed = syncConvert(record, true) || changed;
+                } else {
+                    changed = syncBackgroundFoldable(record, isMain) || changed;
+                }
             }
             for (const successorId of [...follows.keys()]) changed = adopt(successorId) || changed;
             return reconcilePortalNotes(feed) || changed;
@@ -655,16 +663,24 @@ export function createWorkPortals({ isMain, feed, records, card, onDomWrite, isC
         }
     }
 
-    /** The card's Turn into project, wanted on a Main root card with work whose origin is not bound yet. */
-    function syncConvert(record, wanted) {
-        if (wanted === Boolean(record.turnProjectBtn)) return false;
+    /** The card's Turn into project, wanted on an unbound convertible Main root card with work (server truth). */
+    function syncConvert(record, hasWork) {
+        const projected = projectedEpisodes?.get(record.groupId);
+        if (typeof projected?.convertible_to_project === 'boolean') {
+            record.convertibleToProject = projected.convertible_to_project;
+        }
+        const bgChanged = syncBackgroundFoldable(record, isMain);
+        const bound = Boolean((globalThis.window?.__ouroTaskBindings || {})[record.groupId] || bindings[record.groupId]);
+        const wanted = Boolean(isMain && hasWork && !record.isSubagent && !isPortal(record) && !bound
+            && isCardConvertible(record, projected));
+        if (wanted === Boolean(record.turnProjectBtn)) return bgChanged;
         if (!wanted) {
             record.turnProjectBtn.remove();
             record.turnProjectBtn = null;
             return true;
         }
         const actions = actionsOf(record);
-        if (!actions) return false;
+        if (!actions) return bgChanged;
         const btn = document.createElement('button');
         btn.type = 'button';
         btn.className = 'btn btn-sm btn-default ui-hit-area';

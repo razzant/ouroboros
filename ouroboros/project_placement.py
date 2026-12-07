@@ -74,6 +74,218 @@ def placement_basis(drive_root: Any, task_id: str, project_id: str, *, episodes:
     return project_admission_view(drive_root, bound or project_id, allow_unregistered=not bound)
 
 
+def is_main_room_record(
+    record: Any, *, drive_root: Any = None, project_chat_ids: Any = (), place_chats: Any = (),
+) -> bool | None:
+    """True when ``record`` lives in canonical Main (Web chat 1, non-reserved owner room, or
+    colliding Telegram DM not addressed to the Project); False for Project/Place/hidden/A2A rooms."""
+    from collections.abc import Mapping
+    from ouroboros.contracts.chat_id_policy import WEB_UI_CHAT_ID
+    from ouroboros.dialogue_store import OWNER_ROOMS
+
+    chat = record.get("chat_id") if isinstance(record, Mapping) else None
+    if not isinstance(chat, int) or isinstance(chat, bool):
+        return None
+    if chat == WEB_UI_CHAT_ID:
+        return True
+    if not (OWNER_ROOMS[0] <= chat <= OWNER_ROOMS[1]) or chat in place_chats:
+        return False
+    if chat not in project_chat_ids:
+        return True
+    if drive_root is None:
+        return False
+    from ouroboros.main_room_state import _is_colliding_telegram_dm_task
+
+    meta = record.get("metadata") if isinstance(record.get("metadata"), Mapping) else {}
+    return _is_colliding_telegram_dm_task(
+        drive_root, chat, meta.get("source") or record.get("source"),
+        meta.get("client_message_id") or record.get("client_message_id"),
+        meta.get("reply_to") or record.get("reply_to"),
+        record.get("origin_message_ref") or meta.get("origin_message_ref"),
+        frozenset(project_chat_ids),
+    )
+
+
+def convertible_to_project(
+    record: Any, *, main_room: bool | None = None, bound: bool = False, drive_root: Any = None,
+    check_binding: bool = True,
+) -> bool:
+    """Single server truth for the Main card's 1-click ``Turn into project`` control (and row menu).
+
+    True iff ``record`` is an unbound Main root that is not a Place/Presence turn, own-clock/focus
+    wake, or scheduled run, AND positively holds a 1-click naming source matching ``_prepare_conversion``
+    (explicit ``title``, matched ``model_coined_name``, valid ``origin_message_ref``, or API admission;
+    for a verified Continue successor when ``drive_root`` is supplied, Episode 1's naming authority).
+    """
+    from collections.abc import Mapping
+
+    if bound or main_room is False or not isinstance(record, Mapping):
+        return False
+    metadata = record.get("metadata") if isinstance(record.get("metadata"), Mapping) else {}
+    if (str(record.get("delegation_role") or metadata.get("delegation_role") or "").strip().lower() == "subagent"
+            or record.get("parent_task_id") or metadata.get("parent_task_id") or record.get("subagent_task_id")):
+        return False
+    if record.get("project_id") or metadata.get("project_id"):
+        return False
+    chat = record.get("chat_id")
+    if main_room is None and isinstance(chat, int) and not isinstance(chat, bool) and chat <= 0:
+        return False
+    from ouroboros.consciousness_authority import is_focus_wake, is_own_clock_wake
+    from ouroboros.dialogue_provenance import is_presence_task
+    from ouroboros.project_dialogue import owner_message_ref_is_valid
+    from ouroboros.project_naming import CONTINUE_TITLE_PREFIX
+    from ouroboros.projects_registry import PROJECT_NAME_MAX
+    from ouroboros.subagent_messages import place_origin
+    from ouroboros.task_finalization import schedule_report_run
+
+    if (record.get("place_origin") or place_origin(metadata) or place_origin(record)
+            or is_presence_task(record) or is_presence_task({"metadata": metadata})):
+        return False
+    if (is_own_clock_wake(metadata) or is_focus_wake(metadata)
+            or schedule_report_run(record) or metadata.get("schedule_occurrence") or record.get("schedule_name")):
+        return False
+    task_id = str(record.get("task_id") or record.get("id") or "").strip()
+    is_continuation = bool(metadata.get("continuation") or record.get("continuation_admission"))
+    if task_id and drive_root is not None:
+        try:
+            if check_binding:
+                seen_ids: set[str] = set()
+                for cand in (task_id, record.get("parent_task_id"), record.get("root_task_id"), record.get("original_task_id")):
+                    cid = str(cand or "").strip()
+                    if cid and cid not in seen_ids:
+                        seen_ids.add(cid)
+                        if _work_binding(drive_root, cid).get("project_id"):
+                            return False
+            if is_continuation or record.get("continued_by"):
+                from supervisor.continuation_admission import verified_work_episodes
+
+                episodes = verified_work_episodes(drive_root, task_id)
+                if len(episodes) > 1 and _work_binding(drive_root, task_id, episodes).get("project_id"):
+                    return False
+                if episodes and episodes[0] != task_id:
+                    from ouroboros.task_results import load_task_result
+
+                    first_rec = load_task_result(drive_root, episodes[0], strict=False)
+                    if isinstance(first_rec, Mapping):
+                        return convertible_to_project(first_rec, main_room=main_room, bound=bound)
+                    return False
+        except Exception:
+            return False
+    title = record.get("title")
+    if (isinstance(title, str) and title.strip() and len(title.strip()) <= PROJECT_NAME_MAX
+            and not (is_continuation and title.lstrip().startswith(CONTINUE_TITLE_PREFIX))):
+        return True
+    coined = record.get("model_coined_name")
+    if (isinstance(coined, str) and coined.strip() and len(coined.strip()) <= PROJECT_NAME_MAX
+            and coined == record.get("suggested_name")):
+        return True
+    ref = record.get("origin_message_ref") or metadata.get("origin_message_ref")
+    if owner_message_ref_is_valid(ref):
+        snap = metadata.get("origin_message_snapshot")
+        if isinstance(snap, Mapping) and snap.get("placeholder_text"):
+            from ouroboros.chat_uploads import stored_refs
+
+            return any(
+                item.get("name") and (item.get("upload") or item.get("sha256")) and not item.get("unavailable")
+                for item in stored_refs(snap.get("attachments"))
+            )
+        return True
+    api_receipt = record.get("api_admission") if "api_admission" in record else metadata.get("api_admission")
+    if api_receipt is not None:
+        return isinstance(api_receipt, Mapping) and api_receipt.get("status") == "accepted"
+    if (metadata.get("work_kind") == "owner"
+            and (record.get("_admission_token") or metadata.get("source") == "api_task")):
+        return True
+    return False
+
+
+def had_main_delivery(record: Any) -> bool:
+    """True when ``record`` holds direct or historical evidence of a Main message or published Main quiz."""
+    from collections.abc import Mapping
+
+    if not isinstance(record, Mapping):
+        return False
+    if record.get("main_message_sent") is True:
+        return True
+    contacts = record.get("owner_contacts")
+    if isinstance(contacts, Mapping):
+        for entry in contacts.values():
+            if isinstance(entry, Mapping) and entry.get("registration_refused") is not True:
+                return True
+    quizzes = record.get("owner_quiz")
+    if isinstance(quizzes, Mapping):
+        for block in quizzes.values():
+            if not isinstance(block, Mapping):
+                continue
+            pub = block.get("publication_chat_id")
+            if ((pub == 1 or (block.get("presence_contact") and pub in (None, 1)))
+                    and str(block.get("state") or "") in {"open", "answered", "closed", "expired_terminal"}):
+                return True
+    return False
+
+
+_had_main_delivery = had_main_delivery
+
+
+def card_role_meta(
+    record: Any, *, main_room: bool | None = None, bound: bool = False, drive_root: Any = None,
+    check_binding: bool = True,
+) -> dict:
+    """Read-time card facts projected onto history rows and live frames beside ``initiator_meta``."""
+    if not isinstance(record, dict):
+        return {}
+    facts: dict = {
+        "convertible_to_project": convertible_to_project(
+            record, main_room=main_room, bound=bound, drive_root=drive_root, check_binding=check_binding,
+        )
+    }
+    if had_main_delivery(record):
+        facts["main_message_sent"] = True
+    return facts
+
+
+def live_card_origin_meta(task: Any = None, metadata: Any = None) -> dict:
+    """Immutable origin/schedule facts plus live-only ``convertible_to_project`` for first narration/tool frames.
+
+    Emits ``convertible_to_project`` only when definitively known from task/metadata (never guessing ``False``
+    for untitled direct Main turns or ``True`` for unverified non-Web rooms); ``message_bus.send_with_budget``
+    strips ``convertible_to_project`` before persisting rows to disk.
+    """
+    from collections.abc import Mapping
+    from ouroboros.consciousness_authority import is_focus_wake, is_own_clock_wake
+    from ouroboros.dialogue_provenance import is_presence_task
+    from ouroboros.subagent_messages import initiator_meta, place_origin
+    from ouroboros.task_finalization import schedule_report_run
+
+    tmap = dict(task) if isinstance(task, Mapping) else {}
+    tmeta = tmap.get("metadata") if isinstance(tmap.get("metadata"), Mapping) else {}
+    mmap = {**tmeta, **(dict(metadata) if isinstance(metadata, Mapping) else {})}
+    merged = {**tmap, "metadata": mmap}
+    out = dict(initiator_meta(merged))
+    sched = str(merged.get("schedule_name") or mmap.get("schedule_name") or "").strip()
+    if sched:
+        out["schedule_name"] = sched
+    bound = bool(merged.get("project_id") or mmap.get("project_id"))
+    subagent = bool(
+        str(merged.get("delegation_role") or mmap.get("delegation_role") or "").strip().lower() == "subagent"
+        or merged.get("parent_task_id") or mmap.get("parent_task_id") or merged.get("subagent_task_id")
+    )
+    definitely_non_convertible = (
+        bound or subagent or bool(out.get("place_origin")) or bool(place_origin(mmap))
+        or is_presence_task(merged) or is_presence_task({"metadata": mmap})
+        or is_own_clock_wake(mmap) or is_focus_wake(mmap)
+        or schedule_report_run(merged) or bool(mmap.get("schedule_occurrence")) or bool(sched)
+    )
+    if definitely_non_convertible:
+        out["convertible_to_project"] = False
+    else:
+        chat = merged.get("chat_id")
+        web_or_unscoped = chat is None or (isinstance(chat, int) and not isinstance(chat, bool) and chat == 1)
+        if web_or_unscoped and convertible_to_project(merged, main_room=True, bound=False):
+            out["convertible_to_project"] = True
+    return out
+
+
 def move_task_to_project(drive_root: Any, task_id: str, project_id: str, *, name: str = "",
                          origin: dict, basis: dict, running: Any, pending: Any,
                          initiated_by: str = "mind", automatic_name: bool = False,

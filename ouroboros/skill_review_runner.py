@@ -1075,15 +1075,7 @@ def _on_finished(
                         or lifecycle_content_hash
                     ),
                 }, SKILL_OWNER_STATE_SCHEMA_VERSION))
-                if getattr(result, "reused", False) and result.record_id:
-                    # Authority comes from the tool call and its result, independently of skill-owned state.
-                    skill_review_history.retain_job_receipt(drive_root, {
-                        "source": job.source, "task_id": job.task_id, "skill": job.target, "job_id": job.id,
-                        "content_hash": result.content_hash, "record_id": result.record_id,
-                        "status": state_status, "finished_at": terminal["finished_at"],
-                    }, issued_reuse=True)
-                else:
-                    skill_review_history.retain_job_receipt(drive_root, payload)
+                skill_review_history.retain_job_receipt(drive_root, payload)  # never rewrites an issued reuse
                 return payload
 
             update_json_locked(review_job_state_path(drive_root, skill_name), finish)
@@ -1452,6 +1444,12 @@ def run_skill_review_lifecycle_blocking(
                         or reviewed.load_error or reviewed.content_hash != outcome.content_hash):
                     raise RuntimeError("The skill or review job changed. Its recorded verdict applies only to the reviewed files.")
                 outcome = project_settled_skill_review(setup_ctx, reviewed, drive_root, record, outcome, job_id)
+            if getattr(outcome, "reused", False) and outcome.record_id:
+                # The tool call and its result issue the grant while this job holds the lane: after the lane is
+                # released and before on_finished, another process can replace the skill's checkpoint.
+                skill_review_history.retain_job_receipt(drive_root, {
+                    "source": source, "task_id": provenance["task_id"], "skill": skill_name, "job_id": owned_job["job_id"],
+                    "content_hash": outcome.content_hash, "record_id": outcome.record_id}, issued_reuse=True)
             _finish_review_setup(setup_ctx, skill_name, drive_root, repo_path, binding, progress, outcome)
         return outcome
 

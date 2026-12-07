@@ -81,11 +81,11 @@ test('a stored pin beside a named model: a session row is refused, an API-wrappe
     assert.deepEqual(validateAvailableSubagentsSetting(setting(apiNamed)), []);
 });
 
-test('markup: Auto reads the chat range, a Reviewer the top of it, a named row the level in the model name', () => {
+test('markup: Auto reads the work’s effort, a Reviewer the top of it, a named row the level in the model name', () => {
     const plain = availableSubagentRowMarkup(api(), QUIET, 0);
     assert.match(plain, /data-subagent-effort-facet[^>]*><select class="ui-control" data-subagent-field="effort"/);
-    assert.match(plain, /<option value="" selected>Auto \(chat range\)<\/option>/);
-    assert.match(plain, /title="Preferred reasoning effort — default: the chat range"/);
+    assert.match(plain, /<option value="" selected>Auto \(work’s effort\)<\/option>/);
+    assert.match(plain, /title="Preferred reasoning effort — default: within the chat range"/);
     assert.match(availableSubagentRowMarkup(api({ review_eligible: true }), QUIET, 0),
         /<option value="" selected>Auto \(reviews at the top of the chat range\)<\/option>/);
     for (const row of [session({ route: { kind: ROUTE_KIND_AGENT_SESSION, target_id: 'cursor=gpt-5.6-sol-xhigh-fast' } }),
@@ -137,7 +137,7 @@ for (const [kind, make, prefix] of [
         typeModel(row, 'gpt-test');
         assert.equal(editor.setting.items[0].route.target_id, `${prefix}gpt-test`);
         assert.equal(facet.dataset.named, undefined);
-        assert.match(facet.innerHTML, /<option value="" selected>Auto \(chat range\)<\/option>/);
+        assert.match(facet.innerHTML, /<option value="" selected>Auto \(work’s effort\)<\/option>/);
         chooseEffort(row, 'medium');
         assert.equal(editor.setting.items[0].effort, 'medium');
         saved = availableSubagentsSavePayload({ loaded: true, setting: editor.setting }).OUROBOROS_SUBAGENTS.items[0];
@@ -161,4 +161,45 @@ test('named -> another named: a session slug under a new level re-reads the face
     assert.deepEqual(availableSubagentsSavePayload({ loaded: true, setting: editor.setting }).OUROBOROS_SUBAGENTS.items[0].route,
         { kind: ROUTE_KIND_AGENT_SESSION, target_id: 'cursor=grok-4.7-xhigh-fast' });
     editor.destroy();
+});
+
+/* A model chosen apart from its effort (Claudexor's `family/<key>`, owner decision 2026-12-03): the facet treats the
+   selector as naming no level, so Auto inherits and an explicit level pins; catalog offers live in
+   model_family_selectors.test.js. */
+const familyRow = (extra = {}) => ({ subagent_id: 'neon', recommended_use: 'Review.', access: 'full',
+    route: { kind: ROUTE_KIND_AGENT_SESSION, target_id: 'agy=family/gemini-4-neon', ...extra.route }, ...extra.row });
+const savedRow = (editor) => availableSubagentsSavePayload({ loaded: true, setting: editor.setting }).OUROBOROS_SUBAGENTS.items[0];
+
+for (const harness of ['agy', 'cursor']) {
+    test(`${harness}: legacy named pin -> family (Auto inherits) -> explicit effort -> save -> reopen keeps both`, () => {
+        const legacy = harness === 'agy' ? 'gemini-4-neon-high' : 'grok-4.7-high';
+        const family = harness === 'agy' ? 'family/gemini-4-neon' : 'family/grok-4.7';
+        const dom = fakeEditorDom();
+        const editor = createAvailableSubagentsEditor({ doc: dom.doc, win: null });
+        editor.load({ enabled: true, items: [familyRow({ route: { target_id: `${harness}=${legacy}` } })] });
+        let [row] = dom.rows();
+        assert.equal(facetOf(row).dataset.named, 'high', 'the saved exact pin reopens read-only, unchanged');
+        assert.equal(savedRow(editor).route.target_id, `${harness}=${legacy}`);
+        typeModel(row, family);
+        assert.equal(editor.setting.items[0].route.target_id, `${harness}=${family}`, 'the selector is saved as typed, never a native id');
+        assert.equal(facetOf(row).dataset.named, undefined);
+        assert.match(facetOf(row).innerHTML, /<option value="" selected>Auto \(work’s effort\)<\/option>/);
+        assert.equal('effort' in savedRow(editor), false, 'Auto: the work’s effort decides at each start');
+        chooseEffort(row, 'low');
+        const saved = savedRow(editor);
+        assert.deepEqual([saved.route.target_id, saved.effort], [`${harness}=${family}`, 'low']);
+        // Reopen what was saved: the family and its pin come back as they were written.
+        const again = fakeEditorDom();
+        const reopened = createAvailableSubagentsEditor({ doc: again.doc, win: null });
+        reopened.load({ enabled: true, items: [saved] });
+        [row] = again.rows();
+        assert.match(facetOf(row).innerHTML, /<option value="low" selected>low<\/option>/);
+        assert.deepEqual(savedRow(reopened), saved);
+    });
+}
+
+test('a reviewer family row reviews at the top of the chat range unless pinned', () => {
+    const html = availableSubagentRowMarkup(familyRow({ row: { review_eligible: true } }), QUIET, 0);
+    assert.match(html, /<option value="" selected>Auto \(reviews at the top of the chat range\)<\/option>/);
+    assert.doesNotMatch(html, /in the model name/);
 });

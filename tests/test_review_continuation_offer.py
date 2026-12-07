@@ -390,3 +390,29 @@ def test_reuse_and_reference_need_the_original_start_of_a_never_sent_choice(stop
     recovered = _wave(a)
     assert recovered["continuable_seats"] == [offer] and "continuation_unavailable" not in recovered
     assert len(a.engine.posts) == 1
+
+
+@pytest.mark.parametrize("stopped_wave", [True], indirect=True)
+def test_reuse_without_the_attempt_returns_the_verdict_but_offers_no_stopped_seat(stopped_wave):
+    a = stopped_wave
+    first = _wave(a)
+    record_id = first["record_id"]
+    assert first["aggregate"] == "PASS" and not first["reused"]
+    [offer] = first["continuable_seats"]
+    assert len(a.engine.posts) == 1
+    record = load_record(ledger_root(a.ctx), record_id)
+
+    def evict(state):
+        state.attempts = [row for row in state.attempts if row.review_record_id != record_id]
+        return ReviewStateMutation(None, changed=True)
+
+    update_state(a.data, evict)
+    reused = _wave(a)
+    assert (reused["record_id"], reused["aggregate"], reused["reused"]) == (record_id, "PASS", True)
+    assert reused["rows"] == record["rows"] and reused["continuable_seats"] == []
+    [missing] = reused["continuation_unavailable"]
+    assert missing["reason"] == "roster_unavailable"
+    assert all(missing[key] == offer[key] for key in ("seat_id", "operation_id", "run_id"))
+    by_link = _call(a, review_reference=first["review_reference"])
+    assert by_link["record_id"] == record_id and by_link["continuable_seats"] == []
+    assert len(a.engine.posts) == 1 and not load_state(a.data).attempts

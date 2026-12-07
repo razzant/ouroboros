@@ -9,13 +9,14 @@ import json
 import os
 import pathlib
 import subprocess
+import sys
 import threading
 import time
 from types import SimpleNamespace
 
 import pytest
 
-from ouroboros import local_model, local_model_server
+from ouroboros import local_model, local_model_launch, local_model_server
 
 _LOGITS_SETTINGS = ("logits_all", "draft_model", "config_file")
 _REPO = str(pathlib.Path(local_model.__file__).resolve().parent.parent)
@@ -115,6 +116,21 @@ def test_the_managed_launch_adds_the_logits_default_and_keeps_every_explicit_cho
             assert not [argument for argument in launch["cmd"]
                         if argument.startswith(("--logits_all", "--draft_model", "--config"))]
             assert env["PYTHONPATH"].split(os.pathsep)[0] == _REPO  # the child still imports this tree's server
+
+
+def test_the_managed_launch_names_the_saved_state_memory_limit(monkeypatch):
+    """The child reads how much memory its model's saved states may take (``local_model_checkpoints``): 160 MiB
+    unless the operator's environment names another whole number; 0 turns the reuse off. No vendor ``--cache``."""
+    from ouroboros.local_model_checkpoints import CACHE_MAX_MIB_ENV
+
+    for operator, child in ((None, "160"), ("0", "0"), ("64", "64"), ("a lot", "160")):
+        with monkeypatch.context() as patch:
+            patch.delenv(CACHE_MAX_MIB_ENV, raising=False)
+            if operator is not None:
+                patch.setenv(CACHE_MAX_MIB_ENV, operator)
+            _manager, [launch], _probes = _launch(patch)
+            assert launch["env"][CACHE_MAX_MIB_ENV] == child
+            assert not [argument for argument in launch["cmd"] if argument.startswith("--cache")]
 
 
 def _timeout():
@@ -1627,6 +1643,7 @@ def test_an_install_says_its_own_state_and_starts_nothing(monkeypatch, pip, impo
 
     monkeypatch.setattr(local_model, "subprocess", SimpleNamespace(**{**vars(subprocess), "Popen": pip_process}))
     monkeypatch.setattr(local_model, "_run_runtime_probe", lambda script="": _answer("", 0 if imports else 1)())
+    monkeypatch.setattr(local_model_launch, "installed_runtime_version", lambda: "0.3.19")  # the one that refused it
     manager.install_runtime()
     deadline = time.monotonic() + 10
     while manager._runtime_status != runtime and time.monotonic() < deadline:
@@ -1651,8 +1668,8 @@ def test_both_install_forms_refuse_an_active_model_before_pip(monkeypatch):
             assert answer.status_code == 409 and not manager._launch_claim.locked()
 
 
-@pytest.mark.parametrize("outcome", ["refused again", "installer failed", "import failed", "stop at import",
-                                     "stop during fetch", "stop after spawn", "install only"])
+@pytest.mark.parametrize("outcome", ["refused again", "first install refused", "installer failed", "import failed",
+                                     "stop at import", "stop during fetch", "stop after spawn", "install only"])
 def test_install_owns_one_optional_start_until_stopped(monkeypatch, outcome):
     """Drive the real routes, installer and server launch with controlled completion and inert processes.
     No client remains connected to trigger the handover."""
@@ -1666,6 +1683,9 @@ def test_install_owns_one_optional_start_until_stopped(monkeypatch, outcome):
     fields = {**_REPO_START, "n_gpu_layers": 7, "n_ctx": 8192, "port": 8772, "chat_format": "chatml"}
     monkeypatch.setattr(deployment_policy, "body_replacement_refusal", lambda: "")
     monkeypatch.setattr(local_model, "get_manager", lambda: manager)
+    # An installed runtime makes the install its update to the newest release; none makes it the first install.
+    monkeypatch.setattr(local_model_launch, "installed_runtime_version",
+                        lambda: "" if outcome == "first install refused" else "0.3.19")
 
     def post(body):
         return asyncio.run(models.api_local_model_install_runtime(_Body(body)))
@@ -1723,7 +1743,7 @@ def test_install_owns_one_optional_start_until_stopped(monkeypatch, outcome):
     assert _status_answer(monkeypatch, manager)["pending_start"] == first
     assert not manager.claim_launch() and len(commands) == 1
     commands.pop()()
-    if outcome in ("refused again", "stop after spawn"):
+    if outcome in ("refused again", "first install refused", "stop after spawn"):
         assert len(launches) == 2
         assert launches[-1]["cmd"][3:] == ["--model", "/cache/selected.gguf", "--port", "8772", "--n_gpu_layers", "7",
                                            "--chat_format", "chatml", "--n_ctx", "8192"]
@@ -1748,11 +1768,14 @@ def test_install_owns_one_optional_start_until_stopped(monkeypatch, outcome):
         assert fetched == [fields["filename"]]
     if outcome.startswith("stop"):
         assert (last["status"], last["error"]) == ("offline", None)
-    elif outcome == "refused again":
+    elif outcome == "refused again":  # the newest release could not read it either: no update is left to try
         assert last["runtime_status"] == "model_refused_after_update" and "'new'" in last["error"]
+    elif outcome == "first install refused":  # the verified version could not read it: the update is offered
+        assert last["runtime_status"] == "model_refused" and "'new'" in last["error"]
+        assert (last["started_after_install"], last["runtime_install"]) == (True, "offered")
     else:
         assert last["runtime_status"] == ("install_ok" if first is None else "install_error")
-    assert len(launches) == (2 if outcome in ("refused again", "stop after spawn") else 1)
+    assert len(launches) == (2 if outcome in ("refused again", "first install refused", "stop after spawn") else 1)
     assert manager.claim_launch()
     manager.release_launch()
 
@@ -2830,6 +2853,87 @@ def test_a_stop_during_the_bounded_output_wait_reaches_the_installers_job_and_ke
             t.join(5)
         if not any(t.is_alive() for t in threads):
             child.stdout.close()
+
+
+@pytest.mark.parametrize("installed, wanted", [
+    ("", ["llama-cpp-python[server]==0.3.38"]),  # a first install: the verified release, never whatever is newest
+    ("0.3.19", ["--upgrade", "llama-cpp-python[server]"]),  # an older runtime is there: the update, as before
+    ("0.3.40", ["--upgrade", "llama-cpp-python[server]"]),  # a newer one is never taken back to the verified release
+])
+def test_a_first_install_takes_the_verified_runtime_and_an_installed_one_is_updated(monkeypatch, tmp_path, installed,
+                                                                                    wanted):
+    """Which llama-cpp-python the install asks pip for follows the real install record on this interpreter's own
+    import path (``importlib.metadata`` of the Python the server runs, 3.10 in the packaged app): none installed takes
+    exactly ``VERIFIED_RUNTIME_VERSION`` without ``--upgrade``, an installed one upgrades to the newest. The line to
+    type by hand is that argv, and the status says both versions (``runtime_package_version``, ``runtime_verified_version``)
+    from the same name. A ``--user`` install is found in the user site also where that folder is not on the path."""
+    import asyncio  # noqa: F401  (with the next two: loaded before the import path below holds nothing else)
+    import importlib.metadata  # noqa: F401
+    import shlex
+    import site
+
+    from ouroboros import platform_layer
+    from ouroboros.gateway import models  # noqa: F401
+
+    def record(folder, version):
+        info = folder / f"llama_cpp_python-{version}.dist-info"
+        info.mkdir(parents=True)
+        (info / "METADATA").write_text(f"Metadata-Version: 2.1\nName: llama_cpp_python\nVersion: {version}\n",
+                                       encoding="utf-8")
+
+    assert local_model_launch.VERIFIED_RUNTIME_VERSION == "0.3.38"
+    packages = tmp_path / "site-packages"
+    packages.mkdir()
+    if installed:
+        record(packages, installed)
+    monkeypatch.setattr(sys, "path", [str(packages)])
+    monkeypatch.setattr(site, "getsitepackages", lambda: [str(packages)], raising=False)
+    monkeypatch.setattr(platform_layer, "pip_install_target_args", lambda interpreter: [])
+    assert local_model_launch.installed_runtime_version() == installed
+    argv = local_model_launch._get_install_command()
+    assert argv == [sys.executable, "-m", "pip", "install", *wanted]
+    assert local_model_launch._get_install_command(upgrade=True)[4:] == ["--upgrade", "llama-cpp-python[server]"]
+    assert local_model_launch._get_install_command(upgrade=False)[4:] == ["llama-cpp-python[server]==0.3.38"]
+    monkeypatch.setattr(local_model_launch, "IS_WINDOWS", False)
+    assert shlex.split(local_model_launch._get_runtime_hint())[-len(argv):] == argv
+    manager = local_model.LocalModelManager()
+    manager._runtime_status = "ok" if installed else "missing"
+    status = _status_answer(monkeypatch, manager)
+    assert (status["runtime_package_version"], status["runtime_verified_version"]) == (installed, "0.3.38")
+    # The packaged interpreter installs with --user: its record is read where pip wrote it, and Python imports that
+    # site before the bundled packages, so an update over a bundled engine is the version the next model runs on.
+    user_site = tmp_path / "userbase" / "site-packages"
+    monkeypatch.setattr(site, "getusersitepackages", lambda: str(user_site))
+    monkeypatch.setattr(platform_layer, "pip_install_target_args", lambda interpreter: ["--user"])
+    assert local_model_launch.installed_runtime_version() == installed
+    record(user_site, "0.3.40")
+    assert local_model_launch.installed_runtime_version() == "0.3.40"
+    # Python reads PYTHONPATH before either, whatever the folder is called: an engine there is the one the model runs on.
+    for engines in (tmp_path / "engines", tmp_path / "outside" / "site-packages"):
+        record(engines, "0.3.41")
+        monkeypatch.setattr(sys, "path", [str(engines), str(packages)])
+        assert local_model_launch.installed_runtime_version() == "0.3.41"
+    monkeypatch.setattr(sys, "path", [str(packages)])
+    assert local_model_launch._get_install_command()[4:] == ["--user", "--upgrade", "llama-cpp-python[server]"]
+    assert (_status_answer(monkeypatch, manager)["runtime_package_version"]) == "0.3.40"
+
+
+def test_a_failed_start_says_whether_an_install_asked_for_it(monkeypatch, tmp_path):
+    """``started_after_install`` is of the last start, even one that ends at a missing model file before the server
+    starts: the start an install asked for says so, a plain start after a Stop does not."""
+    missing = str(tmp_path / "none.gguf")
+    manager = local_model.LocalModelManager()
+    with pytest.raises(FileNotFoundError, match="not found"):
+        manager.download_model(missing, after_install=True)
+    answer = _status_answer(monkeypatch, manager)
+    assert (answer["status"], answer["started_after_install"]) == ("error", True)
+    with manager._lock:
+        manager._go_offline()
+    assert _status_answer(monkeypatch, manager)["started_after_install"] is False
+    with pytest.raises(FileNotFoundError, match="not found"):
+        manager.download_model(missing)
+    answer = _status_answer(monkeypatch, manager)
+    assert (answer["status"], answer["started_after_install"]) == ("error", False)
 
 
 @pytest.mark.parametrize("windows", [False, True])

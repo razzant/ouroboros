@@ -82,29 +82,6 @@
 "raw_name": "search"
 }
 ],
-"0e8cf35e85e3": [
-"answer",
-"author_conclusion",
-"author_questions",
-"base",
-"continue_seats",
-"coupling_only",
-"goal",
-"head",
-"reason",
-"review_rebuttal",
-"review_reference",
-"reviewer_effort",
-"reviewers",
-"root",
-"scope",
-"since_review",
-"subject",
-"surface",
-"treat_as_body",
-"wake_on",
-"workspace_root"
-],
 "1b2109b57571": [
 "advisory_review",
 "apply_patch",
@@ -351,6 +328,30 @@
 "list_available_tools",
 "enable_tools",
 "call_tool"
+],
+"2637cad73a5f": [
+"answer",
+"author_conclusion",
+"author_questions",
+"base",
+"continue_seats",
+"coupling_only",
+"goal",
+"head",
+"read",
+"reason",
+"review_rebuttal",
+"review_reference",
+"reviewer_effort",
+"reviewers",
+"root",
+"scope",
+"since_review",
+"subject",
+"surface",
+"treat_as_body",
+"wake_on",
+"workspace_root"
 ],
 "3145bb823c99": [
 "browse_page",
@@ -4808,7 +4809,7 @@
 "preflight"
 ]
 },
-"params": "@0e8cf35e85e3"
+"params": "@2637cad73a5f"
 },
 "vcs_read": {
 "enums": {

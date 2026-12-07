@@ -111,7 +111,7 @@ def model_gateway(factory):
 
 def known_operations(gateway):
     """The catalog a read already fetched for THIS gateway's descriptor generation, else ``None`` (none read, one
-    still in flight, or one that failed): no request is made and none is awaited."""
+    still in flight, or one that failed or was unreadable): no request is made and none is awaited."""
     key = endpoint_generation(getattr(gateway, "_endpoint", None))
     with _lock:
         entry = _current(key)
@@ -119,12 +119,34 @@ def known_operations(gateway):
     if pending is None or not pending.done() or pending.exception() is not None:
         return None
     body = pending.result()
-    ops = body.get("operations") if isinstance(body, dict) else None
-    return [copy.deepcopy(row) for row in (ops or []) if isinstance(row, dict)]
+    return copy.deepcopy(body["operations"]) if catalog_readable(body) else None
+
+
+def listed_operations(body) -> list:
+    """The operation objects a ``GET /v2/operations`` answer lists. An answer without a list of operation objects
+    (absent, not a list, or holding anything else) was not read: it raises the typed ``malformed_response`` every
+    caller already meets for a body that is not JSON, so no reader takes it for an engine that lists nothing (an
+    older engine's absence, which route memos would keep for the build) and the next read asks again."""
+    listed = body.get("operations") if isinstance(body, dict) else None
+    if isinstance(listed, list) and all(isinstance(row, dict) for row in listed):
+        return listed
+    from ouroboros.gateways.claudexor import ClaudexorUnavailable
+    raise ClaudexorUnavailable("malformed_response", "Claudexor returned an operation catalog that is not a list of "
+                               "operation objects for GET /v2/operations", status_code=200)
+
+
+def _forget(key, pending):
+    """Let the next read ask again: only this generation's own unsettled or unreadable read is dropped."""
+    with _lock:
+        current = _current(key)
+        if current is not None and current[2] is pending:
+            current[2] = None
 
 
 def operations(gateway, fetch, *, timeout_sec=None):
-    """Coalesce concurrent catalog reads; never hold the cache lock during I/O."""
+    """Coalesce concurrent catalog reads; never hold the cache lock during I/O. Only a readable catalog
+    (``catalog_readable``) is kept for the generation: a failed, empty or malformed answer is shared with the
+    reads waiting on it, and the next read asks the same healthy descriptor again."""
     key = endpoint_generation(gateway._endpoint)
     if key is None:
         return fetch()
@@ -136,16 +158,108 @@ def operations(gateway, fetch, *, timeout_sec=None):
         pending = entry[2]
     if owner:
         try:
-            pending.set_result(fetch())
+            body = fetch()
         except BaseException as exc:
-            with _lock:
-                current = _current(key)
-                if current is not None and current[2] is pending:
-                    current[2] = None
+            _forget(key, pending)
             pending.set_exception(exc)
+        else:
+            if not catalog_readable(body):  # an answer that says nothing is read again; its waiters still share it
+                _forget(key, pending)
+            pending.set_result(body)
     try:
         return copy.deepcopy(pending.result(timeout=timeout_sec))
     except TimeoutError as exc:
         from ouroboros.gateways.claudexor import ClaudexorUnavailable
         raise ClaudexorUnavailable("daemon_unreachable", "Catalog read is still unanswered",
                                   observation_timeout=True) from exc
+
+
+# --- The operation catalog's declarations -------------------------------------------------------------
+# What a served route catalog says the engine accepts, read from one operation's own descriptor.
+
+HARNESS_MODELS_PATH = "/v2/harnesses/:id/models"
+
+
+def _listed_parameters(operation: dict) -> list:
+    """An operation's parameter objects; a ``parameters`` field that is not a list lists none."""
+    parameters = operation.get("parameters")
+    return [item for item in parameters if isinstance(item, dict)] if isinstance(parameters, list) else []
+
+
+def operation_query_supported(operations: list[dict], *, method: str, path: str,
+                              name: str, value: str) -> bool:
+    """Negotiate an exact query value from the serving operation's descriptor. A malformed declaration declares
+    nothing here; whether that is silence or an unread answer is ``model_families_declaration``'s distinction."""
+    return any(
+        operation.get("method") == method and operation.get("path") == path
+        and any(parameter.get("name") == name and parameter.get("location") == "query"
+                and isinstance(parameter.get("enum"), list) and value in parameter["enum"]
+                for parameter in _listed_parameters(operation))
+        for operation in operations if isinstance(operation, dict)
+    )
+
+
+def account_catalog_supported(operations: list[dict], path: str) -> bool:
+    """Opt in only when this exact operation declares the accounts query view."""
+    return operation_query_supported(operations, method="GET", path=path, name="view", value="accounts")
+
+
+def account_resource_capabilities(operations: list[dict]) -> dict[str, bool]:
+    """Negotiate resource presentation and direct controls from the serving catalog."""
+    def resource_view(method):
+        return operation_query_supported(operations, method=method, path="/v2/quota",
+                                         name="view", value="resources")
+
+    ids = {row.get("id") for row in operations if isinstance(row, dict)}
+    return {"read": resource_view("GET"), "refresh": resource_view("POST"),
+            "reset": "post:account-resets" in ids,
+            "inspect_reset": "get:account-resets.id" in ids}
+
+
+def model_failure_evidence_supported(operations: list[dict]) -> bool:
+    return operation_query_supported(operations, method="POST", path="/v2/model-operations",
+                                     name="captureFailureEvidence", value="true")
+
+
+def routes_listed(listed) -> bool:
+    """A list of operation objects, at least one a route: a non-empty method and a path from the root (every engine
+    lists its routes). Rows with empty strings route nothing, so such an answer is unread, never a kept absence."""
+    return isinstance(listed, list) and all(isinstance(row, dict) for row in listed) and any(
+        isinstance(row.get("method"), str) and row["method"].strip()
+        and isinstance(row.get("path"), str) and row["path"].startswith("/") for row in listed)
+
+
+def catalog_readable(body) -> bool:
+    """Whether a ``GET /v2/operations`` answer can be kept as this generation's catalog: its routes are listed
+    (``routes_listed``) and what it says about model families is readable (``model_families_declaration`` is not
+    ``unread``). Anything else was not read, so it is neither kept for the generation nor taken for an older engine's
+    silence: the next read asks again."""
+    listed = body.get("operations") if isinstance(body, dict) else None
+    return routes_listed(listed) and model_families_declaration(listed) != "unread"
+
+
+def model_families_declaration(operations) -> str:
+    """``declared`` when the ONE harness-models ``GET`` operation lists both ``view=accounts`` and
+    ``includeModelFamilies=true`` (families ride that view); ``undeclared`` for a listed catalog whose models
+    operation lacks either (an older engine), or that has no such operation; ``unread`` when no routes were listed
+    (``routes_listed``) or that operation is described twice, without a string method, with parameters that are
+    present but not a list of parameter objects, or with an ``enum`` of either query parameter present but not a
+    list of strings. Two rows never combine into one declaration."""
+    if not routes_listed(operations):
+        return "unread"
+    described = [row for row in operations if row.get("path") == HARNESS_MODELS_PATH]
+    if any(not isinstance(row.get("method"), str) for row in described):
+        return "unread"
+    rows = [row for row in described if row["method"] == "GET"]
+    if not rows:
+        return "undeclared"
+    parameters = rows[0].get("parameters", [])
+    if len(rows) > 1 or not isinstance(parameters, list) or not all(isinstance(item, dict) for item in parameters):
+        return "unread"
+    if any(item.get("name") in ("view", "includeModelFamilies") and item.get("location") == "query" and "enum" in item
+           and not (isinstance(item["enum"], list) and all(isinstance(value, str) for value in item["enum"]))
+           for item in parameters):
+        return "unread"
+    declares = lambda name, value: operation_query_supported(  # noqa: E731
+        rows, method="GET", path=HARNESS_MODELS_PATH, name=name, value=value)
+    return "declared" if declares("view", "accounts") and declares("includeModelFamilies", "true") else "undeclared"

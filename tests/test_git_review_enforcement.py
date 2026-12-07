@@ -804,7 +804,7 @@ def test_triad_pack_exclusions_reach_the_pack_and_the_prompt(review_ctx, monkeyp
     captured = _mock_triad_gates(review, monkeypatch)
     seen = {}
 
-    def _exclusions(repo_dir, paths, *, prefix_texts):
+    def _exclusions(repo_dir, paths, *, prefix_texts, files):
         seen["paths"] = list(paths)
         seen["prefix_texts"] = dict(prefix_texts)
         return {"uv.lock"}, "PACK-EXCLUSION-NOTE-SENTINEL"
@@ -860,7 +860,7 @@ def test_a_document_the_packet_inlines_is_the_duplicate_the_pack_withholds(revie
     (ctx.repo_dir / "docs" / "DESIGN.md").write_text(design, encoding="utf-8")
     seen = {}
 
-    def _exclusions(repo_dir, paths, *, prefix_texts):
+    def _exclusions(repo_dir, paths, *, prefix_texts, files):
         seen["prefix_texts"] = dict(prefix_texts)
         return set(), ""
 

@@ -1023,6 +1023,7 @@ def context_facts_line(ctx: Any, *, money: Optional[Dict[str, Any]] = None, meas
     facts = dict(money or {})
     parts.extend(_money_facts(facts))
     parts.extend([f"quota {facts['quota']}"] if facts.get("quota") is not None else [])  # never a standing "unknown"
+    parts.extend([facts["main_room"]] if facts.get("main_room") is not None else [])
     _prev_cache = usage.get("_last_round_cache_usage") or {}
     _prev_up = str(_prev_cache.get("served_upstream") or "") if _prev_cache.get("model") == ctx.active_model else ""
     _prov = getattr(ctx.context_fit_plan, "provider", "")
@@ -1335,6 +1336,7 @@ def append_context_facts(ctx: Any, *, money: Optional[Dict[str, Any]] = None) ->
     """
     from ouroboros.context_compaction import context_reclaim_transcript_sha256
     from ouroboros.context_view_facts import append_refused_sends
+    from ouroboros.main_room_state import main_room_due, main_room_part
     from ouroboros.subscription_census import quota_part
     from ouroboros.transcript_prefix import reasoning_retirement_fact
 
@@ -1348,17 +1350,19 @@ def append_context_facts(ctx: Any, *, money: Optional[Dict[str, Any]] = None) ->
     focus_identity, focus_fact = _own_focus_fact(sent, now)
     subagents_fact = subagents_fact_line()
     quota, quota_term = quota_part(sent)  # the census file alone, change-only against the latest part in view
+    main_room, main_room_term = main_room_part(sent)  # Main room facts, change-only for non-owner-Main roots
     source = [{k: v for k, v in m.items() if k != "cache_control"} for m in ctx.messages if m.get(HOST_CONTEXT_KIND_KEY) != CONTEXT_FACTS_NAME]
     source.append({"role": "system", "content": json.dumps(ctx.tool_schemas, ensure_ascii=False, sort_keys=True)})
     key = (ctx.round_idx, ctx.active_model, ctx.active_context_mode, ctx.active_effort,
            str(getattr(plan, "route_fp", "")), str(getattr(plan, "status", "")),
            bool(getattr(plan, "stale", False)), int(getattr(plan, "window_tokens", 0) or 0),
            context_reclaim_transcript_sha256(source), focus_identity, subagents_fact, reasoning_retirement_fact(usage, ctx.round_idx),
-           quota_term)
+           quota_term, main_room_term)
     visible = any(m.get(HOST_CONTEXT_KIND_KEY) == CONTEXT_FACTS_NAME and m.get("content") == usage.get("_context_facts_line")
                   for m in ctx.messages)
     due = quota if pending is None else quota_part(ctx)[0]  # an unsent row's part is current when nothing more is due
-    if tuple(usage.get("_context_facts_key") or ()) == key and visible and due is None:  # a due quota part is sent
+    main_due = main_room if pending is None else main_room_due(ctx, main_room_term)
+    if tuple(usage.get("_context_facts_key") or ()) == key and visible and due is None and main_due is None:  # a due part is sent
         return refused_added
     if pending is not None:  # before the measure and the superseded count this line states
         if "cache_control" in ctx.messages.pop(pending):  # a recovery sealed it: the mark goes to a row that is sent
@@ -1384,6 +1388,8 @@ def append_context_facts(ctx: Any, *, money: Optional[Dict[str, Any]] = None) ->
                  "cost_ceiling": getattr(tool_ctx, "_cost_ceiling", None)}
     if quota is not None:
         money = {**money, "quota": quota}
+    if main_room is not None:
+        money = {**money, "main_room": main_room}
     line = context_facts_line(ctx, money=money, measured=measured, focus_fact=focus_fact, subagents_fact=subagents_fact,
                               now=now)
     ctx.messages.append(row := bound_host_row(CONTEXT_FACTS_NAME, line))

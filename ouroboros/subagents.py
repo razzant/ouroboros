@@ -8,10 +8,10 @@ starts. The CREDENTIAL profile is NOT derived here at all (see the
 DelegationRoute pin and the rotation note below): it is Claudexor's choice, and
 the applied one comes back on the engine receipt.
 
-Effort follows ONE rule (``settings_scales.choose_effort``): a level encoded in
-the row's model name, else the owner's pin (the row's ``effort``), else the
-parent's request clamped into the owner's effort range (Cyber Pro: unclamped,
-and a request beats a pin), else this room's primary clamped into its helper bounds. The decision is
+Effort follows ONE rule (``settings_scales.choose_effort``): a level encoded in the row's model name, else the
+owner's pin (the row's ``effort``), else the parent's request clamped into the owner's effort range (Cyber Pro:
+unclamped, and a request beats a pin), else the level its delegating work runs at (``supervisor_route.work_effort``,
+a queued row's ``work_effort``; with none, this room's primary) clamped into its helper bounds. The decision is
 taken at dispatch, recorded as ``{requested, applied, source}`` on the child
 record (``SubagentDispatch.effort_fact``) and disclosed to the child, the parent
 and the chat; for a session row it is the delegated LEAF's level, while the
@@ -1193,5 +1193,8 @@ def envelope_from_task(
 # so this facade stays the single import surface for callers and tests.
 from ouroboros.subagent_route_health import (  # noqa: E402, F401 -- intentional public re-exports
     _exhausted_window,
+    family_admission,
+    family_refusal_detail,
     route_health,
+    route_refusal_detail,
 )

@@ -1,3 +1,4 @@
+import contextlib
 import copy
 import json
 import os
@@ -42,7 +43,8 @@ class TestLocalToolCallParsing(unittest.TestCase):
             {"path": "README.md"},
         )
 
-    def test_rejects_mixed_prose_and_tool_calls(self):
+    def test_words_before_the_calls_stay_the_replys_content(self):
+        """A call on its own line after the reply's words runs; the words stay the reply's (review nv-r13)."""
         from ouroboros.llm import LLMClient
 
         msg = {
@@ -58,7 +60,9 @@ Sure, I will use the tool now.
 
         parsed = LLMClient._parse_tool_calls_from_content(msg, {"read_file"})
 
-        self.assertEqual(parsed, msg)
+        self.assertEqual(parsed["content"], "Sure, I will use the tool now.")
+        self.assertEqual(parsed["tool_calls"][0]["function"]["name"], "read_file")
+        self.assertEqual(msg["tool_calls"], [])  # the reply it was read from stays as it came
 
     def test_rejects_unknown_tool_names(self):
         from ouroboros.llm import LLMClient
@@ -160,10 +164,11 @@ class TestStripReasoningWrappers(unittest.TestCase):
 
     def test_think_blocks_after_the_leading_pair_are_removed_exactly(self):
         """The leading split takes only the first pair, so the other two reach the scanner, whose second pass keeps
-        just the space between them. A pass sliced from the wrong offset would put an earlier block back."""
+        just the space between them, as written (nothing is trimmed). A pass sliced from the wrong offset would put an
+        earlier block back."""
         from ouroboros.llm import LLMClient
         text = "<think>a</think><think>b</think> <think>c</think><tool_call>{}</tool_call>"
-        self.assertEqual(LLMClient._strip_reasoning_wrappers(text), ("<tool_call>{}</tool_call>", "a\n\nb\n\nc"))
+        self.assertEqual(LLMClient._strip_reasoning_wrappers(text), (" <tool_call>{}</tool_call>", "a\n\nb\n\nc"))
 
     def test_prose_between_reasoning_blocks_stays_before_the_call(self):
         """The scanner's second pass keeps the text between two blocks in its place."""
@@ -302,8 +307,8 @@ class TestParseToolCallsWithThink(unittest.TestCase):
         self.assertEqual(len(parsed["tool_calls"]), 1)
         self.assertIsNone(parsed["content"])  # empty reasoning → None
 
-    def test_mixed_prose_without_think_still_rejected(self):
-        """Safety guard: prose without a think wrapper is NOT stripped → rejected."""
+    def test_words_without_a_thought_before_a_call_stay_its_content(self):
+        """Words that are no reasoning are never taken for it: they stay the reply's content beside the call."""
         from ouroboros.llm import LLMClient
 
         msg = {
@@ -315,8 +320,8 @@ class TestParseToolCallsWithThink(unittest.TestCase):
         }
         parsed = LLMClient._parse_tool_calls_from_content(msg, {"read_file"})
 
-        # Must remain unchanged — safety guard in effect
-        self.assertEqual(parsed, msg)
+        self.assertEqual((parsed["content"], parsed.get("reasoning")), ("Sure, I'll do that now.", None))
+        self.assertEqual(json.loads(parsed["tool_calls"][0]["function"]["arguments"]), {"path": "f.py"})
 
     def test_unknown_tool_inside_think_wrapper_rejected(self):
         """Unknown tool name inside a think-wrapped response is still rejected."""
@@ -481,15 +486,17 @@ class TestCurrentQwenToolCalls(unittest.TestCase):
         self.assertEqual(parsed["tool_calls"][0]["function"]["name"], "read_file")
         self.assertEqual(parsed["reasoning"], "I should look first.")
 
-    def test_prose_beside_or_between_calls_keeps_the_reply_text(self):
+    def test_words_between_or_after_calls_keep_the_reply_text(self):
         from ouroboros.llm import LLMClient
 
         call = "<tool_call>\n<function=get_time>\n</function>\n</tool_call>"
-        for reply in (f"Sure, here it is.\n{call}", f"{call}\nAnd then:\n{call}", f"{call} done"):
+        for reply in (f"{call}\nAnd then:\n{call}", f"{call} done", f"Sure, here it is.\n{call} done"):
             msg = {"content": reply, "tool_calls": []}
             self.assertIs(LLMClient._parse_tool_calls_from_content(msg, {"get_time"}), msg, reply)
         self.assertEqual(len(LLMClient._parse_tool_calls_from_content(
             {"content": f"{call}\n{call}"}, {"get_time"})["tool_calls"]), 2)
+        before = LLMClient._parse_tool_calls_from_content({"content": f"Sure, here it is.\n{call}"}, {"get_time"})
+        self.assertEqual((before["content"], len(before["tool_calls"])), ("Sure, here it is.", 1))
 
     def test_an_unknown_tool_or_stray_text_inside_the_function_is_refused(self):
         from ouroboros.llm import LLMClient
@@ -720,20 +727,32 @@ class TestReplayedCallsAndReasoningShapes(unittest.TestCase):
             def __call__(self, *, messages, **kwargs):
                 return messages
 
+        class RouteErrorHandler:
+            def error_message_wrapper(self, error, body=None):
+                return 500, {"message": str(error)}
+
         served = []
         package, chat_format = types.ModuleType("llama_cpp"), types.ModuleType("llama_cpp.llama_chat_format")
         server_package, server_main = types.ModuleType("llama_cpp.server"), types.ModuleType("llama_cpp.server.__main__")
+        server_errors, fastapi = types.ModuleType("llama_cpp.server.errors"), types.ModuleType("fastapi")
+        exceptions = types.ModuleType("fastapi.exceptions")
         chat_format.Jinja2ChatFormatter, package.llama_chat_format = Formatter, chat_format
         chat_format.chat_formatter_to_chat_completion_handler = lambda chat_formatter: chat_formatter
+        server_errors.RouteErrorHandler, server_package.errors = RouteErrorHandler, server_errors
+        exceptions.RequestValidationError, fastapi.exceptions = type("RequestValidationError", (Exception,), {}), exceptions
         server_main.create_app = lambda *a, **k: None
-        server_main.main = lambda: served.append(getattr(Formatter.__call__, "_ouroboros_served_call", False))
+        server_main.main = lambda: served.append((getattr(Formatter.__call__, "_ouroboros_served_call", False), getattr(
+            RouteErrorHandler.error_message_wrapper, "_ouroboros_validation_refusal", False)))
         package.server, server_package.__main__ = server_package, server_main
-        names = ("llama_cpp", "llama_cpp.llama_chat_format", "llama_cpp.server", "llama_cpp.server.__main__")
+        names = ("llama_cpp", "llama_cpp.llama_chat_format", "llama_cpp.server", "llama_cpp.server.__main__",
+                 "llama_cpp.server.errors", "fastapi", "fastapi.exceptions")
         saved = {name: sys.modules.get(name) for name in names}
-        sys.modules.update(dict(zip(names, (package, chat_format, server_package, server_main))))
+        sys.modules.update(dict(zip(names, (package, chat_format, server_package, server_main, server_errors, fastapi,
+                                            exceptions))))
         try:
             local_model_server.main()
-            self.assertEqual(served, [True], "the vendor server starts with the retry already in place")
+            self.assertEqual(served, [(True, True)],
+                             "the vendor server starts with the retry and the validation refusal already in place")
         finally:
             for name, value in saved.items():
                 if value is None:
@@ -895,15 +914,17 @@ def _as_the_vendor_reads(payload):
 def _local_lane(tmp_path, monkeypatch, replies, template=None):
     """``ask(messages, tools=None, effort="medium", model_role="main", tool_choice="auto") -> (message, payload)``: the
     built-in lane, as Main's own work unless told otherwise, answering with the next of ``replies`` through a stand-in
-    SDK, the payload as the lane sent it. With ``template`` a stand-in owned server counts every candidate exactly,
-    rendering it through that template with the server's own formatter call and reporting what its count reports
-    (``local_model_server.measure_chat_input``), the thought the prompt ends inside included."""
+    SDK, the payload as the lane sent it. A reply is a text, the whole message a server returned, or the SDK's own
+    parsed response (its ``model_dump()`` is what the lane reads). ``ask.usages`` keeps each answer's usage and
+    ``ask.counted`` each candidate the stand-in server counted. With ``template`` a stand-in owned server counts every
+    candidate exactly, rendering it through that template with the server's own formatter call and reporting what its
+    count reports (``local_model_server.measure_chat_input``), the thought the prompt ends inside included."""
     from ouroboros import llm_local, local_model, usage_accounting as ua
     from ouroboros.llm import LLMClient
     from ouroboros.local_model_server import input_fingerprint, served_formatter_call
     from ouroboros.local_reply_grammar import gemma4_tail
 
-    queue, sent = list(replies), []
+    queue, sent, usages, counted = list(replies), [], [], []
 
     class Response:
         def __init__(self, content):  # a reply's text, or the whole message a server returned
@@ -916,7 +937,8 @@ def _local_lane(tmp_path, monkeypatch, replies, template=None):
 
     def create(**payload):
         sent.append(copy.deepcopy(payload))
-        return Response(queue.pop(0))
+        reply = queue.pop(0)
+        return reply if hasattr(reply, "model_dump") else Response(reply)
 
     manager = SimpleNamespace(serving_context_evidence=lambda **_kwargs: {})
     if template is not None:
@@ -924,10 +946,12 @@ def _local_lane(tmp_path, monkeypatch, replies, template=None):
         serving = {"context_window": 80000, "confirmed": True, "process_id": 4242}
 
         def measure(payload, **_kwargs):
+            counted.append(copy.deepcopy(payload))
             prompt = render(None, **_as_the_vendor_reads(payload))
             return {**serving, "supported": True, "input_is_exact": True, "input_tokens": 100,
                     "native_input_sha256": input_fingerprint(payload), "output_limit_enforced": True,
-                    "reasoning_included_in_limit": True, "gemma4_tail": gemma4_tail(prompt)}
+                    "reasoning_included_in_limit": True, "gemma4_tail": gemma4_tail(prompt),
+                    "think_opened": prompt.rstrip(" \t\r\n").endswith("<think>")}
 
         manager = SimpleNamespace(serving_context_evidence=lambda **_kwargs: dict(serving),
                                   measure_prepared_input=measure)
@@ -939,11 +963,13 @@ def _local_lane(tmp_path, monkeypatch, replies, template=None):
 
     def ask(messages, tools=None, effort="medium", model_role="main", tool_choice="auto"):
         with ua.usage_scope(ua.UsageScope(drive_root=tmp_path, task_id="local-gemma4")):
-            message, _usage = client.chat(messages=copy.deepcopy(messages), model="local", use_local=True,
-                                          max_tokens=64, tools=tools, reasoning_effort=effort, model_role=model_role,
-                                          tool_choice=tool_choice)
+            message, usage = client.chat(messages=copy.deepcopy(messages), model="local", use_local=True,
+                                         max_tokens=64, tools=tools, reasoning_effort=effort, model_role=model_role,
+                                         tool_choice=tool_choice)
+        usages.append(usage)
         return message, sent[-1]
 
+    ask.usages, ask.counted = usages, counted
     return ask
 
 
@@ -1281,18 +1307,28 @@ def test_a_request_that_forbids_tools_gets_a_call_written_in_its_text_as_text(tm
 
 
 def test_the_4806_reply_is_a_call_when_tools_are_allowed_and_an_answer_when_they_are_forbidden(tmp_path, monkeypatch):
-    """#4806's own reply: at ``auto`` the target's Qwen reading runs it as a call, as before; at ``none`` it is read as
-    the same reply is read in a request with no tools at all, an answer whose leading reasoning goes beside it, and the
-    call stays its text. A real ``tool_calls`` field the server returns is the server's and stays, whatever the choice."""
-    reply = _INDENTED_EXAMPLES[0]
+    """#4806's own reply: at ``none`` it is read as the same reply is read in a request with no tools at all, an
+    answer whose leading reasoning goes beside it, and the call stays its text; at ``auto`` too now, since its call line
+    is indented four spaces after the thought's closing line, a Markdown code example (review nv-r13; it ran as a call
+    before). The same reply without the indentation, behind a Qwen preset's own count (with none its first marker
+    would be Gemma 4's), is a call where tools are allowed, and the same answer as with no tools where they are
+    forbidden (review nv-r16, Neon). A real ``tool_calls`` field the server returns is the server's and stays,
+    whatever the choice."""
+    reply, plain = _INDENTED_EXAMPLES[0], "<|channel> Gemma\n</think>\n" + QCALL
     native = {"role": "assistant", "content": None, "tool_calls": [
         {"id": "call_server_0", "type": "function", "function": {"name": "get_time", "arguments": "{}"}}]}
-    ask = _local_lane(tmp_path, monkeypatch, [reply, reply, reply, native, native])
     rows, tools = [{"role": "user", "content": "Show the notation."}], [_tool("get_time")]
+    ask = _local_lane(tmp_path, monkeypatch, [plain, plain, plain], template=QWEN_TEMPLATES["qwen35-9b"])
+    called, _payload = ask(rows, tools)
+    kept, payload = ask(rows, tools, tool_choice="none")
+    answer, _payload = ask(rows)
+    assert _shown(called) == ("", "<|channel> Gemma", [("get_time", {})])
+    assert payload["tool_choice"] == "none" and _shown(kept) == (QCALL, "<|channel> Gemma", []) == _shown(answer)
+    ask = _local_lane(tmp_path, monkeypatch, [reply, reply, reply, native, native])
     allowed, _payload = ask(rows, tools)
     forbidden, payload = ask(rows, tools, tool_choice="none")
     answer, _payload = ask(rows)
-    assert _shown(allowed) == ("", "<|channel> Gemma", [("get_time", {})])
+    assert _shown(allowed) == (QCALL, "<|channel> Gemma", []) == _shown(answer)
     assert payload["tool_choice"] == "none" and _shown(forbidden) == _shown(answer)
     assert _calls(forbidden) == [] and forbidden["content"] == reply[reply.index(QCALL):]
     for choice in ("none", "auto"):
@@ -1572,10 +1608,13 @@ QWEN_CORPUS = [
     ("Gemma 4 ends a thought with `<channel|>`; that is all.",
      ("Gemma 4 ends a thought with `<channel|>`; that is all.", None, None, [])),
     ("Read it.\n</think>\n" + _READ_FILE_XML, (None, "Read it.", None, [("read_file", {"path": "/x"})])),
+    # Only a whole call, from its first character to its end: a call even where the template opened a thought the
+    # reply never closes (reasoning on: medium), as on the target (review nv-r16, Neon). Words before one keep it text.
     (_READ_FILE_JSON, (None, None, None, [("read_file", {"path": "/x", "limit": 3})])),
     ("Both.\n</think>\n\n" + _READ_FILE_XML + "\n" + _READ_FILE_JSON,
      (None, "Both.", None, [("read_file", {"path": "/x"}), ("read_file", {"path": "/x", "limit": 3})])),
-    ("Let me check.\n" + _READ_FILE_XML, ("Let me check.\n" + _READ_FILE_XML, None, None, [])),
+    ("Let me check.\n" + _READ_FILE_XML, {"none": ("Let me check.", None, None, [("read_file", {"path": "/x"})]),
+                                          "medium": ("Let me check.\n" + _READ_FILE_XML, None, None, [])}),
     # Review gtc-r2, Opus N1 and Fable N1: a thought the template opened quotes a whole Gemma 4 call, then a real call.
     (_N1 + "\n</think>\n\n" + _READ_FILE_XML, (None, _N1, None, [("read_file", {"path": "/x"})])),
     ("The test expects `<|tool_call>call:get_time{}<tool_call|>` to be read as a call.\n</think>\n\n" + _READ_FILE_XML,
@@ -1585,7 +1624,8 @@ QWEN_CORPUS = [
      + _READ_FILE_XML, (None, "The failing vector is <|tool_call>call:get_time{}<tool_call|>; I should read the test.",
                         None, [("read_file", {"path": "/x"})])),
     ("Not `<|tool_call>call:get_time{}<tool_call|>` but:\n" + _READ_FILE_XML,
-     ("Not `<|tool_call>call:get_time{}<tool_call|>` but:\n" + _READ_FILE_XML, None, None, [])),
+     {"none": ("Not `<|tool_call>call:get_time{}<tool_call|>` but:", None, None, [("read_file", {"path": "/x"})]),
+      "medium": ("Not `<|tool_call>call:get_time{}<tool_call|>` but:\n" + _READ_FILE_XML, None, None, [])}),
     ("<think>\nplan\n</think>\n" + _READ_FILE_XML + "\nDone.", (_READ_FILE_XML + "\nDone.", None, "plan", [])),
     # Review gtc-r2, Opus N2: reasoning the template opened that starts with Gemma 4's own opener; and replies that
     # start with a Gemma 4 marker. Behind these templates' exact count (no Gemma 4 tail) the Gemma 4 reader does not
@@ -1604,15 +1644,17 @@ QWEN_CORPUS = [
 @pytest.mark.parametrize("name", sorted(QWEN_TEMPLATES))
 def test_a_qwen_reply_is_read_as_the_target_reads_it_and_goes_back_with_its_arguments(tmp_path, monkeypatch, name,
                                                                                     effort, reply, expected):
-    """The owner's choice for this reader: the shipped presets' parsing does not change by a byte. On each shipped
-    preset's template and the stand's, with reasoning on (the prompt opens ``<think>``) and off (it writes the empty
-    one), the reply reads as the target reads it, and the next request, its call replayed, renders as the template
-    renders the call's arguments as objects: byte for byte the target's render on ``qwen38-27b`` and the stand's, the
-    parameters the target dropped on the other two (#4775); the one change on that wire besides is the documented
-    switch Main's own work sends (``enable_thinking`` true at medium)."""
+    """The owner's choice for this reader: the shipped presets' parsing does not change by a byte, but for the repair he
+    chose on 06.12 (review nv-r13): a call on its own line after the reply's words runs, the words its content. On
+    each shipped preset's template and the stand's, with reasoning on (the prompt opens ``<think>``) and off (it
+    writes the empty one), the reply reads as the target reads it, and the next request, its call replayed, renders
+    as the template renders the call's arguments as objects: byte for byte the target's render on ``qwen38-27b`` and
+    the stand's, the parameters the target dropped on the other two (#4775); the one change on that wire besides is
+    the documented switch Main's own work sends (``enable_thinking`` true at medium)."""
     from ouroboros.local_model_server import served_formatter_call
 
     render = _vendor_render(QWEN_TEMPLATES[name])
+    expected = expected[effort] if isinstance(expected, dict) else expected
     tools = [_tool("read_file", {"path": {"type": "string"}, "limit": {"type": "integer"}}), _tool("get_time")]
     ask = _local_lane(tmp_path, monkeypatch, [reply, reply], template=QWEN_TEMPLATES[name])
     rows = [{"role": "user", "content": "Read /x."}]
@@ -2003,11 +2045,38 @@ def test_behind_another_templates_exact_count_a_gemma4_example_stays_text(tmp_pa
     (GCALL, False),
     ("<|channel>thought is a literal Gemma marker.\n</think>\n\n<tool_call>\n<function=get_time>\n</function>\n"
      "</tool_call>", True),
-], ids=["a-gemma4-example", "a-qwen-call-after-a-gemma4-marker"])
+    ("Let me check.\n<tool_call>\n<function=get_time>\n</function>\n</tool_call>", False),
+    (QCALL, True),
+    ("<tool_call>\n<function=note>\n<parameter=text>\n</think>\n</parameter>\n</function>\n</tool_call>\n" + QCALL, False),
+    ("    <think>\nThe example ends with </think> here.\n" + QCALL, False),
+    ("Markdown example:\n~~~xml\n\t~~~\n</think>\nThe example is:\n" + QCALL, False),
+    ("Markdown example:\n\n\t```xml\n\n</think>\n" + QCALL, True),
+    ('<tool_call>{"name":"note","arguments":{}}</tool_call>\n<tool_call> is an XML tag.\n</think>\n' + QCALL, True),
+    ('<tool_call>{"name":"note","arguments":{}}</tool_call>\n' + QCALL, False),
+    ("Let me check.\n<tool_call>\n<function=note>\n<parameter=text>\n</think>\n</parameter>\n</function>\n</tool_call>\n"
+     + QCALL, False),
+    ("Real plan.\n</think>\nLet me check.\n<tool_call>\n<function=note>\n<parameter=text>\n</think>\n</parameter>\n"
+     "</function>\n</tool_call>\n" + QCALL, False),
+], ids=["a-gemma4-example", "a-qwen-call-after-a-gemma4-marker", "a-call-inside-the-thought-the-template-opened",
+        "only-a-call-where-the-template-opened-the-thought", "a-refused-call-holding-a-closing-line-then-get_time",
+        "a-code-indented-opening-tag-and-a-closing-tag-in-a-sentence", "a-tab-before-a-fences-closing-marker",
+        "a-tab-before-a-fence-marker-is-a-code-line", "a-refused-example-and-marker-words-in-the-thought-then-get_time",
+        "a-refused-call-then-get_time-is-a-whole-package",
+        "words-then-a-refused-call-holding-a-closing-line-then-get_time",
+        "a-closing-line-then-words-and-a-refused-call-holding-one-then-get_time"])
 def test_setups_test_reads_its_reply_as_the_chat_does_from_its_own_requests_count(monkeypatch, tmp_path, reply, called):
     """Review gtc-r3, Astra: on the shipped Qwen3.5-9B Setup's Test and the chat read one reply alike. The Test takes
-    the exact count of the very request it sends and hands its fact to the reader call the lane makes, so a Gemma 4
-    example is no call and a Qwen call whose reasoning starts with a Gemma 4 marker is one, in both."""
+    the exact count of the very request it sends and hands its facts to the reader calls the lane makes, so a Gemma 4
+    example is no call and a Qwen call whose reasoning starts with a Gemma 4 marker is one, in both; a call written
+    after words inside the thought the template opened (Main's mode, reasoning on) is none in either (review nv-r15),
+    and a reply that is only the call is one in both, though that thought never closes (review nv-r16). Review nv-r17
+    (Astra's Setup probes): a package whose first call is refused is no call though a ``</think>`` line stands in that
+    call's argument; a ``<think>`` indented as code opens no thought of the reply's own, so a ``</think>`` inside a
+    sentence closes none; a tab before a fence's marker makes a code line, neither closing a fence nor opening one.
+    Review nv-r18 (5): a refused example and marker words inside the thought are no whole package, so the call after
+    the thought's real closing line passes the Test; the refused call right before the offered one still fails it;
+    (4) so does that package after words, whose refused call's argument holds a ``</think>`` line, with or without a
+    real closing line before the words."""
     from ouroboros import config, llm_attempt, local_model, settings_scales
     from ouroboros import model_concurrency as mc
     from ouroboros.local_model_probe import run_tool_calling_test
@@ -2022,10 +2091,11 @@ def test_setups_test_reads_its_reply_as_the_chat_does_from_its_own_requests_coun
 
     def measure(payload, expected_port=None):
         counted.append((copy.deepcopy(payload), expected_port))
+        prompt = render(None, **_as_the_vendor_reads(payload))
         return {"supported": True, "input_is_exact": True, "input_tokens": 100, "context_window": 80000,
                 "process_id": 4242, "native_input_sha256": input_fingerprint(payload), "output_limit_enforced": True,
-                "reasoning_included_in_limit": True,
-                "gemma4_tail": gemma4_tail(render(None, **_as_the_vendor_reads(payload)))}
+                "reasoning_included_in_limit": True, "gemma4_tail": gemma4_tail(prompt),
+                "think_opened": prompt.rstrip(" \t\r\n").endswith("<think>")}
 
     monkeypatch.setattr(local_model, "get_manager", lambda: SimpleNamespace(measure_prepared_input=measure))
     monkeypatch.setenv("OUROBOROS_DATA_DIR", str(tmp_path))
@@ -2049,6 +2119,7 @@ def test_setups_test_reads_its_reply_as_the_chat_does_from_its_own_requests_coun
     result = run_tool_calling_test(8766)
     assert result["tool_call_ok"] is called
     assert [(payload, port) for payload, port in counted] == [(sent[-1], 8766)]  # the very request it sent, counted
+    assert measure(sent[-1])["think_opened"] is True  # Main's mode on this template: the prompt ends inside a thought
 
 
 @pytest.mark.parametrize("reply,shown", [
@@ -2109,14 +2180,14 @@ def test_behind_a_gemma4_tail_only_the_gemma4_reader_reads_the_reply(tmp_path, m
 
 
 @pytest.mark.parametrize("reply,shown", [
-    (_INDENTED_EXAMPLES[0], ("", "<|channel> Gemma", [("get_time", {})])),
+    (_INDENTED_EXAMPLES[0], (QCALL, "<|channel> Gemma", [])),  # its call line is Markdown code (review nv-r13)
     (_INDENTED_EXAMPLES[1], (f"after{Q}}}<tool_call|>", f"<|tool_call>call:example{{text:{Q}before", [])),
 ], ids=["indented-qwen-call", "indented-unknown-gemma4-call"])
 def test_without_an_exact_count_a_reply_the_gemma4_reader_refuses_is_read_as_on_the_target(
         tmp_path, monkeypatch, reply, shown):
     """The other direction (the disclosed limit): with no exact count there is no tail to say whose prompt it was, and
-    a reply that does not start with a Gemma 4 marker is read by the target's Qwen reader, as on the development
-    branch (notes: the same two replies through origin/ouroboros's own reading give these results)."""
+    a reply that does not start with a Gemma 4 marker is read by the Qwen reader (notes: the same two replies through
+    origin/ouroboros's own reading gave these results, except that it ran the first one's indented call)."""
     ask = _local_lane(tmp_path, monkeypatch, [reply])
     message, _payload = ask([{"role": "user", "content": "Show the notation."}], [_tool("get_time")])
     assert _shown(message) == shown
@@ -2155,3 +2226,881 @@ def test_a_visible_part_of_only_whitespace_keeps_its_bytes(tmp_path, monkeypatch
     ask = _local_lane(tmp_path, monkeypatch, ["<|channel>thought\nPlan.<channel|>" + visible], template=GEMMA4_TEMPLATE)
     message, _payload = ask([{"role": "user", "content": "What time is it?"}], [_tool("get_time")])
     assert message["content"] == visible and message["reasoning_content"] == "Plan." and not _calls(message)
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# The built-in model's first hour on the stand (Qwen3.5-9B Q8_0 on llama-cpp-python 0.3.38): its recorded replies
+# (fixtures/local_reasoning/first-hour-qwen35-9b-builtin.json and its README row)
+# ---------------------------------------------------------------------------------------------------------------------
+
+FIRST_HOUR = json.loads((FIXTURES / "first-hour-qwen35-9b-builtin.json").read_text(encoding="utf-8"))
+SDK_NULLS = ("refusal", "annotations", "audio", "function_call", "tool_calls")
+_LIST_FILES = ("Let me look.\n</think>\n\n<tool_call>\n<function=list_files>\n<parameter=path>\n.\n</parameter>\n"
+               "<parameter=root>\nuser_files\n</parameter>\n</function>\n</tool_call>")
+
+
+def _sdk_reply(content=None, calls=()):
+    """The SDK's own parsed response, as the built-in server's JSON parses into it: its ``model_dump()`` writes every
+    message field it knows, None where the reply had none (``refusal``, ``annotations``, ``audio``, ``function_call``,
+    and ``tool_calls`` for a text reply), and ``cached_tokens: None`` in its usage."""
+    from openai.types.chat import ChatCompletion, ChatCompletionMessage, ChatCompletionMessageFunctionToolCall
+    from openai.types.chat.chat_completion import Choice
+    from openai.types.completion_usage import CompletionUsage, PromptTokensDetails
+
+    tool_calls = [ChatCompletionMessageFunctionToolCall(id=f"call_server_{index}", type="function", function={
+        "name": name, "arguments": arguments}) for index, (name, arguments) in enumerate(calls)] or None
+    return ChatCompletion(id="chatcmpl-local", object="chat.completion", created=0, model="local-model", choices=[
+        Choice(index=0, finish_reason="tool_calls" if tool_calls else "stop",
+               message=ChatCompletionMessage(role="assistant", content=content, tool_calls=tool_calls))],
+        usage=CompletionUsage(prompt_tokens=1, completion_tokens=1, total_tokens=2,
+                              prompt_tokens_details=PromptTokensDetails(cached_tokens=None)))
+
+
+def _null_fields(row):
+    return sorted(field for field in SDK_NULLS if field in row and row[field] is None)
+
+
+def test_the_sdks_empty_fields_go_and_real_values_stay():
+    """Only a field the SDK wrote as None goes; a real legacy ``function_call``, an empty list and content stay."""
+    from ouroboros.llm_messages import strip_empty_sdk_fields
+
+    legacy = {"role": "assistant", "content": None, "function_call": {"name": "get_time", "arguments": "{}"},
+              "refusal": None, "annotations": None, "audio": None, "tool_calls": None}
+    assert strip_empty_sdk_fields(legacy) is legacy and legacy == {
+        "role": "assistant", "content": None, "function_call": {"name": "get_time", "arguments": "{}"}}
+    kept = {"role": "assistant", "content": "", "tool_calls": [], "annotations": [], "refusal": "no"}
+    assert strip_empty_sdk_fields(dict(kept)) == kept
+
+
+@pytest.mark.parametrize("template,reply,calls", [
+    ("stand-qwen3.5-9b", (_LIST_FILES,), [("list_files", {"path": ".", "root": "user_files"})]),
+    ("gemma4", (GCALL,), [("get_time", {})]),
+    ("stand-qwen3.5-9b", (None, [("get_time", "{}")]), [("get_time", {})]),
+    ("stand-qwen3.5-9b", ("It is noon.",), []),
+    ("stand-qwen3.5-9b", None, None),
+], ids=["qwen-call-in-the-text", "gemma4-call", "the-servers-own-call", "text-answer", "recorded-row-of-an-older-history"])
+def test_a_reply_the_sdk_parsed_reaches_history_and_the_next_request_without_its_null_fields(
+        tmp_path, monkeypatch, template, reply, calls):
+    """The first hour's HTTP 500 (c3, 23 rows; ``refused_send`` in the fixture): after a call was read, the next request
+    carried the assistant row with the SDK's ``function_call: None`` (and ``refusal``, ``annotations``, ``audio``), which
+    llama-cpp-python 0.3.38's request model refuses. Through the lane with the SDK's own parsed responses: a Qwen call
+    read from the text, a Gemma 4 call, the server's own calls and a text answer reach history without those nulls, the
+    next request carries none where it is counted and where it is sent, nor does the recorded row an older history
+    keeps, and the usage keeps its own ``cached_tokens: None``."""
+    path = GEMMA4_TEMPLATE if template == "gemma4" else QWEN_TEMPLATES[template]
+    ask = _local_lane(tmp_path, monkeypatch, ([_sdk_reply(*reply)] if reply else []) + ["Done."], template=path)
+    tools = [_tool("list_files", {"path": {"type": "string"}, "root": {"type": "string"}}), _tool("get_time")]
+    start = [{"role": "user", "content": "go"}]
+    if reply is None:
+        row = FIRST_HOUR["refused_send"]["assistant_row"]  # the row the 500 quoted, as an older history keeps it
+        assert _null_fields(row) == ["annotations", "audio", "function_call", "refusal"]
+    else:
+        row, _payload = ask(start, tools)
+        assert (_calls(row), _null_fields(row)) == (calls, [])
+        assert ask.usages[-1]["prompt_tokens_details"]["cached_tokens"] is None
+    results = [{"role": "tool", "tool_call_id": call["id"], "content": "ok"} for call in row.get("tool_calls") or []]
+    _next, payload = ask([*start, row, *results], tools)
+    for request in (payload, ask.counted[-1]):
+        assert [_null_fields(sent) for sent in request["messages"] if sent["role"] == "assistant"] == [[]]
+
+
+def test_the_vendors_request_model_takes_the_next_request_it_refused(tmp_path, monkeypatch):
+    """llama-cpp-python 0.3.38's own request model (``CreateChatCompletionRequest``): the recorded row as the product
+    sent it fails with the seven errors the server reported; the next request the lane now sends after a call read
+    from the SDK's own response, and after that recorded row, validates. Skips where the vendor package is absent (the
+    default test environment); run against 0.3.38 with its site on the user path."""
+    from pydantic import ValidationError
+
+    types = pytest.importorskip("llama_cpp.server.types")
+    recorded = FIRST_HOUR["refused_send"]
+    assert recorded["message"].startswith("7 validation errors:")
+    start, result = [{"role": "user", "content": "go"}], {"role": "tool", "tool_call_id": "call_local_0", "content": "ok"}
+    with pytest.raises(ValidationError) as refused:
+        types.CreateChatCompletionRequest(model="local-model", messages=[*start, recorded["assistant_row"], result])
+    assert len(refused.value.errors()) == 7
+    ask = _local_lane(tmp_path, monkeypatch, [_sdk_reply(_LIST_FILES), "Done.", "Done."])
+    tools = [_tool("list_files", {"path": {"type": "string"}, "root": {"type": "string"}})]
+    read, _payload = ask(start, tools)
+    for row in (read, recorded["assistant_row"]):
+        _next, payload = ask([*start, row, result], tools)
+        request = types.CreateChatCompletionRequest(**{key: value for key, value in payload.items() if key != "extra_body"})
+        assert [message["role"] for message in request.messages][-2:] == ["assistant", "tool"]
+        assert request.messages[-2]["tool_calls"][0]["function"]["name"] == "list_files"
+
+
+# A file's words that read as a size refusal (the stand's own refusal sentence, c3 events.jsonl), as a refused row's content.
+_SIZE_WORDS = "This model's maximum context length is 80128 tokens."
+
+
+def _vendor_error_modules(monkeypatch):
+    """Stand-ins for what ``install_validation_refusal`` patches, as llama-cpp-python 0.3.38 and FastAPI have them:
+    ``RouteErrorHandler.error_message_wrapper`` answers an exception it does not recognize with a 500 that quotes it (a
+    request it can read again meets the vendor's own patterns first, here one 400 answer), and FastAPI's
+    ``RequestValidationError`` prints and returns its error rows. ``(RequestValidationError, RouteErrorHandler)``."""
+    import types
+
+    class RequestValidationError(Exception):
+        def __init__(self, errors):
+            super().__init__(errors)
+            self._errors = list(errors)
+
+        def errors(self):
+            return self._errors
+
+        def __str__(self):
+            return f"{len(self._errors)} validation errors:\n" + "\n".join(f"  {row}" for row in self._errors)
+
+    class RouteErrorHandler:
+        def error_message_wrapper(self, error, body=None):
+            if body is not None:  # the vendor's own patterns (a context length, a model path) answer first
+                return 400, {"message": "vendor's own words", "type": "invalid_request_error", "param": "messages",
+                             "code": "context_length_exceeded"}
+            return 500, {"message": str(error), "type": "internal_server_error", "param": None, "code": None}
+
+    fastapi, exceptions = types.ModuleType("fastapi"), types.ModuleType("fastapi.exceptions")
+    exceptions.RequestValidationError, fastapi.exceptions = RequestValidationError, exceptions
+    package, server, errors = (types.ModuleType(name) for name in ("llama_cpp", "llama_cpp.server",
+                                                                   "llama_cpp.server.errors"))
+    errors.RouteErrorHandler, server.errors, package.server = RouteErrorHandler, errors, server
+    for name, module in (("fastapi", fastapi), ("fastapi.exceptions", exceptions), ("llama_cpp", package),
+                         ("llama_cpp.server", server), ("llama_cpp.server.errors", errors)):
+        monkeypatch.setitem(sys.modules, name, module)
+    return RequestValidationError, RouteErrorHandler
+
+
+def _refused(RequestValidationError):
+    """The first hour's refused row (``refused_send``) with a file's size words as its content, refused by a model that
+    wants a tool result there: as pydantic raises it and as FastAPI wraps it for the route."""
+    from typing import Literal
+
+    from pydantic import BaseModel, ValidationError
+
+    class ToolResult(BaseModel):
+        role: Literal["tool"]
+        tool_call_id: str
+
+    with pytest.raises(ValidationError) as refused:
+        ToolResult.model_validate({**FIRST_HOUR["refused_send"]["assistant_row"], "content": _SIZE_WORDS})
+    rows = [{**row, "loc": ("body", "messages", 1, *row["loc"])} for row in refused.value.errors()]
+    return refused.value, RequestValidationError(rows)
+
+
+def test_a_request_the_servers_model_refuses_is_answered_422_without_its_input(monkeypatch):
+    """The decision's 422 (review nv-r13 §1): the owned server answers a request its request model refuses as an invalid
+    request, its words naming each refused field without the input the vendor's text quotes; the patch goes on once;
+    another error, and an answer the vendor gives itself, stay the vendor's."""
+    from ouroboros.local_model_server import install_validation_refusal
+
+    RequestValidationError, RouteErrorHandler = _vendor_error_modules(monkeypatch)
+    vendor = RouteErrorHandler.error_message_wrapper
+    install_validation_refusal()
+    installed = RouteErrorHandler.error_message_wrapper
+    install_validation_refusal()
+    assert RouteErrorHandler.error_message_wrapper is installed and installed is not vendor
+    handler = RouteErrorHandler()
+    model_error, route_error = _refused(RequestValidationError)
+    for error, at in ((route_error, "body.messages.1."), (model_error, "")):
+        assert any(_SIZE_WORDS in str(row["input"]) for row in error.errors())  # what the vendor's text quotes
+        status, answer = handler.error_message_wrapper(error=error, body=None)
+        assert (status, answer["type"], answer["param"], answer["code"]) == (422, "invalid_request_error", None, None)
+        assert answer["message"] == (f"2 validation errors: {at}role: Input should be 'tool' (literal_error); "
+                                     f"{at}tool_call_id: Field required (missing)")
+    assert handler.error_message_wrapper(error=RuntimeError("boom"), body=None) == (500, {
+        "message": "boom", "type": "internal_server_error", "param": None, "code": None})
+    assert handler.error_message_wrapper(error=model_error, body=object())[0] == 400  # the vendor's own answer
+    import types
+
+    monkeypatch.setitem(sys.modules, "llama_cpp.server.errors", types.ModuleType("llama_cpp.server.errors"))
+    install_validation_refusal()  # a vendor without this wrapper starts as it is, its answers its own
+
+
+def test_the_422_is_a_bad_request_the_loop_does_not_repeat_and_reads_no_size_from(monkeypatch):
+    """Through the SDK's own errors: the 422 is a bad request, sent once (the loop's 422 rule), and its words read as no
+    size refusal even at any status (the built-in lane's reading); the same refusal quoting its input would read as one.
+    The vendor's 500, as the stand recorded it, was an outage the loop repeats, and a 503 still is."""
+    import httpx
+    import openai
+
+    from ouroboros.llm_attempt import is_size_refusal
+    from ouroboros.local_model_server import install_validation_refusal
+    from ouroboros.loop_llm_call import classify_llm_exception
+
+    RequestValidationError, RouteErrorHandler = _vendor_error_modules(monkeypatch)
+    _model_error, route_error = _refused(RequestValidationError)
+    vendor = RouteErrorHandler().error_message_wrapper(error=route_error, body=None)
+    install_validation_refusal()
+    status, answer = RouteErrorHandler().error_message_wrapper(error=route_error, body=None)
+    request = httpx.Request("POST", "http://127.0.0.1:8766/v1/chat/completions")
+
+    def answered(kind, status, answer):
+        body = {"error": answer}
+        return kind(json.dumps(body), response=httpx.Response(status, json=body, request=request), body=body)
+
+    refused = answered(openai.UnprocessableEntityError, status, answer)
+    assert is_size_refusal(refused, any_status=True) is False
+    verdict = classify_llm_exception(refused)
+    assert (verdict.kind, verdict.retry_same_request, verdict.status_code) == ("bad_request", False, 422)
+    quoting = answered(openai.UnprocessableEntityError, 422, {**answer, "message": vendor[1]["message"]})
+    assert is_size_refusal(quoting, any_status=True) is True  # why the input stays out of the words
+    recorded = answered(openai.InternalServerError, 500, {"message": FIRST_HOUR["refused_send"]["message"],
+                                                          "type": "internal_server_error", "param": None, "code": None})
+    outage = answered(openai.InternalServerError, 503, {"message": "Service Unavailable", "type": "server_error",
+                                                        "param": None, "code": None})
+    for failure in (recorded, outage):
+        verdict = classify_llm_exception(failure)
+        assert (verdict.kind, verdict.retry_same_request) == ("provider_transient", True)
+
+
+def test_on_the_vendors_own_server_code_a_refused_request_is_answered_422_without_its_input(monkeypatch):
+    """The same patch on llama-cpp-python 0.3.38's own ``RouteErrorHandler`` and FastAPI's own error, for the request
+    the stand's server refused (its seven errors), its row carrying a file's size words. Skips where the vendor package
+    is absent (the default test environment); run against 0.3.38 with its site on the user path."""
+    errors = pytest.importorskip("llama_cpp.server.errors")
+    exceptions = pytest.importorskip("fastapi.exceptions")
+    types = pytest.importorskip("llama_cpp.server.types")
+    from pydantic import ValidationError
+
+    from ouroboros.local_model_server import install_validation_refusal
+
+    monkeypatch.setattr(errors.RouteErrorHandler, "error_message_wrapper",
+                        errors.RouteErrorHandler.error_message_wrapper)  # put back after the test
+    install_validation_refusal()
+    row = {**FIRST_HOUR["refused_send"]["assistant_row"], "content": _SIZE_WORDS}
+    with pytest.raises(ValidationError) as refused:
+        types.CreateChatCompletionRequest(model="local-model", messages=[{"role": "user", "content": "go"}, row])
+    route_error = exceptions.RequestValidationError([{**error, "loc": ("body", *error["loc"])}
+                                                     for error in refused.value.errors()])
+    for error in (route_error, refused.value):
+        status, answer = errors.RouteErrorHandler.error_message_wrapper(
+            SimpleNamespace(pattern_and_formatters={}), error=error, body=None)
+        assert status == 422 and answer["type"] == "invalid_request_error"
+        assert answer["message"].startswith("7 validation errors: ") and _SIZE_WORDS not in answer["message"]
+        assert "function_call: Input should be a valid dictionary (dict_type)" in answer["message"]
+
+
+def _server_text(key):
+    """The server's own text of a recorded reply, reconstructed as the fixture says: the pack keeps the reply after the
+    lane split its leading reasoning off, behind a prompt whose template had opened ``<think>``."""
+    message = FIRST_HOUR["replies"][key]["message"]
+    return message["reasoning_content"] + "\n</think>\n\n" + message["content"]
+
+
+@pytest.mark.parametrize("key,call", [
+    ("c3-S3-read_file", ("read_file", {"path": "project-notes.md", "root": "user_files"})),
+    ("c3-S4-final-write_file",
+     ("write_file", {"path": "final-check.txt", "root": "user_files", "content": "ГОТОВО"})),
+], ids=["S3-read_file", "S4-final-write_file"])
+def test_the_first_hours_call_after_a_sentence_runs_and_the_sentence_stays_the_replys_words(tmp_path, monkeypatch, key,
+                                                                                             call):
+    """The two first-hour replies the person got as raw ``<tool_call>`` text (c3 S3 and S4-final): a sentence, then the
+    call on its own line. Through the lane behind the stand's template, as Main's work at medium: the call runs, the
+    sentence is the reply's words and the reasoning stays the reasoning, neither mixed into the other."""
+    recorded = FIRST_HOUR["replies"][key]["message"]
+    tools = [_tool("read_file", {"path": {"type": "string"}, "root": {"type": "string"}}),
+             _tool("write_file", {key: {"type": "string"} for key in ("path", "root", "content")})]
+    ask = _local_lane(tmp_path, monkeypatch, [_server_text(key)], template=QWEN_TEMPLATES["stand-qwen3.5-9b"])
+    message, payload = ask([{"role": "user", "content": "go"}], tools)
+    assert payload["extra_body"] == {"chat_template_kwargs": {"enable_thinking": True}}
+    assert _calls(message) == [call] and message["tool_calls"][0]["id"] == "call_local_0"
+    assert message["content"] == recorded["content"][:recorded["content"].index("\n\n<tool_call>")]
+    assert message["reasoning"] == recorded["reasoning_content"] and "</think>" not in message["content"]
+
+
+_X = ("read_file", {"path": "/x"})
+_AS_TEXT = None  # the reply stays its text, as it came
+RAW_TEXT_BOUNDARIES = [
+    ("Let me check.\n" + _READ_FILE_XML, ("Let me check.", [_X])),
+    ("   " + _READ_FILE_XML, (None, [_X])),
+    # An inline <tool_call> before the real call is the words' own: no line break is made up before it.
+    ("I write a <tool_call> block.\n" + _READ_FILE_XML, ("I write a <tool_call> block.", [_X])),
+    ("<think>plan</think>I write a <tool_call> block.\n" + _READ_FILE_XML, ("I write a <tool_call> block.", [_X])),
+    ("See " + _READ_FILE_XML, _AS_TEXT),
+    ("<think>plan</think>See " + _READ_FILE_XML, _AS_TEXT),
+    # Indented as Markdown code, at the reply's start and right after a closed thought, as written.
+    ("    " + _READ_FILE_XML, _AS_TEXT),
+    ("\t" + _READ_FILE_XML, _AS_TEXT),
+    ("Plan.\n</think>\n    " + _READ_FILE_XML, _AS_TEXT),
+    ("<think>plan</think>\n\t" + _READ_FILE_XML, _AS_TEXT),
+    ("<think>plan</think>    " + _READ_FILE_XML, _AS_TEXT),
+    # A thought opened and never closed holds what follows.
+    ("<think>planning\n" + _READ_FILE_XML, _AS_TEXT),
+    ("<reasoning>planning\n" + _READ_FILE_XML, _AS_TEXT),
+    # Fences, closed or still open, a blockquote and inline code hold examples; a closed fence before a call is words.
+    ("```\n" + _READ_FILE_XML + "\n```", _AS_TEXT),
+    ("Example:\n```xml\n" + _READ_FILE_XML, _AS_TEXT),
+    ("~~~\n" + _READ_FILE_XML + "\n~~~", _AS_TEXT),
+    ("Plan:\n```\nstep one\n```\n" + _READ_FILE_XML, ("Plan:\n```\nstep one\n```", [_X])),
+    ("> " + _READ_FILE_XML, _AS_TEXT),
+    ("Example:\n> " + _READ_FILE_XML + "\n" + _READ_FILE_XML, ("Example:\n> " + _READ_FILE_XML, [_X])),
+    ("`" + _READ_FILE_XML + "`", _AS_TEXT),
+    # After the first call: whitespace only; a later call on a new line indented as code makes the whole reply text.
+    ("Let me check.\n" + _READ_FILE_XML + " done", _AS_TEXT),
+    (_READ_FILE_XML + "\nAnd then:\n" + _READ_FILE_XML, _AS_TEXT),
+    (_READ_FILE_XML + "\n\n    " + _READ_FILE_XML, _AS_TEXT),
+    (_READ_FILE_XML + "\n   " + _READ_FILE_XML, (None, [_X, _X])),
+    (_READ_FILE_XML + "    " + _READ_FILE_XML, (None, [_X, _X])),
+    ("Writing:\n" + json.dumps({"name": "read_file", "arguments": {"path": "</tool_call>"}}).join(
+        ["<tool_call>", "</tool_call>"]), ("Writing:", [("read_file", {"path": "</tool_call>"})])),
+]
+
+
+@pytest.mark.parametrize("reply,read", RAW_TEXT_BOUNDARIES, ids=[f"reply-{i}" for i in range(len(RAW_TEXT_BOUNDARIES))])
+def test_a_call_runs_only_where_the_raw_reply_opens_a_line_with_it_outside_code(reply, read):
+    """Review nv-r13 §1 and §4: the reader finds a call on the reply as written after its reasoning, never on a
+    trimmed or rejoined copy: a call opens a line outside Markdown code and quotes, outside a thought still open, and
+    only whole calls follow it to the end; the words before it stay the reply's content."""
+    from ouroboros.llm import LLMClient
+
+    msg = {"role": "assistant", "content": reply, "tool_calls": []}
+    parsed = LLMClient._parse_tool_calls_from_content(msg, {"read_file"})
+    if read is _AS_TEXT:
+        assert parsed is msg
+    else:
+        assert (parsed["content"], _calls(parsed)) == read
+
+
+_Q = ("get_time", {})
+_THOUGHT_SHUT = "A call looks like this:\n" + QCALL
+_XML_THINK_ARG = ("<tool_call>\n<function=write_file>\n<parameter=content>\nline one\n</think>\nline two\n</parameter>\n"
+                  "</function>\n</tool_call>")
+_NOTE_THINK_ARG = "<tool_call>\n<function=note>\n<parameter=text>\n</think>\n</parameter>\n</function>\n</tool_call>"
+_FENCES = (("tilde", "~~~"), ("backtick", "```"))
+_NOTE_JSON = '<tool_call>{"name":"note","arguments":{}}</tool_call>'
+_MARKER_WORDS = "<tool_call> is an XML tag."
+_UNFINISHED = "<tool_call>\n<function=get_time>\n<parameter=x>\nhm\n"
+_REAL_XML = ("<tool_call>\n<function=write_file>\n<parameter=path>\nnotes.md\n</parameter>\n<parameter=content>\nhello\n"
+             "</parameter>\n</function>\n</tool_call>")
+_REAL = ("write_file", {"path": "notes.md", "content": "hello"})
+_MARKER_ARG = ("<tool_call>\n<function=write_file>\n<parameter=path>\ndoc.md\n</parameter>\n<parameter=content>\nThe tag\n"
+               "<tool_call>\nopens a call.\n</parameter>\n</function>\n</tool_call>")
+_MARKER_ARG_READ = ("write_file", {"path": "doc.md", "content": "The tag\n<tool_call>\nopens a call."})
+# reply, then (content, reasoning, calls) where the template opened the reply's thought, and with no count of that
+# (None where they are the same); _AS_TEXT: the reply stays its text.
+THOUGHT_AND_CODE = {
+    # Review nv-r16, Neon: only whole calls, first character to last, are calls though the thought never closes.
+    "only-a-call": (QCALL, (None, "", [_Q]), None),
+    "only-two-calls": ("\n" + QCALL + "\n" + QCALL + "\n", (None, "", [_Q, _Q]), None),
+    "only-a-call-holding-a-closing-line": (
+        _XML_THINK_ARG, (None, "", [("write_file", {"content": "line one\n</think>\nline two"})]), None),
+    "words-then-a-call": ("Let me check.\n" + QCALL, _AS_TEXT, ("Let me check.", "", [_Q])),
+    "a-call-then-words": (QCALL + "\nDone.", _AS_TEXT, _AS_TEXT),
+    "only-a-call-indented-as-code": ("    " + QCALL, _AS_TEXT, _AS_TEXT),
+    # Review nv-r16, Astra 1: the closing line is found on the raw reply, Markdown code stepped over to its end.
+    "closing-line-in-an-open-tilde-fence": ("Example:\n~~~xml\n</think>\n" + _THOUGHT_SHUT, _AS_TEXT, _AS_TEXT),
+    "closing-line-in-an-open-backtick-fence": ("Example:\n```\n</think>\n" + _THOUGHT_SHUT, _AS_TEXT, _AS_TEXT),
+    "closing-line-in-a-closed-fence-then-a-real-one": (
+        "Plan.\n~~~xml\n</think>\n~~~\n</think>\nI will check.\n" + QCALL,
+        ("I will check.", "Plan.\n~~~xml\n</think>\n~~~", [_Q]), None),
+    "closing-line-indented-four-spaces": (
+        "Example:\n\n    </think>\n" + _THOUGHT_SHUT, _AS_TEXT, ("Example:\n\n    </think>\nA call looks like this:", "", [_Q])),
+    "closing-line-indented-by-a-tab": (
+        "Example:\n\n\t</think>\n" + _THOUGHT_SHUT, _AS_TEXT, ("Example:\n\n\t</think>\nA call looks like this:", "", [_Q])),
+    "closing-line-indented-three-spaces": ("Plan.\n   </think>\n" + QCALL, (None, "Plan.", [_Q]), None),
+    "thought-that-starts-with-the-marker": (
+        "<tool_call> is an XML tag.\n</think>\n" + QCALL, (None, "<tool_call> is an XML tag.", [_Q]), None),
+    "thought-that-is-a-whole-call": (QCALL + "\n</think>\n\n" + QCALL, (None, QCALL, [_Q]), None),
+    "own-thought-quoting-its-closing-tag": (
+        "<think>The tag `</think>` ends a thought.</think>\n" + QCALL,
+        (None, "The tag `</think>` ends a thought.", [_Q]), None),
+    # Review nv-r16, Astra 4: a tag in Markdown code after the thought is the reply's own text.
+    "an-opener-in-inline-code": ("Plan.\n</think>\nThe tag `<think>` opens a thought.\n" + QCALL,
+                                 ("The tag `<think>` opens a thought.", "Plan.", [_Q]), None),
+    "a-pair-in-inline-code": ("Plan.\n</think>\nLiteral `<think>x</think>`.\n" + QCALL,
+                              ("Literal `<think>x</think>`.", "Plan.", [_Q]), None),
+    "a-pair-in-a-fence": ("Plan.\n</think>\n```\n<reasoning>x</reasoning>\n```\n" + QCALL,
+                          ("```\n<reasoning>x</reasoning>\n```", "Plan.", [_Q]), None),
+    "an-opener-on-a-code-line": ("Plan.\n</think>\nAs code:\n\n    <think>\n\n" + QCALL,
+                                 ("As code:\n\n    <think>", "Plan.", [_Q]), None),
+    "an-opener-in-the-words": ("Plan.\n</think>\nThe tag <think> opens a thought.\n" + QCALL, _AS_TEXT, _AS_TEXT),
+    "a-pair-in-the-words": ("Plan.\n</think>\nSo <think>x</think> it is.\n" + QCALL,
+                            ("So  it is.", "Plan.\n\nx", [_Q]), None),
+    # Review nv-r17, Astra 1: whole calls, one of a tool the request does not offer: all of it is text, and the
+    # closing line in that call's argument starts no second reading.
+    "a-refused-call-holding-a-closing-line-then-a-call": (_NOTE_THINK_ARG + "\n" + QCALL, _AS_TEXT, _AS_TEXT),
+    "a-refused-call-then-a-call": (_NOTE_THINK_ARG.replace("</think>", "Example") + "\n" + QCALL, _AS_TEXT, _AS_TEXT),
+    # Astra 2: a fence's marker stands behind at most three spaces; behind a tab or four it is a code line.
+    **{f"{name}-marker-after-{gap_name}-opens-no-fence": (
+        f"Markdown example:\n\n{gap}{marker}xml\n\n</think>\n" + QCALL,
+        (None, f"Markdown example:\n\n{gap}{marker}xml", [_Q]), None)
+       for name, marker in _FENCES for gap_name, gap in (("a-tab", "\t"), ("four-spaces", "    "))},
+    **{f"{name}-marker-after-{gap_name}-closes-no-fence": (
+        f"Markdown example:\n{marker}xml\n{gap}{marker}\n</think>\nThe example is:\n" + QCALL, _AS_TEXT, _AS_TEXT)
+       for name, marker in _FENCES for gap_name, gap in (("a-tab", "\t"), ("four-spaces", "    "))},
+    **{f"{name}-marker-after-three-spaces-closes-its-fence": (
+        f"Markdown example:\n{marker}xml\n   {marker}\n</think>\nThe example is:\n" + QCALL,
+        ("The example is:", f"Markdown example:\n{marker}xml\n   {marker}", [_Q]), None) for name, marker in _FENCES},
+    "backticks-with-a-backtick-after-them-open-no-fence": (
+        "Plan: ```x``` then.\n```x``` is inline.\n</think>\n" + QCALL,
+        (None, "Plan: ```x``` then.\n```x``` is inline.", [_Q]), None),
+    # Astra 3: only the reply's first visible character, outside code, opens a thought of its own.
+    "own-opening-tag-indented-four-spaces": (
+        "    <think>\nThe example ends with </think> here.\n" + QCALL, _AS_TEXT,
+        ("<think>\nThe example ends with </think> here.", "", [_Q])),
+    "own-opening-tag-indented-by-a-tab": (
+        "\t<think>\nThe example ends with </think> here.\n" + QCALL, _AS_TEXT,
+        ("<think>\nThe example ends with </think> here.", "", [_Q])),
+    "own-opening-tag-indented-then-a-closing-line": (
+        "    <think>\nAn example.\n</think>\n" + QCALL, (None, "<think>\nAn example.", [_Q]), None),
+    "own-opening-tag-indented-three-spaces": (
+        "   <think>\nIt ends with </think> here.\n" + QCALL, ("here.", "It ends with", [_Q]), None),
+    # Astra 4: inline code runs between matching backticks across the lines of its paragraph, as the chat shows it.
+    "a-closing-line-in-inline-code-across-lines": (
+        "The notation is `start\n</think>\nend`.\nExample:\n" + QCALL, _AS_TEXT,
+        ("The notation is `start\n</think>\nend`.\nExample:", "", [_Q])),
+    "an-opener-in-inline-code-across-lines": (
+        "Plan.\n</think>\nThe notation is `start\n<think>\nend`.\n" + QCALL,
+        ("The notation is `start\n<think>\nend`.", "Plan.", [_Q]), None),
+    "a-pair-in-inline-code-across-lines": (
+        "Plan.\n</think>\nThe notation is `start\n<think>x</think>\nend`.\n" + QCALL,
+        ("The notation is `start\n<think>x</think>\nend`.", "Plan.", [_Q]), None),
+    "a-blank-line-ends-the-paragraph-of-a-lone-backtick": (
+        "A lone ` tick.\n\n</think>\nThe ` tick.\n" + QCALL, ("The ` tick.", "A lone ` tick.", [_Q]), None),
+    # Astra 5 (#4846): a tag's kind is what the pattern matched; U+017F reads as s under IGNORECASE, as on the target.
+    "a-reasoning-block-closed-with-a-long-s": (
+        "<reasoning>plan</rea\u017foning>\n" + QCALL, _AS_TEXT, (None, "plan", [_Q])),
+    "a-reasoning-block-opened-with-a-long-s": (
+        "<rea\u017foning>plan</reasoning>\n" + QCALL, _AS_TEXT, (None, "plan", [_Q])),
+    "a-think-block-closed-as-reasoning": ("<think>plan</reasoning>\n" + QCALL, _AS_TEXT, _AS_TEXT),
+    # Review nv-r18, Astra 4: the whole package a reply ends with after words is calls too, and a closing line in its
+    # arguments ends no thought: an open thought stays open (no call), and with no thought the package is read as it
+    # stands, refused whole where one name is.
+    "words-then-a-refused-call-holding-a-closing-line-then-a-call": (
+        "Let me check.\n" + _NOTE_THINK_ARG + "\n" + QCALL, _AS_TEXT, _AS_TEXT),
+    "words-then-a-refused-call-then-a-call": (
+        "Let me check.\n" + _NOTE_THINK_ARG.replace("</think>", "example") + "\n" + QCALL, _AS_TEXT, _AS_TEXT),
+    "a-closing-line-then-words-and-a-refused-call-holding-one": (
+        "Real plan.\n</think>\nLet me check.\n" + _NOTE_THINK_ARG + "\n" + QCALL, _AS_TEXT, _AS_TEXT),
+    "words-then-an-allowed-call-holding-a-closing-line": (
+        "Let me check.\n" + _XML_THINK_ARG, _AS_TEXT,
+        ("Let me check.", "", [("write_file", {"content": "line one\n</think>\nline two"})])),
+    "a-closing-line-then-words-and-an-allowed-call-holding-one": (
+        "Plan.\n</think>\nLet me check.\n" + _XML_THINK_ARG,
+        ("Let me check.", "Plan.", [("write_file", {"content": "line one\n</think>\nline two"})]), None),
+    "marker-words-then-a-refused-call-holding-a-closing-line-then-a-call": (
+        _MARKER_WORDS + "\nLet me check.\n" + _NOTE_THINK_ARG + "\n" + QCALL, _AS_TEXT, _AS_TEXT),
+    "words-then-a-refused-call-holding-a-marker-line-and-a-closing-line-then-a-call": (
+        "Let me check.\n" + _NOTE_THINK_ARG.replace("</think>", "<tool_call>\n</think>") + "\n" + QCALL, _AS_TEXT, _AS_TEXT),
+    "an-example-call-in-the-thought-then-words-and-a-call": (
+        "An example:\n" + QCALL + "\n</think>\nLet me check.\n" + QCALL,
+        ("Let me check.", "An example:\n" + QCALL, [_Q]), None),
+    # Fix round 3b: a block the thought left unfinished swallows the thought's closing tag and the real call after it;
+    # a ``<tool_call>`` opening a line between the tag and that block's end says so, and the tag closes the thought.
+    "an-unfinished-xml-block-in-the-thought-then-the-real-call": (
+        "I might write\n" + _UNFINISHED + "</think>\n" + _REAL_XML,
+        (None, "I might write\n" + _UNFINISHED.strip(), [_REAL]), None),
+    "an-unfinished-xml-block-in-the-thought-then-a-blank-line-and-the-real-call": (
+        "I might write\n" + _UNFINISHED + "</think>\n\n" + _REAL_XML,
+        (None, "I might write\n" + _UNFINISHED.strip(), [_REAL]), None),
+    "an-unfinished-xml-block-in-the-replys-own-thought-then-the-real-call": (
+        "<think>Plan.\n" + _UNFINISHED + "</think>\n" + _REAL_XML, (None, "Plan.\n" + _UNFINISHED.strip(), [_REAL]), None),
+    # Review nv-r19, Astra 1: the real call may share its line with a reasoning wrapper, which the reader takes away
+    # before it looks for the call line; the check reads the stretch after the tag the same way.
+    **{f"an-unfinished-xml-block-in-the-thought-then-{name}-and-the-real-call-on-one-line": (
+        "I might write\n" + _UNFINISHED + "</think>\n" + wrapper + _REAL_XML,
+        (None, "\n\n".join(("I might write\n" + _UNFINISHED.strip(), *inner)), [_REAL]), None)
+       for name, wrapper, inner in (("an-empty-think-pair", "<think></think>", ()),
+                                    ("a-think-pair", "<think>Ready.</think>", ("Ready.",)),
+                                    ("a-reasoning-pair", "<reasoning>Ready.</reasoning>", ("Ready.",)),
+                                    ("a-think-pair-on-the-line-before", "<think>Ready.</think>\n", ("Ready.",)))},
+    "an-unfinished-xml-block-in-the-replys-own-thought-then-a-think-pair-and-the-real-call-on-one-line": (
+        "<think>I might write\n" + _UNFINISHED + "</think>\n<think>Ready.</think>" + _REAL_XML,
+        (None, "I might write\n" + _UNFINISHED.strip() + "\n\nReady.", [_REAL]), None),
+    "a-closing-line-then-a-think-pair-and-the-real-call-on-one-line": (
+        "I might write\n</think>\n<think>Ready.</think>" + _REAL_XML, (None, "I might write\n\nReady.", [_REAL]), None),
+    # Pinned as they are (known limit): with no words before it the unfinished block is the reply's first call.
+    "only-an-unfinished-xml-block-swallowing-the-real-call": (
+        _UNFINISHED + "</think>\n" + _REAL_XML,
+        (None, "", [("get_time", {"x": "hm\n</think>\n<tool_call>\n<function=write_file>\n<parameter=path>\nnotes.md",
+                                  "content": "hello"})]), None),
+    # Known limit: marker words before the package and a marker line in the refused argument escape both readings.
+    "marker-words-then-a-refused-call-holding-a-marker-line-and-a-closing-line-then-a-call": (
+        _MARKER_WORDS + "\nLet me check.\n" + _NOTE_THINK_ARG.replace("</think>", "<tool_call>\n</think>") + "\n" + QCALL,
+        ("</parameter>\n</function>\n</tool_call>",
+         _MARKER_WORDS + "\nLet me check.\n<tool_call>\n<function=note>\n<parameter=text>\n<tool_call>", [_Q]), None),
+    # An argument holding a line that opens with the marker stays the argument (no closing tag is in play).
+    "only-a-call-holding-a-marker-line": (_MARKER_ARG, (None, "", [_MARKER_ARG_READ]), None),
+    "words-then-a-call-holding-a-marker-line": (
+        "Writing it.\n" + _MARKER_ARG, _AS_TEXT, ("Writing it.", "", [_MARKER_ARG_READ])),
+    "a-closing-line-then-a-call-holding-a-marker-line": (
+        "Plan.\n</think>\n\n" + _MARKER_ARG, (None, "Plan.", [_MARKER_ARG_READ]), None),
+    # Review nv-r18, Astra 5: a refusal is final only for a whole package, every block of it parsing; marker words
+    # after a refused example make the text no package, so the thought's real closing line is found.
+    "a-refused-call-then-marker-words-then-the-closing-line": (
+        _NOTE_JSON + "\n" + _MARKER_WORDS + "\n</think>\n" + QCALL, (None, _NOTE_JSON + "\n" + _MARKER_WORDS, [_Q]), None),
+    "a-nameless-call-then-marker-words-then-the-closing-line": (
+        '<tool_call>{"arguments":{}}</tool_call>\n' + _MARKER_WORDS + "\n</think>\n" + QCALL,
+        (None, '<tool_call>{"arguments":{}}</tool_call>\n' + _MARKER_WORDS, [_Q]), None),
+    "an-allowed-call-then-marker-words-then-the-closing-line": (
+        QCALL + "\n" + _MARKER_WORDS + "\n</think>\n" + QCALL, (None, QCALL + "\n" + _MARKER_WORDS, [_Q]), None),
+    "a-refused-call-then-ordinary-words-then-the-closing-line": (
+        _NOTE_JSON + "\nThis is just an example.\n</think>\n" + QCALL,
+        (None, _NOTE_JSON + "\nThis is just an example.", [_Q]), None),
+    "a-refused-call-then-the-closing-line": (_NOTE_JSON + "\n</think>\n" + QCALL, (None, _NOTE_JSON, [_Q]), None),
+    "a-refused-call-then-a-call-is-a-whole-package": (_NOTE_JSON + "\n" + QCALL, _AS_TEXT, _AS_TEXT),
+    # Review nv-r18, Astra 6: lines end as the chat's do, at "\r\n", a lone "\r" and "\n" and nowhere else, and only
+    # spaces and tabs indent a line as code: U+00A0 is the line's text (Marked lexes a paragraph).
+    **{f"only-a-call-after-{name}-is-a-code-line": (gap + QCALL, _AS_TEXT, _AS_TEXT) for name, gap in (
+        ("cr-four", "\r    "), ("cr-tab", "\r\t"), ("crlf-four", "\r\n    "), ("lf-four", "\n    "))},
+    **{f"only-a-call-after-{name}": (gap + QCALL, (None, "", [_Q]), None) for name, gap in (
+        ("cr-three", "\r   "), ("nbsp-tab", "\u00a0\t"), ("nbsp-then-four-spaces", "\u00a0    "),
+        ("a-line-separator-and-four-spaces", "\u2028    "), ("a-form-feed-and-four-spaces", "\x0c    "))},
+    **{f"a-closing-line-ending-with-{name}": ("Plan." + end + "</think>" + end + QCALL, (None, "Plan.", [_Q]), None)
+       for name, end in (("a-lone-cr", "\r"), ("crlf", "\r\n"))},
+    "a-closing-tag-before-a-line-separator-is-not-alone-on-its-line": (
+        "Plan.\n</think>\u2028" + QCALL, _AS_TEXT, _AS_TEXT),
+    "a-fence-closed-on-a-cr-line-then-a-real-closing-line": (
+        "Plan.\r~~~xml\r</think>\r~~~\r</think>\rI will check.\r" + QCALL,
+        ("I will check.", "Plan.\r~~~xml\r</think>\r~~~", [_Q]), None),
+    "a-closing-line-on-a-cr-code-line": (
+        "Example:\r\r    </think>\r" + _THOUGHT_SHUT, _AS_TEXT, ("Example:\r\r    </think>\rA call looks like this:", "", [_Q])),
+    **{f"a-second-call-after-{name}-keeps-all-text": (QCALL + gap + QCALL, _AS_TEXT, _AS_TEXT) for name, gap in (
+        ("cr-four", "\r    "), ("crlf-tab", "\r\n\t"))},
+    **{f"a-second-call-after-{name}": (QCALL + gap + QCALL, (None, "", [_Q, _Q]), None) for name, gap in (
+        ("cr-three", "\r   "), ("a-line-of-nbsp-then-four-spaces", "\n\u00a0    "))},
+}
+
+
+@pytest.mark.parametrize("opened", [True, None], ids=["thought-opened", "no-count"])
+@pytest.mark.parametrize("case", sorted(THOUGHT_AND_CODE))
+def test_a_replys_thought_ends_and_its_tags_count_only_outside_markdown_code(case, opened):
+    """Review nv-r16. The call reader on the raw reply: where its thought ends (``llm_local.leading_thought``), which
+    think/reasoning tags are the model's and which are the reply's own text in Markdown code, and the one reply read as
+    calls though the template's thought never closed: nothing but whole calls."""
+    from ouroboros.llm import LLMClient
+
+    reply, behind_a_thought, uncounted = THOUGHT_AND_CODE[case]
+    read = behind_a_thought if opened or uncounted is None else uncounted
+    msg = {"role": "assistant", "content": reply, "tool_calls": []}
+    parsed = LLMClient._parse_tool_calls_from_content(msg, {"get_time", "write_file"}, think_opened=opened)
+    if read is _AS_TEXT:
+        assert parsed is msg
+    else:
+        assert (parsed["content"], parsed.get("reasoning", ""), _calls(parsed)) == read
+
+
+def _xml_call(name, args):
+    params = "\n".join(f"<parameter={key}>\n{value}\n</parameter>" for key, value in args.items())
+    return f"<tool_call>\n<function={name}>\n{params}\n</function>\n</tool_call>"
+
+
+@pytest.mark.parametrize("opened", [True, False, None], ids=["thought-opened", "no-thought", "no-count"])
+@pytest.mark.parametrize("batch", ["", "\n" + QCALL], ids=["alone", "then-a-call"])
+@pytest.mark.parametrize("case", ["a-write-holding-a-closing-line-and-a-wrapped-marker-line",
+                                  "a-call-holding-a-marker-spelled-around-a-wrapper"])
+def test_an_argument_after_words_keeps_its_closing_line_and_no_marker_is_assembled(case, batch, opened):
+    """Review nv-r20, Astra. After words, a call whose argument holds a closing line is that call: the tag closes no
+    thought where the reply after it would read as no calls, and a marker spelled in pieces around a reasoning
+    wrapper is no call opening, so no call is assembled from it. Behind a thought the template opened and that never
+    closes, all of it stays thought."""
+    from ouroboros.llm import LLMClient
+
+    words, name, args = {
+        "a-write-holding-a-closing-line-and-a-wrapped-marker-line": (
+            "Writing it.\n", "write_file", {"path": "notes.md", "content": "</think>\n<think></think><tool_call>"}),
+        "a-call-holding-a-marker-spelled-around-a-wrapper": (
+            "Here is the sample.\n", "format_text",
+            {"text": "</think>\nThis is the spelling.\n<tool_<reasoning>aside</reasoning>call>\n"
+                     "<function=format_text>\n<parameter=text>\nsample"}),
+    }[case]
+    msg = {"role": "assistant", "content": words + _xml_call(name, args) + batch, "tool_calls": []}
+    parsed = LLMClient._parse_tool_calls_from_content(msg, {name, "get_time"}, think_opened=opened)
+    if opened:
+        assert parsed is msg
+    else:
+        assert (parsed["content"], _calls(parsed)) == (words.strip(), [(name, args)] + ([_Q] if batch else []))
+
+
+class _CountedLineEnds:
+    """The readers' line model (``local_reply_grammar.LINE_END``), counting the characters its searches cover."""
+
+    def __init__(self, pattern):
+        self.pattern, self.covered = pattern, 0
+
+    def search(self, text, start=0, end=sys.maxsize):
+        found = self.pattern.search(text, start, end)
+        self.covered += (found.end() if found else min(end, len(text))) - start
+        return found
+
+    def finditer(self, text):
+        self.covered += len(text)
+        return self.pattern.finditer(text)
+
+
+class _CountedText(str):
+    """A text that counts the characters its searches for a line break cover."""
+
+    covered = 0
+
+    def find(self, word, start=0, end=None):
+        end = len(self) if end is None else end
+        at = super().find(word, start, end)
+        if word == "\n":
+            self.covered += (end if at < 0 else at + 1) - start
+        return at
+
+    def rfind(self, word, start=0, end=None):
+        end = len(self) if end is None else end
+        at = super().rfind(word, start, end)
+        if word == "\n":
+            self.covered += end - (start if at < 0 else at)
+        return at
+
+
+@pytest.mark.parametrize("tag", ["</think>", "<tool_call>"])
+def test_a_line_of_many_tags_has_its_ends_found_once(monkeypatch, tag):
+    """Review nv-r17, Astra 6 (the decision's O(n)): one line holding a tag a thousand times is searched for its ends
+    once, not once per tag (it covered 15.7 million characters for 15 thousand), by the thought's reader and by the
+    call line's. The line model's own searches are the ones counted (review nv-r18, 6): one pass for the code, one for
+    the lines of the tags."""
+    from ouroboros import llm_local
+    from ouroboros.llm import _first_call_line
+    from ouroboros.llm_local import leading_thought
+
+    for read, miss, own in ((leading_thought, None, "</think>"), (_first_call_line, -1, "<tool_call>")):
+        line = _CountedText((f"quote {tag} " * 1024) + "\nmore")
+        ends = _CountedLineEnds(llm_local.LINE_END)
+        monkeypatch.setattr(llm_local, "LINE_END", ends)
+        assert read(line) == miss
+        covered = line.covered + ends.covered  # a reader that meets its own tag does search: the count is live
+        assert (len(line) if tag == own else 0) <= covered <= 2 * len(line), (read.__name__, covered, len(line))
+
+
+def test_an_example_call_in_a_fence_the_thought_never_closed_reaches_no_registry(tmp_path, monkeypatch):
+    """Review nv-r16, Astra 1, through the lane behind the stand's template at medium: the thought holds an unclosed
+    ``~~~xml`` block whose example has a ``</think>`` line and a call. It is no call (it ran one round; on the target
+    it was text): the reply's text, read as an answer is read."""
+    reply = "Example:\n~~~xml\n</think>\nA call looks like this:\n" + _READ_FILE_XML
+    ask = _local_lane(tmp_path, monkeypatch, [reply], template=QWEN_TEMPLATES["stand-qwen3.5-9b"])
+    message, _payload = ask([{"role": "user", "content": "Show a call."}], [_tool("read_file", {"path": {"type": "string"}})])
+    assert ask.counted and _shown(message) == ("A call looks like this:\n" + _READ_FILE_XML, "Example:\n~~~xml", [])
+
+
+def test_the_count_says_whether_the_template_opened_the_replys_thought(monkeypatch):
+    """Review nv-r15 (Astra): the owned server's count reports whether the rendered prompt ends with ``<think>`` opened,
+    from the very render generation uses. The stand's Qwen3.5-9B template opens it unless told not to; the shipped
+    9B preset's opens it only when told to; Gemma 4's thought and another model's prompt are no ``<think>``."""
+    messages = [{"role": "user", "content": "What time is it?"}]
+    for template, by_switch in ((QWEN_TEMPLATES["stand-qwen3.5-9b"], {None: True, True: True, False: False}),
+                                (QWEN_TEMPLATES["qwen35-9b"], {None: False, True: True, False: False}),
+                                (GEMMA4_TEMPLATE, {None: False, True: False, False: False}),
+                                (FIXTURES / "llama-cpp-qwen2.5-7b-instruct-chat-template.jinja",
+                                 {None: False, True: False, False: False})):
+        for switch, opened in by_switch.items():
+            assert _counted(monkeypatch, template, messages, switch)["think_opened"] is opened, (template.name, switch)
+
+
+@pytest.mark.parametrize("template,read", [
+    ("stand-qwen3.5-9b", ("Let me check.\n" + _READ_FILE_XML, "", [])),
+    ("qwen35-9b", ("Let me check.", "", [("read_file", {"path": "/x"})])),
+], ids=["thought-left-open", "thought-closed-by-the-template"])
+def test_one_reply_reads_by_whether_its_template_left_the_thought_open(tmp_path, monkeypatch, template, read):
+    """Review nv-r15 (Astra's blocker): the same reply, words and then a call with no ``</think>``, behind the two 9B
+    templates at their own defaults (a service call that sends no switch). Behind the stand's, which opened the
+    thought, all of it is still thought: text. Behind the preset's, which wrote the thought closed, the call runs and
+    the words stay its content."""
+    ask = _local_lane(tmp_path, monkeypatch, ["Let me check.\n" + _READ_FILE_XML], template=QWEN_TEMPLATES[template])
+    message, payload = ask([{"role": "user", "content": "Read /x."}], [_tool("read_file", {"path": {"type": "string"}})],
+                           model_role="")
+    assert "extra_body" not in payload and ask.counted[-1]["messages"] == payload["messages"]
+    assert _shown(message) == read
+
+
+@contextlib.contextmanager
+def _text_loop(tmp_path, monkeypatch, constraint=None):
+    """A real registry bound as the text loop binds it (``bind_resident_schemas`` with ``gateway=True``) inside a task's
+    model wait whose tool context is the registry's own, so the resident Nano schemas come out marked as that loop's
+    selection. ``(registry, resident, run)``: ``run(call)`` dispatches one read call as the loop does
+    (``resolve_gateway_call``, ``_execute_single_tool``), after the wait (a bare test task has no pause authority to
+    read); Safety's model is not asked. With ``constraint`` the actor is a delegated subagent under it."""
+    import queue
+
+    import ouroboros.safety as safety
+    from ouroboros.loop_tool_execution import _execute_single_tool
+    from ouroboros.model_wait import current_model_wait, task_model_wait_scope
+    from ouroboros.owner_wait import direct_owner_wait
+    from ouroboros.tool_policy import initial_tool_schemas
+    from ouroboros.tools.registry import ToolContext, ToolRegistry
+    from ouroboros.tools.tool_discovery import bind_resident_schemas, resolve_gateway_call
+
+    monkeypatch.setattr(safety, "check_safety", lambda *_args, **_kwargs: (True, ""))
+    repo, logs = tmp_path / "repo", tmp_path / "logs"
+    repo.mkdir(exist_ok=True)
+    logs.mkdir(exist_ok=True)
+    ctx = ToolContext(repo_dir=repo, drive_root=tmp_path, task_id="root-task", is_direct_chat=True, current_chat_id=1,
+                      event_queue=queue.Queue())
+    ctx.owner_wait_callback = direct_owner_wait
+    if constraint is not None:
+        ctx.is_direct_chat, ctx.task_contract, ctx.task_constraint = False, {"delegation_role": "subagent"}, constraint
+    registry = ToolRegistry(repo_dir=repo, drive_root=tmp_path)
+    registry.set_context(ctx)
+    with task_model_wait_scope(task={"id": "root-task"}, drive_root=tmp_path, event_queue=None, worker_slot_held=False):
+        current_model_wait().tool_context = ctx
+        resident = initial_tool_schemas(registry, context_mode="nano")
+        bind_resident_schemas(registry, resident, gateway=True)
+
+        def run(call):
+            return _execute_single_tool(registry, resolve_gateway_call(call, tools=registry), logs,
+                                        "root-task")["tool_result"]
+
+        yield registry, resident, run
+
+
+_S5_OBJECTIVE = ("Прочитать файл project-notes.md из моих файлов и записать его краткое содержание (10–15 строк) в "
+                 "файл summary.md там же.")
+_S5_CALL = ("start_task", {"objective": _S5_OBJECTIVE, "allowed_resources": {"user_files": "read, write"},
+                           "memory_mode": "low"})
+_ASK_S5 = [{"role": "user", "content": "Запусти фоновую работу: прочитай project-notes.md и запиши summary.md."}]
+
+
+def test_the_first_hours_background_start_is_read_in_the_text_loop_and_its_registry_answers_it(tmp_path, monkeypatch):
+    """c4 S5 (Nano): asked to start background work, the model called ``start_task``, which Nano keeps out of its
+    standing schemas but its catalog can call (``call_tool``), and the request's name filter made the call the person's
+    text. In the text loop's own request the call is read (review nv-r13 §2) and the registry answers it as it answers
+    any call: these arguments are not ``start_task``'s, so the next round gets a typed argument error with the tool's
+    schema, and nothing is scheduled."""
+    with _text_loop(tmp_path, monkeypatch) as (_registry, resident, run):
+        assert "start_task" not in {row["function"]["name"] for row in resident}
+        ask = _local_lane(tmp_path, monkeypatch, [_server_text("c4-S5-start_task")])
+        message, payload = ask(_ASK_S5, resident)
+        assert [row["function"]["name"] for row in payload["tools"]] == [row["function"]["name"] for row in resident]
+        assert _calls(message) == [_S5_CALL] and message["content"] is None
+        assert message["reasoning"] == FIRST_HOUR["replies"]["c4-S5-start_task"]["message"]["reasoning_content"]
+    result = run(message["tool_calls"][0])
+    assert result.code == "TOOL_ARG_ERROR" and "unsupported argument(s): allowed_resources, memory_mode" in result.text
+    assert "\n## start_task\n" in result.text  # the tool's schema for the corrected call (``with_gateway_schema``)
+
+
+def test_a_cold_calls_values_take_the_types_its_catalog_schema_declares(tmp_path, monkeypatch):
+    """A call of a tool outside the request's schemas has its XML values typed by the catalog's schema for it: ``mine``
+    is ``start_task``'s boolean. Without that schema the value stays the text the model wrote, which the tool refuses."""
+    from ouroboros.llm import LLMClient
+
+    reply = ("<tool_call>\n<function=start_task>\n<parameter=objective>\nSummarize the notes.\n</parameter>\n"
+             "<parameter=mine>\ntrue\n</parameter>\n</function>\n</tool_call>")
+    with _text_loop(tmp_path, monkeypatch) as (_registry, resident, _run):
+        message, _payload = _local_lane(tmp_path, monkeypatch, [reply])(_ASK_S5, resident)
+    assert _calls(message) == [("start_task", {"objective": "Summarize the notes.", "mine": True})]
+    assert _calls(LLMClient._parse_tool_calls_from_content({"content": reply})) == [
+        ("start_task", {"objective": "Summarize the notes.", "mine": "true"})]
+
+
+_WRITE_FILE_XML = ("<tool_call>\n<function=write_file>\n<parameter=path>\nx.txt\n</parameter>\n<parameter=content>\nhi\n"
+                   "</parameter>\n</function>\n</tool_call>")
+_READONLY_CHILD = {"mode": "local_readonly_subagent"}
+
+
+@pytest.mark.parametrize("reply,disabled,constraint,answer", [
+    ("<tool_call>\n<function=rm_rf>\n<parameter=path>\n/\n</parameter>\n</function>\n</tool_call>", [], None,
+     ("error", "UNKNOWN_TOOL", "Nothing was executed")),
+    (None, ["start_task"], None, ("blocked", "RESOURCE_CONSTRAINT_BLOCKED", "disabled_tools withholds 'start_task'")),
+    (None, None, _READONLY_CHILD, ("blocked", "ACCESS_BLOCKED", "LOCAL_READONLY_SUBAGENT_BLOCKED")),
+    (_WRITE_FILE_XML, None, _READONLY_CHILD, ("blocked", "ACCESS_BLOCKED", "LOCAL_READONLY_SUBAGENT_BLOCKED")),
+], ids=["a-name-no-catalog-has", "a-tool-the-task-withholds", "a-readonly-subagents-start_task",
+        "a-readonly-subagents-write_file"])
+def test_a_call_read_in_the_text_loop_meets_the_registrys_own_gates(tmp_path, monkeypatch, reply, disabled,
+                                                                    constraint, answer):
+    """Reading any name in the text loop admits nothing by itself: a name outside the actor's catalog is unknown and
+    nothing runs; a tool the task's contract withholds is blocked, as for a call the server returned; and a read-only
+    subagent's recorded ``start_task`` or a ``write_file`` meets the subagent's own gate (review nv-r16): blocked,
+    the tool's handler never entered, and its catalog gives the reader no schema for a tool it may not call."""
+    from ouroboros.tools.tool_discovery import local_catalog_schema_lookup
+
+    entered = []
+    with _text_loop(tmp_path, monkeypatch, constraint) as (registry, resident, run):
+        if disabled is not None:
+            registry._ctx.task_contract = {"disabled_tools": disabled}
+        for name in ("start_task", "write_file"):
+            registry.override_handler(name, lambda *_args, _name=name, **_kwargs: entered.append(_name) or "ran")
+        assert (local_catalog_schema_lookup(resident)("write_file") is None) is (constraint is not None)
+        message, _payload = _local_lane(tmp_path, monkeypatch, [reply or _server_text("c4-S5-start_task")])(
+            _ASK_S5, resident)
+        [call] = message["tool_calls"]
+    result = run(call)
+    assert (result.status, result.code) == answer[:2] and answer[2] in result.text, result.text
+    assert entered == [] and not (tmp_path / "repo" / "x.txt").exists()
+
+
+def test_outside_the_text_loop_or_under_a_named_choice_only_the_requests_own_tools_are_read(tmp_path, monkeypatch):
+    """A direct call (plain schema rows, no loop's marking) reads only the tools it declared, and a request naming one
+    function reads only that one, in the text loop too; for either reader (Qwen's, Gemma 4's by its first marker)."""
+    s5, gemma4 = _server_text("c4-S5-start_task"), f"<|tool_call>call:start_task{{objective:{Q}x{Q}}}<tool_call|>"
+    named = {"type": "function", "function": {"name": "read_file"}}
+    ask = _local_lane(tmp_path, monkeypatch, [s5, gemma4, s5, gemma4, gemma4])
+    for reply in (s5, gemma4):
+        direct, _payload = ask(_ASK_S5, [_tool("get_time"), _tool("read_file")])
+        assert _calls(direct) == [], reply
+    with _text_loop(tmp_path, monkeypatch) as (_registry, resident, _run):
+        for _reply in (s5, gemma4):
+            chosen, payload = ask(_ASK_S5, resident, tool_choice=named)
+            assert payload["tool_choice"] == named and _calls(chosen) == []
+        read, _payload = ask(_ASK_S5, resident)
+    assert _calls(read) == [("start_task", {"objective": "x"})]
+
+
+def test_behind_gemma4s_own_tail_the_text_loops_call_is_gemma4s_and_a_qwen_call_stays_text(tmp_path, monkeypatch):
+    """With the text loop's catalog, behind a prompt its count says ended as Gemma 4's template ends one: a Gemma 4 call
+    of a tool outside the standing schemas is read, and a Qwen call is still this reader's text, never the Qwen
+    reader's (the isolation behind ``gemma4_tail`` stays)."""
+    gemma4 = f"<|channel>thought\nStart it.<channel|><|tool_call>call:start_task{{objective:{Q}x{Q}}}<tool_call|>"
+    with _text_loop(tmp_path, monkeypatch) as (_registry, resident, _run):
+        ask = _local_lane(tmp_path, monkeypatch, [gemma4, _server_text("c4-S5-start_task")], template=GEMMA4_TEMPLATE)
+        read, _payload = ask(_ASK_S5, resident)
+        kept, _payload = ask(_ASK_S5, resident)
+    assert _shown(read) == ("", "Start it.", [("start_task", {"objective": "x"})])
+    assert _calls(kept) == [] and kept["content"] == _server_text("c4-S5-start_task")
+
+
+def test_gemma4_reads_a_named_choice_strictly_and_a_later_call_indented_as_code_keeps_all_text():
+    """Review nv-r15 #2 (Astra): a call after the first that starts a new line indented four spaces is a Markdown code
+    example, so the whole batch stays text, even where any name may be read; two calls on one line, or a call on a
+    new line not indented as code, still run. A request naming one function reads only that one (nv-r13 §1)."""
+    second = f"<|tool_call>call:start_task{{objective:{Q}x{Q}}}<tool_call|>"
+    first = "<|tool_call>call:list_files{}<tool_call|>"
+    for gap, read in (("\n\n    ", None), ("\n\t", None), ("    ", 2), ("\n\n", 2), ("\n   ", 2),
+                      ("\r    ", None), ("\r\n\t", None), ("\r   ", 2)):  # a lone "\r" ends a line too (nv-r18, 6)
+        reply = first + gap + second
+        shown = _read(reply, declared=("list_files",), allow_undeclared=True)
+        assert shown == ((reply, "", []) if read is None else ("", "", [("list_files", {}), ("start_task", {"objective": "x"})])), gap
+    assert _read(first + "\n" + second, declared=("list_files",)) == (first + "\n" + second, "", [])
+    named = {"type": "function", "function": {"name": "list_files"}}
+    assert _read(first, declared=("list_files", "get_time"), tool_choice=named) == ("", "", [("list_files", {})])
+    assert _read(GCALL, declared=("list_files", "get_time"), tool_choice=named) == (GCALL, "", [])
+    assert _read(first, declared=(), tool_choice=named) == (first, "", [])  # no tools declared: nothing to name
+
+
+@pytest.mark.parametrize("content,tool_calls,passed", [
+    (QCALL, None, True),
+    ('<tool_call>{"name": "read_file", "arguments": {"path": "a"}}</tool_call>', None, False),
+    (None, [("get_time", "{}")], True),
+    (None, [("read_file", '{"path": "a"}')], False),
+    (None, [("get_time", "{}"), ("read_file", '{"path": "a"}')], False),
+], ids=["get_time-in-the-text", "another-tool-in-the-text", "the-servers-get_time", "the-servers-other-tool",
+        "the-servers-get_time-and-another"])
+def test_setups_test_passes_only_on_a_call_of_the_tool_it_offered(monkeypatch, tmp_path, content, tool_calls, passed):
+    """Setup's Test offers ``get_time`` alone and passes only on a call of it, read from the text or returned by the
+    server (review nv-r13 §2): another tool's call, alone or beside it (review nv-r16, Astra), is no proof the model
+    calls tools as asked."""
+    from ouroboros import config, llm_attempt, settings_scales
+    from ouroboros import model_concurrency as mc
+    from ouroboros.local_model_probe import run_tool_calling_test
+
+    monkeypatch.setenv("OUROBOROS_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("TOTAL_BUDGET", "10")
+    monkeypatch.delenv("OUROBOROS_MODEL_MAX_CONCURRENCY", raising=False)
+    monkeypatch.setattr(config, "SETTINGS_PATH", tmp_path / "settings.json")
+    monkeypatch.setattr(llm_attempt, "require_physical_dispatch_window", lambda: None)
+    monkeypatch.setattr(settings_scales, "effort_range", lambda settings=None: {
+        "min": "low", "recommended": "none", "max": "high"})
+    mc.reset_for_tests()
+
+    class Completions:
+        def create(self, **payload):
+            calls = [SimpleNamespace(id="c0", type="function", function=SimpleNamespace(name=name, arguments=arguments))
+                     for name, arguments in tool_calls or ()] or None
+            message = SimpleNamespace(content=content if payload.get("tools") else "Hello", tool_calls=calls)
+            return SimpleNamespace(choices=[SimpleNamespace(message=message)], usage=SimpleNamespace(completion_tokens=1))
+
+    monkeypatch.setitem(sys.modules, "openai", SimpleNamespace(OpenAI=lambda **_kwargs: SimpleNamespace(
+        chat=SimpleNamespace(completions=Completions()))))
+    result = run_tool_calling_test(8766)
+    assert (result["tool_call_ok"], result["success"]) == (passed, passed), result

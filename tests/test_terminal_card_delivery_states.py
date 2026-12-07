@@ -521,3 +521,986 @@ def test_a_failed_copy_leaves_an_honest_empty_pointer(tmp_path, monkeypatch):
     (card,) = _terminal_rows(tmp_path, tid)
     assert card["reason_detail"].endswith("; no copy of the answer could be saved.")
     assert "saved at" not in card["reason_detail"]
+
+
+# ------------------------------------------------------ the sending beside an author's finish without sign-off (#3418)
+
+ATTEMPT = 2
+_DECISIONS: dict = {}  # one production decision per kind: each needs its own Git project and review seats
+
+
+def _decided(tmp_path_factory, kind):
+    """The production decision (``review_result``): Required's host review FAILs the answer, its author receives that
+    whole and delivers the same bytes (``same``) or others after it (``revised``), or finishes while the review still
+    runs (``pending``). The answer and the axes its result stores."""
+    import copy
+
+    import ouroboros.review_substrate as substrate
+    from ouroboros.outcomes import derive_loop_outcome
+    from ouroboros.tools.review_result import _finish_pending, result_review_at_delivery
+    from tests.test_result_review import CRITICAL, _floor_ctx, _produced_answer_protocol, _seam
+
+    if kind not in _DECISIONS:
+        answer, trace, shown, sends = "FINAL ANSWER: 2", {"tool_calls": []}, [], []
+        with pytest.MonkeyPatch.context() as patch:
+            if kind == "pending":
+                ctx = types.SimpleNamespace(_completion_selected={"rationale": "The call starts now."}, task_metadata={},
+                                            task_id="author")
+                assert _finish_pending(ctx, trace, "rec-pending", types.SimpleNamespace(diff_sha="current")) is False
+            else:
+                ctx = _floor_ctx(tmp_path_factory.mktemp("author"), patch)
+                _produced_answer_protocol(patch)
+                patch.setattr(substrate.ReviewCoordinator, "_run_slot", _seam(sends, {"t1": CRITICAL}))
+                assert result_review_at_delivery(ctx, answer, trace, shown.append) is True and "FAIL" in shown[0]
+                if kind == "revised":
+                    answer = "FINAL ANSWER: 3"
+                    assert result_review_at_delivery(ctx, answer, trace, shown.append) is True  # the earlier FAIL, once
+                    ctx._completion_selected = {"action": "finish", "rationale": "Revised after the finding."}
+                assert result_review_at_delivery(ctx, answer, trace, shown.append) is False and len(sends) == 3
+        _DECISIONS[kind] = answer, derive_loop_outcome(answer, {}, trace)["outcome_axes"]
+    return copy.deepcopy(_DECISIONS[kind])
+
+
+def _stored(root, tid, answer, axes, **fields):
+    """A stored final of room 7 and the event that owes it (``build_completed_result_event``). The install keeps a
+    Project registry, as every booted one does (without it the strict room rule cannot prove room 7 is no Project's
+    while this fake transport's raw chat log waits for its import, and the room stays unknown)."""
+    from ouroboros.projects_registry import create_project, get_project
+
+    get_project(root, "elsewhere") or create_project(root, "elsewhere", name="Elsewhere")
+    stored = write_task_result(root, tid, "completed", **{
+        "_terminal_observed": True, "chat_id": 7, "result": answer, "outcome_axes": axes,
+        "terminal_origin": "model_final", "task_attempt": ATTEMPT, **fields})
+    event = td.build_completed_result_event(root, None, tid, stored)
+    assert event["delivery_id"] == td.delivery_id_for(tid, answer)
+    return event
+
+
+def _send(root, event, *, to=None, register=True):
+    """The native sender and chat store (``local_answer_host``); its acknowledgement settles the card held behind the
+    owed answer. ``to``: the send seam owns the final room lookup and names another room it wrote and read."""
+    from tests._cancel_intents_shared import local_answer_host
+
+    with pytest.MonkeyPatch.context() as patch:
+        host, broadcast = local_answer_host(root, patch)
+        if to is not None:
+            host.send_with_budget = lambda chat, text, **_kw: {"chat_id": to, "resolved_chat_id": to}
+        assert not register or td.register_pending_delivery(root, event)
+        delivery._handle_send_message(event, host)
+    assert td.terminal_answer_receipts(root, event["task_id"])["state"] == "delivered"
+    return [frame["chat_id"] for frame in broadcast if frame.get("type") == "chat" and frame.get("task_id") == event["task_id"]
+            and frame.get("role") == "assistant" and not frame.get("system_type") and not frame.get("is_progress")]
+
+
+def _sent_card(root, event, *, to=None):
+    tid = event["task_id"]
+    assert td.register_pending_delivery(root, event)
+    assert settle_terminal_projection(root, tid) == SETTLEMENT_DEFERRED, "owed: the card waits for the answer"
+    _send(root, event, to=to)
+    (card,) = _terminal_rows(root, tid)
+    return card
+
+
+def _stated(axes):
+    from ouroboros.project_completion_facts import FINISH_DELIVERY
+
+    return [code for code in axes["objective"].get("warnings") or [] if code in FINISH_DELIVERY]
+
+
+def _reloaded(root, tid, chat=7):
+    from ouroboros.gateway.history import _assemble_history_response
+
+    rows = json.loads(_assemble_history_response(root, chat, 50, 200))["messages"]
+    (stated,) = {tuple(_stated(row["outcome_axes"])) for row in rows  # its host facts row reads the same ending
+                 if (row.get("task_id"), row.get("system_type"), row.get("task_attempt")) == (
+                     tid, "task_summary", load_task_result(root, tid)["task_attempt"])}
+    return list(stated)
+
+
+# Each receipt shape once; each decision once beside a confirmed sending (the decision never reads the receipt).
+_RECEIPTS = [*(("same", case) for case in ("sent_here", "untyped", "other_attempt", "nested_attempt", "other_bytes",
+                                           "other_room", "rounded_room", "host_salvage")),
+             ("revised", "sent_here"), ("pending", "sent_here")]
+
+
+@pytest.mark.parametrize("kind, case", _RECEIPTS, ids=[f"{kind}-{case}" for kind, case in _RECEIPTS])
+def test_the_card_says_its_stored_answer_reached_its_room_only_from_that_sendings_typed_receipt(
+        tmp_path_factory, monkeypatch, kind, case):
+    """Whatever the finish went over (this answer's received FAIL, an earlier version's beside a revised answer, no
+    verdict yet), the card's sending follows the sender's receipt of the stored answer alone: typed for this attempt and
+    origin, of these bytes, in this room. Any other receipt is not confirmed, never denied; the decision keeps its own
+    sentence either way."""
+    from ouroboros.project_dialogue import TASK_CAUSE_PHRASES
+
+    answer, axes = _decided(tmp_path_factory, kind)
+    assert axes["review"]["author_finish_over"] == {
+        "same": {"kind": "same_answer", "verdict": "FAIL"}, "revised": {"kind": "earlier_version", "verdict": "FAIL"},
+        "pending": {"kind": "before_verdict", "verdict": ""}}[kind]
+    root = tmp_path_factory.mktemp("room")
+    event = _stored(root, f"finish-{kind}-{case}", answer, axes,
+                    **({"terminal_origin": "host_salvage"} if case == "host_salvage" else {}))
+    if case == "untyped":
+        del event["task_attempt"]
+    elif case == "other_attempt":
+        event["task_attempt"] = ATTEMPT - 1
+    elif case == "other_bytes":
+        event["text"] += " "  # same delivery id, different bytes on the wire
+    elif case in {"rounded_room", "nested_attempt"}:
+        capture = td._capture_emitted_answer
+
+        def malformed(drive_root, delivery_id, emitted):
+            receipt = capture(drive_root, delivery_id, emitted)
+            if delivery_id != event["delivery_id"]:
+                return receipt
+            assert receipt is not None
+            if case == "rounded_room":
+                assert type(receipt["chat_id"]) is int and receipt["chat_id"] == 7
+                receipt["chat_id"] = 7.75
+            else:
+                attempt = receipt.pop("task_attempt")
+                assert type(attempt) is int and attempt == ATTEMPT
+                receipt["terminal_time"] = {"attempt": {"task_attempt": attempt}}
+            return receipt
+
+        monkeypatch.setattr(td, "_capture_emitted_answer", malformed)
+    card = _sent_card(root, event, to=8 if case == "other_room" else None)
+    if case in {"rounded_room", "nested_attempt"}:
+        receipt, = td.terminal_answer_receipts(root, event["task_id"])["delivered"]
+        assert receipt["delivery_id"] == event["delivery_id"]
+        if case == "rounded_room":
+            assert receipt["chat_id"] == 7.75
+        else:
+            assert "task_attempt" not in receipt and receipt["terminal_time"]["attempt"]["task_attempt"] == ATTEMPT
+    stated = "answer_sent" if case == "sent_here" else "answer_delivery_unconfirmed"
+    assert _stated(card["outcome_axes"]) == [stated]
+    said = {code for code in ("answer_sent", "answer_delivery_unconfirmed", "author_finish_over_fail",
+                              "author_finish_revised", "author_finish_pending", "author_finish")
+            if TASK_CAUSE_PHRASES[code].rstrip(".") in card["text"]}
+    decided = {"same": "author_finish_over_fail", "revised": "author_finish_revised", "pending": "author_finish_pending"}
+    assert said >= {stated} and len(said & {"answer_sent", "answer_delivery_unconfirmed"}) == 1, card["text"]
+    if case != "host_salvage":
+        assert said == {stated, decided[kind]} and card["outcome_phase"] == "warn", card["text"]
+    assert "terminal_delivery" not in card and "delivered this answer" not in card["text"], card["text"]
+
+
+@pytest.mark.parametrize("owner_only", [False, True])
+def test_attempt_zero_is_a_known_attempt(tmp_path_factory, owner_only):
+    from ouroboros.project_completion_facts import stated_finish_delivery
+
+    answer, axes = _decided(tmp_path_factory, "pending")
+    root, tid = tmp_path_factory.mktemp("room"), "finish-zero"
+    fields = ({"task_attempt": None, "execution_owner": {"task_id": tid, "task_attempt": 0}}
+              if owner_only else {"task_attempt": 0})
+    card = _sent_card(root, _stored(root, tid, answer, axes, **fields))
+    row = load_task_result(root, tid)
+    assert _stated(card["outcome_axes"]) == ["answer_sent"]
+    assert row["canonical_terminal_projection"]["task_attempt"] == 0 and stated_finish_delivery(root, row) == "answer_sent"
+    if owner_only:
+        assert stated_finish_delivery(root, {**row, "execution_owner": {"task_id": tid, "task_attempt": 1}}) == ""
+
+
+def test_a_reload_keeps_the_sending_for_its_own_attempt_and_room_alone(tmp_path_factory):
+    """A history read rebuilds the card from its stored result and publication marker: the confirmed sending outlives the
+    bounded registry, is not another attempt's, and leaves with a late PASS that ends the finish itself. A task whose
+    room is another one now, or unreadable, is not confirmed there: the former room's receipt is never borrowed."""
+    from ouroboros.project_completion_facts import stated_finish_delivery
+    from ouroboros.projects_registry import RoomResolver, bind_task_to_project, create_project
+    from ouroboros.terminal_projection import current_answer_delivery
+    from tests._bindings import break_bindings, load_bindings, save_bindings
+
+    answer, axes = _decided(tmp_path_factory, "revised")
+    root, tid = tmp_path_factory.mktemp("room"), "finish-reload"
+    card = _sent_card(root, _stored(root, tid, answer, axes))
+    assert _stated(card["outcome_axes"]) == ["answer_sent"] == _reloaded(root, tid)
+    (root / "state" / "terminal_deliveries.json").unlink()  # the registry is a bounded cache
+    assert _reloaded(root, tid) == ["answer_sent"]
+    row = {**load_task_result(root, tid), "task_id": tid}
+    assert current_answer_delivery(root, row, destination_chat_id=7) == {"state": "delivered"}
+    assert stated_finish_delivery(root, {**row, "result": answer + " "}) == "answer_delivery_unconfirmed"
+    assert row["canonical_terminal_projection"]["answer_sent_to"] == {
+        "chat_id": 7, "delivery_id": td.delivery_id_for(tid, answer)}
+    old_marker = {k: v for k, v in row["canonical_terminal_projection"].items() if k != "task_attempt"}
+    assert stated_finish_delivery(root, {**row, "canonical_terminal_projection": old_marker}) == "answer_sent"
+    assert stated_finish_delivery(root, {**row, "task_attempt": ATTEMPT + 1}) == ""
+    resolved = {**axes, "review": {key: value for key, value in axes["review"].items() if key != "author_finish"}}
+    assert stated_finish_delivery(root, {**row, "outcome_axes": resolved}) == ""
+    project = create_project(root, "launch", name="Launch")
+    bind_task_to_project(root, tid, project["id"], project["chat_id"], origin={"absent": "system"})
+    assert project["chat_id"] != 7 and _reloaded(root, tid, project["chat_id"]) == ["answer_delivery_unconfirmed"]
+    held = load_bindings(root)
+    held["bindings"][tid] = {**held["bindings"][tid], "project_id": "ghost", "project_chat_id": 7}
+    save_bindings(root, held)  # its Project unknown to the registry, though the row names the very room it reached
+    assert RoomResolver(root)(tid) == 7, "a display reads the row's room"
+    with pytest.raises(ValueError, match="project_source_unknown"):
+        RoomResolver(root, strict=True)(tid)
+    assert stated_finish_delivery(root, row) == "answer_delivery_unconfirmed", "an unproven Project is unknown"
+    del held["bindings"][tid]
+    save_bindings(root, held)
+    assert stated_finish_delivery(root, row) == "answer_sent", "its own chat again: the room it reached"
+    break_bindings(root)
+    assert stated_finish_delivery(root, row) == "answer_delivery_unconfirmed", "unreadable is unknown"
+
+
+@pytest.mark.parametrize("rooms_agree", [True, False], ids=["same-room", "split-room"])
+def test_ordinary_finish_history_after_move_from_main(tmp_path_factory, monkeypatch, rooms_agree):
+    """An ordinary revised finish; neither the task's move nor its Main portal attests a second send."""
+    import asyncio
+    import hashlib
+
+    from ouroboros.artifacts import read_actor_source_bytes
+    from ouroboros.gateway.history import make_chat_history_endpoint
+    from ouroboros.projects_registry import RoomResolver, bind_task_to_project, create_project
+    from supervisor import message_bus as bus
+    from tests._cancel_intents_shared import local_answer_host
+
+    root, tid = tmp_path_factory.mktemp("main-finish"), "ordinary-finish-moved"
+    answer, axes = _decided(tmp_path_factory, "revised")
+    decision = {"kind": "earlier_version", "verdict": "FAIL"}
+    assert axes["review"]["author_finish_over"] == decision
+    event = _stored(root, tid, answer, axes, chat_id=1)
+    assert (event["chat_id"], event["task_attempt"], event["terminal_origin"]) == (1, ATTEMPT, "model_final")
+    did, raw = event["delivery_id"], answer.encode("utf-8")
+    assert td.register_pending_delivery(root, event)
+
+    project = create_project(root, "launch", name="Launch")
+    room = project["chat_id"]
+    assert room != 1 and not RoomResolver(root, strict=True)(tid)
+    bind_task_to_project(root, tid, project["id"], room, origin={"absent": "system"})
+    assert RoomResolver(root, strict=True)(tid) == room
+    answer_host, broadcast = local_answer_host(root, monkeypatch)
+    assert settle_terminal_projection(root, tid, event_queue=answer_host.EVENT_Q) == SETTLEMENT_DEFERRED
+
+    written_room = room if rooms_agree else 1
+    if not rooms_agree:
+        log_chat = bus.log_chat
+
+        def write_in_old_room(direction, chat_id, user_id, text, **kwargs):
+            if (kwargs.get("message_meta") or {}).get("delivery_id") == did:
+                assert chat_id == room and text == answer
+                chat_id = 1  # Only the row writer gets the stale address; send and read use their normal paths.
+            return log_chat(direction, chat_id, user_id, text, **kwargs)
+
+        monkeypatch.setattr(bus, "log_chat", write_in_old_room)
+
+    assert delivery._handle_send_message(event, answer_host)
+    (receipt,) = td.terminal_answer_receipts(root, tid)["delivered"]
+    assert (receipt["chat_id"], receipt["resolved_chat_id"], receipt["task_attempt"]) == (room, written_room, ATTEMPT)
+    assert receipt["text_sha256"] == hashlib.sha256(raw).hexdigest()
+    source = json.loads(read_actor_source_bytes(root, tid, receipt["source_ref"]))
+    assert source["delivery_id"] == did and source["text"].encode("utf-8") == raw
+    assert (source["chat_id"], source["resolved_chat_id"]) == (room, written_room)
+    assert [r["chat_id"] for r in _chat_rows(root)
+            if r.get("task_id") == tid and r.get("direction") == "out" and r.get("text") == answer] == [written_room]
+
+    mirror = answer_host.EVENT_Q.get_nowait()
+    assert (mirror["chat_id"], mirror["system_type"], mirror["delivery_id"]) == (
+        1, "project_completion_summary", f"project-completion:{tid}")
+    assert delivery._handle_send_message(mirror, answer_host)
+    assert [(f["chat_id"], f["content"].encode("utf-8")) for f in broadcast
+            if f.get("type") == "chat" and f.get("task_id") == tid
+            and f.get("role") == "assistant" and not f.get("system_type")] == [(room, raw)]
+
+    endpoint = make_chat_history_endpoint(root)
+
+    def history(chat):
+        response = asyncio.run(endpoint(types.SimpleNamespace(query_params={"chat_id": str(chat)})))
+        assert response.status_code == 200
+        return [row for row in json.loads(response.body)["messages"] if row.get("task_id") == tid]
+
+    cards = [row for row in history(room)
+             if (row.get("system_type"), row.get("task_attempt")) == ("task_summary", ATTEMPT)]
+    assert cards
+    for card in cards:
+        assert card["outcome_final"] is True
+        assert card["outcome_axes"]["review"]["author_finish_over"] == decision
+        assert _stated(card["outcome_axes"]) == ["answer_sent" if rooms_agree else "answer_delivery_unconfirmed"]
+    main = history(1)
+    (portal,) = [row for row in main if row.get("system_type") == "project_completion_summary"]
+    assert (portal["delivery_id"], portal["project_id"], portal["completion_answer"]) == (
+        mirror["delivery_id"], project["id"], answer)
+    assert not any(row.get("role") == "assistant" and row.get("text") == answer for row in main)
+
+
+def _forked_finish(tmp_path_factory, monkeypatch, tid):
+    """An ordinary revised finish of a folder-bound Project's root that runs on its own retained fork
+    (``headless.prepare_task_drive``, ``forked``): its child drive keeps a replica of the same attempt and bytes, the
+    canonical row names that drive and takes it by copy-back, the native sender's typed receipt confirms the sending in
+    the Project room and its Main copy is delivered as Main's own row. Returns the drive, Project, answer, the replica's
+    fields and the event."""
+    from ouroboros import headless
+    from ouroboros.projects_registry import RoomResolver, bind_task_to_project, create_project
+    from tests._cancel_intents_shared import local_answer_host
+
+    root = tmp_path_factory.mktemp("forked-finish")
+    folder = tmp_path_factory.mktemp("forked-folder")
+    answer, axes = _decided(tmp_path_factory, "revised")
+    project = create_project(root, "forked", name="Forked", working_dir=str(folder))
+    room = project["chat_id"]
+    bind_task_to_project(root, tid, project["id"], room, origin={"absent": "system"})
+    assert RoomResolver(root, strict=True)(tid) == room and room != 1
+    child = headless.prepare_task_drive(root, tid, "forked", project_id=project["id"])
+    replica = {"_terminal_observed": True, "chat_id": room, "result": answer, "outcome_axes": axes,
+               "terminal_origin": "model_final", "task_attempt": ATTEMPT, "project_id": project["id"],
+               "root_task_id": tid, "delegation_role": "root"}
+    write_task_result(child, tid, "completed", **replica)  # the worker's own drive first, then the canonical row
+    event = _stored(root, tid, answer, axes, chat_id=room, project_id=project["id"], root_task_id=tid,
+                    delegation_role="root", child_drive_root=str(child))
+    # The fork's drive is taken by copy-back before any card may state a fact of it: the publication
+    # gate (``headless.terminal_task_files_ready``) asks the canonical row whether it adopted the
+    # child's result, and a canonical row that did not take it publishes nothing at all. Without this
+    # the settle below defers as ``child_files`` and no canonical receipt is ever written.
+    adopted = headless.copy_child_task_result(root, {"id": tid, "drive_root": str(child)})
+    assert adopted is not None, "the canonical row did not take the fork's result by copy-back"
+    canonical = load_task_result(root, tid)
+    assert "result" in canonical, canonical
+    assert headless.terminal_task_files_ready(root, {"id": tid, "drive_root": str(child)}, canonical), (
+        "the canonical row must have adopted the fork's drive before a card may state its sending")
+    answer_host, _broadcast = local_answer_host(root, monkeypatch)
+    assert td.register_pending_delivery(root, event)
+    assert settle_terminal_projection(root, tid, event_queue=answer_host.EVENT_Q) == SETTLEMENT_DEFERRED
+    assert delivery._handle_send_message(event, answer_host)
+    (receipt,) = td.terminal_answer_receipts(root, tid)["delivered"]
+    assert (receipt["chat_id"], receipt["task_attempt"], receipt["terminal_origin"]) == (room, ATTEMPT, "model_final")
+    assert load_task_result(root, tid)["canonical_terminal_projection"]["answer_sent_to"] == {
+        "chat_id": room, "delivery_id": event["delivery_id"]}
+    mirror = answer_host.EVENT_Q.get_nowait()
+    assert (mirror["chat_id"], mirror["system_type"], mirror["delivery_id"]) == (
+        1, "project_completion_summary", f"project-completion:{tid}")
+    assert delivery._handle_send_message(mirror, answer_host)
+    return root, child, project, answer, replica, event
+
+
+def _history_rows(root, chat, tid):
+    import asyncio
+
+    from ouroboros.gateway.history import make_chat_history_endpoint
+
+    response = asyncio.run(make_chat_history_endpoint(root)(
+        types.SimpleNamespace(query_params={"chat_id": str(chat)})))
+    assert response.status_code == 200
+    return [row for row in json.loads(response.body)["messages"] if row.get("task_id") == tid]
+
+
+# The fork as a reload finds it: the same attempt and bytes (the ordinary case), another attempt's replica (lends no
+# ending), the same attempt with other words or without an answer (its ending is the effective one, unconfirmed).
+_FORKS = {"same": "answer_sent", "other_attempt": "answer_sent",
+          "other_words": "answer_delivery_unconfirmed", "no_answer": "answer_delivery_unconfirmed"}
+
+
+@pytest.mark.parametrize("fork", list(_FORKS))
+def test_a_project_finish_keeps_its_confirmed_sending_after_a_reload_through_its_retained_fork(
+        tmp_path_factory, monkeypatch, fork):
+    """A reload reads the task through its child-drive replica. The sending the card states follows the answer that
+    effective read chose, at the revision each view was read at: the fork's own words when it lends its ending, the
+    canonical words when it lends none. Equal bytes keep the confirmed sending; other words or no answer are not
+    confirmed: the canonical marker is never granted to a different effective answer. The Main copy sends nothing."""
+    from ouroboros.task_reads import TaskReads
+
+    tid = f"forked-finish-{fork}"
+    root, child, project, answer, replica, event = _forked_finish(tmp_path_factory, monkeypatch, tid)
+    later = {"other_attempt": {"task_attempt": ATTEMPT - 1, "result": "An earlier attempt's answer."},
+             "other_words": {"result": answer + " Revised in the fork."}, "no_answer": {"result": ""}}
+    if fork == "other_attempt":
+        # A settled row keeps its attempt against every writer (``terminal_time.preserve_terminal_attempt``), so a
+        # ``write_task_result`` here would store this attempt with other words. The fork as the reload finds it holds
+        # an earlier attempt's own row: stored as such, its terminal witness naming that attempt too.
+        from ouroboros.task_store import patch_document
+
+        def earlier(row):
+            stamped = row.get("terminal_time") if isinstance(row.get("terminal_time"), dict) else {}
+            witness = stamped.get("attempt") if isinstance(stamped.get("attempt"), dict) else None
+            return {**row, **later[fork], **({"terminal_time": {**stamped, "attempt": {
+                **witness, "task_attempt": ATTEMPT - 1}}} if witness is not None else {})}
+
+        patch_document(child, tid, earlier)
+        assert load_task_result(child, tid)["task_attempt"] == ATTEMPT - 1, "the fork names another attempt"
+    elif fork in later:  # the replica as the reload finds it, rewritten after the card
+        write_task_result(child, tid, "completed", **{**replica, **later[fork]})
+
+    reads = TaskReads(root)
+    view = reads.effective(tid)
+    assert tid in reads.replica_results and "result" not in view, "the reload reads the retained fork"
+    pin = reads.answer_pin(tid, ATTEMPT)
+    assert reads.answer_pin(tid, ATTEMPT + 1) is None, "another attempt's card names none of these words"
+    if fork == "no_answer":
+        assert view["_result_text_present"] is False
+    else:
+        assert pin is not None and (pin[0] == str(root)) is (fork == "other_attempt"), "the source the read chose"
+        words = reads.answer_words_at(pin)
+        assert words == (answer + " Revised in the fork." if fork == "other_words" else answer)
+        assert (td.delivery_id_for(tid, words) == event["delivery_id"]) is (_FORKS[fork] == "answer_sent")
+
+    cards = [row for row in _history_rows(root, project["chat_id"], tid)
+             if (row.get("system_type"), row.get("task_attempt")) == ("task_summary", ATTEMPT)]
+    assert cards
+    for card in cards:
+        assert card["outcome_final"] is True
+        assert _stated(card["outcome_axes"]) == [_FORKS[fork]], card
+    main = _history_rows(root, 1, tid)
+    (portal,) = [row for row in main if row.get("system_type") == "project_completion_summary"]
+    assert portal["project_id"] == project["id"] and portal["completion_answer"] == answer
+    assert not any(row.get("role") == "assistant" and row.get("text") == answer for row in main)
+    assert not any("answer_sent" in _stated(row.get("outcome_axes") or {"objective": {}}) for row in main)
+    assert [row["chat_id"] for row in _chat_rows(root) if row.get("task_id") == tid
+            and row.get("direction") == "out" and row.get("text") == answer] == [project["chat_id"]]
+
+
+def test_a_forked_finish_pinned_by_one_read_confirms_nothing_once_its_fork_moved(tmp_path_factory, monkeypatch):
+    """The page's own read pins the fork's answer at the revision its view was read at: a replica rewritten after that
+    read (even with the same words) is not read back as the answer the card names; the next read pins the new revision
+    again. Within one page the words are read once, whatever its cards ask. The row carries no address: one it brings
+    (an old pin, a forged one) is never read, and outside a page no stored words are looked up at all."""
+    from ouroboros import task_store
+    from ouroboros.project_completion_facts import ANSWER_DELIVERY_UNCONFIRMED, ANSWER_SENT, PageRooms
+    from ouroboros.project_completion_facts import stated_finish_delivery
+    from ouroboros.task_reads import TaskReads
+
+    tid = "forked-finish-moved"
+    root, child, _project, _answer, replica, _event = _forked_finish(tmp_path_factory, monkeypatch, tid)
+
+    def page():
+        reads = TaskReads(root)
+        rooms = PageRooms(root)
+        rooms.reads = reads
+        view = reads.effective(tid)
+        return reads, rooms, {**view, "task_id": tid}
+
+    reads, rooms, row = page()
+    assert reads.answer_pin(tid, ATTEMPT)[0] != str(root), "the fork's own words, at its own revision"
+    write_task_result(child, tid, "completed", **replica)  # the same bytes, a new revision
+    assert stated_finish_delivery(root, row, rooms=rooms) == ANSWER_DELIVERY_UNCONFIRMED
+    assert stated_finish_delivery(root, row) == ANSWER_DELIVERY_UNCONFIRMED, "the page's reader or none"
+
+    fetched = []
+    real = task_store.result_text_at
+    monkeypatch.setattr(task_store, "result_text_at", lambda *a, **k: fetched.append(a) or real(*a, **k))
+    reads, rooms, row = page()
+    fresh = reads.answer_pin(tid, ATTEMPT)
+    forged = {**row, "_history_answer": (str(root), tid, 1), "_history_write_seq": 1}
+    assert [stated_finish_delivery(root, card, rooms=rooms) for card in (row, forged, row)] == [ANSWER_SENT] * 3
+    assert len(fetched) == 1 and fetched[0][:3] == fresh, "one read of the words per page, at the page's own pin"
+    assert len(rooms.answer_ids) == 1, "and one identity"
+    fetched.clear()
+    carried = {**row, "_history_answer": fresh}
+    assert [stated_finish_delivery(root, card) for card in (row, carried)] == [ANSWER_DELIVERY_UNCONFIRMED] * 2
+    assert fetched == [], "outside its page no address a row carries is read"
+
+
+def test_a_receipt_that_came_after_the_card_reaches_a_reload(tmp_path_factory, monkeypatch):
+    """The ordinary ACK arrives under the publication lock. Main settles after its snapshot, before its write."""
+    from ouroboros import terminal_projection as projection
+
+    answer, axes = _decided(tmp_path_factory, "pending")
+    root, tid = tmp_path_factory.mktemp("room"), "finish-late"
+    event = _stored(root, tid, answer, axes)
+    with monkeypatch.context() as pending:
+        pending.setattr(projection, "clear_terminal_projection_obligation", lambda *_: False)
+        assert settle_terminal_projection(root, tid) == SETTLEMENT_DEFERRED
+    (card,) = _terminal_rows(root, tid)
+    assert _stated(card["outcome_axes"]) == ["answer_delivery_unconfirmed"] == _reloaded(root, tid)
+    published = load_task_result(root, tid)
+    read, reads = projection._delivery_disposition, []
+
+    def settle_main_after_read(drive_root, task_id):
+        snapshot = read(drive_root, task_id)
+        reads.append(snapshot["state"])
+        assert projection.clear_terminal_projection_obligation(drive_root, task_id, published, "ineligible")
+        return snapshot
+
+    with monkeypatch.context() as concurrent:
+        concurrent.setattr(projection, "_delivery_disposition", settle_main_after_read)
+        with projection._publication_lock(root, tid) as held:
+            assert held
+            assert _send(root, event) == [7]
+    assert reads == ["delivered"]
+    marker = load_task_result(root, tid)["canonical_terminal_projection"]
+    assert marker["main_disposition"] == "ineligible" and marker["answer_sent_to"]["delivery_id"] == event["delivery_id"]
+    (root / "state" / "terminal_deliveries.json").unlink()
+    assert _reloaded(root, tid) == ["answer_sent"]
+
+
+def _summary_reads(root, tid, chat=7):
+    """What a history read shows of the task's card: each summary row's own ending and its current outcome."""
+    from ouroboros.gateway.history import _assemble_history_response
+
+    return [{key: row.get(key) for key in ("ts", "outcome_axes", "outcome_phase", "terminal_delivery", "current_outcome")}
+            for row in json.loads(_assemble_history_response(root, chat, 50, 200))["messages"]
+            if (row.get("task_id"), row.get("system_type")) == (tid, "task_summary")]
+
+
+def _warned(reads):
+    return {code for row in reads for ending in (row, row["current_outcome"]) if ending
+            for code in ending["outcome_axes"]["objective"].get("warnings") or [] if code.startswith("terminal_delivery_")}
+
+
+@pytest.mark.parametrize("masked", ["exhausted", "unknown"])
+@pytest.mark.parametrize("case", ["sent_here", "other_attempt", "other_room"])
+def test_a_late_confirmed_sending_outlives_the_warning_its_card_was_published_with(
+        tmp_path_factory, monkeypatch, masked, case):
+    """A card published with its delivery exhausted (or its registry unreadable), then the sender's exact typed receipt of
+    that answer, then that receipt gone from the bounded registry: a history read still states the sending and never the
+    old warning again, while the card's own row and marker keep what they recorded. A receipt of another attempt or
+    another room confirms nothing, before its eviction or after."""
+    from ouroboros.project_completion_facts import projected_delivery
+    from ouroboros.projects_registry import bind_task_to_project, create_project
+    from ouroboros.terminal_projection import current_answer_delivery
+
+    answer, axes = _decided(tmp_path_factory, "pending")
+    root, tid = tmp_path_factory.mktemp("room"), f"finish-masked-{masked}-{case}"
+    event = _stored(root, tid, answer, axes)
+    registry = root / "state" / "terminal_deliveries.json"
+    if masked == "exhausted":
+        assert td.register_pending_delivery(root, event)
+        assert settle_terminal_projection(root, tid) == SETTLEMENT_DEFERRED
+        for _ in range(td._PENDING_MAX_REPLAYS):
+            assert td.record_replay_dispatch(root, event["delivery_id"])
+        with monkeypatch.context() as quiet:  # the exhaustion's own notice
+            quiet.setattr("supervisor.message_bus.send_with_budget", lambda *_a, **_k: None)
+            td._retire_exhausted(root, td.pending_deliveries(root))
+    else:
+        registry.write_text("{corrupt", encoding="utf-8")
+        assert settle_terminal_projection(root, tid) == SETTLEMENT_SETTLED
+        registry.unlink()  # repaired before the queued original lands
+    (card,) = _terminal_rows(root, tid)
+    published = load_task_result(root, tid)["canonical_terminal_projection"]
+    assert card["terminal_delivery"]["state"] == published["terminal_delivery"]["state"] == masked
+    assert _warned(_summary_reads(root, tid)) == {f"terminal_delivery_{masked}"}
+
+    if case == "other_attempt":
+        event["task_attempt"] = ATTEMPT - 1
+    # The queued original lands after all; its acknowledgement re-enters settle.
+    _send(root, event, to=8 if case == "other_room" else None, register=False)
+    (receipt,) = td.terminal_answer_receipts(root, tid)["delivered"]
+    held = _summary_reads(root, tid)
+    td._kept_send_facts(root)  # retire the durable binding before evicting the bounded receipt
+    assert event["delivery_id"] not in _bindings(root)
+    _evict_receipt_history(root, monkeypatch, event["delivery_id"])
+    gone = td.terminal_answer_receipts(root, tid)
+    assert (gone["state"], gone["delivered"], gone["unverified_delivery_ids"]) == ("unknown", [], []), gone
+
+    (kept,) = _terminal_rows(root, tid)
+    stored = {**load_task_result(root, tid), "task_id": tid}
+    marker = stored["canonical_terminal_projection"]
+    assert kept == card and marker["terminal_delivery"] == published["terminal_delivery"], "the record keeps its history"
+    evicted = _summary_reads(root, tid)
+    if case != "sent_here":
+        assert not marker["answer_sent_to"] and _warned(evicted) == {f"terminal_delivery_{masked}"}
+        assert all("answer_sent" not in _stated(ending["outcome_axes"]) for row in held + evicted
+                   for ending in (row, row["current_outcome"]) if ending)
+        return
+    assert (receipt["task_attempt"], receipt["chat_id"]) == (ATTEMPT, 7)
+    for reads in (held, evicted):
+        assert _warned(reads) == set(), reads
+        assert {tuple(_stated(row["outcome_axes"])) for row in reads} == {("answer_sent",)}, reads
+        nested = [row["current_outcome"] for row in reads if row["current_outcome"]]  # the card's own repaint reading
+        assert all(_stated(ending["outcome_axes"]) == ["answer_sent"] for ending in nested), nested
+    assert evicted == held, "the eviction changes nothing a reader is shown"
+    registry.write_text("{corrupt", encoding="utf-8")
+    assert _warned(_summary_reads(root, tid)) == set(), "nor does an unreadable registry"
+    registry.unlink()
+    # Another attempt, other words or another room borrow nothing of it.
+    assert not projected_delivery({**stored, "task_attempt": ATTEMPT + 1})
+    assert current_answer_delivery(root, {**stored, "result": "Other words."}).get("state") != "delivered"
+    project = create_project(root, "launch", name="Launch")
+    bind_task_to_project(root, tid, project["id"], project["chat_id"], origin={"absent": "system"})
+    assert current_answer_delivery(root, stored).get("state") != "delivered"
+    moved = _summary_reads(root, tid, project["chat_id"])
+    assert moved and all("answer_sent" not in _stated(row["outcome_axes"]) for row in moved), moved
+
+
+@pytest.mark.parametrize("presence", [False, True], ids=["ordinary", "presence"])
+def test_the_project_room_a_root_lives_in_is_where_its_final_is_confirmed(tmp_path_factory, presence):
+    """A root placed into a Project keeps its admitted chat on the row (a Presence root its conversation's): the room
+    rule, not that number, names where its local final went and is confirmed."""
+    from ouroboros.projects_registry import bind_task_to_project, create_project
+
+    answer, axes = _decided(tmp_path_factory, "revised")
+    root, tid = tmp_path_factory.mktemp("room"), f"finish-placed-{presence}"
+    event = _stored(root, tid, answer, axes, **({"metadata": {"presence": {"place": "p"}}} if presence else {}))
+    project = create_project(root, "launch", name="Launch")
+    bind_task_to_project(root, tid, project["id"], project["chat_id"], origin={"absent": "system"})
+    assert _send(root, event) == [project["chat_id"]]
+    settle_terminal_projection(root, tid)  # the room's own card; the portal Main owes is another row's
+    (card,) = _terminal_rows(root, tid)
+    assert _stated(card["outcome_axes"]) == ["answer_sent"] == _reloaded(root, tid, project["chat_id"])
+
+
+@pytest.mark.parametrize("fields", [{"metadata": {"presence": {"place": "p"}}}, {"wake_silent": True}],
+                         ids=["presence", "silent"])
+def test_a_finish_that_owes_its_room_no_final_says_nothing_of_a_local_sending(tmp_path_factory, fields):
+    """A Presence root outside a Project speaks through its conversation's own sender and a silent finish sends nothing:
+    neither has a local sending to confirm or leave unconfirmed, whatever receipt another sender may hold."""
+    answer, axes = _decided(tmp_path_factory, "pending")
+    root, tid = tmp_path_factory.mktemp("room"), "finish-elsewhere"
+    _stored(root, tid, answer, axes)  # only the registry of rooms; this root's own row follows
+    write_task_result(root, f"{tid}-own", "completed", _terminal_observed=True, chat_id=7, result=answer,
+                      outcome_axes=axes, terminal_origin="model_final", task_attempt=ATTEMPT, **fields)
+    assert settle_terminal_projection(root, f"{tid}-own") == SETTLEMENT_SETTLED
+    (card,) = _terminal_rows(root, f"{tid}-own")
+    assert _stated(card["outcome_axes"]) == []
+    assert "answer_sent_to" not in load_task_result(root, f"{tid}-own")["canonical_terminal_projection"]
+
+
+def test_ordinary_finish_sent_to_main_before_project_binding(tmp_path_factory, monkeypatch):
+    import asyncio
+    import hashlib
+
+    from ouroboros.gateway.history import make_chat_history_endpoint
+    from ouroboros.project_completion_facts import ANSWER_DELIVERY_UNCONFIRMED, stated_finish_delivery
+    from ouroboros.projects_registry import RoomResolver, bind_task_to_project, create_project
+    from ouroboros.terminal_outbox import model_answer_receipt_identity, read_emitted_answer
+    from tests._cancel_intents_shared import local_answer_host
+
+    root, tid = tmp_path_factory.mktemp("main-finish"), "finish-sent-before-binding"
+    answer, axes = _decided(tmp_path_factory, "revised")
+    decision = {"kind": "earlier_version", "verdict": "FAIL"}
+    assert axes["review"]["author_finish_over"] == decision
+    event = _stored(root, tid, answer, axes, chat_id=1)
+    did = event["delivery_id"]
+    assert (event["chat_id"], event["task_attempt"], event["terminal_origin"]) == (1, ATTEMPT, "model_final")
+    assert not RoomResolver(root, strict=True)(tid)
+    answer_host, broadcast = local_answer_host(root, monkeypatch)
+    assert td.register_pending_delivery(root, event)
+    assert settle_terminal_projection(root, tid, event_queue=answer_host.EVENT_Q) == SETTLEMENT_DEFERRED
+    assert delivery._handle_send_message(event, answer_host)
+
+    (receipt,) = td.terminal_answer_receipts(root, tid)["delivered"]
+    digest = hashlib.sha256(answer.encode("utf-8")).hexdigest()
+    assert model_answer_receipt_identity(receipt) == (tid, did, digest, ATTEMPT)
+    assert (receipt["chat_id"], receipt["resolved_chat_id"]) == (1, 1)
+    assert read_emitted_answer(root, tid, receipt)["text"] == answer
+    assert load_task_result(root, tid)["canonical_terminal_projection"]["answer_sent_to"] == {
+        "chat_id": 1, "delivery_id": did,
+    }
+
+    endpoint = make_chat_history_endpoint(root)
+
+    def history(chat, **query):
+        response = asyncio.run(endpoint(types.SimpleNamespace(query_params={"chat_id": str(chat), **query})))
+        assert response.status_code == 200
+        return json.loads(response.body)
+
+    def answer_row(page):
+        (row,) = [r for r in page["messages"] if r.get("task_id") == tid
+                  and r["role"] == "assistant" and not r["system_type"] and not r["is_progress"]]
+        assert row["text"] == answer
+        return row
+
+    original = answer_row(history(1))
+    address = original["row_address"]
+    # Main history attaches the current ending to the answer, not to the historical system summary.
+    assert original["outcome_final"] is True
+    assert original["outcome_axes"]["review"]["author_finish_over"] == decision
+    assert original["outcome_axes"]["objective"]["warnings"] == ["answer_sent"]
+    project = create_project(root, "launch", name="Launch")
+    room = project["chat_id"]
+    assert room != 1
+    bind_task_to_project(root, tid, project["id"], room, origin={"absent": "system"})
+    assert RoomResolver(root, strict=True)(tid) == room
+
+    main_link = history(1, around=address)
+    # The same marker still names Main; it proves no sending to the Project the task answers in now.
+    moved_result = load_task_result(root, tid)
+    assert moved_result["canonical_terminal_projection"]["answer_sent_to"] == {"chat_id": 1, "delivery_id": did}
+    assert stated_finish_delivery(root, moved_result) == ANSWER_DELIVERY_UNCONFIRMED
+    assert main_link["anchor"] == {"state": "moved", "chat_id": room, "row_address": address}
+    # After it, the same history address leads to the Project, where the Main receipt proves no sending.
+    assert not [r for r in history(1)["messages"] if r.get("task_id") == tid
+                and _stated(r.get("outcome_axes") or {"objective": {}}) == ["answer_sent"]]
+    page = history(room)
+    moved = answer_row(page)
+    assert (moved["row_address"], moved["history_id"]) == (address, original["history_id"])
+    cards = [r for r in page["messages"] if r.get("task_id") == tid
+             and (r["system_type"], r.get("task_attempt")) == ("task_summary", ATTEMPT)]
+    assert cards
+    for card in cards:
+        assert card["outcome_final"] is True
+        assert card["outcome_axes"]["review"]["author_finish_over"] == decision
+        assert _stated(card["outcome_axes"]) == ["answer_delivery_unconfirmed"]
+    assert [r["chat_id"] for r in _chat_rows(root) if r.get("task_id") == tid
+            and r.get("direction") == "out" and r["text"] == answer] == [1]
+    assert [(f["chat_id"], f["content"]) for f in broadcast if f.get("type") == "chat"
+            and f.get("task_id") == tid and f.get("role") == "assistant"
+            and not f.get("system_type") and not f.get("is_progress")] == [(1, answer)]
+
+
+def test_the_finish_words_never_say_a_verdict_that_was_not_reached():
+    """An earlier version's review without a verdict is never said to have judged it; only a wave its record proves
+    sent nothing (``unsent`` beside the NOT_DISPATCHED) is said never sent, as a reviewer may have answered any other
+    one; and a finish before the verdict stays true whatever seats had answered (``finish_cause``; its twin is held by
+    the parity fixture)."""
+    from ouroboros.project_completion_facts import finish_cause
+    from ouroboros.project_dialogue import TASK_CAUSE_PHRASES
+
+    revised = {verdict: finish_cause("author_finish", {"kind": "earlier_version", "verdict": verdict})
+               for verdict in ("FAIL", "PASS", "", "DEGRADED", "QUORUM_FAILED", "NOT_DISPATCHED")}
+    assert revised == {"FAIL": "author_finish_revised", "PASS": "author_finish_revised",
+                       "": "author_finish_revised_unjudged", "DEGRADED": "author_finish_revised_unjudged",
+                       "QUORUM_FAILED": "author_finish_revised_unjudged", "NOT_DISPATCHED": "author_finish_revised_unjudged"}
+    unsent = {"kind": "earlier_version", "verdict": "NOT_DISPATCHED", "unsent": True}
+    assert finish_cause("author_finish", unsent) == "author_finish_revised_unsent"
+    for code in ("author_finish_revised_unjudged", "author_finish_revised_unsent"):
+        assert "judged" not in TASK_CAUSE_PHRASES[code] and "reached" not in TASK_CAUSE_PHRASES[code], code
+    assert "no verdict formed" in TASK_CAUSE_PHRASES["author_finish_revised_unjudged"].lower()
+    assert "never sent" in TASK_CAUSE_PHRASES["author_finish_revised_unsent"]
+    pending = finish_cause("author_finish", {"kind": "before_verdict", "verdict": ""})
+    assert pending == "author_finish_pending" and "answered" not in TASK_CAUSE_PHRASES[pending]
+
+
+@pytest.mark.parametrize("receipt", ["this_attempt", "other_attempt"])
+def test_the_task_done_frame_states_the_sending_its_own_settlement_recorded(tmp_path_factory, receipt):
+    """The real ``task_done`` (``_handle_task_done``): the model final leaves first, then the event settles the card
+    and pushes its frame. The frame states the sending that settlement recorded for this attempt and these bytes, read
+    back from the stored marker, never the stale result the dispatch held, the frame's own words or a chat summary; a
+    reload says the same."""
+    from ouroboros.headless import prepare_terminal_task_files
+    from supervisor.events import _handle_task_done
+    from tests.test_task_done_durable_vs_transport import _mk_ctx
+
+    answer, axes = _decided(tmp_path_factory, "pending")
+    root, tid = tmp_path_factory.mktemp("room"), f"finish-live-{receipt}"
+    (root / "logs").mkdir(parents=True, exist_ok=True)
+    event = _stored(root, tid, answer, axes)
+    if receipt == "other_attempt":
+        event["task_attempt"] = ATTEMPT - 1
+    assert _send(root, event) == [7]
+    sent, pushed = [], []
+    ctx = _mk_ctx(root, sent, pushed)
+    task = {"id": tid, "type": "task", "chat_id": 7, "_attempt": ATTEMPT}
+    ctx.RUNNING[tid] = {"task": task, "attempt": ATTEMPT}
+    assert not prepare_terminal_task_files(root, task)["error"]
+    _handle_task_done({"type": "task_done", "task_id": tid, "task_type": "task", "worker_id": 0, "chat_id": 7,
+                       "status": "completed", "ts": "2026-12-06T00:00:00Z", "_files_prepared_attempt": ATTEMPT}, ctx)
+    (frame,) = [p for p in pushed if p.get("type") == "task_done" and p.get("task_id") == tid]
+    (card,) = _terminal_rows(root, tid)
+    stated = ["answer_sent" if receipt == "this_attempt" else "answer_delivery_unconfirmed"]
+    assert _stated(frame["outcome_axes"]) == stated == _stated(card["outcome_axes"]) == _reloaded(root, tid), frame
+    assert frame["task_attempt"] == ATTEMPT and frame["revision"], frame
+    assert frame["outcome_axes"]["review"]["author_finish_over"] == {"kind": "before_verdict", "verdict": ""}
+
+
+@pytest.mark.parametrize("masked", ["exhausted", "unknown"])
+def test_the_task_done_frame_carries_the_delivery_its_card_records(tmp_path_factory, monkeypatch, masked):
+    """The real ``task_done`` whose settlement publishes the card with its answer's delivery exhausted (replays ran out
+    first) or unknown (the registry unreadable then): the frame carries that delivery as the card records it, saved-copy
+    pointer included, and states no sending, as a reload does; never the generic unconfirmed sending. The sender's late
+    exact ACK then repaints the card sent, at a newer revision than the frame's, which the client keeps."""
+    from ouroboros.headless import prepare_terminal_task_files
+    from supervisor.events import _handle_task_done
+    from tests.test_task_done_durable_vs_transport import _mk_ctx
+
+    answer, axes = _decided(tmp_path_factory, "pending")
+    root, tid = tmp_path_factory.mktemp("room"), f"finish-live-{masked}"
+    (root / "logs").mkdir(parents=True, exist_ok=True)
+    event = _stored(root, tid, answer, axes)
+    registry = root / "state" / "terminal_deliveries.json"
+    if masked == "exhausted":
+        assert td.register_pending_delivery(root, event)
+        for _ in range(td._PENDING_MAX_REPLAYS):
+            assert td.record_replay_dispatch(root, event["delivery_id"])
+        with monkeypatch.context() as quiet:  # the exhaustion's own notice
+            quiet.setattr("supervisor.message_bus.send_with_budget", lambda *_a, **_k: None)
+            td._retire_exhausted(root, td.pending_deliveries(root))
+    sent, pushed = [], []
+    ctx = _mk_ctx(root, sent, pushed)
+    task = {"id": tid, "type": "task", "chat_id": 7, "_attempt": ATTEMPT}
+    ctx.RUNNING[tid] = {"task": task, "attempt": ATTEMPT}
+    assert not prepare_terminal_task_files(root, task)["error"]
+    if masked == "unknown":
+        registry.write_text("{corrupt", encoding="utf-8")
+    _handle_task_done({"type": "task_done", "task_id": tid, "task_type": "task", "worker_id": 0, "chat_id": 7,
+                       "status": "completed", "ts": "2026-12-06T00:00:00Z", "_files_prepared_attempt": ATTEMPT}, ctx)
+    (frame,) = [p for p in pushed if p.get("type") == "task_done" and p.get("task_id") == tid]
+    (card,) = _terminal_rows(root, tid)
+    said = {key: frame.get("terminal_delivery", {}).get(key) for key in ("state", "preserved_path", "registry")}
+    assert said == {key: card["terminal_delivery"].get(key) for key in said} and said["state"] == masked, frame
+    code = f"terminal_delivery_{masked}"
+    assert code in frame["outcome_axes"]["objective"]["warnings"] and _stated(frame["outcome_axes"]) == [], frame
+    assert frame["task_attempt"] == ATTEMPT and frame["revision"], frame
+    assert _warned(_summary_reads(root, tid)) == {code} and _reloaded(root, tid) == []
+
+    if masked == "unknown":
+        registry.unlink()  # repaired before the queued original lands
+    repaints = _repaints(monkeypatch)
+    _send(root, event, register=False)
+    (repaint,) = [f for f in repaints if f.get("type") == "task_outcome_updated" and f.get("task_id") == tid]
+    current = repaint["current_outcome"]
+    assert not current.get("terminal_delivery") and _stated(current["outcome_axes"]) == ["answer_sent"], current
+    assert frame["revision"] < current["revision"], (frame["revision"], current["revision"])
+    assert _reloaded(root, tid) == ["answer_sent"]
+
+
+def _repaints(monkeypatch):
+    """The live bridge's pushes (``_refresh_card``), as an open card receives them."""
+    pushed = []
+    monkeypatch.setattr("supervisor.message_bus.try_get_bridge",
+                        lambda: types.SimpleNamespace(push_log=lambda frame: pushed.append(json.loads(json.dumps(frame)))))
+    return pushed
+
+
+@pytest.mark.parametrize("room", ["own", "project"])
+def test_a_late_acknowledged_sending_repaints_the_open_card_in_its_own_room(tmp_path_factory, monkeypatch, room):
+    """A card published before its answer's acknowledgement states the sending unconfirmed; the late ACK writes the
+    marker and the existing ``task_outcome_updated`` repaints that card, addressed to the card's room (a Project's,
+    never Main's or the transport's), naming its exact attempt, with the nested current outcome a reload reads (its
+    stored revision, the decision and the sending). The client accepts only that shape (``lateOutcomeIsCurrent``)."""
+    from ouroboros.projects_registry import bind_task_to_project, create_project
+
+    answer, axes = _decided(tmp_path_factory, "revised")
+    root, tid = tmp_path_factory.mktemp("room"), f"finish-repaint-{room}"
+    event = _stored(root, tid, answer, axes, chat_id=1 if room == "project" else 7)
+    card_room = 7
+    if room == "project":
+        project = create_project(root, "launch", name="Launch")
+        card_room = project["chat_id"]
+        bind_task_to_project(root, tid, project["id"], card_room, origin={"absent": "system"})
+    assert settle_terminal_projection(root, tid) == (SETTLEMENT_DEFERRED if room == "project" else SETTLEMENT_SETTLED)
+    if room == "project":  # the local card is published; the distinct Main mirror is still owed
+        mirror = load_task_result(root, tid)["canonical_terminal_projection_ready"]["main_delivery"]["event"]
+        assert (mirror["chat_id"], mirror["delivery_id"]) == (1, f"project-completion:{tid}")
+    (card,) = _terminal_rows(root, tid)
+    assert _stated(card["outcome_axes"]) == ["answer_delivery_unconfirmed"] == _reloaded(root, tid, card_room)
+    pushed = _repaints(monkeypatch)
+    assert _send(root, event, register=False) == [card_room]
+    stored = load_task_result(root, tid)
+    assert stored["canonical_terminal_projection"]["answer_sent_to"] == {"chat_id": card_room,
+                                                                        "delivery_id": event["delivery_id"]}
+    (frame,) = [f for f in pushed if f.get("type") == "task_outcome_updated" and f.get("task_id") == tid]
+    current = frame["current_outcome"]
+    assert (frame["chat_id"], frame["task_attempt"]) == (card_room, ATTEMPT), frame
+    assert (current["task_id"], current["task_attempt"]) == (tid, ATTEMPT) and current["revision"] <= stored["updated_at"]
+    assert _stated(current["outcome_axes"]) == ["answer_sent"] == _reloaded(root, tid, card_room)
+    assert current["outcome_axes"]["review"]["author_finish_over"] == {"kind": "earlier_version", "verdict": "FAIL"}
+    pushed.clear()
+    _send(root, event, register=False)  # a duplicate acknowledgement changes nothing a reader sees
+    assert not [f for f in pushed if f.get("type") == "task_outcome_updated"]
+
+
+def _bindings(root):
+    data = json.loads((root / "state" / "terminal_deliveries.json").read_text(encoding="utf-8"))
+    return data.get("answer_bindings") or {}
+
+
+@pytest.mark.parametrize("reading", ["confirmed", "unreadable_then_confirmed", "missed_write_then_confirmed",
+                                     "other_words"])
+def test_a_restart_between_the_acknowledgement_and_the_marker_keeps_the_receipt_until_the_card_states_it(
+        tmp_path_factory, monkeypatch, reading):
+    """The sender's receipt is durable (``answer_bindings``) before the card's marker reads it. A restart after the
+    ACK and before the settlement it triggers: the startup pass (``_kept_send_facts``) confirms the card from that
+    receipt and only then retires it. A source unreadable now keeps it for the next pass, and so does a strict match
+    whose marker write a concurrent writer left unapplied on that same attempt; a checked mismatch (other words) retires it and leaves the sending unconfirmed, never denied. Before the card is published the receipt is
+    kept for the publication itself."""
+    from ouroboros import terminal_outbox
+
+    answer, axes = _decided(tmp_path_factory, "pending")
+    root, tid = tmp_path_factory.mktemp("room"), f"finish-restart-{reading}"
+    event = _stored(root, tid, answer, axes)
+    assert settle_terminal_projection(root, tid) == SETTLEMENT_SETTLED
+    with monkeypatch.context() as crash:  # the process ends between the receipt's write and its settlement
+        crash.setattr(delivery, "_handoff_delivered_review", lambda *_a, **_k: None)
+        _send(root, event, register=False)
+    did = event["delivery_id"]
+    assert did in _bindings(root) and _reloaded(root, tid) == ["answer_delivery_unconfirmed"]
+    if reading == "other_words":
+        bindings = _bindings(root)
+        held = json.loads((root / "state" / "terminal_deliveries.json").read_text(encoding="utf-8"))
+        held["answer_bindings"] = {did: {**bindings[did], "text_chars": bindings[did]["text_chars"] + 1}}
+        (root / "state" / "terminal_deliveries.json").write_text(json.dumps(held), encoding="utf-8")
+    if reading == "unreadable_then_confirmed":
+        with monkeypatch.context() as unread:
+            def unreadable(*_a, **_k):
+                raise OSError("the answer source is not readable now")
+
+            unread.setattr(terminal_outbox, "read_emitted_answer", unreadable)
+            td._kept_send_facts(root)
+        assert did in _bindings(root), "a reading that failed now is no mismatch: the receipt stays owed"
+        assert _reloaded(root, tid) == ["answer_delivery_unconfirmed"]
+    if reading == "missed_write_then_confirmed":
+        from ouroboros import terminal_projection
+
+        with monkeypatch.context() as race:  # the marker's compare-and-set lost to a concurrent writer: nothing applied
+            race.setattr(terminal_projection, "write_task_result", lambda root_, tid_, *_a, **_k: load_task_result(root_, tid_))
+            td._kept_send_facts(root)
+        assert did in _bindings(root), "the receipt matched; only its write missed this attempt's card: still owed"
+        assert _reloaded(root, tid) == ["answer_delivery_unconfirmed"]
+    td._kept_send_facts(root)  # the next start
+    marker = load_task_result(root, tid)["canonical_terminal_projection"]
+    assert did not in _bindings(root)
+    if reading == "other_words":
+        assert marker["answer_sent_to"] == {} and _reloaded(root, tid) == ["answer_delivery_unconfirmed"]
+    else:
+        assert marker["answer_sent_to"] == {"chat_id": 7, "delivery_id": did}
+        (root / "state" / "terminal_deliveries.json").unlink()
+        assert _reloaded(root, tid) == ["answer_sent"]
+
+
+def test_a_receipt_that_lands_before_its_card_is_kept_for_the_publication(tmp_path_factory):
+    """The usual order: the model final is acknowledged before task_done mints the card. A startup pass in between
+    keeps the receipt (the card's publication still reads it); after publication the pass retires it."""
+    answer, axes = _decided(tmp_path_factory, "pending")
+    root, tid = tmp_path_factory.mktemp("room"), "finish-before-card"
+    event = _stored(root, tid, answer, axes)
+    assert load_task_result(root, tid)["canonical_terminal_projection_origin"] == "terminal_transition"  # owed, unminted
+    _send(root, event)
+    td._kept_send_facts(root)
+    assert event["delivery_id"] in _bindings(root)
+    assert settle_terminal_projection(root, tid) == SETTLEMENT_SETTLED
+    (card,) = _terminal_rows(root, tid)
+    assert _stated(card["outcome_axes"]) == ["answer_sent"]
+    td._kept_send_facts(root)
+    assert event["delivery_id"] not in _bindings(root)
+
+
+def _evict_receipt_history(root, monkeypatch, old_id):
+    """One later receipt displaces the old ID and receipt at the registry's own (test-sized) bound."""
+    from ouroboros import terminal_outbox
+
+    monkeypatch.setattr(terminal_outbox, "_REGISTRY_CAP", 1)
+    later = {"type": "send_message", "chat_id": 7, "task_id": "later", "text": "A later answer.",
+             "delivery_id": td.delivery_id_for("later", "A later answer.")}
+    assert td.register_delivery(root, later["delivery_id"], emitted=later, strict=True)
+    registry = json.loads((root / "state" / "terminal_deliveries.json").read_text(encoding="utf-8"))
+    assert old_id not in registry["delivered"] and old_id not in registry["receipts"]
+
+
+@pytest.mark.parametrize("receipt", ["this_answer", "unreadable_now", "other_words"])
+def test_a_receipt_waiting_behind_open_synthesis_outlives_receipt_history_until_its_card_reads_it(
+        tmp_path_factory, monkeypatch, receipt):
+    """An ordinary root completes, its model final is acknowledged, and its post-task synthesis is still pending: the
+    card is owed but not ready. A restart pass then keeps this exact answer's receipt in its room (also while its source
+    is unreadable now), though the bounded receipt history evicts the id meanwhile; once synthesis closes the card
+    publishes the sending, and the next pass retires the receipt. A checked mismatch (other words) is retired at once
+    and its card states the sending unconfirmed, never denied."""
+    from ouroboros import terminal_outbox
+    from ouroboros.terminal_projection import terminal_projection_owed
+
+    answer, axes = _decided(tmp_path_factory, "pending")
+    root, tid = tmp_path_factory.mktemp("room"), f"finish-behind-synthesis-{receipt}"
+    event = _stored(root, tid, answer, axes, root_phase_checkpoint={"post_task_synthesis": "pending_once"})
+    assert not terminal_projection_owed(tid, load_task_result(root, tid)), "the card is owed, not ready to publish"
+    _send(root, event)
+    did = event["delivery_id"]
+    assert did in _bindings(root) and not _terminal_rows(root, tid)
+    if receipt == "other_words":
+        held = json.loads((root / "state" / "terminal_deliveries.json").read_text(encoding="utf-8"))
+        held["answer_bindings"][did] = {**held["answer_bindings"][did],
+                                        "text_chars": held["answer_bindings"][did]["text_chars"] + 1}
+        (root / "state" / "terminal_deliveries.json").write_text(json.dumps(held), encoding="utf-8")
+    with monkeypatch.context() as restart:
+        if receipt == "unreadable_now":
+            def unreadable(*_a, **_k):
+                raise OSError("the answer source is not readable now")
+
+            restart.setattr(terminal_outbox, "read_emitted_answer", unreadable)
+        td._kept_send_facts(root)  # the restart's pass while synthesis is still open
+    assert (did in _bindings(root)) is (receipt != "other_words"), _bindings(root)
+    _evict_receipt_history(root, monkeypatch, did)
+    readable = [item["delivery_id"] for item in td.terminal_answer_receipts(root, tid)["delivered"]]
+    assert readable == ([] if receipt == "other_words" else [did]), "only the kept binding outlives the history"
+    write_task_result(root, tid, "completed", root_phase_checkpoint={"post_task_synthesis": "completed"})
+    assert settle_terminal_projection(root, tid) == SETTLEMENT_SETTLED
+    (card,) = _terminal_rows(root, tid)
+    stated = ["answer_delivery_unconfirmed" if receipt == "other_words" else "answer_sent"]
+    assert _stated(card["outcome_axes"]) == stated == _reloaded(root, tid), card["outcome_axes"]
+    td._kept_send_facts(root)
+    assert did not in _bindings(root)

@@ -9,21 +9,7 @@ from types import SimpleNamespace
 import pytest
 
 from ouroboros.delegate_shared import delegate_result
-from tests._helper_owner_words_shared import _api_row, _settings
-
-
-def _session_row(row_id="session-builder", target="codex=gpt-5.6-sol", effort="high"):
-    return {
-        "subagent_id": row_id,
-        "name": "Session builder",
-        "recommended_use": "Subscription-backed implementation.",
-        "route": {
-            "kind": "agent_session",
-            "target_id": target,
-            "credential_profile_id": "profile-1",
-        },
-        "effort": effort,
-    }
+from tests._helper_owner_words_shared import _api_row, _session_row, _settings
 
 
 def _snapshot(settings, row_id):

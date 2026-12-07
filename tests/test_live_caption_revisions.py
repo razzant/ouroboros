@@ -6,16 +6,33 @@ from dataclasses import replace
 
 import pytest
 
+from ouroboros import call_protocol as cp
 from skills.live_conversation.driver import _Call
 from tests.test_gemini_live_boundaries import deny_network as deny_network, gemini as gemini, make_session, receive
 from tests.test_gemini_live_captions import THINKING, GREETING, replay_greeting, finals
 from tests._live_world import host_world as host_world
 
 
+def answer_ended(call, item, receipt):
+    """What ``provider()`` keeps when an answer's last ``response_done`` (no ``continues``) comes: the answer that said
+    ``item`` and how it ended. Words count as played whole only after it (``confirmed_by``)."""
+    call.item_answer[item] = receipt['response_id']
+    call.ended_answers[receipt['response_id']] = receipt['status']
+
+
+def page_played(call, item, ms):
+    """The owner page's report that ``ms`` of ``item`` played, as ``peers()`` keeps it: that page's own progress
+    (``played_by``) and the most any peer reported (``played``). Every ms of the item's PCM from one client is the proof;
+    ``played`` alone only schedules the call (``heard``)."""
+    call.played_by.setdefault(item, {})[(cp.PEER_OWNER, 'owner-page')] = ms
+    call.played[item] = max(call.played.get(item, 0), ms)
+
+
 @pytest.mark.parametrize('already_persisted', [False, True])
 def test_thinking_caption_tail_reaches_durable_history(host_world, gemini, monkeypatch, already_persisted):
     """Port of Astra R4-1, with identity, no-op replay and distinct-item guards. A tail after its words were written
-    is their later version; one before keeps a single row."""
+    is their later version; one before keeps a single row. Words count as played whole only on a client's proof: the
+    owner page's report of all the audio, once the answer's terminal receipt says it completed."""
     from ouroboros import chat_chain, dialogue_store as ds
     from supervisor import message_bus
     host = host_world.host
@@ -36,11 +53,14 @@ def test_thinking_caption_tail_reaches_durable_history(host_world, gemini, monke
         try:
             await session.open()
             await session.receive()
-            original, = finals(await replay_greeting(session, wire))
+            events = await replay_greeting(session, wire)
+            original, = finals(events)
             item = original['item_id']
+            receipt, = (event.data for event in events if event.kind == 'response_done' and not event.data['continues'])
             call.audio_ms[item] = 1000
+            answer_ended(call, item, receipt)  # the IDLE turn ended its answer; its playback is the page's own report
             if already_persisted:
-                call.played[item] = 1000
+                page_played(call, item, 1000)
             before = len(host.messages)
             await call.caption(original)
             await asyncio.wait_for(call.rows.join(), 10)
@@ -57,7 +77,7 @@ def test_thinking_caption_tail_reaches_durable_history(host_world, gemini, monke
             assert revised['text'] == GREETING + ' До связи.'
             await call.caption(revised)
             if not already_persisted:
-                call.played[item] = 1000
+                page_played(call, item, 1000)
                 await call.finish_spoken(item, completed=True)
             await asyncio.wait_for(call.rows.join(), 10)
             *kept, row = saved(item)
@@ -90,7 +110,9 @@ def test_thinking_caption_tail_reaches_durable_history(host_world, gemini, monke
                     host._history_version, len(projections)) == snapshot
             assert saved(item) == [*kept, row]
             await call.caption({**original, 'item_id': 'next-item', 'text': 'A separate response.'})
-            call.played['next-item'] = 500
+            call.audio_ms['next-item'] = 500
+            answer_ended(call, 'next-item', {**receipt, 'response_id': 'next-answer'})
+            page_played(call, 'next-item', 500)
             await call.finish_spoken('next-item', completed=True)
             await asyncio.wait_for(call.rows.join(), 10)
             assert (len(saved(item)), len(saved('next-item'))) == (1 + already_persisted, 1)

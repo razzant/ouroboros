@@ -123,7 +123,7 @@ def clamp_effort_into(value: str, rng: Mapping[str, str]) -> str:
 def choose_effort(
     requested: Any = "", *, pin: Any = "", model_named: Any = "",
     default_top: bool = False, binds: Optional[bool] = None,
-    rng: Optional[Mapping[str, str]] = None,
+    rng: Optional[Mapping[str, str]] = None, primary: Any = "",
 ) -> tuple[str, str]:
     """THE effort decision for any actor: ``(level, source)``, ``source`` in EFFORT_SOURCES.
 
@@ -131,8 +131,9 @@ def choose_effort(
     an explicit root effort — wins over ``requested`` while the range binds; in Cyber Pro an
     explicit request beats the pin and silence still sits on it. Otherwise the request is
     clamped into the range while it binds (``auto``) and applied as asked in Cyber Pro
-    (``cyber``); with no request the helper starts nearest the primary within its bounds,
-    or at ``max`` for ``default_top`` roles (reviewers, evolution, consciousness). Blank or
+    (``cyber``); with no request the helper starts nearest the primary within its bounds —
+    ``primary``, the level its delegating work runs at, when that is a known tier, else the
+    range's — or at ``max`` for ``default_top`` roles (reviewers, evolution, consciousness). Blank or
     unknown tiers read as absent; callers refuse an unknown request on their own surface.
     ``binds`` defaults to the runtime mode (``runtime_mode_policy.effort_range_binds``);
     ``rng`` to the task's snapshot read.
@@ -150,7 +151,7 @@ def choose_effort(
     rng = dict(rng) if rng is not None else effort_range()
     if requested:
         return (clamp_effort_into(requested, rng), "auto") if binding else (requested, "cyber")
-    return (rng["max"] if default_top else clamp_effort_into(rng["recommended"], rng)), "auto"
+    return (rng["max"] if default_top else clamp_effort_into(_tier(primary) or rng["recommended"], rng)), "auto"
 
 
 def effort_fact(requested: Any, level: str, source: str) -> dict[str, str]:

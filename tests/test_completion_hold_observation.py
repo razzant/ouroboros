@@ -99,10 +99,13 @@ def turn(tmp_path, monkeypatch):
     return runner(tmp_path, monkeypatch)
 
 
-def hold_first_delivery(monkeypatch, *, cause="blocking_refusal"):
-    """A result-review double that holds the first delivery once. By default a blocking hold, a debt that arms
-    selection; another ``cause`` is an outcome shown once, a one-shot fact (``delivery_facts``)."""
+def hold_first_delivery(monkeypatch, *, cause="debt"):
+    """A delivery-step double that holds the first delivery once. By default a debt that arms selection (the real
+    result review holds none since Blocking left the product, so its shown text is kept from being noted); another
+    ``cause`` is a result review's outcome shown once, a one-shot fact (``delivery_facts``)."""
     seen = []
+    if cause == "debt":
+        monkeypatch.setattr("ouroboros.loop_delivery.note_shown_review", lambda *_args: None)
 
     def review(ctx, content, _trace, hold):
         seen.append(content)
@@ -287,7 +290,7 @@ def test_a_later_hold_names_the_current_candidate_never_an_earlier_held_response
 
     assert text == interim and seen == ["Report", interim] and len(turn.calls) == 4
     assert [facts(row) for row in holds(turn.root)] == [
-        (1, "prose", "result_review", "blocking_refusal", sha("Report")),
+        (1, "prose", "result_review", "debt", sha("Report")),
         (2, "prose", "selection_required", None, sha("Report")),
         (3, "selection", "selection_refused", "selection_unavailable", sha("Report")),
     ]

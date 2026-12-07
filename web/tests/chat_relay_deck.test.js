@@ -626,3 +626,227 @@ test('disposing a room aborts a pending sender lookup and prevents a late DOM wr
         assert.equal(note.querySelector('[data-intent="open-project"]'), null);
     } finally { f.close(); }
 });
+
+
+test('Main stacks clean completed background work cards beside relay notes as "{n} updates", preserves blue owner-words mark, respects open Details and surfaces nested lines', async () => {
+    let older = true;
+    const f = fixture({ chatId: 1, hasOlderHistory: () => older });
+    const { el } = f.env;
+    const bgCard = (id, title, { expanded = false } = {}) => {
+        const card = el('div', { className: 'chat-live-card',
+            dataset: { taskId: id, finished: '1', bgFoldable: '1', expanded: expanded ? '1' : '0' } },
+        el('div', { className: 'chat-live-summary-button' },
+            el('div', { className: 'chat-live-summary' },
+                el('span', { className: 'chat-live-phase done', text: 'Done' }),
+                el('span', { className: 'chat-live-title', text: title }),
+                el('div', { className: 'chat-live-doors' }, el('button', { className: 'chat-live-summary-side', text: 'Details' })))),
+        el('div', { className: 'chat-live-foot' },
+            el('div', { className: 'chat-live-meta', text: 'meta' }),
+            el('div', { className: 'chat-live-foot-end' })),
+        el('div', { className: 'chat-live-timeline' },
+            el('div', { className: 'chat-live-line', dataset: { rowAddress: `row:${id}@t#1` }, text: 'nested line' })));
+        f.feed.append(card);
+        f.decks.schedule();
+        return card;
+    };
+    try {
+        // Real SPA always prepends a visible .chat-load-older pager when older history exists!
+        const pager = el('div', { className: 'chat-load-older' }, el('button', { text: 'Load more history' }));
+        f.feed.append(pager);
+
+        const r1 = f.note('relay body', { summary: 'Quoted note', quote: 'owner words here' });
+        const c1 = bgCard('bg-1', 'Telegram chat reply');
+        const c2 = bgCard('bg-2', 'Quiet morning wake');
+        await settle();
+
+        assert.equal(r1.dataset.deckTucked, '1');
+        assert.equal(c1.dataset.deckTucked, '1');
+        assert.equal(c2.dataset.deck, 'closed');
+        assert.equal(c2.dataset.deckEdges, '2');
+        assert.equal(f.act(c2).textContent, '3+ updates', 'topmost background stack shows + past visible .chat-load-older');
+        assert.equal(f.act(c2).getAttribute('aria-label'), 'Show at least 3 updates');
+        assert.equal(f.mark(c2)?.textContent, 'Your words in 1 earlier note', 'blue mark surfaces on closed .chat-live-card front');
+
+        // Putting an anchor message above removes the top-edge + marker.
+        const anchor = el('div', { className: 'chat-bubble user', text: 'Hello' });
+        f.feed.insertBefore(anchor, r1);
+        f.decks.schedule();
+        await settle();
+        assert.equal(f.act(c2).textContent, '3 updates');
+        assert.equal(f.act(c2).getAttribute('aria-label'), 'Show 3 updates');
+
+        // Surfacing a nested line inside a tucked background card opens the whole deck in place.
+        const nested = c1.querySelector('.chat-live-line');
+        assert.equal(f.decks.surface(nested), nested);
+        assert.equal(c1.dataset.deck, 'open');
+        assert.equal(c1.dataset.deckTucked, undefined);
+        assert.equal(f.act(r1).textContent, 'Show less');
+
+        // Doors vs. Containers: clicking an open card body does not toggle the deck.
+        c2.emit('click', { target: c2.querySelector('.chat-live-title') });
+        assert.equal(c2.dataset.deck, 'open');
+
+        // Folding via Show less works; reader protection holds on BOTH a singleton AND a closed stack's visible front card!
+        f.act(r1).click();
+        assert.equal(c2.dataset.deck, 'closed');
+        c2.dataset.expanded = '1';
+        const c3 = bgCard('bg-3', 'New arrival while front card Details are open');
+        await settle();
+        assert.equal(c2.dataset.deck, 'open', 'busy front card in closed stack must not be tucked when a new card arrives');
+        assert.equal(c2.dataset.deckTucked, undefined);
+        assert.equal(c3.dataset.deck, 'open');
+        // Explicit Show less still closes cleanly.
+        f.act(r1).click();
+        assert.equal(c3.dataset.deck, 'closed');
+        assert.equal(c2.dataset.deckTucked, '1');
+
+        // Open desktop row menu on a closed stack's front card also prevents auto-tucking on arrival.
+        c3.dataset.rowMenuOpen = '1';
+        const c4 = bgCard('bg-4', 'Arrival during open row menu');
+        await settle();
+        assert.equal(c3.dataset.deck, 'open');
+        assert.equal(c4.dataset.deck, 'open');
+        delete c3.dataset.rowMenuOpen;
+        f.act(r1).click();
+
+        // Singleton with open Details joining a second card opens immediately.
+        f.row('break');
+        const reading = bgCard('bg-open', 'Reading details', { expanded: true });
+        await settle();
+        assert.equal(reading.dataset.deck, undefined, 'singleton has no deck chrome');
+        const joined = bgCard('bg-next', 'Next wake');
+        await settle();
+        assert.equal(joined.dataset.deck, 'open', 'open Details keeps joined deck open instead of tucking under the reader');
+
+        // Mixed stack ending in a relay note preserves extraRooms across its relay notes AND protects
+        // the exposed relay front while actively read (more/raw, row menu, focus, or selection).
+        f.row('break2');
+        const bgMix = bgCard('bg-mix', 'Mixed bg');
+        f.note('from room A', { sender: { name: 'Alpha', chat_id: 10 }, summary: 'Alpha note' });
+        const frontNote = f.note('from room B', { sender: { name: 'Beta', chat_id: 20 }, summary: 'Beta note' });
+        await settle();
+        assert.equal(f.act(frontNote).textContent, '3 updates');
+        assert.equal(frontNote.querySelector('.chat-relay-rooms')?.hidden, false);
+        assert.equal(frontNote.querySelector('.chat-relay-rooms')?.textContent, 'and 1 more room');
+
+        // 1. Open full text (more) on exposed relay front -> arriving bg card opens deck instead of tucking it.
+        f.more(frontNote).click();
+        assert.equal(frontNote.dataset.raw, '1');
+        const join1 = bgCard('bg-mix-join-1', 'Arrival while relay raw is open');
+        await settle();
+        assert.equal(frontNote.dataset.deck, 'open');
+        assert.equal(frontNote.dataset.deckTucked, undefined);
+        assert.equal(join1.dataset.deck, 'open');
+        // Explicit Show less closes cleanly.
+        f.act(bgMix).click();
+        assert.equal(join1.dataset.deck, 'closed');
+
+        // 2. Open row menu on exposed relay front -> arriving bg card opens deck instead of tucking it.
+        f.row('break3');
+        bgCard('bg-mix-2', 'Mixed bg 2');
+        const menuNote = f.note('menu note', { sender: { name: 'Gamma', chat_id: 30 }, summary: 'Gamma note' });
+        await settle();
+        assert.equal(menuNote.dataset.deck, 'closed');
+        menuNote.dataset.rowMenuOpen = '1';
+        bgCard('bg-mix-2-join', 'Arrival while relay row menu is open');
+        await settle();
+        assert.equal(menuNote.dataset.deck, 'open');
+        assert.equal(menuNote.dataset.deckTucked, undefined);
+        delete menuNote.dataset.rowMenuOpen;
+        f.act(f.feed.querySelector('[data-task-id="bg-mix-2"]')).click();
+
+        // 3. Keyboard focus on exposed relay front's More button -> arriving bg card opens deck instead of tucking it.
+        f.row('break4');
+        bgCard('bg-mix-3', 'Mixed bg 3');
+        const focusNote = f.note('focus note', { sender: { name: 'Delta', chat_id: 40 }, summary: 'Delta note' });
+        await settle();
+        assert.equal(focusNote.dataset.deck, 'closed');
+        f.more(focusNote).focus();
+        bgCard('bg-mix-3-join', 'Arrival while relay More has focus');
+        await settle();
+        assert.equal(focusNote.dataset.deck, 'open');
+        assert.equal(focusNote.dataset.deckTucked, undefined);
+
+        // 4. Cross-row selection starting outside the exposed card and ending inside it (focusNode inside)
+        //    AND selection spanning across the whole card (intersectsNode) both prevent auto-tucking!
+        const prevOwner = f.row('owner-before-sel');
+        const selCard = bgCard('bg-sel-1', 'Card with cross-row selection');
+        await settle();
+        const origSel = globalThis.document.getSelection;
+        globalThis.document.getSelection = () => ({
+            isCollapsed: false,
+            anchorNode: prevOwner,
+            focusNode: selCard.querySelector('.chat-live-summary'),
+            rangeCount: 0,
+        });
+        const selJoin = bgCard('bg-sel-2', 'Arrival during cross-row selection');
+        await settle();
+        assert.equal(selCard.dataset.deck, 'open', 'cross-row selection ending inside card must not be tucked');
+        assert.equal(selCard.dataset.deckTucked, undefined);
+        assert.equal(selJoin.dataset.deck, 'open');
+
+        // Selection spanning completely across an exposed card via range.intersectsNode(el):
+        const afterOwner = f.row('owner-after-sel');
+        const spanCard = bgCard('bg-span-1', 'Card spanned by selection');
+        await settle();
+        globalThis.document.getSelection = () => ({
+            isCollapsed: false,
+            anchorNode: prevOwner,
+            focusNode: afterOwner,
+            rangeCount: 1,
+            getRangeAt: () => ({ intersectsNode: (target) => target === spanCard }),
+        });
+        const spanJoin = bgCard('bg-span-2', 'Arrival during spanning selection');
+        await settle();
+        assert.equal(spanCard.dataset.deck, 'open', 'selection spanning across card must not be tucked');
+        assert.equal(spanCard.dataset.deckTucked, undefined);
+        assert.equal(spanJoin.dataset.deck, 'open');
+        globalThis.document.getSelection = origSel;
+    } finally { f.close(); }
+});
+
+test('pure relay stack at top edge with older history stays "{n} notes" without a plus sign', async () => {
+    const f = fixture({ chatId: 1, hasOlderHistory: () => true });
+    try {
+        f.feed.append(f.env.el('div', { className: 'chat-load-older' }));
+        f.note('first relay', { summary: 'First' });
+        const second = f.note('second relay', { summary: 'Second' });
+        await settle();
+        assert.equal(f.act(second).textContent, '2 notes');
+        assert.equal(f.act(second).getAttribute('aria-label'), 'Show 2 notes');
+    } finally { f.close(); }
+});
+
+test('hidden Continue predecessor card with data-bg-foldable is transparent and never inflates stack count', async () => {
+    const f = fixture({ chatId: 1 });
+    try {
+        const makeBg = (id, hidden = false) => {
+            const card = f.env.el('div', { className: 'chat-live-card' });
+            card.dataset.taskId = id;
+            card.dataset.finished = '1';
+            card.dataset.bgFoldable = '1';
+            card.hidden = hidden;
+            const head = f.env.el('div', { className: 'chat-live-summary-button' });
+            const when = f.env.el('span', { className: 'chat-live-when', text: '10:00' });
+            when.dataset.liveWhen = '';
+            head.append(when);
+            const foot = f.env.el('div', { className: 'chat-live-foot' });
+            const end = f.env.el('div', { className: 'chat-live-foot-end' });
+            foot.append(end);
+            card.append(head, foot);
+            f.feed.append(card);
+            f.decks.schedule();
+            return card;
+        };
+        const hiddenPred = makeBg('bg-hidden-pred', true);
+        const visibleOne = makeBg('bg-vis-1', false);
+        await settle();
+        // Only 1 visible card: hidden predecessor must NOT trigger a 2-card stack!
+        assert.equal(visibleOne.dataset.deck, undefined);
+        assert.equal(hiddenPred.dataset.deck, undefined);
+        const visibleTwo = makeBg('bg-vis-2', false);
+        await settle();
+        assert.equal(visibleTwo.dataset.deck, 'closed');
+        assert.equal(f.act(visibleTwo).textContent, '2 updates');
+    } finally { f.close(); }
+});

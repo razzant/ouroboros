@@ -1092,6 +1092,101 @@ test('Web search adopts a read, a return snapshot and a fallback through the sam
     assert.deepEqual(keyShown(), ['deepseek', true, false, 'api:deepseek@team', false], 'a failed own read keeps the adopted Key');
 });
 
+/** Every GET of the settings document waits on its own gate, in the order the reads were made: `answer(i, ok)` lets
+ *  the i-th through (or fails it). */
+function gatedReads(routes) {
+    const original = routes.get('/api/settings');
+    const gates = [];
+    routes.set('/api/settings', async (url, init = {}) => {
+        if (init.method) return original(url, init);
+        const gate = deferred();
+        gates.push(gate);
+        return (await gate.promise) ? original(url, init) : response({ error: 'offline' }, 500);
+    });
+    return { answer: async (i, ok = true) => { gates[i].resolve(ok); await settle(); }, count: () => gates.length };
+}
+
+test('Web search opened cold follows the first read that lands, whoever made it, and never rewrites a choice being typed', async (t) => {
+    forgetSettingRows();
+    const env = setup(t);
+    const server = fakeServer(env.routes, { OUROBOROS_WEBSEARCH_BACKEND: 'openai', OUROBOROS_WEBSEARCH_MODEL: 'gpt-5.2' });
+    const reads = gatedReads(env.routes);
+    const neighbour = readSettings().catch(() => null);  // another page's read, made first and still out
+    const container = new NodeStub();
+    const path = 'models/role/websearch';
+    const handle = settingsPageFor(path).mount(container, { path, row: '', ctx: { readSettings, openSettings() {}, state: { activePage: 'settings', settingsPath: path } } });
+    t.after(() => handle.unmount());
+    await settle();
+    const [source, model, save] = ['#s-websearch-source', '#s-websearch-model', '[data-editor-save]'].map((selector) => container.querySelector(selector));
+    const preview = container.querySelector('[data-websearch-preview]');
+    const facts = () => [source.value || '', model.value || '', source.disabled, model.disabled, save.disabled];
+    assert.equal(reads.count(), 2, 'the page made its own read after the neighbour\'s');
+    await reads.answer(1, false);
+    assert.deepEqual([...facts(), preview.textContent], ['', '', true, true, true, 'Could not be read'], 'its own read failed and nothing was read');
+    await reads.answer(0);
+    await neighbour;
+    await settle();
+    assert.deepEqual(facts(), ['openai', 'gpt-5.2', false, false, false], 'the open form takes the read that landed and unlocks');
+    // The person types; a later read with another stored model leaves the typed choice as it is.
+    model.value = 'gpt-6';
+    await model.fire('input', { target: model });
+    server.values.OUROBOROS_WEBSEARCH_MODEL = 'gpt-5.4';
+    const later = readSettings();
+    await settle();
+    await reads.answer(2);
+    await later;
+    await settle();
+    assert.deepEqual(facts(), ['openai', 'gpt-6', false, false, false], 'a read landing elsewhere does not rewrite the form being edited');
+});
+
+test('Web search ends on the document the reader accepted when its own read answers late with an older one', async (t) => {
+    forgetSettingRows();
+    const env = setup(t);
+    const server = fakeServer(env.routes, { OUROBOROS_WEBSEARCH_BACKEND: 'openai', OUROBOROS_WEBSEARCH_MODEL: 'gpt-5.4' });
+    const reads = gatedReads(env.routes);
+    const container = new NodeStub();
+    const path = 'models/role/websearch';
+    const handle = settingsPageFor(path).mount(container, { path, row: '', ctx: { readSettings, openSettings() {}, state: { activePage: 'settings', settingsPath: path } } });
+    t.after(() => handle.unmount());
+    await settle();
+    const [source, model] = ['#s-websearch-source', '#s-websearch-model'].map((selector) => container.querySelector(selector));
+    const neighbour = readSettings();  // made elsewhere after the page's own read, and answered first
+    await settle();
+    await reads.answer(1);
+    await neighbour;
+    assert.deepEqual([source.value, model.value], ['openai', 'gpt-5.4'], 'the open form takes the read that landed');
+    // The page's own read answers last with what the server held before: the reader keeps the newer document, and so does the form.
+    Object.assign(server.values, { OUROBOROS_WEBSEARCH_BACKEND: 'auto', OUROBOROS_WEBSEARCH_MODEL: 'older-model' });
+    await reads.answer(0);
+    assert.deepEqual([source.value, model.value], ['openai', 'gpt-5.4'], 'an overtaken answer puts no older document on the form');
+});
+
+test('Local model applies what a deployment fixes from the first read that lands, its own or another page\'s', async (t) => {
+    forgetSettingRows();
+    const env = setup(t);
+    const server = fakeServer(env.routes, LOCAL_MODEL);
+    const document = server.document;
+    server.document = () => { const read = document(); read._meta.policy_state = { deployment: { checker: { local: true } } }; return read; };
+    env.routes.set('/api/local-model/status', async () => response(state('offline', 'ok', { runtime_install: 'offered' })));
+    const reads = gatedReads(env.routes);
+    const neighbour = readSettings().catch(() => null);
+    const container = new NodeStub();
+    const handle = settingsPageFor('models/local').mount(container, { path: 'models/local', row: '', ctx: { readSettings, state: { activePage: 'settings', settingsPath: 'models/local' } } });
+    t.after(() => handle.unmount());
+    const find = container.querySelector.bind(container);  // the stub knows no `a b`: the fields the policy reads
+    container.querySelector = (selector) => selector.split(' ').reduce((node, part) => node && (node === container ? find(part) : inside(node, part)), container);
+    await settle();
+    const source = container.querySelectorAll('[data-setting-row]').find((node) => node.dataset.settingRow === 'LOCAL_MODEL_SOURCE');
+    const fixed = () => [inside(source, '[data-setting-control]').readOnly === true, container.querySelector('[data-local-model-fixed]').hidden];
+    await reads.answer(1, false);
+    assert.deepEqual(fixed(), [false, true], 'nothing read: nothing is said to be fixed');
+    await reads.answer(0);
+    await neighbour;
+    await settle();
+    assert.deepEqual([inside(source, '[data-setting-control]').value, ...fixed()], ['org/model-GGUF', true, false],
+        'the read that landed fills the rows and the page applies what the organization fixes');
+});
+
 test('the fallbacks keep their per-role entries through an order change, a removal and one fallback\'s own Save', () => {
     const list = fallbackEntries(VALUES);
     assert.deepEqual(list.map((entry) => [entry.value, entry.context]), [['anthropic::claude-a', 0], ['moonshotai/kimi', 128000], ['openai::gpt-b', 0]]);
@@ -1747,6 +1842,47 @@ test("an install's own record outranks the last start's error, in its words, its
     await page.status({ ...REFUSED, runtime_status: 'install_ok' });
     assert.equal(page.words(), 'Offline · runtime installed');
     assert.equal(page.container.querySelector('#local-model-diagnostics').hidden, true, 'no Details of the earlier start');
+});
+
+test('a first install asks nothing; an install over an installed runtime is an update the person confirms or cancels', async (t) => {
+    const page = await localModelPage(t);
+    const questions = [];
+    let answer = false;
+    page.ctx.ask = async (question) => { questions.push(question); return answer; };
+    // No runtime is installed: the server takes the verified version, and the press goes straight to it.
+    await page.status(state('offline', 'missing', { runtime_package_version: '', runtime_verified_version: '0.3.38' }));
+    await page.press(page.install);
+    assert.deepEqual([questions.length, page.asked.splice(0)], [0, [{ start_after_install: LAUNCH }]]);
+    // One is installed and could not read the file: the same press would take the newest release. Cancel sends nothing.
+    await page.status({ ...REFUSED, runtime_package_version: '0.3.19', runtime_verified_version: '0.3.38' });
+    await page.press(page.install);
+    assert.equal(questions.length, 1);
+    assert.deepEqual([questions[0].title, questions[0].confirmLabel, questions[0].bodyParams],
+        ['Update the local runtime?', 'Update', { installed: '0.3.19', verified: '0.3.38' }]);
+    // It says what pip takes and what follows if that is newer than the verified version; the newest may be the verified one.
+    assert.match(questions[0].body, /^This installs the newest llama-cpp-python release pip finds\. Installed now: \{installed\}\. Verified with Ouroboros: \{verified\}\. If it is newer than \{verified\}, Ouroboros has not checked it, and /);
+    assert.doesNotMatch(questions[0].body, /which Ouroboros has not checked/);
+    assert.deepEqual([page.asked, page.install.disabled, page.action()], [[], false, '']);
+    answer = true;
+    await page.press(page.install);
+    assert.deepEqual([questions.length, page.asked], [2, [{ start_after_install: LAUNCH }]]);
+    // The result names the version the install left, and the verified one when it is another.
+    for (const [version, text] of [['0.3.38', 'Offline · runtime 0.3.38 installed'],
+        ['0.3.40', 'Offline · runtime 0.3.40 installed · Ouroboros is verified with 0.3.38'], ['', 'Offline · runtime installed']]) {
+        const installed = state('offline', 'install_ok', { runtime_package_version: version, runtime_verified_version: '0.3.38' });
+        assert.equal(localModelStatusWords(installed).text, text);
+        assert.equal(localModelStatusWords(installed, { setup: true }).text, text, 'setup says the same');
+    }
+    // An install that went on to start the model says the version beside that model's state, while it loads and runs.
+    const started = (status, extra = {}) => state(status, 'ok', { started_after_install: true, runtime_package_version: '0.3.38',
+        runtime_verified_version: '0.3.38', context_length: 80000, gpu: { layers: -1, note: '' }, ...extra });
+    assert.equal(localModelStatusWords(started('ready')).text, 'Ready · context 80000 · on the GPU · runtime 0.3.38 installed');
+    assert.equal(localModelStatusWords(started('ready'), { setup: true }).text, 'Ready (ctx: 80000) · runtime 0.3.38 installed');
+    assert.equal(localModelStatusWords(started('loading', { runtime_package_version: '0.3.40' })).text,
+        'Loading · runtime 0.3.40 installed · Ouroboros is verified with 0.3.38');
+    assert.equal(localModelStatusWords(started('ready', { started_after_install: false })).text, 'Ready · context 80000 · on the GPU', 'a plain start says no install');
+    const missing = { error: 'Model file not found: /models/none.gguf', started_after_install: true };
+    assert.equal(localModelStatusWords(started('error', missing)).text, 'Error · Model file not found: /models/none.gguf · runtime 0.3.38 installed', 'a start the install asked for and that failed still names the engine');
 });
 
 test('a server that outlived its kill is still offered Stop, and a later Stop that ends it takes Stop away', async (t) => {

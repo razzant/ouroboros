@@ -267,9 +267,9 @@ def _start_request(ctx: ToolContext, route: "DelegationRoute", authority: "Deleg
     # credentialProfileId is the account pin (D-U5), reviewer-slot wire contract; strict
     # (D-U6). In the stored canonical body, so a retry_of replay stays byte-identical. A
     # level the model slug encodes is the route's identity: no different effort rides beside it.
-    from ouroboros.route_spec import harness_model_named_effort
+    from ouroboros.route_spec import session_model_named_effort
 
-    effort = harness_model_named_effort(target.provider_route, target.model_id) or target.effort
+    effort = session_model_named_effort(target.provider_route, target.model_id) or target.effort
     for key, value in (("model", target.model_id), ("effort", effort), ("credentialProfileId", target.credential_ref)):
         if value:
             request[key] = value
@@ -375,7 +375,7 @@ def _start_actor_binding(ctx, drive, retry_token, continuation_token, text, cano
 def _start_route_refusal(ctx, gateway, route, authority, retry_token):
     """Check the bound route before preparing new inputs. A retry keeps its original invocation and authority."""
     from ouroboros.delegate_evidence import record_start_blocked
-    from ouroboros.subagents import resolve_subagent_executor, route_health
+    from ouroboros.subagents import family_refusal_detail, resolve_subagent_executor, route_health, route_refusal_detail
 
     unavailable, reset_at = route_health(gateway, route.route_id, authority, route_model=route.model,
                                          pinned_profile=route.profile_id)
@@ -384,10 +384,10 @@ def _start_route_refusal(ctx, gateway, route, authority, retry_token):
         return None
     record_start_blocked(ctx, str(getattr(ctx, "task_id", "") or ""), resolution.reason)
     note_limit_failure(resolution.reason)
-    return _fail("delegate_start", resolution.reason,
-                 "The delegated route cannot run now. This is a typed blocker: do NOT "
-                 "silently fall back onto metered API spend — decide explicitly "
-                 "(wait for the reset, deliver partial work, or ask the parent).",
+    detail = route_refusal_detail(resolution.reason)
+    if retry_token and family_refusal_detail(resolution.reason):  # this call sent nothing; the first may have
+        detail += " The original start stays pending and its outcome unknown; retry_of can look it up again."
+    return _fail("delegate_start", resolution.reason, detail,
                  executor="blocked", reset_at=resolution.reset_at, route=route.route_id,
                  **({"pending_invocation_id": retry_token, "retry_hint": _RETRY_HINT} if retry_token
                     else {"definitely_unrun": True}))
@@ -1348,7 +1348,7 @@ def get_tools() -> List[ToolEntry]:
                     "sessions default full; ordinary continue_from keeps the narrower prior access). Plan implementation uses its recorded ceiling. Explicit readonly "
                     "authority wins. Omit on retry_of."},
                 "effort": {"type": "string", "enum": ["auto", *EFFORT_SCALE], "default": "auto", "description":
-                    "The run's reasoning effort: auto/omitted = this room's primary clamped into its helper "
+                    "The run's reasoning effort: auto/omitted = the delegating work's level, clamped into its helper "
                     "bounds. A level in the model name always holds; otherwise in Cyber Pro my request is applied as asked; "
                     "otherwise a row my human pinned keeps its level; otherwise a request beyond the bounds runs at the "
                     "nearest bound. The receipt says so. Omit on retry_of."},

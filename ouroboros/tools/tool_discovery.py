@@ -356,6 +356,26 @@ def schema_reader_for(schemas):
     return available
 
 
+def local_catalog_schema_lookup(schemas):
+    """For the built-in model's readers of calls written in its text (``llm_local._chat_local``):
+    ``lookup(name) -> parameters`` of a tool the acting registry may call (``ToolRegistry.get_schema_by_name``: built-in,
+    extension or MCP, by the actor's own policy), None for any other name; itself None unless ``schemas`` are the text
+    loop's own marked selection (a direct call, voice, plain rows), where a reply's calls stay the request's tools.
+
+    The standing schemas save context and grant nothing (this module's docstring), so a call the reply writes may name
+    any tool; dispatch admits, refuses or calls it unknown by the same gates as a call the server returns. A rule apart
+    from ``loop_llm_call._main_schema_reader``, which gives the local send no reader: change them together."""
+    registry = _catalog_registry(schemas)
+    if registry is None:
+        return None
+
+    def lookup(name):
+        parameters = ((registry.get_schema_by_name(name) or {}).get("function") or {}).get("parameters")
+        return parameters if isinstance(parameters, dict) else None
+
+    return lookup
+
+
 def _read_schema(registry: "ToolRegistry", ctx: Any, name: str, resident) -> str:
     """Permission is current. The parameters of a read issued by custom Chat belong to its physical send."""
     function = None

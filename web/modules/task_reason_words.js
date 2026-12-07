@@ -8,8 +8,13 @@ export const TASK_CAUSE_PHRASES = {
     admission_close_unconfirmed: "Reviewers approved this answer; the supervisor did not confirm that task admission was closed.",
     author_stop: "Ouroboros stopped with unfinished work.",
     review_outcome_received: "Ouroboros received the reviewers' outcome and finished on that.",
-    author_finish: "Ouroboros delivered this answer without the reviewers' sign-off.",
-    author_finish_pending: "Ouroboros delivered this answer before the reviewers answered; their verdict is kept when it arrives.",
+    // The author's own decision, never its delivery; finishCause names what it went over when the record says.
+    author_finish: "Ouroboros chose to finish with this answer without the reviewers' sign-off.",
+    author_finish_pending: "Ouroboros chose to finish before the reviewers' verdict; it is kept when it arrives.",
+    author_finish_over_fail: "Ouroboros received the reviewers' FAIL of this answer and chose to finish with it unchanged.",
+    author_finish_revised: "The reviewers judged an earlier version of this answer; Ouroboros chose to finish with a revised one they did not review.",
+    author_finish_revised_unjudged: "No verdict formed on the review of an earlier version of this answer; Ouroboros chose to finish with a revised one nobody reviewed.",
+    author_finish_revised_unsent: "The review of an earlier version of this answer was never sent; Ouroboros chose to finish with a revised one nobody reviewed.",
     review_degraded: "The reviewers did not reach a verdict on this answer.",
     infra_failure: "The review could not run because of an infrastructure failure, so there is no verdict.",
     acceptance_preparation_failed: "Ouroboros could not assemble the evidence for this answer's review, so this preparation attempt dispatched no new reviewers; the work itself is kept.",
@@ -24,6 +29,7 @@ export const TASK_CAUSE_PHRASES = {
     no_actionable_changes: "The re-review was not clean and suggested nothing to change.",
     identical_acceptance_refused: "Nothing had changed since the last review, so the recorded verdict stands.",
     review_skipped_deadline_reserve: "There was not enough time left to review the answer.",
+    result_review_not_dispatched: "The required review of this answer was not sent.",
     delivery_binding_superseded: "The answer or its evidence changed, so the earlier review no longer covered it.",
     owner_followup: "A new message from you arrived, so the review was set aside for it.",
     evidence_refresh: "The work changed after the review was frozen, so it no longer covered the answer.",
@@ -124,6 +130,9 @@ export const TASK_CAUSE_PHRASES = {
     finalization_incomplete_delivered: "The answer was delivered. The task stopped before its review evidence, artifacts and cost accounting were stored.",
     terminal_delivery_exhausted: "Sending the final answer was not confirmed after the delivery attempts ran out",
     terminal_delivery_unknown: "Delivery of this final answer is unconfirmed. The result is in task details.",
+    // Beside an author's finish, a card's row fact: the sender's receipt of that exact answer, else its sending unconfirmed.
+    answer_sent: "Ouroboros sent this exact answer to the task's room.",
+    answer_delivery_unconfirmed: "Sending this exact answer to the task's room is not confirmed.",
     // Presentation only; no producer stamps this as a reason code.
     reason_undescribed: "The recorded reason has no description yet.",
 };

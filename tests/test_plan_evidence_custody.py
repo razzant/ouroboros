@@ -1,8 +1,8 @@
 """#2756: an own task-store file the council sees only in part keeps its whole source.
 
 ``plan_task`` attaches a file of the caller's own ``task_drive``/``artifact_store`` as a head cut at
-the per-item bound or as a selection, whose sha256/bytes describe the whole file. The exact bytes
-that part and its hash were read from are retained at admission in the asking task's artifact store
+the per-item bound or as a selection. The whole-file attachment keeps the original behind its head;
+the selection keeps only its selected bytes. Both are retained at admission in the asking task's artifact store
 (``store_actor_source_bytes``), and the ``task_source`` ref travels to the readers: each
 participant's delivery, the ask row of the plan record and its source closure. Driven through the
 real ``plan_task`` preparation, packet, ledger and record (fake substrate), the real task-drive
@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import gzip
 import hashlib
+import json
 import os
 from pathlib import Path
 import time
@@ -73,18 +74,25 @@ def test_a_part_the_council_saw_keeps_its_whole_source_through_the_task_drive_pr
     assert ask["omissions"] == [{"locator": "evidence.md", "reason": f"truncated_to_{EVIDENCE_PER_ITEM_BYTES}"}]
 
     request = sub.calls[0]["request"]
-    file = task_artifact_dir_path(harness.drive, "task-1") / held["path"]
+    store = task_artifact_dir_path(harness.drive, "task-1")
     packet = _user_text(request.slot_messages["api1"][-1]["content"])
     session = str(request.slot_session_tasks["sess1"])
     for delivery in (packet, session):
         assert big[:EVIDENCE_PER_ITEM_BYTES].decode() in delivery and "001501 planning evidence line" in delivery
         assert "001400 planning evidence line" not in delivery  # past the head, outside the selection
         assert held["sha256"] in delivery and log_ref["sha256"] in delivery
-    assert f"`{file}`" in packet and f"`{file}`" in session
     assert "No file tools" in packet and "read_file(root=" not in packet
-    for participant in ask["participants"]:
-        retained = read_source(harness.drive, "task-1", participant["delivery_ref"]).decode("utf-8")
-        assert held["path"] in retained and log_ref["path"] in retained
+    deliveries = {p["seat_id"]: read_source(harness.drive, "task-1", p["delivery_ref"]).decode("utf-8")
+                  for p in ask["participants"]}
+    # A retained API delivery is a JSON message array; a retained session task is plain text.
+    saved_messages = json.loads(deliveries["api1"])
+    assert saved_messages == request.slot_messages["api1"] and deliveries["sess1"] == session
+    saved_packet = _user_text(saved_messages[-1]["content"])
+    # Check the native absolute path and its exact retained scope, not the store's POSIX-relative locator.
+    for delivery, reader in ((saved_packet, "No file tools: ask for ranges of"), (deliveries["sess1"], "Read")):
+        for ref, scope in ((held, "whole file"), (line_ref, "explicit selection"), (log_ref, "explicit selection")):
+            assert (f"Retained {scope}: {ref['size']} bytes, sha256={ref['sha256']}. "
+                    f"{reader} `{store / ref['path']}`") in delivery, ref["path"]
 
     (drv / "evidence.md").write_bytes(b"rewritten after the ask\n")
     old = time.time() - 8 * 86400
