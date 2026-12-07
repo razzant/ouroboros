@@ -835,13 +835,19 @@ def test_containment_failure_waits_for_the_owner(tmp_path: pathlib.Path) -> None
 
 
 def _custody(monkeypatch: pytest.MonkeyPatch, layer: _Layer, *, record_fails: bool = False,
-             child: str = f"import sys; sys.stderr.write({BANNER!r})", wrap: Any = None) -> None:
+             child: str = f"import sys; sys.stderr.write({BANNER!r})", wrap: Any = None,
+             spawned: Any = None, refuse: Any = None) -> None:
     """``spawn_supervised`` with its real failure shape: on_spawn runs; on any error the child is killed and
     ``RuntimeError`` is raised from that error, its pipes left as the real one leaves them (open). By default
-    the child prints the Win32-OpenSSH banner; ``wrap(proc)`` may replace its streams first."""
+    the child prints the Win32-OpenSSH banner; ``wrap(proc)`` may replace its streams first. ``spawned`` records
+    ``("spawn", popen_kwargs)`` per call; ``refuse`` is raised as ``Popen`` raises it (no process created)."""
     from ouroboros import process_custody
 
     def spawn_supervised(argv: list[str], *, on_spawn: Any, **_kw: Any) -> subprocess.Popen:
+        if spawned is not None:
+            spawned.append(("spawn", _kw))
+        if refuse is not None:
+            raise refuse
         proc = subprocess.Popen([sys.executable, "-c", child],
                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         if wrap is not None:
@@ -920,7 +926,7 @@ def test_a_refused_contained_spawn_closes_its_pipes_and_is_not_current(tmp_path:
     holder = _holder(tmp_path, [])
     holder._link16, holder._remote_door_dir = "0123456789abcdef", DOOR
     _custody(monkeypatch, _Layer(), record_fails=True)
-    monkeypatch.setattr(peer_win_ssh, "_hand_door", lambda _port, _pid: None)  # the door listener is held (R7)
+    monkeypatch.setattr(peer_win_ssh, "_lend_door", lambda _port: None, raising=False)  # the door is lent (R8)
     monkeypatch.setattr(peer_win_ssh, "_free_loopback_port", lambda _exclude: 50111)
     spawned: list[Any] = []
     spawn = holder._spawn_master
@@ -1392,9 +1398,8 @@ def _version_rise(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, banne
     return holder._establish_rise()[4], calls
 
 
-@pytest.mark.parametrize("banner", ["OpenSSH_for_Windows_7.6p1, LibreSSL 2.6.4", "OpenSSH_for_Windows_7.1p1",
-                                    "OpenSSH_for_Windows, LibreSSL 2.6.4"])
-def test_r5_f5_an_older_or_unreadable_win32_openssh_is_refused_before_any_connection(
+@pytest.mark.parametrize("banner", ["OpenSSH_for_Windows_7.6p1, LibreSSL 2.6.4", "OpenSSH_for_Windows_7.1p1"])
+def test_r5_f5_an_older_win32_openssh_is_refused_before_any_connection(
         tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, banner: str) -> None:
     """F5: below OpenSSH for Windows 7.7 (the oldest source tag whose forward path this channel was checked against)
     the holder refuses before ``ssh -G`` or any connection, naming what it found, what it needs and how to update."""
@@ -2051,8 +2056,26 @@ def test_r7_h1_the_decision_covers_a_real_pipe_read_or_unread() -> None:
 def test_r7_m1_a_release_cut_short_is_no_version_and_is_asked_again(tmp_path: pathlib.Path,
                                                                      monkeypatch: pytest.MonkeyPatch, banner: str) -> None:
     """M1 (Astra R6): a completed ``ssh -V`` whose release is cut short (Astra: ``7.6p`` gave ``ssh_too_old`` twice,
-    ``9.5p`` allowed the client twice, the second time from the cache). Only a whole ``X.YpZ`` token, or a banner that
-    goes on after naming none, is an answer: a cut one refuses retryably, is not cached, and the next rise asks again."""
+    ``9.5p`` allowed the client twice, the second time from the cache) refuses retryably, is not cached, and the next
+    rise asks again."""
+    _asked_again(tmp_path, monkeypatch, banner)
+
+
+@pytest.mark.parametrize("banner", ["OpenSSH_for_Windows, LibreSSL 2.6.4", "OpenSSH_for_Windows LibreSSL 3.8.2",
+                                    "OpenSSH_for_Windows_9.5p2x, LibreSSL 3.8.2", "", "LibreSSL 3.8.2",
+                                    "OpenSSH_for_Win"])
+def test_r8_g2_only_a_whole_release_token_is_an_answer(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch,
+                                                       banner: str) -> None:
+    """G2 (Astra R7): ``OpenSSH_for_Windows, LibreSSL 2.6.4`` names no release, yet it was read as an answer, cached and
+    refused as ``ssh_too_old`` for as long as the file stayed the same. Only a whole ``OpenSSH_for_Windows_X.YpZ`` token
+    ending at a separator or the line's end is an answer. A bare name, a token that runs on, an empty or foreign output
+    (no whole release of any OpenSSH) is none: ``ssh_version_unread``, nothing cached, asked again."""
+    _asked_again(tmp_path, monkeypatch, banner)
+
+
+def _asked_again(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, banner: str) -> None:
+    """``ssh -V`` answers ``banner``, then a whole release: the first rise refuses retryably and caches nothing, the
+    second asks again and goes on (to the forward this fake ``ssh -G`` reports)."""
     asked: list[str] = []
     answers = iter([PeerSshCommandResult(0, "", banner + "\r\n"),
                     PeerSshCommandResult(0, "", _WIN32_BANNERS["9.5p2"] + "\r\n")])
@@ -2146,48 +2169,289 @@ def _contained_rise(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> 
     return failure, child, holder
 
 
-def test_r7_h2_every_tunnel_ssh_holds_the_door_listener_before_it_runs(tmp_path: pathlib.Path,
-                                                                      monkeypatch: pytest.MonkeyPatch) -> None:
-    """H2 (Astra R6, high): the door's exclusive ``127.0.0.1`` listener must outlive every ssh.exe that can deliver a
-    letter to it, this process included. Each tunnel ssh.exe gets its own reference to that listener (the rise's own
-    door port) while it is still suspended in its Job: create, assign, door, resume."""
+_BASE = 0x2B4  # the base provider handle the faked SIO_BASE_HANDLE reports for a loan's copy
+
+
+class _StartupInfo:
+    """``subprocess.STARTUPINFO`` off Windows: the custody fake never hands it to a real ``Popen``."""
+
+    def __init__(self, **kw: Any) -> None:
+        self.lpAttributeList = kw.get("lpAttributeList") or {"handle_list": []}
+
+
+class _DoorListener(socket.socket):
+    """The letters door's real listener; each ``dup`` (a loan's private copy) is kept, or fails as ``dup_error``."""
+
+    def dup(self) -> socket.socket:
+        if self.dup_error is not None:
+            raise self.dup_error
+        copy = super().dup()
+        self.copies.append(copy)
+        return copy
+
+
+def _winerror(code: int) -> OSError:
+    """An ``OSError`` carrying the Windows error ``code`` on every platform."""
+    return type("WinError", (OSError,), {"winerror": code})(f"Windows error {code}")
+
+
+@pytest.fixture
+def door(monkeypatch: pytest.MonkeyPatch) -> Any:
+    """The real loan path (``peer_door.lend_door_listener``, ``platform_tcp_owner.lend_listener``) over a real listener
+    registered as the door on 50222, only the Win32 calls faked: ``WSAIoctl(SIO_BASE_HANDLE)`` reports ``_BASE`` (or
+    fails with ``base_error``) and ``SetHandleInformation`` is recorded (or fails). ``door(calls, ...)`` installs it."""
+    import ctypes
+
+    from ouroboros import peer_door, platform_layer
+
+    made: list[_DoorListener] = []
+
+    def install(calls: list, *, held: bool = True, base_error: int = 0, inherit_error: Any = None,
+                dup_error: Any = None) -> _DoorListener:
+        listener = _DoorListener(socket.AF_INET, socket.SOCK_STREAM)
+        made.append(listener)
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        listener.copies, listener.dup_error = [], dup_error
+        monkeypatch.setattr(peer_door, "_DOOR_SOCKETS", {50222: listener} if held else {})
+
+        def wsa_ioctl(_sock: int, code: int, _in: Any, _in_len: int, out: Any, _out_len: int, _size: Any,
+                      _overlapped: Any, _routine: Any) -> int:
+            calls.append(("base", code))
+            if base_error:
+                return -1
+            out._obj.value = _BASE
+            return 0
+
+        def set_handle_inheritable(handle: int, inheritable: bool) -> None:
+            calls.append(("inherit", handle, inheritable))
+            if inherit_error is not None and inheritable:
+                raise inherit_error
+
+        monkeypatch.setattr(platform_layer, "_ws2_32", SimpleNamespace(WSAIoctl=wsa_ioctl), raising=False)
+        monkeypatch.setattr(ctypes, "get_last_error", lambda: base_error, raising=False)
+        monkeypatch.setattr(os, "set_handle_inheritable", set_handle_inheritable, raising=False)
+        if sys.platform != "win32":
+            monkeypatch.setattr(subprocess, "STARTUPINFO", _StartupInfo, raising=False)
+        return listener
+
+    yield install
+    for listener in made:
+        for sock in (listener, *listener.copies):
+            sock.close()
+
+
+def test_r8_g1_each_tunnel_ssh_inherits_the_door_listener_through_its_own_handle_list(
+        tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, door: Any) -> None:
+    """G1 (Astra R7, high): ``DuplicateHandle`` must not carry a socket into another process, so the tunnel ssh.exe
+    inherits instead. A private copy of the door listener has its base provider handle (``SIO_BASE_HANDLE``) made
+    inheritable; that handle alone is in the new process's ``PROC_THREAD_ATTRIBUTE_HANDLE_LIST`` (CPython adds the std
+    handles) and ``close_fds`` keeps every other inheritable handle out. The flag is cleared and the copy closed as soon
+    as ``CreateProcess`` returned, before the Job and the resume. The door's own listener is never touched."""
     layer = _Layer()
-    _custody(monkeypatch, layer)
-    monkeypatch.setattr(peer_win_ssh, "_hand_door", lambda port, pid: layer.calls.append(("door", port, pid)),
-                        raising=False)
+    _custody(monkeypatch, layer, spawned=layer.calls)
+    listener = door(layer.calls)
     failure, child, _holder_ = _contained_rise(tmp_path, monkeypatch)
     assert failure is not None and failure.subreason == "test_done" and child is not None
-    assert [call[0] for call in layer.calls[:4]] == ["create", "assign", "door", "resume"]
-    assert layer.calls[2] == ("door", 50222, child.pid)
+    assert [call[0] for call in layer.calls] == ["base", "inherit", "spawn", "inherit", "create", "assign", "resume"]
+    assert layer.calls[0] == ("base", 0x48000022) and layer.calls[-1] == ("resume", child.pid)
+    assert layer.calls[1] == ("inherit", _BASE, True) and layer.calls[3] == ("inherit", _BASE, False)
+    spawned = layer.calls[2][1]
+    assert spawned["startupinfo"].lpAttributeList == {"handle_list": [_BASE]} and spawned["close_fds"] is True
+    assert spawned["suspended"] is True and (spawned["stdin"], spawned["stderr"]) == (subprocess.DEVNULL, subprocess.PIPE)
+    assert len(listener.copies) == 1 and listener.copies[0].fileno() == -1 and listener.fileno() != -1
 
 
-def test_r7_h2_a_door_listener_that_cannot_be_held_never_runs_the_tunnel_ssh(tmp_path: pathlib.Path,
-                                                                            monkeypatch: pytest.MonkeyPatch) -> None:
-    """H2: if the door's listener cannot be handed to the new ssh.exe, that ssh.exe never runs (its Job is closed,
-    nothing resumed) and the rise fails as a retryable ``door_not_ready``."""
+def test_r8_g1_a_spawn_refused_before_create_process_still_releases_the_loan(
+        tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, door: Any) -> None:
+    """G1: when custody refuses before ``CreateProcess`` (Pause, a stop), the loan is released all the same: no handle
+    to the door listener stays inheritable in this process."""
     layer = _Layer()
-    _custody(monkeypatch, layer)
+    _custody(monkeypatch, layer, spawned=layer.calls, refuse=OSError("spawn refused while paused"))
+    listener = door(layer.calls)
+    failure, child, _holder_ = _contained_rise(tmp_path, monkeypatch)
+    assert (failure.reason, failure.subreason) == (REASON_SESSION_CLOSED, "spawn_failed") and child is None
+    assert [call[0] for call in layer.calls] == ["base", "inherit", "spawn", "inherit"]
+    assert layer.calls[-1] == ("inherit", _BASE, False) and listener.copies[0].fileno() == -1
 
-    def refuse(port: int, pid: int) -> None:
-        raise OSError(f"this process holds no letters door listener on port {port}")
 
-    monkeypatch.setattr(peer_win_ssh, "_hand_door", refuse, raising=False)
+def test_r8_g1_one_shot_helpers_never_inherit_the_door_listener(tmp_path: pathlib.Path,
+                                                                monkeypatch: pytest.MonkeyPatch, door: Any) -> None:
+    """G1: only a tunnel (it carries ``-R``) inherits the door listener; ``-V``, ``-G`` and one-shot commands get no
+    loan, no handle list and no changed inherit flag."""
+    layer = _Layer()
+    _custody(monkeypatch, layer, spawned=layer.calls)
+    door(layer.calls)
+    assert peer_win_ssh._run_helper(["ssh.exe", "-V"], tmp_path, 5.0, shutdown_begun=lambda _closing: False).ok
+    assert [call[0] for call in layer.calls][:4] == ["spawn", "create", "assign", "resume"]
+    assert not {"startupinfo", "close_fds"} & set(layer.calls[0][1])
+    assert not [call for call in layer.calls if call[0] in ("base", "inherit")]
+
+
+def test_r8_g1_no_spawn_of_ours_inherits_every_inheritable_handle() -> None:
+    """G1: a loan's handle is inheritable only around its one ``CreateProcess``, and only that call lists it. CPython's
+    ``Popen`` with ``close_fds`` (its default) lets a child inherit no unlisted handle, so another spawn of ours cannot
+    take it meanwhile: this pins that no code of ours spawns inheriting every inheritable handle."""
+    root = pathlib.Path(peer_win_ssh.__file__).resolve().parent
+    found = [f"{path.name}:{number}" for path in sorted(root.rglob("*.py"))
+             for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1)
+             if re.search(r"close_fds\s*=\s*False|\bos\.(?:system|spawn\w*)\(|_winapi\.CreateProcess\(", line)]
+    assert found == []
+
+
+@pytest.mark.parametrize("held", ["absent", "closed", "copy_short", "base_short"])
+def test_r8_g3_a_door_gone_or_short_of_resources_is_retried_and_creates_no_ssh(
+        tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, door: Any, held: str) -> None:
+    """G3 (Astra R7): a door that stopped or is restarting (no listener on the rise's port, or a closed one), or a copy
+    or base handle refused for lack of resources (WSAENOBUFS), may be fine at the next attempt: ``door_not_ready``,
+    retried. No ssh.exe is created, so none can run without the door's listener."""
+    layer = _Layer()
+    _custody(monkeypatch, layer, spawned=layer.calls)
+    listener = door(layer.calls, held=held != "absent", base_error=10055 if held == "base_short" else 0,
+                    dup_error=_winerror(10055) if held == "copy_short" else None)
+    if held == "closed":
+        listener.close()
     failure, child, holder = _contained_rise(tmp_path, monkeypatch)
-    assert (failure.reason, failure.subreason) == (REASON_SESSION_CLOSED, "door_not_ready")
-    assert "port 50222" in failure.detail and not [c for c in layer.calls if c[0] == "resume"]
-    assert ("close", "job-1") in layer.calls and holder._current_proc is None
+    assert (failure.reason, failure.subreason) == (REASON_SESSION_CLOSED, "door_not_ready") and child is None
+    assert "port 50222" in failure.detail and holder._current_proc is None
+    assert layer.calls == ([("base", 0x48000022)] if held == "base_short" else [])  # nothing created or inherited
+    assert all(copy.fileno() == -1 for copy in listener.copies)
     holder.request_stop()  # the wait returns at once; the recorded state is what this checks
     holder._wait_after_failure(failure, immediate=False)
     assert holder.status().next_retry_at is not None
 
 
-def test_r7_h2_one_shot_helpers_never_hold_the_door_listener(tmp_path: pathlib.Path,
-                                                            monkeypatch: pytest.MonkeyPatch) -> None:
-    """H2: only a tunnel (it carries ``-R``) gets the door's listener; ``-V``, ``-G`` and one-shot commands never."""
+@pytest.mark.parametrize("refusal", ["base_handle", "inherit_flag", "copy"])
+def test_r8_g3_a_provider_refusal_is_lasting_and_named_for_the_owner(
+        tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, door: Any, refusal: str) -> None:
+    """G3 (Astra R7): a network provider that will not let a child inherit the door listener (``SIO_BASE_HANDLE``
+    refused, the inherit flag refused, the socket copy refused) refuses the same way at every attempt. It was retried
+    as ``door_not_ready`` every minute at most, forever. Now it is ``peer_door_unshareable``: no ssh.exe is created, the
+    holder waits for the owner, and the owner reads what happened and what to do."""
+    from ouroboros import peer_ssh_manager
+
     layer = _Layer()
-    _custody(monkeypatch, layer)
-    monkeypatch.setattr(peer_win_ssh, "_hand_door", lambda port, pid: layer.calls.append(("door", port, pid)),
-                        raising=False)
-    assert peer_win_ssh._run_helper(["ssh.exe", "-V"], tmp_path, 5.0, shutdown_begun=lambda _closing: False).ok
-    assert [call[0] for call in layer.calls][:3] == ["create", "assign", "resume"]
-    assert not [call for call in layer.calls if call[0] == "door"]
+    _custody(monkeypatch, layer, spawned=layer.calls)
+    listener = door(layer.calls, base_error=10045 if refusal == "base_handle" else 0,
+                    inherit_error=_winerror(87) if refusal == "inherit_flag" else None,
+                    dup_error=_winerror(10106) if refusal == "copy" else None)
+    failure, child, holder = _contained_rise(tmp_path, monkeypatch)
+    assert (failure.reason, failure.subreason) == ("peer_door_unshareable", "provider") and child is None
+    assert not [call for call in layer.calls if call[0] in ("spawn", "create", "resume")]
+    assert all(copy.fileno() == -1 for copy in listener.copies) and listener.fileno() != -1
+    holder.request_stop()  # the wait returns at once; the recorded state is what this checks
+    holder._wait_after_failure(failure, immediate=False)
+    status = holder.status()
+    assert (status.state, status.reason, status.next_retry_at) == (STATE_FAILED, "peer_door_unshareable", None)
+    error = peer_ssh_manager._ssh_failure_to_link_error(failure.reason, failure.subreason, failure.detail,
+                                                       alias="train31")
+    assert (error.code, error.status) == ("peer_door_unshareable", 503)
+    assert all(words in str(error) for words in ("ssh.exe", "letters door", "network add-on", "try again"))
+
+
+class _RaceStream:
+    """A pipe whose first read returns ``first`` at once and whose next one returns ``last`` only once ``go`` is set
+    (``waiting`` says the reader asked for it): the last block of a child that has exited, read after a size check."""
+
+    def __init__(self, first: bytes, last: bytes) -> None:
+        self._blocks, self._stream = [first, last], None
+        self.waiting, self.go = threading.Event(), threading.Event()
+
+    def install(self, proc: subprocess.Popen, name: str) -> None:
+        self._stream = getattr(proc, name)
+        setattr(proc, name, self)
+
+    def read1(self, _size: int = -1) -> bytes:
+        if len(self._blocks) == 1:
+            self.waiting.set()
+            self.go.wait(10)
+        return self._blocks.pop(0) if self._blocks else b""
+
+    def close(self) -> None:
+        if self._stream is not None:
+            self._stream.close()
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._stream, name)
+
+
+def _late_last_block(stream: _RaceStream, child: Any) -> Any:
+    """A ``stopping`` check that, at its first call while this test's readers run, lets the last block in right after
+    a size check: once the first block is counted it releases the last, joins the readers and waits for ``child()``
+    to exit, then answers "not stopping"."""
+    before = set(threading.enumerate())
+
+    def stopping(*_closing: Any) -> bool:
+        readers = [t for t in threading.enumerate() if t.name.startswith("peer-ssh-") and t not in before]
+        if readers and not stream.go.is_set():
+            assert stream.waiting.wait(10)  # the first block is counted; the reader waits for the last
+            stream.go.set()
+            for reader in readers:
+                reader.join(10)
+            child().wait(10)
+        return False
+
+    return stopping
+
+
+@pytest.mark.parametrize("name,first,overflow", [("stdout", 1000, True), ("stderr", 1000, True),
+                                                 ("stdout", 999, False)])
+def test_r8_g2_a_last_block_read_after_the_size_check_is_still_counted(name: str, first: int, overflow: bool) -> None:
+    """G2 (Astra R7): one byte over the limit, its last block read after the last size check, was accepted (the end
+    was seen before that block was counted) and the truncated output used. The end is now seen before the size check
+    that lets it stand: 1,001 bytes against 1,000 overflow on either pipe; exactly 1,000 still pass."""
+    proc = _python("pass")
+    stream = _RaceStream(b"x" * first, b"y")
+    stream.install(proc, name)
+    try:
+        result = peer_win_ssh.read_bounded_windows_output(proc, ["py"], 10.0,
+                                                          stopping=_late_last_block(stream, lambda: proc),
+                                                          stdout_max=1000, stderr_max=1000)
+    finally:
+        stream.go.set()
+        proc.kill()
+        proc.wait()
+        proc.stdout.close()
+        proc.stderr.close()
+    assert result.overflow is overflow
+    if not overflow:
+        assert result.ok and getattr(result, name) == "x" * first + "y"
+
+
+def test_r8_g2_an_ssh_v_one_byte_over_its_limit_is_no_answer(tmp_path: pathlib.Path,
+                                                             monkeypatch: pytest.MonkeyPatch) -> None:
+    """G2 (Astra R7): an ``ssh -V`` whose stderr was 65,537 bytes against its 65,536 limit, the last byte read after
+    the last size check, was accepted and its banner cached. Now it overflows: no answer, nothing cached, asked again."""
+    ssh = tmp_path / "ssh.exe"
+    ssh.write_text("", encoding="utf-8")
+    monkeypatch.setattr(peer_win_ssh, "_VERSION_CACHE", {})
+    first = BANNER.encode().ljust(peer_ssh_exec._STDERR_MAX_BYTES, b" ")
+    stream, children = _RaceStream(first, b"\n"), []
+    _custody(monkeypatch, _Layer(), child="pass",
+             wrap=lambda proc: (children.append(proc), stream.install(proc, "stderr")))
+    try:
+        with pytest.raises(peer_win_ssh.WindowsSshVersionUnread, match="too much output"):
+            peer_win_ssh._windows_ssh_banner(str(ssh), tmp_path, _late_last_block(stream, lambda: children[0]))
+    finally:
+        stream.go.set()
+    assert peer_win_ssh._VERSION_CACHE == {}
+    _custody(monkeypatch, _Layer())
+    assert peer_win_ssh._windows_ssh_banner(str(ssh), tmp_path, lambda _closing: False) == BANNER.strip()
+
+
+def test_r8_g2_an_ssh_g_dump_one_block_over_its_limit_is_refused(tmp_path: pathlib.Path,
+                                                                 monkeypatch: pytest.MonkeyPatch) -> None:
+    """G2: the same reader serves ``ssh -G``. A dump whose last block (here a forward) arrives after the last size
+    check and takes it past 1 MiB was accepted cut at 1 MiB, without that forward. Now it is refused as unread."""
+    stream = _RaceStream(b"x" * peer_ssh_exec._STDOUT_MAX_BYTES, b"\nlocalforward [127.0.0.1]:1 [x]:2\n")
+    children: list[Any] = []
+    _custody(monkeypatch, _Layer(), child="pass",
+             wrap=lambda proc: (children.append(proc), stream.install(proc, "stdout")))
+    holder = _holder(tmp_path, [])
+    holder._link16, holder._ssh_version = "0123456789abcdef", (9, 5)
+    monkeypatch.setattr(holder, "_helper_stopping", _late_last_block(stream, lambda: children[0]))
+    try:
+        failure = holder._config_forwards_failure(sys.executable)
+    finally:
+        stream.go.set()
+    assert failure is not None and failure.subreason == "ssh_config_unreadable"

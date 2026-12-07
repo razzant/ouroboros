@@ -11,8 +11,8 @@ On Windows (an opener only, reached by its own ``ssh.exe`` ``-R`` forward) the d
 numeric loopback client, ``Host: peer.localhost`` exactly and no ``Origin`` (a browser page cannot satisfy both).
 The exclusive bind keeps the address, not the port: another account may hold ``0.0.0.0`` on it, and such a
 listener may receive connections for ``127.0.0.1`` once the door's listener is gone. So the listener must outlive
-every ``ssh.exe`` whose ``-R`` delivers here: each tunnel ``ssh.exe`` gets its own handle to it before it first runs
-(:func:`hand_door_listener`), and the listener closes only with its last handle, after that process's last thread,
+every ``ssh.exe`` whose ``-R`` delivers here: each tunnel ``ssh.exe`` inherits its own handle to it when it is created
+(:func:`lend_door_listener`), and the listener closes only with its last handle, after that process's last thread,
 whatever ends this process. Here, too, uvicorn serves a duplicate and closes only that; the original stays bound
 until every owned ``ssh.exe`` is confirmed stopped (after an unconfirmed or failed stop this module holds it,
 beyond the server session that opened it, until a later confirmed stop or process exit).
@@ -168,22 +168,28 @@ def _bound_windows_socket(root: Any, *, main_port: int | None):
                 sock.close()
 
 
-# The Windows door listeners this process holds, by port (see hand_door_listener).
+# The Windows door listeners this process holds, by port (see lend_door_listener).
 _DOOR_SOCKETS: dict[int, socket.socket] = {}
 _DOOR_SOCKETS_LOCK = threading.Lock()
 
 
-def hand_door_listener(port: int, pid: int) -> None:
-    """Give the suspended ``ssh.exe`` ``pid`` its own handle to the door listener on ``port`` (Windows; its ``-R``
-    delivers there), so that address stays bound while that process lives, after this one too. Raises ``OSError``
-    when this process holds no such listener or the handle could not be given; the caller then never runs it."""
+class DoorListenerGone(OSError):
+    """This process holds no letters door listener on that port (the door stopped or is restarting)."""
+
+
+def lend_door_listener(port: int) -> Any:
+    """A ``ListenerLoan`` of the door listener on ``port`` (Windows): the one ``ssh.exe`` whose ``-R`` delivers there
+    inherits it at creation, so that address stays bound while that process lives, after this one too. The copy is
+    taken under the lock that closes the listener, so it is never a copy of one being closed. Raises
+    ``DoorListenerGone`` (retryable) or ``ListenerNotInheritable`` (the provider refuses; lasting); the caller then
+    starts no ``ssh.exe``. The caller releases the loan once ``CreateProcess`` has returned."""
     from ouroboros.platform_layer import windows_tcp_owner
 
     with _DOOR_SOCKETS_LOCK:
         sock = _DOOR_SOCKETS.get(int(port))
         if sock is None or sock.fileno() == -1:
-            raise OSError(f"this process holds no letters door listener on port {port}")
-        windows_tcp_owner.share_listener(sock, int(pid))
+            raise DoorListenerGone(f"this process holds no letters door listener on port {port}")
+        return windows_tcp_owner.lend_listener(sock)
 
 
 @contextlib.contextmanager

@@ -745,11 +745,11 @@ def test_n_door_a_socket_that_cannot_be_duplicated_is_a_clear_bind_failure(windo
         sock.close()
 
 
-# ── R7 H2: every tunnel ssh.exe holds the Windows door's listener for its own lifetime ──
+# ── R7 H2, R8 G1: every tunnel ssh.exe inherits its own handle to the Windows door's listener ──
 
 def _door_registry(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> list:
     """The Windows door's bind path on any platform: a plain loopback listener stands in for the exclusive bind; each
-    listener handed to an ssh.exe is recorded."""
+    listener lent to a tunnel ``ssh.exe`` is recorded (the loan itself is ``("loan", listener)``)."""
     from ouroboros import peer_win_endpoint, platform_tcp_owner
 
     def listener(port: int = 0) -> socket.socket:
@@ -758,35 +758,37 @@ def _door_registry(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> l
         sock.listen(1)
         return sock
 
-    handed: list = []
+    lent: list = []
     monkeypatch.setattr(peer_door, "_DOOR_SOCKETS", {})
     monkeypatch.setattr(platform_tcp_owner, "bind_windows_exclusive_loopback", listener)
-    monkeypatch.setattr(platform_tcp_owner, "share_listener", lambda sock, pid: handed.append((sock, pid)))
+    monkeypatch.setattr(platform_tcp_owner, "lend_listener", lambda sock: (lent.append(sock), ("loan", sock))[1])
     monkeypatch.setattr(peer_channel, "ensure_door_dir", lambda root, create=True: tmp_path)
     monkeypatch.setattr(peer_win_endpoint, "sweep_dead_descriptors", lambda root: [])
-    return handed
+    return lent
 
 
-def test_r7_h2_the_door_hands_only_a_listener_it_still_holds(tmp_path, monkeypatch):
-    """H2: ``hand_door_listener`` gives an ssh.exe the door's own listener on the rise's port, and only while the
-    door holds it: another port, or this one once the door closed it, is an ``OSError`` (the tunnel never runs)."""
-    handed = _door_registry(tmp_path, monkeypatch)
+def test_r8_g1_the_door_lends_only_a_listener_it_still_holds(tmp_path, monkeypatch):
+    """G1: ``lend_door_listener`` lends the door's own listener on the rise's port (for one ``CreateProcess`` to
+    inherit), and only while the door holds it: another port, or this one once the door closed it, raises
+    ``DoorListenerGone`` (a retryable refusal; no tunnel is created)."""
+    lent = _door_registry(tmp_path, monkeypatch)
     with peer_door._bound_windows_socket(tmp_path, main_port=None) as (sock, _door_dir, address):
         port = sock.getsockname()[1]
         assert address == f"127.0.0.1:{port}"
-        peer_door.hand_door_listener(port, 4242)
-        assert handed == [(sock, 4242)]
-        with pytest.raises(OSError, match="no letters door listener"):
-            peer_door.hand_door_listener(port + 1, 4242)
+        assert peer_door.lend_door_listener(port) == ("loan", sock) and lent == [sock]
+        with pytest.raises(peer_door.DoorListenerGone, match="no letters door listener"):
+            peer_door.lend_door_listener(port + 1)
     assert sock.fileno() == -1 and peer_door._DOOR_SOCKETS == {}
-    with pytest.raises(OSError, match=f"no letters door listener on port {port}"):
-        peer_door.hand_door_listener(port, 4243)
-    assert handed == [(sock, 4242)]
+    with pytest.raises(peer_door.DoorListenerGone, match=f"no letters door listener on port {port}"):
+        peer_door.lend_door_listener(port)
+    assert lent == [sock]
 
 
 _WINDOWS_ONLY = pytest.mark.skipif(sys.platform != "win32", reason="a listener kept by another process's handle")
-# A tunnel ssh.exe's stand-in: it never uses the handle it was given and runs until its stop file appears.
+# A tunnel ssh.exe's stand-in: it never uses the handle it inherited, says on its stdout that it runs (a redirected std
+# handle still reaches it beside the handle list) and runs until its stop file appears.
 _HOLDER = ("import os, sys, time\n"
+           "print('running', flush=True)\n"
            "end = time.monotonic() + 300\n"
            "while not os.path.exists(sys.argv[1]) and time.monotonic() < end:\n"
            "    time.sleep(0.05)\n")
@@ -865,42 +867,55 @@ def _held_by_the_child_alone(port: int, stop, facts: dict) -> None:
 
 @_WINDOWS_ONLY
 def test_r7_h2_native_a_contained_tunnel_child_alone_keeps_the_door_address(tmp_path):
-    """H2, native (FIX-BRIEF-6): a child given the door's listener the way a tunnel ssh.exe gets it (suspended, its
-    Job, the handle, resumed: ``contain_suspended_ssh``) keeps ``127.0.0.1:P`` bound after this process closed every
-    handle of its own, and frees it when it ends."""
+    """H2 and G1, native: a child created the way a tunnel ssh.exe is (suspended, inheriting its own handle to the
+    door's listener through its handle list, the loan released once ``CreateProcess`` returned, then its Job, then
+    resumed) keeps exactly ``127.0.0.1:P`` listening after this process closed every handle of its own, and frees it
+    within 5 s of its end. Its redirected stdout still reaches it."""
     from ouroboros import peer_win_ssh
 
     stop_file = tmp_path / "stop"
     with peer_door._bound_windows_socket(tmp_path, main_port=None) as (sock, _door_dir, _address):
         port = sock.getsockname()[1]
-        child = subprocess.Popen([sys.executable, "-c", _HOLDER, str(stop_file)], stdin=subprocess.DEVNULL,
-                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                 **peer_win_ssh.windows_suspended_spawn_kwargs())
+        loan = peer_door.lend_door_listener(port)
         try:
-            peer_win_ssh.contain_suspended_ssh(child, lambda: False, door_port=port)
+            child = subprocess.Popen([sys.executable, "-c", _HOLDER, str(stop_file)], stdin=subprocess.DEVNULL,
+                                     stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                     **peer_win_ssh.windows_suspended_spawn_kwargs(), **loan.popen_kwargs())
+        finally:
+            loan.release()
+        try:
+            peer_win_ssh.contain_suspended_ssh(child, lambda: False)
         except BaseException:
             child.kill()
             child.wait(timeout=30)
             peer_win_ssh.release_windows_job(child)
+            child.stdout.close()
             raise
-    with pytest.raises(OSError, match="no letters door listener"):
-        peer_door.hand_door_listener(port, child.pid)  # this process holds nothing on that port any more
+    with pytest.raises(peer_door.DoorListenerGone):
+        peer_door.lend_door_listener(port)  # this process holds nothing on that port any more
 
     def stop() -> None:
         stop_file.write_text("stop", encoding="utf-8")
         child.wait(timeout=30)
 
     try:
+        said: list[bytes] = []
+        reader = threading.Thread(target=lambda: said.append(child.stdout.readline()), daemon=True)
+        reader.start()
+        reader.join(30)
+        assert said and said[0].strip() == b"running", said
         _held_by_the_child_alone(port, stop, {"variant": "contained", "us": os.getpid(), "holder": child.pid})
     finally:
         if child.poll() is None:
             stop_file.write_text("stop", encoding="utf-8")
             child.wait(timeout=30)
         peer_win_ssh.release_windows_job(child)
+        child.stdout.close()
 
 
-# The process that binds the door, as the product does; it hands the listener to a suspended child, resumes it, closes
-# its own socket and exits. No Job: the child must outlive this parent, which kill-on-close would not allow.
+# The process that binds the door, as the product does; it lends the listener to a suspended child (inherited through
+# its handle list), resumes it, closes its own socket and exits. No Job: the child must outlive this parent, which
+# kill-on-close would not allow.
 _BINDER = """
 import subprocess, sys
 from ouroboros import peer_door, platform_layer
@@ -909,15 +924,14 @@ from ouroboros.peer_win_ssh import windows_suspended_spawn_kwargs
 root, holder, stop = sys.argv[1:4]
 with peer_door._bound_windows_socket(root, main_port=None) as (sock, _door_dir, _address):
     port = sock.getsockname()[1]
-    child = subprocess.Popen([sys.executable, "-c", holder, stop], stdin=subprocess.DEVNULL,
-                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **windows_suspended_spawn_kwargs())
+    loan = peer_door.lend_door_listener(port)
     try:
-        peer_door.hand_door_listener(port, child.pid)
-        resumed = platform_layer.resume_process(child.pid)
-    except BaseException:
-        child.kill()
-        raise
-    if not resumed:
+        child = subprocess.Popen([sys.executable, "-c", holder, stop], stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                 **windows_suspended_spawn_kwargs(), **loan.popen_kwargs())
+    finally:
+        loan.release()
+    if not platform_layer.resume_process(child.pid):
         child.kill()
         raise SystemExit("the child could not be resumed")
 print(port, child.pid, flush=True)
@@ -926,9 +940,9 @@ print(port, child.pid, flush=True)
 
 @_WINDOWS_ONLY
 def test_r7_h2_native_the_door_address_outlives_the_process_that_bound_it(tmp_path):
-    """H2, native: the process that bound the door has exited (every handle of its own closed by its exit too) while
-    the child it handed the listener to runs: ``127.0.0.1:P`` stays bound exactly as above, and is free once the
-    child ends."""
+    """H2 and G1, native: the process that bound the door has exited (every handle of its own closed by its exit too)
+    while the child that inherited the listener runs: exactly ``127.0.0.1:P`` stays listening as above, and is free
+    within 5 s of the child's end."""
     import _winapi
 
     stop_file = tmp_path / "stop"

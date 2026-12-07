@@ -865,7 +865,7 @@ class PeerSshHolder:
             REASON_SOCKET_PATH_TOO_LONG,
             REASON_PLATFORM_UNSUPPORTED,
             _exec.REASON_SSH_CONFIG_FORWARDS,
-            _exec.REASON_SSH_CONTAINMENT_FAILED,
+            _exec.REASON_SSH_CONTAINMENT_FAILED, _exec.REASON_PEER_DOOR_UNSHAREABLE,
             _exec.REASON_REMOTE_IS_WINDOWS,
             _exec.REASON_SSH_TOO_OLD,
         ) or (failure.reason == REASON_FORWARDING_REFUSED and failure.subreason == "disabled")

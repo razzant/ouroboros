@@ -276,6 +276,7 @@ export function channelStatusWords(place) {
                                 ? tr('peer.channel.forwards_unconfirmed', 'SSH forwards unconfirmed')
                                 : tr('peer.channel.config_forwards', 'SSH config adds forwards'))
                             : ch.reason === 'ssh_containment_failed' ? tr('peer.channel.containment', 'ssh.exe not contained')
+                            : ch.reason === 'peer_door_unshareable' ? tr('peer.channel.door_unshareable', 'Letters door not shareable with ssh.exe')
                             : ch.reason === 'remote_is_windows' ? fmt('{alias} cannot host the channel', { alias: who })
                             : tr('peer.channel.failed', 'Channel offline');
         return { word, tone: 'error', detail: ch.detail || '', reconnect: true };

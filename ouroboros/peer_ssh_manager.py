@@ -47,6 +47,7 @@ from ouroboros.peer_ssh import (
 from ouroboros.peer_ssh_exec import (
     REASON_COMMAND_TIMEOUT,
     REASON_HOST_UNREACHABLE,
+    REASON_PEER_DOOR_UNSHAREABLE,
     REASON_REMOTE_IS_WINDOWS,
     REASON_SSH_CONFIG_FORWARDS,
     REASON_SSH_CONTAINMENT_FAILED,
@@ -54,6 +55,9 @@ from ouroboros.peer_ssh_exec import (
 )
 
 log = logging.getLogger(__name__)
+_DOOR_UNSHAREABLE = ("Windows networking on this computer will not let ssh.exe keep the letters door open, so it was "
+                     "not started. A network add-on (an older VPN, firewall or antivirus layer) can cause this: update "
+                     "or remove it, then try again.")
 
 PAIRING_HOLD_TTL_SEC = float(peer_links.INVITE_TTL_SEC)  # 900s, matches invite lifetime
 PAIRING_WAIT_TIMEOUT_SEC = 15.0
@@ -144,6 +148,8 @@ def _ssh_failure_to_link_error(reason: str, subreason: str, detail: str, *, alia
     if reason == REASON_SSH_CONTAINMENT_FAILED:
         return PeerLinkError("ssh_containment_failed", "Windows could not contain ssh.exe, so it was not started.",
                              503, raw_detail=raw)
+    if reason == REASON_PEER_DOOR_UNSHAREABLE:
+        return PeerLinkError("peer_door_unshareable", _DOOR_UNSHAREABLE, 503, raw_detail=raw)
     if reason == REASON_SSH_TOO_OLD:  # the sentence names the version found, 7.7 and how to update
         return PeerLinkError("ssh_too_old", raw or "Update the Windows OpenSSH Client to 7.7 or later, then try again.",
                              503, raw_detail=raw)

@@ -71,6 +71,7 @@ REASON_SOCKET_PATH_TOO_LONG, REASON_INVALID_CONFIG, REASON_SESSION_NOT_UP, REASO
 )
 REASON_SSH_CONFIG_FORWARDS, REASON_SSH_CONTAINMENT_FAILED, REASON_REMOTE_IS_WINDOWS, REASON_SSH_TOO_OLD = (
     "ssh_config_forwards", "ssh_containment_failed", "remote_is_windows", "ssh_too_old")
+REASON_PEER_DOOR_UNSHAREABLE = "peer_door_unshareable"  # Windows: the provider will not lend ssh.exe the door listener
 
 _SESSION12_RE = re.compile(r"^[0-9a-f]{12}$")
 _LINK_ID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,128}$")

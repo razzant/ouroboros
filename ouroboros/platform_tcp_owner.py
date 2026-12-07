@@ -5,8 +5,8 @@ A Windows opener reaches its linked Ouroboros through ``ssh.exe``'s ``-L`` liste
 connection is attributed to that exact ``ssh.exe`` (PID and birth) through the kernel's own
 TCP table (``iphlpapi.GetExtendedTcpTable``), which works the same in a frozen build. The
 letters door binds ``127.0.0.1`` with ``SO_EXCLUSIVEADDRUSE`` (that address, not the port: see
-``bind_windows_exclusive_loopback``), each tunnel ``ssh.exe`` holds its own handle to that
-listener (``share_listener``), and its state directory must be a real
+``bind_windows_exclusive_loopback``), each tunnel ``ssh.exe`` inherits its own handle to that
+listener (``lend_listener``), and its state directory must be a real
 directory (no reparse point) owned by this account before its owner-only DACL is applied.
 A file read from there is trusted only through the handle it is read from: that handle must
 name this account as owner and a DACL that lets no other account in.
@@ -194,7 +194,7 @@ def bind_windows_exclusive_loopback(port: int = 0) -> socket.socket:
     same port. Winsock documents that bind as succeeding and covering every interface except this address; on
     windows-2025 plain and ``SO_REUSEADDR`` binds of ``127.0.0.1`` failed (10048, 10013) and the wildcard succeeded.
     Once the listener is gone a wildcard listener may receive connections for ``127.0.0.1``, which is why every
-    ``ssh.exe`` delivering to the door holds its own handle to it (:func:`share_listener`)."""
+    ``ssh.exe`` delivering to the door inherits its own handle to it (:func:`lend_listener`)."""
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     try:
         sock.setsockopt(socket.SOL_SOCKET, _SO_EXCLUSIVEADDRUSE, 1)
@@ -207,33 +207,79 @@ def bind_windows_exclusive_loopback(port: int = 0) -> socket.socket:
 
 
 _SIO_BASE_HANDLE = 0x48000022  # _WSAIOR(IOC_WS2, 34): the base service provider's handle, beneath any layered one
+# Errors that may pass (memory, system resources or sockets ran short, a call in progress, the network subsystem down):
+# the next attempt may succeed. Any other refusal comes from the provider and lasts.
+_PASSING = frozenset({8, 14, 1450, 10024, 10036, 10050, 10055})
 
 
-def share_listener(sock: socket.socket, pid: int) -> None:
-    """Duplicate the listening socket's base handle into process ``pid`` (not inheritable there, never used by it).
+def _passing(exc: BaseException) -> bool:
+    return isinstance(exc, OSError) and getattr(exc, "winerror", None) in _PASSING
 
-    The kernel endpoint closes with its last handle, so ``sock``'s address stays bound while ``pid`` holds this one:
-    after ``sock`` is closed, after this process ended, until ``pid``'s own handles are closed when it ends. Raise
-    ``OSError`` (fail closed) when the base handle cannot be read or duplicated."""
-    def share() -> None:
-        import _winapi
+
+class ListenerNotInheritable(OSError):
+    """The network provider gives this listener no handle a child can inherit (``SIO_BASE_HANDLE`` or the socket copy
+    refused by a layered or non-IFS provider, or the base handle's inherit flag refused): lasting on this computer."""
+
+
+class ListenerLoan:
+    """A private copy of a listening socket whose base provider handle is inheritable, for the one ``CreateProcess``
+    that lists it (``PROC_THREAD_ATTRIBUTE_HANDLE_LIST``); the listener's own socket and its flags stay untouched."""
+
+    def __init__(self, copy: socket.socket, handle: int) -> None:
+        self._copy, self.handle = copy, int(handle)
+
+    def popen_kwargs(self) -> dict:
+        """``Popen`` arguments that make this handle, besides the std handles CPython lists itself, the only one the
+        child inherits (``close_fds`` keeps every other inheritable handle out)."""
+        import subprocess
+
+        return {"startupinfo": subprocess.STARTUPINFO(lpAttributeList={"handle_list": [self.handle]}),
+                "close_fds": True}
+
+    def release(self) -> None:
+        """Clear the inherit flag and close the copy (idempotent): from then on this process has no inheritable
+        handle to the listener. Call it as soon as ``CreateProcess`` has returned."""
+        copy, self._copy = self._copy, None
+        if copy is not None:
+            try:
+                os.set_handle_inheritable(self.handle, False)  # type: ignore[attr-defined]  # Windows only
+            except (AttributeError, OSError):
+                pass  # closing the copy below closes this handle as well
+            copy.close()
+
+
+def lend_listener(sock: socket.socket) -> ListenerLoan:
+    """A :class:`ListenerLoan` of the listening ``sock`` (Windows): ``WSADuplicateSocket`` within this process, the
+    copy's base provider handle (``SIO_BASE_HANDLE``, beneath any layered provider), made inheritable with
+    ``SetHandleInformation`` (Microsoft lists sockets among the objects a process can inherit; ``DuplicateHandle`` into
+    another process is documented as unsafe for sockets). A child that inherits it keeps the listener open: the kernel
+    endpoint closes only with its last handle, after ``sock`` and this process. Raises
+    :class:`ListenerNotInheritable` for a provider's refusal, a plain ``OSError`` for one that may pass (``_PASSING``)."""
+    try:
+        copy = sock.dup()
+    except OSError as exc:
+        if _passing(exc):
+            raise
+        raise ListenerNotInheritable(f"the door listener could not be copied: {exc}") from exc
+    try:
         import ctypes
         import ctypes.wintypes
 
         from ouroboros.platform_layer import _ws2_32  # declared in platform_win32_abi; absent off Windows
 
         base, size = ctypes.c_size_t(0), ctypes.wintypes.DWORD(0)
-        if _ws2_32.WSAIoctl(sock.fileno(), _SIO_BASE_HANDLE, None, 0, ctypes.byref(base), ctypes.sizeof(base),
-                            ctypes.byref(size), None, None) != 0 or not base.value:
-            raise OSError(f"SIO_BASE_HANDLE failed with Winsock error {ctypes.get_last_error()}")
-        target = _winapi.OpenProcess(_winapi.PROCESS_DUP_HANDLE, False, int(pid))
-        try:
-            _winapi.DuplicateHandle(_winapi.GetCurrentProcess(), base.value, target, 0, False,
-                                    _winapi.DUPLICATE_SAME_ACCESS)
-        finally:
-            _winapi.CloseHandle(target)
-
-    _fail_closed("the door listener could not be shared", share)
+        if _ws2_32.WSAIoctl(copy.fileno(), _SIO_BASE_HANDLE, None, 0, ctypes.byref(base), ctypes.sizeof(base),
+                            ctypes.byref(size), None, None) != 0 or base.value in (0, ctypes.c_size_t(-1).value):
+            refused = OSError(f"SIO_BASE_HANDLE failed with Winsock error {(code := ctypes.get_last_error())}")
+            refused.winerror = code
+            raise refused
+        os.set_handle_inheritable(base.value, True)  # type: ignore[attr-defined]  # Windows only
+        return ListenerLoan(copy, base.value)
+    except BaseException as exc:
+        copy.close()
+        if not isinstance(exc, Exception) or _passing(exc):
+            raise
+        raise ListenerNotInheritable(f"the door listener's base handle cannot be inherited: {exc}") from exc
 
 
 def _is_reparse(path: pathlib.Path) -> bool:

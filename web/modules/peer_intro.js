@@ -51,7 +51,7 @@ const WITHDRAWN = new Set(['remote_link_missing', 'remote_link_revoked']);
 const CONNECT_REFUSED = new Set(['auth_required', 'host_key_failed', 'host_unreachable', 'forwarding_refused',
     'ssh_not_found', 'socket_path_too_long', 'peer_door_not_running', 'peer_door_unsupported',
     'remote_cli_not_found', 'remote_server_unreachable', 'remote_door_not_running', 'remote_door_unreachable',
-    'ssh_config_forwards', 'remote_is_windows', 'ssh_containment_failed', 'ssh_too_old']);
+    'ssh_config_forwards', 'remote_is_windows', 'ssh_containment_failed', 'ssh_too_old', 'peer_door_unshareable']);
 function connectUnconfirmed(error) {
     const code = error?.body?.refusal_code, status = error?.status;
     if (typeof code !== 'string' || !code || !Number.isInteger(status)) return true;
@@ -110,6 +110,7 @@ function refusalWords(code, error, alias) {
         ssh_config_forwards: detail || tr('peer.ssh.config_forwards', 'Your SSH config adds port forwards for this host; use a host entry without LocalForward, RemoteForward or DynamicForward.'),
         remote_is_windows: detail || fmt('{alias} runs Windows, which cannot host the channel. Start Connect from that Windows computer instead.', { alias: there }),
         ssh_containment_failed: detail || tr('peer.ssh.containment', 'Windows could not contain ssh.exe, so it was not started.'),
+        peer_door_unshareable: detail || tr('peer.ssh.door_unshareable', 'Windows networking on this computer will not let ssh.exe keep the letters door open, so it was not started. A network add-on (an older VPN, firewall or antivirus layer) can cause this: update or remove it, then try again.'),
         ssh_too_old: detail || tr('peer.ssh.too_old', 'This computer’s OpenSSH Client is older than 7.7. Update Windows (Windows Update) or install the current Win32-OpenSSH release, then try again.'),
     }[code] || '';
 }

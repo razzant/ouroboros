@@ -3,9 +3,9 @@
 Win32 OpenSSH has no ControlMaster and Python on Windows has no ``AF_UNIX``, so a Windows
 Ouroboros opens its channel as one foreground ``ssh.exe -N`` whose command line carries
 ``-L 127.0.0.1:<P1>:<peer door.sock>`` and ``-R <peer r-<link16>-<session>.sock>:127.0.0.1:<door>``.
-``ssh.exe`` starts suspended, enters a kill-on-close Job (no breakaway), receives its own handle to the
-letters door's exclusive listener (the door's address stays bound until this ``ssh.exe`` is gone, even
-after this process ended) and only then runs; if any step fails it never runs. The Job dies with this
+``ssh.exe`` is created suspended inheriting its own handle to the letters door's exclusive listener (the
+door's address stays bound until this ``ssh.exe`` is gone, even after this process ended), enters a
+kill-on-close Job (no breakaway) and only then runs; if any step fails it never runs. The Job dies with this
 process, so a crashed server leaves no SSH behind. Every rise uses a fresh session (a dead ``ssh.exe`` leaves its remote
 ``-R`` socket bound). Forwards from the owner's SSH config are refused before spawn (``ssh -G``
 with the tunnel's own options) and every ``-v`` forward line is audited until the descriptor is
@@ -44,6 +44,7 @@ from ouroboros.peer_ssh_argv import build_ssh_config_dump_argv, build_windows_tu
 from ouroboros.peer_ssh_exec import (
     REASON_COMMAND_TIMEOUT,
     REASON_INVALID_CONFIG,
+    REASON_PEER_DOOR_UNSHAREABLE,
     REASON_REMOTE_IS_WINDOWS,
     REASON_SESSION_CLOSED,
     REASON_SESSION_HUNG,
@@ -113,11 +114,13 @@ _REMOTE_WINDOWS_MARKERS = ("is not recognized as an internal or external command
 _PORT_ATTEMPTS = 3
 # The oldest Win32-OpenSSH source tag (v7.7.2.0) whose forward lines, log framing and options this channel was checked
 # against; the version comes from ``ssh -V``. version.h writes SSH_RELEASE as ``OpenSSH_for_Windows_X.YpZ``, then
-# ``, `` and the crypto library (from v9.8.3.0 `` Win32-OpenSSH-GitHub`` first). Only that whole token is a version:
-# anything cut short (``_9.``, ``_9.5``, ``_7.6p``, or the bare name at the end) is no answer and is asked again; a
-# banner that goes on after naming none (``OpenSSH_for_Windows, LibreSSL``) reads as too old.
+# ``, `` and the crypto library (from v9.8.3.0 `` Win32-OpenSSH-GitHub`` first). Only that whole token, ending at a
+# separator or the line's end, is a version and is cached. A whole release of another OpenSSH (``OpenSSH_9.6p1``) says
+# this is no Win32-OpenSSH. Anything else (``_9.``, ``_7.6p``, the bare name, ``OpenSSH_for_Windows, LibreSSL``, no
+# release at all) is no answer and is asked again.
 _MIN_WINDOWS_SSH = (7, 7)
-_WINDOWS_SSH_RELEASE = re.compile(r"OpenSSH_for_Windows(?:_(\d+)\.(\d+)p\d+(?=[, ]|$)|(?=[, ]))", re.IGNORECASE)
+_WINDOWS_SSH_RELEASE = re.compile(r"OpenSSH_for_Windows_(\d+)\.(\d+)p\d+(?=[, ]|$)", re.IGNORECASE)
+_OTHER_SSH_RELEASE = re.compile(r"OpenSSH_\d+\.\d+(?:p\d+)?(?=[, ]|$)", re.IGNORECASE)
 _VERSION_CACHE: dict[tuple[str, float], str] = {}
 
 
@@ -130,16 +133,22 @@ class WindowsSshSpawnStopped(RuntimeError):
 
 
 class WindowsSshTooOld(RuntimeError):
-    """The Win32-OpenSSH found is older than 7.7 or names no version; the message says what to do."""
+    """The Win32-OpenSSH found is older than 7.7; the message says what to do."""
 
 
 class WindowsSshVersionUnread(RuntimeError):
-    """``ssh.exe -V`` did not complete (timeout, failed exit or read, overflow) or cut its release short: no version
-    was read, nothing is cached, and the next attempt asks again (a retryable refusal, never ``ssh_too_old``)."""
+    """``ssh.exe -V`` did not complete (timeout, failed exit or read, overflow) or printed no whole release: no
+    version was read, nothing is cached, and the next attempt asks again (a retryable refusal, never ``ssh_too_old``)."""
 
 
 class WindowsDoorNotHeld(RuntimeError):
-    """A tunnel ``ssh.exe`` could not be given its own handle to the letters door's listener; it was never resumed."""
+    """The letters door's listener was not there to lend (the door stopped or is restarting, or resources ran short):
+    no tunnel ``ssh.exe`` was created, and the next attempt tries again."""
+
+
+class WindowsDoorUnshareable(RuntimeError):
+    """The network provider will not let a child inherit the door's listener (a layered or non-IFS provider): no
+    tunnel ``ssh.exe`` was created, and retrying cannot help until the computer's network stack changes."""
 
 
 _PROBE_REFUSALS = (WindowsSshContainmentError, WindowsSshSpawnStopped, WindowsSshTooOld, WindowsSshVersionUnread)
@@ -158,6 +167,8 @@ def windows_spawn_failure(exc: BaseException) -> Optional[Tuple[str, str]]:
             return REASON_SESSION_CLOSED, "ssh_version_unread"
         if isinstance(err, WindowsDoorNotHeld):
             return REASON_SESSION_CLOSED, "door_not_ready"
+        if isinstance(err, WindowsDoorUnshareable):
+            return REASON_PEER_DOOR_UNSHAREABLE, "provider"
     return None
 
 
@@ -203,15 +214,10 @@ def windows_suspended_spawn_kwargs() -> dict[str, Any]:
     return layer.merge_hidden_kwargs(layer.subprocess_new_group_kwargs(suspended=True))
 
 
-def contain_suspended_ssh(proc: subprocess.Popen, should_exit: Callable[[], bool], *,
-                          door_port: Optional[int] = None) -> None:
-    """Job first, run second: assign the suspended child to a kill-on-close Job; a tunnel (``door_port``: the letters
-    door its ``-R`` delivers to) then gets its own handle to that door's exclusive listener; only then is it resumed.
-
-    The listener closes when its last handle does, so the door's address stays bound while any tunnel ``ssh.exe``
-    that could deliver a letter still has a thread, this process's own exit or crash included. Raises
-    ``WindowsSshContainmentError`` or ``WindowsDoorNotHeld``; the caller's custody path then terminates the child
-    through its Job (or its process handle), so such an ``ssh.exe`` never executes a single instruction.
+def contain_suspended_ssh(proc: subprocess.Popen, should_exit: Callable[[], bool]) -> None:
+    """Job first, run second: assign the suspended child to a kill-on-close Job, then resume it. Raises
+    ``WindowsSshContainmentError`` (or ``WindowsSshSpawnStopped``); the caller's custody path then terminates the
+    child through its Job (or its process handle), so such an ``ssh.exe`` never executes a single instruction.
     """
     layer = _platform()
     proc._ouroboros_containment_attempted = True
@@ -223,20 +229,25 @@ def contain_suspended_ssh(proc: subprocess.Popen, should_exit: Callable[[], bool
     proc._ouroboros_job = job
     if should_exit():
         raise WindowsSshSpawnStopped("stopped before ssh.exe was resumed")
-    if door_port is not None:
-        try:
-            _hand_door(int(door_port), proc.pid)
-        except Exception as exc:  # noqa: BLE001 - no tunnel runs without its own hold on the door's address
-            raise WindowsDoorNotHeld(f"the letters door listener on port {door_port} could not be handed to "
-                                     f"ssh.exe ({exc}); it was not started") from exc
     if not layer.resume_process(proc.pid):
         raise WindowsSshContainmentError("ssh.exe could not be resumed inside its Job")
 
 
-def _hand_door(door_port: int, pid: int) -> None:
-    from ouroboros.peer_door import hand_door_listener
+def _lend_door(door_port: int) -> Any:
+    """A loan of the letters door's listener on ``door_port`` for the one tunnel ``ssh.exe`` about to be created:
+    it inherits its own handle, so the door's address stays bound while it lives, after this process too. Raises
+    ``WindowsDoorNotHeld`` (retryable) or ``WindowsDoorUnshareable`` (lasting); then no ``ssh.exe`` is created."""
+    from ouroboros.peer_door import lend_door_listener
+    from ouroboros.platform_tcp_owner import ListenerNotInheritable
 
-    hand_door_listener(door_port, pid)
+    try:
+        return lend_door_listener(door_port)
+    except ListenerNotInheritable as exc:
+        raise WindowsDoorUnshareable(f"the letters door listener on port {door_port} cannot be lent to ssh.exe "
+                                     f"({exc}); it was not started") from exc
+    except OSError as exc:  # the door stopped or is restarting, or resources ran short: the next attempt may find it
+        raise WindowsDoorNotHeld(f"the letters door listener on port {door_port} could not be handed to ssh.exe "
+                                 f"({exc}); it was not started") from exc
 
 
 def release_windows_job(proc: subprocess.Popen) -> None:
@@ -265,7 +276,8 @@ def read_bounded_windows_output(proc: subprocess.Popen, argv: Sequence[str], tim
                                 stopping: Callable[[], bool], stdout_max: int, stderr_max: int) -> PeerSshCommandResult:
     """Threaded twin of the POSIX ``selectors`` reader (Windows pipes cannot be selected). A pipe that could not be
     read to its end makes the result a retryable failure (``session_closed``, the error named first in its stderr),
-    as an ``OSError`` from the POSIX reader does: what was read before it is no complete answer."""
+    as an ``OSError`` from the POSIX reader does: what was read before it is no complete answer. The end is seen
+    before the size check that lets it stand, so a last block read after an earlier check is never accepted."""
     deadline = time.monotonic() + max(0.1, float(timeout_sec))
     lock, out, err, errors = threading.Lock(), bytearray(), bytearray(), []
     counts = {"stdout": 0, "stderr": 0}
@@ -286,6 +298,7 @@ def read_bounded_windows_output(proc: subprocess.Popen, argv: Sequence[str], tim
     for reader in readers:
         reader.start()
     while True:
+        ended = proc.poll() is not None and not any(r.is_alive() for r in readers)  # then every block is counted
         with lock:
             overflow = counts["stdout"] > stdout_max or counts["stderr"] > stderr_max
         if overflow:
@@ -293,7 +306,7 @@ def read_bounded_windows_output(proc: subprocess.Popen, argv: Sequence[str], tim
                                         overflow=True)
         if stopping():
             return PeerSshCommandResult(255, "", "SSH command stopped", reason=REASON_SESSION_CLOSED)
-        if proc.poll() is not None and not any(r.is_alive() for r in readers):
+        if ended:
             break
         if time.monotonic() >= deadline:
             return PeerSshCommandResult(255, out.decode("utf-8", "replace"),
@@ -318,10 +331,10 @@ def _run_helper(argv: list[str], drive_root: pathlib.Path, timeout_sec: float, *
 
 
 def _windows_ssh_banner(ssh_bin: str, drive_root: pathlib.Path, shutdown_begun: Callable[[bool], bool]) -> str:
-    """The ``OpenSSH_for_Windows`` line of a completed ``ssh_bin -V`` (exit 0, both pipes read to their end),
-    ``""`` when it names no Win32-OpenSSH; only a banner in the exact grammar is cached. A probe that did not complete
-    (a read error included) or a release cut short raises ``WindowsSshVersionUnread``; a containment failure or a
-    stop raises its own refusal. None of them is a version."""
+    """The ``OpenSSH_for_Windows`` line of a completed ``ssh_bin -V`` (exit 0, both pipes read to their end) naming a
+    whole release, the only answer cached; ``""`` when it names a whole release of another OpenSSH instead. A probe
+    that did not complete (a read error included) or printed neither raises ``WindowsSshVersionUnread``; a
+    containment failure or a stop raises its own refusal. None of them is a version."""
     try:
         key = (os.path.normcase(os.path.realpath(ssh_bin)), os.path.getmtime(ssh_bin))
     except OSError:
@@ -336,24 +349,25 @@ def _windows_ssh_banner(ssh_bin: str, drive_root: pathlib.Path, shutdown_begun: 
     if done.timed_out or done.overflow or done.reason or done.returncode != 0:
         why = done.reason or ("too much output" if done.overflow else f"exit {done.returncode}")
         raise WindowsSshVersionUnread(f"ssh.exe -V ({ssh_bin}) did not complete ({why}); it is asked again next time")
-    banner = next((line.strip() for line in f"{done.stdout}\n{done.stderr}".splitlines()
-                   if "openssh_for_windows" in line.lower()), "")
-    if banner and not _WINDOWS_SSH_RELEASE.search(banner):
-        raise WindowsSshVersionUnread(f"ssh.exe -V ({ssh_bin}) printed no whole release ({banner[:80]}); "
-                                      "it is asked again next time")
-    if banner:
-        _VERSION_CACHE[key] = banner  # a "no" is asked again next time: it may have been a passing failure
-    return banner
+    lines = [line.strip() for line in f"{done.stdout}\n{done.stderr}".splitlines()]
+    banner = next((line for line in lines if "openssh_for_windows" in line.lower()), "")
+    if banner and _WINDOWS_SSH_RELEASE.search(banner):
+        _VERSION_CACHE[key] = banner
+        return banner
+    if not banner and any(_OTHER_SSH_RELEASE.match(line) for line in lines):
+        return ""  # not Win32-OpenSSH; asked again next time, in case it was a passing state
+    raise WindowsSshVersionUnread(f"ssh.exe -V ({ssh_bin}) printed no whole release "
+                                  f"({(banner or ' '.join(lines).strip())[:80]!r}); it is asked again next time")
 
 
 def windows_ssh_version(banner: str) -> Optional[Tuple[int, int]]:
     """``(major, minor)`` of the whole ``OpenSSH_for_Windows_X.YpZ`` release in ``banner``, else ``None``."""
     found = _WINDOWS_SSH_RELEASE.search(banner or "")
-    return (int(found[1]), int(found[2])) if found and found[1] else None
+    return (int(found[1]), int(found[2])) if found else None
 
 
 def windows_ssh_too_old(banner: str) -> str:
-    """The owner's words for a Win32-OpenSSH older than 7.7 (or naming no version): found, needed, how to update."""
+    """The owner's words for a Win32-OpenSSH older than 7.7: found, needed, how to update."""
     found = (banner or "").split(",", 1)[0].strip() or "no version"
     return (f"This computer's OpenSSH Client reports {found}; Ouroboros needs OpenSSH for Windows 7.7 or later. Update "
             "Windows (Windows Update) or install the current Win32-OpenSSH release from "
@@ -374,8 +388,8 @@ def resolve_windows_ssh_client(drive_root: pathlib.Path, *, explicit: Optional[s
                                ) -> Optional[Tuple[str, Tuple[int, int]]]:
     """``(path, version)`` of the first candidate whose completed ``-V`` reports ``OpenSSH_for_Windows`` 7.7 or later;
     an ``explicit`` path (tests, qualification) passes the same check. When none does, raises
-    ``WindowsSshVersionUnread`` if a probe did not complete (retryable), else ``WindowsSshTooOld`` if only an older
-    or versionless one answered; ``WindowsSshContainmentError``/``WindowsSshSpawnStopped`` come from the probe."""
+    ``WindowsSshVersionUnread`` if a probe gave no answer (retryable), else ``WindowsSshTooOld`` if only an older
+    one answered; ``WindowsSshContainmentError``/``WindowsSshSpawnStopped`` come from the probe."""
     too_old, unread = "", None
     for candidate in ([explicit] if explicit is not None else windows_ssh_candidates()):
         if not pathlib.Path(candidate).is_file():
@@ -760,6 +774,7 @@ class WindowsPeerSshHolder(PeerSshHolder):
         self._ssh_bin: Optional[str] = None
         self._ssh_version: Optional[Tuple[int, int]] = None
         self._spawn_door_port: Optional[int] = None  # the letters door the tunnel being spawned delivers to
+        self._door_loan: Any = None  # that door's listener, lent to the ssh.exe being created until it exists
 
     def _registered_door_port(self) -> int:
         from ouroboros import peer_channel
@@ -801,11 +816,27 @@ class WindowsPeerSshHolder(PeerSshHolder):
         self._ssh_bin, self._ssh_version = found or (None, None)
         return self._ssh_bin
 
+    def _spawn_master(self, argv: list[str], env: dict[str, str]) -> subprocess.Popen:
+        """A tunnel ``ssh.exe`` inherits its own handle to the letters door's listener when it is created: a loan
+        listed alone (besides its std handles) in its ``PROC_THREAD_ATTRIBUTE_HANDLE_LIST``, released as soon as
+        ``CreateProcess`` returned, before the Job and the resume. Without a loan no ``ssh.exe`` is created."""
+        self._door_loan = _lend_door(int(self._spawn_door_port or 0))
+        try:
+            return super()._spawn_master(argv, env)
+        finally:
+            self._release_door_loan()
+
+    def _release_door_loan(self) -> None:
+        loan, self._door_loan = self._door_loan, None
+        if loan is not None:
+            loan.release()
+
     def _spawn_kwargs(self) -> dict[str, Any]:
-        return windows_suspended_spawn_kwargs()
+        return {**windows_suspended_spawn_kwargs(), **(self._door_loan.popen_kwargs() if self._door_loan else {})}
 
     def _contain_spawned(self, proc: subprocess.Popen) -> None:
-        contain_suspended_ssh(proc, self._should_exit, door_port=self._spawn_door_port)
+        self._release_door_loan()  # CreateProcess has returned: no later process can inherit the door from here
+        contain_suspended_ssh(proc, self._should_exit)
 
     def _cleanup_local_sockets(self) -> None:
         if self._endpoint is not None:
@@ -895,7 +926,7 @@ class WindowsPeerSshHolder(PeerSshHolder):
                                          local_door_port=door_port, **self._tunnel_options())
         ours = windows_forward_lines(local_port=local_port, remote_door_sock=remote_door,
                                      remote_return_sock=remote_end, door_port=door_port)
-        self._master_retiring, self._spawn_door_port = False, door_port  # the tunnel holds this door before it runs
+        self._master_retiring, self._spawn_door_port = False, door_port  # the tunnel inherits this door's listener
         try:
             proc = self._spawn_master(argv, _exec._build_ssh_env(self._drive_root))
         except FileNotFoundError:
