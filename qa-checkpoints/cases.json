@@ -1,0 +1,14 @@
+{
+  "ubuntu-24.04": [
+    "tests/test_retention_repair_triggers.py::test_a_source_whose_place_cannot_be_learned_now_stays_owed_and_is_retried[io]",
+    "tests/test_retention_repair_triggers.py::test_a_source_whose_place_cannot_be_learned_now_stays_owed_and_is_retried[sharing]",
+    "tests/test_retention_repair_triggers.py::test_a_source_only_the_catalog_can_place_stays_owed_until_it_answers[busy]",
+    "tests/test_retention_repair_triggers.py::test_a_source_only_the_catalog_can_place_stays_owed_until_it_answers[damaged]"
+  ],
+  "windows-latest": [
+    "tests/test_retention_repair_triggers.py::test_a_source_whose_place_cannot_be_learned_now_stays_owed_and_is_retried[io]",
+    "tests/test_retention_repair_triggers.py::test_a_source_whose_place_cannot_be_learned_now_stays_owed_and_is_retried[sharing]",
+    "tests/test_retention_repair_triggers.py::test_a_source_only_the_catalog_can_place_stays_owed_until_it_answers[busy]",
+    "tests/test_retention_repair_triggers.py::test_a_source_only_the_catalog_can_place_stays_owed_until_it_answers[damaged]"
+  ]
+}
