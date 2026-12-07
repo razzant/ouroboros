@@ -42,6 +42,16 @@ def _native(path: str) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _channel(view) -> str:
+    """The Windows channel's state and why, as a failing scenario recorded it (coordinator ``_channel_note``)."""
+    if not isinstance(view, dict):
+        return str(view)[:120]
+    keys = ("state", "reason", "subreason", "next_retry_at", "unreadable")
+    shown = " ".join(f"{k}={view[k]}" for k in keys if view.get(k))
+    detail = str(view.get("detail") or "")[:120]
+    return (shown + (f" detail={detail!r}" if detail else "")) or "empty"
+
+
 def check_native(path: str) -> int:
     """0 only when both native H2 tests ran and passed (a skip proves nothing)."""
     h2 = [(name, outcome) for name, outcome in _outcomes(path) if "r7_h2_native" in name]
@@ -58,8 +68,10 @@ def main() -> int:
     except (OSError, ValueError) as exc:
         text = f"## windows-peer-qual\n\nno report: {exc}\n"
     else:
-        rows = [f"| {name} | {rec.get('status')} | {rec.get('seconds', '')} | {str(rec.get('reason', ''))[:160]} |"
-                for name, rec in report.get("scenarios", {}).items()]
+        rows = [f"| {name} | {rec.get('status')} | {rec.get('seconds', '')} | {str(rec.get('reason', ''))[:160]}"
+                + (f" (side process restarted: {rec['side_restarted']})" if rec.get("side_restarted") else "")
+                + (f" (channel at the end: {_channel(rec['channel_at_end'])})" if rec.get("channel_at_end") else "")
+                + " |" for name, rec in report.get("scenarios", {}).items()]
         env = report.get("environment") or {}
         latency = ", ".join(f"{k} {v.get('seconds')} s (rc {v.get('rc')})"
                             for k, v in env.items() if isinstance(v, dict))

@@ -61,6 +61,9 @@ branch first.
   `win-server-stdio.log` and `guest-logs.txt` (the side's journal, cloud-init output and the guest server's
   output, read over SSH).
 - The artifact `guest-image-logs` (build and smoke serial logs) when the first job fails.
+- In `report.json`, a scenario that did not pass carries the Windows channel as the Circles card showed it at
+  its start and end (`channel_at_start`, `channel_at_end`: state, reason, subreason, next retry), and
+  `side_restarted` when a side process was not the one it started with.
 - `side.py` prints its first line before importing the checkout. While starting it dumps all thread stacks
   every 5 minutes, and `faulthandler` reports native crashes.
 
@@ -73,10 +76,10 @@ branch first.
 | s4_owner_ui_isolation | `/api/state`, `/api/settings` and `/ws` through `-L` (to Linux) and through the `-R` socket (to Windows) are never 200/101 |
 | s5_pause_stop_reconnect | paused link refuses a new letter; Stop of the sender's task reads back cancelled on Linux; Reconnect while Paused brings the channel up and keeps Paused |
 | s6_drop_without_duplicates | `ssh.exe` killed right after Linux accepted the letter; a fresh session comes up; exactly one task on Linux; the sender completes |
-| n1_second_account | a temporary non-admin account cannot read the descriptor or tokens, cannot bind the door's address `127.0.0.1:P` and gets no 2xx from the door with forged Host/Origin/XFF. If it can bind `0.0.0.0:P` (run 4: it can), that wildcard listener receives no connection while 3 Linux → Windows notes reach the door. A `-L` squatter gets 0 bytes while 3 Windows → Linux notes are sent (delivered or refused) |
+| n1_second_account | with the channel up (waited for, as in n3 and s7), a temporary non-admin account cannot read the descriptor or tokens, cannot bind the door's address `127.0.0.1:P` and gets no 2xx from the door with forged Host/Origin/XFF. If it can bind `0.0.0.0:P` (run 4: it can), that wildcard listener receives no connection while 3 Linux → Windows notes reach the door. A `-L` squatter gets 0 bytes while 3 Windows → Linux notes are sent (delivered or refused) |
 | n2_config_forwards | `qualfwd` (the `qualpeer` alias plus `LocalForward 19999`; the harness first checks it signs in) is refused 400 `ssh_config_forwards`; nothing listens on 19999 |
-| n3_door_port_held | three stops, each followed by a restart: the product's own Quit, an abrupt kill of the server tree, and `held`, the same kill while the harness keeps the tunnels' Job open so that the tunnel `ssh.exe` (their `-R` delivers to the door) outlive the server. Sampled every ~20 ms through each: no moment with a tunnel alive, by its exit code, while `127.0.0.1:P` has no LISTEN row; no `127.0.0.1:P` row under a PID other than the server's (Windows keeps the dead creator's PID) or a tunnel's; no owned `ssh.exe` outlives the stop; the port is free afterwards. In `held`, a second account's `0.0.0.0:P` listener, bound after the kill, records every connection it accepts: none from the probe to `127.0.0.1:P` until the tunnels end, then only the control made after them. The table read while the probe is open shows `127.0.0.1:P` as the door's, and the row of the probe connection's other end, if its PID names a process besides Idle (0), System (4) or the prober, names the server or a tunnel (Microsoft documents no owner PID for a connection still queued at a listener nobody accepts on). The row goes within 5 s of the tunnels, compared unrounded |
-| s7_quit_panic_revoke | the product's Quit leaves no owned `ssh.exe`; restart reopens the confirmed link; Panic ends the server by itself with exit code 99 and ends owned `ssh.exe`; restart after Panic does not reopen; Revoke removes the descriptor. An unrelated `ssh.exe` and a mimic whose command line names the link survive Quit, Panic and Revoke |
+| n3_door_port_held | three stops, each followed by a restart: the product's own Quit, an abrupt kill of the server tree, and `held`, the same kill while the harness keeps the tunnels' Job open so that the tunnel `ssh.exe` (their `-R` delivers to the door) outlive the server. Judged fail-closed (round 12): PASS needs a positive record of every element; a missing record, a failed read or an unexpected owner fails with its reason. Every PID the proof needs (the server, each owned `ssh.exe`) has a handle opened before the stop, so no reused PID passes for it; a refused `OpenProcess` fails. Each ~20 ms sample must read the TCP table and show `127.0.0.1:P` as the door's own: exactly one LISTEN row, under the server's PID (Windows keeps the dead creator's PID on it), or no row once every tunnel's exit is proven by its signalled handle; the row never returns after it was free; no owned `ssh.exe` outlives the stop. In `held` the probe and the control each send their own random marker line, and a second account's `0.0.0.0:P` listener, bound after the kill, logs the line of every connection it accepts: exactly one accept, carrying the control's marker and its addresses, no probe marker, a count equal to its end record, and the window's events in order on one clock (non-decreasing: Python 3.12's `time.monotonic()` on Windows ticks about 15.6 ms). The table read while the probe is open shows exactly the server's `127.0.0.1:P` row, and the probe connection's other end carries the server's or a tunnel's PID (0, 4, another PID or no row fails). The row goes within 5 s of the tunnels, compared unrounded |
+| s7_quit_panic_revoke | with the channel up and its owned `ssh.exe` present right before the Quit and right before Panic, the product's Quit leaves no owned `ssh.exe`; restart reopens the confirmed link; Panic ends the server by itself with exit code 99 and ends owned `ssh.exe`; restart after Panic does not reopen; Revoke removes the descriptor. An unrelated `ssh.exe` and a mimic whose command line names the link survive Quit, Panic and Revoke |
 
 ## Disclosed limits (also written into report.json)
 - The models are a scripted keyless stub, so live model judgment and Safety decisions are not tested.
@@ -95,6 +98,12 @@ branch first.
   n3's `held` stop and the native tests, not by n1.
 - S6's drop moment is best effort. Not covered: a door crash killing `ssh.exe` (PLAN negative 4) and the
   manual v2 invite flow.
+- The guest's package automation is masked for the run (round 12). A restart of the Linux side, which runs 7
+  to 9 got by accident, is no longer exercised, so no scenario qualifies the Windows channel's return after
+  its peer restarted.
+- No run so far recorded which PID real Windows shows on the probe connection's other end while it waits at
+  a listener nobody accepts on (Microsoft documents none). If it is 0, 4 or none, n3 fails `held` instead of
+  passing it.
 
 ## Run 1 (bring-up failure, no scenario ran; facts in `run-1/`)
 - **Windows side.** It was started with `Start-Process -Redirect…`, left both output files empty and was
@@ -144,3 +153,33 @@ the System32 client's `-V` banner, which run 4 did not keep.
   handles close, and psutil's "process exists" also counted an exited `ssh.exe` whose object a Job or Popen still
   referenced. Violations count only tunnel `ssh.exe`; every owned one must be gone after the stop and the port
   free. Evidence is written as it is gathered.
+
+## Runs 7 to 9; changes for the next run (round 12, `review/FIX-REPORT-8.md`)
+QUAL-7: GitHub run 47748426921, harness 2f5ed571, product c96706eb. PASS s1, s3, s4, s5, s7, n1, n2, n3; FAIL
+s2, s6 (`TimeoutError: timed out`); native tests 234 passed, 7 skipped, 2 failed (stale on Windows, fixed in
+product 7c045252). QUAL-8: run 47753952018, harness f7e92f7e, product 7c045252. PASS s1, s3, s4, s5, n2, s7;
+FAIL s2, s6 as before, n1 (`StopIteration`), n3 (channel not up within 960 s); native tests 241 passed,
+7 skipped, 0 failed. QUAL-9: run 47758844962, harness 6541ceae, product bf4ef887. PASS s1, s3, s4, s5, n1,
+n2, n3, s7; FAIL s2, s6 as before; native tests 241 passed, 7 skipped, 0 failed.
+- **s2, s6 (all three runs): harness.** The sender's `delegate_wait` slept and the product delivered its output in
+  the next request as one user-role notice, the question between `[BEGIN_TASK_WAIT_OUTPUT]` and
+  `[END_TASK_WAIT_OUTPUT]`. The step read questions only from tool results and wake notices, so it called
+  `delegate_wait` again on a question already shown; the run parked and the sender slept until the
+  coordinator's read of `/wait` timed out. `asked()` and `assign()` now read that notice, only between the
+  markers. `side.py /wait` answers within its window plus 30 s, with the task's current row when it did not
+  end, and the coordinator reads it with 120 s to spare.
+- **n1, n3 (QUAL-8): no harness regression.** Their code was the same as in QUAL-7, where both passed. In
+  QUAL-8 the guest's systemd restarted the Linux side five times during s6's hang (06:34:17 to 07:07:22), and
+  the Windows channel was still down when n1 started and through n3's wait; QUAL-7 got three such restarts.
+  The restarts fall in Ubuntu's apt-daily-upgrade window. The boot seed now masks the apt timers, services
+  and unattended-upgrades before the side starts, and the log step collects their state. n1 waits for the
+  channel and names a missing descriptor. Why the Windows channel did not return for at least 34 minutes
+  after the last restart is open: no record kept the card's reason. A freshly started Windows server tried
+  again at once: the Panic record of s7's restarted server (07:43:53, `win-server-stdio.log`) lists an owned
+  `ssh.exe`, pid 1240, four seconds after that server was ready. In QUAL-7 the channel was up for n1, n3 and
+  s7 after two restarts during s6, and in QUAL-9 for every scenario after s2, during which the side restarted
+  five times (06:26:22 to 06:55:26). Each linked scenario now records the channel's state at its start and,
+  when it fails, at its end.
+- **s7 (QUAL-8) passed without its proof:** `owned_before_quit` was empty. It now requires the channel up and
+  an owned `ssh.exe` right before the Quit and right before Panic.
+- **n3:** the fail-closed judge described in the table (Astra R10 and R11 findings).

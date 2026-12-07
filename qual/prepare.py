@@ -77,12 +77,21 @@ def boot_seed(seed: pathlib.Path, instance: str, user_pub: str, host_priv: str, 
     fetch = [["sh", "-c", f"for f in {' '.join(HARNESS_FILES)}; do curl -fsS --retry 5 '{harness_url}qual/'$f "
                           "-o /home/ouro/qual/$f.new && mv /home/ouro/qual/$f.new /home/ouro/qual/$f "
                           "&& chown ouro:ouro /home/ouro/qual/$f; done; true"]]
+    # Run 7: systemd restarted qual-side.service at 06:22:19, 06:31:43 and 06:39:04 guest time ("Stopping ...",
+    # "Started ..." in the same second; the server logged cause external_signal); run 8 five times, 06:34:17 to
+    # 07:07:22, and the Windows channel was still down when n1 and n3 ran. Neither the harness nor the product stops
+    # that unit; the times fall in Ubuntu's apt-daily-upgrade.timer window (06:00 plus up to 60 min), whose
+    # unattended upgrade lets needrestart restart services on upgraded libraries. No package automation runs during
+    # a qualification: its timers and services are masked before the side starts, and the console says so.
+    quiet_apt = [["sh", "-c", "systemctl mask --now apt-daily.timer apt-daily-upgrade.timer apt-daily.service "
+                              "apt-daily-upgrade.service unattended-upgrades.service > /dev/console 2>&1; "
+                              "echo QUAL-APT-AUTOMATION-MASKED rc=$? > /dev/console; true"]]
     write_seed(seed, instance, {
         "users": [{"name": "ouro", "shell": "/bin/bash", "lock_passwd": True, "ssh_authorized_keys": [user_pub]}],
         "ssh_pwauth": False,
         "ssh_deletekeys": True,
         "ssh_keys": {"ed25519_private": host_priv, "ed25519_public": host_pub},
-        "runcmd": [*fetch, ["sh", "-c", "echo QUAL-BOOT-SEED-APPLIED > /dev/console"],
+        "runcmd": [*fetch, *quiet_apt, ["sh", "-c", "echo QUAL-BOOT-SEED-APPLIED > /dev/console"],
                    ["systemctl", "start", "--no-block", "qual-side.service"]],
     })
 

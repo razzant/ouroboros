@@ -352,7 +352,10 @@ jobs:
           python harness\qual\watch.py copy @files --file "$t\wroot\server-stdio.log=qual-out\win-server-stdio.log"
           & C:\Windows\System32\OpenSSH\ssh.exe -o BatchMode=yes -o ConnectTimeout=20 -o ServerAliveInterval=10 `
             -o ServerAliveCountMax=3 qualpeer ('journalctl -u qual-side --no-pager -n 3000; echo ==== cloud-init-output; ' +
-            'tail -n 300 /var/log/cloud-init-output.log; echo ==== server-stdio; tail -c 60000 ~/qroot/server-stdio.log') `
+            'tail -n 300 /var/log/cloud-init-output.log; echo ==== apt automation; ' +
+            'systemctl is-enabled apt-daily.timer apt-daily-upgrade.timer; ' +
+            'journalctl -u apt-daily -u apt-daily-upgrade -u unattended-upgrades --no-pager -n 60; ' +
+            'tail -n 60 /var/log/apt/history.log; echo ==== server-stdio; tail -c 60000 ~/qroot/server-stdio.log') `
             > qual-out\guest-logs.txt 2>&1
           "ssh exit $LASTEXITCODE" | Add-Content qual-out\guest-logs.txt
           foreach ($w in @($env:QEMU_WRAPPER_PID, $env:SEED_HTTP_WRAPPER_PID)) {

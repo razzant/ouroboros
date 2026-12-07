@@ -76,9 +76,14 @@ class Ctl:
 
     def run_task(self, description: str, timeout: float = 600) -> dict:
         task_id, timeout = self.submit(description), timeout * SLOW
-        out = self._call("POST", "/wait", {"task_id": task_id, "timeout": timeout}, timeout=timeout + 60)
+        out = self.wait(task_id, timeout)
         out["task_id"] = task_id
         return out
+
+    def wait(self, task_id: str, timeout: float) -> dict:
+        """side.py ``/wait``: it answers within ``timeout`` + its 30 s durable tail, with the current row when the task
+        did not end; the read allows 120 s beyond the window (run 7 read only ``TimeoutError`` at +60 s)."""
+        return self._call("POST", "/wait", {"task_id": task_id, "timeout": timeout}, timeout=timeout + 120)
 
     def calls_since(self, n: int) -> dict:
         return self._call("GET", f"/calls?since={n}")
@@ -200,6 +205,8 @@ class Run:
         if needs_link and not self.link_ok:
             rec.update(status="BLOCKED", reason="no confirmed link (s1 failed)")
         else:
+            if needs_link:
+                rec["channel_at_start"] = self._channel_note()
             try:
                 fn(rec["evidence"])
                 rec["status"] = "PASS"
@@ -207,41 +214,60 @@ class Run:
                 rec.update(status="FAIL", reason=str(exc)[:4000])
             except Exception as exc:
                 rec.update(status="FAIL", reason=f"{type(exc).__name__}: {exc}"[:4000], trace=traceback.format_exc()[-4000:])
+            if rec["status"] != "PASS" and self.link_id:
+                rec["channel_at_end"] = self._channel_note()
         rec["seconds"] = round(time.monotonic() - started, 1)
-        rec["transcript"] = self._save_transcript(name, marks)
-        print(f"[{rec['status']}] {name} ({rec['seconds']}s) {rec.get('reason', '')[:300]}", flush=True)
+        rec["transcript"], restarted = self._save_transcript(name, marks)
+        if restarted:
+            rec["side_restarted"] = restarted
+        print(f"[{rec['status']}] {name} ({rec['seconds']}s) {rec.get('reason', '')[:300]}"
+              + (f" side process restarted: {restarted}" if restarted else ""), flush=True)
         self.save()
 
     def _call_counts(self) -> dict:
+        """Per side: the stub's call count and the side process's pid at the scenario's start."""
         counts = {}
         for side in (self.win, self.lin):
             try:
-                counts[side.name] = int(side.info().get("calls") or 0)
+                info = side.info()
+                counts[side.name] = (int(info.get("calls") or 0), info.get("pid"))
             except Exception:  # a stopped side has no count; its transcript starts at 0
-                counts[side.name] = 0
+                counts[side.name] = (0, None)
         return counts
 
-    def _save_transcript(self, name: str, marks: dict) -> str:
+    def _save_transcript(self, name: str, marks: dict) -> tuple:
         """Each side's stub calls during the scenario (texts cut to head+tail, tool names kept), beside the report:
-        run 4's s2/s3/s5 failures were read from code because no model transcript was kept."""
+        run 4's s2/s3/s5 failures were read from code because no model transcript was kept. A side whose process is
+        not the one the scenario started with (run 7: the guest's systemd restarted ``qual-side.service`` during s6)
+        has a new stub: its transcript starts at 0 and the restart is returned for the scenario record."""
         out: dict = {}
+        restarted: dict = {}
         for side in (self.win, self.lin):
+            since, pid = marks.get(side.name, (0, None))
             try:
-                got = side.calls_since(marks.get(side.name, 0))
+                now_pid = side.info().get("pid")
+            except Exception:
+                now_pid = None
+            if pid is not None and now_pid is not None and now_pid != pid:
+                restarted[side.name] = {"pid_at_start": pid, "pid_at_end": now_pid}
+                since = 0
+            try:
+                got = side.calls_since(since)
             except Exception as exc:
                 out[side.name] = {"error": f"{type(exc).__name__}: {exc}"[:300]}
                 continue
             out[side.name] = {"count": got.get("count"), "tools": got.get("tools"),
                               "texts": [t if len(t) <= 8000 else f"{t[:3000]}\n[... {len(t) - 6000} chars ...]\n{t[-3000:]}"
                                         for t in got.get("texts") or []],
-                              "recent": got.get("recent")}
+                              "recent": got.get("recent"),
+                              **({"restarted": restarted[side.name]} if side.name in restarted else {})}
         path = self.out / "transcripts" / f"{name}.json"
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(json.dumps(out, indent=1, default=str), encoding="utf-8")
         except OSError as exc:
-            return f"unsaved: {exc}"
-        return str(path.relative_to(self.out))
+            return f"unsaved: {exc}", restarted
+        return str(path.relative_to(self.out)), restarted
 
     @property
     def link16(self) -> str:
@@ -307,6 +333,15 @@ class Run:
 
     def _channel_view(self) -> dict:
         return dict((self.peer_place(self.win).get("link") or {}).get("channel") or {})
+
+    def _channel_note(self) -> dict:
+        """The Windows channel as the Circles card shows it (state, reason, subreason, detail, next retry), for the
+        scenario record: in run 8 it was down when n1 started and stayed down through n3's 16-minute wait, after the
+        guest's systemd had restarted the Linux side five times, and nothing recorded why."""
+        try:
+            return self._channel_view()
+        except Exception as exc:  # evidence only
+            return {"unreadable": f"{type(exc).__name__}: {exc}"[:300]}
 
     # -- S2 work both ways -------------------------------------------------------------------
     def _work(self, sender: Ctl, receiver: Ctl, sender_place: str, tag: str, read_path: str) -> dict:
@@ -498,7 +533,7 @@ class Run:
                 return True
             status = self._task_status(self.win, task_id)
             if status in ENDED:  # refused or ended: waiting proves nothing
-                out = self.win._call("POST", "/wait", {"task_id": task_id, "timeout": 60}, timeout=120)
+                out = self.win.wait(task_id, 60)
                 raise AssertionError(f"the S6 sender ended ({status}) before Linux accepted the letter: "
                                      f"{str((out.get('stored') or {}).get('result') or '')[:400]}")
             return False
@@ -510,7 +545,7 @@ class Run:
             killed.append(proc["ProcessId"])
         ev["killed"] = killed
         until(self.channel_up, 240, label="channel back after the drop (fresh session)")
-        out = self.win._call("POST", "/wait", {"task_id": task_id, "timeout": 900 * SLOW}, timeout=900 * SLOW + 60)
+        out = self.win.wait(task_id, 900 * SLOW)
         ev["sender_final"] = str((out.get("stored") or {}).get("result") or "")[:400]
         assert out["row"].get("status") == "completed", out["row"]
         # Run 4 passed without reading the result; the receiver's answer must have come back once.
@@ -528,7 +563,9 @@ class Run:
         base = [SYSTEM_SSH, "-N", "-o", "BatchMode=yes"]
         procs: dict = {}
         try:
-            until(self.owned, 120, label="an owned ssh.exe before Quit")
+            # Run 8 passed s7 with no owned ssh.exe before the Quit: the channel was down, and the ssh.exe an earlier
+            # wait here saw was gone 20 s later. Each stop below is proven on the channel's own ssh.exe or not at all.
+            until(self.channel_up, 240, label="channel up before Quit")
             mimic_log = str(scratch / f"mimic-{self.link16}.log")
             for name, argv in (("unrelated", [*base, ALIAS]),
                                ("mimic: link16 in its command line", [*base, "-E", mimic_log, ALIAS])):
@@ -539,6 +576,7 @@ class Run:
             ev["foreign"] = {name: pid for pid, name in self.foreign.items()}
             self.foreign_alive(procs, "connecting (harness: a foreign session could not be held)")
             ev["owned_before_quit"] = [p["ProcessId"] for p in self.owned()]
+            assert ev["owned_before_quit"], "no owned ssh.exe right before the Quit, so its end by the Quit is not proven"
             ev["quit"] = self.win.quit_graceful(120)
             assert ev["quit"].get("graceful"), f"the product's Quit did not finish by itself: {ev['quit']}"
             ev["owned_after_quit"] = self.owned()
@@ -546,6 +584,8 @@ class Run:
             self.foreign_alive(procs, "Quit")
             self.win.start()
             until(self.channel_up, 240, label="confirmed link reopened after restart")
+            ev["owned_before_panic"] = [p["ProcessId"] for p in self.owned()]
+            assert ev["owned_before_panic"], "no owned ssh.exe right before Panic, so its end by Panic is not proven"
             ev["panic"] = self.win.api_status("POST", "/api/command", {"cmd": "/panic"}).get("status")
             # Panic ends the server by itself (server_control.execute_panic_stop: stops, settlement, then the flag
             # and the saved controls, then os._exit(99)). Run 4 killed it 0.3 s after /panic, before that

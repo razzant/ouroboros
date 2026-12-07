@@ -19,7 +19,8 @@ Endpoints (JSON in, JSON out):
   POST /script {name,args,repeat} or {routes:[{tag,name,args}],repeat}   set the stub's script from qual/scripts.py
                                            (index reset); routes pick a script per turn by a tag in its user text
   POST /submit {description,timeout}  start a root task, returns task_id once RUNNING
-  POST /wait {task_id,timeout} wait for the terminal row and the durable result
+  POST /wait {task_id,timeout} wait for the terminal row and the durable result; a row not ended in the window
+                               comes back with its current state (``row.current``)
   GET  /calls?since=N          model-call transcript texts after index N
   POST /write {relpath,text}   write a synthetic file under the side's data dir
   POST /stop, POST /start      stop / start the server process tree (same data dir)
@@ -212,15 +213,31 @@ class Side:
     def submit(self, description: str, timeout: float = 180) -> dict:
         return {"task_id": self.h.submit_running(self.server, description, timeout=timeout)}
 
+    ENDED = ("completed", "failed", "cancelled", "rejected_duplicate")  # server_runner._FINAL_STATUSES
+    DURABLE_TAIL_S = 30.0  # the durable read's floor once the row ended at the window's very end
+
     def wait(self, task_id: str, timeout: float) -> dict:
+        """The terminal row, then the durable result, inside ``timeout`` plus at most ``DURABLE_TAIL_S``: the
+        coordinator reads ``/wait`` with ``timeout`` + 120 s and always gets an answer. A task that did not end in the
+        window comes back at once with its current row (``row.current``), never as the coordinator's socket timeout:
+        run 7's s2 and s6 recorded only ``TimeoutError`` because the old durable wait added up to 600 s after it."""
+        end = time.monotonic() + timeout
         row = self.server.wait_task(task_id, timeout=timeout)
+        if str(row.get("status") or "") not in self.ENDED:
+            try:
+                current = self.h._api(self.server.base_url, "GET", f"/api/tasks/{task_id}", None, timeout=30)
+            except Exception as exc:  # facts only
+                current = {"error": f"{type(exc).__name__}: {exc}"[:300]}
+            text = json.dumps(current, default=str)
+            return {"row": {**row, "current": current if len(text) <= 6000 else text[:6000]},
+                    "stored": {"error": f"no terminal row within {timeout:.0f} s"}}
         stored = {}
         try:
             from ouroboros.install_identity import acting_as
 
             with acting_as(self.server.data_root):
                 stored = self.h.wait_durable_result(self.h.ArtifactOracle(self.server.data_root), task_id,
-                                                    timeout=min(timeout, 600))
+                                                    timeout=min(600.0, max(self.DURABLE_TAIL_S, end - time.monotonic())))
         except Exception as exc:
             stored = {"error": f"{type(exc).__name__}: {exc}"}
         return {"row": row, "stored": stored}

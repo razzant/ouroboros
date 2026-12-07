@@ -16,6 +16,7 @@ import ctypes
 import json
 import os
 import pathlib
+import re
 import secrets
 import shutil
 import subprocess
@@ -76,7 +77,7 @@ elif mode == "squat":
             except OSError:
                 pass
     res.update(connections=conns, bytes=total)
-elif mode == "wild":  # only the wildcard 0.0.0.0:P; logs every connection it accepts, as it accepts it
+elif mode == "wild":  # only the wildcard 0.0.0.0:P; logs every connection it accepts and the marker line it read
     port, seconds = int(sys.argv[3]), float(sys.argv[4]); res["bound"] = None; res["accepted"] = []; total = 0
     for opt in (None, socket.SO_REUSEADDR):
         s = socket.socket()
@@ -111,12 +112,21 @@ elif mode == "wild":  # only the wildcard 0.0.0.0:P; logs every connection it ac
                 local = list(c.getsockname()[:2])
             except OSError:
                 local = None
-            note(event="accept", t=t, peer=[addr[0], addr[1]], local=local)
-            res["accepted"].append(addr[1]); c.settimeout(0.5)
-            try:
-                total += len(c.recv(65536))
-            except OSError:
-                pass
+            # The sender's marker line (the harness's _probe), read for up to 5 s; the accept is logged with what
+            # was read, ``t`` still the moment of the accept.
+            data = b""; c.settimeout(0.2); until = time.monotonic() + 5.0
+            while b"\n" not in data and len(data) < 256 and time.monotonic() < until:
+                try:
+                    d = c.recv(256 - len(data))
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+                if not d: break
+                data += d
+            note(event="accept", t=t, peer=[addr[0], addr[1]], local=local,
+                 data=data.split(b"\n")[0].strip().decode("ascii", "replace")[:128])
+            res["accepted"].append(addr[1]); total += len(data)
             c.close()
         s.close()
         note(event="end", t=time.monotonic(), accepted=len(res["accepted"]))
@@ -225,10 +235,16 @@ def second_account(run, ev: dict) -> dict:
     bind owns the specific address only. So the check is what such a wildcard listener can receive: Windows hands a
     connection to ``127.0.0.1:P`` to the most specific listener, which this run measures with Linux -> Windows
     notes (they reach the door through ssh.exe -R and carry the link's key) while the wildcard listener runs.
-    Evidence is written into ``ev`` as it is gathered."""
+    Evidence is written into ``ev`` as it is gathered.
+
+    It needs the channel up, as n3 and s7 do: in run 8 the channel was down when N1 started and the bare read of
+    the channel's descriptor raised StopIteration, which named nothing."""
+    run.until(run.channel_up, 240, label="channel up before N1")
     info = run.win.info()
     data = pathlib.Path(info["data_dir"])
-    descriptor = next(data.joinpath("state", "peer").glob("l-*.json"))
+    descriptors = sorted(data.joinpath("state", "peer").glob("l-*.json"))
+    assert descriptors, f"the channel shows up, yet {data / 'state' / 'peer'} holds no channel descriptor l-*.json"
+    descriptor = descriptors[0]
     p1 = int(json.loads(descriptor.read_text(encoding="utf-8"))["port"])
     door_port = _door_port(run)
     ev.update(p1=p1, door_port=door_port)
@@ -324,8 +340,6 @@ def _squat_during(run, acct: Account, port: int, sender, place_id: str, tag: str
 def _door_holders(run) -> tuple[int, set, set]:
     """The Windows door's port, read from an owned ssh.exe's ``-R <sock>:127.0.0.1:<door_port>``; the owned ssh.exe
     whose ``-R`` delivers there (the tunnels: each holds its own handle to the door listener); every owned ssh.exe."""
-    import re
-
     owned, door_port, holders = run.owned(), 0, set()
     for proc in owned:
         if m := re.search(r"-R\s+\S+:127\.0\.0\.1:(\d+)", str(proc.get("CommandLine") or "")):
@@ -346,14 +360,17 @@ def door_port_held(run, ev: dict) -> dict:
 
     Each tunnel ssh.exe inherits its own handle to the door's exclusive listener (an explicit handle list, round 8).
     Three stops, each followed by a restart and a reopened link: the product's own Quit, an abrupt kill of the server,
-    and ``held``, the same kill while the harness keeps the tunnels' Job open so that they outlive the server. In each,
-    every sample must show 127.0.0.1:P as the door's own: listening while such an ssh.exe is alive, and under no PID
-    but the server's (Windows keeps the creator's PID on the row, even after it died) or a holder's. No owned ssh.exe may
-    outlive the stop, and the address is free once they are gone. After the server died, ``held`` also proves that the
-    address stays the door's own for as long as the holders live and no longer, and that a second account's listener
-    on 0.0.0.0:P, bound after the kill, accepts no connection made to 127.0.0.1:P meanwhile (by its own record of every
-    connection it accepted) but does accept the control made once they are gone. Evidence is written into ``ev`` as it
-    is gathered."""
+    and ``held``, the same kill while the harness keeps the tunnels' Job open so that they outlive the server.
+    Judged fail-closed (round 12): PASS needs a positive record of every element, and a missing record, an error or an
+    unexpected owner fails with its reason. In each stop every sample must read the table and show 127.0.0.1:P as the
+    door's own: exactly one LISTEN row, under the server's PID (Windows keeps the creator's PID on the row, even after
+    it died: QUAL-7 read the killed server's PID there twice while its tunnel lived), pinned by a handle opened before
+    the stop; or no row, with every holder's exit proven by its signalled handle (``_sample_stop``). No owned ssh.exe
+    may outlive the stop, and the address is free once they are gone. After the server died, ``held`` also proves that
+    the address stays the door's own for as long as the holders live and no longer, and that a second account's
+    listener on 0.0.0.0:P, bound after the kill, receives no connection made to 127.0.0.1:P meanwhile but does receive
+    the control made once they are gone, each recognised by its own marker in the helper's record (``_judge_held``).
+    Evidence is written into ``ev`` as it is gathered."""
     until = run.until  # the running coordinator's, stretched by --slow (an import would get a fresh SLOW = 1.0)
 
     for case in ("graceful", "abrupt", "held"):
@@ -371,110 +388,178 @@ def door_port_held(run, ev: dict) -> dict:
         finally:
             run.win.start()  # a no-op for a server that is still up; s7 needs it either way
         assert "sampler_error" not in got["marks"], f"{case}: the sampler failed, nothing proven: {got['marks']}"
-        assert got["listening_before"], f"{case}: 127.0.0.1:{door_port} was not listening before the stop"
+        assert got["listening_before"], f"{case}: 127.0.0.1:{door_port} was not proven listening before the stop"
     until(run.channel_up, 240, label="channel up after n3")
     assert ev["graceful"]["action"].get("graceful"), (
         f"the product's Quit did not finish by itself: {ev['graceful']['action']}")
     for case in ("graceful", "abrupt", "held"):
         got, port = ev[case], ev[case]["door_port"]
+        assert not got["handle_errors"], (
+            f"{case}: no handle to PID(s) the proof needs, so the row's owner or their exit is not proven: "
+            f"{got['handle_errors']}")
         assert got["samples"] >= 5, f"{case}: too few samples to judge: {got['samples']}"
         assert not got["violation_count"], (
-            f"{case}: {got['violation_count']} sample(s) showed 127.0.0.1:{port} not as the door's own (no row while a "
-            f"tunnel ssh.exe lived, or a row of a PID other than {got['door_pids']}): {got['violations'][:5]}")
-        assert not got["owned_left"], f"{case}: an owned ssh.exe outlived the stop: {got['owned_left']}"
+            f"{case}: {got['violation_count']} violation(s): 127.0.0.1:{port} not proven the door's own (a failed "
+            f"table read, a row of a PID other than the server's {got['server_pid']}, a holder's state unknown, no row "
+            f"while a tunnel ssh.exe lived, or a row back after it was free): {got['violations'][:5]}")
+        assert not got["owned_left"], (
+            f"{case}: an owned ssh.exe outlived the stop or its end is not proven: {got['owned_left']}")
         assert got["free_at_end"], f"{case}: 127.0.0.1:{port} still listened after every owned ssh.exe ended"
     _judge_held(ev["held"])
     return ev
 
 
+_MARKER_RE = {"probe": re.compile(r"N3-PROBE-[0-9a-f]{16}"), "control": re.compile(r"N3-CONTROL-[0-9a-f]{16}")}
+
+
+def _need(ok, why: str, evidence=None) -> None:
+    """One element of ``held``'s proof (``_judge_held``): fails with what was not proven and the record it read."""
+    if not ok:
+        raise AssertionError(f"held: {why}"
+                             + ("" if evidence is None else f": {json.dumps(evidence, default=str)[:700]}"))
+
+
+def _num(x) -> bool:
+    return isinstance(x, (int, float)) and not isinstance(x, bool)
+
+
+def _pid(x) -> bool:
+    return isinstance(x, int) and not isinstance(x, bool) and x > 0
+
+
+def _door_rows_exact(rows, server_pid: int) -> bool:
+    """``rows`` show exactly one 127.0.0.1:P LISTEN row, and it is the server's."""
+    return isinstance(rows, list) and [r for r in rows if isinstance(r, list) and r[:1] == ["127.0.0.1"]] == [
+        ["127.0.0.1", server_pid]]
+
+
 def _judge_held(got: dict) -> None:
-    """The claims only ``held`` can make (``door_port_held``).
+    """The claims only ``held`` can make (``door_port_held``), judged fail-closed: each element needs its own positive
+    record, and a missing, unreadable or unexpected one fails with its reason.
 
-    Who received the probe is judged from records of the probe's own time, not from the snapshots taken before it.
-    The table read while the probe's connection was open shows 127.0.0.1:P as the door's own. Once gone, that row
-    cannot come back: a new listener carries the PID of the process that bound it, the creator is dead, and the
-    harness's open handles keep its PID and the holders' from reuse. So the door listened when the probe connected.
-    The second account's own record of every connection it accepted shows none from the probe's start to the release.
-    And the row of the probe connection's other end, when its PID names a process, must name the door
-    (``_probe_acceptor``). The sampler (``_sample_stop``) adds every ~20 ms around all of it."""
-    w, port = got["window"], got["door_port"]
-    door = {w["server_pid"], *got["holders"]}  # the door's own: its creator (the killed server) or a tunnel ssh.exe
-    assert w.get("server_exit_code") not in (None, 259), f"held: the server still ran after the kill: {w}"
-    assert w.get("holders_alive_after_kill") and w.get("holders_alive_after_probe"), (
-        f"held: the tunnels did not outlive the server around the probe, nothing proven: {w}")
-    _assert_door_row(w["rows_after_kill"], door, port, "after the kill")
-    # Only the wait's stored outcome admitted the probe (_await_wildcard); the judge reads that and nothing else.
-    wait = w.get("squatter_wait") or {}
-    assert wait.get("ready") is True, (
-        f"held: the second account's 0.0.0.0:{port} was not confirmed in time, so no probe was made "
-        f"({wait.get('reason') or 'no wait outcome'}): {wait}")
-    pid, rows, in_time = wait.get("pid"), wait.get("rows") or [], wait.get("after_s", 1e9) < wait.get("timeout_s", 0)
-    assert isinstance(pid, int) and ["0.0.0.0", pid] in rows and in_time, (
-        f"held: the stored wait shows no 0.0.0.0:{port} LISTEN row of the .ready pid read before its deadline: {wait}")
-    _assert_door_row(rows, door, port, "in the table read just before the probe")
-    squatter, probe, control = w.get("squatter") or {}, w.get("probe") or {}, w.get("control") or {}
-    assert str(squatter.get("bound") or "").startswith("0.0.0.0"), (
-        f"held: the second account held no 0.0.0.0:{port}, nothing proven: {squatter}")
-    assert probe.get("connected"), (
-        f"held: nobody took the probe to 127.0.0.1:{port} (the door's backlog should), nothing proven: {w}")
-    _assert_door_row(probe.get("rows") or [], door, port, "in the table read while the probe's connection was open")
-    w["probe_acceptor"] = acceptor = _probe_acceptor(probe, door)
-    assert not acceptor.startswith("foreign"), (
-        f"held: the probe's connection to 127.0.0.1:{port} is held by another process ({acceptor}): {probe}")
-    # The second account's own record, written as it accepted (HELPER ``wild``), whatever the client port.
-    log = w.get("squatter_log") or {}
-    events = log.get("events") or []
-    assert "error" not in log and events, (
-        f"held: the second account's own record of the connections it accepted is missing or unreadable, nothing "
-        f"proven: {log}")
-    first, last = events[0], events[-1]
-    assert first["event"] == "bound" and first.get("pid") == pid and last["event"] == "end", (
-        f"held: the second account's record does not run from the bind of pid {pid} to the helper's end, so an "
-        f"accepted connection may be missing from it: {events[:2]} ... {events[-2:]}")
-    assert first.get("clock") == w.get("clock"), (
-        f"held: the helper's clock {first.get('clock')!r} is not the harness's {w.get('clock')!r}, so their times "
-        f"cannot be compared")
-    accepts = [e for e in events if e["event"] == "accept"]
-    during = [e for e in accepts if probe["t0"] <= e["t"] < w["released_t"]]
-    assert not during, (
-        f"held: another account's 0.0.0.0:{port} accepted {len(during)} connection(s) between the probe to "
-        f"127.0.0.1:{port} and the end of the tunnels: {during}")
-    peers = [e["peer"][1] for e in accepts]
-    assert peers == [control.get("client_port")] and accepts[0]["t"] >= control["t0"], (
-        f"held: 0.0.0.0:{port} accepted {peers}, not just the control made after the tunnels ended "
-        f"({control.get('client_port')}), so the probe proves nothing: {accepts}")
-    assert list(squatter.get("accepted") or []) == peers, (
-        f"held: the helper's result {squatter.get('accepted')} and its own record {peers} disagree")
-    gone = w.get("row_gone_after_holders_s")  # as measured: compared unrounded
-    assert gone is not None and gone <= 5, (
-        f"held: 127.0.0.1:{port} did not go within 5 s of the tunnels ({gone!r} s): {w}")
-
-
-def _assert_door_row(rows: list, door: set, port: int, when: str) -> None:
-    exact = [pid for ip, pid in rows if ip == "127.0.0.1"]
-    assert exact and set(exact) <= door, (
-        f"held: {when}, 127.0.0.1:{port} was not the door's own listening row (creator or holder PIDs "
-        f"{sorted(door)}): {rows}")
-
-
-def _probe_acceptor(probe: dict, door: set) -> str:
-    """Who holds the probe's connection, by the PID on the row of its other end (``probe["conn"]``).
-
-    Microsoft documents that PID (``MIB_TCPROW_OWNER_PID.dwOwningPid``) only as the process that issued a context bind
-    for the connection; which PID a connection still queued in a listener nobody accepts on carries is not documented.
-    So the row decides only when it names a process: the door's creator or a holder is the door, and any other process
-    is foreign. 0, the System process (4), the prober itself or no row name nobody, and the verdict rests on the other
-    records (``_judge_held``)."""
-    conn = probe.get("conn") or []
-    pids = {pid for _status, pid in conn}
-    if not conn:
-        return "unattributed: no row for the other end"
-    if pids <= door:
-        return f"door: PID {sorted(pids)}"
-    nobody = {None, 0, 4, probe.get("prober_pid")}
-    if pids <= door | nobody:
-        return f"unattributed: PID {sorted(pids, key=str)}"
-    return f"foreign: PID {sorted(pids - door - nobody, key=str)}"
+    Exact owners. The handles this harness opened before the kill (``_JobHold``, ``_sample_stop``) pin the server's PID
+    and each holder's, so no other process can carry them. Windows keeps a socket's creator on its rows (QUAL-7 read
+    the killed server's PID on 127.0.0.1:P twice while its tunnel lived), so every table read of the window must show
+    exactly one 127.0.0.1:P LISTEN row, the server's. The row of the probe connection's other end, read while it was
+    open, must carry the server's PID or a holder's of this link (Windows does not document which of them a connection
+    still queued at the listener carries); PID 0, 4, another PID or no row proves nothing.
+    Markers. The probe and the control each send their own random line, and the second account's helper logs the line
+    it read from every connection it accepted (``HELPER`` ``wild``). Its record must show exactly one accept, carrying
+    the control's marker, and no probe marker; its end must count that one accept; and its events must stand in the
+    window's order: the server's death, the helper's bind, the probe, the release, the holders' end, 127.0.0.1:P free,
+    the control, the control's accept, the helper's end. The sampler (``_sample_stop``) adds every ~20 ms around all
+    of it."""
+    w = got.get("window") if isinstance(got, dict) else None
+    _need(isinstance(w, dict), "no record of the window, nothing proven", got)
+    port, server, holders = got.get("door_port"), w.get("server_pid"), got.get("holders")
+    _need(_pid(port) and _pid(server) and isinstance(holders, list) and holders and all(_pid(h) for h in holders),
+          "the door port, the server's PID or this link's holders are not recorded",
+          {"door_port": port, "server_pid": server, "holders": holders})
+    holders = sorted(holders)
+    door = {server, *holders}
+    # Pinned PIDs: a handle to each, opened before the kill.
+    handled = got.get("handled")
+    _need(got.get("handle_errors") == [] and isinstance(handled, list) and door <= set(handled),
+          f"the server's PID or a holder's is not pinned by a handle opened before the kill (needed {sorted(door)})",
+          {"handled": handled, "handle_errors": got.get("handle_errors")})
+    _need(w.get("holders_in_held_jobs") == holders, "the held Jobs do not hold exactly this link's holders",
+          {"holders_in_held_jobs": w.get("holders_in_held_jobs"), "holders": holders})
+    # The server died; the holders lived through the probe (an exit is never undone: alive after it, alive at it).
+    for key in ("server_exit_code", "server_exit_code_after_probe"):
+        _need(isinstance(w.get(key), int) and w.get(key) != 259, f"the server's death is not proven ({key})",
+              w.get(key))
+    for key in ("holders_alive_after_kill", "holders_alive_after_probe"):
+        _need(w.get(key) == holders, f"not every holder {holders} was proven alive ({key})", w.get(key))
+    _need(_door_rows_exact(w.get("rows_after_kill"), server),
+          f"after the kill, 127.0.0.1:{port} was not exactly one LISTEN row of the server {server}",
+          w.get("rows_after_kill"))
+    # The second account's listener, admitted once by the stored wait (_await_wildcard).
+    wait = w.get("squatter_wait") if isinstance(w.get("squatter_wait"), dict) else {}
+    pid = wait.get("pid")
+    _need(wait.get("ready") is True and _pid(pid) and _num(wait.get("after_s")) and _num(wait.get("timeout_s"))
+          and wait["after_s"] < wait["timeout_s"] and ["0.0.0.0", pid] in (wait.get("rows") or []),
+          f"the second account's 0.0.0.0:{port} was not confirmed (its .ready pid and that pid's LISTEN row) before "
+          f"the wait's deadline, so no probe proves anything", wait)
+    _need(_door_rows_exact(wait.get("rows"), server),
+          f"in the table that admitted the probe, 127.0.0.1:{port} was not exactly one LISTEN row of the server",
+          wait.get("rows"))
+    # The markers, one per connection.
+    markers = w.get("markers") if isinstance(w.get("markers"), dict) else {}
+    pm, cm = markers.get("probe"), markers.get("control")
+    _need(isinstance(pm, str) and _MARKER_RE["probe"].fullmatch(pm) and isinstance(cm, str)
+          and _MARKER_RE["control"].fullmatch(cm), "the probe's and the control's own markers are not recorded",
+          markers)
+    # The probe: connected, its marker handed over, the table read while it was open.
+    probe = w.get("probe") if isinstance(w.get("probe"), dict) else {}
+    _need(probe.get("connected") is True and probe.get("marker") == pm and probe.get("sent") is True
+          and _num(probe.get("t0")) and _pid(probe.get("client_port")),
+          f"the probe to 127.0.0.1:{port} did not connect and send its own marker", probe)
+    _need(_door_rows_exact(probe.get("rows"), server) and ["0.0.0.0", pid] in probe["rows"],
+          f"in the table read while the probe was open, 127.0.0.1:{port} was not exactly one LISTEN row of the "
+          f"server, or the second account's 0.0.0.0:{port} row of pid {pid} was missing", probe.get("rows"))
+    conn = probe.get("conn")
+    pids = [r[1] for r in conn if isinstance(r, list) and len(r) == 2] if isinstance(conn, list) else []
+    _need(pids and len(pids) == len(conn) and all(_pid(p) and p in door for p in pids),
+          f"the probe connection's other end is not attributed to the door: its row must carry the server's PID "
+          f"{server} or a holder's {holders} (PID 0, 4, another PID or no row proves nothing)", conn)
+    w["probe_acceptor"] = f"door: PID {sorted(set(pids))}"
+    # The release: the holders' end, 127.0.0.1:P free within 5 s of it (as measured), then the control.
+    released, gone, free = w.get("released_t"), w.get("holders_gone_t"), w.get("free_t")
+    _need(_num(released) and _num(gone) and _num(free), f"the release, the holders' end or the release of "
+          f"127.0.0.1:{port} is not recorded", {"released_t": released, "holders_gone_t": gone, "free_t": free})
+    _need(isinstance(w.get("released"), list) and w["released"] and all(x is True for x in w["released"]),
+          "the held Jobs were not ended (TerminateJobObject)", w.get("released"))
+    measured = free - gone  # as measured, never rounded (R10-astra F1)
+    _need(measured <= 5, f"127.0.0.1:{port} did not go within 5 s of the tunnels ({measured!r} s)",
+          {"holders_gone_t": gone, "free_t": free})
+    after = w.get("rows_after_release")
+    _need(isinstance(after, list) and not [r for r in after if isinstance(r, list) and r[:1] == ["127.0.0.1"]],
+          f"127.0.0.1:{port} still listened after the release", after)
+    control = w.get("control") if isinstance(w.get("control"), dict) else {}
+    _need(control.get("connected") is True and control.get("marker") == cm and control.get("sent") is True
+          and _num(control.get("t0")) and _pid(control.get("client_port")),
+          f"the control to 127.0.0.1:{port} did not connect and send its own marker", control)
+    # The second account's own record (HELPER ``wild``, read by _read_accepts).
+    log = w.get("squatter_log")
+    events = log.get("events") if isinstance(log, dict) and "error" not in log else None
+    _need(isinstance(events, list) and events and all(isinstance(e, dict) for e in events),
+          "the second account's own record of what it accepted is missing or unreadable, nothing proven", log)
+    kinds = [e.get("event") for e in events]
+    _need(kinds[0] == "bound" and kinds[-1] == "end" and kinds.count("bound") == 1 and kinds.count("end") == 1,
+          "the second account's record does not run from one bind to one end", kinds)
+    bound, end = events[0], events[-1]
+    _need(bound.get("pid") == pid and str(bound.get("bound") or "").startswith("0.0.0.0")
+          and isinstance(w.get("clock"), str) and bound.get("clock") == w["clock"],
+          f"the record's bind is not the .ready pid {pid}'s on 0.0.0.0:{port}, on the harness's clock "
+          f"{w.get('clock')!r}", bound)
+    times = [e.get("t") for e in events]
+    _need(all(_num(t) for t in times) and times == sorted(times), "the record's times are not in order", times)
+    accepts = [e for e in events if e.get("event") == "accept"]
+    _need(end.get("accepted") == len(accepts),
+          f"the record's end counts {end.get('accepted')!r} accepts, its lines {len(accepts)}", end)
+    seen_probe = [e for e in accepts if "N3-PROBE-" in str(e.get("data"))]
+    _need(not seen_probe, f"the second account read a probe's marker: it received a connection made to "
+          f"127.0.0.1:{port} while the tunnels lived", seen_probe)
+    _need(len(accepts) == 1 and accepts[0].get("data") == cm,
+          "the second account did not accept exactly one connection, the one carrying the control's marker", accepts)
+    taken = accepts[0]
+    _need(taken.get("peer") == ["127.0.0.1", control["client_port"]] and taken.get("local") == ["127.0.0.1", port],
+          "the control's accept does not show the control's own addresses", taken)
+    # The window's order, on the one monotonic clock. Non-decreasing: every step follows the one before it in this
+    # program or in the helper, or is the reply to it, and two readings may share a tick. Python 3.12's
+    # time.monotonic() on Windows is GetTickCount64 (about 15.6 ms ticks; QueryPerformanceCounter from 3.13), and
+    # QUAL-7 read the holders' end in the release's tick (holders_gone_s 0.0). Which connection an accept is, is
+    # proven by its marker and addresses above; the order proves when.
+    chain = [("the server's death", w.get("killed_t")), ("the helper's bind", bound["t"]), ("the probe", probe["t0"]),
+             ("the release", released), ("the holders' end", gone), (f"127.0.0.1:{port} free", free),
+             ("the control", control["t0"]), ("the control's accept", taken["t"]), ("the helper's end", end["t"])]
+    _need(all(_num(t) for _name, t in chain) and all(a[1] <= b[1] for a, b in zip(chain, chain[1:])),
+          "the window's events are not in order (death <= bind <= probe <= release <= holders' end <= free <= "
+          "control <= its accept <= the helper's end)", chain)
+    squatter = w.get("squatter") if isinstance(w.get("squatter"), dict) else {}
+    _need(str(squatter.get("bound") or "").startswith("0.0.0.0") and squatter.get("pid") == pid
+          and squatter.get("accepted") == [control["client_port"]],
+          "the helper's result disagrees with its own record (its bind, pid or the one accepted connection)", squatter)
 
 
 def _held_stop(run, door_port: int, holders: set, owned: set, window: dict) -> dict:
@@ -488,31 +573,36 @@ def _held_stop(run, door_port: int, holders: set, owned: set, window: dict) -> d
         assert hold.covered == set(holders), (f"harness: the tunnels' Job could not be held open (holders "
                                               f"{sorted(holders)}, held {sorted(hold.covered)})")
 
-        def during(alive) -> None:
+        def during(alive) -> None:  # ``alive`` raises when a holder's state is unknown (``_sample_stop``)
             window["server_exit_code"] = hold.server_exit_code(wait=30)
+            window["killed_t"] = time.monotonic()  # the server's death has been read by now (judged with its code)
             window["rows_after_kill"] = _listen_rows(door_port)
             window["holders_alive_after_kill"] = alive(holders)
             # The helper runs this interpreter too; its times are comparable only on the same clock (judged).
             window["clock"] = time.get_clock_info("monotonic").implementation
+            # Each connection carries its own random line; the judge recognises them in the helper's record by it.
+            window["markers"] = markers = {"probe": f"N3-PROBE-{secrets.token_hex(8)}",
+                                           "control": f"N3-CONTROL-{secrets.token_hex(8)}"}
             squat = acct.start("wild", str(door_port), "300")
             try:  # the helper is stopped and its result and record read whatever the wait raises
                 # Decided once: nothing below reads .ready again, so a helper ready after the deadline admits no probe.
                 window["squatter_wait"] = wait = _await_wildcard(pathlib.Path(str(squat[1]) + ".ready"), door_port)
                 # Without the second account's wildcard listener the probe proves nothing; the judge fails it.
-                window["probe"] = (_probe(door_port, read_table=True) if wait["ready"]
+                window["probe"] = (_probe(door_port, marker=markers["probe"], read_table=True) if wait["ready"]
                                    else {"skipped": wait["reason"]})
                 time.sleep(2)  # a connection the squatter could take is taken by now: it polls every 0.2 s
                 window["holders_alive_after_probe"] = alive(holders)
                 window["server_exit_code_after_probe"] = hold.server_exit_code()
-                window["released_t"] = released = time.monotonic()  # ends the probe's window in the helper's record
+                window["released_t"] = released = time.monotonic()
                 window["released"] = hold.release()
-                gone = _first_true(lambda: not alive(holders), 20)
-                free = _first_true(lambda: not any(ip == "127.0.0.1" for ip, _pid in _listen_rows(door_port)), 10)
-                window["holders_gone_s"] = None if gone is None else round(gone - released, 3)  # shown, not judged
-                # Judged as measured (R10-astra F1: rounded first, 5.0004 s passed as 5.000 s).
-                window["row_gone_after_holders_s"] = None if gone is None or free is None else max(0.0, free - gone)
+                window["holders_gone_t"] = gone = _first_true(lambda: not alive(holders), 20)
+                window["free_t"] = free = _first_true(
+                    lambda: not any(ip == "127.0.0.1" for ip, _pid in _listen_rows(door_port)), 10)
+                # Shown; the judge takes free_t - holders_gone_t itself, unrounded (R10-astra F1).
+                window["holders_gone_s"] = None if gone is None else round(gone - released, 3)
+                window["row_gone_after_holders_s"] = None if gone is None or free is None else round(free - gone, 3)
                 window["rows_after_release"] = _listen_rows(door_port)
-                window["control"] = _probe(door_port)
+                window["control"] = _probe(door_port, marker=markers["control"])
                 time.sleep(1)
             finally:
                 pathlib.Path(str(squat[1]) + ".stop").write_text("", encoding="utf-8")
@@ -534,21 +624,30 @@ def _server_pid(run) -> int:
 
 
 def _read_accepts(path: pathlib.Path) -> dict:
-    """The ``wild`` helper's own record (``HELPER``): one JSON event per line, ``bound`` first, an ``accept`` for each
-    connection as it was accepted, ``end`` once the listener closed. ``{"error": ...}`` if the file is missing or a line
-    is not such an event, so the judge fails it."""
+    """The ``wild`` helper's own record (``HELPER``): one JSON event per line, ``bound`` first (its pid, address and
+    clock), an ``accept`` for each connection it accepted (peer and local address, the marker line it read as
+    ``data``), ``end`` once the listener closed (how many it accepted). ``{"error": ...}`` if the file is missing or a
+    line is not such an event, so the judge fails it."""
     try:
         lines = path.read_text(encoding="utf-8").splitlines()
     except (OSError, UnicodeDecodeError) as exc:
         return {"error": f"{type(exc).__name__}: {exc}"[:300]}
+
+    def address(value) -> bool:
+        return (isinstance(value, list) and len(value) == 2 and isinstance(value[0], str) and isinstance(value[1], int)
+                and not isinstance(value[1], bool))
+
+    shapes = {"bound": lambda e: (_pid(e.get("pid")) and isinstance(e.get("bound"), str)
+                                  and isinstance(e.get("clock"), str)),
+              "accept": lambda e: address(e.get("peer")) and (e.get("local") is None or address(e["local"]))
+              and isinstance(e.get("data"), str),
+              "end": lambda e: isinstance(e.get("accepted"), int) and not isinstance(e["accepted"], bool)}
     events: list = []
     for n, line in enumerate(lines, 1):
         try:
             event = json.loads(line)
-            ok = (isinstance(event, dict) and event.get("event") in ("bound", "accept", "end")
-                  and isinstance(event.get("t"), (int, float))
-                  and (event["event"] != "accept" or (isinstance(event.get("peer"), list) and len(event["peer"]) == 2
-                                                      and isinstance(event["peer"][1], int))))
+            ok = (isinstance(event, dict) and event.get("event") in shapes and _num(event.get("t"))
+                  and shapes[event["event"]](event))
         except ValueError:
             ok = False
         if not ok:
@@ -614,26 +713,33 @@ def _listen_rows(door_port: int, conns=None) -> list:
             if c.status == psutil.CONN_LISTEN and c.laddr and c.laddr.port == door_port]
 
 
-def _probe(port: int, read_table: bool = False) -> dict:
-    """One connection to 127.0.0.1:``port`` from a client port bound first, so a listener's record can name it.
-    ``t0`` is the clock just before it connects. With ``read_table`` the TCP table is read while it is still open
-    (``_probe_table``); an error there is raised, so n3 fails."""
+def _probe(port: int, marker: str, read_table: bool = False) -> dict:
+    """One connection to 127.0.0.1:``port`` from a client port bound first, carrying its own ``marker`` line: a
+    listener that accepts it logs that line (``HELPER`` ``wild``), and the judge recognises the connection by it.
+    ``t0`` is the clock just before it connects. With ``read_table`` the TCP table is read while the connection is
+    open and before the marker is sent (``_probe_table``); an error there is raised, so n3 fails. ``sent`` is True
+    once the whole line was handed to the connection."""
     import socket
 
     sock = socket.socket()
     try:
         sock.bind(("127.0.0.1", 0))
-        out: dict = {"client_port": sock.getsockname()[1]}
+        out: dict = {"client_port": sock.getsockname()[1], "marker": marker, "sent": False}
         sock.settimeout(5)
         out["t0"] = time.monotonic()
         try:
             sock.connect(("127.0.0.1", port))
-            sock.sendall(b"n3 probe: synthetic bytes no other account may receive\r\n")
             out["connected"] = True
         except OSError as exc:
             out.update(connected=False, error=f"{type(exc).__name__}: {exc}"[:200])
-        if read_table and out["connected"]:
+            return out
+        if read_table:
             out.update(_probe_table(port, out["client_port"]))
+        try:
+            sock.sendall(marker.encode("ascii") + b"\r\n")
+            out["sent"] = True
+        except OSError as exc:
+            out["send_error"] = f"{type(exc).__name__}: {exc}"[:200]
         return out
     finally:
         sock.close()
@@ -779,54 +885,93 @@ class _JobHold:
 
 
 def _sample_stop(action, door_port: int, holders: set, owned: set, *, server_pid: int, during=None) -> dict:
-    """Sample (127.0.0.1:P's LISTEN rows, tunnel ssh.exe alive) every ~20 ms from before ``action`` until 3 s after
-    it, and after ``during(alive)`` when given (``held``'s window).
+    """Sample 127.0.0.1:P's LISTEN rows and the tunnels' state every ~20 ms from before ``action`` until 3 s after it,
+    and after ``during(alive)`` when given (``held``'s window). Fail-closed (round 12): a sample must positively show
+    the door's own address, and whatever it cannot read is a violation.
 
-    A sample violates when a tunnel ssh.exe is alive and no 127.0.0.1:P row exists, or, at any moment, when a
-    127.0.0.1:P row has an owner PID other than the door's own: the server's (Windows keeps the creator's PID on the
-    row, even after it died) or a holder's.
-    Alive is an exit code still STILL_ACTIVE (259), read through a handle opened before the stop. Windows sets the
-    exit code when a process's last thread ends and only then runs down its handles (the door listener's among
-    them), so an ssh.exe judged gone may still hold the port for a moment, never the reverse. The handle also pins
-    the process object: a reused PID cannot pass for it, and an exited ssh.exe whose object is still referenced
-    (by its Job or the server's Popen) is not taken for a live one. Listening is the exact 127.0.0.1:P row: another
-    account may hold 0.0.0.0:P beside it (run 4), and that row is not the door's."""
+    Handles: one to each PID the proof needs (the server and every owned ssh.exe), opened before the stop with
+    PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE. A handle pins its process object, so a reused PID cannot pass for
+    it. An ``OpenProcess`` failure is a violation (``handle_errors``): that PID's exit or ownership cannot be proven.
+    A process is alive while its handle is not signalled (``WaitForSingleObject(h, 0)`` answers WAIT_TIMEOUT) and has
+    exited once it is (WAIT_OBJECT_0); a failed wait leaves it unknown, and ``alive`` raises rather than guess. Windows
+    signals a process when its last thread ends and only then runs down its handles (the door listener's among them),
+    so an ssh.exe judged gone may still hold the port for a moment, never the reverse.
+
+    A sample violates when the table read fails; when 127.0.0.1:P has LISTEN rows other than exactly one of the
+    server's PID (Windows keeps the creator's PID on the row, even after it died), or that PID has no handle; when a
+    holder's state is unknown; when no such row exists while a holder is alive; or when the row is back after a sample
+    found it free. Listening is the exact 127.0.0.1:P row: another account may hold 0.0.0.0:P beside it (run 4), and
+    that row is not the door's."""
     import _winapi
     import threading
 
-    door_pids = {server_pid, *holders}
     handles: dict = {}
-    for pid in owned:
+    handle_errors: list = []
+    for pid in sorted({server_pid, *owned}):
         try:
-            handles[pid] = _winapi.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+            handles[pid] = _winapi.OpenProcess(0x1000 | 0x00100000, False, pid)
+        except OSError as exc:
+            handle_errors.append({"pid": pid, "error": f"{type(exc).__name__}: {exc}"[:200]})
+
+    def state(pid) -> str:
+        """``alive`` (handle not signalled), ``exited`` (signalled) or ``unknown`` (no handle, or the wait failed)."""
+        handle = handles.get(pid)
+        if handle is None:
+            return "unknown"
+        try:
+            got = _winapi.WaitForSingleObject(handle, 0)
         except OSError:
-            pass  # gone already: it cannot be alive at any sample
+            return "unknown"
+        return "alive" if got == 0x102 else "exited" if got == 0 else "unknown"
 
     def alive(pids) -> list:
-        return [pid for pid in sorted(pids) if pid in handles and _winapi.GetExitCodeProcess(handles[pid]) == 259]
+        """The PIDs among ``pids`` proven alive; raises when one's state is unknown, so nothing is concluded from it."""
+        states = {pid: state(pid) for pid in sorted(pids)}
+        unknown = [pid for pid, s in states.items() if s == "unknown"]
+        if unknown:
+            raise RuntimeError(f"harness: the state of PID {unknown} is unknown (no handle, or the wait on it failed)")
+        return [pid for pid, s in states.items() if s == "alive"]
 
-    samples, violations, marks, stop, t0 = [], [], {}, threading.Event(), time.monotonic()
+    samples, marks, stop, t0 = [], {}, threading.Event(), time.monotonic()
+    violations = [{"t": None, "why": f"no handle to PID {e['pid']}: {e['error']}"} for e in handle_errors]
 
     def sampler() -> None:
         try:
             while not stop.is_set():
-                # The port first, then the processes: an exit code never returns to 259, so "alive" read after
-                # "not listening" proves that both held at the moment of the port read.
-                rows = _listen_rows(door_port)
-                exact = [pid for ip, pid in rows if ip == "127.0.0.1"]
-                port_open = bool(exact)
-                foreign = [pid for pid in exact if pid not in door_pids]
-                live = alive(holders)
                 t = round(time.monotonic() - t0, 3)
+                # The port first, then the processes: a signalled process never returns to unsignalled, so "alive"
+                # read after "not listening" proves that both held at the moment of the port read.
+                try:
+                    rows = _listen_rows(door_port)
+                except Exception as exc:  # noqa: BLE001 - a sample that could not read the table proves nothing
+                    violations.append({"t": t, "why": f"the TCP table read failed: {type(exc).__name__}: {exc}"[:300]})
+                    samples.append((t, None, None))
+                    time.sleep(0.02)
+                    continue
+                exact = [pid for ip, pid in rows if ip == "127.0.0.1"]
+                states = {pid: state(pid) for pid in sorted(holders)}
+                live = [pid for pid, s in states.items() if s == "alive"]
+                unknown = [pid for pid, s in states.items() if s == "unknown"]
+                port_open = bool(exact)
+                why = []
+                if port_open and exact != [server_pid]:
+                    why.append(f"127.0.0.1:{door_port} LISTEN row(s) of PID {exact}, not exactly one of the server's "
+                               f"{server_pid}")
+                elif port_open and server_pid not in handles:
+                    why.append(f"the row's owner {server_pid} is not pinned by a handle")
+                if unknown:
+                    why.append(f"the state of holder(s) {unknown} is unknown")
+                if live and not port_open:
+                    why.append(f"no 127.0.0.1:{door_port} row while tunnel ssh.exe {live} lived")
+                if port_open and "port_free_at" in marks:
+                    why.append(f"127.0.0.1:{door_port} listened again after it was free at {marks['port_free_at']} s")
                 samples.append((t, port_open, len(live)))
-                if foreign or (live and not port_open):
-                    violations.append({"t": t, "holders_alive": live, "rows": rows,
-                                       "why": f"127.0.0.1:{door_port} of PID {foreign}" if foreign
-                                       else f"no 127.0.0.1:{door_port} row while a tunnel ssh.exe lived"})
+                if why:
+                    violations.append({"t": t, "holders_alive": live, "rows": rows, "why": "; ".join(why)})
                 if not port_open:
                     marks.setdefault("port_free_at", t)
                     marks.setdefault("rows_when_free", rows)
-                if not live:
+                if not live and not unknown:
                     marks.setdefault("holders_gone_at", t)
                 time.sleep(0.02)
         except Exception as exc:  # noqa: BLE001 - reported: a sampler that died proves nothing
@@ -846,15 +991,18 @@ def _sample_stop(action, door_port: int, holders: set, owned: set, *, server_pid
     finally:
         stop.set()
         thread.join(10)
-        left = alive(owned)  # before the handles close: a closed handle would hide a survivor
+        if thread.is_alive():
+            marks["sampler_error"] = "the sampler did not stop within 10 s"
+        left = [pid for pid in sorted(owned) if state(pid) != "exited"]  # before the handles close; unknown counts
         for handle in handles.values():
             _winapi.CloseHandle(handle)
     gone, free = marks.get("holders_gone_at"), marks.get("port_free_at")
     return {"door_port": door_port, "holders": sorted(holders), "owned": sorted(owned), "action": result,
-            "server_pid": server_pid, "door_pids": sorted(door_pids),
-            "samples": len(samples), "listening_before": bool(samples) and samples[0][1],
+            "server_pid": server_pid, "door_pids": [server_pid], "handled": sorted(handles),
+            "handle_errors": handle_errors, "samples": len(samples),
+            "listening_before": bool(samples) and samples[0][1] is True,
             "violation_count": len(violations), "violations": violations[:20], "marks": marks, "owned_left": left,
-            "free_at_end": bool(samples) and not samples[-1][1],
+            "free_at_end": bool(samples) and samples[-1][1] is False,
             "free_before_gone_s": round(gone - free, 3) if gone is not None and free is not None and free < gone else 0,
             "first_samples": samples[:3], "last_samples": samples[-3:]}
 

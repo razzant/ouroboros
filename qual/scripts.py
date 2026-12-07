@@ -19,6 +19,13 @@ with a user notice (``Delegated question observation`` naming ``pending_interact
 ``delegate_wait`` shows that already-shown question as ``"waiting_on_user": true`` beside ``pending_interactions``,
 never again as ``"status": "waiting_on_user"``. ``asked`` reads all three forms.
 
+Run 7 lesson (review/FIX-REPORT-8.md): a ``delegate_wait`` that sleeps answers its tool call with ``sleep_armed``
+and delivers its output later in ONE user-role host notice (``native_task_wait.notice``: "The delegate_wait you
+chose answers here", the output between ``[BEGIN_TASK_WAIT_OUTPUT]`` and ``[END_TASK_WAIT_OUTPUT]``). That output
+carries a question (``"status": "waiting_on_user"``) or the run's result. The notice also marks the question as shown,
+so a second ``delegate_wait`` parks on it: s2 and s6 slept an hour after the step missed this fourth form. ``asked``
+and ``assign`` read it; nothing outside the markers counts.
+
 Synthetic data only: every marker below is invented for the qualification.
 """
 from __future__ import annotations
@@ -37,6 +44,7 @@ _REFUSED_RE = re.compile(r'"status": "refused"')
 _CODE_RE = re.compile(r'"(refusal_code|reason)": "([a-z][a-z0-9_]*)"')
 _TOTAL_RE = re.compile(r'"total_chars": (\d+)')
 _COMPLETE_RE = re.compile(r'"complete": (true|false)')
+_WAIT_OUTPUT_RE = re.compile(r"\[BEGIN_TASK_WAIT_OUTPUT\]\n?(.*?)\n?\[END_TASK_WAIT_OUTPUT\]", re.S)
 _STEP_CAP = 60  # own tool calls per conversation before a step gives up with a final that says so
 
 
@@ -60,6 +68,21 @@ def _content(message) -> str:
 def tool_texts(body: dict) -> list:
     """Tool results of this conversation, oldest first."""
     return [_content(m) for m in (body.get("messages") or []) if isinstance(m, dict) and m.get("role") == "tool"]
+
+
+def wait_outputs(body: dict) -> list:
+    """Outputs of slept waits, oldest first: the text between ``[BEGIN_TASK_WAIT_OUTPUT]`` and
+    ``[END_TASK_WAIT_OUTPUT]`` in user-role host notices (run 7)."""
+    out: list = []
+    for message in body.get("messages") or []:
+        if isinstance(message, dict) and message.get("role") == "user":
+            out += _WAIT_OUTPUT_RE.findall(_content(message))
+    return out
+
+
+def delivered_texts(body: dict) -> list:
+    """Everything the product delivered to this conversation as a result: tool results, then slept-wait outputs."""
+    return tool_texts(body) + wait_outputs(body)
 
 
 def own_calls(body: dict) -> list:
@@ -98,8 +121,9 @@ def refusal(text: str) -> str:
 def asked(body: dict) -> list:
     """Interaction ids of the questions this conversation was shown, oldest first, each once: a tool result that waits
     on a question (``"status": "waiting_on_user"``, news, or ``"waiting_on_user": true`` beside
-    ``pending_interactions``, a question already shown) and a woken turn's ``Delegated question observation`` notice
-    (``pending_interaction_ids``)."""
+    ``pending_interactions``, a question already shown), a woken turn's ``Delegated question observation`` notice
+    (``pending_interaction_ids``) and a slept wait's output in its host notice, between the markers, in either
+    waiting form (run 7)."""
     ids: list = []
     for message in body.get("messages") or []:
         if not isinstance(message, dict):
@@ -107,9 +131,13 @@ def asked(body: dict) -> list:
         text = _content(message)
         if message.get("role") == "tool" and any(form in text for form in _WAITING):
             ids += _IID_RE.findall(text)
-        elif message.get("role") == "user" and "Delegated question observation" in text:
-            for group in _NOTICE_IDS_RE.findall(text):
-                ids += _QUOTED_RE.findall(group)
+        elif message.get("role") == "user":
+            if "Delegated question observation" in text:
+                for group in _NOTICE_IDS_RE.findall(text):
+                    ids += _QUOTED_RE.findall(group)
+            for output in _WAIT_OUTPUT_RE.findall(text):
+                if any(form in output for form in _WAITING):
+                    ids += _IID_RE.findall(output)
     return list(dict.fromkeys(ids))
 
 
@@ -138,8 +166,9 @@ def _delivery(text: str) -> str:
 def assign(body_text: Callable[[dict], str], *, place_id: str, letter: str, answer: str, expect: str,
            final: str, title: str = "qual assignment") -> Callable[[dict], dict]:
     """Sender: delegate_to_ouroboros once, answer each question it is shown (``asked``) with ``answer``, finish when
-    ``expect`` arrives in a tool result. An empty ``answer`` holds: the question stays unanswered and the step keeps
-    waiting (S5 keeps accepted work waiting that way). A refusal before a run exists ends the turn with its code."""
+    ``expect`` arrives in a tool result or a slept wait's output (``delivered_texts``). An empty ``answer`` holds: the
+    question stays unanswered and the step keeps waiting (S5 keeps accepted work waiting that way). A refusal before a
+    run exists ends the turn with its code."""
 
     def step(body: dict) -> dict:
         results, calls = tool_texts(body), own_calls(body)
@@ -156,7 +185,7 @@ def assign(body_text: Callable[[dict], str], *, place_id: str, letter: str, answ
             return {"tool": "delegate_to_ouroboros", "arguments": {
                 "place_id": place_id, "title": title, "text": letter, "cost_ceiling_usd": 1.0}}
         run_id = runs[-1]
-        for text in results:
+        for text in delivered_texts(body):
             if expect in text:
                 return {"final": f"{final}: {expect} run={run_id} {_delivery(text)}"}
         answered = {str(args.get("interaction_id") or "") for name, args in calls if name == "delegate_answer"}
