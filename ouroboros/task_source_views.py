@@ -92,48 +92,18 @@ def try_container_lookup(fn: Any, *args: Any, **kwargs: Any) -> Tuple[Any, Optio
         return None, exc
 
 
-def _retired_ledger_path(root: Any, task_id: str) -> pathlib.Path:
-    return pathlib.Path(root) / "task_results" / "artifacts" / validate_task_id(task_id) / "source_handles" / "retired_copies.jsonl"
-
-
-def _parse_retired_keys(raw_bytes: bytes) -> set:
-    import json
-
-    out = set()
-    for raw_b in raw_bytes.splitlines():
-        if not raw_b.strip():
-            continue
-        try:
-            line = json.loads(raw_b.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError):
-            continue
-        if not isinstance(line, dict) or not line.get("name"):
-            raise ValueError("invalid retired_copies ledger entry")
-        out.add((str(line.get("folder") or ""), str(line.get("name") or ""), line.get("sha256")))
-    return out
-
-
-def _retired_keys_for_ledger(ledger: pathlib.Path) -> set:
-    if not os.path.lexists(ledger):
-        return set()
-    if tss._is_link_or_junction(ledger):
-        raise ValueError(f"retired_copies ledger may not be a symlink: {ledger}")
-    from ouroboros import saved_state_retirement as ssr
-
-    if len(ledger.parts) >= 5 and ledger.parts[-5:-3] == ("task_results", "artifacts") and ledger.parts[-2] == "source_handles":
-        lines = ssr.retired_lines(ledger.parents[4], ledger.parents[1].name, strict=True)
-    else:
-        lines = []
-    return {(str(item.get("folder") or ""), str(item.get("name") or ""), item.get("sha256")) for item in lines}
-
-
-def _retired_keys(root: Any, task_id: str) -> set:
+def retired_keys(root: Any, task_id: str) -> set:
+    """``(folder, name, sha256)`` keys the task's ``retired_copies.jsonl`` records (malformed lines skipped)."""
     if root is None:
         return set()
-    return _retired_keys_for_ledger(_retired_ledger_path(root, task_id))
+    from ouroboros import saved_state_retirement as ssr
+
+    return {(str(item.get("folder") or ""), str(item.get("name") or ""), item.get("sha256"))
+            for item in ssr.retired_lines(pathlib.Path(root), validate_task_id(task_id))}
 
 
-def _row_retired(retired: set, rel_path: Any, sha256: Any) -> bool:
+def row_retired(retired: set, rel_path: Any, sha256: Any) -> bool:
+    """True when a container row at ``rel_path`` with ``sha256`` is a saved state the ledger records as retired."""
     if not retired:
         return False
     parts = pathlib.PurePosixPath(str(rel_path)).parts
@@ -147,7 +117,7 @@ def container_handle_info(root: Any, task_id: str, rel_path: str) -> Optional[Di
         info = tss.get_source_info(root, task_id, rel_path)
         if info is None:
             return None
-        if _row_retired(_retired_keys(root, task_id), rel_path, info["sha256"]):
+        if row_retired(retired_keys(root, task_id), rel_path, info["sha256"]):
             return None
         return {"size": int(info["size"]), "sha256": info["sha256"], "loose": False}
     except (OSError, sqlite3.Error, ValueError) as exc:
@@ -157,7 +127,7 @@ def container_handle_info(root: Any, task_id: str, rel_path: str) -> Optional[Di
 def container_handle_bytes(root: Any, task_id: str, rel_path: str, *, max_bytes: Optional[int] = None) -> Optional[bytes]:
     try:
         info = tss.get_source_info(root, task_id, rel_path)
-        if info is None or _row_retired(_retired_keys(root, task_id), rel_path, info["sha256"]):
+        if info is None or row_retired(retired_keys(root, task_id), rel_path, info["sha256"]):
             return None
         return tss.get_source_bytes(root, task_id, rel_path, max_bytes=max_bytes)
     except tss.SourceSizeExceeded:
@@ -186,11 +156,11 @@ def container_loose_checkpoints(
     db_path = tss.container_path_for_task(root, task_id)
     if not db_path.is_file():
         return []
-    retired = _retired_keys(root, task_id)
+    retired = retired_keys(root, task_id)
     out: List[Dict[str, Any]] = []
     for row in tss.list_sources(root, task_id, category=CHECKPOINT_CATEGORY, container_path=db_path):
         parts = pathlib.PurePosixPath(row["path"]).parts
-        if len(parts) != 3 or _row_retired(retired, row["path"], row["sha256"]):
+        if len(parts) != 3 or row_retired(retired, row["path"], row["sha256"]):
             continue
         name = parts[2]
         if name in seen or (worked_copy_fn(CHECKPOINT_CATEGORY, name) is not None) != saved_states:
@@ -225,11 +195,11 @@ def has_packable_container(task_dir: Any) -> bool:
 
 
 def container_packed_handle_packs(root: Any, task_id: str) -> Dict[str, str]:
-    retired = _retired_keys(root, task_id)
+    retired = retired_keys(root, task_id)
     out: Dict[str, str] = {}
     for r in tss.list_sources(root, task_id, category=CHECKPOINT_CATEGORY):
         parts = pathlib.PurePosixPath(r["path"]).parts
-        if len(parts) == 3 and not _row_retired(retired, r["path"], r["sha256"]):
+        if len(parts) == 3 and not row_retired(retired, r["path"], r["sha256"]):
             out[parts[2]] = tss.SOURCE_CONTAINER_NAME
     return out
 
@@ -339,9 +309,9 @@ def virtual_entries_at(directory: pathlib.Path, *, include_packs: bool = True) -
         entries[name] = entries.get(name, False) or is_dir
 
     with contextlib.suppress(OSError, sqlite3.Error, ValueError):
-        retired = _retired_keys(root, task_id)
+        retired = retired_keys(root, task_id)
         for row in tss.list_sources(root, task_id, include_retired=False):
-            if not _row_retired(retired, row["path"], row["sha256"]):
+            if not row_retired(retired, row["path"], row["sha256"]):
                 _add_rel(row["path"])
     if include_packs:
         with contextlib.suppress(OSError, ValueError):
@@ -480,16 +450,9 @@ def confined_container_handle(
                             time.sleep(0.01 * (attempt + 1))
                             continue
                         try:
-                            retired = set()
-                            try:
-                                rfh, _rst = directory.open_for_read("retired_copies.jsonl")
-                            except FileNotFoundError:
-                                rfh = None
-                            if rfh is not None:
-                                with rfh:
-                                    retired = _parse_retired_keys(rfh.read())
+                            retired = retired_keys(root, task_id)
                             info = tss.get_source_info(None, task_id, rel_path, container_path=snap_db)
-                            if info is None or _row_retired(retired, rel_path, info["sha256"]):
+                            if info is None or row_retired(retired, rel_path, info["sha256"]):
                                 return None
                             if info_only:
                                 return {"size": int(info["size"]), "sha256": info["sha256"], "loose": False}
@@ -664,7 +627,7 @@ def search_container_sources(
             break
         task_dir = db_path.parent.parent
         try:
-            retired = _retired_keys_for_ledger(task_dir / "source_handles" / "retired_copies.jsonl")
+            retired = retired_keys(task_dir.parents[2], task_dir.name)
             rem = max(0.0, deadline - time.monotonic()) if deadline is not None else 30.0
             rows = tss.list_sources(None, task_dir.name, include_retired=False, container_path=db_path, lock_timeout_sec=rem)
         except (OSError, sqlite3.Error, ValueError) as exc:
@@ -678,7 +641,7 @@ def search_container_sources(
                 dropped["read_error"] = int(dropped.get("read_error") or 0) + 1
             continue
         for row in rows:
-            if _row_retired(retired, row["path"], row["sha256"]):
+            if row_retired(retired, row["path"], row["sha256"]):
                 continue
             if deadline is not None and time.monotonic() > deadline:
                 deadline_hit = True

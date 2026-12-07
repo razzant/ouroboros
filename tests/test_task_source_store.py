@@ -125,6 +125,28 @@ def test_symlinked_layout_writes_reads_lists_and_searches_container(tmp_path, li
     assert artifacts.read_actor_source_bytes(data, tid, streamed) == b"tool output"
 
 
+def test_malformed_ledger_lines_are_skipped_and_a_retirement_line_still_hides_its_row(tmp_path):
+    import hashlib
+
+    from ouroboros import task_source_views as tsv
+
+    data, tid = tmp_path / "data", "task-ledger"
+    kept, gone = b'{"kept":1}\n', b'{"gone":2}\n'
+    kept_rel, gone_rel = (f"source_handles/context_checkpoints/{hashlib.sha256(b).hexdigest()}.json" for b in (kept, gone))
+    for rel, payload in ((kept_rel, kept), (gone_rel, gone)):
+        tss.put_source(data, tid, rel, payload, category=tss.CHECKPOINT_CATEGORY, source_id=rel)
+    gone_name, gone_sha = gone_rel.rsplit("/", 1)[1], hashlib.sha256(gone).hexdigest()
+    ledger = ssr._ledger(data, tid)
+    ledger.write_bytes(b"\xe2\x82 torn\n" + b'["not-an-object"]\n{"folder": "context_checkpoints"}\n{not json\n'
+                       + json.dumps({"folder": "context_checkpoints", "name": gone_name, "sha256": gone_sha}).encode("utf-8") + b"\n")
+    assert [line["name"] for line in ssr.retired_lines(data, tid)] == [gone_name]
+    assert tsv.retired_keys(data, tid) == {("context_checkpoints", gone_name, gone_sha)}
+    assert tsv.container_handle_bytes(data, tid, kept_rel) == kept
+    assert tsv.container_handle_info(data, tid, kept_rel)["sha256"] == hashlib.sha256(kept).hexdigest()
+    assert tsv.container_handle_bytes(data, tid, gone_rel) is None
+    assert [name for name, _d in tsv.virtual_entries_at(data / "task_results" / "artifacts" / tid / "source_handles" / "context_checkpoints")] == [kept_rel.rsplit("/", 1)[1]]
+
+
 def test_streaming_code_search_finds_virtual_checkpoint_without_materializing(tmp_path, monkeypatch):
     data = tmp_path / "data"
     repo = tmp_path / "repo"
@@ -1193,7 +1215,7 @@ def test_checkpoint_repair_symlinks_export_guards_schema_and_retired_views(tmp_p
             reader.execute("ROLLBACK")
         reader.close()
 
-    # 8. Torn retired_copies.jsonl fails child merge closed; post-downgrade retired checkpoint hidden across all views.
+    # 8. A torn retired_copies.jsonl line is skipped by child merge; post-downgrade retired checkpoint hidden across all views.
     ret_root = tmp_path / "retired_views_root"
     ret_tid = "t-retired-views"
     ret_bytes = b'{"needle":"unique-retired-needle-xyz"}\n'
@@ -1339,7 +1361,7 @@ def test_tier_name_vfs_wal_lifecycle_confined_export_and_ledger_recovery(tmp_pat
         tsv._reconcile_corrupt_loose(rec_root, "t-rec", cp_rel, good_sha, len(good_cp), lambda: None)
     assert loose_cp.read_bytes() == good_cp
 
-    # 6. Torn ledger tail skips cleanly under strict=True while malformed complete JSON still raises;
+    # 6. Torn ledger tail is skipped and a non-object line is skipped without raising;
     #    interrupted retirement remains visible in container_worked_copies; child ledger blocks merge resurrection.
     leg_root = tmp_path / "ledger_rec"
     leg_tid = "t-leg"
@@ -1350,12 +1372,11 @@ def test_tier_name_vfs_wal_lifecycle_confined_export_and_ledger_recovery(tmp_pat
     leg_path = leg_root / "task_results" / "artifacts" / leg_tid / "source_handles" / "retired_copies.jsonl"
     leg_path.parent.mkdir(parents=True, exist_ok=True)
     leg_path.write_text(json.dumps({"folder": "context_checkpoints", "name": f"{leg_sha}.json", "sha256": leg_sha}) + "\n{torn\n", encoding="utf-8")
-    assert len(ssr.retired_lines(leg_root, leg_tid, strict=True)) == 1
+    assert len(ssr.retired_lines(leg_root, leg_tid)) == 1
     wc = tsv.container_worked_copies(leg_root / "task_results" / "artifacts" / leg_tid, lambda _f, _n: "owner-wait", set())
     assert len(wc) == 1
     leg_path.write_text('["not-a-dict"]\n', encoding="utf-8")
-    with pytest.raises(ValueError, match="invalid"):
-        ssr.retired_lines(leg_root, leg_tid, strict=True)
+    assert ssr.retired_lines(leg_root, leg_tid) == []
 
     c_drv = leg_root / "task_drives" / "child-retired"
     tss.put_source(c_drv, leg_tid, leg_rel, leg_cp, category=tss.CHECKPOINT_CATEGORY, source_id="c1")
@@ -1490,7 +1511,7 @@ def test_container_hardening_locks_races_bounds_and_linkless_export(tmp_path, mo
     utf_leg.parent.mkdir(parents=True)
     valid_entry = json.dumps({"folder": "context_checkpoints", "name": "ok.json", "sha256": "a" * 64}).encode("utf-8")
     utf_leg.write_bytes(b"\xe2\x82\n" + valid_entry + b"\n")
-    assert [row["name"] for row in ssr.retired_lines(utf_root, "t-utf8", strict=True)] == ["ok.json"]
+    assert [row["name"] for row in ssr.retired_lines(utf_root, "t-utf8")] == ["ok.json"]
 
     # 8. Overlapping TIER_NAME readers retain lock, mutator lock/guard safety, unreadable WAL, setup leak, tight deadline & size cap, XZ fallback.
     import sqlite3
