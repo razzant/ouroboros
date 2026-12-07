@@ -2229,6 +2229,38 @@ def test_a_default_api_child_carries_the_level_i_hold_my_story_at_and_nothing_el
         assert [len(run) for run in carried["F5l"]] == [2]
 
 
+def test_the_schedule_receipt_names_the_story_a_child_starts_with_from_my_own_measure(tmp_path, monkeypatch):
+    """The receipt names the story a scheduled child starts with from the request and my own view's measure alone,
+    never a simulation of its start: a default child starts with my story at my level, the tokens my view holds it
+    at and how memory_view changes it; unknown stays unknown where no captured view of mine says (never zero); a
+    storyless view of mine sends it whole; memory_view's story says whole or none; a declared child and a session
+    row's nanny hold none."""
+    from ouroboros import memory_floor, memory_view
+    from ouroboros.tools import control
+    from tests import _memory_view_synthetic as syn
+
+    story = syn.placed_pages(30, 3_000)
+    parent = syn.snapshot(story=story)
+    plan = syn.held_plan(parent, memory_floor._elements(parent).level({("F5l", page["id"]) for page in story[:20]}))
+    held, tail = memory_floor.story_tokens_held(plan, "max"), "(story=true sends it whole, false none)"
+    storyless = syn.held_plan(syn.snapshot(role="nanny", story=story), memory_view.FULL_VIEW)
+    cases = [("api_model", plan, {}, f"child default; my story at my level, {held:,} tokens as I hold it {tail}"),
+             ("api_model", None, {}, f"child default; my story at my level, its size in my view unknown {tail}"),
+             ("api_model", storyless, {}, "child default; my story whole, as its start fits it: I hold none to start "
+                                          "it from (story=false sends none)"),
+             ("api_model", plan, {"memory_view": {"story": True}},
+              "child default with story=True; my story whole, as its start fits it"),
+             ("api_model", plan, {"memory_view": {"story": False}}, "child default with story=False; no story"),
+             ("api_model", plan, {"input_sources": "declared"}, "child default; no story"),
+             ("agent_session", plan, {}, "nanny default; no story")]
+    assert held and memory_floor.story_tokens_held(storyless, "max") == 0
+    for n, (kind, view, ask, line) in enumerate(cases):
+        ctx, selected, _drive = _scheduler(tmp_path / str(n), monkeypatch, kind=kind)
+        ctx.context_fit_plan, ctx.active_context_mode = view, "max"
+        answer = control._schedule_task(ctx, subagent_id=selected, objective="Read", expected_output="Summary", **ask)
+        assert "memory view: " + line in answer, answer
+
+
 @pytest.mark.parametrize("view,named", [({"marks": "everything"}, True), ({"knowledge": True}, False)],
                          ids=["unknown-value", "known-value"])
 def test_a_memory_view_value_the_view_does_not_know_is_named_at_scheduling(tmp_path, monkeypatch, view, named):

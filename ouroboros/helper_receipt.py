@@ -100,6 +100,26 @@ def _memory_text(view: Any, role: str) -> str:
     return f"{role} default with " + ", ".join(f"{key}={value}" for key, value in sorted(view.items()))
 
 
+def story_text(facts: Mapping[str, Any]) -> str:
+    """The story a scheduled helper starts with, from the request and my own view's measure alone (``held``: my
+    story's tokens as I hold it now, 0 when I hold none, None unknown), never a simulation of its start (owner
+    6.12.2026, 1A): a ``story`` the view knows says whole or none, a nanny and a declared start hold none, and a
+    default child starts at my level."""
+    from ouroboros.memory_view import _explicit_problem
+
+    view, held = facts.get("view"), facts.get("held")
+    asked = view.get("story") if isinstance(view, Mapping) and not _explicit_problem(view) else None
+    if facts.get("declared") or asked is False or (asked is None and facts.get("role") == "nanny"):
+        return "no story"
+    if asked is True:
+        return "my story whole, as its start fits it"
+    if held is None:
+        return "my story at my level, its size in my view unknown (story=true sends it whole, false none)"
+    if not held:
+        return "my story whole, as its start fits it: I hold none to start it from (story=false sends none)"
+    return f"my story at my level, {held:,} tokens as I hold it (story=true sends it whole, false none)"
+
+
 def owner_words_text(task: Mapping[str, Any], *, session: bool) -> str:
     """How many rows of my human's words the work carries by value: never a reply target (another author's words)
     nor a press or card input without words (their act, carried as such). A session's work order carries its rows,
@@ -147,8 +167,9 @@ def build(facts: Mapping[str, Any]) -> Receipt:
     gaps), ``access`` (``(subject, text, applied)`` grants; ``applied`` None is not known
     yet, False says nothing about it), ``inputs`` (prepared rows; None: nothing selected), ``inputs_outside``
     (how many of them lie outside a session's folder), ``inputs_when``, ``inputs_note``, ``lineage`` (automatic
-    copies: ``(count, bytes)``), ``memory_view`` (``view``, ``role``, ``session_leaf``), ``owner_words`` (the
-    record's fields, or a measured line) and ``assignment`` (``(text, stage)``: what was measured)."""
+    copies: ``(count, bytes)``), ``memory_view`` (``view``, ``role``, ``session_leaf``; at scheduling also ``held``
+    and ``declared``, which its story names: ``story_text``), ``owner_words`` (the record's fields, or a measured line)
+    and ``assignment`` (``(text, stage)``: what was measured)."""
     differences: List[str] = []
     if ignored := facts.get("access_ignored"):
         differences.append(f"access={ignored[0]!r} ignored for subagent_id={ignored[1]!r} (api_model); "
@@ -183,7 +204,8 @@ def build(facts: Mapping[str, Any]) -> Receipt:
         counted = NO_RECORD if isinstance(lineage, str) else f"{_plural(lineage[0], 'file')}, {lineage[1]} bytes"
         summary.append((PREPARED, "inputs: automatic lineage, " + counted))
     if view:
-        summary.append((REQUESTED, "memory view: " + _memory_text(view.get("view"), view["role"])))
+        summary.append((REQUESTED, "memory view: " + _memory_text(view.get("view"), view["role"])
+                        + (f"; {story_text(view)}" if "held" in view else "")))
     if "owner_words" in facts:
         words = facts["owner_words"]
         told = words if isinstance(words, str) else owner_words_text(words or {}, session=bool(facts.get("session")))
