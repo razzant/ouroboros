@@ -1073,11 +1073,32 @@ def resumer_words(by: Any) -> str:
             + (f', saying "{reason}"' if reason else ""))
 
 
-def wake_notice(chosen: Dict[str, Any], outcome: str, slept: float | None, by: Any = None) -> Dict[str, Any]:
+def _wake_times(ready_at: Any, granted_at: Any, started_at: Any) -> str:
+    """A cold return's times, each said only when known (an epoch time, never invented): when its wake became ready,
+    when it was granted and when the work started, with the wait for a turn after readiness named apart."""
+    def utc(stamp: Any) -> str:
+        try:
+            return (datetime.datetime.fromtimestamp(float(stamp), datetime.timezone.utc).isoformat(timespec="seconds")
+                    if stamp and not isinstance(stamp, bool) else "")
+        except (TypeError, ValueError, OverflowError, OSError):
+            return ""
+
+    ready, granted, started = utc(ready_at), utc(granted_at), utc(started_at)
+    wake = " and ".join(filter(None, (ready and f"became ready at {ready}", granted and f"was granted at {granted}")))
+    turn = (f": you waited {max(0.0, float(started_at) - float(ready_at)):.0f}s for your turn after the wake was ready"
+            if ready and started else "")
+    return (f"The wake {wake}. " if wake else "") + (f"Your work started at {started}{turn}. " if started else "")
+
+
+def wake_notice(chosen: Dict[str, Any], outcome: str, slept: float | None, by: Any = None, *,
+                ready_at: Any = None, granted_at: Any = None, started_at: Any = None) -> Dict[str, Any]:
     """Host facts for the woken model: what woke it — a fact, never a verdict.
 
     ``slept`` is ``None`` when no sleep start was recorded: no duration is claimed. ``by`` is the declared actor of
-    the Resume grant that ended a cold sleep (``budget_resume``); it names that Resume instead of an unnamed control."""
+    the Resume grant that ended a cold sleep (``budget_resume``); it names that Resume instead of an unnamed control.
+    A cold return passes the epoch times its wake became ready (the sleep-wake pass's observation), was granted and
+    started the work (the grant's consumption), and its caller measures ``slept`` to readiness when that is known:
+    the time spent waiting for a turn after it is said apart (``_wake_times``). A warm wake passes none."""
     native = isinstance(chosen.get("task_wait") or chosen.get("run_wait"), dict)  # its result: a host notice
     what = {
         "timeout": "the wake time you chose",
@@ -1115,8 +1136,8 @@ def wake_notice(chosen: Dict[str, Any], outcome: str, slept: float | None, by: A
         what = resumer
     return {"role": "user", "content": (
         "[SYSTEM NOTICE]\nYou slept" + ("" if slept is None else f" {slept:.0f}s")
-        + f" ({chosen.get('mode') or 'warm'}) and were woken by {what}. "
-        "Mail you did not select stayed unread and reaches you now with everything else pending. "
+        + f" ({chosen.get('mode') or 'warm'}) and were woken by {what}. " + _wake_times(ready_at, granted_at, started_at)
+        + "Mail you did not select stayed unread and reaches you now with everything else pending. "
         + ("The wait's current result follows in a separate notice. " if native else "")
         + "The sleep did not count as execution time; an explicit deadline did not move."
         + (" A cold sleep ended your previous process: its browser and task-local services are gone; "

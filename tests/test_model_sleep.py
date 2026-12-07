@@ -303,6 +303,30 @@ def test_a_named_warm_sleep_saves_its_timeout_sec_and_that_time_wakes_the_park(t
     assert direct_owner_wait(ctx, checkpoint) == "timeout", "the selected child still runs: only the time wakes it"
 
 
+def test_a_cold_wake_says_when_it_was_ready_granted_and_started_and_a_missing_time_stays_unsaid():
+    """A cold return names when its wake became ready, was granted and the work started; the wait for a turn after
+    readiness is said apart from the sleep. A time it does not know is not said, never invented; a warm wake passes
+    none and reads as before."""
+    from ouroboros import model_sleep
+
+    at = 1_790_000_000.0
+    iso = [datetime.datetime.fromtimestamp(at + delta, datetime.timezone.utc).isoformat(timespec="seconds")
+           for delta in (0, 2, 300)]
+    whole = model_sleep.wake_notice({"mode": "cold"}, "mail:peer", 3600.0, ready_at=at, granted_at=at + 2,
+                                    started_at=at + 300)["content"]
+    assert (f"You slept 3600s (cold) and were woken by mail from peer. The wake became ready at {iso[0]} and was granted "
+            f"at {iso[1]}. Your work started at {iso[2]}: you waited 300s for your turn after the wake was ready. Mail you "
+            "did not select") in whole
+    unready = model_sleep.wake_notice({"mode": "cold"}, "", 60.0, by={"actor": "owner"}, ready_at=None,
+                                      granted_at=at + 2, started_at=at + 300)["content"]
+    assert f"The wake was granted at {iso[1]}. Your work started at {iso[2]}. Mail" in unready
+    assert "became ready" not in unready and "your turn" not in unready
+    warm = model_sleep.wake_notice({"mode": "warm"}, "timeout", 5.0)["content"]
+    assert warm.startswith("[SYSTEM NOTICE]\nYou slept 5s (warm) and were woken by the wake time you chose. Mail you did")
+    assert model_sleep.wake_notice({"mode": "cold"}, "timeout", 5.0, ready_at=0, granted_at="soon")["content"] == (
+        model_sleep.wake_notice({"mode": "cold"}, "timeout", 5.0)["content"]), "nothing known: nothing said"
+
+
 def test_an_owner_pause_or_stop_control_is_never_filtered(tmp_path):
     from ouroboros import model_sleep
     from ouroboros.owner_mailbox import KIND_OWNER_PAUSE
@@ -1046,7 +1070,16 @@ def test_a_second_cold_sleep_after_a_consumed_explicit_resume_wakes_once_and_res
     assert round_after_wake == limit_ctx.round_idx
     assert [m["content"] for m in woken_messages if m.get("tool_call_id") == "call_step"] == ["completed_once"]
     assert len([m for m in woken_messages if m.get("tool_call_id") == "call_b"]) == 1
-    assert ("the wake time you chose" if source == "time" else "mail from peer-a") in woken_messages[-1]["content"]
+    notice = woken_messages[-1]["content"]
+    assert ("the wake time you chose" if source == "time" else "mail from peer-a") in notice
+    # The times the return passed through (readiness observed, the grant, the work's start), from the pause row itself;
+    # the sleep is measured to readiness and the turn after it said apart.
+    row, iso = budget_pause.budget_pause_row(tmp_path, "sleeper"), lambda at: datetime.datetime.fromtimestamp(
+        at, datetime.timezone.utc).isoformat(timespec="seconds")
+    ready, granted, started = row["sleep_ready"]["observed_at"], row["grant"]["granted_at_ts"], row["grant"]["consumed_at"]
+    assert f"You slept {max(0.0, ready - row['paused_at']):.0f}s (cold)" in notice, notice
+    assert (f"The wake became ready at {iso(ready)} and was granted at {iso(granted)}. Your work started at {iso(started)}: "
+            f"you waited {started - ready:.0f}s for your turn after the wake was ready.") in notice, notice
     with pytest.raises(ValueError):
         budget_pause.load_budget_pause(ctx, handoff)
 
