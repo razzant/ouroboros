@@ -1873,6 +1873,14 @@ test('a first install asks nothing; an install over an installed runtime is an u
         assert.equal(localModelStatusWords(installed).text, text);
         assert.equal(localModelStatusWords(installed, { setup: true }).text, text, 'setup says the same');
     }
+    // An install that went on to start the model says the version beside that model's state, while it loads and runs.
+    const started = (status, extra = {}) => state(status, 'ok', { started_after_install: true, runtime_package_version: '0.3.38',
+        runtime_verified_version: '0.3.38', context_length: 80000, gpu: { layers: -1, note: '' }, ...extra });
+    assert.equal(localModelStatusWords(started('ready')).text, 'Ready · context 80000 · on the GPU · runtime 0.3.38 installed');
+    assert.equal(localModelStatusWords(started('ready'), { setup: true }).text, 'Ready (ctx: 80000) · runtime 0.3.38 installed');
+    assert.equal(localModelStatusWords(started('loading', { runtime_package_version: '0.3.40' })).text,
+        'Loading · runtime 0.3.40 installed · Ouroboros is verified with 0.3.38');
+    assert.equal(localModelStatusWords(started('ready', { started_after_install: false })).text, 'Ready · context 80000 · on the GPU', 'a plain start says no install');
 });
 
 test('a server that outlived its kill is still offered Stop, and a later Stop that ends it takes Stop away', async (t) => {

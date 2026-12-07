@@ -1653,8 +1653,8 @@ def test_both_install_forms_refuse_an_active_model_before_pip(monkeypatch):
             assert answer.status_code == 409 and not manager._launch_claim.locked()
 
 
-@pytest.mark.parametrize("outcome", ["refused again", "installer failed", "import failed", "stop at import",
-                                     "stop during fetch", "stop after spawn", "install only"])
+@pytest.mark.parametrize("outcome", ["refused again", "first install refused", "installer failed", "import failed",
+                                     "stop at import", "stop during fetch", "stop after spawn", "install only"])
 def test_install_owns_one_optional_start_until_stopped(monkeypatch, outcome):
     """Drive the real routes, installer and server launch with controlled completion and inert processes.
     No client remains connected to trigger the handover."""
@@ -1668,6 +1668,9 @@ def test_install_owns_one_optional_start_until_stopped(monkeypatch, outcome):
     fields = {**_REPO_START, "n_gpu_layers": 7, "n_ctx": 8192, "port": 8772, "chat_format": "chatml"}
     monkeypatch.setattr(deployment_policy, "body_replacement_refusal", lambda: "")
     monkeypatch.setattr(local_model, "get_manager", lambda: manager)
+    # An installed runtime makes the install its update to the newest release; none makes it the first install.
+    monkeypatch.setattr(local_model_launch, "installed_runtime_version",
+                        lambda: "" if outcome == "first install refused" else "0.3.19")
 
     def post(body):
         return asyncio.run(models.api_local_model_install_runtime(_Body(body)))
@@ -1725,7 +1728,7 @@ def test_install_owns_one_optional_start_until_stopped(monkeypatch, outcome):
     assert _status_answer(monkeypatch, manager)["pending_start"] == first
     assert not manager.claim_launch() and len(commands) == 1
     commands.pop()()
-    if outcome in ("refused again", "stop after spawn"):
+    if outcome in ("refused again", "first install refused", "stop after spawn"):
         assert len(launches) == 2
         assert launches[-1]["cmd"][3:] == ["--model", "/cache/selected.gguf", "--port", "8772", "--n_gpu_layers", "7",
                                            "--chat_format", "chatml", "--n_ctx", "8192"]
@@ -1750,11 +1753,14 @@ def test_install_owns_one_optional_start_until_stopped(monkeypatch, outcome):
         assert fetched == [fields["filename"]]
     if outcome.startswith("stop"):
         assert (last["status"], last["error"]) == ("offline", None)
-    elif outcome == "refused again":
+    elif outcome == "refused again":  # the newest release could not read it either: no update is left to try
         assert last["runtime_status"] == "model_refused_after_update" and "'new'" in last["error"]
+    elif outcome == "first install refused":  # the verified version could not read it: the update is offered
+        assert last["runtime_status"] == "model_refused" and "'new'" in last["error"]
+        assert (last["started_after_install"], last["runtime_install"]) == (True, "offered")
     else:
         assert last["runtime_status"] == ("install_ok" if first is None else "install_error")
-    assert len(launches) == (2 if outcome in ("refused again", "stop after spawn") else 1)
+    assert len(launches) == (2 if outcome in ("refused again", "first install refused", "stop after spawn") else 1)
     assert manager.claim_launch()
     manager.release_launch()
 

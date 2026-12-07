@@ -63,8 +63,9 @@ export function localModelStatusWords(d = {}, { setup = false } = {}) {
             else parts.push(model);
         }
     }
-    if (d.runtime_status === 'install_ok') {
-        // Which llama-cpp-python the install left, and the one Ouroboros's checks run against when it is another.
+    // Which llama-cpp-python the install left, and the one Ouroboros's checks run against when it is another: said of
+    // an install alone and of the start it asked for (`started_after_install`), while that model loads and runs.
+    if (d.runtime_status === 'install_ok' || (d.started_after_install && d.runtime_package_version && ['loading', 'ready'].includes(status))) {
         const facts = { version: d.runtime_package_version, verified: d.runtime_verified_version };
         parts.push(facts.version ? fmt('runtime {version} installed', facts) : tx('runtime installed'));
         if (facts.version && facts.verified && facts.version !== facts.verified) parts.push(fmt('Ouroboros is verified with {verified}', facts));
@@ -82,7 +83,8 @@ export function localModelStatusWords(d = {}, { setup = false } = {}) {
 }
 
 /** The advice for a start the loader refused, one phrase on both screens: its `kind` (`update` where this server
- *  updates the runtime, `managed` where an administrator does, `retried` after an install) and its words, or none. */
+ *  updates the runtime, `managed` where an administrator does, `retried` after an update to the newest release) and
+ *  its words, or none. */
 export function localModelRefusal(d = {}) {
     const kind = d.runtime_status === 'model_refused_after_update' ? 'retried' : d.runtime_status !== 'model_refused' ? ''
         : d.runtime_install === 'offered' ? 'update' : d.runtime_install === 'managed' ? 'managed' : '';

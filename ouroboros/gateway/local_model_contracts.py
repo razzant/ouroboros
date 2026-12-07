@@ -58,7 +58,8 @@ class LocalModelStatusResponse(TypedDict, total=False):
     while a stopped install's worker still ends its pip, import check or file transfer (an internal failure answers
     200 with only ``status`` and ``error``). ``runtime_status``: unknown, ok, missing, installing, install_ok or
     install_error, or model_refused when the installed loader could not read the model file the last start ended on
-    (model_refused_after_update when that start followed an install). ``runtime_install``: "offered" where this
+    (model_refused_after_update when that start followed an update of an installed runtime to the newest release;
+    after a first install, of the verified version, it stays model_refused). ``runtime_install``: "offered" where this
     server installs and updates the runtime, "managed" where a deployment's administrator does; absent while the
     policy cannot be read. ``settings_application`` says whether the saved local-model settings are the ones
     running."""
@@ -82,6 +83,7 @@ class LocalModelStatusResponse(TypedDict, total=False):
     runtime_install_log: str  # the last 500 characters, with why the install's import check failed
     runtime_package_version: str  # the installed llama-cpp-python; "" when none is installed
     runtime_verified_version: str  # the release Ouroboros's checks run against: what a first install takes
+    started_after_install: bool  # the last start was the one an install asked for (``start_after_install``)
     settings_application: Dict[str, Any]  # {status, pending_keys, unknown_keys, summary}
 
 
