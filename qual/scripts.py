@@ -2,8 +2,9 @@
 
 Both sides import this module; the coordinator selects scripts by name with JSON arguments
 (``side.py`` POST /script). Each factory returns ONE step callable; ``side.py`` repeats it, either alone or
-behind a router that picks the step by a tag in the conversation's task text (``route``), so a script set for one
-task never answers another task's turns on the same side (run 4: the S5 note script took over the S5 sender).
+behind a router that picks the step by a tag in the conversation's own task, its first user message (``route``), so
+a script set for one task never answers another task's turns on the same side (run 4: the S5 note script took over
+the S5 sender; QUAL-14: a host roster quoting another task's tag did the same).
 A step reads the request body and returns ``{"tool": name, "arguments": {...}}`` or ``{"final": text}`` — the same
 contract as T4/S45.
 
@@ -46,6 +47,21 @@ whole and consistent with its own artifact, no longer passes. ``delivery_ids`` a
 deliveries over every request of a conversation, not only its last one. ``assign(retry_transient=n)`` serves the fresh
 exchange that proves a channel's return: a "channel down now" refusal (nothing sent) is retried up to n times.
 
+Round 15 (R13): the accepted run is the top-level ``run_id`` of the receipt of the sender's own ``delegate_to_ouroboros``
+call (its tool result, matched by the call id), and a delivered result's run id, ``primary_output`` and
+``output_delivery`` all come from one parsed object, the top-level payload (``top_object``), never from a nested one.
+``delivery_ids`` names a slept wait's delivery by the ``sleep_id`` of its host notice, so two notices are two deliveries
+even when their text is the same; a delivery whose source is not named is ``unknown-source:`` and fails the judge.
+
+Round 15 (QUAL-14 s6/s8 ``run_not_owned``): a host notice is a user row too. The roster of other live works
+(``[System task message]\n[INDEPENDENT_ROOTS]``) quotes their suggested names, assignment tags included, so a router
+that matched tags in every user row sent an exchange conversation to the work's step, and the step's one shared memo
+made it wait on another conversation's run. ``route``, ``opening`` and ``side.py``'s hold gate and ``tagged`` now read
+the conversation's own task (``own_text``: its first user message, which compaction never drops); ``route`` falls back
+to the user text without host notices (``task_text``) only when the own task names no route's tag. ``assign`` keeps
+its state per conversation, keyed by the SHA-256 of that first user message, and ends with a ``run binding conflict``
+final, never a wait, when this conversation's own receipt names another run than the one kept for its key.
+
 Synthetic data only: every marker below is invented for the qualification.
 """
 from __future__ import annotations
@@ -56,6 +72,8 @@ import re
 from typing import Callable
 
 _RUN_RE = re.compile(r'"run_id": "([0-9a-f]{32})"')
+_RUN_ID_RE = re.compile(r"[0-9a-f]{32}")
+UNKNOWN_SOURCE = "unknown-source:"  # a delivery id whose source (tool call id, sleep id) the request does not name
 _IID_RE = re.compile(r'"interaction_id": "([^"]+)"')
 _NOTICE_IDS_RE = re.compile(r'"pending_interaction_ids": \[([^\]]*)\]')
 _QUOTED_RE = re.compile(r'"([^"]+)"')
@@ -63,8 +81,6 @@ _WAITING = ('"status": "waiting_on_user"', '"waiting_on_user": true')
 _MSG_RE = re.compile(r'"status": "(?:received|queued)"[^}]*"letter_id": "(msg-[0-9a-f]{32})"')
 _REFUSED_RE = re.compile(r'"status": "refused"')
 _CODE_RE = re.compile(r'"(refusal_code|reason)": "([a-z][a-z0-9_]*)"')
-_TOTAL_RE = re.compile(r'"total_chars": (\d+)')
-_COMPLETE_RE = re.compile(r'"complete": (true|false)')
 _WAIT_OUTPUT_RE = re.compile(r"\[BEGIN_TASK_WAIT_OUTPUT\]\n?(.*?)\n?\[END_TASK_WAIT_OUTPUT\]", re.S)
 _STEP_CAP = 60  # own tool calls per conversation before a step gives up with a final that says so
 
@@ -78,6 +94,12 @@ _LINE_END_RE = re.compile("[\n\r\x0b\x0c\x1c\x1d\x1e\x85" + chr(0x2028) + chr(0x
 _FULL_CHUNK = 12_000  # source characters per read of the staged payload (read_file max_chars)
 _FULL_READS = 40  # reads of one staged payload before the step gives up with a final that says so
 TRANSIENT_REFUSALS = ("channel_unavailable", "peer_unreachable")  # nothing sent: the channel is down now
+# User rows the host writes, not the owner or the sender (round 15): the roster of other live works and system task
+# messages (peer_roster.ROSTER_NOTE_HEADER, owner_mailbox), quoted program history (memory_view_work), host notices
+# and slept-wait outputs (window_learning, native_task_wait), context facts (loop_messages) and the clock line
+# (send_clock.CLOCK_NOTE_PREFIX). They may quote other tasks' tags, so they never name this conversation.
+HOST_NOTICE_PREFIXES = ("[System task message]", "[Program messages from conversation history", "[SYSTEM NOTICE]",
+                        "[CONTEXT_FACTS]", "[Host clock")
 
 
 def large_text(marker: str, size: int) -> str:
@@ -140,11 +162,48 @@ def own_calls(body: dict) -> list:
     return calls
 
 
+def receipt_run(body: dict) -> str:
+    """The run id of the delegation this conversation made (round 15): the top-level ``run_id`` (32 hex) of the receipt
+    of its first ``delegate_to_ouroboros`` call that names one, the receipt being that call's own tool result, matched
+    by the call's id (never by position or by a run id another result shows); a refusal names none. ``""`` when no
+    receipt in this request names one."""
+    results: dict = {}
+    for message in body.get("messages") or []:
+        if isinstance(message, dict) and message.get("role") == "tool" and message.get("tool_call_id"):
+            results.setdefault(str(message["tool_call_id"]), _content(message))
+    for message in body.get("messages") or []:
+        if not isinstance(message, dict) or message.get("role") != "assistant":
+            continue
+        for call in message.get("tool_calls") or []:
+            call = call if isinstance(call, dict) else {}
+            if str((call.get("function") or {}).get("name") or "") != "delegate_to_ouroboros" or not call.get("id"):
+                continue
+            receipt = top_object(results.get(str(call["id"]), ""))
+            rid = receipt.get("run_id") if isinstance(receipt, dict) else None
+            if isinstance(rid, str) and _RUN_ID_RE.fullmatch(rid) and receipt.get("status") != "refused":
+                return rid
+    return ""
+
+
+def _user_texts(body: dict) -> list:
+    """The text of every user row of this request, oldest first."""
+    return [_content(m) for m in (body.get("messages") or []) if isinstance(m, dict) and m.get("role") == "user"]
+
+
+def own_text(body: dict) -> str:
+    """The conversation's own task: its first user message, the task description (or the letter on a receiving side).
+    The product sends it first, before every host notice (``section_floor.with_program_history`` binds program history
+    after it), and compaction never drops it (``context_compaction``: the assignment row is never a unit), so it names
+    this conversation in every request and never another task. ``""`` when the request has no user row."""
+    texts = _user_texts(body)
+    return texts[0] if texts else ""
+
+
 def task_text(body: dict) -> str:
-    """The conversation's user messages: the task description (or the letter on a receiving side) and its wakes.
-    Never the system prompt or tool results, which may quote other tasks' tags."""
-    return "\n".join(_content(m) for m in (body.get("messages") or [])
-                     if isinstance(m, dict) and m.get("role") == "user")
+    """The conversation's user messages without host notices: its own task (``own_text``), its wakes and the owner's
+    words. Never the system prompt or tool results, and never a host notice (``HOST_NOTICE_PREFIXES``): a host notice
+    is a user row too, and the roster of other live works quotes their tags (QUAL-14)."""
+    return "\n".join(text for text in _user_texts(body) if not text.lstrip().startswith(HOST_NOTICE_PREFIXES))
 
 
 def refusal(text: str) -> str:
@@ -195,18 +254,39 @@ def delivered_marked(body: dict, mark: str) -> int:
     return sum(1 for text in delivered_texts(body) if mark in text and not _VIEW_RE.search(text))
 
 
+def notice_sleep_id(head: str) -> str:
+    """The ``sleep_id`` a slept wait's host notice names in its host facts (``native_task_wait.notice``: ``Host facts:
+    {json}`` before ``[BEGIN_TASK_WAIT_OUTPUT]``), read from ``head``, the notice's text before its output (the last
+    host facts there); ``""`` when it names none."""
+    at = head.rfind("Host facts: ")
+    if at < 0:
+        return ""
+    try:
+        header = json.JSONDecoder().raw_decode(head, at + len("Host facts: "))[0]
+    except ValueError:
+        return ""
+    sid = header.get("sleep_id") if isinstance(header, dict) else None
+    return sid if isinstance(sid, str) and sid else ""
+
+
 def delivery_ids(body: dict, mark: str) -> list:
     """s8: one id per result delivered to this request that carries ``mark`` (the same results ``delivered_marked``
-    counts): a tool result by its ``tool_call_id`` (the stub numbers its calls per side, so the same result shown
-    again in a later request keeps its id, and a second delivery has another), a slept wait's output by the SHA-256 of
-    its text, numbered by occurrence within this request. The coordinator unites them over every request of one
-    conversation, so a delivery that a later compaction dropped still counts."""
+    counts), named by its source: a tool result by its ``tool_call_id`` (the stub numbers its calls per side), a slept
+    wait's output by the ``sleep_id`` of its host notice (round 15, R13: by the SHA-256 of its text, two notices of the
+    same result after a compaction were one delivery). The same delivery shown again in a later request keeps its id
+    and another delivery has another, whatever its text; an id is numbered by occurrence within this request. A
+    delivery whose source is not named gets an ``UNKNOWN_SOURCE`` id, which the judge does not count as proven. The
+    coordinator unites the ids over every request of one conversation, so a delivery a later compaction dropped still
+    counts."""
     ids: list = []
     seen: dict = {}
 
     def add(key: str) -> None:
         seen[key] = seen.get(key, 0) + 1
         ids.append(key if seen[key] == 1 else f"{key}#{seen[key]}")
+
+    def unknown(kind: str, text: str) -> str:
+        return f"{UNKNOWN_SOURCE}{kind}:{hashlib.sha256(text.encode('utf-8')).hexdigest()[:16]}"
 
     for message in body.get("messages") or []:
         if not isinstance(message, dict):
@@ -215,19 +295,22 @@ def delivery_ids(body: dict, mark: str) -> list:
             text = _content(message)
             if mark in text and not _VIEW_RE.search(text):
                 call_id = str(message.get("tool_call_id") or "")
-                add(f"tool:{call_id}" if call_id else
-                    f"tool-sha:{hashlib.sha256(text.encode('utf-8')).hexdigest()[:16]}")
+                add(f"tool:{call_id}" if call_id else unknown("tool", text))
         elif message.get("role") == "user":
-            for output in _WAIT_OUTPUT_RE.findall(_content(message)):
+            content, prev = _content(message), 0
+            for got in _WAIT_OUTPUT_RE.finditer(content):  # each output with its own notice's host facts before it
+                head, prev, output = content[prev:got.start()], got.end(), got.group(1)
                 if mark in output and not _VIEW_RE.search(output):
-                    add(f"wait-sha:{hashlib.sha256(output.encode('utf-8')).hexdigest()[:16]}")
+                    sleep_id = notice_sleep_id(head)
+                    add(f"wait:{sleep_id}" if sleep_id else unknown("wait", output))
     return ids
 
 
 def opening(body: dict, chars: int = 400) -> str:
-    """s8: the head of this conversation's user messages (its task first): it names the sender's conversation by its
-    assignment tag even in a request whose own letter (``letters``) a compaction dropped."""
-    return task_text(body)[:chars]
+    """s8: the head of this conversation's own task (``own_text``): it names the sender's conversation by its
+    assignment tag even in a request whose own letter (``letters``) a compaction dropped, and never by a tag a later
+    host notice quotes (round 15: the head of all user rows reached into the roster of other works)."""
+    return own_text(body)[:chars]
 
 
 def run_ids(body: dict) -> list:
@@ -274,29 +357,16 @@ def _head(text: str, n: int = 240) -> str:
     return " ".join(str(text or "").split())[:n]
 
 
-def _delivery(text: str) -> str:
-    """What the product reported about the delivered result in the tool result that carried it."""
-    total, complete = _TOTAL_RE.search(text), _COMPLETE_RE.search(text)
-    return (f"total_chars={total[1] if total else '?'} complete={complete[1] if complete else '?'} "
-            f"inline_chars={len(text)}")
+def _delivery(text: str, delivery) -> str:
+    """What the product reported about the delivered result: its payload's own ``output_delivery`` (``total_chars``,
+    ``complete``), and the length of the text that carried it."""
+    d = delivery if isinstance(delivery, dict) else {}
+    total, complete = d.get("total_chars"), d.get("complete")
+    return (f"total_chars={total if type(total) is int else '?'} "
+            f"complete={json.dumps(complete) if isinstance(complete, bool) else '?'} inline_chars={len(text)}")
 
 
 # -- the whole result behind a bounded preview (run 11) -----------------------------------------------------------
-def json_after(text: str, key: str):
-    """The JSON value right after the first ``"key":`` in ``text`` (``raw_decode``, so whatever surrounds the payload,
-    a host notice or a settlement block, does not matter); ``None`` when absent or unparseable."""
-    at = text.find(f'"{key}":')
-    if at < 0:
-        return None
-    pos = at + len(key) + 3
-    while pos < len(text) and text[pos] in " \t\r\n":
-        pos += 1
-    try:
-        return json.JSONDecoder().raw_decode(text, pos)[0]
-    except ValueError:
-        return None
-
-
 def primary_text(value):
     """The receiver's text in a payload's ``primary_output``: a string, or a mapping's ``text``; else ``None``."""
     if isinstance(value, str):
@@ -371,36 +441,43 @@ def full_result(artifact: dict, views: dict) -> dict:
     return {"error": "too_many_pieces"}
 
 
-def result_run(text: str) -> str:
-    """The run id at the top of a delivered result (a terminal payload or its bounded preview: ``run_id`` is its second
-    key): the first JSON object in the text, whatever host text trails it, else the first ``"run_id":`` in it;
-    ``""`` when there is none."""
-    decoder, at = json.JSONDecoder(), text.find("{")
+def top_object(text: str):
+    """The first JSON object in a text, parsed whole (``raw_decode`` from the first ``{`` that starts one): a delivered
+    result's payload or a receipt, whatever host text trails it; ``None`` when there is none or it is no object."""
+    decoder, at = json.JSONDecoder(), str(text or "").find("{")
     for _ in range(20):
         if at < 0:
-            break
+            return None
         try:
             value = decoder.raw_decode(text, at)[0]
         except ValueError:
             at = text.find("{", at + 1)
             continue
-        if isinstance(value, dict) and isinstance(value.get("run_id"), str):
-            return value["run_id"]
-        break
-    rid = json_after(text, "run_id")
+        return value if isinstance(value, dict) else None
+    return None
+
+
+def result_run(text: str) -> str:
+    """The run id at the top of a delivered result (a terminal payload or its bounded preview): the ``run_id`` of its
+    top-level object (``top_object``), never one nested inside it; ``""`` when there is none."""
+    obj = top_object(text)
+    rid = obj.get("run_id") if isinstance(obj, dict) else None
     return rid if isinstance(rid, str) else ""
 
 
 def _found(text: str) -> dict:
-    """What one delivered text says about the result it carries: the product's counts, its ``output_delivery``, the
-    run id it names and, when the delivery says the inline payload is whole (or there is none), the receiver's text
-    inline."""
-    delivery = json_after(text, "output_delivery")
-    delivery = delivery if isinstance(delivery, dict) else None
+    """What one delivered text says about the result it carries, all from ONE parsed object, its top-level payload
+    (round 15, R13: the first textual ``"primary_output":`` was a nested object's, so another run's 100 000 characters
+    passed under the outer run id): the product's counts and ``output_delivery``, the run id and, when the delivery
+    says the inline payload is whole (or there is none), the receiver's text inline."""
+    obj = top_object(text)
+    obj = obj if isinstance(obj, dict) else {}
+    delivery = obj.get("output_delivery") if isinstance(obj.get("output_delivery"), dict) else None
     inline = None
     if delivery is None or delivery.get("complete") is True:
-        inline = primary_text(json_after(text, "primary_output"))
-    return {"summary": _delivery(text), "delivery": delivery, "inline": inline, "run": result_run(text)}
+        inline = primary_text(obj.get("primary_output"))
+    run = obj.get("run_id") if isinstance(obj.get("run_id"), str) else ""
+    return {"summary": _delivery(text, delivery), "delivery": delivery, "inline": inline, "run": run}
 
 
 def assign(body_text: Callable[[dict], str], *, place_id: str, letter: str, answer: str, expect: str,
@@ -416,18 +493,24 @@ def assign(body_text: Callable[[dict], str], *, place_id: str, letter: str, answ
     bounded preview is read whole first through its ``read_next`` (``via=read_next``, ``full_result``), and the final
     says whether the staged bytes match the artifact's own SHA-256 and the facts of the receiver's text they hold. A
     preview without ``read_next`` ends with ``unrecoverable``. Views read, the result found and the accepted run id are
-    kept in the step (one step serves one task's conversation), so a later request whose older messages were
-    compacted, the delegation's own result among them, still finishes the walk and never delegates again.
+    kept per conversation (round 15), never per step: one step serves every conversation its route sends here, so its
+    state is keyed by the SHA-256 of the conversation's own task (``own_text``, its first user message, which
+    compaction never drops). A later request whose older messages were compacted, the delegation's own result among
+    them, still finishes the walk and never delegates again, and another conversation on the same step never sees this
+    one's run.
 
-    The accepted run (round 14) is the first run id this conversation is shown, its receipt's; a later id never
-    replaces it, and it is the one waited on and answered. Of the delivered results carrying ``expect`` (never a
-    ``read_file`` view) the one naming the accepted run is taken, else the first. The final names the accepted run
-    (``run=``), the run id at the top of that result (``result_run=``) and the one inside the payload whose text it
-    reports (``payload_run=``: the inline payload's, or the staged payload's own ``run_id``); ``none`` when absent."""
-    views: dict = {}
-    memo: dict = {"run": "", "found": None}
+    The accepted run (round 15) is the one the receipt of its own ``delegate_to_ouroboros`` call names
+    (``receipt_run``), never the first run id another result shows; a later id never replaces it, and it is the one
+    waited on and answered. When this request's own receipt names another run than the one kept for this
+    conversation's key (two conversations with the same first user message), the step ends with ``run binding
+    conflict`` instead of waiting on either. Of the delivered results carrying ``expect`` (never a ``read_file`` view)
+    the one whose top-level run id is the accepted run is taken, else the first. The final names the accepted run
+    (``run=``), the run id at the top of that result (``result_run=``) and the one of the payload whose text it reports
+    (``payload_run=``: the inline payload's, the same object, or the staged payload's own top-level ``run_id``);
+    ``none`` when absent."""
+    memos: dict = {}  # SHA-256 of the conversation's first user message -> {"run", "found", "views"}
 
-    def full(run_id: str, found: dict, body: dict, results: list, calls: list) -> dict:
+    def full(run_id: str, found: dict, body: dict, results: list, calls: list, views: dict) -> dict:
         summary = f"{final}: {expect} run={run_id} result_run={found['run'] or 'none'} {found['summary']}"
         if found["inline"] is not None:
             return {"final": f"{summary} via=inline {text_facts(found['inline'])} payload_run={found['run'] or 'none'}"}
@@ -476,9 +559,13 @@ def assign(body_text: Callable[[dict], str], *, place_id: str, letter: str, answ
         results, calls = tool_texts(body), own_calls(body)
         if len(calls) >= _STEP_CAP:
             return {"final": f"{final}: step cap after {len(calls)} calls ({_head(results[-1] if results else '')})"}
+        key = hashlib.sha256(own_text(body).encode("utf-8")).hexdigest()
+        memo = memos.setdefault(key, {"run": "", "found": None, "views": {}})
+        receipt = receipt_run(body)
+        if memo["run"] and receipt and receipt != memo["run"]:
+            return {"final": f"{final}: run binding conflict memo={memo['run']} receipt={receipt}"}
         if not memo["run"]:
-            shown = _RUN_RE.findall("\n".join(results))
-            memo["run"] = shown[0] if shown else ""
+            memo["run"] = receipt
         run_id = memo["run"]
         if not run_id:
             delegate = {"tool": "delegate_to_ouroboros", "arguments": {
@@ -498,7 +585,7 @@ def assign(body_text: Callable[[dict], str], *, place_id: str, letter: str, answ
                 own = [text for text in candidates if result_run(text) == run_id]
                 memo["found"] = _found((own or candidates)[0])
         if memo["found"] is not None:
-            return full(run_id, memo["found"], body, results, calls)
+            return full(run_id, memo["found"], body, results, calls, memo["views"])
         answered = {str(args.get("interaction_id") or "") for name, args in calls if name == "delegate_answer"}
         open_iids = [iid for iid in asked(body) if iid not in answered]
         if open_iids and answer:
@@ -583,17 +670,20 @@ def plain_final(body_text: Callable[[dict], str], *, final: str) -> Callable[[di
 
 
 def route(routes: list, fallback: Callable[[dict], dict] | None = None) -> Callable[[dict], dict]:
-    """One step that hands each conversation to the step whose tag appears in its user messages (first match in
-    ``routes`` order; tags are unique bracketed words such as ``[S5]`` and ``[S5-NOTE]``)."""
+    """One step that hands each conversation to the step its own task names: the first route (in ``routes`` order;
+    tags are unique bracketed words such as ``[S5]`` and ``[S5-NOTE]``) whose tag is in the conversation's first user
+    message (``own_text``). Only when that names no route's tag, the first whose tag is in its user text without host
+    notices (``task_text``); else a final that says no route matched. Round 15 (QUAL-14): matching every user row let
+    the roster of other works, a host notice, send an exchange conversation to the work's step."""
 
     def step(body: dict) -> dict:
-        text = task_text(body)
-        for tag, inner in routes:
-            if tag in text:
-                return inner(body)
+        for text in (own_text(body), task_text(body)):
+            for tag, inner in routes:
+                if tag in text:
+                    return inner(body)
         if fallback is not None:
             return fallback(body)
-        return {"final": f"qual: no script route for this turn ({_head(text, 120)})"}
+        return {"final": f"qual: no script route for this turn ({_head(task_text(body), 120)})"}
 
     return step
 

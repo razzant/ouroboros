@@ -95,6 +95,12 @@ def _s8(ev: dict) -> list[str]:
     and after; R6's unit-restart attempts; per work item, how the work ended."""
     lines = []
     for item in ev.get("items") or []:
+        if item.get("status"):  # H5 (round 15): each step judged in its own item
+            first = (item.get("problems") or [""])[0]
+            lines.append(f"- s8 step {item.get('label')}: {item['status']}"
+                         + (f" (not attempted: {str(item.get('not_attempted'))[:160]})" if item.get("not_attempted")
+                            else f" ({len(item.get('problems') or [])} problems; first: {str(first)[:200]})"
+                            if first else ""))
         for r in item.get("restarts") or []:
             t0, door, seen, broke = r.get("t_stop"), r.get("door_listen_at"), r.get("door_seen_at"), r.get("broke_at")
             stop = r.get("stop") if isinstance(r.get("stop"), dict) else {}
@@ -104,12 +110,19 @@ def _s8(ev: dict) -> list[str]:
                 return f"+{t - t0:.0f} s" if _num(t) and _num(t0) else "never"
 
             if r.get("kind") == "unit":
-                landed = (f"unit restart rc {stop.get('unit_rc')}, side booting {stop.get('booting_before')}, door "
-                          f"listening {stop.get('door_listening_before')}, side pid {r.get('side_pid_before')} -> "
-                          f"{r.get('side_pid_after')}")
+                read = r.get("stop_receipt") if isinstance(r.get("stop_receipt"), dict) else {}
+                rec = read.get("previous_stop") if isinstance(read.get("previous_stop"), dict) else {}
+                probe = rec.get("ready_probe") if isinstance(rec.get("ready_probe"), dict) else {}
+                door_rec = rec.get("door") if isinstance(rec.get("door"), dict) else {}
+                landed = (f"unit restart rc {stop.get('unit_rc')}; the stopped side's receipt: pid {rec.get('pid')}, "
+                          f"booting {rec.get('side_booting')}, door listening {door_rec.get('listening')}, "
+                          f"ready {probe.get('ready')} after the signal (aimed by /info: booting "
+                          f"{stop.get('booting_before')}, door listening {stop.get('door_listening_before')}); side pid "
+                          f"{r.get('side_pid_before')} -> {r.get('side_pid_after')}")
             else:
                 landed = (f"stopped a boot {stop.get('was_booting')} (before the stop: booting {pre.get('booting')}, "
-                          f"door listening {pre.get('door_listening')})")
+                          f"door listening {pre.get('door_listening')}), stop leftovers {stop.get('leftovers')}, "
+                          f"started {(r.get('start_async') or {}).get('started')}")
             if r.get("superseded"):
                 ret = "superseded by the next stop" + (" (missed the boot)" if r.get("missed_boot") else "")
             else:
@@ -130,9 +143,11 @@ def _s8(ev: dict) -> list[str]:
             saved = work.get("saved") if isinstance(work.get("saved"), dict) else {}
             lines.append(f"  - work {item.get('direction')}: sender {work.get('sender_status')}, result delivered "
                          f"{work.get('delivered')} time(s) over {work.get('conversation_calls')} requests, run ids "
-                         f"{work.get('runs')} (accepted {work.get('run')}), receiver tasks {len(before)} -> "
-                         f"{len(after)}, Resume answers {[res.get('status') for res in work.get('resumed') or []]}, "
-                         f"other holds {saved.get('foreign_holds')}")
+                         f"{work.get('runs')} (accepted {work.get('run')}), delivery ids {work.get('delivery_ids')}, "
+                         f"receiver tasks {len(before)} -> {len(after)}, Resume answers "
+                         f"{[res.get('status') for res in work.get('resumed') or []]}, holds released "
+                         f"{[[e.get('hold_reason') for e in res.get('released') or []] for res in work.get('resumed') or []]}"
+                         f", other holds {saved.get('foreign_holds')}")
     if ev.get("intervals_s"):
         lines.append(f"- s8 seconds between stops: {ev['intervals_s']}")
     return lines

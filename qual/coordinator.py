@@ -18,10 +18,19 @@ result counts only when its run is the accepted delegation's (``judge_result``);
 confirmed gone and a new session crossed by a fresh exchange both ways (``Run._exchange``); an s8 restart is proven by
 such an exchange started after the restarted door listened and answered within the bound, every time taken when the
 answer was received, never by a card alone. A condition the harness could not create (a stop in a boot) is NOT-PROVEN.
+
+Round 15 (R13), the last harness round: every judge fails closed on unknown evidence and the record keeps the raw
+observations beside each verdict. s6's new session needs another session id (``channel_renewed``); s7 counts a known
+PID whose CIM row lost its creation time as running (``still_running``) and keeps the CIM rows; acceptance rows must
+name the accepted run as their letter id (``judge_accepted``); s8 keeps every door read, a server restart whose stop
+left an unconfirmed exit or whose start did not start is NOT-PROVEN, ``remote_may_start`` must be known in every
+reading, R6 is proven by the stopped side's own receipt (``judge_stop_receipt``), and a Resume by the hold its own
+POST released (``budget_hold_selected``).
 """
 from __future__ import annotations
 
 import argparse
+import copy
 import hashlib
 import json
 import os
@@ -81,7 +90,8 @@ class Ctl:
         return self._call("POST", "/script", {"name": name, "args": args, "repeat": repeat})
 
     def route(self, *routes: tuple, repeat: int = 120) -> dict:
-        """Scripts per task: ``(tag, name, args)``; a turn goes to the first script whose tag is in its user text."""
+        """Scripts per task: ``(tag, name, args)``; a turn goes to the first script whose tag its own task (its first
+        user message) names, else its user text without host notices (``scripts.route``)."""
         return self._call("POST", "/script", {"repeat": repeat, "routes": [
             {"tag": tag, "name": name, "args": args} for tag, name, args in routes]})
 
@@ -138,6 +148,11 @@ class Ctl:
         letters sent, run ids seen and, with ``tag``, whether the call's task text names it."""
         query = f"since={int(since)}&mark={urllib.parse.quote(mark, safe='')}&brief=1"
         return self._call("GET", f"/calls?{query}" + (f"&tag={urllib.parse.quote(tag, safe='')}" if tag else ""))
+
+    def stop_receipt(self) -> dict:
+        """R6: the side's PID and the receipt its predecessor wrote when SIGTERM stopped it (side.py GET
+        /stop_receipt)."""
+        return self._call("GET", "/stop_receipt")
 
     def events(self, kind: str) -> list:
         """Rows of the side's own ``logs/events.jsonl`` of type ``kind`` (side.py GET /events)."""
@@ -223,13 +238,16 @@ def process_identity(proc: dict) -> dict:
 
 def still_running(identities, procs: list) -> list:
     """Which of ``identities`` (``process_identity``) a strict process read ``procs`` still shows: a row with the same
-    PID and the same creation time, or with the same PID at all when the creation time was not read."""
+    PID and the same creation time, or with the same PID at all when either creation time is unknown (the identity's
+    was not read, or the row's ``CreationDate`` is missing or null). Round 15 (R13): a known PID whose row came back
+    with ``CreationDate`` and ``CommandLine`` null was read as gone; a known PID of unknown identity is present."""
     def same(created, other) -> bool:
         return json.dumps(created, sort_keys=True) == json.dumps(other, sort_keys=True)
 
     return [ident for ident in identities or [] if isinstance(ident, dict) and any(
-        proc.get("ProcessId") == ident.get("pid")
-        and (ident.get("created") is None or same(ident.get("created"), proc.get("CreationDate"))) for proc in procs)]
+        isinstance(proc, dict) and proc.get("ProcessId") == ident.get("pid")
+        and (ident.get("created") is None or proc.get("CreationDate") is None
+             or same(ident.get("created"), proc.get("CreationDate"))) for proc in procs)]
 
 
 def guest_latency() -> dict:
@@ -365,15 +383,24 @@ def judge_exchange(name: str, ex, floor, deadline=None) -> list:
     return out
 
 
-def judge_accepted(name: str, accepted, tasks) -> list:
+def judge_accepted(name: str, accepted, tasks, run=None) -> list:
     """The receiver accepted the letter once: its own log (``logs/events.jsonl``) has exactly one
     ``peer_letter_accepted`` row for its one task and exactly one for that row's letter id. A letter's task id is
     fixed by its place and letter id, so accepting the same letter again keeps the same task and only these rows show
-    it (R12)."""
+    it (R12). Round 15 (R13): every such row's ``letter_id`` is the sender's accepted ``run`` (the product's receipt
+    gives ``letter_id == run_id``, ``tools/peer_delegate.py``), so the row counted is this delegation's."""
     if not isinstance(accepted, dict) or accepted.get("error"):
         return [f"{name}: the receiver's acceptance rows were not read ({accepted})"]
     out = []
     task_rows, letter_rows = accepted.get("task_rows"), accepted.get("letter_rows")
+    if not isinstance(run, str) or not RUN_ID_RE.fullmatch(run):
+        out.append(f"{name}: no accepted run to match the receiver's acceptance rows with (run={run})")
+    else:
+        other = [row.get("letter_id") if isinstance(row, dict) else row
+                 for rows in (task_rows, letter_rows) if isinstance(rows, list) for row in rows
+                 if not isinstance(row, dict) or row.get("letter_id") != run]
+        if other:
+            out.append(f"{name}: the receiver's acceptance rows name letters {other}, not the accepted run {run}")
     if not isinstance(task_rows, list) or len(task_rows) != 1:
         out.append(f"{name}: the receiver recorded "
                    f"{len(task_rows) if isinstance(task_rows, list) else task_rows} acceptances of its task, not one")
@@ -389,11 +416,12 @@ def judge_accepted(name: str, accepted, tasks) -> list:
 
 def channel_renewed(view, before) -> bool:
     """``view`` shows a channel the product verified both ways (``s8_fresh_up``) in another session than ``before``:
-    another session id or another ``since``, each compared only where both cards carry it (R12: an unchanged stale card
-    was taken for the return)."""
+    both cards name a session id and the ids differ (R12: an unchanged stale card was taken for the return). Round 15
+    (R13): a new ``since`` or a new ssh.exe PID with the same session id passed s6; neither is a new session."""
     if not s8_fresh_up(view) or not isinstance(before, dict) or before.get("unreadable"):
         return False
-    return any(before.get(key) and view.get(key) and view.get(key) != before.get(key) for key in ("session", "since"))
+    old, new = before.get("session"), view.get("session")
+    return isinstance(old, str) and isinstance(new, str) and bool(old) and bool(new) and old != new
 
 
 def judge_s6(ev: dict) -> list:
@@ -430,7 +458,7 @@ def judge_s6(ev: dict) -> list:
     tasks = ev.get("linux_tasks")
     if not isinstance(tasks, list) or len(tasks) != 1:
         out.append(f"expected exactly one task on Linux, saw {tasks}")
-    out += judge_accepted("s6", ev.get("accepted"), tasks)
+    out += judge_accepted("s6", ev.get("accepted"), tasks, ev.get("run"))
     out += judge_exchange("s6", ev.get("exchange"), ev.get("new_session_at"))
     return out
 
@@ -526,18 +554,28 @@ S8_BOOT_GAPS = (6.0, 0.0, 0.0)
 S8_UNIT_ATTEMPTS = 3  # R6: lead-in restarts tried until the unit restart lands while the Linux server boots
 S8_UNIT_TIMEOUT = 300.0  # the guest's own systemctl restart waits for the old side to stop (its TimeoutStopSec is 90 s)
 # R6: in the guest, read the side's own /info and restart the whole unit only while it says its server boots and its
-# door listens; the guest clock before and after, the restart's code and the /info read are printed for the record.
+# door listens (this aims the restart; the stopped side's own receipt proves where it landed, ``judge_stop_receipt``);
+# the guest clock before, right before the restart (``QUAL-R6-REQ``) and after, the restart's code and the /info read
+# are printed for the record.
 S8_UNIT_COMMAND = (
     "echo QUAL-R6-T0=$(date +%s.%N); curl -fsS --max-time 20 http://127.0.0.1:8799/info > /tmp/qual-r6-info.json; "
     "echo QUAL-R6-CURL-RC=$?; if grep -q '\"booting\": true' /tmp/qual-r6-info.json "
-    "&& grep -q '\"listening\": true' /tmp/qual-r6-info.json; then "
+    "&& grep -q '\"listening\": true' /tmp/qual-r6-info.json; then echo QUAL-R6-REQ=$(date +%s.%N); "
     "sudo -n /usr/bin/systemctl restart qual-side.service; echo QUAL-R6-UNIT-RC=$?; "
     "else echo QUAL-R6-UNIT-SKIPPED; fi; "
     "echo QUAL-R6-T1=$(date +%s.%N); echo QUAL-R6-INFO-BEGIN; cat /tmp/qual-r6-info.json; echo; echo QUAL-R6-INFO-END")
 S8_HOLD_TIMEOUT = 2400.0  # a held receiver round waits at most this long for the scenario's release
 S8_WORK_TIMEOUT = 420.0  # x SLOW: the sender's wait for its result once the channel is back
+# H5 (round 15): once a step failed, the later steps still run, each with its own caps, but a step starts only while
+# s8 has run less than this (wall clock, not stretched by --slow); one that cannot start is recorded as not attempted
+# (NOT PROVEN). A run with no failed step never reads it.
+S8_CONTINUE_BUDGET = 2700.0
+S8_STEP_KINDS = {"R1": {"direction": "windows_to_linux", "work": {}}, "R2": {"direction": "linux_to_windows", "work": {}},
+                 "R3": {"direction": "idle"}, "R4+R5": {"direction": "idle burst", "boot_stop_required": True},
+                 "R6": {"direction": "idle unit", "unit_restart_required": True, "unit_attempts": []}}
 S8_PERMISSION_KEYS = ("place_state", "peer", "remote_may_start", "code_check", "revoked_at", "remote_unknown_at")
 S8_HOLD_RESUMABLE = "saved_work_hold"  # the only hold the harness resumes (a crashed server's running work)
+UNKNOWN_SOURCE = "unknown-source:"  # scripts.UNKNOWN_SOURCE: a delivery id whose tool call or sleep_id was not read
 # Server output lines kept per restart as evidence (never judged): the channel, its holder, ssh, the door, the link.
 S8_LOG_RE = re.compile(r"peer_(?:ssh|win_ssh|channel|door|link)|channel|holder|ssh|door|link_unknown|rise|letter",
                        re.IGNORECASE)
@@ -579,12 +617,22 @@ def judge_restart(r: dict, bound: float) -> list:
     starts, the restarted Linux server ready, then a fresh exchange both ways started once the door was seen listening
     and answered in both directions within ``bound`` of the door's earliest listening time (``judge_exchange``), and the
     Windows card up and verified at the end. Whether the card ever showed the drop (``broke_at``), and the sessions
-    before and after, are facts: QUAL-12's R5 outage fell between two channel checks and the channel carried on."""
+    before and after, are facts: QUAL-12's R5 outage fell between two channel checks and the channel carried on.
+    Round 15 (R13): a server restart whose stop did not confirm the old server's exit (``leftovers`` not an empty
+    list) or whose start did not start (``start_async.started`` not ``True``) is ``NOT_PROVEN``: the exchange shows a
+    working channel, not that this restart happened."""
     name = str(r.get("label") or "restart")
     out = []
     stop = r.get("stop") if isinstance(r.get("stop"), dict) else {}
     if stop.get("stopped") is not True:
         out.append(f"{name}: the Linux server was not stopped ({stop or r.get('restart_error') or 'no answer'})")
+    if r.get("kind") != "unit":
+        if stop.get("leftovers") != []:
+            out.append(f"{NOT_PROVEN}{name}: the Linux server's stop did not confirm the old server's exit "
+                       f"(leftovers {stop.get('leftovers')})")
+        start = r.get("start_async") if isinstance(r.get("start_async"), dict) else {}
+        if start.get("started") is not True:
+            out.append(f"{NOT_PROVEN}{name}: the Linux server was not started again ({start or 'no answer'})")
     t_stop, door, seen = r.get("t_stop"), r.get("door_listen_at"), r.get("door_seen_at")
     if not _num(t_stop):
         out.append(f"{name}: no stop time")
@@ -615,6 +663,14 @@ class NotProven(AssertionError):
     """Every problem of a scenario is ``NOT_PROVEN``: the harness could not create the condition the claim needs."""
 
 
+def problems_status(problems) -> str:
+    """The status a list of problems gives (one s8 item, H5): PASS when none, NOT-PROVEN when every one is
+    ``NOT_PROVEN``, else FAIL."""
+    if not problems:
+        return "PASS"
+    return "NOT-PROVEN" if all(str(p).startswith(NOT_PROVEN) for p in problems) else "FAIL"
+
+
 def _unit_attempts(attempts) -> str:
     """R6's unit-restart attempts in one line for a problem text."""
     if not isinstance(attempts, list) or not attempts:
@@ -624,14 +680,61 @@ def _unit_attempts(attempts) -> str:
                      f"restarted {a.get('restarted')}" for a in attempts if isinstance(a, dict))[:900]
 
 
+def judge_stop_receipt(label: str, r: dict) -> list:
+    """R6's proof that the unit's stop landed in a boot (round 15, R13: the /info read before ``systemctl restart``
+    said booting while the old server was ready by the time of the stop). The stopped side wrote it itself
+    (``side.py`` ``signal_stop``, ``KillMode=mixed``): after the SIGTERM and before it stopped its server it read
+    whether an asynchronous start was booting, whether its door listened and whether the server answered ready by the
+    product's contract. The new side shows it (``/stop_receipt``). It counts only when it is the stopped side's (its
+    PID is the one read before the restart), its signal is SIGTERM at a guest time between the restart's request and
+    the command's end, its reads come after the signal in order, the side was booting (not up), the door listened,
+    the server was not ready (``False``: unknown is not "not ready"), and the side's own stop then stopped that boot
+    with no leftover. Anything else is ``NOT_PROVEN``."""
+    read = r.get("stop_receipt") if isinstance(r.get("stop_receipt"), dict) else {}
+    rec = read.get("previous_stop")
+    stop = r.get("stop") if isinstance(r.get("stop"), dict) else {}
+    if not isinstance(rec, dict) or rec.get("unreadable") or read.get("unreadable"):
+        return [f"{NOT_PROVEN}{label}: the stopped side's stop receipt was not read "
+                f"({str(read.get('unreadable') or rec)[:300]})"]
+    out = []
+    if not (_num(read.get("pid")) and read.get("pid") == r.get("side_pid_after")):
+        out.append(f"{NOT_PROVEN}{label}: the receipt was not read from the new side ({read.get('pid')} vs "
+                   f"{r.get('side_pid_after')})")
+    if not (_num(rec.get("pid")) and rec.get("pid") == r.get("side_pid_before")):
+        out.append(f"{NOT_PROVEN}{label}: the receipt is process {rec.get('pid')}'s, the restart stopped "
+                   f"{r.get('side_pid_before')}")
+    times = [stop.get("requested_at"), rec.get("signal_at"), rec.get("door_at"), rec.get("probed_at"),
+             rec.get("stopped_at"), stop.get("after")]
+    if not (all(_num(t) for t in times) and all(a <= b for a, b in zip(times, times[1:]))):
+        out.append(f"{NOT_PROVEN}{label}: the receipt's times are not this restart's in order (requested, signal, door, "
+                   f"readiness, stopped, command end: {times})")
+    if rec.get("signal") != 15:
+        out.append(f"{NOT_PROVEN}{label}: the receipt's signal is {rec.get('signal')}, not SIGTERM")
+    if rec.get("side_booting") is not True or rec.get("side_up") is not False:
+        out.append(f"{NOT_PROVEN}{label}: at the signal the side was not booting its server (booting "
+                   f"{rec.get('side_booting')}, up {rec.get('side_up')})")
+    door = rec.get("door") if isinstance(rec.get("door"), dict) else {}
+    if door.get("listening") is not True:
+        out.append(f"{NOT_PROVEN}{label}: the door was not seen listening after the signal ({door or rec.get('door')})")
+    probe = rec.get("ready_probe") if isinstance(rec.get("ready_probe"), dict) else {}
+    if probe.get("ready") is not False:
+        out.append(f"{NOT_PROVEN}{label}: the server was {'ready' if probe.get('ready') else 'of unknown readiness'} "
+                   f"after the signal ({probe or rec.get('ready_probe')})")
+    own = rec.get("stop") if isinstance(rec.get("stop"), dict) else {}
+    if own.get("stopped") is not True or own.get("was_booting") is not True or own.get("leftovers") != []:
+        out.append(f"{NOT_PROVEN}{label}: the side's own stop did not end that boot cleanly ({own or 'not recorded'})")
+    return out
+
+
 def judge_unit(item: dict) -> list:
     """R6 (the QUAL-8 loss: the guest's systemd restarted the whole Linux side while its server booted): exactly one
-    judged restart that is the Linux side's unit restart, made while its server booted with its door listening (the
-    side's own /info, read in the guest right before ``systemctl restart``, said so) and answered rc 0, after which
-    the Linux side is another process; and the Windows side and its server are the same processes before and after.
-    The judged restart itself passes ``judge_restart`` like every other. A unit restart the harness could not make
-    (every attempt found the boot over, the command failed, or the side kept its process) leaves the claim
-    ``NOT_PROVEN``; a Windows process that changed is a failure."""
+    judged restart that is the Linux side's unit restart, answered rc 0, whose stop landed in a boot of the server
+    with its door listening by the stopped side's own receipt (``judge_stop_receipt``; the /info read in the guest
+    right before ``systemctl restart`` only aims the restart), after which the Linux side is another process; and the
+    Windows side and its server are the same processes before and after. The judged restart itself passes
+    ``judge_restart`` like every other. A unit restart the harness could not make or prove (every attempt found the
+    boot over, the command failed, the side kept its process, the receipt is missing or does not show the boot)
+    leaves the claim ``NOT_PROVEN``; a Windows process that changed is a failure."""
     label = str(item.get("label") or "R6")
     units = [r for r in item.get("restarts") or [] if r.get("kind") == "unit"]
     attempts = _unit_attempts(item.get("unit_attempts"))
@@ -644,10 +747,7 @@ def judge_unit(item: dict) -> list:
     if stop.get("unit_rc") != 0:
         out.append(f"{NOT_PROVEN}{label}: systemctl restart qual-side.service answered rc {stop.get('unit_rc')}: "
                    f"{str(stop.get('output'))[:300]!r}")
-    if stop.get("booting_before") is not True or stop.get("door_listening_before") is not True:
-        out.append(f"{NOT_PROVEN}{label}: the Linux server was not booting with its door listening when its unit was "
-                   f"restarted (booting {stop.get('booting_before')}, door listening "
-                   f"{stop.get('door_listening_before')})")
+    out += judge_stop_receipt(label, r)
     before, after = r.get("side_pid_before"), r.get("side_pid_after")
     if not (_num(before) and _num(after) and before != after):
         out.append(f"{NOT_PROVEN}{label}: the Linux side is not shown to be a new process after the unit restart "
@@ -669,11 +769,12 @@ def boot_landed(r) -> bool:
 
 
 def parse_unit_output(text) -> dict:
-    """R6's in-guest command output (``S8_UNIT_COMMAND``) as facts: the guest clock before (``at``) and after
-    (``after``), curl's and the unit restart's exit codes, whether the restart was skipped (the side's own /info did not
-    show its server booting with the door listening), and from that /info read ``booting_before``, ``up_before``,
-    ``door_listening_before`` (``door_sock.listening``), ``side_pid`` (the side process), ``stdio_size`` and
-    ``last_boot``. A missing or unparsed piece is ``None``, so ``judge_unit`` fails closed on it."""
+    """R6's in-guest command output (``S8_UNIT_COMMAND``) as facts: the guest clock before (``at``), right before the
+    restart (``requested_at``) and after (``after``), curl's and the unit restart's exit codes, whether the restart
+    was skipped (the side's own /info did not show its server booting with the door listening), and from that /info
+    read ``booting_before``, ``up_before``, ``door_listening_before`` (``door_sock.listening``), ``side_pid`` (the side
+    process), ``stdio_size`` and ``last_boot``. A missing or unparsed piece is ``None``, so ``judge_unit`` fails
+    closed on it."""
     text = str(text or "").replace("\r\n", "\n")
 
     def field(key: str, cast):
@@ -685,7 +786,8 @@ def parse_unit_output(text) -> dict:
         except ValueError:
             return None
 
-    out = {"at": field("QUAL-R6-T0", float), "after": field("QUAL-R6-T1", float),
+    out = {"at": field("QUAL-R6-T0", float), "requested_at": field("QUAL-R6-REQ", float),
+           "after": field("QUAL-R6-T1", float),
            "curl_rc": field("QUAL-R6-CURL-RC", int), "unit_rc": field("QUAL-R6-UNIT-RC", int),
            "skipped": bool(re.search(r"^QUAL-R6-UNIT-SKIPPED[ \t]*$", text, re.MULTILINE))}
     info = None
@@ -714,13 +816,23 @@ def judge_item(item: dict, bound: float) -> list:
     """Problems of one s8 item: its restarts; for the burst, that its judged stop landed while the Linux server booted
     with its door listening (``boot_landed``; else ``NOT_PROVEN``); for R6, ``judge_unit``; and for work in flight
     that the restart landed inside accepted work and that the work was done and delivered exactly once: one receiver
-    task (the same id before and after) accepted once by the receiver's own log (``judge_accepted``); the sender holds
-    the receiver's whole text for its accepted run (``judge_result``); over every request of the sender's conversation
-    the result was delivered once and one run id was shown, the accepted one (R12: only the last request was read); a
-    held round released, not expired; only ``saved_work_hold`` resumed, and every Resume answered."""
+    task (the same id before and after) accepted once by the receiver's own log, under the accepted run's letter id
+    (``judge_accepted``); the sender holds the receiver's whole text for its accepted run (``judge_result``); over
+    every request of the sender's conversation the result was delivered once, counted by source (the tool call id, or
+    a wait notice's ``sleep_id``; R13: two notices with one text counted once), and one run id was shown, the accepted
+    one (R12: only the last request was read); a held round released, not expired; only ``saved_work_hold`` resumed,
+    every Resume answered, and the hold it released is the server's own ``budget_hold_selected`` row written by that
+    POST, never the GET before it (R13). H5 (round 15): a step that ended in an error or left the channel unverified
+    fails; one that could not start after an earlier step failed (``not_attempted``) is ``NOT_PROVEN``."""
     label = str(item.get("label") or "item")
     restarts = item.get("restarts") if isinstance(item.get("restarts"), list) else []
+    if not restarts and item.get("not_attempted"):  # H5: after an earlier failure; recorded, never skipped
+        return [f"{NOT_PROVEN}{label}: not attempted: {str(item['not_attempted'])[:600]}"]
     out = [] if restarts else [f"{label}: no restart recorded"]
+    if item.get("step_error"):
+        out.append(f"{label}: the step ended in an error: {str(item['step_error'])[:600]}")
+    if item.get("channel_after"):
+        out.append(f"{label}: the channel was not verified up after the step: {str(item['channel_after'])[:300]}")
     for r in restarts:
         out += judge_restart(r, bound)
     if item.get("boot_stop_required"):
@@ -765,10 +877,14 @@ def judge_item(item: dict, bound: float) -> list:
     if f"{work.get('final_tag')}: {work.get('marker')}" not in str(work.get("sender_final") or ""):
         out.append(f"{label}: the sender's final does not carry the result: {str(work.get('sender_final'))[:300]!r}")
     out += judge_result(label, work)
-    out += judge_accepted(label, work.get("accepted"), work.get("receiver_tasks_after"))
+    out += judge_accepted(label, work.get("accepted"), work.get("receiver_tasks_after"), work.get("run"))
     if work.get("delivered") != 1:
         out.append(f"{label}: the result reached the sender's conversation {work.get('delivered')} times over its "
                    f"requests, not once")
+    unknown = [i for i in work.get("delivery_ids") or [] if str(i).startswith(UNKNOWN_SOURCE)]
+    if unknown:
+        out.append(f"{NOT_PROVEN}{label}: deliveries whose source (tool call or wait notice sleep_id) was not read, so "
+                   f"one delivery cannot be told from two: {unknown}")
     runs = work.get("runs")
     if not isinstance(runs, list) or len(runs) != 1:
         out.append(f"{label}: the sender's conversation was shown runs {runs} over its requests, not exactly one")
@@ -787,6 +903,13 @@ def judge_item(item: dict, bound: float) -> list:
         if res.get("status") != 200 or (res.get("body") or {}).get("ok") is not True:
             out.append(f"{label}: Resume of the saved task {res.get('task_id')} answered {res.get('status')}: "
                        f"{str(res.get('body'))[:300]}")
+        released = res.get("released")
+        if not (isinstance(released, list) and len(released) == 1 and isinstance(released[0], dict)
+                and released[0].get("task_id") == res.get("task_id")
+                and released[0].get("hold_reason") == S8_HOLD_RESUMABLE):
+            out.append(f"{label}: the Resume of task {res.get('task_id')} is not shown to release a "
+                       f"{S8_HOLD_RESUMABLE}: the server's budget_hold_selected rows it wrote are {released} "
+                       f"({res.get('events_error') or 'read before and after the POST'})")
     return out
 
 
@@ -797,6 +920,22 @@ def permissions_known(side) -> bool:
     peer = side.get("peer") if isinstance(side, dict) else None
     return (isinstance(peer, dict) and isinstance(peer.get("mine"), bool) and isinstance(peer.get("may_start"), bool)
             and not side.get("unreadable"))
+
+
+def permissions_changed(value: dict, first) -> bool:
+    """Whether reading ``value`` differs from the ``first`` one; ``remote_may_start`` is compared only where both
+    readings know it (an unknown one is ``NOT_PROVEN`` in ``judge_s8``, never equal and never a change)."""
+    if not isinstance(first, dict):
+        return True
+    for side in ("windows", "linux"):
+        a = value.get(side) if isinstance(value.get(side), dict) else {}
+        b = first.get(side) if isinstance(first.get(side), dict) else {}
+        for key in set(a) | set(b):
+            if key == "remote_may_start" and not (isinstance(a.get(key), bool) and isinstance(b.get(key), bool)):
+                continue
+            if a.get(key) != b.get(key):
+                return True
+    return False
 
 
 def judge_s8(ev: dict, bound: float) -> list:
@@ -825,9 +964,14 @@ def judge_s8(ev: dict, bound: float) -> list:
             value = reading.get("value")
             bad = (not isinstance(value, dict) or set(value) != {"windows", "linux"}
                    or not all(permissions_known(v) for v in value.values()))
-            if bad or value != first:
+            if bad or permissions_changed(value, first):
                 out.append(f"permissions at '{reading.get('when')}' differ from before or are unknown: {value} "
                            f"(before: {first})")
+            elif any(not isinstance(v.get("remote_may_start"), bool) for v in value.values()):
+                # R13: six unknown readings of the peer's own permission passed; unknown is never "unchanged"
+                remote = {k: v.get("remote_may_start") for k, v in value.items()}
+                out.append(f"{NOT_PROVEN}permissions at '{reading.get('when')}': the link's remote_may_start is "
+                           f"unknown ({remote})")
     for item in items:
         out += judge_item(item, bound)
     if ev.get("aborted"):
@@ -1265,7 +1409,8 @@ class Run:
     def s6_drop_without_duplicates(self, ev: dict) -> None:
         """Drop the channel right after the receiver accepted the letter: every owned ssh.exe is killed (taskkill) and
         its end confirmed by a strict process read (PID and creation time gone); then a new verified session must come
-        up (another session id or ``since``) on an ssh.exe that is none of the killed ones, the sender must end with
+        up (another session id; R13: a new ``since`` or PID alone is not one) on an ssh.exe that is none of the killed
+        ones, the sender must end with
         the receiver's whole text for its accepted run, the receiver must have accepted the letter once (one task, one
         acceptance row), and a fresh exchange both ways must cross the new session. ``judge_s6`` decides from the
         record (R12: s6 passed with nothing killed and the old card); unknown evidence fails."""
@@ -1300,9 +1445,14 @@ class Run:
             killed.append({**process_identity(proc), "taskkill_rc": res.returncode,
                            "taskkill_out": ((res.stdout or "") + (res.stderr or "")).strip()[:200]})
         if killed:
+            ev["killed_gone_rows"] = seen = []  # the CIM rows of the last read (R13: kept raw beside the verdict)
+
+            def gone() -> bool:
+                seen[:] = ssh_processes()
+                return not still_running(killed, seen)
+
             try:
-                until(lambda: not still_running(killed, ssh_processes()), 60,
-                      label="the killed ssh.exe gone (a strict process read)")
+                until(gone, 60, label="the killed ssh.exe gone (a strict process read)")
                 ev["killed_gone_at"] = time.time()
             except AssertionError as exc:  # judged
                 ev["killed_gone"] = str(exc)[:600]
@@ -1310,7 +1460,8 @@ class Run:
             ev["new_session"] = until(lambda: (lambda v: v if channel_renewed(v, before) else None)(self._s8_view()),
                                       240, label="a new verified channel session after the drop")
             ev["new_session_at"] = time.time()
-            ev["owned_after"] = [process_identity(p) for p in self.owned()]
+            ev["owned_after_rows"] = rows_after = self.owned()
+            ev["owned_after"] = [process_identity(p) for p in rows_after]
         except AssertionError as exc:  # judged
             ev["new_session"] = {"unreadable": str(exc)[:600]}
         out = self.win.wait(task_id, 900 * SLOW)
@@ -1346,11 +1497,14 @@ class Run:
         facts. Work in flight must be done and delivered exactly once; the places' permissions never change.
         ``judge_s8`` decides from the record and unknown evidence fails; a condition the harness could not create (a
         stop that never landed in a boot, a unit restart that could not be made) leaves the scenario NOT PROVEN, never
-        passed."""
+        passed. H5 (round 15): a failed step does not end the scenario; each of R1-R6 is recorded and judged in its
+        own item (``problems``, ``status`` beside its raw facts), the later steps still run (each within its own caps,
+        while s8 has run less than ``S8_CONTINUE_BUDGET``), and a step that cannot start is recorded as not attempted
+        (NOT PROVEN); a failed step keeps the verdict FAIL."""
         bound = s8_bound()
         ev.update(bound_s=bound, check_interval_s=S8_CHECK_INTERVAL, backoff_cap_s=S8_BACKOFF_CAP,
                   patience_s=S8_PATIENCE, boot_gaps_s=list(S8_BOOT_GAPS), unit_attempts=S8_UNIT_ATTEMPTS, items=[],
-                  permissions=[])
+                  permissions=[], continue_budget_s=S8_CONTINUE_BUDGET)
         self.expect_active("before S8")
         ev["card_at_start"] = until(lambda: self._s8_view() if s8_fresh_up(self._s8_view()) else None, 240,
                                     label="a verified channel before S8")
@@ -1365,14 +1519,36 @@ class Run:
                      ("R3", lambda: self._s8_idle("R3", ev["items"])),
                      ("R4+R5", lambda: self._s8_burst("R4", "R5", ev["items"])),
                      ("R6", lambda: self._s8_unit("R6", ev["items"])))
+            started, failed = time.time(), None
             for name, step in steps:
-                item = step()
+                if failed is not None and time.time() - started > S8_CONTINUE_BUDGET:
+                    ev["items"].append({"label": name, "restarts": [], **copy.deepcopy(S8_STEP_KINDS[name]),
+                                        "not_attempted": f"after {failed} failed, s8 had run "
+                                                         f"{time.time() - started:.0f} s of its {S8_CONTINUE_BUDGET:.0f} s"})
+                    item = ev["items"][-1]
+                    item.update(problems=judge_item(item, bound), status="NOT-PROVEN")
+                    continue
+                count, step_at = len(ev["items"]), time.time()
+                try:
+                    step()
+                except Exception as exc:  # H5: kept in the step's own item; the later steps still run
+                    if len(ev["items"]) == count:
+                        ev["items"].append({"label": name, "restarts": [], **copy.deepcopy(S8_STEP_KINDS[name])})
+                    item = ev["items"][-1]
+                    item.update(step_error=f"{type(exc).__name__}: {exc}"[:1500], step_trace=traceback.format_exc()[-3000:])
+                    if failed is not None and not any(_num(r.get("t_stop")) for r in item.get("restarts") or []):
+                        item["not_attempted"] = f"after {failed} failed: {item['step_error']}"[:1600]
+                item = ev["items"][-1]
                 ev["permissions"].append({"when": f"after {name}", **self._s8_permissions()})
-                lost = [p for r in item.get("restarts") or [] for p in judge_restart(r, bound)]
-                if lost:  # the channel did not come back: the next restarts could prove nothing more
-                    ev["aborted"] = f"after {name}: {lost[0]}"[:1500]
-                    break
-                until(lambda: s8_fresh_up(self._s8_view()), 240, label=f"a verified channel after {name}")
+                try:
+                    until(lambda: s8_fresh_up(self._s8_view()), 240, label=f"a verified channel after {name}")
+                except AssertionError as exc:  # H5: this step's failure; the next step is still attempted
+                    item["channel_after"] = str(exc)[:600]
+                item.update(started_at=step_at, ended_at=time.time())
+                item["problems"] = judge_item(item, bound)
+                item["status"] = problems_status(item["problems"])
+                if item["status"] == "FAIL" and failed is None:
+                    failed = name
         except Exception as exc:  # the record so far stays; the judge names what is missing
             ev["aborted"] = f"{type(exc).__name__}: {exc}"[:1500]
             ev["trace"] = traceback.format_exc()[-3000:]
@@ -1434,8 +1610,12 @@ class Run:
         work["receiver_tasks_before"] = self._s8_tasks(receiver, letter_tag)
         restart = self._s8_restart(f"{label} ({direction} in flight)", exchange_tag=f"{tag}X", register=False)
         item["restarts"].append(restart)
-        if judge_restart(restart, s8_bound()):
-            return item  # the channel was not shown back: nothing more can be judged here
+        if [p for p in judge_restart(restart, s8_bound()) if not p.startswith(NOT_PROVEN)]:
+            # the channel was not shown back: the work is not waited for (H5: the next steps still run, so the held
+            # round is released and the sender's state at that moment is kept; the item fails on its restart)
+            work["gate_after"] = receiver.gate_release(remove=False)
+            work["sender_status_after_failed_restart"] = self._task_status(sender, task_id)
+            return item
         work["gate_after"] = receiver.gate_release(remove=False)
         work["saved"], work["resumed"] = self._s8_resume_saved(self.lin, (letter_tag, assign_tag))
         out = sender.wait(task_id, S8_WORK_TIMEOUT * SLOW)
@@ -1513,6 +1693,10 @@ class Run:
                 item["restarts"].append(unit)
                 self._s8_watch(unit, unit["card_before"], door_cap=S8_UNIT_DOOR_CAP)
                 unit["side_pid_after"] = unit.get("side_pid")
+                try:  # the stopped side's own receipt, shown by the new side (judge_stop_receipt)
+                    unit["stop_receipt"] = self.lin.stop_receipt()
+                except Exception as exc:  # judged: an unread receipt leaves R6 NOT PROVEN
+                    unit["stop_receipt"] = {"unreadable": f"{type(exc).__name__}: {exc}"[:300]}
                 self._s8_evidence(unit)
                 self._s8_recover(unit, tag, register=True, regate=True)
                 break
@@ -1611,11 +1795,16 @@ class Run:
         it showed another session (``renewed_at``), the timeline, the side's process. A superseded restart
         (``stop_after``) ends ``stop_after`` seconds after the door was seen; a judged one when the Linux server is
         ready (``linux_up_at``) or ``S8_DOOR_CAP`` after the door; either when the door is not seen within
-        ``door_cap``."""
+        ``door_cap``. Round 15 (R13): the side reads a connect that timed out as unknown (``None``), never closed, so it
+        no longer moves ``door_listen_at`` past a door that already listened; every door read up to ``door_seen_at`` is
+        kept raw in ``door_reads`` (runs of equal reads: asked and answered seconds after the stop, the answer, the
+        side's connect error, the count)."""
         t0 = r["t_stop"]
         r.update(door_listen_at=None, door_seen_at=None, broke_at=None, renewed_at=None, bound_s=s8_bound())
         closed_at = None
         timeline: list = []
+        reads: list = []
+        r["door_reads"] = reads
         last_row, view, lin = None, {}, {}
         while True:
             view = self._s8_view()
@@ -1623,6 +1812,14 @@ class Run:
             lin = self._s8_linux_facts()
             now = time.time()
             if r["door_seen_at"] is None:
+                key = [lin.get("door_listening"), lin.get("door_error") or lin.get("unreadable")]
+                if reads and reads[-1]["read"] == key:
+                    reads[-1].update(to=round(now - t0, 2), n=reads[-1]["n"] + 1)
+                else:
+                    reads.append({"from": round(asked - t0, 2), "to": round(now - t0, 2), "read": key, "n": 1})
+                    if len(reads) > 400:  # bounded: the first runs and the last ones, the count of those dropped
+                        del reads[50]
+                        r["door_reads_dropped"] = r.get("door_reads_dropped", 0) + 1
                 if lin.get("door_listening") is True:
                     r["door_seen_at"], r["door_listen_at"] = now, closed_at if closed_at is not None else t0
                 elif lin.get("door_listening") is False:
@@ -1763,6 +1960,7 @@ class Run:
         return {"pid": info.get("pid"), "up": info.get("up"), "booting": info.get("booting"),
                 "boot": (info.get("last_boot") or {}).get("state"),
                 "door_listening": listening if isinstance(listening, bool) else None,
+                "door_error": sock.get("connect_error") or (None if sock else "no door facts"),
                 "rise_sockets": sorted(n for n in (info.get("door_dir_mtimes") or {}) if n.startswith("r-")),
                 "stdio_size": info.get("stdio_size")}
 
@@ -1860,7 +2058,8 @@ class Run:
         fails the item (R12: s8 resumed every held task). The restarted server may still be restoring its saved work
         when it answers, so the rows are read every 5 s until one is held, every one has ended, or ``60 x slow``
         seconds pass (work the product resumed by itself is then left running). Resume comes only after the restart's
-        exchange."""
+        exchange. Per Resume, the server's ``budget_hold_selected`` rows of that task are read right before and right
+        after the POST; ``released`` is the rows the POST added (``hold_reason``: the hold the server released)."""
         started = time.monotonic()
         while True:
             rows = self._s8_saved_rows(ctl, tags)
@@ -1876,10 +2075,27 @@ class Run:
             if reason != S8_HOLD_RESUMABLE:
                 foreign.append({"task_id": row["id"], "hold_reason": reason, "reason_code": row.get("reason_code")})
                 continue
+            entry = {"task_id": row["id"], "hold_reason": reason, "released": None}
+            try:
+                seen = [e for e in ctl.events("budget_hold_selected") if e.get("task_id") == row["id"]]
+            except Exception as exc:  # judged: a Resume whose released hold is not read fails
+                seen, entry["events_error"] = None, f"before: {type(exc).__name__}: {exc}"[:300]
             res = ctl.api_status("POST", f"/api/tasks/{row['id']}/resume",
                                  {"reason": "qualification s8: resume the work a Linux restart saved"})
-            resumed.append({"task_id": row["id"], "hold_reason": reason, "status": res.get("status"),
-                            "body": res.get("body")})
+            entry.update(status=res.get("status"), body=res.get("body"))
+            if seen is not None:
+                # R13: the hold the server released is the one its own Resume wrote (``budget_hold_selected``,
+                # written before the POST answers), never the reason the GET before it showed
+                try:
+                    rows_after = [e for e in ctl.events("budget_hold_selected") if e.get("task_id") == row["id"]]
+                    if rows_after[:len(seen)] == seen:
+                        entry["released"] = rows_after[len(seen):]
+                    else:
+                        entry["events_error"] = f"the rows read before the POST changed: {seen} -> {rows_after}"[:600]
+                except Exception as exc:  # judged
+                    entry["events_error"] = f"after: {type(exc).__name__}: {exc}"[:300]
+                entry["events_before"] = seen
+            resumed.append(entry)
         return {"rows": rows, "seconds": round(time.monotonic() - started, 1), "foreign_holds": foreign}, resumed
 
     @staticmethod
@@ -1967,6 +2183,7 @@ class Run:
         try:
             procs = ssh_processes()
             out["read_at"] = time.time()
+            out["rows"] = procs  # the CIM rows as read (R13: kept raw beside every verdict)
             out["owned"] = [process_identity(p) for p in owned_ssh(self.link16, exclude=self.foreign, procs=procs)]
         except ProcessReadError as exc:
             out.update(owned=None, read_error=str(exc)[:400])
@@ -1991,9 +2208,10 @@ class Run:
         return last
 
     def _s7_read(self, observed=()) -> dict:
-        """One strict process read: the owned ssh.exe it shows and which of ``observed`` (identities) still run. A
-        failed read is retried for 30 s x slow, then recorded as ``read_error`` without ``read_at`` (never as an empty
-        list)."""
+        """One strict process read: the owned ssh.exe it shows and which of ``observed`` (identities) still run, a row
+        of an observed PID with an unknown creation time counting as running (``still_running``); the CIM rows as
+        read (``rows``). A failed read is retried for 30 s x slow, then recorded as ``read_error`` without ``read_at``
+        (never as an empty list)."""
         errors: list = []
 
         def read():
@@ -2009,7 +2227,7 @@ class Run:
             return {"read_error": errors[-1] if errors else "no read", "read_errors": len(errors)}
         return {"read_at": time.time(), "read_errors": len(errors),
                 "owned_left": [process_identity(p) for p in owned_ssh(self.link16, exclude=self.foreign, procs=procs)],
-                "observed_left": still_running(observed, procs)}
+                "observed_left": still_running(observed, procs), "rows": procs}
 
     def _s7_read_after(self, observed, timeout: float) -> dict:
         """Strict reads after a stop until one shows no owned ssh.exe and none of ``observed`` (at most ``timeout`` x
@@ -2033,17 +2251,19 @@ class Run:
     def _s7_window(self, observed, seconds: float) -> dict:
         """Strict reads every 5 s for ``seconds`` (the restart after Panic): every owned ssh.exe any read showed, and
         any of ``observed`` still running. A read that failed for 30 s makes the window unread (``read_error``)."""
-        owned, left, reads = [], [], 0
+        owned, left, rows, reads = [], [], [], 0
         end = time.monotonic() + seconds
         while True:
             got = self._s7_read(observed)
             if not _num(got.get("read_at")):
-                return {**got, "reads": reads}
+                return {**got, "reads": reads, "rows_seen": rows}
             reads += 1
             owned += [p for p in got["owned_left"] if p not in owned]
             left += [p for p in got["observed_left"] if p not in left]
+            rows += [p for p in got.get("rows") or [] if p not in rows][:max(0, 200 - len(rows))]  # distinct, bounded
             if time.monotonic() >= end:
-                return {"read_at": got["read_at"], "owned_left": owned, "observed_left": left, "reads": reads}
+                return {"read_at": got["read_at"], "owned_left": owned, "observed_left": left, "reads": reads,
+                        "rows_seen": rows}
             time.sleep(5.0)
 
     def s7_quit_panic_revoke(self, ev: dict) -> None:

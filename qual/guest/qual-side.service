@@ -15,3 +15,6 @@ ExecStart=/home/ouro/ouroboros/.venv/bin/python -u /home/ouro/qual/side.py --rol
 StandardOutput=journal+console
 StandardError=journal+console
 Restart=no
+# R6 (round 15): SIGTERM reaches side.py only; it probes its server's door and readiness, writes its stop receipt,
+# then stops its server itself. Whatever is left once it exits gets SIGKILL (the default TimeoutStopSec, 90 s, bounds it).
+KillMode=mixed

@@ -17,14 +17,15 @@ Endpoints (JSON in, JSON out):
   GET  /info                   data_dir, base_url, door facts, ssh pids, model-call count
   POST /api {method,path,payload,status}   the side's own owner API (status=true returns status+body)
   POST /script {name,args,repeat} or {routes:[{tag,name,args}],repeat}   set the stub's script from qual/scripts.py
-                                           (index reset); routes pick a script per turn by a tag in its user text
+                                           (index reset); routes pick a script per turn by a tag in its own task
+                                           (its first user message; scripts.route)
   POST /submit {description,timeout}  start a root task, returns task_id once RUNNING
   POST /wait {task_id,timeout} wait for the terminal row and the durable result; a row not ended in the window
                                comes back with its current state (``row.current``)
   GET  /calls?since=N          model-call transcript texts after index N; with ``mark`` (and ``tag``) per call the
                                deliveries carrying it, their ids, the letters sent, the run ids shown, the task opening
-                               (and whether the task text names ``tag``); ``brief=1`` leaves the texts out
-  GET  /events?type=K          rows of the server's own ``logs/events.jsonl`` of type K (ids and time only)
+                               (and whether its own task names ``tag``); ``brief=1`` leaves the texts out
+  GET  /events?type=K          rows of the server's own ``logs/events.jsonl`` of type K (ids, reason codes, time)
   POST /write {relpath,text}   write a synthetic file under the side's data dir
   POST /stop, POST /start      stop / start the server process tree (same data dir); /stop also stops a server that
                                an asynchronous start is still booting, and answers with guest-clock times
@@ -32,6 +33,8 @@ Endpoints (JSON in, JSON out):
   POST /gate {tag,timeout}     hold the first model round of the conversation tagged ``tag`` (the E2E stand's
                                ``ModelGate``), so a restart provably lands inside accepted work; /gate_release ends it
   GET  /stdio?since=N          the server's own output (``server-stdio.log``) from byte N
+  GET  /stop_receipt           (Linux, R6) this side's PID and the receipt the side before it wrote when the unit's
+                               SIGTERM stopped it: door and readiness probed after the signal, before its server stopped
   POST /door_probe {...}       raw HTTP through a channel socket/port with chosen headers (scenario 4)
   POST /quit_graceful {timeout}  the product's own Quit: ``quit\n`` on the server's launcher stop pipe
   POST /wait_exit {timeout}    wait for the server to exit by itself (Panic), then reap what is left
@@ -69,14 +72,17 @@ faulthandler.enable(file=sys.stderr, all_threads=True)
 import argparse  # noqa: E402 - after the first line on purpose
 import json  # noqa: E402
 import pathlib  # noqa: E402
+import signal  # noqa: E402
 import socket  # noqa: E402
 import subprocess  # noqa: E402
 import threading  # noqa: E402
 import traceback  # noqa: E402
+import urllib.error  # noqa: E402
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer  # noqa: E402
 from urllib.parse import parse_qs, urlparse  # noqa: E402
 
 HERE = pathlib.Path(__file__).resolve().parent
+STOP_RECEIPT = "qual-stop-receipt.json"  # under --root: what a side stopped by SIGTERM saw at the signal (R6)
 
 
 class Side:
@@ -90,6 +96,8 @@ class Side:
         self.gate = None  # QualGate on the stub, armed by /gate (s8)
         self.phase, self.error = "created", ""
         self.stdio = root / "server-stdio.log"
+        self.previous_stop = read_json(root / STOP_RECEIPT)  # the receipt the side before this one left (R6)
+        self.signalled = False
 
     def set_phase(self, phase: str) -> None:
         self.phase = phase
@@ -205,6 +213,45 @@ class Side:
         return {"stopped": target is not None, "was_booting": booting is not None,
                 "pid": getattr(getattr(target, "proc", None), "pid", None), "port": getattr(target, "port", None),
                 "leftovers": [str(x) for x in (leftovers or [])], "at": at, "done_at": time.time()}
+
+    def stop_receipt(self) -> dict:
+        """``GET /stop_receipt``: this side's process and the receipt the side before it left when the unit's SIGTERM
+        stopped it (``signal_stop``; ``None`` when it left none)."""
+        return {"pid": os.getpid(), "previous_stop": self.previous_stop}
+
+    def signal_stop(self, signum: int, at: float, snap: tuple, exit_=os._exit) -> None:
+        """R6 (round 15): the unit's stop. With ``KillMode=mixed`` SIGTERM reaches only this process, so its server is
+        untouched until this side stops it. Before anything is stopped, the state after the signal is probed and kept
+        in ``--root/qual-stop-receipt.json``: this side's PID, the signal and its time ``at`` (this machine's clock),
+        what the handler read at the signal (``snap``: the server, the server an asynchronous start was booting, and
+        ``last_boot``), whether the letters door listened (``door``, read at ``door_at``) and whether the server was
+        ready by the product's own contract (``ready_probe``, read at ``probed_at``). Then the server is stopped, the
+        receipt is rewritten with the stop's answer (``stop``, ``stopped_at``) and the process exits. The next side
+        shows the receipt (``/stop_receipt``) and the coordinator binds it to the PID it read before the restart."""
+        server, booting, last_boot = snap
+        receipt: dict = {"pid": os.getpid(), "signal": int(signum), "signal_at": at, "side_up": server is not None,
+                         "side_booting": booting is not None, "phase": self.phase, "boot": last_boot}
+        try:
+            from ouroboros import peer_channel
+
+            receipt["door"] = unix_door_facts(peer_channel.resolve_door_dir(self.root / "data") / "door.sock")
+        except Exception as exc:  # noqa: BLE001 - recorded; the coordinator fails closed on it
+            receipt["door"] = {"listening": None, "unreadable": f"{type(exc).__name__}: {exc}"[:300]}
+        receipt["door_at"] = time.time()
+        receipt["ready_probe"] = (ready_probe(self.h, server or booting) if hasattr(self, "h")
+                                  else {"ready": None, "why": "the checkout was not imported"})
+        receipt["probed_at"] = time.time()
+        path = self.root / STOP_RECEIPT
+        try:
+            write_json(path, receipt)
+            receipt["stop"] = self.stop()
+            receipt["stopped_at"] = time.time()
+            write_json(path, receipt)
+            say(f"SIGTERM: stop receipt {json.dumps(receipt, default=str)[:1500]}")
+        except BaseException as exc:  # noqa: BLE001 - the receipt says what it could; the process ends either way
+            say(f"SIGTERM: the stop receipt failed: {type(exc).__name__}: {exc}")
+        finally:
+            exit_(0)
 
     def wait_exit(self, timeout: float) -> dict:
         """Wait for the server to end by itself, never signalling it (Panic ends with its own exit code after it
@@ -326,8 +373,10 @@ class Side:
         return self.h._api(base, method, path, payload, timeout=180)
 
     def script(self, name: str, args: dict, repeat: int, routes: list | None = None) -> dict:
-        """One named script, or ``routes`` (``[{tag, name, args}]``): each turn goes to the script whose tag is in
-        its user messages, so a script set for one task never answers another task's turns (run 4, S5)."""
+        """One named script, or ``routes`` (``[{tag, name, args}]``): each turn goes to the script whose tag its own
+        task names (``scripts.route``: the first user message, then the user text without host notices), so a script
+        set for one task never answers another task's turns (run 4, S5; QUAL-14: a roster quoting another task's
+        tag)."""
         if routes:
             step = self.scripts.route([(str(r["tag"]), self.scripts.FACTORIES[r["name"]](
                 self.h.body_text, **(r.get("args") or {}))) for r in routes])
@@ -377,9 +426,10 @@ class Side:
         With ``mark`` (s8): per call, how many results delivered to that conversation carry ``mark`` and one id per
         such delivery (``delivery_ids``), the letters it sent (``delegate_to_ouroboros`` text heads), which name the
         sender's own conversation even when other conversations quote its tag in a host notice, the distinct run ids
-        it was shown, and the opening of its task text (``opening``: it names the conversation even in a request whose
-        own letter a compaction dropped). With ``tag``: per call, whether its task text names ``tag``. ``brief``
-        leaves out the texts."""
+        it was shown, and the opening of its own task (``opening``: it names the conversation even in a request whose
+        own letter a compaction dropped). With ``tag``: per call, whether its own task (``scripts.own_text``, the first
+        user message) names ``tag``; a host notice quoting the tag does not (round 15). ``brief`` leaves out the
+        texts."""
         snapshot = list(self.stub.calls)
         bodies = [body for _kind, body in snapshot[since:]]
         out = {"count": len(snapshot), "kinds": [kind for kind, _body in snapshot[since:]],
@@ -394,15 +444,17 @@ class Side:
                        runs=[self.scripts.run_ids(b) for b in bodies],
                        openings=[self.scripts.opening(b) for b in bodies])
         if tag:
-            out["tagged"] = [tag in self.scripts.task_text(b) for b in bodies]
+            out["tagged"] = [tag in self.scripts.own_text(b) for b in bodies]
         return out
 
-    EVENT_KEYS = ("ts", "type", "task_id", "letter_id", "place_id", "link_id")
+    EVENT_KEYS = ("ts", "type", "task_id", "root_task_id", "letter_id", "place_id", "link_id", "selected_by",
+                  "hold_reason")
 
     def events(self, kind: str) -> dict:
         """The server's own ``logs/events.jsonl`` rows of type ``kind`` (R12: s6 and s8 judge acceptance by the
-        receiver's ``peer_letter_accepted`` rows), each cut to its ids and time; read from the file, so a stopped
-        server's rows are read too."""
+        receiver's ``peer_letter_accepted`` rows; R13: a Resume by the ``budget_hold_selected`` row it wrote, whose
+        ``hold_reason`` is the hold the server released), each cut to its ids, reason codes and time; read from the
+        file, so a stopped server's rows are read too."""
         rows = self.h.ArtifactOracle(self.root / "data").events(kind)
         return {"type": kind, "rows": [{key: row.get(key) for key in self.EVENT_KEYS if key in row} for row in rows]}
 
@@ -484,7 +536,11 @@ def dir_mtimes(path: pathlib.Path) -> dict:
 
 def unix_door_facts(path: pathlib.Path) -> dict:
     """Whether the letters door listens on its Unix socket: a connect, closed at once (uvicorn logs nothing for it).
-    A socket file left by a stopped server refuses the connect, so ``exists`` alone never means listening."""
+    ``listening`` is ``True`` when the connect is accepted and ``False`` only when it is refused or the socket file is
+    missing (a socket file left by a stopped server refuses, so ``exists`` alone never means listening). Any other
+    outcome, a timeout first (a listener whose backlog is full), is ``None``: unknown, never closed (round 15, R13: a
+    timed-out connect on a door that already listened was read as closed and moved its listening start 99 s later).
+    ``connect_error`` names the outcome."""
     facts: dict = {"exists": path.exists()}
     if not facts["exists"]:
         facts["listening"] = False
@@ -498,21 +554,66 @@ def unix_door_facts(path: pathlib.Path) -> dict:
     try:
         sock.connect(str(path))
         facts["listening"] = True
-    except OSError as exc:
+    except (ConnectionRefusedError, FileNotFoundError) as exc:
         facts.update(listening=False, connect_error=type(exc).__name__)
+    except OSError as exc:
+        facts.update(listening=None, connect_error=type(exc).__name__)
     finally:
         sock.close()
     return facts
+
+
+def ready_probe(h, server) -> dict:
+    """The server's readiness by the product's own contract (``supervisor_state_is_ready`` over ``/api/state``):
+    ``ready`` from its answer, ``False`` when its port refused the connect (nothing serves it yet), ``None`` when the
+    probe could not tell."""
+    if server is None:
+        return {"ready": None, "why": "no server object"}
+    try:
+        state = server._state(timeout=3)
+    except urllib.error.URLError as exc:
+        refused = isinstance(getattr(exc, "reason", None), ConnectionRefusedError)
+        return {"ready": False if refused else None, "error": f"{type(exc).__name__}: {exc}"[:300]}
+    except ConnectionRefusedError as exc:
+        return {"ready": False, "error": f"{type(exc).__name__}: {exc}"[:300]}
+    except Exception as exc:  # noqa: BLE001 - unknown, never not-ready
+        return {"ready": None, "error": f"{type(exc).__name__}: {exc}"[:300]}
+    try:
+        return {"ready": bool(h.supervisor_state_is_ready(state)), "supervisor_ready": state.get("supervisor_ready")}
+    except Exception as exc:  # noqa: BLE001
+        return {"ready": None, "error": f"{type(exc).__name__}: {exc}"[:300]}
+
+
+def write_json(path: pathlib.Path, obj) -> None:
+    """``obj`` as ``path``, whole or not at all (a staged file, flushed to disk, then ``os.replace``)."""
+    staged = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    with open(staged, "w", encoding="utf-8") as fh:
+        json.dump(obj, fh, default=str)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(staged, path)
+
+
+def read_json(path: pathlib.Path):
+    """``path``'s JSON; ``None`` when there is no file, ``{"unreadable": why}`` when it cannot be read."""
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as exc:
+        return {"unreadable": f"{type(exc).__name__}: {exc}"[:300]}
 
 
 class QualGate:
     """The stub's gate (``LoopbackModelServer.do_POST`` calls ``gate(body)`` before its call lock, so nothing here
     blocks the side's other model calls). Two harness behaviours for s8:
 
-    - hold: while armed, every agent request whose user text carries ``tag`` (and, with ``after_tool``, whose
-      conversation already made that tool call) waits until ``release`` or ``timeout``, as the E2E stand's
-      ``ModelGate`` holds a round. Unlike ``ModelGate`` a repeated request (the product retrying the round) waits
-      too, so the work stays inside that model round until the scenario releases it. Expiry fails the request loudly.
+    - hold: while armed, every agent request whose own task (``scripts.own_text``, its first user message; never a
+      host notice such as the roster of other works, which quotes their tags) carries ``tag`` (and, with
+      ``after_tool``, whose conversation already made that tool call) waits until ``release`` or ``timeout``, as the
+      E2E stand's ``ModelGate`` holds a round. Unlike ``ModelGate`` a repeated request (the product retrying the
+      round) waits too, so the work stays inside that model round until the scenario releases it. Expiry fails the
+      request loudly.
     - patience: a request whose newest delivered result is the product's refusal for a channel that is down now
       (``scripts.transient_refusal``) waits ``patience`` seconds before its scripted answer, as a model would before
       asking again. The scripted sender would otherwise spend its step budget in seconds while the restarted
@@ -554,7 +655,7 @@ class QualGate:
         return out
 
     def _matches(self, hold: dict, body: dict) -> bool:
-        if not body.get("tools") or hold["tag"] not in self.scripts.task_text(body):
+        if not body.get("tools") or hold["tag"] not in self.scripts.own_text(body):
             return False
         return not hold["after_tool"] or any(name == hold["after_tool"] for name, _ in self.scripts.own_calls(body))
 
@@ -709,6 +810,8 @@ def serve(side: Side, host: str, port: int, stack_every: float) -> None:
                 if url.path == "/stdio":
                     return self._reply(200, side.stdio_read(int(query.get("since", ["0"])[0]),
                                                             int(query.get("cap", ["400000"])[0])))
+                if url.path == "/stop_receipt":
+                    return self._reply(200, side.stop_receipt())
                 return self._reply(404, {"error": "unknown"})
             except Exception as exc:
                 return self._reply(500, {"error": f"{type(exc).__name__}: {exc}", "trace": traceback.format_exc()})
@@ -776,6 +879,21 @@ def serve(side: Side, host: str, port: int, stack_every: float) -> None:
         side.stub.__exit__(None, None, None)
 
 
+def install_stop_receipt(side: Side) -> None:
+    """R6 (round 15): the unit's SIGTERM makes this side keep what it saw before it stops its server
+    (``Side.signal_stop``). The handler runs in the main thread, which may hold the side's lock, so it only takes the
+    time and reads the side's state, then hands the work to a thread; a second SIGTERM is ignored."""
+    def handler(signum, _frame) -> None:
+        at = time.time()
+        if side.signalled:
+            return
+        side.signalled = True
+        snap = (side.server, side.booting, dict(side.last_boot))
+        threading.Thread(target=side.signal_stop, args=(signum, at, snap), name="qual-sigterm", daemon=True).start()
+
+    signal.signal(signal.SIGTERM, handler)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--role", choices=("windows", "linux"), required=True)
@@ -791,6 +909,8 @@ def main() -> int:
     root = pathlib.Path(args.root)
     root.mkdir(parents=True, exist_ok=True)
     side = Side(pathlib.Path(args.repo).resolve(), root.resolve(), args.role, args.ready_timeout)
+    if args.role == "linux":
+        install_stop_receipt(side)
     serve(side, args.ctl_host, args.ctl_port, args.stack_every)
     return 0
 
