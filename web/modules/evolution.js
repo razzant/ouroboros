@@ -983,7 +983,7 @@ export function initEvolution({ ws, state, mount, stateSnapshots = null, dialog 
     paintCampaign();
     paintHistory();
     const unsubscribeOpen = ws.on('open', loadAll);
-    const offShown = watchLivePage('evolution', state, { shown: loadAll });
+    const offShown = watchLivePage('evolution', state, { shown: loadAll, hidden: () => clearTimeout(pollTimer) });  // a page that left asks no more
     const onVisibilityChange = () => { if (!document.hidden) loadAll(); else clearTimeout(pollTimer); };
     document.addEventListener('visibilitychange', onVisibilityChange);
     return {
