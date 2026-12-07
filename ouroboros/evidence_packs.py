@@ -1050,11 +1050,6 @@ def _checkpoint_path(path: pathlib.Path) -> Optional[tuple]:
         return None
 
 
-def packed_handle_names_at(directory: pathlib.Path) -> List[str]:
-    parsed = _checkpoint_path(directory)
-    return packed_handle_names(*parsed[:2]) if parsed and len(parsed[2]) == 2 else []
-
-
 def _restore_handle(target: pathlib.Path, raw: bytes, sha256: str) -> bool:
     """Write one handle beside its name (temp + rename), skipping a present file."""
     if hashlib.sha256(raw).hexdigest() != sha256:
@@ -1115,16 +1110,6 @@ def _explain_retired(path: Any) -> None:
 
     if note := retired_note_for(path):
         raise SavedStateRetired(note)
-
-
-def materialize_tree(path: pathlib.Path, *, path_allowed=None) -> None:
-    """Restore admitted handles below the artifact root, checkpoint directory or exact path."""
-    if parsed := _checkpoint_path(path):
-        root, task_id, rest = parsed
-        for name in ([rest[2]] if len(rest) == 3 else packed_handle_names(root, task_id)):
-            rel = (CHECKPOINTS_REL / name).as_posix()
-            if path_allowed is None or path_allowed(_handle_path(root, task_id, rel)):
-                materialize_handle(root, task_id, rel)
 
 
 def _pack_roots(root: pathlib.Path) -> List[pathlib.Path]:

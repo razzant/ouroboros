@@ -1541,7 +1541,7 @@ def test_container_hardening_locks_races_bounds_and_linkless_export(tmp_path, mo
     for fn, call_args, kw in (
         (tss.delete_source, (tier_root, "t-tnp", "workspace_residual/r.txt"), {}),
         (tss.retire_source, (tier_root, "t-tnp", "workspace_residual/r.txt"), {"reason": "test"}),
-        (tss.unlink_container, (tnp_db,), {}),
+        (tss.retry_unlink_empty_container, (tnp_db,), {}),
     ):
         with monkeypatch.context() as mp:
             mp.setattr(tss, "assert_test_data_path", lambda _p: (_ for _ in ()).throw(RuntimeError("guard_hit")))

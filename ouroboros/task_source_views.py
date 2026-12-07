@@ -346,11 +346,6 @@ def verify_parent_source_race(parent: Any, task_id: str, ref: Dict[str, Any], ra
         return False
 
 
-def virtual_handle_names_at(directory: pathlib.Path) -> List[str]:
-    """Combined sorted virtual entry names at ``directory`` (compat helper)."""
-    return [name for name, _is_dir in virtual_entries_at(directory)]
-
-
 def verify_virtual_retained_handle(root: Any, owner: str, relative: str, digest: str, target: pathlib.Path) -> Optional[pathlib.Path]:
     """Verify virtual retained handle metadata without decompressing full bytes during read admission."""
     from ouroboros import evidence_packs as packs

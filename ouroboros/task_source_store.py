@@ -886,14 +886,6 @@ def _unlink_container_unlocked(target: pathlib.Path) -> bool:
     return all(not (p.exists() and not _unlink_with_retry(p)) for p in (pathlib.Path(f"{target}{s}") for s in ("-wal", "-shm", "-journal")))
 
 
-def unlink_container(db_path: pathlib.Path) -> bool:
-    """Seal ``db_path`` and remove container + SQLite journal sidecars (never ``.lock``)."""
-    target = pathlib.Path(db_path)
-    assert_test_data_path(target)
-    with _container_lock(target, create_parent=False) as locked:
-        return True if not locked else _unlink_container_unlocked(target)
-
-
 def retry_unlink_empty_container(db_path: pathlib.Path, *, lock_timeout_sec: float = 1.0) -> Optional[bool]:
     """Retry unlinking an empty ``unlink_pending='1'`` container; ``None`` if active rows arrived."""
     target = pathlib.Path(db_path)
