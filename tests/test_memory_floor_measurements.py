@@ -517,6 +517,48 @@ def test_a_lower_mode_names_its_cause_from_the_plans_own_start_facts(tmp_path, m
     assert narrowed.initial_mode == 'low' and mode_cause(narrowed, 'low') == 'memory'
 
 
+def test_the_next_start_read_compares_the_arms_reduced_forms_in_the_floor_notes_words(tmp_path, monkeypatch):
+    """Before the per-arm lines, the read names every reduced form and holding kind whose value differs between the two
+    arms, as the start's own floor note counts them (``form_counts``, ``holding_room`` where the note names it), or
+    that they are the same; an arm refused or unmeasured is said as before and nothing is compared. The raw step codes
+    are gone, and the comparison is taken from the two fits the read already makes, never another."""
+    from ouroboros.memory_form_facts import forms_text
+
+    crowded = scale.build(tmp_path, monkeypatch, window=200_000)  # the story stands as one count line
+    captured = mv.snapshot_from_json(crowded.core.memory_view_json)
+    account = next(entry['id'] for entry in captured.story if entry['kind'] == 'account')
+    three = [entry['id'] for entry in captured.story if entry['kind'] == 'page'][:3]
+    told = dataclasses.replace(captured, story=[{**entry, 'told_by': account} if entry['id'] in three else entry
+                                                for entry in captured.story])  # as a selection's capture tells them
+    fits, real = [], mc.start_view
+    monkeypatch.setattr(mc, 'start_view', lambda *a, **kw: (fits.append(1), real(*a, **kw))[1])
+    fit = mc.counterfactual_starts(crowded, {'now': captured, 'with this selection': told})
+    assert len(fits) == 2  # one fit per arm, as before
+    listed = fit['arms']['now']['forms']['emergency']['story lists']
+    assert listed['lines'] == 1
+    text = '\n'.join(mc.counterfactual_lines(fit))
+    change = (f"- emergency without my telling, story lists: 1 lines/{listed['sources']} sources -> "
+              f"1 lines/{listed['sources'] - 3} sources")
+    assert change in text and text.index(change) < text.index('- now: starts ')
+    assert ("reduced forms and what holds the room where they differ, now -> with this selection, as my floor note "
+            "counts them:") in text
+    assert f"; reduced forms — {forms_text(fit['arms']['now']['forms'], ('host', 'emergency'))}" in text
+    assert 'floor steps' not in text and 'F5a' not in text and 'same in both arms' not in text
+    assert not any(word in text for word in ('moved', 'stand as', 'stands as', 'may rise', 'because'))
+    # A roomy frame where nothing steps down: the same line, no reduced form and no gain claimed.
+    roomy = scale.build(tmp_path, monkeypatch, window=1_000_000)
+    whole = mv.snapshot_from_json(roomy.core.memory_view_json)
+    text = '\n'.join(mc.counterfactual_lines(mc.counterfactual_starts(
+        roomy, {'now': whole, 'with this selection': dataclasses.replace(whole, story=whole.story[:-1])})))
+    assert ('the reduced forms and what holds the room are the same in both arms (now -> with this selection).'
+            in text and ' -> 1 lines' not in text and text.count('; no reduced forms') == 2)
+    # An arm whose memory was not captured is said as before; nothing is compared with it.
+    lost = dataclasses.replace(told, story=[], legacy_blocks=[], store_status={'state': 'journal_unreadable'})
+    text = '\n'.join(mc.counterfactual_lines(mc.counterfactual_starts(crowded, {'now': captured, 'with this selection': lost})))
+    assert ('- with this selection: not measured (memory capture unavailable: journal_unreadable); its mode is unknown'
+            in text and 'where they differ' not in text and 'same in both arms' not in text)
+
+
 @pytest.mark.parametrize("old_effort,new_effort", [("high", "none"), ("none", "high")])
 def test_counterfactual_start_uses_the_rebound_provider_and_effort_together(tmp_path, monkeypatch,
                                                                         old_effort, new_effort):
@@ -560,7 +602,7 @@ def test_a_pairwise_start_fit_reaches_the_starts_own_rescued_input(tmp_path, mon
     arm = mc.counterfactual_starts(plan, {'as captured': captured})['arms']['as captured']
     assert _files(tmp_path) == files
     assert (arm['mode'], arm['input']) == ('nano', 'rescued')
-    assert arm['steps'] == shown.memory_facts['floor']['steps']
+    assert arm['forms'] == shown.memory_facts['floor']['forms']  # the floor note's reduced forms, not its step codes
     assert arm['host'] == [(row['section_id'], row['tokens_saved'])
                            for row in shown.memory_facts.get('host_sections_addressed', ())]
     assert '- as captured: starts Nano on the input this start rescued' in '\n'.join(

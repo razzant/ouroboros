@@ -12,7 +12,9 @@ from typing import Any, Dict, List, Mapping, Tuple
 
 from ouroboros import memory_view as mv
 from ouroboros.context_input_selection import SENT_POINTER_KEY, start_view
-from ouroboros.memory_floor import MODES, TEMPORARY_LOW, lowered_cause, measure_text, start_cause
+from ouroboros.memory_form_facts import FORM_BINS, form_fact, forms_text
+from ouroboros.memory_floor import (MODES, TEMPORARY_LOW, holds_room, kept_level, lowered_cause, measure_text,
+                                    start_cause)
 
 log = logging.getLogger(__name__)
 
@@ -41,8 +43,10 @@ def counterfactual_starts(plan: Any, snapshots: Mapping[str, mv.MemoryViewSnapsh
     view receipt, calibration, checkpoint or plan. When no view holds the whole input, the start's own rescue applies
     as production's (``context_input_selection.rescued_start``) to the deliveries this start captured, in its order
     (``rescued_inputs``); an arm on one says ``"input": "rescued"``. ``{"measured": False, "missing": [...]}`` names
-    inputs this plan lacks; each arm is ``{"mode", "max_room", "steps", "host"}`` (plus ``"local_admission_deferred":
-    True`` where a local route deferred required-handbook admission to its exact count), ``{"refused": reason}`` when no
+    inputs this plan lacks; each arm is ``{"mode", "max_room", "forms", "holding", "host"}`` (``forms``, ``holding``: its
+    floor fact's ``form_counts``, and ``holding_room`` tokens by kind where its floor note names them; plus
+    ``"local_admission_deferred": True`` where a local route deferred required-handbook admission to its exact count),
+    ``{"refused": reason}`` when no
     start view fits, or ``{"unmeasured": reason}`` (a further rescue this start never captured included; an ordinary
     start's local owner-Nano view, which production counts first and this read never does: not "does not fit"; and every
     arm of a start a fresh chat's first-send preference shaped: its sizes are not this plan's, so no arm repeats it)."""
@@ -114,9 +118,13 @@ def counterfactual_starts(plan: Any, snapshots: Mapping[str, mv.MemoryViewSnapsh
             continue
         facts = contents[mode][1]
         deferred = plan.provider == "local" and record.usable is not None and bool(core.required_book_tokens())
-        arms[name] = {"mode": mode, "max_room": facts.get("max_room"), "steps": dict((facts.get("floor") or {}).get(
-            "steps") or {}), "host": [(row["section_id"], row["tokens_saved"]) for row in facts.get(
-                "host_sections_addressed", ())], **({"input": "rescued"} if rescued else {}),
+        floor = facts.get("floor") or {}  # the reduced forms and, where its note names them, what holds the room
+        held = holds_room(snapshot, kept_level(snapshot, facts), (floor.get("mode_switch") or {}).get("from"),
+                          facts.get("max_room"))
+        arms[name] = {"mode": mode, "max_room": facts.get("max_room"), "forms": floor.get("forms") or {},
+                      "holding": dict((floor.get("holding") or {}).get("tokens") or {}) if held else {}, "host": [
+                          (row["section_id"], row["tokens_saved"]) for row in facts.get("host_sections_addressed", ())],
+                      **({"input": "rescued"} if rescued else {}),
             **({"local_admission_deferred": True} if deferred else {})}
     frame = {"core": plan.core_sha256[:12], "preferred": plan.preferred_mode, "window": record.total_equivalent,
              "known": record.usable is not None, "reserve": plan.output_reserve_tokens, "ratio": shape["ratio"],
@@ -146,8 +154,10 @@ def rescued_inputs(plan: Any) -> Tuple[List[str], bool]:
 
 
 def counterfactual_lines(fit: Mapping[str, Any]) -> List[str]:
-    """``counterfactual_starts`` as the reader's lines: the frame, then each arm's start mode and Max room in the
-    host's measured parts (``measure_text``), its floor steps and predicted host steps; a missing input is named."""
+    """``counterfactual_starts`` as the reader's lines: the frame; where two arms are measured, every reduced form and
+    holding kind whose value differs between them, in the floor note's words (``forms_text``), or that they are the
+    same; then each arm's start mode and Max room in the host's measured parts (``measure_text``), its reduced forms and
+    predicted host steps; a missing input is named. Measures only: no cause, advice or verdict."""
     head = "## The next start in this task's captured frame (a pairwise fit; nothing written)"
     if not fit.get("measured"):
         return ["", head, "not measured: this task's plan does not hold " + "; ".join(fit.get("missing") or ()) + "."]
@@ -163,13 +173,21 @@ def counterfactual_lines(fit: Mapping[str, Any]) -> List[str]:
         + ("This task's original start is not known: its continuation did not carry it."
            if f["started"] == "unknown" else f"This task started in {started} (its start projection, a separate "
            "fact: my chronicle may have changed since)."))]
+    measured = [(name, arm) for name, arm in fit["arms"].items() if "mode" in arm]
+    if len(measured) == len(fit["arms"]) == 2:  # an arm refused or unmeasured is said below, never compared
+        before, after = (_measures(arm) for _name, arm in measured)
+        names = " -> ".join(name for name, _arm in measured)
+        differ = [f"- {bin_}, {label}: {before.get(key, 'none')} -> {after.get(key, 'none')}"
+                  for key in dict.fromkeys([*before, *after]) if before.get(key) != after.get(key) for bin_, label in [key]]
+        lines += [f"reduced forms and what holds the room where they differ, {names}, as my floor note counts them:",
+                  *differ] if differ else [f"the reduced forms and what holds the room are the same in both arms ({names})."]
     for name, arm in fit["arms"].items():
         if "refused" in arm or "unmeasured" in arm:
             lines.append(f"- {name}: no start view fits ({arm['refused']})" if "refused" in arm
                          else f"- {name}: not measured ({arm['unmeasured']}); its mode is unknown")
             continue
         room = arm["max_room"]
-        steps = ", ".join(f"{step} {count}" for step, count in arm["steps"].items()) or "none"
+        kinds = [kind for kind in FORM_BINS if arm["forms"].get(kind)]
         host = ", ".join(f"{section} ~{saved:,}" for section, saved in arm["host"])
         maps = arm["mode"] == "low" and f["preferred"] == "max"  # Low, temporarily, for the window: my human's Max
         mode_text = TEMPORARY_LOW if maps else arm["mode"].capitalize()
@@ -180,6 +198,13 @@ def counterfactual_lines(fit: Mapping[str, Any]) -> List[str]:
                      + (" on the input this start rescued" if arm.get("input") == "rescued" else "")
                      + (f"; Max room {'held' if room['cause'] == 'held' else 'lost, cause ' + lowered_cause(room)}: "
                         f"{measure_text(room)}" if room else "; no Max room measured")
-                     + f"; floor steps {steps}"
+                     + (f"; reduced forms — {forms_text(arm['forms'], kinds)}" if kinds else "; no reduced forms")
                      + (f"; host sections by address, if their capture succeeds: {host}" if host else ""))
     return lines
+
+
+def _measures(arm: Mapping[str, Any]) -> Dict[Tuple[str, str], str]:
+    """An arm's reduced forms (lines and sources) and holding kinds (tokens), keyed by the floor note's bin and label."""
+    forms = {(FORM_BINS[kind], label): form_fact(fact)
+             for kind, labels in arm["forms"].items() for label, fact in labels.items()}
+    return {**forms, **{("Holding the room (tokens)", kind): f"{tokens:,}" for kind, tokens in arm["holding"].items()}}

@@ -29,7 +29,7 @@ from ouroboros import memory_view_legacy as legacy
 from ouroboros.memory_forms import (LADDER, list_elements as _list_elements, ordinary_pairs, normalized, swallowed,
                                     form_counts, holding_room, NormalizedLevels, Selection, supersedes, WorkPrices, restore,
                                     ORDINARY_STAGES, TELLING_STAGES, ROOM_STEPS)
-from ouroboros.memory_form_facts import holding_lines, telling_emergency, physical_floor
+from ouroboros.memory_form_facts import forms_text, holding_lines, telling_emergency, physical_floor
 from ouroboros.memory_view_work import PROGRAM_HISTORY_HEAD, has_program_history, model_room as model_room
 from ouroboros.chat_chain import parse_address
 from ouroboros.context_layout import WHOLE_OR_OUTLINE_STEPS
@@ -312,6 +312,12 @@ def crowded_by_memory(fact: Optional[Mapping[str, Any]]) -> bool:
     folding memory can give a later start its Max back. A route, or tool schemas that tip a start alone, are not memory's."""
     return (isinstance(fact, Mapping) and fact.get("cause") == "crowded" and isinstance(fact.get("zero_need"), int)
             and isinstance(fact.get("window"), int) and fact["zero_need"] <= fact["window"])
+
+
+def holds_room(snapshot: Optional[mv.MemoryViewSnapshot], level: mv.FloorLevel, lowered_from: Optional[str],
+               max_room: Optional[Mapping[str, Any]]) -> bool:
+    """Whether a floor note names what holds the room: an emergency form owing my telling, or memory lowered the mode."""
+    return bool(snapshot) and (telling_emergency(snapshot, level) or bool(lowered_from) and crowded_by_memory(max_room))
 
 
 REQUIRED_BOOK_WHOLE = " (this task's directly required handbook stays whole)"
@@ -870,7 +876,7 @@ def floor_note(level: mv.FloorLevel, *, window_tokens: Optional[int], mode: str,
     counts = dict(level.steps)
     asked = set(counts) - set(_COLLAPSING)
     forms = form_counts(snapshot, level) if snapshot else {}
-    holding = snapshot and (telling_emergency(snapshot, level) or lowered_from and crowded_by_memory(max_room))
+    holding = holds_room(snapshot, level, lowered_from, max_room)
     path = memory_read_path(names) if mode == "nano" else ""
     if not asked and not lowered_from and not holding:
         return f"### Memory check\nAddresses this view shows read with memory_read.\n{path}" if path else ""
@@ -883,13 +889,10 @@ def floor_note(level: mv.FloorLevel, *, window_tokens: Optional[int], mode: str,
             ["this first send's smaller view, preferred after a comparable request was refused"]
             if preference is not None else [])
         subject = " and ".join(bounds)
-        def describe(kind):
-            return ", ".join(f"{label}: {fact['lines']} lines/{fact['sources']} sources" for label, fact in forms.get(kind, {}).items()) or "none"
-        shown = (f"my telling: {describe('retold')}; host facts: {describe('host')}; "
-                 f"emergency without my telling: {describe('emergency')}" if forms else addressed_text(counts))
+        shown = forms_text(forms) if forms else addressed_text(counts)
         lines.append(f"{name} cuts{' for ' + subject if subject else ''}. Reduced forms — {shown}. Read sources with memory_read.")
         if forms.get("window"):
-            lines.append(f"Window emergency over unread words: {describe('window')}; not a failure of my telling.")
+            lines.append(f"{forms_text(forms, ('window',))}; not a failure of my telling.")
     if holding:
         lines.extend(holding_lines(holding_room(snapshot, level), short=physical_floor(snapshot, level, mode)))
     if lowered_from:

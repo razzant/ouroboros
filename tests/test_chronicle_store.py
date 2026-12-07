@@ -478,7 +478,9 @@ def test_parts_fold_adjacent_records_of_one_level_once(tmp_path):
     head = store.room_head("r")
     gap_in_order = store.publish_part(room_id="r", text="0 and 20", member_ids=[p0["id"], p20["id"]], author=MIND,
                                       expected_sequence=head)
-    assert gap_in_order.reason == "invalid" and "adjacent" in gap_in_order.detail
+    assert (gap_in_order.reason, gap_in_order.detail) == ("invalid", "members are adjacent in their room's order of "
+                                                          f"unfolded records; records of that kind between them: 1, "
+                                                          f"from {p10['id']} to {p10['id']}")
     part = store.publish_part(room_id="r", text="0 and 10", member_ids=[p10["id"], p0["id"]], author=MIND,
                               expected_sequence=head)
     assert part.ok and part.record["covers"]["member_ids"] == [p0["id"], p10["id"]]
@@ -498,6 +500,12 @@ def test_parts_fold_adjacent_records_of_one_level_once(tmp_path):
     second = store.publish_part(room_id="r", text="20 alone", member_ids=[p20["id"]], author=MIND,
                                 expected_sequence=store.room_head("r"))
     assert second.ok
+    # A wide gap names its count and its two ends, never the records between them.
+    wide = [page(store, f"w{at}", room="w", at=at).record["id"] for at in range(30)]
+    refused = store.publish_part(room_id="w", text="ends", member_ids=[wide[0], wide[-1]], author=MIND,
+                                 expected_sequence=store.room_head("w")).detail
+    assert refused.endswith(f"records of that kind between them: 28, from {wide[1]} to {wide[-2]}")
+    assert not any(ident in refused for ident in wide[2:-2]) and wide[0] not in refused
     of_parts = store.publish_part(room_id="r", text="story so far", member_ids=[part.record["id"], second.record["id"]],
                                   author=MIND, expected_sequence=store.room_head("r"))
     assert of_parts.ok

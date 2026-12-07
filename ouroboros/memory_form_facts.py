@@ -391,6 +391,20 @@ def form_counts(snapshot, level):
     return cache[level.addressed]
 
 
+FORM_BINS = {"retold": "my telling", "host": "host facts", "emergency": "emergency without my telling",
+             "window": "Window emergency over unread words"}  # the floor note's words for ``form_counts``' kinds
+
+
+def form_fact(fact):
+    return f"{fact['lines']} lines/{fact['sources']} sources"
+
+
+def forms_text(forms, kinds=("retold", "host", "emergency")):
+    """``form_counts`` in the floor note's words: each kind's bin, then its labels' lines and sources, or none."""
+    return "; ".join(FORM_BINS[kind] + ": " + (", ".join(f"{label}: {form_fact(fact)}" for label, fact in forms.get(
+        kind, {}).items()) or "none") for kind in kinds)
+
+
 def _conversation_sources(snapshot):
     sources = snapshot.__dict__.get("_conversation_sources")
     if sources is None:

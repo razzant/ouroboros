@@ -722,6 +722,10 @@ def test_the_proposal_fits_the_next_start_now_and_with_it_in_this_tasks_frame_an
     assert "- now: starts Low, temporarily, for the window; Max room lost, cause memory: window " in read
     assert plan.initial_mode == "low"  # the production start of the captured view is the "now" arm: chapter maps
     assert "This task started in Low, temporarily, for the window (its start projection, a separate fact" in read
+    # The account's own line first, then the next start: what differs in the floor note's words before each arm's mode.
+    differ = read.index("reduced forms and what holds the room where they differ, now -> with this selection")
+    assert read.index("the account itself enters my story") < read.index("## The next start") < differ < read.index(
+        "- now: starts ") and "floor steps" not in read
     files, views, capture = tree(tmp_path), [], mv.capture_memory_view
     monkeypatch.setattr(artifacts, "store_actor_source_bytes", lambda *a, **kw: pytest.fail("the read wrote"))
     monkeypatch.setattr(mv, "capture_memory_view", lambda *a, **kw: (views.append(a[2]), capture(*a, **kw))[1])
