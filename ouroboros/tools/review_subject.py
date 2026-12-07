@@ -1101,8 +1101,10 @@ def released_subject(data_root: Any, record: Dict[str, Any], root: str, invocati
     """What a released read-only checkout held, from records only, never today's index or worktree (#2796): the
     subject its review record names (recorded parent and tree; their patch must give the recorded diff) and the exact
     ref of every ``.review-drive`` view the seat's original request names, transitively (a paged turn names the paged
-    brief, which names the paged diff and evidence; an author's frame comes from its frozen store copy and names none). The mapping rides the successor's START row (``review_continuation.RESTORE_KEY``),
-    so every send of it, a crash replay included, restores from these refs alone (``restore_released_subject``).
+    brief, which names the paged diff and evidence). An author's frame is optional: mapped from its frozen store copy
+    while that copy is held, left out otherwise. The mapping rides the successor's START row
+    (``review_continuation.RESTORE_KEY``), so every send of it, a crash replay included, restores from these refs alone
+    (``restore_released_subject``).
     ``owner``: the task deciding the continuation. Raises ``ValueError``."""
     import json
     import pathlib
@@ -1128,17 +1130,23 @@ def released_subject(data_root: Any, record: Dict[str, Any], root: str, invocati
     pending = [json.dumps(invocation.get("request") or {}, ensure_ascii=False)]
     while pending:
         text = pending.pop()
-        named = [(task, digest, f"{digest}.txt") for task, digest in re.findall(_DRIVE_POINTER, text)] + [
-            (task, digest, f"frames/{digest}.{extension}") for task, digest, extension in re.findall(_FRAME_POINTER, text)]
-        for task, digest, name in named:
-            relative = f".review-drive/{task}/{name}"
+        for task, digest in re.findall(_DRIVE_POINTER, text):
+            relative = f".review-drive/{task}/{digest}.txt"
             if relative not in sources:
                 ref = _source_ref(data_root, validate_task_id(task), digest, recorded)
                 if not ref:
                     raise ValueError(f"the retained source {relative} its request names is no longer held")
                 sources[relative] = {**ref, "task_id": task}
-                if name.endswith(".txt"):  # a text source may name further views
-                    pending.append(read_actor_source_bytes(data_root, task, ref).decode("utf-8", "replace"))
+                pending.append(read_actor_source_bytes(data_root, task, ref).decode("utf-8", "replace"))
+        for task, digest, extension in re.findall(_FRAME_POINTER, text):
+            # A frame is optional: mapped while its frozen copy is held and readable, left out otherwise (its seat
+            # says "not seen"), so words that only look like a frame's path refuse nothing.
+            try:
+                ref = _source_ref(data_root, validate_task_id(task), digest, recorded)
+            except (OSError, ValueError):
+                ref = {}
+            if ref:
+                sources[f".review-drive/{task}/frames/{digest}.{extension}"] = {**ref, "task_id": task}
     return {"root": root, "owner_task": str(owner or record.get("task_id") or ""),
             "subject": {"root": repo, "base": parent, "tree_sha": tree, "diff_sha": diff_sha},
             "sources": [{"relative": relative, **ref} for relative, ref in sorted(sources.items())]}
@@ -1147,14 +1155,16 @@ def released_subject(data_root: Any, record: Dict[str, Any], root: str, invocati
 def restore_released_subject(data_root: Any, mapping: Dict[str, Any]) -> bool:
     """Put back at ``mapping["root"]`` exactly what it recorded (``released_subject``): the frozen subject through the
     isolated checkout's own materialization (``write-tree`` equals the recorded tree), then every recorded view, read
-    by its exact ref. Under ``task_custody_lock`` of the checkout's current marker owner and of the deciding task, the
-    locks the checkout pass's removal takes (``owner_keep.gate``), and with a marker naming the deciding task, so a
-    pass that already judged the old checkout re-reads that marker under its gate and keeps it
+    by its exact ref (an author's frame whose frozen copy cannot be read now is left out: it is optional). Under
+    ``task_custody_lock`` of the checkout's current marker owner and of the deciding task, the locks the checkout
+    pass's removal takes (``owner_keep.gate``), and with a marker naming the deciding task, so a pass that already
+    judged the old checkout re-reads that marker under its gate and keeps it
     (``review_checking_prune._remove_unless_kept``). Every call takes those locks and rewrites that marker (``used_at``),
     an intact checkout included: a pass that judged it before this send re-reads a changed marker and keeps it; an intact
     tree another seat reads is never rebuilt. Returns whether it put back a tree or a view; raises ``ValueError``."""
     import contextlib
     import json
+    import re
 
     from ouroboros.artifacts import read_actor_source_bytes
     from ouroboros.task_custody import task_custody_lock
@@ -1195,7 +1205,12 @@ def restore_released_subject(data_root: Any, mapping: Dict[str, Any]) -> bool:
                 atomic_write_json(checkout.parent / CHECKOUT_MARKER, {"task_id": owner, "created_at": utc_now_iso(),
                                                                        "used_at": utc_now_iso(), "schema_version": 1})
             for view in views:
-                target, raw = checkout / view["relative"], read_actor_source_bytes(data_root, view["task_id"], view)
+                try:
+                    target, raw = checkout / view["relative"], read_actor_source_bytes(data_root, view["task_id"], view)
+                except (OSError, ValueError):
+                    if re.fullmatch(_FRAME_POINTER, view["relative"]):
+                        continue  # a frame whose frozen copy cannot be read now is left out, never the subject's refusal
+                    raise
                 if not target.is_file() or target.read_bytes() != raw:
                     write_bytes_atomic(target, raw)
             wrote = True
