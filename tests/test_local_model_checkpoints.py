@@ -12,6 +12,7 @@ import json
 import pathlib
 import struct
 import sys
+import weakref
 from types import ModuleType, SimpleNamespace
 
 import pytest
@@ -724,27 +725,36 @@ def test_short_of_memory_the_states_shrink_to_one_then_none_and_the_reply_stays(
     assert _text(stand_in.chat(model, _conversation("second"))) == expected
 
 
-def test_the_limit_holds_while_a_state_is_replaced(stand_in, monkeypatch):
-    """The owner's limit is on every moment: a buffer of another size is allocated only after the one it replaces
-    is freed, and the token ids count too. On sizes alone, no model."""
+def test_the_limit_holds_while_a_state_is_replaced_or_given_up(stand_in, monkeypatch):
+    """The owner's limit is on every moment, counted on the buffers that are really alive: one of another size is
+    allocated only after the one it replaces is freed, and a state given up for it is freed at once, also the one
+    this very request was put back from. On sizes alone, no model."""
+    class Buffer(bytearray):  # its life can be watched
+        pass
+
     monkeypatch.setenv(checkpoints.CACHE_MAX_MIB_ENV, "1")
     model = stand_in.Llama(state_size=400 * 1024)
-    held = []
+    made, alive = [], []
 
     def allocate(size):
-        held.append(getattr(model, checkpoints._CACHE_ATTRIBUTE).bytes + size)
-        return bytearray(size)
+        buffer = Buffer(size)
+        made.append(weakref.ref(buffer))
+        alive.append(sum(len(held) for ref in made if (held := ref()) is not None))
+        return buffer
 
     monkeypatch.setattr(checkpoints, "_allocate", allocate)
     stand_in.chat(model, _conversation("first"))
     cache = getattr(model, checkpoints._CACHE_ATTRIBUTE)
-    assert cache.roles == ["H0", "G"] and len(held) == 2
+    assert cache.roles == ["H0", "G"] and alive == [400 * 1024, 800 * 1024]
     model.ctx.state_size = 500 * 1024  # the next state of ``G`` is larger: 400 + 400 + 500 would pass the limit
     reply = stand_in.chat(model, _conversation("second"))
-    assert len(held) == 3 and max(held) <= cache.max_bytes and cache.bytes <= cache.max_bytes
-    assert cache.roles == ["H0", "G"] and len(cache.slots["G"].buf) == 500 * 1024
+    assert cache.roles == ["H0", "G"] and alive[2:] == [900 * 1024] and cache.bytes <= cache.max_bytes
     assert _cached(reply) == cache.slots["H0"].n_tokens
     assert sum(len(slot.ids) * 4 + len(slot.buf) for slot in cache.slots.values()) == cache.bytes
+    model.ctx.state_size = 800 * 1024  # no room beside ``H0``, which this request is put back from: it is given up
+    reply = stand_in.chat(model, _conversation("third"))
+    assert cache.roles == ["G"] and alive[3:] == [800 * 1024] and _cached(reply) > 0
+    assert 800 * 1024 < cache.bytes <= cache.max_bytes
 
 
 def test_a_state_that_does_not_go_back_whole_costs_a_full_read_not_an_error(stand_in):

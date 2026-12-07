@@ -178,8 +178,11 @@ class PartialCheckpointCache:
         return True
 
     def _give_up_one(self) -> None:
-        role = self.roles.pop(0)
-        self.slots.pop(role, None)
+        """The next role is kept no more, and what it held is freed now, also the state a request was just put back from
+        (``_generate_with_plan`` still names it)."""
+        slot = self.slots.pop(self.roles.pop(0), None)
+        if slot is not None:
+            slot.valid, slot.buf, slot.ids = False, bytearray(), array("i")
 
     def save_role(self, llama: Any, role: str, n_tokens: int, tokens: list, epoch: tuple, key: str = "") -> bool:
         """Save the live partial state as ``role``, behind the first ``n_tokens`` of ``tokens``. What the role held
