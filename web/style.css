@@ -5218,7 +5218,7 @@ html[data-layout="stack"] .chat-page-header > .app-page-actions {
    outline), and says where the file goes: where the placeholder stands in an empty field (in two small lines there,
    where one line does not fit), and beside a typed draft in a small line of its own, the field's first line: under a
    staged reply and above the draft, whose box it never enters. The field grows by that line while the drag runs; the
-   draft, "+" and Send keep their places. The module measures the words and writes the ones that show whole, so they
+   draft, "+", Send and the transcript keep their places. The module measures the words and writes the ones that show whole, so they
    are laid out at rest too, unseen: it can ask before a field lights. The words keep to the part of the field that
    shows (--file-drop-covered: what a docked Project's panel covers of Main's) and end before Send. */
 :is(#chat-input-area, .chat-input-area).drag-active .chat-field { background: var(--tone-crimson-soft); }
@@ -5261,7 +5261,14 @@ textarea:not(:placeholder-shown) + .chat-drop-hint {
     order: -1;
     flex: none;
     width: calc(100% - 8px - var(--file-drop-covered, 0px));
+    height: var(--space-4);
     margin: calc(var(--space-1) - var(--space-2)) 4px 0;  /* half of the text row's upper padding is the line's */
+    line-height: var(--space-4);
+}
+/* The composer rises by what that line adds to the field (its height less the padding it takes), into the air above
+   its capsule row: its box keeps its height, so the room's reserve and the transcript stay where they are. */
+.drag-active .chat-input-wrap:has(textarea:not(:placeholder-shown)) {
+    margin-top: calc(var(--space-2) - var(--space-1) - var(--space-4));
 }
 /* Meanwhile the window softens around that field (DESIGN principle 2): what the sidebar and the rooms show and the
    other room's field take the disabled opacity. No layer is added, so nothing stands between the pointer and the

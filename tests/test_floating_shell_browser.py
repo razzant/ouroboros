@@ -828,8 +828,9 @@ def test_a_file_dropped_on_the_bar_while_a_project_leaves_goes_to_the_room_shown
 # after: the rooms whose field is lit and what the field says, which room the root names, how much of itself each part
 # shows (its own opacity times every box it lies in: 1 is untouched), the field's colour beside the soft crimson, the
 # ring round the composer, the Project's scrim, where the words stand against the field, the draft's visible box, a
-# staged reply and Send, whether they are said small and stand whole in their box, and, with `name`, where those words
-# of theirs are drawn (the room's name: an ellipsis or a clamp leaves them outside the words' box).
+# staged reply and Send, the composer's own box and where the feed is scrolled to, whether the words are said small and
+# stand whole in their box, and, with `name`, where those words of theirs are drawn (the room's name: an ellipsis or a
+# clamp leaves them outside the words' box).
 WINDOW_DRAG = """async ([x, y, how, name]) => {
     const at = document.elementFromPoint(x, y), transfer = new DataTransfer();
     if (how === 'words') transfer.setData('text/plain', 'notes');
@@ -864,6 +865,8 @@ WINDOW_DRAG = """async ([x, y, how, name]) => {
                 line: input.getBoundingClientRect().top + parseFloat(words.paddingTop) + parseFloat(words.lineHeight) / 2 } : null,
             quote: quote ? quote.getBoundingClientRect().bottom : null,
             send: room ? room.querySelector('.chat-send-group').getBoundingClientRect().left : null,
+            composer: room ? room.querySelector('#chat-input-area, .chat-input-area').getBoundingClientRect().height : null,
+            scrolled: room ? room.querySelector('#chat-messages, .chat-messages').scrollTop : null,
             ring: room ? getComputedStyle(room.querySelector('.chat-input-wrap')).boxShadow : null,
             sidebar: shows(document.querySelector('#primary-sidebar')),
             feed: room ? shows(room.querySelector('#chat-messages, .chat-messages')) : null,
@@ -1138,7 +1141,8 @@ def test_a_typed_draft_stays_whole_under_the_words_of_a_file_drag(shell_ui):
     draft they have a line of their own inside the field, above the top of the draft's visible box: one line of tall
     letters and marks, a draft that scrolls at the field's cap (its box starts at its edge), and under a staged reply's
     quote. The draft stays whole, shown and scrolled as it was, and it, Send and the field's lower edge keep their
-    places while the drag runs."""
+    places while the drag runs. The field grows upward by that line into the air above the capsule row: the composer's
+    own box keeps its height, so the transcript is not moved."""
     page = _desk(shell_ui)
     facts = {"engine": shell_ui["engine"]}
     try:
@@ -1167,6 +1171,9 @@ def test_a_typed_draft_stays_whole_under_the_words_of_a_file_drag(shell_ui):
         seen = facts[case]
         held, rest = seen["held"], seen["after"]
         assert held["words"] == ANYWHERE + "Main", (case, seen)
+        assert held["field"]["top"] < rest["field"]["top"], ("the case: the words' line is the field's own room", case, seen)
+        assert held["composer"] == rest["composer"] and held["scrolled"] == rest["scrolled"], (
+            "the composer's box and the transcript keep their places", case, seen)
         assert held["hint"]["top"] >= held["field"]["top"] and held["hint"]["bottom"] <= held["field"]["bottom"], (
             "the words stand inside the field", case, seen)
         assert held["hint"]["bottom"] <= held["draft"]["top"] + 0.5, ("above the top of the draft's visible box", case, seen)
