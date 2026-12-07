@@ -506,6 +506,93 @@ def test_a_crash_successor_adopting_what_another_reader_bound_names_its_recorded
     custody._CUSTODY.clear()
 
 
+_ACCEPTED_LEAF = (
+    "The engine accepted this start of the exact configured leaf; the receipt carries the id to supervise it by, and "
+    "delegate_wait reads its state. The leaf reads its assignment and the code itself. What it reports is evidence to "
+    "check. Waiting is your decision: call delegate_wait when you want its facts; a round you take while it works "
+    "re-reads your whole view, at the size your round facts record, and auxiliary children stay yours to schedule. "
+    "Never rebuild its work. Replay an unresolved start with retry_of; an explicit selector and new prompt create an "
+    "independent run. Every captured result still needs your disposition.")
+_CONTINUING = ("is unobserved. Use delegate_wait for a known run, or retry_of with the exact pending_invocation_id to "
+               "resolve a pending start. Use the restored conversation and custody facts to decide; do not repeat "
+               "completed effects or resend an unresolved invocation under a new identity. A further delegate_start "
+               "remains your decision under the existing custody checks.")
+_FIRST_ROUND_NOTES = {  # receipt -> the guidance beside it; "\n" ends a note the engine pool line follows
+    "fresh_start": ({"status": "configured_session_started", "startup": {"status": "started", "run_id": "run-1"}},
+                    _ACCEPTED_LEAF),
+    "adopted_run": ({"status": "configured_session_started", "run_id": "run-1",
+                     "recovery": {"status": "adopted", "run_id": "run-1", "liveness": "unobserved"}}, _ACCEPTED_LEAF),
+    "started_already_ended": (
+        {"status": "configured_session_started", "startup": {
+            "status": "started", "run_id": "run-1", "lookup": {"lookup": "found", "run_id": "run-1", "state": "failed"}}},
+        "The engine had accepted this start. When the engine was read, the command it accepted had already ended "
+        '(failed). Use delegate_wait(run_id="run-1") to collect its outcome; if collection is still pending, the call '
+        "may wait. What it reports is evidence to check. Never rebuild its work; an explicit selector and new prompt "
+        "create an independent run. Every captured result still needs your disposition."),
+    "recovered_wake": (
+        {"status": "configured_session_recovered_wake", "recovery": {"status": "settled_recovered", "run_id": "run-1"}},
+        "The host adopted the work this task's custody already holds: its recovery facts name the id to supervise "
+        "(recovery.run_id: a run or a command the engine accepted) and what custody recorded of it (settled, "
+        "terminal_state), with its wake facts if any. Check what it reported before integrating it, and supervise with "
+        "the existing wait/answer/cancel controls. Independent new prompts may start additional runs; retry_of replays "
+        "only the recorded invocation."),
+    "continuation": (
+        {"status": "configured_session_continuation", "startup": {"status": "started", "run_id": "run-1"}},
+        f"This saved episode is continuing; the host did not start another leaf. Liveness {_CONTINUING}"),
+    "budget_continuation_known_end": (
+        {"status": "configured_session_budget_continuation", "startup": {"status": "started", "run_id": "run-1"},
+         "continuation": {"runs": [{"run_id": "run-1", "settled": False, "terminal_state": "failed"}]}},
+        'This saved episode is continuing; the host did not start another leaf. For run_id "run-1": Custody records '
+        "that it had already ended (failed). delegate_wait collects such an outcome; if collection is still pending, "
+        f"the call may wait. Otherwise liveness {_CONTINUING}"),
+    "document_retry": (
+        {"status": "configured_session_startup_fault",
+         "startup": {"status": "refused", "definitely_unrun": True, "reason": "document_import_busy"}},
+        "The host's first start was refused before any run began (definitely_unrun), so no run of this work order "
+        "exists. Its detail says how a later start settles it: delegate_start without subagent_id or attachment_paths "
+        "repeats that first start with the parent's selected documents, keeping their saved import identity unless "
+        "you ask for attachment_import='new'. Waiting first, or a typed delegation_zero_run decision, stays yours; "
+        "this receipt never authorizes native/API fallback."),
+    "refused_without_handle": (
+        {"status": "configured_session_startup_fault",
+         "startup": {"status": "refused", "definitely_unrun": True, "reason": "configured_session_unavailable"}},
+        "This refusal carries no custody handle, so no run exists. A fresh delegate_start is safe. Waiting first, or a "
+        "typed delegation_zero_run decision, stays yours; this receipt never authorizes native/API fallback.\n"),
+    "custody_unresolved": (
+        {"status": "configured_session_recovery_wake",
+         "recovery": {"status": "recovery_required", "reason": "initial_invocation_unknown"}},
+        "Physical custody is unresolved: this receipt reports a durable zero-run fence, unreadable receipt evidence, "
+        "unfinished recovery, or a start fault. Do not call delegate_start over it — a prior run or a terminal "
+        "delegation_zero_run decision may already exist. Reconcile the typed facts first; then supervise the run you "
+        "find, retry the exact route once absence is proven, or record a typed delegation_zero_run decision "
+        "(incomplete|unknown). This receipt never authorizes native/API fallback."),
+}
+
+
+@pytest.mark.parametrize("shape", list(_FIRST_ROUND_NOTES))
+def test_an_accepted_leafs_first_note_states_facts_and_every_other_receipt_keeps_its_words(tmp_path, shape):
+    """The note a nanny's first round reads beside the receipt of the leaf the host started for it (or of a run a
+    crash successor adopted with no end known) states facts and leaves when to wait to the nanny: the leaf reads its
+    assignment and the code itself, its report is evidence to check, a round taken while it works re-reads the whole
+    view at the size the round facts record, and auxiliary children stay the nanny's to schedule. It no longer asks
+    the nanny to prepare its verification beside the running leaf (owner, 8 Dec 2026, "2. A"). Every other receipt's
+    note keeps its words byte for byte."""
+    from ouroboros import subagent_bootstrap
+    from ouroboros.engine_facts import engine_pool_line
+
+    receipt, said = _FIRST_ROUND_NOTES[shape]
+    raw = json.dumps(receipt, ensure_ascii=False, indent=2)
+    messages = []
+    subagent_bootstrap.append_startup_receipt(SimpleNamespace(drive_root=tmp_path, budget_drive_root=str(tmp_path)),
+                                              messages, raw)
+    [row] = messages
+    head = f"[CONFIGURED SESSION STARTUP / WAKE RECEIPT]\n{raw}\n"
+    assert row["content"].startswith(head), row
+    guidance = row["content"][len(head):]
+    assert guidance == said + (engine_pool_line(tmp_path) if said.endswith("\n") else ""), guidance
+    assert "parallel judgment" not in guidance and "prepare how you will verify" not in guidance, guidance
+
+
 @pytest.mark.parametrize("shape, held", [
     ("started", "running"), ("started", "succeeded"), ("wake", "succeeded"), ("started", "collected"),
     ("holders", "succeeded"), ("unobserved", "running")])
