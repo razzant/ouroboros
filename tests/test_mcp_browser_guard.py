@@ -760,20 +760,20 @@ def test_file_intake_answers_no_file_once_its_session_closes_or_without_its_toke
 
 
 def test_file_intake_rejects_oversized_container_checkpoint_without_decompression(tmp_path, monkeypatch):
-    """Opus A3 / Astra #11: virtual intake refuses oversized container checkpoints before decompressing pieces."""
+    """Opus A3 / Astra #11 / Carbon #1: virtual intake on ctx.task_id rejects oversized container checkpoints before decompression."""
     from ouroboros import task_source_store as tss
 
     ctx, _folder = _intake_world(tmp_path)
     monkeypatch.setattr(mcp_browser_guard, "FILE_INTAKE_BYTES", 64)
     big_payload = (b'{"oversized": "' + (b"Z" * 1024) + b'"}\n')
-    ref = artifacts.store_actor_source_bytes(ctx.drive_root, "t-big", category="context_checkpoints", source_id="ckpt", data=big_payload, extension="json")
-    loose = task_artifact_dir_path(ctx.drive_root, "t-big") / ref["path"]
+    ref = artifacts.store_actor_source_bytes(ctx.drive_root, ctx.task_id, category="context_checkpoints", source_id="ckpt", data=big_payload, extension="json")
+    loose = task_artifact_dir_path(ctx.drive_root, ctx.task_id) / ref["path"]
     assert not loose.exists()
     decomp_calls = []
     real_decomp = tss._decompress_piece
     monkeypatch.setattr(tss, "_decompress_piece", lambda *a, **kw: decomp_calls.append(1) or real_decomp(*a, **kw))
     with _guard(ctx) as guard:
-        res = _intake(guard, {"path": str(loose)})
-    assert res["block"].endswith("exceeds the 64 bytes the selection may hold together")
+        res = _intake(guard, {"root": "artifact_store", "path": ref["path"]})
+    assert "exceeds the 64 bytes the selection may hold together" in res["block"]
     assert decomp_calls == []
     assert _retained(ctx) == []

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import contextlib, hashlib, os, pathlib, re, shutil, sqlite3, stat, tempfile, time
+import contextlib, errno, hashlib, os, pathlib, re, shutil, sqlite3, stat, tempfile, time, uuid
 from datetime import datetime
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Tuple
 
@@ -110,10 +110,7 @@ def container_loose_checkpoints(
         name = pathlib.PurePosixPath(row["path"]).name
         if name in seen or (worked_copy_fn(CHECKPOINT_CATEGORY, name) is not None) != saved_states:
             continue
-        out.append({
-            "sha256": row["sha256"], "kind": "checkpoint", "size": int(row["size"]),
-            "path": row["path"], "source": db_path, "container": True,
-        })
+        out.append({"sha256": row["sha256"], "kind": "checkpoint", "size": int(row["size"]), "path": row["path"], "source": db_path, "container": True})
     return out
 
 
@@ -153,6 +150,22 @@ def container_packed_handle_packs(root: Any, task_id: str) -> Dict[str, str]:
     return {pathlib.PurePosixPath(r["path"]).name: tss.SOURCE_CONTAINER_NAME for r in rows}
 
 
+def _reconcile_corrupt_loose(drive_root: Any, task_id: str, rel_path: str, expected_sha: str, expected_size: int, fence: Callable[[], Any]) -> None:
+    from ouroboros import evidence_packs as packs
+
+    loose = packs._handle_path(drive_root, task_id, rel_path)
+    if not (loose.is_file() and not loose.is_symlink()):
+        return
+    h, size = hashlib.sha256(), 0
+    with loose.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            size += len(chunk)
+            h.update(chunk)
+    if (size, h.hexdigest()) != (int(expected_size), expected_sha) and tss.verify_source_sha256(drive_root, task_id, rel_path, expected_sha, int(expected_size)):
+        fence()
+        loose.unlink(missing_ok=True)
+
+
 def store_checkpoint_if_absent(
     drive_root: Any, task_id: str, rel_path: str, data: Optional[bytes] = None,
     *, source_id: str, fence: Callable[[], Any], file_path: Optional[pathlib.Path] = None,
@@ -180,24 +193,15 @@ def store_checkpoint_if_absent(
         else:
             with contextlib.suppress(ValueError, OSError, sqlite3.Error):
                 if tss.verify_source_sha256(drive_root, task_id, rel_path, info["sha256"], int(info["size"])):
+                    _reconcile_corrupt_loose(drive_root, task_id, rel_path, info["sha256"], int(info["size"]), fence)
                     return
     fence()
     if file_path is not None:
-        tss.put_source_file(
-            drive_root, task_id, rel_path, file_path,
-            category=CHECKPOINT_CATEGORY, source_id=source_id, verify_existing=True,
-        )
+        tss.put_source_file(drive_root, task_id, rel_path, file_path, category=CHECKPOINT_CATEGORY, source_id=source_id, verify_existing=True)
     else:
-        tss.put_source(
-            drive_root, task_id, rel_path, b"" if data is None else data,
-            category=CHECKPOINT_CATEGORY, source_id=source_id, verify_existing=True,
-        )
-    if repaired_loose:
-        sinfo = tss.get_source_info(drive_root, task_id, rel_path)
-        loose = packs._handle_path(drive_root, task_id, rel_path)
-        if sinfo is not None and loose.is_file() and not loose.is_symlink():
-            if tss.verify_source_sha256(drive_root, task_id, rel_path, sinfo["sha256"], int(sinfo["size"])):
-                loose.unlink(missing_ok=True)
+        tss.put_source(drive_root, task_id, rel_path, b"" if data is None else data, category=CHECKPOINT_CATEGORY, source_id=source_id, verify_existing=True)
+    if repaired_loose and (sinfo := tss.get_source_info(drive_root, task_id, rel_path)) is not None:
+        _reconcile_corrupt_loose(drive_root, task_id, rel_path, sinfo["sha256"], int(sinfo["size"]), fence)
 
 
 def virtual_entries_at(directory: pathlib.Path, *, include_packs: bool = True) -> List[Tuple[str, bool]]:
@@ -433,21 +437,82 @@ def seal_all_containers(drive_root: Any, *, strict: bool = False) -> None:
         tss.seal_container(db_path, strict=strict)
 
 
-def _confined_export_target(base: pathlib.Path, rel: str, error_cls: Any, *, prefix: str = "") -> pathlib.Path:
+def _confined_parts(base: pathlib.Path, rel: str, error_cls: Any, prefix: str = "") -> List[str]:
+    from ouroboros import confined_files as cf
+
     if base.is_symlink():
         raise error_cls(f"{prefix}export base is a symlink: {base}")
-    base_real = base.resolve(strict=False)
-    parts = pathlib.PurePosixPath(rel).parts
-    if not parts or any(p in ("", ".", "..") or "\\" in p or "/" in p for p in parts):
+    parts = cf.relative_parts(rel)
+    if not parts:
         raise error_cls(f"{prefix}unsafe relative export path: {rel}")
-    cur = base
-    for part in parts:
-        cur = cur / part
-        if cur.is_symlink():
-            raise error_cls(f"{prefix}loose target traverses symlink: {cur}")
-    if not cur.resolve(strict=False).is_relative_to(base_real):
-        raise error_cls(f"{prefix}loose target escapes root: {cur}")
-    return cur
+    return parts
+
+
+def _confined_file_sha256(base: pathlib.Path, rel: str, error_cls: Any, *, prefix: str = "") -> Optional[str]:
+    from ouroboros import confined_files as cf
+
+    parts = _confined_parts(base, rel, error_cls, prefix)
+    try:
+        with cf.confined_directory(base, parts[:-1]) as directory:
+            fh, _st = directory.open(parts[-1])
+            with fh:
+                h = hashlib.sha256()
+                for chunk in iter(lambda: fh.read(1 << 20), b""):
+                    h.update(chunk)
+                return h.hexdigest()
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise error_cls(f"{prefix}unsafe loose target {rel}: {exc}") from exc
+
+
+def _write_confined_atomic(base: pathlib.Path, rel: str, raw: bytes, error_cls: Any, *, prefix: str = "") -> None:
+    from ouroboros import confined_files as cf
+
+    parts = _confined_parts(base, rel, error_cls, prefix)
+    if not cf.POSIX_CONFINED:
+        cur = base
+        for part in parts:
+            cur = cur / part
+            if cur.is_symlink():
+                raise error_cls(f"{prefix}loose target traverses symlink: {cur}")
+        if not cur.resolve(strict=False).is_relative_to(base.resolve(strict=False)):
+            raise error_cls(f"{prefix}loose target escapes root: {cur}")
+        write_bytes_atomic(cur, raw)
+        return
+    if not base.exists():
+        base.mkdir(parents=True, exist_ok=True)
+    cur_fd, tmp_name = os.open(base, cf.DIR_FLAGS), ""
+    try:
+        for part in parts[:-1]:
+            try:
+                nxt_fd = os.open(part, cf.DIR_FLAGS, dir_fd=cur_fd)
+            except FileNotFoundError:
+                with contextlib.suppress(FileExistsError):
+                    os.mkdir(part, 0o755, dir_fd=cur_fd)
+                nxt_fd = os.open(part, cf.DIR_FLAGS, dir_fd=cur_fd)
+            os.close(cur_fd)
+            cur_fd = nxt_fd
+        leaf = parts[-1]
+        with contextlib.suppress(FileNotFoundError):
+            if not stat.S_ISREG(os.stat(leaf, dir_fd=cur_fd, follow_symlinks=False).st_mode):
+                raise error_cls(f"{prefix}loose target is non-regular: {rel}")
+        tmp_name = f".{leaf}.tmp.{os.getpid()}.{uuid.uuid4().hex[:12]}"
+        fd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0), 0o644, dir_fd=cur_fd)
+        with os.fdopen(fd, "wb") as out:
+            out.write(raw); out.flush(); os.fsync(out.fileno())
+        os.replace(tmp_name, leaf, src_dir_fd=cur_fd, dst_dir_fd=cur_fd)
+        tmp_name = ""
+        os.fsync(cur_fd)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR, errno.EISDIR, errno.EEXIST):
+            raise error_cls(f"{prefix}unsafe loose export target {rel}: {exc}") from exc
+        raise
+    finally:
+        if tmp_name:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp_name, dir_fd=cur_fd)
+        os.close(cur_fd)
 
 
 def _materialize_container_rows(
@@ -456,48 +521,40 @@ def _materialize_container_rows(
 ) -> None:
     from ouroboros.evidence_packs import EvidenceCorrupt
 
-    tss.seal_container(db_path, strict=True)
     allowed_cats = set(categories) if categories is not None else None
-    rows = tss.list_sources(root, task_id, include_retired=False, container_path=db_path)
-    if allowed_cats is not None:
-        rows = [row for row in rows if row["category"] in allowed_cats]
-    if not rows:
-        return
-    report["packs"] += 1
     task_dir = root / "task_results" / "artifacts" / validate_task_id(task_id)
-    for row in rows:
-        target = _confined_export_target(task_dir, row["path"], EvidenceCorrupt, prefix="evidence_corrupt: ")
-        if target.is_file():
+    with tss._container_lock(db_path, create_parent=False):
+        tss._seal_container_unlocked(db_path, strict=True)
+        rows = tss.list_sources(root, task_id, include_retired=False, container_path=db_path)
+        if allowed_cats is not None:
+            rows = [row for row in rows if row["category"] in allowed_cats]
+        if not rows:
+            return
+        report["packs"] += 1
+        for row in rows:
+            if _confined_file_sha256(task_dir, row["path"], EvidenceCorrupt, prefix="evidence_corrupt: ") == row["sha256"]:
+                continue
             try:
-                if hashlib.sha256(target.read_bytes()).hexdigest() == row["sha256"]:
-                    continue
-            except OSError:
-                pass
-        try:
-            raw = tss.get_source_bytes(root, task_id, row["path"], container_path=db_path)
-        except ValueError as exc:
-            raise EvidenceCorrupt(f"evidence_corrupt: container handle {row['path']}: {exc}") from exc
-        if raw is None or hashlib.sha256(raw).hexdigest() != row["sha256"]:
-            raise EvidenceCorrupt(f"evidence_corrupt: container handle {row['path']} unavailable")
-        write_bytes_atomic(target, raw)
-        report["handles"] += 1
-        report["bytes"] += int(row["size"])
+                raw = tss.get_source_bytes(root, task_id, row["path"], container_path=db_path)
+            except ValueError as exc:
+                raise EvidenceCorrupt(f"evidence_corrupt: container handle {row['path']}: {exc}") from exc
+            if raw is None or hashlib.sha256(raw).hexdigest() != row["sha256"]:
+                raise EvidenceCorrupt(f"evidence_corrupt: container handle {row['path']} unavailable")
+            _write_confined_atomic(task_dir, row["path"], raw, EvidenceCorrupt, prefix="evidence_corrupt: ")
+            report["handles"] += 1
+            report["bytes"] += int(row["size"])
 
 
 def container_pending_restore_bytes(roots: Iterable[Any], *, categories: Optional[Iterable[str]] = None) -> int:
     allowed_cats = set(categories) if categories is not None else None
     total = 0
     for root, task_id, db_path in _iter_task_containers(roots, strict=True):
+        task_dir = pathlib.Path(root) / "task_results" / "artifacts" / validate_task_id(task_id)
         for row in tss.list_sources(root, task_id, include_retired=False, container_path=db_path):
             if allowed_cats is not None and row["category"] not in allowed_cats:
                 continue
-            loose = pathlib.Path(root) / "task_results" / "artifacts" / task_id / row["path"]
-            if not loose.is_file():
+            if _confined_file_sha256(task_dir, row["path"], ValueError) != row["sha256"]:
                 total += int(row["size"])
-                continue
-            with contextlib.suppress(OSError):
-                if hashlib.sha256(loose.read_bytes()).hexdigest() != row["sha256"]:
-                    total += int(row["size"])
     return total
 
 
@@ -588,14 +645,11 @@ def export_sources_to_loose(
         if allowed_cats is not None and row["category"] not in allowed_cats:
             continue
         rel = row["path"]
-        dest = _confined_export_target(base, rel, ValueError)
-        if dest.is_file() and not dest.is_symlink():
-            with contextlib.suppress(OSError):
-                if hashlib.sha256(dest.read_bytes()).hexdigest() == row["sha256"]:
-                    continue
+        if _confined_file_sha256(base, rel, ValueError) == row["sha256"]:
+            continue
         raw = tss.get_source_bytes(drive_root, task_id, rel, container_path=container_path)
         if raw is not None:
-            write_bytes_atomic(dest, raw)
+            _write_confined_atomic(base, rel, raw, ValueError)
             exported += 1
     return exported
 
@@ -670,11 +724,7 @@ def _merge_child_container_inner(canonical: pathlib.Path, drive: pathlib.Path, t
             rel, sha, size, cat = row["path"], row["sha256"], int(row["size"]), row["category"]
             if tss.verify_source_sha256(canonical, task_id, rel, sha, size):
                 continue
-            res = tss._put_with_chunks(
-                canonical, task_id, rel,
-                lambda r=rel: tss.iter_source_chunks(drive, task_id, r, container_path=child_db),
-                digest=sha, size=size, category=cat, source_id=row["source_id"], record_amp=False, verify_existing=True,
-            )
+            res = tss._put_with_chunks(canonical, task_id, rel, lambda r=rel: tss.iter_source_chunks(drive, task_id, r, container_path=child_db), digest=sha, size=size, category=cat, source_id=row["source_id"], record_amp=False, verify_existing=True)
             if not tss.verify_source_sha256(canonical, task_id, rel, sha, size):
                 raise ValueError(f"canonical container readback verification failed: {rel}")
             logical, stored, cnt = amp_totals.get(cat, (0, 0, 0))
@@ -898,19 +948,11 @@ def search_virtual_sources(
 ) -> Tuple[List[Any], bool, bool, bool, int]:
     """Search virtual sources (``sources.sqlite`` + packed checkpoints) without extracting files to disk."""
     seen_handles: set = set()
-    matches, truncated, file_capped, deadline_hit, files_searched = search_container_sources(
-        search_root, query, regex=regex, include=include, max_results=max_results,
-        path_allowed=path_allowed, deadline=deadline, dropped=dropped,
-        skip_existing=skip_existing, seen_handles=seen_handles,
-    )
+    matches, truncated, file_capped, deadline_hit, files_searched = search_container_sources(search_root, query, regex=regex, include=include, max_results=max_results, path_allowed=path_allowed, deadline=deadline, dropped=dropped, skip_existing=skip_existing, seen_handles=seen_handles)
     if truncated or file_capped or deadline_hit or len(matches) >= max_results:
         return matches, truncated, file_capped, deadline_hit, files_searched
     pattern = re.compile(query if regex else re.escape(query))
-    truncated, file_capped, deadline_hit, files_searched = _search_pack_archives(
-        search_root, pattern, include=include, max_results=max_results,
-        path_allowed=path_allowed, deadline=deadline, dropped=dropped,
-        matches=matches, files_searched=files_searched, seen_handles=seen_handles,
-    )
+    truncated, file_capped, deadline_hit, files_searched = _search_pack_archives(search_root, pattern, include=include, max_results=max_results, path_allowed=path_allowed, deadline=deadline, dropped=dropped, matches=matches, files_searched=files_searched, seen_handles=seen_handles)
     return matches, truncated, file_capped, deadline_hit, files_searched
 
 

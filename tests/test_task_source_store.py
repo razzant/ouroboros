@@ -628,7 +628,7 @@ def test_round6_fencing_vacuum_pending_loose_repair_and_confinement(tmp_path, mo
     with pytest.raises(ValueError, match="sha256"):
         tsv.verify_virtual_retained_handle(data, tid_lr, rel_lr, "0" * 64, target_lr)
 
-    # 5. Export / materialization confines intermediate parent symlinks.
+    # 5. Export / materialization & pending restore bytes confine intermediate parent symlinks.
     if hasattr(_os, "symlink"):
         tid_sym = "task-export-sym"
         tss.put_source(data, tid_sym, "workspace_residual/sub/file.txt", b"safe", category="workspace_residual", source_id="s")
@@ -637,8 +637,32 @@ def test_round6_fencing_vacuum_pending_loose_repair_and_confinement(tmp_path, mo
         task_dir = artifacts.task_artifacts_dir(data, tid_sym, create=True)
         (task_dir / "workspace_residual").mkdir(parents=True, exist_ok=True)
         (task_dir / "workspace_residual" / "sub").symlink_to(outside)
-        with pytest.raises(ValueError, match="symlink"):
+        with pytest.raises(ValueError, match="unsafe"):
+            tsv.container_pending_restore_bytes([data])
+        with pytest.raises(ValueError, match="unsafe"):
             tsv.export_sources_to_loose(data, tid_sym)
         report = {"packs": 0, "handles": 0, "bytes": 0}
-        with pytest.raises(evidence_packs.EvidenceCorrupt, match="symlink"):
+        with pytest.raises(evidence_packs.EvidenceCorrupt, match="unsafe"):
             tsv.materialize_containers_for_older_body([data], report)
+
+    # 6. Round 7 Astra #8 / Opus A3 / Carbon Adv #3: crash-interrupted loose repair self-heals on retry and pack_task succeeds.
+    tid_retry = "task-repair-retry"
+    good_retry = b'{"ok": "repaired"}\n'
+    sha_retry = hashlib.sha256(good_retry).hexdigest()
+    rel_retry = f"source_handles/context_checkpoints/owner-wait-{sha_retry}.json"
+    tss.put_source(data, tid_retry, rel_retry, good_retry, category="context_checkpoints", source_id="retry")
+    corrupt_loose = evidence_packs._handle_path(data, tid_retry, rel_retry)
+    corrupt_loose.parent.mkdir(parents=True, exist_ok=True)
+    corrupt_loose.write_bytes(b'{"corrupt_interrupted": ')
+    fences = []
+    tsv.store_checkpoint_if_absent(data, tid_retry, rel_retry, good_retry, source_id="retry", fence=lambda: fences.append(1))
+    assert fences == [1]
+    assert not corrupt_loose.exists()
+    from ouroboros import evidence_packer
+
+    with evidence_packer.pack_sweep(data) as swp_retry:
+        swp_retry.unknown = False
+        with monkeypatch.context() as mp:
+            mp.setattr(evidence_packer, "plan_reader_proof", lambda *_a, **_k: None)
+            pack_out = evidence_packs.pack_task(data, tid_retry, sweep=swp_retry)
+    assert int(pack_out.get("packed") or 0) >= 1 and evidence_packs.handle_bytes(data, tid_retry, rel_retry) == good_retry

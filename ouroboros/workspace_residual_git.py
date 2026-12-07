@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-import json, os, pathlib, re, subprocess, tempfile, time
-from typing import Any, Dict, List, Mapping, Optional, Tuple
+import contextlib, json, os, pathlib, re, shutil, subprocess, tempfile, time
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple
 
 
 class ResidualCaptureRefused(ValueError):
@@ -75,15 +75,15 @@ def parse_patch_index_entries(patch_bytes: bytes) -> Dict[str, Tuple[str, str]]:
 
 
 def readonly_patch_unsaved(path: pathlib.Path, remaining: List[str], base: str, patch: pathlib.Path) -> List[str]:
-    """Verify ``remaining`` against ``patch`` and ``base`` with ZERO temp dirs and ZERO Git indexes."""
+    """Verify ``remaining`` against ``patch`` and ``base`` with ZERO child-config trust and ZERO Git indexes."""
     from ouroboros import subagent_worktrees as sw
 
     entries = parse_patch_index_entries(patch.read_bytes())
-    env = safe_git_env()
-    sf = ("-c", "core.fsmonitor=false", "-c", "core.hooksPath=")
+    env = safe_git_env(ceiling=path.parent)
     base_oids: Dict[str, Tuple[str, str]] = {}
-    if base:
-        tree_raw = sw._git_env(path, *sf, "ls-tree", "-z", base, "--", *remaining, env=env, check=False).stdout
+    if base and _resolve_host_git_layout(path) is not None:
+        with host_git_capture_env(path) as (op_env, _layout):
+            tree_raw = sw._git_env(path, *_SAFE_GIT_FLAGS, "ls-tree", "-z", base, "--", *remaining, env=op_env, check=False).stdout
         for item in tree_raw.split(b"\0"):
             if b"\t" in item:
                 meta, r = item.split(b"\t", 1)
@@ -100,7 +100,7 @@ def readonly_patch_unsaved(path: pathlib.Path, remaining: List[str], base: str, 
                 unsaved.append(rel)
             continue
         if stat_is_lnk := ((st.st_mode & 0o170000) == 0o120000):
-            oid = sw._git_env(path, *sf, "hash-object", "--no-filters", "--stdin", env=env,
+            oid = sw._git_env(path, *_SAFE_GIT_FLAGS, "hash-object", "--no-filters", "--stdin", env=env,
                              input_bytes=os.fsencode(os.readlink(path / rel))).stdout.decode().strip()
             live_oids[rel] = ("120000", oid)
         elif (st.st_mode & 0o170000) == 0o100000:
@@ -110,7 +110,7 @@ def readonly_patch_unsaved(path: pathlib.Path, remaining: List[str], base: str, 
             unsaved.append(rel)
         del stat_is_lnk
     if regular:
-        hashed = sw._git_env(path, *sf, "hash-object", "--no-filters", "--stdin-paths", env=env,
+        hashed = sw._git_env(path, *_SAFE_GIT_FLAGS, "hash-object", "--no-filters", "--stdin-paths", env=env,
                              input_bytes=b"".join(_git_quote(rel) + b"\n" for rel in regular)).stdout.decode().split()
         if len(hashed) != len(regular):
             return list(remaining)
@@ -126,135 +126,526 @@ def readonly_patch_unsaved(path: pathlib.Path, remaining: List[str], base: str, 
     return unsaved
 
 
-def safe_git_env(extra: Optional[Dict[str, str]] = None) -> Dict[str, str]:
-    """Host-isolated Git environment with locks disabled and external protocols barred."""
+_HEX_SHA_RE = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
+_MAX_COMMIT_CAPTURE_BYTES = 64 * 1024 * 1024
+_SAFE_GIT_FLAGS = (
+    "-c", "core.fsmonitor=false",
+    "-c", "core.hooksPath=",
+    "-c", "core.pager=cat",
+    "-c", "diff.external=",
+    "-c", "log.showSignature=false",
+    "-c", "gpg.program=false",
+    "-c", "gpg.ssh.program=false",
+    "-c", f"core.attributesFile={os.devnull}",
+    "-c", "core.autocrlf=false",
+    "-c", "core.eol=lf",
+    "-c", "core.safecrlf=false",
+)
+
+
+def safe_git_env(extra: Optional[Dict[str, str]] = None, *, ceiling: Optional[pathlib.Path] = None) -> Dict[str, str]:
+    """Host-isolated Git environment with locks disabled, env configs stripped, and external protocols barred."""
     from ouroboros import subagent_worktrees as sw
 
-    env = {**sw.isolated_git_env(), "GIT_OPTIONAL_LOCKS": "0", "GIT_ALLOW_PROTOCOL": "file"}
+    env = sw.isolated_git_env()
+    for key in list(env):
+        if key in ("GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT", "GIT_EXTERNAL_DIFF", "GIT_DIFF_OPTS") or key.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_")):
+            env.pop(key, None)
+    env.update({"GIT_OPTIONAL_LOCKS": "0", "GIT_ALLOW_PROTOCOL": "file", "GIT_ATTR_NOSYSTEM": "1", "LC_ALL": "C"})
+    if ceiling is not None:
+        env["GIT_CEILING_DIRECTORIES"] = str(ceiling)
     if extra:
         env.update(extra)
     return env
 
 
-def safe_seat_ignored_and_tip(area: pathlib.Path, git: Optional[Mapping[str, Any]] = None) -> Tuple[List[str], str]:
-    """Inspect a checking area's ignored paths and HEAD tip without consulting child ``.git/config``/index."""
+def _read_regular_text(path: pathlib.Path, *, limit: int = 1024 * 1024) -> Optional[str]:
+    if not os.path.lexists(path) or path.is_symlink() or not path.is_file():
+        return None
+    if path.lstat().st_size > limit:
+        return None
+    return path.read_text(encoding="utf-8", errors="replace")
+
+
+def _read_head_sha(admin_dir: Optional[pathlib.Path], common_dir: pathlib.Path) -> str:
+    """Resolve ``<admin_dir>/HEAD`` by plain file reads without invoking Git on child config."""
+    if admin_dir is None or admin_dir.is_symlink() or not admin_dir.is_dir():
+        return ""
+    cur: Optional[str] = _read_regular_text(admin_dir / "HEAD", limit=4096)
+    if cur is None:
+        return ""
+    for _ in range(6):
+        val = cur.strip()
+        if _HEX_SHA_RE.match(val):
+            return val
+        if not val.lower().startswith("ref:"):
+            return ""
+        ref = val.split(":", 1)[1].strip()
+        if not ref.startswith("refs/") or "\\" in ref or "\x00" in ref or ".." in pathlib.PurePosixPath(ref).parts:
+            return ""
+        nxt: Optional[str] = None
+        for root_dir in (admin_dir, common_dir):
+            cand = root_dir.joinpath(*ref.split("/"))
+            # Check intermediate components below root_dir for symlinks.
+            rel_cursor = root_dir
+            safe_ref = True
+            for part in ref.split("/"):
+                rel_cursor = rel_cursor / part
+                if rel_cursor.is_symlink():
+                    safe_ref = False
+                    break
+            if safe_ref and (txt := _read_regular_text(cand, limit=4096)) is not None:
+                nxt = txt
+                break
+        if nxt is not None:
+            cur = nxt
+            continue
+        packed = _read_regular_text(common_dir / "packed-refs", limit=16 * 1024 * 1024)
+        if packed is not None:
+            for line in packed.splitlines():
+                if not line or line.startswith(("#", "^")):
+                    continue
+                parts = line.split()
+                if len(parts) >= 2 and parts[1] == ref and _HEX_SHA_RE.match(parts[0]):
+                    return parts[0]
+        return ""
+    return ""
+
+
+def _find_worktree_admin_dir(area: pathlib.Path, common_dir: pathlib.Path, git_dir_hint: Optional[str] = None) -> Optional[pathlib.Path]:
+    common_res = common_dir.resolve(strict=False)
+    if git_dir_hint:
+        cand = pathlib.Path(git_dir_hint)
+        if not cand.is_symlink() and cand.is_dir() and cand.resolve(strict=False).is_relative_to(common_res):
+            head_p = cand / "HEAD"
+            if head_p.is_file() and not head_p.is_symlink():
+                return cand
+    wt_root = common_dir / "worktrees"
+    if wt_root.is_symlink() or not wt_root.is_dir():
+        return None
+    area_res = area.resolve(strict=False)
+    with contextlib.suppress(OSError), os.scandir(wt_root) as listing:
+        for entry in listing:
+            if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
+                continue
+            cand = pathlib.Path(entry.path)
+            gd_text = _read_regular_text(cand / "gitdir", limit=4096)
+            if gd_text is None:
+                continue
+            gd_path = pathlib.Path(gd_text.splitlines()[0].strip()) if gd_text.splitlines() else None
+            if gd_path is not None and gd_path.parent.resolve(strict=False) == area_res:
+                return cand
+    return None
+
+
+def _resolve_host_git_layout(area: pathlib.Path, git: Optional[Mapping[str, Any]] = None) -> Optional[Dict[str, Any]]:
+    """Resolve ``(admin_dir, common_dir, objects, head_sha)`` without reading child ``.git/config``."""
     from ouroboros import subagent_worktrees as sw
 
     if area.is_symlink():
         raise ResidualCaptureRefused("capture_unproven", f"checking area is a symlink: {area}")
+    if git and git.get("objects"):
+        objects = pathlib.Path(str(git["objects"]))
+        if objects.is_symlink() or not objects.is_dir():
+            raise ResidualCaptureRefused("capture_unproven", f"git objects path is unsafe: {objects}")
+        common = pathlib.Path(str(git["common_dir"])) if git.get("common_dir") else objects.parent
+        if common.is_symlink() or not common.is_dir():
+            raise ResidualCaptureRefused("capture_unproven", f"git common_dir is unsafe: {common}")
+        admin = _find_worktree_admin_dir(area, common, str(git.get("git_dir") or "") or None)
+        return {"admin_dir": admin, "common_dir": common, "objects": objects,
+                "head_sha": _read_head_sha(admin, common) if admin is not None else ""}
     git_entry = area / ".git"
-    objects: Optional[pathlib.Path] = pathlib.Path(str(git["objects"])) if git and git.get("objects") else None
-    if objects is not None:
-        if objects.is_symlink():
-            raise ResidualCaptureRefused("capture_unproven", f"git objects path is a symlink: {objects}")
-    elif git_entry.is_symlink():
+    if git_entry.is_symlink():
         raise ResidualCaptureRefused("capture_unproven", f".git is a symlink: {git_entry}")
-    elif git_entry.is_dir():
+    if not git_entry.exists():
+        return None
+    if git_entry.is_dir():
         if refusal := sw.payload_git_metadata_refusal(area):
             raise ResidualCaptureRefused("capture_unproven", refusal)
+        admin = common = git_entry
         objects = git_entry / "objects"
     elif git_entry.is_file():
-        first = git_entry.read_text(encoding="utf-8", errors="replace").splitlines()[0].strip()
+        lines = (_read_regular_text(git_entry, limit=4096) or "").splitlines()
+        first = lines[0].strip() if lines else ""
         if not first.lower().startswith("gitdir:"):
             raise ResidualCaptureRefused("capture_unproven", f"invalid .git file: {git_entry}")
-        raw_gd = first.split(":", 1)[1].strip()
-        raw_gd_path = pathlib.Path(raw_gd)
+        raw_gd_path = pathlib.Path(first.split(":", 1)[1].strip())
         raw_gd_path = raw_gd_path if raw_gd_path.is_absolute() else (area / raw_gd_path)
-        if raw_gd_path.is_symlink():
-            raise ResidualCaptureRefused("capture_unproven", f"unsafe linked gitdir symlink: {raw_gd_path}")
+        if raw_gd_path.is_symlink() or not raw_gd_path.is_dir():
+            raise ResidualCaptureRefused("capture_unproven", f"unsafe linked gitdir: {raw_gd_path}")
         gd = raw_gd_path.resolve(strict=False)
+        if gd.is_relative_to(area.resolve(strict=False)):
+            raise ResidualCaptureRefused("capture_unproven", f"gitdir inside checkout is refused: {gd}")
         if (gd / "config").is_symlink():
             raise ResidualCaptureRefused("capture_unproven", f"unsafe linked config symlink: {gd / 'config'}")
         if (gd / "objects").is_dir() and not (gd / "objects").is_symlink():
-            objects = gd / "objects"
+            common, objects = gd, gd / "objects"
         else:
             cm = gd / "commondir"
-            if not cm.is_file() or cm.is_symlink():
+            cm_text = _read_regular_text(cm, limit=4096)
+            if cm_text is None:
                 raise ResidualCaptureRefused("capture_unproven", f"unsafe linked gitdir: {gd}")
-            raw_c = pathlib.Path(cm.read_text(encoding="utf-8", errors="replace").strip())
+            raw_c = pathlib.Path(cm_text.strip())
             raw_c = raw_c if raw_c.is_absolute() else (gd / raw_c)
-            if raw_c.is_symlink():
-                raise ResidualCaptureRefused("capture_unproven", f"unsafe commondir symlink: {raw_c}")
+            if raw_c.is_symlink() or not raw_c.is_dir():
+                raise ResidualCaptureRefused("capture_unproven", f"unsafe commondir: {raw_c}")
             common = raw_c.resolve(strict=False)
             if (common / "objects").is_symlink() or not (common / "objects").is_dir():
                 raise ResidualCaptureRefused("capture_unproven", f"unsafe common objects dir: {common}")
             objects = common / "objects"
+        admin = gd
     else:
-        return [], ""
+        raise ResidualCaptureRefused("capture_unproven", f"unsupported .git entry: {git_entry}")
+    return {"admin_dir": admin, "common_dir": common, "objects": objects, "head_sha": _read_head_sha(admin, common)}
 
-    base_env = safe_git_env()
-    sf = ("-c", "core.fsmonitor=false", "-c", "core.hooksPath=", "-c", "core.pager=cat", "-c", "diff.external=")
-    tip = ""
-    if not git_entry.is_symlink():
-        tip_res = sw._git_env(area, *sf, "rev-parse", "--verify", "HEAD", env=base_env, check=False)
-        tip = tip_res.stdout.decode("utf-8", "replace").strip() if tip_res.returncode == 0 else ""
-    with sw.payload_capture_git_env(area, objects=objects) as cap_env:
-        op_env = {**cap_env, "GIT_OPTIONAL_LOCKS": "0", "LC_ALL": "C"}
-        sw._git_env(area, *sf, "read-tree", "--empty", env=op_env)
-        inv = sw._git_env(
-            area, *sf, "ls-files", "--others", "--ignored", "--exclude-standard", "-z", env=op_env,
-        )
+
+def _copy_branch_refs_to_control(common_dir: pathlib.Path, control_git: pathlib.Path) -> None:
+    lines: List[str] = []
+    if packed := _read_regular_text(common_dir / "packed-refs", limit=16 * 1024 * 1024):
+        for line in packed.splitlines():
+            parts = line.split()
+            if len(parts) >= 2 and parts[1].startswith("refs/heads/") and _HEX_SHA_RE.match(parts[0]):
+                lines.append(f"{parts[0]} {parts[1]}")
+    heads_root = common_dir / "refs" / "heads"
+    if heads_root.is_dir() and not heads_root.is_symlink():
+        for cur, dirs, files in os.walk(heads_root, followlinks=False):
+            dirs[:] = [d for d in dirs if not (pathlib.Path(cur) / d).is_symlink()]
+            for name in files:
+                fp = pathlib.Path(cur) / name
+                if (txt := _read_regular_text(fp, limit=256)) and _HEX_SHA_RE.match(txt.strip()):
+                    rel = fp.relative_to(common_dir).as_posix()
+                    lines.append(f"{txt.strip()} {rel}")
+    if lines:
+        (control_git / "packed-refs").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def _rmtree_control(root: pathlib.Path) -> None:
+    """Remove host-owned temporary Git control dir without triggering checkout deletion hooks."""
+    def _onerror(_fn, path, _exc_info):
+        try:
+            os.chmod(path, 0o700)
+            os.unlink(path) if os.path.islink(path) or os.path.isfile(path) else os.rmdir(path)
+        except OSError:
+            pass
+
+    if root.exists() or root.is_symlink():
+        shutil.rmtree(root, onerror=_onerror)
+
+
+@contextlib.contextmanager
+def host_git_capture_env(
+    area: pathlib.Path, *, git: Optional[Mapping[str, Any]] = None, seed_tree: str = "",
+    preserve_index: bool = False, include_refs: bool = False,
+):
+    """Run read/capture Git commands exclusively inside a host-owned control GIT_DIR."""
+    from ouroboros import subagent_worktrees as sw
+
+    layout = _resolve_host_git_layout(area, git)
+    if layout is None:
+        raise ResidualCaptureRefused("capture_unproven", f"no git repository at {area}")
+    resolved = pathlib.Path(area).resolve()
+    control = pathlib.Path(tempfile.mkdtemp(prefix="obo-payload-capture-"))
+    try:
+        cap_env = safe_git_env(ceiling=area.parent)
+        res = sw._git_env(control, "init", "--template=", env=cap_env, check=False)
+        if res.returncode != 0:
+            raise ResidualCaptureRefused("capture_unproven", f"could not initialize control git dir: {control}")
+        alternates = control / ".git" / "objects" / "info" / "alternates"
+        alternates.parent.mkdir(parents=True, exist_ok=True)
+        alternates.write_bytes((str(pathlib.Path(layout["objects"]).resolve()) + "\n").encode("utf-8"))
+        index = control / "index"
+        os.close(os.open(index, os.O_CREAT | os.O_WRONLY, 0o600))
+        cap_env["GIT_DIR"] = str(control / ".git")
+        cap_env["GIT_WORK_TREE"] = str(resolved)
+        cap_env["GIT_INDEX_FILE"] = str(index)
+        op_env = cap_env
+        control_git = control / ".git"
+        if exc_text := _read_regular_text(layout["common_dir"] / "info" / "exclude", limit=1024 * 1024):
+            info_dir = control_git / "info"
+            info_dir.mkdir(parents=True, exist_ok=True)
+            (info_dir / "exclude").write_text(exc_text, encoding="utf-8")
+        head_sha = str(layout["head_sha"] or "")
+        if head_sha:
+            kind = sw._git_env(area, *_SAFE_GIT_FLAGS, "cat-file", "-t", head_sha, env=op_env, check=False)
+            if kind.returncode != 0 or kind.stdout.strip() != b"commit":
+                raise ResidualCaptureRefused("capture_unproven", f"unverifiable HEAD commit: {head_sha}")
+            (control_git / "HEAD").write_text(head_sha + "\n", encoding="ascii")
+        if include_refs:
+            _copy_branch_refs_to_control(layout["common_dir"], control_git)
+        admin_dir = layout["admin_dir"]
+        if preserve_index:
+            idx_src = (admin_dir / "index") if admin_dir is not None else None
+            if idx_src is not None and os.path.lexists(idx_src):
+                if idx_src.is_symlink() or not idx_src.is_file():
+                    raise ResidualCaptureRefused("capture_unproven", f"unsafe index file: {idx_src}")
+                shutil.copyfile(idx_src, cap_env["GIT_INDEX_FILE"])
+            elif head_sha:
+                sw._git_env(area, *_SAFE_GIT_FLAGS, "read-tree", head_sha, env=op_env)
+            else:
+                sw._git_env(area, *_SAFE_GIT_FLAGS, "read-tree", "--empty", env=op_env)
+        else:
+            primary = seed_tree or head_sha
+            if primary:
+                sw._git_env(area, *_SAFE_GIT_FLAGS, "read-tree", primary, env=op_env)
+                if seed_tree and head_sha:
+                    head_tree = sw._git_env(area, *_SAFE_GIT_FLAGS, "rev-parse", f"{head_sha}^{{tree}}", env=op_env, check=False).stdout.decode("ascii", "replace").strip()
+                    if head_tree and head_tree != seed_tree:
+                        extra_rows = sw._git_env(area, *_SAFE_GIT_FLAGS, "ls-tree", "-r", "-z", head_sha, env=op_env).stdout.split(b"\0")
+                        feed = []
+                        for row in extra_rows:
+                            if b"\t" not in row:
+                                continue
+                            meta, rpath = row.split(b"\t", 1)
+                            parts = meta.split()
+                            if len(parts) >= 3:
+                                feed.append(parts[0] + b" " + parts[2] + b" 0\t" + rpath)
+                        if feed:
+                            sw._git_env(area, *_SAFE_GIT_FLAGS, "update-index", "-z", "--index-info", env=op_env, input_bytes=b"\0".join(feed) + b"\0")
+            else:
+                sw._git_env(area, *_SAFE_GIT_FLAGS, "read-tree", "--empty", env=op_env)
+        yield op_env, layout
+    finally:
+        _rmtree_control(control)
+
+
+def safe_seat_ignored_and_tip(area: pathlib.Path, git: Optional[Mapping[str, Any]] = None, *, seed_tree: str = "") -> Tuple[List[str], str]:
+    """Inspect a checking area's ignored paths and HEAD tip without consulting child ``.git/config``/index."""
+    from ouroboros import subagent_worktrees as sw
+
+    if _resolve_host_git_layout(area, git) is None:
+        return [], ""
+    with host_git_capture_env(area, git=git, seed_tree=seed_tree, preserve_index=False) as (op_env, layout):
+        inv = sw._git_env(area, *_SAFE_GIT_FLAGS, "ls-files", "--others", "--ignored", "--exclude-standard", "-z", env=op_env)
     ignored = sorted({r for raw in inv.stdout.split(b"\0") if raw and (r := os.fsdecode(raw).rstrip("/"))})
-    return ignored, tip
+    return ignored, str(layout["head_sha"] or "")
 
 
 def safe_checkout_work(path: pathlib.Path, git: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
-    """Host-safe checkout inspection matching ``body_candidate.checkout_work`` without host/child hooks."""
+    """Host-safe checkout inspection matching ``body_candidate.checkout_work`` without host/child hooks or filters."""
     from ouroboros import subagent_worktrees as sw
 
-    ignored, tip = safe_seat_ignored_and_tip(path, git)
-    status = sw._git_env(
-        path, "-c", "core.fsmonitor=false", "-c", "core.hooksPath=", "-c", "core.pager=cat",
-        "status", "--porcelain", "-z", "--untracked-files=all", "--no-renames", env=safe_git_env(),
-    ).stdout
+    if _resolve_host_git_layout(path, git) is None:
+        return {"tracked": [], "untracked": [], "ignored": [], "tip": ""}
+    with host_git_capture_env(path, git=git, preserve_index=True) as (op_env, layout):
+        status = sw._git_env(path, *_SAFE_GIT_FLAGS, "status", "--porcelain", "-z", "--untracked-files=all", "--no-renames", env=op_env).stdout
+        inv = sw._git_env(path, *_SAFE_GIT_FLAGS, "ls-files", "--others", "--ignored", "--exclude-standard", "-z", env=op_env).stdout
     tracked = [chunk[3:].decode("utf-8", "surrogateescape") for chunk in status.split(b"\0") if chunk and not chunk.startswith(b"??")]
     untracked = [chunk[3:].decode("utf-8", "surrogateescape") for chunk in status.split(b"\0") if chunk.startswith(b"??")]
-    return {"tracked": tracked, "untracked": untracked, "ignored": ignored, "tip": tip}
+    ignored = sorted({r for raw in inv.split(b"\0") if raw and (r := os.fsdecode(raw).rstrip("/"))})
+    return {"tracked": tracked, "untracked": untracked, "ignored": ignored, "tip": str(layout["head_sha"] or "")}
 
 
-def capture_git_commits(path: pathlib.Path, commit_base: str, tip: str, env: Optional[Dict[str, str]] = None) -> Tuple[bytes, bytes]:
-    """Capture unpushed commit patches and (for merge/patchless ranges) a verified Git bundle."""
+def safe_staged_diverging_paths(path: pathlib.Path, git: Optional[Mapping[str, Any]] = None) -> List[str]:
     from ouroboros import subagent_worktrees as sw
 
-    if not commit_base:
-        return b"", b""
-    g_env = safe_git_env(env)
-    sf = ("-c", "core.fsmonitor=false", "-c", "core.hooksPath=", "-c", "core.pager=cat", "-c", "diff.external=")
-    rev_spec = "HEAD" if commit_base == "__root__" else f"{commit_base}..HEAD"
-    count = int(sw._git_env(path, *sf, "rev-list", "--count", rev_spec, env=g_env).stdout.strip() or "0")
-    if count == 0:
-        return b"", b""
-    fp_flags = ("format-patch", "--stdout", "--binary", "--no-ext-diff", "--no-textconv")
-    if commit_base == "__root__":
-        commits_bytes = sw._git_env(path, *sf, *fp_flags, "--root", "HEAD", env=g_env).stdout
-    else:
-        commits_bytes = sw._git_env(path, *sf, *fp_flags, rev_spec, env=g_env).stdout
-    merges = sw._git_env(path, *sf, "rev-list", "--merges", rev_spec, env=g_env).stdout.strip()
-    bundle_bytes = b""
-    if merges or not commits_bytes:
-        if not tip:
-            raise ResidualCaptureRefused("commits_unprotected", f"missing HEAD tip for bundle capture ({rev_spec})")
-        is_anc = (
-            commit_base != "__root__"
-            and sw._git_env(path, *sf, "merge-base", "--is-ancestor", commit_base, "HEAD", env=g_env, check=False).returncode == 0
+    if _resolve_host_git_layout(path, git) is None:
+        return []
+    with host_git_capture_env(path, git=git, preserve_index=True) as (op_env, _layout):
+        raw = sw._git_env(path, *_SAFE_GIT_FLAGS, "status", "--porcelain", "-z", "--untracked-files=no", "--no-renames", env=op_env).stdout
+    return [c[3:].decode("utf-8", "surrogateescape") for c in raw.split(b"\0") if len(c) > 3 and c[0:1] not in (b" ", b"?") and c[1:2] != b" "]
+
+
+def safe_work_fingerprint_index(path: pathlib.Path, git: Optional[Mapping[str, Any]] = None) -> bytes:
+    from ouroboros import subagent_worktrees as sw
+
+    if _resolve_host_git_layout(path, git) is None:
+        return b""
+    with host_git_capture_env(path, git=git, preserve_index=True) as (op_env, _layout):
+        return sw._git_env(path, *_SAFE_GIT_FLAGS, "ls-files", "-s", "-z", env=op_env).stdout
+
+
+def safe_index_path(path: pathlib.Path, git: Optional[Mapping[str, Any]] = None) -> Optional[pathlib.Path]:
+    layout = _resolve_host_git_layout(path, git)
+    return (layout["admin_dir"] / "index") if layout and layout.get("admin_dir") else None
+
+
+def safe_git_diffs(path: pathlib.Path, exclude_paths: Iterable[str] = (), *, git: Optional[Mapping[str, Any]] = None) -> Tuple[bytes, bytes, bytes]:
+    from ouroboros import subagent_worktrees as sw
+
+    if _resolve_host_git_layout(path, git) is None:
+        return b"", b"", b""
+    ps = ["--", ".", *(f":(exclude,literal){rel}" for rel in sorted(exclude_paths))] if exclude_paths else []
+    diff_flags = (*_SAFE_GIT_FLAGS, "diff", "--binary", "--no-ext-diff", "--no-textconv", "--no-color")
+    with host_git_capture_env(path, git=git, preserve_index=True) as (op_env, _layout):
+        return (
+            sw._git_env(path, *diff_flags, "HEAD", *ps, env=op_env).stdout,
+            sw._git_env(path, *diff_flags, "--cached", "HEAD", *ps, env=op_env).stdout,
+            sw._git_env(path, *diff_flags, *ps, env=op_env).stdout,
         )
-        bundle_args = [f"^{commit_base}", "HEAD"] if is_anc else ["HEAD"]
-        try:
-            with tempfile.TemporaryDirectory() as tmp_dir:
-                tmp_bundle = pathlib.Path(tmp_dir) / "commits.bundle"
-                sw._git_env(path, *sf, "bundle", "create", str(tmp_bundle), *bundle_args, env=g_env)
-                sw._git_env(path, *sf, "bundle", "verify", str(tmp_bundle), env=g_env)
-                heads = sw._git_env(path, *sf, "bundle", "list-heads", str(tmp_bundle), env=g_env).stdout.decode("utf-8", "replace")
-                if not any(line.split() == [tip, "HEAD"] for line in heads.splitlines()):
-                    raise ResidualCaptureRefused("commits_unprotected", f"bundle missing expected HEAD tip {tip}")
-                bundle_bytes = tmp_bundle.read_bytes()
-        except ResidualCaptureRefused:
-            raise
-        except Exception as exc:
-            raise ResidualCaptureRefused("commits_unprotected", f"could not create verified bundle for {rev_spec}: {exc}") from exc
-        if not bundle_bytes:
-            raise ResidualCaptureRefused("commits_unprotected", f"empty bundle for {rev_spec}")
-    return commits_bytes, bundle_bytes
+
+
+def safe_has_diff(path: pathlib.Path, *, git: Optional[Mapping[str, Any]] = None) -> bool:
+    from ouroboros import subagent_worktrees as sw
+
+    if _resolve_host_git_layout(path, git) is None:
+        return False
+    flags = (*_SAFE_GIT_FLAGS, "diff", "--quiet", "--no-ext-diff", "--no-textconv")
+    with host_git_capture_env(path, git=git, preserve_index=True) as (op_env, _layout):
+        return (
+            sw._git_env(path, *flags, "HEAD", env=op_env, check=False).returncode != 0
+            or sw._git_env(path, *flags, "--cached", "HEAD", env=op_env, check=False).returncode != 0
+        )
+
+
+def safe_seat_unanchored_count(area: pathlib.Path, tip: str, *, git: Optional[Mapping[str, Any]] = None) -> int:
+    from ouroboros import subagent_worktrees as sw
+
+    with host_git_capture_env(area, git=git, include_refs=True) as (op_env, _layout):
+        return int(sw._git_env(area, *_SAFE_GIT_FLAGS, "rev-list", "--count", tip, "--not", "--branches", env=op_env).stdout.strip() or "0")
+
+
+def safe_commit_header(area: pathlib.Path, tip: str, *, git: Optional[Mapping[str, Any]] = None) -> List[str]:
+    from ouroboros import subagent_worktrees as sw
+
+    with host_git_capture_env(area, git=git) as (op_env, _layout):
+        return sw._git_env(area, *_SAFE_GIT_FLAGS, "show", "-s", "--no-show-signature", "--format=%T%n%P%n%s", tip, env=op_env).stdout.decode("utf-8", "replace").splitlines()
+
+
+def capture_git_commits(
+    path: pathlib.Path, commit_base: str, tip: str, env: Optional[Dict[str, str]] = None, *, git: Optional[Mapping[str, Any]] = None,
+) -> Tuple[bytes, bytes, List[str]]:
+    """Capture unpushed commit patches and (for merge/patchless ranges) a verified bundle under host-owned Git."""
+    from ouroboros import subagent_worktrees as sw
+
+    del env  # Always execute strictly inside host_git_capture_env, never child config.
+    if not commit_base:
+        return b"", b"", []
+    rev_spec = "HEAD" if commit_base == "__root__" else f"{commit_base}..HEAD"
+    with host_git_capture_env(path, git=git) as (op_env, _layout):
+        count = int(sw._git_env(path, *_SAFE_GIT_FLAGS, "rev-list", "--count", rev_spec, env=op_env).stdout.strip() or "0")
+        if count == 0:
+            return b"", b"", []
+        fp_flags = (*_SAFE_GIT_FLAGS, "format-patch", "--stdout", "--binary", "--no-ext-diff", "--no-textconv", "--no-show-signature")
+        fp_args = ("--root", "HEAD") if commit_base == "__root__" else (rev_spec,)
+        with tempfile.TemporaryFile() as fp_tmp:
+            res = subprocess.run(["git", *fp_flags, *fp_args], cwd=str(path), stdout=fp_tmp, stderr=subprocess.PIPE, env=op_env, timeout=300)
+            if res.returncode != 0:
+                raise ResidualCaptureRefused("commits_unprotected", f"format-patch failed for {rev_spec}")
+            if fp_tmp.tell() > _MAX_COMMIT_CAPTURE_BYTES:
+                raise ResidualCaptureRefused("commits_unprotected", f"commit patches exceed size bound ({rev_spec})")
+            fp_tmp.seek(0)
+            commits_bytes = fp_tmp.read()
+        merges = sw._git_env(path, *_SAFE_GIT_FLAGS, "rev-list", "--merges", rev_spec, env=op_env).stdout.strip()
+        bundle_bytes = b""
+        covered_args: List[str] = ["HEAD"] if commit_base == "__root__" else [rev_spec]
+        if merges or not commits_bytes:
+            if not tip:
+                raise ResidualCaptureRefused("commits_unprotected", f"missing HEAD tip for bundle capture ({rev_spec})")
+            is_anc = (
+                commit_base != "__root__"
+                and sw._git_env(path, *_SAFE_GIT_FLAGS, "merge-base", "--is-ancestor", commit_base, "HEAD", env=op_env, check=False).returncode == 0
+            )
+            bundle_args = [f"^{commit_base}", "HEAD"] if is_anc else ["HEAD"]
+            try:
+                with tempfile.TemporaryDirectory() as tmp_dir:
+                    tmp_bundle = pathlib.Path(tmp_dir) / "commits.bundle"
+                    sw._git_env(path, *_SAFE_GIT_FLAGS, "bundle", "create", str(tmp_bundle), *bundle_args, env=op_env)
+                    sw._git_env(path, *_SAFE_GIT_FLAGS, "bundle", "verify", str(tmp_bundle), env=op_env)
+                    heads = sw._git_env(path, *_SAFE_GIT_FLAGS, "bundle", "list-heads", str(tmp_bundle), env=op_env).stdout.decode("utf-8", "replace")
+                    if not any(line.split() == [tip, "HEAD"] for line in heads.splitlines()):
+                        raise ResidualCaptureRefused("commits_unprotected", f"bundle missing expected HEAD tip {tip}")
+                    if tmp_bundle.stat().st_size > _MAX_COMMIT_CAPTURE_BYTES:
+                        raise ResidualCaptureRefused("commits_unprotected", f"bundle exceeds size bound ({rev_spec})")
+                    bundle_bytes = tmp_bundle.read_bytes()
+            except ResidualCaptureRefused:
+                raise
+            except Exception as exc:
+                raise ResidualCaptureRefused("commits_unprotected", f"could not create verified bundle for {rev_spec}: {exc}") from exc
+            if not bundle_bytes:
+                raise ResidualCaptureRefused("commits_unprotected", f"empty bundle for {rev_spec}")
+            covered_args = bundle_args
+        return commits_bytes, bundle_bytes, covered_args
+
+
+def scan_git_objects_for_secrets(
+    area: pathlib.Path, rev_args: Iterable[str], secret_values: Any,
+    *, git: Optional[Mapping[str, Any]] = None, include_staged_exclude: Optional[Iterable[str]] = None,
+) -> bool:
+    """Stream raw commits, trees, and binary/text blobs across ``rev_args`` + staged index deltas into ``SecretScan``."""
+    if not secret_values:
+        return False
+    rev_list = list(rev_args or ())
+    if not rev_list and include_staged_exclude is None:
+        return False
+    from ouroboros import subagent_worktrees as sw
+    from ouroboros.secret_masking import SecretScan
+
+    excl = set(include_staged_exclude or ())
+    try:
+        with host_git_capture_env(area, git=git, preserve_index=(include_staged_exclude is not None)) as (op_env, layout):
+            oids: set[str] = set()
+            if rev_list:
+                obj_raw = sw._git_env(area, *_SAFE_GIT_FLAGS, "rev-list", "--objects", *rev_list, env=op_env).stdout.decode("utf-8", "replace")
+                for line in obj_raw.splitlines():
+                    tok = line.split(None, 1)[0] if line else ""
+                    if _HEX_SHA_RE.match(tok):
+                        oids.add(tok)
+            if include_staged_exclude is not None:
+                diff_cmds = [("diff", "--cached", "--raw", "--no-abbrev", "-z", "--no-renames", "HEAD")] if layout.get("head_sha") else []
+                diff_cmds.append(("diff", "--raw", "--no-abbrev", "-z", "--no-renames"))
+                for d_cmd in diff_cmds:
+                    raw = sw._git_env(area, *_SAFE_GIT_FLAGS, *d_cmd, env=op_env).stdout
+                    tokens = raw.split(b"\0")
+                    i = 0
+                    while i + 1 < len(tokens):
+                        hdr, rpath = tokens[i], os.fsdecode(tokens[i + 1])
+                        i += 2
+                        if not hdr.startswith(b":"):
+                            continue
+                        parts = hdr[1:].decode("ascii", "replace").split()
+                        if len(parts) < 4 or rpath in excl:
+                            continue
+                        for oid in (parts[2], parts[3]):
+                            if _HEX_SHA_RE.match(oid) and set(oid) != {"0"}:
+                                oids.add(oid)
+            if not oids:
+                return False
+            with tempfile.TemporaryFile() as oid_fh:
+                for oid in sorted(oids):
+                    oid_fh.write((oid + "\n").encode("ascii"))
+                oid_fh.seek(0)
+                proc = subprocess.Popen(
+                    ["git", *_SAFE_GIT_FLAGS, "cat-file", "--batch"],
+                    cwd=str(area), env=op_env, stdin=oid_fh, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                )
+                try:
+                    assert proc.stdout is not None
+                    for _ in range(len(oids)):
+                        hdr_line = proc.stdout.readline()
+                        if not hdr_line:
+                            raise ResidualCaptureRefused("installation_secret", "unexpected EOF scanning git objects")
+                        h_parts = hdr_line.decode("ascii", "replace").split()
+                        if len(h_parts) != 3 or not h_parts[2].isdigit():
+                            raise ResidualCaptureRefused("installation_secret", f"unreadable git object during secret scan: {hdr_line!r}")
+                        scan = SecretScan(secret_values)
+                        rem = int(h_parts[2])
+                        while rem > 0:
+                            chunk = proc.stdout.read(min(65536, rem))
+                            if not chunk:
+                                raise ResidualCaptureRefused("installation_secret", "truncated git object stream during secret scan")
+                            scan.write(chunk)
+                            if scan.found:
+                                proc.kill()
+                                return True
+                            rem -= len(chunk)
+                        if proc.stdout.read(1) != b"\n":
+                            raise ResidualCaptureRefused("installation_secret", "malformed git cat-file record delimiter")
+                finally:
+                    with contextlib.suppress(Exception):
+                        if proc.stdout:
+                            proc.stdout.close()
+                        if proc.stderr:
+                            proc.stderr.close()
+                    if proc.poll() is None:
+                        proc.kill()
+                    rc = proc.wait()
+                if rc != 0:
+                    raise ResidualCaptureRefused("installation_secret", "git cat-file --batch failed during secret scan")
+                return False
+    except ResidualCaptureRefused:
+        raise
+    except Exception as exc:
+        raise ResidualCaptureRefused("installation_secret", f"could not prove git object secret safety: {exc}") from exc
 
 
 def is_initializing_worktree_lock(worktree: pathlib.Path, stderr: str = "") -> bool:

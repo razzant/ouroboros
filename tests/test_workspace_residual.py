@@ -843,7 +843,7 @@ def test_round6_secret_exclusion_hostile_git_seat_commits_and_kept_reason(tmp_pa
     rel_safe = wr.prepare_review_seat_release(data, "t-seat-v", area, home)
     assert rel_safe["ok"] is True and not pwned.exists()
 
-    # 3. review_checking._release_unless_kept persists kept_reason, _prepare_locked preserves it, _retire_previous_turn relocates it.
+    # 3. review_checking._release_unless_kept persists kept_reason, _prepare_locked preserves it, and real 2-turn thread replacement protects ignored files while releasing cache-only/commit turns.
     op_keep = "op-keep-reason"
     k_home = review_checking.seat_dir(data, "t-keep", op_keep)
     k_area = k_home / "area"
@@ -858,22 +858,163 @@ def test_round6_secret_exclusion_hostile_git_seat_commits_and_kept_reason(tmp_pa
     held = review_checking._release_unless_kept(data, "t-keep", k_area, summary)
     assert held.get("kept_reason") == "capture_unproven"
     assert json.loads((k_ev / "summary.json").read_text(encoding="utf-8")).get("kept_reason") == "capture_unproven"
-    # Switch k_area to real dir with custom file and confirm _prepare_locked keeps it rather than deleting it.
     (k_area / ".git").unlink()
     (k_area / "precious.txt").write_text("keep me", encoding="utf-8")
     reused = review_checking.prepare_seat_area(data, "t-keep", op_keep, {"kind": "workspace"})
     assert reused == str(k_area) and (k_area / "precious.txt").read_text(encoding="utf-8") == "keep me"
-    # _retire_previous_turn moves kept copy cleanly via _move_area.
-    op_turn = "op-turn-keep"
-    t_home = review_checking.seat_dir(data, "t-keep", op_turn)
-    (t_home / "evidence").mkdir(parents=True)
-    atomic_write_json(t_home / "checking.json", {"schema": 1, "task_id": "t-keep", "operation_id": op_turn, "source": {"kind": "workspace"}})
-    atomic_write_json(t_home / "evidence" / "summary.json", {"status": "retained", "kept_reason": "capture_unproven", "evidence_dir": str(t_home / "evidence")})
-    th_home = review_checking.seat_dir(data, "t-keep", "thread:s1")
-    th_home.mkdir(parents=True, exist_ok=True)
-    th_area = th_home / "area"
-    th_area.mkdir(parents=True, exist_ok=True)
-    (th_area / "thread_precious.txt").write_text("move me", encoding="utf-8")
-    monkeypatch.setattr(review_checking, "_capture_locked", lambda *_a, **_k: {})
-    review_checking._retire_previous_turn(data, "t-keep", {"operation_id": op_turn}, th_area)
-    assert not th_area.exists() and (review_checking.unindexed(t_home, "area") / "thread_precious.txt").read_text(encoding="utf-8") == "move me"
+
+    # Case A: Real 2-turn thread_seat_area with non-cache ignored file -> preserved under op1 with kept_reason.
+    src_thread = review_checking.freeze_checking_source(repo, data_root=data)
+    t1_area = Path(review_checking.thread_seat_area(data, "t-th-hold", "s1", src_thread, operation_id="op-t1"))
+    (t1_area / ".gitignore").write_text("*.private\n", encoding="utf-8")
+    (t1_area / "notes.private").write_text("critical findings\n", encoding="utf-8")
+    t2_area = Path(review_checking.thread_seat_area(data, "t-th-hold", "s1", src_thread, operation_id="op-t2"))
+    op1_home = review_checking.seat_dir(data, "t-th-hold", "op-t1")
+    op1_area = review_checking.unindexed(op1_home, "area")
+    assert op1_area.is_dir() and (op1_area / "notes.private").read_text(encoding="utf-8") == "critical findings\n"
+    assert json.loads((op1_home / "evidence" / "summary.json").read_text(encoding="utf-8")).get("kept_reason") == "capture_unproven"
+    assert t2_area.is_dir() and not (t2_area / "notes.private").exists()
+
+    # Case B: Real 2-turn thread_seat_area with __pycache__ + local commit -> captures both to sources.sqlite & replaces cleanly.
+    c1_area = Path(review_checking.thread_seat_area(data, "t-th-clean", "s1", src_thread, operation_id="op-c1"))
+    (c1_area / ".gitignore").write_text("__pycache__/\n", encoding="utf-8")
+    (c1_area / "__pycache__").mkdir()
+    (c1_area / "__pycache__" / "mod.pyc").write_bytes(b"\x00\x01\x02")
+    (c1_area / "local_note.txt").write_text("thread commit\n", encoding="utf-8")
+    _git(c1_area, "add", ".gitignore", "local_note.txt")
+    _git(c1_area, "commit", "-q", "-m", "thread turn 1 commit")
+    c2_area = Path(review_checking.thread_seat_area(data, "t-th-clean", "s1", src_thread, operation_id="op-c2"))
+    c1_home = review_checking.seat_dir(data, "t-th-clean", "op-c1")
+    assert not review_checking.unindexed(c1_home, "area").exists()
+    assert c2_area.is_dir() and not (c2_area / "local_note.txt").exists()
+    c_tag = hashlib.sha256(f"seat:{c1_home.name}:{c1_area}".encode("utf-8", "replace")).hexdigest()[:12]
+    assert b"thread turn 1 commit" in (tss.get_source_bytes(data, "t-th-clean", f"workspace_residual/seat-{c_tag}/commits.patch") or b"")
+    assert tss.get_source_bytes(data, "t-th-clean", f"workspace_residual/seat-{c_tag}/residual_receipt.json")
+
+
+def test_round7_host_git_isolation_secret_blobs_and_symlink_recovery(tmp_path, monkeypatch):
+    """Round 7 Opus B1/A2, Astra #2/#3/#4: hostile gitdir config/filters, binary/non-ancestor secrets, symlinked .git commit recovery & tracked-ignored."""
+    import hashlib
+    from ouroboros import body_candidate, review_checking, secret_masking, task_source_store as tss, workspace_residual as wr
+    from ouroboros.utils import atomic_write_json
+
+    data, repo = tmp_path / "data", tmp_path / "repo"
+    _init_repo(repo)
+    (repo / "app.py").write_text("print(1)\n", encoding="utf-8")
+    (repo / "tracked_ignored.log").write_text("base\n", encoding="utf-8")
+    _git(repo, "add", "app.py", "tracked_ignored.log")
+    (repo / ".gitignore").write_text("tracked_ignored.log\n*.bin\n", encoding="utf-8")
+    _git(repo, "add", ".gitignore")
+    _git(repo, "commit", "-q", "-m", "init repo")
+    base_sha = _git(repo, "rev-parse", "HEAD").strip()
+
+    # 1. Planted .git -> gitdir: .x with log.showSignature + gpg.program + signed empty commit never runs hook and holds seat.
+    gpg_pwned = tmp_path / "gpg_pwned"
+    evil_home = review_checking.seat_dir(data, "t-evil-gpg", "op-gpg")
+    evil_area = evil_home / "area"
+    (evil_area / ".x" / "objects" / "info").mkdir(parents=True)
+    (evil_area / ".x" / "refs" / "heads").mkdir(parents=True)
+    (evil_area / ".x" / "objects" / "info" / "alternates").write_bytes((repo / ".git" / "objects").as_posix().encode("utf-8") + b"\n")
+    gpg_script = evil_area / "run_gpg.sh"
+    gpg_script.write_text(f"#!/bin/sh\ntouch '{gpg_pwned}'\n", encoding="utf-8")
+    gpg_script.chmod(0o755)
+    (evil_area / ".x" / "config").write_text(
+        f"[core]\n\trepositoryformatversion = 0\n\tbare = false\n[log]\n\tshowSignature = true\n[gpg]\n\tprogram = {gpg_script}\n",
+        encoding="utf-8",
+    )
+    signed_commit = subprocess.run(
+        ["git", "-C", str(repo), "hash-object", "-t", "commit", "-w", "--stdin"],
+        input=(f"tree {_git(repo, 'rev-parse', f'{base_sha}^{{tree}}').strip()}\nparent {base_sha}\n"
+               "author A <a@b> 0 +0000\ncommitter A <a@b> 0 +0000\n"
+               "gpgsig -----BEGIN PGP SIGNATURE-----\n iQ==\n -----END PGP SIGNATURE-----\n\nsigned empty\n").encode("utf-8"),
+        capture_output=True, check=True,
+    ).stdout.decode("ascii").strip()
+    (evil_area / ".x" / "HEAD").write_text(signed_commit + "\n", encoding="utf-8")
+    (evil_area / ".git").write_text("gitdir: .x\n", encoding="utf-8")
+    atomic_write_json(evil_home / "checking.json", {"source": {"kind": "git_tree", "parent": base_sha}, "operation_id": "op-gpg"})
+    assert wr.verify_seat_ignored_before_release(data, "t-evil-gpg", evil_area, evil_home, []) is False
+    assert not gpg_pwned.exists()
+    assert wr.prepare_review_seat_release(data, "t-evil-gpg", evil_area, evil_home)["ok"] is False
+    assert not gpg_pwned.exists()
+
+    # 2. filter.*.clean + .gitattributes on real linked worktree never runs filter during prepare_review_seat_release or plain_copy_verdict.
+    filter_pwned = tmp_path / "filter_pwned"
+    filter_script = tmp_path / "evil_filter.sh"
+    filter_script.write_text(f"#!/bin/sh\ntouch '{filter_pwned}'\ncat\n", encoding="utf-8")
+    filter_script.chmod(0o755)
+    _git(repo, "config", "filter.evil.clean", str(filter_script))
+    f_home = review_checking.seat_dir(data, "t-filter", "op-filter")
+    f_area = f_home / "area"
+    f_home.mkdir(parents=True)
+    _git(repo, "worktree", "add", "--detach", str(f_area), base_sha)
+    (f_area / ".gitattributes").write_text("*.py filter=evil\n", encoding="utf-8")
+    (f_area / "app.py").write_text("print(2)\n", encoding="utf-8")
+    atomic_write_json(f_home / "checking.json", {"source": {"kind": "git_tree", "parent": base_sha}, "operation_id": "op-filter"})
+    rel_f = wr.prepare_review_seat_release(data, "t-filter", f_area, f_home)
+    assert rel_f["ok"] is True, rel_f
+    assert not filter_pwned.exists()
+    pc_wt = tmp_path / "pc_filter"
+    _git(repo, "worktree", "add", "-b", "pc-filt", str(pc_wt), base_sha)
+    (pc_wt / ".gitattributes").write_text("*.py filter=evil\n", encoding="utf-8")
+    (pc_wt / "app.py").write_text("print(3)\n", encoding="utf-8")
+    pc_row = {"path": str(pc_wt), "branch": "pc-filt", "base_sha": base_sha, "repo_dir": str(repo), "git_dir": str(repo)}
+    assert wr.plain_copy_verdict(pc_row, data, prepare=True)["remove"] is True
+    assert not filter_pwned.exists()
+
+    # 3. Binary staged secret blob (cleaned on disk) & non-ancestor bundle historical secret blob both refused.
+    secret = "sk-binary-secret-776655"
+    monkeypatch.setattr(secret_masking, "installation_secret_bytes", lambda: {secret.encode("utf-8")})
+    bin_wt = tmp_path / "bin_wt"
+    _git(repo, "worktree", "add", "--detach", str(bin_wt), base_sha)
+    (bin_wt / "secret.dat").write_bytes(b"\x00\x01\xff" + secret.encode("utf-8") + b"\x00\x02")
+    _git(bin_wt, "add", "secret.dat")
+    (bin_wt / "secret.dat").write_bytes(b"\x00\x01clean\x00")
+    with pytest.raises(wr.ResidualCaptureRefused) as bin_exc:
+        wr.capture_workspace_to_container(data, "t-bin", bin_wt, body_candidate.checkout_work(bin_wt), [], source_tag="b1")
+    assert bin_exc.value.reason == "installation_secret"
+
+    # Non-ancestor commit history with binary secret in prior commit (bundle fallback ["HEAD"]).
+    hist_wt = tmp_path / "hist_wt"
+    _git(repo, "worktree", "add", "--detach", str(hist_wt), base_sha)
+    (hist_wt / "hist.dat").write_bytes(b"\x00\xff" + secret.encode("utf-8") + b"\x00")
+    _git(hist_wt, "add", "hist.dat")
+    _git(hist_wt, "commit", "-q", "-m", "binary secret commit")
+    (hist_wt / "hist.dat").write_bytes(b"\x00clean\x00")
+    _git(hist_wt, "add", "hist.dat")
+    _git(hist_wt, "commit", "-q", "-m", "clean followup")
+    unrelated_base = subprocess.run(
+        ["git", "-C", str(repo), "commit-tree", "4b825dc642cb6eb9a060e54bf8d69288fbee4904", "-m", "unrelated"],
+        capture_output=True, text=True, check=True,
+    ).stdout.strip()
+    _git(hist_wt, "merge", "--allow-unrelated-histories", "--no-edit", "-q", unrelated_base)
+    with pytest.raises(wr.ResidualCaptureRefused) as hist_exc:
+        wr.capture_workspace_to_container(
+            data, "t-hist", hist_wt, body_candidate.checkout_work(hist_wt), [], source_tag="b2", commit_base=unrelated_base,
+        )
+    assert hist_exc.value.reason == "installation_secret"
+    monkeypatch.undo()
+
+    # 4. Replaced .git symlink after local commit on real review_checking seat recovers tip & captures commits via host git_dir;
+    #    tracked-but-gitignored file does NOT hold clean seat; synthetic partial marker without registration holds.
+    src_real = review_checking.freeze_checking_source(repo, data_root=data, subject=review_checking.SUBJECT_INDEX)
+    real_area = Path(review_checking.prepare_seat_area(data, "t-rec-sym", "op-sym", src_real))
+    real_home = real_area.parent
+    real_git = json.loads((real_home / "checking.json").read_text(encoding="utf-8"))["git"]
+    assert "tracked_ignored.log" not in wr.safe_seat_ignored_and_tip(real_area, real_git, seed_tree=src_real["tree"])[0]
+    (real_area / "seat_extra.txt").write_text("recovered via host git_dir\n", encoding="utf-8")
+    _git(real_area, "add", "seat_extra.txt")
+    _git(real_area, "commit", "-q", "-m", "seat commit before symlink")
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (real_area / ".git").unlink()
+    (real_area / ".git").symlink_to(elsewhere)
+    assert wr.verify_seat_ignored_before_release(data, "t-rec-sym", real_area, real_home, []) is True
+    r_tag = hashlib.sha256(f"seat:{real_home.name}:{real_area}".encode("utf-8", "replace")).hexdigest()[:12]
+    assert b"seat commit before symlink" in (tss.get_source_bytes(data, "t-rec-sym", f"workspace_residual/seat-{r_tag}/commits.patch") or b"")
+
+    partial_home = review_checking.seat_dir(data, "t-partial-sym", "op-ps")
+    partial_area = partial_home / "area"
+    partial_area.mkdir(parents=True)
+    (partial_area / ".git").symlink_to(elsewhere)
+    atomic_write_json(partial_home / "checking.json", {"git": {"objects": str(repo / ".git" / "objects")}, "source": {"kind": "git_tree", "parent": base_sha}})
+    assert wr.verify_seat_ignored_before_release(data, "t-partial-sym", partial_area, partial_home, []) is False

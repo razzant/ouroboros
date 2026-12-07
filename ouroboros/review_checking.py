@@ -103,6 +103,15 @@ def _remove_checking_area(path: pathlib.Path, git: Optional[Mapping[str, Any]] =
     _worktree(common, "remove", "--force", "--force", str(path))
 
 
+def _persist_kept_summary(data_root: Any, summary: Dict[str, Any], area: pathlib.Path, reason: str) -> Dict[str, Any]:
+    held = {**summary, "area": str(area), "kept_reason": reason}
+    if ev := summary.get("evidence_dir"):
+        ev_path = pathlib.Path(ev)
+        if ev_path.is_dir() and ev_path.resolve(strict=False).is_relative_to(pathlib.Path(data_root).resolve(strict=False)):
+            atomic_write_json(ev_path / "summary.json", held)
+    return held
+
+
 def _release_unless_kept(data_root: Any, task_id: str, area: pathlib.Path, summary: Dict[str, Any],
                          git: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
     """Release captured copy and seat scratch unless owner_keep or live non-cache ignored paths hold it."""
@@ -111,12 +120,7 @@ def _release_unless_kept(data_root: Any, task_id: str, area: pathlib.Path, summa
     from ouroboros.workspace_residual import verify_seat_ignored_before_release
     with gate(data_root, task_id, timeout_sec=0) as why:
         if not why and not verify_seat_ignored_before_release(pathlib.Path(data_root), task_id, area, area.parent, list(summary.get("ignored_not_retained") or ())):
-            held = {**summary, "area": str(area), "kept_reason": "capture_unproven"}
-            if ev := summary.get("evidence_dir"):
-                ev_path = pathlib.Path(ev)
-                if ev_path.is_dir() and ev_path.resolve(strict=False).is_relative_to(pathlib.Path(data_root).resolve(strict=False)):
-                    atomic_write_json(ev_path / "summary.json", held)
-            return held
+            return _persist_kept_summary(data_root, summary, area, "capture_unproven")
         released = summary if why else _release_area(area, summary, git)
         if not (why or "cleanup_error" in released):
             release_seat_scratch(data_root, task_id, area.parent)
@@ -451,6 +455,7 @@ def _materialize_git(area: pathlib.Path, source: Mapping[str, Any]) -> Dict[str,
         env={**_SNAPSHOT_IDENTITY, "GIT_AUTHOR_DATE": "@0 +0000", "GIT_COMMITTER_DATE": "@0 +0000"}))
     _git(repo, "worktree", "add", "--force", "--detach", "--no-checkout", str(area), base)
     common = (area / _out(_git(area, "rev-parse", "--git-common-dir"))).resolve()
+    git_dir = (area / _out(_git(area, "rev-parse", "--git-dir"))).resolve()
     _git(area, "read-tree", "--reset", "-u", "--no-sparse-checkout",
          *(["--no-recurse-submodules"] if "plan_excluded" in source else []), str(source["tree"]))
     applied = _out(_git(area, "write-tree"))
@@ -459,7 +464,7 @@ def _materialize_git(area: pathlib.Path, source: Mapping[str, Any]) -> Dict[str,
             f"checking copy tree {applied[:12]} is not the frozen tree {str(source['tree'])[:12]}")
     for name, view in evidence_views:
         _copy_folder(view, area / name, dirs_exist_ok=True)
-    return {"common_dir": str(common), "objects": str(common / "objects")}
+    return {"common_dir": str(common), "git_dir": str(git_dir), "objects": str(common / "objects")}
 
 
 def _frozen_evidence_views(source: Mapping[str, Any]) -> List[tuple]:
@@ -914,6 +919,9 @@ def thread_seat_area(data_root: Any, task_id: str, seat: str, source: Mapping[st
 
 def _retire_previous_turn(data_root: Any, task_id: str, previous: Mapping[str, Any], area: pathlib.Path) -> None:
     """Capture the turn that last used a thread copy, before the copy is replaced."""
+    from ouroboros.owner_keep import gate
+    from ouroboros.workspace_residual import verify_seat_ignored_before_release
+
     operation = str(previous.get("operation_id") or "")
     if not operation:
         raise CheckingAreaUnavailable("the thread copy names no operation to capture; copy retained")
@@ -925,8 +933,19 @@ def _retire_previous_turn(data_root: Any, task_id: str, previous: Mapping[str, A
     receipt = _receipt(data_root, task_id, operation)
     if not receipt:
         raise CheckingAreaUnavailable("the previous thread turn could not be captured; copy retained")
+    if receipt.get("status") != "capture_failed" and not receipt.get("kept_reason"):
+        with gate(data_root, task_id, timeout_sec=0) as why:
+            if why:
+                receipt = _persist_kept_summary(data_root, receipt, area, str(why))
+            elif not verify_seat_ignored_before_release(
+                pathlib.Path(data_root), task_id, area, home, list(receipt.get("ignored_not_retained") or ()),
+            ):
+                receipt = _persist_kept_summary(data_root, receipt, area, "capture_unproven")
     if receipt.get("status") == "capture_failed" or receipt.get("kept_reason"):  # its bytes stay with that turn, never block this one
-        _move_area(area, unindexed(home, "area"), previous.get("git"))
+        target = unindexed(home, "area")
+        _move_area(area, target, previous.get("git"))
+        if receipt.get("kept_reason"):
+            _persist_kept_summary(data_root, receipt, target, str(receipt["kept_reason"]))
 
 
 def _thread_locked(data_root: Any, task_id: str, seat: str, source: Mapping[str, Any], operation_id: str) -> str:

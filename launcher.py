@@ -806,6 +806,10 @@ def agent_lifecycle_loop(port: int = AGENT_SERVER_PORT) -> None:
         if _shutdown_event.is_set():
             break
 
+        if exit_code == EXPORT_REFUSED_EXIT_CODE:
+            log.critical("Server refused restart because source container export failed (exit code %d); stopping launcher.", exit_code)
+            break
+
         if _agent_restart_requested.is_set():
             # Launcher-requested recycle skips crash accounting like code-42; no dep sync needed.
             _agent_restart_requested.clear()
@@ -830,10 +834,6 @@ def agent_lifecycle_loop(port: int = AGENT_SERVER_PORT) -> None:
             if launcher_sources_changed(REPO_DIR, bundle_dir=_bundle_dir(), source_root=pathlib.Path(__file__).parent):
                 _exec_source_launcher(transfer_when_windowed)  # refused: this shell starts the next generation
             continue
-
-        if exit_code == EXPORT_REFUSED_EXIT_CODE:
-            log.critical("Server refused restart because source container export failed (exit code %d); stopping launcher.", exit_code)
-            break
 
         now = time.time()
         crash_times.append(now)

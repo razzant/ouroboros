@@ -553,7 +553,8 @@ def test_main_graceful_restart_cleanup_avoids_port_sweep(monkeypatch, tmp_path, 
     assert exits == [server.RESTART_EXIT_CODE]
 
 
-def test_main_refuses_restart_when_source_container_export_fails(monkeypatch, tmp_path):
+@pytest.mark.parametrize("launcher_managed", [True, False])
+def test_main_refuses_restart_when_source_container_export_fails(monkeypatch, tmp_path, launcher_managed):
     """Astra #6: a failed final source-container export prevents starting an incompatible older body."""
     import server
 
@@ -577,7 +578,7 @@ def test_main_refuses_restart_when_source_container_export_fails(monkeypatch, tm
     monkeypatch.setattr(server, "write_port_file", lambda *_a, **_k: None)
     monkeypatch.setattr(server.uvicorn, "Config", lambda *a, **k: object())
     monkeypatch.setattr(server, "_SignalStopServer", FakeServer)
-    monkeypatch.setattr(server, "_LAUNCHER_MANAGED", False)
+    monkeypatch.setattr(server, "_LAUNCHER_MANAGED", launcher_managed)
     census = {"worker_exits": {"unconfirmed": []}, "live_children": [], "owned_stop": {"state": "completed"}}
     monkeypatch.setattr(server, "_emergency_process_cleanup", lambda **kw: census)
     monkeypatch.setattr(server.store_switch, "switch_at_restart", lambda *_a, **_kw: {"status": "failed", "source_containers_failed": "OSError: disk full"})
@@ -1924,14 +1925,45 @@ def test_supervisor_revival_clears_a_stale_stop_flag(monkeypatch):
         server._supervisor_stop.clear()
 
 
-def test_export_refused_exit_code_contracts():
-    """Astra B1 / Opus A1: EXPORT_REFUSED_EXIT_CODE=43 exits cleanly from server and stops launcher without crash loop."""
-    import pathlib
+@pytest.mark.parametrize("pre_set_restart", [False, True])
+def test_launcher_stops_immediately_on_export_refused_exit_code(monkeypatch, tmp_path, pre_set_restart):
+    """Astra B1/B5 / Opus A1 / Carbon #2: exit code 43 stops agent_lifecycle_loop immediately even with pending recycle."""
+    import launcher
     from ouroboros import config
 
-    assert config.EXPORT_REFUSED_EXIT_CODE == 43
-    srv_src = (pathlib.Path(config.__file__).resolve().parent.parent / "server.py").read_text(encoding="utf-8")
-    lnch_src = (pathlib.Path(config.__file__).resolve().parent.parent / "launcher.py").read_text(encoding="utf-8")
-    assert "exit_after_shutdown(EXPORT_REFUSED_EXIT_CODE)" in srv_src
-    assert "if exit_code == EXPORT_REFUSED_EXIT_CODE:" in lnch_src
-    assert lnch_src.index("if exit_code == EXPORT_REFUSED_EXIT_CODE:") < lnch_src.index("crash_times.append(")
+    assert config.EXPORT_REFUSED_EXIT_CODE == launcher.EXPORT_REFUSED_EXIT_CODE == 43
+    starts, sleeps = [], []
+
+    class FakeProc:
+        pid = 99999
+        returncode = launcher.EXPORT_REFUSED_EXIT_CODE
+
+        def wait(self):
+            return self.returncode
+
+    def fake_start(_port):
+        starts.append(1)
+        if pre_set_restart:
+            launcher._agent_restart_requested.set()
+        return FakeProc()
+
+    monkeypatch.setattr(launcher, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(launcher, "_pre_generation_cleanup", lambda: [])
+    monkeypatch.setattr(launcher, "automatic_launch_allowed", lambda *_a, **_k: True)
+    monkeypatch.setattr(launcher, "_clear_port_file", lambda: True)
+    monkeypatch.setattr(launcher, "update_external_host", lambda *_a: {})
+    monkeypatch.setattr(launcher, "start_agent", fake_start)
+    monkeypatch.setattr(launcher, "_await_generation_endpoint", lambda *_a, **_k: 8765)
+    monkeypatch.setattr(launcher, "_update_server_process_record_port", lambda *_a: None)
+    monkeypatch.setattr(launcher, "_wait_for_server", lambda *_a, **_k: True)
+    monkeypatch.setattr(launcher, "_retire_agent", lambda *_a: None)
+    monkeypatch.setattr(launcher.time, "sleep", sleeps.append)
+    launcher._shutdown_event.clear()
+    launcher._agent_restart_requested.clear()
+    try:
+        launcher.agent_lifecycle_loop(8765)
+    finally:
+        launcher._shutdown_event.clear()
+        launcher._agent_restart_requested.clear()
+    assert starts == [1]
+    assert sleeps == [2]

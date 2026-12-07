@@ -631,7 +631,7 @@ def promote_owner_attachments(parent: Any, child: Any, task_id: str, state: Dict
         if error:
             raise OSError(error)
         for ref in refs:
-            raw_path, expected_sha = str(ref.get("path") or ""), str(ref.get("sha256") or "")
+            raw_path, expected_sha = (str(ref.get("path") or ""), str(ref.get("sha256") or "")) if isinstance(ref, dict) else ("", "")
             if not raw_path or not expected_sha:
                 raise ValueError("attachment manifest ref missing path or sha256")
             rel = pathlib.PurePosixPath(raw_path)

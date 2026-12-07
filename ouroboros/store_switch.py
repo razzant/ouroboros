@@ -1009,6 +1009,11 @@ def _export_for_checkout(root: pathlib.Path, repo_dir: Any, head: str, *, blocke
             log.critical("Source containers not exported for the checked-out older tree %s", head[:12], exc_info=True)
             supervisor_row(root, "source_containers_export_failed", {"head": head, "error": err})
             out["source_containers_failed"], out["status"] = err, "failed"
+        if blockers and not out.get("source_containers_failed"):
+            err = f"quiescence_unconfirmed: {', '.join(blockers)}"
+            log.critical("Source container export for checked-out older tree %s held while writers remain active: %s", head[:12], err)
+            supervisor_row(root, "source_containers_export_failed", {"head": head, "error": err, "blockers": list(blockers)})
+            out["source_containers_failed"], out["status"] = err, "failed"
     return out
 
 
@@ -1044,19 +1049,20 @@ def switch_at_restart(root: Any, repo_dir: Any, cleanup: Any, *, restart_drained
     reset = hand_off_runtime_reset(root, reset_blockers)
     if reset and not intent:
         return {"status": reset}
-    if intent is None:
-        head = rev_parse(repo_dir, "HEAD")
-        needs = switch_needs(repo_dir, head) if head else {}
-        if not any(needs.get(name) for name in _DEFERRING):
-            return _export_for_checkout(root, repo_dir, head, blockers=blockers) if head else {"status": "no_intent"}
-        # T2: the checked-out tree already lacks the store, the dialogue store or its reader of a
-        # thread held by reference (the agent's vcs_revert, a manual checkout) and no door recorded
-        # the switch: the export runs before this exit with HEAD as the target; nothing resets twice.
-        record_switch_intent(root, target_sha=head, target_ref="HEAD", door="vcs_rollback",
-                                          reason="the checked-out tree cannot read the current stores")
-        owner = lambda intent: (True, "the checkout already is the target")  # noqa: E731
-    wait_ready(root)  # a boot-smoke rollback can arrive while this process still imports: the export reads a published store
+    head = ""
     try:
+        if intent is None:
+            head = rev_parse(repo_dir, "HEAD")
+            needs = switch_needs(repo_dir, head) if head else {}
+            if not any(needs.get(name) for name in _DEFERRING):
+                return _export_for_checkout(root, repo_dir, head, blockers=blockers) if head else {"status": "no_intent"}
+            # T2: the checked-out tree already lacks the store, the dialogue store or its reader of a
+            # thread held by reference (the agent's vcs_revert, a manual checkout) and no door recorded
+            # the switch: the export runs before this exit with HEAD as the target; nothing resets twice.
+            record_switch_intent(root, target_sha=head, target_ref="HEAD", door="vcs_rollback",
+                                              reason="the checked-out tree cannot read the current stores")
+            owner = lambda intent: (True, "the checkout already is the target")  # noqa: E731
+        wait_ready(root)  # a boot-smoke rollback can arrive while this process still imports: the export reads a published store
         from ouroboros.tools.shell_process import exit_finalization
 
         with exit_finalization():
@@ -1065,7 +1071,10 @@ def switch_at_restart(root: Any, repo_dir: Any, cleanup: Any, *, restart_drained
     except Exception as exc:
         log.critical("Authority switch at the restart exit raised; the intent waits for the next boot", exc_info=True)
         outcome = {"status": "error", "error": f"{type(exc).__name__}: {exc}"}
-    head = rev_parse(repo_dir, "HEAD")
+    try:
+        head = rev_parse(repo_dir, "HEAD")
+    except Exception:
+        pass
     if head and lacks_source_container_reader(repo_dir, head) and outcome.get("status") != "completed" and not outcome.get("source_containers_failed"):
         rec = read_json_dict(root / RECEIPT_REL) or {}
         if not (isinstance(rec.get("steps"), dict) and rec["steps"].get("source_containers") is not None):
