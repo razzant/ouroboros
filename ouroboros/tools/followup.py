@@ -770,15 +770,27 @@ def _handle_schedule_followup(ctx: ToolContext, **params) -> str:
 
 
 def followup_resource_intent(ctx: Any, metadata: Any, project_id: str) -> Dict[str, Any]:
-    """The resource intent a follow-up carries: the origin's own stamped intent, or a
-    direct turn's (its room's current folder, or Main's system repo). A queued task
-    without a stamp carries none — the scheduler recovers only from its record."""
-    stamped = metadata.get("resource_intent") if isinstance(metadata, dict) else None
-    if isinstance(stamped, dict) and stamped.get("kind"):
+    """The resource intent a follow-up carries, recorded when it is written from its author's own placement:
+    the author's stamped intent of a known kind; a direct turn's without a folder of its own (its room's current
+    folder, else Main's system repo: ``owner_door_intent``); none for work acting for a place, whose binding
+    decides at fire time; any other author's own positive facts (``recorded_resource_intent`` over its metadata,
+    folder and contract: the reading the scheduler applies to a stored origin), else its room's, as a direct
+    turn's. A follow-up is a later root that follows its room, as ``start_task`` does; a child's folderless
+    scratch (``explicit_none``, ``control_scheduling._schedule_resource_intent``) is not its author's."""
+    from ouroboros.schedule_contract import RESOURCE_INTENT_KINDS, owner_door_intent, recorded_resource_intent
+
+    metadata = metadata if isinstance(metadata, dict) else {}
+    stamped = metadata.get("resource_intent")
+    if isinstance(stamped, dict) and stamped.get("kind") in RESOURCE_INTENT_KINDS:
         return dict(stamped)
-    if not bool(getattr(ctx, "is_direct_chat", False)) or getattr(ctx, "workspace_root", None):
+    workspace_root = getattr(ctx, "workspace_root", None)
+    if bool(getattr(ctx, "is_direct_chat", False)) and not workspace_root:
+        return owner_door_intent(project_id)
+    if presence_caller_binding(ctx) is not None:
         return {}
-    return {"kind": "room_default", "project_id": project_id} if project_id else {"kind": "system_repo"}
+    living = {"metadata": metadata, "workspace_root": workspace_root or "",
+              "task_contract": getattr(ctx, "task_contract", None)}
+    return recorded_resource_intent(living) or owner_door_intent(project_id)
 
 
 def _pending_for_task(task_id: str, drive_root: Any) -> list:
@@ -910,8 +922,7 @@ def _register_followup(ctx: ToolContext, task_id: str, drive_root: Any,
         words = [*carried_owner_corpus(ctx), *([owner_basis] if owner_basis else [])]
         if corpus := schedule_source_facts(ctx, words):
             record["task"]["metadata"]["owner_corpus"] = corpus
-    # The resource choice rides BY VALUE (#1315): the origin's producer-stamped intent,
-    # else a direct turn's own (its room's default, or Main's system repo).
+    # The resource choice rides BY VALUE (#1315), recorded when written from the author's own placement.
     intent = followup_resource_intent(ctx, metadata_src, project_id)
     if intent:
         record["task"]["metadata"]["resource_intent"] = intent

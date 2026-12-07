@@ -256,6 +256,11 @@ def _entry(row: dict[str, Any], now: datetime.datetime) -> dict[str, Any]:
               or (f"own_time_{row['own_time_wait']}" if row.get("own_time_wait") else ""))
     if reason:
         entry["waiting_reason"] = str(reason)[:160]
+    hold = _held(row)  # since when and why its owed occurrence waits; never its retry time, which moves every pass
+    if hold.get("since"):
+        entry["waiting_since"] = str(hold["since"])[:64]
+    if hold.get("detail"):
+        entry["waiting_detail"] = str(hold["detail"])[:160]
     if row.get("followup_hold"):
         entry["hold_persisted"] = row.get("hold_persisted", True)
     if row.get("previous_run_open"):
@@ -270,6 +275,11 @@ def _entry(row: dict[str, Any], now: datetime.datetime) -> dict[str, Any]:
 _OUTSTANDING = ("hold", "followup_hold", "followup_wait", "last_error", "previous_run_open")
 
 
+def _held(row: dict[str, Any]) -> dict[str, Any]:
+    """The row's occurrence ``hold`` (``schedule_occurrence.set_hold``): an owed occurrence that cannot start yet."""
+    return row["hold"] if isinstance(row.get("hold"), dict) else {}
+
+
 def _run_in_flight(row: dict[str, Any]) -> bool:
     """An occurrence not yet settled, or a last run whose outcome is not yet observed: the scheduler's settlement drops
     ``occurrence`` while that run may still go, and observes every row's last run, switched off or not."""
@@ -279,9 +289,11 @@ def _run_in_flight(row: dict[str, Any]) -> bool:
 
 
 def digest(rows: list[dict[str, Any]], now: datetime.datetime, limit: int = 8) -> dict[str, Any]:
-    """Every enabled standing (cron) row, each with its last run; then, within one bound, rows with an outstanding
-    effect (a switched-off standing row also while a run of it is in flight, ``_run_in_flight``) and one-shots. A
-    switched-off standing row with nothing outstanding is counted beside the reader; nothing to show is no digest."""
+    """Every enabled standing (cron) row, each with its last run; every other row whose occurrence is held, under
+    attention (``_held``: owed work that cannot start is never reduced to a count); and, within one bound shared with
+    the one-shots, the other rows with an outstanding effect (a switched-off standing row also while a run of it is in
+    flight, ``_run_in_flight``). A switched-off standing row with nothing outstanding is counted beside the reader;
+    nothing to show is no digest."""
     groups: dict[str, list[dict[str, Any]]] = {"standing": [], "attention": [], "one_shots": []}
     inactive = 0
     for row in rows:
@@ -304,9 +316,14 @@ def digest(rows: list[dict[str, Any]], now: datetime.datetime, limit: int = 8) -
     out: dict[str, Any] = {"standing": [_entry(row, now) for row in groups["standing"]]}
     remaining = max(0, int(limit))
     for group in ("attention", "one_shots"):
-        selected = groups[group][:remaining]
+        selected = []
+        for row in groups[group]:
+            if _held(row):  # outside the bound
+                selected.append(row)
+            elif remaining > 0:
+                selected.append(row)
+                remaining -= 1
         out[group] = [_entry(row, now) for row in selected]
-        remaining -= len(selected)
     out["omitted_count"] = sum(map(len, groups.values())) - sum(len(out[key]) for key in groups)
     if not any(out[key] for key in groups) and not out["omitted_count"] and not inactive:
         return {}

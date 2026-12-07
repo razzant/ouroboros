@@ -96,16 +96,18 @@ def test_withdrawal_reports_only_known_work_facts(facts, expected):
 
 
 def test_digest_orders_standing_first_then_attention_then_one_shots():
-    """Enabled standing rows stand outside the bound; a switched-off or withdrawn one with nothing outstanding is a
-    count beside the reader; attention, then one-shots, share the bound."""
+    """Enabled standing rows stand outside the bound, and so does a row whose occurrence is held; a switched-off or
+    withdrawn one with nothing outstanding is a count beside the reader; other attention, then one-shots, share the
+    bound."""
     rows = [row("once"), row("held", hold={"reason": "capacity", "detail": "Busy"}),
+            row("waiting", followup_wait="origin_unavailable"),
             row("active", trigger={"type": "cron", "expr": "0 * * * *"}),
             row("paused", trigger={"type": "cron", "expr": "0 * * * *"}, enabled=False),
             row("withdrawn", trigger={"type": "cron", "expr": "0 * * * *"}, delete_requested_at="then"),
             row("history", completed_at="done", enabled=False)]
     short = digest(rows, NOW, limit=1)
     assert [entry["id"] for entry in short["standing"]] == ["active"]
-    assert [entry["id"] for entry in short["attention"]] == ["held"] and not short["one_shots"]
+    assert [entry["id"] for entry in short["attention"]] == ["held", "waiting"] and not short["one_shots"]
     assert short["omitted_count"] == 1 and short["inactive_standing_count"] == 2
     full = digest(rows, NOW)
     assert [entry["status"] for entry in full["standing"]] == ["active"]
@@ -113,6 +115,29 @@ def test_digest_orders_standing_first_then_attention_then_one_shots():
     assert full["one_shots"][0]["id"] == "once" and full["omitted_count"] == 0
     assert full["inactive_standing_count"] == 2 and full["pointer"] == "manage_schedules(action='list')"
     assert "Check the report" not in json.dumps(full)
+
+
+def test_a_held_occurrence_says_since_when_and_why_and_every_held_row_is_listed():
+    """A row whose due occurrence cannot start (``hold``) is owed work: its entry carries the hold's ``since`` and its
+    detail (bounded), never ``retry_after``, which moves every pass; held rows stand outside the bound, which the other
+    rows still keep, and the count of what it left out stays exact."""
+    why = "this schedule does not record which folder it runs in; " + "x" * 300
+    hold = {"reason": "resource_intent_unknown", "detail": why, "since": "2026-10-01T08:00:00+00:00",
+            "retry_after": "2026-10-21T12:01:00+00:00"}
+    held = [row(f"held-{n}", hold=dict(hold), occurrence={"phase": "claimed", "task_id": f"t{n}", "due_at": "then"})
+            for n in range(9)]
+    view = digest([*held, row("waiting", followup_wait="origin_unavailable"),
+                   *(row(f"once-{n}") for n in range(8))], NOW)
+    assert [entry["id"] for entry in view["attention"]] == [*(f"held-{n}" for n in range(9)), "waiting"]
+    assert len(view["one_shots"]) == 7 and view["omitted_count"] == 1
+    entry = view["attention"][0]
+    assert entry["waiting_reason"] == "resource_intent_unknown" and entry["waiting_since"] == hold["since"]
+    assert entry["waiting_detail"] == why[:160]
+    assert "retry_after" not in json.dumps(view) and hold["retry_after"] not in json.dumps(view)
+    # A standing row's held occurrence says the same; a row with nothing held carries neither.
+    standing = digest([row("cron", trigger={"type": "cron", "expr": "0 9 * * *"}, hold=dict(hold))], NOW)["standing"][0]
+    assert (standing["waiting_since"], standing["waiting_detail"]) == (hold["since"], why[:160])
+    assert not {"waiting_since", "waiting_detail"} & set(view["attention"][-1])
 
 
 def _cron(sid, **kw):

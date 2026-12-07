@@ -17,7 +17,9 @@ import datetime
 import pathlib
 
 from ouroboros.tools.registry import ToolContext
+from tests.test_schedule_occurrence import q as _q
 
+q = _q  # the real scheduler's queue fixture, requested by name
 UTC = datetime.timezone.utc
 
 
@@ -642,6 +644,53 @@ def test_schedule_followup_of_an_unscoped_task_invents_no_project_address(tmp_pa
     queued = _task_from_schedule(record)
     assert resolve_project_id(queued) == ""
     assert queued["chat_id"] == 17
+
+
+@pytest.mark.parametrize("author", ["room_folderless", "main", "external_folder", "stamped", "place"])
+def test_a_queued_authors_follow_up_records_its_folder_when_written(q, tmp_path, author):
+    """A queued root (a Continue, a promoted or scheduled run) records its follow-up's folder from its own placement
+    when it writes it, as a direct turn does, so the occurrence never waits on an unknown folder: its room's (a
+    folderless room stays folderless), Main's system repo, its own folder, or the intent it carries. Work acting for
+    a place records none: its binding decides when it fires."""
+    from ouroboros.projects_registry import create_project
+    from ouroboros.tools.followup import _handle_schedule_followup, followup_resource_intent
+    from supervisor import workers
+
+    folder = tmp_path / "author-folder"
+    folder.mkdir()
+    room = create_project(q.root, "proj", name="Room")  # a room without a folder
+    metadata = {"root_task_id": "successor", "delegation_role": "root"}
+    ctx = ToolContext(repo_dir=workers.REPO_DIR, drive_root=q.root, task_id="successor", task_metadata=metadata,
+                      task_contract={"objective": "Carry the work on", "delegation_role": "root"}, current_chat_id=1)
+    expected = {"kind": "system_repo"}
+    if author in {"room_folderless", "stamped"}:
+        ctx.project_id, ctx.current_chat_id = "proj", room["chat_id"]
+        expected = {"kind": "room_default", "project_id": "proj"}
+    if author == "stamped":
+        expected = metadata["resource_intent"] = {"kind": "explicit_none", "project_id": "proj"}
+    elif author == "external_folder":
+        ctx.workspace_root, ctx.workspace_mode = folder, "external"
+        expected = {"kind": "explicit_resource", "root": str(folder)}
+    elif author == "place":
+        metadata["presence"] = {"binding_id": "b" * 32}
+        ctx.task_contract = {"capability_ceiling": {"digest": "a" * 64}}
+        expected = {}
+    assert followup_resource_intent(ctx, metadata, ctx.project_id) == expected
+    reply = _handle_schedule_followup(ctx, objective="Check the ledger again", run_at="2000-01-01T00:00:00+00:00",
+                                      relation="independent", **({"destination": "place"} if author == "place" else {}))
+    assert reply.startswith("FOLLOWUP_SCHEDULED"), reply
+    [row] = _rows(q.root).values()
+    assert row["task"]["metadata"].get("resource_intent", {}) == expected
+    if author == "place":
+        return  # its binding decides at fire time (``schedule_occurrence.resolve_resource``)
+    q.queue.check_scheduled_tasks()
+    [row] = _rows(q.root).values()
+    assert not row.get("hold"), row["hold"]
+    [due] = q.pending
+    assert due["metadata"]["resource_intent"] == expected
+    assert due.get("workspace_root", "") == (str(folder.resolve()) if author == "external_folder" else "")
+    if author in {"room_folderless", "stamped"}:
+        assert due["project_id"] == "proj"
 
 
 # ------------------------------------------------- gateway + digest + queue GC
