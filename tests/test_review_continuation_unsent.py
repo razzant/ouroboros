@@ -838,10 +838,12 @@ def test_a_plain_identical_commit_after_a_crash_after_the_choice_sends_that_choi
 
     # The retry key binds bytes and intent: other bytes are not the choice's subject.
     (a.repo / "change.py").write_text("value = 3\n", encoding="utf-8")
+    _git(a.repo, "add", "change.py")  # #4987: the commit tool keeps a hand-staged entry, so the hand stages its new bytes
     other = _commit_call(a)
     assert token not in [key for _body, key in a.engine.posts] and _git(a.repo, "rev-parse", "HEAD") == head, other
     assert _seat(a, record_id)["status"] == "pending"  # the recorded choice stays its own subject's, unsent
     (a.repo / "change.py").write_text("value = 2\n", encoding="utf-8")
+    _git(a.repo, "add", "change.py")
     sent_before, attempts = len(a.engine.posts), len(load_state(a.data).attempts)
 
     again = _commit_call(a)  # the same unchanged commit call of the choice's subject, with no reference
