@@ -964,8 +964,8 @@ def test_review_change_hears_mail_and_the_same_unchanged_call_collects_its_wave(
     result = outcome["result"]
     assert result.startswith("An addressed message reached you while the reviewers ran"), result
     # The notice reaches a running task only; after its end the record keeps the outcome, a room shows it only where
-    # its ownership is proven, and its author alone collects it by reference.
-    for fact in ("while this task runs", "stays in its record", "when the room is known", "this task's alone"):
+    # its ownership is proven, and its author collects it by reference (a recorded Continue successor only reads it).
+    for fact in ("while this task runs", "stays in its record", "when the room is known", "its recorded Continue successor may read it, sending nothing"):
         assert fact in result, (fact, result)
     first = _payload(result)
     assert first["state"] != "settled", first

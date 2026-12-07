@@ -150,6 +150,35 @@ def test_a_recorded_choice_sent_later_gets_only_what_remains_of_its_window(stopp
     assert delegate_custody.invocation_record(a.data, key)["request"]["maxSeconds"] == body["maxSeconds"]
 
 
+def test_the_status_read_recipe_sends_no_recorded_unsent_choice_and_the_bare_reference_still_repairs_it(
+        stopped_wave, monkeypatch):
+    """#3418 R5: review_status offers its $0 read (``wave_reader``) with these exact arguments; over a recorded choice
+    the process never sent they send, repair and decide nothing. A read contradicted by another argument is refused
+    before any effect. The bare reference keeps its recovery: it sends the recorded choice under its own token."""
+    from ouroboros.review_status_projection import _wave_reader
+    from ouroboros.tools.review_change import _handle_review_change
+
+    a = stopped_wave
+    first = _timed_wave(a, monkeypatch)
+    reference, record_id = first["review_reference"], first["record_id"]
+    decision = _recorded_then_crashed(a, monkeypatch, first)
+    reader = _wave_reader(load_record(ledger_root(a.ctx), record_id))
+    assert reader["tool"] == "review_change" and reader["arguments"]["read"] is True, reader
+    read = _call(a, **reader["arguments"])
+    assert read["record_id"] == record_id and not read.get("continuation"), read
+    assert len(a.engine.posts) == 1 and delegate_custody.invocation_record(a.data, decision["invocation_id"]) is None
+    assert _seat(a, record_id)["continuations"] == [decision], "the choice stays recorded and unsent"
+    for extra in ({"continue_seats": _choice(first)}, {"author_conclusion": {"state": "in_work", "rationale": "x"}},
+                  {"subject": "index"}, {"read": "yes"}, {"review_reference": None}):
+        refused = _handle_review_change(a.ctx, **{"review_reference": reference, "read": True, **extra})
+        assert "TOOL_ARG_ERROR" in refused and "read=true goes with the exact review_reference alone" in refused, refused
+    assert len(a.engine.posts) == 1 and _seat(a, record_id)["continuations"] == [decision], "a refusal had no effect"
+    collected = _call(a, review_reference=reference)  # the legacy plain collection repairs the authorized choice
+    assert collected["continuation"]["repaired"] == ["second"], collected
+    (_original, _k), (_body, key) = a.engine.posts
+    assert key == decision["invocation_id"]
+
+
 def _start_recorded_then_crashed(a, monkeypatch, first):
     """The START lands, the process ends before the roster row names the successor: recorded, provably unsent
     (collectors send only what a roster row carries)."""

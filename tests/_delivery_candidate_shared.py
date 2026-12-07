@@ -113,18 +113,19 @@ def _run_loop(
     holds = iter(review_holds or [])
 
     def fake_review_at_delivery(ctx, _content, _llm_trace, hold):
-        # The result review's host step at delivery: a blocking hold shows its outcome to the
-        # author and retains the first answer, so the next complete answer is selected
-        # explicitly through the real completion door (a non-blocking outcome shown once leaves
-        # the next prose fresh: tests/test_completion_hold_observation.py).
+        # A debt hold at the delivery step: it shows its text to the author and retains the first answer, so the
+        # next complete answer is selected explicitly through the real completion door. The real result review
+        # holds no debt since Blocking left the product (its outcome shown once leaves the next prose fresh:
+        # tests/test_completion_hold_observation.py), so this double keeps its shown text from being noted.
         held = next(holds, False)
         if held:
-            ctx._completion_hold_cause = "blocking_refusal"
+            ctx._completion_hold_cause = "debt"
             hold("[Result review] The review's findings were shown before delivery.")
         return held
 
     monkeypatch.setattr(loop, "call_llm_with_retry", fake_call)
     monkeypatch.setattr("ouroboros.tools.review_result.result_review_at_delivery", fake_review_at_delivery)
+    monkeypatch.setattr("ouroboros.loop_delivery.note_shown_review", lambda *_args: None)  # a debt, never a fact
     monkeypatch.setenv("OUROBOROS_TASK_REVIEW_MODE", "off")
     registry = ToolRegistry(repo_dir=tmp_path, drive_root=tmp_path)
     registry._ctx.task_metadata = {
