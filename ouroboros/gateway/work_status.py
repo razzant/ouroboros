@@ -37,6 +37,7 @@ from __future__ import annotations
 
 from typing import Any, Dict, Iterable, List, Mapping, Optional
 
+from ouroboros.model_sleep import SLEEP_CLAUSES, named_tasks, sleep_text, sleep_wake
 from ouroboros.pause_notices import AUTHORITY_WAIT_TEXTS
 from ouroboros.project_admission import ENDING_LABEL, HOLD_LABELS
 from ouroboros.work_stop import STOP_TEXT, activity_stop_view, control_identity, door_holders, last_resume, writer_wait
@@ -90,71 +91,20 @@ _TURN_STEPS = ("admitted", "started", "context_building", "context_built")
 _CALL_STEPS = ("requested", "dispatched")  # its Main call started (supervisor.active_activity.CALL_PHASES)
 
 
-# What a sleep waits for: one short clause per kind of its own selection (``model_sleep.selectors``), in this order and
-# joined by "or" after "Sleeping until", its chosen time last; a sleep that chose only a time also wakes on any message
-# and says so, and the one task it names, chosen as its sender too, finishes or writes. A record that saved no selection
-# keeps STOP_TEXT's "until it is woken". Browser twin: work_status.js SLEEP_CLAUSES (the web fixture pins both).
-SLEEP_CLAUSES = {
-    "task": "“{name}” finishes",
-    "task_or_writes": "“{name}” finishes or writes",
-    "tasks": ("the task it chose finishes", "one of {count} tasks finishes"),
-    "all_tasks": "all {count} tasks it chose finish",
-    "runs": ("its external run finishes", "one of {count} external runs finishes"),
-    "service": "a service it started stops",
-    "reviewer": "a reviewer answers",
-    "sender": "“{name}” writes",
-    "mail": "a message arrives",
-    "time": "{time}",
-}
-
-
-def sleep_wake(sleep: Any, names: Mapping[str, str]) -> List[Dict[str, Any]]:
-    """The clauses a saved sleep is said by, ``{kind, name|count|at}`` per kind it chose; ``[]`` when it saved none.
-
-    A chosen task or sender is named only by the census row the projection already holds (``names``), never by its
-    id, and only once: a task it cannot name, or several, read as a count; such a sender as a message; the one task it
-    named, chosen as its sender too, as that task finishing or writing."""
-    sleep = sleep if isinstance(sleep, Mapping) else {}
-    tasks = [str(task) for task in sleep.get("tasks") or () if task]
-    senders = [str(task) for task in sleep.get("senders") or () if task]
-    wake: List[Dict[str, Any]] = []
-    name = names.get(tasks[0]) if len(tasks) == 1 else ""
-    writes = bool(name) and senders == tasks  # its one sender is the task it names: said once, by that task
-    if len(tasks) > 1 and (sleep.get("task_wait") or {}).get("mode") == "all_terminal":
-        wake.append({"kind": "all_tasks", "count": len(tasks)})
-    elif tasks:
-        wake.append({"kind": "task_or_writes" if writes else "task", "name": name} if name
-                    else {"kind": "tasks", "count": len(tasks)})
-    for key, kind in (("runs", "runs"), ("services", "service"), ("reviewer_slots", "reviewer")):
-        if sleep.get(key):
-            wake.append({"kind": kind, "count": len(sleep["runs"])} if kind == "runs" else {"kind": kind})
-    sender = names.get(senders[0]) if len(senders) == 1 and senders != tasks else ""  # the one task said it
-    if (senders and not writes) or sleep.get("any_mail") is True:
-        wake.append({"kind": "sender", "name": sender} if sender else {"kind": "mail"})
-    if sleep.get("wake_at"):
-        wake.append({"kind": "time", "at": str(sleep["wake_at"])})
-    return wake
-
-
 def isolated(name: Any) -> str:
     """A work's name inside a sentence, set apart in its own direction (U+2068 first-strong isolate … U+2069): a title
     in another script or direction never breaks the sentence around it. Browser twin: work_status.js ``isolated``."""
     return f"\u2068{name}\u2069"
 
 
-def _clause(wake: Mapping[str, Any]) -> str:
-    phrase = SLEEP_CLAUSES[wake["kind"]]
-    if isinstance(phrase, tuple):
-        phrase = phrase[0] if wake["count"] == 1 else phrase[1]
-    return phrase.format(name=isolated(wake.get("name")), count=wake.get("count"), time=wake.get("at"))
-
-
 def sleep_reason(sleep: Any, names: Mapping[str, str], **base: Any) -> Dict[str, Any]:
-    """The ``sleeping`` reason saying what this sleep waits for (``wake``), its time as the instant it was given."""
+    """The ``sleeping`` reason saying what this sleep waits for (``wake``: ``model_sleep.sleep_wake``'s clauses, each
+    chosen task named only by the census row the projection already holds, ``names``, never by its id), its time as
+    the instant it was given."""
     entry = {**reason("sleeping"), **base}
     wake = sleep_wake(sleep, names)
     if wake:
-        entry.update(text="Sleeping until " + " or ".join(map(_clause, wake)), wake=wake)
+        entry.update(text=sleep_text(wake, isolated), wake=wake)
     return entry
 
 
@@ -228,13 +178,6 @@ def _current_waits(row: Mapping[str, Any]) -> List[tuple]:
     waits = row.get("model_waits") if isinstance(row.get("model_waits"), dict) else {}
     return [(key, wait) for key, wait in waits.items()
             if isinstance(wait, dict) and wait.get("state") == "waiting" and wait.get("task_attempt") == attempt]
-
-
-def _waits_on(sleep: Any) -> List[str]:
-    """What a saved sleep selected (a warm one on its owner wait, a cold one on its exact pause): the work says
-    when a chosen helper cannot finish by itself."""
-    sleep = sleep if isinstance(sleep, Mapping) else {}
-    return [str(task) for task in dict.fromkeys([*(sleep.get("tasks") or ()), *(sleep.get("senders") or ())]) if task]
 
 
 def _start_step(row: Mapping[str, Any]) -> str:
@@ -346,7 +289,7 @@ def classify_member(row: Mapping[str, Any], raw: Optional[Mapping[str, Any]] = N
             state["reasons"].insert(0 if ahead else len(state["reasons"]), project_reason)
         state["activity"] = "waiting" if view["waiting"] else "paused"
         if point is not None:
-            state["waits_on"] = _waits_on(point.get("sleep"))
+            state["waits_on"] = named_tasks(point.get("sleep"))  # its saved tasks: a held one is said
         # Which episodes may ask for its release (internal: ``awaited_tails`` names no releaser for another).
         state["door_holders"] = sorted(door_holders({"id": task_id, **{key: row.get(key) or raw.get(key)
                                                                       for key in ("root_task_id", "parent_task_id")}}))
@@ -394,7 +337,7 @@ def classify_member(row: Mapping[str, Any], raw: Optional[Mapping[str, Any]] = N
             and isinstance(waiting.get("sleep"), dict) and waiting["sleep"].get("mode") == "warm":
         state["activity"] = "waiting"
         state["reasons"].append(sleep_reason(waiting["sleep"], names))
-        state["waits_on"] = _waits_on(waiting["sleep"])
+        state["waits_on"] = named_tasks(waiting["sleep"])
         return state
     # A peer-question wait executes nothing either; its own census row says so when no worker answers (only there).
     peer = waiting if isinstance(waiting, Mapping) else row.get("owner_wait")
@@ -918,7 +861,7 @@ _SHARED_CODE_TEXTS = {"project_admission": ("Waiting for Project verification", 
 
 
 def _clause_parts(wake: Mapping[str, Any]) -> Any:
-    """One wake clause as ``_reason_parts`` says it; the chosen time is a value, not words."""
+    """One wake clause (``model_sleep.SLEEP_CLAUSES``) as ``_reason_parts`` says it; the chosen time is a value, not words."""
     kind, phrase = wake["kind"], SLEEP_CLAUSES[wake["kind"]]
     if kind == "time":
         return wake["at"]
@@ -938,7 +881,7 @@ def _reason_parts(first: Mapping[str, Any]) -> Dict[str, Any]:
     if code == "sleeping" and first.get("wake"):
         try:
             wake = first["wake"]
-            if text == "Sleeping until " + " or ".join(map(_clause, wake)):
+            if text == sleep_text(wake, isolated):
                 what, *rest = map(_clause_parts, wake)
                 for clause in rest:
                     what = {"text": "{a} or {b}", "params": {"a": what, "b": clause}}

@@ -105,6 +105,60 @@ def named_tasks(sleep: Any) -> List[str]:
     return [str(task) for task in dict.fromkeys([*(sleep.get("tasks") or ()), *(sleep.get("senders") or ())]) if task]
 
 
+# What a sleep waits for, said once for the mind (its arming answer) and the owner (the work line,
+# ``gateway.work_status``): one short clause per kind of its selection, in this order and joined by "or" after
+# "Sleeping until", its chosen time last. A named task's letter and end are one clause; a task wait says its own
+# terminal rule; a sleep that chose only a time also wakes on any message and says so. A record that saved no selection
+# keeps STOP_TEXT's "until it is woken". Browser twin: web/modules/work_status.js SLEEP_CLAUSES (the web fixture pins both).
+SLEEP_CLAUSES = {
+    "task_or_writes": "“{name}” writes or finishes",
+    "tasks_or_writes": ("the task it chose writes or finishes", "one of {count} tasks writes or finishes"),
+    "task": "“{name}” finishes",
+    "tasks": ("the task it chose finishes", "one of {count} tasks finishes"),
+    "all_tasks": "all {count} tasks it chose finish",
+    "runs": ("its external run finishes", "one of {count} external runs finishes"),
+    "service": "a service it started stops",
+    "reviewer": "a reviewer answers",
+    "mail": "a message arrives",
+    "time": "{time}",
+}
+
+
+def sleep_wake(sleep: Any, names: Mapping[str, str]) -> List[Dict[str, Any]]:
+    """The clauses a saved sleep is said by, ``{kind, name|count|at}`` per kind it chose; ``[]`` when it saved none.
+
+    Its named tasks (``named_tasks``) are said once, named only by ``names`` (the work line passes the census's own
+    names, never an id): a task it cannot name, or several, read as a count. A task wait (``task_wait``) wakes on its
+    own all/any terminal rule and, besides, on any message."""
+    sleep = sleep if isinstance(sleep, Mapping) else {}
+    tasks, wake, waited = named_tasks(sleep), [], isinstance(sleep.get("task_wait"), Mapping)
+    name = names.get(tasks[0]) if len(tasks) == 1 else ""
+    if len(tasks) > 1 and waited and sleep["task_wait"].get("mode") == "all_terminal":
+        wake.append({"kind": "all_tasks", "count": len(tasks)})
+    elif tasks:
+        one, many = ("task", "tasks") if waited else ("task_or_writes", "tasks_or_writes")
+        wake.append({"kind": one, "name": name} if name else {"kind": many, "count": len(tasks)})
+    for key, kind in (("runs", "runs"), ("services", "service"), ("reviewer_slots", "reviewer")):
+        if sleep.get(key):
+            wake.append({"kind": kind, "count": len(sleep["runs"])} if kind == "runs" else {"kind": kind})
+    if sleep.get("any_mail") is True:
+        wake.append({"kind": "mail"})
+    if sleep.get("wake_at"):
+        wake.append({"kind": "time", "at": str(sleep["wake_at"])})
+    return wake
+
+
+def sleep_text(wake: List[Dict[str, Any]], mark: Any = str) -> str:
+    """``wake`` (``sleep_wake``) in one sentence, "Sleeping until …", ``""`` for none. ``mark`` sets a name inside its
+    clause: the mind reads a task's id as it is; the work line sets a census name apart in its own direction."""
+    def said(clause: Dict[str, Any]) -> str:
+        phrase = SLEEP_CLAUSES[clause["kind"]]
+        phrase = (phrase[0] if clause["count"] == 1 else phrase[1]) if isinstance(phrase, tuple) else phrase
+        return phrase.format(name=mark(clause.get("name")), count=clause.get("count"), time=clause.get("at"))
+
+    return "Sleeping until " + " or ".join(map(said, wake)) if wake else ""
+
+
 def selectors(ctx: Any, *, senders: Any = None, tasks: Any = None, runs: Any = None, services: Any = None,
               wake_at: Any = None, wake_after_sec: Any = None, reviewers: Any = None, selected_runs: list | None = None) -> Dict[str, Any]:
     """Validate the selected sources; ``ValueError`` names the first bad one.
@@ -745,6 +799,19 @@ def _named_rows(ctx: Any, chosen: Dict[str, Any]) -> tuple:
     return rows, unread, ended
 
 
+def _cold_folder_turn(ctx: Any) -> str:
+    """The recorded folder whose turn a root's cold sleep gives up with its process (``project_lease.lane_folder``),
+    ``""`` for a helper or a root that records none. Its accepted custody or a live helper would keep the turn."""
+    from ouroboros.owner_pause import _member_coordinates
+    from ouroboros.project_lease import lane_folder
+
+    if _member_coordinates(ctx)[1] != str(ctx.task_id):
+        return ""
+    project_id = str(getattr(ctx, "project_id", "") or (getattr(ctx, "task_metadata", None) or {}).get("project_id") or "")
+    return lane_folder({"project_id": project_id, "workspace_root": getattr(ctx, "workspace_root", "") or "",
+                        "workspace_mode": getattr(ctx, "workspace_mode", "") or ""})
+
+
 def request_sleep(ctx: Any, chosen: Dict[str, Any], mode: str) -> Dict[str, Any]:
     """Check, then arm the sleep: warm parks after this tool batch
     (``wait_after_tools``), cold at the next round boundary (``enter_cold_sleep``).
@@ -826,17 +893,21 @@ def request_sleep(ctx: Any, chosen: Dict[str, Any], mode: str) -> Dict[str, Any]
     from ouroboros.pause_notices import gap_fact, gap_words
 
     unwatched = gap_fact(gaps)  # damaged rows no link ties to this tree: armed beside, never waited for
+    folder = _cold_folder_turn(ctx) if mode == MODE_COLD and not retains_lane else ""
     sleep_id = uuid.uuid4().hex
     ctx._owner_wait_requested = f"sleep:{sleep_id}"
     ctx._model_sleep = {"sleep_id": sleep_id, "mode": mode, **chosen}
     ctx._owner_wait_deadline_at = chosen.get("wake_at") or ""
+    said = sleep_text(sleep_wake(chosen, {task: task for task in named_tasks(chosen)}))  # the work line's clauses
     return {"reason": "sleep_armed", "sleep_id": sleep_id, "mode": mode, "slept": False,
-            "note": ("The sleep begins after this tool batch completes; you wake at the next round with the "
-                     "reason. What you selected wakes you" if not chosen.get("any_mail")
-                     else "The sleep begins after this tool batch completes; any addressed mail wakes you")
-                    + "; owner input and a new question from your own executors always do."
+            "note": "The sleep begins after this tool batch completes; you wake at the next round with the reason. "
+                    + (said or "Sleeping until it is woken")
+                    + "; owner input and a new question from your own executors always wake you."
                     + (" The named tasks under ended had already ended: read their results; this sleep does not "
                        "wait for them." if ended else "")
+                    + (f" The turn in your folder {folder} goes with this process unless a helper of yours still "
+                       "runs: another work may write there before you wake (commit first, or sleep warm to keep it)."
+                       if folder else "")
                     + gap_words(unwatched, "This cold sleep does not watch"),
             **({"membership_gaps": unwatched} if unwatched else {}), **told}
 

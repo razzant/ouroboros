@@ -343,20 +343,24 @@ def reason_sentences():
             for code, phrase in work_status.REASON_TEXT.items()}
 
 
-# One saved sleep per clause the server says (gateway/work_status.py SLEEP_CLAUSES), named by a census name where it has
-# one, and sleeps that chose several sources: each is said, joined by "or", its time last.
+# One saved sleep per clause the server says (ouroboros/model_sleep.py SLEEP_CLAUSES), named by a census name where it
+# has one, and sleeps that chose several sources: each is said, joined by "or", its time last. A sleep's named task
+# writes or finishes; a task wait's finishes. A sleep saved before one list (``senders``) reads as one named list.
 _AT = "2026-10-17T18:05:00+00:00"
+_WAIT = {"mode": "any_terminal"}
 SLEEPS = {
     "task": {"tasks": ["named"]}, "task_unnamed": {"tasks": ["elsewhere"]}, "tasks": {"tasks": ["a", "b", "c"]},
+    "waited_task": {"tasks": ["named"], "task_wait": _WAIT, "any_mail": True},
+    "waited_tasks": {"tasks": ["a", "b", "c"], "task_wait": _WAIT, "any_mail": True},
     "all_tasks": {"tasks": ["a", "b"], "task_wait": {"mode": "all_terminal"}},
     "run": {"runs": ["r1"]}, "runs": {"runs": ["r1", "r2", "r3"]}, "service": {"services": [{"name": "preview"}]},
     "reviewer": {"reviewer_slots": ["s1"], "any_mail": False}, "sender": {"senders": ["named"]},
     "sender_unnamed": {"senders": ["elsewhere"]}, "mail": {"any_mail": True}, "time_only": {"wake_at": _AT},
     "time": {"wake_at": _AT, "any_mail": True}, "task_and_time": {"tasks": ["named"], "wake_at": _AT},
-    "task_and_sender": {"tasks": ["named"], "senders": ["named"]},
+    "task_and_sender": {"tasks": ["named"], "senders": ["named"]}, "task_and_other_sender": {"tasks": ["named"], "senders": ["b"]},
     "task_and_sender_and_time": {"tasks": ["named"], "senders": ["named"], "wake_at": _AT},
-    "every_kind": {"tasks": ["a", "b"], "task_wait": {"mode": "all_terminal"}, "runs": ["r1"],
-                   "services": [{"name": "preview"}], "reviewer_slots": ["s1"], "senders": ["named"], "wake_at": _AT},
+    "every_kind": {"tasks": ["a", "b"], "task_wait": {"mode": "all_terminal"}, "any_mail": True, "runs": ["r1"],
+                   "services": [{"name": "preview"}], "reviewer_slots": ["s1"], "wake_at": _AT},
     "unrecorded": {},
 }
 

@@ -284,7 +284,7 @@ test('a sleep whose chosen helper still awaits its own Resume says so beside Wai
     const state = stateOf('sleeping_on_paused_helper');
     const row = workRowView(state.works[0]);
     assert.deepEqual(row, { word: 'Waiting', tone: 'held', mark: 'still', owner: false, outcome: '', focus: '',
-        secondary: 'Sleeping until the task it chose finishes or a message arrives · 1 subagent it waits for is paused until Ouroboros resumes it' });
+        secondary: 'Sleeping until the task it chose writes or finishes · 1 subagent it waits for is paused until Ouroboros resumes it' });
     // The sleeping root keeps exactly its own controls; the helper's Resume stays Ouroboros's selection.
     const grouped = workControls(state.works[0]);
     assert.deepEqual(grouped, { stop: ['sw'], stopEarlier: [], pause: 'sw', resume: '', hurry: 'sw', wrapUp: 'sw', model: '' });
@@ -548,16 +548,21 @@ test('a sleep says every source it chose in the server\'s words, joined by "or",
     assert.equal(reasonText(SERVER_SLEEPS.unrecorded), 'Sleeping until it is woken', 'a record without a selection');
     const at = '2026-10-17T18:05:00+00:00';
     assert.equal(reasonText(SERVER_SLEEPS.every_kind), 'Sleeping until all 2 tasks it chose finish or its external run '
-        + `finishes or a service it started stops or a reviewer answers or ${NOTES} writes or ${clock(at)}`);
-    // A time alone also wakes on any message; the task it names, chosen as its sender too, finishes or writes.
+        + `finishes or a service it started stops or a reviewer answers or a message arrives or ${clock(at)}`);
+    // A time alone also wakes on any message; a sleep's named task writes or finishes, a task wait's finishes; a sleep
+    // saved before one list reads its senders as named tasks.
     assert.equal(reasonText(SERVER_SLEEPS.time), `Sleeping until a message arrives or ${clock(at)}`);
     assert.equal(reasonText(SERVER_SLEEPS.time_only), `Sleeping until ${clock(at)}`);
-    assert.equal(reasonText(SERVER_SLEEPS.task_and_sender), `Sleeping until ${NOTES} finishes or writes`);
+    assert.equal(reasonText(SERVER_SLEEPS.task), `Sleeping until ${NOTES} writes or finishes`);
+    assert.equal(reasonText(SERVER_SLEEPS.waited_task), `Sleeping until ${NOTES} finishes or a message arrives`);
+    assert.equal(reasonText(SERVER_SLEEPS.tasks), 'Sleeping until one of 3 tasks writes or finishes');
+    assert.equal(reasonText(SERVER_SLEEPS.sender), `Sleeping until ${NOTES} writes or finishes`);
+    assert.equal(reasonText(SERVER_SLEEPS.task_and_other_sender), 'Sleeping until one of 2 tasks writes or finishes');
     assert.equal(reasonText(SERVER_SLEEPS.task_and_sender_and_time),
-        `Sleeping until ${NOTES} finishes or writes or ${clock(at)}`);
+        `Sleeping until ${NOTES} writes or finishes or ${clock(at)}`);
     // The chosen helper by its census name, never its id; what still runs beside it stays its own fact.
     assert.equal(workLine(work('sleeping_on_named_helper')),
-        `Sleeping until ${NOTES} finishes or writes · 1 subagent still working`);
+        `Sleeping until ${NOTES} writes or finishes · 1 subagent still working`);
     assert.equal(workLine(work('sleeping_until_time')), `Sleeping until a message arrives or ${clock(at)}`);
     assert.ok(!workLine(work('sleeping_on_named_helper')).includes('sn-c'));
     // A clause this client does not know, or a time it cannot read, keeps the server's sentence whole.
@@ -568,22 +573,22 @@ test('a sleep says every source it chose in the server\'s words, joined by "or",
     try {
         applyPayload({ language: 'ru', english: false, entries: {
             'Sleeping until {what}': { text: 'Спит, пока {what}' },
-            '“{name}” finishes': { text: 'не закончится «{name}»' },
+            '“{name}” writes or finishes': { text: '«{name}» не напишет и не закончит' },
             '{a} or {b}': { text: '{a} или {b}' },
             [CODE_PREFIX + 'work.sleep.reviewer']: { text: 'не ответит ревьюер' } } });
         // A translation keeps the name as written and its own quotes; a clause it lacks stays the server's English.
-        assert.equal(reasonText(SERVER_SLEEPS.task), 'Спит, пока не закончится «\u2068Draft the release notes\u2069»');
+        assert.equal(reasonText(SERVER_SLEEPS.task), 'Спит, пока «\u2068Draft the release notes\u2069» не напишет и не закончит');
         assert.equal(reasonText(SERVER_SLEEPS.reviewer), 'Спит, пока не ответит ревьюер');
-        assert.equal(reasonText(SERVER_SLEEPS.task_and_time), `Спит, пока не закончится «\u2068Draft the release notes\u2069» или ${clock(at)}`);
-        assert.equal(reasonText(SERVER_SLEEPS.task_and_sender), `Спит, пока ${NOTES} finishes or writes`);
+        assert.equal(reasonText(SERVER_SLEEPS.task_and_time), `Спит, пока «\u2068Draft the release notes\u2069» не напишет и не закончит или ${clock(at)}`);
+        assert.equal(reasonText(SERVER_SLEEPS.waited_task), `Спит, пока ${NOTES} finishes или a message arrives`);
     } finally { applyPayload(prior); }
 });
 
 test('a work named inside a waiting sentence stands in the product\'s quotes and in its own direction, whatever its script', () => {
     // Owner 27.11.2026: a title in another language never breaks the sentence around it (gateway/work_status.py, the twin).
     for (const name of ['Подготовить релиз', 'إعداد ملاحظات الإصدار', 'Release «7.12» notes']) {
-        const said = reasonText({ code: 'sleeping', text: 'Sleeping until x', wake: [{ kind: 'task', name }, { kind: 'sender', name }] });
-        assert.equal(said, `Sleeping until ${quoted(name)} finishes or ${quoted(name)} writes`, name);
+        const said = reasonText({ code: 'sleeping', text: 'Sleeping until x', wake: [{ kind: 'task_or_writes', name }, { kind: 'task', name }] });
+        assert.equal(said, `Sleeping until ${quoted(name)} writes or finishes or ${quoted(name)} finishes`, name);
         assert.equal(reasonText({ code: 'queued', text: 'x', behind: { task_id: 'h', name } }), `behind ${quoted(name)}`, name);
     }
     const counted = reasonText({ code: 'sleeping', text: 'Sleeping until x', wake: [{ kind: 'tasks', count: 3 }] });

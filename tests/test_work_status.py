@@ -228,10 +228,18 @@ def test_the_state_projection_places_a_held_dependency_only_on_the_nested_waiter
 
 
 _AT = "2026-11-03T18:05:00+00:00"
-_NAMED, _TIME = {"kind": "task", "name": "Draft the notes"}, {"kind": "time", "at": _AT}
+_NAMED, _TIME = {"kind": "task_or_writes", "name": "Draft the notes"}, {"kind": "time", "at": _AT}
 @pytest.mark.parametrize(("sleep", "text", "wake"), [
-    ({"tasks": ["kid"]}, "Sleeping until \u201c\u2068Draft the notes\u2069\u201d finishes", [_NAMED]),
-    ({"tasks": ["gone"]}, "Sleeping until the task it chose finishes", [{"kind": "tasks", "count": 1}]),
+    # One list (#4536): a named task's letter or end wakes the sleep, said once; an older row's senders read the same.
+    ({"tasks": ["kid"]}, "Sleeping until \u201c\u2068Draft the notes\u2069\u201d writes or finishes", [_NAMED]),
+    ({"senders": ["kid"]}, "Sleeping until \u201c\u2068Draft the notes\u2069\u201d writes or finishes", [_NAMED]),
+    ({"tasks": ["gone"]}, "Sleeping until the task it chose writes or finishes", [{"kind": "tasks_or_writes", "count": 1}]),
+    ({"tasks": ["kid"], "senders": ["gone"]}, "Sleeping until one of 2 tasks writes or finishes",
+     [{"kind": "tasks_or_writes", "count": 2}]),
+    # A task wait keeps its own terminal rule and wakes on any message besides.
+    ({"tasks": ["kid"], "any_mail": True, "task_wait": {"mode": "any_terminal"}},
+     "Sleeping until \u201c\u2068Draft the notes\u2069\u201d finishes or a message arrives",
+     [{"kind": "task", "name": "Draft the notes"}, {"kind": "mail"}]),
     # Every source it chose is said, joined by "or", its time last: a time alone also wakes on any message.
     ({"wake_at": _AT, "any_mail": True}, f"Sleeping until a message arrives or {_AT}", [{"kind": "mail"}, _TIME]),
     ({"mode": "warm"}, "Sleeping until it is woken", None),
@@ -283,9 +291,9 @@ def test_a_name_inside_a_waiting_sentence_stands_in_quotes_and_in_its_own_direct
     breaks the sentence; the quotes are the product's own and the name is set apart in its own direction (U+2068 …
     U+2069), whatever its script. The structured name the browser composes from stays as written."""
     for name in ("Подготовить релиз", "إعداد ملاحظات الإصدار", "Release «7.12» notes"):
-        said = ws.sleep_reason({"tasks": ["kid"], "senders": ["mail"]}, {"kid": name, "mail": name})
-        assert said["text"] == f"Sleeping until \u201c\u2068{name}\u2069\u201d finishes or \u201c\u2068{name}\u2069\u201d writes"
-        assert said["wake"] == [{"kind": "task", "name": name}, {"kind": "sender", "name": name}]
+        said = ws.sleep_reason({"tasks": ["kid"]}, {"kid": name})
+        assert said["text"] == f"Sleeping until \u201c\u2068{name}\u2069\u201d writes or finishes"
+        assert said["wake"] == [{"kind": "task_or_writes", "name": name}]
     counted = ws.sleep_reason({"tasks": ["a", "b"]}, {})["text"]
     assert not set(counted) & {"\u201c", "\u201d", "\u2068", "\u2069"}, "a clause without a name adds neither"
 
@@ -300,11 +308,11 @@ def test_the_projection_names_a_sleeps_helper_from_its_own_census_row():
                                                     "sleep": sleep}},
            "kid": {"running": True, "suggested_name": "Continue: Draft the notes"}}
     (work,) = work_fields(owners, raw)["works"]
-    assert work["because"] == [{"code": "sleeping", "text": "Sleeping until \u201c\u2068Draft the notes\u2069\u201d finishes or writes",
+    assert work["because"] == [{"code": "sleeping", "text": "Sleeping until \u201c\u2068Draft the notes\u2069\u201d writes or finishes",
                                 "wake": [{"kind": "task_or_writes", "name": "Draft the notes"}]}]
     # A helper the census does not hold is counted, never named by its id.
     (work,) = work_fields(owners[:1], {"root": raw["root"]})["works"]
-    assert work["because"][0]["text"] == "Sleeping until the task it chose finishes or a message arrives"
+    assert work["because"][0]["text"] == "Sleeping until the task it chose writes or finishes"
 
 
 def test_a_queued_root_says_the_work_it_stands_behind_by_that_works_name_and_nothing_else():

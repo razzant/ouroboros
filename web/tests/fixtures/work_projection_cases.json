@@ -2157,14 +2157,11 @@
      "because": [
       {
        "code": "sleeping",
-       "text": "Sleeping until the task it chose finishes or a message arrives",
+       "text": "Sleeping until the task it chose writes or finishes",
        "wake": [
         {
-         "kind": "tasks",
+         "kind": "tasks_or_writes",
          "count": 1
-        },
-        {
-         "kind": "mail"
         }
        ]
       }
@@ -2203,14 +2200,11 @@
         "because": [
          {
           "code": "sleeping",
-          "text": "Sleeping until the task it chose finishes or a message arrives",
+          "text": "Sleeping until the task it chose writes or finishes",
           "wake": [
            {
-            "kind": "tasks",
+            "kind": "tasks_or_writes",
             "count": 1
-           },
-           {
-            "kind": "mail"
            }
           ]
          }
@@ -2319,7 +2313,7 @@
      "because": [
       {
        "code": "sleeping",
-       "text": "Sleeping until “⁨Draft the release notes⁩” finishes or writes",
+       "text": "Sleeping until “⁨Draft the release notes⁩” writes or finishes",
        "wake": [
         {
          "kind": "task_or_writes",
@@ -2362,7 +2356,7 @@
         "because": [
          {
           "code": "sleeping",
-          "text": "Sleeping until “⁨Draft the release notes⁩” finishes or writes",
+          "text": "Sleeping until “⁨Draft the release notes⁩” writes or finishes",
           "wake": [
            {
             "kind": "task_or_writes",
@@ -5525,31 +5519,57 @@
  "sleeps": {
   "task": {
    "code": "sleeping",
-   "text": "Sleeping until “⁨Draft the release notes⁩” finishes",
+   "text": "Sleeping until “⁨Draft the release notes⁩” writes or finishes",
    "wake": [
     {
-     "kind": "task",
+     "kind": "task_or_writes",
      "name": "Draft the release notes"
     }
    ]
   },
   "task_unnamed": {
    "code": "sleeping",
-   "text": "Sleeping until the task it chose finishes",
+   "text": "Sleeping until the task it chose writes or finishes",
    "wake": [
     {
-     "kind": "tasks",
+     "kind": "tasks_or_writes",
      "count": 1
     }
    ]
   },
   "tasks": {
    "code": "sleeping",
-   "text": "Sleeping until one of 3 tasks finishes",
+   "text": "Sleeping until one of 3 tasks writes or finishes",
+   "wake": [
+    {
+     "kind": "tasks_or_writes",
+     "count": 3
+    }
+   ]
+  },
+  "waited_task": {
+   "code": "sleeping",
+   "text": "Sleeping until “⁨Draft the release notes⁩” finishes or a message arrives",
+   "wake": [
+    {
+     "kind": "task",
+     "name": "Draft the release notes"
+    },
+    {
+     "kind": "mail"
+    }
+   ]
+  },
+  "waited_tasks": {
+   "code": "sleeping",
+   "text": "Sleeping until one of 3 tasks finishes or a message arrives",
    "wake": [
     {
      "kind": "tasks",
      "count": 3
+    },
+    {
+     "kind": "mail"
     }
    ]
   },
@@ -5603,20 +5623,21 @@
   },
   "sender": {
    "code": "sleeping",
-   "text": "Sleeping until “⁨Draft the release notes⁩” writes",
+   "text": "Sleeping until “⁨Draft the release notes⁩” writes or finishes",
    "wake": [
     {
-     "kind": "sender",
+     "kind": "task_or_writes",
      "name": "Draft the release notes"
     }
    ]
   },
   "sender_unnamed": {
    "code": "sleeping",
-   "text": "Sleeping until a message arrives",
+   "text": "Sleeping until the task it chose writes or finishes",
    "wake": [
     {
-     "kind": "mail"
+     "kind": "tasks_or_writes",
+     "count": 1
     }
    ]
   },
@@ -5654,10 +5675,10 @@
   },
   "task_and_time": {
    "code": "sleeping",
-   "text": "Sleeping until “⁨Draft the release notes⁩” finishes or 2026-10-17T18:05:00+00:00",
+   "text": "Sleeping until “⁨Draft the release notes⁩” writes or finishes or 2026-10-17T18:05:00+00:00",
    "wake": [
     {
-     "kind": "task",
+     "kind": "task_or_writes",
      "name": "Draft the release notes"
     },
     {
@@ -5668,7 +5689,7 @@
   },
   "task_and_sender": {
    "code": "sleeping",
-   "text": "Sleeping until “⁨Draft the release notes⁩” finishes or writes",
+   "text": "Sleeping until “⁨Draft the release notes⁩” writes or finishes",
    "wake": [
     {
      "kind": "task_or_writes",
@@ -5676,9 +5697,19 @@
     }
    ]
   },
+  "task_and_other_sender": {
+   "code": "sleeping",
+   "text": "Sleeping until one of 2 tasks writes or finishes",
+   "wake": [
+    {
+     "kind": "tasks_or_writes",
+     "count": 2
+    }
+   ]
+  },
   "task_and_sender_and_time": {
    "code": "sleeping",
-   "text": "Sleeping until “⁨Draft the release notes⁩” finishes or writes or 2026-10-17T18:05:00+00:00",
+   "text": "Sleeping until “⁨Draft the release notes⁩” writes or finishes or 2026-10-17T18:05:00+00:00",
    "wake": [
     {
      "kind": "task_or_writes",
@@ -5692,7 +5723,7 @@
   },
   "every_kind": {
    "code": "sleeping",
-   "text": "Sleeping until all 2 tasks it chose finish or its external run finishes or a service it started stops or a reviewer answers or “⁨Draft the release notes⁩” writes or 2026-10-17T18:05:00+00:00",
+   "text": "Sleeping until all 2 tasks it chose finish or its external run finishes or a service it started stops or a reviewer answers or a message arrives or 2026-10-17T18:05:00+00:00",
    "wake": [
     {
      "kind": "all_tasks",
@@ -5709,8 +5740,7 @@
      "kind": "reviewer"
     },
     {
-     "kind": "sender",
-     "name": "Draft the release notes"
+     "kind": "mail"
     },
     {
      "kind": "time",

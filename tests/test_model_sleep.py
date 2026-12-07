@@ -251,6 +251,39 @@ def test_a_named_task_already_ended_is_told_and_the_sleep_arms_on_what_can_still
     assert armed["reason"] == "sleep_armed" and "ended" not in armed and waiter._model_sleep["tasks"] == ["lost", "still"]
 
 
+def test_the_arming_answer_says_the_sleep_as_the_work_line_does_and_a_cold_root_gives_its_folders_turn_up(
+        tmp_path, monkeypatch):
+    """One wording (#4536): the armed answer says what wakes the sleep in the work line's clauses, a task named by the
+    id the mind gave it ("Selected mail wakes you" is gone). A root's cold sleep says its recorded folder's turn goes
+    with its process; a warm sleep, a helper's sleep and a root without a recorded folder say nothing of it."""
+    from ouroboros import model_sleep
+    from ouroboros.tools.control_task_results import _await_messages
+
+    for task_id in ("sleeper", "named", "other"):
+        _result(tmp_path, task_id)
+    ctx = _ctx(tmp_path)
+    monkeypatch.setattr(model_sleep, "cold_blockers", lambda _ctx, **_kw: [])
+
+    def note(**selected):
+        ctx._model_sleep, ctx._owner_wait_requested = None, ""
+        armed = json.loads(_await_messages(ctx, **selected))
+        assert armed["reason"] == "sleep_armed", armed
+        return armed["note"]
+
+    later = "2099-01-01T00:00:00+00:00"
+    assert f"Sleeping until “named” writes or finishes or {later}; owner input" in note(mode="warm", tasks=["named"],
+                                                                                         wake_at=later)
+    assert "Sleeping until one of 2 tasks writes or finishes; owner input" in note(mode="warm", tasks=["named", "other"])
+    assert "Sleeping until a message arrives; owner input" in note(mode="warm")
+    folder = f"The turn in your folder {tmp_path / 'folder'} goes with this process"
+    assert not any(folder in note(mode=mode, tasks=["named"]) or "Selected mail" in note(mode=mode, tasks=["named"])
+                   for mode in ("warm", "cold")), "no recorded folder: nothing to give up"
+    ctx.project_id, ctx.workspace_root, ctx.workspace_mode = "room-a", str(tmp_path / "folder"), "external"
+    assert folder in note(mode="cold", tasks=["named"]) and folder not in note(mode="warm", tasks=["named"])
+    ctx.root_task_id = ctx.task_metadata["root_task_id"] = "someone-else"  # a helper's tree holds its root's folder
+    assert folder not in note(mode="cold", tasks=["named"])
+
+
 def test_a_named_warm_sleep_saves_its_timeout_sec_and_that_time_wakes_the_park(tmp_path):
     """#3332: the saved continuation carries the wake time beside the selected task; the time wakes it."""
     from ouroboros.artifacts import read_actor_source_bytes
