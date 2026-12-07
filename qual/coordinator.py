@@ -17,6 +17,7 @@ import argparse
 import json
 import os
 import pathlib
+import re
 import subprocess
 import sys
 import time
@@ -58,6 +59,15 @@ class Ctl:
 
     def script(self, name: str, repeat: int = 40, **args) -> dict:
         return self._call("POST", "/script", {"name": name, "args": args, "repeat": repeat})
+
+    def route(self, *routes: tuple, repeat: int = 120) -> dict:
+        """Scripts per task: ``(tag, name, args)``; a turn goes to the first script whose tag is in its user text."""
+        return self._call("POST", "/script", {"repeat": repeat, "routes": [
+            {"tag": tag, "name": name, "args": args} for tag, name, args in routes]})
+
+    def wait_exit(self, timeout: float) -> dict:
+        """Wait for the server to end by itself (never signalled), then let the side reap what is left."""
+        return self._call("POST", "/wait_exit", {"timeout": timeout}, timeout=timeout + 60)
 
     def submit(self, description: str) -> str:
         return self._call("POST", "/submit", {"description": description, "timeout": 180 * SLOW},
@@ -132,8 +142,14 @@ def owned_ssh(link16: str, exclude=()) -> list:
 
 def guest_latency() -> dict:
     """Seconds for an SSH round trip and for the guest's ``ouroboros`` CLI (what connect-ssh runs remotely within the
-    product's own 30 s budget), cold then warm. Under TCG a slow CLI is an environment fact, not a product defect."""
+    product's own 30 s budget), cold then warm. Under TCG a slow CLI is an environment fact, not a product defect.
+    Also the System32 client's ``-V`` banner: run 4 did not record which OpenSSH for Windows it qualified."""
     out: dict = {}
+    try:
+        ver = subprocess.run([SYSTEM_SSH, "-V"], capture_output=True, text=True, timeout=60)
+        out["ssh_version"] = {"rc": ver.returncode, "banner": (ver.stderr or ver.stdout).strip()[:200]}
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        out["ssh_version"] = {"rc": None, "banner": f"unread: {type(exc).__name__}: {exc}"[:200]}
     for name, remote in (("ssh_true", "true"), ("cli_help_cold", "~/.local/bin/ouroboros --help > /dev/null"),
                          ("cli_help_warm", "~/.local/bin/ouroboros --help > /dev/null")):
         started = time.monotonic()
@@ -179,6 +195,7 @@ class Run:
         rec: dict = {"status": "RUNNING", "evidence": {}}
         self.report["scenarios"][name] = rec
         started = time.monotonic()
+        marks = self._call_counts()
         if needs_link and not self.link_ok:
             rec.update(status="BLOCKED", reason="no confirmed link (s1 failed)")
         else:
@@ -190,8 +207,39 @@ class Run:
             except Exception as exc:
                 rec.update(status="FAIL", reason=f"{type(exc).__name__}: {exc}"[:4000], trace=traceback.format_exc()[-4000:])
         rec["seconds"] = round(time.monotonic() - started, 1)
+        rec["transcript"] = self._save_transcript(name, marks)
         print(f"[{rec['status']}] {name} ({rec['seconds']}s) {rec.get('reason', '')[:300]}", flush=True)
         self.save()
+
+    def _call_counts(self) -> dict:
+        counts = {}
+        for side in (self.win, self.lin):
+            try:
+                counts[side.name] = int(side.info().get("calls") or 0)
+            except Exception:  # a stopped side has no count; its transcript starts at 0
+                counts[side.name] = 0
+        return counts
+
+    def _save_transcript(self, name: str, marks: dict) -> str:
+        """Each side's stub calls during the scenario (texts cut to head+tail, tool names kept), beside the report:
+        run 4's s2/s3/s5 failures were read from code because no model transcript was kept."""
+        out: dict = {}
+        for side in (self.win, self.lin):
+            try:
+                got = side.calls_since(marks.get(side.name, 0))
+            except Exception as exc:
+                out[side.name] = {"error": f"{type(exc).__name__}: {exc}"[:300]}
+                continue
+            out[side.name] = {"count": got.get("count"), "tools": got.get("tools"),
+                              "texts": [t if len(t) <= 8000 else f"{t[:3000]}\n[... {len(t) - 6000} chars ...]\n{t[-3000:]}"
+                                        for t in got.get("texts") or []]}
+        path = self.out / "transcripts" / f"{name}.json"
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(out, indent=1, default=str), encoding="utf-8")
+        except OSError as exc:
+            return f"unsaved: {exc}"
+        return str(path.relative_to(self.out))
 
     @property
     def link16(self) -> str:
@@ -248,23 +296,39 @@ class Run:
         main_port = int(self.win.info()["base_url"].rsplit(":", 1)[1].split("/")[0])
         assert f":{main_port}" not in procs[0]["CommandLine"].split("-R", 1)[1], "the -R target is the main port"
         self.link_ok = True  # only a fully introduced link carries the scenarios that need one
+        # The product's own proof of the Linux -> Windows path: the Windows holder's channel check asks the Linux
+        # door to call back over -R (observe_channel_return) and marks the card return_check_verified only when
+        # that call reached this door (peer_ssh_manager._observe_channel; one check every 15 s). Run 4 had no
+        # discriminating evidence for this direction: s4's 403s carry no body and refuse either way.
+        ev["return_path"] = until(lambda: self._channel_view() if self._channel_view().get("subreason") ==
+                                  "return_check_verified" else None, 120, label="return_check_verified on the card")
+
+    def _channel_view(self) -> dict:
+        return dict((self.peer_place(self.win).get("link") or {}).get("channel") or {})
 
     # -- S2 work both ways -------------------------------------------------------------------
     def _work(self, sender: Ctl, receiver: Ctl, sender_place: str, tag: str, read_path: str) -> dict:
         letter = f"Read the synthetic file, ask me which bucket, then return the full report. [{tag}-LETTER]"
         question, answer = f"Which bucket? [{tag}-Q]", f"{tag}-ANSWER bucket alpha"
         marker, final = f"{tag}-RESULT-100K", f"{tag}-FINAL"
-        sender.script("assign", place_id=sender_place, letter=letter, answer=answer, expect=marker, final=final)
-        receiver.script("ask_then_result", question=question, answer=answer, marker=marker, size=100_000,
-                        read_path=read_path)
+        sender.route((f"[{tag}-ASSIGN]", "assign", dict(place_id=sender_place, letter=letter, answer=answer,
+                                                         expect=marker, final=final)))
+        receiver.route((f"[{tag}-LETTER]", "ask_then_result", dict(question=question, answer=answer, marker=marker,
+                                                                    size=100_000, read_path=read_path)))
         before = receiver.calls_since(0)["count"]
         out = sender.run_task(f"Ask the other Ouroboros for the {tag} report. [{tag}-ASSIGN]", timeout=900)
         result = str((out.get("stored") or {}).get("result") or "")
+        rtexts = "\n".join(receiver.calls_since(before)["texts"])
+        leg = {"sender_task": out["task_id"], "sender_final": result[:400], "question_seen": question in rtexts,
+               "answer_reached_receiver": answer in rtexts, "file_read_ok": "QUAL-FILE-CONTENT" in rtexts}
+        # The sender's final names what the product reported about the result it delivered (scripts._delivery):
+        # the 100 000 characters are the receiver's final, so only the product's own count says they all arrived.
+        for key in ("total_chars", "complete", "inline_chars"):
+            got = re.search(rf"\b{key}=(\S+)", result)
+            leg[key] = got[1] if got else None
         assert out["row"].get("status") == "completed", out["row"]
         assert final in result and marker in result, result[:600]
-        rtexts = "\n".join(receiver.calls_since(before)["texts"])
-        return {"sender_task": out["task_id"], "result_len": len(result), "question_seen": question in rtexts,
-                "answer_reached_receiver": answer in rtexts, "file_read_ok": "QUAL-FILE-CONTENT" in rtexts}
+        return leg
 
     def s2_work_both_ways(self, ev: dict) -> None:
         win_file = self.win.write("qual/windows-note.txt", "QUAL-FILE-CONTENT windows synthetic\n")["path"]
@@ -272,8 +336,11 @@ class Run:
         ev["windows_to_linux"] = self._work(self.win, self.lin, self.place_win, "W2L", lin_file)
         ev["linux_to_windows"] = self._work(self.lin, self.win, self.place_lin, "L2W", win_file)
         for leg in ("windows_to_linux", "linux_to_windows"):
-            assert ev[leg]["answer_reached_receiver"], f"{leg}: the clarification never reached the receiver"
-            assert ev[leg]["result_len"] >= 100_000, f"{leg}: the result was cut ({ev[leg]['result_len']})"
+            got = ev[leg]
+            assert got["answer_reached_receiver"], f"{leg}: the clarification never reached the receiver"
+            delivered = got["total_chars"] if got["total_chars"] not in (None, "?") else got["inline_chars"]
+            assert delivered not in (None, "?") and int(delivered) >= 100_000, f"{leg}: the result was cut: {got}"
+            assert got["complete"] != "false", f"{leg}: the product reported an incomplete delivery: {got}"
 
     # -- S3 receiver permissions & consciousness Off ----------------------------------------
     def s3_permissions_and_off(self, ev: dict) -> None:
@@ -281,24 +348,39 @@ class Run:
                 (self.win, self.lin, self.place_lin, self.place_win, "S3W"),
                 (self.lin, self.win, self.place_win, self.place_lin, "S3L")):
             receiver.api("POST", f"/api/places/{own_place}", {"peer": {"mine": True, "may_start": False}})
-            tasks_before = len(receiver.api("GET", "/api/tasks").get("tasks", []))
-            sender.script("assign", place_id=sender_place, letter=f"Start work [{tag}]", answer="-", expect="never",
-                          final=f"{tag}-REFUSED")
-            out = sender.run_task(f"Ask for work that must be refused [{tag}]", timeout=300)
-            text = str((out.get("stored") or {}).get("result") or "")
-            ev[f"{tag}_refusal"] = text[:400]
-            assert "peer_may_not_start" in text or "refused" in text, text[:400]
-            assert len(receiver.api("GET", "/api/tasks").get("tasks", [])) == tasks_before, "a task was created"
-            assert receiver.api("GET", "/api/state").get("bg_consciousness_enabled") is False
-            calls = receiver.calls_since(0)["count"]
-            note = f"Synthetic note while consciousness is Off [{tag}-NOTE]"
-            sender.script("send_note", place_id=sender_place, text=note, final=f"{tag}-SENT")
-            sent = sender.run_task(f"Send a note [{tag}-SEND]", timeout=300)
-            assert f"{tag}-SENT" in str((sent.get("stored") or {}).get("result") or "")
-            until(lambda: note in json.dumps(receiver.api("GET", "/api/places/" + own_place + "/rooms")) or
-                  self._room_has(receiver, own_place, note), 90, label=f"{tag} note saved")
-            assert receiver.calls_since(0)["count"] == calls, "consciousness Off woke a model turn"
-            receiver.api("POST", f"/api/places/{own_place}", {"peer": {"mine": True, "may_start": True}})
+            try:  # run 4 left the Windows place at may_start=False when this assertion failed
+                tasks_before = len(receiver.api("GET", "/api/tasks").get("tasks", []))
+                note = f"Synthetic note while consciousness is Off [{tag}-NOTE]"
+                sender.route((f"[{tag}-SEND]", "send_note", dict(place_id=sender_place, text=note, final=f"{tag}-SENT")),
+                             (f"[{tag}]", "assign", dict(place_id=sender_place, letter=f"Start work [{tag}-LETTER]",
+                                                         answer=f"{tag}-ANSWER", expect=f"{tag}-EXPECT-NEVER",
+                                                         final=f"{tag}-REFUSED")))
+                out = sender.run_task(f"Ask for work that must be refused [{tag}]", timeout=300)
+                text = str((out.get("stored") or {}).get("result") or "")
+                ev[f"{tag}_refusal"] = text[:400]
+                assert f"{tag}-REFUSED: refused peer_may_not_start" in text, text[:400]
+                assert len(receiver.api("GET", "/api/tasks").get("tasks", [])) == tasks_before, "a task was created"
+                assert receiver.api("GET", "/api/state").get("bg_consciousness_enabled") is False
+                calls = receiver.calls_since(0)["count"]
+                sent = sender.run_task(f"Send a note [{tag}-SEND]", timeout=300)
+                ev[f"{tag}_note"] = str((sent.get("stored") or {}).get("result") or "")[:300]
+                assert f"{tag}-SENT: msg-" in ev[f"{tag}_note"], ev[f"{tag}_note"]
+                until(lambda: note in json.dumps(receiver.api("GET", "/api/places/" + own_place + "/rooms")) or
+                      self._room_has(receiver, own_place, note), 90, label=f"{tag} note saved")
+                assert receiver.calls_since(0)["count"] == calls, "consciousness Off woke a model turn"
+            finally:
+                receiver.api("POST", f"/api/places/{own_place}", {"peer": {"mine": True, "may_start": True}})
+
+    @staticmethod
+    def _task_status(ctl: Ctl, task_id: str) -> str:
+        """The task's status as the side's task list shows it (evidence only; '?' when unreadable)."""
+        try:
+            for row in ctl.api("GET", "/api/tasks").get("tasks", []):
+                if task_id in json.dumps(row):
+                    return str(row.get("status") or "?")
+        except Exception as exc:
+            return f"? ({type(exc).__name__})"
+        return "? (not listed)"
 
     def _room_has(self, ctl: Ctl, place_id: str, text: str) -> bool:
         for room in ctl.api("GET", f"/api/places/{place_id}/rooms").get("rooms", []):
@@ -323,7 +405,9 @@ class Run:
         for path in ("/api/state", "/api/settings", "/ws"):
             results[f"linux->-R {path}"] = self.lin.door_probe(unix_glob=r_glob, path=path,
                                                                headers={"Host": "peer.localhost"})
-        ev["probes"] = {k: [v.get("status_line") or v.get("error"), v.get("target")] for k, v in results.items()}
+        # The body names the door's reason (403 peer_route_forbidden + why); run 4 kept only the status line.
+        ev["probes"] = {k: [v.get("status_line") or v.get("error"), v.get("target"), str(v.get("raw") or "")[-600:]]
+                        for k, v in results.items()}
         for key, val in results.items():
             line = str(val.get("status_line") or "")
             assert val.get("target"), f"{key}: no channel end to probe ({val.get('error')})"
@@ -333,19 +417,25 @@ class Run:
 
     # -- S5 Pause + Stop + Reconnect -----------------------------------------------------------
     def s5_pause_stop_reconnect(self, ev: dict) -> None:
-        self.win.script("assign", place_id=self.place_win, letter="Long synthetic work [S5]", answer="never-sent",
-                        expect="never", final="S5-FINAL", repeat=200)
-        self.lin.script("ask_and_hold", question="S5 waiting question", repeat=200)
+        # Run 4: expect="never" matched the system prompt, so the sender finished right after delegating, and the
+        # later note script took over the sender's own turns. Unique markers, and one script per task by its tag.
+        self.win.route(("[S5-NOTE]", "send_note", dict(place_id=self.place_win, text="must not pass [S5-PAUSED]",
+                                                       final="S5-NOTE")),
+                       ("[S5]", "assign", dict(place_id=self.place_win, letter="Long synthetic work [S5-LETTER]",
+                                               answer="S5-HOLD-ANSWER", expect="S5-EXPECT-NEVER-PRODUCED",
+                                               final="S5-FINAL")), repeat=300)
+        self.lin.route(("[S5-LETTER]", "ask_and_hold", dict(question="S5 waiting question")), repeat=300)
+        before = self.win.calls_since(0)["count"]
         task_id = self.win.submit("Start long work on Linux [S5]")
-        until(lambda: any("S5 waiting question" in t for t in self.win.calls_since(0)["texts"]), 300,
+        until(lambda: any("S5 waiting question" in t for t in self.win.calls_since(before)["texts"]), 300,
               label="Linux asked (work accepted)")
         paused = self.win.api_status("POST", f"/api/places/{self.place_win}", {"state": "paused"})
         ev["pause"] = paused.get("status")
         assert paused.get("status") == 200, paused
-        self.win.script("send_note", place_id=self.place_win, text="must not pass [S5-PAUSED]", final="S5-NOTE")
         note = self.win.run_task("Send a note while paused [S5-NOTE]", timeout=300)
         ev["note_while_paused"] = str((note.get("stored") or {}).get("result") or "")[:300]
-        assert "link_paused" in ev["note_while_paused"] or "refused" in ev["note_while_paused"]
+        assert "S5-NOTE: refused link_paused" in ev["note_while_paused"], ev["note_while_paused"]
+        ev["sender_row_before_stop"] = self._task_status(self.win, task_id)
         assert not self._room_has(self.lin, self.place_lin, "must not pass [S5-PAUSED]"), "a paused letter arrived"
         cancel = self.win.api_status("POST", f"/api/tasks/{task_id}/cancel", {"cascade": True})
         ev["stop"] = cancel.get("status")
@@ -366,9 +456,10 @@ class Run:
     # -- S6 drop without duplicate execution -----------------------------------------------------
     def s6_drop_without_duplicates(self, ev: dict) -> None:
         marker = "S6-RESULT"
-        self.win.script("assign", place_id=self.place_win, letter="Synthetic once-only work [S6]", answer="S6-ANSWER",
-                        expect=marker, final="S6-FINAL", repeat=200)
-        self.lin.script("ask_then_result", question="S6 question", answer="S6-ANSWER", marker=marker, size=2000)
+        self.win.route(("[S6]", "assign", dict(place_id=self.place_win, letter="Synthetic once-only work [S6-LETTER]",
+                                               answer="S6-ANSWER", expect=marker, final="S6-FINAL")), repeat=200)
+        self.lin.route(("[S6-LETTER]", "ask_then_result", dict(question="S6 question", answer="S6-ANSWER",
+                                                               marker=marker, size=2000)), repeat=200)
         task_id = self.win.submit("Once-only work [S6]")
         until(lambda: any("Synthetic once-only work" in json.dumps(t) for t in self.lin.api("GET", "/api/tasks")
                           .get("tasks", [])), 300, label="Linux accepted the S6 letter")
@@ -379,7 +470,10 @@ class Run:
         ev["killed"] = killed
         until(self.channel_up, 240, label="channel back after the drop (fresh session)")
         out = self.win._call("POST", "/wait", {"task_id": task_id, "timeout": 900 * SLOW}, timeout=900 * SLOW + 60)
+        ev["sender_final"] = str((out.get("stored") or {}).get("result") or "")[:400]
         assert out["row"].get("status") == "completed", out["row"]
+        # Run 4 passed without reading the result; the receiver's answer must have come back once.
+        assert f"S6-FINAL: {marker}" in ev["sender_final"], ev["sender_final"]
         rows = [t for t in self.lin.api("GET", "/api/tasks").get("tasks", []) if "Synthetic once-only work" in json.dumps(t)]
         ev["linux_tasks"] = len(rows)
         assert len(rows) == 1, f"expected exactly one task on Linux, saw {len(rows)}"
@@ -412,12 +506,21 @@ class Run:
             self.win.start()
             until(self.channel_up, 240, label="confirmed link reopened after restart")
             ev["panic"] = self.win.api_status("POST", "/api/command", {"cmd": "/panic"}).get("status")
+            # Panic ends the server by itself (server_control.execute_panic_stop: stops, settlement, then the flag
+            # and the saved controls, then os._exit(99)). Run 4 killed it 0.3 s after /panic, before that
+            # persistence, so the restart had no Panic to keep: a harness kill, not the product's Panic.
+            ev["panic_exit"] = self.win.wait_exit(90 * SLOW)
+            assert ev["panic_exit"].get("exited"), f"the server did not end by itself after Panic: {ev['panic_exit']}"
+            assert ev["panic_exit"].get("rc") == 99, f"the server ended, not by Panic's exit code 99: {ev['panic_exit']}"
             until(lambda: not self.owned(), 30, label="Panic ended the owned ssh.exe")
             self.foreign_alive(procs, "Panic")
-            self.win.stop()
             self.win.start()
             time.sleep(20)
             ev["owned_after_panic_restart"] = self.owned()
+            try:
+                ev["channel_after_panic_restart"] = self._channel_view()
+            except Exception as exc:  # evidence only
+                ev["channel_after_panic_restart"] = f"unreadable: {exc}"
             assert not ev["owned_after_panic_restart"], "restart after Panic reopened SSH without the owner"
             revoke = self.win.api_status("POST", f"/api/peer-links/{self.link_id}/revoke", {})
             ev["revoke"] = revoke.get("status")
@@ -434,7 +537,7 @@ class Run:
     def n1_second_account(self, ev: dict) -> None:
         import negatives
 
-        ev.update(negatives.second_account(self))
+        negatives.second_account(self, ev)  # writes into ev as it goes: run 4 lost the evidence on the first assert
 
     def n2_config_forwards(self, ev: dict) -> None:
         import negatives
@@ -463,6 +566,10 @@ DISCLOSURES = [
     "only in the portable test (tests/test_peer_door.py), not here.",
     "S6 drops ssh.exe right after the receiver records the letter; the exact moment between acceptance and "
     "the sender's receipt is best effort, not forced by a hook.",
+    "N1: Windows lets another account bind 0.0.0.0 on the door's port beside the door's exclusive 127.0.0.1 "
+    "listener (run 4). N1 measures that such a listener receives no Linux -> Windows connection while the door "
+    "listens; the hard-crash window in which the door's listener may close before the Job ends ssh.exe is not "
+    "exercised (ARCHITECTURE ch.09).",
 ]
 
 

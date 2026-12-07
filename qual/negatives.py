@@ -58,7 +58,7 @@ elif mode == "squat":
     if res["bound"]:
         open(out + ".ready", "w").close()
         s.settimeout(0.5); end = time.monotonic() + seconds
-        while time.monotonic() < end:
+        while time.monotonic() < end and not os.path.exists(out + ".stop"):
             try:
                 c, _ = s.accept(); conns += 1; c.settimeout(1.0)
                 try:
@@ -167,42 +167,108 @@ class Account:
         return self.wait(self.start(*args), timeout)
 
 
-def second_account(run) -> dict:
-    ev: dict = {}
+def second_account(run, ev: dict) -> dict:
+    """A second, non-admin account against the Windows side's secrets, door port and -L port.
+
+    Run 4 measured, against the door's ``SO_EXCLUSIVEADDRUSE`` listener on ``127.0.0.1:P``: plain bind refused
+    10048, ``SO_REUSEADDR`` refused 10013, ``0.0.0.0:P`` BOUND with and without ``SO_REUSEADDR``. The exclusive
+    bind owns the specific address only. So the check is what such a wildcard listener can receive: Windows hands a
+    connection to ``127.0.0.1:P`` to the most specific listener, which this run measures with Linux -> Windows
+    notes (they reach the door through ssh.exe -R and carry the link's key) while the wildcard listener runs.
+    Evidence is written into ``ev`` as it is gathered."""
     info = run.win.info()
     data = pathlib.Path(info["data_dir"])
     descriptor = next(data.joinpath("state", "peer").glob("l-*.json"))
     p1 = int(json.loads(descriptor.read_text(encoding="utf-8"))["port"])
     door_port = _door_port(run)
+    ev.update(p1=p1, door_port=door_port)
     secrets_files = [str(descriptor)] + [str(p) for p in data.rglob("token.json")][:3]
     with Account() as acct:
         ev["read"] = acct.run("read", *secrets_files)
         assert all(not v.get("ok") for k, v in ev["read"].items() if k not in ("user", "mode")), ev["read"]
         ev["bind_door"] = acct.run("bind", str(door_port))
-        assert all(not str(v).startswith("BOUND") for v in ev["bind_door"]["binds"].values()), ev["bind_door"]
+        binds = ev["bind_door"].get("binds") or {}
+        assert all(not str(binds.get(k, "")).startswith("BOUND") for k in ("plain", "reuse")), (
+            f"another account bound the door's own address 127.0.0.1:{door_port}: {ev['bind_door']}")
         ev["door_requests"] = acct.run("door", str(door_port))
         assert all(not str(v).startswith("HTTP/1.1 2") for v in ev["door_requests"]["requests"].values()), ev
-        squat = acct.start("squat", str(p1), "90")
-        ready = pathlib.Path(str(squat[1]) + ".ready")
-        deadline = time.monotonic() + 30
-        while not ready.exists() and time.monotonic() < deadline:
-            time.sleep(0.2)
-        ev["squat_ready"] = ready.exists()
-        sent = []
-        if ready.exists():  # co-bound: the notes (each carries the channel key) go out while it listens
-            for i in range(5):
-                note = f"Synthetic note during a co-bound -L listener #{i} [N1]"
-                run.win.script("send_note", place_id=run.place_win, text=note, final=f"N1-{i}")
-                out = run.win.run_task(f"Send note {i} [N1]", timeout=300)
-                sent.append(str((out.get("stored") or {}).get("result") or "")[:200])
-        ev["sends"] = sent  # delivered or refused: both are fine; only bytes at the squatter fail
-        ev["squatter"] = acct.wait(squat, timeout=120)
-        assert "error" not in ev["squatter"], f"the squatter left no result, nothing proven: {ev['squatter']}"
-        ev["squat_bound"] = ev["squatter"].get("bound")  # e.g. "127.0.0.1 reuse=True", or None
-        if not ev["squat_bound"]:  # zero bytes is then structural: the port could not be co-bound at all
-            ev["squat_not_bound_because"] = ev["squatter"].get("bind_errors")
-        assert ev["squatter"].get("bytes", 0) == 0, f"the co-bound listener received bytes: {ev['squatter']}"
+        if any(str(binds.get(k, "")).startswith("BOUND") for k in ("wild", "wild_reuse")):
+            ev["door_wildcard"] = _squat_during(run, acct, door_port, run.lin, run.place_lin, "N1D")
+            got = ev["door_wildcard"]
+            assert got["squatter"].get("bound", "").startswith("0.0.0.0"), f"the wildcard was not held: {got}"
+            assert any(": msg-" in s for s in got["sends"]), f"no Linux -> Windows note arrived, nothing proven: {got}"
+            assert got["squatter"].get("connections", 0) == 0 and got["squatter"].get("bytes", 0) == 0, (
+                f"a wildcard listener of another account received Linux -> Windows traffic: {got}")
+        ev["l_port"] = _squat_during(run, acct, p1, run.win, run.place_win, "N1L")
+        got = ev["l_port"]
+        if not got["squatter"].get("bound"):  # zero bytes is then structural: the port could not be co-bound at all
+            got["not_bound_because"] = got["squatter"].get("bind_errors")
+        # Delivered or refused are both fine (a co-bound -L port is a typed refusal before the first byte);
+        # only bytes at the squatter fail.
+        assert got["squatter"].get("bytes", 0) == 0, f"the co-bound -L listener received bytes: {got}"
+        try:  # evidence for a possible hardening, never a verdict
+            ev["reservation_probe"] = _reservation_probe(acct)
+        except Exception as exc:  # noqa: BLE001
+            ev["reservation_probe"] = {"error": f"{type(exc).__name__}: {exc}"[:300]}
     return ev
+
+
+def _reservation_probe(acct: Account) -> dict:
+    """Can one process hold ``127.0.0.1:Q`` (exclusive, listening) and also ``0.0.0.0:Q`` (exclusive, not
+    listening), in either order, and does that keep the second account off both? Fresh ports, not the product's."""
+    import socket
+
+    excl = getattr(socket, "SO_EXCLUSIVEADDRUSE", -5)
+    out: dict = {}
+    for order, steps in (("specific_first", (("127.0.0.1", True), ("0.0.0.0", False))),
+                         ("wildcard_first", (("0.0.0.0", False), ("127.0.0.1", True)))):
+        probe = socket.socket()
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+        probe.close()
+        held, res = [], {"port": port}
+        try:
+            for host, listen in steps:
+                sock = socket.socket()
+                try:
+                    sock.setsockopt(socket.SOL_SOCKET, excl, 1)
+                    sock.bind((host, port))
+                    if listen:
+                        sock.listen(8)
+                    held.append(sock)
+                    res[host] = "BOUND"
+                except OSError as exc:
+                    sock.close()
+                    res[host] = f"refused {getattr(exc, 'winerror', None)}"
+            if len(held) == 2:
+                res["second_account"] = acct.run("bind", str(port)).get("binds")
+        finally:
+            for sock in held:
+                sock.close()
+        out[order] = res
+    return out
+
+
+def _squat_during(run, acct: Account, port: int, sender, place_id: str, tag: str, notes: int = 3) -> dict:
+    """Hold ``port`` as the second account (helper ``squat``) while ``sender`` sends ``notes`` notes."""
+    squat = acct.start("squat", str(port), "900")  # ends early on the .stop file written after the sends
+    ready = pathlib.Path(str(squat[1]) + ".ready")
+    deadline = time.monotonic() + 30
+    while not ready.exists() and time.monotonic() < deadline:
+        time.sleep(0.2)
+    out: dict = {"port": port, "squat_ready": ready.exists(), "sends": []}
+    try:
+        if ready.exists():
+            for i in range(notes):
+                note = f"Synthetic note while another account listens on port {port} #{i} [{tag}-{i}]"
+                sender.script("send_note", place_id=place_id, text=note, final=f"{tag}-{i}")
+                res = sender.run_task(f"Send note {i} [{tag}-{i}]", timeout=300)
+                out["sends"].append(str((res.get("stored") or {}).get("result") or "")[:200])
+    finally:
+        pathlib.Path(str(squat[1]) + ".stop").write_text("", encoding="utf-8")
+    out["squatter"] = acct.wait(squat, timeout=120)
+    assert "error" not in out["squatter"], f"the squatter left no result, nothing proven: {out['squatter']}"
+    return out
 
 
 def _door_port(run) -> int:

@@ -63,16 +63,16 @@ branch first.
 ## Scenarios (report.json, one record per scenario, saved after each)
 | id | what is proven |
 |---|---|
-| s1_intro | Connect from Windows over SSH; matching 6 digits on both sides; confirm; channel up; exactly one owned System32 `ssh.exe` with `-L` and `-R`; the `-R` target is not the main port; descriptor published |
-| s2_work_both_ways | W→L and L→W: assignment, `ask_sender` → `delegate_answer`, a 100 000-character result read whole by the sender; synthetic file read attempt recorded |
-| s3_permissions_and_off | each receiver with `may_start=false` refuses work and creates no task; a message is saved with consciousness Off and wakes no model turn |
+| s1_intro | Connect from Windows over SSH; matching 6 digits on both sides; confirm; channel up; exactly one owned System32 `ssh.exe` with `-L` and `-R`; the `-R` target is not the main port; descriptor published; the Windows card reaches `return_check_verified` (the product's own check that Linux reached the Windows door over `-R`) |
+| s2_work_both_ways | W→L and L→W: assignment, `ask_sender` → `delegate_answer`, a 100 000-character result whose delivery the sender's product reports complete (`output_delivery.total_chars`); synthetic file read attempt recorded |
+| s3_permissions_and_off | each receiver with `may_start=false` refuses work with the typed code `peer_may_not_start` and creates no task; a message is saved with consciousness Off and wakes no model turn; `may_start` is restored even on failure |
 | s4_owner_ui_isolation | `/api/state`, `/api/settings` and `/ws` through `-L` (to Linux) and through the `-R` socket (to Windows) are never 200/101 |
 | s5_pause_stop_reconnect | paused link refuses a new letter; Stop of the sender's task reads back cancelled on Linux; Reconnect while Paused brings the channel up and keeps Paused |
 | s6_drop_without_duplicates | `ssh.exe` killed right after Linux accepted the letter; a fresh session comes up; exactly one task on Linux; the sender completes |
-| n1_second_account | a temporary non-admin account cannot read the descriptor or tokens, cannot bind the door port and gets no 2xx from the door with forged Host/Origin/XFF. A `-L` squatter gets 0 bytes while 5 letters (each carrying the channel key) are sent. The report says whether it could co-bind (`squat_bound`) or why not |
+| n1_second_account | a temporary non-admin account cannot read the descriptor or tokens, cannot bind the door's address `127.0.0.1:P` and gets no 2xx from the door with forged Host/Origin/XFF. If it can bind `0.0.0.0:P` (run 4: it can), that wildcard listener receives no connection while 3 Linux → Windows notes reach the door. A `-L` squatter gets 0 bytes while 3 Windows → Linux notes are sent (delivered or refused) |
 | n2_config_forwards | `qualfwd` (the `qualpeer` alias plus `LocalForward 19999`; the harness first checks it signs in) is refused 400 `ssh_config_forwards`; nothing listens on 19999 |
 | n3_door_port_held | sampled every ~20 ms through the product's own Quit: no moment with an owned `ssh.exe` alive and the door port not listening. The same sampling of an abrupt server kill is reported only |
-| s7_quit_panic_revoke | the product's Quit leaves no owned `ssh.exe`; restart reopens the confirmed link; Panic ends owned `ssh.exe`; restart after Panic does not reopen; Revoke removes the descriptor. An unrelated `ssh.exe` and a mimic whose command line names the link survive Quit, Panic and Revoke |
+| s7_quit_panic_revoke | the product's Quit leaves no owned `ssh.exe`; restart reopens the confirmed link; Panic ends the server by itself with exit code 99 and ends owned `ssh.exe`; restart after Panic does not reopen; Revoke removes the descriptor. An unrelated `ssh.exe` and a mimic whose command line names the link survive Quit, Panic and Revoke |
 
 ## Disclosed limits (also written into report.json)
 - The models are a scripted keyless stub, so live model judgment and Safety decisions are not tested.
@@ -103,3 +103,23 @@ GitHub run 47668775707, harness eaacbfa3, product 549fb1fa. The guest-image job 
 3.5 h in `choco install qemu -y --no-progress | Out-Null` (no step timeout, output discarded) and was
 cancelled. QEMU now comes from MSYS2, Chocolatey is a bounded fallback that keeps its output, and the wait has
 per-phase budgets.
+
+## Run 4 (first native intro passed; classification in `review/FIX-REPORT-5.md`)
+GitHub run 47707738473, harness f2cf70fb, product a2186a7e. PASS: s1, s4, s6, n2, n3. The five failures were
+the harness's, read from the artifact and the product code:
+- **s2, s3, s5.** The stub read `body_text`, which holds the system prompt and every tool result but never the
+  assistant's own tool-call arguments. The receiver re-read the file forever because `read_file` shows
+  `runtime_data:<relative path>`, never the absolute path it looked for; s3 looked for a `"code"` key that product
+  refusals do not have (`"reason"`, `"refusal_code"`); s5's `expect="never"` matched the system prompt. s2 also
+  checked the sender's own short final for 100 000 characters.
+- **s7.** Panic was the product's (200), but the harness killed the server 0.3 s later, before Panic wrote
+  `state/panic_stop.flag` and the saved controls (they come last, just before `os._exit(99)`).
+- **n1.** It required every bind to fail, while Windows lets another account bind `0.0.0.0` beside the door's
+  exclusive `127.0.0.1` listener. The first assert also discarded the evidence.
+
+Changes for run 5: scripts per task by a tag in the task text (`Ctl.route`), refusals by the product's keys,
+an expected word only in tool results, "already called" from the assistant's own tool calls, a step cap and an
+anti-spin guard; s7 waits for the server's own exit (`/wait_exit`, rc 99); n1 measures the wildcard listener
+during Linux → Windows notes; s1 waits for `return_check_verified`; s4 keeps the door's 403 body; s6 checks the
+result; each scenario saves both sides' stub transcripts under `transcripts/`; `environment.ssh_version` records
+the System32 client's `-V` banner, which run 4 did not keep.

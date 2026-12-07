@@ -16,7 +16,8 @@ A small control API lets ``coordinator.py`` drive the scenario. It is TEST HARNE
 Endpoints (JSON in, JSON out):
   GET  /info                   data_dir, base_url, door facts, ssh pids, model-call count
   POST /api {method,path,payload,status}   the side's own owner API (status=true returns status+body)
-  POST /script {name,args,repeat}          set the stub's script from qual/scripts.py (index reset)
+  POST /script {name,args,repeat} or {routes:[{tag,name,args}],repeat}   set the stub's script from qual/scripts.py
+                                           (index reset); routes pick a script per turn by a tag in its user text
   POST /submit {description,timeout}  start a root task, returns task_id once RUNNING
   POST /wait {task_id,timeout} wait for the terminal row and the durable result
   GET  /calls?since=N          model-call transcript texts after index N
@@ -24,6 +25,7 @@ Endpoints (JSON in, JSON out):
   POST /stop, POST /start      stop / start the server process tree (same data dir)
   POST /door_probe {...}       raw HTTP through a channel socket/port with chosen headers (scenario 4)
   POST /quit_graceful {timeout}  the product's own Quit: ``quit\n`` on the server's launcher stop pipe
+  POST /wait_exit {timeout}    wait for the server to exit by itself (Panic), then reap what is left
   POST /quit                   stop everything and exit
 
 Observability (run 1's side left no line at all and was gone when the job ended): the first line is printed
@@ -134,6 +136,25 @@ class Side:
         leftovers = server.stop() if server is not None else []
         return {"stopped": server is not None, "leftovers": [str(x) for x in (leftovers or [])]}
 
+    def wait_exit(self, timeout: float) -> dict:
+        """Wait for the server to end by itself, never signalling it (Panic ends with its own exit code after it
+        persisted its flag and controls; run 4 killed it 0.3 s after /panic). Only then is the rest reaped."""
+        server = self.server
+        if server is None or getattr(server, "proc", None) is None:
+            return {"exited": False, "rc": None, "why": "no server"}
+        started = time.monotonic()
+        try:
+            rc = server.proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            return {"exited": False, "rc": None, "seconds": round(time.monotonic() - started, 1)}
+        with self.lock:
+            if self.server is server:
+                self.server = None
+        self.set_phase("stopped")
+        leftovers = server.stop()  # the process is gone: this reaps restart successors and Job members only
+        return {"exited": True, "rc": rc, "seconds": round(time.monotonic() - started, 1),
+                "leftovers": [str(x) for x in (leftovers or [])]}
+
     def _install_remote_cli_wrapper(self) -> None:
         """The Windows opener runs ``ouroboros link …`` here over SSH; PATH's first ``ouroboros`` must reach
         THIS server's data dir (``_remote_cli_cmd`` prefers ``$HOME/.local/bin``)."""
@@ -174,9 +195,15 @@ class Side:
             return self.h._api_status(base, method, path, payload, timeout=180)
         return self.h._api(base, method, path, payload, timeout=180)
 
-    def script(self, name: str, args: dict, repeat: int) -> dict:
-        factory = self.scripts.FACTORIES[name]
-        step = factory(self.h.body_text, **args)
+    def script(self, name: str, args: dict, repeat: int, routes: list | None = None) -> dict:
+        """One named script, or ``routes`` (``[{tag, name, args}]``): each turn goes to the script whose tag is in
+        its user messages, so a script set for one task never answers another task's turns (run 4, S5)."""
+        if routes:
+            step = self.scripts.route([(str(r["tag"]), self.scripts.FACTORIES[r["name"]](
+                self.h.body_text, **(r.get("args") or {}))) for r in routes])
+            name = "route:" + ",".join(str(r["tag"]) for r in routes)
+        else:
+            step = self.scripts.FACTORIES[name](self.h.body_text, **args)
         with self.stub._lock if hasattr(self.stub, "_lock") else self.lock:
             self.stub.script = [step] * max(1, int(repeat))
             self.stub._script_index = 0
@@ -199,8 +226,10 @@ class Side:
         return {"row": row, "stored": stored}
 
     def calls(self, since: int) -> dict:
-        texts = [self.h.body_text(body) for _kind, body in list(self.stub.calls)[since:]]
-        return {"count": len(self.stub.calls), "texts": texts}
+        """Texts of the stub calls after ``since``, and per call the tool calls already in that conversation."""
+        bodies = [body for _kind, body in list(self.stub.calls)[since:]]
+        return {"count": len(self.stub.calls), "texts": [self.h.body_text(b) for b in bodies],
+                "tools": [[name for name, _ in self.scripts.own_calls(b)][-12:] for b in bodies]}
 
     def write(self, relpath: str, text: str) -> dict:
         target = (self.server.data_root / relpath).resolve()
@@ -368,7 +397,10 @@ def serve(side: Side, host: str, port: int, stack_every: float) -> None:
                     return self._reply(200, side.api(body["method"], body["path"], body.get("payload"),
                                                      bool(body.get("status"))))
                 if path == "/script":
-                    return self._reply(200, side.script(body["name"], body.get("args") or {}, body.get("repeat", 40)))
+                    return self._reply(200, side.script(body.get("name", ""), body.get("args") or {},
+                                                        body.get("repeat", 40), body.get("routes")))
+                if path == "/wait_exit":
+                    return self._reply(200, side.wait_exit(float(body.get("timeout", 60))))
                 if path == "/submit":
                     return self._reply(200, side.submit(body["description"], float(body.get("timeout", 180))))
                 if path == "/wait":
