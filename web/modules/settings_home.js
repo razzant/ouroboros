@@ -531,11 +531,12 @@ export function mountSettingsHome(root, { open, ctx = {}, store = claudexorStatu
         const glyphs = liveGlyphs(facts);
         listEl.querySelectorAll('[data-settings-open]').forEach((row) => {
             const to = row.dataset.settingsOpen;
-            // A row whose facts no longer say anything (its last page-module case went before its reads) says nothing.
-            const answer = answers[to] || { text: '', owner: false };
-            const words = row.querySelector('[data-settings-answer]');
+            // A row whose fact is not read yet keeps what it shows. Extensions alone says nothing then: its last
+            // page-module case can go before its own reads settle, and its count must go with it.
+            const answer = answers[to] || (to === 'page:skills' ? { text: '', owner: false } : null);
+            const words = answer && row.querySelector('[data-settings-answer]');
             if (words && words.textContent !== answer.text) words.textContent = answer.text;
-            paintStatusMark(row.querySelector('.settings-door-mark'), answer.owner ? { shape: 'dot', hue: 'owner' } : {});
+            if (answer) paintStatusMark(row.querySelector('.settings-door-mark'), answer.owner ? { shape: 'dot', hue: 'owner' } : {});
             paintRowMark(row, glyphs);
             if (to === current) row.setAttribute('aria-current', 'page'); else row.removeAttribute('aria-current');
         });
