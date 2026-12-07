@@ -480,48 +480,47 @@ def _run_periodic_custody_sweep(stop_event: Any = None, latch: Any = None) -> No
                                  name="owned-daemon-latch-retry", daemon=True).start()
         except Exception:
             log.debug("Owned daemon latch release failed", exc_info=True)
-        # One guard for the steps (a failure still ends the pass), but the row names WHICH died:
-        # unnamed at DEBUG, weeks of silent non-reaping looked healthy.
-        step = "reap_orphaned_processes"
-        try:
+        # Each step under its own guard and named in its own row (unnamed at DEBUG, weeks of silent
+        # non-reaping looked healthy): one that keeps raising never skips the others, and the delegated
+        # reconcile below is its generation's only one (a boot runs none: ``_startup_custody_sweep``).
+        def _reap() -> None:
             from ouroboros.claudexor_daemon import CUSTODY_PURPOSE
             from ouroboros.process_custody import reap_orphaned_processes
-            from ouroboros.process_scope import settle_task_scopes
 
-            if _stop_requested(stop_event):
-                return
             reap_orphaned_processes(
                 DATA_DIR, running_task_ids=_live_task_ids,
                 live_owner_skills=_installed_skill_names(),
                 retained_purposes={CUSTODY_PURPOSE},
             )
-            step = "settle_task_scopes"  # ended tasks' leftovers, on positive terminal evidence only (abrupt death)
-            if _stop_requested(stop_event):
-                return
+
+        def _settle_scopes() -> None:  # ended tasks' leftovers, on positive terminal evidence only (abrupt death)
+            from ouroboros.process_scope import settle_task_scopes
+
             settle_task_scopes(DATA_DIR, _live_task_ids)
-            # A delegated Claudexor run is an orphan under exactly the same predicate: its owning task is
-            # no longer running. It has no pid, so the process reaper cannot see it, yet it still spends.
-            step = "reconcile_delegated_runs"
-            if _stop_requested(stop_event):
-                return
-            _reconcile_delegated_runs(_live_task_ids, stop_event=stop_event)
-            step = "cursor_refresh_settled_terminals"
-            if _stop_requested(stop_event):
-                return
-            _cursor_refresh_settled_terminals(_live_task_ids)
-            # The engine's per-route failure shares, after the runs above settled: attach-only, one row
-            # when they changed, so the Runtime vitals and deep self-review read them without a UI poll.
-            step = "refresh_route_health"
-            if _stop_requested(stop_event):
-                return
+
+        def _route_health() -> None:
             from ouroboros.claudexor_exit_facts import refresh_route_health
 
             refresh_route_health()
-            for name in ("reap_orphaned_processes", "settle_task_scopes", "reconcile_delegated_runs",
-                         "cursor_refresh_settled_terminals", "refresh_route_health"):
-                _step_recovered(name)
-        except Exception:
-            _step_failed(step, "Periodic custody step %s failed")
+
+        for step, run in (
+            ("reap_orphaned_processes", _reap),
+            ("settle_task_scopes", _settle_scopes),
+            # A delegated Claudexor run is an orphan under exactly the same predicate: its owning task is
+            # no longer running. It has no pid, so the process reaper cannot see it, yet it still spends.
+            ("reconcile_delegated_runs", lambda: _reconcile_delegated_runs(_live_task_ids, stop_event=stop_event)),
+            ("cursor_refresh_settled_terminals", lambda: _cursor_refresh_settled_terminals(_live_task_ids)),
+            # The engine's per-route failure shares, after the runs above settled: attach-only, one row
+            # when they changed, so the Runtime vitals and deep self-review read them without a UI poll.
+            ("refresh_route_health", _route_health),
+        ):
+            if _stop_requested(stop_event):
+                return
+            try:
+                run()
+                _step_recovered(step)
+            except Exception:
+                _step_failed(step, "Periodic custody step %s failed")
         # The working copies', old engine programs' and finished tasks' scratch retirers, after the delegated
         # runs above settled: a server up for weeks retires them too (each keeps what a task, custody, review
         # or daemon holds).
@@ -558,9 +557,9 @@ def _retry_latched_daemon_start() -> None:
         log.warning("Owned daemon retry after latch release failed unexpectedly", exc_info=True)
 
 
-def _reconcile_delegated_runs(running_task_ids: Any, *, stop_event: Any = None, remote_engines: bool = True) -> None:
-    """Settle or cancel delegated runs whose owning task is gone (startup + tick). The boot pass reaches no remote
-    engine (``remote_engines=False``): the periodic sweep, off the loop, does after readiness."""
+def _reconcile_delegated_runs(running_task_ids: Any, *, stop_event: Any = None) -> None:
+    """Settle or cancel delegated runs whose owning task is gone: the periodic sweep's step, off the loop. A boot
+    runs none; its generation's first pass, due on the first tick, follows readiness."""
     try:
         from ouroboros.claudexor_daemon import ensure_owned_gateway, read_owned_gateway
         from ouroboros.delegate_custody import reconcile_orphaned_runs
@@ -584,7 +583,7 @@ def _reconcile_delegated_runs(running_task_ids: Any, *, stop_event: Any = None, 
             gateway_factory=lambda: (read_owned_gateway() if _stop_requested(stop_event)
                                      else ensure_owned_gateway(admission_wait_sec=0)),
             recoverable_handles=recoverable_handles(DATA_DIR) | continuation_handles(DATA_DIR, continued),
-            replay_pending=running, observe_pending=running, remote_engines=remote_engines, attach_remote=running,
+            replay_pending=running, observe_pending=running, attach_remote=running,
         )
         if outcomes:
             log.info("Delegated-run reconciliation handled %d orphan(s): %s", len(outcomes), outcomes)
@@ -1041,14 +1040,14 @@ def _startup_custody_sweep() -> None:
                 "Startup custody sweep left prior-generation peer SSH masters alive: %s", unsettled)
     except Exception:
         log.debug("Prior-generation peer SSH startup settle failed", exc_info=True)
-    _reconcile_delegated_runs(_live_task_ids, remote_engines=False)  # a boot never waits on SSH
     try:
-        # D1a boot backfill, ONCE per generation and AFTER the orphan reconcile
-        # (so this generation's settlements are already visible to the audit):
-        # a run settled in a PREVIOUS generation never appears in any current
-        # pass's outcomes, so the sweep-side refresh above can never reach its
-        # task's stored disclosure — the backfill joins from the stored terminal
-        # results instead and heals every generation-crossing stale row.
+        # D1a boot backfill, ONCE per generation. A boot runs no orphan reconcile (it never waits on
+        # an engine or on SSH): this generation's settlements are healed by the first periodic pass,
+        # whose reconcile parks every closing receipt in ``delegated_runs`` for the cursor refresh run
+        # right after it (``_cursor_refresh_settled_terminals``). A run settled in a PREVIOUS
+        # generation never appears in any current pass's outcomes, so that refresh can never reach its
+        # task's stored disclosure — the backfill joins from the stored terminal results instead and
+        # heals every generation-crossing stale row, before ``startup:task_recovery`` publishes cards.
         from ouroboros.delegate_terminal import backfill_terminal_reconciliations
 
         refreshed = backfill_terminal_reconciliations(DATA_DIR)

@@ -292,6 +292,43 @@ def test_a_closed_generation_stops_the_sweep_before_its_next_mutation(quiet_tick
     assert not sm._CUSTODY_SWEEP_LOCK.locked()
 
 
+def test_a_raising_reap_still_reaches_the_delegated_reconcile_and_a_clean_pass_runs_it_once(quiet_tick, monkeypatch):
+    """A boot runs no delegated reconcile, so the periodic pass's is its generation's only one: each step of the
+    pass has its own guard, and a reap that keeps raising is named in its own row without skipping the reconcile
+    or the cursor refresh after it. A clean pass runs the reconcile once and clears the reap's streak."""
+    from ouroboros import process_custody as pc
+
+    sm = quiet_tick
+    done: list = []
+
+    def failing_reap(root, **kw):
+        done.append("reap")
+        raise RuntimeError("fixture: the reaper cannot read its ledger")
+
+    monkeypatch.setattr(sm, "_STEP_FAILURES", {})
+    monkeypatch.setattr(pc, "reap_orphaned_processes", failing_reap)
+    monkeypatch.setattr(sm, "_reconcile_delegated_runs", lambda live, **kw: done.append("reconcile"))
+    monkeypatch.setattr(sm, "_cursor_refresh_settled_terminals", lambda live=None: done.append("cursor"))
+    for name in ("_prune_worktrees", "_prune_delegated_snapshots", "_prune_engine_runtimes"):
+        monkeypatch.setattr(sm, name, lambda: None)
+    monkeypatch.setattr(sm, "_prune_review_checkouts", lambda stop_event=None: None)
+
+    for streak in (1, 2):
+        done.clear()
+        assert sm._CUSTODY_SWEEP_LOCK.acquire(blocking=False)
+        sm._run_periodic_custody_sweep(threading.Event())
+        assert done == ["reap", "reconcile", "cursor"], "the failing step skips none of the others"
+        assert sm._STEP_FAILURES.get("reap_orphaned_processes") == streak, "the row names the step that died"
+        assert not {"reconcile_delegated_runs", "cursor_refresh_settled_terminals"} & set(sm._STEP_FAILURES)
+        assert not sm._CUSTODY_SWEEP_LOCK.locked()
+
+    done.clear()
+    monkeypatch.setattr(pc, "reap_orphaned_processes", lambda root, **kw: done.append("reap") or [])
+    assert sm._CUSTODY_SWEEP_LOCK.acquire(blocking=False)
+    sm._run_periodic_custody_sweep(threading.Event())
+    assert done == ["reap", "reconcile", "cursor"] and "reap_orphaned_processes" not in sm._STEP_FAILURES
+
+
 def test_a_stop_in_flight_makes_the_sweep_gateway_attach_only(tmp_path, monkeypatch):
     """ARCHITECTURE §9 / Process Custody Rule: an `ensure` between a stop request
     and the daemon stop starts the engine the teardown is about to end. A healthy
@@ -560,8 +597,8 @@ def test_a_reconcile_thread_that_cannot_start_releases_its_latch_and_waits_a_cad
 
 
 def test_startup_custody_still_runs_inline_and_starts_no_maintenance_thread(tmp_path, monkeypatch):
-    """Startup reconciles addressed custody inline; historical refresh and bulk
-    state housekeeping belong to the later maintenance pass."""
+    """Startup reaps, backfills and replays inline and never waits on an engine: the delegated
+    reconcile, historical refresh and bulk state housekeeping belong to the later maintenance pass."""
     from ouroboros import process_custody as pc
     from ouroboros import server_maintenance as sm
 
@@ -582,8 +619,8 @@ def test_startup_custody_still_runs_inline_and_starts_no_maintenance_thread(tmp_
     threads = _track_threads(monkeypatch)
 
     sm._startup_custody_sweep()
-    assert [name for name, _ in order] == ["reap", "reconcile", "backfill", "replay"]
-    assert {thread for _, thread in order[:2]} == {threading.current_thread().name}
+    assert [name for name, _ in order] == ["reap", "backfill", "replay"], "no delegated reconcile on the boot thread"
+    assert order[0][1] == threading.current_thread().name
     assert threads == [], "startup custody never hands its work to a maintenance thread"
 
 
