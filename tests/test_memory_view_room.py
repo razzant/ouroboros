@@ -649,7 +649,6 @@ def test_untasked_host_notice_has_one_time_and_keeps_its_exact_row_address(tmp_p
 def test_an_earlier_roots_line_names_its_kept_notes_beside_a_reader_that_returns_them(tmp_path, monkeypatch):
     """An earlier result's working-notes field names the exact reader from another task, without carrying words or
     probing the source. No field (including retired notes), no claim; the reader reports a missing source itself."""
-    from ouroboros.artifacts import task_artifact_dir_path
     from ouroboros.main_context_authority import WORKING_NOTES_FIELD, publish_working_notes
     from ouroboros.task_results import write_task_result
     from ouroboros.tools.registry import ToolContext, ToolRegistry

@@ -12,7 +12,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from ouroboros.artifacts import read_actor_source_bytes, task_artifact_dir_path
+from ouroboros.artifacts import read_actor_source_bytes
 from tests import test_main_authored_context as context_fixtures
 from tests.test_main_authored_context import call
 

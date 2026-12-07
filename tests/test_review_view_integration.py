@@ -11,7 +11,7 @@ from types import SimpleNamespace
 import pytest
 
 from ouroboros import review_history_view as view
-from ouroboros.artifacts import read_actor_source_bytes, task_artifact_dir_path
+from ouroboros.artifacts import read_actor_source_bytes
 from ouroboros.context import _task_authority_projection
 from ouroboros.loop_round_limits import _run_authored_context_view
 from ouroboros.loop_tool_execution import process_tool_results

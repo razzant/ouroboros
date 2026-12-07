@@ -305,7 +305,7 @@ def test_a_legacy_wave_snapshot_keeps_the_mask_its_wave_recorded(tmp_path):
     from ouroboros.tools.plan_review_artifacts import compact_wave
     from tests._legacy_plan_shared import seed_plan_review_state, v2_state
 
-    from tests._source_store_helpers import corrupt_retained_source, delete_retained_source, read_retained_source_bytes
+    from tests._source_store_helpers import delete_retained_source
 
     masked_text, masked, first = _recorded_legacy_wave(tmp_path, 1, "OPENAI_API_KEY=***REDACTED***", True)
     clean_text, clean, second = _recorded_legacy_wave(tmp_path, 2, "Use the agreed outline", False)

@@ -65,7 +65,11 @@ _SINKS = {_WRITE, _STREAM, _ADDRESS}
 _CALLS = _RELAYS | _SINKS
 _WORDS = re.compile(r"\b(?:" + "|".join(sorted({key.rsplit(".", 1)[1] for key in _CALLS | {_SESSION_CALL}})) + r")\b")
 _VALUE_HELPERS = {"ouroboros.delegate_activity._source_id", "ouroboros.review_ledger.new_record_id"}
-_COPY_ONLY = {"ouroboros.source_retention.RetentionWalk._source", "ouroboros.review_source_closure.promote_source_payload"}
+_COPY_ONLY = {
+    "ouroboros.owner_mailbox.promote_owner_attachments",
+    "ouroboros.review_source_closure.promote_source_payload",
+    "ouroboros.source_retention.RetentionWalk._source",
+}
 _FN = (ast.FunctionDef, ast.AsyncFunctionDef)
 _HOLE = "\x01"
 _PARAM = re.compile(r"\x00(\w+)\x00")

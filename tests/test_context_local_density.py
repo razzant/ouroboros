@@ -1185,7 +1185,6 @@ def _own_wake(completed=0, binding="bound"):
     from unittest.mock import patch
 
     from ouroboros import chat_chain
-    from ouroboros.artifacts import task_artifact_dir_path
     from ouroboros.consciousness_wake import WakeObservation, bind_wake_observation, wake_task_metadata
 
     def shape(env, task):

@@ -302,7 +302,6 @@ def test_an_askers_open_continue_is_named_and_a_finished_asker_without_notes_sta
 
 @pytest.mark.parametrize("damage", ["source_missing", "field_malformed", "result_unreadable"])
 def test_an_unreadable_asker_source_is_a_typed_gap_row_and_nothing_is_inferred(tmp_path, damage):
-    from ouroboros.artifacts import task_artifact_dir_path
     from ouroboros.main_context_authority import (
         LATE_ANSWER_NOTES_NAME, WORKING_NOTES_FIELD, late_answer_notes_message, publish_working_notes,
     )

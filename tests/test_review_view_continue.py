@@ -119,7 +119,6 @@ def test_successor_startup_brief_notes_row_exact_read_and_new_gate_unchanged(har
 
 @pytest.mark.parametrize('lost', ['working_notes', 'legacy_selection'])
 def test_continue_lost_notes_source_is_a_typed_gap_row_without_copying_authority(harness, lost):
-    from ouroboros.artifacts import task_artifact_dir_path
     from ouroboros.context import _task_authority_projection
     from ouroboros.main_context_authority import WORKING_NOTES_FIELD
     from ouroboros.task_results import load_plan_review_state, load_task_result, write_task_result

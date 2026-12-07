@@ -292,7 +292,6 @@ def test_closure_carried_findings_and_unknown_extension_are_accounted_for(harnes
 
 
 def test_ordinary_note_discloses_full_decisions_and_lost_selection_restores_them(harness):
-    from ouroboros.artifacts import task_artifact_dir_path
     ctx = first_plan(harness)
     sub = harness.install({})
     after, receipt, _ = _apply(ctx, _capture(ctx))

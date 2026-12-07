@@ -508,7 +508,6 @@ def test_restart_does_not_return_a_saved_successor_without_current_admission(tmp
     import queue as stdqueue
 
     from ouroboros import delegate_recovery
-    from ouroboros.artifacts import task_artifact_dir_path
     from ouroboros.cancel_intents import request_cancel
     from supervisor.events_budget import HOLD_OWNER_RESTART, hold_budget_row
     from supervisor.restart_retention import prepare_restart_returns

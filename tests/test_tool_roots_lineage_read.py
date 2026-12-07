@@ -495,7 +495,6 @@ def _forked_parent_sources(geo):
                                     n=1, ts="2026-11-02T15:39:11+00:00"),
             "reply": retain_text_source(geo.canonical, PARENT, record_id="rl2645", seat_id="critic", role="answer",
                                         text="UNIQUE_REVIEW_REPLY\n")["ref"]}
-    from ouroboros import artifacts
     from tests._source_store_helpers import retained_source_exists
 
     advertised = pathlib.Path(filesystem_affordance_map(ctx)["root_paths"]["artifact_store"])
