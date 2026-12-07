@@ -366,3 +366,48 @@ def test_live_table_reader_returns_rows_through_the_declared_signature() -> None
         assert tcp.loopback_listener_owners(listener.getsockname()[1]) == {os.getpid()}
     finally:
         listener.close()
+
+
+def test_r15_a_verified_violation_is_told_apart_from_a_check_that_could_not_finish(
+        tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Round 15 P3 (Astra R13): a foreign owner, a link or reparse point, a file where the directory should be are
+    verified violations (``PrivatePathViolation``, lasting until repaired). An owner that could not be read, or a DACL
+    that could not be applied, is a plain ``OSError``: the check did not finish, and a later attempt repeats it."""
+    from types import SimpleNamespace
+
+    from ouroboros import platform_layer
+
+    monkeypatch.setattr(platform_layer, "restrict_to_owner", lambda path: None, raising=False)
+    monkeypatch.setattr(platform_layer, "_advapi32", SimpleNamespace(GetNamedSecurityInfoW=lambda *_a: 32),
+                        raising=False)
+    monkeypatch.setattr(platform_layer, "_kernel32", SimpleNamespace(LocalFree=lambda *_a: None), raising=False)
+    target = tmp_path / "data" / "state" / "peer"
+    (tmp_path / "data").mkdir()
+    with pytest.raises(OSError, match="error 32") as unread:
+        tcp._owner_is_current_account(tmp_path / "data")
+    assert not isinstance(unread.value, tcp.PrivatePathViolation)  # an owner not read is no foreign owner
+    with pytest.raises(OSError, match="owner") as unread_dir:
+        tcp.ensure_windows_owner_only_dir(target)
+    assert not isinstance(unread_dir.value, tcp.PrivatePathViolation)
+    with pytest.raises(tcp.PrivatePathViolation, match="not owned"):
+        tcp.ensure_windows_owner_only_dir(target, owner_check=lambda _p: False)
+
+    def held(path: str) -> None:
+        raise OSError(32, "The process cannot access the file because it is being used by another process")
+
+    monkeypatch.setattr(platform_layer, "restrict_to_owner", held, raising=False)
+    with pytest.raises(OSError, match="another process") as dacl:
+        tcp.ensure_windows_owner_only_dir(target, owner_check=lambda _p: True)
+    assert not isinstance(dacl.value, tcp.PrivatePathViolation)
+    blocked = target.parent / "blocked"
+    blocked.write_text("not a directory", encoding="utf-8")
+    with pytest.raises(tcp.PrivatePathViolation, match="not a directory"):
+        tcp.ensure_windows_owner_only_dir(blocked, owner_check=lambda _p: True)
+    if hasattr(os, "symlink"):
+        link = target.parent / "linked"
+        try:
+            link.symlink_to(target, target_is_directory=True)
+        except OSError:
+            pytest.skip("symlinks unavailable")
+        with pytest.raises(tcp.PrivatePathViolation, match="reparse"):
+            tcp.verify_windows_owned_path(link, owner_check=lambda _p: True)

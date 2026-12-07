@@ -2717,3 +2717,272 @@ def test_r14_the_holder_logs_each_state_change_and_each_rise_without_secrets(
     assert moved[1] == ("peer-ssh 0123456789abcdef: failed -> waiting_owner reason=auth_required subreason=publickey "
                         "next_retry_at=- non_retryable=yes")
     assert not any("detail-" in line for line in lines)
+
+
+# Round 15 (FIX-BRIEF-11, Astra R13). P1: sshd's MaxAuthTries disconnect is the owner's to fix. P2: a line that stderr's
+# end cut short is never judged. P3: an unreadable registry or state directory refuses one attempt, a verified
+# violation stays lasting. P5: a peer's refusal text never becomes a subreason or a log line.
+_TOO_MANY = ("Received disconnect from 10.0.0.5 port 22:2: Too many authentication failures\r\n"
+             "Disconnected from 10.0.0.5 port 22\r\n")
+
+
+@pytest.mark.parametrize("classifier", list(_CLASSIFIERS))
+def test_r15_p1_too_many_authentication_failures_waits_for_the_owner(tmp_path: pathlib.Path, classifier: str) -> None:
+    """P1 (Astra R13), shared with POSIX: sshd's MaxAuthTries ends the sign-in with "Too many authentication failures"
+    (OpenSSH auth.c). The same keys would fail again: an auth failure for the owner, never retried, read in its failing
+    phase like any refusal (a target's refusal after a ProxyJump hop's sign-in counts; words before a sign-in do
+    not)."""
+    classify = _CLASSIFIERS[classifier]
+    verbose = ("debug1: Authentications that can continue: publickey,keyboard-interactive\r\n"
+               "debug1: Offering public key: C:\\Users\\u/.ssh/id_rsa RSA SHA256:x explicit\r\n" + _TOO_MANY)
+    older = "Received disconnect from 10.0.0.5 port 22:2: Too many authentication failures for u\r\n"
+    jumped = ('Authenticated to jump ([10.0.0.9]:22) using "publickey".\r\n'
+              "Received disconnect from UNKNOWN port 65535:2: Too many authentication failures\r\n"
+              "Disconnected from UNKNOWN port 65535\r\n")
+    for text in (_TOO_MANY, verbose, older, jumped):
+        assert classify(text, returncode=255).reason == REASON_AUTH_REQUIRED, text
+    status = _retried(_holder(tmp_path, []), classify(verbose, returncode=255))
+    assert status.state == peer_ssh_exec.STATE_WAITING_OWNER and status.next_retry_at is None
+    later = classify(_TOO_MANY + _SIGNED_IN + _DOOR_GONE, returncode=255, stage="probe")
+    assert later.reason == REASON_REMOTE_DOOR_UNREACHABLE  # the phase rule is kept: a later sign-in is the cut
+
+
+def _cut_at_the_end(monkeypatch: pytest.MonkeyPatch, tail: str, end: str, *,
+                    exit_after: float | None = None) -> list[threading.Timer]:
+    """Once the tunnel listens, write ``tail`` and end stderr (``eof``, or ``read_error`` on the closing pipe);
+    ssh.exe exits ``exit_after`` seconds later, or keeps running. Returns the exit timers."""
+    seen, timers = peer_win_ssh.WindowsPeerSshHolder._await_reverse, []
+
+    def closing(stream: Any) -> Any:
+        if (chunk := stream.take()) is None:
+            raise OSError(232, "The pipe is being closed")
+        return chunk
+
+    def await_reverse(self: Any, proc: Any, snapshot: Any, audit: Any) -> Any:
+        if end == "read_error":
+            monkeypatch.setattr(peer_win_ssh, "_read_ready", closing)
+        proc.stderr.write(tail)
+        proc.stderr.end()
+        assert proc.stderr.closed.wait(5.0)  # the drain met the end
+        if exit_after is not None:
+            timers.append(threading.Timer(exit_after, setattr, args=(proc, "returncode", 255)))
+            timers[-1].start()
+        return seen(self, proc, snapshot, audit)
+
+    monkeypatch.setattr(peer_win_ssh.WindowsPeerSshHolder, "_await_reverse", await_reverse)
+    return timers
+
+
+@pytest.mark.parametrize("end", ["eof", "read_error"])
+@pytest.mark.parametrize("cut", ["own_request", "own_reply", "foreign"])
+def test_r15_p2_a_line_cut_short_by_the_end_of_stderr_is_never_judged(
+        tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, cut: str, end: str) -> None:
+    """P2 (Astra R13): stderr ends, or its read fails, inside a line. The unfinished tail is never classified, so it is
+    no stray forward: our own ``-R`` request or sshd's reply cut short, or a foreign forward line cut short, refuse only
+    this attempt (``session_closed/audit_incomplete`` under the backoff), and nothing is published."""
+    monkeypatch.setattr(peer_win_ssh, "_ENDING_SEC", 0.2)
+    ours, holders = _rise_ours(), []
+    line = {"own_request": ours["remote"], "own_reply": ours["success"], "foreign": _HOP}[cut]
+    setup = f"{ours['local']}\r\n{ours['listening']}\r\n" if cut == "own_request" else _rise_setup(ours)
+    _cut_at_the_end(monkeypatch, line[:len(line) // 2], end)
+    failure, published, torn = _piped_rise(tmp_path, monkeypatch, seen=holders, before_door=setup)
+    assert failure is not None and (failure.reason, failure.subreason) == (REASON_SESSION_CLOSED, "audit_incomplete")
+    assert published == [] and len(torn) == 1
+    status = _retried(holders[0], failure)
+    assert status.state == STATE_FAILED and status.next_retry_at
+
+
+@pytest.mark.parametrize("end", ["eof", "read_error"])
+def test_r15_p2_a_whole_foreign_forward_line_before_the_end_still_refuses_for_good(
+        tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, end: str) -> None:
+    """P2's limit: the same end after a complete foreign forward line keeps the lasting refusal."""
+    monkeypatch.setattr(peer_win_ssh, "_ENDING_SEC", 0.2)
+    holders: list[Any] = []
+    _cut_at_the_end(monkeypatch, _HOP + "\r\n", end)
+    failure, published, _torn = _piped_rise(tmp_path, monkeypatch, seen=holders, before_door=_rise_setup(_rise_ours()))
+    assert failure is not None and (failure.reason, failure.subreason) == (REASON_SSH_CONFIG_FORWARDS, "verbose_audit")
+    assert published == [] and _retried(holders[0], failure).next_retry_at is None
+
+
+def _registry_rise(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch,
+                   denied: list[bool]) -> tuple[peer_win_ssh.WindowsPeerSshHolder, list[str]]:
+    """A holder whose sessions come from state/peer_links.json, as the manager's allocator reads it. While
+    ``denied[0]``, every open of that file is refused as a Windows open meeting a replace. Returns the holder and the
+    sessions its rises reached."""
+    from ouroboros import peer_channel, peer_links
+
+    root = tmp_path / "data"
+    root.mkdir(exist_ok=True)
+    peer_links.update_registry(root, lambda doc: doc["links"].update({"link_win_rise": {"channel_session": "a1a1"}}))
+    holder = peer_win_ssh.WindowsPeerSshHolder(
+        link_id="link_win_rise", alias="train31", local_dir=tmp_path / "peer", remote_door_dir=DOOR,
+        next_session=lambda: peer_channel.allocate_channel_session(root, "link_win_rise"), drive_root=root,
+        door_port=lambda: 50222, main_port=lambda: 8765, ssh_executable=sys.executable)
+    _quiet_rise(monkeypatch, holder)
+    real, rose = pathlib.Path.read_text, []
+
+    def read_text(self: pathlib.Path, *args: Any, **kwargs: Any) -> str:
+        if self.name == "peer_links.json" and denied[0]:
+            raise PermissionError(13, "The process cannot access the file because it is being used by another process")
+        return real(self, *args, **kwargs)
+
+    def rise_once(_bin: str, session: str, _door: int, _main: Any) -> tuple:
+        rose.append(session)
+        return None, None, None, None, PeerSshFailure(REASON_REMOTE_DOOR_UNREACHABLE, "open_failed", "")
+
+    monkeypatch.setattr(pathlib.Path, "read_text", read_text)
+    monkeypatch.setattr(holder, "_rise_once", rise_once)
+    return holder, rose
+
+
+def test_r15_p3_a_registry_unreadable_past_its_read_retries_refuses_one_attempt(
+        tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """P3 (Astra R13): the registry stays denied past the bounded replace retries (ten reads in about 0.4 s) and reads
+    again later. That attempt is refused and retried under the backoff; the next one reads the registry and rises."""
+    denied = [True]
+    holder, rose = _registry_rise(tmp_path, monkeypatch, denied)
+    failure = holder._establish_rise()[4]
+    assert (failure.reason, failure.subreason) == (REASON_SESSION_CLOSED, "peer_links_unreadable") and rose == []
+    denied[0] = False
+    assert holder._establish_rise()[4].reason == REASON_REMOTE_DOOR_UNREACHABLE and len(rose) == 1
+    status = _retried(holder, failure)
+    assert status.state == STATE_FAILED and status.next_retry_at
+
+
+def _dir_check_at_publish(monkeypatch: pytest.MonkeyPatch, exc: Exception) -> None:
+    """The real descriptor write once sshd's reply was seen, over a state directory whose check raises ``exc``."""
+    from ouroboros import platform_layer
+
+    real_write = peer_win_ssh.peer_win_endpoint.write_descriptor
+
+    def failing(_path: Any, **_k: Any) -> Any:
+        raise exc
+
+    def then(_proc: Any) -> None:
+        monkeypatch.setattr(peer_win_ssh.peer_win_endpoint, "write_descriptor", real_write)
+        monkeypatch.setattr(platform_layer.windows_tcp_owner, "ensure_windows_owner_only_dir", failing)
+
+    _after_reply(monkeypatch, then)
+
+
+def _dir_failure(check: str) -> Exception:
+    from ouroboros import platform_layer
+
+    if check == "io":  # the check could not finish: another process held the directory for a moment
+        return PermissionError(13, "The process cannot access the file because it is being used by another process")
+    return platform_layer.windows_tcp_owner.PrivatePathViolation("state\\peer is not owned by the current account")
+
+
+@pytest.mark.parametrize("check", ["io", "violation"])
+def test_r15_p3_the_state_directory_check_parks_only_on_a_verified_violation(
+        tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, check: str) -> None:
+    """P3 (Astra R13): a check of state/peer that could not finish refuses only the current attempt (none at the
+    start, the publishing one after it, retried); a verified violation (foreign owner, reparse point, not a directory)
+    stays lasting. Callers that answer one refusal keep ``peer_door_dir_invalid`` for both."""
+    from ouroboros import platform_layer
+    from ouroboros.peer_links import PeerLinkError
+
+    failing = _dir_failure(check)
+
+    def ensure(_path: Any, **_k: Any) -> Any:
+        raise failing
+
+    with monkeypatch.context() as patched:
+        patched.setattr(platform_layer.windows_tcp_owner, "ensure_windows_owner_only_dir", ensure)
+        started = _holder(tmp_path, [])._validate_configuration()
+        if check == "io":
+            assert started is None  # nothing is published without the check: the attempt's own write repeats it
+        else:
+            assert (started.reason, started.subreason) == (peer_ssh_exec.REASON_INVALID_CONFIG, "unsafe_local_dir")
+        with pytest.raises(PeerLinkError, match="peer state directory"):
+            peer_win_ssh.peer_win_endpoint.ensure_descriptor_dir(tmp_path)
+        with pytest.raises(PeerLinkError if check == "violation" else PermissionError):
+            peer_win_ssh.peer_win_endpoint.verify_descriptor_dir(tmp_path)
+    holders: list[Any] = []
+    _dir_check_at_publish(monkeypatch, failing)
+    ours = _rise_ours()
+    failure, published, torn = _piped_rise(tmp_path, monkeypatch, seen=holders,
+                                           before_door=_rise_setup(ours) + ours["success"] + "\r\n")
+    status = _retried(holders[0], failure)
+    assert failure.subreason == "descriptor_unwritable" and published == [] and len(torn) == 1
+    if check == "io":
+        assert failure.reason == REASON_SESSION_CLOSED and status.next_retry_at
+    else:
+        assert failure.reason == peer_ssh_exec.REASON_INVALID_CONFIG and status.next_retry_at is None
+
+
+def test_r15_p5_a_peer_s_refusal_text_never_becomes_a_subreason_or_a_log_line(
+        tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
+    """P5 (Astra R13): the peer's ``error`` text became the holder's subreason and reached two INFO lines. A refusal
+    keeps its code only when it is one this side knows; any other text is one fixed local code, logged as such."""
+    import asyncio
+    import json
+
+    from ouroboros import peer_channel, peer_ssh_manager
+
+    marker = "PRIVATE-MARKER-7f3a9c owner's note"
+    answers = iter([{"error": marker, "detail": f"{marker} in detail"}, {"refusal_code": "channel_session_stale"}])
+
+    async def answer(*_a: Any, **_k: Any) -> tuple:
+        await asyncio.sleep(0)
+        return 409, json.dumps(next(answers)).encode()
+
+    monkeypatch.setattr(peer_channel, "_active_channel_row", lambda *_a: {"channel_role": "opener"})
+    monkeypatch.setattr(peer_channel, "_channel_target", lambda *_a: ("door", {}))
+    monkeypatch.setattr(peer_channel, "_bounded_channel_answer", answer)
+    holder, manager = _holder(tmp_path, []), peer_ssh_manager._PeerSshManager(tmp_path / "data")
+    holder._link16 = "0123456789abcdef"
+    session = SimpleNamespace(link_id="link_win_rise", session="0000000000a1")
+    with caplog.at_level(logging.DEBUG):
+        unknown = manager._observe_channel(holder, session)
+        _retried(holder, unknown)
+        known = manager._observe_channel(holder, session)
+    assert caplog.records and not any("PRIVATE-MARKER" in record.getMessage() for record in caplog.records)
+    assert "PRIVATE-MARKER" not in unknown.subreason and "PRIVATE-MARKER" not in holder.status().subreason
+    assert (unknown.reason, unknown.subreason) == (REASON_SESSION_CLOSED, peer_channel.UNRECOGNIZED_REFUSAL)
+    assert known.subreason == "channel_session_stale"
+
+
+def _restart_state(state: str, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Any, Any]:
+    """``(failure, holder)`` of one rise left in ``state`` by a restart of the Linux peer, through the real path."""
+    ours, holders = _rise_ours(), []
+    confirmed = _rise_setup(ours) + ours["success"] + "\r\n"
+    if state == "registry_unreadable":
+        holder, _rose = _registry_rise(tmp_path, monkeypatch, [True])
+        return holder._establish_rise()[4], holder
+    if state == "door_gone_after_key_sign_in":  # round 14, P1
+        failure = _piped_rise(tmp_path, monkeypatch, seen=holders, before_door=_SIGNED_IN + confirmed,
+                              during_door=_DOOR_GONE, probe_answer=(False, "the peer's door did not answer"))[0]
+        return failure, holders[0]
+    timers: list[threading.Timer] = []
+    if state == "stderr_ended_before_exit":  # round 14, P2
+        timers = _cut_at_the_end(monkeypatch, "Connection to train31 closed by remote host.\r\n", "eof", exit_after=0.2)
+    elif state == "stderr_ended_inside_a_line":  # R13, P2
+        _cut_at_the_end(monkeypatch, ours["success"][:len(ours["success"]) // 2], "eof")
+        confirmed = _rise_setup(ours)
+    elif state == "descriptor_write_failed":  # round 14: the write itself meets another process for a moment
+        def write(*_a: Any) -> Any:
+            raise PermissionError(13, "The process cannot access the file because it is being used by another process")
+
+        _after_reply(monkeypatch, lambda _proc: monkeypatch.setattr(peer_win_ssh.peer_win_endpoint, "write_descriptor",
+                                                                    write))
+    elif state == "state_directory_unreadable":  # R13, P3
+        _dir_check_at_publish(monkeypatch, _dir_failure("io"))
+    failure = _piped_rise(tmp_path, monkeypatch, seen=holders, before_door=confirmed)[0]
+    for timer in timers:
+        timer.join(5)
+    return failure, holders[0]
+
+
+@pytest.mark.parametrize("state", ["door_gone_after_key_sign_in", "stderr_ended_before_exit", "registry_unreadable",
+                                   "descriptor_write_failed", "stderr_ended_inside_a_line",
+                                   "state_directory_unreadable"])
+def test_r15_item6_each_transient_state_of_a_linux_restart_schedules_the_next_rise(
+        tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, state: str) -> None:
+    """Item 6 (Astra R13 met ``next_retry_at=None`` twice): round 14's four transient states of a Linux restart and
+    R13's two each fail one Windows rise and schedule the next one; none waits for the owner."""
+    monkeypatch.setattr(peer_win_ssh, "_ENDING_SEC", 0.2)
+    failure, holder = _restart_state(state, tmp_path, monkeypatch)
+    assert failure is not None and failure.reason in (REASON_SESSION_CLOSED, REASON_REMOTE_DOOR_UNREACHABLE), failure
+    status = _retried(holder, failure)
+    assert status.state == STATE_FAILED and status.next_retry_at, (state, status)

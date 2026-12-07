@@ -58,15 +58,28 @@ def descriptor_dir(root: Any) -> pathlib.Path:
     return pathlib.Path(os.path.realpath(str(pathlib.Path(root)))) / "state" / "peer"
 
 
-def ensure_descriptor_dir(root: Any) -> pathlib.Path:
-    """Create (if needed) and verify ``state/peer``: real directories, owned by this account, owner-only DACL."""
+def verify_descriptor_dir(root: Any) -> pathlib.Path:
+    """Create (if needed) and verify ``state/peer``: real directories, owned by this account, owner-only DACL. A
+    verified violation is a ``PeerLinkError`` (it lasts until the owner repairs it); a check that could not finish
+    stays the plain ``OSError``, for the next attempt to repeat."""
     from ouroboros.peer_links import PeerLinkError
     from ouroboros.platform_layer import windows_tcp_owner
 
     try:
         return windows_tcp_owner.ensure_windows_owner_only_dir(descriptor_dir(root))
-    except OSError as exc:
+    except windows_tcp_owner.PrivatePathViolation as exc:
         raise PeerLinkError("peer_door_dir_invalid", f"the peer state directory is not private: {exc}", 503) from exc
+
+
+def ensure_descriptor_dir(root: Any) -> pathlib.Path:
+    """:func:`verify_descriptor_dir` for callers that answer one refusal: an unfinished check is the same 503."""
+    from ouroboros.peer_links import PeerLinkError
+
+    try:
+        return verify_descriptor_dir(root)
+    except OSError as exc:
+        raise PeerLinkError("peer_door_dir_invalid", f"the peer state directory could not be checked: {exc}",
+                            503) from exc
 
 
 def descriptor_path(root: Any, link_id: str) -> pathlib.Path:
@@ -128,10 +141,11 @@ def live_endpoint(root: Any, link_id: str) -> WindowsChannelEndpoint | None:
 
 
 def write_descriptor(root: Any, endpoint: WindowsChannelEndpoint) -> pathlib.Path:
-    """Atomically publish ``endpoint`` owner-only: its temporary's DACL is closed before the first byte."""
+    """Atomically publish ``endpoint`` owner-only: its temporary's DACL is closed before the first byte. Raises
+    ``PeerLinkError`` for a verified violation of the directory, ``OSError`` for a check or write not finished."""
     from ouroboros.utils import write_owner_only_bytes
 
-    ensure_descriptor_dir(root)
+    verify_descriptor_dir(root)
     target = descriptor_path(root, endpoint.link_id)
     write_owner_only_bytes(target, json.dumps(endpoint.to_dict(), sort_keys=True).encode("utf-8"))
     return target

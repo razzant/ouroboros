@@ -283,6 +283,11 @@ def lend_listener(sock: socket.socket) -> ListenerLoan:
         raise ListenerNotInheritable(f"the door listener's base handle cannot be inherited: {exc}") from exc
 
 
+class PrivatePathViolation(OSError):
+    """A verified refusal (a link or reparse point, a foreign owner, not a directory, an open DACL): it lasts until the
+    owner repairs the path. A plain ``OSError`` from these checks is one that could not finish."""
+
+
 def _is_reparse(path: pathlib.Path) -> bool:
     st = os.lstat(path)
     return stat.S_ISLNK(st.st_mode) or bool(getattr(st, "st_file_attributes", 0) & _FILE_ATTRIBUTE_REPARSE_POINT)
@@ -318,15 +323,16 @@ def _current_account_sids() -> set[bytes]:
 
 
 def _owner_is_current_account(path: pathlib.Path) -> bool:
-    """The object's owner SID equals this token's user or default-owner SID (an elevated token's objects)."""
+    """The object's owner SID equals this token's user or default-owner SID (an elevated token's objects); raise
+    ``OSError`` when the owner cannot be read."""
     import ctypes
 
     from ouroboros.platform_layer import _advapi32, _kernel32  # declared in platform_win32_abi; absent off Windows
 
     owner, descriptor = ctypes.c_void_p(), ctypes.c_void_p()
-    if _advapi32.GetNamedSecurityInfoW(str(path), 1, 1, ctypes.byref(owner), None, None, None,
-                                       ctypes.byref(descriptor)) != 0:
-        return False
+    if rc := _advapi32.GetNamedSecurityInfoW(str(path), 1, 1, ctypes.byref(owner), None, None, None,
+                                             ctypes.byref(descriptor)):  # an owner not read is no foreign owner
+        raise OSError(f"the owner of {path} could not be read: GetNamedSecurityInfoW failed with Win32 error {rc}")
     try:
         return bool(owner.value) and _sid_bytes(owner) in _current_account_sids()
     finally:
@@ -392,19 +398,20 @@ def verify_windows_private_handle(fd: int) -> None:
     owner, acl = _fail_closed("the security of the open file could not be read", lambda: _handle_security(fd))
     account = _fail_closed("this account's SIDs could not be read", _current_account_sids)
     if owner not in account:
-        raise OSError("the open file is not owned by the current Windows account")
+        raise PrivatePathViolation("the open file is not owned by the current Windows account")
     if why := private_dacl_problem(acl, account):
-        raise OSError(f"the open file {why}")
+        raise PrivatePathViolation(f"the open file {why}")
 
 
 def verify_windows_owned_path(path: Any, *, owner_check: Callable[[pathlib.Path], bool] | None = None) -> pathlib.Path:
-    """Refuse a symlink/junction, a foreign owner or an unreadable owner; raise ``OSError``. Changes nothing."""
+    """Refuse a symlink/junction or a foreign owner (:class:`PrivatePathViolation`) and an owner that could not be
+    read (``OSError``). Changes nothing."""
     target = pathlib.Path(path)
     if _is_reparse(target):
-        raise OSError(f"{target} is a symlink or reparse point")
+        raise PrivatePathViolation(f"{target} is a symlink or reparse point")
     if not _fail_closed(f"the owner of {target} could not be read",
                         lambda: (owner_check or _owner_is_current_account)(target)):
-        raise OSError(f"{target} is not owned by the current Windows account")
+        raise PrivatePathViolation(f"{target} is not owned by the current Windows account")
     return target
 
 
@@ -428,8 +435,11 @@ def ensure_windows_owner_only_dir(path: Any, *,
     """
     target = pathlib.Path(path)
     for directory, verify in ((target.parent, verify_windows_owned_path), (target, verify_windows_owner_only_path)):
-        directory.mkdir(exist_ok=True)
+        try:
+            directory.mkdir(exist_ok=True)
+        except FileExistsError:
+            pass  # something other than a directory stands there: judged below
         if not stat.S_ISDIR(os.lstat(directory).st_mode):
-            raise OSError(f"{directory} is not a directory")
+            raise PrivatePathViolation(f"{directory} is not a directory")
         verify(directory, owner_check=owner_check)
     return target

@@ -540,3 +540,73 @@ def test_real_openssh_a_key_sign_in_then_the_peer_s_absent_door_is_retried() -> 
         owner.close()
         shutil.rmtree(base, ignore_errors=True)
         assert not error, error
+
+
+@pytest.mark.skipif(os.name == "nt", reason="the disposable sshd is POSIX")
+def test_real_openssh_too_many_authentication_failures_waits_for_the_owner() -> None:
+    """Round 15 P1 on real OpenSSH: ``MaxAuthTries 1`` ends the sign-in after the first refused key. Both openers' own
+    argv (the Windows tunnel's ``-v``, the POSIX master's VERBOSE) print "Too many authentication failures", and both
+    classifiers name it the owner's auth failure, which the holder never retries."""
+    from ouroboros.peer_ssh_argv import build_master_argv, build_windows_tunnel_argv
+    from ouroboros.peer_ssh_exec import REASON_AUTH_REQUIRED, classify_ssh_failure
+    from ouroboros.peer_win_ssh import classify_windows_ssh_failure
+
+    ssh_bin = shutil.which("ssh")
+    sshd_bin = shutil.which("sshd") or ("/usr/sbin/sshd" if pathlib.Path("/usr/sbin/sshd").exists() else None)
+    keygen_bin = shutil.which("ssh-keygen")
+    if not (ssh_bin and sshd_bin and keygen_bin):
+        _require_or_skip("ssh / sshd / ssh-keygen not all available")
+    base = pathlib.Path(tempfile.mkdtemp(prefix="p1t-", dir=default_temp_parent()))
+    os.chmod(base, 0o700)
+    keys = base / "k"
+    keys.mkdir(mode=0o700)
+    host_key, wrong_key, user_key = keys / "host", keys / "wrong", keys / "user"
+    for key in (host_key, wrong_key, user_key):
+        subprocess.run([keygen_bin, "-q", "-t", "ed25519", "-N", "", "-f", str(key)], check=True)
+    (keys / "authorized_keys").write_text(user_key.with_suffix(".pub").read_text(encoding="utf-8"), encoding="utf-8")
+    port = _free_tcp_port()
+    host_pub = host_key.with_suffix(".pub").read_text(encoding="utf-8").split()[:2]
+    (keys / "known_hosts").write_text(f"[127.0.0.1]:{port} {host_pub[0]} {host_pub[1]}\n", encoding="utf-8")
+    (keys / "sshd_config").write_text(
+        f"Port {port}\nListenAddress 127.0.0.1\nHostKey {host_key}\nAuthorizedKeysFile {keys / 'authorized_keys'}\n"
+        "PidFile none\nStrictModes no\nUsePAM no\nPubkeyAuthentication yes\nPasswordAuthentication no\n"
+        "KbdInteractiveAuthentication no\nMaxAuthTries 1\n", encoding="utf-8")
+    (keys / "config").write_text(  # a refused key is offered first, as an agent's or a default key may be
+        f"Host peerhost\n  HostName 127.0.0.1\n  Port {port}\n  User {getpass.getuser()}\n  IdentityFile {wrong_key}\n"
+        f"  IdentityFile {user_key}\n  IdentitiesOnly yes\n  UserKnownHostsFile {keys / 'known_hosts'}\n",
+        encoding="utf-8")
+    owner = ProcessContainer(lifeline=True)
+    door = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        sshd = owner.spawn([sshd_bin, "-D", "-e", "-f", str(keys / "sshd_config")], stdin=subprocess.DEVNULL,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if not _wait_until(lambda: sshd.poll() is None and _listens(port), 4.0):
+            _require_or_skip("the disposable sshd did not listen")
+        door.bind(("127.0.0.1", 0))
+        door.listen(1)
+        openers = {
+            "windows": (build_windows_tunnel_argv(
+                ssh_bin, alias="peerhost", local_port=_free_tcp_port(), remote_door_sock=f"{base}/door.sock",
+                remote_return_sock=f"{base}/r-0123456789abcdef-0000000000c1.sock",
+                local_door_port=door.getsockname()[1], allow_identity_agent=False), classify_windows_ssh_failure),
+            "posix": (build_master_argv(ssh_bin, control_socket=base / "m.sock", alias="peerhost",
+                                        allow_identity_agent=False), classify_ssh_failure),
+        }
+        for name, (argv, classify) in openers.items():
+            argv[1:1] = ["-F", str(keys / "config")]  # the test's own config; every product option stays
+            proc = owner.spawn(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+            try:
+                _out, err = proc.communicate(timeout=20)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                _out, err = proc.communicate()
+            stderr = err.decode("utf-8", "surrogateescape")
+            assert proc.returncode == 255 and "too many authentication failures" in stderr.lower(), (name, stderr)
+            failure = classify(stderr, returncode=proc.returncode)
+            assert failure.reason == REASON_AUTH_REQUIRED, (name, failure, stderr[-2000:])
+    finally:
+        door.close()
+        error = owner.reap()
+        owner.close()
+        shutil.rmtree(base, ignore_errors=True)
+        assert not error, error

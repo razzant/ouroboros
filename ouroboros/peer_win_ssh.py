@@ -576,11 +576,10 @@ class ForwardAudit:
             self._state = self._state._replace(lost=self._state.lost or f"{type(exc).__name__}: {exc}")
 
     def _end(self, why: str) -> None:
-        try:
-            if not self._retired and (self._line or self._over):
-                self._judge()  # the last line, without a line feed
-        except Exception as exc:  # noqa: BLE001 - a line that could not be judged refuses, never passes
-            why = why or f"{type(exc).__name__}: {exc}"
+        if not self._retired and (self._line or self._over):  # a line the end cut short is never judged:
+            why = why or "stderr ended inside a line"  # whatever it began as, it refuses this attempt only
+        self._line.clear()
+        self._over = False
         self._state = self._state._replace(ended=True, lost=self._state.lost or why)
 
     def _keep(self, piece: bytes) -> None:
@@ -802,9 +801,11 @@ class WindowsPeerSshHolder(PeerSshHolder):
             return PeerSshFailure(REASON_INVALID_CONFIG, "invalid_session", "next_session must be callable",
                                   occurred_at=utc_now_iso())
         try:
-            self._local_dir = peer_win_endpoint.ensure_descriptor_dir(self._drive_root)
-        except PeerLinkError as exc:
+            self._local_dir = peer_win_endpoint.verify_descriptor_dir(self._drive_root)
+        except PeerLinkError as exc:  # a verified violation: the owner repairs the directory
             return PeerSshFailure(REASON_INVALID_CONFIG, "unsafe_local_dir", str(exc), occurred_at=utc_now_iso())
+        except OSError:  # the check could not finish; each attempt repeats it before publishing (write_descriptor)
+            self._local_dir = peer_win_endpoint.descriptor_dir(self._drive_root)
         self._control_socket = None
         return check_socket_path_lengths(local_dir=self._local_dir, remote_door_dir=self._remote_door_dir,
                                          link16=self._link16, session="0" * 12, control_socket=None)
@@ -908,7 +909,9 @@ class WindowsPeerSshHolder(PeerSshHolder):
             try:
                 session = validate_session12(self._next_session_fn(), previous=self._last_issued_session)
             except Exception as exc:  # noqa: BLE001 - a typed session refusal from the allocator
-                return self._fail(REASON_INVALID_CONFIG, getattr(exc, "code", "invalid_session"), str(exc))
+                code = getattr(exc, "code", "invalid_session")  # a registry still unreadable refuses this attempt
+                return self._fail(REASON_SESSION_CLOSED if code == "peer_links_unreadable" else REASON_INVALID_CONFIG,
+                                  code, str(exc))
             self._last_issued_session, self._reusable_session = session, ""  # never reuse a Windows session
             self._rise_proc, self._rise_contained = None, "-"
             rise = self._rise_once(ssh_bin, session, door_port, main_port)

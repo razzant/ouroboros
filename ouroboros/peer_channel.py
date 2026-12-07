@@ -43,6 +43,7 @@ TRANSPORT_CHANNEL = "channel"
 CHANNEL_ADDRESS_LABEL = "Another computer (channel)"
 CHANNEL_BASE_URL = "http://peer.localhost"
 RETURN_CHECK_HEADER = "X-Ouroboros-Channel-Return"
+UNRECOGNIZED_REFUSAL = "peer_refusal_unrecognized"  # a channel refusal whose code is none this side knows
 _DOOR_STATUS_LOCK = threading.Lock()
 _DOOR_STATUS: dict[str, tuple[int, dict[str, Any]]] = {}
 _CONNECT_ERRNOS = frozenset({errno.ENOENT, errno.ECONNREFUSED, errno.EACCES})
@@ -749,11 +750,14 @@ def _channel_exchange(root: Any, link_id: str, row: Mapping[str, Any], sess: str
             502,
         ) from exc
     if status_code != 200:
+        from ouroboros.gateway.peer_contracts import REFUSAL_STATUS
+
         try:
             body_json = json.loads(body) if body else {}
         except (ValueError, RecursionError):
             body_json = {}
         code = str(body_json.get("refusal_code") or body_json.get("error") or "") if isinstance(body_json, dict) else ""
+        code = code if not code or code in REFUSAL_STATUS else UNRECOGNIZED_REFUSAL  # the peer's own text: not a code
         detail = str(body_json.get("detail") or code or status_code) if isinstance(body_json, dict) else str(status_code)
         if check and status_code == 400 and code == "unexpected_fields":
             # The preceding receiver checks link authentication, install, and place before request shape.

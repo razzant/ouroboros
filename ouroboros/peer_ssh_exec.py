@@ -298,7 +298,8 @@ def classify_ssh_failure(
     ):
         return PeerSshFailure(REASON_FORWARDING_REFUSED, "path_occupied", detail, returncode, now)
     if any(tok in auth for tok in ("permission denied (", "authentication failed", "enter passphrase",
-                                   "passphrase for key", "verification code", "keyboard-interactive")):
+                                   "passphrase for key", "verification code", "keyboard-interactive",
+                                   "too many authentication failures")):  # sshd's MaxAuthTries: the same keys fail
         sub = ("password_or_code" if any(k in auth for k in ("password", "keyboard-interactive", "code"))
                else "publickey")
         return PeerSshFailure(REASON_AUTH_REQUIRED, sub, detail, returncode, now)
