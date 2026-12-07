@@ -18,7 +18,8 @@ callers retain the original (``retain_original``) and show that note beside the 
   within the bounds still passes unchanged.
 - A successful tolerant decode is re-encoded with a "partially recovered" note: the
   image may be incomplete or contain decoder fill, so recovered detail is uncertain;
-  uniform pixels cannot prove loss, and missing details are not restored.
+  uniform pixels cannot prove loss, and missing details are not restored. The result
+  says so as a fact too (``recovered``), for a caller that keeps the original bytes.
 - Unreadable (``IMAGE_UNDECODABLE``), unrecognized (``IMAGE_FORMAT_UNSUPPORTED``,
   evidence of neither damage nor model capability) and over-budget
   (``VLM_IMAGE_TOO_LARGE``) bytes are refused; callers keep the original and write a
@@ -58,6 +59,7 @@ class PreparedImage:
     data: bytes
     mime: str
     note: str = ""
+    recovered: bool = False  # only a tolerant decode read these bytes: known damage
 
 
 def image_mime(raw: bytes) -> str:
@@ -204,6 +206,7 @@ def prepare_image_bytes(raw: bytes, *, max_bytes: int, max_side: int | None = No
             notes.append("Partially recovered image from tolerant decoding; it may be incomplete or contain "
                          "decoder fill. Recovered detail is uncertain; missing details were not restored.")
 
+    recovered = bool(notes)  # the one note so far is the tolerant decode's
     exceeds_side = max_side is not None and max(decoded.size) > max_side
     if not notes and mime in _NATIVE_MIMES and len(raw) <= max_bytes and not exceeds_side:
         return PreparedImage(raw, mime)
@@ -225,7 +228,7 @@ def prepare_image_bytes(raw: bytes, *, max_bytes: int, max_side: int | None = No
     output = io.BytesIO()
     decoded.save(output, format="PNG")
     if len(output.getvalue()) <= max_bytes:
-        return PreparedImage(output.getvalue(), "image/png", " ".join(notes))
+        return PreparedImage(output.getvalue(), "image/png", " ".join(notes), recovered)
 
     notes.append(f"Reduced representation to fit {reason} ({max_bytes} bytes).")
     has_alpha = "A" in decoded.getbands() or "transparency" in decoded.info
@@ -252,4 +255,4 @@ def prepare_image_bytes(raw: bytes, *, max_bytes: int, max_side: int | None = No
         notes.append(f"Dimensions: {original_size[0]}×{original_size[1]} → {decoded.width}×{decoded.height}.")
     if converted is not None and out_mime == "image/jpeg":  # the conversion ended as JPEG, not PNG
         notes[converted] = f"Converted {mime or 'decoded image'} to JPEG with the available decoder."
-    return PreparedImage(data, out_mime, " ".join(notes))
+    return PreparedImage(data, out_mime, " ".join(notes), recovered)

@@ -751,6 +751,70 @@ def test_a_malformed_manifest_is_refused_before_anything_is_frozen(evidence_cont
     assert freeze_frames_manifest("", data_root=evidence_context.budget_drive_root, task_id="t") == {}
 
 
+def test_a_manifest_of_the_wrong_shape_is_refused_and_one_that_names_nothing_is_no_exhibit(
+        evidence_context, tmp_path, monkeypatch):
+    """Only a MISSING ``frames``/``not_taken`` is empty: a present one of another type, a key no row knows and a
+    file past the image path's read bound are refused before anything is staged; no frame and no gap is no exhibit."""
+    from ouroboros.review_frames import freeze_frames_manifest
+    from ouroboros.tools import vision
+
+    ctx, manifest = evidence_context, tmp_path / "frames.json"
+
+    def freeze(document):
+        manifest.write_text(document if isinstance(document, str) else json.dumps(document), encoding="utf-8")
+        return freeze_frames_manifest(manifest, data_root=ctx.budget_drive_root, task_id=ctx.task_id)
+    gap = {"what": "WebKit", "reason": "no WebKit engine on this install"}
+    for wrong in ({"frames": False}, {"frames": None}, {"not_taken": {}}, {"not_taken": ""},
+                  {"frames": [{"path": "a.png", "screens": "Settings"}]}, {"not_taken": [{**gap, "whats": "WebKit"}]}):
+        with pytest.raises(ValueError, match="frames manifest"):
+            freeze(wrong)
+    monkeypatch.setattr(vision, "_VLM_MAX_FILE_BYTES", 4096)  # the read bound the image path already has
+    with pytest.raises(ValueError, match="frames manifest .* larger than 4096 bytes"):
+        freeze(json.dumps({"not_taken": [gap]}) + " " * 4096)
+    assert not (pathlib.Path(ctx.budget_drive_root) / "task_results").exists()
+    assert freeze({}) == {} and freeze({"frames": [], "not_taken": []}) == {}  # nothing named: no digest, no exhibit
+    gaps_only = freeze({"not_taken": [gap]})  # a missing ``frames`` is an empty list, and the gap still travels
+    assert gaps_only["frames"] == [] and gaps_only["not_taken"] == [gap] and gaps_only["manifest_sha256"]
+
+
+def test_a_damaged_image_costs_its_own_frame_and_a_missing_decoder_is_not_damage(evidence_context, tmp_path, monkeypatch):
+    import sys
+
+    ctx, good = evidence_context, _png("green")
+    whole = _png("red", size=(64, 64))
+    damaged = whole[:len(whole) - 24]  # an interrupted write: the signature and header stand, the body is cut
+    exhibit = _frozen(ctx, _frames_manifest(tmp_path / "shots", {"good.png": good, "cut.png": damaged}))
+    kept, cut = exhibit["frames"]
+    assert kept["status"] == "frozen" and kept["sha256"] == hashlib.sha256(good).hexdigest()
+    assert read_actor_source_bytes(ctx.budget_drive_root, ctx.task_id, kept["ref"]) == good  # the original bytes
+    assert cut["status"] == "unavailable" and "damaged" in cut["reason"] and "ref" not in cut
+    # Without a decoder nothing is known to be damaged: the same bytes stay a usable frame, as for view_image.
+    monkeypatch.setitem(sys.modules, "PIL", None)
+    undecoded = _frozen(ctx, _frames_manifest(tmp_path / "shots", {"good.png": good, "cut.png": damaged}))
+    assert [frame["status"] for frame in undecoded["frames"]] == ["frozen", "frozen"]
+    assert undecoded["frames"][1]["sha256"] == hashlib.sha256(damaged).hexdigest()
+
+
+def test_a_read_that_fails_after_the_checks_costs_its_frame_and_names_no_author_path(evidence_context, tmp_path, monkeypatch):
+    from ouroboros.review_frames import frames_section
+
+    ctx = evidence_context
+    manifest = _frames_manifest(tmp_path / "shots", {"good.png": _png("green"), "bad.png": _png("red")})
+    real_open = pathlib.Path.open
+
+    def unreadable(self, *args, **kwargs):  # the file is there for ``is_file`` and refuses the read itself
+        if self.name == "bad.png":
+            raise PermissionError(13, "Permission denied", str(self))
+        return real_open(self, *args, **kwargs)
+    monkeypatch.setattr(pathlib.Path, "open", unreadable)
+    exhibit = _frozen(ctx, manifest)
+    good, bad = exhibit["frames"]
+    assert good["status"] == "frozen" and bad["status"] == "unavailable" and "PermissionError" in bad["reason"]
+    told = json.dumps(exhibit) + "".join(frames_section(exhibit, delivery=d) for d in ("packet", "native", "session"))
+    assert str(tmp_path / "shots") not in told and "bad.png" not in told  # a category; the frame's id says which
+    assert "frame f2" in frames_section(exhibit, delivery="packet")
+
+
 def test_the_manifest_digest_follows_pixels_and_words_not_the_files_location(evidence_context, tmp_path):
     ctx = evidence_context
     base = _frozen(ctx, _frames_manifest(tmp_path / "one", {"a.png": _png("red")}))

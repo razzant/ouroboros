@@ -14,9 +14,10 @@ expects. ``freeze_frames_manifest`` reads each file once at intake and keeps its
 the review task's actor-readable store (``source_handles/review_frames``, the task artifacts' lifetime); the
 exhibit the review request carries (``evidence["authored_frames"]``) holds labels, digests and store refs, never
 pixels or the author's paths, so a file changed later changes nothing reviewers get. A missing, linked-out,
-non-raster, oversized or mismatched file stays a named unavailable frame; labels the author did not give stay
-unstated, never guessed. ``not_taken`` passes through as written. Whether the frames suffice is the reviewers'
-question under checklist items 11(i) and 26, never this module's.
+non-raster, oversized, mismatched or damaged file stays a named unavailable frame whose reason is a category,
+never a path (the frame's id says which); labels the author did not give stay unstated, never guessed.
+``not_taken`` passes through as written. A manifest with no frame and no gap is no exhibit. Whether the frames
+suffice is the reviewers' question under checklist items 11(i) and 26, never this module's.
 
 Delivery: a tool-round seat opens the stored file with its own ``view_image``; an agent session gets project
 copies in the review checkout's ignored ``.review-drive`` view, released with the review's custody; a packet seat
@@ -36,6 +37,7 @@ FRAMES_KEY = "authored_frames"
 LABELS = ("screen", "state", "size", "theme", "engine", "surface", "phase")
 _PHASES = ("before", "after")
 _CATEGORY = "review_frames"
+_ROW_KEYS = {"frames": frozenset({"id", "path", "sha256", "caption", *LABELS}), "not_taken": frozenset({"what", "reason"})}
 # The one argument shape of every entry point (``commit_reviewed``, ``review_change``).
 FRAMES_MANIFEST_SCHEMA = {"type": "string", "default": "", "description": (
     "A JSON manifest of frames YOU rendered of this change ({frames: [{id, path (inside the manifest's folder), "
@@ -44,24 +46,46 @@ FRAMES_MANIFEST_SCHEMA = {"type": "string", "default": "", "description": (
     "reviewer by its own road; nothing is rendered for you. Omitted: no frames.")}
 
 
+class _Unavailable(ValueError):
+    """Why a file is not taken, as a category that names no path (a frame's id says which file)."""
+
+
 def _text(value: Any, where: str, problems: list) -> str:
     if value is not None and not isinstance(value, str):
         problems.append(f"{where} must be a string")
     return value.strip() if isinstance(value, str) else ""
 
 
+def _read_bounded(path: pathlib.Path) -> bytes:
+    """A file's bytes within the one read bound of the image path (``view_image``'s file cap), else ``ValueError``."""
+    from ouroboros.tools.vision import _VLM_MAX_FILE_BYTES
+
+    with path.open("rb") as handle:
+        raw = handle.read(_VLM_MAX_FILE_BYTES + 1)
+    if len(raw) > _VLM_MAX_FILE_BYTES:
+        raise _Unavailable(f"the file is larger than {_VLM_MAX_FILE_BYTES} bytes")
+    return raw
+
+
 def _read_manifest(path: pathlib.Path) -> tuple[list, list]:
-    """The manifest's frame and not-taken rows, every malformed field named at once."""
+    """The manifest's frame and not-taken rows, every malformed field named at once. Only a missing ``frames`` or
+    ``not_taken`` is an empty list; a present one of another type, and a key no row knows, are refused."""
     try:
-        document = json.loads(path.read_text(encoding="utf-8"))
+        document = json.loads(_read_bounded(path).decode("utf-8"))
+    except _Unavailable as exc:
+        raise ValueError(f"frames manifest {path}: {exc}") from exc
     except (OSError, UnicodeDecodeError, ValueError) as exc:
         raise ValueError(f"frames manifest {path} is not a readable JSON file: {type(exc).__name__}: {exc}") from exc
     problems: list = []
-    if not isinstance(document, dict) or set(document) - {"frames", "not_taken"}:
+    if not isinstance(document, dict) or set(document) - set(_ROW_KEYS):
         raise ValueError("frames manifest must be an object with only 'frames' and 'not_taken'")
-    frames, gaps = document.get("frames") or [], document.get("not_taken") or []
+    frames, gaps = document.get("frames", []), document.get("not_taken", [])
     if not isinstance(frames, list) or not isinstance(gaps, list):
         raise ValueError("frames manifest 'frames' and 'not_taken' must be lists")
+    for name, items in (("frames", frames), ("not_taken", gaps)):
+        for index, item in enumerate(items):
+            if isinstance(item, dict) and (unknown := sorted(set(item) - _ROW_KEYS[name])):
+                problems.append(f"{name}[{index}] has unknown key(s): {', '.join(unknown)}")
     rows, ids = [], set()
     for index, item in enumerate(frames):
         where = f"frames[{index}]"
@@ -92,27 +116,37 @@ def _read_manifest(path: pathlib.Path) -> tuple[list, list]:
 
 
 def _frame_bytes(folder: pathlib.Path, relative: str, admit: Optional[Callable[[pathlib.Path], str]]) -> bytes:
-    from ouroboros.image_preparation import image_mime
+    """One frame's admitted bytes exactly as the author's file holds them, or why it is unavailable. The bytes pass
+    the representation check ``view_image`` applies (``image_preparation.prepare_image_bytes``): known damage costs
+    this frame, while a missing decoder or codec proves none and the bytes stay usable."""
+    from ouroboros.image_preparation import ImagePayloadTooLarge, image_mime, prepare_image_bytes
     from ouroboros.tools.vision import _VLM_MAX_FILE_BYTES
 
     path = (folder / relative).resolve()
     if not path.is_relative_to(folder):
-        raise ValueError("the file resolves outside the manifest's folder")
-    if admit is not None and (refusal := admit(path)):
-        raise ValueError(refusal)
+        raise _Unavailable("the file resolves outside the manifest's folder")
+    if admit is not None and admit(path):
+        raise _Unavailable("the reading boundary of view_image refuses this file")
     if not path.is_file():
-        raise ValueError("no such file")
-    if path.stat().st_size > _VLM_MAX_FILE_BYTES:
-        raise ValueError(f"file is larger than {_VLM_MAX_FILE_BYTES} bytes")
-    raw = path.read_bytes()
+        raise _Unavailable("no such file")
+    raw = _read_bounded(path)
     if image_mime(raw) in ("", "image/svg+xml"):
-        raise ValueError("not a raster image")
+        raise _Unavailable("not a raster image")
+    try:
+        damaged = prepare_image_bytes(raw, max_bytes=_VLM_MAX_FILE_BYTES).recovered
+    except ImagePayloadTooLarge:
+        damaged = False  # a representation that did not fit a budget says nothing about damage
+    except ValueError as exc:  # the check's own typed code (IMAGE_UNDECODABLE, ...), never a decoder's words
+        raise _Unavailable(f"the image check refused it ({str(exc).split(':', 1)[0]})") from exc
+    if damaged:
+        raise _Unavailable("the image is damaged: it decodes only in part")
     return raw
 
 
 def freeze_frames_manifest(manifest: Any, *, data_root: Any, task_id: str,
                            admit: Optional[Callable[[pathlib.Path], str]] = None) -> dict:
-    """The exhibit of the author's manifest (``{}`` when none is named), its bytes read exactly once here.
+    """The exhibit of the author's manifest (``{}`` when none is named, or when it names no frame and no gap), its
+    bytes read exactly once here.
 
     ``admit(path)`` returns a refusal reason or ``""`` (a tool call passes the reading boundary its ``view_image``
     already holds, ``tool_frames_admission``; the operator's own script reads its own files). A malformed manifest
@@ -122,23 +156,29 @@ def freeze_frames_manifest(manifest: Any, *, data_root: Any, task_id: str,
 
     if not str(manifest or "").strip():
         return {}
-    path = pathlib.Path(str(manifest)).expanduser().resolve()
+    try:
+        path = pathlib.Path(str(manifest)).expanduser().resolve()
+    except (OSError, RuntimeError) as exc:  # a link loop, an unknown home
+        raise ValueError(f"frames manifest {manifest} cannot be resolved: {type(exc).__name__}") from exc
     if admit is not None and (refusal := admit(path)):
         raise ValueError(f"frames manifest {path}: {refusal}")
     rows, not_taken = _read_manifest(path)
+    if not rows and not not_taken:
+        return {}
     frames = []
     for row, relative, expected in rows:
         try:
             raw = _frame_bytes(path.parent, relative, admit)
             digest = hashlib.sha256(raw).hexdigest()
             if expected and expected.lower() != digest:
-                raise ValueError(f"the file's sha256 is {digest}, not the {expected} the manifest names")
+                raise _Unavailable(f"the file's sha256 is {digest}, not the {expected} the manifest names")
             mime = image_mime(raw)
             ref = store_actor_source_bytes(data_root, task_id, category=_CATEGORY, source_id="frame", data=raw,
                                            extension=mime.split("/", 1)[1])
             frames.append({**row, "status": "frozen", "sha256": digest, "media_type": mime, "bytes": len(raw), "ref": ref})
-        except (OSError, ValueError) as exc:
-            frames.append({**row, "status": "unavailable", "reason": str(exc)})
+        except (OSError, RuntimeError, ValueError) as exc:  # a read failing after the checks or a link loop: this frame only
+            frames.append({**row, "status": "unavailable", "reason": str(exc) if isinstance(exc, _Unavailable) else
+                           f"the file could not be read or kept ({type(exc).__name__})"})
     shown = [{key: value for key, value in frame.items() if key != "ref"} for frame in frames]
     digest = hashlib.sha256(json.dumps({"frames": shown, "not_taken": not_taken}, sort_keys=True,
                                        ensure_ascii=False, separators=(",", ":")).encode("utf-8")).hexdigest()
