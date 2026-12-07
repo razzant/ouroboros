@@ -10,7 +10,7 @@ import re
 import shlex
 import subprocess
 import sys
-from typing import Any, Callable, Tuple
+from typing import Any, Callable, Optional, Tuple
 
 from ouroboros.platform_layer import IS_MACOS, IS_WINDOWS
 
@@ -45,6 +45,10 @@ _REFUSED = re.compile(r"(?:error loading model \w+: )?(un(?:known|supported) mod
 
 
 _RUNTIME_PACKAGE = "llama-cpp-python[server]"
+# The llama-cpp-python release Ouroboros's own checks run against (``local_model_server``'s audited layouts, the Setup
+# tool test's reading): a first install takes exactly it; an update takes the newest release, which those checks may
+# not know until a release of Ouroboros names it here. The install command and the status both read this one name.
+VERIFIED_RUNTIME_VERSION = "0.3.38"
 _METAL_BUILD = {"CMAKE_ARGS": "-DGGML_METAL=on", "FORCE_CMAKE": "1"}  # macOS: the runtime is built for its GPU
 # A native Windows absolute path: a drive (C:\…, C:/…) or a UNC share (\\server\share\…). No Hugging Face repository id
 # has a ':' or a '\', so on any platform it names a file, never a repository.
@@ -58,12 +62,36 @@ def names_a_local_file(source: str) -> bool:
     return source.startswith(("/", "~")) or bool(_WINDOWS_ABSOLUTE.match(source))
 
 
-def _get_install_command() -> list:
-    """Return the llama-cpp-python pip install command: it installs or upgrades the runtime."""
+def installed_runtime_version() -> str:
+    """The llama-cpp-python version installed where this server imports and installs it: its import path and, for a
+    ``--user`` install, the user site pip writes into (a folder that did not exist when this process started is not on
+    its path). "" when none is installed or its record cannot be read."""
+    import importlib.metadata
+    import site
+
     from ouroboros.platform_layer import pip_install_target_args
 
-    return [sys.executable, "-m", "pip", "install",
-            *pip_install_target_args(sys.executable), "--upgrade", _RUNTIME_PACKAGE]
+    try:
+        paths = list(sys.path)
+        if "--user" in pip_install_target_args(sys.executable):
+            paths.append(site.getusersitepackages())
+        for found in importlib.metadata.distributions(name="llama-cpp-python", path=paths):
+            return str(found.version or "")
+    except Exception:
+        pass
+    return ""
+
+
+def _get_install_command(upgrade: Optional[bool] = None) -> list:
+    """Return the llama-cpp-python pip install command. Where no runtime is installed it installs exactly
+    ``VERIFIED_RUNTIME_VERSION``; where one is (``upgrade``, read from ``installed_runtime_version`` unless given) it
+    upgrades to the newest release, the update Settings asks about before it requests it."""
+    from ouroboros.platform_layer import pip_install_target_args
+
+    if upgrade is None:
+        upgrade = bool(installed_runtime_version())
+    wanted = ["--upgrade", _RUNTIME_PACKAGE] if upgrade else [f"{_RUNTIME_PACKAGE}=={VERIFIED_RUNTIME_VERSION}"]
+    return [sys.executable, "-m", "pip", "install", *pip_install_target_args(sys.executable), *wanted]
 
 
 def _get_install_env() -> dict:
@@ -76,7 +104,8 @@ def _get_install_env() -> dict:
 
 def _get_runtime_hint() -> str:
     """The install Settings runs, to type by hand in this computer's shell (PowerShell on Windows, as the host's other
-    copy-paste commands): its own argv (``_get_install_command``: this interpreter, its target, ``--upgrade``), each
+    copy-paste commands): its own argv (``_get_install_command``: this interpreter, its target, the verified version
+    or ``--upgrade``), each
     part quoted, after the variables of ``_get_install_env`` it needs and no other. Those are the macOS build flags and,
     for a ``--user`` install, the ``PYTHONUSERBASE`` it installs into: the packaged interpreter's is under the data
     directory (``launcher_bootstrap``), and a terminal without it would install where this server never imports.

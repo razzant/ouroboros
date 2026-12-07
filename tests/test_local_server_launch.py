@@ -9,13 +9,14 @@ import json
 import os
 import pathlib
 import subprocess
+import sys
 import threading
 import time
 from types import SimpleNamespace
 
 import pytest
 
-from ouroboros import local_model, local_model_server
+from ouroboros import local_model, local_model_launch, local_model_server
 
 _LOGITS_SETTINGS = ("logits_all", "draft_model", "config_file")
 _REPO = str(pathlib.Path(local_model.__file__).resolve().parent.parent)
@@ -1627,6 +1628,7 @@ def test_an_install_says_its_own_state_and_starts_nothing(monkeypatch, pip, impo
 
     monkeypatch.setattr(local_model, "subprocess", SimpleNamespace(**{**vars(subprocess), "Popen": pip_process}))
     monkeypatch.setattr(local_model, "_run_runtime_probe", lambda script="": _answer("", 0 if imports else 1)())
+    monkeypatch.setattr(local_model_launch, "installed_runtime_version", lambda: "0.3.19")  # the one that refused it
     manager.install_runtime()
     deadline = time.monotonic() + 10
     while manager._runtime_status != runtime and time.monotonic() < deadline:
@@ -2830,6 +2832,59 @@ def test_a_stop_during_the_bounded_output_wait_reaches_the_installers_job_and_ke
             t.join(5)
         if not any(t.is_alive() for t in threads):
             child.stdout.close()
+
+
+@pytest.mark.parametrize("installed, wanted", [
+    ("", ["llama-cpp-python[server]==0.3.38"]),  # a first install: the verified release, never whatever is newest
+    ("0.3.19", ["--upgrade", "llama-cpp-python[server]"]),  # an older runtime is there: the update, as before
+    ("0.3.40", ["--upgrade", "llama-cpp-python[server]"]),  # a newer one is never taken back to the verified release
+])
+def test_a_first_install_takes_the_verified_runtime_and_an_installed_one_is_updated(monkeypatch, tmp_path, installed,
+                                                                                    wanted):
+    """Which llama-cpp-python the install asks pip for follows the real install record on this interpreter's own
+    import path (``importlib.metadata`` of the Python the server runs, 3.10 in the packaged app): none installed takes
+    exactly ``VERIFIED_RUNTIME_VERSION`` without ``--upgrade``, an installed one upgrades to the newest. The line to
+    type by hand is that argv, and the status says both versions (``runtime_version``, ``runtime_verified_version``)
+    from the same name. A ``--user`` install is found in the user site also where that folder is not on the path."""
+    import asyncio  # noqa: F401  (with the next two: loaded before the import path below holds nothing else)
+    import importlib.metadata  # noqa: F401
+    import shlex
+    import site
+
+    from ouroboros import platform_layer
+    from ouroboros.gateway import models  # noqa: F401
+
+    def record(folder, version):
+        info = folder / f"llama_cpp_python-{version}.dist-info"
+        info.mkdir(parents=True)
+        (info / "METADATA").write_text(f"Metadata-Version: 2.1\nName: llama_cpp_python\nVersion: {version}\n",
+                                       encoding="utf-8")
+
+    assert local_model_launch.VERIFIED_RUNTIME_VERSION == "0.3.38"
+    packages = tmp_path / "site-packages"
+    packages.mkdir()
+    if installed:
+        record(packages, installed)
+    monkeypatch.setattr(sys, "path", [str(packages)])
+    monkeypatch.setattr(platform_layer, "pip_install_target_args", lambda interpreter: [])
+    assert local_model_launch.installed_runtime_version() == installed
+    argv = local_model_launch._get_install_command()
+    assert argv == [sys.executable, "-m", "pip", "install", *wanted]
+    assert local_model_launch._get_install_command(upgrade=True)[4:] == ["--upgrade", "llama-cpp-python[server]"]
+    assert local_model_launch._get_install_command(upgrade=False)[4:] == ["llama-cpp-python[server]==0.3.38"]
+    monkeypatch.setattr(local_model_launch, "IS_WINDOWS", False)
+    assert shlex.split(local_model_launch._get_runtime_hint())[-len(argv):] == argv
+    manager = local_model.LocalModelManager()
+    manager._runtime_status = "ok" if installed else "missing"
+    status = _status_answer(monkeypatch, manager)
+    assert (status["runtime_version"], status["runtime_verified_version"]) == (installed, "0.3.38")
+    # The packaged interpreter installs with --user: its record is read where pip wrote it.
+    user_site = tmp_path / "userbase" / "site-packages"
+    record(user_site, "0.3.38")
+    monkeypatch.setattr(site, "getusersitepackages", lambda: str(user_site))
+    monkeypatch.setattr(platform_layer, "pip_install_target_args", lambda interpreter: ["--user"])
+    assert local_model_launch.installed_runtime_version() == (installed or "0.3.38")
+    assert local_model_launch._get_install_command()[4:] == ["--user", "--upgrade", "llama-cpp-python[server]"]
 
 
 @pytest.mark.parametrize("windows", [False, True])

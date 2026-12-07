@@ -235,7 +235,7 @@ Files routes (`/api/files/*`, `gateway/files.py::file_browser_routes()`; parity:
 | POST | `/api/local-model/stop` | |
 | GET | `/api/local-model/status` | |
 | POST | `/api/local-model/test` | |
-| POST | `/api/local-model/install-runtime` | |
+| POST | `/api/local-model/install-runtime` | the verified version where none is installed, else the newest |
 | GET | `/api/mcp/status` | read-only listing |
 | POST | `/api/mcp/refresh` | list and publish |
 | POST | `/api/mcp/sign-in` | sign-in steps |

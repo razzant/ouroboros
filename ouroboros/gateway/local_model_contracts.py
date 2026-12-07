@@ -23,7 +23,8 @@ class LocalModelStartRequest(TypedDict):
 
 
 class LocalModelInstallRequest(TypedDict, total=False):
-    """``POST /api/local-model/install-runtime``: an empty body installs or upgrades the runtime only;
+    """``POST /api/local-model/install-runtime``: an empty body installs the runtime only, the verified version
+    (the status's ``runtime_verified_version``) where none is installed, the newest release where one is;
     ``start_after_install`` (validated as Start validates it, before pip runs) also asks for one start after the
     install and its import check succeed. 403 where a deployment's administrator provides the runtime."""
 
@@ -41,7 +42,7 @@ class LocalModelRuntimeMissingResponse(TypedDict):
     """412 from Start: the import check could not use the local runtime. ``message`` says it is not installed (the
     check found no ``llama_cpp``), could not be loaded (``runtime_load_error``) or could not be checked (the check
     did not run or finish: ``runtime_check_error``), and who installs or updates it, by ``runtime_install``.
-    ``hint`` is the upgrading pip command ``POST /api/local-model/install-runtime`` runs, given only where that
+    ``hint`` is the pip command ``POST /api/local-model/install-runtime`` runs, given only where that
     install is offered and the check answered; otherwise it is empty."""
 
     error: Literal["runtime_missing"]
@@ -79,6 +80,8 @@ class LocalModelStatusResponse(TypedDict, total=False):
     pending_start: Optional[LocalModelStartRequest]  # accepted click-time fields until spawn, failure or Stop
     stoppable: bool  # a process it started is still its own, also one a Stop could not end or see end: Stop again
     runtime_install_log: str  # the last 500 characters, with why the install's import check failed
+    runtime_version: str  # the installed llama-cpp-python; "" when none is installed
+    runtime_verified_version: str  # the release Ouroboros's checks run against: what a first install takes
     settings_application: Dict[str, Any]  # {status, pending_keys, unknown_keys, summary}
 
 
