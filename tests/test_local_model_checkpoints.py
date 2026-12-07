@@ -40,7 +40,7 @@ class _Memory:
         self.hybrid, self.state_size = hybrid, state_size
         self.cells, self.state = [], (-1, 17)
         self.decoded = self.saves = self.restores = self.clears = 0
-        self.refuse_restore = self.refuse_trim = False
+        self.refuse_restore = self.refuse_trim = self.refuse_save = False
 
     def kv_cache_seq_rm(self, seq_id, p0, p1):
         assert seq_id == -1 and p1 == -1  # the vendor's own spelling of "this sequence, from p0 on"
@@ -81,7 +81,7 @@ class FakeLlama:
         self._ctx = self.ctx = _Memory(hybrid, state_size)
         self.input_ids = [0] * n_ctx if numpy is None else numpy.zeros(n_ctx, dtype=numpy.intc)
         self._n_ctx, self.n_tokens, self._requires_eval = n_ctx, 0, True
-        self._model = SimpleNamespace(vocab=None)
+        self._model, self.context_params = SimpleNamespace(vocab=None), SimpleNamespace(embeddings=False)
         self.verbose, self.chat_handler, self.chat_format, self._chat_handlers = False, None, "fixture", {}
         self.resets, self.prompts, self.closed = 0, [], 0
 
@@ -130,6 +130,8 @@ class FakeLlama:
             self.closed += 1
 
     def embed(self, text):
+        if self.context_params.embeddings is False:  # the vendor's own refusal, before it touches the memory
+            raise RuntimeError("Llama model must be created with embedding=True to call this method")
         self._ctx.clear()
         self.reset()
         return [0.0]
@@ -172,6 +174,8 @@ def _partial_state_functions(target) -> None:
 
     def get(ctx, destination, size, seq_id, flags):
         assert seq_id == 0 and flags == 1 and size == ctx.state_size
+        if ctx.refuse_save:  # the library's answer to an error
+            return 0
         ctypes.memmove(destination, _STATE.pack(*ctx.state).ljust(size, b"\0"), size)
         ctx.saves += 1
         return size
@@ -399,6 +403,9 @@ def test_the_count_stays_exact_and_runs_no_model_with_both_patches_installed(ser
 
 def test_the_vendor_checks_the_window_and_its_cache_before_it_generates(served):
     """The states are put back inside ``generate``, so after these checks; recheck on a vendor upgrade."""
+    embed = inspect.getsource(served.llama.Llama.embed.__wrapped__ if hasattr(
+        served.llama.Llama.embed, "__wrapped__") else served.llama.Llama.embed)
+    assert 0 < embed.index("must be created with embedding=True") < embed.index("kv_cache_clear")
     source = inspect.getsource(served.llama.Llama._create_completion)
     assert 0 < source.index("exceed context window") < source.index("if self.cache:") < source.index("self.generate(")
     vendor = inspect.getsource(served.llama.Llama.generate.__wrapped__)
@@ -458,15 +465,18 @@ def test_the_serialized_reply_and_the_last_stream_chunk_carry_the_cached_tokens_
         assert first.status_code == 200, first.text
         usage = json.loads(first.text)["usage"]
         assert usage["prompt_tokens_details"] == {"cached_tokens": 0} and cache_read_count(usage) == 0
-        second = json.loads(client.post("/v1/chat/completions", json=_body("two")).text)["usage"]
+        second_reply = client.post("/v1/chat/completions", json=_body("two"))
+        second = json.loads(second_reply.text)["usage"]
         kept = len("<|im_start|>system\nYou are Ouroboros.<|im_end|>\n<|im_start|>user\n")
         assert second["prompt_tokens_details"] == {"cached_tokens": kept}
         assert cache_read_count(second) == kept and not malformed_token_counts(second)
         assert second["prompt_tokens"] > kept and second["completion_tokens"] > 0
         stats = client.get("/extras/cache_stats").json()
         assert stats["cache_n"] == kept and stats["prompt_n"] == second["prompt_tokens"] - kept
-        assert stats["reason"] == "slot:H0" and set(stats["slots"]) == {"H0", "G"} and stats["bytes"] == 128
-        assert set(stats) == {"process_id", "cache_n", "prompt_n", "prompt_ms", "save_ms", "restore_ms",
+        assert stats["reason"] == "slot:H0" and set(stats["slots"]) == {"H0", "G"}
+        assert stats["bytes"] == 128 + 4 * sum(stats["slots"].values())
+        assert stats["id"] == json.loads(second_reply.text)["id"]  # whose numbers these are
+        assert set(stats) == {"process_id", "id", "cache_n", "prompt_n", "prompt_ms", "save_ms", "restore_ms",
                               "tokenize_ms", "reason", "slots", "bytes"}
 
         stream = client.post("/v1/chat/completions", json=_body("three", stream=True))
@@ -484,6 +494,7 @@ def test_the_serialized_reply_and_the_last_stream_chunk_carry_the_cached_tokens_
         assert last["usage"]["total_tokens"] == last["usage"]["prompt_tokens"] + written
         assert all("usage" not in chunk and "timings" not in chunk for chunk in chunks[:-1])
         assert "timings" not in json.loads(first.text)
+        assert client.get("/extras/cache_stats").json()["id"] == last["id"]
 
 
 def test_the_vendors_own_response_model_would_drop_the_field(http):
@@ -527,7 +538,8 @@ def test_a_warm_call_answers_as_a_cold_one_and_reads_only_what_changed(stand_in)
     assert cache.last["reason"] == "slot:G" and cache.last["cache_n"] == opening
     assert cache.last["prompt_n"] == len(warm.prompts[-1]) - opening and warm.resets == resets
     assert warm.ctx.decoded - before < len(warm.prompts[-1]) - opening + 8
-    assert cache.bytes == 128 and warm.ctx.saves == 2 + 1 + 1  # H0 and G, then G twice more: in place
+    assert cache.bytes == 128 + 4 * (boundary + cache.slots["G"].n_tokens)  # two buffers and their token ids
+    assert warm.ctx.saves == 2 + 1 + 1  # H0 and G, then G twice more: in place
 
 
 def test_a_state_is_put_back_only_behind_a_beginning_of_the_live_sequence(stand_in):
@@ -586,12 +598,16 @@ def test_a_foreign_call_between_two_chats_drops_the_states(stand_in, foreign):
         text = model.create_completion(prompt, max_tokens=3)["choices"][0]["text"]
         assert text and text == stand_in.Llama().create_completion(prompt, max_tokens=3)["choices"][0]["text"]
         assert cache.valid_slots() == {} and cache.last["reason"] == "foreign_eval"
-    else:
-        model.embed("text")
+    else:  # a chat-only context refuses an embedding before it touches the memory: the states still serve
+        with pytest.raises(RuntimeError, match="embedding=True"):
+            model.embed("text")
+        after = stand_in.chat(model, _conversation("third"))
+        assert _cached(after) == boundary and cache.last["reason"] == "slot:H0"
+        assert _text(after) == _text(stand_in.chat(stand_in.Llama(), _conversation("third")))
+        return
     restores = model.ctx.restores
     after = stand_in.chat(model, _conversation("third"))
-    assert _cached(after) == 0 and model.ctx.restores == restores
-    assert cache.last["reason"] == ("no_hit" if foreign == "completion" else "cold")  # an embedding ends empty
+    assert _cached(after) == 0 and model.ctx.restores == restores and cache.last["reason"] == "no_hit"
     assert _text(after) == _text(stand_in.chat(stand_in.Llama(), _conversation("third")))
     assert cache.valid_slots().keys() == {"H0", "G"}  # and it saved its own
 
@@ -639,7 +655,7 @@ def test_a_plain_transformer_keeps_the_vendors_own_trim_and_no_states(stand_in):
     assert all(chunk["choices"] and "usage" not in chunk for chunk in chunks)  # the vendor's stream, unchanged
 
 
-@pytest.mark.parametrize("off", ["library_0_3_19", "limit_zero", "vendor_cache"])
+@pytest.mark.parametrize("off", ["library_0_3_19", "limit_zero", "vendor_cache", "embeddings"])
 def test_a_library_without_partial_states_a_zero_limit_or_a_vendor_cache_reads_whole(stand_in, monkeypatch, off):
     if off == "library_0_3_19":
         for name in ("llama_state_seq_get_size_ext", "llama_state_seq_get_data_ext", "llama_state_seq_set_data_ext"):
@@ -649,13 +665,15 @@ def test_a_library_without_partial_states_a_zero_limit_or_a_vendor_cache_reads_w
     model = stand_in.Llama()
     if off == "vendor_cache":
         model.cache = object()
+    if off == "embeddings":  # a context that serves embeddings: they clear the memory without passing ``generate``
+        model.context_params.embeddings = True
     stand_in.chat(model, _conversation("first"))
     before = model.ctx.decoded
     reply = stand_in.chat(model, _conversation("second"))
     assert "prompt_tokens_details" not in reply["usage"] and model.ctx.saves == model.ctx.restores == 0
     assert model.ctx.decoded - before >= len(model.prompts[-1])  # the hybrid model's whole read, as before
     cold = stand_in.Llama()
-    cold.cache = model.cache
+    cold.cache, cold.context_params = model.cache, model.context_params
     assert _text(reply) == _text(stand_in.chat(cold, _conversation("second")))
 
 
@@ -681,7 +699,8 @@ def test_short_of_memory_the_states_shrink_to_one_then_none_and_the_reply_stays(
     model = stand_in.Llama()
     stand_in.chat(model, _conversation("first"))
     cache = getattr(model, checkpoints._CACHE_ATTRIBUTE)
-    assert cache.roles == ["G"] and cache.valid_slots().keys() == {"G"} and cache.bytes == 64
+    assert cache.roles == ["G"] and cache.valid_slots().keys() == {"G"}
+    assert cache.bytes == 64 + 4 * cache.slots["G"].n_tokens
     reply = stand_in.chat(model, _conversation("second"))
     assert _text(reply) == expected and cache.last["reason"] == "no_hit" and _cached(reply) == 0
 
@@ -701,8 +720,31 @@ def test_short_of_memory_the_states_shrink_to_one_then_none_and_the_reply_stays(
     model = stand_in.Llama(state_size=768 * 1024)
     stand_in.chat(model, _conversation("first"))
     cache = getattr(model, checkpoints._CACHE_ATTRIBUTE)
-    assert cache.roles == ["G"] and cache.bytes == 768 * 1024 <= cache.max_bytes
+    assert cache.roles == ["G"] and 768 * 1024 < cache.bytes <= cache.max_bytes
     assert _text(stand_in.chat(model, _conversation("second"))) == expected
+
+
+def test_the_limit_holds_while_a_state_is_replaced(stand_in, monkeypatch):
+    """The owner's limit is on every moment: a buffer of another size is allocated only after the one it replaces
+    is freed, and the token ids count too. On sizes alone, no model."""
+    monkeypatch.setenv(checkpoints.CACHE_MAX_MIB_ENV, "1")
+    model = stand_in.Llama(state_size=400 * 1024)
+    held = []
+
+    def allocate(size):
+        held.append(getattr(model, checkpoints._CACHE_ATTRIBUTE).bytes + size)
+        return bytearray(size)
+
+    monkeypatch.setattr(checkpoints, "_allocate", allocate)
+    stand_in.chat(model, _conversation("first"))
+    cache = getattr(model, checkpoints._CACHE_ATTRIBUTE)
+    assert cache.roles == ["H0", "G"] and len(held) == 2
+    model.ctx.state_size = 500 * 1024  # the next state of ``G`` is larger: 400 + 400 + 500 would pass the limit
+    reply = stand_in.chat(model, _conversation("second"))
+    assert len(held) == 3 and max(held) <= cache.max_bytes and cache.bytes <= cache.max_bytes
+    assert cache.roles == ["H0", "G"] and len(cache.slots["G"].buf) == 500 * 1024
+    assert _cached(reply) == cache.slots["H0"].n_tokens
+    assert sum(len(slot.ids) * 4 + len(slot.buf) for slot in cache.slots.values()) == cache.bytes
 
 
 def test_a_state_that_does_not_go_back_whole_costs_a_full_read_not_an_error(stand_in):
@@ -715,6 +757,17 @@ def test_a_state_that_does_not_go_back_whole_costs_a_full_read_not_an_error(stan
     assert _text(reply) == _text(stand_in.chat(stand_in.Llama(), _conversation("second")))
     model.ctx.refuse_restore = False
     assert _cached(stand_in.chat(model, _conversation("third"))) == cache.slots["H0"].n_tokens  # saved anew
+
+
+def test_a_state_the_library_did_not_write_whole_is_never_published(stand_in):
+    model = stand_in.Llama()
+    model.ctx.refuse_save = True
+    stand_in.chat(model, _conversation("first"))
+    cache = getattr(model, checkpoints._CACHE_ATTRIBUTE)
+    assert cache.valid_slots() == {} and all(not slot.ids for slot in cache.slots.values())
+    reply = stand_in.chat(model, _conversation("second"))
+    assert _cached(reply) == 0 and model.ctx.restores == 0
+    assert _text(reply) == _text(stand_in.chat(stand_in.Llama(), _conversation("second")))
 
 
 def test_a_trim_the_memory_refuses_costs_a_full_read_not_an_error(stand_in):

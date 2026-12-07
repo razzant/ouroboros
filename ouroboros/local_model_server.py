@@ -334,10 +334,10 @@ def install_checkpointed_chat(llama_class: Any = None) -> None:
     if llama_class is None:
         import llama_cpp
 
-        llama_class = llama_cpp.Llama
-    vendor = llama_class.create_chat_completion
-    if getattr(vendor, "_ouroboros_checkpoints", False):
-        return
+        llama_class = getattr(llama_cpp, "Llama", None)
+    vendor = getattr(llama_class, "create_chat_completion", None)
+    if vendor is None or getattr(vendor, "_ouroboros_checkpoints", False):
+        return  # installed already, or a vendor without the method: its own chat stays
 
     def create_chat_completion(self, *args, **kwargs):
         try:
@@ -488,9 +488,11 @@ def drop_chat_response_model() -> None:
     that model does not name. Done on the vendor's own router before an app includes it: FastAPI 0.162.5 keeps the
     included router and builds what it serves from this route on the first request, earlier versions copy the
     route in; either way from the route as it then stands."""
-    from fastapi.routing import APIRoute
-    from llama_cpp.server import app as server_app
-
+    try:
+        from fastapi.routing import APIRoute
+        from llama_cpp.server import app as server_app
+    except ImportError:
+        return  # a vendor without this server module answers as it does
     for route in server_app.router.routes:
         if isinstance(route, APIRoute) and route.path == CHAT_COMPLETIONS_PATH:
             route.response_model = None
