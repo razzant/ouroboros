@@ -20,16 +20,21 @@
  * The drag's end is read from what the browser sends: a drop, or a `dragleave` of the element the drag is over with no
  * `dragenter` before it. Inside the window the engines enter the next element before they leave the last, so only a drag
  * that left the window, was cancelled (Escape, released elsewhere) or went into a frame, whose own document the page
- * cannot see, ends that way. A desktop file sends no `dragend`. A room that closes, goes inert or is covered by a dialog
- * mid-drag loses the light at the next event, and at once when its composer is released. A press ends whatever a drag
- * left behind: the button is held for as long as a drag runs, so a press says none does (Chromium's own protocol can
- * cancel a drag without a word to the page).
+ * cannot see, ends that way. That leave is heard on the element itself (`follow`): one taken out of the document
+ * mid-drag (a row redrawn, a notice gone) still gets its leave, which no longer reaches the window. A desktop file sends
+ * no `dragend`, and a drag can end without a word to the page (Chromium's own protocol cancels one so). So while a field
+ * is lit, whatever says that no drag runs puts it out (`watch`): a press, or a pointer seen at two places with no button
+ * down (the pointer is the drag's own for as long as it runs; one place is no move, because WebKit repeats the pointer's
+ * last place by itself when the page moves under it), a key, the window losing focus. A drag that does still run lights
+ * its field again at its next event. A room that closes, goes inert or is covered by a dialog mid-drag loses the light
+ * at the next event, and at once when its composer is released.
  */
 import { tr } from './i18n.js';
 import { modalSurfaces } from './ui_helpers.js';
 
 const rooms = new Set();
-let listening = null;  // the window's one listener set, while a composer stands
+let listening = null;  // the window's drag listeners, while a composer stands
+let watching = null;   // the listeners for what says no drag runs, while a field is lit
 let lit = null;        // the room whose field is lit
 let over = null;       // the element the drag is over, as the browser last said
 
@@ -77,39 +82,70 @@ function light(room = null, alone = false) {
     if (lit !== room) {
         lit?.inputArea.classList.toggle('drag-active', false);
         room?.inputArea.classList.toggle('drag-active', true);
-        lit = room;
         const root = document.documentElement;
-        if (lit) root.dataset.fileDrop = lit.main ? 'main' : 'project';
+        if (room) root.dataset.fileDrop = room.main ? 'main' : 'project';
         else delete root.dataset.fileDrop;
+        if (!room !== !lit) watch(Boolean(room));
+        lit = room;
     }
     if (!lit) return;
     lit.hint.textContent = words;
     fitWords(lit);
 }
 
+/** Remember the element the drag is over, and hear its leave on the element itself. */
+function follow(at) {
+    if (at === over) return;
+    over?.removeEventListener('dragleave', onLeave);
+    over = at;
+    over?.addEventListener('dragleave', onLeave);
+}
+
+// A drag event's target as an element: where an engine names a text node, the element that holds it.
+const elementOf = (node) => (node?.nodeType === 3 ? node.parentElement : node);
+
+function onLeave(event) {
+    if (elementOf(event.target) === over) end();
+}
+
+/** No drag runs: nothing is remembered and nothing is lit. */
+function end() {
+    follow(null);
+    light();
+}
+
+/** While a field is lit, hear what says that no drag runs; at rest the window holds none of these listeners. */
+function watch(on) {
+    watching?.abort();
+    watching = on ? new AbortController() : null;
+    if (!on) return;
+    const heard = { capture: true, passive: true, signal: watching.signal };
+    let seen = null;  // where the pointer was last seen with no button down
+    const moved = ({ buttons, clientX, clientY }) => {
+        if (buttons) return;
+        if (seen && (seen[0] !== clientX || seen[1] !== clientY)) end();
+        else seen = [clientX, clientY];
+    };
+    window.addEventListener('pointerdown', end, heard);
+    window.addEventListener('pointermove', moved, heard);
+    window.addEventListener('keydown', end, heard);
+    window.addEventListener('blur', end, { signal: watching.signal });  // the window's own: a field's blur does not bubble
+}
+
 function onDrag(event) {
     if (!isFileDrag(event)) return;
-    const { type, target: at } = event;
-    if (type === 'dragleave') {
-        if (at === over) { over = null; light(); }
-        return;
-    }
-    over = type === 'drop' ? null : at;
+    const at = elementOf(event.target);
     const taken = event.defaultPrevented;  // a place with its own drop already took it
     const { room, alone } = taken ? {} : receiver(at);
     event.preventDefault();
-    if (type === 'drop') {
-        light();
+    if (event.type === 'drop') {
+        end();
         room?.stage(event.dataTransfer?.files || []);
         return;
     }
+    follow(at);
     if (!taken && event.dataTransfer) event.dataTransfer.dropEffect = room ? 'copy' : 'none';
     light(room, alone);
-}
-
-function onPress() {
-    over = null;
-    light();
 }
 
 /** A room's composer offers its field to the window's file drags: `page` the room, `inputArea` what carries the lit
@@ -119,16 +155,14 @@ export function takeFileDrops({ page, inputArea, hint, main, stage }) {
     rooms.add(room);
     if (!listening) {
         listening = new AbortController();
-        for (const type of ['dragenter', 'dragover', 'dragleave', 'drop']) {
-            window.addEventListener(type, onDrag, { signal: listening.signal });
-        }
-        window.addEventListener('pointerdown', onPress, { capture: true, signal: listening.signal });
+        for (const type of ['dragenter', 'dragover', 'drop']) window.addEventListener(type, onDrag, { signal: listening.signal });
     }
     return () => {
         rooms.delete(room);
         if (lit === room) light();
         if (rooms.size) return;
         listening?.abort();
-        listening = over = null;
+        listening = null;
+        follow(null);
     };
 }

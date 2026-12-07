@@ -1110,6 +1110,72 @@ def test_a_real_file_drag_ends_at_a_frame_and_at_the_windows_edge(shell_ui, tmp_
     assert facts["settings"] == {"lit": [], "stayed": True, "staged": 1}, ("over Settings nobody takes it, the page stays", facts)
 
 
+def test_a_real_file_drag_that_ends_without_a_word_leaves_nothing_softened(shell_ui, tmp_path):
+    """What the engine itself sends for a file its protocol drags (Chromium only). Held over a row of the feed that is
+    then taken out of the document (a row redrawn, a notice gone) and carried past the window's edge: the leave no
+    longer reaches the window, and the light and the softening still leave with it. A drag cancelled without a word to
+    the page (Escape, the file let go elsewhere): the pointer coming back with no button down ends what it left, and
+    so does a key, so the keyboard's way to Settings finds nothing softened."""
+    if shell_ui["engine"] != "chromium":
+        pytest.skip("only Chromium's protocol drives a real file drag")
+    dropped = tmp_path / "dropped.txt"
+    dropped.write_text("a real file", encoding="utf-8")
+    page = _desk(shell_ui)
+    facts = {"engine": shell_ui["engine"]}
+    drag = page.context.new_cdp_session(page)
+
+    def send(kind, point):
+        drag.send("Input.dispatchDragEvent", {"type": kind, "x": point[0], "y": point[1],
+                                              "data": {"items": [], "files": [str(dropped)], "dragOperationsMask": 1}})
+
+    def state(expected):
+        """What is lit and how much of itself the sidebar shows, once the root names `expected` as the receiver (or,
+        where it never does, as it stands after a wait) and the fade has run."""
+        return page.evaluate("""async (room) => { const until = performance.now() + 3000;
+            while ((document.documentElement.dataset.fileDrop || null) !== room && performance.now() < until) await new Promise((next) => setTimeout(next, 50));
+            await new Promise((next) => setTimeout(next, 400));
+            return { lit: [...document.querySelectorAll('.drag-active')].map((area) => area.id),
+                sidebar: getComputedStyle(document.querySelector('#primary-sidebar')).opacity }; }""", expected)
+
+    lit, rest = {"lit": ["chat-input-area"], "sidebar": str(SOFTENED)}, {"lit": [], "sidebar": "1"}
+    try:
+        sidebar, feed = page.evaluate(MIDDLE, "#primary-sidebar"), page.evaluate(MIDDLE, "#chat-messages")
+        outside = [page.viewport_size["width"] + 400, feed[1]]
+        # A row of the feed under the file, as a streamed answer's row stands there until it is redrawn.
+        assert page.evaluate("""([x, y]) => { const row = document.createElement('div');
+            row.id = 'redrawn-row';
+            row.style.cssText = `position: fixed; left: ${x - 120}px; top: ${y - 60}px; width: 240px; height: 120px; z-index: 1;`;
+            document.querySelector('#chat-messages').append(row);
+            return document.elementFromPoint(x, y) === row; }""", feed), ("the case: the row is what lies at the point", feed)
+        for kind in ("dragEnter", "dragOver", "dragOver"):
+            send(kind, feed)
+        facts["held"] = state("main")
+        page.evaluate("() => document.querySelector('#redrawn-row').remove()")
+        send("dragOver", outside)
+        facts["row gone, then past the edge"] = state(None)
+        for kind in ("dragEnter", "dragOver"):
+            send(kind, sidebar)
+        facts["again"] = state("main")
+        send("dragCancel", sidebar)
+        page.mouse.move(feed[0], feed[1], steps=4)  # a pointer travelling: it is seen at more than one place
+        facts["cancelled, the pointer back with no press"] = state(None)
+        for kind in ("dragEnter", "dragOver"):
+            send(kind, sidebar)
+        state("main")
+        send("dragCancel", sidebar)
+        settings = page.locator('[data-nav-page="settings"]').first
+        settings.focus()
+        settings.press("Enter")
+        page.wait_for_selector("#page-settings.active")
+        facts["cancelled, the keyboard to Settings"] = state(None)
+    finally:
+        record(f"window-drop-silent-end-{shell_ui['engine']}", facts)
+        page.close()
+    assert facts["held"] == lit and facts["again"] == lit, ("the case: the drag lights Main's field and softens the window", facts)
+    for end in ("row gone, then past the edge", "cancelled, the pointer back with no press", "cancelled, the keyboard to Settings"):
+        assert facts[end] == rest, (end, facts)
+
+
 # Presses that land in Main while a Project leaves it: the room and the control each click reached, and the socket's
 # command frames.
 CLICKS = """() => { window.__clicks = []; addEventListener('click', (event) => { const button = event.target.closest?.('button');

@@ -4,9 +4,10 @@ import test from 'node:test';
 import { takeFileDrops } from '../modules/window_file_drop.js';
 
 // The window and the document as the module reads them: the window's listeners by type, the root's attributes, the
-// modal surfaces open over the page, the open Project panel's box. `fire` sends one drag event, as the browser bubbles
-// it to the window, and returns it: whether it was cancelled, and the drop effect it was left with ('unset': nobody
-// wrote one).
+// modal surfaces open over the page, the open Project panel's box. `fire` sends one event as the browser does: to the
+// listeners of the element it is fired at (an event at a text node reaches its element), then, unless that element has
+// left the document (`gone`), to the window's. It returns the event: whether it was cancelled, and the drop effect it
+// was left with ('unset': nobody wrote one).
 function shell() {
     const listeners = new Map();
     const doc = { documentElement: { dataset: {} }, modals: [], panel: null, querySelectorAll: () => doc.modals,
@@ -23,20 +24,32 @@ function shell() {
     return {
         doc,
         receives: () => doc.documentElement.dataset.fileDrop ?? null,
+        hears: (type) => (listeners.get(type)?.size || 0) > 0,
         bound: () => [...listeners.values()].reduce((sum, set) => sum + set.size, 0),
-        fire(type, target, { types = ['Files'], files = [], taken = false } = {}) {
-            const event = { type, target, defaultPrevented: taken, dataTransfer: { types, files, dropEffect: taken ? 'copy' : 'unset' },
+        fire(type, target, { types = ['Files'], files = [], taken = false, buttons = 0, at = [0, 0] } = {}) {
+            const event = { type, target, buttons, clientX: at[0], clientY: at[1], defaultPrevented: taken,
+                dataTransfer: { types, files, dropEffect: taken ? 'copy' : 'unset' },
                 preventDefault() { event.defaultPrevented = true; } };
-            for (const fn of listeners.get(type) || []) fn(event);
+            const element = target?.nodeType === 3 ? target.parentElement : target;
+            element?.heard?.get(type)?.(event);
+            if (!element?.gone) for (const fn of [...(listeners.get(type) || [])]) fn(event);
             return event;
         },
         restore() { [globalThis.window, globalThis.document] = prior; },
     };
 }
 
-// What lies under the pointer: a node inside `within` (a room's page, a Project's panel), or shared chrome.
-const inside = (within) => ({ within, closest: () => null });
-const chrome = (id = '') => ({ closest: (selector) => (selector === `#${id}` ? {} : null) });
+// What lies under the pointer: an element inside `within` (a room's page, a Project's panel) or shared chrome, with the
+// listeners put on the element itself (`heard`); `text` is a text node of an element.
+function element({ within = null, id = '' } = {}) {
+    const heard = new Map();
+    return { nodeType: 1, within, heard, gone: false, closest: (selector) => (id && selector === `#${id}` ? {} : null),
+        addEventListener: (type, fn) => heard.set(type, fn),
+        removeEventListener: (type, fn) => { if (heard.get(type) === fn) heard.delete(type); } };
+}
+const inside = (within) => element({ within });
+const chrome = (id = '') => element({ id });
+const text = (parentElement) => ({ nodeType: 3, parentElement });
 const holds = (box, node) => node === box || node?.within === box;
 
 // A Project's panel: its bar and the pages of the rooms kept in it.
@@ -167,26 +180,73 @@ test('the light leaves when the drag leaves the element it is over, never on a c
     const main = room({ main: true });
     try {
         const sidebar = chrome(), feed = inside(main.page);
+        const lit = () => [main.lit(), sh.receives()];
         sh.fire('dragenter', sidebar);
-        // A crossing: the browser enters the next element, then leaves the last.
+        // A crossing: the browser enters the next element, then leaves the last; the drag's own events go on.
         sh.fire('dragenter', feed);
         sh.fire('dragleave', sidebar);
-        assert.deepEqual([main.lit(), sh.receives()], [true, 'main']);
+        sh.fire('dragover', feed);
+        assert.deepEqual(lit(), [true, 'main']);
         // Out of the window, cancelled, or into a frame: the element it is over is left and nothing is entered.
         sh.fire('dragleave', feed);
-        assert.deepEqual([main.lit(), sh.receives()], [false, null]);
+        assert.deepEqual(lit(), [false, null]);
+        // The element under the drag leaves the document (a row redrawn, a notice gone): its leave no longer reaches
+        // the window, and still ends the drag.
+        const row = inside(main.page);
+        sh.fire('dragover', row);
+        row.gone = true;
+        assert.deepEqual(lit(), [true, 'main'], 'the case: lit over a row that is gone');
+        sh.fire('dragleave', row);
+        assert.deepEqual(lit(), [false, null]);
+        // An engine that names a text node: it is remembered as its element, whichever of the two the leave names.
+        const label = chrome(), words = text(label);
+        for (const [entered, left] of [[words, label], [label, words]]) {
+            sh.fire('dragenter', entered);
+            sh.fire('dragover', entered);
+            assert.deepEqual(lit(), [true, 'main']);
+            sh.fire('dragleave', left);
+            assert.deepEqual(lit(), [false, null]);
+        }
         // A room that goes inert mid-drag loses the light at the next event.
         sh.fire('dragover', feed);
         assert.equal(main.lit(), true);
         main.page.inert = true;
         assert.equal(sh.fire('dragover', sidebar).dataTransfer.dropEffect, 'none');
-        assert.deepEqual([main.lit(), sh.receives()], [false, null]);
-        // A drag that ended without a word leaves the light until the next press: no drag runs under a new press.
-        main.page.inert = false;
+        assert.deepEqual(lit(), [false, null]);
+    } finally { main.release(); sh.restore(); }
+});
+
+test('what says that no drag runs puts the field out, and is heard only while a field is lit', () => {
+    const sh = shell();
+    const main = room({ main: true });
+    try {
+        const feed = inside(main.page);
+        const signals = ['pointerdown', 'pointermove', 'keydown', 'blur'];
+        const heard = () => signals.filter(sh.hears);
+        const lit = () => [main.lit(), sh.receives(), heard()];
+        assert.deepEqual(heard(), [], 'at rest the window hears none of them');
+        // A drag that ended without a word to the page (cancelled, let go elsewhere): a press, a key or the window
+        // losing focus ends what it left.
+        for (const signal of ['pointerdown', 'keydown', 'blur']) {
+            sh.fire('dragover', feed);
+            assert.deepEqual(lit(), [true, 'main', signals]);
+            sh.fire(signal, feed, { types: [] });
+            assert.deepEqual(lit(), [false, null, []], signal);
+        }
+        // So does the pointer coming back with no button down, once it is seen at a second place. One place is no
+        // move (an engine repeats the pointer's last place by itself when the page moves under it), and a pointer
+        // that moves with a button down says nothing of the kind.
         sh.fire('dragover', feed);
-        assert.equal(main.lit(), true);
-        sh.fire('pointerdown', feed, { types: [] });
-        assert.deepEqual([main.lit(), sh.receives()], [false, null]);
+        for (const move of [{ at: [300, 200] }, { at: [300, 200] }, { at: [340, 260], buttons: 1 }]) sh.fire('pointermove', feed, { types: [], ...move });
+        assert.deepEqual(lit(), [true, 'main', signals]);
+        sh.fire('pointermove', feed, { types: [], at: [301, 200] });
+        assert.deepEqual(lit(), [false, null, []]);
+        // The drag's own events never end it, and each drag starts the pointer's places anew.
+        sh.fire('dragover', feed);
+        sh.fire('pointermove', feed, { types: [], at: [301, 200] });
+        sh.fire('dragenter', feed);
+        sh.fire('dragover', feed);
+        assert.deepEqual(lit(), [true, 'main', signals]);
     } finally { main.release(); sh.restore(); }
 });
 
@@ -212,18 +272,21 @@ test('the words keep to the part of the field that shows, in two small lines whe
     } finally { main.release(); project.release(); sh.restore(); }
 });
 
-test('a released composer leaves no light and, with the last one, no listener on the window', () => {
+test('a released composer leaves no light and, with the last one, no listener behind', () => {
     const sh = shell();
     const panel = projectPanel();
     const main = room({ main: true }), project = room({ panel });
     try {
-        sh.fire('dragover', inside(project.page));
+        const feed = inside(project.page), sidebar = chrome();
+        sh.fire('dragover', feed);
         assert.deepEqual([project.lit(), sh.receives()], [true, 'project']);
         project.release();  // the room closes mid-drag
         assert.deepEqual([project.lit(), sh.receives()], [false, null]);
-        assert.equal(sh.bound(), 5, 'Main still stands: one listener for each drag event and the press');
+        // Main still stands: the window still takes a file for it.
+        sh.fire('dragover', sidebar);
+        assert.deepEqual([main.lit(), sh.receives(), main.hint.textContent], [true, 'main', 'Drop files anywhere to attach to Main']);
         main.release();
-        assert.equal(sh.bound(), 0);
-        assert.equal(sh.fire('dragover', chrome()).defaultPrevented, false, 'nothing of the module hears the window');
+        assert.deepEqual([main.lit(), sh.receives(), sh.bound(), feed.heard.size, sidebar.heard.size], [false, null, 0, 0, 0]);
+        assert.equal(sh.fire('dragover', sidebar).defaultPrevented, false, 'nothing of the module hears the window');
     } finally { main.release(); project.release(); sh.restore(); }
 });

@@ -850,7 +850,10 @@ function composerTargetStub() {
 
 test('bindComposerFileTargets stages pasted images and offers the room to the window\'s file drags', () => {
     const win = composerTargetStub(), inputArea = composerTargetStub(), input = composerTargetStub();
-    const page = { getClientRects: () => [{}], closest: () => null, contains: (node) => node === page };
+    // The page is also the element the drag is over: the window's drag puts its own leave listener on it.
+    const leaves = new Set();
+    const page = { getClientRects: () => [{}], closest: () => null, contains: (node) => node === page,
+        addEventListener: (type, fn) => leaves.add(fn), removeEventListener: (type, fn) => leaves.delete(fn) };
     const hint = { textContent: '', dataset: {}, style: { setProperty() {} }, parentElement: { getBoundingClientRect: () => ({}) } };
     const staged = [];
     const prior = [globalThis.window, globalThis.document];
@@ -884,9 +887,16 @@ test('bindComposerFileTargets stages pasted images and offers the room to the wi
         assert.ok(!inputArea.classes.has('drag-active'));
         assert.deepEqual(staged.map((file) => file.name).slice(1), ['dropped.txt']);
 
-        // Released with its composer, the window keeps no drag listener of a composer that is gone.
+        // Released with its composer, neither the window nor the element the drag was over keeps a listener of a
+        // composer that is gone.
+        win.fire('dragover', fileDrag('dragover'));
+        assert.equal(leaves.size, 1, 'the case: a drag is over the page when the composer goes');
         release();
-        for (const type of ['dragenter', 'dragover', 'dragleave', 'drop']) assert.throws(() => win.fire(type, fileDrag(type)), /no .* listener bound/);
+        for (const type of ['dragenter', 'dragover', 'drop', 'pointerdown', 'pointermove', 'keydown', 'blur']) {
+            assert.throws(() => win.fire(type, fileDrag(type)), /no .* listener bound/);
+        }
+        assert.equal(leaves.size, 0);
+        assert.ok(!inputArea.classes.has('drag-active'));
     } finally { [globalThis.window, globalThis.document] = prior; }
 });
 
