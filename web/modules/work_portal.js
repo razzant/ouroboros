@@ -665,10 +665,14 @@ export function createWorkPortals({ isMain, feed, records, card, onDomWrite, isC
 
     /** The card's Turn into project, wanted on an unbound convertible Main root card with work (server truth). */
     function syncConvert(record, hasWork) {
+        const projected = projectedEpisodes?.get(record.groupId);
+        if (typeof projected?.convertible_to_project === 'boolean') {
+            record.convertibleToProject = projected.convertible_to_project;
+        }
         const bgChanged = syncBackgroundFoldable(record, isMain);
         const bound = Boolean((globalThis.window?.__ouroTaskBindings || {})[record.groupId] || bindings[record.groupId]);
         const wanted = Boolean(isMain && hasWork && !record.isSubagent && !isPortal(record) && !bound
-            && isCardConvertible(record, projectedEpisodes?.get(record.groupId)));
+            && isCardConvertible(record, projected));
         if (wanted === Boolean(record.turnProjectBtn)) return bgChanged;
         if (!wanted) {
             record.turnProjectBtn.remove();

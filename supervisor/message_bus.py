@@ -1338,8 +1338,7 @@ def send_with_budget(chat_id: int, text: str, log_text: Optional[str] = None,
                 "role": str(role or "") or "assistant",
                 "system_type": str(system_type or ""),
             }
-            if progress_meta:
-                progress_record.update(dict(progress_meta))
+            progress_record.update({k: v for k, v in (progress_meta or {}).items() if k != "convertible_to_project"})
             writer = dialogue_store.append if require_write else dialogue_store.append_quietly
             if writer(DATA_DIR, "progress", progress_record, idempotent=require_write) is not None:
                 from ouroboros.task_activity_facts import record_narration
@@ -1365,7 +1364,7 @@ def send_with_budget(chat_id: int, text: str, log_text: Optional[str] = None,
                 source=str(meta.get("source") or ""),
                 task_id=task_id,
                 record_type=system_type,
-                message_meta=progress_meta,
+                message_meta={k: v for k, v in progress_meta.items() if k != "convertible_to_project"} if progress_meta else progress_meta,
                 require_write=require_write,
                 ensure_record_boundary=ensure_record_boundary,
                 feed=feed,
@@ -1378,6 +1377,7 @@ def send_with_budget(chat_id: int, text: str, log_text: Optional[str] = None,
         if not meta.get("reply_to"):
             meta.pop("reply_to", None)
         meta.pop("origin_reply", None)  # only the stored row needs this provenance for future room moves
+        if meta.get("project_id") and meta.get("convertible_to_project"): meta["convertible_to_project"] = False
         if _text.strip() in ("", "\u200b"):
             return {"chat_id": chat_id}
         if not local_only and "transport" not in meta and (carried := live_transport(

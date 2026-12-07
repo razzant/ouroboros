@@ -977,7 +977,8 @@ def get_tools() -> List[ToolEntry]:
                 "check exists; delegation_zero_run records an incomplete/unknown decision for configured "
                 "session actors whose physical leaf never started (zero_run_decision + zero_run_basis). "
                 "Verify against the task's own statement "
-                "and materials, your human's words, installed oracles and your independent checks."
+                "and materials, your human's words, installed oracles and your independent checks. "
+                "A passing receipt attests only this check, not an outcome the check could have passed without."
             ),
             "parameters": {"type": "object", "properties": {
                 "contract_kind": {"type": "string", "enum": list(_CONTRACT_KINDS), "description": "Declare how the deliverable is verifiable; the host never guesses."},

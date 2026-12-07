@@ -557,15 +557,16 @@ def _live_finish_delivery(root: Any, view: dict, row: dict) -> dict:
 def live_terminal_event(root: Any, event: dict, row: dict) -> dict:
     """Refresh a recovered ending, or an author's finish's stated sending, at the original push; compare stored
     revisions on the client."""
-    from ouroboros.project_completion_facts import recorded_attempt
+    from ouroboros.project_completion_facts import _card_role_facts, recorded_attempt
     from ouroboros.project_facts import resolve_project_id
     from ouroboros.project_placement import card_role_meta
 
-    role_meta = card_role_meta(
-        {**event, **row},
-        bound=bool(resolve_project_id(row) or event.get("project_id")),
-        drive_root=root,
-    )
+    merged = {**event, **row}
+    if resolve_project_id(row) or event.get("project_id"):
+        role_meta = card_role_meta(merged, bound=True, main_room=False, drive_root=root)
+    else:
+        role_meta = _card_role_facts(merged, None, root)
+        role_meta = {k: v for k, v in role_meta.items() if k in {"convertible_to_project", "main_message_sent"}}
     view = {**provider_completion_fields(row), **event, **role_meta}
     recovery = row.get("finalization_recovery")
     if not isinstance(recovery, dict) or row.get("reason_code") != "finalization_incomplete":
@@ -623,7 +624,7 @@ def completion_event_view(root: Any, event: dict, record: dict, *, receipts=None
 
 
 def _project_row(tid: str, row: dict, event: dict, ready: dict, *, delivery: dict | None = None,
-                 sent_to: dict | None = None, drive_root: Any = None) -> dict:
+                 sent_to: dict | None = None) -> dict:
     from ouroboros import project_dialogue as dialogue
     from ouroboros.project_completion_facts import ANSWER_DELIVERY_UNCONFIRMED, ANSWER_SENT
     from ouroboros.project_facts import resolve_project_id
@@ -670,7 +671,8 @@ def _project_row(tid: str, row: dict, event: dict, ready: dict, *, delivery: dic
     excerpt = dialogue._completion_excerpt(row, chat_id=chat_id, salvage_only=True)
     text = dialogue.QUIET_RUN_HEADLINE if quiet else text + "".join(f" {part}" for part in (verdict, excerpt) if part)
     from ouroboros.dialogue_provenance import presence_provenance_fields
-    from ouroboros.project_placement import card_role_meta
+    from ouroboros.project_placement import had_main_delivery
+    from ouroboros.subagent_messages import initiator_meta
 
     pid = resolve_project_id(row)
     result = {
@@ -683,7 +685,8 @@ def _project_row(tid: str, row: dict, event: dict, ready: dict, *, delivery: dic
         "summary_kind": "terminal_root_projection" if is_root else "terminal_result_projection",
         "task_id": tid, "parent_task_id": parent, "root_task_id": lineage["root_task_id"],
         "project_id": pid, "chat_id": chat_id,
-        **card_role_meta(row, bound=bool(pid), drive_root=drive_root),
+        **initiator_meta(row),
+        **({"main_message_sent": True} if had_main_delivery(row) else {}),
         "delegation_role": str(row.get("delegation_role") or ""), "role": role,
         "status": row["status"], "outcome": outcome, "outcome_phase": phase, "outcome_final": True,
         "wake_silent": row.get("wake_silent") is True, "quiet_effective": quiet,
@@ -698,7 +701,7 @@ def _project_row(tid: str, row: dict, event: dict, ready: dict, *, delivery: dic
         "_result_text_present": (isinstance(row.get("result"), str) and bool(row["result"]))
         if "result" in row else row.get("_result_text_present") is True,
         "terminal_origin": str(row.get("terminal_origin") or ""),
-        **{key: dict(row[key]) for key in ("cancel_origin", "finalization_recovery") if isinstance(row.get(key), dict)},
+        **{key: dict(row[key]) for key in ("cancel_origin", "finalization_recovery", "review_overrides") if isinstance(row.get(key), dict) and row[key]},
         "result_ref": {"kind": "task_result", "task_id": tid, "reader": "get_task_result"}, "text": text, **work_label(row),
         **({"reason_detail": verdict} if verdict else {}),
         "completion_notice": notice,
@@ -796,7 +799,7 @@ def _append_project(root: Any, tid: str, task: dict, event: dict, *,
     sent_to = sent_room(root, {**stored, "task_id": tid}, receipts) if is_root else None
     clock = ready.get("terminal_time") or terminal_time_fact(stored)
     row = _project_row(tid, effective, {key: event[key] for key in ("ts", "chat_id") if key in event},
-                       {**ready, "terminal_time": clock}, delivery=delivery, sent_to=sent_to, drive_root=root)
+                       {**ready, "terminal_time": clock}, delivery=delivery, sent_to=sent_to)
     appended = False
     # A readiness minted in this very call has no row yet: nothing to scan for.
     existing_row = None if minted_now or not is_root else _already_in_chat(root, row)
@@ -1040,7 +1043,7 @@ def _main_mirror_already_delivered(stored: dict, done: dict, *, delivery: dict |
         return False
     if dialogue.outcome_phase(stored, done) != "done":
         return False
-    return not dialogue._completion_verdict(stored, done)
+    return not dialogue._completion_verdict(stored, done, include_review_details=False)
 
 
 def settle_terminal_projection(drive_root: Any, task_id: str, *, task: dict | None = None,

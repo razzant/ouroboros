@@ -176,18 +176,18 @@ def test_main_room_snapshot_unread_feed_false_rows_corrupt_prefs_and_cli_surface
     prefs_path.write_text("{corrupt json", encoding="utf-8")
     assert main_room_snapshot(tmp_path)["web_unread"] == "unknown"
 
-    # Negative case: Telegram DM landed BEFORE seen_revision=1, followed by feed=True rev 1 and rev 2 -> unread = "1"
+    # Negative case: Telegram DM landed BEFORE seen_revision=1, followed by stamped feed=True rev 1 and rev 2 -> unread = "1"
     ds.append(tmp_path, "chat", {"ts": "2026-12-06T09:50:00Z", "chat_id": 999888, "direction": "in", "text": "early tg"})
-    ds.append(tmp_path, "chat", {"ts": "2026-12-06T10:00:00Z", "chat_id": 1, "direction": "out", "text": "rev 1"}, feed=True)
-    ds.append(tmp_path, "chat", {"ts": "2026-12-06T10:01:00Z", "chat_id": 1, "direction": "out", "text": "rev 2"}, feed=True)
+    ds.append(tmp_path, "chat", {"ts": "2026-12-06T10:00:00Z", "chat_id": 1, "direction": "out", "text": "rev 1"}, feed=True, room_revisions=True)
+    ds.append(tmp_path, "chat", {"ts": "2026-12-06T10:01:00Z", "chat_id": 1, "direction": "out", "text": "rev 2"}, feed=True, room_revisions=True)
     _write_prefs(tmp_path, {"main_seen_revision": 1})
     assert main_room_snapshot(tmp_path)["web_unread"] == "1"
 
-    # Turn 1 real Telegram DM after seen_revision=1, followed by feed=True reply AND feed=False task_summary rows
+    # Turn 1 real Telegram DM after seen_revision=1, followed by stamped feed=True reply AND feed=False task_summary rows
     # (host_task_facts + terminal_root_projection) AND unrelated preference write (record_model_recent):
     # web_unread MUST report stale_non_web_activity!
     ds.append(tmp_path, "chat", {"ts": "2026-12-06T12:00:00Z", "chat_id": 999888, "direction": "in", "text": "tg turn 1"})
-    ds.append(tmp_path, "chat", {"ts": "2026-12-06T12:00:05Z", "chat_id": 1, "direction": "out", "text": "rev 3"}, feed=True)
+    ds.append(tmp_path, "chat", {"ts": "2026-12-06T12:00:05Z", "chat_id": 1, "direction": "out", "text": "rev 3"}, feed=True, room_revisions=True)
     ds.append(tmp_path, "chat", {"ts": "2026-12-06T12:00:06Z", "chat_id": 1, "direction": "system", "type": "task_summary", "text": "facts"}, feed=False)
     ds.append(tmp_path, "chat", {"ts": "2026-12-06T12:00:07Z", "chat_id": 1, "direction": "system", "type": "task_summary", "text": "terminal"}, feed=False)
     record_model_recent(tmp_path, "anthropic/claude-opus-4-6")
@@ -210,7 +210,7 @@ def test_main_room_snapshot_unread_feed_false_rows_corrupt_prefs_and_cli_surface
         },
         feed=False,
     )
-    ds.append(tmp_path, "chat", {"ts": "2026-12-06T13:00:05Z", "chat_id": 1, "direction": "out", "text": "rev 4"}, feed=True)
+    ds.append(tmp_path, "chat", {"ts": "2026-12-06T13:00:05Z", "chat_id": 1, "direction": "out", "text": "rev 4"}, feed=True, room_revisions=True)
     snap_cli = main_room_snapshot(tmp_path)
     assert snap_cli["last_human"] == "2026-12-06T13:00:00Z"
     assert snap_cli["web_unread"] == "stale_non_web_activity"
@@ -307,11 +307,30 @@ def test_main_room_snapshot_open_questions_matches_main_forms_and_active_works(t
     write_task_result(tmp_path, "run-a2a", "running", chat_id=-5)
     write_task_result(tmp_path, "run-child", "running", chat_id=1, parent_task_id="run-main-web", delegation_role="subagent")
 
+    # 5. Unanswered non-blocking question from a finished task (expired_terminal): counted separately as unanswered_finished!
+    write_task_result(
+        tmp_path,
+        "q-finished-unanswered",
+        "completed",
+        chat_id=1,
+        owner_quiz={
+            "q-fin": {
+                "quiz_id": "q-fin",
+                "state": "expired_terminal",
+                "question": "Follow up later?",
+                "publication_chat_id": 1,
+                "publication_evidence": "pre_exposure",
+            }
+        },
+    )
+    record_obligation(tmp_path, "owner_questions", "q-finished-unanswered")
+
     snap = main_room_snapshot(tmp_path)
     assert snap["open_questions"] == "3"
+    assert snap["unanswered_finished"] == "1"
     assert snap["active_works"] == "2"
 
-    # Missing publication_evidence fails closed to "unknown" (matches main_decisions.py).
+    # Missing publication_evidence fails closed to "unknown" for both counters (matches main_decisions.py).
     write_task_result(
         tmp_path,
         "q-unproven",
@@ -320,7 +339,9 @@ def test_main_room_snapshot_open_questions_matches_main_forms_and_active_works(t
         owner_quiz={"q5": {"state": "open", "question": "Unproven?"}},
     )
     record_obligation(tmp_path, "owner_questions", "q-unproven")
-    assert main_room_snapshot(tmp_path)["open_questions"] == "unknown"
+    snap_err = main_room_snapshot(tmp_path)
+    assert snap_err["open_questions"] == "unknown"
+    assert snap_err["unanswered_finished"] == "unknown"
 
 
 def test_main_room_part_scope_and_change_only_semantics(tmp_path):
@@ -362,68 +383,45 @@ def test_main_room_part_scope_and_change_only_semantics(tmp_path):
     assert updated is not None and "last_human=2026-12-06T10:30:00Z" in updated and updated_sig != sig
 
 
-def test_non_web_stale_ignores_card_row_subagent_relay_secret_and_fails_closed_on_unknown(tmp_path, monkeypatch):
-    """card_row timeline/reviews (custody_notice), subagent proactive_message, relay_entry, and
-    secret_allow_result are feed=False and must never mask stale_non_web_activity; unknown
-    last_human_channel with unread > 0 and scan-cap exhaustion must fail closed to 'unknown'."""
+def test_non_web_stale_uses_room_revision_stamps_and_fails_closed_when_unstamped(tmp_path):
+    """Stamped room_revisions['1'] proves stale_non_web_activity across feed=False rows; unstamped histories
+    and unknown channels fail closed to 'unknown' without duplicating message_bus feed heuristics."""
     from ouroboros import main_room_state as mrs
 
-    ds.append(tmp_path, "chat", {"ts": "2026-12-06T10:00:00Z", "chat_id": 1, "direction": "out", "text": "rev 1"}, feed=True)
+    ds.append(tmp_path, "chat", {"ts": "2026-12-06T10:00:00Z", "chat_id": 1, "direction": "out", "text": "rev 1"}, feed=True, room_revisions=True)
     _write_prefs(tmp_path, {"main_seen_revision": 1})
     ds.append(tmp_path, "chat", {"ts": "2026-12-06T11:00:00Z", "chat_id": 999888, "direction": "in", "text": "dm"})
-    # Feed=False rows written on chat_id=1 after the DM (must NOT count as Main feed revisions!):
+    # Feed=False rows written on chat_id=1 after the DM do not carry room_revisions['1'].
     ds.append(
         tmp_path,
         "chat",
         {"ts": "2026-12-06T11:00:01Z", "chat_id": 1, "direction": "system", "type": "custody_notice", "card_row": "timeline", "text": "Saved"},
         feed=False,
     )
-    ds.append(
-        tmp_path,
-        "chat",
-        {
-            "ts": "2026-12-06T11:00:02Z",
-            "chat_id": 1,
-            "direction": "out",
-            "type": "proactive_message",
-            "parent_task_id": "root-1",
-            "delegation_role": "subagent",
-            "text": "Child progress",
-        },
-        feed=False,
-    )
-    ds.append(
-        tmp_path,
-        "chat",
-        {"ts": "2026-12-06T11:00:03Z", "chat_id": 1, "direction": "out", "type": "relay_entry", "text": "Relay copy"},
-        feed=False,
-    )
-    ds.append(
-        tmp_path,
-        "chat",
-        {"ts": "2026-12-06T11:00:04Z", "chat_id": 1, "direction": "system", "type": "secret_allow_result", "text": "Secret ok"},
-        feed=False,
-    )
-    # One genuine feed=True reply -> raw_unread = 1, after_feed_seqs = 1 <= 1 -> stale_non_web_activity!
-    ds.append(tmp_path, "chat", {"ts": "2026-12-06T11:00:05Z", "chat_id": 1, "direction": "out", "text": "rev 2"}, feed=True)
+    ds.append(tmp_path, "chat", {"ts": "2026-12-06T11:00:05Z", "chat_id": 1, "direction": "out", "text": "rev 2"}, feed=True, room_revisions=True)
     assert main_room_snapshot(tmp_path)["web_unread"] == "stale_non_web_activity"
 
-    # Unknown last_human channel with unread > 0 must fail closed to "unknown" (never numeric "1");
-    # unread == 0 stays "0" because Web SPA acknowledged the latest revision.
+    # Unknown last_human channel with unread > 0 fails closed to "unknown"; unread == 0 stays "0".
     assert mrs._web_unread(tmp_path, "unknown", None, None) == "unknown"
     _write_prefs(tmp_path, {"main_seen_revision": 2})
     assert mrs._web_unread(tmp_path, "unknown", None, None) == "0"
 
-    # Hot-path scan cap: when unstamped rows after last_human fill the cap, fail closed to None -> "unknown".
-    _write_prefs(tmp_path, {"main_seen_revision": 0})
-    ds.append(tmp_path, "chat", {"ts": "2026-12-06T11:00:06Z", "chat_id": 1, "direction": "out", "text": "rev 3"}, feed=True)
-    ds.append(tmp_path, "chat", {"ts": "2026-12-06T11:00:07Z", "chat_id": 1, "direction": "out", "text": "rev 4"}, feed=True)
-    monkeypatch.setattr(mrs, "_NON_WEB_FEED_SCAN_CAP", 2)
-    assert main_room_snapshot(tmp_path)["web_unread"] == "unknown"
+    # Unstamped real history resolves accurately via Main feed count, while truncated (>512) unstamped feeds fail closed.
+    unstamped = tmp_path / "unstamped"
+    unstamped.mkdir()
+    ds.append(unstamped, "chat", {"ts": "2026-12-06T10:00:00Z", "chat_id": 1, "direction": "out", "text": "u1"}, feed=True)
+    dm_u = ds.append(unstamped, "chat", {"ts": "2026-12-06T11:00:00Z", "chat_id": 999888, "direction": "in", "text": "dm"})
+    ds.append(unstamped, "chat", {"ts": "2026-12-06T11:00:05Z", "chat_id": 1, "direction": "out", "text": "u2"}, feed=True)
+    _write_prefs(unstamped, {"main_seen_revision": 1})
+    assert main_room_snapshot(unstamped)["web_unread"] == "stale_non_web_activity"
+    # Truncated unstamped scan (exceeding cap without stamps) fails closed to None -> "unknown".
+    for idx in range(mrs._NON_WEB_FEED_SCAN_CAP + 2):
+        ds.append(unstamped, "chat", {"ts": f"2026-12-06T11:{(idx // 60) + 1:02d}:{idx % 60:02d}Z", "chat_id": 1, "direction": "system", "type": "task_summary", "text": f"s{idx}"}, feed=False)
+    assert mrs._non_web_after_seen(unstamped, 1, 1, dm_u.seq, None) is None
 
 
-def test_non_web_after_seen_bounds_sqlite_work_on_large_unstamped_history(tmp_path):
-    """Backward revision-stamp probes must stay O(1) on large unstamped Main histories (never full table scan)."""
+def test_non_web_after_seen_bounds_sqlite_work_on_large_stamped_history(tmp_path):
+    """Backward/forward revision-stamp probes stay O(1) on large Main histories (never full table scan)."""
     from contextlib import contextmanager
     from ouroboros import main_room_state as mrs
 
@@ -431,9 +429,9 @@ def test_non_web_after_seen_bounds_sqlite_work_on_large_unstamped_history(tmp_pa
         root = tmp_path / sub
         root.mkdir()
         for idx in range(earlier_count):
-            ds.append(root, "chat", {"ts": f"2026-12-06T08:{idx // 60:02d}:{idx % 60:02d}Z", "chat_id": 1, "direction": "out", "text": f"m{idx}"}, feed=True)
+            ds.append(root, "chat", {"ts": f"2026-12-06T08:{idx // 60:02d}:{idx % 60:02d}Z", "chat_id": 1, "direction": "out", "text": f"m{idx}"}, feed=True, room_revisions=True)
         dm = ds.append(root, "chat", {"ts": "2026-12-06T12:00:00Z", "chat_id": 999888, "direction": "in", "text": "dm"})
-        ds.append(root, "chat", {"ts": "2026-12-06T12:00:05Z", "chat_id": 1, "direction": "out", "text": "reply"}, feed=True)
+        ds.append(root, "chat", {"ts": "2026-12-06T12:00:05Z", "chat_id": 1, "direction": "out", "text": "reply"}, feed=True, room_revisions=True)
         ticks = [0]
         orig_tx = ds.transaction
 
@@ -459,15 +457,52 @@ def test_non_web_after_seen_bounds_sqlite_work_on_large_unstamped_history(tmp_pa
     assert ops_large <= max(ops_small * 2, ops_small + 10), f"Unbounded scan: 64->{ops_small}, 1000->{ops_large}"
 
 
-def test_newest_owner_in_chat_bounds_sqlite_work_on_large_inbound_history(tmp_path):
-    """_newest_owner_in_chat must stay O(1) when an owner row is newest above many excluded agent notes,
-    and must fail closed (resolved=False -> 'unknown') in bounded O(1) work when only excluded rows exist."""
+def test_last_human_in_main_is_strictly_o1_across_many_rooms_and_excluded_notes(tmp_path):
+    """_last_human_in_main makes ONE transaction and decodes O(1) rows at k=1 and k=50 non-project rooms,
+    and bounds SQLite work on 1000 excluded agent notes (failing closed past the 512-row page cap)."""
     from contextlib import contextmanager
 
     from ouroboros import main_room_state as mrs
     from ouroboros.projects_registry import RoomResolver
 
-    def _measure_inbound(note_count: int, sub: str, *, include_newest_owner: bool) -> tuple[object, bool, int]:
+    def _measure_rooms(room_count: int, sub: str) -> tuple[str, int, int]:
+        root = tmp_path / sub
+        root.mkdir()
+        for unit in range(room_count):
+            ds.append(root, "chat", {"ts": f"2026-12-05T10:{unit % 60:02d}:00Z", "chat_id": 2000 + unit, "direction": "in", "text": f"old room {unit}"})
+        ds.append(root, "chat", {"ts": "2026-12-06T12:00:00Z", "chat_id": 1, "direction": "in", "text": "owner now"})
+        resolver = RoomResolver(root, strict=True, reserved={})
+        begins = [0]
+        decoded = [0]
+        orig_tx = ds.transaction
+        orig_row = ds._row
+
+        @contextmanager
+        def _counted_tx(r, *, write=False, **kw):
+            begins[0] += 1
+            with orig_tx(r, write=write, **kw) as conn:
+                yield conn
+
+        def _counted_row(rec):
+            decoded[0] += 1
+            return orig_row(rec)
+
+        ds.transaction = _counted_tx
+        ds._row = _counted_row
+        try:
+            ts, _ch, _seq, _rev = mrs._last_human_in_main(root, frozenset(), frozenset(), resolver)
+        finally:
+            ds.transaction = orig_tx
+            ds._row = orig_row
+        return ts, begins[0], decoded[0]
+
+    ts1, b1, d1 = _measure_rooms(1, "rooms_1")
+    ts50, b50, d50 = _measure_rooms(50, "rooms_50")
+    assert ts1 == "2026-12-06T12:00:00Z" and ts50 == "2026-12-06T12:00:00Z"
+    assert b1 == 1 and b50 == 1, f"Transaction growth across rooms: {b1} -> {b50}"
+    assert d1 == 1 and d50 == 1, f"Row decode growth across rooms: {d1} -> {d50}"
+
+    def _measure_inbound(note_count: int, sub: str, *, include_newest_owner: bool) -> tuple[str, int]:
         root = tmp_path / sub
         root.mkdir()
         for idx in range(note_count):
@@ -500,20 +535,285 @@ def test_newest_owner_in_chat_bounds_sqlite_work_on_large_inbound_history(tmp_pa
 
         ds.transaction = _counted_tx
         try:
-            found, resolved = mrs._newest_owner_in_chat(root, 1, frozenset(), resolver)
+            ts, _ch, _seq, _rev = mrs._last_human_in_main(root, frozenset(), frozenset(), resolver)
         finally:
             ds.transaction = orig_tx
-        return found, resolved, ticks[0]
+        return ts, ticks[0]
 
-    f_small, r_small, ops_small = _measure_inbound(64, "owner_64", include_newest_owner=True)
-    f_large, r_large, ops_large = _measure_inbound(1000, "owner_1000", include_newest_owner=True)
-    assert f_small is not None and r_small is True and f_small[1] == "2026-12-06T12:00:00Z"
-    assert f_large is not None and r_large is True and f_large[1] == "2026-12-06T12:00:00Z"
+    ts_small, ops_small = _measure_inbound(64, "owner_64", include_newest_owner=True)
+    ts_large, ops_large = _measure_inbound(1000, "owner_1000", include_newest_owner=True)
+    assert ts_small == "2026-12-06T12:00:00Z" and ts_large == "2026-12-06T12:00:00Z"
     assert ops_large <= max(ops_small * 2, ops_small + 5), f"Unbounded owner lookup: 64->{ops_small}, 1000->{ops_large}"
 
-    # Window containing only excluded rows past 512 fails closed (resolved=False) in bounded work.
-    f_ex1, r_ex1, ops_ex1 = _measure_inbound(600, "excluded_600", include_newest_owner=False)
-    f_ex2, r_ex2, ops_ex2 = _measure_inbound(1400, "excluded_1400", include_newest_owner=False)
-    assert f_ex1 is None and r_ex1 is False
-    assert f_ex2 is None and r_ex2 is False
+    ts_ex1, ops_ex1 = _measure_inbound(600, "excluded_600", include_newest_owner=False)
+    ts_ex2, ops_ex2 = _measure_inbound(1400, "excluded_1400", include_newest_owner=False)
+    assert ts_ex1 == "unknown" and ts_ex2 == "unknown"
     assert ops_ex2 <= max(ops_ex1 * 2, ops_ex1 + 10), f"Unbounded excluded lookup: 600->{ops_ex1}, 1400->{ops_ex2}"
+
+
+def test_round1_real_message_ingress_o1_vm_ticks_dm_notes_and_question_pill_parity(tmp_path, monkeypatch):
+    """Covers Round 1 review findings for main_room_state:
+    - F2: real supervisor.message_ingress.log_chat + accept_chat (NO manual room_revisions=True) works in BOTH
+      directions (before seen -> '1', after seen -> 'stale_non_web_activity', CLI api_command -> 'stale_non_web_activity').
+    - R1-01 + F4: O(1) SQLite VM ticks across K=1, 30, 100 rooms in BOTH distributions (Web newer AND transport newer),
+      and >16 excluded agent_note_received rows in a non-chat_id=1 owner room still resolve the owner message.
+    - R1-05: stateless legacy native quiz counts as open_questions; Project answered quiz with late_answer_delivery_unknown
+      reconciles via unconfirmed_answers=1 until dismissed.
+    """
+    from contextlib import contextmanager
+
+    from ouroboros import main_room_state as mrs
+    from ouroboros.projects_registry import RoomResolver
+    from supervisor import message_bus, message_ingress
+
+    # 1. F2: real log_chat + accept_chat (no manual room_revisions=True).
+    # Before seen: Telegram DM -> reply 1 (seen=1) -> reply 2 => web_unread == '1'
+    r_before = tmp_path / "ingress_before"
+    r_before.mkdir()
+    monkeypatch.setattr(message_bus, "DATA_DIR", r_before)
+    message_ingress.accept_chat(999888, 1, "early telegram", source="skill:telegram", client_message_id="tg:999888:1")
+    message_ingress.log_chat("out", 1, 1, "normal reply 1", feed=True)
+    message_ingress.log_chat("out", 1, 1, "normal reply 2", feed=True)
+    _write_prefs(r_before, {"main_seen_revision": 1})
+    assert main_room_snapshot(r_before)["web_unread"] == "1"
+
+    # After seen: reply 1 (seen=1) -> Telegram DM -> reply 2 => web_unread == 'stale_non_web_activity'
+    r_after = tmp_path / "ingress_after"
+    r_after.mkdir()
+    monkeypatch.setattr(message_bus, "DATA_DIR", r_after)
+    message_ingress.log_chat("out", 1, 1, "normal reply 1", feed=True)
+    message_ingress.accept_chat(999888, 1, "later telegram", source="skill:telegram", client_message_id="tg:999888:2")
+    message_ingress.log_chat("out", 1, 1, "normal reply 2", feed=True)
+    _write_prefs(r_after, {"main_seen_revision": 1})
+    assert main_room_snapshot(r_after)["web_unread"] == "stale_non_web_activity"
+
+    # CLI api_command after seen => 'stale_non_web_activity'
+    r_cli = tmp_path / "ingress_cli"
+    r_cli.mkdir()
+    monkeypatch.setattr(message_bus, "DATA_DIR", r_cli)
+    message_ingress.log_chat("out", 1, 1, "normal reply 1", feed=True)
+    message_ingress.accept_chat(1, 1, "from cli", client_surface={"channel": "api_command"}, client_message_id="cli:1")
+    message_ingress.log_chat("out", 1, 1, "normal reply 2", feed=True)
+    _write_prefs(r_cli, {"main_seen_revision": 1})
+    assert main_room_snapshot(r_cli)["web_unread"] == "stale_non_web_activity"
+
+    # 2. R1-01: O(1) SQLite VM ticks across K=1, 30, 100 in BOTH distributions via tail fast-path.
+    def _vm_ticks(k: int, *, transport_newer: bool, tag: str) -> tuple[str, int]:
+        root = tmp_path / f"vm_{tag}_{k}"
+        root.mkdir()
+        for idx in range(k):
+            ds.append(root, "chat", {"ts": f"2026-12-05T10:{idx % 60:02d}:00Z", "chat_id": 2000 + idx, "direction": "in", "text": f"r{idx}"})
+        ds.append(root, "chat", {"ts": "2026-12-06T12:00:00Z", "chat_id": 1, "direction": "in", "text": "web"})
+        if transport_newer:
+            ds.append(root, "chat", {"ts": "2026-12-06T12:05:00Z", "chat_id": 2000 + k - 1, "direction": "in", "text": "tg-newest"})
+        resolver = RoomResolver(root, strict=True, reserved={})
+        ticks = [0]
+        orig_tx = ds.transaction
+
+        @contextmanager
+        def _counted(r, *, write=False, **kw):
+            with orig_tx(r, write=write, **kw) as conn:
+                conn.set_progress_handler(lambda: ticks.__setitem__(0, ticks[0] + 1) or 0, 10)
+                try:
+                    yield conn
+                finally:
+                    conn.set_progress_handler(None, 0)
+
+        ds.transaction = _counted
+        try:
+            ts, _ch, _seq, _rev = mrs._last_human_in_main(root, frozenset(), frozenset(), resolver)
+        finally:
+            ds.transaction = orig_tx
+        return ts, ticks[0]
+
+    for transport_newer, expected_ts, label in (
+        (False, "2026-12-06T12:00:00Z", "web"),
+        (True, "2026-12-06T12:05:00Z", "other"),
+    ):
+        t1, v1 = _vm_ticks(1, transport_newer=transport_newer, tag=label)
+        t30, v30 = _vm_ticks(30, transport_newer=transport_newer, tag=label)
+        t100, v100 = _vm_ticks(100, transport_newer=transport_newer, tag=label)
+        assert t1 == expected_ts and t30 == expected_ts and t100 == expected_ts
+        assert v100 <= max(v1 * 3, v1 + 30), f"VM growth ({label}): k1={v1}, k30={v30}, k100={v100}"
+
+    # 3. F4: 20 excluded agent_note_received rows in Telegram DM room still resolve owner message (no 16-row cutoff).
+    r_dm_notes = tmp_path / "dm_20_notes"
+    r_dm_notes.mkdir()
+    ds.append(r_dm_notes, "chat", {"ts": "2026-12-06T10:00:00Z", "chat_id": 1, "direction": "in", "text": "old web"})
+    ds.append(r_dm_notes, "chat", {"ts": "2026-12-06T11:00:00Z", "chat_id": 999888, "direction": "in", "text": "real dm"})
+    for idx in range(70):  # >64 to exercise deep fallback path AND >16 excluded notes in one DM room!
+        ds.append(
+            r_dm_notes,
+            "chat",
+            {
+                "ts": f"2026-12-06T11:{(idx // 60) + 1:02d}:{idx % 60:02d}Z",
+                "chat_id": 999888,
+                "direction": "in",
+                "text": f"Agent note {idx}",
+                "system_type": "agent_note_received",
+                "declared_author": {"kind": "agent", "name": "Peer"},
+            },
+        )
+    assert main_room_snapshot(r_dm_notes)["last_human"] == "2026-12-06T11:00:00Z"
+
+    # 4. R1-05: stateless native quiz counts as open_questions; Project late undelivered answer counts in unconfirmed_answers.
+    r_quiz = tmp_path / "quiz_pill_parity"
+    r_quiz.mkdir()
+    proj = create_project(r_quiz, "pill-proj", name="Pill Proj", origin="owner_ui")
+    write_task_result(
+        r_quiz,
+        "q-legacy-stateless",
+        "waiting",
+        chat_id=1,
+        owner_quiz={
+            "q-stateless": {
+                "quiz_id": "q-stateless",
+                "question": "Legacy stateless open?",
+                "publication_chat_id": 1,
+                "publication_evidence": "pre_exposure",
+            }
+        },
+    )
+    record_obligation(r_quiz, "owner_questions", "q-legacy-stateless")
+    write_task_result(
+        r_quiz,
+        "q-proj-undelivered",
+        "completed",
+        chat_id=proj["chat_id"],
+        project_id=proj["id"],
+        owner_quiz={
+            "q-late": {
+                "quiz_id": "q-late",
+                "state": "answered",
+                "question": "Late answer?",
+                "publication_chat_id": proj["chat_id"],
+                "publication_evidence": "pre_exposure",
+                "delivery": {"kind": "answer", "state": "owed", "reason_code": "late_answer_delivery_unknown"},
+            }
+        },
+    )
+    bind_task_to_project(r_quiz, "q-proj-undelivered", proj["id"], origin={"absent": "system"})
+    record_obligation(r_quiz, "owner_questions", "q-proj-undelivered")
+    snap_q = main_room_snapshot(r_quiz)
+    assert snap_q["open_questions"] == "1"
+    assert snap_q["unanswered_finished"] == "0"
+    assert snap_q["unconfirmed_answers"] == "1"
+    # Dismissing the undelivered answer drops unconfirmed_answers back to '0'.
+    write_task_result(
+        r_quiz,
+        "q-proj-undelivered",
+        "completed",
+        chat_id=proj["chat_id"],
+        project_id=proj["id"],
+        owner_quiz={
+            "q-late": {
+                "quiz_id": "q-late",
+                "state": "answered",
+                "question": "Late answer?",
+                "publication_chat_id": proj["chat_id"],
+                "publication_evidence": "pre_exposure",
+                "delivery": {
+                    "kind": "answer",
+                    "state": "owed",
+                    "reason_code": "late_answer_delivery_unknown",
+                    "dismissed_at": "2026-12-06T12:00:00Z",
+                },
+            }
+        },
+    )
+    assert main_room_snapshot(r_quiz)["unconfirmed_answers"] == "0"
+
+
+def test_round2_o1_deep_tail_16_excluded_rooms_and_exact_512_cap(tmp_path, monkeypatch):
+    """Covers Round 2 review findings (Astra R2-01, R2-06 + Neon R2-F1):
+    - O(1) SQLite VM ticks at K=1/30/100 across 65 Main replies (Web & transport newest), K rooms AFTER Web,
+      and Telegram-only installs with 70 TG rows + K older rooms.
+    - 15, 16, and 17 single-note rooms above 65 Main replies preserve the proven Web owner (no 16-room false unknown).
+    - Exact 511/512/513 cap boundary in _non_web_after_seen via real message_ingress.
+    """
+    from ouroboros import dialogue_store as ds
+    from ouroboros.main_room_state import _last_human_in_main
+    from ouroboros.projects_registry import RoomResolver
+    from supervisor import message_bus, message_ingress
+
+    def _measure_vm(root):
+        ticks = [0]
+        orig_tx = ds.transaction
+
+        class _Tx:
+            def __init__(self, cm):
+                self._cm = cm
+
+            def __enter__(self):
+                conn = self._cm.__enter__()
+                conn.set_progress_handler(lambda: ticks.__setitem__(0, ticks[0] + 1) or 0, 10)
+                return conn
+
+            def __exit__(self, *a):
+                return self._cm.__exit__(*a)
+
+        monkeypatch.setattr(ds, "transaction", lambda *a, **kw: _Tx(orig_tx(*a, **kw)))
+        try:
+            res = _last_human_in_main(root, frozenset(), frozenset(), RoomResolver(root, strict=True, reserved={}))
+        finally:
+            monkeypatch.setattr(ds, "transaction", orig_tx)
+        return ticks[0], res
+
+    # 1. 65 Main replies (Web newest & transport newest) + K rooms AFTER Web + Telegram-only install: strictly O(1)!
+    for mode in ("replies65_web", "replies65_tg", "k_after_web", "tg_only_70"):
+        measured = []
+        for k in (1, 30, 100):
+            root = tmp_path / f"{mode}_{k}"
+            root.mkdir()
+            if mode in ("replies65_web", "replies65_tg"):
+                for i in range(k):
+                    ds.append(root, "chat", {"ts": f"2026-12-06T08:{i // 60:02d}:{i % 60:02d}Z", "chat_id": 600000 + i, "direction": "in", "text": f"old {i}"})
+                ds.append(root, "chat", {"ts": "2026-12-06T10:00:00Z", "chat_id": 1, "direction": "in", "text": "web"})
+                if mode == "replies65_tg":
+                    ds.append(root, "chat", {"ts": "2026-12-06T10:01:00Z", "chat_id": 777001, "direction": "in", "text": "tg"})
+                for j in range(65):
+                    ds.append(root, "chat", {"ts": f"2026-12-06T11:{j // 60:02d}:{j % 60:02d}Z", "chat_id": 1, "direction": "out", "text": f"r{j}"})
+            elif mode == "k_after_web":
+                ds.append(root, "chat", {"ts": "2026-12-06T09:00:00Z", "chat_id": 1, "direction": "in", "text": "web"})
+                for i in range(k):
+                    ds.append(root, "chat", {"ts": f"2026-12-06T10:{i // 60:02d}:{i % 60:02d}Z", "chat_id": 600000 + i, "direction": "in", "text": f"dm {i}"})
+            else:  # tg_only_70
+                for i in range(k):
+                    ds.append(root, "chat", {"ts": f"2026-12-06T08:{i // 60:02d}:{i % 60:02d}Z", "chat_id": 600000 + i, "direction": "in", "text": f"old {i}"})
+                for j in range(70):
+                    ds.append(root, "chat", {"ts": f"2026-12-06T10:{j // 60:02d}:{j % 60:02d}Z", "chat_id": 777001, "direction": "in", "text": f"tg {j}"})
+            vm, res = _measure_vm(root)
+            measured.append(vm)
+            expected_ch = "web" if mode == "replies65_web" else "non_web"
+            assert res[1] == expected_ch, (mode, k, res)
+        assert measured[2] <= measured[0] + 10, (mode, measured)
+
+    # 2. 15, 16, 17 single-note rooms above 65 Main replies keep the proven Web owner (no 16-room false unknown).
+    r_notes = tmp_path / "notes_17_rooms"
+    r_notes.mkdir()
+    ds.append(r_notes, "chat", {"ts": "2026-12-06T10:00:00Z", "chat_id": 1, "direction": "in", "text": "web"})
+    for j in range(65):
+        ds.append(r_notes, "chat", {"ts": "2026-12-06T10:04:00Z", "chat_id": 1, "direction": "out", "text": "reply"})
+    for i in range(17):
+        ds.append(r_notes, "chat", {
+            "ts": "2026-12-06T11:00:00Z", "chat_id": 888000 + i, "direction": "in",
+            "system_type": "agent_note_received", "declared_author": {"kind": "agent", "name": "Peer"}, "text": "note",
+        })
+        if i in (14, 15, 16):
+            res_n = _last_human_in_main(r_notes, frozenset(), frozenset(), RoomResolver(r_notes, strict=True, reserved={}))
+            assert res_n[:2] == ("2026-12-06T10:00:00Z", "web"), (i + 1, res_n)
+
+    # 3. R2-06: exact 511 / 512 / 513 row boundary after real Telegram DM -> stale / stale / unknown.
+    r_cap = tmp_path / "cap_512"
+    r_cap.mkdir()
+    monkeypatch.setattr(message_bus, "DATA_DIR", r_cap)
+    message_ingress.log_chat("out", 1, 1, "seen", feed=True)
+    message_ingress.accept_chat(555501, 1, "DM after seen", source="skill:telegram", client_message_id="tg:555501:4")
+    message_ingress.log_chat("out", 1, 1, "unread", feed=True)
+    _write_prefs(r_cap, {"main_seen_revision": 1})
+    seen_cap = {}
+    for i in range(513):
+        if i in (510, 511, 512):
+            seen_cap[i + 1] = main_room_snapshot(r_cap)["web_unread"]
+        ds.append(r_cap, "chat", {"direction": "system", "chat_id": 1, "type": "task_summary", "text": "card", "ts": "2026-12-06T18:00:00Z"})
+    assert seen_cap == {511: "stale_non_web_activity", 512: "stale_non_web_activity", 513: "unknown"}, seen_cap

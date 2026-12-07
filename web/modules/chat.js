@@ -1061,8 +1061,8 @@ export function createChatInstance({
     function admitCardMetadata(row) {
         if (row.system_type === 'task_evidence') {
             if (!_historyReplayActive) noteToolMetrics(row.task_id, row, row.ts);
-            // The task's own evidence: mints its card at the carrier's row (zero tools included).
-            const record = getLiveCardRecord(row.task_id);
+            const record = getLiveCardRecord(row.task_id); // evidence carrier
+            if (noteOrigin(record, row)) syncBlockChrome(record);
             const activity = currentActivity(record);
             if (row.ts) reanchorTaskCard(record, row.ts);
             if (row.suggested_name) applySuggestedName(row.task_id, row.suggested_name);
