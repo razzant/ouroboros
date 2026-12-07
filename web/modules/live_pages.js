@@ -17,14 +17,19 @@
  * stands where it was scrolled to under that list, and is shown (`shown`). A showing told twice in one transition (a
  * section's page, then the page its return restores) is one showing; the Dashboard showing its open page again later
  * is told again. The control a page keeps in its band (Costs' Refresh) stands in the band of the section that shows the
- * page, and in none while no list does. */
+ * page, and in none while no list does.
+ *
+ * A door that opens a place also lands there: its named row is revealed, or the place starts at its top. A page whose
+ * body is still on its way (`settle`) has nothing to land on yet, so what the door asked waits here for the arrival
+ * (`landLivePages`) and is done once the page is shown under that list; if the lists show something else first it is
+ * dropped, and never comes late to a page the person has left. */
 
 import { markPageControls } from './page_header.js';
 
 export const LIVE_PAGES = Object.freeze(['consciousness', 'evolution', 'costs', 'updates', 'storage']);
 export const isLivePage = (name) => LIVE_PAGES.includes(name);
 
-const pages = new Map();  // name → { name, state, body, control, settle, hosts, tops, at, shown, fresh, watchers }
+const pages = new Map();  // name → { name, state, body, control, settle, hosts, tops, at, shown, fresh, landing, watchers }
 let heard = null;         // the window whose announcements are heard: another document holds nothing of this one
 let tab = null;           // the page the Dashboard said it shows; null since a place was shown: the one its state names
 let dark = '';            // the page the Dashboard said lost its box
@@ -49,7 +54,7 @@ function page(name, state) {
         win.addEventListener('ouro:dashboard-subtab-shown', onTabShown);
     }
     if (!pages.has(name)) {
-        pages.set(name, { name, state, body: null, control: null, settle: null, hosts: {}, tops: {}, at: '', shown: '', fresh: false, watchers: new Set() });
+        pages.set(name, { name, state, body: null, control: null, settle: null, hosts: {}, tops: {}, at: '', shown: '', fresh: false, landing: null, watchers: new Set() });
     }
     const held = pages.get(name);
     if (state) held.state = state;
@@ -96,11 +101,17 @@ function show(held, section) {
     held.fresh = true;
     queueMicrotask(() => { held.fresh = false; });
     tell(held, 'shown');
+    // What a door asked of the page that has just arrived (`landLivePages`), once: after its place under this list was
+    // put back, so the door has the last word on where the page stands.
+    const { landing } = held;
+    held.landing = null;
+    landing?.land(held.body);
 }
 
 function sync(again = '', bySettings = false) {
     for (const held of pages.values()) {
         const section = namedBy(held);
+        if (held.landing?.section !== section) held.landing = null;  // the lists show something else: nothing lands late
         // What Settings says begins or ends its own showing. Where the Dashboard stands is asked at its announcements
         // alone: Settings hears a place change before the Dashboard has chosen list or page.
         if (bySettings && section !== 'settings') {
@@ -166,6 +177,21 @@ export function settingsShows(path) {
 export function livePageShown(name) {
     const held = pages.get(name);
     return held?.shown && !globalThis.document?.hidden && namedBy(held) === held.shown ? held.shown : '';
+}
+
+/** A door landed on `root` (a section, a panel, a level) while a page it shows there was still on its way: `land(body)`
+ *  is kept for each such page and runs once its body has arrived and the page is shown; a later door replaces it, and
+ *  the lists showing anything else first drops it. Answers whether a page waits (false: the caller's landing is done). */
+export function landLivePages(root, land) {
+    let waits = false;
+    for (const held of pages.values()) {
+        const section = namedBy(held);
+        const host = held.body && held.hosts[section];
+        if (!host || host === held.body.parentElement || !root?.contains?.(host)) continue;
+        held.landing = { section, land };
+        waits = true;
+    }
+    return waits;
 }
 
 /** A door from one of these pages to another opens it under the list the person is in (`openSettings` and

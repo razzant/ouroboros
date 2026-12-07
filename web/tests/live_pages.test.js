@@ -5,7 +5,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { hostLivePage, isLivePage, liveDoor, livePageShown, mountLivePage, settingsShows, watchLivePage } from '../modules/live_pages.js';
+import { hostLivePage, isLivePage, landLivePages, liveDoor, livePageShown, mountLivePage, settingsShows, watchLivePage } from '../modules/live_pages.js';
 import { NodeStub, setup } from './dashboard_dom_fixture.js';
 
 const settle = async () => { for (let i = 0; i < 4; i += 1) await new Promise((resolve) => setImmediate(resolve)); };
@@ -170,6 +170,71 @@ test('a body waits for what must end before it moves: a frame told to stop is ne
     stopped();
     await settle();
     assert.deepEqual([w.said(), w.body.parentElement], [[], w.dashboard.host], 'the wait that ended finds nothing to move');
+});
+
+test('what a door asked of a page still on its way is done when the page has arrived, once, and never after the lists showed something else', async (t) => {
+    let stopping = null;
+    let stopped = () => {};
+    const w = world(t, 'costs', { settle: () => stopping });
+    const frames = () => { stopping = new Promise((resolve) => { stopped = () => { stopping = null; resolve(); }; }); };
+    const underSettings = () => { w.place('settings'); w.level('costs'); w.said(); };
+    const door = () => { w.place('dashboard'); w.tab('costs'); };
+    // A landing says where it found the page: the list that holds the body, the place the body stands at, what was told.
+    const landed = [];
+    const land = (label) => (body) => landed.push([label, body.parentElement === w.dashboard.host ? 'dashboard' : 'settings', body.scrollTop, ...w.said()]);
+    // The Dashboard left the page at 500; Settings shows it now.
+    door();
+    w.body.scrollTop = 500;
+    w.body.dispatchEvent(new Event('scroll'));
+    underSettings();
+    // Nothing must end: the body stands in the Dashboard as soon as the door has opened it. The door's own landing found
+    // it there, so nothing is kept, and a later showing lands nothing.
+    door();
+    assert.deepEqual([landLivePages(w.dashboard.place, land('at once')), w.body.parentElement], [false, w.dashboard.host]);
+    underSettings();
+    w.place('dashboard');
+    assert.deepEqual(landed, [], 'nothing waited, nothing lands later');
+    // A frame still stops when the door opens the Dashboard: the page is on its way, and the landing waits for it.
+    underSettings();
+    frames();
+    door();
+    assert.equal(landLivePages(w.settings.place, land('other list')), false, 'no page is on its way to the list that was left');
+    assert.deepEqual([landLivePages(w.dashboard.place, land('row')), landed, w.body.parentElement], [true, [], w.settings.host]);
+    stopped();
+    await settle();
+    assert.deepEqual(landed, [['row', 'dashboard', 500, 'hidden in settings', 'shown under dashboard, in dashboard']],
+        'once the body moved: after its place under this list was put back and the page was shown');
+    w.place('chat');
+    w.place('dashboard');
+    assert.equal(landed.length, 1, 'a landing is done once');
+    // The person goes elsewhere before the page arrives: the landing is dropped, and the Dashboard shown again later
+    // has the page where the Dashboard left it, with nothing landing late.
+    underSettings();
+    frames();
+    door();
+    assert.equal(landLivePages(w.dashboard.place, land('late')), true);
+    w.place('chat');
+    stopped();
+    await settle();
+    w.place('dashboard');
+    assert.deepEqual([landed.length, w.body.parentElement, w.body.scrollTop, livePageShown('costs')], [1, w.dashboard.host, 500, 'dashboard']);
+    // The list that was left takes its page back before it moved: the same.
+    underSettings();
+    frames();
+    door();
+    assert.equal(landLivePages(w.dashboard.place, land('taken back')), true);
+    underSettings();
+    stopped();
+    await settle();
+    assert.deepEqual([landed.length, w.body.parentElement], [1, w.settings.host]);
+    // A second door before the arrival is the one that lands.
+    frames();
+    door();
+    landLivePages(w.dashboard.place, land('first'));
+    landLivePages(w.dashboard.place, land('second'));
+    stopped();
+    await settle();
+    assert.deepEqual(landed.map(([label]) => label), ['row', 'second']);
 });
 
 test('the control a page keeps in its band stands in the band of the list that shows it, and in none while no list does', async (t) => {

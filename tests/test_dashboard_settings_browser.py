@@ -885,6 +885,93 @@ def test_doors_between_these_pages_stay_under_the_list_the_person_is_in_and_door
     assert page.evaluate(WHERE, "consciousness")["place"] == "page-dashboard"
 
 
+# A skill's framed widget on Costs whose own stop takes a moment, answered here (no skill is installed). The page's one
+# body may not move while that frame stops (live_pages.js), so the list a door opens gets the page a moment later.
+SLOW_STOP = {"ui_tabs": [{"key": "slowstop:main", "skill": "slowstop", "tab_id": "main", "title": "Slow stop", "revision": "r1",
+                          "generation": "g1", "render": {"kind": "module", "entry": "widget.js", "start": "auto", "page": "costs"}}]}
+SLOW_STOP_SOURCE = "window.__ouroWidgetOnDispose(() => new Promise((resolve) => setTimeout(resolve, 650)));"
+# Costs' body: the list that holds it and its frame's state; and the frame the test remembered: whether it is still in
+# the page, and every list it stood under while it was (a frame moved while it runs would stand under two).
+FRAME = """() => { const body = document.querySelector('#page-costs'), frame = body.querySelector('iframe');
+    return { place: body.closest('.page').id, running: body.querySelector('[data-widget-status]')?.textContent === 'Running' && Boolean(frame),
+        kept: Boolean(window.__frame?.isConnected), stood: [...(window.__stood || [])] }; }"""
+REMEMBER = """() => { const frame = document.querySelector('#page-costs iframe');
+    window.__watch?.disconnect();
+    Object.assign(window, { __frame: frame, __stood: new Set([frame.closest('.page').id]),
+        __watch: new MutationObserver(() => { if (frame.isConnected) window.__stood.add(frame.closest('.page').id); }) });
+    window.__watch.observe(document.body, { childList: true, subtree: true }); }"""
+
+
+@pytest.mark.parametrize("to", ["dashboard", "settings"])
+def test_a_door_still_lands_on_its_row_or_at_the_top_when_its_page_arrives_after_a_frame_stopped(ui, to):
+    """One list shows Costs with a skill's frame running, and a door from outside opens Costs under the other. The frame
+    is told to stop and the body waits for it, so the list the door opened is on screen before its page: the row the door
+    named is still opened and focused when the page arrives, a door that names none still lands at the top, and the
+    frame is never moved while it runs. A door the person left before the page arrived lands nothing later."""
+    page, _ = _open(ui, width=1087, height=600)
+    page.route("**/api/widgets", lambda route: route.fulfill(content_type="application/json", body=json.dumps(SLOW_STOP)))
+    page.route("**/api/extensions/slowstop/module/widget.js*",
+               lambda route: route.fulfill(content_type="application/javascript", body=SLOW_STOP_SOURCE))
+    # The saved launch choices, read with the placements: none overridden, so a widget that starts by itself does.
+    page.route("**/api/ui/preferences", lambda route: route.fulfill(content_type="application/json", body=json.dumps(
+        {"widget_start_mode": {}})) if route.request.method == "GET" else route.fallback())
+    origin = "settings" if to == "dashboard" else "dashboard"
+    top = lambda: page.evaluate("() => document.querySelector('#page-costs').scrollTop")
+    focused = lambda: page.evaluate("() => document.activeElement?.id || ''")
+
+    def show(place):
+        """Costs under a list as its own navigation shows it: the sidebar's row, the list's own row, Settings' level."""
+        if place == "settings":
+            open_settings(page, "costs")
+        else:
+            _nav(page, "dashboard", 1087)
+            page.click('[data-dashboard-tab="costs"]')
+        page.wait_for_function(f"(place) => {{ const at = ({FRAME})(); return at.place === place && at.running; }}", arg=f"page-{place}")
+
+    def door(row=""):
+        """The opener other callers use, from the list that shows the page now. The other list is on screen at once, its
+        page still on its way; the frame that runs is remembered first."""
+        page.evaluate(REMEMBER)
+        waits = page.evaluate("""async ([path, row]) => { await window.__ouroSettings.open(path, row ? { row } : {});
+            return [document.querySelector('.page.active').id, document.querySelector('#page-costs').closest('.page').id]; }""",
+                              ["dashboard:costs" if to == "dashboard" else "costs", row])
+        assert waits == [f"page-{to}", f"page-{origin}"], "the list the door opened shows, and the body waits for its frame to stop"
+
+    def arrived():
+        page.wait_for_function(f"(place) => {{ const at = ({FRAME})(); return at.place === place && at.running; }}", arg=f"page-{to}")
+        assert page.evaluate(FRAME) == {"place": f"page-{to}", "running": True, "kept": False, "stood": [f"page-{origin}"]}, \
+            "the frame that ran was stopped where it stood and a new one started: it never moved"
+        page.evaluate(SETTLED)
+
+    # The list the doors will open has Costs scrolled down, so its place for the page is not the top.
+    show(to)
+    low = page.evaluate("""() => new Promise((done) => { const body = document.querySelector('#page-costs');
+        body.addEventListener('scroll', () => done(body.scrollTop), { once: true }); body.scrollTop = body.scrollHeight; })""")
+    assert low > 0
+    # A door that names no row: the page arrives at its top, as a forward jump lands.
+    show(origin)
+    door()
+    arrived()
+    assert top() == 0, "a door without a row lands at the top"
+    # A door that names a folded row below the first screen: the row is opened, on screen and under the focus.
+    show(origin)
+    door("OUROBOROS_MAX_ROUNDS")
+    arrived()
+    assert focused() == "setting-OUROBOROS_MAX_ROUNDS", "the row the door named is under the focus when its page has arrived"
+    assert page.evaluate(f"() => [document.activeElement.closest('details').open, ({SEEN})(document.activeElement)]") == [True, True]
+    # A door the person leaves before its page arrives: when that list is shown again later, nothing takes the focus to
+    # the row.
+    show(origin)
+    page.evaluate(REMEMBER)
+    page.evaluate("""async (path) => { await window.__ouroSettings.open(path, { row: 'TOTAL_BUDGET' });
+        document.querySelector('[data-nav-page="chat"]').click(); }""", "dashboard:costs" if to == "dashboard" else "costs")
+    page.wait_for_selector("#page-chat.active")
+    page.wait_for_function("() => !window.__frame.isConnected")
+    _nav(page, to, 1087)
+    arrived()
+    assert focused() != "setting-TOTAL_BUDGET", "a landing never comes late"
+
+
 @pytest.mark.parametrize("width,height", [(390, 844), (844, 390), (820, 1180), (1180, 820)])
 def test_on_a_phone_and_a_tablet_either_way_up_settings_shows_the_page_as_one_level_with_back_where_the_list_gives_way(ui, width, height):
     page, _ = _open(ui, width=width, height=height, touch=True)

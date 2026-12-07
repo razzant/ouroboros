@@ -1,7 +1,7 @@
 import { tr } from './i18n.js';
 import { bindTabStrip, markPageControls, renderPageHeader } from './page_header.js';
 import { sectionHoldsTwoPanes } from './layout.js';
-import { LIVE_PAGES, livePageShown, watchLivePage } from './live_pages.js';
+import { LIVE_PAGES, landLivePages, livePageShown, watchLivePage } from './live_pages.js';
 import { fluentIcon } from './page_icons.js';
 import { bindScrollFade } from './scroll_fade.js';
 import { bindSettingRows, paintWithRow, readSettings, settingsRow } from './settings_controls.js';
@@ -343,7 +343,8 @@ export function initDashboard({ state, ws, layers = null, openSettings = null, s
             window.dispatchEvent(new CustomEvent('ouro:dashboard-subtab-shown', { detail: { tab: name } }));
         };
         if (layers?.batch) layers.batch(steps); else steps();
-        if (row) focusSettingRow(panel, row);
+        // A row of a page still on its way to this panel (live_pages.js) is revealed when the page has arrived.
+        if (row && !focusSettingRow(panel, row)) landLivePages(panel, () => focusSettingRow(panel, row));
         return true;
     }
 
