@@ -12,9 +12,9 @@ against the vendor's one long read its numbers differ slightly, as between two b
 go back, a read of this layer that raises, a prompt the vendor rendered differently and a generation that is not a
 chat drop the states, and the vendor serves the call as it does without them.
 
-Memory: one buffer a state, written in place, the tokens it stands behind and the request's own copies of its prompt's
-tokens, at most ``OUROBOROS_LOCAL_CACHE_MAX_MIB`` together at every moment in the process (160 by default, 0 turns the
-reuse off).
+Memory: one buffer a state, written in place, and the tokens it stands behind, at most
+``OUROBOROS_LOCAL_CACHE_MAX_MIB`` together at every moment in the process (160 by default, 0 turns the reuse off). The
+request being served holds its own prompt's tokens beside them, a few bytes each, as the library does.
 What a state replaces is freed before the new one is allocated, and a model that saves frees what the model served
 before it held. Short of memory the states shrink ``H0+G -> G -> none`` for the life of the process. Nothing is
 written to disk, and all of it ends with the server process."""
@@ -187,7 +187,6 @@ class PartialCheckpointCache:
         native = _native()
         flags = native.LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY
         size = int(native.llama_state_seq_get_size_ext(llama.ctx, 0, flags))
-        own = 2 * tokens.itemsize * len(tokens)  # this request's prompt, and the vendor's tokens it was held against
         if self not in _HOLDERS:
             while _HOLDERS:
                 _HOLDERS.pop().free()
@@ -200,7 +199,7 @@ class PartialCheckpointCache:
             try:
                 if len(slot.buf) != size:
                     slot.buf = bytearray()
-                if self.bytes + size + slot.ids.itemsize * n_tokens + own > self.max_bytes + len(slot.buf):
+                if self.bytes + size + slot.ids.itemsize * n_tokens > self.max_bytes + len(slot.buf):
                     raise MemoryError("checkpoint memory limit")
                 if len(slot.buf) != size:
                     slot.buf = _allocate(size)
@@ -305,6 +304,9 @@ def _finish(cache: PartialCheckpointCache, plan: CheckpointPlan, reply: Any = No
     if cache.serving is not plan:
         return
     cache.serving, cache.pending = None, None if cache.pending is plan else cache.pending
+    if not cache.roles:  # every state was given up: from now on a model without the layer, and no numbers of one
+        cache.last = {}
+        return
     cache.last = {**_NO_STATS, "reason": "not_generated", **plan.stats, "cache_n": plan.restored or 0,
                   "id": reply.get("id") if isinstance(reply, Mapping) else None,
                   "slots": cache.valid_slots(), "bytes": cache.bytes}
@@ -385,15 +387,13 @@ def install_hybrid_checkpoints(llama_class: Any = None) -> None:
 
     def generate(self, tokens, *args, **kwargs):  # a generator: each branch yields the vendor's tokens, then returns
         cache = getattr(self, _CACHE_ATTRIBUTE, None)
-        if not isinstance(cache, PartialCheckpointCache):
+        if not isinstance(cache, PartialCheckpointCache) or not cache.roles:  # no states, or all of them given up
             yield from vendor(self, tokens, *args, **kwargs)
             return
         plan, cache.pending = cache.pending, None
         if plan is None or not cache.active(self):
             cache.serving = None  # whatever was being served, its end is no longer the newest
             cache.invalidate_all("foreign_eval")
-            if not cache.roles:  # every state was given up: from now on a model without the layer
-                cache.last = {}
             yield from vendor(self, tokens, *args, **kwargs)
             return
         yield from _generate_with_plan(vendor, self, cache, plan, tokens, args, kwargs)

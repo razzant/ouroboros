@@ -871,9 +871,10 @@ def test_short_of_memory_the_states_shrink_to_one_then_none_and_the_reply_stays(
     stand_in.chat(model, _conversation("first"))
     cache = getattr(model, checkpoints._CACHE_ATTRIBUTE)
     assert cache.roles == [] and cache.slots == {} and cache.bytes == 0
+    assert checkpoints.cache_stats(model) == checkpoints._NO_STATS  # a model without the layer from this request on
     reply = stand_in.chat(model, _conversation("second"))  # no states any more: the vendor's own reply
     assert _text(reply) == expected and "prompt_tokens_details" not in reply["usage"]
-    assert checkpoints.cache_stats(model) == checkpoints._NO_STATS  # and no numbers of the request before it
+    assert checkpoints.cache_stats(model) == checkpoints._NO_STATS
 
     monkeypatch.setattr(checkpoints, "_allocate", bytearray)  # the limit itself: two states of 0.75 MiB under 1 MiB
     monkeypatch.setenv(checkpoints.CACHE_MAX_MIB_ENV, "1")
@@ -974,9 +975,8 @@ def test_the_limit_holds_while_a_state_is_replaced_or_given_up(stand_in, monkeyp
     assert 800 * 1024 < cache.bytes <= cache.max_bytes
     model = stand_in.Llama(state_size=400 * 1024)
     stand_in.chat(model, _conversation("first"))
-    held = getattr(model, checkpoints._CACHE_ATTRIBUTE).bytes
-    own = 2 * 4 * len(model.prompts[0])  # the request's prompt, and the vendor's tokens it is held against, count too
-    for limit, roles in ((held + own, ["H0", "G"]), (held + own - 1, ["G"])):
+    held = getattr(model, checkpoints._CACHE_ATTRIBUTE).bytes  # both buffers and the ids behind them, to the byte
+    for limit, roles in ((held, ["H0", "G"]), (held - 1, ["G"])):
         model = stand_in.Llama(state_size=400 * 1024)
         checkpoints.cache_for(model).max_bytes = limit
         stand_in.chat(model, _conversation("first"))
