@@ -197,7 +197,7 @@ class PeerSshHolder:
         self._thread: Optional[threading.Thread] = None
         self._stderr_thread: Optional[threading.Thread] = None
         self._mux_inflight = 0
-        self._master_retiring = False
+        self._master_retiring, self._rise_contained = False, "-"  # Windows: the last rise's Job verdict
         self._current_proc: Optional[subprocess.Popen] = None
         self._control_socket: Optional[pathlib.Path] = None
         self._last_issued_session = self._reusable_session = self._link16 = self._remote_door_dir = ""
@@ -523,6 +523,9 @@ class PeerSshHolder:
         changed = (self._state, self._reason, self._subreason) != (new_state, reason, subreason)
         if changed:
             self._since = utc_now_iso()
+            log.info("peer-ssh %s: %s -> %s reason=%s subreason=%s next_retry_at=%s non_retryable=%s",
+                     self._link16 or "-", self._state, new_state, reason or "-", subreason or "-", next_retry_at or "-",
+                     "yes" if new_state in (STATE_FAILED, STATE_WAITING_OWNER) and next_retry_at is None else "no")
         self._state, self._reason, self._subreason, self._detail, self._next_retry_at = (
             new_state,
             reason,
@@ -856,6 +859,14 @@ class PeerSshHolder:
             except Exception:
                 log.warning("PeerSshHolder on_down callback failed for %s", self._link16, exc_info=True)
 
+    def _log_rise(self, session: str, proc: Optional[subprocess.Popen], outcome: str) -> None:
+        """One INFO line per rise attempt (Windows) and per session end, no key material: session, SSH process, its
+        exit code, its Job verdict and the outcome."""
+        rc = None if proc is None else proc.poll()
+        log.info("peer-ssh %s: rise session=%s pid=%s exit=%s contained=%s outcome=%s", self._link16 or "-",
+                 session or "-", getattr(proc, "pid", "-"),
+                 "-" if proc is None else "running" if rc is None else rc, self._rise_contained, outcome)
+
     def _wait_after_failure(self, failure: PeerSshFailure, *, immediate: bool) -> None:
         non_retryable = failure.reason in (
             REASON_AUTH_REQUIRED,
@@ -969,6 +980,7 @@ class PeerSshHolder:
                     session_obj, proc, stderr_snapshot, stderr_thread
                 )
                 self._teardown_master(proc, graceful=self._should_exit())
+                self._log_rise(session_obj.session, proc, f"ended {drop_failure.reason}/{drop_failure.subreason}")
                 if self._should_exit():
                     break
                 self._invoke_on_down(drop_failure)

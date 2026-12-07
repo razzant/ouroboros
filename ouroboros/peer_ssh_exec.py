@@ -249,12 +249,23 @@ def _compact_stderr_detail(stderr: str) -> str:
     return " | ".join((important or lines)[-6:])[:_DETAIL_MAX_CHARS]
 
 
+def _failing_phase(stderr: str) -> Tuple[str, str]:
+    """``(cause, sign-in cause)``, lowercase: ``-v`` debug lines narrate the attempt (sshd's offered sign-in methods
+    too) except sshd's streamlocal refusal, sent only so; sign-in words count after the last sign-in (a hop's first)."""
+    lines = [ln.strip().lower() for ln in stderr.splitlines()]
+    signed = ("authenticated to ", "debug1: authentication succeeded (")  # 7.7 reports the sign-in at debug1
+    last = max((i for i, ln in enumerate(lines) if ln.startswith(signed)), default=-1)
+    kept = [(i, ln) for i, ln in enumerate(lines) if not ln.startswith(("debug1:", "debug2:", "debug3:"))
+            or "streamlocal forwarding" in ln]
+    return "\n".join(ln for _, ln in kept), "\n".join(ln for i, ln in kept if i > last)
+
+
 def classify_ssh_failure(
     stderr: str, *, returncode: Optional[int] = None, was_up: bool = False, stage: str = "master"
 ) -> PeerSshFailure:
-    """Classify OpenSSH stderr into a canonical owner-facing failure reason."""
+    """Classify OpenSSH stderr into a canonical owner-facing failure reason, read from :func:`_failing_phase`."""
     now, raw = utc_now_iso(), stderr or ""
-    low, detail = raw.lower(), _compact_stderr_detail(raw)
+    (low, auth), detail = _failing_phase(raw), _compact_stderr_detail(raw)
     if (
         "remote host identification has changed" in low
         or ("host key for " in low and "has changed" in low)
@@ -286,18 +297,10 @@ def classify_ssh_failure(
         )
     ):
         return PeerSshFailure(REASON_FORWARDING_REFUSED, "path_occupied", detail, returncode, now)
-    if any(
-        tok in low
-        for tok in (
-            "permission denied (",
-            "authentication failed",
-            "enter passphrase",
-            "passphrase for key",
-            "verification code",
-            "keyboard-interactive",
-        )
-    ):
-        sub = "password_or_code" if any(k in low for k in ("password", "keyboard-interactive", "code")) else "publickey"
+    if any(tok in auth for tok in ("permission denied (", "authentication failed", "enter passphrase",
+                                   "passphrase for key", "verification code", "keyboard-interactive")):
+        sub = ("password_or_code" if any(k in auth for k in ("password", "keyboard-interactive", "code"))
+               else "publickey")
         return PeerSshFailure(REASON_AUTH_REQUIRED, sub, detail, returncode, now)
     # A successful mux/forward only establishes the path to the remote SSH server.
     if stage == "probe":

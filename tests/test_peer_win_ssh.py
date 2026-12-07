@@ -6,6 +6,7 @@ Linux peer is the qualification harness's job (research/90-windows-peer/qual).
 
 from __future__ import annotations
 
+import logging
 import os
 import pathlib
 import re
@@ -1299,11 +1300,15 @@ def _rise_setup(ours: dict[str, str]) -> str:
 
 
 def _piped_rise(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, *, before_door: str,
-                during_door: str = "") -> tuple[Any, list[Any], list[Any]]:
+                during_door: str = "", probe_answer: tuple = (True, ""),
+                seen: list | None = None) -> tuple[Any, list[Any], list[Any]]:
     """One ``_rise_once`` over the real stderr drain: ``before_door`` is written at spawn, ``during_door`` while the
-    peer's door is checked. The ``-L`` listener counts as this ssh.exe's only once the drain read everything written
-    before it. Returns ``(failure, published descriptors, torn-down processes)``."""
+    peer's door is checked (which answers ``probe_answer``). The ``-L`` listener counts as this ssh.exe's only once the
+    drain read everything written before it. Returns ``(failure, published descriptors, torn-down processes)``;
+    ``seen`` receives the holder."""
     holder = _holder(tmp_path, [])
+    if seen is not None:
+        seen.append(holder)
     holder._link16, holder._remote_door_dir = "0123456789abcdef", DOOR
     holder._forward_timeout_sec = 0.5
     proc = _PipedProc()
@@ -1317,7 +1322,7 @@ def _piped_rise(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, *, befo
     def probe(_endpoint: Any, _timeout: float) -> tuple:
         proc.stderr.write(during_door)
         proc.stderr.wait_read_through()
-        return True, ""
+        return probe_answer
 
     published: list[Any] = []
     torn: list[Any] = []
@@ -1598,9 +1603,11 @@ def test_r5_f1_the_drain_hands_every_chunk_to_the_audit_and_marks_the_end(monkey
 
 def test_r5_f1_a_line_the_audit_could_not_judge_fails_closed(tmp_path: pathlib.Path,
                                                              monkeypatch: pytest.MonkeyPatch) -> None:
-    """F1: any stderr the audit could not judge refuses the channel as unconfirmed; the drain keeps reading."""
+    """F1: any stderr the audit could not judge refuses the channel; the drain keeps reading. Round 14 (P2): no
+    foreign forward was classified, so the attempt is retried with a new ssh.exe (``audit_incomplete``)."""
     ours = _rise_ours()
     judge = peer_win_ssh._classify_line
+    monkeypatch.setattr(peer_win_ssh, "_ENDING_SEC", 0.2)
 
     def broken(line: str, **kw: Any) -> Any:
         if "ordinary diagnostics 000500" in line:
@@ -1610,9 +1617,8 @@ def test_r5_f1_a_line_the_audit_could_not_judge_fails_closed(tmp_path: pathlib.P
     monkeypatch.setattr(peer_win_ssh, "_classify_line", broken)
     failure, published, _torn = _piped_rise(tmp_path, monkeypatch, before_door=_rise_setup(ours),
                                             during_door=_NOISE + ours["success"] + "\r\n")
-    assert failure is not None and (failure.reason, failure.subreason) == (REASON_SSH_CONFIG_FORWARDS,
-                                                                           "forwards_unconfirmed")
-    assert published == []
+    assert failure is not None and (failure.reason, failure.subreason) == (REASON_SESSION_CLOSED, "audit_incomplete")
+    assert "a classifier fault" in failure.detail and published == []
 
 
 def test_r5_a_line_longer_than_any_openssh_log_line_is_judged_by_its_start(tmp_path: pathlib.Path,
@@ -1657,7 +1663,8 @@ def test_r6_g1_an_error_judged_after_the_reply_was_seen_still_refuses(tmp_path: 
                                                                      monkeypatch: pytest.MonkeyPatch, late: str) -> None:
     """G1 (Astra wave 5, high): sshd's reply was seen on a snapshot; before anything is published the drain judges a
     hop's forward line, or a line the audit cannot judge (Astra's ``ValueError`` in ``lost``). The decision is taken
-    over the audit's final state: refused, torn down, never published."""
+    over the audit's final state: refused, torn down, never published (the fault retried: round 14, P2)."""
+    monkeypatch.setattr(peer_win_ssh, "_ENDING_SEC", 0.2)
     if late == "fault":
         judge = peer_win_ssh._classify_line
 
@@ -1676,8 +1683,8 @@ def test_r6_g1_an_error_judged_after_the_reply_was_seen_still_refuses(tmp_path: 
     _after_reply(monkeypatch, judge_one_more)
     failure, published, torn = _confirmed_rise(tmp_path, monkeypatch)
     assert failure is not None and published == [] and len(torn) == 1
-    assert (failure.reason, failure.subreason) == (REASON_SSH_CONFIG_FORWARDS,
-                                                   "verbose_audit" if late == "hop" else "forwards_unconfirmed")
+    assert (failure.reason, failure.subreason) == ((REASON_SSH_CONFIG_FORWARDS, "verbose_audit") if late == "hop"
+                                                   else (REASON_SESSION_CLOSED, "audit_incomplete"))
 
 
 @pytest.mark.parametrize("rest", ["forwarded to remote address socks:0\r\n", ""], ids=["completed", "never"])
@@ -1685,7 +1692,8 @@ def test_r6_g1_a_line_still_incomplete_at_the_decision_is_judged_or_refused(tmp_
                                                                            monkeypatch: pytest.MonkeyPatch,
                                                                            rest: str) -> None:
     """G1: part of a hop's forward line was read when the decision falls (Astra: ``retire()`` dropped 31 such bytes).
-    It is never dropped: the decision waits briefly for the line's end and judges the whole line, or refuses."""
+    It is never dropped: the decision waits briefly for the line's end and judges the whole line, or refuses this
+    attempt (round 14, P2: no foreign forward was classified, so it is retried)."""
     timers: list[threading.Timer] = []
 
     def read_part(proc: Any) -> None:
@@ -1700,8 +1708,8 @@ def test_r6_g1_a_line_still_incomplete_at_the_decision_is_judged_or_refused(tmp_
     for timer in timers:
         timer.join(5)
     assert failure is not None and published == [] and len(torn) == 1
-    assert (failure.reason, failure.subreason) == (REASON_SSH_CONFIG_FORWARDS,
-                                                   "verbose_audit" if rest else "forwards_unconfirmed")
+    assert (failure.reason, failure.subreason) == ((REASON_SSH_CONFIG_FORWARDS, "verbose_audit") if rest
+                                                   else (REASON_SESSION_CLOSED, "audit_incomplete"))
     assert ("LOCALHOST:1080" if rest else "incomplete") in failure.detail
 
 
@@ -1728,7 +1736,9 @@ def test_r6_g2_stderr_that_ended_while_ssh_still_runs_refuses_before_publication
     """G2 (Astra wave 5, high), Astra's probe: ssh.exe's stderr reaches its end while ssh.exe is still alive by
     ``poll()``. The drain records the end in the audit before it closes the stream and waits for the process (that
     wait, up to 200 ms for a live ssh.exe, is held open here so the outcome does not depend on timing); the decision
-    that follows refuses and nothing is published."""
+    that follows refuses and nothing is published. Round 14 (P2): ssh.exe outlived the brief wait for its exit, and
+    no foreign forward was classified, so the attempt is retried (``audit_incomplete``)."""
+    monkeypatch.setattr(peer_win_ssh, "_ENDING_SEC", 0.2)
     released = threading.Event()
     monkeypatch.setattr(peer_ssh_exec, "_quiet_wait", lambda _proc, _timeout: released.wait(5.0))
     seen = peer_win_ssh.WindowsPeerSshHolder._await_reverse
@@ -1744,7 +1754,7 @@ def test_r6_g2_stderr_that_ended_while_ssh_still_runs_refuses_before_publication
     finally:
         released.set()
     assert failure is not None
-    assert (failure.reason, failure.subreason) == (REASON_SSH_CONFIG_FORWARDS, "forwards_unconfirmed")
+    assert (failure.reason, failure.subreason) == (REASON_SESSION_CLOSED, "audit_incomplete")
     assert "ended" in failure.detail and published == [] and len(torn) == 1
 
 
@@ -2494,3 +2504,216 @@ def test_r8_g2_an_ssh_g_dump_one_block_over_its_limit_is_refused(tmp_path: pathl
     finally:
         stream.go.set()
     assert failure is not None and failure.subreason == "ssh_config_unreadable"
+
+
+# Round 14 (FIX-REPORT-10): a Linux peer that restarts never parks the Windows holder. Astra R12 P1: after a key
+# sign-in, ``-v``'s "Authentications that can continue: publickey,keyboard-interactive" stayed in the tail, so the
+# door's brief absence read as auth_required (waiting_owner, no retry). P2: Windows closes ssh.exe's pipes before the
+# process is signalled; an audit that met their end in that gap refused for good as ssh_config_forwards.
+_SIGNED_IN = ("debug1: Authentications that can continue: publickey,keyboard-interactive\r\n"
+              "debug1: Next authentication method: publickey\r\n"
+              'Authenticated to train31 ([10.0.0.5]:22) using "publickey".\r\n')
+_DOOR_GONE = "channel 2: open failed: connect failed: open failed\r\n"
+_CLASSIFIERS = {"shared": peer_ssh_exec.classify_ssh_failure, "windows": peer_win_ssh.classify_windows_ssh_failure}
+
+
+def _retried(holder: peer_win_ssh.WindowsPeerSshHolder, failure: PeerSshFailure) -> Any:
+    """The holder's state after ``failure``: the transition only (stop is set, so no backoff is waited out)."""
+    holder._stop_event.set()
+    holder._wait_after_failure(failure, immediate=False)
+    return holder.status()
+
+
+@pytest.mark.parametrize("classifier", list(_CLASSIFIERS))
+def test_r14_p1_a_successful_sign_in_s_words_never_classify_a_later_failure(classifier: str) -> None:
+    """P1 (Astra R12 §6), shared with POSIX: a cause is read from the attempt's failing phase. ``-v`` debug lines
+    narrate (sshd's offered methods too), and before a sign-in its words are history; genuine refusals keep their
+    class."""
+    classify = _CLASSIFIERS[classifier]
+    probe = classify(f"the peer's door did not answer\n{_SIGNED_IN}{_DOOR_GONE}", returncode=255, stage="probe")
+    assert (probe.reason, probe.subreason) == (REASON_REMOTE_DOOR_UNREACHABLE, "open_failed")
+    drop = classify(_SIGNED_IN + "Connection to train31 closed by remote host.\r\n", returncode=255, was_up=True)
+    assert drop.reason == REASON_SESSION_CLOSED
+    scrolled = classify("debug1: Authentications that can continue: publickey,keyboard-interactive\r\n" + _DOOR_GONE,
+                        returncode=255, stage="probe")  # the sign-in line left the 32 KiB tail, the offer did not
+    assert scrolled.reason == REASON_REMOTE_DOOR_UNREACHABLE
+    old = classify("debug1: Authentications that can continue: publickey,keyboard-interactive\r\n"
+                   "debug1: Authentication succeeded (publickey).\r\n" + _DOOR_GONE, returncode=255, stage="probe")
+    assert old.reason == REASON_REMOTE_DOOR_UNREACHABLE  # Win32-OpenSSH 7.7 reports the sign-in at debug1
+    interactive = classify('Authenticated to train31 ([10.0.0.5]:22) using "keyboard-interactive".\r\n'
+                           "Connection to train31 closed by remote host.\r\n", returncode=255, was_up=True)
+    assert interactive.reason == REASON_SESSION_CLOSED
+    denied = classify("debug1: Authentications that can continue: publickey,keyboard-interactive\r\n"
+                      "train31: Permission denied (publickey,keyboard-interactive).\r\n", returncode=255)
+    assert (denied.reason, denied.subreason) == (REASON_AUTH_REQUIRED, "password_or_code")
+    assert classify("train31: Permission denied (publickey).\r\n", returncode=255).subreason == "publickey"
+    disabled = classify(_SIGNED_IN + "debug1: Remote: Server has disabled streamlocal forwarding.\r\n", stage="forward")
+    assert (disabled.reason, disabled.subreason) == (REASON_FORWARDING_REFUSED, "disabled")
+
+
+@pytest.mark.parametrize("classifier", ["shared", "windows"])
+def test_r14_p1_a_jump_host_s_sign_in_leaves_the_target_s_refusal_its_cause(classifier: str) -> None:
+    """P1's bound: ``-v`` reaches a ProxyJump hop's ``ssh`` too, whose sign-in prints first. A refusal by the target
+    after that line still names the sign-in and waits for the owner; only words after the last sign-in count."""
+    classify, hop = _CLASSIFIERS[classifier], 'Authenticated to jump ([10.0.0.9]:22) using "publickey".\r\n'
+    denied = classify(hop + "debug1: Authentications that can continue: publickey,keyboard-interactive\r\n"
+                      "train31: Permission denied (publickey,keyboard-interactive).\r\n", returncode=255)
+    assert (denied.reason, denied.subreason) == (REASON_AUTH_REQUIRED, "password_or_code")
+    probe = classify(hop + _SIGNED_IN + _DOOR_GONE, returncode=255, stage="probe")
+    assert probe.reason == REASON_REMOTE_DOOR_UNREACHABLE
+    if classifier == "windows":
+        agent = classify(hop + "Error connecting to agent: No such file or directory\r\n"
+                         "train31: Permission denied (publickey).\r\n", returncode=255)
+        assert (agent.reason, agent.subreason) == (REASON_AUTH_REQUIRED, "agent_unavailable")
+        reset = classify("Error connecting to agent: No such file or directory\r\n"
+                         "kex_exchange_identification: read: Connection reset by peer\r\n", returncode=255)
+        assert reset.reason != REASON_AUTH_REQUIRED  # the agent explains a refusal; without one it explains nothing
+
+
+def test_r14_p1_an_agent_that_failed_before_a_successful_sign_in_caused_nothing() -> None:
+    """P1, Windows wording: the agent line counts only while the attempt never signed in."""
+    agent = "Error connecting to agent: No such file or directory\r\n"
+    later = peer_win_ssh.classify_windows_ssh_failure(agent + _SIGNED_IN + _DOOR_GONE, returncode=255, stage="probe")
+    assert later.reason == REASON_REMOTE_DOOR_UNREACHABLE
+    refused = peer_win_ssh.classify_windows_ssh_failure(agent + "Permission denied (publickey).\r\n", returncode=255)
+    assert (refused.reason, refused.subreason) == (REASON_AUTH_REQUIRED, "agent_unavailable")
+
+
+def test_r14_p1_the_door_s_brief_absence_after_a_key_sign_in_is_retried(tmp_path: pathlib.Path,
+                                                                        monkeypatch: pytest.MonkeyPatch) -> None:
+    """P1 through the rise: the Linux door socket is gone for a moment while its Ouroboros restarts; the channel
+    check fails after a key sign-in whose ``-v`` tail lists keyboard-interactive. A retried failure, never a park."""
+    ours, holders = _rise_ours(), []
+    failure, published, torn = _piped_rise(tmp_path, monkeypatch, seen=holders,
+                                           before_door=_SIGNED_IN + _rise_setup(ours) + ours["success"] + "\r\n",
+                                           during_door=_DOOR_GONE,
+                                           probe_answer=(False, "the peer's door did not answer"))
+    assert failure is not None
+    assert (failure.reason, failure.subreason) == (REASON_REMOTE_DOOR_UNREACHABLE, "open_failed")
+    assert published == [] and len(torn) == 1
+    status = _retried(holders[0], failure)
+    assert status.state == STATE_FAILED and status.next_retry_at
+
+
+@pytest.mark.parametrize("end", ["eof", "read_error"])
+def test_r14_p2_stderr_that_ends_before_ssh_exe_is_signalled_is_a_failed_attempt(
+        tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, end: str) -> None:
+    """P2 (Astra R12 §6): sshd closed the session; Windows closed ssh.exe's pipes (an end, or a read error on the
+    closing pipe) a moment before its process is signalled. The audit waits briefly for the exit, and the exit
+    explains the attempt: retried with a new ssh.exe under the backoff, nothing published."""
+    seen, timers, holders = peer_win_ssh.WindowsPeerSshHolder._await_reverse, [], []
+
+    def closing(stream: Any) -> Any:
+        if (chunk := stream.take()) is None:
+            raise OSError(232, "The pipe is being closed")
+        return chunk
+
+    def await_reverse(self: Any, proc: Any, snapshot: Any, audit: Any) -> Any:
+        if end == "read_error":
+            monkeypatch.setattr(peer_win_ssh, "_read_ready", closing)
+        proc.stderr.write("Connection to train31 closed by remote host.\r\n")
+        proc.stderr.end()
+        assert proc.stderr.closed.wait(5.0)  # the drain met the end; ssh.exe is not signalled yet
+        timers.append(threading.Timer(0.2, setattr, args=(proc, "returncode", 255)))
+        timers[-1].start()
+        return seen(self, proc, snapshot, audit)
+
+    monkeypatch.setattr(peer_win_ssh.WindowsPeerSshHolder, "_await_reverse", await_reverse)
+    ours = _rise_ours()
+    failure, published, torn = _piped_rise(tmp_path, monkeypatch, seen=holders,
+                                           before_door=_rise_setup(ours) + ours["success"] + "\r\n")
+    for timer in timers:
+        timer.join(5)
+    assert failure is not None and (failure.reason, failure.subreason) == (REASON_SESSION_CLOSED, "")
+    assert "closed by remote host" in failure.detail and published == [] and len(torn) == 1
+    status = _retried(holders[0], failure)
+    assert status.state == STATE_FAILED and status.next_retry_at
+
+
+def test_r14_p2_a_foreign_forward_still_refuses_for_good_when_stderr_then_ends(tmp_path: pathlib.Path,
+                                                                             monkeypatch: pytest.MonkeyPatch) -> None:
+    """P2's limit: a positively classified foreign forward stays non-retryable, however the attempt ends."""
+    def end_now(proc: Any) -> None:
+        proc.stderr.write(_HOP + "\r\n")
+        proc.stderr.end()
+        assert proc.stderr.closed.wait(5.0)
+        proc.returncode = 255
+
+    _after_reply(monkeypatch, end_now)
+    holders: list[Any] = []
+    ours = _rise_ours()
+    failure, published, _torn = _piped_rise(tmp_path, monkeypatch, seen=holders,
+                                            before_door=_rise_setup(ours) + ours["success"] + "\r\n")
+    assert failure is not None and (failure.reason, failure.subreason) == (REASON_SSH_CONFIG_FORWARDS, "verbose_audit")
+    status = _retried(holders[0], failure)
+    assert published == [] and status.state == STATE_FAILED and status.next_retry_at is None
+
+
+def test_r14_a_descriptor_that_cannot_be_written_for_a_moment_is_retried(tmp_path: pathlib.Path,
+                                                                         monkeypatch: pytest.MonkeyPatch) -> None:
+    """The descriptor write is local storage (an ``OSError`` after the bounded replace retries): a failed attempt,
+    retried. A ``PeerLinkError`` (the state directory is not private) stays a lasting refusal."""
+    from ouroboros.peer_links import PeerLinkError
+
+    def refusing(exc: Exception) -> Any:
+        def write(*_a: Any) -> Any:
+            raise exc
+        return lambda _proc: monkeypatch.setattr(peer_win_ssh.peer_win_endpoint, "write_descriptor", write)
+
+    _after_reply(monkeypatch, refusing(PermissionError(13, "in use by another process")))
+    failure, published, torn = _confirmed_rise(tmp_path, monkeypatch)
+    assert (failure.reason, failure.subreason) == (REASON_SESSION_CLOSED, "descriptor_unwritable") and len(torn) == 1
+    _after_reply(monkeypatch, refusing(PeerLinkError("peer_door_dir_invalid", "not private", 503)))
+    failure, published, torn = _confirmed_rise(tmp_path, monkeypatch)
+    assert (failure.reason, failure.subreason) == (peer_ssh_exec.REASON_INVALID_CONFIG, "descriptor_unwritable")
+
+
+def test_r14_a_registry_read_that_meets_a_replace_is_retried(tmp_path: pathlib.Path,
+                                                             monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every rise allocates its session from state/peer_links.json, read unlocked. A Windows open that meets another
+    thread's replace of that file is denied for a moment (both versions intact): retried, as the other readers in
+    utils do, instead of a 503 the holder parks on as invalid_config."""
+    from ouroboros import peer_channel, peer_links
+
+    peer_links.update_registry(tmp_path,
+                               lambda doc: doc["links"].update({"link_x": {"channel_session": "00000000a1a1"}}))
+    real, denied = pathlib.Path.read_text, [2]
+
+    def read_text(self: pathlib.Path, *args: Any, **kwargs: Any) -> str:
+        if self.name == "peer_links.json" and denied[0]:
+            denied[0] -= 1
+            raise PermissionError(13, "The process cannot access the file because it is being used by another process")
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(pathlib.Path, "read_text", read_text)
+    assert int(peer_channel.allocate_channel_session(tmp_path, "link_x"), 16) > 0xa1a1 and denied == [0]
+
+
+def test_r14_the_holder_logs_each_state_change_and_each_rise_without_secrets(
+        tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
+    """One INFO line per state change (old and new state, reason, subreason, next retry, whether it waits for the
+    owner) and per rise (session, ssh.exe pid, exit code, Job verdict, outcome); the failure detail never."""
+    holder = _holder(tmp_path, ["0000000000a1"])
+    _quiet_rise(monkeypatch, holder)
+    proc = _PipedProc(pid=5151)
+
+    def rise_once(_bin: str, session: str, _door: int, _main: Any) -> tuple:
+        holder._rise_proc, holder._rise_contained, proc.returncode = proc, "job", 255
+        return None, None, None, None, PeerSshFailure(REASON_REMOTE_DOOR_UNREACHABLE, "open_failed", "detail-x")
+
+    monkeypatch.setattr(holder, "_rise_once", rise_once)
+    with caplog.at_level(logging.INFO, logger=peer_ssh.log.name):
+        failure = holder._establish_rise()[4]
+        _retried(holder, failure)
+        holder._wait_after_failure(PeerSshFailure(REASON_AUTH_REQUIRED, "publickey", "detail-y"), immediate=False)
+        holder._wait_after_failure(PeerSshFailure(REASON_AUTH_REQUIRED, "publickey", "detail-z"), immediate=False)
+    lines = [r.getMessage() for r in caplog.records if r.name == peer_ssh.log.name]
+    assert ("peer-ssh 0123456789abcdef: rise session=0000000000a1 pid=5151 exit=255 contained=job "
+            "outcome=remote_door_unreachable/open_failed") in lines
+    moved = [line for line in lines if " -> " in line]
+    assert len(moved) == 2  # the repeated auth failure changed nothing
+    assert moved[0].startswith("peer-ssh 0123456789abcdef: stopped -> failed reason=remote_door_unreachable "
+                               "subreason=open_failed next_retry_at=20") and moved[0].endswith("non_retryable=no")
+    assert moved[1] == ("peer-ssh 0123456789abcdef: failed -> waiting_owner reason=auth_required subreason=publickey "
+                        "next_retry_at=- non_retryable=yes")
+    assert not any("detail-" in line for line in lines)

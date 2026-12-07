@@ -455,3 +455,88 @@ def test_real_openssh_windows_option_a_argv_mixed_forwards(tmp_path_factory: pyt
         owner.close()
         shutil.rmtree(base, ignore_errors=True)
         assert not error, error
+
+
+def _listens(port: int) -> bool:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        return probe.connect_ex(("127.0.0.1", port)) == 0
+
+
+@pytest.mark.skipif(os.name == "nt", reason="the disposable sshd and the peer's Unix door are POSIX")
+def test_real_openssh_a_key_sign_in_then_the_peer_s_absent_door_is_retried() -> None:
+    """Round 14 P1 on real OpenSSH: sshd offers ``keyboard-interactive``, the key signs in and the peer's door is
+    absent (its server restarts). The Windows opener's ``-v`` log keeps the methods offered before the sign-in; the
+    probe's failure is read from the failing phase, the door's absence, which the holder retries."""
+    from ouroboros.peer_ssh_argv import build_windows_tunnel_argv
+    from ouroboros.peer_ssh_exec import REASON_REMOTE_DOOR_UNREACHABLE
+    from ouroboros.peer_win_ssh import classify_windows_ssh_failure
+
+    ssh_bin = shutil.which("ssh")
+    sshd_bin = shutil.which("sshd") or ("/usr/sbin/sshd" if pathlib.Path("/usr/sbin/sshd").exists() else None)
+    keygen_bin = shutil.which("ssh-keygen")
+    if not (ssh_bin and sshd_bin and keygen_bin):
+        _require_or_skip("ssh / sshd / ssh-keygen not all available")
+    base = pathlib.Path(tempfile.mkdtemp(prefix="p1-", dir=default_temp_parent()))
+    os.chmod(base, 0o700)
+    remote, keys = base / "peer", base / "k"
+    remote.mkdir(mode=0o700)
+    keys.mkdir(mode=0o700)
+    host_key, user_key = keys / "host", keys / "user"
+    for key in (host_key, user_key):
+        subprocess.run([keygen_bin, "-q", "-t", "ed25519", "-N", "", "-f", str(key)], check=True)
+    (keys / "authorized_keys").write_text(user_key.with_suffix(".pub").read_text(encoding="utf-8"), encoding="utf-8")
+    port = _free_tcp_port()
+    host_pub = host_key.with_suffix(".pub").read_text(encoding="utf-8").split()[:2]
+    (keys / "known_hosts").write_text(f"[127.0.0.1]:{port} {host_pub[0]} {host_pub[1]}\n", encoding="utf-8")
+    (keys / "sshd_config").write_text(
+        f"Port {port}\nListenAddress 127.0.0.1\nHostKey {host_key}\nAuthorizedKeysFile {keys / 'authorized_keys'}\n"
+        "PidFile none\nStrictModes no\nUsePAM no\nPubkeyAuthentication yes\nPasswordAuthentication no\n"
+        "KbdInteractiveAuthentication yes\nAllowStreamLocalForwarding yes\nAllowTcpForwarding yes\n", encoding="utf-8")
+    (keys / "config").write_text(
+        f"Host peerhost\n  HostName 127.0.0.1\n  Port {port}\n  User {getpass.getuser()}\n  IdentityFile {user_key}\n"
+        f"  IdentitiesOnly yes\n  UserKnownHostsFile {keys / 'known_hosts'}\n", encoding="utf-8")
+    owner = ProcessContainer(lifeline=True)
+    local_door = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    tunnel: subprocess.Popen | None = None
+    try:
+        sshd = owner.spawn([sshd_bin, "-D", "-e", "-f", str(keys / "sshd_config")], stdin=subprocess.DEVNULL,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if not _wait_until(lambda: sshd.poll() is None and _listens(port), 4.0):
+            _require_or_skip("the disposable sshd did not listen")
+        local_door.bind(("127.0.0.1", 0))
+        local_door.listen(1)
+        local_port = _free_tcp_port()
+        argv = build_windows_tunnel_argv(
+            ssh_bin, alias="peerhost", local_port=local_port, remote_door_sock=f"{remote}/door.sock",
+            remote_return_sock=f"{remote}/r-0123456789abcdef-0000000000b1.sock",
+            local_door_port=local_door.getsockname()[1], allow_identity_agent=False)
+        argv[1:1] = ["-F", str(keys / "config")]  # the test's own config; every product option stays
+        tunnel = owner.spawn(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        assert _wait_until(lambda: _listens(local_port) or tunnel.poll() is not None), "the -L end never listened"
+        try:  # the holder's probe: HEAD over -L; the absent door ends the channel without an answer
+            answer = _http_over(lambda: socket.create_connection(("127.0.0.1", local_port)))
+        except OSError:
+            answer = b""
+        assert answer == b"" and tunnel.poll() is None
+        tunnel.kill()
+        tunnel.wait(timeout=5)
+        stderr = tunnel.stderr.read().decode("utf-8", "surrogateescape")
+        lines = stderr.lower().splitlines()
+        assert any(ln.startswith("debug1: authentications that can continue:") and "keyboard-interactive" in ln
+                   for ln in lines), stderr[-2000:]  # the premise: real OpenSSH printed the offered methods
+        assert any(ln.startswith(("authenticated to ", "debug1: authentication succeeded (")) for ln in lines)
+        assert any("open failed" in ln for ln in lines), stderr[-2000:]
+        failure = classify_windows_ssh_failure(  # exactly as WindowsPeerSshHolder._rise_once reads a failed probe
+            f"remote peer door closed connection without HTTP response\n{stderr}", returncode=255, stage="probe")
+        assert (failure.reason, failure.subreason) == (REASON_REMOTE_DOOR_UNREACHABLE, "open_failed"), failure
+    finally:
+        if tunnel is not None:
+            if tunnel.poll() is None:
+                tunnel.kill()
+            if tunnel.stderr is not None:
+                tunnel.stderr.close()
+        local_door.close()
+        error = owner.reap()
+        owner.close()
+        shutil.rmtree(base, ignore_errors=True)
+        assert not error, error

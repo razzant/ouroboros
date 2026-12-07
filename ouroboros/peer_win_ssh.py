@@ -108,6 +108,7 @@ _FORWARD_MARKERS = ("Local connections to ", "Remote connections from ", "Local 
                     "remote forward success for: ", "remote forward failure for: ", *_PLAIN_FORWARD_STARTS)
 _LOG_LINE_MAX = 1024
 _PENDING_LINE_SEC = 0.5  # how long the publication decision waits for a line's end, or for stderr to pause
+_ENDING_SEC = 2.0  # how long an audit cut short waits for ssh.exe's exit (Windows closes its pipes before it signals)
 _VIS_ESCAPES = re.compile(rb"\\(\\|[0-3][0-7]{2})")
 _REMOTE_WINDOWS_MARKERS = ("is not recognized as an internal or external command", "the term '/bin/sh' is not",
                            "the syntax of the command is incorrect", "'/bin/sh' is not recognized")
@@ -697,12 +698,14 @@ def start_audited_stderr_drain(proc: subprocess.Popen, on_end: Callable[[], None
 
 def classify_windows_ssh_failure(stderr: str, *, returncode: Optional[int] = None, was_up: bool = False,
                                  stage: str = "master") -> PeerSshFailure:
-    """Win32 OpenSSH wording first, then the shared classification."""
-    low = (stderr or "").lower()
+    """Win32 OpenSSH wording first, then the shared classification; both read the attempt's failing phase only (``-v``
+    narrates every step; an agent explains only a refusal after the last successful sign-in)."""
+    low, auth = _exec._failing_phase(stderr or "")
     if any(marker in low for marker in _REMOTE_WINDOWS_MARKERS):
         return PeerSshFailure(REASON_REMOTE_IS_WINDOWS, "", _exec._compact_stderr_detail(stderr), returncode,
                               utc_now_iso())
-    if "error connecting to agent" in low or "communication with agent failed" in low:
+    agent = "error connecting to agent" in auth or "communication with agent failed" in auth
+    if agent and "permission denied (" in auth:
         return PeerSshFailure(_exec.REASON_AUTH_REQUIRED, "agent_unavailable", _exec._compact_stderr_detail(stderr),
                               returncode, utc_now_iso())
     return classify_ssh_failure(stderr, returncode=returncode, was_up=was_up, stage=stage)
@@ -907,8 +910,11 @@ class WindowsPeerSshHolder(PeerSshHolder):
             except Exception as exc:  # noqa: BLE001 - a typed session refusal from the allocator
                 return self._fail(REASON_INVALID_CONFIG, getattr(exc, "code", "invalid_session"), str(exc))
             self._last_issued_session, self._reusable_session = session, ""  # never reuse a Windows session
+            self._rise_proc, self._rise_contained = None, "-"
             rise = self._rise_once(ssh_bin, session, door_port, main_port)
             failure = rise[4]
+            self._log_rise(session, self._rise_proc,
+                           "up" if failure is None else f"{failure.reason}/{failure.subreason}")
             if failure is None or failure.subreason != "local_port_taken":
                 return rise
         return None, None, None, None, failure
@@ -936,6 +942,8 @@ class WindowsPeerSshHolder(PeerSshHolder):
             if failed is not None and failed.poll() is not None:  # its end is confirmed: it is no longer current
                 self._current_proc = None
             return self._fail(refusal.peer_ssh_reason, refusal.peer_ssh_subreason, str(exc))
+        self._rise_proc = proc
+        self._rise_contained = "none" if getattr(proc, "_ouroboros_job", None) is None else "job"
         audit = ForwardAudit(ours, local_port)  # this attempt's own: every stderr line, judged as it is read
         raw, reader = self._start_stderr_drain(proc, audit)
 
@@ -963,8 +971,9 @@ class WindowsPeerSshHolder(PeerSshHolder):
         self._endpoint = endpoint  # before publishing: a partial publish is still removed by its generation
         try:
             peer_win_endpoint.write_descriptor(self._drive_root, endpoint)
-        except Exception as exc:  # noqa: BLE001 - PeerLinkError or OSError while publishing
-            return self._abandon(proc, PeerSshFailure(REASON_INVALID_CONFIG, "descriptor_unwritable", str(exc),
+        except Exception as exc:  # noqa: BLE001 - PeerLinkError (lasting) or OSError (retried) while publishing
+            return self._abandon(proc, PeerSshFailure(REASON_SESSION_CLOSED if isinstance(exc, OSError)
+                                                      else REASON_INVALID_CONFIG, "descriptor_unwritable", str(exc),
                                                       occurred_at=utc_now_iso()))
         session_obj = PeerSshSession(self._raw_link_id, self._link16, session, self._raw_alias, endpoint.name,
                                      remote_end, f"127.0.0.1:{door_port}", remote_door, "", proc.pid, utc_now_iso())
@@ -982,22 +991,36 @@ class WindowsPeerSshHolder(PeerSshHolder):
         return PeerSshFailure(REASON_SSH_CONFIG_FORWARDS, "forwards_unconfirmed",
                               f"could not confirm the forward list: {why}"[:400], occurred_at=utc_now_iso())
 
+    @staticmethod
+    def _unaudited(why: str) -> PeerSshFailure:
+        """A failed attempt, retried with a new ``ssh.exe`` under the backoff: its audit could not finish."""
+        return PeerSshFailure(REASON_SESSION_CLOSED, "audit_incomplete",
+                              f"the forward audit could not finish: {why}"[:400], occurred_at=utc_now_iso())
+
     def _audit_failure(self, state: _AuditState, proc: subprocess.Popen) -> Optional[PeerSshFailure]:
-        """A forward line not ours (well-formed: the config's own), a line the audit could not judge, sshd's reply
-        without ssh's request, or stderr that ended while ``ssh.exe`` still runs."""
+        """A forward line not ours (well-formed: the config's own) or one it cannot read, or sshd's reply without
+        ssh's request, refuse until the owner acts. An audit cut short (a line it could not judge, a read error,
+        stderr ended) refuses only this attempt: ``None`` once ``ssh.exe`` exits within :data:`_ENDING_SEC`, for
+        the caller to read its exit, else :meth:`_unaudited`."""
         if state.stray is not None:
             line, readable = state.stray
             if readable:
                 return PeerSshFailure(REASON_SSH_CONFIG_FORWARDS, "verbose_audit", _readable(line)[:400],
                                       occurred_at=utc_now_iso())
             return self._unconfirmed(_readable(line))
-        if state.lost:
-            return self._unconfirmed(f"a stderr line could not be judged ({state.lost})")
         if state.unrequested:
             return self._unconfirmed("sshd confirmed our return socket without ssh's line requesting it")
-        if state.ended and proc.poll() is None:
-            return self._unconfirmed("ssh.exe's stderr ended while it still runs")
-        return None
+        if not (state.lost or state.ended):
+            return None
+        deadline = time.monotonic() + _ENDING_SEC
+        while proc.poll() is None and time.monotonic() < deadline:
+            if self._should_exit():
+                return PeerSshFailure(REASON_SESSION_CLOSED, "stopped", "Stopped", occurred_at=utc_now_iso())
+            self._stop_event.wait(0.02)
+        if proc.poll() is not None:
+            return None
+        return self._unaudited(f"a stderr line could not be judged ({state.lost})" if state.lost
+                               else "ssh.exe's stderr ended while it still runs")
 
     def _await_tunnel(self, proc: subprocess.Popen, snapshot: Callable[[], str], reader: threading.Thread, *,
                       local_port: int, audit: ForwardAudit) -> Optional[PeerSshFailure]:
@@ -1066,8 +1089,8 @@ class WindowsPeerSshHolder(PeerSshHolder):
             if self._should_exit():
                 return PeerSshFailure(REASON_SESSION_CLOSED, "stopped", "Stopped", occurred_at=utc_now_iso())
             if time.monotonic() >= deadline:
-                return self._unconfirmed("a stderr line was still incomplete, or stderr still arriving, when the "
-                                         "forward list was decided")
+                return self._unaudited("a stderr line was still incomplete, or stderr still arriving, when the "
+                                       "forward list was decided")
             self._stop_event.wait(0.02)
         if failure := self._audit_failure(state, proc):
             return failure

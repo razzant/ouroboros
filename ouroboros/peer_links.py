@@ -35,7 +35,8 @@ import uuid
 from dataclasses import dataclass
 from typing import Any, Mapping
 
-from ouroboros.utils import atomic_write_json, update_json_locked, utc_now_iso, write_owner_only_bytes
+from ouroboros.utils import (atomic_write_json, read_text_across_replace, update_json_locked, utc_now_iso,
+                             write_owner_only_bytes)
 
 PROTOCOL = 1
 CONNECTOR = "ouroboros"
@@ -91,8 +92,8 @@ def read_registry(root: Any) -> dict:
     path = registry_path(root)
     if not path.exists():
         return _document(None)
-    try:
-        return _document(json.loads(path.read_text(encoding="utf-8")))
+    try:  # unlocked: a Windows open that meets a writer's replace is denied for a moment, both versions intact
+        return _document(json.loads(read_text_across_replace(path)))
     except (OSError, ValueError) as exc:
         raise PeerLinkError("peer_links_unreadable", f"state/peer_links.json needs repair: {exc}", 503) from exc
 
