@@ -314,3 +314,17 @@ def test_chat_history_tool_exposes_only_exact_filter_fields():
         "words", "room_id", "voice", "order",  # the words reader (tests/test_chat_history_words.py)
     }
     assert tool.schema["parameters"]["additionalProperties"] is False
+
+
+def test_a_blocks_path_that_cannot_be_identified_answers_as_the_reader_does(tmp_path):
+    from ouroboros import dialogue_recall
+
+    memory = Memory(tmp_path)
+    assert dialogue_recall._durable_gaps(memory) == memory._durable_dialogue_gaps() == ([], [])  # no file at all
+    link = tmp_path / "memory" / "dialogue_blocks.json"
+    link.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        link.symlink_to(link)  # a link to itself: resolving it fails, and the reader sees no file
+    except (OSError, NotImplementedError):
+        return  # a platform that grants no symlink here
+    assert dialogue_recall._durable_gaps(memory) == memory._durable_dialogue_gaps() == ([], [])

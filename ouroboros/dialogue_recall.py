@@ -157,11 +157,12 @@ def _durable_gaps(memory: Any) -> Tuple[List[Dict[str, Any]], List[str]]:
     global _DURABLE_GAPS
     from ouroboros import utils
 
-    path, started = str((pathlib.Path(memory.drive_root) / "memory" / "dialogue_blocks.json").resolve()), time.time_ns()
+    started = time.time_ns()
     try:
+        path = str((pathlib.Path(memory.drive_root) / "memory" / "dialogue_blocks.json").resolve())
         info = os.stat(path)
-    except FileNotFoundError:
-        return [], []
+    except (OSError, RuntimeError):  # no file to identify (absent, a link to itself): the reader's own answer, unremembered
+        return memory._durable_dialogue_gaps()
     held = _DURABLE_GAPS
     if held is None or held[:2] != (path, utils.file_identity(info)):
         held = (path, utils.file_identity(info), *memory._durable_dialogue_gaps())  # stat first, then read
