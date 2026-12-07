@@ -7,23 +7,24 @@ attention cells of the same positions are still live. This module keeps at most 
 model, each at a boundary of the chat prompt: ``H0`` where the first user message's text starts (behind the system
 message and the tools) and ``G`` where the reply's opening starts. ``Llama.generate`` (``install_hybrid_checkpoints``)
 puts back the deepest state that is still a prefix of the live sequence and of the prompt, reads on from there and
-saves the states it passes. Whatever fails (a state that does not go back, a memory error, a prompt the vendor
-rendered differently, a generation that is not a chat) drops the states and the vendor reads the whole prompt, as before.
+saves the states it passes. The prompt is the vendor's own. The reply equals a cold read in the same segments;
+against the vendor's one long read its numbers differ slightly, as between two batch sizes. A state that does not
+go back, a read that raises, a prompt the vendor rendered differently and a generation that is not a chat drop the
+states, and the vendor reads the whole prompt.
 
 Memory: one buffer a state, written in place, and the tokens it stands behind, at most
-``OUROBOROS_LOCAL_CACHE_MAX_MIB`` together at every moment (160 by default, 0 turns the reuse off: what a state
-replaces is freed before the new one is allocated); short of memory the states shrink ``H0+G -> G -> none`` for the
-life of the process. Nothing
-is written to disk, and all of it ends with the server process."""
+``OUROBOROS_LOCAL_CACHE_MAX_MIB`` together at every moment in the process (160 by default, 0 turns the reuse off).
+What a state replaces is freed before the new one is allocated, and a model that saves frees what the model served
+before it held. Short of memory the states shrink ``H0+G -> G -> none`` for the life of the process. Nothing is
+written to disk, and all of it ends with the server process."""
 
 import contextlib
 import ctypes
-import hashlib
-import itertools
 import json
 import os
 import sys
 import time
+import weakref
 from array import array
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -34,7 +35,8 @@ DEFAULT_CACHE_MAX_MIB = 160
 ROLES = ("H0", "G")  # the order they are given up in when memory is short
 _PROBES = ("\u2060__ob_probe__", "\u2061__ob_probe_alt__")  # two first characters: a content starts with one at most
 _CACHE_ATTRIBUTE = "_ouroboros_checkpoints"
-_STAT_FIELDS = ("id", "cache_n", "prompt_n", "prompt_ms", "save_ms", "restore_ms", "tokenize_ms", "reason", "slots", "bytes")
+_NO_STATS = {"id": None, "cache_n": 0, "prompt_n": 0, "prompt_ms": 0.0, "save_ms": 0.0, "restore_ms": 0.0,
+             "tokenize_ms": 0.0, "reason": "inactive", "slots": {}, "bytes": 0}
 
 
 def cache_max_mib(environ: Mapping[str, str]) -> int:
@@ -62,15 +64,6 @@ def common_prefix(left, right) -> int:
     return low
 
 
-def _ids(tokens) -> list:
-    return tokens.tolist() if hasattr(tokens, "tolist") else list(tokens)
-
-
-def _sha(value: Any) -> str:
-    text = json.dumps(value, ensure_ascii=False, sort_keys=True, default=str)
-    return hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()
-
-
 def _native():
     import llama_cpp
 
@@ -83,41 +76,41 @@ def _allocate(size: int) -> bytearray:
 
 @dataclass
 class CheckpointSlot:
-    """One saved partial state: the tokens it stands behind and whose prompt family it belongs to."""
+    """One saved partial state and the tokens it stands behind."""
     role: str
     n_tokens: int = 0
     ids: array = field(default_factory=lambda: array("i"))
     buf: bytearray = field(default_factory=bytearray)
     valid: bool = False
-    epoch: tuple = ()
-    key: str = ""  # what fixed this boundary (``H0``: the system message), so the next plan need not render it again
 
 
 @dataclass
 class CheckpointPlan:
     """One chat request: the prompt its formatter rendered, the boundaries in it, and what its generation did."""
-    prompt: list
+    prompt: array
     bps: dict
-    epoch: tuple
-    keys: dict = field(default_factory=dict)
     restored: int | None = None  # tokens not read again; unknown until this request's own generation ran
-    completion: int = 0
     stats: dict = field(default_factory=dict)
 
 
-class PartialCheckpointCache:
-    """The saved states of one ``Llama``; every use is under the server's ``llama_inner_lock``."""
+_HOLDERS = weakref.WeakSet()  # the cache whose states the process holds: one at most
 
-    def __init__(self, llama: Any, max_mib: int = DEFAULT_CACHE_MAX_MIB):
-        self.model_id = id(llama)
+
+class PartialCheckpointCache:
+    """The saved states of one ``Llama``. The server's ``llama_inner_lock`` on the model is held around every use
+    but one: an abandoned stream's generators are closed later, and their end touches nothing (``_finish``)."""
+
+    def __init__(self, max_mib: int = DEFAULT_CACHE_MAX_MIB):
         self.max_bytes = max(0, int(max_mib)) * 1024 * 1024
         self.roles = list(ROLES)
         self.slots: dict[str, CheckpointSlot] = {}
         self.last: dict = {}
-        # The plan of the chat request being served, taken by its generation. It waits here, not in a context
-        # variable: a stream's generation starts at a later ``next()``, in another worker's copy of the context,
-        # while the server's lock on this model is held from the handler's call to the stream's end.
-        self.pending: CheckpointPlan | None = None
+        # ``serving``: the plan of the chat request being served; only its end writes. ``pending``: that plan until
+        # its generation takes it (here, not in a context variable: a stream's generation starts at a later
+        # ``next()``, in another worker's copy of the context). A plan no one ever read waits until the next chat
+        # replaces it; a generation of the very same tokens may use it, because a plan is only the boundaries of
+        # exactly that prompt and every state is still checked against the live sequence.
+        self.pending = self.serving = None
 
     def active(self, llama: Any) -> bool:
         """Whether this model's calls go through the states: a hybrid or recurrent model (not by the size of a partial
@@ -148,50 +141,54 @@ class PartialCheckpointCache:
             slot.valid = False
         self.last = {**self.last, "reason": reason, "slots": {}}
 
-    def prune_stale(self, live: int, tokens: list, epoch: tuple) -> None:
-        """Freshness: a state stays only while it stands behind a beginning of both the live sequence (``live``
-        tokens of it are the prompt's) and the prompt, token for token, in the same model, template and tools."""
+    def prune_stale(self, tokens: memoryview) -> None:
+        """A state stays only while it stands behind a beginning of the prompt, token for token."""
         for slot in self.slots.values():
-            if slot.valid and (slot.n_tokens > live or slot.epoch != epoch
-                               or slot.ids.tolist() != tokens[:slot.n_tokens]):
+            if slot.valid and memoryview(slot.ids) != tokens[:slot.n_tokens]:
                 slot.valid = False
 
     def best_slot(self, limit: int) -> CheckpointSlot | None:
+        """The deepest state within ``limit`` tokens: the beginning the live sequence and the prompt share, so the
+        tokens in front of it are the state's own (``prune_stale``)."""
         fit = [slot for slot in self.slots.values() if slot.valid and 0 < slot.n_tokens <= limit]
         return max(fit, key=lambda slot: slot.n_tokens) if fit else None
 
     def restore_slot(self, llama: Any, slot: CheckpointSlot) -> bool:
         """Put ``slot`` back: its whole buffer read by the library, then everything from its position on trimmed
         (the recurrent part now stands at ``n_tokens - 1``, so the trim is whole cells of the attention part). False
-        when the tokens in front are not the slot's, the library read another size, or the trim is refused
-        (``Llama.eval`` would ignore that answer and decode on): the caller resets."""
+        when the library read another size or the trim is refused (``Llama.eval`` would ignore that answer and
+        decode on): the caller resets. The vendor's own trim at this position then marks the logits stale."""
         native, size = _native(), len(slot.buf)
-        if _ids(llama.input_ids[:slot.n_tokens]) != slot.ids.tolist():
-            return False
         source = (ctypes.c_uint8 * size).from_buffer(slot.buf)
         read = native.llama_state_seq_set_data_ext(
             llama.ctx, source, size, 0, native.LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY)
         if read != size or not llama._ctx.kv_cache_seq_rm(-1, slot.n_tokens, -1):
             return False
         llama.n_tokens = slot.n_tokens
-        llama._requires_eval = True  # the logits are not this position's: the suffix read refreshes them
         return True
 
-    def _give_up_one(self) -> None:
-        """The next role is kept no more, and what it held is freed now, also the state a request was just put back from
-        (``_generate_with_plan`` still names it)."""
-        slot = self.slots.pop(self.roles.pop(0), None)
-        if slot is not None:
-            slot.valid, slot.buf, slot.ids = False, bytearray(), array("i")
+    def free(self, *roles: str) -> None:
+        """What these roles hold (every role's, when none is named) is freed now, also a state a request was just
+        put back from (``_prefill`` still names it)."""
+        for role in roles or list(self.slots):
+            slot = self.slots.pop(role, None)
+            if slot is not None:
+                slot.valid, slot.buf, slot.ids = False, bytearray(), array("i")
 
-    def save_role(self, llama: Any, role: str, n_tokens: int, tokens: list, epoch: tuple, key: str = "") -> bool:
-        """Save the live partial state as ``role``, behind the first ``n_tokens`` of ``tokens``. What the role held
-        is freed first (a buffer of the same size is written in place), so the limit holds while it is replaced
-        too; over the limit or out of memory the roles shrink (``_give_up_one``) and the save is tried again while
-        ``role`` is still kept. The state counts only once the library wrote all of it (it answers 0 on an error)."""
+    def save_role(self, llama: Any, role: str, n_tokens: int, tokens: array) -> bool:
+        """Save the live partial state as ``role``, behind the first ``n_tokens`` of ``tokens``. One model serves at
+        a time and the limit is the process's: what the model before this one held is freed first, at once and not
+        when Python collects the closed model. What the role held is freed first too (a buffer of the same size is
+        written in place), so the limit holds while it is replaced; over the limit or out of memory, for the buffer
+        or for the ids, the next role is given up and the save is tried again while ``role`` is still kept. The
+        state counts only once the library wrote all of it (it answers 0 on an error)."""
         native = _native()
         flags = native.LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY
         size = int(native.llama_state_seq_get_size_ext(llama.ctx, 0, flags))
+        if self not in _HOLDERS:
+            while _HOLDERS:
+                _HOLDERS.pop().free()
+            _HOLDERS.add(self)
         while role in self.roles:
             slot = self.slots.setdefault(role, CheckpointSlot(role))
             slot.valid, slot.ids = False, array("i")
@@ -200,29 +197,31 @@ class PartialCheckpointCache:
             try:
                 if len(slot.buf) != size:
                     slot.buf = bytearray()
-                if self.bytes - len(slot.buf) + size + slot.ids.itemsize * n_tokens > self.max_bytes:
+                if self.bytes + size + slot.ids.itemsize * n_tokens > self.max_bytes + len(slot.buf):
                     raise MemoryError("checkpoint memory limit")
                 if len(slot.buf) != size:
                     slot.buf = _allocate(size)
+                ids = tokens[:n_tokens]  # an array of exactly these ids, no list of the prompt
             except MemoryError:
-                self._give_up_one()
+                self.free(self.roles.pop(0))
                 continue
             target = (ctypes.c_uint8 * size).from_buffer(slot.buf)
             if native.llama_state_seq_get_data_ext(llama.ctx, target, size, 0, flags) != size:
                 return False
-            slot.ids = array("i", itertools.islice(tokens, n_tokens))  # no second list of the prompt
-            slot.n_tokens, slot.epoch, slot.key, slot.valid = n_tokens, epoch, key, True
+            slot.ids, slot.n_tokens, slot.valid = ids, n_tokens, True
             return True
         return False
 
 
 def cache_for(llama: Any) -> PartialCheckpointCache | None:
-    """This model's states where its calls go through them (``PartialCheckpointCache.active``), else none."""
+    """This model's states where its calls go through them (``PartialCheckpointCache.active``), else none: a model
+    without them never carries a cache."""
     cache = getattr(llama, _CACHE_ATTRIBUTE, None)
     try:
-        if not isinstance(cache, PartialCheckpointCache) or cache.model_id != id(llama):
-            cache = PartialCheckpointCache(llama, cache_max_mib(os.environ))
-            setattr(llama, _CACHE_ATTRIBUTE, cache)
+        if not isinstance(cache, PartialCheckpointCache):
+            cache = PartialCheckpointCache(cache_max_mib(os.environ))
+            if cache.active(llama):
+                setattr(llama, _CACHE_ATTRIBUTE, cache)
         return cache if cache.active(llama) else None
     except Exception:
         return None
@@ -244,16 +243,15 @@ def no_generation_formatter(chat_formatter: Any) -> Any | None:
     return pair
 
 
-def probe_mutated_msg(render, tokenize, messages: list, idx: int, full_prompt: str, prompt: list) -> int | None:
-    """Where message ``idx``'s content starts in ``prompt``, in tokens: the whole conversation rendered again with
-    that one content replaced (never a shorter list: Qwen's template refuses a conversation without a user query),
-    the common beginning of the two texts tokenized, and the tokens it shares with the prompt counted."""
+def probe_mutated_msg(render, messages: list, idx: int, full_prompt: str) -> int:
+    """Where message ``idx``'s content starts in ``full_prompt``, in characters: the whole conversation rendered
+    again with that one content replaced (never a shorter list: Qwen's template refuses a conversation without a
+    user query), and the common beginning of the texts taken."""
     shared = len(full_prompt)
     for probe in _PROBES:  # both: the content as the template prints it (trimmed, or from parts) can start with one
         mutated = [*messages[:idx], {**messages[idx], "content": probe}, *messages[idx + 1:]]
         shared = min(shared, common_prefix(full_prompt, render(mutated).prompt))
-    position = min(common_prefix(prompt, tokenize(full_prompt[:shared])), len(prompt) - 1)
-    return position if position > 0 else None
+    return shared
 
 
 def plan_boundaries(llama: Any, chat_formatter: Any, messages: list, template_arguments: Mapping | None = None,
@@ -264,124 +262,119 @@ def plan_boundaries(llama: Any, chat_formatter: Any, messages: list, template_ar
     started = time.perf_counter()
     full = chat_formatter(messages=messages, **request)
 
-    def tokenize(text: str) -> list:
-        return _ids(llama.tokenize(text.encode("utf-8"), add_bos=not full.added_special, special=True))
+    def tokenize(text: str) -> memoryview:
+        return memoryview(array("i", llama.tokenize(text.encode("utf-8"), add_bos=not full.added_special, special=True)))
 
     prompt = tokenize(full.prompt)
-    formatter = getattr(chat_formatter, "__wrapped__", chat_formatter)
-    arguments = dict(template_arguments or {})
-    epoch = (id(llama), _sha(getattr(formatter, "template", type(formatter).__name__)), _sha([request, arguments]))
-    plan = CheckpointPlan(prompt=prompt, bps={}, epoch=epoch)
+    plan = CheckpointPlan(prompt=prompt.obj, bps={})
+
+    def mark(role: str, shared: int) -> None:
+        """A boundary behind the prompt's first ``shared`` characters: the tokens they share with the prompt."""
+        position = min(common_prefix(prompt, tokenize(full.prompt[:shared])), len(prompt) - 1)
+        if position > 0:
+            plan.bps[role] = position
+
     if len(prompt) < 2:
         return plan
     if (len(messages) >= 2 and all(isinstance(message, Mapping) for message in messages[:2])
             and messages[0].get("role") == "system" and messages[1].get("role") == "user"):
-        plan.keys["H0"] = key = _sha(messages[0])
         kept = cache.slots.get("H0") if cache is not None else None
-        if (kept is not None and kept.valid and kept.epoch == epoch and kept.key == key
-                and kept.ids.tolist() == prompt[:kept.n_tokens]):
-            plan.bps["H0"] = kept.n_tokens  # the same system message and tools in front: the boundary has not moved
+        if kept is not None and kept.valid and memoryview(kept.ids) == prompt[:kept.n_tokens]:
+            plan.bps["H0"] = kept.n_tokens  # the same tokens in front: the boundary has not moved, no render needed
         else:
             with contextlib.suppress(Exception):
-                position = probe_mutated_msg(lambda changed: chat_formatter(messages=changed, **request), tokenize,
-                                             messages, 1, full.prompt, prompt)
-                if position:
-                    plan.bps["H0"] = position
+                mark("H0", probe_mutated_msg(lambda changed: chat_formatter(messages=changed, **request),
+                                             messages, 1, full.prompt))
     pair = no_generation_formatter(chat_formatter)
     if pair is not None:
         with contextlib.suppress(Exception):
-            before = pair(messages=messages, **{**request, **arguments})
-            shared = common_prefix(full.prompt, before.prompt)
-            position = min(common_prefix(prompt, tokenize(full.prompt[:shared])), len(prompt) - 1)
-            if position > 0:
-                plan.bps["G"] = position
+            before = pair(messages=messages, **{**request, **dict(template_arguments or {})})
+            mark("G", common_prefix(full.prompt, before.prompt))
     plan.stats["tokenize_ms"] = round((time.perf_counter() - started) * 1000, 3)
     return plan
 
 
 def _finish(cache: PartialCheckpointCache, plan: CheckpointPlan, reply: Any = None) -> None:
-    """The request's numbers under its reply's id (a later request replaces them), kept for
-    ``/extras/cache_stats`` and written to the server's log."""
-    restored = plan.restored or 0
-    stats = {"id": reply.get("id") if isinstance(reply, Mapping) else None, "cache_n": restored, "prompt_n": len(plan.prompt) - restored, "prompt_ms": 0.0, "save_ms": 0.0,
-             "restore_ms": 0.0, "tokenize_ms": 0.0, "reason": "not_generated", **plan.stats,
-             "slots": cache.valid_slots(), "bytes": cache.bytes}
-    cache.last = {name: stats[name] for name in _STAT_FIELDS}
+    """The end of the request being served: its numbers under its reply's id, kept for ``/extras/cache_stats`` and
+    written to the server's log. A request that never generated read nothing. An abandoned stream is closed later,
+    outside the server's lock and possibly while the next request runs: no longer the one served, it writes
+    nothing."""
+    if cache.serving is not plan:
+        return
+    cache.serving = cache.pending = None
+    cache.last = {**_NO_STATS, "reason": "not_generated", **plan.stats, "cache_n": plan.restored or 0,
+                  "id": reply.get("id") if isinstance(reply, Mapping) else None,
+                  "slots": cache.valid_slots(), "bytes": cache.bytes}
     print("ouroboros local cache: " + json.dumps(cache.last, sort_keys=True), file=sys.stderr, flush=True)
 
 
-def _ends_reply(llama: Any, token: int) -> bool:
-    try:  # the reply's end token is no completion token (``Llama._create_completion``)
-        return bool(_native().llama_vocab_is_eog(llama._model.vocab, token))
-    except Exception:
-        return False
+def _prefill(llama: Any, cache: PartialCheckpointCache, plan: CheckpointPlan, tokens) -> tuple[int, str]:
+    """Bring the live sequence to the deepest point of ``tokens`` (the plan's prompt) that needs no reading, save
+    the states of the boundaries behind it, and say how many tokens are kept and why. Token ids are compared as
+    buffers (the library's ``input_ids``, ``array("i")``), never as Python lists of them."""
+    prompt, stats = memoryview(plan.prompt), plan.stats
+    live = common_prefix(memoryview(llama.input_ids)[:llama.n_tokens], prompt)
+    cache.prune_stale(prompt)
+    if live == llama.n_tokens == len(prompt) and not llama._requires_eval:
+        return live, "exact"  # the live sequence is the prompt and its logits are ready: the vendor samples at once
+    # Continuing the live sequence, the memory is first asked to trim where the sequence ends: nothing to remove
+    # where it agrees, a refusal where a failed read left it further than the count (the vendor would then reset).
+    if live == llama.n_tokens < len(prompt) and (not live or llama._ctx.kv_cache_seq_rm(-1, live, -1)):
+        kept, reason = live, "continuation" if live else "cold"
+    else:
+        slot, clock = cache.best_slot(min(live, len(prompt) - 1)), time.perf_counter()
+        if slot is not None and cache.restore_slot(llama, slot):
+            kept, reason = slot.n_tokens, f"slot:{slot.role}"
+        else:
+            kept, reason = 0, "no_hit" if slot is None else "restore_failed"
+            cache.invalidate_all(reason)
+            llama.reset()
+        stats["restore_ms"] = round((time.perf_counter() - clock) * 1000, 3)
+    saving = 0.0
+    for boundary, role in sorted((at, role) for role, at in plan.bps.items() if llama.n_tokens < at < len(prompt)):
+        llama.eval(tokens[llama.n_tokens:boundary])
+        clock = time.perf_counter()
+        cache.save_role(llama, role, boundary, plan.prompt)
+        saving += time.perf_counter() - clock
+    stats["save_ms"] = round(saving * 1000, 3)
+    return kept, reason
 
 
 def _generate_with_plan(vendor, llama, cache: PartialCheckpointCache, plan: CheckpointPlan, tokens, args, kwargs):
-    tokens, stats = list(tokens), plan.stats
-    started = time.perf_counter()
-    held = None  # how far the prefill left the live sequence equal to the prompt
-    if tokens != plan.prompt:  # the vendor's own render differs from the plan's (a template that reads the clock)
+    started, stats = time.perf_counter(), plan.stats
+    stats["prompt_n"] = len(tokens)
+    if array("i", tokens) != plan.prompt:  # the vendor's render differs (a template that reads the clock)
         cache.invalidate_all("render_mismatch")
         stats["reason"] = "render_mismatch"
     else:
         try:
-            live = common_prefix(_ids(llama._input_ids), tokens)
-            cache.prune_stale(live, tokens, plan.epoch)
-            slot = None
-            if live == llama.n_tokens < len(tokens):
-                restored, reason = live, "continuation" if live else "cold"
-            elif (slot := cache.best_slot(min(live, len(tokens) - 1))) is not None:
-                clock = time.perf_counter()
-                put_back = cache.restore_slot(llama, slot)
-                stats["restore_ms"] = round((time.perf_counter() - clock) * 1000, 3)
-                if put_back:
-                    restored, reason = slot.n_tokens, f"slot:{slot.role}"
-                else:
-                    cache.invalidate_all("restore_failed")
-                    llama.reset()
-                    restored, reason = 0, "restore_failed"
-            else:
-                cache.invalidate_all("no_hit")
-                llama.reset()
-                restored, reason = 0, "no_hit"
-            saving = 0.0
-            for boundary, role in sorted((n, r) for r, n in plan.bps.items() if llama.n_tokens < n < len(tokens)):
-                llama.eval(tokens[llama.n_tokens:boundary])
-                clock = time.perf_counter()
-                cache.save_role(llama, role, boundary, tokens, plan.epoch, plan.keys.get(role, ""))
-                saving += time.perf_counter() - clock
-            stats["save_ms"] = round(saving * 1000, 3)
-            plan.restored, stats["reason"], held = restored, reason, llama.n_tokens
-        except Exception as error:  # the vendor reads the whole prompt, as it did before
+            plan.restored, stats["reason"] = _prefill(llama, cache, plan, tokens)
+        except Exception as error:  # the vendor reads the whole prompt
             cache.invalidate_all("prefill_failed")
             llama.reset()
-            plan.restored, stats["reason"], held = 0, f"prefill_failed:{type(error).__name__}", None
-    # The live sequence now ends at a boundary before the prompt's last token (or is empty): the vendor's own trim
-    # there removes nothing, and it reads the rest.
-    inner = vendor(llama, tokens, *args, **kwargs)
-    sent = None
+            plan.restored, stats["reason"] = 0, f"prefill_failed:{type(error).__name__}"
+        stats["prompt_n"] -= plan.restored
+    # The live sequence now ends at a boundary before the prompt's last token, is the whole prompt or is empty: the
+    # vendor's own trim there removes nothing, and it reads the rest.
+    inner, sent = vendor(llama, tokens, *args, **kwargs), None
     try:
         while True:
             try:
-                token = next(inner) if sent is None else inner.send(sent)
+                token = inner.send(sent)
             except StopIteration:
-                break
-            stats.setdefault("prompt_ms", round((time.perf_counter() - started) * 1000, 3))
-            plan.completion += not _ends_reply(llama, token)
+                return
+            finally:
+                stats.setdefault("prompt_ms", round((time.perf_counter() - started) * 1000, 3))
             sent = yield token
     finally:
         inner.close()
-        stats.setdefault("prompt_ms", round((time.perf_counter() - started) * 1000, 3))
-        if held and (llama.n_tokens < held or _ids(llama._input_ids[:held]) != tokens[:held]):
-            cache.invalidate_all("sequence_moved")
 
 
 def install_hybrid_checkpoints(llama_class: Any = None) -> None:
     """Patch this server process once: ``Llama.generate`` puts back and saves partial states for the chat request
     whose plan waits on the model's cache (``serve_chat``), after the vendor's own checks of the window and of its
     cache (``Llama._create_completion``); any other generation (``/v1/completions``) drops the states first. An
-    embedding calls no ``generate`` and ends in an empty sequence, which no state stands behind."""
+    embedding on a chat model is refused before the memory is touched, and the states stay."""
     llama_class = llama_class or getattr(_native(), "Llama", None)
     vendor = getattr(llama_class, "generate", None)
     if vendor is None or getattr(vendor, "_ouroboros_checkpoints", False):
@@ -394,6 +387,7 @@ def install_hybrid_checkpoints(llama_class: Any = None) -> None:
             return
         plan, cache.pending = cache.pending, None
         if plan is None or not cache.active(self):
+            cache.serving = None  # whatever was being served, its end is no longer the newest
             cache.invalidate_all("foreign_eval")
             yield from vendor(self, tokens, *args, **kwargs)
             return
@@ -404,32 +398,16 @@ def install_hybrid_checkpoints(llama_class: Any = None) -> None:
     llama_class.generate = generate
 
 
-def _usage_chunk(last: Mapping, plan: CheckpointPlan) -> dict:
-    prompt = len(plan.prompt)
-    return {"id": last.get("id"), "object": "chat.completion.chunk", "created": last.get("created"),
-            "model": last.get("model"), "choices": [],
-            "usage": {"prompt_tokens": prompt, "completion_tokens": plan.completion,
-                      "total_tokens": prompt + plan.completion,
-                      "prompt_tokens_details": {"cached_tokens": plan.restored}}}
-
-
 def _stream(chunks, cache: PartialCheckpointCache, plan: CheckpointPlan):
-    """The vendor's chunks, then one usage chunk in OpenAI's shape. A stream closed early ends the vendor's
-    generator too. A stream no one ever read leaves its plan waiting: the next chat replaces it, and any other
-    generation is not its prompt (``render_mismatch``) and reads whole."""
+    """Exactly the vendor's chunks; the request's numbers are written at their end. A stream closed early ends the
+    vendor's generator too."""
     last = None
     try:
-        for chunk in chunks:
-            if isinstance(chunk, Mapping):
-                last = chunk
-            yield chunk
-        if last is not None and plan.restored is not None:
-            yield _usage_chunk(last, plan)
+        for last in chunks:
+            yield last
     finally:
         with contextlib.suppress(Exception):
             chunks.close()
-        if cache.pending is plan:
-            cache.pending = None
         _finish(cache, plan, last)
 
 
@@ -440,28 +418,24 @@ def serve_chat(call, chat_formatter, template_arguments: Mapping, *, llama, mess
     what the handler hands it beside the messages.
 
     The reply says how many prompt tokens were not read again in the standard
-    ``usage.prompt_tokens_details.cached_tokens`` (in a stream: one last chunk carrying ``usage``), when this
-    request's generation established it. A model without states, and a request whose plan cannot be made, get the
-    vendor's reply unchanged."""
+    ``usage.prompt_tokens_details.cached_tokens``, when this request's generation established it; a stream is the
+    vendor's chunks alone, its numbers in ``/extras/cache_stats``. A model without states, and a request whose
+    plan cannot be made, get the vendor's reply unchanged."""
     cache = cache_for(llama)
     if cache is None:
         return call()
     try:
         plan = plan_boundaries(llama, chat_formatter, messages, template_arguments, cache, **request)
     except Exception:
-        return call()  # the vendor's own render answers, as before
-    with contextlib.suppress(Exception):
-        _native().llama_perf_context_reset(llama.ctx)
-    cache.pending = plan
+        return call()  # the vendor's own render answers
+    cache.pending = cache.serving = plan
     try:
         reply = call()
     except BaseException:
-        cache.pending = None
         _finish(cache, plan)
         raise
     if stream and not isinstance(reply, Mapping):
         return _stream(iter(reply), cache, plan)
-    cache.pending = None
     _finish(cache, plan, reply)
     usage = reply.get("usage") if isinstance(reply, dict) else None
     if isinstance(usage, dict) and plan.restored is not None:
@@ -470,9 +444,6 @@ def serve_chat(call, chat_formatter, template_arguments: Mapping, *, llama, mess
 
 
 def cache_stats(llama: Any) -> dict:
-    """The last chat request's numbers on ``llama`` (``/extras/cache_stats``); zeros where it keeps no states."""
+    """The last chat request's numbers on ``llama`` (``/extras/cache_stats``); ``inactive`` where it keeps no states."""
     cache = getattr(llama, _CACHE_ATTRIBUTE, None)
-    known = cache.last if isinstance(cache, PartialCheckpointCache) else {}
-    empty = {"id": None, "cache_n": 0, "prompt_n": 0, "prompt_ms": 0.0, "save_ms": 0.0, "restore_ms": 0.0, "tokenize_ms": 0.0,
-             "reason": "inactive", "slots": {}, "bytes": 0}
-    return {name: known.get(name, empty[name]) for name in _STAT_FIELDS}
+    return {**_NO_STATS, **(cache.last if isinstance(cache, PartialCheckpointCache) else {})}

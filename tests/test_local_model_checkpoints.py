@@ -6,13 +6,16 @@ route's contract, the reply's fields through the vendor's own FastAPI route, and
 cells that can). The first three need the real library and are skipped without it; the stand-in needs none."""
 
 import ctypes
+import importlib
 import inspect
 import itertools
 import json
 import pathlib
 import struct
 import sys
+import tracemalloc
 import weakref
+from array import array
 from types import ModuleType, SimpleNamespace
 
 import pytest
@@ -42,6 +45,7 @@ class _Memory:
         self.cells, self.state = [], (-1, 17)
         self.decoded = self.saves = self.restores = self.clears = 0
         self.refuse_restore = self.refuse_trim = self.refuse_save = False
+        self.fail_from = None  # a position whose read fails, once, after that one token went into the memory
 
     def kv_cache_seq_rm(self, seq_id, p0, p1):
         assert seq_id == -1 and p1 == -1  # the vendor's own spelling of "this sequence, from p0 on"
@@ -66,6 +70,9 @@ class _Memory:
             position, value = self.state
             self.cells.append((token * 31 + len(self.cells)) % 9973)
             self.state = (position + 1, (value * 1103515245 + token + 12345) % 2 ** 31)
+            if self.fail_from is not None and len(self.cells) > self.fail_from:
+                self.fail_from = None
+                raise RuntimeError("llama_decode returned -2")
         self.decoded += len(tokens)
 
     def sample(self) -> int:
@@ -80,7 +87,7 @@ class FakeLlama:
     def __init__(self, hybrid: bool = True, n_ctx: int = 4096, state_size: int = 64):
         self._is_hybrid, self._is_recurrent, self.cache = hybrid, False, None
         self._ctx = self.ctx = _Memory(hybrid, state_size)
-        self.input_ids = [0] * n_ctx if numpy is None else numpy.zeros(n_ctx, dtype=numpy.intc)
+        self.input_ids = array("i", [0] * n_ctx) if numpy is None else numpy.zeros(n_ctx, dtype=numpy.intc)
         self._n_ctx, self.n_tokens, self._requires_eval = n_ctx, 0, True
         self._model, self.context_params = SimpleNamespace(vocab=None), SimpleNamespace(embeddings=False)
         self.verbose, self.chat_handler, self.chat_format, self._chat_handlers = False, None, "fixture", {}
@@ -104,7 +111,7 @@ class FakeLlama:
         tokens = list(tokens)
         self._ctx.kv_cache_seq_rm(-1, self.n_tokens, -1)
         self._ctx.decode(tokens, self.n_tokens)
-        self.input_ids[self.n_tokens:self.n_tokens + len(tokens)] = tokens
+        self.input_ids[self.n_tokens:self.n_tokens + len(tokens)] = array("i", tokens)
         self.n_tokens += len(tokens)
         self._requires_eval = False
 
@@ -137,11 +144,12 @@ class FakeLlama:
         self.reset()
         return [0.0]
 
-    def _create_completion(self, prompt, stream, max_tokens):
+    def _create_completion(self, prompt, stream, max_tokens, logprobs=None):
         if len(prompt) >= self._n_ctx:
             raise ValueError(f"Requested tokens ({len(prompt)}) exceed context window of {self._n_ctx}")
         self.prompts.append(list(prompt))
-        base = {"id": "cmpl-fixture", "object": "text_completion", "created": 1, "model": "fixture"}
+        base = {"id": f"cmpl-fixture-{len(self.prompts)}", "object": "text_completion", "created": 1,
+                "model": "fixture"}
         written, finish = [], "length"
         for token in self.generate(prompt):
             if token == EOG:
@@ -155,13 +163,19 @@ class FakeLlama:
         if stream:
             yield {**base, "choices": [{"text": "", "index": 0, "logprobs": None, "finish_reason": finish}]}
             return
-        yield {**base, "choices": [{"text": " ".join(map(str, written)), "index": 0, "logprobs": None,
+        scores = None
+        if logprobs is not None:  # the vendor's numbers there are ``numpy.float32`` (``Llama._create_completion``)
+            words = [str(token) for token in written]
+            scores = {"tokens": words, "text_offset": list(range(len(words))),
+                      "token_logprobs": [numpy.float32(-0.25)] * len(words),
+                      "top_logprobs": [{word: numpy.float32(-0.25)} for word in words]}
+        yield {**base, "choices": [{"text": " ".join(map(str, written)), "index": 0, "logprobs": scores,
                                     "finish_reason": finish}],
                "usage": {"prompt_tokens": len(prompt), "completion_tokens": len(written),
                          "total_tokens": len(prompt) + len(written)}}
 
-    def create_completion(self, prompt, stream=False, max_tokens=16, **_sampling):
-        chunks = self._create_completion(list(prompt), stream, max_tokens or 6)
+    def create_completion(self, prompt, stream=False, max_tokens=16, logprobs=None, **_sampling):
+        chunks = self._create_completion(list(prompt), stream, max_tokens or 6, logprobs)
         return chunks if stream else next(chunks)
 
     def create_chat_completion(self, **kwargs):
@@ -243,8 +257,6 @@ def stand_in(monkeypatch):
     ``chat`` serves one request through the model's own ``create_chat_completion``, as the server does."""
     module = ModuleType("llama_cpp")
     module.LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY = 1
-    module.llama_perf_context_reset = lambda ctx: None
-    module.llama_vocab_is_eog = lambda vocab, token: token == EOG
     module.llama_chat_format = SimpleNamespace(
         Jinja2ChatFormatter=FakeFormatter, chat_formatter_to_chat_completion_handler=_fake_vendor_handler,
         get_chat_completion_handler=lambda name: None)
@@ -324,7 +336,7 @@ def _plan(served, messages, arguments=None, **request):
     with local_model_server._bound_template_arguments(arguments or {}):
         plan = checkpoints.plan_boundaries(_Bytes(), served.chat_formatter, messages, arguments or {}, None, **request)
         prompt = served.chat_formatter(messages=messages, **request).prompt.encode("utf-8")
-    assert plan.prompt == list(prompt)
+    assert plan.prompt.tolist() == list(prompt)
     return plan, {role: (prompt[:at].decode("utf-8"), prompt[at:].decode("utf-8")) for role, at in plan.bps.items()}
 
 
@@ -351,10 +363,10 @@ def test_a_tool_round_keeps_the_first_boundary_and_moves_the_replys_opening(serv
     second = [*first, call, {"role": "tool", "tool_call_id": "call_1", "content": "the file"}]
     one, cut_one = _plan(served, first, tools=TOOLS)
     two, cut_two = _plan(served, second, tools=TOOLS)
-    assert one.bps["H0"] == two.bps["H0"] and one.epoch[1:] == two.epoch[1:]
+    assert one.bps["H0"] == two.bps["H0"]
     assert two.prompt[:one.bps["G"]] == one.prompt[:one.bps["G"]]  # the round before is a beginning of this one
     assert two.bps["G"] > one.bps["G"] and cut_two["G"][1] == OPENING and "/x" in cut_two["G"][0]
-    assert _plan(served, first)[0].epoch[1:] != one.epoch[1:]  # other tools: another family of prompts
+    assert _plan(served, first)[0].bps["H0"] < one.bps["H0"]  # the tools are printed in front of the first boundary
 
 
 def test_a_template_that_refuses_one_boundarys_render_loses_that_boundary_alone(served):
@@ -418,17 +430,19 @@ def test_the_vendor_checks_the_window_and_its_cache_before_it_generates(served):
 
 @pytest.fixture
 def http(served, monkeypatch):
-    """The vendor's own chat route over a stand-in model whose handler the owned factory built."""
+    """The vendor's own chat route over a stand-in model whose handler the owned factory built. The vendor builds
+    its routes when its server module is imported: the module is imported anew, as a fresh server process imports
+    it, with the usage type as ``main`` leaves it (``named``) or as the vendor ships it."""
     fastapi = pytest.importorskip("fastapi")
     server = pytest.importorskip("llama_cpp.server.app")
+    from llama_cpp import llama_types
     from starlette.testclient import TestClient
 
     holder = SimpleNamespace()
     _partial_state_functions(holder)
     for name, function in vars(holder).items():
         monkeypatch.setattr(served.llama, name, function)
-    monkeypatch.setattr(served.llama, "llama_perf_context_reset", lambda ctx: None)
-    monkeypatch.setattr(served.llama, "llama_vocab_is_eog", lambda vocab, token: token == EOG)
+
     class Llama(FakeLlama):
         def create_chat_completion(self, **kwargs):  # the vendor's own method, as the stream route calls it
             return served.llama.Llama.create_chat_completion(self, **kwargs)
@@ -437,22 +451,26 @@ def http(served, monkeypatch):
     model = Llama()
     model._chat_handlers = {"fixture": served.handler}
     proxy = type("Proxy", (), {"_current_model": model, "__call__": lambda self, _name: model})()
-    monkeypatch.setattr(server, "_llama_proxy", proxy)
-    monkeypatch.setattr(server, "_server_settings", SimpleNamespace(api_key=None, interrupt_requests=False))
+    shipped = dict(llama_types.CompletionUsage.__annotations__)
+    shipped.pop("prompt_tokens_details", None)
 
-    [route] = [route for route in server.router.routes if getattr(route, "path", None) == "/v1/chat/completions"]
-    for name in ("response_model", "response_field"):  # the vendor's one router: as it was, afterwards
-        monkeypatch.setattr(route, name, getattr(route, name))
-
-    def client(passthrough=True):
-        if passthrough:
-            local_model_server.drop_chat_response_model()  # before the app exists, as ``main`` does
+    def client(named=True):
+        llama_types.CompletionUsage.__annotations__ = dict(shipped)
+        if named:
+            local_model_server.name_cached_tokens_in_usage()  # before the server module is imported, as ``main`` does
+        importlib.reload(server)
+        monkeypatch.setattr(server, "_llama_proxy", proxy)
+        monkeypatch.setattr(server, "_server_settings", SimpleNamespace(api_key=None, interrupt_requests=False))
         app = fastapi.FastAPI()
         app.include_router(server.router)
         app = local_model_server.with_measurement_route(app)
         return TestClient(local_model_server.with_template_arguments(app))
 
-    return SimpleNamespace(client=client, model=model)
+    try:
+        yield SimpleNamespace(client=client, model=model)
+    finally:
+        llama_types.CompletionUsage.__annotations__ = shipped
+        importlib.reload(server)
 
 
 def _body(user: str, **more) -> dict:
@@ -460,7 +478,7 @@ def _body(user: str, **more) -> dict:
         {"role": "system", "content": "You are Ouroboros."}, {"role": "user", "content": user}], **more}
 
 
-def test_the_serialized_reply_and_the_last_stream_chunk_carry_the_cached_tokens_the_host_reads(http):
+def test_the_serialized_reply_carries_the_cached_tokens_the_host_reads_and_a_stream_only_the_vendors_chunks(http):
     with http.client() as client:
         first = client.post("/v1/chat/completions", json=_body("one"))
         assert first.status_code == 200, first.text
@@ -476,34 +494,82 @@ def test_the_serialized_reply_and_the_last_stream_chunk_carry_the_cached_tokens_
         assert stats["cache_n"] == kept and stats["prompt_n"] == second["prompt_tokens"] - kept
         assert stats["reason"] == "slot:H0" and set(stats["slots"]) == {"H0", "G"}
         assert stats["bytes"] == 128 + 4 * sum(stats["slots"].values())
-        assert stats["id"] == json.loads(second_reply.text)["id"]  # whose numbers these are
+        # whose numbers these are: every reply has its own id, and the last one's is the one reported
+        assert stats["id"] == json.loads(second_reply.text)["id"] != json.loads(first.text)["id"]
         assert set(stats) == {"process_id", "id", "cache_n", "prompt_n", "prompt_ms", "save_ms", "restore_ms",
                               "tokenize_ms", "reason", "slots", "bytes"}
+        assert "timings" not in json.loads(first.text)
 
         stream = client.post("/v1/chat/completions", json=_body("three", stream=True))
         assert stream.status_code == 200, stream.text
         events = [line[len("data: "):] for line in stream.text.splitlines() if line.startswith("data: ")]
         assert events[-1] == "[DONE]"
         chunks = [json.loads(event) for event in events[:-1]]
-        last = chunks[-1]
-        assert last["choices"] == [] and last["object"] == "chat.completion.chunk"
-        assert (last["id"], last["model"], last["created"]) == tuple(chunks[0][key] for key in ("id", "model", "created"))
-        assert last["usage"]["prompt_tokens_details"] == {"cached_tokens": kept}
-        assert cache_read_count(last["usage"]) == kept and not malformed_token_counts(last["usage"])
-        written = sum(1 for chunk in chunks[:-1] if chunk["choices"][0]["delta"].get("content"))
-        assert last["usage"]["completion_tokens"] == written > 0
-        assert last["usage"]["total_tokens"] == last["usage"]["prompt_tokens"] + written
-        assert all("usage" not in chunk and "timings" not in chunk for chunk in chunks[:-1])
-        assert "timings" not in json.loads(first.text)
-        assert client.get("/extras/cache_stats").json()["id"] == last["id"]
+        # no chunk of ours: each has its choice, as a client that reads ``choices[0]`` expects, and none a usage
+        assert chunks and all(len(chunk["choices"]) == 1 and "usage" not in chunk for chunk in chunks)
+        assert "".join(chunk["choices"][0]["delta"].get("content") or "" for chunk in chunks).strip()
+        stats = client.get("/extras/cache_stats").json()  # a stream's numbers are here
+        assert stats["id"] == chunks[-1]["id"] != json.loads(second_reply.text)["id"]
+        assert stats["cache_n"] == kept and stats["reason"] == "slot:H0"
 
 
-def test_the_vendors_own_response_model_would_drop_the_field(http):
-    """Why ``drop_chat_response_model``: without it FastAPI serializes through the vendor's declared model, which
-    names no ``prompt_tokens_details``."""
-    with http.client(passthrough=False) as client:
+def test_the_vendors_response_model_still_converts_and_describes_the_reply(http):
+    """The usage type names the one more field, and the vendor's declared model stays on the route: a reply with
+    ``logprobs`` (``numpy.float32`` from the vendor, which only that model turns into numbers) answers 200, a field
+    nobody declared is still filtered, and ``/openapi.json`` describes all of it with no reference left dangling."""
+    vendor = http.model.create_completion
+
+    def with_an_undeclared_field(**kwargs):
+        return {**vendor(**kwargs), "undeclared": "fixture"}
+
+    http.model.create_completion = with_an_undeclared_field
+    with http.client() as client:
+        reply = client.post("/v1/chat/completions", json=_body("one", logprobs=True, top_logprobs=1))
+        assert reply.status_code == 200, reply.text
+        body = reply.json()
+        scored = body["choices"][0]["logprobs"]["content"]
+        assert scored and all(token["logprob"] == -0.25 and token["top_logprobs"][0]["logprob"] == -0.25
+                              for token in scored)
+        assert body["usage"]["prompt_tokens_details"] == {"cached_tokens": 0} and "undeclared" not in body
+        described = client.get("/openapi.json")
+        assert described.status_code == 200, described.text
+        schemas = described.json()["components"]["schemas"]
+        assert "cached_tokens" in json.dumps(schemas["CompletionUsage"]["properties"]["prompt_tokens_details"]) or \
+            "cached_tokens" in json.dumps(schemas.get("PromptTokensDetails", {}))
+        assert "prompt_tokens_details" not in schemas["CompletionUsage"].get("required", [])
+        named = {name.rsplit("/", 1)[1] for name in _references(described.json())}
+        assert "CreateChatCompletionResponse" in named and named <= set(schemas)
+
+
+def _references(node):
+    if isinstance(node, dict):
+        for key, value in node.items():
+            if key == "$ref" and isinstance(value, str):
+                yield value
+            else:
+                yield from _references(value)
+    elif isinstance(node, list):
+        for value in node:
+            yield from _references(value)
+
+
+def test_the_response_model_as_the_vendor_ships_it_would_drop_the_field(http):
+    """Why ``name_cached_tokens_in_usage``: FastAPI serializes through the vendor's declared model, which names no
+    ``prompt_tokens_details`` of its own."""
+    with http.client(named=False) as client:
         usage = json.loads(client.post("/v1/chat/completions", json=_body("one")).text)["usage"]
     assert "prompt_tokens_details" not in usage and cache_read_count(usage) is None
+    main = inspect.getsource(local_model_server.main)  # so ``main`` names it before it imports the vendor's server
+    assert 0 < main.index("name_cached_tokens_in_usage()") < main.index("from llama_cpp.server")
+
+
+def test_a_vendor_without_that_usage_type_keeps_its_reply_as_it_was(stand_in):
+    """The stand-in ``llama_cpp`` has no ``llama_types``: naming the field is then nothing, and never an error."""
+    local_model_server.name_cached_tokens_in_usage()
+    stand_in.module.llama_types = SimpleNamespace()  # the module, without the type
+    local_model_server.name_cached_tokens_in_usage()
+    reply = stand_in.chat(stand_in.Llama(hybrid=False), _conversation("first"))
+    assert set(reply["usage"]) == {"prompt_tokens", "completion_tokens", "total_tokens"}
 
 
 # 4. The reuse itself, on the stand-in hybrid model.
@@ -560,9 +626,10 @@ def test_a_state_is_put_back_only_behind_a_beginning_of_the_live_sequence(stand_
 
 def _planned(model, tokens, bps):
     """One generation of ``tokens`` under a hand-made plan, as a chat whose prompt has these boundaries."""
-    plan = checkpoints.CheckpointPlan(prompt=list(tokens), bps=dict(bps), epoch=("fixture",))
+    plan = checkpoints.CheckpointPlan(prompt=tokens if isinstance(tokens, array) else array("i", tokens),
+                                      bps=dict(bps))
     checkpoints.cache_for(model).pending = plan
-    return model.create_completion(tokens, max_tokens=4)["choices"][0]["text"], plan
+    return model.create_completion(list(tokens), max_tokens=4)["choices"][0]["text"], plan
 
 
 def test_a_state_left_behind_by_an_older_prompt_is_dropped_before_the_live_sequence_grows_past_it(stand_in):
@@ -583,12 +650,77 @@ def test_a_state_left_behind_by_an_older_prompt_is_dropped_before_the_live_seque
     assert text == stand_in.Llama().create_completion(third, max_tokens=4)["choices"][0]["text"]
 
 
+def test_the_deepest_usable_state_leaves_the_prompts_last_token_to_read(stand_in):
+    """A state behind the whole prompt cannot serve it: the logits of its last position are not saved with it, so
+    the last token is always read. The state one boundary back is taken."""
+    first = list(range(100, 120))
+    model = stand_in.Llama()
+    _planned(model, first, {"H0": 5, "G": 12})
+    text, plan = _planned(model, first[:12], {})
+    assert plan.restored == 5 and plan.stats["reason"] == "slot:H0"
+    assert text == stand_in.Llama().create_completion(first[:12], max_tokens=4)["choices"][0]["text"]
+
+
+def test_a_prompt_that_is_exactly_the_live_sequence_with_its_logits_ready_is_not_read_again(stand_in):
+    """The vendor's own exact hit: the same request again after a reply of one token. Nothing is reset or read."""
+    model = stand_in.Llama()
+    one = stand_in.chat(model, _conversation("first"), max_tokens=1)
+    cache = getattr(model, checkpoints._CACHE_ATTRIBUTE)
+    decoded, resets, restores = model.ctx.decoded, model.resets, model.ctx.restores
+    two = stand_in.chat(model, _conversation("first"), max_tokens=1)
+    assert (model.ctx.decoded, model.resets, model.ctx.restores) == (decoded, resets, restores)
+    assert _text(two) == _text(one) and _cached(two) == two["usage"]["prompt_tokens"]
+    assert cache.last["reason"] == "exact" and cache.last["prompt_n"] == 0
+    assert cache.valid_slots().keys() == {"H0", "G"}
+    model._requires_eval = True  # the logits are not this position's: the last token is read, from the state before
+    three = stand_in.chat(model, _conversation("first"), max_tokens=1)
+    assert _text(three) == _text(one) and cache.last["reason"] == "slot:G" and model.resets == resets
+
+
+def test_a_read_that_raises_inside_the_layer_ends_in_a_full_read_and_a_right_answer(stand_in):
+    expected = _text(stand_in.chat(stand_in.Llama(), _conversation("first")))
+    model = stand_in.Llama()
+    model.ctx.fail_from = 3  # inside the read up to the first boundary
+    reply = stand_in.chat(model, _conversation("first"))
+    cache = getattr(model, checkpoints._CACHE_ATTRIBUTE)
+    assert _text(reply) == expected and _cached(reply) == 0
+    assert cache.last["reason"] == "prefill_failed:RuntimeError" and cache.valid_slots() == {}
+    assert cache.last["prompt_n"] == reply["usage"]["prompt_tokens"]
+
+
+@pytest.mark.parametrize("states", [True, False])
+def test_a_failed_read_is_not_counted_as_kept(stand_in, states):
+    """A read that fails in the vendor's part leaves the memory one token further than the count. The same request
+    again continues the live sequence by the count, but the memory refuses the trim there (the vendor would reset
+    and read everything): the deepest state goes back, or without one the whole prompt is read and none is counted."""
+    messages = _conversation("second")
+    expected = _text(stand_in.chat(stand_in.Llama(), messages))
+    model = stand_in.Llama()
+    model.ctx.refuse_save = not states
+    stand_in.chat(model, _conversation("first"))
+    cache = getattr(model, checkpoints._CACHE_ATTRIBUTE)
+    opening = len(stand_in.formatter(messages=messages).prompt) - len("<assistant><think>")
+    model.ctx.fail_from = opening  # the first token the vendor reads behind the reply's opening
+    with pytest.raises(RuntimeError, match="llama_decode"):
+        stand_in.chat(model, messages)
+    assert model.n_tokens == opening and len(model.ctx.cells) == opening + 1
+    before = model.ctx.decoded
+    reply = stand_in.chat(model, messages)
+    assert _text(reply) == expected
+    if states:
+        assert _cached(reply) == opening and cache.last["reason"] == "slot:G"
+        assert model.ctx.decoded - before < len(model.prompts[-1]) - opening + 8
+    else:
+        assert _cached(reply) == 0 and cache.last["reason"] == "no_hit"
+        assert cache.last["prompt_n"] == len(model.prompts[-1]) <= model.ctx.decoded - before
+
+
 @pytest.mark.parametrize("foreign", ["completion", "embedding"])
 def test_a_foreign_call_between_two_chats_drops_the_states(stand_in, foreign):
     """A completion that is not a chat leaves a live sequence the states were not saved in front of: they are
     dropped, the completion's own text is the vendor's, and the next chat does not put the first one's state back,
-    however long their common beginning. An embedding calls no ``generate`` and ends in an empty sequence, which
-    no state stands behind."""
+    however long their common beginning. An embedding on a chat model is refused before the memory is touched,
+    and the states stay."""
     model = stand_in.Llama()
     stand_in.chat(model, _conversation("first"))
     cache = getattr(model, checkpoints._CACHE_ATTRIBUTE)
@@ -609,8 +741,8 @@ def test_a_foreign_call_between_two_chats_drops_the_states(stand_in, foreign):
     restores = model.ctx.restores
     after = stand_in.chat(model, _conversation("third"))
     assert _cached(after) == 0 and model.ctx.restores == restores and cache.last["reason"] == "no_hit"
-    assert _text(after) == _text(stand_in.chat(stand_in.Llama(), _conversation("third")))
     assert cache.valid_slots().keys() == {"H0", "G"}  # and it saved its own
+    assert _text(after) == _text(stand_in.chat(stand_in.Llama(), _conversation("third")))
 
 
 def test_a_prompt_the_vendor_rendered_differently_is_read_whole(stand_in):
@@ -636,7 +768,9 @@ def test_a_prompt_past_the_window_is_refused_by_the_vendor_before_any_state_move
     with pytest.raises(ValueError, match="exceed context window of 400"):
         stand_in.chat(model, _conversation("too long " * 60))
     assert (model.ctx.decoded, cache.valid_slots(), model.n_tokens) == (decoded, kept, live)
-    assert model.ctx.restores == 0 and cache.pending is None
+    assert model.ctx.restores == 0 and cache.pending is None and cache.serving is None
+    # a request that never generated read nothing
+    assert (cache.last["reason"], cache.last["prompt_n"], cache.last["cache_n"]) == ("not_generated", 0, 0)
     assert _cached(stand_in.chat(model, _conversation("second"))) == kept["H0"]  # and the states still serve
 
 
@@ -650,10 +784,12 @@ def test_a_plain_transformer_keeps_the_vendors_own_trim_and_no_states(stand_in):
     assert "prompt_tokens_details" not in one["usage"] and "prompt_tokens_details" not in two["usage"]
     assert model.ctx.saves == model.ctx.restores == 0 and model.resets == 1
     assert model.ctx.decoded - before < len(model.prompts[-1]) // 2  # the vendor trimmed to the common beginning
-    assert not getattr(model, checkpoints._CACHE_ATTRIBUTE).slots
     assert _text(two) == _text(stand_in.chat(stand_in.Llama(hybrid=False), _conversation("second")))
     chunks = list(stand_in.chat(model, _conversation("third"), stream=True))
     assert all(chunk["choices"] and "usage" not in chunk for chunk in chunks)  # the vendor's stream, unchanged
+    # a model without the layer never carries a cache: its numbers say so, whatever it generated
+    assert not hasattr(model, checkpoints._CACHE_ATTRIBUTE)
+    assert checkpoints.cache_stats(model) == {**checkpoints._NO_STATS, "reason": "inactive"}
 
 
 @pytest.mark.parametrize("off", ["library_0_3_19", "limit_zero", "vendor_cache", "embeddings"])
@@ -673,6 +809,7 @@ def test_a_library_without_partial_states_a_zero_limit_or_a_vendor_cache_reads_w
     reply = stand_in.chat(model, _conversation("second"))
     assert "prompt_tokens_details" not in reply["usage"] and model.ctx.saves == model.ctx.restores == 0
     assert model.ctx.decoded - before >= len(model.prompts[-1])  # the hybrid model's whole read, as before
+    assert checkpoints.cache_stats(model)["reason"] == "inactive"
     cold = stand_in.Llama()
     cold.cache, cold.context_params = model.cache, model.context_params
     assert _text(reply) == _text(stand_in.chat(cold, _conversation("second")))
@@ -725,6 +862,64 @@ def test_short_of_memory_the_states_shrink_to_one_then_none_and_the_reply_stays(
     assert _text(stand_in.chat(model, _conversation("second"))) == expected
 
 
+def test_short_of_memory_for_the_ids_the_role_is_given_up_as_for_a_buffer(stand_in):
+    class Short(array):  # the copy of the ids behind the first state cannot be had
+        refusals = 1
+
+        def __getitem__(self, key):
+            if isinstance(key, slice) and Short.refusals:
+                Short.refusals -= 1
+                raise MemoryError
+            return super().__getitem__(key)
+
+    tokens = list(range(100, 120))
+    model = stand_in.Llama()
+    text, plan = _planned(model, Short("i", tokens), {"H0": 5, "G": 12})
+    cache = getattr(model, checkpoints._CACHE_ATTRIBUTE)
+    assert plan.stats["reason"] == "cold" and cache.roles == ["G"] and cache.valid_slots() == {"G": 12}
+    assert cache.bytes == 64 + 4 * 12  # what the given-up role's buffer held is freed
+    assert text == stand_in.Llama().create_completion(tokens, max_tokens=4)["choices"][0]["text"]
+    assert _planned(model, tokens[:14] + [1, 2], {})[1].stats["reason"] == "slot:G"  # no read from the start again
+
+
+def test_the_limit_is_the_processs_a_model_that_saves_frees_what_the_model_before_it_held(stand_in):
+    """One model serves at a time. The model before may still be referenced (a sampler callback keeps a closed
+    ``Llama`` alive until Python collects it): its states are freed when the next model saves, not then."""
+    old, new = stand_in.Llama(), stand_in.Llama()
+    stand_in.chat(old, _conversation("first"))
+    held = getattr(old, checkpoints._CACHE_ATTRIBUTE)
+    buffers = [weakref.ref(slot) for slot in held.slots.values()]
+    assert held.bytes > 128 and len(buffers) == 2
+    stand_in.chat(new, _conversation("first"))
+    serving = getattr(new, checkpoints._CACHE_ATTRIBUTE)
+    assert held.bytes == 0 and held.slots == {} and serving.valid_slots().keys() == {"H0", "G"}
+    assert all(ref() is None or not ref().buf for ref in buffers)
+    reply = stand_in.chat(old, _conversation("second"))  # the first model again: it reads whole and takes over
+    assert _cached(reply) == 0 and held.last["reason"] == "no_hit"
+    assert serving.bytes == 0 and held.valid_slots().keys() == {"H0", "G"}
+    assert _text(reply) == _text(stand_in.chat(stand_in.Llama(), _conversation("second")))
+
+
+def test_token_sequences_are_compared_without_python_lists_of_them(stand_in):
+    """A request's own copies stay small: the saved ids, the prompt and the live sequence are compared as buffers.
+    A Python list of 200 thousand ids alone is 1.6 MB of pointers."""
+    count = 200_000
+    prompt = array("i", range(count))
+    live = array("i", range(count)) if numpy is None else numpy.arange(count, dtype=numpy.intc)
+    cache = checkpoints.PartialCheckpointCache(1)
+    cache.slots["G"] = checkpoints.CheckpointSlot("G", n_tokens=count - 1, ids=prompt[:count - 1], valid=True)
+    tracemalloc.start()
+    try:
+        cache.prune_stale(memoryview(prompt))
+        shared = checkpoints.common_prefix(memoryview(live)[:count - 7], memoryview(prompt))
+        same = array("i", prompt) != prompt  # how a generation's tokens are held against the plan's
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert cache.valid_slots() == {"G": count - 1} and shared == count - 7 and same is False
+    assert peak < 4 * count + 64 * 1024  # one buffer of ids at most, never a list of them
+
+
 def test_the_limit_holds_while_a_state_is_replaced_or_given_up(stand_in, monkeypatch):
     """The owner's limit is on every moment, counted on the buffers that are really alive: one of another size is
     allocated only after the one it replaces is freed, and a state given up for it is freed at once, also the one
@@ -758,13 +953,14 @@ def test_the_limit_holds_while_a_state_is_replaced_or_given_up(stand_in, monkeyp
 
 
 def test_a_state_that_does_not_go_back_whole_costs_a_full_read_not_an_error(stand_in):
+    expected = _text(stand_in.chat(stand_in.Llama(), _conversation("second")))
     model = stand_in.Llama()
     stand_in.chat(model, _conversation("first"))
     cache = getattr(model, checkpoints._CACHE_ATTRIBUTE)
     model.ctx.refuse_restore = True
     reply = stand_in.chat(model, _conversation("second"))
     assert _cached(reply) == 0 and cache.last["reason"] == "restore_failed"
-    assert _text(reply) == _text(stand_in.chat(stand_in.Llama(), _conversation("second")))
+    assert _text(reply) == expected
     model.ctx.refuse_restore = False
     assert _cached(stand_in.chat(model, _conversation("third"))) == cache.slots["H0"].n_tokens  # saved anew
 
@@ -791,7 +987,24 @@ def test_a_trim_the_memory_refuses_costs_a_full_read_not_an_error(stand_in):
     assert _text(reply) == _text(stand_in.chat(stand_in.Llama(), _conversation("second")))
 
 
+def test_a_stream_is_exactly_the_vendors_chunks_and_the_next_chat_finds_its_state(stand_in, monkeypatch):
+    messages = _conversation("first")
+    monkeypatch.setenv(checkpoints.CACHE_MAX_MIB_ENV, "0")  # no layer: the vendor's own stream
+    vendor = list(stand_in.chat(stand_in.Llama(), messages, stream=True, max_tokens=6))
+    monkeypatch.delenv(checkpoints.CACHE_MAX_MIB_ENV)
+    model = stand_in.Llama()
+    chunks = list(stand_in.chat(model, messages, stream=True, max_tokens=6))
+    cache = getattr(model, checkpoints._CACHE_ATTRIBUTE)
+    assert chunks == vendor and all(chunk["choices"] and "usage" not in chunk for chunk in chunks)
+    assert cache.last["id"] == chunks[-1]["id"] and cache.last["reason"] == "cold"
+    assert cache.pending is None and cache.serving is None
+    reply = stand_in.chat(model, _conversation("second"))
+    assert _cached(reply) == cache.slots["H0"].n_tokens > 0 and cache.last["reason"] == "slot:H0"
+    assert _text(reply) == _text(stand_in.chat(stand_in.Llama(), _conversation("second")))
+
+
 def test_a_stream_closed_after_its_first_chunk_leaves_nothing_bound_and_the_next_call_right(stand_in):
+    expected = _text(stand_in.chat(stand_in.Llama(), _conversation("second"), max_tokens=6))
     model = stand_in.Llama()
     stream = stand_in.chat(model, _conversation("first"), stream=True, max_tokens=6)
     cache = getattr(model, checkpoints._CACHE_ATTRIBUTE)
@@ -799,17 +1012,61 @@ def test_a_stream_closed_after_its_first_chunk_leaves_nothing_bound_and_the_next
     first = next(stream)
     assert first["choices"][0]["delta"]["content"] and model.closed == 0 and cache.pending is None
     stream.close()
-    assert model.closed == 1 and cache.last["reason"] == "cold"
+    assert model.closed == 1 and cache.last["reason"] == "cold" and cache.serving is None
     assert cache.valid_slots().keys() == {"H0", "G"}
     chunks = list(stand_in.chat(model, _conversation("second"), stream=True, max_tokens=6))
-    usage = chunks[-1]["usage"]
-    assert chunks[-1]["choices"] == [] and cache_read_count(usage) == cache.slots["H0"].n_tokens
-    text = "".join(chunk["choices"][0]["delta"]["content"] for chunk in chunks[:-1]).strip()
-    assert text == _text(stand_in.chat(stand_in.Llama(), _conversation("second"), max_tokens=6))
-    assert usage["completion_tokens"] == len(text.split())
-    never_started = stand_in.chat(model, _conversation("third"), stream=True)
-    never_started.close()  # a stream no one read: its plan still waits, and is no other prompt's
+    assert cache.last["cache_n"] == cache.slots["H0"].n_tokens and cache.last["reason"] == "slot:H0"
+    assert "".join(chunk["choices"][0]["delta"]["content"] for chunk in chunks).strip() == expected
+
+
+def test_an_abandoned_streams_late_end_changes_nothing_of_a_newer_request(stand_in):
+    """A client that disconnects leaves its stream's generators open; the server releases its lock and they are
+    closed later, possibly while the next request runs. Their end touches neither the states nor the numbers."""
+    model = stand_in.Llama()
+    abandoned = stand_in.chat(model, _conversation("first"), stream=True, max_tokens=6)
+    next(abandoned)
+    cache = getattr(model, checkpoints._CACHE_ATTRIBUTE)
+    newer = stand_in.chat(model, _conversation("second"))
+    numbers, slots = dict(cache.last), cache.valid_slots()
+    assert numbers["id"] == newer["id"] and slots.keys() == {"H0", "G"}
+    running = stand_in.chat(model, _conversation("third"), stream=True, max_tokens=6)
+    next(running)  # the next request is being served when the abandoned one is closed
+    abandoned.close()
+    assert cache.last == numbers and cache.valid_slots().keys() == {"H0", "G"} and cache.serving is not None
+    list(running)
+    assert cache.last["reason"] == "slot:H0" and cache.last["id"] != numbers["id"] and cache.serving is None
+    after = stand_in.chat(model, _conversation("fourth"))
+    assert _cached(after) == cache.slots["H0"].n_tokens
+    abandoned = stand_in.chat(model, _conversation("fifth"), stream=True, max_tokens=6)
+    next(abandoned)
+    model.create_completion([5, 6, 7, 8, 9], max_tokens=3)  # a completion is a newer request too
+    numbers = dict(cache.last)
+    abandoned.close()
+    assert cache.last == numbers and numbers["reason"] == "foreign_eval" and cache.valid_slots() == {}
+    assert _text(after) == _text(stand_in.chat(stand_in.Llama(), _conversation("fourth")))
+
+
+def test_a_plan_no_one_read_serves_only_a_generation_of_the_very_same_tokens(stand_in):
+    """A stream no one ever read leaves its plan waiting. A plan is only the boundaries of exactly that prompt, and
+    every state is still checked against the live sequence: a generation of the same tokens may use it, and its
+    text is a cold model's. A generation of other tokens drops the states; the next chat replaces a waiting plan."""
+    model = stand_in.Llama()
+    stand_in.chat(model, _conversation("first"))
+    cache = getattr(model, checkpoints._CACHE_ATTRIBUTE)
+    numbers = dict(cache.last)
+    stand_in.chat(model, _conversation("second"), stream=True).close()
+    waiting = cache.pending
+    assert waiting is not None and cache.last == numbers
+    same = waiting.prompt.tolist()
+    text = model.create_completion(same, max_tokens=3)["choices"][0]["text"]
+    assert text == stand_in.Llama().create_completion(same, max_tokens=3)["choices"][0]["text"]
+    assert waiting.restored == cache.slots["H0"].n_tokens and cache.pending is None and model.ctx.restores == 1
+    stand_in.chat(model, _conversation("third"), stream=True).close()
+    replaced = cache.pending
+    stand_in.chat(model, _conversation("fourth"), stream=True).close()
+    assert cache.pending is not replaced and cache.pending is cache.serving
     foreign = [5, 6, 7, 8, 9]
     text = model.create_completion(foreign, max_tokens=3)["choices"][0]["text"]
     assert text == stand_in.Llama().create_completion(foreign, max_tokens=3)["choices"][0]["text"]
     assert cache.pending is None and cache.valid_slots() == {} and model.ctx.restores == 1
+    assert cache.last["reason"] == "render_mismatch"

@@ -24,7 +24,6 @@ LOCAL_WIRE_MODEL = "local-model"
 LOCAL_WIRE_API_KEY = "local"  # The built-in client's placeholder, not a discovered credential.
 MEASURE_CHAT_PATH = "/extras/measure_chat"
 CACHE_STATS_PATH = "/extras/cache_stats"
-CHAT_COMPLETIONS_PATH = "/v1/chat/completions"
 TEMPLATE_REFUSED = "formatter_measurement_failed:raise_exception"  # ``measure_chat_input``: the template's own raise
 
 # The template arguments of the request being served (``TemplateArgumentsCarrier``); never mutated, only read.
@@ -482,32 +481,30 @@ def with_measurement_route(app):
     return app
 
 
-def drop_chat_response_model() -> None:
-    """The vendor's chat route answers with the reply's ``usage`` as it was written. llama-cpp-python 0.3.38
-    declares a response model there, and FastAPI serializes through it, dropping ``prompt_tokens_details``, a field
-    that model does not name. Done on the vendor's own router before an app includes it: FastAPI 0.162.5 keeps the
-    included router and builds what it serves from this route on the first request, earlier versions copy the
-    route in; either way from the route as it then stands."""
+def name_cached_tokens_in_usage() -> None:
+    """The vendor's own usage type names one more field, the optional ``prompt_tokens_details.cached_tokens`` a
+    reply of the saved states carries. Its chat route declares a response model built from that type, and FastAPI
+    serializes through it: the field must be named before the vendor's server module builds its routes, and the
+    model then goes on converting, filtering and describing the rest of the reply."""
     try:
-        from fastapi.routing import APIRoute
-        from llama_cpp.server import app as server_app
-    except ImportError:
-        return  # a vendor without this server module answers as it does
-    for route in server_app.router.routes:
-        if isinstance(route, APIRoute) and route.path == CHAT_COMPLETIONS_PATH:
-            route.response_model = None
-            route.response_field = None
+        from llama_cpp import llama_types
+        from typing_extensions import NotRequired, TypedDict
+
+        details = TypedDict("PromptTokensDetails", {"cached_tokens": int})
+        llama_types.CompletionUsage.__annotations__.setdefault("prompt_tokens_details", NotRequired[details])
+    except (ImportError, AttributeError):
+        pass  # a vendor without that type answers as it does
 
 
 def main():
     """Use the vendor's CLI/configuration/uvicorn lifecycle without a second server."""
+    name_cached_tokens_in_usage()  # before the vendor's server module is imported: it builds its routes there
     from llama_cpp.server import __main__ as server
 
     install_served_formatter_call()
     local_model_checkpoints.install_hybrid_checkpoints()
     install_checkpointed_chat()
     install_validation_refusal()
-    drop_chat_response_model()  # before the vendor creates its app
     create_app = server.create_app
     server.create_app = lambda *args, **kwargs: with_template_arguments(
         with_measurement_route(create_app(*args, **kwargs)))
