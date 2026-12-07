@@ -227,6 +227,18 @@ def test_block_b_main_and_consciousness_prefix_parity_and_extension_factoring(tm
     reg._ctx.task_id = "task-main"
     reg._ctx.task_metadata = {"initiator": "owner"}
     main_full, main_nano = connection_views(reg, helper=False)
+    # Every form of the map names a skill beside its namespace, as the Low/Max header does: the Skills section no
+    # longer says where a skill's tools are (#4831). A live call's Nano form also says a skill's name loads them all.
+    from ouroboros.tool_policy import tool_namespace
+
+    label = f"- {tool_namespace(ext_a)} (desktop): "
+    voice_full, voice_nano = connection_views(reg, helper=False, voice=True)
+    assert label in main_nano and label in voice_nano and "a skill's name all its tools" in voice_nano
+    assert "untrusted external/skill data" in voice_nano and tool_namespace(ext_a) not in voice_full
+    contract, reg._ctx.task_contract = reg._ctx.task_contract, {"disabled_tools": ["call_tool"]}
+    _full, native_nano = connection_views(reg, helper=False)  # an actor without call_tool loads by name too
+    assert label in native_nano and "a skill's name all its tools" in native_nano
+    reg._ctx.task_contract = contract
     assert "Every tool description begins: Operates on the active desktop window." in main_full
     assert "Every tool description ends: Never moves hardware mouse." in main_full
     # Full remaining description preserved (both sentences for type_text, zero sentence-1 cut!):
