@@ -43,6 +43,7 @@ from ouroboros.workspace_patch_capture import (  # noqa: F401
 )
 
 log = logging.getLogger(__name__)
+_ADOPT_PER_PASS_LIMIT = 50  # unadopted child results one prune pass adopts before holding the rest (30 s deadline too)
 
 
 class _RefPublicationChanged(Exception):
@@ -291,7 +292,7 @@ def _prune_drives(base: pathlib.Path, parent: pathlib.Path, *, drive_of: Any, no
 
     days = _resolve_retention_days(retention_days)
     cutoff = age_cutoff(days, now)
-    adopt_budget: Dict[str, Any] = {"attempts": 0, "limit": 10, "deadline": time.monotonic() + 30.0}
+    adopt_budget: Dict[str, Any] = {"attempts": 0, "limit": _ADOPT_PER_PASS_LIMIT, "deadline": time.monotonic() + 30.0}
     report: Dict[str, Any] = {"retention_days": days, "scanned": 0, "pruned": [], "skipped": [], "errors": [],
                               "deferred": [], "cursor": after, "rested": False, "arrivals": []}
     if not base.is_dir():
