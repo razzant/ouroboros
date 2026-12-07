@@ -139,7 +139,7 @@ def _read_manifest(path: pathlib.Path) -> tuple[list, list]:
     return rows, not_taken
 
 
-def _frame_bytes(folder: pathlib.Path, relative: str, admit: Optional[Callable[[pathlib.Path], str]]) -> bytes:
+def _frame_bytes(folder: pathlib.Path, relative: str, admit: Optional[Callable[[pathlib.Path], tuple[str, str]]]) -> bytes:
     """One frame's admitted bytes exactly as the author's file holds them, or why it is unavailable. The bytes pass
     the representation check ``view_image`` applies (``image_preparation.prepare_image_bytes``): known damage costs
     this frame, while a missing decoder or codec proves none and the bytes stay usable."""
@@ -168,7 +168,7 @@ def _frame_bytes(folder: pathlib.Path, relative: str, admit: Optional[Callable[[
 
 
 def freeze_frames_manifest(manifest: Any, *, data_root: Any, task_id: str,
-                           admit: Optional[Callable[[pathlib.Path], str]] = None) -> dict:
+                           admit: Optional[Callable[[pathlib.Path], tuple[str, str]]] = None) -> dict:
     """The exhibit of the author's manifest (``{}`` when none is named, or when it names no frame and no gap), its
     bytes read exactly once here.
 
