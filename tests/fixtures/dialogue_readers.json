@@ -126,7 +126,8 @@
           "refusal": "author_finished"
         },
         "row_address": "row:1@2026-10-01T00:00:06Z#0568bae630f6",
-        "reply_author_label": "System"
+        "reply_author_label": "System",
+        "convertible_to_project": false
       },
       {
         "text": "Document",
@@ -337,7 +338,8 @@
           "refusal": "author_finished"
         },
         "row_address": "row:1@2026-10-01T00:00:06Z#0568bae630f6",
-        "reply_author_label": "System"
+        "reply_author_label": "System",
+        "convertible_to_project": false
       },
       {
         "text": "Document",

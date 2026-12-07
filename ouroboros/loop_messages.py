@@ -1336,7 +1336,7 @@ def append_context_facts(ctx: Any, *, money: Optional[Dict[str, Any]] = None) ->
     """
     from ouroboros.context_compaction import context_reclaim_transcript_sha256
     from ouroboros.context_view_facts import append_refused_sends
-    from ouroboros.main_room_state import main_room_part
+    from ouroboros.main_room_state import main_room_due, main_room_part
     from ouroboros.subscription_census import quota_part
     from ouroboros.transcript_prefix import reasoning_retirement_fact
 
@@ -1361,7 +1361,7 @@ def append_context_facts(ctx: Any, *, money: Optional[Dict[str, Any]] = None) ->
     visible = any(m.get(HOST_CONTEXT_KIND_KEY) == CONTEXT_FACTS_NAME and m.get("content") == usage.get("_context_facts_line")
                   for m in ctx.messages)
     due = quota if pending is None else quota_part(ctx)[0]  # an unsent row's part is current when nothing more is due
-    main_due = main_room if pending is None else main_room_part(ctx)[0]
+    main_due = main_room if pending is None else main_room_due(ctx, main_room_term)
     if tuple(usage.get("_context_facts_key") or ()) == key and visible and due is None and main_due is None:  # a due part is sent
         return refused_added
     if pending is not None:  # before the measure and the superseded count this line states

@@ -816,3 +816,37 @@ test('pure relay stack at top edge with older history stays "{n} notes" without 
         assert.equal(f.act(second).getAttribute('aria-label'), 'Show 2 notes');
     } finally { f.close(); }
 });
+
+test('hidden Continue predecessor card with data-bg-foldable is transparent and never inflates stack count', async () => {
+    const f = fixture({ chatId: 1 });
+    try {
+        const makeBg = (id, hidden = false) => {
+            const card = f.env.el('div', { className: 'chat-live-card' });
+            card.dataset.taskId = id;
+            card.dataset.finished = '1';
+            card.dataset.bgFoldable = '1';
+            card.hidden = hidden;
+            const head = f.env.el('div', { className: 'chat-live-summary-button' });
+            const when = f.env.el('span', { className: 'chat-live-when', text: '10:00' });
+            when.dataset.liveWhen = '';
+            head.append(when);
+            const foot = f.env.el('div', { className: 'chat-live-foot' });
+            const end = f.env.el('div', { className: 'chat-live-foot-end' });
+            foot.append(end);
+            card.append(head, foot);
+            f.feed.append(card);
+            f.decks.schedule();
+            return card;
+        };
+        const hiddenPred = makeBg('bg-hidden-pred', true);
+        const visibleOne = makeBg('bg-vis-1', false);
+        await settle();
+        // Only 1 visible card: hidden predecessor must NOT trigger a 2-card stack!
+        assert.equal(visibleOne.dataset.deck, undefined);
+        assert.equal(hiddenPred.dataset.deck, undefined);
+        const visibleTwo = makeBg('bg-vis-2', false);
+        await settle();
+        assert.equal(visibleTwo.dataset.deck, 'closed');
+        assert.equal(f.act(visibleTwo).textContent, '2 updates');
+    } finally { f.close(); }
+});

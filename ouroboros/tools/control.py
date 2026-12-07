@@ -141,10 +141,11 @@ _START_TASK_DESCRIPTION = (
 
 
 _MESSAGE_DESTINATION_DESCRIPTION = (
-    "'current' (default): this work's room; a wake or scheduled root already in Main omits destination or "
-    "uses 'current', which reaches the owner there. 'main': also the "
-    "owner's main chat while this work lives in an owner-visible Project "
-    "room. Correct a statement where you made it. If the owner relies on it beyond that room "
+    "'current' (default): this work's room (routine work updates belong here); a wake or scheduled root already in Main omits destination or "
+    "uses 'current', which reaches the owner there. 'main': also interrupts the "
+    "owner's Main chat while this work lives in a Project or Presence room — "
+    "weigh what waiting would cost them against the live Main room facts. "
+    "Correct a statement where you made it. If the owner relies on it beyond that room "
     "and would miss the correction there, reach them promptly in Main. One "
     "message: the Project shows it too, and it is read once; it is not "
     "this task's answer (if it is your latest live message and you finish cleanly with "

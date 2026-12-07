@@ -66,7 +66,8 @@ from ouroboros.subagents import (
     envelope_from_task,  # noqa: F401 -- the agent module keeps its historical import surface for the dispatch leaf
 )
 from ouroboros.settings_setup_contract import resolve_total_budget_usd
-from ouroboros.subagent_messages import initiator_meta, subagent_message_meta
+from ouroboros.project_placement import live_card_origin_meta
+from ouroboros.subagent_messages import subagent_message_meta
 
 
 _worker_boot_logged = False
@@ -943,10 +944,7 @@ class OuroborosAgent:
     def _bind_task_progress_for_task(self, task: Dict[str, Any]) -> Callable[[str], Any]:
         task_id = str(task.get("id") or "")
         task_meta = subagent_message_meta(self._current_task_metadata, task_id=task_id, event="progress")
-        task_meta.update(initiator_meta(self._current_task_metadata))
-        if not (self._current_task_metadata.get("parent_task_id") or self._current_task_metadata.get("project_id")):
-            from ouroboros.project_placement import card_role_meta
-            task_meta.update(card_role_meta({**task, "chat_id": self._current_chat_id, "metadata": self._current_task_metadata}, drive_root=self._current_task_metadata.get("budget_drive_root") or task.get("budget_drive_root") or getattr(self.env, "budget_drive_root", None) or self.env.drive_root))
+        task_meta.update(live_card_origin_meta(task, self._current_task_metadata))
         return self._bind_task_progress(task_id, self._current_chat_id, task_meta, task.get("_attempt"),
                                         record_only=schedule_report_run(task))
 
@@ -1519,7 +1517,7 @@ class OuroborosAgent:
         task_id = str(self._current_task_id or metadata.get("subagent_task_id") or metadata.get("task_id") or "")
         meta = subagent_message_meta(metadata, task_id=task_id, event=event or "progress")
         # The origin label rides every progress/heartbeat frame of the turn.
-        meta.update(initiator_meta(metadata))
+        meta.update(live_card_origin_meta(None, metadata))
         return meta
 
     def _start_task_heartbeat_loop(self, task_id: str) -> Optional[threading.Event]:
