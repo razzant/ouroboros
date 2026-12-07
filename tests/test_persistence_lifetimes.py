@@ -158,3 +158,8 @@ def test_the_authors_frames_name_their_lifetimes():
     assert "never removes it" in store and "ouroboros-external-review-*" in store  # the script's default drive
     assert "review_frames.release_recorded_frames" in view[1] and resolves("ouroboros.review_frames.release_recorded_frames")
     assert "in a project read in place nothing else removes it" in view[1]
+    # A read by reference that returns before the collection leaves the copy; a lost frozen frame is left out of a
+    # continued seat's restored checkout (the store row's effect of loss), never that continuation's refusal.
+    assert "`review_collection.settled_read`" in view[1] and resolves("ouroboros.tools.review_collection.settled_read")
+    [whole] = [line for line in DOC.read_text(encoding="utf-8").splitlines() if "source_handles/review_frames/frame-" in line[:120]]
+    assert "put back without that frame and the seat continues" in whole and resolves("ouroboros.tools.review_subject.released_subject")
