@@ -472,7 +472,7 @@ def test_cold_resume_refreshes_only_visible_stale_omission_guidance(tmp_path, mo
     if scenario == "legacy":
         saved.pop("route_left_out_tool_purposes", None)
     if scenario in ("changed", "called_and_ended", "revoked"):
-        tail["description"] = "Export a report. This second sentence does not enter the short purpose."
+        tail["description"] = "Export a report. Its author's second sentence travels with it (#4833)."
     if scenario == "revoked":
         catalog = [row for row in catalog if row["function"]["name"] != name]
     if scenario == "called_and_ended":  # its definition takes a place of the ceiling before the names left out
@@ -494,7 +494,8 @@ def test_cold_resume_refreshes_only_visible_stale_omission_guidance(tmp_path, mo
     if scenario in ("unchanged", "revoked"):
         assert not added
     else:
-        purpose = "Read a summary." if scenario == "legacy" else "Export a report."
+        purpose = ("Read a summary." if scenario == "legacy"
+                   else "Export a report. Its author's second sentence travels with it (#4833).")
         assert f"- {name}: {purpose}" in added[-1]["content"].splitlines()
         assert len(added) == 1 + (scenario == "called_and_ended")
         if scenario == "called_and_ended":

@@ -74,7 +74,7 @@ def fit_route_schemas(tools, messages, schemas, model, limit, *, loaded, history
             usable = usable_selectors(tools, fitted) if selectors is None else selectors & {
                 row["function"]["name"] for row in fitted}
             text = route_tool_limit_notice(model, limit, len(schemas), left_out, selectors=usable,
-                                           schemas=schemas, purposes=current)
+                                           schemas=schemas, purposes=current, told=remembered)
             notice.append({"role": "user", "content": text})
             shown = current
     return RouteSchemas(fitted, notice, (*left_out, *sorted(pending)), shown)

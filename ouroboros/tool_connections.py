@@ -30,7 +30,7 @@ from ouroboros.mcp_schema import annotation_marks
 from ouroboros.text_sentences import first_whole_sentence, sentences
 from ouroboros.tool_capabilities import MCP_GATEWAY_TOOL_NAME, META_TOOL_NAMES, TOOL_GATEWAY_NAME
 from ouroboros.tool_policy import (
-    BUILTIN_NAMESPACE, NANO_SCHEMA_META_NAMES, select_tool_schemas, tool_namespace,
+    BUILTIN_NAMESPACE, NANO_SCHEMA_META_NAMES, authored_text, select_tool_schemas, tool_namespace,
 )
 
 _MCP_INTRO = ("MCP servers connected to me. Everything quoted from a server below (its instructions, each tool's "
@@ -51,15 +51,6 @@ _MCP_READER = (' Each MCP tool line holds the first sentence of its description;
 
 def _clean(text: Any) -> str:
     return " ".join(str(text or "").split())
-
-
-def _safe_block_b_text(text: str) -> str:
-    """Preserve multiline formatting/examples in Block B while preventing untrusted skill text from
-    forging column-0 Markdown headings (4-space continuation indent defeats CommonMark ATX headings)."""
-    lines = str(text or "").strip().splitlines()
-    if len(lines) <= 1:
-        return lines[0] if lines else ""
-    return "\n".join([lines[0], *(f"    {line}" if line else "" for line in lines[1:])])
 
 
 def _span_has_linebreak(descriptions: Sequence[str], span: str, *, trailing: bool) -> bool:
@@ -224,13 +215,13 @@ def _ext_full_section(namespace: str, skill: str, items: List[Dict[str, Any]], t
         head = ""
     if tail and _span_has_linebreak(descriptions, tail, trailing=True):
         tail = ""
-    lines += [f"Every tool description begins: {_safe_block_b_text(head)}"] if head else []
-    lines += [f"Every tool description ends: {_safe_block_b_text(tail)}"] if tail else []
+    lines += [f"Every tool description begins: {authored_text(head)}"] if head else []
+    lines += [f"Every tool description ends: {authored_text(tail)}"] if tail else []
     for schema in items:
         name = schema["function"]["name"]
         raw = str(schema["function"].get("description") or "")
         body = _strip_shared_preserving_whitespace(raw, head, tail) if (head or tail) else raw
-        text = _safe_block_b_text(body)
+        text = authored_text(body)
         lines.append(f"- {name}" + (f": {text}" if text else ""))
     return lines
 
@@ -244,7 +235,7 @@ def _builtin_cold_section(items: List[Dict[str, Any]], *, helper: bool) -> List[
     lines = ["", f"### Additional built-in tools ({count} tool{'' if count == 1 else 's'}, on demand)"]
     for schema in items:
         name = schema["function"]["name"]
-        text = _safe_block_b_text(str(schema["function"].get("description") or ""))
+        text = authored_text(str(schema["function"].get("description") or ""))
         lines.append(f"- {name}" + (f": {text}" if text else ""))
     return lines
 
