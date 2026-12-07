@@ -266,6 +266,9 @@ class MemoryViewSnapshot:
     owner_words: str = ""  # the rendered block of the owner's words that caused a helper's work
     owner_words_sources: Dict[str, Any] = dataclasses.field(default_factory=dict)  # captured beside that block, never rendered
     waiting: Dict[str, Any] = dataclasses.field(default_factory=dict)
+    # A default child's start at its parent's level of my story (``memory_floor.story_floor_of``, owner 6.12.2026, 1A),
+    # read by every start walk (``memory_floor.inherited_pairs``); empty in every other view.
+    story_floor: Dict[str, Any] = dataclasses.field(default_factory=dict)
     # The newest chronicle record this capture read (its marks among them); later mark changes reach a running
     # focus's tail (``mark_anchors.append_mark_changes``). None: the view read no chronicle. It rides beside the view
     # (``context_fit.ContextCore.memory_view_sequence``), never in ``snapshot_json``: a record no section shows moves
@@ -309,10 +312,11 @@ def snapshot_json(snapshot: MemoryViewSnapshot) -> str:
     """Canonical JSON of captured plain data, excluding render caches and the capture's journal boundary."""
     def fields(value: Any) -> Dict[str, Any]:
         if dataclasses.is_dataclass(value) and not isinstance(value, type):
-            # Empty governing coordinates add no fact: such a view keeps its earlier canonical bytes and hash.
+            # Empty governing coordinates or an empty story floor add no fact: such a view keeps its earlier canonical
+            # bytes and hash.
             return {field.name: getattr(value, field.name) for field in dataclasses.fields(value)
                     if not (isinstance(value, MemoryViewSnapshot) and (field.name == "chronicle_sequence" or
-                            field.name == "owner_words_sources" and not value.owner_words_sources))}
+                            field.name in ("owner_words_sources", "story_floor") and not getattr(value, field.name)))}
         raise TypeError(f"Object of type {type(value).__name__} is not JSON serializable")
 
     return json.dumps(snapshot, default=fields, ensure_ascii=False, sort_keys=True, separators=(",", ":"))

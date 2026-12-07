@@ -929,7 +929,7 @@ def _view_projections(core: ContextCore, governance: Mapping[str, Tuple[Any, ...
     ``sized`` reuses (rows, schemas, characters) for the same provider/effort; ``unsent_start`` yields for a required book."""
     from ouroboros import memory_floor as floor
     from ouroboros.held_notes import HeldNoteSection, can_replay_frame, frame_key, head_steps
-    from ouroboros.memory_view import FULL_VIEW, room_chars, snapshot_from_json, story_chars
+    from ouroboros.memory_view import room_chars, snapshot_from_json, story_chars
 
     shown_mode = start or preferred
     mode = select or shown_mode
@@ -959,7 +959,7 @@ def _view_projections(core: ContextCore, governance: Mapping[str, Tuple[Any, ...
     previous = tuple((kept_sections or {}).get(shown_mode, ()))
     room_fact = None  # the start's Max room, named by a view lowered from Max
 
-    held = (kept or {}).get(shown_mode) or FULL_VIEW
+    held = (kept or {}).get(shown_mode) or floor.inherited_level(snapshot)  # a start's: whole, or a child's parent's
     whole_memory = (story_chars(snapshot), room_chars(snapshot)) if snapshot and held_heads else (0, 0)
     before = choose_level(snapshot, held) if snapshot and choose_level is not None else held
     story_before, room_before = (story_chars(snapshot, before), room_chars(snapshot, before)) if snapshot else (0, 0)

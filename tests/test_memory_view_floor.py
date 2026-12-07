@@ -380,6 +380,98 @@ def test_story_giveback_does_not_restore_an_old_small_page_over_a_newer_retellin
     assert mf.fit_memory_view(snapshot, frame(tokens(snapshot))) == mv.FULL_VIEW
 
 
+def _held_story(count, chars, shortened):
+    """A parent's view of ``count`` placed pages, the level that holds ``shortened`` (step, page index) forms, and the
+    floor it carries to a default child (``story_floor_of``)."""
+    story = syn.placed_pages(count, chars)
+    parent = syn.snapshot(story=story)
+    level = mf._elements(parent).level({(step, story[n]["id"]) for step, n in shortened})
+    return story, parent, level, mf.story_floor_of(syn.held_plan(parent, level), "max")
+
+
+def test_a_default_child_starts_at_its_parents_level_of_my_story_each_shortened_record_by_its_address():
+    """Owner 6.12.2026, 1A: a default child's start holds my story no finer than its parent held it when it scheduled
+    the child. The parent carries places and ids alone (no text, no revision), two places a run; the child's story is
+    the parent's byte for byte, names every shortened record's reader and keeps the rest whole, and a roomy start
+    walks from there and takes nothing back. A story held whole carries nothing; an integrating view, a nanny and an
+    unseeded child start from the whole view."""
+    import dataclasses
+    import json
+
+    shortened = [("F5", n) for n in range(10)] + [("F5l", n) for n in range(10, 30)]
+    story, parent, level, carried = _held_story(40, 3_000, shortened)
+    text = json.dumps(carried)
+    assert set(carried) == {"forms", "sequence", "F5", "F5l"} and carried["sequence"] == 10_000
+    assert [len(run) for step in ("F5", "F5l") for run in carried[step]] == [2, 2]  # one run each: its two places
+    assert "Page" not in text and "revision" not in text and len(text) < 300, text
+    child = dataclasses.replace(syn.snapshot(role="child", story=story), story_floor=mf.carried_story_floor(carried))
+    start = mf.inherited_level(child)
+    assert mv._story_key(start) == mv._story_key(level)
+    shown = mv.render_story(child, start)
+    assert shown == mv.render_story(parent, level)  # the same story bytes as its parent holds
+    assert all(f"memory_read(node_id='{page['id']}')" in shown for page in story[:30])
+    assert all(page["text"] in shown for page in story[30:]) and story[10]["text"] not in shown
+    roomy = mf.render_view_for_mode(child, mode="max", owner_mode="max", window_tokens=10**7, known_window=True,
+                                    output_reserve=0, ratio=1.0, non_memory_tokens=0)
+    assert roomy.level == start and mf.PARENT_LEVEL in roomy.note and "the window" not in roomy.note
+    assert mf.story_floor_of(syn.held_plan(parent, mv.FULL_VIEW), "max") == {}  # a story held whole carries nothing
+    assert mf.story_floor_of(syn.held_plan(parent, level, sequence=None), "max") == {}  # nor a view that read none
+    for view in (parent, syn.snapshot(role="child", story=story), syn.snapshot(role="nanny", story=story),
+                 dataclasses.replace(syn.snapshot(role="nanny", story=story), story_floor=carried)):
+        assert not mf.inherited_pairs(view) and mf.inherited_level(view) == mv.FULL_VIEW
+        assert mf.render_view_for_mode(view, mode="max", owner_mode="max", window_tokens=10**7, known_window=True,
+                                       output_reserve=0, ratio=1.0, non_memory_tokens=0).level == mv.FULL_VIEW
+
+
+def test_a_childs_inherited_story_keeps_records_sealed_since_whole_and_outlives_a_fold_of_its_boundary(caplog):
+    """A record sealed after the parent's capture comes whole even where its period falls inside a carried range, and
+    a fold since then (the range's first pages gone into a part sealed after the capture) leaves the range's other
+    pages at the parent's form: nothing finer than the parent held, nothing less. A floor written for other forms is
+    not read, and that child's story starts whole, named once in the log."""
+    import dataclasses
+
+    story, _parent, _level, carried = _held_story(20, 2_000, [("F5l", n) for n in range(12)])
+    late = {**story[0], "id": "page-late", "text": "Late page. " + syn.prose(2_000), "floor_order": [1_005, 10_001]}
+    part = {**story[0], "id": "part-new", "kind": "part", "text": "A part of three pages. " + syn.prose(3_000),
+            "floor_order": [1_000, 10_002]}
+    now = [part, *story[3:5], late, *story[5:]]
+    child = dataclasses.replace(syn.snapshot(role="child", story=now), story_floor=mf.carried_story_floor(carried))
+    assert mf.inherited_pairs(child) == {("F5l", page["id"]) for page in story[3:12]}
+    shown = mv.render_story(child, mf.inherited_level(child))
+    assert late["text"] in shown and part["text"] in shown and story[12]["text"] in shown
+    assert not any(page["text"] in shown for page in story[3:12])
+    assert mf.carried_story_floor(carried) == carried
+    assert mf.carried_story_floor({**carried, "forms": mf.FORMS_VERSION + 1}) == {}
+    assert "A carried story floor of other forms is not read" in caplog.text
+
+
+def test_a_childs_inherited_forms_are_its_roles_slice_never_the_windows_cut():
+    """The forms a child starts with from its parent's level of my story are the slice its role names (BIBLE P1): its
+    shortest views hold them (``ordinary_level``, ``telling_level``, which the Max gate prices), the Body Map's test
+    does not count them as memory a walk took below a telling (``untold_forms``), and its floor note names its
+    parent's level for them and the window only for what its own walk took. The same forms in an unseeded child's
+    view are the window's: below a telling, and named as the window's cut."""
+    import dataclasses
+
+    story, _parent, level, carried = _held_story(30, 3_000, [("F5", n) for n in range(10)])
+    seeded = dataclasses.replace(syn.snapshot(role="child", story=story), story_floor=carried)
+    plain = syn.snapshot(role="child", story=story)
+    inherited = {("F5", page["id"]) for page in story[:10]}
+    pairs = lambda shown: {(step, ident) for step, ids in shown.addressed for ident in ids}  # noqa: E731
+    for minimum in (mf.ordinary_level, mf.telling_level):
+        assert inherited <= pairs(minimum(seeded)) and not inherited & pairs(minimum(plain)), minimum
+    assert tokens(seeded, mf.telling_level(seeded)) < tokens(plain, mf.telling_level(plain))
+    assert mf.untold_forms(seeded, level, mf.TELLING_STAGES) == frozenset()
+    assert mf.untold_forms(plain, level, mf.TELLING_STAGES) == inherited
+    more = mf._elements(seeded).level(inherited | {("F5l", story[10]["id"])})
+    assert mf.untold_forms(seeded, more) == frozenset() and mf.untold_forms(plain, more) == inherited
+    notes = [mf.floor_note(shown, window_tokens=200_000, mode="max", snapshot=view)
+             for view, shown in ((seeded, level), (seeded, more), (plain, level))]
+    assert mf.PARENT_LEVEL in notes[0] and "the window" not in notes[0]
+    assert mf.PARENT_LEVEL in notes[1] and "the window (200000 tokens)" in notes[1]
+    assert mf.PARENT_LEVEL not in notes[2] and "the window (200000 tokens)" in notes[2]
+
+
 def test_capture_protects_governing_words_and_does_not_recapture_for_fitting(tmp_path):
     shared.world(tmp_path)
     task = {"id": "turn0001", "chat_id": 1, "type": "task", "_is_direct_chat": True,

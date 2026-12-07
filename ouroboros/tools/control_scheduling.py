@@ -902,6 +902,21 @@ def _apply_route_checks(ctx: ToolContext, fields: Dict[str, Any], configured_sub
     return route, configured_subagent, "", ""
 
 
+def _story_floor_intent(ctx: ToolContext, fields: Dict[str, Any], *, session: bool) -> Dict[str, Any]:
+    """``{"story_floor": …}``: the level I hold my story at now, the start of a default API child (owner 6.12.2026,
+    1A; ``memory_floor.story_floor_of``). Nothing for a session row's nanny (its view holds no story), a declared
+    child (no story) or a ``memory_view`` that names the story (true starts it whole, false leaves it out), nor where I
+    hold my story whole: that child's own start fits it, as before."""
+    view = fields.get("memory_view")
+    named = isinstance(view, dict) and isinstance(view.get("story"), bool)  # my own choice of its story
+    if session or named or fields.get("input_sources") == "declared":
+        return {}
+    from ouroboros.memory_floor import story_floor_of  # D07->D03 is lazy-only
+
+    floor = story_floor_of(getattr(ctx, "context_fit_plan", None), getattr(ctx, "active_context_mode", None))
+    return {"story_floor": floor} if floor else {}
+
+
 def _schedule_task(ctx: ToolContext, internal: Dict[str, Any] | None = None, /, **params: Any) -> str:
     allowed_params = schedule_subagent_param_names() | HIDDEN_LEGACY_SCHEDULE_PARAMS
     unsupported = sorted(str(key) for key in params if key not in allowed_params)
@@ -1093,6 +1108,7 @@ def _schedule_task(ctx: ToolContext, internal: Dict[str, Any] | None = None, /, 
         **{key: fields[key] for key in ("directory_strategy", "scope_paths", "delegated_mode", "workspace",
                                         "attachment_paths", "attachment_import", "document_import_intent",
                                         "prepared_input_files", "memory_view", "knowledge_notes") if key in fields},
+        **_story_floor_intent(ctx, fields, session=requested_executor == "harness"),
         **({ORIGINAL_INPUTS_FACT: True} if fields.get("prepared_input_files") else {}),
         "resource_intent": resource_intent,
     }

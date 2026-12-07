@@ -722,6 +722,71 @@ def test_a_delegated_focus_in_owner_max_carries_the_body_map_whole_or_runs_in_lo
         assert "body_map" not in [row["section_id"] for row in _host_facts(plan, "max")], window
 
 
+def _held_floor(shortened):
+    """40 placed pages, a parent's level holding ``shortened`` (step, page index) forms and the floor it carries."""
+    story = syn.placed_pages(40, 3_000)
+    parent = syn.snapshot(story=story)
+    level = memory_floor._elements(parent).level({(step, story[n]["id"]) for step, n in shortened})
+    return story, level, memory_floor.story_floor_of(syn.held_plan(parent, level), "max")
+
+
+@pytest.mark.parametrize("walk", ["start", "start_view", "max_promotion", "rebind"])
+def test_every_walk_of_a_default_child_begins_at_its_parents_level_of_my_story(tmp_path, walk):
+    """One carrier on the captured view (``MemoryViewSnapshot.story_floor``) read by every walk that starts or redraws
+    a child's view: its first fit, the send-time start pointer (``start_view``), the promotion to Max (a start-work
+    frame, as ``loop_routes._max_frame`` asks it) and a route rebind from the kept view keep its story at its parent's
+    level in a window that holds the whole story, where the same child unseeded shows it whole."""
+    from ouroboros.context_input_selection import start_view
+
+    story, level, carried = _held_floor([("F5", n) for n in range(10)] + [("F5l", n) for n in range(10, 30)])
+    shown = []
+    for floor in (carried, {}):
+        child = dataclasses.replace(syn.snapshot(role="child", story=story), story_floor=floor)
+        core = dataclasses.replace(_core(tmp_path, snapshot=child), delegated_focus=True)
+        plan = _plan(core, 1_000_000, "max")
+        if walk == "start":
+            facts = plan.projection(plan.initial_mode).memory_facts
+        elif walk == "start_view":
+            contents, mode = start_view(plan, plan.user_content_json)
+            facts = contents[mode][1]
+        elif walk == "max_promotion":
+            contents, mode = fit._view_projections(
+                core, {form: fit._governance_blocks(None, core, mode=form) for form in ("max", "low")},
+                plan.user_content_json, preferred="max", start="max", start_work=True, resident=True, tool_schemas=None,
+                window_tokens=1_000_000, known_window=True, window_record=plan.window_record,
+                output_reserve=plan.output_reserve_tokens, ratio=1.0)
+            facts = contents[mode][1]
+        else:
+            rebound = plan.reproject_for_route(window_tokens=1_000_000, known_window=True, ratio=1.0, tool_schemas=None,
+                                               output_reserve=plan.output_reserve_tokens, select_mode=plan.initial_mode)
+            facts = rebound.projection(rebound.initial_mode).memory_facts
+        snapshot = memory_view.snapshot_from_json(core.memory_view_json)
+        shown.append(memory_view._story_key(memory_floor.kept_level(snapshot, facts)))
+    assert shown == [memory_view._story_key(level), ()]
+
+
+def test_the_body_maps_test_counts_only_what_a_childs_own_walk_took_below_a_telling():
+    """Wave-4 C2: where the window holds my tellings but not with the work's room, the Map stays whole while this
+    start's own walk takes nothing below a telling. The addresses a child starts with from its parent's level of my
+    story are the slice its role names (BIBLE P1), so they never step its Map; the same addresses taken by an unseeded
+    child's walk, or one more its own walk takes, step it to its parts as before."""
+    story, level, carried = _held_floor([("F5", n) for n in range(10)])
+    seeded = dataclasses.replace(syn.snapshot(role="child", story=story), story_floor=carried)
+    plain = syn.snapshot(role="child", story=story)
+    more = memory_floor._elements(seeded).level({*((step, ident) for step, ids in level.addressed for ident in ids),
+                                                 ("F5", story[10]["id"])})
+
+    def told(_forms, start_room, _budget=None):  # my tellings fit the window, not beside the work's room
+        return not start_room
+
+    def stays(view, shown):
+        return memory_floor.map_test(told, "low", None, start=True, walk=lambda _forms: SimpleNamespace(
+            snapshot=view, level=shown))({})
+    assert memory_floor.inherited_level(seeded) == level
+    assert stays(seeded, level) is True
+    assert stays(plain, level) is False and stays(seeded, more) is False
+
+
 def _below_a_telling(plan, mode):
     """How many memory items this projection shows below a telling (an address or less)."""
     from ouroboros import memory_forms

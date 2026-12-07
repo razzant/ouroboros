@@ -2189,6 +2189,46 @@ def row_count(receipt):
                or row.endswith(("[requested]", "[prepared]", "[observed]")))
 
 
+@pytest.mark.parametrize("ask,carries", [({}, True), ({"memory_view": {"knowledge": True}}, True),
+                                         ({"memory_view": {"story": True}}, False),
+                                         ({"memory_view": {"story": False}}, False),
+                                         ({"input_sources": "declared"}, False)],
+                         ids=["default", "another-field", "story-true", "story-false", "declared"])
+def test_a_default_api_child_carries_the_level_i_hold_my_story_at_and_nothing_else_does(tmp_path, monkeypatch, ask,
+                                                                                        carries):
+    """Owner 6.12.2026, 1A: a default API child carries the level I hold my story at now, as places and ids (no text,
+    no revision), where every intent field rides: the schedule event and the task document. A memory_view that names
+    the story (true sends it whole, false none) and a declared child carry nothing; nor does a session row's nanny,
+    nor a parent that holds its story whole: that child's own start fits it, as before."""
+    import json
+
+    from ouroboros import memory_floor, memory_view
+    from ouroboros.subagents import subagent_intent_fields
+    from ouroboros.tools import control
+    from tests import _memory_view_synthetic as syn
+    from tests._store_shared import read_result
+
+    story = syn.placed_pages(30, 3_000)
+    parent = syn.snapshot(story=story)
+    level = memory_floor._elements(parent).level({("F5l", page["id"]) for page in story[:20]})
+    quiet = [("agent_session", level, False), ("api_model", memory_view.FULL_VIEW, False)]  # a nanny; a whole story
+    cases = [("api_model", level, carries)] + (quiet if not ask else [])
+    for n, (kind, held, expected) in enumerate(cases):
+        ctx, selected, _drive = _scheduler(tmp_path / str(n), monkeypatch, kind=kind)
+        ctx.context_fit_plan, ctx.active_context_mode = syn.held_plan(parent, held), "max"
+        control._schedule_task(ctx, subagent_id=selected, objective="Read", expected_output="Summary", **ask)
+        [event] = [row for row in ctx.pending_events if row["type"] == "schedule_subagent"]
+        saved = read_result(ctx.drive_root, event["task_id"])
+        if not expected:
+            assert "story_floor" not in event and "story_floor" not in saved, (kind, held, ask)
+            continue
+        carried = memory_floor.story_floor_of(ctx.context_fit_plan, "max")
+        assert carried and event["story_floor"] == saved["story_floor"] == carried
+        assert subagent_intent_fields(event)["story_floor"] == carried
+        assert "Page" not in json.dumps(carried) and "revision" not in json.dumps(carried)
+        assert [len(run) for run in carried["F5l"]] == [2]
+
+
 @pytest.mark.parametrize("view,named", [({"marks": "everything"}, True), ({"knowledge": True}, False)],
                          ids=["unknown-value", "known-value"])
 def test_a_memory_view_value_the_view_does_not_know_is_named_at_scheduling(tmp_path, monkeypatch, view, named):
