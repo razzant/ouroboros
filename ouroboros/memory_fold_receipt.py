@@ -29,15 +29,16 @@ def unmarked_fact(record: Mapping[str, Any]) -> List[str]:
 
 
 def fold_receipt(saved: Optional[Mapping[str, Any]], build: Callable[[], List[str]]) -> str:
-    """The receipt of a saved write: ``build``'s lines (every read the receipt needs happens inside it), then where the
-    effect is read. A receipt that cannot be read back still answers saved, with the record's id."""
+    """The receipt of a saved write: ``build``'s lines (every read the receipt needs happens inside it), the committed
+    record's unmarked fact, then where the effect is read. A receipt that cannot be read back still answers saved, with
+    the record's id."""
     try:
         lines = build()
     except Exception as exc:  # the write is saved: its receipt says so, never an error
         saved = saved or {}
         lines = [f"saved: {saved.get('kind') or 'record'} {saved.get('id')}; the rest of this receipt could not be read "
                  f"back ({type(exc).__name__})"]
-    return "\n".join([*lines, CLOSE])
+    return "\n".join([*lines, *unmarked_fact(saved or {}), CLOSE])
 
 
 def _n(count: int, noun: str) -> str:
@@ -104,15 +105,14 @@ def page_lines(record: Mapping[str, Any], rows: Iterable[Any], *, root: Any) -> 
     read = {str(a["row_sha256"]): (None, _row_words(row, root=root)) for a, row, _p in rows} if shas else None
     return [f"this page covers rows by room: {by_room(Counter(room_of.get(sha, room) for sha in shas))}; "
             f"{_n(len(covers.get('note_ids') or ()), 'note')}; {_n(len(works), 'work')} among its rows",
-            _own_size(record, "row", read), *unmarked_fact(record)]
+            _own_size(record, "row", read)]
 
 
 def part_lines(store: Any, record: Mapping[str, Any], action: str = "this part folds") -> List[str]:
     """A part: its committed members by their rooms, its size beside theirs."""
     read = _read(store, [(str(m), None) for m in record["covers"]["member_ids"]])
     rooms = Counter(room or "room not read" for room, _t in read.values())
-    return [f"{action} {_n(len(read), 'record')} by room: {by_room(rooms)}", _own_size(record, "member", read),
-            *unmarked_fact(record)]
+    return [f"{action} {_n(len(read), 'record')} by room: {by_room(rooms)}", _own_size(record, "member", read)]
 
 
 def account_lines(store: Any, record: Mapping[str, Any]) -> List[str]:

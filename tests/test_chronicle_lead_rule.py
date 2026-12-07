@@ -302,9 +302,20 @@ def test_a_helpers_names_only_map_proves_nothing_and_its_records_say_so(tmp_path
     assert "chronicle_write" in rows[0]["content"][-2]["text"] and lead.LEAD_RULE not in rows[0]["content"][-2]["text"]
     rule, layout = _seal(tmp_path, monkeypatch, rows, witnesses, tools=tools)
     assert rule is None and {block["status"] for block in layout} == {"located"}
-    written = _written(tmp_path, rule)
-    assert {kind: stored for kind, (stored, _effect) in written.items()} == {"page": None, "part": None, "note": None}
-    assert all(_UNMARKED in effect for _stored, effect in written.values()), written
+    # A delegated child publishes only a draft page or part: its draft, issued from that request, is unmarked.
+    from tests.test_child_chronicle_drafts import (
+        CHILD_META, READONLY, addr as row_addr, call, chat as rows_of, registry_for)
+
+    data = tmp_path / "draft" / "data"
+    for folder in (data, tmp_path / "draft" / "repo"):
+        folder.mkdir(parents=True)
+    chat_rows, kid = rows_of(data), registry_for(data, "kid00001", CHILD_META, READONLY, monkeypatch)
+    with calls.invocation_scope({"chronicle_lead_rule": rule}):
+        page = call(kid, kind="page", text="What the child closed. Detail.",
+                    covers={"from": row_addr(chat_rows[0]), "to": row_addr(chat_rows[1])})
+    stored = ChronicleStore(data).get(page["node_id"])
+    assert page["ok"] and stored["author"]["kind"] == "helper" and "lead_rule" not in stored.get("metadata", {})
+    assert _UNMARKED in page["effect"], page
 
 
 def _entry(registry):

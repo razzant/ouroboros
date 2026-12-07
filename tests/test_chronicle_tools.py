@@ -1488,9 +1488,10 @@ def test_member_reads_look_records_up_by_id_and_never_capture_the_whole_index(tm
     assert captures == []
 
 
-@pytest.mark.parametrize("kind", ["page", "part", "account", "decision"])
-def test_a_receipt_read_that_fails_after_the_commit_answers_saved_with_the_record(tmp_path, monkeypatch, kind):
-    from ouroboros import memory_fold_receipt as fr
+@pytest.mark.parametrize("kind, marked", [("page", False), ("page", True), ("part", False), ("part", True),
+                                          ("account", False), ("decision", False)])
+def test_a_receipt_read_that_fails_after_the_commit_answers_saved_with_the_record(tmp_path, monkeypatch, kind, marked):
+    from ouroboros import memory_fold_receipt as fr, tool_call_log as calls
 
     rows = _room_rows(tmp_path)
     ctx = ctx_for(tmp_path)
@@ -1506,8 +1507,10 @@ def test_a_receipt_read_that_fails_after_the_commit_answers_saved_with_the_recor
             "part": dict(text="One.", member_ids=[page], room_id="1", expected_sequence=head),
             "account": dict(text="About it.", sources=[page]),
             "decision": dict(target_id=page, accepted=False, reason="back")}[kind]
-    reply = write(ctx, kind=kind, **args)
+    with calls.invocation_scope({"chronicle_lead_rule": 1} if marked else {}):
+        reply = write(ctx, kind=kind, **args)
+    fact = [UNMARKED] if kind in ("page", "part") and not marked else []  # the committed record's own fact survives
     assert reply["ok"] and reply["effect"] == "\n".join([f"saved: {kind} {reply['node_id']}; the rest of this receipt "
-                                                          "could not be read back (OSError)", CLOSE])
+                                                          "could not be read back (OSError)", *fact, CLOSE])
     monkeypatch.undo()
     assert ChronicleStore(tmp_path).get(reply["node_id"])["kind"] == kind
