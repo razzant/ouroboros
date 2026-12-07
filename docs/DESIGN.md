@@ -3614,9 +3614,10 @@ task never notifies the owner: it escalates to its parent, and only the parent's
 own message or the root's terminal can ring, and a run that finished quietly
 (`quiet_effective`) does not, unless it publishes a host notice. Machine partitions — the hidden
 chat and agent-to-agent traffic — never reach a banner. A Project's room
-notifies once this client knows it; any other ordinary conversation, including
-one arriving over an external transport, is treated as the owner's exactly as
-the Main thread itself treats it.
+notifies once this client knows it: a frame from a room it has not learned yet
+has the page read its state once and is then tried again. Any other ordinary
+conversation, including one arriving over an external transport, is treated as
+the owner's exactly as the Main thread itself treats it.
 
 **A terminal is not always an ending.** An update or restart teardown reports a
 task as interrupted and then requeues it: no finished task, no notification, so

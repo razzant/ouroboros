@@ -22,7 +22,7 @@ from tests._room_browser_shared import (
     _wait_for,
 )
 from tests.test_ui_smoke_playwright import direct_server_with_data as direct_server_with_data
-from tests.ui_chat_viewport_smoke import _SETTLE_RESTORE_FRAMES, _emit_ws_frame
+from tests.ui_chat_viewport_smoke import _CAPTURE_TEST_SOCKET, _SETTLE_RESTORE_FRAMES, _emit_ws_frame
 
 pytestmark = [pytest.mark.ui_browser]
 
@@ -639,3 +639,76 @@ def test_main_plays_on_behind_pages_and_a_hidden_window_while_a_replaced_room_pa
             page.screenshot(path=str(_evidence(data) / f"playback-across-suspension-{engine}.png"))
         finally:
             browser.close()
+
+
+def _state_reads(page):
+    """The page's /api/state requests: how many it sent, and how many of them ended (answered or failed)."""
+    counts = {"sent": 0, "ended": 0}
+
+    def counter(field):
+        def count(request):
+            if request.url.split("?")[0].endswith("/api/state"):
+                counts[field] += 1
+        return count
+    page.on("request", counter("sent"))
+    page.on("requestfinished", counter("ended"))
+    page.on("requestfailed", counter("ended"))
+    return counts
+
+
+def _settled(page, counts):
+    """No state read in flight or owed: every request sent has ended, and no other follows for half a second."""
+    for _ in range(40):
+        seen = dict(counts)
+        page.wait_for_timeout(500)
+        if counts == seen and seen["sent"] == seen["ended"]:
+            return
+    raise AssertionError(f"the page's state reads never settled: {counts}")
+
+
+def _hidden_then_shown(page, counts):
+    """The state reads a page asks while hidden across 21 s of its clock (past its 20 s read), then once shown again."""
+    page.clock.pause_at(page.evaluate("Date.now()") / 1000 + 1)  # from here only the test moves the page's clock
+    _settled(page, counts)
+    before = counts["sent"]
+    page.evaluate(_HIDE, True)
+    page.clock.fast_forward(21_000)  # every timer of the page that falls due runs once
+    _settled(page, counts)
+    hidden = counts["sent"] - before
+    page.evaluate(_HIDE, False)
+    _settled(page, counts)
+    return [hidden, counts["sent"] - before - hidden]
+
+
+@pytest.mark.parametrize("engine", ["chromium", "webkit"])
+def test_a_hidden_page_reads_no_state_and_a_page_shown_again_reads_it_once(direct_server_with_data, engine):
+    """The page reads its state only while it is shown (app.js): hidden past its 20 s read, Settings and the Dashboard
+    ask nothing, and shown again each reads once (Settings' own home read joins that one). Main shown again reads only
+    through its room's return (its socket `open`), nothing beside it. Each place gets a fresh page whose clock is
+    installed before the page's own timers start, so its one 21 s jump stays under ws.js's 45 s silence watchdog."""
+    from playwright.sync_api import sync_playwright
+
+    data = direct_server_with_data["data_dir"]
+    for row in _rows("Main", 12):
+        dialogue_store.append(data, "chat", {**row, "chat_id": 1})
+    advance_room_revision(data, chat_id=1)
+    reads = {}
+    with sync_playwright() as pw:
+        browser = getattr(pw, engine).launch()
+        try:
+            for place in ("settings", "dashboard", "chat"):
+                page = browser.new_page(viewport={"width": 1187, "height": 734})
+                counts = _state_reads(page)
+                page.add_init_script(f"({_CAPTURE_TEST_SOCKET})()")
+                page.clock.install()
+                page.goto(direct_server_with_data["url"], wait_until="domcontentloaded")
+                page.wait_for_function("() => window.__testSockets?.some(s => s.readyState === 1)")
+                page.locator("#chat-messages[data-history-hydrated=true]").wait_for()
+                if place != "chat":
+                    _nav(page, place)
+                reads[place] = _hidden_then_shown(page, counts)
+                page.close()
+            _record("hidden-state-reads", engine, reads, data)
+        finally:
+            browser.close()
+    assert reads == {"settings": [0, 1], "dashboard": [0, 1], "chat": [0, 1]}, reads
