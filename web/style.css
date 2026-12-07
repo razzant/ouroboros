@@ -5214,14 +5214,17 @@ html[data-layout="stack"] .chat-page-header > .app-page-actions {
 }
 
 /* A file dragged from the desktop (window_file_drop.js; DESIGN "Composer owner controls"). Only the receiving room's
-   field lights, in the soft crimson of a choice, and says where the file goes: where the placeholder stands in an empty
-   field (in two small lines there, where one line does not fit), and beside a typed draft in a small line of its own,
-   the field's first line: under a staged reply and above the draft, whose box it never enters. The field grows by
-   that line while the drag runs; the draft, "+" and Send keep their places. The module measures the words and writes
-   the ones that show whole, so they are laid out at rest too, unseen: it can ask before a field lights. The words
-   keep to the part of the field that shows (--file-drop-covered: what a docked Project's panel covers of Main's) and
-   end before Send. */
+   field lights, in the soft crimson of a choice (under forced colours, which drop the fill, in the highlight's
+   outline), and says where the file goes: where the placeholder stands in an empty field (in two small lines there,
+   where one line does not fit), and beside a typed draft in a small line of its own, the field's first line: under a
+   staged reply and above the draft, whose box it never enters. The field grows by that line while the drag runs; the
+   draft, "+" and Send keep their places. The module measures the words and writes the ones that show whole, so they
+   are laid out at rest too, unseen: it can ask before a field lights. The words keep to the part of the field that
+   shows (--file-drop-covered: what a docked Project's panel covers of Main's) and end before Send. */
 :is(#chat-input-area, .chat-input-area).drag-active .chat-field { background: var(--tone-crimson-soft); }
+@media (forced-colors: active) {
+    :is(#chat-input-area, .chat-input-area).drag-active .chat-field { outline: 2px solid Highlight; outline-offset: -2px; }
+}
 .chat-drop-hint {
     visibility: hidden;
     position: absolute;
