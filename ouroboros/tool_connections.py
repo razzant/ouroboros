@@ -45,7 +45,9 @@ _MCP_LOADER = (' An on-demand server\'s tools are callable now; enable_tools loa
                'whole server, "<tool>, <tool>" some.')
 _POINTER = ' list_available_tools(namespace="<namespace>") lists any namespace with every description in full.'
 # A loader that puts call schemas into the tool list (a live call, or an actor without call_tool); by name, not gateway.
-_NANO_NATIVE_LOADER = ', and enable_tools loads more ("mcp_<server>" a whole MCP server, a skill\'s name all its tools)'
+# A namespace, not a skill's name: a skill may be named like a built-in tool, which a bare name loads instead.
+_NANO_NATIVE_LOADER = (', and enable_tools loads more ("mcp_<server>" a whole MCP server, an extension namespace all '
+                       'its skill\'s tools)')
 _NANO_POINTER = ' list_available_tools(namespace="<namespace>") lists any namespace (MCP and skill descriptions in full).'
 _MCP_READER = (' Each MCP tool line holds the first sentence of its description; '
                'list_available_tools(namespace="mcp_<server>") lists the server\'s current catalog with every description in full.')
@@ -149,8 +151,8 @@ def _extension_skill_names(schemas: Sequence[Dict[str, Any]]) -> Dict[str, str]:
         ns = tool_namespace(tname)
         if ns.startswith("ext_") and ns not in names:
             parsed = parse_extension_surface_name(tname)
-            if parsed:
-                names[ns] = parsed[0]
+            if parsed and parsed[0].startswith("r_"):  # a raw token is the skill's own name; a hashed one names none
+                names[ns] = parsed[0][2:]
     return names
 
 

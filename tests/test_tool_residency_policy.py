@@ -228,16 +228,20 @@ def test_block_b_main_and_consciousness_prefix_parity_and_extension_factoring(tm
     reg._ctx.task_metadata = {"initiator": "owner"}
     main_full, main_nano = connection_views(reg, helper=False)
     # Every form of the map names a skill beside its namespace, as the Low/Max header does: the Skills section no
-    # longer says where a skill's tools are (#4831). A live call's Nano form also says a skill's name loads them all.
+    # longer says where a skill's tools are (#4831). A live call's Nano form also says that namespace loads them all,
+    # and the operand it names does (a skill's bare name could be a built-in tool's).
     from ouroboros.tool_policy import tool_namespace
+    from ouroboros.tools.tool_discovery import _load_set
 
     label = f"- {tool_namespace(ext_a)} (desktop): "
     voice_full, voice_nano = connection_views(reg, helper=False, voice=True)
-    assert label in main_nano and label in voice_nano and "a skill's name all its tools" in voice_nano
+    loads_all = "an extension namespace all its skill's tools"
+    assert label in main_nano and label in voice_nano and loads_all in voice_nano
     assert "untrusted external/skill data" in voice_nano and tool_namespace(ext_a) not in voice_full
+    assert set(_load_set(reg, [tool_namespace(ext_a)])[0]) == {ext_a, ext_b}
     contract, reg._ctx.task_contract = reg._ctx.task_contract, {"disabled_tools": ["call_tool"]}
-    _full, native_nano = connection_views(reg, helper=False)  # an actor without call_tool loads by name too
-    assert label in native_nano and "a skill's name all its tools" in native_nano
+    _full, native_nano = connection_views(reg, helper=False)  # an actor without call_tool loads natively too
+    assert label in native_nano and loads_all in native_nano
     reg._ctx.task_contract = contract
     assert "Every tool description begins: Operates on the active desktop window." in main_full
     assert "Every tool description ends: Never moves hardware mouse." in main_full
