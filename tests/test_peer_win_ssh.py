@@ -1300,15 +1300,22 @@ def _rise_setup(ours: dict[str, str]) -> str:
 
 
 def _piped_rise(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, *, before_door: str,
-                during_door: str = "", probe_answer: tuple = (True, ""),
-                seen: list | None = None) -> tuple[Any, list[Any], list[Any]]:
+                during_door: str = "", probe_answer: tuple = (True, ""), seen: list | None = None,
+                holder: Any = None, establish: bool = False) -> tuple[Any, list[Any], list[Any]]:
     """One ``_rise_once`` over the real stderr drain: ``before_door`` is written at spawn, ``during_door`` while the
     peer's door is checked (which answers ``probe_answer``). The ``-L`` listener counts as this ssh.exe's only once the
     drain read everything written before it. Returns ``(failure, published descriptors, torn-down processes)``;
-    ``seen`` receives the holder."""
-    holder = _holder(tmp_path, [])
+    ``seen`` receives the holder. ``holder``: that of an earlier attempt; ``establish``: the whole attempt, its
+    configuration check and descriptor sweep before the rise."""
+    holder = holder or _holder(tmp_path, ["0000000000a1"] if establish else [])
     if seen is not None:
         seen.append(holder)
+    if establish:
+        if (started := holder._validate_configuration()) is not None:
+            return started, [], []
+        monkeypatch.setattr(peer_win_ssh, "_windows_ssh_banner", lambda *_a: BANNER.strip())
+        monkeypatch.setattr(peer_win_ssh, "_settle_prior_generation_masters", lambda *_a, **_k: [])
+        monkeypatch.setattr(holder, "_config_forwards_failure", lambda _bin: None)
     holder._link16, holder._remote_door_dir = "0123456789abcdef", DOOR
     holder._forward_timeout_sec = 0.5
     proc = _PipedProc()
@@ -1336,7 +1343,8 @@ def _piped_rise(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, *, befo
     monkeypatch.setattr(holder, "_teardown_master", lambda p, graceful: torn.append(p) or True)
     proc.stderr.write(before_door)
     try:
-        failure = holder._rise_once(sys.executable, "0000000000a1", 50222, 8765)[4]
+        failure = (holder._establish_rise() if establish
+                   else holder._rise_once(sys.executable, "0000000000a1", 50222, 8765))[4]
     finally:
         proc.stderr.end()
     return failure, published, torn
@@ -2986,3 +2994,98 @@ def test_r15_item6_each_transient_state_of_a_linux_restart_schedules_the_next_ri
     assert failure is not None and failure.reason in (REASON_SESSION_CLOSED, REASON_REMOTE_DOOR_UNREACHABLE), failure
     status = _retried(holder, failure)
     assert status.state == STATE_FAILED and status.next_retry_at, (state, status)
+
+
+def _publish_for_real(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The real descriptor write once sshd's reply was seen: its own state/peer check decides the publication."""
+    real_write = peer_win_ssh.peer_win_endpoint.write_descriptor
+    _after_reply(monkeypatch, lambda _proc: monkeypatch.setattr(peer_win_ssh.peer_win_endpoint, "write_descriptor",
+                                                                real_write))
+
+
+@pytest.mark.parametrize("unread", ["TokenOwner", "TokenUser", "complete"])
+def test_r16_b1_an_incomplete_token_read_refuses_one_attempt_and_the_next_publishes(
+        tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, unread: str) -> None:
+    """B1 (Astra R14): our own state directory belongs to the token's default owner (an elevated token: Administrators)
+    or to its user, and the publishing attempt's TokenOwner or TokenUser read fails once (the real owner checks run
+    over a recorded token). That attempt publishes nothing and is retried, never ``invalid_config``; the next, read
+    whole, publishes. ``complete``: a whole read of a directory another account owns stays the lasting refusal."""
+    import json
+
+    from ouroboros import platform_layer
+    from tests.test_platform_tcp_owner import ADMINS, OTHER, USER, _win32_token
+
+    (tmp_path / "data").mkdir()
+    monkeypatch.setattr(platform_layer, "restrict_to_owner", lambda path: None, raising=False)
+    token = _win32_token(monkeypatch, user=USER, default_owner=ADMINS,
+                         objects={"TokenOwner": ADMINS, "TokenUser": USER, "complete": OTHER}[unread])
+    token.failing = {"TokenOwner": [4], "TokenUser": [1]}.get(unread, [])
+    _publish_for_real(monkeypatch)
+    ours, holders = _rise_ours(), []
+    confirmed = _rise_setup(ours) + ours["success"] + "\r\n"
+    failure, _published, torn = _piped_rise(tmp_path, monkeypatch, seen=holders, before_door=confirmed)
+    descriptor = peer_win_ssh.peer_win_endpoint.descriptor_path(tmp_path / "data", "link_win_rise")
+    status = _retried(holders[0], failure)
+    assert failure.subreason == "descriptor_unwritable" and not descriptor.exists() and len(torn) == 1, failure
+    if unread == "complete":
+        assert failure.reason == peer_ssh_exec.REASON_INVALID_CONFIG and status.next_retry_at is None
+        return
+    assert failure.reason == REASON_SESSION_CLOSED and status.state == STATE_FAILED and status.next_retry_at, failure
+    holders[0]._stop_event.clear()  # the backoff's next attempt, on the same holder
+    failure, _published, torn = _piped_rise(tmp_path, monkeypatch, holder=holders[0], before_door=confirmed)
+    assert failure is None and torn == [], failure
+    assert json.loads(descriptor.read_text(encoding="utf-8"))["generation"] == "0000000000a1"
+
+
+def test_r16_b2_an_attempt_over_an_unverified_directory_removes_nothing_and_is_retried(
+        tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """B2 (Astra R14): the check of state/peer could not finish and the descriptor an earlier rise left cannot be
+    opened right now. The whole attempt (configuration check, sweep, rise) unlinks nothing, publishes nothing and is
+    retried under the backoff."""
+    import json
+
+    from ouroboros import confined_files, platform_layer
+
+    def held(*_a: Any, **_k: Any) -> Any:
+        raise PermissionError(13, "The process cannot access the file because it is being used by another process")
+
+    earlier = peer_win_ssh.peer_win_endpoint.descriptor_dir(tmp_path / "data") / "l-0123456789abcdef.json"
+    earlier.parent.mkdir(parents=True)
+    earlier.write_text(json.dumps({"version": 1, "link_id": "link_win_rise"}), encoding="utf-8")
+    unlinked: list[str] = []
+    monkeypatch.setattr(pathlib.Path, "unlink", lambda self, missing_ok=False: unlinked.append(self.name))
+    monkeypatch.setattr(platform_layer.windows_tcp_owner, "ensure_windows_owner_only_dir", held)
+    monkeypatch.setattr(confined_files, "open_regular_file", held)
+    _publish_for_real(monkeypatch)
+    ours, holders = _rise_ours(), []
+    failure, published, torn = _piped_rise(tmp_path, monkeypatch, seen=holders, establish=True,
+                                           before_door=_rise_setup(ours) + ours["success"] + "\r\n")
+    status = _retried(holders[0], failure)
+    assert unlinked == [] and earlier.exists() and published == [] and len(torn) == 1, unlinked
+    assert (failure.reason, failure.subreason) == (REASON_SESSION_CLOSED, "descriptor_unwritable"), failure
+    assert status.state == STATE_FAILED and status.next_retry_at
+
+
+@pytest.mark.parametrize("check", ["io", "violation"])
+def test_r16_b1_the_manager_creates_a_windows_holder_whose_own_attempts_check_state_peer(
+        tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, check: str) -> None:
+    """B1 audit: the manager checked state/peer before creating a Windows holder, so a check that could not finish
+    left the link with no holder and no retry. The holder's attempts check it themselves: an unfinished check lets it
+    start (retried at publication); a verified violation parks it with ``unsafe_local_dir`` shown."""
+    from ouroboros import peer_channel, peer_ssh_manager, platform_layer
+
+    failing = _dir_failure(check)
+
+    def ensure(_path: Any, **_k: Any) -> Any:
+        raise failing
+
+    monkeypatch.setattr(peer_channel, "IS_WINDOWS", True)
+    monkeypatch.setattr(platform_layer.windows_tcp_owner, "ensure_windows_owner_only_dir", ensure)
+    (tmp_path / "data").mkdir()
+    holder = peer_ssh_manager._PeerSshManager(tmp_path / "data")._new_holder("link_win_rise", "train31", DOOR)
+    assert isinstance(holder, peer_win_ssh.WindowsPeerSshHolder)
+    started = holder._validate_configuration()
+    if check == "io":
+        assert started is None
+    else:
+        assert (started.reason, started.subreason) == (peer_ssh_exec.REASON_INVALID_CONFIG, "unsafe_local_dir")

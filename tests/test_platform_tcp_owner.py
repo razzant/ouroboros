@@ -411,3 +411,92 @@ def test_r15_a_verified_violation_is_told_apart_from_a_check_that_could_not_fini
             pytest.skip("symlinks unavailable")
         with pytest.raises(tcp.PrivatePathViolation, match="reparse"):
             tcp.verify_windows_owned_path(link, owner_check=lambda _p: True)
+
+
+class _Win32Token:
+    """advapi32 stand-in (Win32 method names) holding real SIDs at real addresses: this token's user (TokenUser,
+    class 1) and default owner (TokenOwner, class 4), and the owner every object reports. ``failing`` lists token
+    reads that fail once, ``blank`` ones that succeed without naming a SID; ``opened`` is OpenProcessToken's answer."""
+
+    def __init__(self, user: bytes, default_owner: bytes, objects: bytes) -> None:
+        self.sids: dict[int, object] = {}
+        for cls, sid in ((1, user), (4, default_owner), (0, objects)):
+            self.hold(cls, sid)
+        self.failing: list[int] = []
+        self.blank: list[int] = []
+        self.opened = True
+
+    def hold(self, cls: int, sid: bytes) -> None:
+        import ctypes
+
+        self.sids[cls] = ctypes.create_string_buffer(sid, len(sid))
+
+    def OpenProcessToken(self, _process: object, _access: int, handle: object) -> int:
+        handle._obj.value = 0x1234
+        return int(self.opened)
+
+    def GetTokenInformation(self, _token: object, cls: int, buf: object, _size: int, needed: object) -> int:
+        import ctypes
+
+        if buf is None:
+            needed._obj.value = 64
+            return 0
+        if cls in self.failing:
+            self.failing.remove(cls)
+            return 0
+        ctypes.c_void_p.from_buffer(buf).value = None if cls in self.blank else ctypes.addressof(self.sids[cls])
+        return 1
+
+    def GetNamedSecurityInfoW(self, _path: str, _kind: int, _info: int, owner: object, *_rest: object) -> int:
+        import ctypes
+
+        owner._obj.value = ctypes.addressof(self.sids[0])
+        return 0
+
+
+def _win32_token(monkeypatch: pytest.MonkeyPatch, *, user: bytes = USER, default_owner: bytes = ADMINS,
+                 objects: bytes = ADMINS) -> _Win32Token:
+    from types import SimpleNamespace
+
+    from ouroboros import platform_layer
+
+    token = _Win32Token(user, default_owner, objects)
+    monkeypatch.setattr(platform_layer, "_advapi32", token, raising=False)
+    monkeypatch.setattr(platform_layer, "_kernel32", SimpleNamespace(
+        GetCurrentProcess=lambda: -1, CloseHandle=lambda _h: 1, LocalFree=lambda _h: None), raising=False)
+    return token
+
+
+@pytest.mark.parametrize("unread", ["TokenUser", "TokenOwner", "token"])
+def test_r16_b1_an_incomplete_token_read_is_a_check_that_could_not_finish(
+        tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, unread: str) -> None:
+    """B1 (Astra R14): an elevated token's objects belong to its default owner (Administrators), others to its user.
+    When either SID (or the token) could not be read, nothing is compared with a partial set: the check raises a
+    plain ``OSError`` (a later attempt repeats it), never ``PrivatePathViolation`` for our own directory."""
+    from ouroboros import platform_layer
+
+    monkeypatch.setattr(platform_layer, "restrict_to_owner", lambda path: None, raising=False)
+    token = _win32_token(monkeypatch, objects=USER if unread == "TokenUser" else ADMINS)
+    assert tcp._current_account_sids() == {USER, ADMINS}
+    target = tmp_path / "data" / "state" / "peer"
+    (tmp_path / "data").mkdir()
+    token.failing, token.opened = {"TokenUser": [1], "TokenOwner": [4]}.get(unread, []), unread != "token"
+    with pytest.raises(OSError) as unfinished:
+        tcp.ensure_windows_owner_only_dir(target)
+    assert not isinstance(unfinished.value, tcp.PrivatePathViolation), unfinished.value
+    token.opened = True
+    assert tcp.ensure_windows_owner_only_dir(target) == target  # the same directory, its token read whole: ours
+    token.hold(0, OTHER)  # a complete read of another account's directory stays a verified refusal
+    with pytest.raises(tcp.PrivatePathViolation, match="not owned"):
+        tcp.ensure_windows_owner_only_dir(target)
+
+
+@pytest.mark.parametrize("cls", [1, 4], ids=["TokenUser", "TokenOwner"])
+def test_r16_b1_a_token_answer_that_names_no_sid_is_unread(monkeypatch: pytest.MonkeyPatch, cls: int) -> None:
+    """B1: a token read that succeeds without naming its SID is no SID: unread (``OSError``), never a smaller set.
+    Not run against the base revision: there this NULL pointer is dereferenced."""
+    token = _win32_token(monkeypatch)
+    token.blank = [cls]
+    with pytest.raises(OSError, match="SID") as unread:
+        tcp._current_account_sids()
+    assert not isinstance(unread.value, tcp.PrivatePathViolation)

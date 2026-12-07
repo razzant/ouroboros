@@ -804,7 +804,7 @@ class WindowsPeerSshHolder(PeerSshHolder):
             self._local_dir = peer_win_endpoint.verify_descriptor_dir(self._drive_root)
         except PeerLinkError as exc:  # a verified violation: the owner repairs the directory
             return PeerSshFailure(REASON_INVALID_CONFIG, "unsafe_local_dir", str(exc), occurred_at=utc_now_iso())
-        except OSError:  # the check could not finish; each attempt repeats it before publishing (write_descriptor)
+        except OSError:  # the check could not finish; each attempt repeats it before removing or publishing anything
             self._local_dir = peer_win_endpoint.descriptor_dir(self._drive_root)
         self._control_socket = None
         return check_socket_path_lengths(local_dir=self._local_dir, remote_door_dir=self._remote_door_dir,

@@ -301,7 +301,8 @@ def _sid_bytes(psid: Any) -> bytes:
 
 
 def _current_account_sids() -> set[bytes]:
-    """This token's user SID and default-owner SID (an elevated token's objects); raise ``OSError`` when unread."""
+    """This token's user SID and default-owner SID (an elevated token's objects); raise ``OSError`` when either is
+    unread: a partial set would make our own object a foreign one."""
     import ctypes
     import ctypes.wintypes
 
@@ -311,12 +312,15 @@ def _current_account_sids() -> set[bytes]:
     if not _advapi32.OpenProcessToken(_kernel32.GetCurrentProcess(), 0x0008, ctypes.byref(token)):
         raise OSError("this process token could not be opened")
     try:
-        for info_class in (1, 4):  # TokenUser, TokenOwner: both start with the SID pointer
+        for info_class, name in ((1, "user"), (4, "default owner")):  # both start with the SID pointer
             size = ctypes.wintypes.DWORD(0)
             _advapi32.GetTokenInformation(token, info_class, None, 0, ctypes.byref(size))
             buf = ctypes.create_string_buffer(max(size.value, 64))
-            if _advapi32.GetTokenInformation(token, info_class, buf, ctypes.sizeof(buf), ctypes.byref(size)):
-                sids.add(_sid_bytes(ctypes.c_void_p.from_buffer(buf)))  # pointer objects only
+            read = _advapi32.GetTokenInformation(token, info_class, buf, ctypes.sizeof(buf), ctypes.byref(size))
+            sid = ctypes.c_void_p.from_buffer(buf)  # pointer objects only
+            if not read or not sid.value:
+                raise OSError(f"this token's {name} SID could not be read")
+            sids.add(_sid_bytes(sid))
     finally:
         _kernel32.CloseHandle(token)
     return sids

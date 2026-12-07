@@ -10,12 +10,14 @@ accepted connection belong to exactly that ``ssh.exe`` (``platform_tcp_owner``).
 closes the socket and raises ``httpcore.ConnectError`` → ``httpx.ConnectError``: nothing was sent.
 
 ``generation`` is the rise's fresh 12-hex session; teardown removes the descriptor only when it
-still names that generation, revocation removes it unconditionally, boot sweeps dead ones.
+still names that generation, revocation removes it unconditionally, boot and each rise sweep the
+provably dead or untrusted ones in a directory they verified.
 """
 
 from __future__ import annotations
 
 import contextlib
+import errno
 import json
 import logging
 import os
@@ -100,22 +102,37 @@ def _parse(raw: Any, link_id: str) -> WindowsChannelEndpoint | None:
     return WindowsChannelEndpoint(link_id, generation, session, port, pid, birth)
 
 
-def _load(path: pathlib.Path) -> Any:
-    """The JSON of a regular descriptor file that only this account may open, else ``None``.
+def _read_private(path: pathlib.Path) -> Any:
+    """The JSON of a regular descriptor file that only this account may open.
 
-    The one trust check for reading and for the startup sweep. The file is opened once, without following a
-    link or reparse point (``open_regular_file``), and its owner and DACL are checked on that handle before its
-    bytes are read from it: a file another local account left in ``state/peer`` before its owner-only DACL, or
-    one whose DACL lets another account in, is never read, even when it names a live process."""
+    The one trust check for reading and for the sweep. The file is opened once, without following a link or
+    reparse point (``open_regular_file``), and its owner and DACL are checked on that handle before its bytes are
+    read from it: a file another local account left in ``state/peer`` before its owner-only DACL, or one whose DACL
+    lets another account in, is never read, even when it names a live process. Raises ``PrivatePathViolation`` for
+    a verified untrusted file (``ELOOP`` from the open, too: a link or reparse point), ``ValueError`` for bytes read
+    whole that are no JSON, and a plain ``OSError`` for a check or read that could not finish now."""
     from ouroboros.confined_files import open_regular_file
     from ouroboros.platform_layer import windows_tcp_owner
 
     try:
         handle, _observed = open_regular_file(path.parent, path.name)
-        with handle:
-            windows_tcp_owner.verify_windows_private_handle(handle.fileno())
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise windows_tcp_owner.PrivatePathViolation(f"{path.name} is a link or reparse point") from exc
+        raise
+    with handle:
+        windows_tcp_owner.verify_windows_private_handle(handle.fileno())
+        try:
             return json.load(handle)
-    except (OSError, ValueError, RecursionError):
+        except RecursionError as exc:
+            raise ValueError(f"{path.name} nests too deeply") from exc
+
+
+def _load(path: pathlib.Path) -> Any:
+    """:func:`_read_private`, or ``None`` when it refuses for any reason: nothing is sent to it."""
+    try:
+        return _read_private(path)
+    except (OSError, ValueError):
         return None
 
 
@@ -131,6 +148,18 @@ def _alive(endpoint: WindowsChannelEndpoint) -> bool:
     try:
         return process_start_time(endpoint.ssh_pid) == endpoint.ssh_birth
     except Exception:  # noqa: BLE001 - unreadable identity is not alive
+        return False
+
+
+def _gone(endpoint: WindowsChannelEndpoint) -> bool:
+    """Its ``ssh.exe`` provably ended: its start time was read and differs (the PID was reused), or no such process
+    exists (``pid_provably_gone``). An identity that could not be read proves nothing."""
+    from ouroboros.platform_layer import pid_provably_gone, process_start_time
+
+    try:
+        birth = process_start_time(endpoint.ssh_pid)
+        return birth != endpoint.ssh_birth if birth else pid_provably_gone(endpoint.ssh_pid)
+    except Exception:  # noqa: BLE001 - an unreadable identity is no ground for removal
         return False
 
 
@@ -168,23 +197,40 @@ def remove_descriptor(root: Any, link_id: str, *, generation: str | None = None)
     return True
 
 
+def _stale(entry: pathlib.Path) -> bool:
+    """Whether a descriptor has a positive ground for removal: verified untrusted (a link or reparse point, another
+    account's, open to one), read whole and malformed or of another version, or naming an ``ssh.exe`` that provably
+    ended. A check that could not finish now (open, owner and DACL, read, process identity) is none."""
+    from ouroboros.platform_layer import windows_tcp_owner
+
+    try:
+        raw = _read_private(entry)
+    except (windows_tcp_owner.PrivatePathViolation, ValueError):
+        return True
+    except OSError:
+        return False
+    endpoint = _parse(raw, str(raw.get("link_id") or "")) if isinstance(raw, dict) else None
+    return endpoint is None or _gone(endpoint)
+
+
 def sweep_dead_descriptors(root: Any, *, link16: str | None = None) -> list[str]:
-    """Remove descriptors (of one link tag, or all) whose ``ssh.exe`` no longer runs; return removed names."""
+    """Remove descriptors (of one link tag, or all) with a positive ground (:func:`_stale`); return removed names.
+    Nothing is removed unless this call verified ``state/peer`` itself: a check of it that could not finish, or a
+    verified violation, leaves every entry for a later sweep."""
+    from ouroboros.peer_links import PeerLinkError
+
     removed: list[str] = []
     try:
-        entries = list(descriptor_dir(root).iterdir())
-    except OSError:
+        entries = list(verify_descriptor_dir(root).iterdir())
+    except (OSError, PeerLinkError):
         return removed
     for entry in entries:
         match = _DESCRIPTOR_RE.fullmatch(entry.name)
-        if not match or (link16 is not None and match.group(1) != link16):
+        if not match or (link16 is not None and match.group(1) != link16) or not _stale(entry):
             continue
-        raw = _load(entry)  # a foreign, redirected or shared file is not trusted: removed like a dead one
-        endpoint = _parse(raw, str(raw.get("link_id") or "")) if isinstance(raw, dict) else None
-        if endpoint is None or not _alive(endpoint):
-            with contextlib.suppress(OSError):
-                entry.unlink()
-                removed.append(entry.name)
+        with contextlib.suppress(OSError):
+            entry.unlink()
+            removed.append(entry.name)
     return removed
 
 

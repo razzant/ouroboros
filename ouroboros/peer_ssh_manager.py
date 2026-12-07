@@ -513,9 +513,13 @@ class _PeerSshManager:
 
         holder_cls = PeerSshHolder
         if peer_channel.IS_WINDOWS:  # one contained ssh.exe with both forwards; no ControlMaster
+            from ouroboros.peer_win_endpoint import descriptor_dir
             from ouroboros.peer_win_ssh import WindowsPeerSshHolder as holder_cls
-        holder = holder_cls(link_id=link_id, alias=alias, remote_door_dir=remote_door_dir,
-                               local_dir=peer_channel.ensure_door_dir(self.root, create=True),
+
+            local_dir = descriptor_dir(self.root)  # each of its attempts checks it: an unfinished check is retried
+        else:
+            local_dir = peer_channel.ensure_door_dir(self.root, create=True)
+        holder = holder_cls(link_id=link_id, alias=alias, remote_door_dir=remote_door_dir, local_dir=local_dir,
                                next_session=self._next_session_allocator(link_id), drive_root=self.root,
                                ssh_executable=self._effective_ssh(),
                                check_link=lambda session: self._observe_channel(holder, session),

@@ -41,10 +41,11 @@ OWNER_ONLY = _acl((0, 0x1F01FF, _sid(3, 4)))  # D:P(A;;FA;;;OW), what restrict_t
 
 @pytest.fixture()
 def win_state(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch):
-    """A data root whose owner-only checks and process identities are recorded, not Win32."""
+    """A data root whose owner-only checks and process identities are recorded, not Win32. ``births[pid]``: that
+    process runs with this start time (``None``: it runs, its start time cannot be read); absent: no such process."""
     root = tmp_path / "data"
     root.mkdir()
-    births: dict[int, str] = {}
+    births: dict[int, str | None] = {}
     monkeypatch.setattr(platform_layer.windows_tcp_owner, "ensure_windows_owner_only_dir",
                         lambda path, **_k: (pathlib.Path(path).mkdir(parents=True, exist_ok=True), pathlib.Path(path))[1])
     monkeypatch.setattr(platform_layer.windows_tcp_owner, "_owner_is_current_account", lambda path: True)
@@ -52,7 +53,8 @@ def win_state(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(platform_layer.windows_tcp_owner, "_handle_security", lambda fd: (USER, OWNER_ONLY),
                         raising=False)
     monkeypatch.setattr(platform_layer, "restrict_to_owner", lambda path: None, raising=False)
-    monkeypatch.setattr(platform_layer, "process_start_time", lambda pid: births.get(pid, ""))
+    monkeypatch.setattr(platform_layer, "process_start_time", lambda pid: births.get(pid) or "")
+    monkeypatch.setattr(platform_layer, "pid_provably_gone", lambda pid: pid not in births)
     return root, births
 
 
@@ -178,6 +180,145 @@ def test_a5_the_descriptor_is_checked_and_read_through_one_handle(win_state, mon
                         raising=False)
     assert peer_win_endpoint.read_descriptor(root, LINK) == _endpoint(port=50101)
     assert swaps == [path]
+
+
+_HELD = "The process cannot access the file because it is being used by another process"
+
+
+def _two_links(root: pathlib.Path, births: dict) -> tuple[pathlib.Path, pathlib.Path]:
+    """This link's descriptor, its ssh.exe gone (no such process), and another link's, whose ssh.exe runs."""
+    dead = peer_win_endpoint.write_descriptor(root, _endpoint())
+    live = peer_win_endpoint.write_descriptor(
+        root, WindowsChannelEndpoint("link_other", "0000000000c1", "0000000000c1", 50102, 5151, BIRTH))
+    births[5151] = BIRTH
+    return dead, live
+
+
+@pytest.mark.parametrize("check", ["io", "violation"])
+def test_r16_b2_nothing_is_removed_in_a_directory_this_sweep_did_not_verify(win_state, monkeypatch: pytest.MonkeyPatch,
+                                                                             check: str) -> None:
+    """B2 (Astra R14): a sweep removes only inside ``state/peer`` it verified in the same call. A check that could
+    not finish, or one that found the directory not private, leaves every entry for a later sweep."""
+    root, births = win_state
+    dead, live = _two_links(root, births)
+
+    def unverified(_path: pathlib.Path, **_k) -> pathlib.Path:
+        if check == "io":
+            raise PermissionError(13, _HELD)
+        raise platform_layer.windows_tcp_owner.PrivatePathViolation("state\\peer is not owned by the current account")
+
+    monkeypatch.setattr(platform_layer.windows_tcp_owner, "ensure_windows_owner_only_dir", unverified)
+    assert peer_win_endpoint.sweep_dead_descriptors(root) == [] and dead.exists() and live.exists()
+
+
+class _UnreadableNow:
+    """An open descriptor file whose bytes cannot be read right now (another process locked a range)."""
+
+    def __init__(self, handle) -> None:
+        self._handle = handle
+
+    def __enter__(self) -> "_UnreadableNow":
+        return self
+
+    def __exit__(self, *_exc) -> None:
+        self._handle.close()
+
+    def fileno(self) -> int:
+        return self._handle.fileno()
+
+    def read(self, *_a) -> bytes:
+        raise OSError(33, "The process cannot access the file because another process has locked a portion of it")
+
+
+@pytest.mark.parametrize("check", ["open", "security", "account", "read", "identity"])
+def test_r16_b2_a_check_that_could_not_finish_keeps_another_link_s_live_descriptor(
+        win_state, monkeypatch: pytest.MonkeyPatch, check: str) -> None:
+    """B2 (Astra R14): the boot sweep (every link) meets another link's descriptor, its ssh.exe running, that it cannot
+    open, verify (the file's security, this account's SIDs) or read right now, or whose process identity it cannot
+    read. None of that is a ground: the file stays for a later read. This link's, its ssh.exe gone, is removed."""
+    from ouroboros import confined_files
+
+    root, births = win_state
+    dead, live = _two_links(root, births)
+    inode, opened, seen = live.stat().st_ino, confined_files.open_regular_file, {}
+
+    def open_now(directory, name, **kw):
+        if check == "open" and name == live.name:
+            raise PermissionError(13, _HELD)
+        handle, observed = opened(directory, name, **kw)
+        return (_UnreadableNow(handle) if check == "read" and name == live.name else handle), observed
+
+    def security(fd: int) -> tuple:
+        seen["live"] = os.fstat(fd).st_ino == inode
+        if check == "security" and seen["live"]:
+            raise OSError("GetSecurityInfo failed with Win32 error 6")
+        return USER, OWNER_ONLY
+
+    def account() -> set:
+        if check == "account" and seen.get("live"):
+            raise OSError("this token's default owner SID could not be read")
+        return {USER}
+
+    monkeypatch.setattr(confined_files, "open_regular_file", open_now)
+    monkeypatch.setattr(platform_layer.windows_tcp_owner, "_handle_security", security, raising=False)
+    monkeypatch.setattr(platform_layer.windows_tcp_owner, "_current_account_sids", account, raising=False)
+    if check == "identity":  # it runs, but its start time cannot be read now (access denied, a failed time read)
+        births[5151] = None
+    assert peer_win_endpoint.sweep_dead_descriptors(root) == [dead.name]
+    assert live.exists() and not dead.exists()
+
+
+@pytest.mark.parametrize("ground", ["no-such-process", "pid-reused", "foreign-owner", "open-dacl", "link", "malformed",
+                                    "other-version"])
+def test_r16_b2_positive_grounds_still_remove_a_descriptor(win_state, monkeypatch: pytest.MonkeyPatch,
+                                                           tmp_path: pathlib.Path, ground: str) -> None:
+    """B2: what still removes one: its ssh.exe provably gone (no such process; its start time read and different), a
+    file verified untrusted (another account's, open to one, a link) or read whole and malformed or of another version.
+    The other link's live descriptor stays."""
+    root, births = win_state
+    dead, live = _two_links(root, births)
+    births[4242] = BIRTH  # this link's ssh.exe runs, unless the ground says otherwise
+    if ground == "no-such-process":
+        del births[4242]
+    elif ground == "pid-reused":
+        births[4242] = "win-filetime:reused-pid"
+    elif ground in ("foreign-owner", "open-dacl"):
+        inode = dead.stat().st_ino
+        answer = (OTHER, OWNER_ONLY) if ground == "foreign-owner" else (USER, _acl((0, 0x1F01FF, _sid(3, 4)),
+                                                                                  (0, 0x120116, _sid(1, 0))))
+        monkeypatch.setattr(platform_layer.windows_tcp_owner, "_handle_security",
+                            lambda fd: answer if os.fstat(fd).st_ino == inode else (USER, OWNER_ONLY), raising=False)
+    elif ground == "link":
+        elsewhere = tmp_path / "elsewhere.json"
+        elsewhere.write_bytes(dead.read_bytes())
+        dead.unlink()
+        try:
+            dead.symlink_to(elsewhere)
+        except OSError:
+            pytest.skip("symlinks unavailable")
+    else:
+        raw = json.loads(dead.read_text(encoding="utf-8"))
+        dead.write_text("{not json" if ground == "malformed" else json.dumps({**raw, "version": 2}), encoding="utf-8")
+    assert peer_win_endpoint.sweep_dead_descriptors(root) == [dead.name]
+    assert live.exists() and not os.path.lexists(dead)
+
+
+def test_r16_b2_a_generation_guarded_removal_never_unlinks_what_it_could_not_read(
+        win_state, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Teardown (``remove_descriptor(generation=…)``) unlinks only after a read naming its own generation: a descriptor
+    it cannot open right now stays. Revocation (no generation) stays unconditional."""
+    from ouroboros import confined_files
+
+    root, _ = win_state
+    path, opened = peer_win_endpoint.write_descriptor(root, _endpoint()), confined_files.open_regular_file
+
+    def held(*_a, **_k):
+        raise PermissionError(13, _HELD)
+
+    monkeypatch.setattr(confined_files, "open_regular_file", held)
+    assert peer_win_endpoint.remove_descriptor(root, LINK, generation="0000000000a1") is False and path.exists()
+    monkeypatch.setattr(confined_files, "open_regular_file", opened)
+    assert peer_win_endpoint.remove_descriptor(root, LINK, generation="0000000000a1") is True and not path.exists()
 
 
 class _RecordingServer:
