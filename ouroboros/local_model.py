@@ -13,6 +13,7 @@ import time
 from contextvars import ContextVar
 from typing import Any, Callable, Dict, Optional
 
+from ouroboros import local_model_checkpoints
 from ouroboros import local_model_launch  # its runtime_install_offer is read when asked, as the status route reads it
 from ouroboros.local_model_launch import (
     GPU_PROBE, PROCESSOR_NOTE, SKIP_GPU_STEP, LaunchUnderway, _get_install_command, _get_install_env, _get_runtime_hint,
@@ -760,7 +761,10 @@ class LocalModelManager:
         """Start the server ``cmd`` names and its stderr drain, published together; the caller holds the lock."""
         log.info("Starting local model server: %s", " ".join(cmd))
         try:
-            self._proc = proc = subprocess.Popen(cmd, **_with_hidden_subprocess(server_popen_kwargs(self._port)))
+            kwargs = server_popen_kwargs(self._port)
+            # The memory the built-in model may keep for its saved states (``local_model_checkpoints``; 0 is off).
+            kwargs["env"] = local_model_checkpoints.with_cache_limit(kwargs["env"])
+            self._proc = proc = subprocess.Popen(cmd, **_with_hidden_subprocess(kwargs))
         except OSError as error:  # no interpreter, or no memory or file handles for one more process
             self._proc, self._status = None, "error"
             self._error = ("Python executable not found. Cannot start local model server."
