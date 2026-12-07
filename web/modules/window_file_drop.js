@@ -59,8 +59,21 @@ function receiver(at) {
     return { room, alone: shown.length < 2 };
 }
 
+/** The words keep to the part of the field that shows (Main's field runs under a docked Project's panel), and where
+ *  one line of them does not fit there the field says them in two small lines (style.css). Measured as written: another
+ *  interface language's words are as long as they are. */
+function fitWords({ hint, main }) {
+    const box = hint.parentElement.getBoundingClientRect();
+    const panel = main ? document.querySelector('#project-panel.open')?.getBoundingClientRect() : null;
+    hint.style.setProperty('--file-drop-covered', `${panel ? Math.max(0, box.right - Math.max(box.left, panel.left)) : 0}px`);
+    delete hint.dataset.wraps;
+    if (hint.scrollWidth > hint.clientWidth) hint.dataset.wraps = '';
+}
+
 /** Light `room`'s field with its words (no room: nothing is lit) and say on the root which room receives. */
 function light(room = null, alone = false) {
+    const words = room ? fieldWords(room.main, alone) : '';
+    if (lit === room && (!room || room.hint.textContent === words)) return;
     if (lit !== room) {
         lit?.inputArea.classList.toggle('drag-active', false);
         room?.inputArea.classList.toggle('drag-active', true);
@@ -69,8 +82,9 @@ function light(room = null, alone = false) {
         if (lit) root.dataset.fileDrop = lit.main ? 'main' : 'project';
         else delete root.dataset.fileDrop;
     }
-    const words = lit && fieldWords(lit.main, alone);
-    if (lit && lit.hint.textContent !== words) lit.hint.textContent = words;
+    if (!lit) return;
+    lit.hint.textContent = words;
+    fitWords(lit);
 }
 
 function onDrag(event) {

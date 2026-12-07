@@ -851,10 +851,10 @@ function composerTargetStub() {
 test('bindComposerFileTargets stages pasted images and offers the room to the window\'s file drags', () => {
     const win = composerTargetStub(), inputArea = composerTargetStub(), input = composerTargetStub();
     const page = { getClientRects: () => [{}], closest: () => null, contains: (node) => node === page };
-    const hint = { textContent: '' };
+    const hint = { textContent: '', dataset: {}, style: { setProperty() {} }, parentElement: { getBoundingClientRect: () => ({}) } };
     const staged = [];
     const prior = [globalThis.window, globalThis.document];
-    [globalThis.window, globalThis.document] = [win, { documentElement: { dataset: {} }, querySelectorAll: () => [] }];
+    [globalThis.window, globalThis.document] = [win, { documentElement: { dataset: {} }, querySelectorAll: () => [], querySelector: () => null }];
     try {
         const release = bindComposerFileTargets({ page, inputArea, input, hint, isMain: true,
             stagePendingFiles: (files) => staged.push(...Array.from(files)) });

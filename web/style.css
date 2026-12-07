@@ -5215,13 +5215,16 @@ html[data-layout="stack"] .chat-page-header > .app-page-actions {
 
 /* A file dragged from the desktop (window_file_drop.js; DESIGN "Composer owner controls"). Only the receiving room's
    field lights, in the soft crimson of a choice, and says where the file goes: where the placeholder stands in an empty
-   field (in two small lines there, where the box is too narrow for one), and in a small line above the first line of a
-   typed draft, which stays in its place and whole. Nothing changes a height, and the words end before Send. */
+   field (in two small lines there, where one line does not fit: the module measures it and marks the words), and in a
+   small line above the first line of a typed draft, which stays in its place and whole. The words keep to the part of
+   the field that shows (--file-drop-covered: what a docked Project's panel covers of Main's). Nothing changes a height,
+   and the words end before Send. */
 :is(#chat-input-area, .chat-input-area).drag-active .chat-field { background: var(--tone-crimson-soft); }
 .chat-drop-hint {
     display: none;
     position: absolute;
     inset: 5px 4px auto;  /* the words' own padding (#chat-input) */
+    right: calc(4px + var(--file-drop-covered, 0px));
     overflow: hidden;
     color: var(--tone-crimson-soft-ink);
     font-size: var(--type-section);
@@ -5232,14 +5235,16 @@ html[data-layout="stack"] .chat-page-header > .app-page-actions {
 }
 .drag-active .chat-drop-hint { display: block; }
 :is(#chat-input-area, .chat-input-area).drag-active textarea::placeholder { color: transparent; }
-@container fieldwords (max-width: 22rem) {
-    textarea:placeholder-shown + .chat-drop-hint {
-        inset-block-start: 50%;
-        transform: translateY(-50%);
-        font-size: var(--type-meta);
-        line-height: var(--line-meta);
-        white-space: normal;
-    }
+.drag-active textarea:placeholder-shown + .chat-drop-hint[data-wraps] {
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    line-clamp: 2;
+    inset-block-start: 50%;
+    transform: translateY(-50%);
+    font-size: var(--type-meta);
+    line-height: var(--line-meta);
+    white-space: normal;
 }
 .drag-active textarea:not(:placeholder-shown) + .chat-drop-hint {
     inset-block-start: calc(var(--space-1) / 2 - var(--space-2));  /* in the text row's upper padding */
@@ -5561,7 +5566,6 @@ html[data-layout="stack"] .chat-page-header > .app-page-actions {
     align-items: flex-end;
     flex: 1 1 auto;
     min-width: 0;
-    container: fieldwords / inline-size;
 }
 #chat-input,
 textarea.chat-input {

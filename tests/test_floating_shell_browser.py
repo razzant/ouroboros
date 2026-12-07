@@ -827,7 +827,8 @@ def test_a_file_dropped_on_the_bar_while_a_project_leaves_goes_to_the_room_shown
 # the point as a desktop's drag reaches it, then let go (or, with "leave", taken out of the window). While it is held and
 # after: the rooms whose field is lit and what the field says, which room the root names, how much of itself each part
 # shows (its own opacity times every box it lies in: 1 is untouched), the field's colour beside the soft crimson, the
-# ring round the composer, the Project's scrim, and where the words stand against the field's first line and Send.
+# ring round the composer, the Project's scrim, where the words stand against the field's first line and Send, and
+# whether they are said small and stand whole in their box.
 WINDOW_DRAG = """async ([x, y, how]) => {
     const at = document.elementFromPoint(x, y), transfer = new DataTransfer();
     if (how === 'words') transfer.setData('text/plain', 'notes');
@@ -848,6 +849,7 @@ WINDOW_DRAG = """async ([x, y, how]) => {
         const words = input && getComputedStyle(input);
         return { lit: lit.map((r) => r.id), receives: document.documentElement.dataset.fileDrop || null,
             words: hint && getComputedStyle(hint).display !== 'none' ? hint.textContent : '', hint: hint ? box(hint) : null,
+            fit: hint ? { small: 'wraps' in hint.dataset, whole: hint.scrollWidth <= hint.clientWidth && hint.scrollHeight <= hint.clientHeight + 1 } : null,
             field: field ? { shows: shows(field), lit: getComputedStyle(field).backgroundColor === soft, ...box(field) } : null,
             draft: input ? { value: input.value, shows: shows(input),
                 line: input.getBoundingClientRect().top + parseFloat(words.paddingTop) + parseFloat(words.lineHeight) / 2 } : null,
@@ -953,6 +955,30 @@ def test_with_two_rooms_on_screen_the_file_goes_to_the_room_under_the_pointer(sh
         assert seen["after"]["lit"] == [] and seen["after"]["scrim"] == "1", ("the end of the drag returns everything", seen)
     assert strip["held"]["scrim"] == "0" and panel["held"]["scrim"] == "1", ("the scrim lifts only while Main receives", facts)
     assert sidebar["staged"] == {"page-chat": 1, project: 1}, ("each drop is staged in the room that was lit", facts)
+
+
+@pytest.mark.parametrize("panel,small", [("600px", False), ("900px", True)], ids=["wide-strip", "narrow-strip"])
+def test_mains_words_stand_whole_in_the_part_of_its_field_a_docked_project_leaves(shell_ui, panel, small):
+    """Main's field runs under a docked Project's panel. While Main receives, its words keep to the part of the field
+    that shows and are read whole there: on one line at the placeholder's size where that fits (a wide strip), and in
+    small lines where it does not (a narrow strip), never cut by the panel or by an ellipsis."""
+    page = _desk(shell_ui, projects=[PROJECT])
+    facts = {"engine": shell_ui["engine"], "panel": panel}
+    try:
+        _dock_project(page, panel)
+        facts["edge"] = page.evaluate("() => document.querySelector('#project-panel').getBoundingClientRect().left")
+        facts["strip"] = _window_drag(page, page.evaluate("""() => { const room = document.querySelector('#content').getBoundingClientRect();
+            const panel = document.querySelector('#project-panel').getBoundingClientRect();
+            return [(room.left + panel.left) / 2, room.top + room.height / 2]; }"""), "leave")
+    finally:
+        record(f"window-drop-shown-part-{panel}-{shell_ui['engine']}", facts)
+        page.close()
+    held = facts["strip"]["held"]
+    assert held["lit"] == ["page-chat"] and held["words"] == "Drop files to attach to Main", ("the case: Main receives", facts)
+    assert held["field"]["right"] > facts["edge"], ("the case: the field runs under the panel", facts)
+    assert held["hint"]["right"] <= facts["edge"] + 0.5, ("the words keep to the part that shows", facts)
+    assert held["fit"] == {"small": small, "whole": True}, ("whole: one line where it fits, small lines where not", facts)
+    assert held["field"]["height"] == facts["strip"]["after"]["field"]["height"], ("no height moves", facts)
 
 
 def test_where_nobody_receives_a_file_the_window_still_keeps_it_from_the_browser(shell_ui):

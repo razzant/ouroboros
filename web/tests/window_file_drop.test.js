@@ -4,11 +4,13 @@ import test from 'node:test';
 import { takeFileDrops } from '../modules/window_file_drop.js';
 
 // The window and the document as the module reads them: the window's listeners by type, the root's attributes, the
-// modal surfaces open over the page. `fire` sends one drag event, as the browser bubbles it to the window, and returns
-// it: whether it was cancelled, and the drop effect it was left with ('unset': nobody wrote one).
+// modal surfaces open over the page, the open Project panel's box. `fire` sends one drag event, as the browser bubbles
+// it to the window, and returns it: whether it was cancelled, and the drop effect it was left with ('unset': nobody
+// wrote one).
 function shell() {
     const listeners = new Map();
-    const doc = { documentElement: { dataset: {} }, modals: [], querySelectorAll: () => doc.modals };
+    const doc = { documentElement: { dataset: {} }, modals: [], panel: null, querySelectorAll: () => doc.modals,
+        querySelector: () => (doc.panel ? { getBoundingClientRect: () => doc.panel } : null) };
     const win = {
         addEventListener(type, fn, options) {
             if (!listeners.has(type)) listeners.set(type, new Set());
@@ -43,15 +45,17 @@ function projectPanel() {
     return panel;
 }
 
-// A room whose composer offered its field: shown and live until `page.shown` or `page.inert` says otherwise.
-function room({ main = false, panel = null } = {}) {
+// A room whose composer offered its field: shown and live until `page.shown` or `page.inert` says otherwise. Its
+// words' box is `box`; `hint.scrollWidth` is what one line of the words needs, `hint.clientWidth` what the box gives.
+function room({ main = false, panel = null, box = { left: 500, right: 900 } } = {}) {
     const lit = new Set(), staged = [];
     const page = { shown: true, inert: false,
         getClientRects: () => (page.shown ? [{}] : []),
         closest: (selector) => (selector === '[inert]' ? (page.inert ? page : null) : selector === '.project-panel' ? panel : null),
         contains: (node) => holds(page, node) };
     panel?.pages.push(page);
-    const hint = { textContent: '' };
+    const hint = { textContent: '', dataset: {}, covered: null, scrollWidth: 300, clientWidth: 400,
+        parentElement: { getBoundingClientRect: () => box }, style: { setProperty: (name, value) => { hint.covered = [name, value]; } } };
     const release = takeFileDrops({ page, hint, main, stage: (files) => staged.push(...files),
         inputArea: { classList: { toggle: (name, on) => (on ? lit.add(name) : lit.delete(name)) } } });
     return { page, hint, staged, release, lit: () => lit.has('drag-active') };
@@ -184,6 +188,28 @@ test('the light leaves when the drag leaves the element it is over, never on a c
         sh.fire('pointerdown', feed, { types: [] });
         assert.deepEqual([main.lit(), sh.receives()], [false, null]);
     } finally { main.release(); sh.restore(); }
+});
+
+test('the words keep to the part of the field that shows, in two small lines where one line does not fit', () => {
+    const sh = shell();
+    const panel = projectPanel();
+    const main = room({ main: true }), project = room({ panel });
+    try {
+        // Main's field runs under the docked Project's panel from 700: that much of its words' box is covered.
+        sh.doc.panel = { left: 700, right: 1400 };
+        main.hint.scrollWidth = 230;
+        main.hint.clientWidth = 196;
+        sh.fire('dragover', chrome('project-panel-backdrop'));
+        assert.deepEqual([main.hint.covered, 'wraps' in main.hint.dataset], [['--file-drop-covered', '200px'], true]);
+        // The Project's own field lies in the panel: nothing of it is covered, and its words fit their line.
+        sh.fire('dragover', inside(project.page));
+        assert.deepEqual([project.hint.covered, 'wraps' in project.hint.dataset], [['--file-drop-covered', '0px'], false]);
+        // The panel narrower (a wider window), Main's words fit one line again: the mark leaves.
+        sh.doc.panel = { left: 1000, right: 1400 };
+        main.hint.clientWidth = 396;
+        sh.fire('dragover', chrome('project-panel-backdrop'));
+        assert.deepEqual([main.hint.covered, 'wraps' in main.hint.dataset], [['--file-drop-covered', '0px'], false]);
+    } finally { main.release(); project.release(); sh.restore(); }
 });
 
 test('a released composer leaves no light and, with the last one, no listener on the window', () => {
