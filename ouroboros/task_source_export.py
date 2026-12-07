@@ -5,12 +5,12 @@ from __future__ import annotations
 import contextlib
 import errno
 import hashlib
+import json
 import os
 import pathlib
 import sqlite3
 import stat
 import time
-import uuid
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple
 
 from ouroboros import confined_files as cf, task_source_store as tss, utils
@@ -19,9 +19,9 @@ from ouroboros.task_results import validate_task_id
 CHECKPOINT_CATEGORY = tss.CHECKPOINT_CATEGORY
 
 _RESERVED_FILENAMES_CF = frozenset({
+    ".artifact_manifest.json",
+    ".artifact_manifest.json.lock",
     ".scratch_manifest.json",
-    "artifacts_manifest.json",
-    "artifacts_manifest.json.lock",
     "verification_receipts.jsonl",
 })
 _RESERVED_CONTAINER_CF = frozenset(name.casefold() for name in tss.SOURCE_CONTAINER_FILES)
@@ -74,6 +74,10 @@ def _iter_task_containers(
             for entry in listing:
                 if deadline is not None and time.monotonic() > deadline:
                     return
+                if entry.is_symlink():
+                    if strict:
+                        raise PermissionError(f"unsafe task artifacts symlink: {entry.path}")
+                    continue
                 if not entry.is_dir(follow_symlinks=False):
                     continue
                 sh_dir = pathlib.Path(entry.path) / "source_handles"
@@ -138,85 +142,31 @@ def _stream_verified_chunks(
     os.fsync(out.fileno())
 
 
-def _fsync_dir_fd(fd: int) -> None:
-    try:
-        os.fsync(fd)
-    except OSError as exc:
-        if exc.errno not in utils._FOLDER_SYNC_UNSUPPORTED:
-            raise
-
-
 def _write_confined_stream(
     base: pathlib.Path, rel: str, chunks: Iterable[bytes], expected_sha: str, expected_size: int, error_cls: Any,
     *, prefix: str = "",
 ) -> None:
+    from ouroboros.temp_sweep import atomic_temp_path
+
     parts = _confined_parts(base, rel, error_cls, prefix)
     utils.assert_test_data_path(base.joinpath(*parts))
-    tmp_name = f".{parts[-1]}.tmp.{os.getpid()}.{uuid.uuid4().hex[:12]}"
-    if not cf.POSIX_CONFINED:
-        cur = base
-        for part in parts:
-            cur = cur / part
-            if cur.is_symlink():
-                raise error_cls(f"{prefix}loose target traverses symlink: {cur}")
-        if not cur.resolve(strict=False).is_relative_to(base.resolve(strict=False)):
-            raise error_cls(f"{prefix}loose target escapes root: {cur}")
-        with contextlib.suppress(FileNotFoundError):
-            if not stat.S_ISREG(cur.lstat().st_mode):
-                raise error_cls(f"{prefix}loose target is non-regular: {rel}")
-        cur.parent.mkdir(parents=True, exist_ok=True)
-        tmp_path = cur.with_name(tmp_name)
-        try:
-            with tmp_path.open("wb") as out:
-                _stream_verified_chunks(chunks, out, expected_sha, expected_size, error_cls, rel, prefix)
-            os.replace(tmp_path, cur)
-            tmp_name = ""
-        finally:
-            if tmp_name:
-                with contextlib.suppress(OSError):
-                    tmp_path.unlink()
-        return
-    if not base.exists():
-        base.mkdir(parents=True, exist_ok=True)
-    cur_fd = os.open(base, cf.DIR_FLAGS)
-    open_tmp = ""
+    tmp_name = atomic_temp_path(base.joinpath(*parts)).name
     try:
-        for part in parts[:-1]:
-            try:
-                nxt_fd = os.open(part, cf.DIR_FLAGS, dir_fd=cur_fd)
-            except FileNotFoundError:
-                created = False
-                try:
-                    os.mkdir(part, 0o755, dir_fd=cur_fd)
-                    created = True
-                except FileExistsError:
-                    pass
-                if created:
-                    _fsync_dir_fd(cur_fd)
-                nxt_fd = os.open(part, cf.DIR_FLAGS, dir_fd=cur_fd)
-            os.close(cur_fd)
-            cur_fd = nxt_fd
-        leaf = parts[-1]
-        with contextlib.suppress(FileNotFoundError):
-            if not stat.S_ISREG(os.stat(leaf, dir_fd=cur_fd, follow_symlinks=False).st_mode):
-                raise error_cls(f"{prefix}loose target is non-regular: {rel}")
-        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
-        fd = os.open(tmp_name, flags, 0o644, dir_fd=cur_fd)
-        open_tmp = tmp_name
-        with os.fdopen(fd, "wb") as out:
-            _stream_verified_chunks(chunks, out, expected_sha, expected_size, error_cls, rel, prefix)
-        os.replace(open_tmp, leaf, src_dir_fd=cur_fd, dst_dir_fd=cur_fd)
-        open_tmp = ""
-        _fsync_dir_fd(cur_fd)
+        if not os.path.lexists(base):
+            anchor = base.parents[2] if len(base.parts) >= 3 and base.parts[-3:-1] == ("task_results", "artifacts") else None
+            tss._mkdir_and_sync_ancestors(base, anchor=anchor)
+        with contextlib.ExitStack() as stack:
+            directory = stack.enter_context(cf.ConfinedDirectory(base))
+            for part in parts[:-1]:
+                directory = stack.enter_context(directory.ensure_child(part, fsync_on_create=True))
+            directory.write_atomic_stream(
+                parts[-1], tmp_name,
+                lambda out: _stream_verified_chunks(chunks, out, expected_sha, expected_size, error_cls, rel, prefix),
+            )
     except OSError as exc:
-        if exc.errno in (errno.ELOOP, errno.ENOTDIR, errno.EISDIR, errno.EEXIST, errno.EMLINK):
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR, errno.EISDIR, errno.EEXIST, errno.EMLINK, errno.EACCES):
             raise error_cls(f"{prefix}unsafe loose export target {rel}: {exc}") from exc
         raise
-    finally:
-        if open_tmp:
-            with contextlib.suppress(OSError):
-                os.unlink(open_tmp, dir_fd=cur_fd)
-        os.close(cur_fd)
 
 
 def _materialize_container_rows(
@@ -350,64 +300,189 @@ def merge_child_container(
         raise
 
 
+def _record_amp(amp_totals: Dict[str, Tuple[int, int, int]], cat: str, size: int, delta: int) -> None:
+    logical, stored, cnt = amp_totals.get(cat, (0, 0, 0))
+    amp_totals[cat] = (logical + int(size), stored + int(delta), cnt + 1)
+
+
+def _rewrite_conflict_manifest(
+    raw_bytes: bytes, old_prefix: str, new_prefix: str,
+    canonical: pathlib.Path, task_id: str, remapped: Dict[str, Tuple[str, str, int]],
+) -> bytes:
+    doc = json.loads(raw_bytes.decode("utf-8"))
+    if not isinstance(doc, dict):
+        raise ValueError("child residual manifest is not a JSON object")
+    changed = False
+
+    def _verify_ref(old_ref: str, exp_sha: Any = None, exp_size: Any = None) -> str:
+        nonlocal changed
+        new_ref = (new_prefix + old_ref[len(old_prefix):]) if old_ref.startswith(old_prefix) else old_ref
+        if new_ref != old_ref:
+            changed = True
+        if new_ref != old_ref and old_ref in remapped:
+            r_rel, r_sha, r_size = remapped[old_ref]
+            if r_rel != new_ref or not tss.verify_source_sha256(canonical, task_id, r_rel, r_sha, r_size):
+                raise ValueError(f"remapped residual artifact missing in canonical container: {r_rel}")
+            if exp_sha and exp_sha != r_sha:
+                raise ValueError(f"residual manifest checksum mismatch for {new_ref}")
+            if exp_size is not None and int(exp_size) != int(r_size):
+                raise ValueError(f"residual manifest size mismatch for {new_ref}")
+        elif new_ref != old_ref:
+            if not exp_sha or exp_size is None or not tss.verify_source_sha256(canonical, task_id, new_ref, str(exp_sha), int(exp_size)):
+                raise ValueError(f"remapped residual artifact unverified in canonical container: {new_ref}")
+        return new_ref
+
+    if isinstance(doc.get("bundle"), str) and doc["bundle"]:
+        old_b = doc["bundle"]
+        b_meta = remapped.get(old_b)
+        if b_meta is None:
+            raise ValueError(f"remapped residual bundle missing from child capture group: {old_b}")
+        doc["bundle"] = _verify_ref(old_b, b_meta[1], b_meta[2])
+    files = doc.get("files")
+    if isinstance(files, dict):
+        for entry in files.values():
+            if isinstance(entry, dict) and isinstance(entry.get("blob"), str) and entry["blob"]:
+                entry["blob"] = _verify_ref(entry["blob"], entry.get("sha256"), entry.get("size"))
+    return (json.dumps(doc, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8") if changed else raw_bytes
+
+
+def _merge_residual_conflict_group(
+    canonical: pathlib.Path, drive: pathlib.Path, task_id: str, child_db: pathlib.Path,
+    group_rows: List[Tuple[Dict[str, Any], List[str]]], amp_totals: Dict[str, Tuple[int, int, int]],
+) -> int:
+    from ouroboros.task_custody import fence_publication
+
+    sorted_rows = sorted(group_rows, key=lambda pair: str(pair[0]["path"]))
+    sig_lines = "\n".join(f"{r['path']}\0{r['sha256']}\0{int(r['size'])}" for r, _p in sorted_rows)
+    group_tag = hashlib.sha256(sig_lines.encode("utf-8")).hexdigest()[:16]
+    sample_parts = sorted_rows[0][1]
+    is_dir_group = len(sample_parts) >= 3
+    old_prefix = f"workspace_residual/{sample_parts[1]}/" if is_dir_group else ""
+    new_prefix = f"workspace_residual/conflicts/{group_tag}/{sample_parts[1]}/" if is_dir_group else f"workspace_residual/conflicts/{group_tag}/"
+    remapped: Dict[str, Tuple[str, str, int]] = {}
+    manifest_items: List[Tuple[Dict[str, Any], List[str]]] = []
+    merged = 0
+    for row, parts in sorted_rows:
+        if is_dir_group and len(parts) == 3 and parts[2] == "manifest.json":
+            manifest_items.append((row, parts))
+            continue
+        fence_publication()
+        rel, sha, size, cat = row["path"], row["sha256"], int(row["size"]), row["category"]
+        target_rel = (new_prefix + rel[len(old_prefix):]) if is_dir_group else f"{new_prefix}{parts[1]}"
+        remapped[rel] = (target_rel, sha, size)
+        if tss.verify_source_sha256(canonical, task_id, target_rel, sha, size):
+            continue
+        res = tss._put_with_chunks(
+            canonical, task_id, target_rel,
+            lambda r=rel: tss.iter_source_chunks(drive, task_id, r, container_path=child_db),
+            digest=sha, size=size, category=cat, source_id=row["source_id"],
+            record_amp=False, verify_existing=True, preserve_retired=True, conflict_on_diff=True,
+        )
+        if res.get("preserved_retired"):
+            continue
+        if not tss.verify_source_sha256(canonical, task_id, target_rel, sha, size):
+            raise ValueError(f"canonical container readback verification failed: {target_rel}")
+        _record_amp(amp_totals, cat, size, res["stored_delta"])
+        merged += 1
+    for row, _parts in manifest_items:
+        fence_publication()
+        rel, cat = row["path"], row["category"]
+        raw_manifest = b"".join(tss.iter_source_chunks(drive, task_id, rel, container_path=child_db))
+        rewritten = _rewrite_conflict_manifest(raw_manifest, old_prefix, new_prefix, canonical, task_id, remapped)
+        m_sha, m_size = hashlib.sha256(rewritten).hexdigest(), len(rewritten)
+        target_rel = f"{new_prefix}manifest.json"
+        if tss.verify_source_sha256(canonical, task_id, target_rel, m_sha, m_size):
+            continue
+        res = tss.put_source(
+            canonical, task_id, target_rel, rewritten, category=cat, source_id=row["source_id"],
+            record_amp=False, verify_existing=True,
+        )
+        if not tss.verify_source_sha256(canonical, task_id, target_rel, m_sha, m_size):
+            raise ValueError(f"canonical container readback verification failed: {target_rel}")
+        _record_amp(amp_totals, cat, m_size, res["stored_delta"])
+        merged += 1
+    return merged
+
+
+def _merge_single_row(
+    canonical: pathlib.Path, drive: pathlib.Path, task_id: str, child_db: pathlib.Path,
+    row: Dict[str, Any], amp_totals: Dict[str, Tuple[int, int, int]], *, target_rel: Optional[str] = None,
+) -> int:
+    src_rel, sha, size, cat = row["path"], row["sha256"], int(row["size"]), row["category"]
+    dst_rel = target_rel or src_rel
+    if tss.verify_source_sha256(canonical, task_id, dst_rel, sha, size):
+        return 0
+    res = tss._put_with_chunks(
+        canonical, task_id, dst_rel,
+        lambda r=src_rel: tss.iter_source_chunks(drive, task_id, r, container_path=child_db),
+        digest=sha, size=size, category=cat, source_id=row["source_id"],
+        record_amp=False, verify_existing=True, preserve_retired=True, conflict_on_diff=True,
+    )
+    if res.get("preserved_retired"):
+        return 0
+    if not tss.verify_source_sha256(canonical, task_id, dst_rel, sha, size):
+        raise ValueError(f"canonical container readback verification failed: {dst_rel}")
+    _record_amp(amp_totals, cat, size, res["stored_delta"])
+    return 1
+
+
 def _merge_child_container_inner(
     canonical: pathlib.Path, drive: pathlib.Path, task_id: str, *,
     stamp_out: Optional[List[Any]] = None,
 ) -> int:
+    from ouroboros.saved_state_retirement import retired_lines
     from ouroboros.task_custody import fence_publication
 
     child_db = tss.container_path_for_task(drive, task_id)
-    if not child_db.exists():
+    if not os.path.lexists(child_db):
         if stamp_out is not None:
             stamp_out[:] = [_container_disk_stamp(child_db)]
         return 0
     if child_db.is_symlink() or not child_db.is_file():
         raise ValueError(f"unsafe child source container: {child_db}")
+    retired_ledger = {
+        (str(item.get("folder") or ""), str(item.get("name") or ""), item.get("sha256"))
+        for item in retired_lines(canonical, task_id)
+    }
     with tss._container_lock(child_db, create_parent=False):
         fence_publication()
         tss._seal_container_unlocked(child_db, strict=True)
         rows = tss.list_sources(drive, task_id, include_retired=False, container_path=child_db)
         merged = 0
         amp_totals: Dict[str, Tuple[int, int, int]] = {}
+        residual_groups: Dict[Tuple[str, ...], List[Tuple[Dict[str, Any], List[str]]]] = {}
         for row in rows:
+            parts = validate_container_namespace(row["path"], row["category"], ValueError)
+            if row["category"] == "workspace_residual":
+                gkey = tuple(parts[:2]) if len(parts) >= 3 else tuple(parts)
+                residual_groups.setdefault(gkey, []).append((row, parts))
+                continue
             fence_publication()
-            rel, sha, size, cat = row["path"], row["sha256"], int(row["size"]), row["category"]
-            parts = validate_container_namespace(rel, cat, ValueError)
-            if tss.verify_source_sha256(canonical, task_id, rel, sha, size):
+            if (parts[1], parts[2], row["sha256"]) in retired_ledger or (parts[1], parts[2], None) in retired_ledger:
                 continue
-
-            def _chunks(r: str = rel) -> Iterator[bytes]:
-                return tss.iter_source_chunks(drive, task_id, r, container_path=child_db)
-
-            target_rel = rel
             try:
-                res = tss._put_with_chunks(
-                    canonical, task_id, target_rel, _chunks,
-                    digest=sha, size=size, category=cat, source_id=row["source_id"],
-                    record_amp=False, verify_existing=True,
-                    preserve_retired=True, conflict_on_diff=True,
-                )
+                merged += _merge_single_row(canonical, drive, task_id, child_db, row, amp_totals)
             except tss.SourcePathConflict:
-                tag = hashlib.sha256(f"{rel}\0{sha}\0{size}".encode("utf-8")).hexdigest()[:16]
-                if cat == tss.CHECKPOINT_CATEGORY:
-                    target_rel = f"source_handles/context_checkpoints/conflicts/{tag}/{'/'.join(parts[2:])}"
-                else:
-                    target_rel = f"workspace_residual/conflicts/{tag}/{'/'.join(parts[1:])}"
-                if tss.verify_source_sha256(canonical, task_id, target_rel, sha, size):
+                tag = hashlib.sha256(f"{row['path']}\0{row['sha256']}\0{int(row['size'])}".encode("utf-8")).hexdigest()[:16]
+                target_rel = f"source_handles/context_checkpoints/conflicts/{tag}/{'/'.join(parts[2:])}"
+                merged += _merge_single_row(canonical, drive, task_id, child_db, row, amp_totals, target_rel=target_rel)
+        for group_rows in residual_groups.values():
+            fence_publication()
+            has_conflict = False
+            for r, _parts in group_rows:
+                existing = tss.get_source_info(canonical, task_id, r["path"], include_retired=True)
+                if existing is not None and (existing["sha256"] != r["sha256"] or int(existing["size"]) != int(r["size"])):
+                    has_conflict = True
+                    break
+            if not has_conflict:
+                try:
+                    for r, _parts in group_rows:
+                        fence_publication()
+                        merged += _merge_single_row(canonical, drive, task_id, child_db, r, amp_totals)
                     continue
-                res = tss._put_with_chunks(
-                    canonical, task_id, target_rel, _chunks,
-                    digest=sha, size=size, category=cat, source_id=row["source_id"],
-                    record_amp=False, verify_existing=True,
-                    preserve_retired=True, conflict_on_diff=True,
-                )
-            if res.get("preserved_retired"):
-                continue
-            if not tss.verify_source_sha256(canonical, task_id, target_rel, sha, size):
-                raise ValueError(f"canonical container readback verification failed: {target_rel}")
-            logical, stored, cnt = amp_totals.get(cat, (0, 0, 0))
-            amp_totals[cat] = (logical + size, stored + int(res["stored_delta"]), cnt + 1)
-            merged += 1
+                except tss.SourcePathConflict:
+                    pass
+            merged += _merge_residual_conflict_group(canonical, drive, task_id, child_db, group_rows, amp_totals)
         if stamp_out is not None:
             stamp_out[:] = [_container_disk_stamp(child_db)]
     fence_publication()

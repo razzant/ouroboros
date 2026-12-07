@@ -411,9 +411,13 @@ def _prepare_locked(data_root: Any, task_id: str, operation_id: str, source: Map
         return str(area)
     if area.exists():  # an interrupted materialization, or a copy its receipt already stands for
         from ouroboros import owner_keep
+        from ouroboros.workspace_residual import verify_seat_ignored_before_release
 
-        with owner_keep.gate(data_root, task_id, timeout_sec=0) as why:
-            if why:
+        with owner_keep.gate(data_root, task_id, timeout_sec=0.5) as why:
+            unverified = bool(not why and receipt and not verify_seat_ignored_before_release(
+                pathlib.Path(data_root), task_id, area, home, list(receipt.get("ignored_not_retained") or ()),
+            ))
+            if why or unverified:
                 if recorded and area.is_dir() and not recorded.get("materializing"):
                     made_by = recorded.pop("allocated_by", None)
                     if receipt:
@@ -421,7 +425,8 @@ def _prepare_locked(data_root: Any, task_id: str, operation_id: str, source: Map
                     if receipt or made_by:
                         atomic_write_json(marker, recorded)
                     return str(area)
-                raise CheckingAreaUnavailable("owner keep blocks removal of checking area; copy retained")
+                msg = "owner keep blocks removal of checking area; copy retained" if why else "checking area holds unverified residual; copy retained"
+                raise CheckingAreaUnavailable(msg)
             _remove_checking_area(area, recorded.get("git"))
     # The new copy's own generation is durable before the copy exists.
     capture_id = uuid.uuid4().hex if receipt else str(recorded.get("capture_id") or "")

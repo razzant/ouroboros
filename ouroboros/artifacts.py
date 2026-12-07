@@ -704,7 +704,7 @@ def artifact_store_path_block_reason(
     if any(part in {_ARTIFACT_MANIFEST, _ARTIFACT_MANIFEST + ".lock", SCRATCH_MANIFEST_NAME}
            for part in parts):
         return "artifact_store task metadata paths are reserved"
-    if len(parts) == 2 and parts[0].casefold() == _SOURCE_HANDLES_SUBDIR.casefold() and parts[1].casefold() in {f.casefold() for f in SOURCE_CONTAINER_FILES}:
+    if len(parts) >= 2 and parts[0].casefold() == _SOURCE_HANDLES_SUBDIR.casefold() and parts[1].casefold() in {f.casefold() for f in SOURCE_CONTAINER_FILES}:
         return "artifact_store source container paths are reserved"
     if parts == ("verification_receipts.jsonl",):
         return "artifact_store verification receipt authority path is reserved"

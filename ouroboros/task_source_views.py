@@ -2,20 +2,23 @@
 
 from __future__ import annotations
 
-import contextlib, errno, hashlib, os, pathlib, re, shutil, sqlite3, tempfile, time
+import contextlib
+import errno
+import hashlib
+import os
+import pathlib
+import re
+import shutil
+import sqlite3
+import tempfile
+import time
 from datetime import datetime
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from ouroboros import task_source_store as tss
 from ouroboros.task_results import validate_task_id
 from ouroboros.task_source_export import (
-    _confined_file_sha256 as _confined_file_sha256,
-    _confined_parts as _confined_parts,
-    _container_disk_stamp as _container_disk_stamp,
     _iter_task_containers as _iter_task_containers,
-    _materialize_container_rows as _materialize_container_rows,
-    _stream_verified_chunks as _stream_verified_chunks,
-    _write_confined_stream as _write_confined_stream,
     child_container_error_reason as child_container_error_reason,
     child_container_stamp as child_container_stamp,
     container_pending_restore_bytes as container_pending_restore_bytes,
@@ -124,7 +127,10 @@ def container_loose_checkpoints(
         return []
     out: List[Dict[str, Any]] = []
     for row in tss.list_sources(root, task_id, category=CHECKPOINT_CATEGORY, container_path=db_path):
-        name = pathlib.PurePosixPath(row["path"]).name
+        parts = pathlib.PurePosixPath(row["path"]).parts
+        if len(parts) != 3:
+            continue
+        name = parts[2]
         if name in seen or (worked_copy_fn(CHECKPOINT_CATEGORY, name) is not None) != saved_states:
             continue
         out.append({"sha256": row["sha256"], "kind": "checkpoint", "size": int(row["size"]), "path": row["path"], "source": db_path, "container": True})
@@ -645,11 +651,13 @@ def _search_pack_archives(search_root: pathlib.Path, pattern: "re.Pattern[str]",
                 if not _call_path_allowed(path_allowed, vpath, size):
                     continue
                 if size > MAX_FILE_SIZE_BYTES:
-                    if dropped is not None: dropped["oversized"] = int(dropped.get("oversized") or 0) + 1
+                    if dropped is not None:
+                        dropped["oversized"] = int(dropped.get("oversized") or 0) + 1
                     continue
                 raw = packs.handle_bytes(root, task_id, rel)
             except Exception:
-                if dropped is not None: dropped["read_error"] = int(dropped.get("read_error") or 0) + 1
+                if dropped is not None:
+                    dropped["read_error"] = int(dropped.get("read_error") or 0) + 1
                 continue
             files_searched += 1
             if _scan_virtual_bytes(vpath, raw, pattern, max_results, matches):

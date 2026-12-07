@@ -438,10 +438,12 @@ def test_the_result_review_reads_the_marks_in_force_with_author_and_date_and_nam
     advice = asked[asked.index("Late review feedback (host)"):]
     assert "Late review feedback (host) of Main: Reviewer feedback that settled after its work ended" in advice
     assert "It is advice, not a decision or a veto" in advice and late.mark_id not in readings
+    from tests._source_store_helpers import read_retained_source_bytes
+
     place = f"task_results/artifacts/done-1/{ref['path']}"  # where a seat with file tools opens it in the runtime data
     assert (f"- [mark {late.mark_id} by host, kept since " in advice  # kept, never dropped
             and f"; full source {place} in the runtime data, sha256 {ref['sha256'][:12]}] Late " in advice)
-    assert (harness.drive / place).read_bytes() == b'{"review": "the second seat"}'  # the printed path opens the source
+    assert read_retained_source_bytes(harness.drive, "done-1", ref) == b'{"review": "the second seat"}'  # the printed path opens the source
     assert (f"- [mark {noted.mark_id} by host, kept since " in advice  # its writer's own runtime-data reader, as a path
             and f"; full source {ledger} in the runtime data, sha256 {ledger_sha[:12]}] Late " in advice)
     assert f"- [mark {unplaced.mark_id} by host, kept since " in advice and f"; full source sha256 {'12' * 6}] Late " in advice

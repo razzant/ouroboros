@@ -737,7 +737,8 @@ def test_round8_task_source_store_and_views_regressions(tmp_path: Path, monkeypa
             errors.append(exc)
 
     t1, t2 = threading.Thread(target=_holder), threading.Thread(target=_contender)
-    t1.start(); t2.start()
+    t1.start()
+    t2.start()
     t2.join(timeout=2.0)
     release.set()
     t1.join(timeout=2.0)
@@ -796,3 +797,186 @@ def test_round9_merge_conflict_retired_preservation_and_namespace(tmp_path, monk
         base_art = artifacts.task_artifacts_dir(canonical, tid, create=False)
         reason = artifacts.artifact_store_path_block_reason(base_art / "SOURCE_HANDLES" / "Sources.SQLite", base_path=base_art)
         assert "reserved" in reason
+
+
+def test_round10_store_export_and_confined_regressions(tmp_path, monkeypatch):
+    import contextlib
+    import errno
+    import os
+    import stat
+    from ouroboros import artifacts, config, confined_files as cf, saved_state_retirement as ssr, task_source_export as tse, task_source_views as tsv
+
+    canonical = tmp_path / "canonical"
+    child = tmp_path / "child"
+    canonical.mkdir()
+    child.mkdir()
+
+    # 1. Astra #4: Residual conflict manifest remaps both blobs and receipt consistently.
+    tid_c = "t-r10-conflict"
+    tss.put_source(canonical, tid_c, "workspace_residual/copy-a/manifest.json", b'{"schema":1,"files":{}}\n', category="workspace_residual", source_id="c-man")
+    tss.put_source(child, tid_c, "workspace_residual/copy-a/blobs/h1-app.py", b"print('hi')\n", category="workspace_residual", source_id="ch-blob")
+    tss.put_source(child, tid_c, "workspace_residual/copy-a/residual_receipt.json", b'{"schema":1,"released_caches":[]}\n', category="workspace_residual", source_id="ch-rec")
+    ch_man = {"schema": 1, "source_tag": "copy-a", "files": {"app.py": {"type": "file", "blob": "workspace_residual/copy-a/blobs/h1-app.py"}}}
+    tss.put_source(child, tid_c, "workspace_residual/copy-a/manifest.json", json.dumps(ch_man).encode("utf-8"), category="workspace_residual", source_id="ch-man")
+    assert tsv.merge_child_container(canonical, child, tid_c) == 3
+    c_rows = [r for r in tss.list_sources(canonical, tid_c) if r["path"].startswith("workspace_residual/conflicts/")]
+    c_manifests = [r for r in c_rows if r["path"].endswith("/manifest.json")]
+    c_blobs = [r for r in c_rows if r["path"].endswith("/blobs/h1-app.py")]
+    c_receipts = [r for r in c_rows if r["path"].endswith("/residual_receipt.json")]
+    assert len(c_manifests) == 1 and len(c_blobs) == 1 and len(c_receipts) == 1
+    remapped_man = json.loads(tss.get_source_bytes(canonical, tid_c, c_manifests[0]["path"]).decode("utf-8"))
+    assert remapped_man["files"]["app.py"]["blob"] == c_blobs[0]["path"]
+    assert tss.get_source_bytes(canonical, tid_c, c_blobs[0]["path"]) == b"print('hi')\n"
+
+    # Checkpoint conflict remaps child checkpoint without mutating lookup key in child_db.
+    cp_conf_rel = "source_handles/context_checkpoints/cp-conflict.json"
+    tss.put_source(canonical, tid_c, cp_conf_rel, b'{"canonical":true}\n', category=tss.CHECKPOINT_CATEGORY, source_id="c-cp")
+    tss.put_source(child, tid_c, cp_conf_rel, b'{"child":true}\n', category=tss.CHECKPOINT_CATEGORY, source_id="ch-cp")
+    assert tsv.merge_child_container(canonical, child, tid_c) == 1
+    assert tss.get_source_bytes(canonical, tid_c, cp_conf_rel) == b'{"canonical":true}\n'
+    cp_conflicts = [r for r in tss.list_sources(canonical, tid_c) if r["path"].startswith("source_handles/context_checkpoints/conflicts/")]
+    assert len(cp_conflicts) == 1 and tss.get_source_bytes(canonical, tid_c, cp_conflicts[0]["path"]) == b'{"child":true}\n'
+
+    # 2. Astra #5: delete_source preserves retired tombstones; retirement ledger blocks post-unlink resurrection.
+    tid_ret = "t-r10-retire"
+    cp1 = "source_handles/context_checkpoints/cp-keep-tombstone.json"
+    res1 = "workspace_residual/tmp/one.txt"
+    tss.put_source(canonical, tid_ret, cp1, b'{"retired":1}\n', category=tss.CHECKPOINT_CATEGORY, source_id="cp1")
+    tss.put_source(canonical, tid_ret, res1, b"res", category="workspace_residual", source_id="r1")
+    assert tss.retire_source(canonical, tid_ret, cp1, reason="packed") is True
+    assert tss.delete_source(canonical, tid_ret, res1) is True
+    db_ret = tss.container_path_for_task(canonical, tid_ret)
+    assert db_ret.exists()
+    assert tss.get_source_info(canonical, tid_ret, cp1, include_retired=True)["retired_at"] is not None
+    cp2 = "source_handles/context_checkpoints/cp-ledger-only.json"
+    tss.put_source(canonical, tid_ret, cp2, b'{"retired":2}\n', category=tss.CHECKPOINT_CATEGORY, source_id="cp2")
+    ssr._append_line(ssr._ledger(canonical, tid_ret), {"folder": "context_checkpoints", "name": "cp-ledger-only.json"})
+    db_ret.unlink()
+    tss.put_source(child, tid_ret, cp2, b'{"retired":2}\n', category=tss.CHECKPOINT_CATEGORY, source_id="cp2-child")
+    assert tsv.merge_child_container(canonical, child, tid_ret) == 0
+    assert tss.get_source_bytes(canonical, tid_ret, cp2) is None
+
+    # 3. Astra #7: New deep container syncs created ancestors, rejects symlinked ancestor, and propagates fsync EIO.
+    synced: list[Path] = []
+    real_fsync = tss.fsync_folder
+    with monkeypatch.context() as mp:
+        mp.setattr(tss, "fsync_folder", lambda p: (synced.append(Path(p)), real_fsync(p)))
+        tss.put_source(canonical, "t-r10-ancestors", "workspace_residual/a/b.txt", b"ok", category="workspace_residual", source_id="anc")
+    assert any(p.name == "source_handles" for p in synced) and any(p.name == "t-r10-ancestors" for p in synced)
+    with monkeypatch.context() as mp:
+        def _fail_eio(p):
+            raise OSError(errno.EIO, "simulated disk error", str(p))
+        mp.setattr(tss, "fsync_folder", _fail_eio)
+        with pytest.raises(OSError) as exc_eio:
+            tss.put_source(canonical, "t-r10-eio", "workspace_residual/a/b.txt", b"fail", category="workspace_residual", source_id="eio")
+        assert exc_eio.value.errno == errno.EIO
+
+    # 4. Astra #9: Symlinked task artifact dir refused in strict iteration; broken child DB symlink refused.
+    if hasattr(os, "symlink"):
+        sym_root = tmp_path / "sym_root"
+        (sym_root / "task_results" / "artifacts").mkdir(parents=True)
+        outside = tmp_path / "outside_target"
+        outside.mkdir()
+        (sym_root / "task_results" / "artifacts" / "t-sym").symlink_to(outside)
+        with pytest.raises(PermissionError, match="symlink"):
+            list(tsv._iter_task_containers([sym_root], strict=True))
+
+        bad_child_sym = tmp_path / "bad_child_sym"
+        c_db_dir = bad_child_sym / "task_results" / "artifacts" / "t-broken-db" / "source_handles"
+        c_db_dir.mkdir(parents=True)
+        (c_db_dir / "sources.sqlite").symlink_to(tmp_path / "nonexistent_target.sqlite")
+        with pytest.raises((OSError, PermissionError, ValueError), match="unsafe child source container|symlink"):
+            tsv.merge_child_container(canonical, bad_child_sym, "t-broken-db")
+
+        with pytest.raises(ValueError, match="symlink"):
+            tss._mkdir_and_sync_ancestors(sym_root / "task_results" / "artifacts" / "t-sym" / "source_handles")
+
+    # 5. Astra #10: 240-byte long filename exports via bounded atomic_temp_path without ENAMETOOLONG.
+    tid_long = "t-r10-longname"
+    long_leaf = "x" * 240 + ".txt"
+    long_rel = f"workspace_residual/long/{long_leaf}"
+    tss.put_source(canonical, tid_long, long_rel, b"long-ok", category="workspace_residual", source_id="lng")
+    assert tsv.export_sources_to_loose(canonical, tid_long) == 1
+    assert (artifacts.task_artifacts_dir(canonical, tid_long, create=False) / long_rel).read_bytes() == b"long-ok"
+
+    # 6. Astra #11: Reserved manifest/ledger names and nested sources.sqlite/<file>; Win32 confined write mock.
+    for bad_rel, cat, art_rel in (
+        ("workspace_residual/.artifact_manifest.json", "workspace_residual", "workspace_residual/.artifact_manifest.json"),
+        ("workspace_residual/.artifact_manifest.json.lock", "workspace_residual", "workspace_residual/.artifact_manifest.json.lock"),
+        ("workspace_residual/.scratch_manifest.json", "workspace_residual", "workspace_residual/.scratch_manifest.json"),
+        ("workspace_residual/verification_receipts.jsonl", "workspace_residual", "verification_receipts.jsonl"),
+        ("source_handles/sources.sqlite/nested.txt", tss.CHECKPOINT_CATEGORY, "source_handles/sources.sqlite/nested.txt"),
+    ):
+        with pytest.raises(ValueError, match="reserved"):
+            tse.validate_container_namespace(bad_rel, cat)
+        base_art = artifacts.task_artifacts_dir(canonical, tid_long, create=False)
+        with monkeypatch.context() as mp:
+            mp.setattr(config, "get_runtime_mode", lambda: "restricted")
+            assert artifacts.artifact_store_path_block_reason(base_art / art_rel, base_path=base_art)
+
+    win_dir = tmp_path / "win_sim"
+    win_dir.mkdir()
+    deleted_handles: list[str] = []
+    closed_handles: list[str] = []
+    bad_fd = False
+
+    class _FakeWinApi:
+        def identity(self, parent_h, name):
+            p = parent_h / name
+            st = p.lstat()
+            if stat.S_ISLNK(st.st_mode):
+                raise PermissionError("symlink")
+            if stat.S_ISDIR(st.st_mode):
+                raise IsADirectoryError(errno.EISDIR, "is a dir", str(p))
+            return (st.st_dev, st.st_ino, 0)
+
+        def ensure_child_dir(self, parent_h, name):
+            p = parent_h / name
+            if p.is_symlink():
+                raise PermissionError("symlink")
+            p.mkdir(exist_ok=True)
+            return p
+
+        def create_relative_file(self, parent_h, leaf):
+            p = parent_h / leaf
+            os.close(os.open(p, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600))
+            return p
+
+        def to_fd(self, h, *, flags=None):
+            if bad_fd:
+                return -1
+            return os.open(h, os.O_RDWR)
+
+        def rename_handle(self, h, parent_h, target_leaf, *, replace=False):
+            target = parent_h / target_leaf
+            if not replace and os.path.lexists(target):
+                raise FileExistsError(target)
+            os.replace(h, target)
+
+        def mark_delete(self, h):
+            deleted_handles.append(h.name)
+            with contextlib.suppress(OSError):
+                h.unlink()
+
+        def close(self, h):
+            closed_handles.append(h.name)
+
+    d_win = cf.ConfinedDirectory.__new__(cf.ConfinedDirectory)
+    d_win.api = _FakeWinApi()
+    d_win.handle = win_dir
+    with d_win.ensure_child("sub", fsync_on_create=True) as sub_d:
+        assert sub_d.write_atomic_stream("leaf.bin", ".leaf.tmp.1", lambda f: f.write(b"win-confined")) is None
+        (win_dir / "sub" / "adir").mkdir()
+        with pytest.raises(IsADirectoryError):
+            sub_d.write_atomic_stream("adir", ".adir.tmp.1", lambda f: f.write(b"no"))
+        with pytest.raises(RuntimeError, match="boom"):
+            sub_d.write_atomic_stream("fail.bin", ".fail.tmp.1", lambda _f: (_ for _ in ()).throw(RuntimeError("boom")))
+        bad_fd = True
+        with pytest.raises(OSError) as exc_badfd:
+            sub_d.write_atomic_stream("badfd.bin", ".badfd.tmp.1", lambda f: f.write(b"never"))
+        assert exc_badfd.value.errno == errno.EIO
+        bad_fd = False
+    assert (win_dir / "sub" / "leaf.bin").read_bytes() == b"win-confined"
+    assert ".fail.tmp.1" in deleted_handles and ".badfd.tmp.1" in deleted_handles
+    assert ".badfd.tmp.1" in closed_handles and "sub" in closed_handles
+    assert not (win_dir / "sub" / ".fail.tmp.1").exists() and not (win_dir / "sub" / ".badfd.tmp.1").exists()

@@ -423,10 +423,10 @@ def test_a_transient_publication_failure_reads_alike_with_and_without_the_memo(t
     """The Low walk meets a transient write failure before leaving for Nano. With UTC minutes marked Z (#4036),
     both paths refuse at 82,757 by one token and fit with a runtime source at 82,758 and 120,000. Skipping the Low walk
     would meet the failure in Nano and refuse the fitted start (review K14REV1, Astra 1)."""
-    from ouroboros import artifacts
+    from ouroboros import artifacts, task_source_store as tss
 
     core = _core(tmp_path / "input", connections=240_000)
-    retain, write = mf.retain_section, artifacts.write_bytes_atomic
+    retain, write, put_src = mf.retain_section, artifacts.write_bytes_atomic, tss.put_source
     stores = iter(range(100))
 
     def faulted(fit):
@@ -439,6 +439,12 @@ def test_a_transient_publication_failure_reads_alike_with_and_without_the_memo(t
                 raise OSError(errno.EAGAIN, "synthetic transient publication failure")
             return write(target, data, **kw)
 
+        def failing_put(root, task_id, rel_path, data, **kw):
+            if not failed and "host-runtime-" in str(rel_path):
+                failed.append(rel_path)
+                raise OSError(errno.EAGAIN, "synthetic transient publication failure")
+            return put_src(root, task_id, rel_path, data, **kw)
+
         def publish(part, **kw):
             receipt = retain(part, root=str(store), task_id=kw['task_id'])
             if part.section_id == 'runtime':
@@ -449,6 +455,7 @@ def test_a_transient_publication_failure_reads_alike_with_and_without_the_memo(t
         with pytest.MonkeyPatch.context() as patch:
             patch.setattr(mf, "retain_section", publish)
             patch.setattr(artifacts, "write_bytes_atomic", failing)
+            patch.setattr(tss, "put_source", failing_put)
             result = fit()
         assert len(failed) == 1
         return result

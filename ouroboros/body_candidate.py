@@ -1092,7 +1092,7 @@ def unreviewed_commits(row: Dict[str, Any], candidate_sha: str) -> List[str]:
 # --------------------------------------------------------------------------- #
 # Retention: unique work outlives age; an incomplete capture keeps the original
 # --------------------------------------------------------------------------- #
-def unique_work(row: Dict[str, Any]) -> Dict[str, Any]:
+def unique_work(row: Dict[str, Any], *, raw: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """What only this candidate holds: dirty/untracked/ignored files and unadopted commits.
 
     Env/cache/junk paths (the patch-capture static rules) are not part of a capture; they are
@@ -1103,7 +1103,7 @@ def unique_work(row: Dict[str, Any]) -> Dict[str, Any]:
 
     path = pathlib.Path(str(row.get("path") or ""))
     try:
-        raw = checkout_work(path)
+        raw = raw if raw is not None else checkout_work(path)
         # The static rules name env/cache DIRECTORIES and runtime junk tails; a plain file that
         # merely carries such a directory's name ("env", "venv") is the author's own and unique.
         loose = [rel for rel in raw["untracked"]

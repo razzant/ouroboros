@@ -53,7 +53,6 @@ from ouroboros import evidence_packs, store, store_bindings, store_import, usage
 from ouroboros.git_selection import selected_git
 from ouroboros.store import EXPORTING, GENERATION_KEY, PUBLISHED, RETIRED, supervisor_row, utc_stamp as _stamp
 from ouroboros.task_custody import HEADLESS_TASKS_DIR, TASK_DRIVES_DIR, own_child_drives
-from ouroboros.task_results import task_results_dir
 from ouroboros.usage_ledger import LEDGER_REL, UsageAccountingError
 from ouroboros.utils import atomic_write_json, read_json_dict, utc_now_iso
 
@@ -257,7 +256,7 @@ def _strict_export_drive_roots(root: pathlib.Path) -> List[pathlib.Path]:
         seen.add(key)
         roots.append(cur)
         ids: set[str] = set()
-        tr = task_results_dir(cur, create=False)
+        tr = cur / "task_results"
         if tr.is_symlink() or (tr.exists() and not tr.is_dir()):
             raise PermissionError(f"unsafe task_results entry: {tr}")
         if tr.exists():
@@ -636,17 +635,11 @@ def _nothing_to_export(root: pathlib.Path) -> bool:
 
 def _preflight(
     root: pathlib.Path, needs: Dict[str, bool], receipt: Dict[str, Any], roots: Sequence[pathlib.Path],
-    *, repo_dir: Any = None, target_sha: str = "",
 ) -> str:
     """The exporters' own refusals, then the free space the export needs: the handles' raw bytes
     the restore writes, the money journal (bounded by the store file) and the largest single
     result file (one atomic temp file at a time). A real ENOSPC still arrives as ``OSError``."""
-    handles_bytes = evidence_packs.pending_restore_bytes(root) if needs["handles"] else 0
-    if not needs["handles"] and repo_dir and target_sha and lacks_source_container_reader(repo_dir, target_sha):
-        from ouroboros import task_source_views as tsv
-
-        handles_bytes += tsv.container_pending_restore_bytes([root, *store_import.descendant_drives(root)])
-    required = {"handles": handles_bytes,
+    required = {"handles": evidence_packs.pending_restore_bytes(root) if needs["handles"] else 0,
                 "largest_result": _largest_result_bytes(roots) if needs["facts"] else 0, "money": 0}
     if needs["facts"]:
         # The custody chain the old body will read must hold every event the store reduced: the
@@ -664,6 +657,38 @@ def _preflight(
             return refusal
         money = root / usage_store.STORE_REL
         required["money"] = money.stat().st_size if money.exists() else 0
+    free = shutil.disk_usage(root).free
+    if free < sum(required.values()):
+        return f"free space {free} below the {sum(required.values())} bytes the export needs ({required})"
+    return ""
+
+
+def _preflight_container_export(
+    root: pathlib.Path, needs: Dict[str, bool], roots: Sequence[pathlib.Path], repo_dir: Any, target_sha: str,
+) -> str:
+    """Strict drive discovery and free-space check when switching below ``sources.sqlite`` support."""
+    if not (repo_dir and target_sha and lacks_source_container_reader(repo_dir, target_sha)):
+        return ""
+    export_roots = _strict_export_drive_roots(root)
+    from ouroboros import task_source_views as tsv
+
+    if needs["handles"]:
+        base_keys = {os.path.abspath(str(p)) for p in (root, *store_import.descendant_drives(root))}
+        extra = [p for p in export_roots if os.path.abspath(str(p)) not in base_keys]
+        extra_bytes = tsv.container_pending_restore_bytes(extra) if extra else 0
+        if extra_bytes <= 0:
+            return ""
+        handles_bytes = evidence_packs.pending_restore_bytes(root) + extra_bytes
+    else:
+        handles_bytes = tsv.container_pending_restore_bytes(export_roots)
+        if handles_bytes <= 0:
+            return ""
+    money = root / usage_store.STORE_REL
+    required = {
+        "handles": handles_bytes,
+        "largest_result": _largest_result_bytes(roots) if needs["facts"] else 0,
+        "money": money.stat().st_size if needs["money"] and money.exists() else 0,
+    }
     free = shutil.disk_usage(root).free
     if free < sum(required.values()):
         return f"free space {free} below the {sum(required.values())} bytes the export needs ({required})"
@@ -753,7 +778,8 @@ def run_switch_seam(root: Any, *, repo_dir: Any, owner: Optional[Owner] = None, 
     roots, refusal = _roots(root) if needs["facts"] else ([], "")
     _progress(root, "preflight", needs=needs, attempt=receipt["attempts"])
     try:
-        refusal = refusal or _preflight(root, needs, receipt, roots, repo_dir=repo_dir, target_sha=intent["target_sha"])
+        refusal = refusal or _preflight(root, needs, receipt, roots)
+        refusal = refusal or _preflight_container_export(root, needs, roots, repo_dir, intent["target_sha"])
     except (OSError, store.StoreError, UsageAccountingError, sqlite3.Error, ValueError, evidence_packs.EvidenceCorrupt) as exc:
         refusal = f"{type(exc).__name__}: {exc}"
     if refusal:
@@ -1050,7 +1076,8 @@ def _export_for_checkout(root: pathlib.Path, repo_dir: Any, head: str, *, blocke
         if done:
             out["bindings"] = done
         else:
-            wait_ready(root); waited = True
+            wait_ready(root)
+            waited = True
             try:
                 out["bindings"] = store_bindings.export_for_older_body(root, door="checkout")
             except Exception as exc:

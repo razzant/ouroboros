@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple
 
 from ouroboros.task_results import validate_task_id
-from ouroboros.utils import read_json_dict, update_json_locked
+from ouroboros.utils import fsync_folder, read_json_dict, update_json_locked
 
 SOURCE_CONTAINER_NAME = "sources.sqlite"
 SOURCE_CONTAINER_FILES = frozenset({
@@ -127,8 +127,26 @@ def _child_drive_target(db_path: pathlib.Path) -> Optional[Tuple[pathlib.Path, p
     return owner, drive, tid
 
 
+def _mkdir_and_sync_ancestors(target: pathlib.Path, *, anchor: Any = None) -> None:
+    stop = pathlib.Path(os.path.abspath(os.fspath(anchor))) if anchor is not None else None
+    missing: List[pathlib.Path] = []
+    cur = pathlib.Path(os.path.abspath(os.fspath(target)))
+    while cur.parent != cur and not os.path.lexists(cur):
+        missing.append(cur)
+        cur = cur.parent
+    if cur.is_symlink() and (stop is None or (cur != stop and not stop.is_relative_to(cur))):
+        raise ValueError(f"source container ancestor may not be a symlink: {cur}")
+    for folder in reversed(missing):
+        try:
+            folder.mkdir(exist_ok=False)
+            fsync_folder(folder.parent)
+        except FileExistsError:
+            if folder.is_symlink() and (stop is None or (folder != stop and not stop.is_relative_to(folder))):
+                raise ValueError(f"source container ancestor may not be a symlink: {folder}")
+
+
 @contextlib.contextmanager
-def _container_lock(db_path: pathlib.Path, *, create_parent: bool = False, timeout_sec: float = 30.0) -> Iterator[None]:
+def _container_lock(db_path: pathlib.Path, *, create_parent: bool = False, timeout_sec: float = 30.0, anchor: Any = None) -> Iterator[None]:
     """Serialize container lifecycle across threads AND processes without leaking lazy directories."""
     from ouroboros.platform_layer import acquire_exclusive_file_lock, release_exclusive_file_lock
     from ouroboros.task_custody import holds_task_custody_lock, task_custody_lock
@@ -156,7 +174,7 @@ def _container_lock(db_path: pathlib.Path, *, create_parent: bool = False, timeo
                         if not db_path.parent.is_dir():
                             from ouroboros.task_custody import fence_publication
                             fence_publication()
-                        db_path.parent.mkdir(parents=True, exist_ok=True)
+                        _mkdir_and_sync_ancestors(db_path.parent, anchor=anchor)
                     if db_path.parent.is_dir() and not os.access(db_path.parent, os.W_OK | os.X_OK):
                         raise PermissionError(errno.EACCES, f"source container directory not writable: {db_path.parent}")
                     held: Dict[str, Any] = {}
@@ -284,7 +302,7 @@ def _connect(
     if db_path.is_symlink():
         raise ValueError(f"source container may not be a symlink: {db_path}")
     if create:
-        db_path.parent.mkdir(parents=True, exist_ok=True)
+        _mkdir_and_sync_ancestors(db_path.parent, anchor=drive_root)
     if readonly and db_path.is_file():
         conn = _configure_conn(_open_sqlite(f"{db_path.resolve().as_uri()}?mode=ro", db_path, uri=True), readonly=True)
         try:
@@ -323,12 +341,7 @@ def _connect(
         except Exception:
             _unlink_partial_container(tmp_path)
             raise
-        with contextlib.suppress(OSError):
-            dfd = os.open(db_path.parent, os.O_RDONLY)
-            try:
-                os.fsync(dfd)
-            finally:
-                os.close(dfd)
+        fsync_folder(db_path.parent)
     conn = _configure_conn(_open_sqlite(str(db_path), db_path), readonly=False)
     try:
         _verify_container_identity(conn, db_path)
@@ -525,7 +538,7 @@ def _put_with_chunks(
     db_path = _resolve_db_path(drive_root, task_id, container_path)
     now = _utc_now_iso()
     stored_delta = 0
-    with _container_lock(db_path, create_parent=True):
+    with _container_lock(db_path, create_parent=True, anchor=drive_root):
         fence_publication()
         with contextlib.closing(_connect(db_path, create=True, drive_root=drive_root)) as conn:
             assert conn is not None
@@ -537,11 +550,8 @@ def _put_with_chunks(
                     is_retired = existing["retired_at"] is not None
                     if is_retired and preserve_retired and same_payload:
                         conn.execute("ROLLBACK")
-                        return {
-                            "path": norm_rel, "category": str(category), "source_id": str(source_id),
-                            "sha256": digest, "size": size, "stored_delta": 0, "container": str(db_path),
-                            "preserved_retired": True,
-                        }
+                        return {"path": norm_rel, "category": str(category), "source_id": str(source_id),
+                                "sha256": digest, "size": size, "stored_delta": 0, "container": str(db_path), "preserved_retired": True}
                     if conflict_on_diff and (not same_payload or (is_retired and not preserve_retired)):
                         raise SourcePathConflict(f"conflicting source already exists at {norm_rel}")
                 reuse = bool(existing and existing["sha256"] == digest and int(existing["size"]) == size and existing["retired_at"] is None)
@@ -958,9 +968,7 @@ def delete_source(
                     conn.execute("ROLLBACK")
                     return False
                 _delete_orphan_pieces(conn)
-                active = conn.execute("SELECT COUNT(*) FROM source WHERE retired_at IS NULL").fetchone()[0]
-                if active == 0:
-                    conn.execute("DELETE FROM source")
+                if conn.execute("SELECT COUNT(*) FROM source").fetchone()[0] == 0:
                     conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('unlink_pending', '1')")
                     empty = True
                 else:
@@ -973,8 +981,8 @@ def delete_source(
             if not empty:
                 with contextlib.suppress(sqlite3.Error):
                     _vacuum_container(conn)
-        if empty and not _unlink_container_unlocked(db_path):
-            return False
+        if empty:
+            return _unlink_container_unlocked(db_path)
     return True
 
 

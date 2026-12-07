@@ -1061,9 +1061,9 @@ def _code_search(ctx: ToolContext, query: str, path: str = ".",
     try:
         from ouroboros.code_search_rg import RgSearchResult, format_search_result, search_with_rg
 
-        if not work and (search_root.is_dir() or search_root.is_file() or virtual):
+        if not work and (search_root.is_dir() or (virtual and not search_root.is_file())):
             rg_res = (search_with_rg(search_root, query, regex=bool(regex), include=include, max_results=max_results, path_allowed=_path_allowed_for_rg)
-                      if (search_root.is_dir() or search_root.is_file()) else RgSearchResult([], False, False, False, 0))
+                      if search_root.is_dir() else RgSearchResult([], False, False, False, 0))
             rg_res = merge_virtual_search(rg_res, search_root, query, regex=bool(regex), include=include, max_results=max_results,
                                           path_allowed=_path_allowed_for_rg, deadline=_search_t0 + _search_wall_clock_sec(), dropped=search_drops)
             return format_search_result(display_path=display_search_path, root_name=normalized, root_path=root_path,

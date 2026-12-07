@@ -1342,3 +1342,180 @@ def test_round9_residual_and_checking_hardening(tmp_path, monkeypatch):
         mp.setattr(review_checking, "_remove_checking_area", lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("must not delete kept area")))
         reused_nt = Path(review_checking.prepare_seat_area(data, "t-nonthread-keep", "op-nt-1", src_nt))
     assert reused_nt == area_nt and (reused_nt / "seat_work.txt").read_text(encoding="utf-8") == "keep seat work\n"
+
+
+def test_round10_residual_regressions(tmp_path, monkeypatch):
+    import hashlib
+    import shutil
+    from ouroboros import owner_keep, task_source_store as tss, work_domain, workspace_residual as wr, workspace_residual_git as wrg
+
+    data = tmp_path / "data"
+    data.mkdir()
+    parent_repo = tmp_path / "parent_repo"
+    parent_repo.mkdir()
+    _git(parent_repo, "init")
+    _git(parent_repo, "config", "user.email", "t@example.com")
+    _git(parent_repo, "config", "user.name", "Tester")
+    (parent_repo / "tracked.txt").write_text("base\n", encoding="utf-8")
+    _git(parent_repo, "add", "tracked.txt")
+    _git(parent_repo, "commit", "-m", "base")
+    base_sha = _git(parent_repo, "rev-parse", "HEAD").strip()
+
+    # 1. Opus F1: Windows trailing dot/space filename sanitization avoids illegal leaf names.
+    wt_f1 = tmp_path / "wt_f1_dots"
+    _git(parent_repo, "worktree", "add", "-b", "f1-dots-br", str(wt_f1), base_sha)
+    (wt_f1 / "trail.").write_bytes(b"trailing-dot-bytes")
+    (wt_f1 / "....").write_bytes(b"all-dots-bytes")
+    w_f1 = wr.safe_checkout_work(wt_f1)
+    cap_f1 = wr.capture_workspace_to_container(data, "t-r10-f1", wt_f1, w_f1, [], source_tag="f1-copy", commit_base=base_sha)
+    man_f1 = json.loads(tss.get_source_bytes(data, "t-r10-f1", cap_f1["manifest"]).decode("utf-8"))
+    b_trail = man_f1["files"]["trail."]["blob"]
+    b_dots = man_f1["files"]["...."]["blob"]
+    assert not b_trail.endswith(".") and not b_trail.endswith(" ")
+    assert b_dots.endswith("-blob")
+    assert tss.get_source_bytes(data, "t-r10-f1", b_trail) == b"trailing-dot-bytes"
+    assert tss.get_source_bytes(data, "t-r10-f1", b_dots) == b"all-dots-bytes"
+
+    # 2. Astra #1: discard_offer on body_candidate forwards raw=work to body_candidate.unique_work.
+    wt_bc = tmp_path / "wt_bc_raw"
+    _git(parent_repo, "worktree", "add", "-b", "bc-raw-br", str(wt_bc), base_sha)
+    (wt_bc / ".gitignore").write_text("*.ign\n", encoding="utf-8")
+    (wt_bc / "extra.txt").write_text("bc work\n", encoding="utf-8")
+    (wt_bc / "held.ign").write_text("ignored work\n", encoding="utf-8")
+    bc_row = {
+        "kind": sw._KIND_BODY_CANDIDATE,
+        "path": str(wt_bc),
+        "branch": "bc-raw-br",
+        "base_sha": base_sha,
+        "repo_dir": str(parent_repo),
+        "git_dir": str(parent_repo),
+        "task_id": "t-r10-bc",
+    }
+    seed_result(data, "t-r10-bc", {"id": "t-r10-bc", "task_id": "t-r10-bc", "status": "completed"})
+    seen_raw: list[dict] = []
+    real_unique_work = body_candidate.unique_work
+
+    def _spy_unique_work(row, *, raw=None):
+        seen_raw.append(raw)
+        return real_unique_work(row, raw=raw)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(body_candidate, "unique_work", _spy_unique_work)
+        offer = wr.discard_offer(bc_row, data, lambda _tid: False, tmp_path)
+    assert offer["refusal"] == "" and len(seen_raw) == 1 and isinstance(seen_raw[0], dict) and "extra.txt" in (seen_raw[0].get("untracked") or [])
+    assert offer["keep_branch"] is True
+
+    # 3. Astra #2: Keep-cleared receipted seat retry refuses deletion if non-cache ignored work remains.
+    seed_result(data, "t-r10-seat-keep", {"id": "t-r10-seat-keep", "task_id": "t-r10-seat-keep", "status": "completed"})
+    src_s2 = review_checking.freeze_checking_source(parent_repo, data_root=data, subject=review_checking.SUBJECT_INDEX)
+    area_s2 = Path(review_checking.prepare_seat_area(data, "t-r10-seat-keep", "op-s2", src_s2))
+    (area_s2 / "unproven.ign").write_bytes(b"keep-me\n")
+    home_s2 = review_checking.seat_dir(data, "t-r10-seat-keep", "op-s2")
+    marker_s2 = home_s2 / "checking.json"
+    ev_s2 = review_checking._capture_directory(home_s2, json.loads(marker_s2.read_text(encoding="utf-8")))
+    ev_s2.mkdir(parents=True, exist_ok=True)
+    (ev_s2 / "summary.json").write_text(json.dumps({"status": "retained", "ignored_not_retained": ["unproven.ign"]}), encoding="utf-8")
+    assert owner_keep.set_owner_keep(data, "t-r10-seat-keep", keep=False, source={"basis": "test"})["keep"] is False
+    with monkeypatch.context() as mp:
+        mp.setattr(review_checking, "_remove_checking_area", lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("must not delete unverified seat area")))
+        reused_s2 = Path(review_checking.prepare_seat_area(data, "t-r10-seat-keep", "op-s2", src_s2))
+    assert reused_s2 == area_s2 and (area_s2 / "unproven.ign").read_bytes() == b"keep-me\n"
+    # Materializing marker with active receipt raises CheckingAreaUnavailable when unverified.
+    m_doc = json.loads(marker_s2.read_text(encoding="utf-8"))
+    ev_cur = review_checking._capture_directory(home_s2, m_doc)
+    ev_cur.mkdir(parents=True, exist_ok=True)
+    (ev_cur / "summary.json").write_text(json.dumps({"status": "retained", "ignored_not_retained": ["unproven.ign"]}), encoding="utf-8")
+    marker_s2.write_text(json.dumps({**m_doc, "materializing": True}), encoding="utf-8")
+    with pytest.raises(review_checking.CheckingAreaUnavailable, match="unverified"):
+        review_checking.prepare_seat_area(data, "t-r10-seat-keep", "op-s2", src_s2)
+
+    # 4. Astra #3: Transient disappearance during staging fails closed; secret omission preserves fp_token hash.
+    wt_race = tmp_path / "wt_race"
+    _git(parent_repo, "worktree", "add", "-b", "race-br", str(wt_race), base_sha)
+    (wt_race / "flaky.txt").write_bytes(b"flaky-content")
+    w_race = wr.safe_checkout_work(wt_race)
+    with monkeypatch.context() as mp:
+        mp.setattr(wr, "inspect_and_stage_workspace_path", lambda *_a, **_k: {"type": "missing", "fp_token": b"M"})
+        with pytest.raises(ValueError, match="workspace modified during auto-capture"):
+            wr.capture_workspace_to_container(data, "t-r10-race", wt_race, w_race, [], source_tag="race-tag")
+    assert not tss.container_path_for_task(data, "t-r10-race").exists()
+
+    stage_tmp = tmp_path / "secret_stage.bin"
+    (wt_race / "sec.txt").write_bytes(b"prefix-tok-r10-secret-val-suffix")
+    sec_info = wrg.inspect_and_stage_workspace_path(wt_race, "sec.txt", stage_tmp, [b"tok-r10-secret-val"])
+    assert sec_info["type"] == "omitted_installation_secret"
+    assert not stage_tmp.exists()
+    expected_sha = hashlib.sha256(b"prefix-tok-r10-secret-val-suffix").hexdigest()
+    assert sec_info["fp_token"].decode("ascii").endswith(f":{expected_sha}")
+
+    # 5. Astra #6: Seat capture_id yields distinct source tags per generation and screens secret capture_id.
+    wt_seat = tmp_path / "wt_seat_cap"
+    _git(parent_repo, "worktree", "add", "-b", "seat-cap-br", str(wt_seat), base_sha)
+    (wt_seat / "review.txt").write_text("rev1\n", encoding="utf-8")
+    seat_tip = _git(wt_seat, "rev-parse", "HEAD")
+    seat_h = tmp_path / "seat_cap_home"
+    seat_h.mkdir()
+    (seat_h / "checking.json").write_text(json.dumps({"capture_id": "11111111111111111111111111111111", "source": {"kind": "git_tree", "parent": base_sha, "tree": seat_tip}}), encoding="utf-8")
+    res1 = wr.prepare_review_seat_release(data, "t-r10-capid", wt_seat, seat_h)
+    (wt_seat / "review.txt").write_text("rev2\n", encoding="utf-8")
+    (seat_h / "checking.json").write_text(json.dumps({"capture_id": "22222222222222222222222222222222", "source": {"kind": "git_tree", "parent": base_sha, "tree": seat_tip}}), encoding="utf-8")
+    res2 = wr.prepare_review_seat_release(data, "t-r10-capid", wt_seat, seat_h)
+    assert res1["ok"] is True and res2["ok"] is True
+    assert res1["receipt"]["residual_capture"]["manifest"] != res2["receipt"]["residual_capture"]["manifest"]
+
+    from ouroboros import secret_masking
+    with monkeypatch.context() as mp:
+        mp.setattr(secret_masking, "installation_secret_bytes", lambda: [b"tok-r10-cap-secret"])
+        (seat_h / "checking.json").write_text(json.dumps({"capture_id": "tok-r10-cap-secret"}), encoding="utf-8")
+        assert wr.verify_seat_ignored_before_release(data, "t-r10-capid", wt_seat, seat_h, []) is False
+
+    # 6. Astra #8 + symlink cache guard: managed work_domain routes control ops through work_domain; symlinks never classify as caches.
+    ctrl_dir = tmp_path / "wd_control_parent"
+    wd_events: list[str] = []
+    with monkeypatch.context() as mp:
+        def _wd_private(beside, prefix):
+            wd_events.append(f"private_dir:{Path(beside).name}")
+            d = ctrl_dir / f"{prefix}1"
+            d.mkdir(parents=True, exist_ok=True)
+            return d
+
+        def _wd_mkdirs(p, *, mode=None):
+            wd_events.append(f"make_dirs:{Path(p).name}")
+            Path(p).mkdir(parents=True, exist_ok=True)
+
+        def _wd_write(p, data, *, append=False, mode=None):
+            wd_events.append(f"write_file:{Path(p).name}")
+            Path(p).write_bytes(data if isinstance(data, (bytes, bytearray)) else str(data).encode("utf-8"))
+
+        def _wd_discard(p):
+            wd_events.append(f"discard:{Path(p).name}")
+            shutil.rmtree(p, ignore_errors=True)
+
+        mp.setattr(work_domain, "is_work", lambda p: Path(p) == wt_f1)
+        mp.setattr(work_domain, "settle", lambda p, **_k: (wd_events.append(f"settle:{Path(p).name}"), Path(p))[1])
+        mp.setattr(work_domain, "private_dir", _wd_private)
+        mp.setattr(work_domain, "make_dirs", _wd_mkdirs)
+        mp.setattr(work_domain, "write_file", _wd_write)
+        mp.setattr(work_domain, "discard", _wd_discard)
+        mp.setattr(work_domain, "container_path", lambda p: (wd_events.append(f"container:{Path(p).name}"), str(p))[1])
+        with wrg.host_git_capture_env(wt_f1) as (wd_env, _layout):
+            assert Path(wd_env["GIT_DIR"]).is_relative_to(ctrl_dir)
+    assert any(ev.startswith("private_dir:") for ev in wd_events)
+    assert any(ev.startswith("write_file:alternates") for ev in wd_events)
+    assert any(ev.startswith("write_file:HEAD") for ev in wd_events)
+    assert any(ev.startswith("discard:") for ev in wd_events)
+    assert any(ev.startswith("settle:") for ev in wd_events)
+
+    if hasattr(os, "symlink"):
+        wt_sym_c = tmp_path / "wt_sym_cache"
+        wt_sym_c.mkdir()
+        real_outside = tmp_path / "real_outside_venv"
+        (real_outside / "lib").mkdir(parents=True)
+        (real_outside / "pyvenv.cfg").write_text("home = /usr\n", encoding="utf-8")
+        (wt_sym_c / ".venv").symlink_to(real_outside)
+        assert wr.is_rebuildable_cache_path(wt_sym_c, ".venv/lib/foo.py") is False
+        real_venv = wt_sym_c / "venv"
+        (real_venv / "bin").mkdir(parents=True)
+        (real_venv / "pyvenv.cfg").write_text("home = /usr\n", encoding="utf-8")
+        (real_venv / "bin" / "python").symlink_to("/usr/bin/python3")
+        assert wr.is_rebuildable_cache_path(wt_sym_c, "venv/bin/python") is True
