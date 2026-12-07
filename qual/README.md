@@ -75,7 +75,7 @@ branch first.
 | s6_drop_without_duplicates | `ssh.exe` killed right after Linux accepted the letter; a fresh session comes up; exactly one task on Linux; the sender completes |
 | n1_second_account | a temporary non-admin account cannot read the descriptor or tokens, cannot bind the door's address `127.0.0.1:P` and gets no 2xx from the door with forged Host/Origin/XFF. If it can bind `0.0.0.0:P` (run 4: it can), that wildcard listener receives no connection while 3 Linux → Windows notes reach the door. A `-L` squatter gets 0 bytes while 3 Windows → Linux notes are sent (delivered or refused) |
 | n2_config_forwards | `qualfwd` (the `qualpeer` alias plus `LocalForward 19999`; the harness first checks it signs in) is refused 400 `ssh_config_forwards`; nothing listens on 19999 |
-| n3_door_port_held | sampled every ~20 ms through the product's own Quit and through an abrupt kill of the server tree, both asserted: no moment with a tunnel `ssh.exe` (its `-R` delivers to the door) alive, by its exit code, while the door port is not listening; no owned `ssh.exe` outlives the stop; the port is free afterwards |
+| n3_door_port_held | three stops, each followed by a restart: the product's own Quit, an abrupt kill of the server tree, and `held`, the same kill while the harness keeps the tunnels' Job open so that the tunnel `ssh.exe` (their `-R` delivers to the door) outlive the server. Sampled every ~20 ms through each: no moment with a tunnel alive, by its exit code, while `127.0.0.1:P` has no LISTEN row; no `127.0.0.1:P` row under a PID other than the server's (Windows keeps the dead creator's PID) or a tunnel's; no owned `ssh.exe` outlives the stop; the port is free afterwards. In `held`, a second account's `0.0.0.0:P` listener, bound after the kill, records every connection it accepts: none from the probe to `127.0.0.1:P` until the tunnels end, then only the control made after them. The table read while the probe is open shows `127.0.0.1:P` as the door's, and the row of the probe connection's other end, if its PID names a process besides Idle (0), System (4) or the prober, names the server or a tunnel (Microsoft documents no owner PID for a connection still queued at a listener nobody accepts on). The row goes within 5 s of the tunnels, compared unrounded |
 | s7_quit_panic_revoke | the product's Quit leaves no owned `ssh.exe`; restart reopens the confirmed link; Panic ends the server by itself with exit code 99 and ends owned `ssh.exe`; restart after Panic does not reopen; Revoke removes the descriptor. An unrelated `ssh.exe` and a mimic whose command line names the link survive Quit, Panic and Revoke |
 
 ## Disclosed limits (also written into report.json)
@@ -91,8 +91,8 @@ branch first.
 - n3 forces no "unconfirmed SSH stop". The branch where the port stays bound after shutdown is covered by
   `tests/test_peer_door.py` only.
 - n1 measures what a wildcard listener of another account receives while the door listens. That the door's
-  address outlives the process that bound it is proven by the native tests, with a stand-in child, not with a
-  real `ssh.exe` after a crash of the real server.
+  address outlives the process that bound it, for as long as a tunnel `ssh.exe` holds its handle, is shown by
+  n3's `held` stop and the native tests, not by n1.
 - S6's drop moment is best effort. Not covered: a door crash killing `ssh.exe` (PLAN negative 4) and the
   manual v2 invite flow.
 
