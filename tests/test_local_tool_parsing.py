@@ -2776,7 +2776,16 @@ ONE_RULE = {
     "a-file-with-half-a-code-block-behind-a-longer-fence-left-open": (
         "I'll write:\n````markdown\n# Notes\n</think>\n" + _xml_call("write_file", {"path": "a.md", "content": "x\n```\ny"}),
         (None, "I'll write:\n````markdown\n# Notes", [("write_file", {"path": "a.md", "content": "x\n```\ny"})])),
-    # A known limit: a file with half a code block behind a fence left open looks like such a sample.
+    # Known limits: a file with half a code block behind a fence left open looks like such a sample, and with no
+    # ``</think>`` between, as in the template's thought the reply never closed, so does a block in a list item; a
+    # shown thought's end inside the sample's fence takes the sample for a file.
+    "limit-a-file-with-a-listed-block-in-the-templates-thought-left-open": (
+        "Try:\n```\nls\n" + _xml_call("write_file", _LISTED), _AS_TEXT),
+    "limit-a-shown-thoughts-end-in-a-cut-samples-fence": (
+        _PLAN + _COMMENTED.replace("<!-- the path -->", "<think>Read the file.</think>")
+        + "End with triple backticks: ```\n</parameter>\n</function>\n</tool_call>\n" + _READ_GUIDE,
+        ("The format is:\n```xml", "Plan.\n\nRead the file.",
+         [("write_file", {"path": "a.md\n```\nEnd with triple backticks: ```"}), _GUIDE])),
     "limit-a-file-with-half-a-code-block-behind-a-fence-left-open": (
         "I'll write:\n```markdown\n# Notes\n</think>\n\n" + _xml_call("write_file", {"path": "a.md", "content": "x\n```\ny"}),
         _AS_TEXT),

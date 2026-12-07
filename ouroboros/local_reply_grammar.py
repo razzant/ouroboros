@@ -280,10 +280,10 @@ def _scan_items(s: str) -> List[_Item]:
 
 def _tool_call_bodies(text: str, i: int, xml_ends: List[int]) -> Tuple[Optional[List[str]], int]:
     """``(bodies, stop)`` of the whole ``<tool_call>`` blocks from ``text[i:]`` on: ``stop`` is the reply's end or the
-    words behind them; ``(None, stop)`` where a block is broken. A JSON body ends where its value balances (``_json_end``),
-    so a string argument may hold ``</tool_call>``; an XML one at the ``</function>`` before the next ``</tool_call>``
-    (``xml_ends``: every ``_XML_END`` of ``text``). A later block that starts a new line and is indented there as
-    Markdown code (``_code_line``) is words."""
+    words behind them; ``(None, stop)`` where a block is broken. A JSON body ends where its value balances
+    (``_json_end``), so a string argument may hold ``</tool_call>``; an XML one at the ``</function>`` before the next
+    ``</tool_call>`` (``xml_ends``: every ``_XML_END`` of ``text``). A later block that starts a new line and is
+    indented there as Markdown code (``_code_line``) is words."""
     bodies: List[str] = []
     while True:
         gap, i = i, _WS.match(text, i).end()
@@ -338,8 +338,9 @@ def read_qwen_reply(s: str, opened: Optional[bool]) -> Optional[Tuple[List[Tuple
     example call that ends the reply is read where its quote is not seen: in a fence left open, in a list item's fence,
     behind a quote that runs across lines. A wrong call is read where an XML block left unfinished outside a quote takes
     the next call's end for its own, where an XML call with no thought before it holds a closing line in its value and
-    ends with an example call, and where a closing line stands in the value of an XML block that lacks its
-    ``</function>``."""
+    ends with an example call, where a closing line stands in the value of an XML block that lacks its ``</function>``,
+    and where a sample cut short in a fence that also shows a thought's end has its closing tags written right before
+    the call."""
     lines, ts, xml_ends = _text_lines(s), _scan_items(s), [m.end() for m in _XML_END.finditer(s)]
     own = bool(ts) and ts[0].start in lines and not s[:ts[0].start].strip() and (
         ts[0].kind == "<think>" or (ts[0].kind == "<reasoning>" and opened is not True))
