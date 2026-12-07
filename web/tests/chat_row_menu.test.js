@@ -963,3 +963,25 @@ test('a child\'s unaddressed line offers that child\'s own doors, never its root
         assert.equal(f.openMenu(), null);
     } finally { f.close(); }
 });
+
+
+test('the row menu mirrors Turn into project exactly when the card offers it, and hides it when absent', () => {
+    const f = fixture();
+    try {
+        const { card, record, pressed } = workCard(f, { stop: false });
+        const convertBtn = f.el('button', { className: 'btn btn-sm btn-default', text: 'Turn into project' });
+        convertBtn.addEventListener('click', () => pressed.push('convert'));
+        card.append(convertBtn);
+        record.turnProjectBtn = convertBtn;
+
+        card.emit('contextmenu', { clientX: 12, clientY: 16 });
+        assert.ok(f.items().includes('turn-into-project'), 'Turn into project appears in card row menu');
+        menuRows(f.openMenu()).find((item) => item.dataset.rowAction === 'turn-into-project').click();
+        assert.deepEqual(pressed.splice(0), ['convert'], 'row menu activates the same Turn into project button');
+
+        convertBtn.remove();
+        record.turnProjectBtn = null;
+        card.emit('contextmenu', { clientX: 12, clientY: 16 });
+        assert.ok(!f.items().includes('turn-into-project'), 'absent button disappears from row menu');
+    } finally { f.close(); }
+});

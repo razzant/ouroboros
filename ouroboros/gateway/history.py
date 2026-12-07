@@ -128,7 +128,7 @@ _PROGRESS_META_FIELDS = (
     # A duplicate lifecycle call is a typed pointer/ack, not a task. Preserve
     # the pointer on reload while its outer task_id stays empty.
     "lifecycle_pointer",
-    "initiator", "continue_requester", "place_origin",  # the turn's origin label (a consciousness wake-up; a place's work: where from and why); who asked for its Continue
+    "initiator", "continue_requester", "place_origin", "convertible_to_project", "main_message_sent",  # origin + Main card role facts
     # The frame's voice: a replayed host note (or the model's display reasoning) must
     # stay what it was, or a reload would hand the card title back to a line live refused it.
     "narration", "reasoning", "spoken",
@@ -902,7 +902,7 @@ def _collect_chat_rows(
             _copy_task_summary_metadata(rec, entry)
             # Lineage, the origin label, the host's card placement (card_row / card_row_id), a late-review row's evidence (#1369),
             # a call's spoken provenance (its caption identity) and the row it is a later version of replay verbatim, or are absent.
-            rec.update({field: entry[field] for field in (*SUBAGENT_MESSAGE_FIELDS, "initiator", "continue_requester", "place_origin",
+            rec.update({field: entry[field] for field in (*SUBAGENT_MESSAGE_FIELDS, "initiator", "continue_requester", "place_origin", "convertible_to_project", "main_message_sent",
                         "card_row", "card_row_id", "card_row_revision", "late_evidence", "narration", "spoken", "version_of") if field in entry})
             rec.update(notice_view(entry))  # a host notice's step and details, and its line in the install's language
             combined.append(rec)

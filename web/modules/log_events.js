@@ -1061,7 +1061,11 @@ export function modelExecutionLabel(fact) {
 // The turn's origin label, the place that called it and its Continue's requester ride every frame of the turn, so
 // whichever frame minted the card names them; the projection branches below stay label-blind.
 const originLabels = (evt) => ({ ...(evt?.initiator && { initiator: String(evt.initiator) }), ...(evt?.place_origin && { placeOrigin: evt.place_origin }),
-    ...(evt?.continue_requester && { continueRequester: String(evt.continue_requester) }) });
+    ...(evt?.continue_requester && { continueRequester: String(evt.continue_requester) }),
+    ...(typeof evt?.convertible_to_project === 'boolean' && { convertibleToProject: evt.convertible_to_project }),
+    ...(evt?.main_message_sent === true && { mainMessageSent: true }),
+    ...(evt?.schedule_report_only === true && { scheduleReportOnly: true }),
+    ...(evt?.schedule_name && { scheduleName: String(evt.schedule_name) }) });
 export function summarizeChatLiveEvent(evt, known = null) {
     // A child's selection and its recorded coordinator facts ride each frame stating them; the card keeps both (chat.js)
     // and hands its kept selection back (`known`) for the executor chip of a frame that repeats none.

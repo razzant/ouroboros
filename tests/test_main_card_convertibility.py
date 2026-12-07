@@ -1,0 +1,686 @@
+"""Tests for server-owned Main card convertibility, Main delivery flags, and duplicate-mirror suppression."""
+from __future__ import annotations
+
+from types import SimpleNamespace
+
+import pytest
+
+from ouroboros.gateway.work_projection import works_snapshot
+from ouroboros.presence_owner_contact import send_main_message
+from ouroboros.project_completion_facts import same_attempt_ending
+from ouroboros.project_placement import card_role_meta, convertible_to_project
+from ouroboros.projects_registry import bind_task_to_project, create_project
+from ouroboros.review_overrides import WORK_KEY as REVIEW_OVERRIDES_KEY
+from ouroboros.task_results import write_task_result
+from ouroboros.terminal_projection import _main_mirror_already_delivered, _project_row, live_terminal_event
+from ouroboros.tools.owner_delivery import deliver_owner_event
+
+_VALID_REF = {
+    "chat_id": 1,
+    "client_message_id": "cm-1",
+    "ts": "2026-12-06T10:00:00Z",
+    "text_sha256": "a" * 64,
+}
+
+
+@pytest.mark.parametrize(
+    ("record", "kwargs", "expected"),
+    [
+        # Positive cases: unbound Main roots with a real 1-click naming source
+        ({"chat_id": 1, "origin_message_ref": _VALID_REF, "metadata": {"work_kind": "owner"}}, {}, True),
+        ({"chat_id": 1, "api_admission": {"token": "t1", "status": "accepted"}, "metadata": {"work_kind": "owner"}}, {}, True),
+        ({"chat_id": 1, "title": "My autonomous audit", "metadata": {"work_kind": "consciousness", "own_declared": True}}, {}, True),
+        ({"chat_id": 1, "suggested_name": "Draft plan", "model_coined_name": "Draft plan", "metadata": {}}, {}, True),
+        ({"chat_id": 1, "_admission_token": "tok", "metadata": {"work_kind": "owner", "source": "api_task"}}, {}, True),
+        (
+            {
+                "chat_id": 1,
+                "origin_message_ref": _VALID_REF,
+                "metadata": {
+                    "origin_message_snapshot": {
+                        "placeholder_text": "(file attached)",
+                        "attachments": [{"name": "spec.pdf", "upload": "up-1"}],
+                    }
+                },
+            },
+            {},
+            True,
+        ),
+        (
+            {"chat_id": 777000111, "origin_message_ref": {**_VALID_REF, "chat_id": 777000111}, "metadata": {"work_kind": "owner"}},
+            {},
+            True,
+        ),
+        # Negative cases: Presence, wakes, schedules, subagents, bound rooms, unaccepted API, legacy Continue, unavailable placeholder
+        (
+            {"chat_id": 1, "title": "Group chat", "place_origin": {"place_id": "tg:1"}, "metadata": {"focus": {"place_id": "tg:1"}}},
+            {},
+            False,
+        ),
+        (
+            {"chat_id": 1, "metadata": {"presence_event_identity": "ev-1", "presence": {"place": {"label": "Chat"}}}},
+            {},
+            False,
+        ),
+        (
+            {"chat_id": 1, "title": "Nightly wake check", "metadata": {"initiator": "consciousness", "wake_cause": "own_clock", "work_kind": "consciousness"}},
+            {},
+            False,
+        ),
+        (
+            {"chat_id": 1, "metadata": {"schedule_occurrence": "occ-1", "work_kind": "owner"}},
+            {},
+            False,
+        ),
+        (
+            {"chat_id": 1, "schedule_name": "Daily brief", "metadata": {"work_kind": "owner"}},
+            {},
+            False,
+        ),
+        (
+            {"chat_id": 1, "origin_message_ref": _VALID_REF, "delegation_role": "subagent", "parent_task_id": "root-1"},
+            {},
+            False,
+        ),
+        (
+            {"chat_id": 1, "origin_message_ref": _VALID_REF, "project_id": "proj-1"},
+            {},
+            False,
+        ),
+        (
+            {"chat_id": 1, "origin_message_ref": _VALID_REF},
+            {"bound": True},
+            False,
+        ),
+        (
+            {"chat_id": 1, "origin_message_ref": _VALID_REF},
+            {"main_room": False},
+            False,
+        ),
+        (
+            {"chat_id": 0, "origin_message_ref": _VALID_REF},
+            {},
+            False,
+        ),
+        (
+            {"chat_id": -1001, "origin_message_ref": _VALID_REF},
+            {},
+            False,
+        ),
+        (
+            {"chat_id": 1, "metadata": {}},
+            {},
+            False,
+        ),
+        # Existing 409 conversion cases: unaccepted API admission, legacy Continue wrapper title, unavailable attachment-only opening
+        (
+            {"chat_id": 1, "api_admission": {"token": "t1", "status": "requested"}, "metadata": {"work_kind": "owner", "source": "api_task"}},
+            {},
+            False,
+        ),
+        (
+            {"chat_id": 1, "title": "Continue: Old harbor work", "metadata": {"continuation": {"predecessor_task_id": "retired"}}},
+            {},
+            False,
+        ),
+        # Legitimate first episode with an authored title starting with "Continue: " stays convertible!
+        (
+            {"chat_id": 1, "title": "Continue: archive migration", "metadata": {"work_kind": "consciousness", "own_declared": True}},
+            {},
+            True,
+        ),
+        (
+            {
+                "chat_id": 1,
+                "origin_message_ref": _VALID_REF,
+                "metadata": {
+                    "origin_message_snapshot": {
+                        "placeholder_text": "(file attached)",
+                        "attachments": [{"name": "design.pdf", "unavailable": "too_large"}],
+                    }
+                },
+            },
+            {},
+            False,
+        ),
+    ],
+)
+def test_convertible_to_project_matrix(record, kwargs, expected):
+    assert convertible_to_project(record, **kwargs) is expected
+
+
+def test_card_role_meta_live_terminal_and_project_row_parity(tmp_path):
+    result = {
+        "task_id": "t-1",
+        "chat_id": 1,
+        "status": "completed",
+        "origin_message_ref": _VALID_REF,
+        "main_message_sent": True,
+        "metadata": {"work_kind": "owner"},
+    }
+    assert card_role_meta(result) == {"convertible_to_project": True, "main_message_sent": True}
+    ending = same_attempt_ending(result, {}, offer=None, final=True)
+    assert ending["convertible_to_project"] is True
+    assert ending["main_message_sent"] is True
+
+    live = live_terminal_event(tmp_path, {"type": "task_done", "task_id": "t-1", "chat_id": 1}, result)
+    assert live["convertible_to_project"] is True
+    assert live["main_message_sent"] is True
+
+    projected = _project_row("t-1", result, {"ts": "2026-12-06T10:01:00Z", "chat_id": 1}, {"chat_id": 1})
+    assert projected["convertible_to_project"] is True
+    assert projected["main_message_sent"] is True
+
+    # Historical pre-upgrade recovery without explicit main_message_sent boolean:
+    legacy_contact = {
+        "task_id": "p-1",
+        "chat_id": 1,
+        "owner_contacts": {"k1": {"fingerprint": "abc", "event": {"chat_id": 1, "system_type": "main_notice"}}},
+        "metadata": {"presence_event_identity": "ev-1"},
+    }
+    assert card_role_meta(legacy_contact) == {"convertible_to_project": False, "main_message_sent": True}
+    refused_contact = {
+        "task_id": "p-2",
+        "chat_id": 1,
+        "owner_contacts": {"k1": {"fingerprint": "abc", "registration_refused": True}},
+        "metadata": {"presence_event_identity": "ev-2"},
+    }
+    assert card_role_meta(refused_contact) == {"convertible_to_project": False}
+    legacy_quiz = {
+        "task_id": "p-3",
+        "chat_id": 1,
+        "owner_quiz": {"q1": {"publication_chat_id": 1, "state": "open", "presence_contact": {"task_id": "p-3"}}},
+        "metadata": {"presence_event_identity": "ev-3"},
+    }
+    assert card_role_meta(legacy_quiz) == {"convertible_to_project": False, "main_message_sent": True}
+
+
+def test_real_bound_project_main_notice_and_later_project_send(tmp_path):
+    """Unmocked RoomResolver test: a genuinely bound Project root sending destination='main' sets
+    _main_message_sent_latest=True (honoring ROOM_FIXED_ROW_TYPES), and a later Project send clears it."""
+    class FakeQueue:
+        def __init__(self):
+            self.items = []
+
+        def put_nowait(self, item):
+            self.items.append(item)
+
+    proj = create_project(tmp_path, "launch", name="Launch", origin="owner_ui")
+    bind_task_to_project(tmp_path, "proj-root-1", proj["id"], origin={"absent": "system"})
+    ctx = SimpleNamespace(
+        drive_root=tmp_path,
+        task_id="proj-root-1",
+        task_metadata={"delegation_role": "root", "project_id": proj["id"]},
+        event_queue=FakeQueue(),
+        pending_events=[],
+    )
+
+    mode = deliver_owner_event(
+        ctx,
+        {"type": "send_message", "chat_id": 1, "text": "Urgent notice", "system_type": "main_notice"},
+        retain_dialogue=False,
+    )
+    assert mode == "live"
+    assert getattr(ctx, "_main_message_sent", False) is True
+    assert getattr(ctx, "_main_message_sent_latest", False) is True
+    assert _main_mirror_already_delivered(
+        {
+            "status": "completed",
+            "wake_silent": True,
+            "main_message_sent": ctx._main_message_sent,
+            "main_message_sent_latest": ctx._main_message_sent_latest,
+            "terminal_origin": "model_final",
+            "outcome_axes": {"lifecycle": {"status": "completed"}, "objective": {"status": "pass"}},
+        },
+        {"status": "completed"},
+    ) is True
+
+    # A later message to the Project room clears _main_message_sent_latest so the final mirror stays owed.
+    mode2 = deliver_owner_event(
+        ctx,
+        {"type": "send_message", "chat_id": proj["chat_id"], "text": "Full room answer", "system_type": "proactive_message"},
+        retain_dialogue=False,
+    )
+    assert mode2 == "live"
+    assert getattr(ctx, "_main_message_sent", False) is True
+    assert getattr(ctx, "_main_message_sent_latest", True) is False
+
+    # Non-text Project deliverable (send_document) after live main_notice also clears _main_message_sent_latest!
+    deliver_owner_event(
+        ctx,
+        {"type": "send_message", "chat_id": 1, "text": "Heads-up 2", "system_type": "main_notice"},
+        retain_dialogue=False,
+    )
+    assert ctx._main_message_sent_latest is True
+    mode_doc = deliver_owner_event(
+        ctx,
+        {"type": "send_document", "chat_id": proj["chat_id"], "file_path": "/tmp/report.pdf", "caption": "Report"},
+        retain_dialogue=False,
+    )
+    assert mode_doc == "live"
+    assert ctx._main_message_sent is True
+    assert ctx._main_message_sent_latest is False
+
+    # Sticky-deferred Main send_message after live main_notice clears _main_message_sent_latest!
+    deliver_owner_event(
+        ctx,
+        {"type": "send_message", "chat_id": 1, "text": "Heads-up 3", "system_type": "main_notice"},
+        retain_dialogue=False,
+    )
+    assert ctx._main_message_sent_latest is True
+    from ouroboros.tools import owner_delivery as od
+
+    setattr(ctx, od._STICKY_ATTR, True)
+    mode_def = deliver_owner_event(
+        ctx,
+        {"type": "send_message", "chat_id": 1, "text": "Deferred final", "system_type": "main_notice"},
+        retain_dialogue=False,
+    )
+    assert mode_def == "deferred"
+    assert ctx._main_message_sent is True
+    assert ctx._main_message_sent_latest is False
+    setattr(ctx, od._STICKY_ATTR, False)
+
+    # Transient room-resolution failure on a newly accepted send clears _main_message_sent_latest (fail safe)!
+    deliver_owner_event(
+        ctx,
+        {"type": "send_message", "chat_id": 1, "text": "Heads-up 4", "system_type": "main_notice"},
+        retain_dialogue=False,
+    )
+    assert ctx._main_message_sent_latest is True
+    orig_resolved = od._resolved_room
+    try:
+        od._resolved_room = lambda *_a, **_kw: (_ for _ in ()).throw(OSError("transient contention"))
+        mode_err = deliver_owner_event(
+            ctx,
+            {"type": "send_message", "chat_id": proj["chat_id"], "text": "Real answer during lock"},
+            retain_dialogue=False,
+        )
+    finally:
+        od._resolved_room = orig_resolved
+    assert mode_err == "live"
+    assert ctx._main_message_sent is True
+    assert ctx._main_message_sent_latest is False
+
+    # Bound Presence send_quiz with presence_contact marks _main_message_sent even though task is bound.
+    ctx_quiz = SimpleNamespace(
+        drive_root=tmp_path,
+        task_id="proj-root-1",
+        task_metadata={"delegation_role": "root", "project_id": proj["id"]},
+        event_queue=None,
+        pending_events=[],
+    )
+    mode_q = deliver_owner_event(
+        ctx_quiz,
+        {"type": "send_quiz", "chat_id": 1, "question": "Proceed?", "presence_contact": {"task_id": "proj-root-1"}},
+        retain_dialogue=False,
+    )
+    assert mode_q == "deferred"
+    assert getattr(ctx_quiz, "_main_message_sent", False) is True
+    assert getattr(ctx_quiz, "_main_message_sent_latest", False) is False
+
+
+def test_presence_send_main_message_deferred_and_rejoin_do_not_forge_latest(tmp_path):
+    """Queued/deferred or rejoined Presence Main contact sets _main_message_sent but never falsely
+    sets _main_message_sent_latest=True over a newer Project message."""
+    proj = create_project(tmp_path, "pres-proj", name="Presence Project", origin="owner_ui")
+    write_task_result(tmp_path, "pres-root-1", "running", chat_id=1, project_id=proj["id"])
+    bind_task_to_project(tmp_path, "pres-root-1", proj["id"], origin={"absent": "system"})
+
+    # 1. Queued/deferred delivery (event_queue=None): sets _main_message_sent, leaves _main_message_sent_latest False.
+    ctx_def = SimpleNamespace(
+        drive_root=tmp_path,
+        task_id="pres-root-1",
+        current_chat_id=1,
+        task_metadata={"delegation_role": "root", "project_id": proj["id"]},
+        event_queue=None,
+        pending_events=[],
+    )
+    origin = {"task_id": "pres-root-1", "place_id": "tg:chat"}
+    receipt = send_main_message(ctx_def, "Queued heads-up", origin, request_id="req-1")
+    assert "queued" in receipt
+    assert getattr(ctx_def, "_main_message_sent", False) is True
+    assert getattr(ctx_def, "_main_message_sent_latest", False) is False
+
+    # 2. Simulate a newer Project send (_main_message_sent_latest=False), then replay req-1:
+    #    rejoining req-1 must NOT flip _main_message_sent_latest back to True.
+    ctx_def._main_message_sent_latest = False
+    rejoin = send_main_message(ctx_def, "Queued heads-up", origin, request_id="req-1")
+    assert "rejoined" in rejoin
+    assert getattr(ctx_def, "_main_message_sent", False) is True
+    assert getattr(ctx_def, "_main_message_sent_latest", False) is False
+
+
+def test_main_mirror_already_delivered_preserves_warnings_failures_and_review_overrides():
+    clean = {
+        "status": "completed",
+        "wake_silent": True,
+        "main_message_sent": True,
+        "main_message_sent_latest": True,
+        "terminal_origin": "model_final",
+        "outcome_axes": {"lifecycle": {"status": "completed"}, "objective": {"status": "pass"}},
+    }
+    assert _main_mirror_already_delivered(clean, {"status": "completed"}) is True
+    assert _main_mirror_already_delivered({**clean, "main_message_sent_latest": False}, {"status": "completed"}) is False
+    assert _main_mirror_already_delivered({**clean, "wake_silent": False}, {"status": "completed"}) is False
+    assert _main_mirror_already_delivered({**clean, "terminal_host_notice": "Budget limit reached"}, {"status": "completed"}) is False
+    assert _main_mirror_already_delivered({**clean, "terminal_origin": "host_salvage"}, {"status": "completed"}) is False
+
+    # Independent review_overrides (Telegram completion disclosure) must NEVER be suppressed!
+    with_override = {
+        **clean,
+        REVIEW_OVERRIDES_KEY: {
+            "count": 1,
+            "latest": {"at": "2026-12-06T10:00:00Z", "reason": "fail", "task_id": "t-1", "text": "Missing check"},
+        },
+    }
+    assert _main_mirror_already_delivered(with_override, {"status": "completed"}) is False
+    # Unknown or exhausted source delivery warning must NEVER be suppressed!
+    assert _main_mirror_already_delivered(clean, {"status": "completed"}, delivery={"state": "unknown"}) is False
+    assert _main_mirror_already_delivered(clean, {"status": "completed"}, delivery={"state": "exhausted"}) is False
+    assert _main_mirror_already_delivered(clean, {"status": "completed"}, delivery={"state": "acknowledged"}) is True
+
+    # Tool description preserves base Project idea freedom (no "use only when" quota contradicting SYSTEM.md:23).
+    from ouroboros.tools.control import _MESSAGE_DESTINATION_DESCRIPTION
+
+    assert "use only when" not in _MESSAGE_DESTINATION_DESCRIPTION.lower()
+    assert "it is not this task's answer" in _MESSAGE_DESTINATION_DESCRIPTION
+    assert "reach them promptly in Main" in _MESSAGE_DESTINATION_DESCRIPTION
+
+    warned = {
+        **clean,
+        "outcome_axes": {
+            "lifecycle": {"status": "completed"},
+            "objective": {"status": "pass", "source": "author_acceptance"},
+            "review": {"status": "fail"},
+        },
+    }
+    assert _main_mirror_already_delivered(warned, {"status": "completed"}) is False
+    failed = {
+        **clean,
+        "outcome_axes": {"lifecycle": {"status": "completed"}, "review": {"status": "fail"}},
+    }
+    assert _main_mirror_already_delivered(failed, {"status": "completed"}) is False
+
+
+def test_works_snapshot_convertible_to_project_live_dm_and_presence(tmp_path):
+    """Real works_snapshot parity for live direct Main, live queued Main, Telegram DM, and Presence."""
+    write_task_result(
+        tmp_path,
+        "dm-owner-1",
+        "running",
+        chat_id=777000111,
+        origin_message_ref={**_VALID_REF, "chat_id": 777000111},
+        metadata={"work_kind": "owner"},
+    )
+    owners = [
+        {"activity_id": "live-direct-1", "chat_id": 1, "kind": "direct_chat", "phase": "working", "started_at": 100.0},
+        {"activity_id": "queued-owner-1", "chat_id": 1, "kind": "managed_task", "phase": "queued", "started_at": 101.0},
+        {"activity_id": "dm-owner-1", "chat_id": 777000111, "kind": "managed_task", "phase": "working", "started_at": 102.0},
+        {"activity_id": "pres-live-1", "chat_id": 1, "kind": "presence", "phase": "working", "started_at": 103.0},
+    ]
+    raw_facts = {
+        "queued-owner-1": {"convertible_to_project": True},
+        "pres-live-1": {"_presence_turn": True, "convertible_to_project": False},
+    }
+    snap = works_snapshot(tmp_path, owners, raw_facts)
+    by_id = {w["work_id"]: w for w in snap["works"]}
+    assert by_id["live-direct-1"]["convertible_to_project"] is True
+    assert by_id["queued-owner-1"]["convertible_to_project"] is True
+    assert by_id["dm-owner-1"]["convertible_to_project"] is True
+    assert by_id["pres-live-1"]["convertible_to_project"] is False
+
+    # Tail-only upkeep work (no live census row, current_row is None): keeps convertible_to_project=True from stored result.
+    from ouroboros.post_task_checkpoint import release_post_task_synthesis, reserve_post_task_synthesis
+
+    write_task_result(
+        tmp_path,
+        "upkeep-owner-1",
+        "completed",
+        chat_id=1,
+        origin_message_ref=_VALID_REF,
+        metadata={"work_kind": "owner"},
+    )
+    held = reserve_post_task_synthesis(tmp_path, "upkeep-owner-1")
+    assert held is not None
+    try:
+        upkeep_snap = works_snapshot(tmp_path, [], {})
+    finally:
+        release_post_task_synthesis(held)
+    upkeep_by_id = {w["work_id"]: w for w in upkeep_snap["works"]}
+    assert upkeep_by_id["upkeep-owner-1"]["convertible_to_project"] is True
+
+
+def test_settled_continued_api_work_keeps_convertible_to_project_on_replay_and_live_terminal(tmp_path, monkeypatch):
+    """A finished Continue of an unbound Main API task (no origin_message_ref on successor) keeps
+    convertible_to_project=True on card_role_meta, history same_attempt_ending, and live_terminal_event
+    even after leaving the active work census, and flips False once the family is bound to a Project."""
+    from ouroboros.project_completion_facts import same_attempt_ending
+    from ouroboros.task_results import STATUS_CANCELLED, load_task_result, stamp_task_result_schema
+    from ouroboros.task_store import patch_document
+    from ouroboros.terminal_projection import live_terminal_event
+    from supervisor.continuation_admission import admit_continuation, verified_work_episodes
+    from tests._budget_pause_exact_helpers import _install_queue
+    from tests._owner_continue_helpers import NONCE
+
+    _install_queue(tmp_path, monkeypatch)
+    write_task_result(
+        tmp_path,
+        "api-ep1",
+        STATUS_CANCELLED,
+        chat_id=1,
+        project_id="",
+        root_task_id="api-ep1",
+        title="Nightly API audit",
+        description="Audit the release pipeline.",
+        result="interrupted",
+        cancel_origin={"source": "snapshot_restore", "reason": "server_shutdown"},
+        deadline_at="2099-01-01T00:00:00+00:00",
+        billing_group={
+            "billing_group_id": "api-ep1",
+            "billing_group_limit_usd": 20.0,
+            "billing_group_limit_source": "initial_task_admission",
+            "billing_group_limit_revision": "admission-1",
+        },
+        api_admission={"status": "accepted", "token": "adm-1"},
+        metadata={"work_kind": "owner", "client_surface": {"channel": "api_task"}},
+    )
+    ack = admit_continuation("api-ep1", action_nonce=NONCE)
+    assert ack["ok"], ack
+    succ_id = ack["successor_task_id"]
+    assert verified_work_episodes(tmp_path, succ_id) == ("api-ep1", succ_id)
+
+    # Settle successor cleanly on disk with Continue: title and no origin_message_ref/api_admission of its own.
+    patch_document(
+        tmp_path,
+        succ_id,
+        lambda cur: stamp_task_result_schema({**cur, "status": "completed", "title": "Continue: Nightly API audit"}),
+    )
+    succ = load_task_result(tmp_path, succ_id, strict=True)
+    assert succ is not None and not succ.get("origin_message_ref") and not succ.get("api_admission")
+
+    # All three carriers agree: convertible_to_project=True even with empty active work census!
+    assert card_role_meta(succ, drive_root=tmp_path)["convertible_to_project"] is True
+    ending = same_attempt_ending(succ, {}, None, final=True, drive_root=tmp_path)
+    assert ending["convertible_to_project"] is True
+    live = live_terminal_event(tmp_path, {"type": "chat_live", "task_id": succ_id, "chat_id": 1}, succ)
+    assert live["convertible_to_project"] is True
+
+    # Paused Continue late-work routing-only census row with convertible_to_project preserves Episode 1 work_id!
+    snap_paused = works_snapshot(
+        tmp_path,
+        [{"activity_id": succ_id, "chat_id": 1, "kind": "managed_task", "phase": "working", "started_at": 200.0}],
+        {succ_id: {"running": True, "convertible_to_project": True}},
+    )
+    assert [w["work_id"] for w in snap_paused["works"]] == ["api-ep1"]
+
+    # Private-drive Continue successor: _bind_task_progress_for_task resolves Episode 1 from canonical budget_drive_root!
+    from ouroboros.agent import OuroborosAgent
+
+    private_drive = tmp_path / "private_exec_drive"
+    private_drive.mkdir()
+    captured_meta: list[dict] = []
+    stub_agent = SimpleNamespace(
+        env=SimpleNamespace(drive_root=private_drive, budget_drive_root=None),
+        _current_chat_id=1,
+        _current_task_metadata={**(succ.get("metadata") or {}), "budget_drive_root": str(tmp_path)},
+        _bind_task_progress=lambda tid, cid, meta, att, record_only=False: captured_meta.append(meta) or (lambda *_a, **_k: None),
+    )
+    OuroborosAgent._bind_task_progress_for_task(
+        stub_agent,
+        {"id": succ_id, "title": "Continue: Nightly API audit", "budget_drive_root": str(tmp_path)},
+    )
+    assert captured_meta and captured_meta[0]["convertible_to_project"] is True
+
+    # Strict binding store errors (StoreError / ValueError) inside Continue fallback fail closed, never raising!
+    from ouroboros import projects_registry as pr
+    from ouroboros.store import StoreRetired
+
+    for exc in (StoreRetired("bindings importing"), ValueError("malformed binding row")):
+        monkeypatch.setattr(pr, "project_binding_for_task", lambda *_a, _e=exc, **_k: (_ for _ in ()).throw(_e))
+        assert card_role_meta(succ, drive_root=tmp_path) == {"convertible_to_project": False}
+    monkeypatch.undo()
+
+    # Once Episode 1 is bound to a Project, the settled successor loses convertibility across ALL FOUR carriers
+    # (card_role_meta, same_attempt_ending, live_terminal_event, AND /api/state works_snapshot during live/upkeep)—
+    # even when it inherits a valid origin_message_ref (ordinary Web/Telegram owner Continue)!
+    succ_with_ref = {**succ, "origin_message_ref": _VALID_REF}
+    proj = create_project(tmp_path, "bound-api", name="Bound API", origin="owner_ui")
+    bind_task_to_project(tmp_path, "api-ep1", proj["id"], origin={"absent": "system"})
+    assert card_role_meta(succ, drive_root=tmp_path)["convertible_to_project"] is False
+    assert card_role_meta(succ_with_ref, drive_root=tmp_path)["convertible_to_project"] is False
+    assert same_attempt_ending(succ_with_ref, {}, None, final=True, drive_root=tmp_path)["convertible_to_project"] is False
+    assert live_terminal_event(tmp_path, {"type": "chat_live", "task_id": succ_id, "chat_id": 1}, succ_with_ref)["convertible_to_project"] is False
+
+    # /api/state works_snapshot with real bindings map AND while successor holds post-task synthesis upkeep:
+    from ouroboros.post_task_checkpoint import release_post_task_synthesis, reserve_post_task_synthesis
+
+    real_bindings = {
+        "api-ep1": {"project_id": proj["id"], "chat_id": proj["chat_id"], "project_name": proj["name"]},
+    }
+    held_succ = reserve_post_task_synthesis(tmp_path, succ_id)
+    assert held_succ is not None
+    try:
+        upkeep_bound = works_snapshot(tmp_path, [], {}, bindings=real_bindings)
+        live_bound = works_snapshot(
+            tmp_path,
+            [{"activity_id": succ_id, "chat_id": 1, "kind": "managed_task", "phase": "working", "started_at": 210.0}],
+            {},
+            bindings=real_bindings,
+        )
+        # Also when a caller omits bindings=, fallback binding check on Episode 1 keeps convertible_to_project=False.
+        no_bindings_bound = works_snapshot(tmp_path, [], {})
+    finally:
+        release_post_task_synthesis(held_succ)
+    for snap_item in (upkeep_bound, live_bound, no_bindings_bound):
+        by_wid = {w["work_id"]: w for w in snap_item["works"]}
+        assert "api-ep1" in by_wid
+        assert by_wid["api-ep1"]["convertible_to_project"] is False
+
+
+def test_three_episode_continue_middle_bound_keeps_parity_across_all_carriers(tmp_path, monkeypatch):
+    """In a 3-episode Continue family (ep1 -> ep2 -> ep3), binding only settled middle episode ep2
+    must make ep3 non-convertible across card_role_meta, history same_attempt_ending, live_terminal_event,
+    and /api/state works_snapshot (both live and upkeep, with supplied or omitted bindings map)."""
+    from ouroboros.post_task_checkpoint import release_post_task_synthesis, reserve_post_task_synthesis
+    from ouroboros.project_completion_facts import same_attempt_ending
+    from ouroboros.task_results import STATUS_CANCELLED, load_task_result, stamp_task_result_schema
+    from ouroboros.task_store import patch_document
+    from ouroboros.terminal_projection import live_terminal_event
+    from supervisor.continuation_admission import admit_continuation, verified_work_episodes
+    from tests._budget_pause_exact_helpers import _install_queue
+    from tests._owner_continue_helpers import NONCE
+
+    _install_queue(tmp_path, monkeypatch)
+    write_task_result(
+        tmp_path,
+        "tri-ep1",
+        STATUS_CANCELLED,
+        chat_id=1,
+        project_id="",
+        root_task_id="tri-ep1",
+        title="Three-hop migration",
+        description="Run the 3-hop migration.",
+        result="interrupted",
+        cancel_origin={"source": "snapshot_restore", "reason": "server_shutdown"},
+        deadline_at="2099-01-01T00:00:00+00:00",
+        billing_group={
+            "billing_group_id": "tri-ep1",
+            "billing_group_limit_usd": 20.0,
+            "billing_group_limit_source": "initial_task_admission",
+            "billing_group_limit_revision": "admission-1",
+        },
+        api_admission={"status": "accepted", "token": "adm-tri"},
+        metadata={"work_kind": "owner", "client_surface": {"channel": "api_task"}},
+    )
+    ack2 = admit_continuation("tri-ep1", action_nonce=NONCE)
+    assert ack2["ok"], ack2
+    ep2_id = ack2["successor_task_id"]
+    patch_document(
+        tmp_path,
+        ep2_id,
+        lambda cur: stamp_task_result_schema({
+            **cur,
+            "status": STATUS_CANCELLED,
+            "result": "interrupted",
+            "owner_mailbox": {"read_complete": True, "rows": []},
+            "cancel_origin": {"source": "snapshot_restore", "reason": "server_shutdown"},
+        }),
+    )
+    ack3 = admit_continuation(ep2_id, action_nonce="press-0002-abcdef")
+    assert ack3["ok"], ack3
+    ep3_id = ack3["successor_task_id"]
+    eps = verified_work_episodes(tmp_path, ep3_id)
+    assert eps[0] == "tri-ep1" and set(eps) == {"tri-ep1", ep2_id, ep3_id}
+
+    ep1 = load_task_result(tmp_path, "tri-ep1", strict=True)
+    ep3 = load_task_result(tmp_path, ep3_id, strict=True)
+    assert ep1 is not None and ep3 is not None
+    # Before binding ep2, both ep1 and ep3 are convertible across all carriers.
+    assert card_role_meta(ep1, drive_root=tmp_path)["convertible_to_project"] is True
+    assert card_role_meta(ep3, drive_root=tmp_path)["convertible_to_project"] is True
+    snap_unbound = works_snapshot(
+        tmp_path,
+        [{"activity_id": ep3_id, "chat_id": 1, "kind": "managed_task", "phase": "working", "started_at": 300.0}],
+        {},
+        bindings={},
+    )
+    assert {w["work_id"]: w["convertible_to_project"] for w in snap_unbound["works"]}["tri-ep1"] is True
+
+    # Bind ONLY middle episode ep2 to a Project!
+    proj = create_project(tmp_path, "mid-bound", name="Middle Bound", origin="owner_ui")
+    bind_task_to_project(tmp_path, ep2_id, proj["id"], origin={"absent": "system"})
+    mid_bindings = {
+        ep2_id: {"project_id": proj["id"], "chat_id": proj["chat_id"], "project_name": proj["name"]},
+    }
+
+    # Both ep1 (via continued_by forward claim) and ep3 lose convertibility on every carrier!
+    assert card_role_meta(ep1, drive_root=tmp_path)["convertible_to_project"] is False
+    assert same_attempt_ending(ep1, {}, None, final=True, drive_root=tmp_path)["convertible_to_project"] is False
+    assert card_role_meta(ep3, drive_root=tmp_path)["convertible_to_project"] is False
+    assert same_attempt_ending(ep3, {}, None, final=True, drive_root=tmp_path)["convertible_to_project"] is False
+    assert live_terminal_event(tmp_path, {"type": "chat_live", "task_id": ep3_id, "chat_id": 1}, ep3)["convertible_to_project"] is False
+
+    held_ep3 = reserve_post_task_synthesis(tmp_path, ep3_id)
+    assert held_ep3 is not None
+    try:
+        live_with_bindings = works_snapshot(
+            tmp_path,
+            [{"activity_id": ep3_id, "chat_id": 1, "kind": "managed_task", "phase": "working", "started_at": 305.0}],
+            {},
+            bindings=mid_bindings,
+        )
+        upkeep_with_bindings = works_snapshot(tmp_path, [], {}, bindings=mid_bindings)
+        live_no_bindings = works_snapshot(
+            tmp_path,
+            [{"activity_id": ep3_id, "chat_id": 1, "kind": "managed_task", "phase": "working", "started_at": 306.0}],
+            {},
+        )
+        upkeep_no_bindings = works_snapshot(tmp_path, [], {})
+    finally:
+        release_post_task_synthesis(held_ep3)
+
+    for snap_item in (live_with_bindings, upkeep_with_bindings, live_no_bindings, upkeep_no_bindings):
+        by_wid = {w["work_id"]: w for w in snap_item["works"]}
+        assert "tri-ep1" in by_wid
+        assert by_wid["tri-ep1"]["convertible_to_project"] is False

@@ -558,8 +558,15 @@ def live_terminal_event(root: Any, event: dict, row: dict) -> dict:
     """Refresh a recovered ending, or an author's finish's stated sending, at the original push; compare stored
     revisions on the client."""
     from ouroboros.project_completion_facts import recorded_attempt
+    from ouroboros.project_facts import resolve_project_id
+    from ouroboros.project_placement import card_role_meta
 
-    view = {**provider_completion_fields(row), **event}
+    role_meta = card_role_meta(
+        {**event, **row},
+        bound=bool(resolve_project_id(row) or event.get("project_id")),
+        drive_root=root,
+    )
+    view = {**provider_completion_fields(row), **event, **role_meta}
     recovery = row.get("finalization_recovery")
     if not isinstance(recovery, dict) or row.get("reason_code") != "finalization_incomplete":
         return _live_finish_delivery(root, view, row)
@@ -616,7 +623,7 @@ def completion_event_view(root: Any, event: dict, record: dict, *, receipts=None
 
 
 def _project_row(tid: str, row: dict, event: dict, ready: dict, *, delivery: dict | None = None,
-                 sent_to: dict | None = None) -> dict:
+                 sent_to: dict | None = None, drive_root: Any = None) -> dict:
     from ouroboros import project_dialogue as dialogue
     from ouroboros.project_completion_facts import ANSWER_DELIVERY_UNCONFIRMED, ANSWER_SENT
     from ouroboros.project_facts import resolve_project_id
@@ -663,7 +670,9 @@ def _project_row(tid: str, row: dict, event: dict, ready: dict, *, delivery: dic
     excerpt = dialogue._completion_excerpt(row, chat_id=chat_id, salvage_only=True)
     text = dialogue.QUIET_RUN_HEADLINE if quiet else text + "".join(f" {part}" for part in (verdict, excerpt) if part)
     from ouroboros.dialogue_provenance import presence_provenance_fields
+    from ouroboros.project_placement import card_role_meta
 
+    pid = resolve_project_id(row)
     result = {
         "ts": utc_now_iso(),
         "terminal_time": ready.get("terminal_time") or terminal_time_fact(row),
@@ -673,7 +682,8 @@ def _project_row(tid: str, row: dict, event: dict, ready: dict, *, delivery: dic
         "summary_id": f"task-terminal:{tid}",
         "summary_kind": "terminal_root_projection" if is_root else "terminal_result_projection",
         "task_id": tid, "parent_task_id": parent, "root_task_id": lineage["root_task_id"],
-        "project_id": resolve_project_id(row), "chat_id": chat_id,
+        "project_id": pid, "chat_id": chat_id,
+        **card_role_meta(row, bound=bool(pid), drive_root=drive_root),
         "delegation_role": str(row.get("delegation_role") or ""), "role": role,
         "status": row["status"], "outcome": outcome, "outcome_phase": phase, "outcome_final": True,
         "wake_silent": row.get("wake_silent") is True, "quiet_effective": quiet,
@@ -786,7 +796,7 @@ def _append_project(root: Any, tid: str, task: dict, event: dict, *,
     sent_to = sent_room(root, {**stored, "task_id": tid}, receipts) if is_root else None
     clock = ready.get("terminal_time") or terminal_time_fact(stored)
     row = _project_row(tid, effective, {key: event[key] for key in ("ts", "chat_id") if key in event},
-                       {**ready, "terminal_time": clock}, delivery=delivery, sent_to=sent_to)
+                       {**ready, "terminal_time": clock}, delivery=delivery, sent_to=sent_to, drive_root=root)
     appended = False
     # A readiness minted in this very call has no row yet: nothing to scan for.
     existing_row = None if minted_now or not is_root else _already_in_chat(root, row)
@@ -1011,6 +1021,28 @@ def rest_deferral(rest: Any, task_id: str, waits: dict) -> None:
         rest.wait(task_id, waits["on"], inputs=("terminal_deliveries",) if waits["on"] == "terminal_delivery" else ())
 
 
+def _main_mirror_already_delivered(stored: dict, done: dict, *, delivery: dict | None = None) -> bool:
+    """True when a clean ``done`` root already sent its latest live message to Main and chose
+    ``finish_task(silent=true)`` with no host notice, salvage, delivery warning, or review/outcome caveats."""
+    from ouroboros import project_dialogue as dialogue
+    from ouroboros.review_overrides import WORK_KEY, card_line
+    from ouroboros.task_finalization import HOST_AUTHORED_TERMINAL_ORIGINS, terminal_host_notice_text
+
+    if stored.get("wake_silent") is not True or stored.get("main_message_sent_latest") is not True:
+        return False
+    if stored.get("terminal_origin") in HOST_AUTHORED_TERMINAL_ORIGINS or terminal_host_notice_text(stored):
+        return False
+    if stored.get("finalization_recovery") or stored.get("delegated_runs_unreconciled"):
+        return False
+    if isinstance(delivery, dict) and delivery.get("state") in {"exhausted", "unknown"}:
+        return False
+    if card_line(stored.get(WORK_KEY) or done.get(WORK_KEY)):
+        return False
+    if dialogue.outcome_phase(stored, done) != "done":
+        return False
+    return not dialogue._completion_verdict(stored, done)
+
+
 def settle_terminal_projection(drive_root: Any, task_id: str, *, task: dict | None = None,
                                event: dict | None = None, event_queue: Any = None,
                                prepare: bool = True, waits: dict | None = None) -> str:
@@ -1075,7 +1107,13 @@ def settle_terminal_projection(drive_root: Any, task_id: str, *, task: dict | No
             done = {**(event or {}), **stored, "ts": ready["task_done_ts"], "chat_id": ready["chat_id"]}
             from ouroboros.task_finalization import quiet_finish
 
-            if quiet_finish(stored):
+            already_quiet = quiet_finish(stored)
+            if not already_quiet:
+                source_delivery = current_answer_delivery(
+                    drive_root, {**stored, "task_id": tid}, stored.get("terminal_delivery"), receipts=receipts,
+                )
+                already_quiet = _main_mirror_already_delivered(stored, done, delivery=source_delivery)
+            if already_quiet:
                 disposition = dialogue.MAIN_MIRROR_INELIGIBLE
             else:
                 disposition, _queued = dialogue.project_completion_delivery_outcome(

@@ -627,8 +627,8 @@ def _raw_work_facts(row: dict, *, pending: bool = False, view: dict | None = Non
             facts["panic_hold_id"] = panic_hold_id(row)  # empty identity is a coverage gap
     edges = {key: continuation[key] for key in ("predecessor_task_id", "work_id", "work_name") if continuation.get(key)}
     attempt = row.get("_queue_attempt", row.get("_attempt"))
-    return {**facts, **({"queue_attempt": attempt} if type(attempt) is int and attempt >= 0 else {}),
-            **({"continuation": edges} if edges else {})}
+    from ouroboros.project_placement import convertible_to_project
+    return {**facts, "convertible_to_project": convertible_to_project(row, bound=bool(row.get("project_id"))), **({"queue_attempt": attempt} if type(attempt) is int and attempt >= 0 else {}), **({"continuation": edges} if edges else {})}
 
 
 def _ended_tail(drive_root: Any, root_id: str) -> tuple:
