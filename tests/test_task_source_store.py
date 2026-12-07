@@ -377,7 +377,7 @@ def test_partial_containers_concurrent_confined_reads_and_reserved_copy(tmp_path
     # Global retirement hold & packer walk & rollback must never crash on 0-byte or app-id-only containers.
     assert ssr.holds_worked_copy(data / "task_results" / "artifacts" / "t-zero") is False
     assert ssr.holds_worked_copy(data / "task_results" / "artifacts" / "t-app") is True
-    assert evidence_packer._task_loose(data, "t-app") is True
+    assert evidence_packer._task_loose(data, "t-app") is False  # an unreadable container is not re-queued every pass
     # 0-byte container reads as absent, repairs cleanly on checkpoint write, and never blocks store_switch or custody.
     assert tss.get_source_info(data, "t-zero", "source_handles/context_checkpoints/c.json") is None
     assert tss.list_sources(data, "t-zero") == []
@@ -1522,6 +1522,12 @@ def test_container_hardening_locks_races_bounds_and_linkless_export(tmp_path, mo
         with pytest.raises(RuntimeError, match="guard_aborted"):
             tss.put_source(guarded_root, "t-guard", "workspace_residual/g.txt", b"hi", category="workspace_residual", source_id="g")
     assert checked and not guarded_root.exists()
+    read_root = tmp_path / "guard_free_read"
+    tss.put_source(read_root, "t-read", "workspace_residual/r.txt", b"read me", category="workspace_residual", source_id="r")
+    with monkeypatch.context() as mp:
+        mp.setattr(tss, "assert_test_data_path", lambda _p: (_ for _ in ()).throw(RuntimeError("read_guarded")))
+        assert tss.get_source_bytes(read_root, "t-read", "workspace_residual/r.txt") == b"read me"
+        assert [r["path"] for r in tss.list_sources(read_root, "t-read")] == ["workspace_residual/r.txt"]
 
     utf_root = tmp_path / "torn_utf8"
     utf_leg = ssr._ledger(utf_root, "t-utf8")

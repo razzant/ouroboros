@@ -172,6 +172,7 @@ def _container_lock(db_path: pathlib.Path, *, create_parent: bool = False, timeo
                 if need_lock and custody is not None and not holds_task_custody_lock(custody[0], custody[2]):
                     continue
                 if need_lock:
+                    assert_test_data_path(db_path)  # the first filesystem mutation of every mutating entry
                     if create_parent:
                         if not db_path.parent.is_dir():
                             from ouroboros.task_custody import fence_publication
@@ -398,7 +399,6 @@ def _connect(
     tier = _storage_tier(db_path, drive_root)
     desired = _desired_journal_mode(db_path, drive_root, tier)
     if create:
-        assert_test_data_path(db_path)
         _mkdir_and_sync_ancestors(db_path.parent)
         if not (db_path.is_file() and db_path.stat().st_size > 0):
             tmp = db_path.with_name(f".{db_path.name}.tmp.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}")
@@ -585,7 +585,6 @@ def _put_with_chunks(
 ) -> Dict[str, Any]:
     from ouroboros.task_custody import fence_publication
     db_path = _resolve_db_path(drive_root, task_id, container_path)
-    assert_test_data_path(db_path)
     now = _utc_now_iso()
     stored_delta = 0
     with _container_lock(db_path, create_parent=True):
@@ -805,7 +804,6 @@ def get_source_bytes(drive_root: Any, task_id: str, rel_path: Any, *, include_re
 def retire_source(drive_root: Any, task_id: str, rel_path: Any, *, reason: str, note: str = "", container_path: Any = None) -> bool:
     """Logically retire ``rel_path``, free unreferenced chunks, and incrementally vacuum."""
     norm_rel, db_path = _normalize_rel_path(rel_path), _resolve_db_path(drive_root, task_id, container_path)
-    assert_test_data_path(db_path)
     with _container_lock(db_path, create_parent=False) as locked:
         if not locked:
             return False
@@ -869,7 +867,6 @@ def seal_container(db_path: pathlib.Path, *, strict: bool = False, anchor: Any =
         raise ValueError(f"source container may not be a symlink: {target}")
     if not target.is_file() or (wal_only and not (store.wal_file(target) or os.path.lexists(f"{target}-wal"))):
         return
-    assert_test_data_path(target)
     with _container_lock(target, create_parent=False) as locked:
         if not locked:
             return
@@ -889,7 +886,6 @@ def _unlink_container_unlocked(target: pathlib.Path) -> bool:
 def retry_unlink_empty_container(db_path: pathlib.Path, *, lock_timeout_sec: float = 1.0) -> Optional[bool]:
     """Retry unlinking an empty ``unlink_pending='1'`` container; ``None`` if active rows arrived."""
     target = pathlib.Path(db_path)
-    assert_test_data_path(target)
     with _container_lock(target, create_parent=False, timeout_sec=lock_timeout_sec) as locked:
         if not locked or not target.exists():
             return True
@@ -906,7 +902,6 @@ def retry_unlink_empty_container(db_path: pathlib.Path, *, lock_timeout_sec: flo
 def vacuum_pending_container(db_path: pathlib.Path, *, lock_timeout_sec: float = 1.0, max_pages: int = 4096) -> Optional[bool]:
     """Reclaim remaining free pages in a ``vacuum_pending='1'`` container; ``None`` if none pending."""
     target = pathlib.Path(db_path)
-    assert_test_data_path(target)
     with _container_lock(target, create_parent=False, timeout_sec=lock_timeout_sec) as locked:
         if not locked:
             return None
@@ -920,7 +915,6 @@ def vacuum_pending_container(db_path: pathlib.Path, *, lock_timeout_sec: float =
 def delete_source(drive_root: Any, task_id: str, rel_path: Any, *, container_path: Any = None, lock_timeout_sec: float = 30.0) -> bool:
     """Delete one source row, GC orphan pieces, and unlink DB when zero active rows remain."""
     norm_rel, db_path = _normalize_rel_path(rel_path), _resolve_db_path(drive_root, task_id, container_path)
-    assert_test_data_path(db_path)
     with _container_lock(db_path, create_parent=False, timeout_sec=lock_timeout_sec) as locked:
         if not locked:
             return False
