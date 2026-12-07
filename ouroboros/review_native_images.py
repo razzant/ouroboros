@@ -36,10 +36,20 @@ def route_image_gap(slot):
 
 
 def image_refusal_reason(error):
-    """The provider's refusal of a request that carried images, by the shared recognition, else ""."""
+    """The provider's refusal of a request that carried images, by the shared recognition, else "". Only a provider's
+    answer is one: an interrupt, a cancellation and the owner's own controls (a budget, billing or control-authority
+    refusal and every other accounting stop, a pause, a model wait cut short) are never read as a refusal of the
+    image, whatever their words say, so no caller sends again what they refused."""
+    from ouroboros.budget_pause import BudgetPauseRequested
     from ouroboros.llm_attempt import is_size_refusal
+    from ouroboros.model_wait import ModelWaitInterrupted
+    from ouroboros.owner_pause import OwnerPauseRefused
+    from ouroboros.usage_ledger import UsageAccountingError
     from ouroboros.vision_routing import completed_image_refusal
 
+    if not isinstance(error, Exception) or isinstance(error, (
+            UsageAccountingError, BudgetPauseRequested, OwnerPauseRefused, ModelWaitInterrupted)):
+        return ""
     if is_size_refusal(error):
         return "provider context window refused the request containing this image; original retained"
     if refusal := completed_image_refusal(error):

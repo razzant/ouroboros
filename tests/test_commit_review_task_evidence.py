@@ -847,6 +847,45 @@ def test_the_round_identity_changes_with_the_frames_and_never_without_them(evide
     assert key(dict(exhibit)) == key(exhibit)  # a retry with untouched frames is the same round
 
 
+def test_a_framed_rounds_identity_covers_the_words_the_host_writes_around_the_frames(evidence_context, tmp_path, monkeypatch):
+    from ouroboros import review_frames
+    from ouroboros.review_ledger import round_sha_of
+    from ouroboros.tools.commit_gate import commit_review_contract_fingerprint
+
+    exhibit = _frozen(evidence_context, _frames_manifest(tmp_path / "shots"))
+    fields = {"rebuttal_sha": "r", "goal": "g", "base": "b", "head": "h"}
+    digest, section = review_frames.frames_digest(exhibit), review_frames.frames_section(exhibit, delivery="native")
+    plain, contract = round_sha_of(**fields), commit_review_contract_fingerprint()
+    assert digest and digest != exhibit["manifest_sha256"]
+    monkeypatch.setitem(review_frames.WORDING, "native", "read it with view_image(path=\"{path}\") before you answer")
+    assert review_frames.frames_section(exhibit, delivery="native") != section  # the instruction a seat reads changed
+    assert review_frames.frames_digest(exhibit) != digest  # ... so an answer given under the old one is not this round's
+    assert round_sha_of(**fields, frames=review_frames.frames_digest(exhibit)) != round_sha_of(**fields, frames=digest)
+    # A request without frames has no such part: its round and the review contract are what they were.
+    assert review_frames.frames_digest({}) == review_frames.frames_digest(None) == ""
+    assert round_sha_of(**fields, frames=review_frames.frames_digest({})) == plain
+    assert commit_review_contract_fingerprint() == contract
+
+
+def test_a_manifest_of_gaps_alone_opens_no_data_root_for_a_tool_round_seat(evidence_context, tmp_path, monkeypatch):
+    from ouroboros.tools.review_multi_model import _query_model
+    import ouroboros.review_substrate as substrate
+
+    ctx, captured = evidence_context, []
+    monkeypatch.setattr(substrate, "run_review_request", lambda request, **kw: captured.append(request) or SimpleNamespace(
+        actors=[{"status": "ok", "raw_text": "[]"}]))
+
+    def send(authored):
+        asyncio.run(_query_model(None, "model", [{"role": "user", "content": "packet"}], asyncio.Semaphore(1), ctx,
+                                 session_task="Review", session_root=str(ctx.repo_dir), native_retrieval=True,
+                                 subagent_id="native", use_local=False, authored_frames=authored))
+        return captured.pop()
+    gaps = send(_frozen(ctx, _frames_manifest(tmp_path / "gaps", {}, not_taken=[{"what": "WebKit", "reason": "none here"}])))
+    assert "none here" in gaps.session_task and "native_data_root" not in gaps.policy  # a gap is a sentence
+    framed = send(_frozen(ctx, _frames_manifest(tmp_path / "shots")))
+    assert framed.policy["native_data_root"] == ctx.budget_drive_root  # a stored frame is a file to open
+
+
 @pytest.mark.parametrize("trace", [True, False])
 @pytest.mark.parametrize("delivery", ["packet", "native", "session"])
 def test_each_seat_receives_the_authors_frames_by_its_own_road(evidence_context, tmp_path, monkeypatch, delivery, trace):
@@ -889,7 +928,7 @@ def test_each_seat_receives_the_authors_frames_by_its_own_road(evidence_context,
     assert request.session_task.startswith(without.session_task) and digest in request.session_task
     assert "no WebKit engine on this install" in request.session_task  # "not taken" reaches every seat
     if delivery == "native":
-        path = request.session_task.split('view_image(file_path="', 1)[1].split('"', 1)[0]
+        path = request.session_task.split('view_image(path="', 1)[1].split('"', 1)[0]
         assert hashlib.sha256(pathlib.Path(path).read_bytes()).hexdigest() == digest
         assert request.policy["native_data_root"] == ctx.budget_drive_root
     else:

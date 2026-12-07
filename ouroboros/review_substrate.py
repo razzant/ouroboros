@@ -583,6 +583,7 @@ class ReviewCoordinator:
         executor.usage_observer = lambda usage: self._emit_usage(request, slot, usage, prompt_chars=executor.prompt_chars())
         executor._logical_deadline_monotonic = logical_deadline_monotonic
         executor._first_send_only = bool(getattr(self.usage_ctx, "_review_continuation_first_send_only", False))
+        executor._retry_cancelled = lambda: review_retry_cancelled(self.usage_ctx)  # the stop fence of any resend it makes itself
         # The physical session and the logical waiter must share this exact
         # mutable cell.  A fresh cell is normally empty, so ``state or {}``
         # would silently replace it and hide a just-started invocation from a

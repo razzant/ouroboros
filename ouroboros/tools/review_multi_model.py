@@ -252,8 +252,8 @@ async def _query_model(
         frames = authored_frames or {}
         if retrieves and frames:  # the author's frames: a tool-round seat opens the stored files, a session its copies
             session_task += "\n\n" + frames_section(frames, delivery="session" if delegated else "native")
-            if not delegated:
-                policy.setdefault("native_data_root", frames["data_root"])
+            if not delegated and any(frame.get("status") == "frozen" for frame in frames.get("frames") or ()):
+                policy.setdefault("native_data_root", frames["data_root"])  # a stored frame to open; a gap opens nothing
         from ouroboros.reviewer_window import reviewer_window_binding
 
         _out_budget = (_review_output_budget() if delegated else review_output_allowance(

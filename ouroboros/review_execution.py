@@ -458,7 +458,7 @@ class ApiChatReviewExecutor(ReviewSlotExecutor):
                 # cannot double-charge a route that already marked dispatch.
                 capture = getattr(exc, "physical_attempt_capture", None)
                 if str(getattr(capture, "state", "") or "") in POSITIVE_PHYSICAL_ATTEMPT_STATES:
-                    invoke_late_review_paid_stamp(self.assignment.dispatch_stamp)
+                    self._stamp_failed = invoke_late_review_paid_stamp(self.assignment.dispatch_stamp)
                 self.attempt_costs.failed(observe_failed_review_send(self.usage_observer, exc))
                 raise
         # Null/non-object provider messages follow the caller's empty-response rail.

@@ -412,19 +412,33 @@ def _authored(tmp_path, data, frames, task_id="t-native"):
     return freeze_frames_manifest(folder / "frames.json", data_root=data, task_id=task_id)
 
 
-def test_a_tool_round_seat_opens_the_authors_frozen_frame_by_its_digest(tmp_path, screenshot):
+def _printed_call(section):
+    """The tool call a tool-round seat's brief prints for a frame, exactly as printed: ``(tool, {argument: value})``."""
+    import re
+
+    tool, argument, value = re.search(r'(\w+)\((\w+)="([^"]+)"\)', section).groups()
+    return tool, {argument: value}
+
+
+def test_a_tool_round_seat_opens_the_authors_frozen_frame_with_the_call_its_brief_prints(tmp_path, screenshot):
     from ouroboros.review_frames import frames_section
 
     data = tmp_path / "data"
     exhibit = _authored(tmp_path, data, {"after.png": screenshot})
-    section = frames_section(exhibit, delivery="native")
-    path = pathlib.Path(section.split('view_image(file_path="', 1)[1].split('"', 1)[0])
+    tool, arguments = _printed_call(frames_section(exhibit, delivery="native"))
     (tmp_path / "shots" / "after.png").write_bytes(b"edited after the freeze")
-    executor, llm = _executor(tmp_path, path, data=data)  # the seat's admitted root is its data root
-    result = executor.execute()
-    fact = _receipt(result)
-    assert fact["delivered"] and fact["source_sha256"] == exhibit["frames"][0]["sha256"]
+
+    def follow(call):  # the seat makes this call, argument name included, through its inspection registry
+        llm = _ScriptedLLM([{"tool_calls": [_tool_call(tool, call, "picture")]}, {"content": _VERDICT}])
+        executor, _ = _executor(tmp_path, "", llm=llm, data=data)  # the seat's admitted root is its data root
+        return _receipt(executor.execute()), llm
+    fact, llm = follow(arguments)
+    assert fact["delivered"] and fact["source_sha256"] == exhibit["frames"][0]["sha256"], fact
     assert base64.b64decode(_parts(llm.calls[1])[0]["image_url"]["url"].split(",", 1)[1]) == screenshot
+    # The tool refuses another spelling of its argument: the brief must print the one it takes.
+    [value] = arguments.values()
+    refused, _ = follow({"file_path": value})
+    assert refused["delivered"] is False and "file_path" in refused["reason"], refused
 
 
 def _packet(exhibit, llm, *, model="openai/vision-fixture", use_local=False):
@@ -457,6 +471,7 @@ def test_a_packet_seat_that_takes_images_receives_each_frames_pixels_beside_its_
         ("Image of frame f1", before), ("Image of frame f2", after)]
     assert "screen=screen 1" in images[0][0] and "phase=before" in images[0][0] and "phase=after" in images[1][0]
     assert "2 of 2 frozen frames are attached" in str(llm.calls[0]["messages"][-1])
+    assert executor._frames_sent is True
     # The prompt record keeps the text packet: labels and digests travel in its text, never pixels.
     assert executor.prompt_payload()["messages"] == executor.assignment.request.messages
     assert "base64" not in json.dumps(executor.prompt_payload())
@@ -514,3 +529,121 @@ def test_a_provider_that_refuses_the_frames_hears_the_same_request_again_with_th
     with pytest.raises(RuntimeError, match="connection lost"):
         _packet(exhibit, broken).execute()
     assert len(broken.calls) == 1
+
+
+def test_the_delivery_note_counts_what_the_routes_preparation_left_as_an_image(tmp_path, monkeypatch):
+    """One good frame and one whose image the route's own preparation replaces: the note says one arrived and names
+    the other with the preparation's reason; with no image left, nothing is said to have been sent."""
+    from ouroboros import vision_image_limits
+    from ouroboros.review_frames import frames_for_send
+    from tests.test_commit_review_task_evidence import _png
+
+    good, bad = _png("green"), _png("red")
+    data = tmp_path / "data"
+
+    def prepare(block, model):  # the route seam: this route cannot represent the second frame
+        if base64.b64decode(block["image_url"]["url"].split(",", 1)[1]) == bad:
+            raise ValueError("IMAGE_ROUTE_FORMAT_UNSUPPORTED: this route cannot take the image")
+        return block, ""
+    monkeypatch.setattr(vision_image_limits, "prepare_image_block_for_route", prepare)
+    executor = _packet(_authored(tmp_path, data, {"good.png": good, "bad.png": bad}), None)
+    sent = frames_for_send(executor)
+    assert [(label.split(":")[0], raw) for label, raw in _sent_images({"messages": sent})] == [("Image of frame f1", good)]
+    note = next(block["text"] for block in sent[-1]["content"] if "Delivery of the author's frames" in block.get("text", ""))
+    assert "1 of 2 frozen frames are attached" in note and executor._frames_sent is True
+    gap = next(line for line in note.splitlines() if "not delivered to this reviewer" in line)
+    assert "frame f2" in gap and "IMAGE_ROUTE_FORMAT_UNSUPPORTED" in gap and "frame f1" not in gap
+    (tmp_path / "alone").mkdir()
+    alone = _packet(_authored(tmp_path / "alone", data, {"bad.png": bad}), None)
+    only = frames_for_send(alone)
+    assert "0 of 1 frozen frames are attached" in str(only[-1]) and not _parts({"messages": only})
+    assert alone._frames_sent is False  # no pixels went: a later refusal is never read as a refusal of images
+
+
+def test_frames_on_a_request_without_a_user_turn_leave_its_messages_as_they_are(tmp_path):
+    from ouroboros.review_frames import frames_for_send
+    from tests.test_commit_review_task_evidence import _png
+
+    executor = _packet(_authored(tmp_path, tmp_path / "data", {"after.png": _png("red")}), None)
+    executor._messages = [{"role": "system", "content": "rules"}]
+    assert frames_for_send(executor) is executor.messages and executor._frames_sent is False
+    executor._messages = [{"role": "user", "content": "PACKET"}]  # the working case: a user turn takes the frames
+    assert _parts({"messages": frames_for_send(executor)}) and executor._frames_sent is True
+
+
+def test_only_a_providers_refusal_of_the_images_buys_the_second_send(tmp_path):
+    """The owner's controls, an interrupt, a cancellation, a failed strict paid stamp and a cancelled retry leave one
+    send, whatever their words say; a provider's real refusal of the images still gets its resend without them, and
+    the seat's costs hold both sends."""
+    import asyncio
+
+    import httpx
+    import openai
+    from ouroboros.budget_pause import BudgetPauseRequested
+    from ouroboros.model_wait import ModelWaitInterrupted
+    from ouroboros.owner_pause import OwnerPauseRefused
+    from ouroboros.review_dispatch import ReviewPaidStamp
+    from ouroboros.review_native_images import image_refusal_reason
+    from ouroboros.usage_accounting import BudgetExceeded
+    from ouroboros.usage_ledger import BillingAuthorityUnavailable, ControlAuthorityUnavailable
+    from tests.test_commit_review_task_evidence import _png
+
+    exhibit = _authored(tmp_path, tmp_path / "data", {"after.png": _png("red")})
+    words = "this model's maximum context length is 1 tokens; context length exceeded"
+
+    class Raising(_ScriptedLLM):
+        def __init__(self, error, script=()):
+            super().__init__(script)
+            self.error = error
+
+        def chat(self, **kwargs):
+            if not self.calls:
+                self.calls.append(copy.deepcopy(kwargs))
+                raise self.error
+            return super().chat(**kwargs)
+
+    def refusal(attempt="frames-refusal"):  # a completed provider answer that refuses the request for its size
+        error = RuntimeError(words)
+        error.code = "context_length_exceeded"
+        error.physical_attempt_capture = SimpleNamespace(state="settled", attempt_id=attempt, provider_status_code=400)
+        return error
+
+    assert image_refusal_reason(refusal()), "the fixture's words alone read as a refusal of the request's size"
+    for control in (BudgetExceeded(words), BillingAuthorityUnavailable(words), ControlAuthorityUnavailable(words),
+                    BudgetPauseRequested({"pause_id": words}), OwnerPauseRefused(words), ModelWaitInterrupted(words),
+                    KeyboardInterrupt(words), asyncio.CancelledError(words)):
+        llm = Raising(control, [{"content": _VERDICT}])
+        with pytest.raises(type(control)):
+            _packet(exhibit, llm).execute()
+        assert len(llm.calls) == 1, f"{type(control).__name__} was read as a refusal of the images"
+
+    def stamp_failed():
+        raise RuntimeError("commit review paid write-ahead could not be verified")
+    llm = Raising(refusal(), [{"content": _VERDICT}])
+    executor = _packet(exhibit, llm)
+    executor.assignment = dataclasses.replace(executor.assignment, dispatch_stamp=ReviewPaidStamp(stamp_failed, fail_closed=True))
+    with pytest.raises(RuntimeError, match="context length exceeded"):
+        executor.execute()
+    assert len(llm.calls) == 1, "no send without the images after the failed strict stamp"
+
+    llm = Raising(refusal(), [{"content": _VERDICT}])
+    executor = _packet(exhibit, llm)
+    executor._retry_cancelled = lambda: True  # the coordinator's durable stop fence
+    with pytest.raises(RuntimeError, match="context length exceeded"):
+        executor.execute()
+    assert len(llm.calls) == 1, "no send after the owner stopped the work"
+
+    rejected = openai.BadRequestError("image input unsupported", body={"code": "unsupported_image"},
+        response=httpx.Response(400, request=httpx.Request("POST", "https://provider.invalid/chat")))
+    rejected.physical_attempt_capture = SimpleNamespace(state="settled", attempt_id="frames-refusal",
+        provider_status_code=400, provider_code="unsupported_image", provider_error="image input unsupported")
+    for provider_answer in (refusal(), rejected):  # the two refusals the tool-round seats classify too
+        llm = Raising(provider_answer, [{"content": _VERDICT}])
+        executor, events = _packet(exhibit, llm), []
+        executor.usage_observer = events.append
+        executor._retry_cancelled = lambda: False
+        assert executor.execute().raw_text == _VERDICT
+        assert len(llm.calls) == 2 and _parts(llm.calls[0]) and not _parts(llm.calls[1])
+        # Both physical sends are on the seat's books: the refused one by its attempt id, then the answered one.
+        assert "frames-refusal" in executor.attempt_costs._observed
+        assert [event.get("ledger_attempt_ids") for event in events][0] == ["frames-refusal"], events
