@@ -598,9 +598,10 @@ def _recover_pending_invocation(drive_root: Any, gateway: Any,
     from types import SimpleNamespace
 
     from ouroboros.delegate_accepted import NO_REPLAY, accepted_after_refusal, bind_started, recover
-    from ouroboros.delegate_pending import replay_store_unproven
+    from ouroboros.delegate_pending import RETRY_INPUTS_UNVERIFIED, replay_input_evidence, replay_store_unproven
     from ouroboros.delegate_resume import checked_start, LOOKUP_ONLY
     from ouroboros.owner_pause import OwnerPauseRefused, run_operation
+    from ouroboros.subagent_route_health import family_admission
 
     held, looked = recover(drive_root, gateway, record) if may_read else (None, {"reason": "", "lookup": "not_read"})
     if held is not None:
@@ -612,9 +613,9 @@ def _recover_pending_invocation(drive_root: Any, gateway: Any,
     if record.get("resume_decisions"):
         return {**looked, "task_id": task_id, "invocation_id": invocation_id,
                 "action": "invocation_retained", "reason": LOOKUP_ONLY}
+    retained = {"invocation_id": invocation_id, "task_id": task_id, "action": "invocation_retained", "lookup": looked["lookup"]}
     if not may_replay:  # a read alone is admitted: nothing is sent
-        return {"invocation_id": invocation_id, "task_id": task_id, "action": "invocation_retained",
-                "reason": "replay_not_admitted", "lookup": looked["lookup"]}
+        return {**retained, "reason": "replay_not_admitted"}
     if getattr(gateway, "stages_workspace", False):
         # A remote start is never sent again under its key (``RemoteEngineGateway.start_run``): its body would carry
         # another deadline. One whose POST never left is closed; any other stays looked for by its task group.
@@ -623,18 +624,19 @@ def _recover_pending_invocation(drive_root: Any, gateway: Any,
         if unsent(record):
             return resolve_unsent_start(drive_root, record, basis="no record that its POST was about to leave this "
                                         "computer")
-        return {"invocation_id": invocation_id, "task_id": task_id, "action": "invocation_retained",
-                "reason": "remote_start_not_replayed", "lookup": looked["lookup"]}
+        return {**retained, "reason": "remote_start_not_replayed"}
+    if replay_input_evidence(record):  # the sweep has no current delegating actor's hearing or grants
+        return {**retained, "reason": RETRY_INPUTS_UNVERIFIED}
     if unproven := replay_store_unproven(record, getattr(gateway, "store_identity", ""), require_identity=True):
         # No row per pass: the pending request row stays the durable fact while that store is not served.
-        return {"invocation_id": invocation_id, "task_id": task_id, "action": "invocation_retained",
-                "reason": "invocation_store_unproven", "detail": unproven, "lookup": looked["lookup"]}
+        return {**retained, "reason": "invocation_store_unproven", "detail": unproven}
+    if unadmitted := family_admission(gateway, body.get("model")):  # an engine unable to resolve it: kept unsent
+        return {**retained, "reason": unadmitted}
     from ouroboros.delegate_registration_policy import registration_held
 
     with registration_held(drive_root, gateway, record) as refusal:
         if refusal:
-            return {"invocation_id": invocation_id, "task_id": task_id, "action": "invocation_retained",
-                    "lookup": looked["lookup"], **refusal}
+            return {**retained, **refusal}
     request = dict(body)
 
     def submit():

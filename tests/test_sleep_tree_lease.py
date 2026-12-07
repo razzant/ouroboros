@@ -75,6 +75,12 @@ def _writing(root, workers, task_id, tree):
     return _run(workers, _task(root, task_id, tree=tree, launch_handoffs={"op-1": {"tool": "write_file"}}))
 
 
+def _admission(rows):
+    """Each queued row's Project basis and the restore hold over it, if any."""
+    return {task["id"]: (task.get("_project_admission"), task.get("_project_admission_restore_hold"))
+            for task in rows}
+
+
 def test_a_cold_roots_writing_child_runs_and_a_foreign_root_of_its_project_waits(tmp_path, monkeypatch):
     from ouroboros.owner_pause import OwnerPauseRefused
     from ouroboros.project_lease import lane_holders
@@ -208,20 +214,32 @@ def test_the_owners_pause_of_the_tree_still_holds_a_sleeping_roots_members(tmp_p
 
 def test_a_restart_keeps_a_cold_roots_lane_and_its_live_children(tmp_path, monkeypatch):
     from ouroboros.project_lease import lane_holders
-    from ouroboros.projects_registry import create_project
+    from ouroboros.projects_registry import create_project, project_admission_view
     from supervisor.events_budget import budget_hold_fact
+    from tests.worker_pool_support import affirm_ready
 
     queue, state, workers = _install_queue(tmp_path, monkeypatch)
     monkeypatch.setattr(state, "budget_remaining", lambda *_a, **_k: 5.0)
-    create_project(tmp_path, "room", name="Room")  # restore readmits each queued row to its registered room
-    _run(workers, _task(tmp_path, "root"))
-    queued_kid = _task(tmp_path, "kid", tree="root", status="scheduled")
-    workers.PENDING.extend([queued_kid, _task(tmp_path, "foreign", status="scheduled")])
+    create_project(tmp_path, "room", name="Room")
+    # Each row is admitted to its registered room, and restore keeps that basis. A saved row without one waits
+    # held, never starting (``test_project_assignment_layer``).
+    basis = project_admission_view(tmp_path, "room", frozen=True)
+    for task in (_task(tmp_path, "root"), _task(tmp_path, "kid", tree="root", status="scheduled"),
+                 _task(tmp_path, "foreign", status="scheduled")):
+        assert not queue.enqueue_task(task, project_admission=basis).get("_admission_blocked"), task["id"]
+    sent = []  # the root is first in the queue: the one worker launches it, marking its dispatch; the rest wait
+    workers.WORKERS[0] = affirm_ready(SimpleNamespace(wid=0, busy_task_id=None, reaping=False,
+                                                      in_q=SimpleNamespace(put=lambda task: sent.append(dict(task)))))
+    workers.assign_tasks()
+    assert [task["id"] for task in sent] == ["root"] and list(workers.RUNNING) == ["root"]
     cold_park(tmp_path, monkeypatch, workers, queue, "root", tasks=["kid"])
+    admitted = {task_id: (basis, None) for task_id in ("root", "kid", "foreign")}
+    assert _admission(workers.PENDING) == admitted
     assert queue.persist_queue_snapshot(reason="before_update")  # an update or crash: no owner Restart or Panic
     workers.PENDING[:] = []
     assert queue.restore_pending_from_snapshot() == 3
     rows = {task["id"]: task for task in workers.PENDING}
+    assert _admission(workers.PENDING) == admitted, "restore keeps each basis: no legacy stamp, no Project hold"
     assert rows["root"]["_budget_pause"]["reason"] == "sleep" and budget_hold_fact(rows["root"]) is None
     # Unacknowledged queued work waits for an explicit Resume (the restart's own rule, untouched here);
     # the sleeping root's tree keeps its lane across the restart all the same.

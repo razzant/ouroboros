@@ -442,7 +442,9 @@ flowchart LR
   payload bytes; edits stale it. Change-focused review sees the manifest, changed files and diff, with unchanged files
   readable, and judges the whole skill. Authors may finish through
   `skill_review(author_disposition="accepted", author_rationale=…)` with current preflight; see “Skill Review Checklist” below.
-  The tool may return a running reference. The original job records the verdict and resumes setup for matching files when the panel finishes. Read that reference at $0.
+  The tool may return a running reference. The original job records the verdict and resumes setup for matching files when the panel finishes.
+  Passed alone as `review_reference`, a returned reference reads that version at $0, even after edits or uninstall; only the task
+  it was returned to, or its recorded Continue, can read it, and the read runs no lifecycle step.
   `.self_authored.json` and installation history are provenance, never approval; self-authored skills use the same lifecycle.
 - **Isolated deps** (pip / npm / uv / node) install into
   `data/skills/<bucket>/<name>/.ouroboros_env/`. Status is recorded
@@ -2142,7 +2144,7 @@ output-limit evidence in `LiveOptions.model_output_bound_tokens`. A provider own
 layout and normalization, and must never cut selected input. It reports each response's
 start, finish, status and usage axes, including interrupted/tool-only responses.
 `connected_seconds` is a cumulative connection watermark, including idle and closing
-time. For optional delivery evidence, shared `JsonSession.hold_context` and `hold_tool_call` record rows only after delivery, and `capture_response_context(response_id)` snapshots what that response held before queued updates are released. They also bound answers: an ordinary result or typed room request is answered only by a response begun after its rows are held (after a fresh switch, the pointer asking for its answer) that ends without `continues` and, where captured, held them at its end (without hooks, after the send returns). Older/external providers without these hooks keep exposure unknown; setup or queued results never prove exposure.
+time. For optional delivery evidence, shared `JsonSession.hold_context` and `hold_tool_call` record rows only after delivery, and `capture_response_context(response_id)` snapshots what that response held before queued updates are released. They also bound answers: an ordinary result or typed room request is answered only by a response begun after its rows are held (after a fresh switch, the pointer asking for its answer) that ends without `continues` and, where captured, held them at its end (without hooks, after the send returns). Older/external providers without these hooks keep exposure unknown; setup or queued results never prove exposure. The host may bind `before_answer_context` (awaited before an answer the adapter itself writes). An adapter that declares `LiveSession.checks_rows_at_write` (default `False`; inheriting `JsonSession` is no declaration) has the host read each marked held-note row again inside every write that carries it, as that write's last await: `JsonSession.write_rows(rows, build, still=..., sent=...)` for a queued update's or an answer's row, recorded only after that row's own last write, and `write_opening_rows(payload, positions)` for an opening write. Call both only where the session has them: an older host has neither and marks no row. Without the declaration the host hands over no held-note source row that states positions unless a provider of the call already holds it or an accepted request carried it; every other row travels.
 The factory's `observe("usage", raw)` reports JSON
 `{"usage": {...}, "raw_usage": {...}}` for that physical connection; `close()` emits
 its final sample before returning. Samples and responses share one watermark. The call's

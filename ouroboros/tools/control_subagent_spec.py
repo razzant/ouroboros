@@ -65,7 +65,7 @@ def schedule_subagent_properties() -> Dict[str, Any]:
         "objective": {"type": "string", "description": "Focused OUTCOME and scope, not a step-by-step script. A harness-dispatched child forwards work to its delegated run; a scripted objective can read as orders to execute natively."},
         "expected_output": {"type": "string", "description": "Concrete handoff expected from the child."},
         "role": {"type": "string", "description": "Optional freeform lineage/UI role, e.g. architecture-reviewer; omission assigns no role."},
-        "context": {"type": "string", "description": "Optional reference context, not instructions: give the purpose, prior decisions and material paths. The child does not see this conversation; input_sources describes its starting context. For a harness-dispatched child, this goes in the work order. The first session start gets my human's words, marks, the knowledge outline and its selected knowledge_notes. Only shared input adds room-claiming note heads and their linked heads; none of my other memory goes along. Put recipes and details here, not in objective."},
+        "context": {"type": "string", "description": "Optional reference context, not instructions: give the purpose, prior decisions and material paths. For a harness-dispatched child this goes in the work order. See input_sources for what the host adds; it does not attach the whole conversation. Put recipes and details here, not in objective."},
         "input_sources": {
             "type": "string", "enum": ["shared", "declared"],
             "description": (
@@ -74,8 +74,10 @@ def schedule_subagent_properties() -> Dict[str, Any]:
                 "SYSTEM/BIBLE and the body map). Omit or shared: "
                 "the default for research, implementation and ordinary review; a native child or nanny adds "
                 "room-claiming and linked note heads, my identity, life's top-level account (nannies "
-                "excepted), its room page, full assignment and attachments; a session leaf gets "
-                "its work order and those heads, not the whole room. declared: only for an independent first "
+                "excepted), its room page, full assignment and attachments. A session leaf gets its work order and those "
+                "heads. Each fresh start or Continue can also carry eligible linked sources' complete rows from their "
+                "recorded link positions, including other people's words; input can grow and repeat across starts. "
+                "See delegate_start for fit and refusals. declared: only for an independent first "
                 "position or judge kept deliberately blind; it adds the authored objective/context/constraints, "
                 "without automatically loaded note heads or other shared memory (identity, life account, room page), "
                 "dialogue, inherited parent context or attachments; put the question and common raw material in "
@@ -174,7 +176,7 @@ def schedule_subagent_properties() -> Dict[str, Any]:
             "type": "string", "enum": ["auto", *EFFORT_SCALE], "default": "auto",
             # `auto` is the provider-safe spelling of omission (a strict schema may fill it).
             "description": (
-                "This child's reasoning effort: auto/omitted = this room's primary clamped into its "
+                "This child's reasoning effort: auto/omitted = the level I work at, clamped into its "
                 "helper bounds. A level in the model name always holds; otherwise in Cyber Pro my request is applied "
                 "as asked; otherwise a row my human pinned keeps its level; otherwise a request beyond the bounds "
                 "runs at the nearest bound. The result says so. For a session row this is the delegated run's level."
@@ -197,8 +199,11 @@ def schedule_subagent_properties() -> Dict[str, Any]:
         "route_options": {
             "type": "object",
             "description": (
-                "Optional OpenRouter serving preferences for this child alone (e.g. only, ignore, order, sort, "
-                "quantizations, allow_fallbacks, max_price). Use inspect_route first; never inherited by descendants."
+                "OpenRouter serving preferences for this child alone from its first send (only, ignore, order, sort, "
+                "quantizations, allow_fallbacks, max_price...; inspect_route first). Omit to inherit my standing "
+                "choice for its exact route; {} drops only that standing choice (Settings, my human's words and host "
+                "pins still bind), and the result says so. On another lane {} changes nothing and other options are "
+                "refused before any start. Its descendants never inherit them."
             ),
         },
     }

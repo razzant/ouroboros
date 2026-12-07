@@ -390,26 +390,36 @@ def reset_for_tests() -> None:
         _LOCAL.clear()
 
 
+def _after_queue(after_wait: Callable | None, admission: Callable | None) -> None:
+    """After a wait that actually waited: the sender's own re-read, then its caller's admission of the prepared
+    request (``physical_attempt_context.with_queue_wait_admission``); either raises a typed not-dispatched error."""
+    if after_wait:
+        after_wait()
+    if admission:
+        admission()
+
+
 def limit_physical_send(route: dict, send: Callable, *, after_wait: Callable | None = None) -> Callable:
     """Wrap the actual sender, preserving accounting's late-sender ownership."""
     from ouroboros.llm_attempt import require_physical_dispatch_window
+    from ouroboros.physical_attempt_context import queue_wait_admission
 
     model = str(route.get("usage_model") or route.get("resolved_model") or "")
     local = str(route.get("provider") or "") == "local"
 
     def dispatch():
         with model_call_slot(model, local, route=route, check=require_physical_dispatch_window) as check_queued_send:
-            if check_queued_send and after_wait:
-                after_wait()
+            if check_queued_send and (after_wait or queue_wait_admission()):
+                _after_queue(after_wait, queue_wait_admission())
                 check_queued_send()  # Pause may have arrived during the metadata read.
             require_physical_dispatch_window()
             return send()
 
     async def dispatch_async():
         async with model_call_slot_async(model, local, route=route, check=require_physical_dispatch_window) as check_queued_send:
-            if check_queued_send and after_wait:
+            if check_queued_send and (after_wait or queue_wait_admission()):
                 from ouroboros._usage_wait import presend_read_off_loop
-                await presend_read_off_loop(after_wait)
+                await presend_read_off_loop(lambda admission=queue_wait_admission(): _after_queue(after_wait, admission))
                 check_queued_send()
             require_physical_dispatch_window()
             return await send()
@@ -459,9 +469,10 @@ def measurement_slot(route: dict | None = None, *, wait: bool = True):
     waits on the inference lock a generation holds: a measurement that opened its connection before the
     send had a slot spent its short HTTP timeout behind another call and lost the exact count. Here it waits
     before the connection opens, under the caller's deadline and the Stop, Pause and dispatch checks of a
-    send. The slot ends with the count and is never held across accounting: the physical sender owns its
-    own for the generation (it outlives a caller that stops waiting), so nothing nests. An owner's number,
-    zero or less included, and every route but the built-in server's keep their request outside the queue.
+    send, and after a wait under its caller's queue-wait admission as the send's slot is. The slot ends with
+    the count and is never held across accounting: the physical sender owns its own for the generation (it
+    outlives a caller that stops waiting), so nothing nests. An owner's number, zero or less included, and
+    every route but the built-in server's keep their request outside the queue.
 
     ``wait=True`` keeps its place in line and admits every count. ``wait=False`` is a count whose answer is
     advice — the budget lookahead's price, a route observation — and it tries once: while a generation holds
@@ -475,8 +486,13 @@ def measurement_slot(route: dict | None = None, *, wait: bool = True):
         return
     model = str(route.get("usage_model") or route.get("resolved_model") or "")
     if wait:
-        with model_call_slot(model, True, route=route, check=require_physical_dispatch_window):
-            require_physical_dispatch_window()
+        from ouroboros.physical_attempt_context import queue_wait_admission
+
+        with model_call_slot(model, True, route=route, check=require_physical_dispatch_window) as check_queued_count:
+            if check_queued_count:  # a count that waited: its request is admitted again, then Pause, Stop and the
+                _after_queue(None, queue_wait_admission())  # deadline that read may have outlasted, as a send's
+                check_queued_count()
+            require_physical_dispatch_window()  # ``local_model.measure_prepared_input`` opens with no check of its own
             yield True
         return
     waiter = _attempt_measurement_slot(model, route)

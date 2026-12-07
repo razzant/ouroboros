@@ -119,6 +119,76 @@ def test_a_dismissed_toast_leaves_and_the_one_below_glides_into_its_place(toast_
             assert abs(at['top'] - (tops[-1] + motion['from'] * (1 - at['progress']))) <= 0.5, ('held, it stands on its curve', at, facts)
         assert facts['ended'] == 'finished', ('the glide runs to its end', facts)
 
+# Two kept notices on the page's stack or in a modal dialog's own (toast.js `host`): the first one's arrival frame by
+# frame, then its close pressed: what the leaving one is, what a press on the sibling where it now stands reaches (a
+# dialog's stack is anchored at its foot, so the leaving one, pinned where it stood, drops onto that place) and where
+# the sibling stands at once, then frame by frame (the leaving one's paint, the sibling's place) until it is removed.
+ARRIVE_AND_LEAVE = """async (where) => {
+    const { showToast } = await import('/static/modules/toast.js');
+    const frame = () => new Promise((resolve) => requestAnimationFrame(resolve));
+    let host = null;
+    if (where === 'dialog') {
+        host = document.createElement('dialog');
+        Object.assign(host.style, { width: '640px', height: '420px' });
+        document.body.append(host);
+        host.showModal();
+    }
+    const show = (text) => showToast(text, 'info', { ttl: 0, haptic: false, host });
+    const first = show('The notice that leaves.'), second = show('The notice that stays.');
+    const entering = getComputedStyle(first).animationName;
+    const arrival = [];
+    for (let i = 0; i < 12; i += 1) { arrival.push(first.getBoundingClientRect().top); await frame(); }
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    const place = first.getBoundingClientRect().toJSON();
+    first.querySelector('.toast-dismiss').click();
+    const style = getComputedStyle(first);
+    const stands = second.getBoundingClientRect();
+    const at = document.elementFromPoint(stands.left + stands.width / 2, stands.top + stands.height / 2);
+    const leaving = { name: style.animationName, visibility: style.visibility, top: first.getBoundingClientRect().top,
+        pressed: first.contains(at), sibling_pressed: second.contains(at), sibling_top: stands.top };
+    const departure = [];
+    while (first.isConnected && departure.length < 60) {
+        departure.push({ visibility: getComputedStyle(first).visibility, sibling_top: second.getBoundingClientRect().top });
+        await frame();
+    }
+    return { entering, arrival, place, leaving, departure, rest: second.getBoundingClientRect().top, gone: !first.isConnected,
+        stack: first.closest('.toast-stack')?.className || second.parentElement.className };
+}"""
+
+
+@pytest.mark.parametrize('where', ['page', 'dialog'])
+@pytest.mark.parametrize('reduce', [False, True], ids=['motion', 'reduced'])
+def test_under_reduced_motion_a_notice_appears_and_leaves_at_once(toast_ui, tmp_path, reduce, where):
+    """Under reduced motion a notice neither rises nor sinks: it is there, and once closed it neither shows nor takes a
+    press while it waits to be removed, its sibling in its place at once (DESIGN "Motion"). Ordinary motion keeps the
+    arrival and the fade."""
+    page = _open(toast_ui, *WIDE)
+    if reduce:
+        page.emulate_media(reduced_motion='reduce')
+    facts = {'engine': toast_ui['engine'], 'reduce': reduce, 'where': where}
+    try:
+        facts.update(page.evaluate(ARRIVE_AND_LEAVE, where))
+    finally:
+        save_evidence(tmp_path, f'toast-motion-{toast_ui["engine"]}-{where}-{"reduced" if reduce else "motion"}', facts)
+        page.close()
+    leaving, place = facts['leaving'], facts['place']
+    assert facts['gone'], ('removed after its short interval', facts)
+    assert ('toast-stack--room' in facts['stack']) == (where == 'dialog'), ('the case: the stack under study', facts)
+    if reduce:
+        assert facts['entering'] == 'none' and leaving['name'] == 'none', ('no arrival and no fade', facts)
+        assert max(facts['arrival']) - min(facts['arrival']) < 0.5, ('it does not move as it appears', facts)
+        assert leaving['visibility'] == 'hidden', ('closed, it does not show', facts)
+        assert leaving['sibling_pressed'] and not leaving['pressed'], ('a press on the sibling is the sibling\'s', facts)
+        assert all(step['visibility'] == 'hidden' for step in facts['departure']), ('nor while it awaits removal', facts)
+        assert all(abs(step['sibling_top'] - facts['rest']) < 0.5 for step in facts['departure']), ('its sibling at once', facts)
+        if where == 'page':
+            assert abs(facts['rest'] - place['top']) < 0.5, ('in its place', facts)
+    else:
+        assert facts['entering'] == 'toast-in' and leaving['name'] == 'toast-out', facts
+        assert max(facts['arrival']) - min(facts['arrival']) > 1, ('the case: it rises as it appears', facts)
+        assert leaving['visibility'] == 'visible', ('it fades where it stood', facts)
+
+
 STACK = '#toast-stack'
 CLOSE = f'{STACK} .toast-dismiss'
 PHONE = (320, 568)
@@ -2869,6 +2939,215 @@ def test_page_notices_follow_an_open_search_that_moves_with_its_room(toast_ui, t
     assert facts['wide']['sheet']['width'] == pytest.approx(facts['narrow']['sheet']['width'], abs=0.5), facts
     assert facts['wide']['stack']['top'] >= facts['wide']['sheet']['bottom'], ('the notice stands below the moved sheet', facts)
     assert facts['narrow_again']['stack']['top'] == pytest.approx(own['top'], abs=0.5), ('back at its corner', facts)
+
+
+# A docked page with a wide sidebar (Telegram's host simulated as host_telegram.js publishes it: its mode on the root and
+# asymmetric side insets), one long notice with its action or eight of them cut into a scrolling column read to its
+# end. `unbound` lifts the docked bound, so the same page shows the case it guards. Sides are the sidebar's end and the
+# column's start: physical right and left in a left-to-right interface, mirrored otherwise.
+BESIDE_SIDEBAR = """async ({ dir, host, count, unbound }) => {
+    const root = document.documentElement;
+    root.dir = dir;
+    for (const [side, px] of [['left', '12px'], ['right', '24px']]) {
+        if (host) root.style.setProperty(`--tg-safe-area-inset-${side}`, px);
+        else root.style.removeProperty(`--tg-safe-area-inset-${side}`);
+    }
+    if (host) root.dataset.telegramFullscreen = host; else delete root.dataset.telegramFullscreen;
+    let lift = document.getElementById('lift-docked-bound');
+    if (!lift) { lift = document.createElement('style'); lift.id = 'lift-docked-bound'; document.head.append(lift); }
+    lift.textContent = unbound ? 'html[data-layout="docked"] #toast-stack { max-inline-size: none; }' : '';
+    const stack = document.getElementById('toast-stack');
+    stack?.querySelectorAll('.toast').forEach((toast) => toast.dispose());
+    const { showToast } = await import('/static/modules/toast.js');
+    for (let i = 0; i < count; i += 1) {
+        showToast('A long notice that wraps its words inside the room. '.repeat(count > 1 ? 4 : 2), 'info',
+            { ttl: 0, haptic: false, action: { label: 'Retry', run() { window.__retried = (window.__retried || 0) + 1; } } });
+    }
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    const column = document.getElementById('toast-stack');
+    column.scrollTop = column.scrollHeight;
+    await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    const box = (el) => el.getBoundingClientRect().toJSON();
+    const sidebar = box(document.getElementById('primary-sidebar')), border = box(column);
+    const rtl = dir === 'rtl';
+    const clear = (r) => (rtl ? sidebar.left - r.right : r.left - sidebar.right);
+    const notices = [...column.querySelectorAll('.toast:not(.is-hiding)')].map(box);
+    // A press on the sidebar just inside its end, level with the column's middle, reaches the sidebar.
+    const x = rtl ? sidebar.left + 2 : sidebar.right - 2, y = (border.top + border.bottom) / 2;
+    const at = document.elementFromPoint(x, y);
+    return { layout: root.dataset.layout, sidebar: sidebar.width, border, cut: column.hasAttribute('tabindex'),
+        scrolled: column.scrollTop, scrollbar: column.offsetWidth - column.clientWidth, column_clear: clear(border),
+        notices: notices.map((r) => ({ width: r.width, clear: clear(r) })),
+        sidebar_takes_press: Boolean(at?.closest('#primary-sidebar')) };
+}"""
+
+
+# The column read to its end, a finger's tap on the last notice's Retry, then on the × of the notice that is last after
+# it: what ran, what is left, and whether each control stood on the screen where it was tapped.
+TAPPED = """() => { const column = document.getElementById('toast-stack'); column.scrollTop = column.scrollHeight;
+    const notices = [...column.querySelectorAll('.toast:not(.is-hiding)')], last = notices[notices.length - 1];
+    // Each notice by its own name, so what a tap removed is known by node, not by count.
+    notices.forEach((toast) => { toast.dataset.probe ||= String((window.__probed = (window.__probed || 0) + 1)); });
+    return { count: notices.length, ids: notices.map((toast) => toast.dataset.probe), last: last?.dataset.probe,
+        retried: window.__retried || 0,
+        retry: last?.querySelector('.toast-action')?.getBoundingClientRect().toJSON(),
+        close: last?.querySelector('.toast-dismiss')?.getBoundingClientRect().toJSON(), screen: innerHeight }; }"""
+
+
+def _tap_middle(page, box):
+    page.touchscreen.tap(box['x'] + box['width'] / 2, box['y'] + box['height'] / 2)
+    page.wait_for_timeout(400)  # past the notice's leaving
+
+
+def _assert_beside(fact):
+    """The bound column and its notices stand clear of the sidebar (a sub-pixel), on the sidebar's side in either
+    direction, and the sidebar's own edge takes its press; lifted, the same column crosses it and takes that press."""
+    bound, unbound = fact['bound'], fact['unbound']
+    assert unbound['column_clear'] < -0.5 and not unbound['sidebar_takes_press'], (
+        'the case: unbounded, the column crosses the sidebar', fact)
+    assert bound['column_clear'] >= -0.5, ('the column clears the sidebar', fact)
+    assert all(notice['clear'] >= -0.5 for notice in bound['notices']), ('every notice clears it', fact)
+    assert bound['sidebar_takes_press'], ("the sidebar's edge is its own", fact)
+
+
+@pytest.mark.parametrize('width,height,touch', [(820, 1180, True), (844, 390, True), (1230, 838, False)],
+                         ids=['tablet', 'landscape', 'wide'])
+def test_a_docked_page_notice_and_its_column_clear_the_sidebar(toast_ui, tmp_path, width, height, touch):
+    """Docked, the page's notice column is the room's (DESIGN "Notices"): with the sidebar dragged wide, neither a
+    notice nor the column's border box (its shadow room and, once cut, its scrollbar) reaches over the sidebar, in
+    either direction, on Telegram's expanded and fullscreen hosts; a press on the sidebar's edge stays the sidebar's.
+    A tablet and a phone held sideways are pressed by a finger: in the cut column Retry runs once and a × closes its
+    own notice. In a wide window, by a mouse, the notice keeps its own width."""
+    page = _room(toast_ui, width, height, touch=touch)
+    name = f'toast-beside-sidebar-{toast_ui["engine"]}-{width}x{height}'
+    facts = {'cases': []}
+    try:
+        page.evaluate(SIDEBAR, '500px')
+        for direction in ('ltr', 'rtl'):
+            for host in ('', 'expanded', 'active'):
+                for count in (1, 8):
+                    case = {'dir': direction, 'host': host, 'count': count}
+                    facts['cases'].append({**case, 'bound': page.evaluate(BESIDE_SIDEBAR, {**case, 'unbound': False}),
+                                           'unbound': page.evaluate(BESIDE_SIDEBAR, {**case, 'unbound': True})})
+        page.evaluate(BESIDE_SIDEBAR, {'dir': 'ltr', 'host': '', 'count': 8, 'unbound': False})
+        setup_browser.capture(page, name)
+        if touch:
+            facts['before'] = page.evaluate(TAPPED)
+            _tap_middle(page, facts['before']['retry'])
+            facts['retried'] = page.evaluate(TAPPED)
+            _tap_middle(page, facts['retried']['close'])
+            facts['closed'] = page.evaluate(TAPPED)
+    finally:
+        save_evidence(tmp_path, name, facts)
+        page.close()
+    for fact in facts['cases']:
+        bound, unbound = fact['bound'], fact['unbound']
+        assert bound['layout'] == 'docked', fact
+        if fact['count'] > 1:
+            assert bound['cut'] and bound['scrolled'] > 0, ('the case: a cut column read to its end', fact)
+        if width == 1230:
+            assert bound['notices'] == unbound['notices'] and bound['border'] == unbound['border'], ('as before', fact)
+            assert all(abs(notice['width'] - 420) < 0.5 for notice in bound['notices']), ('its own width', fact)
+            continue
+        _assert_beside(fact)
+    if touch:
+        before, retried, closed = facts['before'], facts['retried'], facts['closed']
+        assert before['count'] == 8 and before['retry']['bottom'] <= before['screen'], ('the case: Retry on screen', facts)
+        gone = lambda earlier, later: [each for each in earlier['ids'] if each != earlier['last']] == later['ids']  # noqa: E731
+        assert retried['retried'] == 1 and gone(before, retried), ('a tap on Retry runs it once and its own notice goes', facts)
+        assert closed['retried'] == 1 and gone(retried, closed), ('a tap on another × closes that notice alone', facts)
+
+
+def test_a_docked_column_clears_the_sidebar_at_another_interface_size(toast_ui, tmp_path):
+    """At an Interface size other than 100 % (the product's own viewport scale, as a phone or tablet applies it) the
+    page is laid out wider than the box a fixed element spans, and a WebKit column keeps a real scrollbar: the bound is
+    a share of that box, so the cut column still stands clear of the sidebar and its edge takes the sidebar's press."""
+    mobile = {**toast_ui, 'new_page': lambda **options: toast_ui['new_page'](**options, is_mobile=True)}
+    page = _room(mobile, 900, 750, touch=True)
+    name = f'toast-beside-sidebar-scaled-{toast_ui["engine"]}'
+    facts = {}
+    try:
+        facts['scale'] = page.evaluate('v => window.ouroViewportScale.set(v)', 110)
+        page.wait_for_function('() => window.ouroViewportScale.percent === 110')
+        page.evaluate(FRAMES)
+        page.evaluate(SIDEBAR, '560px')
+        case = {'dir': 'ltr', 'host': '', 'count': 8}
+        facts['case'] = {**case, 'bound': page.evaluate(BESIDE_SIDEBAR, {**case, 'unbound': False}),
+                         'unbound': page.evaluate(BESIDE_SIDEBAR, {**case, 'unbound': True})}
+        facts['layout'] = page.evaluate('() => ({ inner: innerWidth, fixed: visualViewport.width })')
+    finally:
+        save_evidence(tmp_path, name, facts)
+        page.close()
+    assert facts['scale'] == 'active' and facts['case']['bound']['layout'] == 'docked', facts
+    assert facts['case']['bound']['cut'], ('the case: a cut column', facts)
+    _assert_beside(facts['case'])
+
+
+SETUP_NOTICE = """async () => { const { showToast } = await import('/onboarding/static/modules/toast.js');
+    showToast('Imported 42 new and replaced 18 translations from your pack into this installation.', 'info',
+        { ttl: 0, haptic: false });
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    const toast = document.querySelector('#toast-stack .toast');
+    return { layout: document.documentElement.dataset.layout, sidebar: Boolean(document.getElementById('primary-sidebar')),
+        width: toast?.getBoundingClientRect().width }; }"""
+
+
+@pytest.mark.parametrize('width', [720, 768])
+def test_a_docked_page_without_a_sidebar_keeps_its_notices_width(toast_ui, width):
+    """First-run setup has no sidebar, though from 720 px its layout is docked: its notices keep their own 420 px; the
+    docked bound is the sidebar's (DESIGN "Notices")."""
+    page = toast_ui['new_page'](viewport={'width': width, 'height': 900})
+    try:
+        page.goto(toast_ui['url'] + '/onboarding')
+        page.wait_for_function("() => document.documentElement.dataset.layout === 'docked'")
+        facts = page.evaluate(SETUP_NOTICE)
+    finally:
+        page.close()
+    assert facts['layout'] == 'docked' and not facts['sidebar'], ('the case: a docked page with no sidebar', facts)
+    assert facts['width'] == pytest.approx(420, abs=0.5), ('its own width', facts)
+
+
+def test_a_dragged_sidebar_leaves_the_docked_notice_beside_it(toast_ui, tmp_path):
+    """The sidebar's handle dragged wider and back: once the drag ends the notice and its column stand beside the
+    sidebar, and back narrow the notice takes its own width again. While the drag runs the column follows the width the
+    drag ends on (panel_widths.js writes it then), which the evidence records."""
+    page = _room(toast_ui, 820, 1180)
+    name = f'toast-sidebar-drag-{toast_ui["engine"]}'
+    facts = {}
+    case = {'dir': 'ltr', 'host': '', 'count': 1, 'unbound': False}
+    try:
+        page.evaluate(SIDEBAR, '280px')
+        facts['narrow'] = page.evaluate(BESIDE_SIDEBAR, case)
+        handle = page.locator('#primary-sidebar .resize-handle').bounding_box()
+        x, y = handle['x'] + handle['width'] / 2, handle['y'] + handle['height'] / 2
+        page.mouse.move(x, y)
+        page.mouse.down()
+        page.mouse.move(x + 100, y, steps=5)
+        page.mouse.move(x + 200, y, steps=5)
+        page.evaluate(FRAMES)
+        facts['during'] = page.evaluate(BESIDE_SIDEBAR, case)
+        page.mouse.up()
+        page.evaluate(FRAMES)
+        facts['wide'] = page.evaluate(BESIDE_SIDEBAR, case)
+        handle = page.locator('#primary-sidebar .resize-handle').bounding_box()
+        page.mouse.move(handle['x'] + handle['width'] / 2, y)
+        page.mouse.down()
+        page.mouse.move(x, y, steps=10)
+        page.mouse.up()
+        page.evaluate(FRAMES)
+        facts['back'] = page.evaluate(BESIDE_SIDEBAR, case)
+    finally:
+        save_evidence(tmp_path, name, facts)
+        print(json.dumps(facts))
+        page.close()
+    assert facts['wide']['sidebar'] > facts['narrow']['sidebar'] + 150, ('the case: the drag widened the sidebar', facts)
+    wide = facts['wide']
+    assert wide['column_clear'] >= -0.5 and all(notice['clear'] >= -0.5 for notice in wide['notices']), (
+        'the column and its notice clear the sidebar', facts)
+    assert wide['sidebar_takes_press'], ("the sidebar's edge is its own", facts)
+    assert facts['wide']['notices'][0]['width'] < 420, ('the case: the notice narrowed beside it', facts)
+    assert abs(facts['back']['sidebar'] - facts['narrow']['sidebar']) < 4, ('the case: dragged back narrow', facts)
+    assert abs(facts['back']['notices'][0]['width'] - 420) < 0.5 and facts['back']['column_clear'] >= -0.5, facts
 
 
 def test_a_search_covered_by_a_project_holds_no_notice(toast_ui, tmp_path):

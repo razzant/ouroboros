@@ -63,11 +63,15 @@ def origin_outside(origin: PresenceEndpoint, provider: str, account_id: str, con
             or bool(origin.thread_id and thread_id != origin.thread_id))
 
 
-def _scoped_place(root, records, connector, binding_id, *, provider, account_id, conversation_id, thread_id, live_event,
-                  connected_revision=None):
+def scoped_place(root, records, connector, binding_id, *, provider, account_id, conversation_id, thread_id, live_event,
+                 connected_revision=None, owner_bot=None):
+    """``(place, origin)`` an arrival of exactly these coordinates through ``connector`` meets in ``records`` (the
+    place ``binding_id`` names, else the most specific one that admits it), else ``PresenceAdmissionError``: the event
+    door's resolution, which the held-note relay repeats for the conversations a note links (``held_note_sources``).
+    ``owner_bot``: the owner's own bot as the caller read it in the same pass (``None``: read here)."""
     from ouroboros.telegram_owner_bot import FEED_CONNECTOR, admits, is_owner_bot_place, owner_bridge_bot_id
     # The owner's own bot (A) enters only through its exact owner_bot place, named, never a broader or B place.
-    owner_bot = owner_bridge_bot_id(root) if connector == FEED_CONNECTOR else ""
+    owner_bot = (owner_bridge_bot_id(root) if owner_bot is None else owner_bot) if connector == FEED_CONNECTOR else ""
     if binding_id:
         place = next((p for p in records.places.values() if binding_id in (p.place_id, *p.legacy_binding_ids)), None)
         if place is not None and place.connector != connector:
@@ -106,9 +110,9 @@ def admit_presence_turn(*, drive_root: Path, authenticated_transport_skill: str,
 
     def read_place():
         records = place_records(drive_root, persist_import=persist_import)
-        place, origin = _scoped_place(drive_root, records, authenticated_transport_skill, binding_id, provider=provider,
-                                      account_id=account_id, conversation_id=conversation_id, thread_id=thread_id,
-                                      live_event=live_event, connected_revision=connected_revision)
+        place, origin = scoped_place(drive_root, records, authenticated_transport_skill, binding_id, provider=provider,
+                                     account_id=account_id, conversation_id=conversation_id, thread_id=thread_id,
+                                     live_event=live_event, connected_revision=connected_revision)
         return records, place, origin
 
     try:

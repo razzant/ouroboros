@@ -3,8 +3,9 @@
 Owns what counts as sensitive, binary, oversized or vendored, the porcelain and
 name-status parsers that name the changed paths, the tracked-path listing the
 repository index walks, and the post-change pack of the touched files the commit
-triad packet carries — with the disclosed exclusion classes (span-only release
-carriers, prefix-duplicated governance docs). A file the pack includes keeps its
+triad packet carries, read from the reviewed Git tree (``read_reviewed_files``),
+with the disclosed exclusion classes (span-only release carriers,
+prefix-duplicated governance docs). A file the pack includes keeps its
 exact text, fenced by the prompt-text owner; sensitive names, binaries and
 oversized files are omitted whole and named, never rewritten. Extracted from
 ouroboros/tools/review_helpers.py (v7 D06 split, re-cut on the v7next tip);
@@ -17,6 +18,7 @@ from __future__ import annotations
 
 import subprocess
 from pathlib import Path
+from typing import NamedTuple
 
 from ouroboros.tools.review_prompt_text import format_prompt_code_block
 
@@ -240,6 +242,124 @@ def paths_from_name_status(name_status_text: str, *, include_sources_for_renames
     return [path for path in paths if path]
 
 
+# Git names are bytes and the changed names are decoded with replacement (``review_subject.name_status_rows``), so a
+# name that is not UTF-8 reads exactly like another file's literal U+FFFD name: none is opened under such a name.
+UNADDRESSABLE_NAME = ("its name reads with U+FFFD, as a name that is not UTF-8 does, so which file it means cannot be "
+                      "told and none is read under it")
+
+
+def unaddressable(path: str) -> bool:
+    """``path`` may stand for another file's name (``UNADDRESSABLE_NAME``)."""
+    return "\ufffd" in path
+
+
+class ReviewedFile(NamedTuple):
+    """One existing touched file as the pack's source holds it: its exact bytes (``None`` where the pack shows none of
+    them: a withheld name, or over the size limit), whether they look binary (``None``: not sampled), or the ``gap``
+    that keeps its text out."""
+
+    size: int = 0
+    data: bytes | None = None
+    binary: bool | None = None
+    gap: str = ""
+
+
+def read_reviewed_files(repo_dir: Path, tree: str, paths: list[str]) -> dict[str, ReviewedFile]:
+    """``paths`` as the pinned ``tree`` holds them (the staged index when ``tree`` is empty), in memory. A path it does
+    not hold is absent from the result; one it holds and Git cannot give is a ``gap``, and so is every name that may
+    stand for another file's, deleted or not (``unaddressable``). The working folder is never read: after ``git add`` it
+    may already hold another revision than the diff beside these files shows.
+
+    Any number of files costs three Git reads (the listing, the objects' sizes, their bodies), plus one for each
+    damaged body. Names are matched against the whole listing, decoded as the touched paths are
+    (``review_subject.name_status_rows``), so a name is never a pathspec and their number meets no argument limit."""
+    from ouroboros import work_domain
+    from ouroboros.git_observation import host_git_env
+
+    def git(*args: str, oids: list[bytes] | None = None) -> subprocess.CompletedProcess:
+        return work_domain.run(["git", *args], cwd=str(repo_dir), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                               timeout=300, env=host_git_env(),
+                               input=None if oids is None else b"".join(oid + b"\n" for oid in oids))
+
+    files = {name: ReviewedFile(gap=UNADDRESSABLE_NAME) for name in paths if unaddressable(name)}
+    wanted, held, objects, sizes, bodies = set(paths) - set(files), {}, {}, {}, {}
+    try:
+        listed = git(*(("ls-tree", "-r", "-z", "--full-tree", tree) if tree else ("ls-files", "--stage", "-z")))
+        listed.check_returncode()
+        for record in listed.stdout.split(b"\0"):
+            meta, _tab, raw = record.partition(b"\t")
+            if (name := raw.decode("utf-8", "replace")) in wanted:
+                held.setdefault(name, []).append(meta.split())
+        for name, rows in held.items():
+            mode, oid, stage = (rows[0][0], rows[0][2], b"0") if tree else rows[0]
+            if len(rows) > 1 or stage != b"0":  # an unmerged path
+                files[name] = ReviewedFile(gap="the reviewed tree holds no single version under this name")
+            elif not mode.startswith(b"100"):
+                files[name] = ReviewedFile(gap="a symbolic link or submodule, not a regular file; the diff shows it")
+            else:
+                objects[name] = oid
+        if objects:
+            checked = git("cat-file", "--batch-check", oids=list(dict.fromkeys(objects.values())))
+            for row in checked.stdout.splitlines():
+                oid, *fact = row.split()
+                if len(fact) == 2 and fact[0] == b"blob":
+                    sizes[oid] = int(fact[1])
+        shown = {name: oid for name, oid in objects.items()
+                 if sizes.get(oid, _FILE_SIZE_LIMIT + 1) <= _FILE_SIZE_LIMIT and not _withheld_by_name(name)}
+        left = list(dict.fromkeys(shown.values()))
+        while left:  # Git stops at a damaged body: keep what came before it, skip it, ask for the rest
+            out, at, read = git("cat-file", "--batch", oids=left).stdout, 0, 0
+            for oid in left:
+                header = b"%s blob %d\n" % (oid, sizes[oid])
+                start = at + len(header)
+                end = start + sizes[oid]
+                if out[at:start] != header or out[end:end + 1] != b"\n":
+                    break
+                bodies[oid], at, read = out[start:end], end + 1, read + 1
+            left = left[read + 1:]
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        _rh().logger.warning("Could not read the reviewed files of %s", repo_dir, exc_info=True)
+        return dict.fromkeys(paths, ReviewedFile(gap=f"the reviewed Git tree could not be read ({type(exc).__name__})"))
+    for name, oid in objects.items():
+        if oid not in sizes or name in shown and oid not in bodies:
+            files[name] = ReviewedFile(gap="its reviewed Git object is missing or damaged")
+        elif name in shown:
+            data = bodies[oid]
+            files[name] = ReviewedFile(sizes[oid], data, _raw_bytes_binary(data[:_BINARY_SNIFF_BYTES]))
+        else:
+            files[name] = ReviewedFile(sizes[oid])
+    return files
+
+
+def _withheld_by_name(rel: str) -> bool:
+    """A credential-shaped or binary name: the pack shows none of its bytes, so none are read."""
+    path = Path(rel)
+    return path.suffix.lower() in BINARY_EXTENSIONS | _SENSITIVE_EXTENSIONS or path.name.lower() in _SENSITIVE_NAMES
+
+
+def _working_file(repo_dir: Path, rel: str) -> ReviewedFile | None:
+    """``rel`` as the folder holds it now, ``None`` when there is no such file."""
+    if unaddressable(rel):
+        return ReviewedFile(gap=UNADDRESSABLE_NAME)
+    path = repo_dir / rel
+    try:
+        path.resolve().relative_to(repo_dir.resolve())  # reject traversal/symlink escapes outside the repo root
+    except (OSError, RuntimeError):  # a link loop: RuntimeError up to Python 3.12
+        return ReviewedFile(gap="path resolution error")
+    except ValueError:
+        return ReviewedFile(gap="path escapes repository root")
+    if not path.is_file():
+        return None
+    if _withheld_by_name(rel):
+        return ReviewedFile()
+    try:
+        size, binary = path.stat().st_size, _is_probably_binary(path)
+        return ReviewedFile(size, None if binary or size > _FILE_SIZE_LIMIT else path.read_bytes(), binary)
+    except OSError as exc:
+        _rh().logger.warning("Could not read file: %s", rel, exc_info=True)
+        return ReviewedFile(gap=f"unreadable file: {exc}")
+
+
 def build_touched_file_pack(
     repo_dir: Path,
     paths: list[str] | None = None,
@@ -248,8 +368,13 @@ def build_touched_file_pack(
     m0_tree: str = "",  # managed resolutions: binary rows carry the M0 baseline identity
     staged_tree: str = "",
     exclude_paths: set[str] | None = None,
+    files: dict[str, ReviewedFile] | None = None,
 ) -> tuple[str, list[str]]:
     """Read changed files into a prompt code pack plus omission list.
+
+    ``files`` are the paths as the reviewed tree holds them (``read_reviewed_files``); every review packet passes them.
+    Without them the pack shows the folder as it stands (``devtools/measure_review_pack.py``, whose checkout is proved
+    equal to its index).
 
     ``exclude_paths`` (the same ``set[str]`` shape the advisory and full-repo
     packs take) withholds a path's full text with the pack's own omission
@@ -259,9 +384,10 @@ def build_touched_file_pack(
     if paths is None:
         paths = list_changed_paths_from_git_status(repo_dir)
 
+    from ouroboros.tools import review_binary_context as binary_context
+
     parts: list[str] = []
     omitted: list[str] = []
-    repo_dir_resolved = repo_dir.resolve()
     exclude = exclude_paths or set()
 
     for rel in paths:
@@ -272,45 +398,35 @@ def build_touched_file_pack(
                 "note below; every changed line remains in the staged diff)*\n"
             )
             continue
-        fp = repo_dir / rel
-        # Reject traversal/symlink escapes outside the repo root.
-        try:
-            fp_resolved = fp.resolve()
-        except OSError:
-            omitted.append(rel)
-            parts.append(f"### {rel}\n\n*(omitted — path resolution error)*\n")
-            continue
-        try:
-            fp_resolved.relative_to(repo_dir_resolved)
-        except ValueError:
-            omitted.append(rel)
-            parts.append(f"### {rel}\n\n*(omitted — path escapes repository root)*\n")
-            continue
-        binary_extension = fp.suffix.lower() in BINARY_EXTENSIONS
-        if not fp.is_file():
-            from ouroboros.tools import review_binary_context as binary_context
+        held = _working_file(repo_dir, rel) if files is None else files.get(rel)
+        suffix = Path(rel).suffix
+        binary_extension = suffix.lower() in BINARY_EXTENSIONS
+        if held is None:
             deleted_binary = represent_binary and (
                 binary_extension or binary_context.staged_path_is_binary(
                     repo_dir, rel, m0_tree=m0_tree, staged_tree=staged_tree)
             )
-            if deleted_binary:
-                metadata = binary_context.render_staged_binary_metadata(repo_dir, rel, m0_tree=m0_tree)
-                if metadata is not None:
-                    parts.append(f"### {rel}\n\n{metadata}")
-                    continue
+            metadata = (binary_context.render_staged_binary_metadata(repo_dir, rel, m0_tree=m0_tree)
+                        if deleted_binary else "*(no file of this name after the change)*\n")
+            if metadata is None:
                 omitted.append(rel)
-                parts.append(f"### {rel}\n\n*(omitted — deleted binary has no exact staged Git metadata)*\n")
+                metadata = "*(omitted — deleted binary has no exact staged Git metadata)*\n"
+            parts.append(f"### {rel}\n\n{metadata}")
+            continue
+        if held.gap:
+            omitted.append(rel)
+            parts.append(f"### {rel}\n\n*(omitted — {held.gap})*\n")
             continue
         # Never inject credential-shaped files into review prompts.
-        fname_lower = fp.name.lower()
-        if fp.suffix.lower() in _SENSITIVE_EXTENSIONS or fname_lower in _SENSITIVE_NAMES:
+        if suffix.lower() in _SENSITIVE_EXTENSIONS or Path(rel).name.lower() in _SENSITIVE_NAMES:
             omitted.append(rel)
             parts.append(f"### {rel}\n\n*(omitted — sensitive file)*\n")
             continue
-        if binary_extension or _is_probably_binary(fp):
+        if binary_extension or held.binary or (
+                held.binary is None and represent_binary and binary_context.staged_path_is_binary(
+                    repo_dir, rel, m0_tree=m0_tree, staged_tree=staged_tree)):
             if represent_binary:
-                from ouroboros.tools.review_binary_context import render_staged_binary_metadata
-                metadata = render_staged_binary_metadata(repo_dir, rel, m0_tree=m0_tree)
+                metadata = binary_context.render_staged_binary_metadata(repo_dir, rel, m0_tree=m0_tree)
                 if metadata is None:
                     omitted.append(rel)
                     parts.append(
@@ -323,22 +439,12 @@ def build_touched_file_pack(
             omitted.append(rel)
             parts.append(f"### {rel}\n\n*(omitted — binary file)*\n")
             continue
-        try:
-            size = fp.stat().st_size
-            if size > _FILE_SIZE_LIMIT:
-                omitted.append(rel)
-                parts.append(f"### {rel}\n\n*(omitted — {size:,} bytes exceeds {_FILE_SIZE_LIMIT:,} byte limit)*\n")
-                continue
-            content = fp.read_text(encoding="utf-8", errors="replace")
-        except Exception as read_exc:
+        if held.data is None:
             omitted.append(rel)
-            _rh().logger.warning("Could not read file: %s", rel, exc_info=True)
-            parts.append(f"### {rel}\n\n*(omitted — unreadable file: {read_exc})*\n")
+            parts.append(f"### {rel}\n\n*(omitted — {held.size:,} bytes exceeds {_FILE_SIZE_LIMIT:,} byte limit)*\n")
             continue
-
-        ext = fp.suffix.lstrip(".")
-        lang = ext if ext else ""
-        parts.append(f"### {rel}\n{format_prompt_code_block(content, lang)}\n")
+        content = held.data.decode("utf-8", "replace").replace("\r\n", "\n").replace("\r", "\n")
+        parts.append(f"### {rel}\n{format_prompt_code_block(content, suffix.lstrip('.'))}\n")
 
     return "\n".join(parts), omitted
 
@@ -365,7 +471,7 @@ CARRIER_CUT_REASON = (
 
 
 def span_only_release_carriers(
-    repo_dir: Path, paths: list[str], *, worktree: bool = False,
+    repo_dir: Path, paths: list[str], *, worktree: bool = False, files: dict[str, ReviewedFile] | None = None,
 ) -> list[str]:
     """The touched release carriers whose reviewed change sits entirely inside
     their declared version spans — the ONE carrier-cut predicate the commit
@@ -374,10 +480,11 @@ def span_only_release_carriers(
     ``paths`` must name ``VERSION`` (a release bump: the release preflight has
     verified every carrier against it); otherwise nothing is cut. The pair
     compared is each pack's OWN reviewed change: HEAD→index for the commit
-    packs (triad, scope), HEAD→working tree (``worktree=True``) for the
-    advisory, which reviews the live tree the pack reads. A carrier edited
-    outside its spans, one new or deleted at either end, and a malformed or
-    duplicate anchor all keep the full text (``carrier_only_change``)."""
+    packs (triad, scope; ``files`` is that reviewed side where the triad has
+    already read it), HEAD→working tree (``worktree=True``) for the advisory,
+    which reviews the live tree the pack reads. A carrier edited outside its
+    spans, one new or deleted at either end, and a malformed or duplicate
+    anchor all keep the full text (``carrier_only_change``)."""
     from ouroboros.tools.release_sync import CARRIER_SPAN_PATHS, carrier_only_change
 
     if "VERSION" not in paths:
@@ -391,11 +498,21 @@ def span_only_release_carriers(
                 after = (repo_dir / rel).read_text(encoding="utf-8")
             except Exception:
                 continue
+        elif files is not None:
+            after = _reviewed_text(files, rel) or ""
         else:
             after = _git_blob_text(repo_dir, f":{rel}")
         if carrier_only_change(_git_blob_text(repo_dir, f"HEAD:{rel}"), after, rel):
             carriers.append(rel)
     return carriers
+
+
+def _reviewed_text(files: dict[str, ReviewedFile], rel: str) -> str | None:
+    """The whole text the reviewed tree holds at ``rel``; ``None`` where it is absent, a gap, withheld or not UTF-8."""
+    try:
+        return files[rel].data.decode("utf-8")
+    except (KeyError, AttributeError, UnicodeDecodeError):
+        return None
 
 
 def pack_omission_note(omitted: list[str]) -> str:
@@ -417,7 +534,7 @@ def pack_exclusion_note(carriers: list[str], duplicated: list[str] = ()) -> str:
         lines.append(f"  - {CARRIER_CUT_REASON}: " + ", ".join(carriers))
     if duplicated:
         lines.append(
-            "  - governance document(s) whose working-tree text is byte-identical to the copy "
+            "  - governance document(s) whose reviewed text is byte-identical to the copy "
             "inlined in this prompt's governance prefix (read it there): "
             + ", ".join(duplicated)
         )
@@ -425,7 +542,7 @@ def pack_exclusion_note(carriers: list[str], duplicated: list[str] = ()) -> str:
 
 
 def triad_pack_exclusions(
-    repo_dir: Path, paths: list[str], *, prefix_texts: dict[str, str],
+    repo_dir: Path, paths: list[str], *, prefix_texts: dict[str, str], files: dict[str, ReviewedFile] | None = None,
 ) -> tuple[set[str], str]:
     """The touched paths whose full text the triad pack withholds, plus the
     disclosure note the caller appends to the pack (``(set(), "")`` when none).
@@ -439,9 +556,10 @@ def triad_pack_exclusions(
       carries the complete change and the commit preflight
       (``version_carrier_desyncs``, ``tools/review.py``) has already verified
       every staged carrier against VERSION;
-    * governance documents whose working-tree text is byte-identical to the
-      copy already inlined in this same prompt's governance prefix
-      (``prefix_texts``: path -> the prefix's text) — pure duplication.
+    * governance documents whose reviewed text (``files``, as the pack reads
+      them) is byte-identical to the copy already inlined in this same prompt's
+      governance prefix (``prefix_texts``: path -> the prefix's text) — pure
+      duplication.
 
     A reference-book entrypoint's prefix copy is the COMPOSED book, so a
     touched CHAPTER the prefix carries only there is duplicated when its
@@ -457,7 +575,7 @@ def triad_pack_exclusions(
     reviewed delta is M0→staged, not HEAD→staged) all keep the full text."""
     from ouroboros.reference_books import book_entrypoint_for, book_path_role
 
-    carriers = span_only_release_carriers(repo_dir, paths)
+    carriers = span_only_release_carriers(repo_dir, paths, files=files)
     duplicated: list[str] = []
     for rel in paths:
         if rel in carriers:
@@ -466,9 +584,8 @@ def triad_pack_exclusions(
         prefix_text = prefix_texts.get(rel) or (prefix_texts.get(member_of) or "" if member_of else "")
         if not prefix_text:
             continue
-        try:
-            current = (repo_dir / rel).read_bytes().decode("utf-8")
-        except Exception:
+        current = _reviewed_text({rel: _working_file(repo_dir, rel)} if files is None else files, rel)
+        if current is None:
             continue
         # Duplication is a fact about TEXT: the prefix copy of a plain document
         # came through a newline-translating read while a composed book keeps

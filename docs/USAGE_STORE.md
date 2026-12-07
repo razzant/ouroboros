@@ -142,7 +142,9 @@ network-bound runs inside it.
   evidence under a revision check. These additive `extra` fields require no
   column/index migration on an existing database. The original physical failure,
   HTTP-200 body errors included, is retained in private CAS before retry. Failure, administrative
-  closure, answer completeness and monetary finality remain independent.
+  closure, answer completeness and monetary finality remain independent. A row's `duration_ms`/`ttft_ms` are
+  only its own attempt's host measurement (`physical_timing_fields`: the receipt or raised error bound to that
+  `attempt_id`), never a usage or provider field; a late receipt keeps the measured time.
 - One-shot kinds compare identity, not payload (`extra.run_id` names new subscription sessions): a later
   observation replays the stored row. New partial session receipts retain known
   cash and `cost_partial`, with no reservation bound; an exact subtotal remains
@@ -559,7 +561,9 @@ endpoints or credential grammar.
 `usage_accounting.apply_provider_price_receipt` owns the revision-checked
 price-only transition and returns `applied`, `duplicate`, `stale`, `conflict`
 or `ineligible`. It preserves token, cache, processing, attribution and failure
-facts. A different final price is a conflict, never last-write-wins. Receipt
+facts, and names the row it priced in `provider_price_receipt.prior` (its state and
+settle reason): money settles, while an answer the send never recorded stays unrecorded.
+A different final price is a conflict, never last-write-wins. Receipt
 retention precedes application; repeating `--apply` recovers an interrupted run.
 Existing dirty-owner maintenance refreshes terminal task/root projections after
 the ledger write, including after restart. Completed review attribution permits

@@ -19,7 +19,7 @@ import time
 from typing import Any, Dict, Optional
 
 from ouroboros.claudexor_daemon import read_owned_gateway
-from ouroboros.gateways.claudexor import operation_query_supported
+from ouroboros.gateways.claudexor import ClaudexorUnavailable, operation_query_supported
 
 
 # The moved warnings keep the logger identity they were emitted under.
@@ -71,11 +71,23 @@ def recorded_openrouter_catalog() -> tuple[dict, str]:
     return {}, ""
 
 
+def read_optional_operations(read) -> list:
+    """An unreadable successful catalog supplies no optional flags. Propagate HTTP and transport failures."""
+    try:
+        return read()
+    except ClaudexorUnavailable as exc:
+        if exc.code != "malformed_response" or not 200 <= exc.status_code < 300:
+            raise
+        return []
+
+
 def model_catalog(source: str, credential_profile_id: str | None = None, *,
                   requested_model: str | None = None, timeout_sec: float | None = None, engine: str = "") -> dict:
     """Metadata-only transport under one connect, negotiation and read budget; the capability
     evidence owner interprets the envelope. An elapsed budget reads nothing more. ``engine`` names
-    the remote engine whose catalog answers (``remote_engines``), "" the owned one."""
+    the remote engine whose catalog answers (``remote_engines``), "" the owned one. An operation catalog
+    the engine answered unreadably (``malformed_response``) declares no ``includeAdmission``: the exact
+    model is read by membership as from an engine without it; every other negotiation failure propagates."""
     started = time.monotonic()
     if engine:
         from ouroboros import remote_engines
@@ -94,10 +106,11 @@ def model_catalog(source: str, credential_profile_id: str | None = None, *,
 
     try:
         hint = {"requested_model": requested_model} if requested_model is not None else {}
-        if requested_model is not None and operation_query_supported(
-                gateway.operations(**budget()),
-                method="GET", path="/v2/model-sources/:id/models", name="includeAdmission", value="true"):
-            hint["include_admission"] = True
+        if requested_model is not None:
+            operations = read_optional_operations(lambda: gateway.operations(**budget()))
+            if operation_query_supported(operations, method="GET", path="/v2/model-sources/:id/models",
+                                         name="includeAdmission", value="true"):
+                hint["include_admission"] = True
         return gateway.list_source_models(source, credential_profile_id, **hint, **budget())
     finally:
         gateway.close()

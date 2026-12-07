@@ -33,7 +33,7 @@ from tests.test_llm_claudexor import MODEL, ROUTE, ledger, result
 from tests.test_llm_claudexor import setup as gateway_fixture
 from tests.test_model_wait import live_wait as wait_fixture
 from tests.test_model_wait_controls import _loop_tools
-from tests.test_subscription_main_wait import main_call as main_call_fixture
+from tests.test_subscription_main_wait import linked_rows, main_call as main_call_fixture
 from tests._usage_store_testing import dispatched_attempts
 
 setup = gateway_fixture
@@ -224,6 +224,38 @@ def test_after_the_fallback_fails_the_owner_wait_opens_from_the_retained_refusal
     assert waits[0]["reason"] == "quota" and waits[0]["reset_at"] == RESET
     assert waits[0]["account_rotation"] == {"refused_accounts": [], "stop": "pool_exhausted", "pool_exhausted": True}
     assert len(gateway.accepted_operations) == 2
+
+
+def test_the_walk_and_the_send_after_the_owner_wait_hold_only_the_linked_rows_heard_then(main_call, one_fallback,
+                                                                                        monkeypatch):
+    """A pending row of a linked conversation stands only under links heard at each send (``linked_rows``): the round's
+    first send held it; the configured fallback the walk tried next and the primary's send after the owner's wait,
+    prepared from the rows kept before both, carry the accepted row alone. The start's and the round tail's readings
+    before the first send are the stand-ins: they heard the link and kept both rows (their own reading:
+    ``test_held_note_relay``)."""
+    from ouroboros import held_note_relay
+
+    ctx, gateway, owner, events, _decide, _observations = main_call
+    tools = _loop_tools(ctx, owner)
+    pending = linked_rows(ctx, tools._ctx)
+    monkeypatch.setattr(loop, "revalidate_restored", lambda _ctx, _messages: frozenset())
+    monkeypatch.setattr(held_note_relay, "append_round_changes", lambda _round, _messages: False)
+    gateway.results = [_pool_quota(), _final("Finished after the owner wait")]
+    gateway.dispatch = ["not_started", "response_received"]
+    walked, remote = [], ctx.llm._chat_remote
+
+    def send(target, messages, schemas, *args, **kwargs):
+        if target["provider"] == "claudexor":
+            return remote(target, messages, schemas, *args, **kwargs)
+        walked.append(json.dumps(messages, ensure_ascii=False))
+        raise RuntimeError("fixture API fallback failed")
+
+    monkeypatch.setattr(ctx.llm, "_chat_remote", send)
+    text, _usage, _trace = _run(ctx, tools, events)
+    assert text == "Finished after the owner wait" and len(walked) == 1 and len(gateway.uploads) == 2
+    first, resent = (json.dumps(upload[0]["messages"], ensure_ascii=False) for upload in gateway.uploads)
+    assert "PENDING_WORDS" in first and "PENDING_WORDS" not in walked[0] and "PENDING_WORDS" not in resent
+    assert all("KEPT_WORDS" in sent for sent in (first, walked[0], resent)) and pending not in ctx.messages
 
 
 @pytest.mark.parametrize("include_switch", [pytest.param(True, id="with-switch"), pytest.param(False, id="without-switch")])

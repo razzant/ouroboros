@@ -271,3 +271,29 @@ def _run_session_directly(tmp_path, **overrides):
             invocation[key] = overrides.pop(key)
     kwargs.update(overrides)
     return run_delegated_review_session(invocation=SessionInvocation(**invocation), **kwargs)
+
+
+def _record_pending_review_invocation(
+    drive_root, *, invocation_id: str, task_id: str = "t-b", request=None, **facts,
+):
+    route_id = "fake-review"
+    body = request or {
+        "prompt": "review this",
+        "instructions": "stored review instructions",
+        "authPreference": "subscription",
+        "mode": "ask",
+        "access": "readonly",
+        "scope": {"kind": "project", "root": "/tmp/fake-repo"},
+        "harnesses": [route_id],
+        "primaryHarness": route_id,
+        "maxSeconds": 30,
+        "model": "fake-small",
+        "effort": "low",
+    }
+    assert custody.record_start_requested(
+        drive_root, run_id="", task_id=task_id,
+        idempotency_key="stored-logical-key", invocation_id=invocation_id,
+        max_seconds=30, request=body, project_id="proj-owned",
+        project_owned=True, route=route_id, surface="scope_review",
+        slot_id="scope_slot_1", **facts,
+    )

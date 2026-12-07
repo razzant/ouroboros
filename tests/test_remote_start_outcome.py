@@ -311,6 +311,54 @@ def test_a_sweep_that_closed_staging_first_leaves_the_post_lookup_only(monkeypat
     assert [event['type'] for event in emitted].count(delegate_custody.START_FAILED) == 1
 
 
+def test_recovered_remote_start_rechecks_pending_input_authority_after_staging(monkeypatch):
+    from ouroboros.delegate_pending import RETRY_INPUTS_UNVERIFIED
+    from ouroboros.delegate_resume import StartHeld
+
+    records, effects, emitted = {}, [], []
+    gateway = _fresh_gateway(monkeypatch, records, effects)
+    _custody_store(monkeypatch, _requested_rows(), emitted,
+                   on_staging=lambda: effects.append('staging'))
+    # The recovered invocation in the delegate tool has already proved its current inputs.
+    # Here we model the source being withdrawn during remote preparation.
+    monkeypatch.setattr(deadline, 'check_start', lambda *args, **kwargs: True)
+
+    def current_at_post():
+        assert 'staging' in effects
+        raise StartHeld(RETRY_INPUTS_UNVERIFIED)
+
+    with pytest.raises(StartHeld, match=RETRY_INPUTS_UNVERIFIED):
+        gateway.start_run({}, idempotency_key='inv', recovering=True, before_post=current_at_post)
+    assert 'post' not in effects and 'release' not in effects
+    assert records['inv']['state'] == 'unconfirmed'
+    assert not any(event.get('phase') == 'posting' for event in emitted)
+
+
+def test_fresh_remote_start_withdrawn_after_staging_retires_its_copy_and_permission(monkeypatch):
+    """Gateway level (the low-level eligibility fixtures, not the fresh row's unproven-store gate): a fresh start whose
+    linked inputs fail the check after staging is a local no-send that closes exactly like any other."""
+    from ouroboros import delegate_custody, delegate_pending
+    from ouroboros.delegate_resume import StartHeld
+
+    records, effects, emitted = {}, [], []
+    gateway = _fresh_gateway(monkeypatch, records, effects)
+    _custody_store(monkeypatch, _requested_rows(), emitted, on_staging=lambda: effects.append('staging'))
+
+    def withdrawn(*_args):
+        assert 'staging' in effects
+        raise StartHeld(delegate_pending.RETRY_INPUTS_UNVERIFIED)
+
+    monkeypatch.setattr(delegate_pending, 'check_replay_inputs', withdrawn)
+    with pytest.raises(ClaudexorUnavailable) as caught:
+        gateway.start_run({}, idempotency_key='inv', before_post=lambda: delegate_pending.withdrawn_before_post(None, {}))
+    failure = caught.value
+    assert failure.code == 'linked_inputs_withdrawn' and failure.unsent is True and deadline.start_proven_unrun(failure)
+    assert not deadline.start_proven_unrun(failure, recovering=True)  # a retry's earlier unknown is never closed by it
+    assert 'post' not in effects and 'release' in effects and records['inv']['state'] == 'terminal'
+    assert not any(event.get('phase') == 'posting' for event in emitted)
+    assert [event['type'] for event in emitted].count(delegate_custody.START_FAILED) == 0  # the caller's settlement closes it
+
+
 def test_a_post_that_recorded_posting_first_keeps_a_stale_sweep_from_closing_it(monkeypatch):
     from ouroboros import delegate_custody
     from ouroboros.delegate_invocation import INVOCATIONS

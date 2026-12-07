@@ -46,11 +46,12 @@ def _obsolete_host_rows(messages: Sequence[Mapping[str, Any]]) -> set[int]:
     A facts, clock or roster row counts only while it is still exactly what its
     producer wrote (``context_budget.host_row_intact``): a row written before that
     binding, or changed since, stays whole for the mind to fold. Review copies,
-    skill snapshots and mark changes follow their producers' own supersession (typed
+    skill snapshots, mark changes and held note head changes follow their producers' own supersession (typed
     from birth, never merged into). Legacy/unlabelled prose stays raw, and neither an old
     warning nor a peer message is obsolete merely because the mind has already
     seen it. Provenance is typed; no text is matched.
     """
+    from ouroboros.held_note_relay import superseded_head_rows
     from ouroboros.loop_messages import CONTEXT_FACTS_NAME
     from ouroboros.mark_anchors import superseded_change_rows
     from ouroboros.peer_roster import ROSTER_SNAPSHOT_NAME, ROSTER_UPDATE_NAME
@@ -71,7 +72,7 @@ def _obsolete_host_rows(messages: Sequence[Mapping[str, Any]]) -> set[int]:
                         if row.get("role") == "user" and row.get(HOST_CONTEXT_KIND_KEY) in names
                         and host_row_intact(row))
     return (obsolete | set(obsolete_review_index_positions(messages)) | obsolete_snapshot_positions(messages)
-            | superseded_change_rows(messages))
+            | superseded_change_rows(messages) | superseded_head_rows(messages))
 
 
 
@@ -474,8 +475,8 @@ def restore_context_exposure(ctx, messages, *, source_task_id=None):
         key = (view["revision"], ref.get("sha256"))
         if key not in proofs:
             proofs[key] = read_context_observation_exposure(ctx, view["messages"], ref, source_task_id=source_task_id)
-        basis, exposed = proofs[key] or ("unavailable", ())
-        view.update(exposure_version=PHYSICAL_EXPOSURE_VERSION, exposure_basis=basis, exposed_units=list(exposed),
+        basis, exposed, carriers = proofs[key] or ("unavailable", (), [])
+        view.update(exposure_version=PHYSICAL_EXPOSURE_VERSION, exposure_basis=basis, exposed_units=list(exposed), physical_carriers=carriers,
                     physical_source_status="observed_projection" if proofs[key] else "unavailable")
     if "required_exposed_unit_ids" not in pending and isinstance(keep := pending.get("keep_unit_ids"), (list, tuple)):
         pending["required_exposed_unit_ids"] = _legacy_fold_requirements(pending, keep, messages)

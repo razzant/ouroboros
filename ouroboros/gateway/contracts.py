@@ -259,6 +259,7 @@ class ChatOutbound(ChatReferenceFields, SharedRowFrame, HostNoticeField, AgentNo
     narration: NotRequired[bool]  # progress VOICE: the model's own round narration (true) vs a host note (false); absent = legacy
     reasoning: NotRequired[bool]  # true only on narration that is the model's display reasoning: details, never title/line; absent on visible speech or legacy rows
     spoken: NotRequired[Dict[str, Any]]  # call_id, item_id, played_ms (milliseconds), status: played/generated/interrupted; kept on history replay
+    version_of: NotRequired[Dict[str, Any]]  # address (row:…) and number of the call row whose words this row's are a later version of
     initiator: NotRequired[str]  # origin label: "consciousness" on a wake-up's frames/rows (and its roots); absent on an owner's turn
     continue_requester: NotRequired[str]  # who asked for this Continue, read from its admission: owner|ouroboros|unknown (undeclared); absent elsewhere
     # A place's work (and what it starts): {place_id, place_label?, provider?, actor?: {id?, label?, owner?, bot?}, wakes,

@@ -38,6 +38,7 @@ from ouroboros.transcript_prefix import route_key, sanction_rewrite
 from ouroboros.observability import without_finalization_timing
 from ouroboros.owner_held_state import capture_held_rows, restore_held_rows
 from ouroboros.owner_mailbox import OwnerMailboxPeek
+from ouroboros.serving_preferences import restore_work_route_checkpoint, work_route_checkpoint
 from ouroboros.task_results import _TRULY_TERMINAL_STATUSES, load_task_result
 from ouroboros.utils import utc_now_iso
 from ouroboros.task_store import patch_document
@@ -50,7 +51,7 @@ _RESULT_REVIEW_SHOWN = ("_result_review_shown", "_result_review_request_asked", 
 # Saved and restored across a resume: exposure gating compaction, ``mark_anchors``, Max wish, forms, breakage told.
 _CONTEXT_OBSERVATION_KEYS = ("_last_context_observation", "_inspected_context_view", "_pending_compaction",
                              "_max_wish", "_view_forms", "_historical_author_inputs", "_pending_owner_dialogue",
-                             "_mark_changes_since", *_SEND_OBSERVER_KEYS, "_capability_breakage_told")
+                             "_mark_changes_since", *_SEND_OBSERVER_KEYS, "_capability_breakage_told", "_held_note_relay")
 log = logging.getLogger(__name__)
 
 
@@ -278,16 +279,15 @@ def continuation_state(ctx: Any, messages: list, trace: dict, usage: dict,
             "reason": getattr(ctx, "pending_restart_reason", None),
             "evolution": bool(getattr(ctx, "pending_restart_is_evolution", False)),
         },
-        "route": {key: getattr(ctx, key, None) for key in (
+        "route": {**{key: getattr(ctx, key, None) for key in (
             "active_model", "active_effort", "active_use_local", "active_context_mode",
             "active_model_override", "active_effort_override", "active_use_local_override",
-            "active_route_options", "active_route_options_route", "active_route_options_by",
             "active_role_override", "_switch_role", "route_wait_on_primary", "primary_route", "_route_facts_pending",
             "route_choice", "_pending_handover_reason",  # a host switch may still be waiting for its first reply
             "_lead_episode", "_lead_cause", "_lead_return_from", "_lead_role",  # one departure fact, including an unaccepted return
             "_owner_model_applied_id",  # only a completed handover survives a checkpoint
             "_owner_processing_applied_id",  # a tier act the mind was already told of
-        )},
+        )}, "work_route_options": work_route_checkpoint(ctx)},
         "delivery_candidate": asdict(candidate) if candidate is not None else None,
         "delivery": {key: getattr(ctx, key, None) for key in (
             "_delivery_candidate_revision", "_delivery_control_required",
@@ -1305,7 +1305,7 @@ def restore_continuation_state(tools: Any, state: dict, messages: list, trace: d
     # result review's shown facts cannot say what was shown: those findings are shown once more.
     review = {key: value for key, value in state["acceptance"].items()
               if key in {"_acceptance_pending_review_choice", "_left_review_wait", *_RESULT_REVIEW_SHOWN}}
-    for key, value in {**state["route"], **state["delivery"], **review}.items():
+    for key, value in {**restore_work_route_checkpoint(ctx, state["route"]), **state["delivery"], **review}.items():
         if key != "_completion_offered" or state.get("task_id") == ctx.task_id:
             setattr(ctx, key, value)
     from ouroboros.loop_nudges import restore_authoring_handover

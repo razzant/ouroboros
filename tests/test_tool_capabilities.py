@@ -505,7 +505,7 @@ def test_local_readonly_verify_is_typed_zero_run_only(tmp_path, monkeypatch):
 
 def test_ordinary_fresh_start_ignores_actor_first_zero_run_receipt_surface(tmp_path):
     from ouroboros.outcomes import verification_receipts_path
-    from ouroboros.tools.delegate_integration import claimed_start_request
+    from ouroboros.delegate_start_claims import claimed_start_request
     from ouroboros.tools.registry import ToolContext
 
     data = tmp_path / "data"
@@ -764,7 +764,7 @@ def test_burst_absorb_clause_states_the_prefix_write_cost():
     descriptions = {s["function"]["name"]: s["function"]["description"] for s in initial_tool_schemas(registry)}
     description = descriptions["schedule_subagent"]
     assert "Same-round starts run concurrently" in description
-    assert "Cold parallel starts may cost a full prefix write if priced, either input" in description
+    assert "Either input: cold parallel starts may pay a full prefix write" in description
     assert "With mode=any_terminal it returns as soon as the FIRST child finishes" in descriptions["wait_tasks"]
 
 

@@ -440,6 +440,50 @@ def test_opening_to_the_network_asks_and_carries_the_typed_password(subscription
                                                   "if_unchanged": {"OUROBOROS_SERVER_HOST": "OUROBOROS_SERVER_HOST#1"}}
 
 
+_AGAIN = "() => window.dispatchEvent(new CustomEvent('ouro:settings-page-shown', { detail: { path: 'computer' } }))"
+_KEPT = "() => [window.__copy.isConnected, document.activeElement === window.__copy]"
+
+
+def test_the_address_keeps_its_focused_copy_link_through_a_reread_that_changes_nothing(subscription_ui):
+    """Host computer reached on the network, keyboard focus on Copy link: the page shown again rereads the settings.
+    A reread that fails, or answers the same address, leaves the button where it is and focused; another address is
+    drawn, and Copy link carries it."""
+    page, server = _page(subscription_ui, 1087, 740)
+    server.running["OUROBOROS_SERVER_HOST"] = "0.0.0.0"
+    server.values["OUROBOROS_SERVER_HOST"] = "0.0.0.0"
+    level = open_settings(page, "computer")
+    _settled(page, "computer")
+    copy = level.locator("[data-copy-lan-url]")
+    copy.wait_for(state="visible")
+    assert copy.get_attribute("data-copy-lan-url") == "http://192.168.1.20:8765"
+    page.evaluate("() => { window.__copy = document.querySelector('#page-settings [data-copy-lan-url]'); window.__copy.focus(); }")
+    assert page.evaluate(_KEPT) == [True, True], "the focus prerequisite"
+
+    def reread(response):
+        return urlparse(response.url).path == "/api/settings" and response.request.method == "GET"
+
+    # (a) The page's reread fails: it keeps the document it shows, and the focused button with it.
+    page.route(lambda url: urlparse(url).path == "/api/settings" and not urlparse(url).query,
+               lambda route: route.fulfill(status=500, content_type="application/json", body='{"error": "offline"}'), times=1)
+    with page.expect_response(lambda response: reread(response) and response.status == 500):
+        page.evaluate(_AGAIN)
+    page.evaluate("() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done)))")
+    assert page.evaluate(_KEPT) == [True, True], "a failed reread keeps the focused Copy link"
+    # (b) The reread answers the same address: nothing it shows changes, so nothing is drawn again.
+    with page.expect_response(lambda response: reread(response) and response.status == 200):
+        page.evaluate(_AGAIN)
+    page.evaluate("() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done)))")
+    assert page.evaluate(_KEPT) == [True, True], "a reread with the same address keeps the focused Copy link"
+    # (c) Another address: the painter still paints, the link and Copy link carry it.
+    document = server.document
+    server.document = lambda: {**document(), "_meta": {**document()["_meta"], "recommended_url": "http://192.168.1.21:8765"}}
+    with page.expect_response(lambda response: reread(response) and response.status == 200):
+        page.evaluate(_AGAIN)
+    page.wait_for_function("() => document.querySelector('#page-settings [data-copy-lan-url]')?.dataset.copyLanUrl === 'http://192.168.1.21:8765'")
+    assert level.locator("[data-lan-address] a").get_attribute("href") == "http://192.168.1.21:8765"
+    page.close()
+
+
 def test_a_stored_network_password_is_shown_replaced_and_removed_like_a_stored_key(subscription_ui):
     page, server = _page(subscription_ui, 1087, 740, OUROBOROS_NETWORK_PASSWORD="old horse")
     revealed = []

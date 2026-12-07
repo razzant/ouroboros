@@ -294,3 +294,47 @@ def _capacity_main(monkeypatch, ctx, owner, *, fallback_window, third=False):
     tools._ctx.model_wait_context = owner
     owner.worker_slot_held = False
     return tools
+
+
+def real_engine(tmp_path, monkeypatch, answers):
+    """``(connect, asked, closed)``: ``connect`` opens a handshaken ClaudexorGateway on one descriptor whose
+    ``/v2/operations`` answers pop from ``answers["operations"]`` (an int is an HTTP status, a ``httpx.Response`` is
+    answered as it is), every other path is
+    ``answers[path](request)``; ``asked`` records each request's path and query."""
+    import json
+
+    import httpx
+
+    from ouroboros.gateways import claudexor as wire
+
+    home = tmp_path / "engine"
+    (home / "daemon").mkdir(parents=True)
+    (home / "daemon/token").write_text("test-token")
+    (home / "daemon/control-api.json").write_text(json.dumps(
+        {"host": "127.0.0.1", "port": 9999, "tokenPath": str(home / "daemon/token"), "pid": 1}))
+    asked, closed = [], []
+
+    def answer(request):
+        path = request.url.path
+        if path == "/v2/handshake":
+            return httpx.Response(200, json={"compatible": True, "protocolMajor": wire.CLAUDEXOR_PROTOCOL_MAJOR,
+                "engine": {"version": wire.CLAUDEXOR_MIN_VERSION, "sha": "r4"}, "servingMode": "normal"})
+        asked.append(path + (f"?{request.url.query.decode()}" if request.url.query else ""))
+        if path == "/v2/operations":
+            body = answers["operations"].pop(0)
+            if isinstance(body, httpx.Response):
+                return body
+            return httpx.Response(body) if isinstance(body, int) else httpx.Response(200, json=body)
+        return answers[path](request)
+
+    client = httpx.Client
+    monkeypatch.setattr(wire.httpx, "Client", lambda **kwargs: client(**kwargs, transport=httpx.MockTransport(answer)))
+
+    def connect(**_kwargs):
+        gateway = wire.ClaudexorGateway(wire.discover_daemon_at(home))
+        gateway.handshake()
+        close = gateway.close
+        gateway.close = lambda: (closed.append(1), close())
+        return gateway
+
+    return connect, asked, closed

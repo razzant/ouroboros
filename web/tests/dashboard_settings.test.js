@@ -2402,10 +2402,11 @@ test('a tab drawn before any read is no value; a read made elsewhere paints its 
     assert.deepEqual(facts(), [[], [true, true, true], 'Reading…']);
     assert.deepEqual(server.calls, [], 'a tab not shown reads nothing');
     await readSettings();  // Settings read it for one of its pages
-    assert.deepEqual(facts(), [['qa'], [false, false, false], '']);
+    // The row's own line takes its words back in the place "Reading…" held: the choices under it stay where they were.
+    assert.deepEqual(facts(), [['qa'], [false, false, false], 'What Update installs.']);
     // A row of another page saved: the tab repaints from the last read, which it never made itself.
     server.window.dispatchEvent(new CustomEvent('ouro:settings-updated', { detail: { source: 'settings-row', page: 'models', row: 'OUROBOROS_MODEL' } }));
-    assert.deepEqual(facts(), [['qa'], [false, false, false], '']);
+    assert.deepEqual(facts(), [['qa'], [false, false, false], row.meta]);
     mounted.dispose();
 });
 
@@ -2437,11 +2438,83 @@ test('a shown Dashboard tab recovers its failed first read on reconnect; first o
     document.hidden = false;
     await reconnect();
     assert.equal(reads(), failed + 1);
-    assert.equal(meta.textContent, '');
+    assert.equal(meta.textContent, rowById('OUROBOROS_UPDATE_CHANNEL').meta);
     assert.ok(choices.every((button) => !button.disabled), 'the shown tab recovered without reopening');
     state.dashboardActiveSubtab = 'logs'; await reconnect();
     assert.equal(reads(), failed + 1, 'a tab with no settings needs no read');
     dashboard.destroy(); settings.dispose();
     state.dashboardActiveSubtab = 'updates'; await reconnect();
     assert.equal(reads(), failed + 1, 'disposal releases the socket subscription');
+});
+
+test('a card whose rows are all left out takes no room after a reconnect read as after its own; a card with a row shown stays', async (t) => {
+    const server = settingsServer(t, { OUROBOROS_UPDATE_CHANNEL: 'stable' });
+    const content = new NodeStub(); content.id = 'content'; server.mount.appendChild(content);
+    const state = { activePage: 'dashboard', dashboardActiveSubtab: 'updates' };
+    const listeners = new Set();
+    const ws = { on: (type, fn) => { listeners.add(fn); return () => listeners.delete(fn); } };
+    const reconnect = async () => { listeners.forEach((fn) => fn({ previouslyConnected: true })); await settle(); };
+    const dashboard = initDashboard({ state, ws });
+    const host = dashboard.page.querySelector('#dashboard-panel-updates');
+    const original = server.routes.get('/api/settings');
+    server.routes.set('/api/settings', () => response({ error: 'offline' }, 500));
+    const row = rowById('OUROBOROS_UPDATE_CHANNEL');
+    const settings = mountTabSettings(host, 'updates', { state, cards: [{ label: 'Which updates', solo: true }],
+        custom: () => row.control.options.map((option) => `<button data-setting-value="${option.value}">${option.label}</button>`).join('') });
+    await settle();
+    const card = host.querySelector('section');
+    const facts = () => [rowNode(card, 'OUROBOROS_UPDATE_CHANNEL').hidden, card.hidden];
+    assert.deepEqual(facts(), [false, false], 'the first read failed: the row says so and its card stands');
+    // A deployment that updates the installation itself: the reconnect's read leaves the row out, and its card with it.
+    server.routes.set('/api/settings', () => response({ OUROBOROS_UPDATE_CHANNEL: 'stable', _meta: { policy_state: { deployment: { managed: true } } } }));
+    await reconnect();
+    assert.deepEqual(facts(), [true, true], 'the reconnect read hides the card whose every row it left out');
+    // The same document read on an ordinary install: the row returns and its card with it, whichever read brings it.
+    server.routes.set('/api/settings', original);
+    await reconnect();
+    assert.deepEqual(facts(), [false, false], 'a card with a row shown stays');
+    dashboard.destroy(); settings.dispose();
+});
+
+test('a card whose rows are all left out hides after a reconnect read whatever its row\'s write left: refused, unknown, or still out and then refused', async (t) => {
+    for (const mode of ['refused', 'unknown', 'busy']) {
+        const server = settingsServer(t, { OUROBOROS_UPDATE_CHANNEL: 'stable' });
+        const content = new NodeStub(); content.id = 'content'; server.mount.appendChild(content);
+        const state = { activePage: 'dashboard', dashboardActiveSubtab: 'updates' };
+        const listeners = new Set();
+        const ws = { on: (type, fn) => { listeners.add(fn); return () => listeners.delete(fn); } };
+        const reconnect = async () => { listeners.forEach((fn) => fn({ previouslyConnected: true })); await settle(); };
+        const dashboard = initDashboard({ state, ws });
+        const host = dashboard.page.querySelector('#dashboard-panel-updates');
+        const ordinary = server.routes.get('/api/settings');
+        let managed = false;
+        let post = null;
+        server.routes.set('/api/settings', async (url, init = {}) => {
+            if (init.method === 'POST' && mode === 'unknown') throw new TypeError('Failed to fetch');
+            if (init.method === 'POST' && mode === 'busy') { post = deferred(); await post.promise; }
+            if (init.method === 'POST') return response({ saved: false, error: 'OUROBOROS_UPDATE_CHANNEL is fixed by this deployment.' }, 403);
+            return managed ? response({ OUROBOROS_UPDATE_CHANNEL: 'stable', _meta: { policy_state: { deployment: { managed: true } } } }) : ordinary(url, init);
+        });
+        const row = rowById('OUROBOROS_UPDATE_CHANNEL');
+        const settings = mountTabSettings(host, 'updates', { state, cards: [{ label: 'Which updates', solo: true }],
+            custom: () => row.control.options.map((option) => `<button data-setting-value="${option.value}">${option.label}</button>`).join('') });
+        await settle();
+        const card = host.querySelector('section');
+        const node = rowNode(card, 'OUROBOROS_UPDATE_CHANNEL');
+        const facts = () => [node.hidden, card.hidden];
+        assert.deepEqual(facts(), [false, false], `${mode}: read on an ordinary install, the row and its card stand`);
+        await host.fire('click', { target: node.querySelectorAll('[data-setting-value]').find((choice) => choice.dataset.settingValue === 'qa') });
+        await settle();
+        assert.ok(mode === 'busy' ? post : result(card, 'OUROBOROS_UPDATE_CHANNEL'), `${mode}: the write is out or its outcome is said`);
+        // The deployment starts to update the installation itself; the reconnect's read leaves the row out, its card with it.
+        managed = true;
+        await reconnect();
+        assert.deepEqual(facts(), [true, true], `${mode}: the reconnect read hides the card whose every row it left out`);
+        if (post) { post.resolve(); await settle(); assert.deepEqual(facts(), [true, true], `${mode}: the write refused after it changes nothing`); }
+        // An ordinary document again: the row returns and its card with it.
+        managed = false;
+        await reconnect();
+        assert.deepEqual(facts(), [false, false], `${mode}: a card with a row shown stays`);
+        dashboard.destroy(); settings.dispose();
+    }
 });

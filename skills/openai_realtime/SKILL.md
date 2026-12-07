@@ -1,7 +1,7 @@
 ---
 name: openai_realtime
 description: OpenAI native Realtime audio, images and tools over the host's ordinary selected context.
-version: 0.1.17
+version: 0.1.20
 type: extension
 runtime: python3
 entry: plugin.py
@@ -57,7 +57,9 @@ There is no diagnostic probe or per-connection reservation in this package.
 
 Renewal opens a fresh host-refitted session; there is no resumption. Native
 transcription, response and tool/ACK work must finish first (`renewal_ready`);
-the feature also waits for playback and durable caption writes. The host owns
+the feature also waits for playback and durable caption writes. Before an answer
+it writes to a tool result or committed speech the host may add its held context (`before_answer_context`);
+the answer is written only if its own conditions still hold after that read. The host owns
 history, tools, shared spending and Stop. Credentials are read only while opening
 an admitted connection. Granting a key does not enable Calls (beta).
 
@@ -67,4 +69,4 @@ xhigh); the ten built-in voices remain available.
 This provider declares silent context updates: fitted catch-up history with
 `respond=False` does not open an answer, allowing the host to prepare a successor.
 
-Host-only bookkeeping is absent from the structured wire projection; content strings stay exact. Delivered setup and update rows become exposure evidence only at a usable response, before queued updates are released. Host fitting owns the shared remedies and exact physical-cut checkpoints; the provider does not choose a memory horizon.
+Host-only bookkeeping is absent from the structured wire projection; content strings stay exact. A held-note source row the host marked is read by the host again inside the write of each item that carries it (text past 256,000 characters is several items: one withdrawn there stays unwritten, its row unrecorded) and recorded only after its own last write (`checks_rows_at_write`); on a host without those session methods every row is written as handed. Delivered setup and update rows become exposure evidence only at a usable response, before queued updates are released. Host fitting owns the shared remedies and exact physical-cut checkpoints; the provider does not choose a memory horizon.

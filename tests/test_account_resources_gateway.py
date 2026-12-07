@@ -65,7 +65,11 @@ def engine(monkeypatch, tmp_path):
                 "message": "The key belongs to another request", "requiredActions": ["inspect_original_request"]},
                 headers={"Retry-After": "3"})
         if request.url.path == "/v2/quota":
+            if state.get("quota_error"):
+                return httpx.Response(503, json={"code": "quota_unavailable", "message": "Quota could not be read"})
             result = deepcopy(WIRE["quota"])
+            if state.get("resources") is not None:
+                result["resources"] = deepcopy(state["resources"])
             view = request.url.params.get("view")
             if view == "resources_freshness" and state["quota_mode"] == "refused":
                 return httpx.Response(400, json={"code": "invalid_query", "message": "view must be resources"})
@@ -273,6 +277,37 @@ def test_unread_operations_catalog_does_not_erase_successful_siblings(engine, fa
     payload = client.get("/api/claudexor/status").json()
     assert payload["resource_capabilities_read"] == "ok"
     assert payload["resources"] == WIRE["quota"]["resources"]
+
+
+def test_an_unread_operations_answer_keeps_the_last_resource_observation(engine):
+    """Astra r3: after a read that observed resources, the same engine lists its operations beside a non-object row
+    (rich quota still ignored). That catalog was not read: no negotiated absence of resources, no legacy query, and the
+    siblings stand; the host keeps its observation, and the next healthy read updates it as usual."""
+    client, state, calls = engine
+    first = client.get("/api/claudexor/status").json()
+    assert first["resource_capabilities_read"] == "ok" and first["resources"] == WIRE["quota"]["resources"]
+    state["operations"] = [*WIRE["operations"], None]
+    before = len(calls)
+    middle = client.get("/api/claudexor/status").json()
+    assert middle["reads"] == {"catalog": "ok", "accounts": "ok", "quota": "ok"}
+    assert middle["resource_capabilities_read"] == "failed", "an unread catalog read as an engine without resources"
+    assert "resources" not in middle, "it observed none (the browser keeps its own: claudexor_observation_reads)"
+    assert middle["quota"] == WIRE["quota"]["snapshots"]
+    assert middle["profiles"]["profiles"][0]["profile"]["profile_id"] == "claude-default"
+    assert [call[2] for call in calls[before:] if call[1] == "/v2/quota"] == [
+        {"view": "resources_freshness", "requestKind": "text"}], "no resources view negotiated from it"
+    # The host still holds the last observation: a read whose quota facet fails serves it beside its rows, stale.
+    state["quota_error"] = True
+    held = client.get("/api/claudexor/status").json()
+    assert held["reads"]["quota"] == "failed" and held["facets"]["quota"]["stale"] is True
+    assert held["resources"] == WIRE["quota"]["resources"]
+    # Healthy again, with a changed account resource: the next read negotiates and replaces the list.
+    newer = deepcopy(WIRE["quota"]["resources"])
+    newer[0]["target"] = {**newer[0]["target"], "profile_id": "claude-renamed"}
+    state.update(quota_error=False, operations=deepcopy(WIRE["operations"]), resources=newer)
+    last = client.get("/api/claudexor/status").json()
+    assert last["resource_capabilities_read"] == "ok" and last["resources"] == newer
+    assert last["facets"]["quota"]["stale"] is False
 
 
 def test_an_older_read_keeps_the_resources_a_newer_read_could_not_negotiate(engine):

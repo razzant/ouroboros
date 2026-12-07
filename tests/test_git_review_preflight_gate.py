@@ -598,7 +598,9 @@ class TestSyntaxPreflightHelper:
         subprocess.run(["git", "add", "lost.py"], cwd=repo, check=True)
         sha = subprocess.run(["git", "rev-parse", ":lost.py"], cwd=repo, check=True, capture_output=True,
                              text=True).stdout.strip()
-        (repo / ".git" / "objects" / sha[:2] / sha[2:]).unlink()
+        stored = repo / ".git" / "objects" / sha[:2] / sha[2:]
+        stored.chmod(0o644)  # Git stores objects read-only, and Windows will not delete a read-only file
+        stored.unlink()
         out = commit_admission.syntax_preflight_staged_py_files(repo, ["lost.py"], source="index")
         assert out is not None and "PREFLIGHT_BLOCKED" in out
         assert "lost.py:?: its staged version could not be read" in out and "its syntax is unchecked" in out

@@ -433,8 +433,17 @@ the harness determines native read reach. A plan-thread turn keeps its recorded
 folderless thread root. Continuations use only their own selection; their prompt
 restates the map, even on an otherwise empty turn. A selection, unseen owner words
 or promotion also restates typed access. `START_REQUESTED` and the started result
-carry the same receipt. `retry_of` accepts no new selection and replays the recorded
-request, paths and receipt.
+carry the same receipt. `retry_of` accepts no new selection: its body, paths and
+receipt stay immutable. A non-creating lookup may recover an already admitted run
+even if the linked inputs were since withdrawn. Before a replay can submit work,
+the starter must still be entitled to the recorded note revisions and exact linked
+sources; otherwise the invocation stays pending and lookup remains available. A fresh
+remote START or Continue that quotes linked rows asks the same once its last file is
+transferred, before its posting marker; if it cannot confirm them, no run request is
+submitted and no linked words are sent (`linked_inputs_withdrawn`; the folder may have
+transferred). Its unsent cleanup retires the copy and closes the permission, and the start counts
+as definitely unrun only where that closure is confirmed; otherwise it stays pending.
+The automatic sweep has no starter selection and only looks up such starts.
 
 `prepared_input_files` crosses admission, snapshot and worker payload; native
 first input names each copy. The parent's store is lineage; under Presence,
@@ -496,6 +505,16 @@ one question left that a floor cannot answer:
 - `attempt_containment` — the applied-evidence reader. Its boundary evidence
   feeds disclosure, never a boundary-required admission gate. Its HOME facts
   also feed the separate breach check in §8.
+- `family_admission` — a `family/<key>` agent-session model, which only the engine resolves, needs
+  the serving catalog's `includeModelFamilies` declaration on its ONE models operation
+  (`claudexor_metadata.model_families_declaration`; two rows never combine): an older engine would
+  run it as a native id. Every send asks first (`route_health`, a continued review turn, a seat's
+  recovery resend, the sweep's same-key replay) and refuses typed before the POST:
+  `model_family_unsupported`, or `model_family_capability_unread` for a catalog unread, empty, or
+  whose models operation is duplicated or malformed (an unreadable answer is not kept, so the next
+  read asks the same engine again). A lookup that finds the accepted run (a retry's, the sweep's, a
+  seat's) sends nothing and asks nothing; a native model is never read or restricted. A raw
+  `claudexor::agy|cursor=…` API model is outside this contract and keeps its native reading.
 
 An engine between the two floors serves read-only delegation and refuses mutating delegation.
 Keeping the marker floor separate preserves that serving read-only lane.

@@ -286,10 +286,11 @@ export const ROWS = [
         aliases: ['Standing Objective (optional)', 'standing objective'],
         writer: 'generic', codec: '', confirm: '', hiddenWhen: '' },
 
-    // Dashboard › Updates: which official branch Update follows, each choice with its sentence. A deployment that
-    // updates the installation itself leaves the row out.
+    // Dashboard › Updates: which official branch Update follows, each choice with its sentence. Its line of its own
+    // is where "Reading…" and "Could not be read" stand, so the choices under it never move when a read lands. A
+    // deployment that updates the installation itself leaves the row out.
     { id: 'OUROBOROS_UPDATE_CHANNEL', keys: ['OUROBOROS_UPDATE_CHANNEL'], page: 'dashboard:updates', fold: false,
-        name: 'Which updates', meta: '', more: '',
+        name: 'Which updates', meta: 'What Update installs.', more: '',
         control: { kind: 'custom', options: [
             { value: 'stable', label: 'Stable', note: 'Released versions. The main branch.' },
             { value: 'qa', label: 'QA', note: 'Release candidates. The ouroboros-stable branch.' },
