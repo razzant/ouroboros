@@ -242,11 +242,14 @@ def _builtin_cold_section(items: List[Dict[str, Any]], *, helper: bool) -> List[
         names = ", ".join(s["function"]["name"] for s in items)
         return [f"- Additional built-in tools ({count} tool{'' if count == 1 else 's'}, on demand): {names}"]
     lines = ["", f"### Additional built-in tools ({count} tool{'' if count == 1 else 's'}, on demand)"]
-    for schema in items:
-        name = schema["function"]["name"]
-        text = _safe_block_b_text(str(schema["function"].get("description") or ""))
-        lines.append(f"- {name}" + (f": {text}" if text else ""))
+    lines += [builtin_entry(schema["function"]["name"], schema["function"].get("description")) for schema in items]
     return lines
+
+
+def builtin_entry(name: str, description: Any) -> str:
+    """A cold built-in's entry as an integrating focus reads it in Block B; ``chronicle_lead`` proves by it too."""
+    text = _safe_block_b_text(str(description or ""))
+    return f"- {name}" + (f": {text}" if text else "")
 
 
 def connection_views(registry: Any, *, helper: bool, voice: bool = False) -> Tuple[str, str]:

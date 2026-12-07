@@ -503,8 +503,9 @@ def _write_part(ctx: Any, root: Path, store: ChronicleStore, author: Dict[str, A
 
 def _write_note(ctx: Any, root: Path, store: ChronicleStore, author: Dict[str, Any], a: Dict[str, Any]) -> str:
     task = str(a["task_id"] or author.get("task_id") or "")
-    return _published(ctx, store.write_note(room_id=_room(ctx, root, a["room_id"]), task_id=task, text=a["text"],
-                                            author=author, metadata=chronicle_lead_metadata()))
+    result = store.write_note(room_id=_room(ctx, root, a["room_id"]), task_id=task, text=a["text"], author=author,
+                              metadata=chronicle_lead_metadata())
+    return _published(ctx, result, effect=" ".join(receipts.lead_fact(result.record or {})) or None)
 
 
 def _write_correction(ctx: Any, root: Path, store: ChronicleStore, author: Dict[str, Any], a: Dict[str, Any]) -> str:

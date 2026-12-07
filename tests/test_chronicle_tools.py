@@ -22,7 +22,7 @@ import pytest
 
 from ouroboros import chat_chain, dialogue_store, memory_view as mv
 from ouroboros.chronicle_store import ChronicleStore
-from ouroboros.memory_fold_receipt import CLOSE
+from ouroboros.memory_fold_receipt import CLOSE, UNMARKED
 from ouroboros.tool_capabilities import tool_result_limit
 from ouroboros.tools.chronicle import (
     _chronicle_write, _memory_mark, _memory_read, check_quotes, host_stamp, page_covers,
@@ -166,7 +166,8 @@ def test_task_page_takes_task_rows_and_bound_owner_words_and_leaves_an_interleav
     assert second["ok"] and second["rows"] == 2  # promote annotation binds the owner's words
     # A page's receipt: what it covers by room and the works among its rows, its own words beside its rows' own words.
     assert second["effect"] == "\n".join(["this page covers rows by room: 1 (2); 0 notes; 1 work among its rows",
-                                          "the page's own words: 8 tokens; its 2 rows' own words: 12 tokens", CLOSE])
+                                          "the page's own words: 8 tokens; its 2 rows' own words: 12 tokens",
+                                          UNMARKED, CLOSE])  # written outside a sealed request: no lead mark
     sealed = ChronicleStore(tmp_path).sealed_row_refs("1")
     assert sha(unbound) not in sealed and sha(ask_a) in sealed and sha(ask_b) in sealed
     # A range over rows the task pages hold is refused with their ids, never their text.
@@ -444,7 +445,7 @@ def test_part_correction_and_decision_go_through_the_store_rules(tmp_path):
     # The receipt names what the part folds, by room, and its own words beside its member's.
     assert part["effect"] == "\n".join(["this part folds 1 record by room: 5 (1)",
                                         "the part's own words: 8 tokens; its 1 member's own words: 4 tokens",
-                                        CLOSE])
+                                        UNMARKED, CLOSE])
     refused = json.loads(_chronicle_write(ctx, kind="part", text="again", member_ids=["legacy-b00-r5"],
                                           expected_sequence=part["room_head"]))
     assert refused["reason"] == "already_folded" and "effect" not in refused
