@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import itertools
 import json
+import os
 
 import pytest
 
@@ -184,6 +185,55 @@ def test_api_wrapped_claudexor_models_name_their_level_the_same_way(model, expec
     if model:
         assert model_named_effort(RouteSpec(ROUTE_KIND_API_MODEL, model)) == expected
 
+# A ``family/<key>`` selector (owner decision 2026-12-03, Antigravity and Cursor) names no level: the engine resolves
+# it; a legacy level-in-the-name keeps its reading, and the raw ``claudexor::`` API operation has no selectors.
+_FAMILY_RANGE = {"min": "low", "recommended": "medium", "max": "high"}
+
+
+def test_a_selector_names_no_level_and_legacy_names_keep_theirs():
+    from ouroboros.route_spec import (
+        RouteSpec, is_model_family_selector, model_family_selector_error, model_named_effort, session_model_named_effort,
+    )
+
+    assert is_model_family_selector("family/gemini-4-neon")
+    assert session_model_named_effort("agy", "family/gemini-4-neon") == ""
+    assert session_model_named_effort("cursor", "family/grok-4.7-ultra") == "", "a tier word in a key is no pin"
+    assert session_model_named_effort("agy", "gemini-4-neon-high") == "high"
+    assert session_model_named_effort("cursor", "grok-4.7-xhigh-fast") == "xhigh"
+    assert model_named_effort(RouteSpec("agent_session", "cursor=family/grok-4.7-high")) == ""
+    assert model_named_effort(RouteSpec("api_model", "claudexor::cursor=grok-4.7-high")) == "high"
+    assert model_family_selector_error("family/") and model_family_selector_error("family/a b")
+    assert model_family_selector_error("family/grok-4.7") == "" == model_family_selector_error("grok-4.7-high")
+
+
+def test_a_raw_api_model_keeps_its_native_reading_whatever_its_spelling():
+    """Family selectors are an agent-session contract: the raw ``claudexor::`` API operation has none, so its
+    model keeps the shared detector's reading, a level in its name included."""
+    from ouroboros.route_spec import RouteSpec, api_model_named_effort, harness_model_named_effort, model_named_effort
+
+    assert harness_model_named_effort("cursor", "family/grok-4.7-high") == "high"
+    assert api_model_named_effort("claudexor::cursor=family/grok-4.7-high") == "high"
+    assert model_named_effort(RouteSpec("api_model", "claudexor::agy=family/gemini-4-neon-low")) == "low"
+    assert model_named_effort(RouteSpec("api_model", "claudexor::agy=family/gemini-4-neon")) == ""
+
+
+def test_effort_for_a_family_is_the_runs_own_decision_never_the_name():
+    from ouroboros.route_spec import RouteSpec, model_named_effort
+    from ouroboros.settings_scales import choose_effort
+
+    family = model_named_effort(RouteSpec("agent_session", "agy=family/gemini-4-neon"))
+    assert choose_effort("", model_named=family, binds=True, rng=_FAMILY_RANGE) == ("medium", "auto"), \
+        "Auto inherits the chat range"
+    assert choose_effort("", model_named=family, default_top=True, binds=True, rng=_FAMILY_RANGE) == ("high", "auto"), \
+        "a reviewer reviews at the top of the range"
+    assert choose_effort("high", pin="low", model_named=family, binds=True, rng=_FAMILY_RANGE) == ("low", "pin")
+    legacy = model_named_effort(RouteSpec("agent_session", "agy=gemini-4-neon-high"))
+    assert choose_effort("low", model_named=legacy, binds=True, rng=_FAMILY_RANGE) == ("high", "model_name")
+
+    native = model_named_effort(RouteSpec("agent_session", "agy=gemini-4-neon"))
+    assert choose_effort("", model_named=native, binds=True, rng=_FAMILY_RANGE) == choose_effort(
+        "", model_named=family, binds=True, rng=_FAMILY_RANGE), "Auto starts a family exactly where it starts a native row"
+
 
 def test_a_stored_api_row_beside_a_named_model_still_loads_and_the_name_wins_at_execution(monkeypatch):
     """The shared parser keeps the session-only conflict rule: a stored API row pinned beside a
@@ -351,8 +401,8 @@ def _stub_session_route(monkeypatch):
 
 @pytest.mark.parametrize("cyber", [False, True])
 def test_dispatch_decides_a_childs_effort_from_the_row_and_the_request(monkeypatch, cyber):
-    """Auto row: the request clamped into the range (unclamped in Cyber Pro), recommended with
-    none; pinned row: the pin, which a request beats only in Cyber Pro; a level in the model
+    """Auto row: the request clamped into the range (unclamped in Cyber Pro), with none the work's
+    own level (captured on the queued row, ``work_effort``) clamped into the bounds; pinned row: the pin, which a request beats only in Cyber Pro; a level in the model
     name (session slug or API-wrapped) always wins. The decision is written as three scalars;
     a session row's decision is its LEAF's while the nanny inherits the parent's effort."""
     from ouroboros.subagent_runtime import resolve_configured_actor_dispatch
@@ -368,8 +418,9 @@ def test_dispatch_decides_a_childs_effort_from_the_row_and_the_request(monkeypat
         d = resolve_configured_actor_dispatch(task, task_type="task")
         return d, d.record_fields()
 
-    d, rec = dispatch(_api_snapshot())
-    assert (rec["effort_level"], rec["effort_requested"], rec["effort_source"]) == ("medium", "", "auto") == (d.effort, "", "auto")
+    d, rec = dispatch({**_api_snapshot(), "work_effort": "ultra"})
+    assert (rec["effort_level"], rec["effort_requested"], rec["effort_source"]) == ("high", "", "auto") == (d.effort, "", "auto")
+    assert dispatch(_api_snapshot())[0].effort == "medium", "the nanny's cognition is not the work's captured level"
     d, rec = dispatch(_api_snapshot(), "high")
     assert (d.effort, rec["effort_source"]) == ("high", "cyber" if cyber else "auto")
     d, rec = dispatch(_api_snapshot(), "ultra")
@@ -391,6 +442,207 @@ def test_dispatch_decides_a_childs_effort_from_the_row_and_the_request(monkeypat
     assert d.executor_resolution.route.effort == rec["effort_level"] == "xhigh" and rec["effort_source"] == "model_name"
     d, rec = dispatch(_session_snapshot(effort="medium"), "ultra")
     assert d.executor_resolution.route.effort == ("ultra" if cyber else "medium")
+
+
+def _posted_body(monkeypatch, tmp_path, ctx, run):
+    """The start body a delegate_start would POST, built by the real actor preparation and request writer."""
+    import ouroboros.subagent_runtime as runtime
+    import ouroboros.tools.delegate as delegate
+    from ouroboros.delegate_shared import delegate_result
+    from ouroboros.subagents import delegated_run_shape
+
+    seen = {}
+
+    def _start(_ctx, prompt, *_a, **_k):
+        actor, refusal = runtime.prepare_delegate_start_actor(
+            _ctx, tmp_path, recovering=False, invocation_id="", work_order_fingerprint="w", authority_fingerprint="a")
+        assert refusal is None, refusal
+        seen["fact"] = actor["effort_fact"]
+        seen["body"] = delegate._start_request(_ctx, actor["route"], delegated_run_shape(False), str(tmp_path), prompt,
+                                               60, "")
+        return delegate_result({"status": "started", "run_id": "run-1"})
+
+    monkeypatch.setattr(delegate, "_delegate_start", _start)
+    result = run()
+    assert json.loads(getattr(result, "text", result))["status"] == "started", result
+    return seen
+
+
+def test_a_scheduled_auto_helper_posts_its_works_level_not_the_rooms(monkeypatch, tmp_path):
+    """Builder evidence (the start body the real writer builds; the wire is the next test's): room primary
+    medium, the scheduling work at low, captured on the queued row (``work_effort``): the Auto helper's dispatch
+    decides low and that level reaches the start body. A request, a pin and a model-named level keep their places;
+    a level outside the bounds is clamped; a supervisor's own cognition never stands in for the work's level."""
+    import ouroboros.subagent_runtime as runtime
+    from ouroboros.subagent_bootstrap import _prepare_actor_first_bootstrap
+    from ouroboros.tools.registry import ToolContext
+
+    _env(monkeypatch, OUROBOROS_EFFORT_MIN="low", OUROBOROS_EFFORT_TASK="medium", OUROBOROS_EFFORT_MAX="high")
+    monkeypatch.setattr("ouroboros.config._BOOT_RUNTIME_MODE", "pro")
+    _stub_session_route(monkeypatch)
+
+    def scheduled(snapshot, work, requested="", cognition="high"):
+        task = {"id": "c", "configured_subagent": {**snapshot, **({"work_effort": work} if work else {})},
+                "requested_effort": requested, "task_constraint": {},
+                "parent_cognitive_route": {"model": "openai::parent", "effort": cognition, "chosen_by": "inherited"}}
+        return runtime.resolve_configured_actor_dispatch(task, task_type="task").record_fields()
+
+    rec = scheduled(_session_snapshot(), "low")
+    assert (rec["effort_level"], rec["effort_requested"], rec["effort_source"]) == ("low", "", "auto")
+    child = {"id": "child", "configured_subagent": {**_session_snapshot(), "work_effort": "low"},
+             "task_contract": {"objective": "Build"},
+             **{key: rec[key] for key in ("effort_level", "effort_requested", "effort_source")}}
+    ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path)
+    ctx.task_id = "child"
+    _prepare_actor_first_bootstrap(ctx, child, None)
+    seen = _posted_body(monkeypatch, tmp_path, ctx, lambda: runtime.delegate_start_entry(ctx, ""))
+    assert seen["body"]["effort"] == "low" and seen["fact"] == {"requested": "", "applied": "low", "source": "auto"}
+
+    assert scheduled(_session_snapshot(), "ultra")["effort_level"] == "high", "clamped into the helper bounds"
+    assert scheduled(_session_snapshot(), "")["effort_level"] == "medium", "no carrier: the room's primary"
+    assert scheduled(_session_snapshot(), "low", "high")["effort_level"] == "high", "a request is the request"
+    assert scheduled(_session_snapshot(effort="xhigh"), "low")["effort_source"] == "pin"
+    assert scheduled(_session_snapshot("cursor=grok-4.7-xhigh-fast"), "low")["effort_level"] == "xhigh"
+    assert scheduled(_session_snapshot(), "", cognition="low")["effort_level"] == "medium", \
+        "the nanny's cognition is its own level, never the leaf's carrier"
+    rng = {"min": "low", "recommended": "medium", "max": "high"}
+    assert choose_effort("", primary="low", default_top=True, binds=True, rng=rng) == ("high", "auto"), \
+        "a reviewer still starts at the top of the range, whatever its work runs at"
+    assert choose_effort("", primary="turbo", binds=True, rng=rng) == ("medium", "auto"), "an unknown carrier is absent"
+
+
+def _engine_gateway(monkeypatch, tmp_path):
+    """Every gateway this start opens is the real one over the engine double's MockTransport (one serving store)."""
+    import ouroboros.claudexor_daemon as daemon
+    from ouroboros.gateways import claudexor as cx
+    from tests._delegated_transport_shared import Engine
+
+    engine = Engine(tmp_path)
+    monkeypatch.setattr(cx, "ClaudexorGateway", lambda *_a, **_k: engine.gateway())
+    monkeypatch.setattr(daemon, "ensure_owned_gateway", lambda: cx.ClaudexorGateway())
+    monkeypatch.setattr(daemon, "read_owned_gateway", lambda **_k: cx.ClaudexorGateway())
+    return engine
+
+
+def test_a_chosen_supervisor_keeps_its_level_while_its_queued_auto_leaf_posts_the_works(monkeypatch, tmp_path):
+    """The real ``schedule_subagent`` with an explicitly chosen supervisor (its own pin high) from a work at low,
+    room primary medium: the supervisor's cognition keeps high, the queued Auto leaf's dispatch decides low from
+    the row's captured ``work_effort``, the nanny runs high, and low is what the real gateway POSTs to /v2/runs."""
+    import ouroboros.subagent_runtime as runtime
+    from ouroboros.subagent_bootstrap import _prepare_actor_first_bootstrap
+    from ouroboros.tools.registry import ToolContext
+    from tests._helper_owner_words_shared import _session_row, _settings, cognition_row, root_context, schedule
+
+    _env(monkeypatch, OUROBOROS_EFFORT_MIN="low", OUROBOROS_EFFORT_TASK="medium", OUROBOROS_EFFORT_MAX="high")
+    monkeypatch.setattr("ouroboros.config._BOOT_RUNTIME_MODE", "pro")
+    leaf = {**_session_row(target="some-route=weak-model", effort=""), "access": "readonly"}
+    ctx = root_context(tmp_path, _settings(leaf, cognition_row()), monkeypatch)
+    ctx.active_effort = "low"
+    assert schedule(ctx, supervisor="cognition").startswith("Subagent request queued")
+    event = next(e for e in ctx.pending_events if e["type"] == "schedule_subagent")
+    cognition = event["parent_cognitive_route"]
+    assert (cognition["chosen_by"], cognition["effort"]) == ("delegator", "high"), "its own row's level"
+    assert event["configured_subagent"]["work_effort"] == "low"
+
+    engine = _engine_gateway(monkeypatch, tmp_path)
+    dispatch = runtime.resolve_configured_actor_dispatch(event, task_type="task")
+    rec = dispatch.record_fields()
+    assert (rec["effort_level"], rec["effort_requested"], rec["effort_source"]) == ("low", "", "auto")
+    assert dispatch.effort == "high", "the nanny's rounds stay on its supervisor's level"
+    child = {"id": "child", "configured_subagent": event["configured_subagent"], "task_contract": {"objective": "Build"},
+             **{key: rec[key] for key in ("effort_level", "effort_requested", "effort_source")}}
+    leaf_ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path)
+    leaf_ctx.task_id, leaf_ctx.active_effort = "child", "high"
+    _prepare_actor_first_bootstrap(leaf_ctx, child, None)
+    out = json.loads(runtime.delegate_start_entry(leaf_ctx, "").text)
+    assert out["status"] == "started", out
+    (_key, _store, sent), = engine.creates
+    assert sent["effort"] == "low" and "work_effort" not in json.dumps(sent), sent
+
+
+@pytest.mark.parametrize("work,room_max,expected", [("low", "high", "low"), ("xhigh", "high", "high")])
+def test_a_chosen_auto_supervisor_runs_at_the_works_level_inside_its_bounds(monkeypatch, tmp_path, work, room_max,
+                                                                            expected):
+    """W4: an explicitly chosen supervisor row on Auto (no level of its own) takes the delegating work's level,
+    clamped into the room's range, like every Auto helper; the room primary (medium) is only the unknown-work
+    fallback. Its cognition is the nanny's level and stays separate from the leaf's dispatch."""
+    import ouroboros.subagent_runtime as runtime
+    from tests._helper_owner_words_shared import _session_row, _settings, cognition_row, root_context, schedule
+
+    _env(monkeypatch, OUROBOROS_EFFORT_MIN="low", OUROBOROS_EFFORT_TASK="medium", OUROBOROS_EFFORT_MAX=room_max)
+    monkeypatch.setattr("ouroboros.config._BOOT_RUNTIME_MODE", "pro")
+    leaf = {**_session_row(target="some-route=weak-model", effort="medium"), "access": "readonly"}
+    ctx = root_context(tmp_path, _settings(leaf, {**cognition_row(), "effort": ""}), monkeypatch)
+    ctx.active_effort = work
+    assert schedule(ctx, supervisor="cognition").startswith("Subagent request queued")
+    event = next(e for e in ctx.pending_events if e["type"] == "schedule_subagent")
+    assert event["parent_cognitive_route"]["effort"] == expected
+    _engine_gateway(monkeypatch, tmp_path)
+    dispatch = runtime.resolve_configured_actor_dispatch(event, task_type="task")
+    assert dispatch.effort == expected and dispatch.record_fields()["effort_level"] == "medium", "the leaf's own pin"
+
+
+def test_a_direct_auto_start_sends_the_works_level_and_its_replay_sends_the_stored_bytes(monkeypatch, tmp_path):
+    """A direct ``delegate_start`` of an Auto row through the real gateway POSTs the work's level; its lost reply
+    is then retried under the same key after the work moved to high: the lookup sends the recorded bytes, the
+    engine finds the accepted command, and nothing is POSTed again."""
+    from tests._delegate_start_shared import _payload_ctx, _registry
+
+    _env(monkeypatch, OUROBOROS_EFFORT_MIN="low", OUROBOROS_EFFORT_TASK="medium", OUROBOROS_EFFORT_MAX="high")
+    monkeypatch.setattr("ouroboros.config._BOOT_RUNTIME_MODE", "pro")
+    ctx = _payload_ctx(tmp_path, monkeypatch)
+    configured = json.loads(os.environ["OUROBOROS_SUBAGENTS"])
+    configured["items"][0].update(effort="", access="readonly")  # an Auto row the engine double serves
+    monkeypatch.setenv("OUROBOROS_SUBAGENTS", json.dumps(configured))
+    registry = _registry(tmp_path, monkeypatch, ctx)
+    engine = _engine_gateway(monkeypatch, tmp_path / "repo")
+    engine.lose = 1  # the engine accepts the POST; its reply is lost
+    ctx.active_effort = "low"
+    lost = json.loads(registry.execute_result("delegate_start", {"subagent_id": "payload-session", "prompt": "p"}).text)
+    token = lost["pending_invocation_id"]
+    (key, _store, sent), = engine.creates
+    assert sent["effort"] == "low", sent
+
+    ctx.active_effort = "high"
+    retried = json.loads(registry.execute_result("delegate_start", {"retry_of": token}).text)
+    assert retried.get("run_id") == "run-1", retried
+    assert len(engine.creates) == 1, "found under its key: no second POST"
+    assert engine.lookups[-1][1:] == (key, sent), "the lookup carries the recorded request, effort low"
+
+
+def test_a_direct_auto_start_posts_its_works_level_not_the_rooms(monkeypatch, tmp_path):
+    """The same rule on a direct ``delegate_start`` from the work itself: its active level, else its recorded
+    one, starts the unpinned row; a retry still replays its recorded body unchanged (``_leaf_effort_choice``)."""
+    import ouroboros.subagent_runtime as runtime
+    from tests._delegate_start_shared import _payload_ctx, _registry
+
+    _env(monkeypatch, OUROBOROS_EFFORT_MIN="low", OUROBOROS_EFFORT_TASK="medium", OUROBOROS_EFFORT_MAX="high")
+    monkeypatch.setattr("ouroboros.config._BOOT_RUNTIME_MODE", "pro")
+    ctx = _payload_ctx(tmp_path, monkeypatch)
+    configured = json.loads(os.environ["OUROBOROS_SUBAGENTS"])
+    configured["items"][0]["effort"] = ""  # an Auto row
+    monkeypatch.setenv("OUROBOROS_SUBAGENTS", json.dumps(configured))
+    registry = _registry(tmp_path, monkeypatch, ctx)
+
+    def start(**extra):
+        return lambda: registry.execute("delegate_start", {"subagent_id": "payload-session", "prompt": "p", **extra})
+
+    ctx.active_effort = "low"
+    seen = _posted_body(monkeypatch, tmp_path, ctx, start())
+    assert seen["body"]["effort"] == "low" and seen["fact"] == {"requested": "", "applied": "low", "source": "auto"}
+    assert _posted_body(monkeypatch, tmp_path, ctx, start(effort="high"))["body"]["effort"] == "high"
+    ctx.active_effort = "ultra"
+    assert _posted_body(monkeypatch, tmp_path, ctx, start())["body"]["effort"] == "high", "clamped into the bounds"
+    ctx.active_effort, ctx.task_metadata = "", {**ctx.task_metadata, "reasoning_effort": "low"}
+    assert _posted_body(monkeypatch, tmp_path, ctx, start())["body"]["effort"] == "low", "its recorded level"
+    ctx.task_metadata = {key: value for key, value in ctx.task_metadata.items() if key != "reasoning_effort"}
+    assert _posted_body(monkeypatch, tmp_path, ctx, start())["body"]["effort"] == "medium", "no carrier: the room's"
+
+    from ouroboros import delegate_custody as custody
+
+    ctx.active_effort = "low"
+    monkeypatch.setattr(custody, "invocation_record", lambda _root, _token: {"request": {"effort": "high"}})
+    assert runtime._leaf_effort_choice(ctx, None, "auto", None, "inv-1") == {}, "a retry replays, never re-decides"
 
 
 def test_the_leaf_effort_rides_one_carrier_from_the_record_to_the_start_body(monkeypatch, tmp_path):
@@ -437,8 +689,7 @@ def test_a_direct_delegate_start_decides_now_against_the_current_range(monkeypat
     import ouroboros.subagent_runtime as runtime
     import ouroboros.tools.delegate as delegate
     from ouroboros.tools.tool_result import ToolResult
-    from tests.test_delegate_start_root_selector import _registry
-    from tests.test_delegated_skill_payload import _payload_ctx
+    from tests._delegate_start_shared import _payload_ctx, _registry
 
     _env(monkeypatch, OUROBOROS_EFFORT_MAX="high")
     ctx = _payload_ctx(tmp_path, monkeypatch)  # the payload-session row is pinned low

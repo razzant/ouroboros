@@ -33,6 +33,8 @@ from ouroboros.subagent_messages import delegated_activity_meta, subagent_messag
 from supervisor import events_chat_delivery, message_bus
 
 _STREAM_ROUTE = {"method": "GET", "path": "/v2/runs/:id/events"}
+# Every engine lists its routes; one without the stream lists the run read it does serve (an empty catalog is unread).
+_RUN_ROUTE = {"method": "GET", "path": "/v2/runs/:id"}
 
 
 def _harness(seq, kind, *, text=None, actor=("claude", "a01"), delta=False, tool=None, error=None, ts="2026-09-27T12:00:00Z"):
@@ -78,7 +80,7 @@ class Daemon:
             return httpx.Response(200, json={"compatible": True, "protocolMajor": 3,
                                              "engine": {"version": "3.16.0", "sha": "80ef3839"}})
         if path == "/v2/operations":
-            return httpx.Response(200, json={"operations": [_STREAM_ROUTE] if self.stream else []})
+            return httpx.Response(200, json={"operations": [_RUN_ROUTE, _STREAM_ROUTE] if self.stream else [_RUN_ROUTE]})
         if path == f"/v2/runs/{self.run_id}":
             self.revealed = min(len(self.steps), self.revealed + 1)
             journal = self.journal

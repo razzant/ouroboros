@@ -16,6 +16,15 @@ function catalogQuery(row) {
     return query.toString();
 }
 
+function withoutFamilies(envelope) {
+    return { ...envelope, accounts: (envelope.accounts || []).map((account) => {
+        // A nested catalog that is not an object carries no families; it stays as it came.
+        if (!account?.catalog || typeof account.catalog !== 'object' || !Object.hasOwn(account.catalog, 'modelFamilies')) return account;
+        const { modelFamilies: _families, ...catalog } = account.catalog;
+        return { ...account, catalog };
+    }) };
+}
+
 export function createAgentModelCatalog({ state, saved, rows, readApiCatalog, apiCatalogAllowed, supportsScopes, readLegacySessions, changed, adoptSources }) {
     const requested = new Set();
     const sessions = new Map();
@@ -24,9 +33,16 @@ export function createAgentModelCatalog({ state, saved, rows, readApiCatalog, ap
         onUpdate: (query, data) => {
             if (query.startsWith('harness_id=')) {
                 const prior = sessions.get(query);
-                const next = data.session_catalog;
+                // Only this read's own row is evidence: the merged snapshot also carries an earlier read's row
+                // (`current` is the read's answer, null for a transport gap).
+                const next = data.current?.session_catalog;
                 if (next && !['failed', 'transport'].includes(data.read_state)) sessions.set(query, mergeHarnessModelCatalog(prior, next));
                 else sessions.set(query, { ...prior, models: prior?.models || [],
+                    // Last-known native models stay suggestions; an earlier read's families offer nothing now.
+                    ...(prior?.model_catalog ? { model_catalog: withoutFamilies(prior.model_catalog) } : {}),
+                    // The engine's family declaration is its operation catalog's fact: a failed model read that
+                    // answered says it; a gap says nothing (and shadows the passive status row's older word).
+                    model_families: next?.model_families || 'unread',
                     models_error: next?.models_error || data.errors?.[0]?.error || 'Session model catalog unavailable.' });
             }
             if (query === 'view=sources') adoptSources(data);

@@ -15,6 +15,9 @@ import sys
 import httpx
 import pytest
 from ouroboros import delegate_custody as c, delegate_custody_current as current, subagents
+# Loaded before any test replaces ``cx.ClaudexorGateway``: its ``RemoteEngineGateway`` subclasses the real class, so a
+# suite whose first start loads it under a stand-in (a lambda) would fail with a metaclass error when run alone.
+import ouroboros.remote_engines  # noqa: F401,E402
 from ouroboros.config import CLAUDEXOR_DELEGATED_MARKER_MIN_VERSION, CLAUDEXOR_MIN_VERSION, CLAUDEXOR_PROTOCOL_MAJOR
 from ouroboros.gateways import claudexor as cx, claudexor_metadata as metadata
 
@@ -646,3 +649,139 @@ def _sweep(root, engine, live=(), *, observe=lambda: True, replay=lambda: True, 
     """The admitted startup/periodic sweep's shape: one not-stopping predicate admits the read and the replay."""
     return c.reconcile_orphaned_runs(root, set(live), gateway_factory=factory or engine.gateway,
                                      replay_pending=replay, observe_pending=observe)
+
+
+class StoreEngine:
+    """One serving store (``store=""``: an engine that names none) and the runs it holds, over the real gateway's
+    wire (``test_delegate_store_identity``'s engine; the model-family send paths subclass it)."""
+
+    def __init__(self, tmp_path, store="store-a"):
+        descriptor = tmp_path / "control-api.json"
+        descriptor.write_text("{}", encoding="utf-8")
+        self.endpoint = cx.DaemonEndpoint("127.0.0.1", 1, "secret-token", str(descriptor),
+                                          metadata.descriptor_stamp(descriptor))
+        self.root, self.store, self.runs, self.posts, self.lose = str(tmp_path), store, {}, [], 0
+        self.control_404 = False  # a control route that answers 404 while the run lives (no store named)
+        self.replace_at_post = ""  # the store changes after the proving handshake, before the POST lands
+
+    def _named(self, request):
+        opted = request.headers.get("x-claudexor-store-identity") == "1"
+        return {"storeId": self.store} if opted and self.store else {}
+
+    def __call__(self, request):
+        path = request.url.path
+        if path == "/v2/handshake":
+            return httpx.Response(200, json={"protocolMajor": CLAUDEXOR_PROTOCOL_MAJOR, "compatible": True,
+                                             "engine": {"version": CLAUDEXOR_MIN_VERSION}, **self._named(request)})
+        if path == "/v2/agent-capabilities":
+            return httpx.Response(200, json={"harnesses": [{"id": "some-route", "enabled": True, "status": "ok",
+                                                            "accessProfilesSupported": ["readonly"]}]})
+        if path == "/v2/quota":
+            return httpx.Response(200, json={"snapshots": []})
+        if path == "/v2/operations":  # no compact wait: each run's detail is read
+            return httpx.Response(200, json={"operations": []})
+        if path == "/v2/projects":
+            return httpx.Response(200, json={"projects": [{"id": "prj-existing", "root": self.root}]})
+        if path == "/v2/runs":
+            self.store, self.replace_at_post = self.replace_at_post or self.store, ""
+            key = request.headers.get("Idempotency-Key")
+            self.posts.append((key, self.store, request.headers.get("x-claudexor-store-identity"),
+                               json.loads(request.read())))
+            run_id = next((rid for rid, (store, k) in self.runs.items() if (store, k) == (self.store, key)),
+                          f"run-{len(self.posts)}")  # the store's own idempotency table
+            self.runs[run_id] = (self.store, key)  # accepted: only its reply below may be lost
+            if self.lose:
+                self.lose -= 1
+                raise httpx.ConnectError("the reply was lost after the POST")
+            return httpx.Response(200, json={"runId": run_id, "runDir": "/tmp/run", **self._named(request)})
+        run_id = path.split("/")[3]
+        held = run_id in self.runs and self.runs[run_id][0] == self.store
+        if path.endswith("/control"):
+            if held and not self.control_404:
+                return httpx.Response(200, json={"accepted": True, "status": "cancelling"})
+            return httpx.Response(404, json={"error": "no such run"})
+        assert request.method == "GET" and path == f"/v2/runs/{run_id}", path
+        if held:
+            return httpx.Response(200, json={"summary": {"runId": run_id, "state": "running"},
+                                             "lastSeq": 1, "pendingInteractions": []})
+        return httpx.Response(404, json={"error": "no such run", "context": {"storeId": self.store} if self.store else {}})
+
+    def gateway(self):
+        gateway = _REAL_GATEWAY(self.endpoint)
+        gateway._client = httpx.Client(base_url="http://127.0.0.1:1", transport=httpx.MockTransport(self),
+                                       headers=dict(gateway._client.headers))
+        gateway.handshake()  # the serving store, as ensure_owned_gateway proves it before every start
+        return gateway
+
+    def absent(self, store):
+        """The exact 404 a run-detail read of ``store`` raises through the production gateway."""
+        self.store, previous = store, self.store
+        try:
+            with pytest.raises(cx.ClaudexorUnavailable) as caught:
+                self.gateway().get_run("run-unknown")
+        finally:
+            self.store = previous
+        return caught.value
+
+
+# --- model families (owner decision 2026-12-03): a serving engine's catalog, with or without the opt-in ---
+
+
+def _models_operation(*, families: bool) -> dict:
+    """GET /v2/harnesses/:id/models as the engine describes it (its parameters' exact shape)."""
+    parameters = [{"name": "view", "location": "query", "required": False, "repeatable": False,
+                   "enum": ["accounts"], "schemaRef": None}]
+    if families:
+        parameters.append({"name": "includeModelFamilies", "location": "query", "required": False,
+                           "repeatable": False, "enum": ["true", "false"], "schemaRef": None})
+    return {"method": "GET", "path": "/v2/harnesses/:id/models", "parameters": parameters}
+
+
+NEWER = [_models_operation(families=True)]
+OLDER = [_models_operation(families=False)]
+UNREAD = None
+
+
+class FamilyEngine:
+    """One serving engine: ``catalog`` answers /v2/operations (``UNREAD``: the read fails)."""
+
+    engine_version = CLAUDEXOR_DELEGATED_MARKER_MIN_VERSION
+
+    def __init__(self, catalog, route_id="agy"):
+        self.catalog, self.route_id, self.reads, self.starts = catalog, route_id, 0, []
+
+    def operations(self, **_kw):
+        self.reads += 1
+        if self.catalog is UNREAD:
+            raise cx.ClaudexorUnavailable("daemon_unreachable", "the catalog read did not answer")
+        return self.catalog
+
+    def handshake(self, **_kw): return {}
+    def agent_capabilities(self):
+        return {"harnesses": [{"id": self.route_id, "enabled": True, "status": "ok",
+                               "accessProfilesSupported": ["readonly", "workspace_write"]}]}
+    def quota_snapshots(self): return []
+    def find_project_id(self, root): return "prj-existing"
+    def register_project(self, root): raise AssertionError("must reuse the registration")
+    def start_run(self, request, *, idempotency_key=""):
+        self.starts.append(dict(request))
+        return {"runId": "run-read", "runDir": "/tmp/run-read"}
+    def close(self): pass
+
+
+def _start_family(tmp_path, monkeypatch, route, engine, *, selected=None):
+    """An actual read-only ``delegate_start`` through the configured row ``route``; ``selected`` stands in for
+    the engine ``start_engine`` picks (a remote one), else the owned engine answers."""
+    import ouroboros.execution_domain as domain
+    import ouroboros.tools.delegate as delegate
+    from ouroboros.gateways import claudexor as gw
+
+    _select_transport_access(monkeypatch, "readonly")
+    monkeypatch.setenv("OUROBOROS_SUBAGENT_HARNESS", route)
+    monkeypatch.setattr(gw, "ClaudexorGateway", lambda *a, **k: engine)
+    if selected is not None:
+        monkeypatch.setattr(domain, "start_engine", lambda *a, **k: ({}, selected))
+    delegate._CUSTODY.clear()
+    result = delegate._delegate_start(_delegating_ctx(tmp_path, acting=False, task_id="t-family"), "read it")
+    delegate._CUSTODY.clear()
+    return json.loads(result.text)

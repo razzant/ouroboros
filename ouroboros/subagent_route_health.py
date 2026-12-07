@@ -1,7 +1,8 @@
 """Route capability admission and engine-owned scoped quota observations.
 
 The same reader serves dispatch and direct starts. Quota unknowns never refuse
-admission; only the engine's start verdict proves that an attempt can run.
+admission; only the engine's start verdict proves that an attempt can run. A
+model family selector is the exception that fails closed: unread is refused.
 """
 from __future__ import annotations
 
@@ -36,6 +37,8 @@ def route_health(
     support is an engine-version wire floor, not proof of OS containment.
     Engine quota blocks supply dated resets to existing caller guards; unknowns
     stay fail-open. A positive observation never guarantees a later start.
+    A ``family/<key>`` model needs the serving engine's declaration
+    (``family_admission``) before its quota is read with that model.
     """
     from ouroboros.config import CLAUDEXOR_DELEGATED_MARKER_MIN_VERSION
     from ouroboros.gateways.claudexor import engine_at_least
@@ -60,8 +63,56 @@ def route_health(
         str(getattr(gateway, "engine_version", "") or ""), CLAUDEXOR_DELEGATED_MARKER_MIN_VERSION,
     ):
         return "engine_rejects_delegated_marker", ""
+    if family := family_admission(gateway, route_model):
+        return family, ""
     _exhausted, reset_at = _exhausted_window(gateway, route_id, route_model, pinned_profile)
     return "", reset_at
+
+
+def family_admission(gateway: Any, model: str) -> str:
+    """'' unless ``model`` is a model family selector this engine cannot be shown to run.
+
+    Only the engine resolves a family; an engine whose serving catalog does not
+    declare families would take the selector for a native model id, so the
+    selector is refused typed before anything is sent. The declaration is read
+    from the ONE harness-models operation (``claudexor_metadata.model_families_declaration``):
+    a catalog that was not read, or whose models operation is duplicated or
+    malformed, says nothing either way and is refused as unread, not as
+    unsupported. A native model reads nothing here and is never restricted.
+    """
+    from ouroboros.gateways.claudexor_metadata import model_families_declaration
+    from ouroboros.route_spec import is_model_family_selector
+
+    if not is_model_family_selector(model):
+        return ""
+    try:
+        operations = gateway.operations()
+    except Exception:  # noqa: BLE001 - no catalog read is no declaration: fail closed, never send
+        operations = []
+    return {"declared": "", "undeclared": "model_family_unsupported"}.get(
+        model_families_declaration(operations), "model_family_capability_unread")
+
+
+_ROUTE_BLOCKED = ("The delegated route cannot run now. This is a typed blocker: do NOT silently fall back onto "
+                  "metered API spend — decide explicitly (wait for the reset, deliver partial work, or ask the parent).")
+_FAMILY_REFUSED = {
+    "model_family_unsupported": "This engine does not resolve model families, so the row's family/<key> model was "
+                                "NOT sent (it would run as an unknown native id). Update the engine, or pick an exact "
+                                "model of that route in Settings › Agents.",
+    "model_family_capability_unread": "The engine's operation catalog could not be read, so whether it resolves the "
+                                      "row's family/<key> model is unknown; nothing was sent. Retry once the engine "
+                                      "answers, or pick an exact model of that route in Settings › Agents.",
+}
+
+
+def family_refusal_detail(reason: str) -> str:
+    """A ``family_admission`` refusal's cause and next step in words; '' for any other code."""
+    return _FAMILY_REFUSED.get(reason, "")
+
+
+def route_refusal_detail(reason: str) -> str:
+    """The words of a blocked delegated start: a family refusal names its own cause and next step."""
+    return family_refusal_detail(reason) or _ROUTE_BLOCKED
 
 
 def _exhausted_window(gateway: Any, route_id: str, route_model: str = "",

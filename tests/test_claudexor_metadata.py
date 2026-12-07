@@ -3,8 +3,14 @@ import json
 from types import SimpleNamespace
 
 import httpx
+import pytest
 
 from ouroboros.gateways import claudexor as wire, claudexor_metadata as metadata
+
+
+def _route(generation):
+    """A served route row: every engine lists its routes with a method and a path (``catalog_readable``)."""
+    return {"id": str(generation), "method": "GET", "path": "/v2/runs"}
 
 
 def test_catalog_and_model_handshake_cache_follow_descriptor(tmp_path, monkeypatch):
@@ -29,7 +35,7 @@ def test_catalog_and_model_handshake_cache_follow_descriptor(tmp_path, monkeypat
             return httpx.Response(200, json={"compatible": True, "protocolMajor": wire.CLAUDEXOR_PROTOCOL_MAJOR,
                 "engine": {"version": wire.CLAUDEXOR_MIN_VERSION, "sha": str(state["generation"])},
                 **({"storeId": state["store"]} if opted_in else {}), "servingMode": "normal"})
-        return httpx.Response(200, json={"operations": [{"id": str(state["generation"])}]})
+        return httpx.Response(200, json={"operations": [_route(state["generation"])]})
 
     client = httpx.Client
     monkeypatch.setattr(wire.httpx, "Client", lambda **kwargs: client(**kwargs, transport=httpx.MockTransport(answer)))
@@ -52,7 +58,7 @@ def test_catalog_and_model_handshake_cache_follow_descriptor(tmp_path, monkeypat
         assert metadata.current_engine() is None, "no handshake of the descriptor's generation is remembered yet"
         for _round in range(3):
             with metadata.model_gateway(ensure) as gateway:
-                assert gateway.operations() == [{"id": str(generation)}]
+                assert gateway.operations() == [_route(generation)]
                 assert gateway.store_identity == store
                 # One reader cannot mutate the cached catalog for another.
                 gateway.operations()[0]["id"] = "changed"
@@ -64,3 +70,138 @@ def test_catalog_and_model_handshake_cache_follow_descriptor(tmp_path, monkeypat
     assert gateway.store_identity == "", "a stale endpoint cannot certify a replacement's store"
     assert metadata.current_engine() is None
     assert len(reconciled) == 6, "cached calls retain the owner's settings reconcile"
+
+
+def _generation(tmp_path, name="control-api.json"):
+    descriptor = tmp_path / name
+    descriptor.write_text("{}")
+    return SimpleNamespace(_endpoint=SimpleNamespace(descriptor_path=str(descriptor), token="t",
+                                                     descriptor_identity=metadata.descriptor_stamp(descriptor)))
+
+
+def test_an_unreadable_catalog_answer_is_read_again_on_the_same_descriptor(tmp_path):
+    runs = {"id": "get:runs", "method": "GET", "path": "/v2/runs"}
+    models = {"id": "get:harnesses.id.models", "method": "GET", "path": "/v2/harnesses/:id/models", "parameters": []}
+    unreadable = [{}, {"operations": []}, {"operations": [None]}, {"operations": [{}]},
+                  # Routes are listed but the models row says nothing readable: kept neither as catalog nor silence.
+                  {"operations": [runs, {**models, "parameters": [None]}]},
+                  {"operations": [runs, {**models, "parameters": "view"}]},
+                  {"operations": [runs, {**models, "method": None}]},
+                  {"operations": [runs, {"method": "GET", "path": models["path"]}, models]},
+                  # Rows whose method or path is an empty string route nothing.
+                  {"operations": [{"method": "", "path": ""}]}, {"operations": [{"id": "get:runs", "method": "GET", "path": ""}]},
+                  {"operations": [{"method": " ", "path": "/v2/runs"}]}]
+    gateway, answers, asked = _generation(tmp_path), list(unreadable), []
+    readable = {"operations": [runs, models]}
+
+    def fetch():
+        asked.append(1)
+        return answers.pop(0) if answers else readable
+
+    for expected in (*unreadable, readable, readable, readable):
+        assert metadata.operations(gateway, fetch) == expected
+    assert len(asked) == len(unreadable) + 1, "every unreadable answer was asked again; the readable one is kept"
+    assert metadata.known_operations(gateway) == readable["operations"]
+
+
+def test_waiters_share_one_unreadable_answer_and_the_next_read_asks_again(tmp_path):
+    import threading
+
+    gateway, asked, release = _generation(tmp_path, "shared.json"), [], threading.Event()
+    # Routes listed, the models row duplicated and incomplete: one answer, shared, then asked again.
+    malformed = {"operations": [{"method": "GET", "path": "/v2/runs"}, {"method": "GET", "path": MODELS},
+                                {"method": "GET", "path": MODELS, "parameters": [None]}]}
+
+    def fetch():
+        asked.append(1)
+        release.wait(5)
+        return malformed
+
+    results = []
+    readers = [threading.Thread(target=lambda: results.append(metadata.operations(gateway, fetch, timeout_sec=5)))
+               for _ in range(3)]
+    for reader in readers:
+        reader.start()
+    while not asked:
+        threading.Event().wait(0.01)
+    threading.Event().wait(0.05)  # the other readers join the one read in flight
+    release.set()
+    for reader in readers:
+        reader.join(5)
+    assert results == [malformed] * 3 and len(asked) == 1, "concurrent readers coalesce"
+    assert metadata.known_operations(gateway) is None, "an unreadable answer is not kept as the catalog"
+    metadata.operations(gateway, fetch)
+    assert len(asked) == 2
+
+
+MODELS = "/v2/harnesses/:id/models"
+
+
+def _models(*parameters, method="GET"):
+    return {"id": "get:harnesses.id.models", "method": method, "path": MODELS,
+            "parameters": [{"name": name, "location": "query", "enum": enum} for name, enum in parameters]}
+
+
+def test_the_family_declaration_is_read_from_one_coherent_models_operation():
+    view, families = ("view", ["accounts"]), ("includeModelFamilies", ["true", "false"])
+    runs = {"id": "get:runs", "method": "GET", "path": "/v2/runs", "parameters": []}
+    declare = metadata.model_families_declaration
+    assert declare([runs, _models(view, families)]) == "declared"
+    assert declare([runs, _models(view)]) == "undeclared", "an older engine: never sent the flag"
+    assert declare([runs, _models(families)]) == "undeclared", "families ride the account view"
+    assert declare([runs]) == "undeclared", "a readable catalog without the route at all"
+    assert declare([runs, _models(view), _models(families)]) == "unread", "two rows never combine"
+    assert declare([runs, _models(view, families), _models(view, families)]) == "unread"
+    assert declare([runs, {**_models(view, families), "parameters": [None]}]) == "unread"
+    assert declare([runs, {**_models(view, families), "parameters": "view"}]) == "unread"
+    assert declare([runs, {**_models(view, families), "method": None}]) == "unread"
+    assert declare([runs, {**_models(view, families), "parameters": None}]) == "unread"
+    assert declare([runs, _models(view, ("includeModelFamilies", "true"))]) == "unread", "a present enum must be a list"
+    assert declare([runs, _models(("view", "accounts"), families)]) == "unread"
+    assert declare([runs, _models(view, ("includeModelFamilies", [True]))]) == "unread", "enum values are strings"
+    assert declare([runs, {**_models(view), "parameters": [*_models(view)["parameters"],
+                                                            {"name": "includeModelFamilies", "location": "query"}]}]
+                   ) == "undeclared", "a parameter without an enum declares no value"
+    assert declare([runs, _models(view, families, ("other", "x"))]) == "declared", "only the two read parameters count"
+    assert declare([runs, {"method": "GET", "path": MODELS}]) == "undeclared", "no parameters listed: none declared"
+    assert declare([runs, {"method": "GET", "path": MODELS}, _models(view, families)]) == "unread"
+    for answer in ([runs, {**_models(view, families), "parameters": [None]}],
+                   [runs, {"method": "GET", "path": MODELS}, _models(view, families)]):
+        assert not metadata.catalog_readable({"operations": answer}), "an unread declaration is not a kept catalog"
+    assert metadata.catalog_readable({"operations": [runs, _models(view)]}), "an older engine's catalog is kept"
+    assert declare([]) == "unread" and declare([None]) == "unread" and declare([{}]) == "unread"
+    assert declare([runs, _models(view, families, method="POST")]) == "undeclared"
+    for parameters in (5, "view", None, {"name": "view"}):  # the shared reader declares nothing and never raises
+        row = {**_models(view, families), "parameters": parameters}
+        assert not metadata.account_catalog_supported([runs, row], MODELS)
+        assert declare([runs, row]) == "unread"
+
+
+def test_the_operation_predicates_keep_their_old_import_path():
+    for name in ("operation_query_supported", "account_catalog_supported", "account_resource_capabilities",
+                 "model_failure_evidence_supported"):
+        assert getattr(wire, name) is getattr(metadata, name)
+
+
+def test_an_answer_of_empty_routes_is_never_remembered_as_an_absent_route(monkeypatch):
+    """``route_listed`` remembers one catalog per exact engine build: an answer whose rows have empty method and path
+    raises typed and is not kept, so the next read of the same build, an older engine's readable catalog, answers."""
+    from ouroboros.gateways import claudexor_run_events as run_events
+
+    monkeypatch.setattr(run_events, "_SUPPORT", {})
+    answers = [[{"method": "", "path": ""}], [{"id": "get:runs", "method": "GET", "path": "/v2/runs"},
+                                              {"method": "GET", "path": MODELS, "parameters": []}]]
+
+    class Gateway:
+        engine_version, engine_build_sha = "6.6.3", "synthetic"
+
+        def operations(self, *, timeout_sec=None):
+            return answers.pop(0)
+
+    with pytest.raises(wire.ClaudexorUnavailable) as raised:
+        run_events.route_listed(Gateway(), ("GET", "/v2/runs"), timeout_sec=1)
+    assert raised.value.code == "malformed_response"
+    assert run_events.route_known(Gateway(), ("GET", "/v2/runs")) is None, "the empty answer was not kept"
+    assert run_events.route_listed(Gateway(), ("GET", "/v2/runs"), timeout_sec=1) is True
+    assert run_events.route_listed(Gateway(), ("GET", "/v2/run-events"), timeout_sec=1) is False, "a real absence"
+    assert not answers, "the readable catalog was read once and kept"

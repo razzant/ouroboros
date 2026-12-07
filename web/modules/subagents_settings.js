@@ -15,12 +15,12 @@ import { markRecheckRow, recheckFromSettings } from './consciousness_api.js';
 import { harnessIdentityMarkup, identityPartsHtml } from './harness_presentation.js';
 import {
     EFFORT_CHOICES, ROUTE_KIND_AGENT_SESSION, ROUTE_KIND_API_MODEL,
-    compoundSessionEffort, compoundSessionEffortConflict, apiConnections, configuredApiProviders, changeRouteChoice, routeModelFields,
+    compoundSessionEffort, compoundSessionEffortConflict, modelFamilySelectorError, apiConnections, configuredApiProviders, changeRouteChoice, routeModelFields,
     routeModelInputHtml, routeCatalogPick, routeTargetFromModel, routeSupportsAccount, effortSelectHtml,
     encodeRouteChoice, indexProfilesByHarness, mintStableId, profileOptionsFor,
     routeChoiceGroups, selectHtml, serializeRouteSpec, sessionModelOptions, subagentHandle, updateRouteControlOptions,
     PROCESSING_CHOICES, PROCESSING_PREFERENCE_KEY, processingDetailsHtml, processingIntentLabel, accountScopedModelCatalog,
-    tierPriced, withoutPrice } from './route_editor_primitives.js';
+    splitSessionTarget, tierPriced, withoutPrice } from './route_editor_primitives.js';
 import { catalogPrograms } from './model_program.js';
 import { modelChooserHtml, bindModelChoosers } from './model_chooser.js';
 import { createAgentModelCatalog } from './agent_model_catalog.js';
@@ -197,6 +197,8 @@ function rowErrors(row, index, ids, rows = null, inherited = '', computers) {
             || (parts.length === 2 && !parts[1])) {
             errors.push('needs its agent-session target as harness or harness=model, without whitespace or legacy :effort.');
         }
+        const family = modelFamilySelectorError(splitSessionTarget(target).model);
+        if (family) errors.push(`${family}.`);
     }
     if (row?.effort && !EFFORT_CHOICES.includes(String(row.effort))) errors.push('has an unsupported reasoning effort.');
     if (row?.processing_preference && !PROCESSING_CHOICES.includes(row.processing_preference)) errors.push('needs Standard, Fast, Flex or inherited processing.');
@@ -280,9 +282,9 @@ function lastReview(row, state) {
         || pool.last_executions?.[row.subagent_id]);
 }
 
-// The effort select's empty option is Auto: the owner's chat range, whose top a marked row reviews at.
+// Auto: an ordinary row takes the asking work's effort, a marked row reviews at the top of the chat range.
 function effortDefaultLabel(row) {
-    return row.review_eligible === true ? 'Auto (reviews at the top of the chat range)' : 'Auto (chat range)';
+    return row.review_eligible === true ? 'Auto (reviews at the top of the chat range)' : 'Auto (work’s effort)';
 }
 
 // A level in the model name (`cursor=…-xhigh`, `claudexor::agy=…-high`) is the row's effort: the facet reads it instead of offering a select, and the owner's pick of such a model clears a pin.
@@ -292,7 +294,7 @@ function effortFacetHtml(row, ordinal) {
     if (named) {
         return `<span class="ui-control available-subagent-readonly" data-subagent-effort-named="${escapeHtml(named)}" aria-label="Reasoning effort for Subagent ${ordinal}">${escapeHtml(effortLabel(named))} · in the model name</span>`;
     }
-    return effortSelectHtml(`data-subagent-field="effort" aria-label="Reasoning effort for Subagent ${ordinal}"`, row.effort || '', 'the chat range', effortDefaultLabel(row));
+    return effortSelectHtml(`data-subagent-field="effort" aria-label="Reasoning effort for Subagent ${ordinal}"`, row.effort || '', 'within the chat range', effortDefaultLabel(row));
 }
 
 /**
@@ -621,7 +623,7 @@ function agentPageHtml(row, state, index, live) {
                 ${use('review_eligible', 'Reviewer', state.tickCaption, row.review_eligible === true)}
                 ${live && recheck ? use('rechecks_flags', 'Re-checks flagged actions', 'The second look at a step the Safety Supervisor flags. One agent holds it.', saved.rechecks_flags === true) : ''}
             </div>
-            <p class="ui-status agent-status" data-subagent-status data-tone="${escapeHtml(status.tone)}">${escapeHtml(status.text)}</p>
+            <p class="ui-status agent-status" data-subagent-status data-tone="${escapeHtml(status.tone)}">${escapeHtml(status.pageText || status.text)}</p>
             ${reviewLinesHtml(row, state, index)}`)}
             ${card('What it is good at', form.purpose(''), 'Ouroboros reads this when it chooses a subagent.')}
             ${card('Runs on', `${form.route}${form.meta}${form.more}
@@ -839,7 +841,7 @@ export function createAvailableSubagentsEditor({
             const statusEl = el.querySelector('[data-subagent-status]');
             if (statusEl) {
                 // A page of Settings has room for the sentence; a card's head keeps the word, the sentence its title.
-                Object.assign(statusEl, page ? { textContent: status.text } : { textContent: status.label, title: status.text });
+                Object.assign(statusEl, page ? { textContent: status.pageText || status.text } : { textContent: status.label, title: status.text });
                 statusEl.dataset.tone = status.tone;
             }
             // Every line below the head is patched in place: a Reviewer or row switch never rebuilds the card.

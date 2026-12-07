@@ -1298,7 +1298,7 @@ test('every card carries the Reviewer box and its Review cost; a marked API row 
     assert.match(availableSubagentRowMarkup(apiRow({ review_eligible: true, effort: '' }), QUIET_STATE, 0),
         /<option value="" selected>Auto \(reviews at the top of the chat range\)<\/option>/);
     assert.match(availableSubagentRowMarkup(apiRow({ effort: '' }), QUIET_STATE, 0),
-        /<option value="" selected>Auto \(chat range\)<\/option>/);
+        /<option value="" selected>Auto \(work’s effort\)<\/option>/);
     // A session is spoken as a seat and time, and has no packet delivery.
     const session = availableSubagentRowMarkup(sessionRow({ review_eligible: true }), QUIET_STATE, 0);
     assert.match(session, /data-subagent-review-facts>uses a session seat and time</);
