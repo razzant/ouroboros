@@ -1155,7 +1155,8 @@ def test_one_screen_separates_the_authors_decision_from_whether_that_exact_answe
             assert served.value.ok, served.value.status
             rows = served.value.json()["messages"]
             for name, tid in tids.items():
-                # Main annotates the current ending's carrier, not its compact historical publication receipt.
+                # Main annotates the current ending's carrier; a root receipt copying its publication's ending reads that
+                # same current ending (``restate_copied_endings``), so every row of the task states one sending.
                 said = {stated_by(row) for row in rows if row.get("task_id") == tid} - {None}
                 record["reloaded"][name] = sorted(map(str, said))
                 expected = (() if name not in author else ("answer_sent",) if name in repainted

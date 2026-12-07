@@ -43,7 +43,7 @@ from ouroboros.gateway.completion_gist import short_gist
 from ouroboros.post_task_checkpoint import post_task_synthesis_is_open
 from ouroboros.project_completion_facts import (
     PageRooms, apply_current_ending, attach_current_outcomes, copied_answer_row, copy_task_summary_metadata as _copy_task_summary_metadata,
-    matches_history_attempt, matches_result_attempt, recorded_attempt, remember_terminal, same_attempt_ending,
+    matches_history_attempt, matches_result_attempt, recorded_attempt, remember_terminal, restate_copied_endings, same_attempt_ending,
 )
 from ouroboros.project_dialogue import ORIGIN_ADDRESSED_NOTICE_TYPES, SUBJECT_ROW_TYPES
 from ouroboros.room_appearances import frame_project, room_project
@@ -500,12 +500,13 @@ def _annotate_terminal_task_truth(
             rooms.reads = cache.get(_READS)  # never removed once the page's first read set it
             has_ending = task_id in finalizing_tasks or task_id in terminal_status_by_task
             offer = continuation_offer(result, task_id) if has_ending else None
+            result = rooms.with_saved_publication(endings, result) if has_ending else result
             current = attach_current_outcomes(endings, result, data_dir, offer=offer, open_phase=open_phase, rooms=rooms)
             if has_ending or task_id in unfinished_tasks:
-                # An answered open result is its task's current truth too (its rows carry it with
-                # outcome_final False); an unread one stays unknown — no axis is invented for it.
-                terminal_truth_by_task[task_id] = same_attempt_ending(
-                    result, current, offer, final=has_ending and task_id not in finalizing_tasks, rooms=rooms)
+                # An answered open result is its task's current truth too (its rows carry it with outcome_final False; a
+                # settled one, the root receipts copying its ending too); an unread one stays unknown, no axis invented.
+                terminal_truth_by_task[task_id] = restate_copied_endings(endings, result, same_attempt_ending(
+                    result, current, offer, final=has_ending and task_id not in finalizing_tasks, rooms=rooms))
             if has_ending:
                 envelope = result.get("subagent_envelope")
                 evidence = (
