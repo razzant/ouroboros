@@ -187,28 +187,72 @@ def _separate_current_outcome(current, result, carriers):
 
 def _card_role_facts(result: dict, rooms, drive_root) -> dict:
     """Read-time ``initiator`` and ``card_role_meta`` for ``result``, fail-closed per task."""
-    from ouroboros.dialogue_store import OWNER_ROOMS
-    from ouroboros.project_placement import card_role_meta
+    from ouroboros.project_placement import card_role_meta, is_main_room_record
     from ouroboros.subagent_messages import initiator_meta
 
     init = initiator_meta(result)
     tid = str(result.get("task_id") or "")
     role_root = drive_root if drive_root is not None else getattr(rooms, "root", None)
+    cache = getattr(rooms, "role_cache", None) if rooms is not None else None
+    cache_key = (
+        tid, bool(result.get("project_id")), result.get("chat_id"),
+        result.get("title"), result.get("suggested_name"), result.get("model_coined_name"),
+        result.get("main_message_sent") is True,
+        bool(result.get("owner_contacts")), bool(result.get("owner_quiz")),
+    ) if (isinstance(cache, dict) and tid) else None
+    if cache_key is not None and cache_key in cache:
+        return dict(cache[cache_key])
     try:
-        bound_chat = rooms(tid) if (rooms is not None and tid) else 0
-        bound = bool(result.get("project_id") or bound_chat)
+        checked_strict = False
+        bound = bool(result.get("project_id"))
+        if not bound and rooms is not None and tid:
+            if hasattr(rooms, "binding_chat"):
+                checked_strict = True
+                for candidate in (tid, result.get("parent_task_id"), result.get("root_task_id")):
+                    key = str(candidate or "").strip()
+                    if key and rooms.binding_chat(key):
+                        bound = True
+                        break
+            elif rooms(tid):
+                bound = True
         chat = result.get("chat_id")
-        reserved_chats = ({int(p["chat_id"]) for p in (getattr(rooms, "reserved", None) or {}).values()
-                           if p.get("chat_id") is not None} if rooms is not None else set())
         if bound:
             main_room = False
         elif isinstance(chat, int) and not isinstance(chat, bool):
-            main_room = OWNER_ROOMS[0] <= chat <= OWNER_ROOMS[1] and chat not in reserved_chats
+            if chat == 1:
+                main_room = True
+            else:
+                reserved_map = getattr(rooms, "reserved", None) if rooms is not None else None
+                if reserved_map is None and role_root is not None:
+                    from ouroboros.project_admission import reserved_rooms
+
+                    reserved_map = {str(p["id"]): p for p in reserved_rooms(role_root)}
+                reserved_chats = frozenset(
+                    int(p["chat_id"]) for p in (reserved_map or {}).values() if p.get("chat_id") is not None
+                )
+                placed_chats = getattr(rooms, "placed", None) if rooms is not None else None
+                if placed_chats is None and role_root is not None:
+                    from ouroboros.place_arrivals import place_room_chats
+
+                    placed_chats = frozenset(int(c) for c in place_room_chats(role_root))
+                main_room = is_main_room_record(
+                    result, drive_root=role_root, project_chat_ids=reserved_chats,
+                    place_chats=placed_chats or frozenset(),
+                )
         else:
             main_room = None
-        return {**init, **card_role_meta(result, bound=bound, main_room=main_room, drive_root=role_root)}
+        facts = {
+            **init,
+            **card_role_meta(
+                result, bound=bound, main_room=main_room, drive_root=role_root,
+                check_binding=not checked_strict,
+            ),
+        }
     except Exception:
-        return {**init, "convertible_to_project": False}
+        facts = {**init, "convertible_to_project": False}
+    if cache_key is not None:
+        cache[cache_key] = dict(facts)
+    return facts
 
 
 def attach_current_outcomes(carriers, result, drive_root, *, offer, open_phase=None, rooms=None):
@@ -249,18 +293,19 @@ def attach_current_outcomes(carriers, result, drive_root, *, offer, open_phase=N
         if not status:
             status = recorded.get("status") if carrier.get("system_type") == "task_summary" else None
         publication_attempt = recorded_attempt(carrier)
+        same_carrier_attempt = matches_history_attempt(carrier, attempt)
         if attempt is None or publication_attempt in (None, attempt):
             for key, value in backfill.items():
                 if key == "convertible_to_project":
                     if not carrier.get("msg_type"):
                         carrier[key] = value
                 elif key == "main_message_sent":
-                    if not carrier.get("msg_type") and key not in carrier:
+                    if same_carrier_attempt and not carrier.get("msg_type") and key not in carrier:
                         carrier[key] = value
                 elif key not in carrier:
                     carrier[key] = value
-            if isinstance(carrier.get("historical_terminal"), dict) and (
-                attempt is None or recorded_attempt(carrier["historical_terminal"]) in (None, attempt)
+            if isinstance(carrier.get("historical_terminal"), dict) and same_carrier_attempt and matches_history_attempt(
+                {**carrier["historical_terminal"], "system_type": "task_summary"}, attempt
             ):
                 for key, value in backfill.items():
                     if key == "convertible_to_project":
@@ -368,19 +413,39 @@ class PageRooms:
     nothing reads neither. A failed snapshot builds nothing, and the next question reads again. ``reads`` (the page's
     ``TaskReads``) and ``answer_ids`` share each pinned answer's words and id among its cards (``current_answer``)."""
 
-    __slots__ = ("root", "_resolve", "reads", "answer_ids")
+    __slots__ = ("root", "_resolve", "_placed", "reads", "answer_ids", "role_cache")
 
     def __init__(self, root) -> None:
-        self.root, self._resolve, self.reads, self.answer_ids = root, None, None, {}
+        self.root, self._resolve, self._placed, self.reads, self.answer_ids, self.role_cache = (
+            root, None, None, None, {}, {}
+        )
 
-    def __call__(self, task_id, parent_task_id="", root_task_id="") -> int:
+    def _ensure_resolver(self):
         from ouroboros.project_admission import reserved_rooms
         from ouroboros.projects_registry import RoomResolver
 
         if self._resolve is None:
             reserved = {str(row["id"]): row for row in reserved_rooms(self.root)}
             self._resolve = RoomResolver(self.root, strict=True, reserved=reserved)
-        return self._resolve(task_id, parent_task_id, root_task_id)
+        return self._resolve
+
+    @property
+    def reserved(self):
+        return self._ensure_resolver().reserved
+
+    @property
+    def placed(self):
+        if self._placed is None:
+            from ouroboros.place_arrivals import place_room_chats
+
+            self._placed = frozenset(int(c) for c in place_room_chats(self.root))
+        return self._placed
+
+    def binding_chat(self, task_id: str) -> int:
+        return self._ensure_resolver().binding_chat(task_id)
+
+    def __call__(self, task_id, parent_task_id="", root_task_id="") -> int:
+        return self._ensure_resolver()(task_id, parent_task_id, root_task_id)
 
 
 def answer_room(root, row, *, strict: bool = False, rooms=None) -> int | None:
@@ -605,9 +670,27 @@ def remember_terminal(latest: dict, row: dict) -> dict:
         latest[task_id] = frozen
     receipt = {**facts, "historical_terminal": frozen}
     # Roots already have their published phase and time. A nested card can have only
-    # this receipt to explain its ending; a recovered answer also needs its custody facts.
-    if row.get("summary_kind") == "terminal_result_projection" or row.get("finalization_recovery"):
+    # this receipt to explain its ending; a recovered answer also needs its custody facts;
+    # and a root receipt with a material caveat/review override keeps its details on replay
+    # so sparse receipt-only pages never fold a card with material warnings.
+    material_ending = False
+    if row.get("summary_kind") == "terminal_root_projection":
+        if (isinstance(row.get("review_overrides"), dict) and row["review_overrides"]) or (
+            isinstance(row.get("delegated_runs_unreconciled"), list) and row["delegated_runs_unreconciled"]
+        ):
+            material_ending = True
+        elif row.get("outcome_axes") or row.get("reason_code"):
+            from ouroboros import project_dialogue as dialogue
+
+            exec_axis = (row.get("outcome_axes") or {}).get("execution") if isinstance(row.get("outcome_axes"), dict) else None
+            material_ending = (
+                bool(dialogue._completion_verdict(row, {}, include_review_details=False))
+                or (isinstance(exec_axis, dict) and exec_axis.get("plan_review") == "awaiting")
+            )
+    if row.get("summary_kind") == "terminal_result_projection" or row.get("finalization_recovery") or material_ending:
         receipt.update(recorded_ending_details(row))
+        if material_ending and isinstance(row.get("review_overrides"), dict):
+            receipt["review_overrides"] = dict(row["review_overrides"])
     _copy_recorded_outcomes(receipt, row)
     return receipt
 

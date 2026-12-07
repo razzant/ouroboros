@@ -79,9 +79,9 @@ def _emit_live_log(tools: ToolRegistry, payload: Dict[str, Any]) -> None:
         enriched.pop("args", None)  # the exact call remains in the task's own retained evidence
         enriched.pop("result_preview", None)
     meta = _tool_task_metadata(tools)
-    for key in ("parent_task_id", "root_task_id"):
-        if meta.get(key) and not enriched.get(key):
-            enriched[key] = meta.get(key)
+    from ouroboros.subagent_messages import initiator_meta
+    for key, val in {**initiator_meta(meta), **{k: meta[k] for k in ("parent_task_id", "root_task_id", "schedule_name") if meta.get(k)}}.items():
+        enriched.setdefault(key, val)
     # Tools share the cognitive-operation idle lease;
     # a timeout/late notice deliberately does NOT close the lease because the
     # worker thread may still be running after the logical caller returned.

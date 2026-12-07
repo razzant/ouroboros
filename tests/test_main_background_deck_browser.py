@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import pytest
 
@@ -165,8 +166,8 @@ def _seed_main_quiet_feed(root: Path) -> None:
         summary_fields={"schedule_name": "Hourly health sweep", "wake_silent": True, "quiet_effective": True},
     )
 
-    # 2b. Clean speaking consciousness wake (owner 2A): its proactive_message bubble stays an anchor,
-    #     while its clean green Done card folds alongside adjacent background cards.
+    # 2b. Clean speaking consciousness wake (owner 2A): its proactive_message bubble stays an unstacked visible anchor
+    #     AFTER its clean green Done card, while its clean green Done card folds alongside adjacent background cards!
     add_task_card(
         "bg-speaking-wake-1",
         minute=21,
@@ -182,6 +183,14 @@ def _seed_main_quiet_feed(root: Path) -> None:
         },
         summary_fields={"initiator": "consciousness", "main_message_sent": True},
     )
+    ds.append(root, "chat", {
+        "chat_id": 1,
+        "ts": (start + timedelta(minutes=21, seconds=30)).isoformat(),
+        "direction": "out",
+        "type": "proactive_message",
+        "task_id": "bg-speaking-wake-1",
+        "text": "Good morning — the nightly checks finished cleanly.",
+    }, feed=True)
 
     # 3. Unclean quiet wake with an independent review override must NEVER fold into the stack!
     add_task_card(
@@ -203,32 +212,6 @@ def _seed_main_quiet_feed(root: Path) -> None:
         summary_fields={"initiator": "consciousness", "wake_silent": True, "quiet_effective": True},
     )
 
-    # 4. Unfinished running Presence task_evidence row (Bug #3): stays unstacked and NEVER flashes Turn into project.
-    live_ts = (start + timedelta(minutes=25)).isoformat()
-    seed_result(root, "bg-presence-live-1", {
-        "task_id": "bg-presence-live-1",
-        "status": "running",
-        "chat_id": 1,
-        "text": "Reading latest messages in Abstract Ouroboros Chat...",
-        "metadata": presence_meta,
-    })
-    ds.append(root, "progress", {
-        "chat_id": 1,
-        "ts": live_ts,
-        "task_id": "bg-presence-live-1",
-        "text": "Reading latest messages in Abstract Ouroboros Chat...",
-        "direction": "out",
-        "is_progress": True,
-        "place_origin": {
-            "place_id": "tg:abstract-chat",
-            "place_label": "Abstract Ouroboros Chat",
-            "provider": "Telegram",
-            "wakes": ["reply"],
-            "labels": {"reply": "reply to it"},
-            "actor": {"label": "Wernisag"},
-        },
-    }, feed=True)
-
 
 def _save_shot(page, tmp_path: Path, name: str) -> None:
     dest = producer_evidence_dir(tmp_path, "main-background-deck")
@@ -241,14 +224,63 @@ def test_main_unified_background_deck_and_convert_gating(direct_server_with_data
 
     root = Path(direct_server_with_data["data_dir"])
     _seed_main_quiet_feed(root)
-    errors: list[str] = []
+    errors: list[dict] = []
+    http_errors: list[dict] = []
 
     with sync_playwright() as pw:
         browser = pw.chromium.launch(headless=True)
         page = browser.new_page(viewport={"width": 1280, "height": 800})
-        page.on("pageerror", lambda exc: errors.append(f"pageerror: {exc}"))
-        page.on("console", lambda msg: msg.type == "error" and errors.append(f"console: {msg.text}"))
+        page.on("pageerror", lambda exc: errors.append({"kind": "pageerror", "text": str(exc)}))
+        page.on("console", lambda msg: msg.type == "error" and errors.append({
+            "kind": "console", "text": msg.text, "location": msg.location,
+        }))
+        page.on("response", lambda resp: resp.status >= 400 and http_errors.append({
+            "url": resp.url, "status": resp.status,
+        }))
         try:
+            # Intercept /api/chat/history to append one genuinely unfinished live Presence task_evidence row
+            # (exact wire shape produced by history.py:615 for a running Presence turn without boot-recovery failure).
+            def _augment_history(route):
+                resp = route.fetch()
+                body = json.loads(resp.text())
+                if isinstance(body, dict) and isinstance(body.get("messages"), list):
+                    body["messages"].append({
+                        "task_id": "bg-presence-live-1",
+                        "ts": "2026-10-22T10:25:00+00:00",
+                        "role": "system",
+                        "system_type": "task_evidence",
+                        "text": "",
+                        "is_progress": False,
+                        "narration": False,
+                        "task_phase": "unfinished",
+                        "outcome_final": False,
+                        "convertible_to_project": False,
+                        "place_origin": {
+                            "place_id": "tg:abstract-chat",
+                            "place_label": "Abstract Ouroboros Chat",
+                            "provider": "Telegram",
+                            "wakes": ["reply"],
+                            "labels": {"reply": "reply to it"},
+                            "actor": {"label": "Wernisag"},
+                        },
+                        "tool_evidence": {
+                            "observations": [{
+                                "key": "tool:bg-presence-live-1:ev-live-1",
+                                "tool": "read_file",
+                                "receipt": False,
+                                "fact": "started",
+                                "live": False,
+                                "hostError": False,
+                                "ts": "2026-10-22T10:25:00+00:00",
+                                "status": "unknown",
+                            }],
+                            "legacy": {"calls": 0, "errors": 0, "wait_ended": False, "unknown": False},
+                            "coverage": {"matched": 1, "shown": 1, "gaps": []},
+                        },
+                    })
+                route.fulfill(response=resp, body=json.dumps(body))
+
+            page.route("**/api/chat/history*", _augment_history)
             _open(page, direct_server_with_data["url"])
             page.locator(f'{MAIN} .chat-live-card[data-task-id="bg-speaking-wake-1"][data-deck="closed"]').wait_for(
                 state="visible", timeout=10000
@@ -262,15 +294,24 @@ def test_main_unified_background_deck_and_convert_gating(direct_server_with_data
             owner_convert = owner_card.locator("button").filter(has_text="Turn into project")
             assert owner_convert.count() >= 1 and owner_convert.first.is_visible()
 
+            # 1a. Speaking wake's proactive_message bubble (owner 2A) stays visible & unstacked beside the deck!
+            proactive_bubble = page.locator(f'{MAIN} .chat-bubble.assistant').filter(
+                has_text="Good morning — the nightly checks finished cleanly."
+            )
+            assert proactive_bubble.count() == 1 and proactive_bubble.first.is_visible()
+            assert proactive_bubble.first.get_attribute("data-deck") is None
+
             # 1b. Unclean quiet wake with review override: stays OUTSIDE the stack and visible!
             warn_card = page.locator(f'{MAIN} .chat-live-card[data-task-id="bg-review-warn-1"]')
             assert warn_card.is_visible()
             assert warn_card.get_attribute("data-deck") is None
             assert warn_card.get_attribute("data-bg-foldable") is None
 
-            # 1c. Unfinished Presence task_evidence (Bug #3): stays unstacked and NEVER flashes Turn into project.
+            # 1c. Genuine unfinished Presence task_evidence (Bug #3): NOT failed, stays unstacked, NEVER flashes Turn into project.
             live_presence = page.locator(f'{MAIN} .chat-live-card[data-task-id="bg-presence-live-1"]')
             assert live_presence.is_visible()
+            assert live_presence.get_attribute("data-finished") == "0"
+            assert "error" not in (live_presence.locator(".chat-live-phase").get_attribute("class") or "")
             assert live_presence.get_attribute("data-deck") is None
             assert live_presence.locator("button").filter(has_text="Turn into project").count() == 0
             live_presence.click(button="right")
@@ -386,8 +427,20 @@ def test_main_unified_background_deck_and_convert_gating(direct_server_with_data
                     page.evaluate(_FRAMES)
 
             maintenance = "/api/claudexor/maintenance/harnesses"
-            unexpected = [e for e in errors if maintenance not in e and "503" not in e]
-            assert not unexpected, unexpected
+            unexpected_console = [
+                e for e in errors
+                if not (
+                    e.get("kind") == "console"
+                    and urlsplit((e.get("location") or {}).get("url", "")).path == maintenance
+                    and "503" in str(e.get("text") or "")
+                )
+            ]
+            unexpected_http = [
+                e for e in http_errors
+                if not (urlsplit(e["url"]).path == maintenance and e["status"] == 503)
+            ]
+            assert not unexpected_console, {"console": unexpected_console, "http": http_errors}
+            assert not unexpected_http, unexpected_http
         finally:
             dest = producer_evidence_dir(tmp_path, "main-background-deck")
             dest.mkdir(parents=True, exist_ok=True)

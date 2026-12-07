@@ -13,6 +13,7 @@ import { childCauseFacts, isTerminalTaskDetail, taskCancelPending, taskDoneIsTer
 import { selectedRoute } from './harness_presentation.js';
 import { isoMicros, plainCauseText } from './utils.js';
 import { READ_EPOCH, syncContinueAction } from './task_continue.js';
+import { noteOrigin } from './task_origin.js';
 import { measure } from './layout_batch.js';
 import { fetchTaskDetailStrict, withinRequestLifetime } from './api_client.js';
 
@@ -359,6 +360,7 @@ export function foldCardMetrics(record, row, facts, selectedAttempt, recorded = 
     // attempt's own live carriers (progress, evidence, narration) keep folding exactly as before.
     const frozenEnding = row.task_phase === 'unfinished' && row.system_type === 'task_summary';
     selectCardAttempt(record, selectedAttempt ?? (frozenEnding ? null : attempt));
+    if (row.system_type === 'task_evidence') noteOrigin(record, row);
     const ownAttempt = attempt === record.cardAttempt;
     const owned = !frozenEnding && ownAttempt;
     // A `task_summary` row and the host's selected ending (`recorded`) state what an attempt recorded — a

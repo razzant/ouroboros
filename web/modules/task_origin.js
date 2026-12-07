@@ -139,12 +139,15 @@ export function noteOrigin(record, detail, place = detail?.place_origin) {
     return named || initChanged || convChanged || sentChanged || repChanged || quietChanged || matChanged || placed || painted;
 }
 
-/** Single UI consumer of the server's ``convertible_to_project`` truth (fail-closed until server confirms). */
+/** Single UI consumer of the server's ``convertible_to_project`` truth (pure predicate with pre-census fallback). */
 export function isCardConvertible(record, work = null) {
     if (!record || record.isSubagent) return false;
     if (typeof work?.convertible_to_project === 'boolean') return work.convertible_to_project;
     if (typeof record.convertibleToProject === 'boolean') return record.convertibleToProject;
-    return false;
+    const quiet = typeof record.quietEffective === 'boolean'
+        ? record.quietEffective : record.historicalTerminal?.quiet_effective === true;
+    return !record.placeOrigin && record.initiator !== 'consciousness'
+        && !record.scheduleReportOnly && !record.scheduleName && !quiet;
 }
 
 const UNCLEAN_BG_SELECTOR = '.model-fallback, .chat-live-card.subagent[data-finished="0"]';

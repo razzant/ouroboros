@@ -511,11 +511,24 @@ test('isCardConvertible fails closed and syncBackgroundFoldable folds clean back
     // Server boolean wins when no work snapshot overrides it.
     assert.equal(isCardConvertible(makeRec({ convertibleToProject: true, placeOrigin: { placeId: 'p' } })), true);
     assert.equal(isCardConvertible(makeRec({ convertibleToProject: false })), false);
-    // Fail-closed: missing convertible_to_project (e.g. starting presence-* card before state arrives) NEVER flashes button.
-    assert.equal(isCardConvertible(makeRec()), false);
+    // Pre-census fallback: ordinary live Main owner cards offer conversion from frame 1, while live
+    // Presence/consciousness/schedule frames (carrying origin via _emit_live_log) and legacy quiet cards stay false.
+    assert.equal(isCardConvertible(makeRec()), true);
     assert.equal(isCardConvertible(makeRec({ placeOrigin: { placeId: 'p' } })), false);
     assert.equal(isCardConvertible(makeRec({ initiator: 'consciousness' })), false);
     assert.equal(isCardConvertible(makeRec({ scheduleName: 'Daily' })), false);
+    assert.equal(isCardConvertible(makeRec({ historicalTerminal: { quiet_effective: true } })), false);
+    // Live tool_call_started frame carrying place_origin / initiator / schedule_name populates record immediately.
+    const livePresenceTool = summarizeChatLiveEvent({
+        type: 'tool_call_started', task_id: 'presence-1', tool: 'read_file',
+        place_origin: { place_id: 'tg:grp', place_label: 'Group', provider: 'Telegram', wakes: ['reply'], actor: { label: 'Alice' } },
+    });
+    const { prior: domPrior } = installDom();
+    try {
+        const livePresenceRec = makeRec({ finished: false });
+        noteOrigin(livePresenceRec, livePresenceTool, livePresenceTool.placeOrigin);
+        assert.equal(isCardConvertible(livePresenceRec), false);
+    } finally { restoreDom(domPrior); }
 
     // Wire preservation in CARD_META_KEYS and ENDING_WORDS (including initiator).
     const meta = cardMetaKeys({ convertible_to_project: false, main_message_sent: true, schedule_report_only: true, schedule_name: 'Nightly' });

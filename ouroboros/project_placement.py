@@ -74,8 +74,41 @@ def placement_basis(drive_root: Any, task_id: str, project_id: str, *, episodes:
     return project_admission_view(drive_root, bound or project_id, allow_unregistered=not bound)
 
 
+def is_main_room_record(
+    record: Any, *, drive_root: Any = None, project_chat_ids: Any = (), place_chats: Any = (),
+) -> bool | None:
+    """True when ``record`` lives in canonical Main (Web chat 1, non-reserved owner room, or
+    colliding Telegram DM not addressed to the Project); False for Project/Place/hidden/A2A rooms."""
+    from collections.abc import Mapping
+    from ouroboros.contracts.chat_id_policy import WEB_UI_CHAT_ID
+    from ouroboros.dialogue_store import OWNER_ROOMS
+
+    chat = record.get("chat_id") if isinstance(record, Mapping) else None
+    if not isinstance(chat, int) or isinstance(chat, bool):
+        return None
+    if chat == WEB_UI_CHAT_ID:
+        return True
+    if not (OWNER_ROOMS[0] <= chat <= OWNER_ROOMS[1]) or chat in place_chats:
+        return False
+    if chat not in project_chat_ids:
+        return True
+    if drive_root is None:
+        return False
+    from ouroboros.main_room_state import _is_colliding_telegram_dm_task
+
+    meta = record.get("metadata") if isinstance(record.get("metadata"), Mapping) else {}
+    return _is_colliding_telegram_dm_task(
+        drive_root, chat, meta.get("source") or record.get("source"),
+        meta.get("client_message_id") or record.get("client_message_id"),
+        meta.get("reply_to") or record.get("reply_to"),
+        record.get("origin_message_ref") or meta.get("origin_message_ref"),
+        frozenset(project_chat_ids),
+    )
+
+
 def convertible_to_project(
     record: Any, *, main_room: bool | None = None, bound: bool = False, drive_root: Any = None,
+    check_binding: bool = True,
 ) -> bool:
     """Single server truth for the Main card's 1-click ``Turn into project`` control (and row menu).
 
@@ -115,7 +148,7 @@ def convertible_to_project(
     is_continuation = bool(metadata.get("continuation") or record.get("continuation_admission"))
     if task_id and drive_root is not None:
         try:
-            if _work_binding(drive_root, task_id).get("project_id"):
+            if check_binding and _work_binding(drive_root, task_id).get("project_id"):
                 return False
             if is_continuation or record.get("continued_by"):
                 from supervisor.continuation_admission import verified_work_episodes
@@ -160,7 +193,7 @@ def convertible_to_project(
     return False
 
 
-def _had_main_delivery(record: Any) -> bool:
+def had_main_delivery(record: Any) -> bool:
     """True when ``record`` holds direct or historical evidence of a Main message or published Main quiz."""
     from collections.abc import Mapping
 
@@ -185,18 +218,22 @@ def _had_main_delivery(record: Any) -> bool:
     return False
 
 
+_had_main_delivery = had_main_delivery
+
+
 def card_role_meta(
     record: Any, *, main_room: bool | None = None, bound: bool = False, drive_root: Any = None,
+    check_binding: bool = True,
 ) -> dict:
     """Read-time card facts projected onto history rows and live frames beside ``initiator_meta``."""
     if not isinstance(record, dict):
         return {}
     facts: dict = {
         "convertible_to_project": convertible_to_project(
-            record, main_room=main_room, bound=bound, drive_root=drive_root,
+            record, main_room=main_room, bound=bound, drive_root=drive_root, check_binding=check_binding,
         )
     }
-    if _had_main_delivery(record):
+    if had_main_delivery(record):
         facts["main_message_sent"] = True
     return facts
 

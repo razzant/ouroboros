@@ -166,6 +166,8 @@ class HistoricalTerminal(CompletionLineFields, WorkTitleField, total=False):
     terminal_delivery: Dict[str, Any]
     suggested_name: str
     schedule_name: str
+    initiator: str
+    continue_requester: str
     place_origin: Dict[str, Any]
     wake_silent: bool
     quiet_effective: bool
@@ -320,6 +322,8 @@ class ChatHistoryMessage(HostNoticeField, AgentNoteFields, CompletionLineFields,
     review_projection: Dict[str, Any]
     suggested_name: str
     schedule_name: str
+    initiator: str
+    continue_requester: str
     place_origin: Dict[str, Any]
     wake_silent: bool
     quiet_effective: bool

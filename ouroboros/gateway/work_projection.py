@@ -653,6 +653,71 @@ def _snapshot(drive_root: Any, owners: List[Mapping[str, Any]], raw: Dict[str, M
     return projected
 
 
+def _work_convertible(
+    drive_root: Any, work_id: str, current_id: str, entry: Dict[str, Any], work: Dict[str, Any],
+    room_row: Dict[str, Any], current_row: Optional[Dict[str, Any]], durable: Optional[Dict[str, Any]],
+    facts: Any, raw: Dict[str, Mapping[str, Any]], bindings: Mapping[str, Any], obs: _Observations,
+    project_chat_ids: frozenset[int] | None, place_chats: frozenset[int] | None,
+) -> bool:
+    """Resolve ``convertible_to_project`` for one projected work across its verified episode family."""
+    from ouroboros.project_placement import convertible_to_project, is_main_room_record
+
+    raw_room = room_row.get("chat_id")
+    try:
+        room_int = int(raw_room) if raw_room is not None and not isinstance(raw_room, bool) else None
+    except (TypeError, ValueError):
+        room_int = None
+    family_ids = [work_id, current_id, *entry["roots"]]
+    if work_id != current_id:
+        try:
+            from supervisor.continuation_admission import verified_work_episodes
+
+            family_ids.extend(verified_work_episodes(drive_root, current_id))
+        except Exception:
+            pass
+        seen_walk: set[str] = set()
+        walk_cur = current_id
+        while walk_cur and walk_cur not in seen_walk:
+            seen_walk.add(walk_cur)
+            family_ids.append(walk_cur)
+            wsrc = raw.get(walk_cur) or obs.result(walk_cur) or {}
+            wcont = _continuation(wsrc)
+            walk_cur = str(wcont.get("predecessor_task_id") or wsrc.get("original_task_id") or "")
+    family_ids_unique = tuple(dict.fromkeys(tid for tid in family_ids if tid))
+    family_bound = bool(work.get("project_id")) or any(
+        durable_binding({}, tid, bindings) for tid in family_ids_unique
+    )
+    if not family_bound and not bindings and work_id != current_id:
+        try:
+            from ouroboros.projects_registry import project_binding_for_task
+
+            family_bound = any(bool(project_binding_for_task(drive_root, tid, strict=True)) for tid in family_ids_unique)
+        except Exception:
+            family_bound = True
+    raw_entry = raw.get(current_id) if isinstance(raw.get(current_id), Mapping) else None
+    conv_src = durable or obs.result(current_id) or (facts if isinstance(facts, Mapping) and facts and facts is not raw_entry else None)
+    if family_bound or work.get("place_turn") or room_int is None:
+        return False
+    if room_int != 1:
+        if project_chat_ids is None or place_chats is None:
+            return False
+        room_rec = {**(conv_src or raw_entry or current_row or {}), "chat_id": room_int}
+        if is_main_room_record(room_rec, drive_root=drive_root, project_chat_ids=project_chat_ids, place_chats=place_chats) is not True:
+            return False
+    if work_id != current_id:
+        first_src = obs.result(work_id)
+        if first_src:
+            return convertible_to_project(first_src, main_room=True, bound=False)
+        return convertible_to_project(conv_src or raw_entry or current_row, main_room=True, bound=False, drive_root=drive_root)
+    if conv_src:
+        return convertible_to_project(conv_src, main_room=True, bound=False, drive_root=drive_root)
+    if isinstance((raw_entry or {}).get("convertible_to_project"), bool):
+        return raw_entry["convertible_to_project"]
+    if work.get("kind") == "direct":
+        return True
+    return convertible_to_project(raw_entry or current_row, main_room=True, bound=False)
+
+
 def _project(drive_root: Any, owners: List[Mapping[str, Any]], raw: Dict[str, Mapping[str, Any]],
              complete: bool, obs: _Observations, bindings: Mapping[str, Any],
              questions: Iterable[Mapping[str, Any]] = (),
@@ -723,14 +788,24 @@ def _project(drive_root: Any, owners: List[Mapping[str, Any]], raw: Dict[str, Ma
             entry["unbound_start"] = True
     works: List[Dict[str, Any]] = []
     moved: Dict[str, List[Dict[str, Any]]] = {}  # owner actions the measurement placed in a room not their work's
-    try:
-        from ouroboros.place_arrivals import place_room_chats
-        from ouroboros.projects_registry import list_reserved_projects
+    project_chat_ids: frozenset[int] | None = frozenset()
+    place_chats: frozenset[int] | None = frozenset()
+    if groups:
+        try:
+            from ouroboros.projects_registry import list_reserved_projects
 
-        project_chat_ids = frozenset(int(p["chat_id"]) for p in list_reserved_projects(drive_root, strict=False) if p.get("chat_id") is not None)
-        place_chats = frozenset(int(c) for c in place_room_chats(drive_root))
-    except Exception:
-        project_chat_ids, place_chats = frozenset(), frozenset()
+            project_chat_ids = frozenset(
+                int(p["chat_id"]) for p in list_reserved_projects(drive_root, strict=True)
+                if p.get("chat_id") is not None
+            )
+        except Exception:
+            project_chat_ids = None
+        try:
+            from ouroboros.place_arrivals import place_room_chats
+
+            place_chats = frozenset(int(c) for c in place_room_chats(drive_root))
+        except Exception:
+            place_chats = None
     unconfirmed: List[str] = []  # tasks whose action address the measurement could not prove
     # The census rows' own names: what a sleep waits for is said by them, never by an id or a new read.
     names = {task_id: _first_name(facts) for task_id, facts in raw.items()}
@@ -863,64 +938,10 @@ def _project(drive_root: Any, owners: List[Mapping[str, Any]], raw: Dict[str, Ma
                     project_id=str(room_row.get("project_id") or ""), since=_since(room_row), controls=controls)
         if presence_turn or (current_row or {}).get("kind") == "presence":
             work["place_turn"] = True  # a correspondent's Presence turn (the fact its controls read)
-        from ouroboros.dialogue_store import OWNER_ROOMS
-        from ouroboros.project_placement import convertible_to_project
-        raw_room = room_row.get("chat_id")
-        try:
-            room_int = int(raw_room) if raw_room is not None and not isinstance(raw_room, bool) else None
-        except (TypeError, ValueError):
-            room_int = None
-        family_ids = [work_id, current_id, *entry["roots"]]
-        if work_id != current_id:
-            try:
-                from supervisor.continuation_admission import verified_work_episodes
-
-                family_ids.extend(verified_work_episodes(drive_root, current_id))
-            except Exception:
-                pass
-            seen_walk: set[str] = set()
-            walk_cur = current_id
-            while walk_cur and walk_cur not in seen_walk:
-                seen_walk.add(walk_cur)
-                family_ids.append(walk_cur)
-                wsrc = raw.get(walk_cur) or obs.result(walk_cur) or {}
-                wcont = _continuation(wsrc)
-                walk_cur = str(wcont.get("predecessor_task_id") or wsrc.get("original_task_id") or "")
-        family_ids_unique = tuple(dict.fromkeys(tid for tid in family_ids if tid))
-        family_bound = bool(work.get("project_id")) or any(
-            durable_binding({}, tid, bindings) for tid in family_ids_unique
+        work["convertible_to_project"] = _work_convertible(
+            drive_root, work_id, current_id, entry, work, room_row, current_row, durable,
+            facts, raw, bindings, obs, project_chat_ids, place_chats,
         )
-        if not family_bound and not bindings and work_id != current_id:
-            try:
-                from ouroboros.projects_registry import project_binding_for_task
-
-                family_bound = any(bool(project_binding_for_task(drive_root, tid, strict=True)) for tid in family_ids_unique)
-            except Exception:
-                family_bound = True
-        is_main_room = (not family_bound and not work.get("place_turn")
-                        and room_int is not None and OWNER_ROOMS[0] <= room_int <= OWNER_ROOMS[1]
-                        and room_int not in project_chat_ids and room_int not in place_chats)
-        raw_entry = raw.get(current_id) if isinstance(raw.get(current_id), Mapping) else None
-        conv_src = durable or obs.result(current_id) or (facts if isinstance(facts, Mapping) and facts and facts is not raw_entry else None)
-        if family_bound or not is_main_room:
-            conv = False
-        elif work_id != current_id:
-            first_src = obs.result(work_id)
-            if first_src:
-                conv = convertible_to_project(first_src, main_room=True, bound=False)
-            else:
-                conv = convertible_to_project(
-                    conv_src or raw_entry or current_row, main_room=True, bound=False, drive_root=drive_root,
-                )
-        elif conv_src:
-            conv = convertible_to_project(conv_src, main_room=True, bound=False, drive_root=drive_root)
-        elif isinstance((raw_entry or {}).get("convertible_to_project"), bool):
-            conv = raw_entry["convertible_to_project"]
-        elif work.get("kind") == "direct":
-            conv = True
-        else:
-            conv = convertible_to_project(raw_entry or current_row, main_room=True, bound=False)
-        work["convertible_to_project"] = conv
         if entry.get("unbound_start"):
             work["unbound_start"] = True  # the Stop confirmation reads this (task_control_menu.js UNBOUND_STOP_BODY)
         if current_row is not None and current_row.get("lead"):

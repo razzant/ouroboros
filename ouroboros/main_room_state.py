@@ -3,7 +3,7 @@
 One bounded segment for the uncached round facts row (``loop_messages.append_context_facts``,
 exact ``subscription_census.quota_part`` pattern): bare dated facts with honest provenance,
 zero thresholds/timers/advice (BIBLE P5), zero KV-cache impact on cached blocks A'/D/B
-(CHECKLISTS #24), and strictly O(1) database round trips regardless of room count (L2).
+(CHECKLISTS #24), single read transaction, O(1) tail fast-path, and bounded indexed fallbacks.
 Missing or unreadable sources fail closed as ``unknown``/``untracked``/``stale_non_web_activity``.
 """
 from __future__ import annotations
@@ -19,7 +19,15 @@ log = logging.getLogger(__name__)
 _PREFIX = "main_room (partial facts, not proof): "
 _INBOUND_PAGE_SIZE = 32
 _INBOUND_MAX_PAGES = 16
+_TAIL_FAST_PATH_LIMIT = 64
+_NON_WEB_FEED_SCAN_CAP = 512
 _STAMP_LOOKBACK_CAP = 64
+# Non-feed chat row kinds on chat_id=1 that never advance rooms.revision (message_bus.py:1351-1355).
+_NON_FEED_CHAT_KINDS = frozenset((
+    "task_summary", "project_started", "project_handoff", "routing_options",
+    "skill_review", "quiz_answer", "quiz_closed", "task_model_wait",
+    "relay_entry", "secret_allow_result",
+))
 
 
 def _topology(root: pathlib.Path) -> Tuple[Dict[str, dict], FrozenSet[int], FrozenSet[int], Any]:
@@ -89,19 +97,19 @@ def _match_owner_record(
     return (row.seq, str(body.get("ts") or "").strip(), _inbound_channel(int(chat), body), _main_revision_of_row(body))
 
 
-def _scan_chat1_owner(
-    conn: Any, root: pathlib.Path, project_chats: FrozenSet[int], resolver: Any,
+def _scan_room_owner(
+    conn: Any, root: pathlib.Path, chat_id: int, project_chats: FrozenSet[int], resolver: Any, *, floor_seq: int = -1,
 ) -> Tuple[Optional[Tuple[int, str, str, Optional[int]]], bool]:
+    """Bounded paged scan (up to 512 inbound rows) on one room via ``dialogue_inbound`` strictly above ``floor_seq``."""
     from ouroboros import dialogue_store as ds
-    from ouroboros.contracts.chat_id_policy import WEB_UI_CHAT_ID
 
     before: Optional[int] = None
     for _ in range(_INBOUND_MAX_PAGES):
         records = conn.execute(
             f"{ds._SELECT} INDEXED BY dialogue_inbound "
-            "WHERE stream='chat' AND chat_id=? AND direction='in' AND kind IS NULL AND seq<? "
+            "WHERE stream='chat' AND chat_id=? AND direction='in' AND kind IS NULL AND seq>? AND seq<? "
             "ORDER BY seq DESC LIMIT ?",
-            (WEB_UI_CHAT_ID, ds._bound(before), _INBOUND_PAGE_SIZE),
+            (chat_id, floor_seq, ds._bound(before), _INBOUND_PAGE_SIZE),
         ).fetchall()
         if not records:
             return None, True
@@ -120,81 +128,115 @@ def _scan_chat1_owner(
 def _last_human_in_main(
     root: pathlib.Path, project_chats: FrozenSet[int], placed: FrozenSet[int], resolver: Any,
 ) -> Tuple[str, str, Optional[int], Optional[int]]:
-    """``(iso_ts_or_marker, channel, seq, main_rev)`` across canonical Main in ONE read transaction (strictly O(1))."""
+    """``(iso_ts_or_marker, channel, seq, main_rev)`` across canonical Main in ONE read transaction.
+
+    Uses an O(1) primary-key tail fast-path whenever at most 64 chat rows landed after the latest
+    ``chat_id=1`` owner message, falling back to bounded indexed room/Telegram probes otherwise.
+    """
     from ouroboros import dialogue_store as ds
     from ouroboros.contracts.chat_id_policy import WEB_UI_CHAT_ID
     from ouroboros.dialogue_store import OWNER_ROOMS
 
     try:
-        excluded_json = json.dumps(sorted(project_chats | placed | {WEB_UI_CHAT_ID}))
+        excluded_set = set(project_chats | placed | {WEB_UI_CHAT_ID})
         project_owner_chats = sorted(
             c for c in project_chats if c != WEB_UI_CHAT_ID and OWNER_ROOMS[0] <= c <= OWNER_ROOMS[1]
         )
         with ds.transaction(root, write=False) as conn:
-            newest, resolved = _scan_chat1_owner(conn, root, project_chats, resolver)
+            newest, resolved = _scan_room_owner(conn, root, WEB_UI_CHAT_ID, project_chats, resolver)
             unresolved = not resolved
             floor_seq = newest[0] if newest is not None else -1
 
-            # Non-Project, non-Place owner rooms: single indexed max-seq probe, decoding only the winning row.
-            before_other: Optional[int] = None
-            for _ in range(_INBOUND_MAX_PAGES):
-                row_max = conn.execute(
-                    "SELECT MAX(s) FROM (SELECT ("
-                    "  SELECT seq FROM dialogue INDEXED BY dialogue_inbound "
-                    "  WHERE stream='chat' AND chat_id=r.chat_id AND direction='in' AND kind IS NULL "
-                    "    AND seq>? AND seq<? ORDER BY seq DESC LIMIT 1"
-                    ") AS s FROM rooms r "
-                    "WHERE r.chat_id BETWEEN ? AND ? AND r.chat_id NOT IN (SELECT +value FROM json_each(?)) "
-                    "  AND (r.last_seq IS NULL OR r.last_seq>?))",
-                    (floor_seq, ds._bound(before_other), OWNER_ROOMS[0], OWNER_ROOMS[1], excluded_json, floor_seq),
-                ).fetchone()
-                cand_seq = row_max[0] if row_max is not None else None
-                if cand_seq is None:
-                    break
-                rec = conn.execute(f"{ds._SELECT} WHERE stream='chat' AND seq=?", (int(cand_seq),)).fetchone()
-                if rec is not None and (hit := _match_owner_record(root, rec, project_chats, resolver)):
-                    newest = hit
-                    floor_seq = hit[0]
-                    break
-                before_other = int(cand_seq)
+            # O(1) primary-key tail fast-path: inspect at most 64 chat rows newer than chat 1's owner row.
+            tail = conn.execute(
+                "SELECT seq, chat_id, direction, kind, client_message_id FROM dialogue "
+                "WHERE stream='chat' AND seq>? ORDER BY seq DESC LIMIT ?",
+                (floor_seq, _TAIL_FAST_PATH_LIMIT + 1),
+            ).fetchall()
+            if len(tail) <= _TAIL_FAST_PATH_LIMIT:
+                for seq_val, chat_val, dir_val, kind_val, cmid_val in tail:
+                    if (dir_val != "in" or kind_val is not None or not isinstance(chat_val, int)
+                            or chat_val == WEB_UI_CHAT_ID or not (OWNER_ROOMS[0] <= chat_val <= OWNER_ROOMS[1])
+                            or chat_val in placed):
+                        continue
+                    is_colliding = chat_val in project_chats
+                    if is_colliding and not (isinstance(cmid_val, str) and cmid_val.startswith("tg:")):
+                        continue
+                    rec = conn.execute(f"{ds._SELECT} WHERE stream='chat' AND seq=?", (int(seq_val),)).fetchone()
+                    if rec is not None and (hit := _match_owner_record(root, rec, project_chats, resolver)):
+                        newest = (hit[0], hit[1], "non_web" if is_colliding else hit[2], hit[3])
+                        break
             else:
-                unresolved = True
-
-            # Colliding Project chat IDs: probe ONLY telegram inbound index strictly above ``floor_seq``.
-            if project_owner_chats:
-                tg_idx = "dialogue_telegram_inbound" if ds.has_telegram_inbound_index(conn) else "dialogue_inbound"
-                proj_json = json.dumps(project_owner_chats)
-                before_tg: Optional[int] = None
-                found_dm = False
+                # Deep fallback when >64 rows landed in other rooms since chat 1's last owner row:
+                # probe active non-Project/non-Place owner rooms and page up to 512 rows per candidate room.
                 for _ in range(_INBOUND_MAX_PAGES):
-                    seqs = json.loads(conn.execute(
-                        f"SELECT json_group_array(seq) FROM (SELECT seq FROM dialogue INDEXED BY {tg_idx} "
-                        f"WHERE stream='chat' AND chat_id IN (SELECT +value FROM json_each(?)) "
-                        f"AND {ds._TELEGRAM_INBOUND} AND seq>? AND seq<? ORDER BY seq DESC LIMIT ?)",
-                        (proj_json, floor_seq, ds._bound(before_tg), _INBOUND_PAGE_SIZE),
-                    ).fetchone()[0])
-                    if not seqs:
+                    excluded_json = json.dumps(sorted(excluded_set))
+                    row_win = conn.execute(
+                        "SELECT chat_id, s FROM (SELECT r.chat_id AS chat_id, ("
+                        "  SELECT seq FROM dialogue INDEXED BY dialogue_inbound "
+                        "  WHERE stream='chat' AND chat_id=r.chat_id AND direction='in' AND kind IS NULL "
+                        "    AND seq>? ORDER BY seq DESC LIMIT 1"
+                        ") AS s FROM rooms r "
+                        "WHERE r.chat_id BETWEEN ? AND ? AND r.chat_id NOT IN (SELECT +value FROM json_each(?)) "
+                        "  AND (r.last_seq IS NULL OR r.last_seq>?)) "
+                        "WHERE s IS NOT NULL ORDER BY s DESC LIMIT 1",
+                        (floor_seq, OWNER_ROOMS[0], OWNER_ROOMS[1], excluded_json, floor_seq),
+                    ).fetchone()
+                    if row_win is None:
                         break
-                    marks = ",".join("?" for _ in seqs)
-                    recs = conn.execute(
-                        f"{ds._SELECT} WHERE stream='chat' AND seq IN ({marks}) ORDER BY seq DESC",
-                        tuple(seqs),
-                    ).fetchall()
-                    for rec in recs:
-                        if hit := _match_owner_record(root, rec, project_chats, resolver):
-                            newest = (hit[0], hit[1], "non_web", hit[3])
-                            found_dm = True
-                            break
-                    if found_dm or len(seqs) < _INBOUND_PAGE_SIZE:
+                    win_chat, cand_seq = int(row_win[0]), int(row_win[1])
+                    rec = conn.execute(f"{ds._SELECT} WHERE stream='chat' AND seq=?", (cand_seq,)).fetchone()
+                    if rec is not None and (hit := _match_owner_record(root, rec, project_chats, resolver)):
+                        newest = hit
+                        floor_seq = hit[0]
                         break
-                    next_before = int(seqs[-1])
-                    if before_tg is not None and next_before >= before_tg:
+                    room_hit, room_ok = _scan_room_owner(
+                        conn, root, win_chat, project_chats, resolver, floor_seq=floor_seq,
+                    )
+                    if not room_ok:
                         unresolved = True
-                        break
-                    before_tg = next_before
+                    if room_hit is not None and room_hit[0] > floor_seq:
+                        newest = room_hit
+                        floor_seq = room_hit[0]
+                    excluded_set.add(win_chat)
                 else:
-                    if not found_dm:
-                        unresolved = True
+                    unresolved = True
+
+                # Colliding Project chat IDs: probe ONLY telegram inbound index strictly above ``floor_seq``.
+                if project_owner_chats:
+                    tg_idx = "dialogue_telegram_inbound" if ds.has_telegram_inbound_index(conn) else "dialogue_inbound"
+                    proj_json = json.dumps(project_owner_chats)
+                    before_tg: Optional[int] = None
+                    found_dm = False
+                    for _ in range(_INBOUND_MAX_PAGES):
+                        seqs = json.loads(conn.execute(
+                            f"SELECT json_group_array(seq) FROM (SELECT seq FROM dialogue INDEXED BY {tg_idx} "
+                            f"WHERE stream='chat' AND chat_id IN (SELECT +value FROM json_each(?)) "
+                            f"AND {ds._TELEGRAM_INBOUND} AND seq>? AND seq<? ORDER BY seq DESC LIMIT ?)",
+                            (proj_json, floor_seq, ds._bound(before_tg), _INBOUND_PAGE_SIZE),
+                        ).fetchone()[0])
+                        if not seqs:
+                            break
+                        marks = ",".join("?" for _ in seqs)
+                        recs = conn.execute(
+                            f"{ds._SELECT} WHERE stream='chat' AND seq IN ({marks}) ORDER BY seq DESC",
+                            tuple(seqs),
+                        ).fetchall()
+                        for rec in recs:
+                            if hit := _match_owner_record(root, rec, project_chats, resolver):
+                                newest = (hit[0], hit[1], "non_web", hit[3])
+                                found_dm = True
+                                break
+                        if found_dm or len(seqs) < _INBOUND_PAGE_SIZE:
+                            break
+                        next_before = int(seqs[-1])
+                        if before_tg is not None and next_before >= before_tg:
+                            unresolved = True
+                            break
+                        before_tg = next_before
+                    else:
+                        if not found_dm:
+                            unresolved = True
 
         if unresolved:
             return "unknown", "unknown", None, None
@@ -206,50 +248,115 @@ def _last_human_in_main(
         return "unknown", "unknown", None, None
 
 
+def _is_main_feed_row(direction: Any, kind: Any, parent_task_id: Any, body: Mapping[str, Any]) -> bool:
+    """Whether a ``chat_id=1`` row counts as a Main feed revision (matching ``message_bus.py``)."""
+    from ouroboros.project_dialogue import SUBJECT_ROW_TYPES
+    from ouroboros.subagent_messages import CARD_ROW_PLACEMENTS, DELIVERY_KINDS
+
+    if direction == "in" or (kind is not None and kind in _NON_FEED_CHAT_KINDS):
+        return False
+    if body.get("is_progress") is True or body.get("card_row") in CARD_ROW_PLACEMENTS:
+        return False
+    if kind not in DELIVERY_KINDS:
+        text = str(body.get("text") or "").strip()
+        if not text or text == "\u200b":
+            return False
+    if kind not in DELIVERY_KINDS and kind not in SUBJECT_ROW_TYPES:
+        if parent_task_id is not None or str(body.get("delegation_role") or "").strip().lower() == "subagent":
+            return False
+    return True
+
+
 def _non_web_after_seen(
-    root: pathlib.Path, seen_int: int, last_human_seq: Optional[int], last_human_main_rev: Optional[int],
+    root: pathlib.Path, seen_int: int, raw_unread: int,
+    last_human_seq: Optional[int], last_human_main_rev: Optional[int],
 ) -> Optional[bool]:
-    """Whether a non-Web Main owner row landed after ``seen_int`` using stamped ``room_revisions["1"]`` only;
-    returns ``None`` when stamps cannot establish the boundary (fail closed to ``unknown``)."""
+    """Whether a non-Web Main owner row landed after ``seen_int`` (stamps first, else bounded Main feed count).
+    Returns ``None`` when the boundary cannot be established reliably (fail closed to ``unknown``)."""
     if isinstance(last_human_main_rev, int):
         return last_human_main_rev > seen_int
     if last_human_seq is None or last_human_seq < 0:
         return None
     from ouroboros import dialogue_store as ds
 
-    cap = _STAMP_LOOKBACK_CAP
+    raw_cap, stamp_cap = _NON_WEB_FEED_SCAN_CAP, _STAMP_LOOKBACK_CAP
     with ds.transaction(root, write=False) as conn:
         has_app = bool(conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='room_appearances'"
         ).fetchone())
-        prev_vals: List[int] = []
-        next_vals: List[int] = []
-        for op, order, bucket in (("<=", "DESC", prev_vals), (">", "ASC", next_vals)):
-            row = conn.execute(
-                "SELECT rev1 FROM (SELECT json_extract(body, '$.room_revisions.\"1\"') AS rev1 "
-                f"FROM dialogue INDEXED BY dialogue_room WHERE stream='chat' AND chat_id=1 AND seq{op}? "
-                f"ORDER BY seq {order} LIMIT ?) WHERE rev1 IS NOT NULL LIMIT 1",
-                (last_human_seq, cap),
+        rev_after_vals: List[int] = []
+        rev_before_vals: List[int] = []
+        after_feed_seqs: set[int] = set()
+
+        rows_after = conn.execute(
+            "SELECT seq, direction, kind, parent_task_id, body "
+            "FROM dialogue INDEXED BY dialogue_room "
+            "WHERE stream='chat' AND chat_id=1 AND seq>? "
+            "ORDER BY seq DESC LIMIT ?",
+            (last_human_seq, raw_cap),
+        ).fetchall()
+        raw_after_truncated = len(rows_after) >= raw_cap
+        for seq_val, dir_val, kind_val, parent_val, body_raw in rows_after:
+            body = ds.decode(body_raw) if isinstance(body_raw, str) else {}
+            if not isinstance(body, Mapping):
+                continue
+            rev1 = _main_revision_of_row(body)
+            if isinstance(rev1, int):
+                rev_after_vals.append(rev1)
+            if _is_main_feed_row(dir_val, kind_val, parent_val, body):
+                after_feed_seqs.add(int(seq_val))
+
+        row_before = conn.execute(
+            "SELECT rev1 FROM ("
+            "  SELECT json_extract(body, '$.room_revisions.\"1\"') AS rev1 "
+            "  FROM dialogue INDEXED BY dialogue_room "
+            "  WHERE stream='chat' AND chat_id=1 AND seq<=? "
+            "  ORDER BY seq DESC LIMIT ?"
+            ") WHERE rev1 IS NOT NULL LIMIT 1",
+            (last_human_seq, stamp_cap),
+        ).fetchone()
+        if row_before is not None and isinstance(row_before[0], int):
+            rev_before_vals.append(row_before[0])
+
+        app_after_truncated = False
+        if has_app:
+            app_after = conn.execute(
+                "SELECT d.seq, json_extract(d.body, '$.room_revisions.\"1\"') AS rev1 "
+                "FROM ("
+                "  SELECT stream, seq FROM room_appearances "
+                "  WHERE key='room:1' AND stream='chat' AND seq>? "
+                "  ORDER BY seq DESC LIMIT ?"
+                ") a JOIN dialogue d ON d.stream=a.stream AND d.seq=a.seq",
+                (last_human_seq, raw_cap),
+            ).fetchall()
+            app_after_truncated = len(app_after) >= raw_cap
+            for seq_val, rev1 in app_after:
+                if isinstance(rev1, int):
+                    after_feed_seqs.add(int(seq_val))
+                    rev_after_vals.append(rev1)
+            app_before = conn.execute(
+                "SELECT rev1 FROM ("
+                "  SELECT json_extract(d.body, '$.room_revisions.\"1\"') AS rev1 "
+                "  FROM ("
+                "    SELECT stream, seq FROM room_appearances "
+                "    WHERE key='room:1' AND stream='chat' AND seq<=? "
+                "    ORDER BY seq DESC LIMIT ?"
+                "  ) a JOIN dialogue d ON d.stream=a.stream AND d.seq=a.seq"
+                ") WHERE rev1 IS NOT NULL LIMIT 1",
+                (last_human_seq, stamp_cap),
             ).fetchone()
-            if row is not None and isinstance(row[0], int):
-                bucket.append(row[0])
-            if has_app:
-                app = conn.execute(
-                    "SELECT rev1 FROM (SELECT json_extract(d.body, '$.room_revisions.\"1\"') AS rev1 "
-                    f"FROM (SELECT stream, seq FROM room_appearances WHERE key='room:1' AND stream='chat' AND seq{op}? "
-                    f"ORDER BY seq {order} LIMIT ?) a JOIN dialogue d ON d.stream=a.stream AND d.seq=a.seq) "
-                    "WHERE rev1 IS NOT NULL LIMIT 1",
-                    (last_human_seq, cap),
-                ).fetchone()
-                if app is not None and isinstance(app[0], int):
-                    bucket.append(app[0])
-    if next_vals and min(next_vals) <= seen_int:
+            if app_before is not None and isinstance(app_before[0], int):
+                rev_before_vals.append(app_before[0])
+
+    if rev_after_vals and min(rev_after_vals) <= seen_int:
         return False
-    if prev_vals and max(prev_vals) >= seen_int:
+    if rev_before_vals and max(rev_before_vals) >= seen_int:
         return True
-    if seen_int == 0 and next_vals and min(next_vals) >= 1:
-        return True
-    return None
+    if len(after_feed_seqs) > raw_unread:
+        return False
+    if raw_after_truncated or app_after_truncated:
+        return None
+    return True
 
 
 def _web_unread(
@@ -288,7 +395,7 @@ def _web_unread(
             if last_human_channel == "unknown":
                 return "unknown"
             if last_human_channel == "non_web":
-                after = _non_web_after_seen(root, seen_int, last_human_seq, last_human_main_rev)
+                after = _non_web_after_seen(root, seen_int, raw, last_human_seq, last_human_main_rev)
                 if after is None:
                     return "unknown"
                 if after:
@@ -300,57 +407,67 @@ def _web_unread(
 
 
 def _main_questions(
-    root: pathlib.Path, projects: Dict[str, dict], project_chats: FrozenSet[int],
-    placed: FrozenSet[int], resolver: Any,
-) -> Tuple[str, str]:
-    """``(open_questions, unanswered_finished)`` visible and answerable in Main (sum matches Main's attention pill)."""
+    root: pathlib.Path, projects: Dict[str, dict], resolver: Any,
+) -> Tuple[str, str, str]:
+    """``(open_questions, unanswered_finished, unconfirmed_answers)`` matching Main's attention pill
+    (``main_decisions.question_waits``) from the exact same projected rows."""
     from ouroboros.contracts.chat_id_policy import WEB_UI_CHAT_ID
-    from ouroboros.gateway.main_decisions import question_display_rooms
+    from ouroboros.gateway.main_decisions import _native_question, question_display_rooms, question_waits
     from ouroboros.obligations import members
-    from ouroboros.owner_quiz import current_question
+    from ouroboros.owner_quiz import quiz_needs_retention
     from ouroboros.project_dialogue import project_question_pointer
     from ouroboros.task_results import load_task_result
 
     try:
         candidates = members(root, "owner_questions")
         if not candidates:
-            return "0", "0"
+            return "0", "0", "0"
         resolver.warm(list(candidates))
         project_ids = {int(row["chat_id"]): row["id"] for row in projects.values() if row.get("chat_id")}
         open_q: set[Tuple[str, str]] = set()
         finished_q: set[Tuple[str, str]] = set()
+        unconfirmed_q: set[Tuple[str, str]] = set()
         for task_id in candidates:
             result = load_task_result(root, task_id, strict=True)
             if not isinstance(result, dict):
-                return "unknown", "unknown"
+                return "unknown", "unknown", "unknown"
             quizzes = result.get("owner_quiz") or {}
             if not isinstance(quizzes, dict):
                 continue
-            current_blocks = {qid: blk for qid, blk in quizzes.items() if current_question(blk)}
-            if not current_blocks:
+            retained = {qid: blk for qid, blk in quizzes.items() if isinstance(blk, dict) and quiz_needs_retention(blk)}
+            if not retained:
                 continue
-            proof = question_display_rooms(root, task_id, current_blocks, rooms=resolver, project_ids=project_ids)
-            for quiz_id, block in current_blocks.items():
+            proof = question_display_rooms(root, task_id, retained, rooms=resolver, project_ids=project_ids)
+            for quiz_id, block in retained.items():
                 pub = block.get("publication_chat_id")
                 if not isinstance(pub, int) or isinstance(pub, bool) or block.get("publication_evidence") not in {"pre_exposure", "history"}:
-                    return "unknown", "unknown"
+                    return "unknown", "unknown", "unknown"
                 room = proof.get(quiz_id) or {}
                 if room.get("state") != "known":
-                    return "unknown", "unknown"
+                    return "unknown", "unknown", "unknown"
                 project = projects.get(room.get("project_id"))
-                target = open_q if block.get("state") == "open" else finished_q
                 if project:
-                    if not project_question_pointer({"task_id": task_id, "quiz_id": quiz_id}, block, project, result.get("owner_wait")):
-                        return "unknown", "unknown"
-                    target.add((task_id, str(quiz_id)))
-                elif (room.get("chat_id") == WEB_UI_CHAT_ID and not room.get("project_id")) or _is_canonical_main_chat(
-                    room.get("chat_id"), project_chats, placed
-                ):
-                    target.add((task_id, str(quiz_id)))
-        return str(len(open_q)), str(len(finished_q))
+                    projected = project_question_pointer({"task_id": task_id, "quiz_id": quiz_id}, block, project, result.get("owner_wait"))
+                    if not projected:
+                        return "unknown", "unknown", "unknown"
+                elif room.get("chat_id") == WEB_UI_CHAT_ID and not room.get("project_id"):
+                    projected = _native_question(task_id, quiz_id, block, result.get("owner_wait"))
+                else:
+                    continue
+                if not question_waits(projected):
+                    continue
+                q_state = projected.get("quiz_state")
+                key = (task_id, str(quiz_id))
+                if q_state == "open":
+                    open_q.add(key)
+                elif q_state == "expired_terminal":
+                    finished_q.add(key)
+                elif q_state == "answered":
+                    unconfirmed_q.add(key)
+        return str(len(open_q)), str(len(finished_q)), str(len(unconfirmed_q))
     except Exception:
         log.debug("Main questions read failed", exc_info=True)
-        return "unknown", "unknown"
+        return "unknown", "unknown", "unknown"
 
 
 def _is_colliding_telegram_dm_task(
@@ -431,15 +548,17 @@ def main_room_snapshot(
         log.debug("Main room topology read failed", exc_info=True)
         return {
             "web_unread": "unknown", "last_human": "unknown",
-            "open_questions": "unknown", "unanswered_finished": "unknown", "active_works": "unknown",
+            "open_questions": "unknown", "unanswered_finished": "unknown",
+            "unconfirmed_answers": "unknown", "active_works": "unknown",
         }
     last_human, channel, seq, main_rev = _last_human_in_main(root, project_chats, placed, resolver)
-    open_q, finished_q = _main_questions(root, projects, project_chats, placed, resolver)
+    open_q, finished_q, unconfirmed_q = _main_questions(root, projects, resolver)
     return {
         "web_unread": _web_unread(root, channel, seq, main_rev),
         "last_human": last_human,
         "open_questions": open_q,
         "unanswered_finished": finished_q,
+        "unconfirmed_answers": unconfirmed_q,
         "active_works": _active_main_works(root, project_chats, placed, resolver),
     }
 
@@ -525,9 +644,11 @@ def main_room_part(ctx: Any) -> Tuple[Optional[str], str]:
         if not eligible or root is None:
             return None, ""
         snap = main_room_snapshot(root, topology=topo)
+        unconf = snap.get("unconfirmed_answers", "0")
+        unconf_part = f", unconfirmed_answers={unconf}" if unconf != "0" else ""
         text = (f"{_PREFIX}web_unread={snap['web_unread']}, last_human={snap['last_human']}, "
-                f"open_questions={snap['open_questions']}, unanswered_finished={snap['unanswered_finished']}, "
-                f"active_works={snap['active_works']}")
+                f"open_questions={snap['open_questions']}, unanswered_finished={snap['unanswered_finished']}"
+                f"{unconf_part}, active_works={snap['active_works']}")
         return main_room_due(ctx, text), text
     except Exception:
         log.debug("Main room state part unavailable for facts row", exc_info=True)

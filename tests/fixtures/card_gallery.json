@@ -8058,6 +8058,7 @@
               "unresolved_upper_bound_usd": 0.0
             },
             {
+              "_result_text_present": true,
               "convertible_to_project": false,
               "historical_terminal": {
                 "convertible_to_project": false,
@@ -8088,7 +8089,42 @@
                 "source": "chat"
               },
               "is_progress": false,
+              "outcome_axes": {
+                "artifacts": {
+                  "status": "not_applicable"
+                },
+                "execution": {
+                  "cosmetic_tool_errors": [],
+                  "failure": {
+                    "kind": "provider",
+                    "reason_code": "provider_unavailable"
+                  },
+                  "ignored_tool_errors": [],
+                  "policy_denials": [],
+                  "reason_code": "provider_unavailable",
+                  "recoveries": [],
+                  "status": "infra_failed",
+                  "unresolved_tool_errors": []
+                },
+                "lifecycle": {
+                  "status": "failed"
+                },
+                "objective": {
+                  "review_status": "skipped",
+                  "source": "none",
+                  "status": "not_evaluated"
+                },
+                "review": {
+                  "eligibility": "not_eligible",
+                  "rail": "provider_unavailable",
+                  "run_count": 0,
+                  "status": "skipped",
+                  "trigger": "forced_rail"
+                },
+                "schema_version": 1
+              },
               "quiet_effective": false,
+              "reason_code": "provider_unavailable",
               "reply_author_label": "System",
               "role": "system",
               "row_address": "row:1@2026-11-20T12:00:30+00:00#f1d69107c587",
@@ -8096,6 +8132,7 @@
               "summary_kind": "terminal_root_projection",
               "system_type": "task_summary",
               "task_id": "gallery-task-failed",
+              "terminal_origin": "",
               "terminal_time": {
                 "attempt": {
                   "_attempt": null,

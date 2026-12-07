@@ -781,6 +781,175 @@ def test_followup_regressions_mirror_detail_only_backfill_media_and_project_room
 
     # 4. Owner 4C: LLM-first Main interruption guidance in FOCUS.md and control.py destination description.
     focus_text = (Path(__file__).resolve().parents[1] / "prompts" / "FOCUS.md").read_text(encoding="utf-8")
-    assert "Before interrupting Main, weigh the cost of waiting against Dialogue and Main facts." in focus_text
+    assert "Weigh waiting's cost vs main_room facts." in focus_text
+    assert "keep what you learn" in focus_text
+    assert "Wider reflection can wait." in focus_text
     assert "routine work updates belong here" in _MESSAGE_DESTINATION_DESCRIPTION
     assert "live Main room facts" in _MESSAGE_DESTINATION_DESCRIPTION
+
+
+def test_round1_review_regressions_pagerooms_collision_cross_attempt_sparse_replay_and_live_tool_origin(tmp_path):
+    """Covers Round 1 review findings:
+    - F3/R1-02/R1-09: PageRooms exposes .reserved/.placed/binding_chat/role_cache; unbound Project room task is NOT
+      convertible while genuine colliding Telegram DM IS convertible (and Reply-to-Project is NOT) across PageRooms,
+      works_snapshot, and live_terminal_event.
+    - R1-03: cross-attempt main_message_sent does NOT bleed onto an unnumbered legacy receipt.
+    - R1-04: remember_terminal keeps outcome_axes on sparse terminal_root_projection when material (plan_review=awaiting)
+      while omitting details on clean receipt_absent wakes.
+    - F1: _emit_live_log attaches ephemeral initiator_meta + schedule_name to live tool_call_started frames.
+    """
+    import queue
+    from types import SimpleNamespace
+
+    from ouroboros.gateway.work_projection import works_snapshot
+    from ouroboros.loop_tool_execution import _emit_live_log
+    from ouroboros.project_completion_facts import PageRooms, _card_role_facts, attach_current_outcomes, remember_terminal
+    from ouroboros.projects_registry import create_project
+    from ouroboros.terminal_projection import live_terminal_event
+
+    proj = create_project(tmp_path, "proj-collide", name="Colliding Room", origin="owner_ui")
+    pchat = int(proj["chat_id"])
+    page_rooms = PageRooms(tmp_path)
+
+    # 1. Unbound Project-room task (no project_id, no binding) -> False across PageRooms, live_terminal_event, works_snapshot.
+    proj_task = {"task_id": "proj-unbound-1", "chat_id": pchat, "title": "Project task", "status": "completed"}
+    assert _card_role_facts(proj_task, page_rooms, tmp_path)["convertible_to_project"] is False
+    assert live_terminal_event(tmp_path, {"task_id": "proj-unbound-1", "chat_id": pchat}, proj_task)["convertible_to_project"] is False
+
+    # 2. Genuine colliding Telegram DM on pchat -> True across PageRooms, live_terminal_event, and works_snapshot.
+    tg_dm = {
+        "task_id": "tg-dm-collide-1",
+        "chat_id": pchat,
+        "title": "Private Telegram DM",
+        "status": "completed",
+        "source": "skill:telegram",
+        "client_message_id": f"tg:{pchat}:77",
+    }
+    assert _card_role_facts(tg_dm, page_rooms, tmp_path)["convertible_to_project"] is True
+    assert live_terminal_event(tmp_path, {"task_id": "tg-dm-collide-1", "chat_id": pchat}, tg_dm)["convertible_to_project"] is True
+    snap_dm = works_snapshot(
+        tmp_path,
+        [{"activity_id": "tg-dm-collide-1", "chat_id": pchat, "kind": "managed_task", "phase": "working", "started_at": 100.0}],
+        {"tg-dm-collide-1": tg_dm},
+        bindings={},
+    )
+    assert snap_dm["works"] and snap_dm["works"][0]["convertible_to_project"] is True
+
+    # 3. Telegram Reply explicitly addressed to the Project on pchat -> False across all carriers.
+    tg_proj_reply = {**tg_dm, "task_id": "tg-proj-reply-1", "reply_to": {"telegram_room_chat_id": pchat}}
+    assert _card_role_facts(tg_proj_reply, page_rooms, tmp_path)["convertible_to_project"] is False
+    assert live_terminal_event(tmp_path, {"task_id": "tg-proj-reply-1", "chat_id": pchat}, tg_proj_reply)["convertible_to_project"] is False
+
+    # 4. R1-03: cross-attempt main_message_sent does not mutate an unnumbered legacy receipt or its historical_terminal.
+    legacy_carrier = {
+        "task_id": "retry-main-1",
+        "system_type": "task_summary",
+        "status": "completed",
+        "historical_terminal": {"task_id": "retry-main-1", "status": "completed", "phase": "done", "ts": "2026-12-06T08:00:00Z"},
+    }
+    retry_result = {
+        "task_id": "retry-main-1",
+        "task_attempt": 2,
+        "status": "completed",
+        "chat_id": 1,
+        "main_message_sent": True,
+        "metadata": {"initiator": "consciousness", "wake_cause": "own_clock"},
+    }
+    attach_current_outcomes([legacy_carrier], retry_result, tmp_path, offer=None, rooms=page_rooms)
+    assert "main_message_sent" not in legacy_carrier
+    assert "main_message_sent" not in legacy_carrier["historical_terminal"]
+    assert legacy_carrier["initiator"] == "consciousness"
+
+    # 5. R1-04: remember_terminal preserves outcome_axes on material terminal_root_projection, omits on clean receipt_absent.
+    awaiting_row = {
+        "task_id": "wake-awaiting-1",
+        "ts": "2026-12-06T10:00:00Z",
+        "type": "task_summary",
+        "summary_kind": "terminal_root_projection",
+        "status": "completed",
+        "outcome_phase": "done",
+        "outcome_final": True,
+        "outcome_authority": "canonical_task_result_after_finalization",
+        "initiator": "consciousness",
+        "outcome_axes": {
+            "lifecycle": {"status": "completed"},
+            "execution": {"status": "ok", "plan_review": "awaiting"},
+            "objective": {"status": "solved"},
+        },
+    }
+    rec_awaiting = remember_terminal({}, awaiting_row)
+    assert rec_awaiting.get("historical_terminal")
+    assert rec_awaiting.get("outcome_axes", {}).get("execution", {}).get("plan_review") == "awaiting"
+
+    clean_detail_row = {
+        **awaiting_row,
+        "task_id": "wake-clean-detail-1",
+        "outcome_axes": {
+            "lifecycle": {"status": "completed"},
+            "execution": {"status": "ok"},
+            "objective": {"status": "solved", "warnings": ["receipt_absent"]},
+        },
+    }
+    rec_clean = remember_terminal({}, clean_detail_row)
+    assert rec_clean.get("historical_terminal")
+    assert "outcome_axes" not in rec_clean
+
+    # 6. F1: _emit_live_log attaches ephemeral place_origin / initiator / schedule_name onto live tool_call_started.
+    q: queue.Queue = queue.Queue()
+    tools = SimpleNamespace(
+        _ctx=SimpleNamespace(
+            event_queue=q,
+            task_id="presence-live-9",
+            task_metadata={
+                "work_kind": "presence",
+                "focus": {"place_id": "tg:grp", "actor": {"display_name": "Bob"}, "matched_wakes": ["reply"]},
+                "presence": {"place": {"label": "Group"}, "event": {"provider": "Telegram"}},
+                "schedule_name": "Hourly sweep",
+            },
+        )
+    )
+    _emit_live_log(tools, {"type": "tool_call_started", "task_id": "presence-live-9", "tool": "read_file"})
+    emitted = q.get_nowait()["data"]
+    assert emitted["place_origin"]["place_id"] == "tg:grp"
+    assert emitted["schedule_name"] == "Hourly sweep"
+
+    # 7. R1-08: HistoricalTerminal & ChatHistoryMessage accept populated initiator/continue_requester AND omit-clean owner receipts.
+    import typing
+    from ouroboros.gateway.history_contracts import ChatHistoryMessage, HistoricalTerminal
+    from ouroboros.gateway.schema import validate_ingress
+
+    populated = remember_terminal(
+        {},
+        {
+            **clean_detail_row,
+            "task_id": "wake-contract-1",
+            "initiator": "consciousness",
+            "continue_requester": "owner",
+        },
+    )
+    frozen_pop = populated["historical_terminal"]
+    assert frozen_pop["initiator"] == "consciousness" and frozen_pop["continue_requester"] == "owner"
+    assert set(frozen_pop) <= set(typing.get_type_hints(HistoricalTerminal))
+    pop_msg = {**populated, "ts": clean_detail_row["ts"], "role": "system", "text": "", "is_progress": False, "system_type": "task_summary", "task_id": "wake-contract-1"}
+    assert set(pop_msg) <= set(typing.get_type_hints(ChatHistoryMessage))
+    assert not validate_ingress(pop_msg, ChatHistoryMessage)
+
+    owner_plain = remember_terminal(
+        {},
+        {
+            "task_id": "owner-contract-1",
+            "ts": "2026-12-06T10:05:00Z",
+            "type": "task_summary",
+            "summary_kind": "terminal_root_projection",
+            "status": "completed",
+            "outcome_phase": "done",
+            "outcome_final": True,
+            "outcome_authority": "canonical_task_result_after_finalization",
+        },
+    )
+    frozen_owner = owner_plain["historical_terminal"]
+    assert "initiator" not in frozen_owner and "continue_requester" not in frozen_owner
+    assert set(frozen_owner) <= set(typing.get_type_hints(HistoricalTerminal))
+    owner_msg = {**owner_plain, "ts": "2026-12-06T10:05:00Z", "role": "system", "text": "", "is_progress": False, "system_type": "task_summary", "task_id": "owner-contract-1"}
+    assert set(owner_msg) <= set(typing.get_type_hints(ChatHistoryMessage))
+    assert not validate_ingress(owner_msg, ChatHistoryMessage)
