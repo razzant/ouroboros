@@ -822,17 +822,23 @@ def _named_rows(ctx: Any, chosen: Dict[str, Any]) -> tuple:
     return rows, unread, ended
 
 
-def _cold_folder_turn(ctx: Any) -> str:
-    """The recorded folder whose turn a root's cold sleep gives up with its process (``project_lease.lane_folder``),
-    ``""`` for a helper or a root that records none. Its accepted custody or a live helper would keep the turn."""
+def _cold_sleep_words(ctx: Any, chosen: Dict[str, Any]) -> str:
+    """What a cold sleep without accepted custody gives up with its process, said in its arming answer: a root's
+    recorded folder's turn (``project_lease.lane_folder``); a helper whose sleep names nothing and set no clock is
+    closed if its work ends while it sleeps (``supervisor.ended_work_helpers``), its saved words and files kept."""
     from ouroboros.owner_pause import _member_coordinates
     from ouroboros.project_lease import lane_folder
 
     if _member_coordinates(ctx)[1] != str(ctx.task_id):
-        return ""
+        if chosen.get("wake_at") or any(chosen.get(key) for key in ("tasks", "senders", "runs", "services", "reviewer_slots")):
+            return ""
+        return (" If your work ends while you sleep, you are closed with it and your saved words and files are kept; "
+                "name your parent's task or set a wake time to be woken instead.")
     project_id = str(getattr(ctx, "project_id", "") or (getattr(ctx, "task_metadata", None) or {}).get("project_id") or "")
-    return lane_folder({"project_id": project_id, "workspace_root": getattr(ctx, "workspace_root", "") or "",
-                        "workspace_mode": getattr(ctx, "workspace_mode", "") or ""})
+    folder = lane_folder({"project_id": project_id, "workspace_root": getattr(ctx, "workspace_root", "") or "",
+                          "workspace_mode": getattr(ctx, "workspace_mode", "") or ""})
+    return (f" The turn in your folder {folder} goes with this process unless a helper of yours still runs: another "
+            "work may write there before you wake (commit first, or sleep warm to keep it).") if folder else ""
 
 
 def request_sleep(ctx: Any, chosen: Dict[str, Any], mode: str) -> Dict[str, Any]:
@@ -916,7 +922,7 @@ def request_sleep(ctx: Any, chosen: Dict[str, Any], mode: str) -> Dict[str, Any]
     from ouroboros.pause_notices import gap_fact, gap_words
 
     unwatched = gap_fact(gaps)  # damaged rows no link ties to this tree: armed beside, never waited for
-    folder = _cold_folder_turn(ctx) if mode == MODE_COLD and not retains_lane else ""
+    given_up = _cold_sleep_words(ctx, chosen) if mode == MODE_COLD and not retains_lane else ""
     sleep_id = uuid.uuid4().hex
     ctx._owner_wait_requested = f"sleep:{sleep_id}"
     ctx._model_sleep = {"sleep_id": sleep_id, "mode": mode, **chosen}
@@ -928,9 +934,7 @@ def request_sleep(ctx: Any, chosen: Dict[str, Any], mode: str) -> Dict[str, Any]
                     + "; owner input and a new question from your own executors always wake you."
                     + (" The named tasks under ended had already ended: read their results; this sleep does not "
                        "wait for them." if ended else "")
-                    + (f" The turn in your folder {folder} goes with this process unless a helper of yours still "
-                       "runs: another work may write there before you wake (commit first, or sleep warm to keep it)."
-                       if folder else "")
+                    + given_up
                     + gap_words(unwatched, "This cold sleep does not watch"),
             **({"membership_gaps": unwatched} if unwatched else {}), **told}
 

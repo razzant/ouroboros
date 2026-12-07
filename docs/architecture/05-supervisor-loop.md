@@ -48,7 +48,7 @@ Answer first: `agent_task_pipeline.emit_task_results` owes and live-enqueues the
 
 Intent precedes custody; intent and outcome stay separate (§10.14–15):
 
-1. **Intent.** Ingresses (`cancel_task`, HTTP single/cascade, evolution stop, project deletion, cascade sweep, ended work's parked-helper closure, expired-park Close, boot recovery of `cancel_requested` files) use `cancel_intents.request_cancel` to write one durable locked row in `state/cancel_intents.json`. Failed writes stop nothing (`CANCEL_INTENT_WRITE_FAILED`, HTTP 503).
+1. **Intent.** Ingresses (`cancel_task`, HTTP single/cascade, evolution stop, project deletion, cascade sweep, ended work's parked or stranded-sleeper helper closure, expired-park Close, boot recovery of `cancel_requested` files) use `cancel_intents.request_cancel` to write one durable locked row in `state/cancel_intents.json`. Failed writes stop nothing (`CANCEL_INTENT_WRITE_FAILED`, HTTP 503).
 2. **Scope.** Widens only (single→cascade; Stop-now cannot shrink a cascade); reaping is no cancel ingress (custody survives until replay settles). Stop needs explicit intent; in-flight replays keep it pending.
 3. **Claim.** `task_lifecycle.cancel_task_custody` claims exclusively so racing custodies never double-settle (§10.14; `cancel_task` only wakes it; obsolete helper closures withdraw uncancelled). Lane turns stop like workers; inline actors get typed `finalize_now` (`inline_carrier.stop_direct_chat_turn`), ending next round without a model call; stop during post-task synthesis records `post_task_stop_reason`; live turns release claims for sweeps without publishing `cancelled`.
 4. **Kill and re-check.** Confirm process death, then reread settled result; natural completion wins (§10).

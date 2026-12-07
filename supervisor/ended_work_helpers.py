@@ -1,16 +1,20 @@
-"""A paused helper closes with the work it helped (#3047; the owner's choice of 10 Nov 2026).
+"""A paused or stranded sleeping helper closes with the work it helped (#3047, #4537; the owner's choices of 10 Nov and
+8 Dec 2026).
 
 When a root has truly ended, a child still parked for an explicit Resume has nobody left to resume it, yet its
-Resume button would hold the work's card, room and Project at the owner's turn. ``close_abandoned_helpers`` finds
-exactly those rows and asks for their closure through the one existing door: a durable cancel intent
-(``source="work_finished"``) that custody settles. It runs inside the off-loop single-flight cancel-intent duty and
-keeps no state between passes.
+Resume button would hold the work's card, room and Project at the owner's turn; a child asleep in its own cold sleep
+that named nothing, set no clock and owns no run has nothing left that could wake it, and would keep its row, saved
+state and workspace for good (``_stranded_sleeper``). ``close_abandoned_helpers`` finds exactly those rows and asks
+for their closure through the one existing door: a durable cancel intent (``source="work_finished"``) that custody
+settles. It runs inside the off-loop single-flight cancel-intent duty and keeps no state between passes.
 
 Retained on any doubt, and for these on purpose: a live or unreadable root, a live retry of it, late work of the
-root still open, a live (also cold-sleeping) member of its tree, a delegated run or unknown start in the work that is no
-abandoned helper's own (the root's, a finished or kept member's), an owner's closed Pause or hold, Panic, a dispatch of
-unknown outcome, or an accepted Resume, grant or selection, including the consumed Resume or selection an application
-stop's hold interrupted.
+root still open, a live member of its tree or one asleep that something can still wake (a clock, a named task, run,
+service or reviewer, readiness, its own open run: the whole work stays live), a delegated run or unknown start in the
+work that is no abandoned helper's own (the root's, a finished or kept member's), an owner's closed Pause or hold,
+Panic, a dispatch of unknown outcome, or an accepted Resume, grant or selection, including the consumed Resume or
+selection an application stop's hold interrupted. A warm sleeper is a running row and keeps its work live like any
+(a disclosed residual: no live case of a warm helper stranded).
 A technical restart or shutdown is not an ending: its helpers wait for the owner until that root's own Continue is
 admitted. Continue cannot steer a predecessor's helpers, so nothing waits for any successor, whatever its state.
 
@@ -23,7 +27,7 @@ restore revives the parked row and fences a dispatched one like any other (``res
 a queued cancel. The row never saw a kill, so the saved output and workspace patch are taken here, before the cancelled
 write; a failure gives the row and the intent back to the watchdog. The pause it ended stays on the result
 (``pause_at_close``). Discovery's verdict is rechecked after that work, and the records it rests on inside the cancelled
-write's own transaction, so a Pause, grant or retry landing first withdraws the closure. The helper's delegated runs are
+write's own transaction, so a Pause, grant, retry or a sleeper's recorded readiness landing first withdraws the closure. The helper's delegated runs are
 stopped only after that write committed (``stop_closed_runs``) and before the intent settles: a restart in between
 replays the open intent through the settled lane, which reconciles them behind the same durable verdict.
 """
@@ -162,6 +166,54 @@ def _resumed_when_stopped(row: Dict[str, Any], pause: Dict[str, Any]) -> bool:
         and grant.get("consumed_at") and not grant.get("revoked_at")))
 
 
+# What can still end a sleep besides mail, owner words and its own questions: a sleep naming any of these is not stranded.
+_SLEEP_SOURCES = ("tasks", "senders", "runs", "services", "reviewers", "reviewer_slots", "wake_at")
+
+
+def _own_sleep(row: Dict[str, Any]) -> bool:
+    """A queued child parked in its own model sleep that may name nothing able to end it: a candidate, read in full
+    once its work has otherwise ended. Its queue row's copy of the selection (``budget_pause.exact_pause_marker``)
+    only ever keeps a work live: one naming a task, run, service, reviewer or a clock never strands, so it is no
+    candidate and keeps its work live with no read; a missing copy proves nothing, and the pause row decides."""
+    pause = row.get("_budget_pause")
+    if not (isinstance(pause, dict) and pause.get("reason") == "sleep" and _is_child(row)):
+        return False
+    sleep = pause.get("sleep")
+    return not (isinstance(sleep, dict) and any(sleep.get(key) for key in _SLEEP_SOURCES))
+
+
+def _stranded_sleeper(row: Dict[str, Any], fences: Dict[str, Any], work: List[tuple]) -> bool:
+    """A queued child asleep in its own cold sleep that nothing left can wake: its saved selection (the pause row's)
+    names no task, run, service or reviewer and no wake time; no readiness is recorded and the wake pass's own read
+    finds none (``sleep_wake._readiness``); it owns no open delegated run or start of unknown outcome (``work``); and
+    only the sleep holds it (no hold, refusal, owner Pause or accepted grant). Every unknown answers False."""
+    from ouroboros.budget_pause import STATE_PAUSED, budget_pause_row
+    from ouroboros.parked_deadline import accepted_handoff
+    from ouroboros.work_stop import queue_control
+    from supervisor.sleep_wake import _readiness
+
+    q, task_id = _queue(), str(row.get("id") or "")
+    if not _own_sleep(row) or accepted_handoff(row) or task_id in {owner for _tree, owner in work}:
+        return False
+    try:
+        control = queue_control(q.DRIVE_ROOT, row, fences)
+        view = control["view"]
+        pause = budget_pause_row(pathlib.Path(row.get("budget_drive_root") or q.DRIVE_ROOT), task_id)
+        sleep = pause.get("sleep") if isinstance(pause.get("sleep"), dict) else None
+        return bool(control["phase"] == "budget_paused" and not control["owner_resumed"] and not view.get("refusal")
+                    and view.get("pause_cause") == "sleep" and pause.get("reason") == "sleep" and sleep is not None
+                    and pause.get("state") == STATE_PAUSED and not pause.get("sleep_ready")
+                    and not any(sleep.get(key) for key in _SLEEP_SOURCES) and not _readiness(q, row, pause))
+    except Exception:
+        log.debug("The sleep of %s was not read; it stays", task_id, exc_info=True)
+        return False
+
+
+def _closable(row: Dict[str, Any], fences: Dict[str, Any], work: List[tuple]) -> bool:
+    """The one verdict on an ended work's queued child: parked for a Resume nobody accepted, or stranded asleep."""
+    return _parked_for_resume(row, fences) or _stranded_sleeper(row, fences, work)
+
+
 def _fence_open(row: Dict[str, Any]) -> bool:
     from ouroboros.owner_pause import FENCE_RELEASED
 
@@ -220,17 +272,18 @@ def _external_work(root: pathlib.Path) -> List[tuple]:
     return starts + [(run_tree_id(entry), str(entry.task_id or "")) for entry in open_runs(root) if not entry.terminal_state]
 
 
-def _abandoned(rows: Dict[str, Dict[str, Any]], fences: Dict[str, Any], reads: Any,
-               parked: Optional[List[str]] = None) -> Any:
-    """Whether a task is one of this work's abandoned helpers: its queued child parked for an explicit Resume (``parked``
-    when already read), or a helper already closed with the work, whose runs that closure stopped. Each answer is read once."""
-    seen = {task_id: task_id in parked for task_id in rows} if parked is not None else {}
+def _abandoned(rows: Dict[str, Dict[str, Any]], fences: Dict[str, Any], reads: Any, work: List[tuple],
+               closable: Optional[List[str]] = None) -> Any:
+    """Whether a task is one of this work's abandoned helpers: its queued child parked for an explicit Resume or stranded
+    asleep (``_closable``; ``closable`` when already read), or a helper already closed with the work, whose runs that
+    closure stopped. Each answer is read once."""
+    seen = {task_id: task_id in closable for task_id in rows} if closable is not None else {}
 
     def abandoned(task_id: str) -> bool:
         if task_id not in seen:
             row = rows.get(task_id)
             if row is not None:
-                seen[task_id] = _parked_for_resume(row, fences)
+                seen[task_id] = _closable(row, fences, work)
             else:
                 stored = reads.load(task_id) or {}
                 origin = stored.get("cancel_origin") if isinstance(stored.get("cancel_origin"), dict) else {}
@@ -248,7 +301,9 @@ def _helpers_alone(root_id: str, work: List[tuple], abandoned: Any) -> bool:
 
 
 def _queue_facts(q: Any) -> tuple:
-    """``(fences, live roots, pending ids, held rows)`` of the queue as one observation; rows are copies."""
+    """``(fences, live roots, pending ids, held rows, sleeping helpers)`` of the queue as one observation; rows are
+    copies. A helper asleep in its own model sleep keeps its work live only while something can wake it, which is read
+    once that work has otherwise ended (``_sleep_keeps``); every other queued or waiting row keeps its root live."""
     from ouroboros.work_stop import record_policy
     from supervisor.queue_transitions import budget_pause_fact
 
@@ -257,14 +312,24 @@ def _queue_facts(q: Any) -> tuple:
         fences = copy.deepcopy(dict(q.BUDGET_ROOT_FENCES))
         live_roots = {str((meta.get("task") or {}).get("root_task_id") or tid) for tid, meta in q.RUNNING.items()
                       if isinstance(meta, dict)}
-    held = []
+    held, sleepers = [], []
     for row in rows:
         pause = budget_pause_fact(row, fences)
-        if pause is None or record_policy(pause)["cause"] == "wait":
-            live_roots.add(str(row.get("root_task_id") or row.get("id") or ""))  # queued or sleeping work is still live
+        if _own_sleep(row):
+            sleepers.append(row)
+        elif pause is None or record_policy(pause)["cause"] == "wait":
+            live_roots.add(str(row.get("root_task_id") or row.get("id") or ""))  # queued or waiting work is still live
         else:
             held.append(row)
-    return fences, live_roots, {str(row.get("id") or "") for row in rows}, held
+    return fences, live_roots, {str(row.get("id") or "") for row in rows}, held, sleepers
+
+
+def _sleep_keeps(root_id: str, sleepers: List[Dict[str, Any]], fences: Dict[str, Any], work: List[tuple],
+                 excluding: str = "") -> bool:
+    """Whether a helper of the work under ``root_id`` sleeps on something that can still wake it: then the whole work
+    stays live, as a cold-sleeping member always kept it."""
+    return any(not _stranded_sleeper(row, fences, work) for row in sleepers
+               if str(row.get("root_task_id") or "") == root_id and str(row.get("id") or "") != excluding)
 
 
 def close_abandoned_helpers() -> List[str]:
@@ -276,13 +341,13 @@ def close_abandoned_helpers() -> List[str]:
 
     q = _queue()
     root = pathlib.Path(q.DRIVE_ROOT)
-    fences, live_roots, pending_ids, held = _queue_facts(q)
+    fences, live_roots, pending_ids, held, sleepers = _queue_facts(q)
     # An idle tick reads nothing from disk: this duty runs every tick, whatever the history's size.
-    if not any(_is_child(row) for row in held) or saved_queue_unowned() or panic_recorded(root):
+    if not (sleepers or any(_is_child(row) for row in held)) or saved_queue_unowned() or panic_recorded(root):
         return []
     minted: List[str] = []
-    reads, ended, rows, parked = TaskOwnershipRead(root), {}, {}, {}  # one verdict per work, its results read once
-    for row in held:
+    reads, ended, rows, parked, asleep = TaskOwnershipRead(root), {}, {}, {}, {}  # one verdict per work, read once
+    for row in held + sleepers:
         task_id, root_id = str(row.get("id") or ""), str(row.get("root_task_id") or "")
         try:
             # A root parked in this same pause rests without a read; its helpers' controls are read only once it ended.
@@ -297,20 +362,25 @@ def close_abandoned_helpers() -> List[str]:
             if not ended[root_id]:
                 continue
             rows.setdefault(root_id, {})[task_id] = row
-            if _parked_for_resume(row, fences):
+            if _own_sleep(row):  # read with the work's delegated custody below, once its work ended
+                asleep.setdefault(root_id, []).append(task_id)
+            elif _parked_for_resume(row, fences):
                 parked.setdefault(root_id, []).append(task_id)
         except Exception:
             log.warning("Closing the abandoned helper %s was not requested", task_id, exc_info=True)
-    if not parked:
+    if not parked and not asleep:
         return minted
     try:
-        work = _external_work(root)  # one read, shared by every ended work with a parked helper
+        work = _external_work(root)  # one read, shared by every ended work with a parked or sleeping helper
     except Exception:
         log.debug("Delegated custody was not read; every helper stays", exc_info=True)
         return minted
-    for root_id, helpers in parked.items():
+    for root_id in dict.fromkeys([*parked, *asleep]):
+        helpers = [*parked.get(root_id, ()), *asleep.get(root_id, ())]
         try:
-            if not _helpers_alone(root_id, work, _abandoned(rows[root_id], fences, reads, parked=helpers)):
+            if root_id in asleep and _sleep_keeps(root_id, sleepers, fences, work):
+                continue  # a sleeper something can still wake keeps the whole work live
+            if not _helpers_alone(root_id, work, _abandoned(rows[root_id], fences, reads, work, closable=helpers)):
                 continue
         except Exception:
             log.debug("The delegated work of %s was not established; its helpers stay", root_id, exc_info=True)
@@ -333,13 +403,17 @@ def _still_abandoned(q: Any, root: pathlib.Path, task: Dict[str, Any]) -> bool:
 
     root_id = str(task.get("root_task_id") or "")
     try:
-        fences, live_roots, pending_ids, held = _queue_facts(q)
-        reads = TaskOwnershipRead(root)
+        fences, live_roots, pending_ids, held, sleepers = _queue_facts(q)
+        reads, task_id = TaskOwnershipRead(root), str(task.get("id") or "")
         if not (root_id and root_id not in live_roots and not saved_queue_unowned() and not panic_recorded(root)
-                and _parked_for_resume(task, fences) and _work_ended(q, root, root_id, pending_ids, reads)):
+                and _work_ended(q, root, root_id, pending_ids, reads)):
             return False
-        rows = {str(row.get("id") or ""): row for row in held if str(row.get("root_task_id") or "") == root_id and _is_child(row)}
-        return _helpers_alone(root_id, _external_work(root), _abandoned({**rows, str(task.get("id") or ""): task}, fences, reads))
+        work = _external_work(root)
+        if not _closable(task, fences, work) or _sleep_keeps(root_id, sleepers, fences, work, excluding=task_id):
+            return False
+        rows = {str(row.get("id") or ""): row for row in held + sleepers
+                if str(row.get("root_task_id") or "") == root_id and _is_child(row)}
+        return _helpers_alone(root_id, work, _abandoned({**rows, task_id: task}, fences, reads, work))
     except Exception:
         log.debug("The closure of %s was not reconfirmed; it stays", task.get("id"), exc_info=True)
         return False
@@ -370,7 +444,7 @@ def prepare_closure(q: Any, task_id: str, task: Dict[str, Any], intent: Optional
     with the ``last_word`` that write must pass (``refused`` then says so)."""
     if exact is None and (not closes_only_parked_row(intent) or awaiting is not None):
         return None
-    from ouroboros.budget_pause import STATE_RESUME_GRANTED
+    from ouroboros.budget_pause import STATE_PAUSED, STATE_RESUME_GRANTED
     from ouroboros.cancel_intents import _validated_single_cancel_target, claim_still_owned
     from ouroboros.headless import (
         _child_drive_from_task, prepare_terminal_task_files, terminal_source_present, terminal_task_files_ready,
@@ -455,9 +529,12 @@ def prepare_closure(q: Any, task_id: str, task: Dict[str, Any], intent: Optional
     refused: Dict[str, bool] = {}
 
     def still_ended(txn: Any, current: Dict[str, Any], document: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-        """Under the write lock: every Pause, grant or retry either committed before this read or comes after the closure."""
+        """Under the write lock: every Pause, grant, retry or recorded wake of a sleeper either committed before this read
+        or comes after the closure."""
         pause = current.get("budget_pause") if isinstance(current.get("budget_pause"), dict) else {}
-        if pause.get("state") != STATE_RESUME_GRANTED and _records_say_ended(txn.load(root_id) or {}, leaf_id, txn.load(leaf_id) or {}):
+        woke = pause.get("reason") == "sleep" and (pause.get("sleep_ready") or pause.get("state") != STATE_PAUSED)
+        if (pause.get("state") != STATE_RESUME_GRANTED and not woke
+                and _records_say_ended(txn.load(root_id) or {}, leaf_id, txn.load(leaf_id) or {})):
             return document
         refused["refused"] = True
         return None
