@@ -451,7 +451,8 @@ def adopt_turn_state(slot: ModelTurnState | None, payload: dict, result: dict) -
 
 
 def cache_key_for_model(model: str) -> str:
-    """The Codex prompt-cache key every main-loop execution of this install shares.
+    """The Codex prompt-cache key every main-loop execution of this install shares, and every Claudexor call that
+    names no key of its own (``_request``: the Safety check and the other helper calls; ``""`` opts out).
 
     The Codex backend reuses a cached prefix across conversations only when both
     ``prompt_cache_key`` and the ``session_id`` header match (the adapter sets
@@ -463,7 +464,9 @@ def cache_key_for_model(model: str) -> str:
     projected the declared prefix into its own input item. Empty for every other
     provider: API-compatible lanes keep their prefix-derived session identity.
     Re-measure cache reads and turn state across two conversations before changing the
-    key's scope: a stale fact pays cold prefixes or breaks turn state.
+    key's scope: a stale fact pays cold prefixes or breaks turn state. The calls naming no key joined
+    on 7 Dec 2026 without that re-measure: they carry no turn state and a hit needs their identical
+    prefix (the Supervisor's SAFETY.md item), never another call's content; Main's reads beside them are unmeasured.
     """
     from ouroboros.provider_models import provider_for_model
 
@@ -526,6 +529,8 @@ def _request(target: dict, messages: list, tools: list | None, parameters: dict)
     # (``send_account``). The failed account is spent by the next matching DISPATCH only; Pin still consumes it. A
     # prospective build reads that fact without spending it, so the priced candidate and the send it admits stay identical.
     plan = getattr(getattr(current_model_wait(), "tool_context", None), "context_fit_plan", None)
+    if parameters.get("cache_affinity") is None:  # no key named: this install's for the model ("" opts out)
+        parameters = {**parameters, "cache_affinity": cache_key_for_model(str(target.get("usage_model") or ""))}
     account = send_account(target, prepared, parameters, plan=plan, consume=not parameters.get("prospective"))[0]
     options = {wire: parameters[key] for key, wire in (
         ("reasoning_effort", "reasoningEffort"), ("temperature", "temperature"),

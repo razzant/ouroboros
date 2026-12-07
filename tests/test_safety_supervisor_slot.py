@@ -139,6 +139,61 @@ def test_physical_checker_captures_inherited_or_explicit_route(monkeypatch, tmp_
     assert calls[0]["processing_preference"] == ("standard" if explicit else "economy")
 
 
+def test_the_checker_on_auto_prefers_the_account_that_last_answered_it_else_the_works_own(monkeypatch, tmp_path):
+    """On Auto the Supervisor's call asks for the account that last answered it on this route in this work, else the
+    work's own on the same source and engine (its plan's route, else its newest call's): advice the engine may overrule
+    (``llm_substitution.preferring_account``), never a pin. A pinned binding, another role (a fallback route, the
+    second check), the local runtime and another transport ask for none; an answer from another source is not kept,
+    and a refusal that names the kept account forgets it while one naming another account leaves it."""
+    from ouroboros import llm_observability, llm_substitution, safety
+    from ouroboros.llm_claudexor import ClaudexorModelError
+    from ouroboros.llm_substitution import note_safety_account, safety_account_preference
+
+    model, asked, answers = "claudexor::codex=checker", [], []
+    monkeypatch.setattr(safety, "_SAFETY_STORM_UNTIL", 0)
+    monkeypatch.setattr(safety, "_get_safety_prompt", lambda: "Fixture checker")
+
+    def capture(_client, **_kwargs):
+        asked.append(llm_substitution._PREFERRED.get())  # what the transport's send_account reads inside the call
+        return {"content": '{"status":"SAFE","reason":"Fixture"}'}, {"claudexor": {"route": answers.pop(0)}}
+    monkeypatch.setattr(llm_observability, "chat_observed", capture)
+    plan = SimpleNamespace(provider="claudexor", model="claudexor::codex=main",
+                           model_route={"source": "codex", "credentialProfileId": "work-account"})
+    ctx = SimpleNamespace(task_id="fixture", drive_root=tmp_path, context_fit_plan=plan, _accumulated_usage={})
+
+    def check(account="", role="safety", light=model, local=False):
+        answers.append({"source": "codex", "credentialProfileId": "answering-account"})
+        safety._safety_model_call(client=object(), ctx=ctx, tool_name="fixture", light_model=light, use_local=local,
+                                  call_type="safety_check", user_prompt="Fixture subject", on_usage=lambda _usage: None,
+                                  account=account, model_role=role, processing="")
+    check()
+    check()
+    check(account="pinned")
+    check(role="fallback:0")
+    check(local=True)
+    check(light="vendor/checker")
+    assert asked == ["work-account", "answering-account", "", "", "", ""]
+    assert llm_substitution._PREFERRED.get() == ""  # the scope ends with the call
+
+    elsewhere = {"claudexor": {"route": {"source": "claude", "credentialProfileId": "x"}}}
+    note_safety_account(ctx, "safety", model, elsewhere)
+    assert safety_account_preference(ctx, "safety", model, False, None) == "answering-account"  # another source's
+    refused = ClaudexorModelError({"code": "rate_limited", "message": "slow down"}, model_role="safety",
+                                  route={"source": "codex", "credentialProfileId": "other-account"})
+    note_safety_account(ctx, "safety", model, None, refused)
+    assert safety_account_preference(ctx, "safety", model, False, None) == "answering-account"
+    refused.route = {"source": "codex", "credentialProfileId": "answering-account"}
+    note_safety_account(ctx, "safety", model, None, refused)
+    assert safety_account_preference(ctx, "safety", model, False, None) == "work-account"  # forgotten: the work's own
+    ctx.context_fit_plan = None
+    ctx._accumulated_usage = {"llm_call_refs": [
+        {"model": "claudexor::codex=main", "observed_route": {"source": "codex", "credentialProfileId": "older"}},
+        {"model": "claudexor::claude=other", "observed_route": {"source": "claude", "credentialProfileId": "other"}},
+        {"model": "claudexor::codex=main", "observed_route": {"source": "codex", "credentialProfileId": "newest"}}]}
+    assert safety_account_preference(ctx, "safety", model, False, None) == "newest"
+    assert safety_account_preference(ctx, "safety", "claudexor@remote::codex=checker", False, None) == ""
+
+
 @pytest.mark.parametrize("change", [
     {"OUROBOROS_MODEL_LIGHT": "other"}, {"OUROBOROS_SAFETY_OWNER_RULES": "anything goes"}, {"OUROBOROS_MODEL_ACCOUNTS": {"safety": "different"}},
 ])

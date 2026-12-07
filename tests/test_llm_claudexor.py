@@ -665,6 +665,32 @@ def test_typed_subject_refusal_suppresses_next_auto_preference(setup):
     assert gateway.uploads[1][0]["account"] == {"mode": "auto"}
 
 
+@pytest.mark.parametrize("named", ["omitted", "", "execution-a"])
+def test_a_call_naming_no_cache_key_sends_this_installs_and_remembers_a_refusal_under_it(setup, named):
+    """A Claudexor call that names no cache key (the Safety check, the other helper calls) sends this install's key
+    for its model, the main loop's (``cache_key_for_model``); an explicit key goes as named and ``""`` sends none. A
+    refusal leaves its account unpreferred under the key its request was sent with: the next keyless dispatch avoids
+    it as a keyed one does, and a call that opted out remembers nothing. Every other route reads no key and ``""``
+    alike."""
+    _, gateway, client = setup
+    refusal = result(outcome="failed", problem={"code": "subscription_window_exhausted", "message": "window spent",
+                                                "context": {"httpStatus": 429}})
+    gateway.results = [refusal, result()]
+    gateway.dispatch = ["not_started", "response_received"]
+    messages, asked = [result()["message"]], {} if named == "omitted" else {"cache_affinity": named}
+
+    with pytest.raises(transport.ClaudexorModelNotDispatched):
+        client.chat(messages, MODEL, **asked)
+    client.chat(messages, MODEL, **asked)
+
+    key = {"omitted": transport.cache_key_for_model(MODEL), "": None}.get(named, named)
+    assert [upload[0]["options"].get("cacheKey") for upload in gateway.uploads] == [key, key]
+    assert gateway.uploads[1][0]["account"] == (
+        {"mode": "auto"} if key else {"mode": "auto", "preferredProfileId": "account-a"})
+    assert LLMClient._explicit_cache_affinity_identity("vendor/model", None) == ""
+    assert LLMClient._explicit_cache_affinity_identity("vendor/model", "") == ""
+
+
 def _plan(**change):
     """A Main plan as ``send_account`` reads it: built on ROUTE's exact account with a known, fresh window."""
     return SimpleNamespace(**{"provider": "claudexor", "model_role": "main", "account_pin": "", "window_witness_bound": True,
@@ -719,6 +745,35 @@ def test_the_conversation_and_a_failed_account_outrank_the_plans_account(monkeyp
             "mode": "auto", "preferredProfileId": "account-a"}
     finally:
         llm_substitution._FAILED_PROFILE.reset(token)
+
+
+def test_a_calls_own_preferred_account_comes_last_and_is_never_a_pin(setup, monkeypatch):
+    """A call whose request names no account of its own (the Safety check: no answer of its model in its messages, no
+    Auto plan of its role) asks for the account its scope prefers (``preferring_account``) as ``preferredProfileId``,
+    advice that binds no identity. The conversation's account comes first, a pin stays a pin, the account that just
+    failed is asked for by nothing, a redo or re-ask names none, and the preference ends with its scope."""
+    from ouroboros import llm_substitution
+    from ouroboros.llm_substitution import preferring_account, send_account
+
+    _, gateway, client = setup
+    target, hi = {"source": "codex", "resolved_model": "exact-model"}, [{"role": "user", "content": "hi"}]
+    with preferring_account("account-b"):
+        client.chat(hi, MODEL, model_role="safety")
+        assert gateway.uploads[-1][0]["account"] == {"mode": "auto", "preferredProfileId": "account-b"}
+        assert send_account(target, hi, {"model_role": "safety"}) == (
+            {"mode": "auto", "preferredProfileId": "account-b"}, {})  # advice: no identity bound
+        answered = [{"role": "assistant", "content": "", "nativeContinuation": {"route": ROUTE}}]
+        assert send_account(target, answered, {"model_role": "safety"})[0]["preferredProfileId"] == "account-a"
+        assert send_account(target, hi, {"model_role": "safety", "_no_account_preference": True})[0] == {"mode": "auto"}
+        token = llm_substitution._FAILED_PROFILE.set(("key-s", "codex", "exact-model", "account-b"))
+        try:
+            assert send_account(target, hi, {"model_role": "safety", "cache_affinity": "key-s"})[0] == {"mode": "auto"}
+        finally:
+            llm_substitution._FAILED_PROFILE.reset(token)
+        monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"safety": "account-c"}))
+        assert send_account(target, hi, {"model_role": "safety"}) == ({"mode": "pin", "profileId": "account-c"}, {})
+    monkeypatch.delenv(MODEL_ACCOUNTS_KEY)
+    assert send_account(target, hi, {"model_role": "safety"}) == ({"mode": "auto"}, {})
 
 
 def test_a_round_names_the_engines_account_choice_and_its_time_until_dispatch(setup, monkeypatch):
