@@ -1382,7 +1382,7 @@ def _no_tool_final_answer(
         record_review_decision(llm_trace, "author_stop", ctx=tools._ctx)
     if not stopping and result_review_at_delivery(tools._ctx, content or "", llm_trace, _hold_for_review):
         cause = _hold_cause(tools._ctx)
-        note_shown_review(tools, limit_ctx, llm_trace, shown_review, cause)
+        note_shown_review(tools, limit_ctx, llm_trace, shown_review)
         return held("result_review", cause)
     candidate = getattr(tools._ctx, "_delivery_candidate", None)
 

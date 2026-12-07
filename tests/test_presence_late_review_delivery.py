@@ -567,7 +567,6 @@ def test_saved_wait_cursors_do_not_prove_receipt_of_a_settled_presence_outcome(t
     from tests.test_review_ledger import BOTH, _raw
     from tests.test_review_waiting import _author, _duties, _receipt, _result_record
 
-    monkeypatch.setattr(review_result, "_blocking_enforcement", lambda: False)
     ctx = _author(tmp_path)
     record = _result_record(tmp_path, settled=("a",) if delivered in {
         "pending_then_partial", "mail_left_then_paused_rejoin"} else ("a", "b"))

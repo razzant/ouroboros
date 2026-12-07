@@ -345,6 +345,17 @@ function joinCauseClauses(clauses) {
 const explicitAuthorStop = (d) => d?.reason === 'author_stop' || (d?.reason === 'review_cycles_exhausted'
     && d.author_action === 'stop' && d.author_disposition?.action === 'stop');
 // Its AUTHOR's reason (a stop's, or an acceptance the reviewers did not approve; never reviewer prose). Twin: project_dialogue._author_stop_rationale.
+// An author's finish without sign-off named by what it went over (review.author_finish_over; only `unsent` beside a
+// NOT_DISPATCHED says that wave was never sent); an older record keeps its stored reason, which never names a verdict.
+// Twin of project_completion_facts.finish_cause; FINISH_DELIVERY follows it.
+const FINISH_DELIVERY = ['answer_sent', 'answer_delivery_unconfirmed'];
+function finishCause(cause, over) {
+    const kind = cause === 'author_finish' && over && typeof over === 'object' ? over.kind : '';
+    if (kind === 'earlier_version') return ['PASS', 'FAIL'].includes(over.verdict) ? 'author_finish_revised'
+        : over.verdict === 'NOT_DISPATCHED' && over.unsent === true ? 'author_finish_revised_unsent' : 'author_finish_revised_unjudged';
+    return kind === 'same_answer' && over.verdict === 'FAIL' ? 'author_finish_over_fail'
+        : kind === 'before_verdict' ? 'author_finish_pending' : cause;
+}
 const authorStopRationale = (d) => (explicitAuthorStop(d) || ['author_finish', 'author_finish_pending'].includes(d?.reason) ? String(d.author_disposition?.rationale || '').split(/\s+/).filter(Boolean).join(' ') : '');
 
 // Recorded standing limitations: deferred children and terminal_plan_review_open, worded by its class when present.
@@ -422,7 +433,7 @@ export function taskReasonDetail(evt, codes = []) {
         firstAttempt = phrase(firstAttemptClauseKey(reason, execution));
     }
     if (reviewCause && (reason === reviewCause || bypass[reason] === reviewCause)) clause = '';
-    const excluded = ['', 'delegated_custody_unreconciled', 'terminal_delivery_unknown', 'terminal_delivery_exhausted'];
+    const excluded = ['', 'delegated_custody_unreconciled', 'terminal_delivery_unknown', 'terminal_delivery_exhausted', ...FINISH_DELIVERY];
     const warnings = [...(Array.isArray(objective?.warnings) ? objective.warnings : []), objective?.warning || ''];
     // The failure the record holds, in owner words; a record without the fact keeps its code's sentence.
     const named = { residual_tool_errors_without_review: residualToolErrorsPhrase(execution), verification_red_unreconciled: redCheckPhrase(objective) };
@@ -444,7 +455,8 @@ export function taskReasonDetail(evt, codes = []) {
     if (severity === 'cancelled' && execution?.cancel_policy_reason === 'evolution_disabled_in_light_mode') {
         context.unshift(phrase('evolution_disabled_in_light_mode'));
     }
-    const line = joinCauseClauses([clause, firstAttempt, ...context, ...warningClauses, phrase(reviewCause), rationale, remainderClause, cleanupClause,
+    const line = joinCauseClauses([clause, firstAttempt, ...context, ...warningClauses, phrase(finishCause(reviewCause, canonicalReview?.author_finish_over)),
+        ...FINISH_DELIVERY.filter((code) => warnings.includes(code)).map((code) => taskReasonPhrase(code)), rationale, remainderClause, cleanupClause,
         ...acceptanceIncidentClauses(decision, reason, causePhraseLookup),
         ...terminalLimitations(record, reason, held, authorStop), custody ? taskReasonPhrase(custody) : '',
         terminalDeliveryClause(record.terminal_delivery)]);  // the host twin appends the delivery clause last too

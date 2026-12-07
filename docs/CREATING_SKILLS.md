@@ -442,7 +442,9 @@ flowchart LR
   payload bytes; edits stale it. Change-focused review sees the manifest, changed files and diff, with unchanged files
   readable, and judges the whole skill. Authors may finish through
   `skill_review(author_disposition="accepted", author_rationale=…)` with current preflight; see “Skill Review Checklist” below.
-  The tool may return a running reference. The original job records the verdict and resumes setup for matching files when the panel finishes. Read that reference at $0.
+  The tool may return a running reference. The original job records the verdict and resumes setup for matching files when the panel finishes.
+  Passed alone as `review_reference`, a returned reference reads that version at $0, even after edits or uninstall; only the task
+  it was returned to, or its recorded Continue, can read it, and the read runs no lifecycle step.
   `.self_authored.json` and installation history are provenance, never approval; self-authored skills use the same lifecycle.
 - **Isolated deps** (pip / npm / uv / node) install into
   `data/skills/<bucket>/<name>/.ouroboros_env/`. Status is recorded

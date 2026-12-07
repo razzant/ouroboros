@@ -691,7 +691,7 @@ def _note_merge(ctx: ToolContext, record_id: str, receipt: Dict[str, Any]) -> No
     answers come back as news. A record that cannot be revised keeps the merge on this task's receipt alone."""
     from ouroboros.review_doctrine import MERGED_UNDER_KEY
     from ouroboros.review_history_view import queue_review_history_context
-    from ouroboros.review_ledger import RecordUnchanged, ledger_root, revise_record
+    from ouroboros.review_ledger import RecordUnchanged, ledger_root, record_revision, revise_record
 
     fact = {"task_id": str(ctx.task_id or ""), "receipt_id": str(receipt.get("receipt_id") or ""),
             "pr": receipt.get("number"), "merged_at": (receipt.get("outcome") or {}).get("merged_at")}
@@ -700,7 +700,7 @@ def _note_merge(ctx: ToolContext, record_id: str, receipt: Dict[str, Any]) -> No
         kept = [row for row in record.get(MERGED_UNDER_KEY) or [] if isinstance(row, dict)]
         if any(row.get("receipt_id") == fact["receipt_id"] for row in kept):
             raise RecordUnchanged
-        return {**record, MERGED_UNDER_KEY: [*kept, {**fact, "revision": int(record.get("revision") or 1) + 1}]}
+        return {**record, MERGED_UNDER_KEY: [*kept, {**fact, "revision": record_revision(record) + 1}]}
     try:
         revise_record(ledger_root(ctx), record_id, note)
     except (OSError, ValueError):

@@ -42,7 +42,7 @@ from ouroboros.host_notice import phrase, view as _notice_view
 from ouroboros.gateway.completion_gist import short_gist
 from ouroboros.post_task_checkpoint import post_task_synthesis_is_open
 from ouroboros.project_completion_facts import (
-    apply_current_ending, attach_current_outcomes, copied_answer_row, copy_task_summary_metadata as _copy_task_summary_metadata,
+    PageRooms, apply_current_ending, attach_current_outcomes, copied_answer_row, copy_task_summary_metadata as _copy_task_summary_metadata,
     matches_history_attempt, matches_result_attempt, recorded_attempt, remember_terminal, same_attempt_ending,
 )
 from ouroboros.project_dialogue import ORIGIN_ADDRESSED_NOTICE_TYPES, SUBJECT_ROW_TYPES
@@ -361,7 +361,7 @@ def _annotate_terminal_task_truth(
         from ouroboros.projects_registry import task_presentation_name
         from ouroboros.task_status import FINAL_STATUSES
 
-        cache = result_cache if result_cache is not None else {}
+        cache, rooms = (result_cache if result_cache is not None else {}), PageRooms(data_dir)
         ending_rows = {} if ending_rows is None else ending_rows
         summary_anchors, child_row_task_ids = set(), set()
         result_task_ids = set(ending_rows)
@@ -493,20 +493,19 @@ def _annotate_terminal_task_truth(
             open_phase = "unfinished" if task_id in unfinished_tasks or not result else None
             if task_id in finalizing_tasks:
                 open_phase = "finalizing"
-            # A receipt lookup may need the answer this compact view omitted. Bind that read to
-            # the same physical body. An overlaid replica needs its own recorded delivery identity.
-            reads = cache.get(_READS)
-            physical_id = result.get("task_id")
-            if reads and result.get("_result_text_present") and physical_id not in reads.replica_results:
-                result = {**result, "_history_write_seq": reads.versions.get(physical_id)}
+            # A receipt lookup may need the answer this compact view omitted. The page's own effective
+            # read names where those words live (canonical, or the replica that lent them, at the revision
+            # its view was read at; ``current_answer``); the row carries no address, and the page reads
+            # and hashes those words once.
+            rooms.reads = cache.get(_READS)  # never removed once the page's first read set it
             has_ending = task_id in finalizing_tasks or task_id in terminal_status_by_task
             offer = continuation_offer(result, task_id) if has_ending else None
-            current = attach_current_outcomes(endings, result, data_dir, offer=offer, open_phase=open_phase)
+            current = attach_current_outcomes(endings, result, data_dir, offer=offer, open_phase=open_phase, rooms=rooms)
             if has_ending or task_id in unfinished_tasks:
                 # An answered open result is its task's current truth too (its rows carry it with
                 # outcome_final False); an unread one stays unknown — no axis is invented for it.
                 terminal_truth_by_task[task_id] = same_attempt_ending(
-                    result, current, offer, final=has_ending and task_id not in finalizing_tasks)
+                    result, current, offer, final=has_ending and task_id not in finalizing_tasks, rooms=rooms)
             if has_ending:
                 envelope = result.get("subagent_envelope")
                 evidence = (
