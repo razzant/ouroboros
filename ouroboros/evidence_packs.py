@@ -903,12 +903,12 @@ def _confined_handle(root: Any, task_id: str, rel_path: str, anchor: Any, *, inf
             raise failure
         return None
     from ouroboros import task_source_views as tsv
-    c_res = tsv.confined_container_handle(anchor, root, task_id, rel_path, info_only=info_only)
+    c_res, c_err = tsv.try_container_lookup(tsv.confined_container_handle, anchor, root, task_id, rel_path, info_only=info_only)
     if c_res is not None:
         return c_res
+    failure = c_err if isinstance(c_err, EvidenceUnavailable) else (failure or c_err)
     from ouroboros.task_custody import recorded_execution_drive
     from ouroboros.task_store import read_document
-
     if root == anchor or recorded_execution_drive(read_document(anchor, task_id) or {}, root, spellings):
         located = _locate(root, task_id=task_id, rel_path=rel_path, seek=not info_only)
         if located is not None:
@@ -972,9 +972,10 @@ def handle_bytes(root: Any, task_id: str, rel_path: str, *, anchor: Any = None) 
     except FileNotFoundError:
         pass
     from ouroboros import task_source_views as tsv
-
-    if (c_raw := tsv.container_handle_bytes(root, task_id, rel.as_posix())) is not None:
+    c_raw, c_err = tsv.try_container_lookup(tsv.container_handle_bytes, root, task_id, rel.as_posix())
+    if c_raw is not None:
         return c_raw
+    failure = c_err if isinstance(c_err, EvidenceUnavailable) else (failure or c_err)
     located = _locate(pathlib.Path(root), task_id=str(task_id), rel_path=rel.as_posix(), seek=True)
     if located is None:
         raise failure or FileNotFoundError(str(loose))
@@ -997,9 +998,10 @@ def handle_info(root: Any, task_id: str, rel_path: str, *, anchor: Any = None) -
         failure = exc
     if rel.parts[:2] == CHECKPOINTS_REL.parts:
         from ouroboros import task_source_views as tsv
-
-        if (c_info := tsv.container_handle_info(root, task_id, rel.as_posix())) is not None:
+        c_info, c_err = tsv.try_container_lookup(tsv.container_handle_info, root, task_id, rel.as_posix())
+        if c_info is not None:
             return c_info
+        failure = c_err if isinstance(c_err, EvidenceUnavailable) else (failure or c_err)
         if (located := _locate(pathlib.Path(root), task_id=str(task_id), rel_path=rel.as_posix())) is not None:
             return {"size": int(located[1]["size"]), "sha256": located[1]["sha256"], "loose": False}
     if failure is not None:
@@ -1014,7 +1016,6 @@ def packed_handle_names(root: Any, task_id: str) -> List[str]:
 def packed_handle_packs(root: Any, task_id: str, *, complete: bool = False, include_container: bool = True) -> Optional[Dict[str, str]]:
     """Each packed/container checkpoint handle's name with the archive holding it."""
     from ouroboros import task_source_views as tsv
-
     container = tsv.container_packed_handle_packs(root, str(task_id)) if include_container else {}
     if not packs_dir(root).is_dir():
         return container

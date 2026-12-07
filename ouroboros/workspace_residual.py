@@ -8,7 +8,7 @@ and untracked files into ``sources.sqlite`` (SHA-256 verified) and release verif
 
 from __future__ import annotations
 
-import contextlib, errno, hashlib, json, logging, os, pathlib, re, stat, tempfile, time, zipfile
+import contextlib, errno, hashlib, json, logging, os, pathlib, re, sqlite3, stat, tempfile, time, zipfile
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 from ouroboros import utils
@@ -778,7 +778,8 @@ def discard_unsaved_copy(
 
 
 def _is_transient_adopt_error(exc: BaseException) -> bool:
-    from ouroboros.store import StoreBusy
+    from ouroboros import store
+    from ouroboros.store import StoreBusy, StoreError
     from ouroboros.task_custody import CustodyBusy, PublicationClosed
     from ouroboros.task_source_store import ContainerLockBusy, SourceContainerBusy
 
@@ -792,15 +793,34 @@ def _is_transient_adopt_error(exc: BaseException) -> bool:
         errno.ENOMEM,
         errno.EINTR,
     }
-    cur: Optional[BaseException] = exc
-    for _ in range(8):
-        if cur is None:
-            return False
+    sqlite_transient = ("database or disk is full", "disk is full", "database is locked", "database table is locked", "database schema is locked", "out of memory")
+    queue: List[Optional[BaseException]] = [exc]
+    seen: set = set()
+    for _ in range(32):
+        if not queue:
+            break
+        cur = queue.pop(0)
+        if cur is None or id(cur) in seen:
+            continue
+        seen.add(id(cur))
         if isinstance(cur, (CustodyBusy, StoreBusy, PublicationClosed, ContainerLockBusy, SourceContainerBusy, BlockingIOError)):
             return True
         if isinstance(cur, OSError) and cur.errno in retry_errnos:
             return True
-        cur = cur.__cause__
+        if store.busy(cur):
+            return True
+        if isinstance(cur, (sqlite3.Error, StoreError)):
+            code = getattr(cur, "sqlite_errorcode", None)
+            if code is not None and (int(code) & 0xFF) in {5, 6, 7, 13}:
+                return True
+            msg = str(cur).lower()
+            if any(pat in msg for pat in sqlite_transient):
+                return True
+        queue.append(cur.__cause__)
+        if cur.__cause__ is None and cur.__context__ is not None:
+            queue.append(cur.__context__)
+        if cur.args and isinstance(cur.args[0], BaseException):
+            queue.append(cur.args[0])
     return False
 
 
@@ -840,7 +860,7 @@ def try_adopt_unadopted_drive(
             headless.retry_child_task_refs(canonical, drive, task_id, stop=bounded_stop, timeout_sec=rem2)
             now = load_task_result(canonical, task_id, strict=True) or {}
         child_now = load_task_result(drive, task_id, strict=True) or {}
-    except (CustodyBusy, StoreBusy, PublicationClosed, headless.LateResultRetentionFailed, OSError, StoreError, ValueError) as exc:
+    except (CustodyBusy, StoreBusy, PublicationClosed, headless.LateResultRetentionFailed, OSError, StoreError, sqlite3.Error, ValueError) as exc:
         return "deferred" if _is_transient_adopt_error(exc) else "failed"
     if bounded_stop():
         return "deferred"

@@ -275,7 +275,9 @@ def _materialize_container_rows(
     from ouroboros.evidence_packs import EvidenceCorrupt
 
     tid = validate_task_id(task_id)
-    with tss._container_lock(db_path, create_parent=False, anchor=root):
+    with tss._container_lock(db_path, create_parent=False, anchor=root) as locked:
+        if not locked:
+            return
         tss._seal_container_unlocked(db_path, strict=True)
         _export_rows_locked(
             root, tid, db_path, root, f"task_results/artifacts/{tid}/",
@@ -365,7 +367,9 @@ def export_sources_to_loose(
         return 0
     if tss._is_link_or_junction(db_path) or not db_path.is_file():
         raise ValueError(f"unsafe source container: {db_path}")
-    with tss._container_lock(db_path, create_parent=False, anchor=drive_root):
+    with tss._container_lock(db_path, create_parent=False, anchor=drive_root) as locked:
+        if not locked:
+            return 0
         tss._seal_container_unlocked(db_path, strict=True)
         base, rel_prefix = (pathlib.Path(target_root), "") if target_root is not None else (pathlib.Path(drive_root), f"task_results/artifacts/{tid}/")
         return _export_rows_locked(pathlib.Path(drive_root), tid, db_path, base, rel_prefix, categories, ValueError)
@@ -528,7 +532,11 @@ def _merge_child_container_inner(
         return 0
     if tss._is_link_or_junction(child_db) or not child_db.is_file():
         raise ValueError(f"unsafe child source container: {child_db}")
-    with tss._container_lock(child_db, create_parent=False):
+    with tss._container_lock(child_db, create_parent=False) as locked:
+        if not locked:
+            if stamp_out is not None:
+                stamp_out[:] = [_container_disk_stamp(child_db)]
+            return 0
         fence_publication()
         retired_ledger = _retired_set_for(canonical, task_id) | _retired_set_for(drive, task_id)
         tss._seal_container_unlocked(child_db, strict=True)

@@ -71,7 +71,7 @@ def _translate_container_error(exc: BaseException, label: str) -> BaseException:
         return exc
     if isinstance(exc, (tss.ContainerLockBusy, tss.SourceContainerBusy)):
         return EvidenceUnavailable(f"evidence_unavailable: container busy ({label}): {exc}", reason="busy")
-    if isinstance(exc, OSError):
+    if isinstance(exc, (OSError, tss.SourceContainerUnreadable)):
         return EvidenceUnavailable(f"evidence_unavailable: container unreadable ({label}): {exc}", reason="unreadable")
     if isinstance(exc, sqlite3.Error):
         if store.busy(exc):
@@ -80,6 +80,16 @@ def _translate_container_error(exc: BaseException, label: str) -> BaseException:
             return EvidenceCorrupt(f"evidence_corrupt: container damaged ({label}): {exc}")
         return EvidenceUnavailable(f"evidence_unavailable: container unreadable ({label}): {exc}", reason="unreadable")
     return EvidenceCorrupt(f"evidence_corrupt: container handle {label}: {exc}")
+
+
+def try_container_lookup(fn: Any, *args: Any, **kwargs: Any) -> Tuple[Any, Optional[BaseException]]:
+    """Call container lookup ``fn`` returning ``(result, None)`` or ``(None, exc)`` on corrupt/unavailable."""
+    from ouroboros.evidence_packs import EvidenceCorrupt, EvidenceUnavailable
+
+    try:
+        return fn(*args, **kwargs), None
+    except (EvidenceCorrupt, EvidenceUnavailable) as exc:
+        return None, exc
 
 
 def _retired_ledger_path(root: Any, task_id: str) -> pathlib.Path:
@@ -232,7 +242,9 @@ def _reconcile_corrupt_loose(drive_root: Any, task_id: str, rel_path: str, expec
     parts = cf.relative_parts(str(rel_path).replace("\\", "/"))
     if not parts or not root_p.is_dir():
         return
-    with tss._container_lock(tss.container_path_for_task(root_p, tid), create_parent=False, anchor=root_p):
+    with tss._container_lock(tss.container_path_for_task(root_p, tid), create_parent=False, anchor=root_p) as locked:
+        if not locked:
+            return
         with contextlib.ExitStack() as stack:
             try:
                 directory = stack.enter_context(cf.ConfinedDirectory(root_p))
@@ -518,12 +530,12 @@ def container_worked_copies(
 
 def read_source_head(folder: pathlib.Path, rel_path: str, size: int) -> bytes:
     db_path = pathlib.Path(folder) / "source_handles" / tss.SOURCE_CONTAINER_NAME
-    chunks = tss.iter_source_chunks(None, pathlib.Path(folder).name, rel_path, container_path=db_path)
     buf = bytearray()
-    for chunk in chunks:
-        buf.extend(chunk)
-        if len(buf) >= size:
-            break
+    with contextlib.closing(tss.iter_source_chunks(None, pathlib.Path(folder).name, rel_path, container_path=db_path)) as chunks:
+        for chunk in chunks:
+            buf.extend(chunk)
+            if len(buf) >= size:
+                break
     return bytes(buf[:size])
 
 
@@ -633,6 +645,7 @@ def search_container_sources(
     skip_existing: bool = False, seen_handles: Optional[set] = None,
 ) -> Tuple[List[Any], bool, bool, bool, int]:
     """Streamingly search admitted ``sources.sqlite`` containers without disk extraction."""
+    from ouroboros import store
     from ouroboros.code_search_rg import MAX_FILE_SIZE_BYTES, MAX_SEARCH_FILES_SCANNED, RgMatch, matches_include
 
     try:
@@ -655,7 +668,10 @@ def search_container_sources(
             rem = max(0.0, deadline - time.monotonic()) if deadline is not None else 30.0
             rows = tss.list_sources(None, task_dir.name, include_retired=False, container_path=db_path, lock_timeout_sec=rem)
         except (OSError, sqlite3.Error, ValueError) as exc:
-            if isinstance(exc, tss.ContainerLockBusy) and deadline is not None and time.monotonic() >= deadline:
+            if (
+                (isinstance(exc, (tss.ContainerLockBusy, tss.SourceContainerBusy)) or (isinstance(exc, sqlite3.OperationalError) and store.busy(exc)))
+                and deadline is not None and time.monotonic() + 0.005 >= deadline
+            ):
                 deadline_hit = True
                 break
             if dropped is not None:
@@ -689,9 +705,16 @@ def search_container_sources(
                 continue
             try:
                 rem = max(0.0, deadline - time.monotonic()) if deadline is not None else 30.0
-                raw = tss.get_source_bytes(None, task_dir.name, rel, container_path=db_path, lock_timeout_sec=rem)
+                raw = tss.get_source_bytes(None, task_dir.name, rel, container_path=db_path, max_bytes=MAX_FILE_SIZE_BYTES, lock_timeout_sec=rem)
+            except tss.SourceSizeExceeded:
+                if dropped is not None:
+                    dropped["oversized"] = int(dropped.get("oversized") or 0) + 1
+                continue
             except (OSError, sqlite3.Error, ValueError) as exc:
-                if isinstance(exc, tss.ContainerLockBusy) and deadline is not None and time.monotonic() >= deadline:
+                if (
+                    (isinstance(exc, (tss.ContainerLockBusy, tss.SourceContainerBusy)) or (isinstance(exc, sqlite3.OperationalError) and store.busy(exc)))
+                    and deadline is not None and time.monotonic() + 0.005 >= deadline
+                ):
                     deadline_hit = True
                     break
                 if dropped is not None:

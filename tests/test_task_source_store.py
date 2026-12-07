@@ -328,7 +328,7 @@ def test_partial_containers_concurrent_confined_reads_and_reserved_copy(tmp_path
     monkeypatch.setattr(store_switch, "switch_needs", lambda *_a: {"facts": False, "money": False, "handles": False, "threads": False, "dialogue": False})
     monkeypatch.setattr(store_switch, "lacks_wake_chain_reader", lambda *_a: False)
     monkeypatch.setattr(store_switch, "lacks_bindings_reader", lambda *_a: False)
-    monkeypatch.setattr(store_switch, "lacks_source_container_reader", lambda *_a: True)
+    monkeypatch.setattr(store_switch, "_target_file_bytes_probe", lambda *_a: ("absent", None))
     # App-id-only corrupt container refuses switch, whereas 0-byte container alone succeeds and later accepts writes.
     res_sw = store_switch.switch_or_reset(data, repo, target_sha="0" * 40, target_ref="HEAD", reason="t", door="ui_rollback", reset=lambda: (True, "ok"))
     assert res_sw[0] is False
@@ -1477,3 +1477,149 @@ def test_container_hardening_locks_races_bounds_and_linkless_export(tmp_path, mo
     valid_entry = json.dumps({"folder": "context_checkpoints", "name": "ok.json", "sha256": "a" * 64}).encode("utf-8")
     utf_leg.write_bytes(b"\xe2\x82\n" + valid_entry + b"\n")
     assert [row["name"] for row in ssr.retired_lines(utf_root, "t-utf8", strict=True)] == ["ok.json"]
+
+    # 8. Overlapping TIER_NAME readers retain lock, mutator lock/guard safety, ancestor sync retry, unreadable WAL, setup leak, tight deadline & size cap, XZ fallback.
+    import sqlite3
+    from ouroboros import code_search_rg, evidence_packer, utils
+
+    tnp_db = tss.container_path_for_task(tier_root, "t-tnp")
+    with monkeypatch.context() as mp:
+        mp.setattr(evidence_packs, "index_tier", lambda _r: store.TIER_NAME)
+        it1 = tss.iter_source_chunks(tier_root, "t-tnp", "workspace_residual/r.txt")
+        it2 = tss.iter_source_chunks(tier_root, "t-tnp", "workspace_residual/r.txt")
+        assert next(it1) == b"x" and next(it2) == b"x"
+        it1.close()
+        box = tss._lock_box(tnp_db)
+        assert box.depth == 1 and box.fd is not None
+        it2.close()
+        assert box.depth == 0 and box.fd is None
+
+    @contextlib.contextmanager
+    def _unlocked(*_a, **_k):
+        yield False
+
+    with monkeypatch.context() as mp:
+        mp.setattr(tss, "_container_lock", _unlocked)
+        assert tss.delete_source(tier_root, "t-tnp", "workspace_residual/r.txt") is False
+        assert tss.retire_source(tier_root, "t-tnp", "workspace_residual/r.txt", reason="test") is False
+
+    for fn, call_args, kw in (
+        (tss.delete_source, (tier_root, "t-tnp", "workspace_residual/r.txt"), {}),
+        (tss.retire_source, (tier_root, "t-tnp", "workspace_residual/r.txt"), {"reason": "test"}),
+        (tss.unlink_container, (tnp_db,), {}),
+    ):
+        with monkeypatch.context() as mp:
+            mp.setattr(tss, "assert_test_data_path", lambda _p: (_ for _ in ()).throw(RuntimeError("guard_hit")))
+            with pytest.raises(RuntimeError, match="guard_hit"):
+                fn(*call_args, **kw)
+
+    stream_uncreated = tmp_path / "stream_guarded"
+    with monkeypatch.context() as mp:
+        mp.setattr(tss, "assert_test_data_path", lambda _p: (_ for _ in ()).throw(RuntimeError("stream_guard")))
+        with pytest.raises(RuntimeError, match="stream_guard"):
+            artifacts.stream_actor_source(stream_uncreated, "t-sg", category="context_checkpoints", source_id="sg1", extension="json", fill=lambda s: s.write(b"{}"))
+    assert not stream_uncreated.exists()
+
+    sync_root = tmp_path / "sync_retry"
+    sync_target = tss.container_path_for_task(sync_root, "t-sync").parent
+    synced_dirs: list[Path] = []
+    real_fsync = tss.fsync_folder
+    with monkeypatch.context() as mp:
+        fail_parent = True
+
+        def _flaky_fsync(p):
+            nonlocal fail_parent
+            if fail_parent and Path(p) == sync_target.parent.parent:
+                fail_parent = False
+                raise OSError(errno.EIO, "parent sync interrupted")
+            synced_dirs.append(Path(p))
+            return real_fsync(p)
+
+        mp.setattr(tss, "fsync_folder", _flaky_fsync)
+        with pytest.raises(OSError, match="parent sync interrupted"):
+            tss._mkdir_and_sync_ancestors(sync_target, anchor=sync_root)
+        synced_dirs.clear()
+        tss._mkdir_and_sync_ancestors(sync_target, anchor=sync_root)
+        assert sync_target.parent in synced_dirs and sync_target.parent.parent in synced_dirs
+
+    wal_ro_root = tmp_path / "wal_ro_unreadable"
+    tss.put_source(wal_ro_root, "t-wro", "workspace_residual/w.txt", b"hello", category="workspace_residual", source_id="w1")
+    wro_db = tss.container_path_for_task(wal_ro_root, "t-wro")
+    wro_conn = sqlite3.connect(str(wro_db), isolation_level=None)
+    wro_conn.execute("PRAGMA journal_mode = WAL")
+    wro_conn.execute("CREATE TABLE IF NOT EXISTS _keep(x)")
+    wro_conn.close()
+    Path(f"{wro_db}-wal").write_bytes(Path(f"{wro_db}-wal").read_bytes() if Path(f"{wro_db}-wal").exists() else b"wal")
+    if os.name != "nt" and os.geteuid() != 0:
+        wro_db.chmod(0o444)
+        wro_db.parent.chmod(0o555)
+        try:
+            with monkeypatch.context() as mp:
+                mp.setattr(store, "_journal_mode", lambda *_a, **_k: "DELETE")
+                with pytest.raises(tss.SourceContainerUnreadable):
+                    tss.get_source_bytes(wal_ro_root, "t-wro", "workspace_residual/w.txt")
+            tr_ro = tsv._translate_container_error(tss.SourceContainerUnreadable("ro wal"), "x")
+            assert isinstance(tr_ro, evidence_packs.EvidenceUnavailable) and tr_ro.reason == "unreadable"
+        finally:
+            wro_db.parent.chmod(0o755)
+            wro_db.chmod(0o644)
+
+    if os.name != "nt":
+        key = store._identity_key(os.stat(tnp_db))
+        before_conns = store._INODES[key].conns if key in store._INODES else 0
+        with monkeypatch.context() as mp:
+            mp.setattr(tss, "_configure_conn", lambda *_a, **_k: (_ for _ in ()).throw(RuntimeError("cfg_fail")))
+            with pytest.raises(RuntimeError, match="cfg_fail"):
+                tss._open_configured(tss._file_uri(tnp_db, "ro"), tnp_db, uri=True, readonly=True)
+        assert (store._INODES[key].conns if key in store._INODES else 0) == before_conns
+
+    excl_root = tmp_path / "excl_search"
+    tss.put_source(excl_root, "t-ex", "workspace_residual/ex.txt", b"needle-row", category="workspace_residual", source_id="ex")
+    excl_db = tss.container_path_for_task(excl_root, "t-ex")
+    tss.put_source(excl_root, "t-ex-big", "workspace_residual/big.txt", b"Z" * (code_search_rg.MAX_FILE_SIZE_BYTES + 16), category="workspace_residual", source_id="bg")
+    ex_conn = sqlite3.connect(str(excl_db), isolation_level=None)
+    try:
+        ex_conn.execute("BEGIN EXCLUSIVE")
+        t0_ex = time.monotonic()
+        ex_matches, _t2, _c2, ex_dl, _f2 = tsv.search_container_sources(excl_root, "needle-row", regex=False, deadline=t0_ex + 0.05)
+        assert ex_dl is True and ex_matches == [] and (time.monotonic() - t0_ex) < 2.0
+    finally:
+        with contextlib.suppress(sqlite3.Error):
+            ex_conn.execute("ROLLBACK")
+        ex_conn.close()
+
+    oversized_dropped: dict = {}
+    real_list_sources = tss.list_sources
+    with monkeypatch.context() as mp:
+        def _small_reported(drive_root, task_id, **kwargs):
+            rows = real_list_sources(drive_root, task_id, **kwargs)
+            return [{**r, "size": 5} if task_id == "t-ex-big" else r for r in rows]
+
+        mp.setattr(tss, "list_sources", _small_reported)
+        big_matches, _t3, _c3, _dl3, _f3 = tsv.search_container_sources(excl_root, "ZZZZ", regex=False, dropped=oversized_dropped)
+        assert big_matches == [] and oversized_dropped.get("oversized", 0) >= 1
+
+    xz_root = tmp_path / "xz_fallback"
+    xz_ref = artifacts.store_actor_source_bytes(xz_root, "t-xz", category="context_checkpoints", source_id="xz1", data=b'{"xz": true}', extension="json")
+    with store.open_store(xz_root, write=True) as txn:
+        txn.store_task({"task_id": "t-xz", "status": "completed", "_schema_version": 1, "updated_at": utils.utc_now_iso()})
+    with evidence_packer.pack_sweep(xz_root) as swp:
+        swp.unknown = False
+        with monkeypatch.context() as mp:
+            mp.setattr(evidence_packer, "plan_reader_proof", lambda *_a, **_k: None)
+            evidence_packs.pack_task(xz_root, "t-xz", sweep=swp)
+    assert not tss.container_path_for_task(xz_root, "t-xz").exists()
+    busy_exc = evidence_packs.EvidenceUnavailable("container busy", reason="busy")
+    with monkeypatch.context() as mp:
+        mp.setattr(tsv, "container_handle_bytes", lambda *_a, **_k: (_ for _ in ()).throw(busy_exc))
+        mp.setattr(tsv, "container_handle_info", lambda *_a, **_k: (_ for _ in ()).throw(busy_exc))
+        mp.setattr(tsv, "confined_container_handle", lambda *_a, **_k: (_ for _ in ()).throw(busy_exc))
+        assert evidence_packs.handle_bytes(xz_root, "t-xz", xz_ref["path"]) == b'{"xz": true}'
+        assert evidence_packs.handle_bytes(xz_root, "t-xz", xz_ref["path"], anchor=xz_root) == b'{"xz": true}'
+        assert (evidence_packs.handle_info(xz_root, "t-xz", xz_ref["path"]) or {}).get("sha256") == xz_ref["sha256"]
+        with pytest.raises(evidence_packs.EvidenceUnavailable, match="busy"):
+            evidence_packs.handle_bytes(xz_root, "t-missing", xz_ref["path"])
+        with pytest.raises(evidence_packs.EvidenceUnavailable, match="busy"):
+            evidence_packs.handle_info(xz_root, "t-missing", xz_ref["path"])
+        with pytest.raises(evidence_packs.EvidenceUnavailable, match="busy"):
+            evidence_packs.handle_bytes(xz_root, "t-missing", xz_ref["path"], anchor=xz_root)
