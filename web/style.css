@@ -5213,11 +5213,53 @@ html[data-layout="stack"] .chat-page-header > .app-page-actions {
     container: composer / inline-size;
 }
 
-#chat-input-area.drag-active .chat-input-wrap,
-.chat-input-area.drag-active .chat-input-wrap {
-    border-radius: 24px;
-    box-shadow: 0 0 0 1px var(--accent-45), 0 0 0 4px var(--accent-10);
+/* A file dragged from the desktop (window_file_drop.js; DESIGN "Composer owner controls"). Only the receiving room's
+   field lights, in the soft crimson of a choice, and says where the file goes: where the placeholder stands in an empty
+   field (in two small lines there, where the box is too narrow for one), and in a small line above the first line of a
+   typed draft, which stays in its place and whole. Nothing changes a height, and the words end before Send. */
+:is(#chat-input-area, .chat-input-area).drag-active .chat-field { background: var(--tone-crimson-soft); }
+.chat-drop-hint {
+    display: none;
+    position: absolute;
+    inset: 5px 4px auto;  /* the words' own padding (#chat-input) */
+    overflow: hidden;
+    color: var(--tone-crimson-soft-ink);
+    font-size: var(--type-section);
+    line-height: 1.45;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    pointer-events: none;
 }
+.drag-active .chat-drop-hint { display: block; }
+:is(#chat-input-area, .chat-input-area).drag-active textarea::placeholder { color: transparent; }
+@container fieldwords (max-width: 22rem) {
+    textarea:placeholder-shown + .chat-drop-hint {
+        inset-block-start: 50%;
+        transform: translateY(-50%);
+        font-size: var(--type-meta);
+        line-height: var(--line-meta);
+        white-space: normal;
+    }
+}
+.drag-active textarea:not(:placeholder-shown) + .chat-drop-hint {
+    inset-block-start: calc(var(--space-1) / 2 - var(--space-2));  /* in the text row's upper padding */
+    font-size: var(--type-meta);
+    line-height: var(--line-meta);
+}
+/* Meanwhile the window softens around that field (DESIGN principle 2): what the sidebar and the rooms show, and the
+   other room's field, take the disabled opacity. No layer is added, so nothing stands between the pointer and the
+   page, and the lit field lies in no softened box. A room bar's groups soften, never the bar: its edge still hides
+   the rows that pass under it. Main beside a docked Project lies under the Project's scrim: while Main's field
+   receives, the scrim lifts. */
+:root[data-file-drop] :is(#primary-sidebar, .chat-panel-statusbar, #chat-messages, .chat-messages, .chat-toolbar-row,
+    .chat-attachment-preview, #toast-stack),
+:root[data-file-drop] :is(.chat-page-header, .project-panel-bar) > :is(.app-page-leading, .app-page-title-block,
+    .app-page-toolbar, .app-page-trailing, .rw-shade-anchor),
+:root[data-file-drop] :is(#chat-input-area, .chat-input-area):not(.drag-active) .chat-field {
+    opacity: var(--control-disabled-opacity);
+    transition: opacity var(--motion-fade) ease;
+}
+:root[data-file-drop="main"] .project-panel-backdrop.open { opacity: 0; }
 
 /* "+": the composer's actions menu, a flow item at the left of the text row (no absolute float). A finger-sized
    target whose negative margin keeps the row's height and the field's place. */
@@ -5511,6 +5553,14 @@ html[data-layout="stack"] .chat-page-header > .app-page-actions {
     max-width: min(220px, 56vw);
 }
 
+/* The words' box between "+" and Send: the textarea, and over it what the field says during a file drag. */
+.chat-text-box {
+    position: relative;
+    display: flex;
+    flex: 1 1 auto;
+    min-width: 0;
+    container: fieldwords / inline-size;
+}
 #chat-input,
 textarea.chat-input {
     /* Bare text surface inside the field (.chat-field owns the surface and the

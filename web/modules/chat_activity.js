@@ -408,10 +408,6 @@ export function documentMessageKey(msg) {
     ].join('|');
 }
 
-export function isFileDrag(event) {
-    return Array.from(event.dataTransfer?.types || []).includes('Files');
-}
-
 export function isNonTerminalMediaHistoryRow(msg) {
     return msg.system_type === 'photo' || msg.system_type === 'video';
 }

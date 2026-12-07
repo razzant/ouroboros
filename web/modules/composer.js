@@ -41,7 +41,8 @@ const PLUS_ICONS = {
 
 /** The composer inside the room's `.chat-input-wrap`; chat.js mounts it and namespaces its `chat-*` ids in a Project.
  * The field (`.chat-field`) is one object: a staged reply's strip (chat_reply.js puts it before the text row) and the
- * text row with "+", the words, the mic slot and Send. */
+ * text row with "+", the words, the mic slot and Send. The words' box also holds what the field says while a file is
+ * dragged over the window (window_file_drop.js writes it). */
 export function composerMarkup() {
     return `
                 <div id="chat-attachment-preview" class="chat-attachment-preview scroll-fade-y scroll-fade-x"></div>
@@ -58,7 +59,10 @@ export function composerMarkup() {
                             ${fluentIcon('add', 18, 'regular')}
                         </button>
                         <input type="file" id="chat-file-input" class="chat-file-input-hidden" accept="*/*" multiple>
-                        <textarea id="chat-input" placeholder="${MESSAGE_PLACEHOLDER}" rows="1" autocorrect="on" autocapitalize="sentences" spellcheck="true"></textarea>
+                        <div class="chat-text-box">
+                            <textarea id="chat-input" placeholder="${MESSAGE_PLACEHOLDER}" rows="1" autocorrect="on" autocapitalize="sentences" spellcheck="true"></textarea>
+                            <span class="chat-drop-hint" aria-hidden="true" data-i18n-skip></span>
+                        </div>
                         <span class="chat-voice-slot" data-composer-voice hidden></span>
                         <div class="chat-send-group">
                             <button class="chat-send-inline ui-hit-area" id="chat-send" title="Send message">Send</button>
@@ -254,7 +258,8 @@ export function createComposer({ page, byId, ws, replies, chatSessionId, isMain,
         attachments.stage(files);
     });
 
-    const releaseFileTargets = bindComposerFileTargets({ page, inputArea: byId('input-area'), input, stagePendingFiles: attachments.stage });
+    const releaseFileTargets = bindComposerFileTargets({ page, inputArea: byId('input-area'), input,
+        hint: page.querySelector('.chat-drop-hint'), isMain, stagePendingFiles: attachments.stage });
 
     const inputHistory = loadChatInputHistory(sessionStorage, CHAT_INPUT_HISTORY_KEY);
     let inputHistoryIndex = inputHistory.length;

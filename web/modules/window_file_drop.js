@@ -1,0 +1,120 @@
+/** The window takes a file dragged from the desktop while a room is on screen (docs/DESIGN.md "Composer owner
+ * controls", principle 2).
+ *
+ * Each room's composer offers its field here (`takeFileDrops`, from chat_media.js `bindComposerFileTargets`); one
+ * listener set on the window serves them all and leaves with the last composer. A drag that carries files can be let go
+ * anywhere in the window, the sidebar included: only the receiving room's field lights (`drag-active` on its input
+ * area) and says in its own words where the file goes, the rest of the window softens (`html[data-file-drop]`,
+ * style.css), and the drop goes to that room's own stager, so nothing uploads before Send.
+ *
+ * Who receives: the room under the pointer (a Project's bar stands beside its page in the panel, so the panel is the
+ * Project's reach; a room leaving under the pointer takes nothing, and nobody takes it in its place); the Project
+ * panel's scrim over Main is Main; anywhere else (the sidebar, shared chrome) the one room on screen, and with Main and
+ * a docked Project both on screen the Project, whose row the sidebar shows as chosen. Nobody receives while no room is
+ * on screen or a dialog owns the window: nothing lights and the drop effect is "none".
+ *
+ * A file drag is never left to the browser, which would open the file in place of the app; a place with its own drop
+ * (Files) cancels the event before it reaches the window and keeps it, and a drag that carries no files (words, a link,
+ * a Widgets card) is not touched.
+ *
+ * The drag's end is read from what the browser sends: a drop, or a `dragleave` of the element the drag is over with no
+ * `dragenter` before it. Inside the window the engines enter the next element before they leave the last, so only a drag
+ * that left the window, was cancelled (Escape, released elsewhere) or went into a frame, whose own document the page
+ * cannot see, ends that way. A desktop file sends no `dragend`. A room that closes, goes inert or is covered by a dialog
+ * mid-drag loses the light at the next event, and at once when its composer is released. A press ends whatever a drag
+ * left behind: the button is held for as long as a drag runs, so a press says none does (Chromium's own protocol can
+ * cancel a drag without a word to the page).
+ */
+import { tr } from './i18n.js';
+import { modalSurfaces } from './ui_helpers.js';
+
+const rooms = new Set();
+let listening = null;  // the window's one listener set, while a composer stands
+let lit = null;        // the room whose field is lit
+let over = null;       // the element the drag is over, as the browser last said
+
+export function isFileDrag(event) {
+    return Array.from(event.dataTransfer?.types || []).includes('Files');
+}
+
+// "Anywhere" is true only while one room is on screen.
+function fieldWords(main, alone) {
+    if (main) {
+        return alone ? tr('chat.file_drop_main_anywhere', 'Drop files anywhere to attach to Main')
+            : tr('chat.file_drop_main', 'Drop files to attach to Main');
+    }
+    return alone ? tr('chat.file_drop_project_anywhere', 'Drop files anywhere to attach to this project')
+        : tr('chat.file_drop_project', 'Drop files to attach to this project');
+}
+
+const onScreen = (room) => room.page.getClientRects().length > 0 && !room.page.closest('[inert]');
+
+/** The room that takes a file let go at `at`, and whether it is the only room on screen. */
+function receiver(at) {
+    if (modalSurfaces(document).length) return {};
+    const shown = [...rooms].filter(onScreen);
+    const aimed = [...rooms].filter((room) => room.reach.contains(at));
+    const room = aimed.length ? aimed.find(onScreen)
+        : (at.closest?.('#project-panel-backdrop') && shown.find((each) => each.main)) || shown.find((each) => !each.main) || shown[0];
+    return { room, alone: shown.length < 2 };
+}
+
+/** Light `room`'s field with its words (no room: nothing is lit) and say on the root which room receives. */
+function light(room = null, alone = false) {
+    if (lit !== room) {
+        lit?.inputArea.classList.toggle('drag-active', false);
+        room?.inputArea.classList.toggle('drag-active', true);
+        lit = room;
+        const root = document.documentElement;
+        if (lit) root.dataset.fileDrop = lit.main ? 'main' : 'project';
+        else delete root.dataset.fileDrop;
+    }
+    const words = lit && fieldWords(lit.main, alone);
+    if (lit && lit.hint.textContent !== words) lit.hint.textContent = words;
+}
+
+function onDrag(event) {
+    if (!isFileDrag(event)) return;
+    const { type, target: at } = event;
+    if (type === 'dragleave') {
+        if (at === over) { over = null; light(); }
+        return;
+    }
+    over = type === 'drop' ? null : at;
+    const taken = event.defaultPrevented;  // a place with its own drop already took it
+    const { room, alone } = taken ? {} : receiver(at);
+    event.preventDefault();
+    if (type === 'drop') {
+        light();
+        room?.stage(event.dataTransfer?.files || []);
+        return;
+    }
+    if (!taken && event.dataTransfer) event.dataTransfer.dropEffect = room ? 'copy' : 'none';
+    light(room, alone);
+}
+
+function onPress() {
+    over = null;
+    light();
+}
+
+/** A room's composer offers its field to the window's file drags: `page` the room, `inputArea` what carries the lit
+ *  state, `hint` where the words go, `main` whether the room is Main, `stage(files)` its stager. Returns the release. */
+export function takeFileDrops({ page, inputArea, hint, main, stage }) {
+    const room = { page, inputArea, hint, main, stage, reach: page.closest?.('.project-panel') || page };
+    rooms.add(room);
+    if (!listening) {
+        listening = new AbortController();
+        for (const type of ['dragenter', 'dragover', 'dragleave', 'drop']) {
+            window.addEventListener(type, onDrag, { signal: listening.signal });
+        }
+        window.addEventListener('pointerdown', onPress, { capture: true, signal: listening.signal });
+    }
+    return () => {
+        rooms.delete(room);
+        if (lit === room) light();
+        if (rooms.size) return;
+        listening?.abort();
+        listening = over = null;
+    };
+}
