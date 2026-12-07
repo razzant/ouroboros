@@ -169,7 +169,7 @@ export function takeFileDrops({ page, inputArea, hint, main, stage }) {
     }
     return () => {
         rooms.delete(room);
-        if (lit === room) light();
+        if (lit === room) end();
         if (rooms.size) return;
         listening?.abort();
         listening = null;
