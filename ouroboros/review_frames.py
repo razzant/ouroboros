@@ -240,6 +240,29 @@ def tool_manifest_path(ctx: Any, value: Any) -> str:
     return str(pathlib.Path(active_repo_dir_for(ctx)) / text)
 
 
+def tool_frames(ctx: Any, manifest: Any, supplied: Any = None) -> dict:
+    """A tool call's exhibit, frozen once at its intake so that a later edit of a file changes nothing sent: the one
+    an in-process caller already froze (``supplied``: the commit gate's look, the operator script), else the
+    ``frames_manifest`` the call names, read under the call's own boundary (``tool_manifest_path``,
+    ``tool_frames_admission``). A malformed or refused manifest raises the review tools' typed refusal
+    (``reviewer_slot_config.PanelCompositionError``) before anything is staged or paid."""
+    from ouroboros.reviewer_slot_config import PanelCompositionError
+
+    try:
+        return dict(supplied) if supplied is not None else freeze_frames_manifest(
+            tool_manifest_path(ctx, manifest), **tool_frames_admission(ctx))
+    except ValueError as exc:
+        raise PanelCompositionError(str(exc)) from exc
+
+
+def recorded_frames(reader: Any) -> dict:
+    """The exhibit the seats of ``reader``'s pending attempt were sent, from their recorded requests
+    (``review_evidence.pending_commit_review_evidence``): never a new manifest, ``{}`` when they were sent none."""
+    from ouroboros.review_evidence import pending_commit_review_evidence
+
+    return pending_commit_review_evidence(reader, FRAMES_KEY)
+
+
 def frames_digest(exhibit: Any) -> str:
     """The frames' part of a review round's identity, ``""`` without an exhibit: the manifest's digest bound to the
     words this host writes around the frames (``WORDING``), so an answer given under other instructions is never
@@ -282,6 +305,25 @@ def frames_section(exhibit: Any, *, delivery: str) -> str:
         lines.append(WORDING["not_taken"].format(what=entry.get("what") or "unstated", reason=entry.get("reason")))
     lines.append(WORDING["closing"])
     return "\n".join(lines)
+
+
+def section_with_frames(text: str, exhibit: Any, *, delivery: str) -> str:
+    """``text`` (a seat's evidence section) with the frames' section for ``delivery`` after it, joined only when both
+    have words: a request without frames keeps ``text`` exactly as it is."""
+    return "\n\n".join(part for part in (text, frames_section(exhibit, delivery=delivery)) if part)
+
+
+def prepared_frames(ctx: Any, routes: Any, repo_dir: Any) -> dict:
+    """The exhibit a review's preparation hands its seats: this call's frames, frozen at intake
+    (``ctx._commit_review_frames``), with project copies in ``repo_dir`` when a seat of ``routes`` is an agent
+    session (``materialize_frames_session_view``). The exhibit that names the copies goes back onto the context,
+    where the review's settlement finds them to release."""
+    from ouroboros.review_execution import ReviewRouteKind
+
+    frames = dict(getattr(ctx, "_commit_review_frames", None) or {})
+    if any(route is ReviewRouteKind.AGENT_SESSION for route in routes):
+        ctx._commit_review_frames = frames = materialize_frames_session_view(frames, repo_dir)
+    return frames
 
 
 def materialize_frames_session_view(exhibit: Any, repo_dir: Any) -> Any:
@@ -334,6 +376,16 @@ def release_frames_session_view(exhibit: Any) -> None:
             continue  # another copy, another review's mark or a neighbouring source still lives there
 
 
+def release_session_copies(ctx: Any, manifests: Any) -> None:
+    """A wave no seat still reads lets go of the project copies made for its sessions: the delegated seats' history
+    copies its retrieving ``manifests`` name (``review_brief_coupling.release_wave_copies``), then the author's
+    frames' copies this call's context holds (``ctx._commit_review_frames``)."""
+    from ouroboros.tools.review_brief_coupling import release_wave_copies
+
+    release_wave_copies(manifests)
+    release_frames_session_view(getattr(ctx, "_commit_review_frames", None))
+
+
 def release_recorded_frames(ctx: Any, attempt: Any, record: Any, seats: Any = ()) -> None:
     """A wave finally settled through its reference lets go of the project copies its seats' recorded requests name
     (``review_evidence.pending_commit_review_evidence``: the attempt's own record, never a new manifest). Only once
@@ -345,7 +397,6 @@ def release_recorded_frames(ctx: Any, attempt: Any, record: Any, seats: Any = ()
     import copy
 
     from ouroboros.review_custody import _row_is_pending
-    from ouroboros.review_evidence import pending_commit_review_evidence
     from ouroboros.review_ledger import seat_open
 
     record = record or {}
@@ -356,7 +407,7 @@ def release_recorded_frames(ctx: Any, attempt: Any, record: Any, seats: Any = ()
     reader = copy.copy(ctx)
     reader._pending_review_attempt, reader._current_review_retry_key = attempt, attempt.review_retry_key
     held = []
-    for view in pending_commit_review_evidence(reader, FRAMES_KEY).get("session_views") or ():
+    for view in recorded_frames(reader).get("session_views") or ():
         try:
             pathlib.Path(f"{view['session_path']}.holders", str(view["holder"])).unlink()
         except (OSError, KeyError):

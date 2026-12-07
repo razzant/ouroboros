@@ -37,16 +37,13 @@ from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
 
+from ouroboros import review_frames
 from ouroboros.config import (
     adaptive_quorum, get_finalization_grace_sec, get_llm_transport_read_timeout_sec,
     get_runtime_mode, get_task_abs_ceiling_sec,
 )
 from ouroboros.preflight_receipts import bind_execution_exhibit
 from ouroboros.review_body_fact import body_fact, layer_for
-from ouroboros.review_frames import (
-    FRAMES_KEY, FRAMES_MANIFEST_SCHEMA, frames_digest, freeze_frames_manifest, release_frames_session_view,
-    tool_frames_admission, tool_manifest_path,
-)
 from ouroboros.review_ledger import (
     NOT_PERFORMED_PHRASES, PART_CHANGE, PART_RESULT, PART_SKILL, build_wave_record, ledger_root,
     load_record, new_record_id, panel_facts, panel_not_reached, reduce_verdict, retain_text_source, revise_record, row_verdict,
@@ -417,7 +414,6 @@ def _rejoin_wave(ctx: ToolContext, wave: _Wave, attempt: Any) -> _Wave:
     collector = SimpleNamespace(**vars(ctx))
     collector._pending_review_attempt = attempt
     collector._current_review_retry_key = attempt.review_retry_key
-    frames = pending_commit_review_evidence(collector, FRAMES_KEY)  # what the seats were sent, never a new manifest
     if not record or (skill and not usage_id):
         if skill:
             original_execution, usage_id = pending_skill_review_origin(collector)
@@ -426,7 +422,7 @@ def _rejoin_wave(ctx: ToolContext, wave: _Wave, attempt: Any) -> _Wave:
         else:
             execution = pending_commit_review_evidence(collector, "preflight_execution")
     return dataclasses.replace(wave, rejoin=attempt, record_id=record_id, usage_wave_id=usage_id,
-                               execution=execution or {"status": "unobserved"}, frames=frames)
+                               execution=execution or {"status": "unobserved"}, frames=review_frames.recorded_frames(collector))
 
 
 def advisers_round_key(retry_key: str, panel: ComposedPanel) -> str:
@@ -446,8 +442,6 @@ def _round_sha(request: ReviewChangeRequest, frozen: Any, frames: str = "") -> s
 def wave_label_material() -> list:
     """Review-contract material (``commit_gate.commit_review_contract_fingerprint``): the label a change or
     preflight wave hands its seats as its commit message, for every subject kind, against a base or not."""
-    from types import SimpleNamespace
-
     return [_wave_label(SimpleNamespace(surface=surface, subject=subject, base="⟨base⟩" if against else "",
                                         head="⟨head⟩"), pathlib.Path("⟨root⟩"))
             for surface in (SURFACE, "preflight") for subject in ("base..head", "index", "worktree")
@@ -491,7 +485,7 @@ def _prepare_wave(ctx: ToolContext, request: ReviewChangeRequest, frozen: Any, p
     # Identity (b), the logical round, enters both the reuse key (a) and the custody
     # retry key (c): a new rebuttal/question/brief/revision pair is a new wave and a
     # new physical operation; a retry of the same round rejoins the old one.
-    round_sha = _round_sha(request, frozen, frames_digest(frames))
+    round_sha = _round_sha(request, frozen, review_frames.frames_digest(frames))
     reuse_key = review_reuse_key(
         frozen, layer=layer, assigned=panel.assigned, enforcement=enforcement, contract_fp=contract_fp,
         round_sha=round_sha)
@@ -700,7 +694,7 @@ def wave_facts(ctx: ToolContext, wave: _Wave, *, outcome: Dict[str, Any], forens
         "governance_root": str(wave.frozen.spec.governance_root or ""), "layer": wave.layer,
         "body_fact": str(wave.fact.body), "body_how": str(wave.fact.how),
         "goal": wave.request.goal, "scope": wave.request.scope, "author_questions": list(wave.request.author_questions),
-        "since_review": wave.request.since_review, "frames": frames_digest(wave.frames),
+        "since_review": wave.request.since_review, "frames": review_frames.frames_digest(wave.frames),
         "binding_fingerprint": str(wave.frozen.diff_sha), "review_contract_fingerprint": wave.contract_fp,
         "rebuttal_sha256": wave.rebuttal_sha, "enforcement": wave.enforcement, "mode": mode,
         "dispute_input": forensic.get("dispute_input"),
@@ -1169,11 +1163,7 @@ def run_review_change(ctx: ToolContext, **args: Any) -> Dict[str, Any]:
                                  effort=request.reviewer_effort, goal=request.goal,
                                  author_questions=request.author_questions, reason=request.reason)
     governance = _governance_repo(ctx)
-    try:  # frozen once, before any subject is read or seat paid: a later edit of a file changes nothing sent
-        frames = dict(supplied_frames) if supplied_frames is not None else freeze_frames_manifest(
-            tool_manifest_path(ctx, request.frames_manifest), **tool_frames_admission(ctx))
-    except ValueError as exc:
-        raise ReviewChangeArgumentError(str(exc)) from exc
+    frames = review_frames.tool_frames(ctx, request.frames_manifest, supplied_frames)  # before any subject is read or seat paid
     required_root = False
     if request.subject == RESULT:
         from ouroboros.tools.review_result import (
@@ -1235,7 +1225,7 @@ def run_review_change(ctx: ToolContext, **args: Any) -> Dict[str, Any]:
     keys: Dict[str, str] = {}
 
     def round_key_of(identity: Any) -> str:
-        key = review_retry_key(identity, round_sha=_round_sha(request, identity, frames_digest(frames)))
+        key = review_retry_key(identity, round_sha=_round_sha(request, identity, review_frames.frames_digest(frames)))
         if advisers and key not in keys:
             adviser_key = advisers_round_key(key, early)
             # The identical adviser request collects its own operation before a
@@ -1329,10 +1319,7 @@ def _run_change_wave(ctx, wave, retention, unfrozen):
         forensic["degraded_reasons"] = [*forensic["degraded_reasons"], *unfrozen]
         retention.update(_checkout_custody(ctx, forensic))
         if not _checkout_custody(ctx, forensic):  # settled here: its delegated seats' history copies go
-            from ouroboros.tools.review_brief_coupling import release_wave_copies
-
-            release_wave_copies((forensic.get("structured") or {}).get("retrieving_manifests"))
-            release_frames_session_view(getattr(ctx, "_commit_review_frames", None))  # and the author's frames' copies
+            review_frames.release_session_copies(ctx, (forensic.get("structured") or {}).get("retrieving_manifests"))
         kind = wave.request.surface if wave.request.surface in SINGLE_QUESTION else "change"
         settled = _settle(ctx, wave, wave_facts(ctx, wave, outcome=outcome, forensic=forensic), outcome, retention)
         review_pause.bind_wave_settlement(ctx, settled, surface=kind, retry_key=wave.retry_key,
@@ -1606,7 +1593,7 @@ def get_tools() -> List[ToolEntry]:
             "label of those earlier bytes; no PASS or finding carries over. An unknown, foreign or "
             "unreadable record is a stated comparison gap. Omitted: the reviews this task already bound on this "
             "checkout are compared."),
-        "frames_manifest": FRAMES_MANIFEST_SCHEMA,
+        "frames_manifest": review_frames.FRAMES_MANIFEST_SCHEMA,
     }
     schema = {"name": "review_change", "description": _DESCRIPTION,
               "parameters": {"type": "object", "properties": properties, "required": []}}
