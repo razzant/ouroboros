@@ -266,21 +266,48 @@ def test_windows_stderr_classification() -> None:
     assert (disabled.reason, disabled.subreason) == (REASON_FORWARDING_REFUSED, "disabled")
 
 
+class _WindowsEnviron(dict):
+    """``os.environ`` as CPython keeps it on Windows: names stored upper-cased (``PATH``), read in any case."""
+
+    def __init__(self, values: Any) -> None:
+        super().__init__((str(name).upper(), value) for name, value in dict(values).items())
+
+    def __getitem__(self, name: str) -> str:
+        return super().__getitem__(name.upper())
+
+    def __contains__(self, name: object) -> bool:
+        return super().__contains__(str(name).upper())
+
+    def get(self, name: str, default: Any = None) -> Any:
+        return super().get(name.upper(), default)
+
+
+@pytest.mark.parametrize("parent", ["this platform", "Windows"])
 def test_environment_allowlist_is_case_insensitive_and_drops_secrets(monkeypatch: pytest.MonkeyPatch,
-                                                                     tmp_path: pathlib.Path) -> None:
-    for key in list(__import__("os").environ):
+                                                                     tmp_path: pathlib.Path, parent: str) -> None:
+    """ssh.exe receives each allowed variable once, named as the parent's ``os.environ`` names it: on Windows CPython
+    keeps every name upper-cased (``PATH``, ``SYSTEMROOT``; ``env["Path"]`` was a KeyError there in run 6), and Windows
+    reads names in any case. No secret passes in any case, and no environment switch widens the allowlist.
+    ``ProgramData`` is kept (Gate 0: without it Winsock providers fail to load)."""
+    for key in list(os.environ):
         monkeypatch.delenv(key, raising=False)
-    monkeypatch.setenv("Path", r"C:\Windows\System32")
-    monkeypatch.setenv("SystemRoot", r"C:\Windows")
-    monkeypatch.setenv("UserProfile", r"C:\Users\u")
-    monkeypatch.setenv("OPENAI_API_KEY", "sk-secret")
-    env = peer_win_ssh.build_windows_ssh_env(tmp_path)
-    assert env["Path"] == r"C:\Windows\System32" and env["SystemRoot"] == r"C:\Windows" and "UserProfile" in env
-    assert "OPENAI_API_KEY" not in env and env["SSH_ASKPASS_REQUIRE"] == "never"
-    monkeypatch.setenv("ProgramData", r"C:\ProgramData")  # Gate 0: without it Winsock providers fail to load
-    monkeypatch.setenv("OUROBOROS_WINDOWS_SSH_ENV", "inherit")  # no environment switch widens the allowlist
-    env = peer_win_ssh.build_windows_ssh_env(tmp_path)
-    assert env["ProgramData"] == r"C:\ProgramData" and "OPENAI_API_KEY" not in env
+    for key, value in {"Path": r"C:\Windows\System32", "SystemRoot": r"C:\Windows", "UserProfile": r"C:\Users\u",
+                       "ProgramData": r"C:\ProgramData", "OPENAI_API_KEY": "sk-secret", "Anthropic_Api_Key": "sk-a",
+                       "OUROBOROS_WINDOWS_SSH_ENV": "inherit"}.items():
+        monkeypatch.setenv(key, value)
+    environ = os.environ if parent == "this platform" else _WindowsEnviron(os.environ)
+    with monkeypatch.context() as scoped:
+        scoped.setattr(os, "environ", environ)
+        env = peer_win_ssh.build_windows_ssh_env(tmp_path)
+    allowed = {name for name in environ if name.upper() in peer_win_ssh._WIN_ENV_ALLOW}
+    assert {name for name in env if name.upper() in peer_win_ssh._WIN_ENV_ALLOW} == allowed  # the parent's spelling
+    names = {name.upper(): value for name, value in env.items()}
+    assert len(names) == len(env), env  # one spelling per name
+    assert {name: names[name] for name in ("PATH", "SYSTEMROOT", "USERPROFILE", "PROGRAMDATA")} == {
+        "PATH": r"C:\Windows\System32", "SYSTEMROOT": r"C:\Windows", "USERPROFILE": r"C:\Users\u",
+        "PROGRAMDATA": r"C:\ProgramData"}
+    assert not {"OPENAI_API_KEY", "ANTHROPIC_API_KEY", "OUROBOROS_WINDOWS_SSH_ENV"} & set(names)
+    assert (names["SSH_ASKPASS_REQUIRE"], names["DISPLAY"]) == ("never", "")
 
 
 class _Layer:
@@ -2063,13 +2090,14 @@ def test_r7_m1_a_release_cut_short_is_no_version_and_is_asked_again(tmp_path: pa
 
 @pytest.mark.parametrize("banner", ["OpenSSH_for_Windows, LibreSSL 2.6.4", "OpenSSH_for_Windows LibreSSL 3.8.2",
                                     "OpenSSH_for_Windows_9.5p2x, LibreSSL 3.8.2", "", "LibreSSL 3.8.2",
-                                    "OpenSSH_for_Win"])
+                                    "OpenSSH_for_Win", "NotOpenSSH_for_Windows_9.5p2, LibreSSL 3.8.2"])
 def test_r8_g2_only_a_whole_release_token_is_an_answer(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch,
                                                        banner: str) -> None:
     """G2 (Astra R7): ``OpenSSH_for_Windows, LibreSSL 2.6.4`` names no release, yet it was read as an answer, cached and
     refused as ``ssh_too_old`` for as long as the file stayed the same. Only a whole ``OpenSSH_for_Windows_X.YpZ`` token
-    ending at a separator or the line's end is an answer. A bare name, a token that runs on, an empty or foreign output
-    (no whole release of any OpenSSH) is none: ``ssh_version_unread``, nothing cached, asked again."""
+    at the start of its line and ending at a separator or the line's end is an answer. A bare name, a token that runs
+    on, one inside another word (Astra R8: ``NotOpenSSH_for_Windows_9.5p2`` was read as 9.5 and cached), an empty or
+    foreign output (no whole release of any OpenSSH) is none: ``ssh_version_unread``, nothing cached, asked again."""
     _asked_again(tmp_path, monkeypatch, banner)
 
 
@@ -2299,23 +2327,34 @@ def test_r8_g1_no_spawn_of_ours_inherits_every_inheritable_handle() -> None:
     assert found == []
 
 
-@pytest.mark.parametrize("held", ["absent", "closed", "copy_short", "base_short"])
+@pytest.mark.parametrize("held", ["absent", "closed", "copy_short", "base_short", "copy_memory", "loan_memory"])
 def test_r8_g3_a_door_gone_or_short_of_resources_is_retried_and_creates_no_ssh(
         tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, door: Any, held: str) -> None:
     """G3 (Astra R7): a door that stopped or is restarting (no listener on the rise's port, or a closed one), or a copy
     or base handle refused for lack of resources (WSAENOBUFS), may be fine at the next attempt: ``door_not_ready``,
-    retried. No ssh.exe is created, so none can run without the door's listener."""
+    retried. So may memory that ran short while the copy or the loan was made (Astra R8: a ``MemoryError`` making the
+    loan was the lasting ``peer_door_unshareable``, and the link stopped retrying). No ssh.exe is created, so none can
+    run without the door's listener."""
+    from ouroboros import platform_tcp_owner
+
     layer = _Layer()
     _custody(monkeypatch, layer, spawned=layer.calls)
     listener = door(layer.calls, held=held != "absent", base_error=10055 if held == "base_short" else 0,
-                    dup_error=_winerror(10055) if held == "copy_short" else None)
+                    dup_error={"copy_short": _winerror(10055), "copy_memory": MemoryError()}.get(held))
     if held == "closed":
         listener.close()
+    if held == "loan_memory":
+        def no_memory(*_args: Any) -> Any:
+            raise MemoryError()
+
+        monkeypatch.setattr(platform_tcp_owner, "ListenerLoan", no_memory)
     failure, child, holder = _contained_rise(tmp_path, monkeypatch)
     assert (failure.reason, failure.subreason) == (REASON_SESSION_CLOSED, "door_not_ready") and child is None
     assert "port 50222" in failure.detail and holder._current_proc is None
-    assert layer.calls == ([("base", 0x48000022)] if held == "base_short" else [])  # nothing created or inherited
+    assert layer.calls == {"base_short": [("base", 0x48000022)],  # nothing created; no handle left inheritable
+                           "loan_memory": [("base", 0x48000022), ("inherit", _BASE, True)]}.get(held, [])
     assert all(copy.fileno() == -1 for copy in listener.copies)
+    assert len(listener.copies) == (held in ("base_short", "loan_memory"))  # a copy made is closed again
     holder.request_stop()  # the wait returns at once; the recorded state is what this checks
     holder._wait_after_failure(failure, immediate=False)
     assert holder.status().next_retry_at is not None

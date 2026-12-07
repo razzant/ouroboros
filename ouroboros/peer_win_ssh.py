@@ -114,10 +114,10 @@ _REMOTE_WINDOWS_MARKERS = ("is not recognized as an internal or external command
 _PORT_ATTEMPTS = 3
 # The oldest Win32-OpenSSH source tag (v7.7.2.0) whose forward lines, log framing and options this channel was checked
 # against; the version comes from ``ssh -V``. version.h writes SSH_RELEASE as ``OpenSSH_for_Windows_X.YpZ``, then
-# ``, `` and the crypto library (from v9.8.3.0 `` Win32-OpenSSH-GitHub`` first). Only that whole token, ending at a
-# separator or the line's end, is a version and is cached. A whole release of another OpenSSH (``OpenSSH_9.6p1``) says
-# this is no Win32-OpenSSH. Anything else (``_9.``, ``_7.6p``, the bare name, ``OpenSSH_for_Windows, LibreSSL``, no
-# release at all) is no answer and is asked again.
+# ``, `` and the crypto library (from v9.8.3.0 `` Win32-OpenSSH-GitHub`` first). Only that whole token, starting the
+# line and ending at a separator or the line's end, is a version and is cached. A whole release of another OpenSSH
+# (``OpenSSH_9.6p1``) says this is no Win32-OpenSSH. Anything else (``_9.``, ``_7.6p``, the bare name,
+# ``OpenSSH_for_Windows, LibreSSL``, ``NotOpenSSH_for_Windows_9.5p2``, no release at all) is no answer, asked again.
 _MIN_WINDOWS_SSH = (7, 7)
 _WINDOWS_SSH_RELEASE = re.compile(r"OpenSSH_for_Windows_(\d+)\.(\d+)p\d+(?=[, ]|$)", re.IGNORECASE)
 _OTHER_SSH_RELEASE = re.compile(r"OpenSSH_\d+\.\d+(?:p\d+)?(?=[, ]|$)", re.IGNORECASE)
@@ -245,7 +245,7 @@ def _lend_door(door_port: int) -> Any:
     except ListenerNotInheritable as exc:
         raise WindowsDoorUnshareable(f"the letters door listener on port {door_port} cannot be lent to ssh.exe "
                                      f"({exc}); it was not started") from exc
-    except OSError as exc:  # the door stopped or is restarting, or resources ran short: the next attempt may find it
+    except (OSError, MemoryError) as exc:  # the door stopped or is restarting, or memory or resources ran short
         raise WindowsDoorNotHeld(f"the letters door listener on port {door_port} could not be handed to ssh.exe "
                                  f"({exc}); it was not started") from exc
 
@@ -331,8 +331,8 @@ def _run_helper(argv: list[str], drive_root: pathlib.Path, timeout_sec: float, *
 
 
 def _windows_ssh_banner(ssh_bin: str, drive_root: pathlib.Path, shutdown_begun: Callable[[bool], bool]) -> str:
-    """The ``OpenSSH_for_Windows`` line of a completed ``ssh_bin -V`` (exit 0, both pipes read to their end) naming a
-    whole release, the only answer cached; ``""`` when it names a whole release of another OpenSSH instead. A probe
+    """The ``OpenSSH_for_Windows`` line of a completed ``ssh_bin -V`` (exit 0, both pipes read to their end) starting
+    with a whole release, the only answer cached; ``""`` when it names a whole release of another OpenSSH. A probe
     that did not complete (a read error included) or printed neither raises ``WindowsSshVersionUnread``; a
     containment failure or a stop raises its own refusal. None of them is a version."""
     try:
@@ -351,7 +351,7 @@ def _windows_ssh_banner(ssh_bin: str, drive_root: pathlib.Path, shutdown_begun: 
         raise WindowsSshVersionUnread(f"ssh.exe -V ({ssh_bin}) did not complete ({why}); it is asked again next time")
     lines = [line.strip() for line in f"{done.stdout}\n{done.stderr}".splitlines()]
     banner = next((line for line in lines if "openssh_for_windows" in line.lower()), "")
-    if banner and _WINDOWS_SSH_RELEASE.search(banner):
+    if banner and _WINDOWS_SSH_RELEASE.match(banner):  # the line was stripped: the release must start it
         _VERSION_CACHE[key] = banner
         return banner
     if not banner and any(_OTHER_SSH_RELEASE.match(line) for line in lines):
@@ -361,8 +361,8 @@ def _windows_ssh_banner(ssh_bin: str, drive_root: pathlib.Path, shutdown_begun: 
 
 
 def windows_ssh_version(banner: str) -> Optional[Tuple[int, int]]:
-    """``(major, minor)`` of the whole ``OpenSSH_for_Windows_X.YpZ`` release in ``banner``, else ``None``."""
-    found = _WINDOWS_SSH_RELEASE.search(banner or "")
+    """``(major, minor)`` of the whole ``OpenSSH_for_Windows_X.YpZ`` release that starts ``banner``, else ``None``."""
+    found = _WINDOWS_SSH_RELEASE.match((banner or "").strip())
     return (int(found[1]), int(found[2])) if found else None
 
 

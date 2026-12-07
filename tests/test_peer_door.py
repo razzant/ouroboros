@@ -30,6 +30,7 @@ _POSIX_DOOR_ONLY = pytest.mark.skipif(
     not peer_channel.is_door_supported(),
     reason="POSIX Unix-domain letters door only",
 )
+_WINDOWS_DOOR_ONLY = pytest.mark.skipif(sys.platform != "win32", reason="Windows loopback letters door only")
 
 
 def _serve_door_in_thread(root: pathlib.Path):
@@ -292,16 +293,46 @@ def test_t1_door_defers_assignment_while_supervisor_not_ready(tmp_path, monkeypa
 
 # ── T2: Door directory permissions, lstat verification, path length, no XDG ─
 
-def test_t2_unsupported_platform_refuses_door_and_keeps_main_port_working(tmp_path, monkeypatch):
-    """C8: When the POSIX letters door is unsupported (e.g. Windows), door start records typed
-    peer_door_unsupported, remote invites refuse 501, and main-port owner API + v1 invites keep working."""
+def _hosting_refused_and_main_port_working(root: pathlib.Path) -> None:
+    """No POSIX letters door, so no cross-machine (v2) invitation is hosted here: the door directory and a remote
+    invite are a typed 501 ``peer_door_unsupported``; the main port's owner API and v1 invites keep working."""
     from starlette.applications import Starlette
 
     from ouroboros.gateway.router import collect_routes
     from ouroboros.server_auth import NetworkAuthGate
 
+    for hosting in (peer_channel.resolve_door_dir, peer_channel.require_door_running):
+        with pytest.raises(peer_links.PeerLinkError) as refused:
+            hosting(root)
+        assert (refused.value.code, refused.value.status) == ("peer_door_unsupported", 501)
+    starlette_app = Starlette(routes=collect_routes(data_dir=root))
+    starlette_app.state.drive_root = root
+    starlette_app.state.repo_dir = pathlib.Path(__file__).resolve().parents[1]
+    gate = NetworkAuthGate(starlette_app)
+
+    async def _scoped(scope, receive, send):
+        with acting_as(root):
+            await gate(scope, receive, send)
+
+    with TestClient(_scoped, base_url="http://127.0.0.1:8772") as client:
+        assert client.get("/api/health").status_code == 200
+        assert client.get("/api/places").status_code == 200
+        r_remote = client.post("/api/peer-links/invite", json={"remote": True, "may_start": False})
+        assert r_remote.status_code == 501 and r_remote.json()["refusal_code"] == "peer_door_unsupported"
+        r_local = client.post(
+            "/api/peer-links/invite",
+            json={"own_url": "http://127.0.0.1:8772", "may_start": False},
+        )
+        assert r_local.status_code == 200 and r_local.json()["invite"].startswith("ouroboros-invite:1:")
+
+
+def test_t2_unsupported_platform_refuses_door_and_keeps_main_port_working(tmp_path, monkeypatch):
+    """C8: on a platform with neither letters door (no Unix-domain sockets and not Windows; simulated, so it runs on
+    Windows too, where the door below listens), door start records typed peer_door_unsupported and starts nothing,
+    remote invites refuse 501, and main-port owner API + v1 invites keep working."""
     monkeypatch.setattr(peer_channel, "is_door_supported", lambda: False)
-    root = tmp_path / "win_inst" / "data"
+    monkeypatch.setattr(peer_channel, "is_channel_supported", lambda: False)
+    root = tmp_path / "inst" / "data"
     (root / "memory").mkdir(parents=True)
     init_control_state(root, enabled=False)
 
@@ -309,32 +340,48 @@ def test_t2_unsupported_platform_refuses_door_and_keeps_main_port_working(tmp_pa
     try:
         st = peer_channel.door_status(root)
         assert st["listening"] is False and st["error_code"] == "peer_door_unsupported", st
-        with pytest.raises(peer_links.PeerLinkError) as e1:
-            peer_channel.resolve_door_dir(root)
-        assert e1.value.code == "peer_door_unsupported" and e1.value.status == 501
-        with pytest.raises(peer_links.PeerLinkError) as e2:
+        assert boot.peer_door_task is None and boot.peer_door_server is None
+        _hosting_refused_and_main_port_working(root)
+    finally:
+        stop()
+
+
+def _door_answer(port: int) -> tuple[int, dict]:
+    """A loopback ``GET /api/state`` to the Windows door from this process, which is no SSH channel of this
+    installation: the status code and the JSON body."""
+    import json
+
+    with socket.create_connection(("127.0.0.1", port), timeout=10) as conn:
+        conn.sendall(b"GET /api/state HTTP/1.1\r\nHost: peer.localhost\r\nConnection: close\r\n\r\n")
+        answer = b"".join(iter(lambda: conn.recv(65536), b""))
+    head, _, body = answer.partition(b"\r\n\r\n")
+    return int(head.split()[1]), json.loads(body)
+
+
+@_WINDOWS_DOOR_ONLY
+def test_t2_windows_door_listens_for_its_ssh_channels_and_hosts_no_remote_invite(tmp_path):
+    """C8 on Windows: the door listens on an exclusive ``127.0.0.1`` port registered as ``win_tcp``, the end this
+    installation's own SSH channels deliver to; a loopback client that is not one of them is refused there. Without a
+    Unix-domain door Windows hosts no cross-machine invitation (a typed 501 that says to start Connect from Windows),
+    and the main port keeps working."""
+    root = tmp_path / "win_inst" / "data"
+    (root / "memory").mkdir(parents=True)
+    init_control_state(root, enabled=False)
+
+    boot, stop = _serve_door_in_thread(root)
+    try:
+        _started(boot)
+        st = peer_channel.door_status(root)
+        port = int(st.get("port") or 0)
+        assert (st["listening"], st["error_code"], st.get("transport")) == (True, "", "win_tcp") and port > 0, st
+        assert peer_channel.require_local_door_running(root) == (st["door_dir"], f"127.0.0.1:{port}") == (
+            st["door_dir"], st["socket_path"])
+        with pytest.raises(peer_links.PeerLinkError, match="macOS or Linux"):
             peer_channel.require_door_running(root)
-        assert e2.value.code == "peer_door_unsupported" and e2.value.status == 501
-
-        starlette_app = Starlette(routes=collect_routes(data_dir=root))
-        starlette_app.state.drive_root = root
-        starlette_app.state.repo_dir = pathlib.Path(__file__).resolve().parents[1]
-        gate = NetworkAuthGate(starlette_app)
-
-        async def _scoped(scope, receive, send):
-            with acting_as(root):
-                await gate(scope, receive, send)
-
-        with TestClient(_scoped, base_url="http://127.0.0.1:8772") as client:
-            assert client.get("/api/health").status_code == 200
-            assert client.get("/api/places").status_code == 200
-            r_remote = client.post("/api/peer-links/invite", json={"remote": True, "may_start": False})
-            assert r_remote.status_code == 501 and r_remote.json()["refusal_code"] == "peer_door_unsupported"
-            r_local = client.post(
-                "/api/peer-links/invite",
-                json={"own_url": "http://127.0.0.1:8772", "may_start": False},
-            )
-            assert r_local.status_code == 200 and r_local.json()["invite"].startswith("ouroboros-invite:1:")
+        _hosting_refused_and_main_port_working(root)
+        status, body = _door_answer(port)
+        assert (status, body["refusal_code"]) == (403, "peer_route_forbidden"), body
+        assert "not an SSH channel of this installation" in body["detail"], body
     finally:
         stop()
 
@@ -785,13 +832,27 @@ def test_r8_g1_the_door_lends_only_a_listener_it_still_holds(tmp_path, monkeypat
 
 
 _WINDOWS_ONLY = pytest.mark.skipif(sys.platform != "win32", reason="a listener kept by another process's handle")
-# A tunnel ssh.exe's stand-in: it never uses the handle it inherited, says on its stdout that it runs (a redirected std
-# handle still reaches it beside the handle list) and runs until its stop file appears.
+# A tunnel ssh.exe's stand-in: it never uses the handle it inherited, says on its stdout that it runs and its own PID (a
+# redirected std handle still reaches it beside the handle list), leaves that PID in ``<stop file>.pid`` too and runs
+# until its stop file appears.
 _HOLDER = ("import os, sys, time\n"
-           "print('running', flush=True)\n"
+           "with open(sys.argv[1] + '.tmp', 'w') as pid_file:\n"
+           "    pid_file.write(str(os.getpid()))\n"
+           "os.replace(sys.argv[1] + '.tmp', sys.argv[1] + '.pid')\n"
+           "print('running', os.getpid(), flush=True)\n"
            "end = time.monotonic() + 300\n"
            "while not os.path.exists(sys.argv[1]) and time.monotonic() < end:\n"
            "    time.sleep(0.05)\n")
+
+
+def _interpreter(argv: list[str]) -> tuple[list[str], dict[str, str]]:
+    """``argv`` started by this interpreter itself, so the PID ``Popen`` reports is the one that runs the script: a venv
+    ``python.exe`` (as in the qualification run) is a redirector that would run it in a second process of its own,
+    which inherits the listener as well (a run-6 record named the redirectors, not the binder that created it)."""
+    from ouroboros.platform_layer import direct_python_command
+
+    command, extra = direct_python_command([sys.executable, *argv])
+    return command, {**os.environ, **extra}
 
 
 def _listening(port: int) -> list[int]:
@@ -816,13 +877,15 @@ def _bind_refused(port: int, *, reuse: bool) -> bool:
 
 
 def _held_by_the_child_alone(port: int, stop, facts: dict) -> None:
-    """While only the child holds the door's listener: the row still listens, no bind of ``127.0.0.1:port``
-    succeeds, and a wildcard listener on the port gets no connection for ``127.0.0.1`` (the held listener's backlog
-    takes it). ``stop()`` ends the child; then the address is free and the wildcard gets those connections."""
+    """While only the child holds the door's listener: exactly one row listens, the one ``facts["creator"]`` bound
+    (the table keeps the PID that issued the bind, even after that process closed its handles or exited), no bind of
+    ``127.0.0.1:port`` succeeds, and a wildcard listener on the port gets no connection for ``127.0.0.1`` (the held
+    listener's backlog takes it). ``stop()`` ends the child; then the address is free and the wildcard gets those
+    connections."""
     from ouroboros import platform_tcp_owner as tcp
 
-    facts["listen_pids"] = _listening(port)  # recorded: the table keeps the PID that created the listener
-    assert facts["listen_pids"], f"127.0.0.1:{port} no longer listens: {facts}"
+    facts["listen_pids"] = _listening(port)
+    assert facts["listen_pids"] == [facts["creator"]], f"127.0.0.1:{port} is not the door's listener alone: {facts}"
     with pytest.raises(OSError):
         tcp.bind_windows_exclusive_loopback(port).close()
     assert _bind_refused(port, reuse=False) and _bind_refused(port, reuse=True), facts
@@ -874,11 +937,12 @@ def test_r7_h2_native_a_contained_tunnel_child_alone_keeps_the_door_address(tmp_
     from ouroboros import peer_win_ssh
 
     stop_file = tmp_path / "stop"
+    command, env = _interpreter(["-c", _HOLDER, str(stop_file)])
     with peer_door._bound_windows_socket(tmp_path, main_port=None) as (sock, _door_dir, _address):
         port = sock.getsockname()[1]
         loan = peer_door.lend_door_listener(port)
         try:
-            child = subprocess.Popen([sys.executable, "-c", _HOLDER, str(stop_file)], stdin=subprocess.DEVNULL,
+            child = subprocess.Popen(command, env=env, stdin=subprocess.DEVNULL,
                                      stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                      **peer_win_ssh.windows_suspended_spawn_kwargs(), **loan.popen_kwargs())
         finally:
@@ -903,8 +967,8 @@ def test_r7_h2_native_a_contained_tunnel_child_alone_keeps_the_door_address(tmp_
         reader = threading.Thread(target=lambda: said.append(child.stdout.readline()), daemon=True)
         reader.start()
         reader.join(30)
-        assert said and said[0].strip() == b"running", said
-        _held_by_the_child_alone(port, stop, {"variant": "contained", "us": os.getpid(), "holder": child.pid})
+        assert said and said[0].split() == [b"running", str(child.pid).encode()], (said, child.pid)  # no redirector
+        _held_by_the_child_alone(port, stop, {"variant": "contained", "creator": os.getpid(), "holder": child.pid})
     finally:
         if child.poll() is None:
             stop_file.write_text("stop", encoding="utf-8")
@@ -915,18 +979,19 @@ def test_r7_h2_native_a_contained_tunnel_child_alone_keeps_the_door_address(tmp_
 
 # The process that binds the door, as the product does; it lends the listener to a suspended child (inherited through
 # its handle list), resumes it, closes its own socket and exits. No Job: the child must outlive this parent, which
-# kill-on-close would not allow.
+# kill-on-close would not allow. It starts the holder's interpreter itself, as the test starts this one (_interpreter).
 _BINDER = """
-import subprocess, sys
+import os, subprocess, sys
 from ouroboros import peer_door, platform_layer
 from ouroboros.peer_win_ssh import windows_suspended_spawn_kwargs
 
 root, holder, stop = sys.argv[1:4]
+command, extra = platform_layer.direct_python_command([sys.executable, "-c", holder, stop])
 with peer_door._bound_windows_socket(root, main_port=None) as (sock, _door_dir, _address):
     port = sock.getsockname()[1]
     loan = peer_door.lend_door_listener(port)
     try:
-        child = subprocess.Popen([sys.executable, "-c", holder, stop], stdin=subprocess.DEVNULL,
+        child = subprocess.Popen(command, env={**os.environ, **extra}, stdin=subprocess.DEVNULL,
                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                  **windows_suspended_spawn_kwargs(), **loan.popen_kwargs())
     finally:
@@ -934,7 +999,7 @@ with peer_door._bound_windows_socket(root, main_port=None) as (sock, _door_dir, 
     if not platform_layer.resume_process(child.pid):
         child.kill()
         raise SystemExit("the child could not be resumed")
-print(port, child.pid, flush=True)
+print(port, child.pid, os.getpid(), flush=True)
 """
 
 
@@ -946,21 +1011,27 @@ def test_r7_h2_native_the_door_address_outlives_the_process_that_bound_it(tmp_pa
     import _winapi
 
     stop_file = tmp_path / "stop"
-    binder = subprocess.Popen([sys.executable, "-c", _BINDER, str(tmp_path), _HOLDER, str(stop_file)],
-                              cwd=pathlib.Path(peer_door.__file__).resolve().parents[1], stdin=subprocess.DEVNULL,
-                              stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    command, env = _interpreter(["-c", _BINDER, str(tmp_path), _HOLDER, str(stop_file)])
+    binder = subprocess.Popen(command, env=env, cwd=pathlib.Path(peer_door.__file__).resolve().parents[1],
+                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     out, err = binder.communicate(timeout=120)
     assert binder.returncode == 0, err.decode("utf-8", "replace")
-    port, pid = (int(word) for word in out.split())
+    port, pid, bound_by = (int(word) for word in out.split())
+    assert bound_by == binder.pid, (bound_by, binder.pid)  # the process started is the one that bound: no redirector
     child = _winapi.OpenProcess(0x00100000 | 0x1000, False, pid)  # SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION
     try:
         assert _winapi.GetExitCodeProcess(child) == 259, "the child must still run"  # STILL_ACTIVE
+        said, deadline = pathlib.Path(f"{stop_file}.pid"), time.monotonic() + 30
+        while not said.exists():
+            assert time.monotonic() < deadline, "the child never said its PID"
+            time.sleep(0.05)
+        assert int(said.read_text(encoding="utf-8")) == pid  # the child the binder resumed runs the holder: no redirector
 
         def stop() -> None:
             stop_file.write_text("stop", encoding="utf-8")
             assert _winapi.WaitForSingleObject(child, 30000) == 0
 
-        _held_by_the_child_alone(port, stop, {"variant": "binder exited", "binder": binder.pid, "holder": pid})
+        _held_by_the_child_alone(port, stop, {"variant": "binder exited", "creator": binder.pid, "holder": pid})
     finally:
         if _winapi.WaitForSingleObject(child, 0) != 0:
             stop_file.write_text("stop", encoding="utf-8")

@@ -213,7 +213,8 @@ _PASSING = frozenset({8, 14, 1450, 10024, 10036, 10050, 10055})
 
 
 def _passing(exc: BaseException) -> bool:
-    return isinstance(exc, OSError) and getattr(exc, "winerror", None) in _PASSING
+    """An allocation of ours that failed (``MemoryError``), or a Windows error in ``_PASSING``."""
+    return isinstance(exc, MemoryError) or (isinstance(exc, OSError) and getattr(exc, "winerror", None) in _PASSING)
 
 
 class ListenerNotInheritable(OSError):
@@ -254,10 +255,10 @@ def lend_listener(sock: socket.socket) -> ListenerLoan:
     ``SetHandleInformation`` (Microsoft lists sockets among the objects a process can inherit; ``DuplicateHandle`` into
     another process is documented as unsafe for sockets). A child that inherits it keeps the listener open: the kernel
     endpoint closes only with its last handle, after ``sock`` and this process. Raises
-    :class:`ListenerNotInheritable` for a provider's refusal, a plain ``OSError`` for one that may pass (``_PASSING``)."""
+    :class:`ListenerNotInheritable` for a provider's refusal; one that may pass (``_passing``) is raised as it is."""
     try:
         copy = sock.dup()
-    except OSError as exc:
+    except (OSError, MemoryError) as exc:
         if _passing(exc):
             raise
         raise ListenerNotInheritable(f"the door listener could not be copied: {exc}") from exc
