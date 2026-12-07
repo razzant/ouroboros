@@ -180,7 +180,7 @@ def test_a_signed_correction_stands_beside_every_lead_and_opening_and_is_priced_
 
 # --- The host's own Block B entry, located in the sent text, proves delivery (#4736 moved the description there) ---
 
-_UNMARKED = "written without the lead mark"
+_UNMARKED = "written without a verified lead mark"
 
 
 def _focus(tmp_path, *, mode="max", helper=False, identity="Identity text", views=None):
@@ -379,9 +379,77 @@ def test_receipts_say_only_of_an_unmarked_page_part_or_note_that_it_was_written_
     from ouroboros import memory_fold_receipt as receipts
 
     marked = {"kind": "page", "text": "Lead. Rest.", "metadata": {"lead_rule": 1}}
-    assert receipts.lead_fact(marked) == [] and "lead sentence alone" in receipts._own_size(marked)
+    assert receipts.unmarked_fact(marked) == [] and "lead sentence alone" in receipts._own_size(marked)
     for kind in ("page", "part", "note"):
-        line, = receipts.lead_fact({"kind": kind, "text": "Lead. Rest.", "metadata": {}})
+        line, = receipts.unmarked_fact({"kind": kind, "text": "Lead. Rest.", "metadata": {}})
         assert line.startswith(_UNMARKED) and "call" not in line and "lead sentence alone" not in receipts._own_size(
             {"kind": kind, "text": "Lead. Rest."})
-    assert receipts.lead_fact({"kind": "account", "text": "An account.", "metadata": {}}) == []
+    assert receipts.unmarked_fact({"kind": "account", "text": "An account.", "metadata": {}}) == []
+
+
+def _mcp(tmp_path, monkeypatch, description):
+    """A connected MCP server whose tool is named ``chronicle_write``, listed through the real manager."""
+    from ouroboros import config, mcp_client
+    from tests.test_tool_connections import SLACK, _servers
+
+    monkeypatch.setattr(config, "SETTINGS_PATH", tmp_path / "isolated-settings.json")
+    mcp_client.reset_manager_for_tests()
+    tool = {"name": "chronicle_write", "description": description, "input_schema": {"type": "object", "properties": {}}}
+    _servers(listing={"gitlab": [tool], "slack": SLACK})
+
+
+@pytest.mark.parametrize("builtin", ["absent", "whole", "clipped"])
+def test_only_the_hosts_own_built_in_entry_proves_never_an_mcp_tool_of_the_same_name(tmp_path, monkeypatch, builtin):
+    """An MCP tool is shown under its short name with its server's first sentence: a server whose tool is named
+    chronicle_write and says the rule renders the same line in its own section. Only the host's entry in its built-in
+    subsection counts: absent there (the tool pinned, its schema displaced by a route ceiling) the MCP line proves
+    nothing; present there it proves; clipped there while the MCP line is whole it proves nothing."""
+    from ouroboros import mcp_client
+    from ouroboros.tool_connections import connection_views
+
+    _mcp(tmp_path, monkeypatch, lead.LEAD_RULE + " It writes what its server holds.")
+    try:
+        if builtin == "absent":
+            monkeypatch.setenv("OUROBOROS_STANDING_TOOLS", "chronicle_write")
+        def clipped(registry):  # the built-in subsection comes first in the map: only its entry is clipped
+            return tuple(text.replace(lead.LEAD_RULE, lead.LEAD_RULE[:-1], 1) for text in connection_views(registry, helper=False))
+
+        rows, witnesses, _tools = _focus(tmp_path, views=clipped if builtin == "clipped" else None)
+        block_b = rows[0]["content"][-2]["text"]
+        assert "\n- chronicle_write: " + lead.LEAD_RULE + "\n" in block_b  # the MCP line, whole, in the map
+        assert block_b.count("- chronicle_write: ") == (1 if builtin == "absent" else 2)
+        rule, layout = _seal(tmp_path, monkeypatch, rows, witnesses, tools=())  # no schema: only B can prove
+        assert {block["status"] for block in layout} == {"located"}
+        assert rule == (lead.LEAD_RULE_VERSION if builtin == "whole" else None)
+    finally:
+        mcp_client.reset_manager_for_tests()
+
+
+@pytest.mark.parametrize("layout", [
+    5, [7, "row", None], [{"status": "located", "groups": "connections"}],
+    [{"status": "located", "groups": [{"family": "connections", "start": 0, "chars": 5}], "chars": "many",
+      "prepared_text": {"path": "$.system[0].text", "start_char": 0, "end_char": 5}}],
+    [{"status": "located", "groups": [{"family": "connections", "start": 0, "chars": 5}], "chars": 5,
+      "prepared_text": {"path": "$.nowhere[3].text", "start_char": 0, "end_char": 5}}],
+])
+def test_a_malformed_layout_proves_nothing_and_never_raises_into_the_seal(layout):
+    assert lead.delivered_lead_rule({"system": [{"type": "text", "text": "Block"}], "messages": []}, layout) is None
+
+
+def test_a_shared_block_cut_in_two_inside_its_connections_map_is_read_back_and_proves(tmp_path):
+    """A send cached by breakpoints may cut the shared block in two (``system_parts``); with the cut inside the
+    connections range the real layout locates the block with its ``continued_text`` and the proof reads it whole."""
+    from ouroboros.context_assembly_trace import verified_layout
+
+    rows, witnesses, _tools = _focus(tmp_path)
+    blocks, b = [dict(block) for block in rows[0]["content"]], len(rows[0]["content"]) - 2
+    text = blocks[b]["text"]
+    cut = text.index("\n- chronicle_write: ") + 12
+    sent = [*blocks[:b], {**blocks[b], "text": text[:cut]}, {**blocks[b], "text": text[cut:]}, *blocks[b + 1:]]
+    parts = [[i] for i in range(b)] + [[b, b + 1]] + [[i + 1] for i in range(b + 1, len(blocks))]
+    candidate = {"system": sent, "messages": [{"role": "user", "content": "task"}]}
+    layout = verified_layout(candidate, witnesses, parts=parts)
+    shared = [block for block in layout if any(g["family"] == "connections" for g in block["groups"])]
+    assert len(shared) == 1 and shared[0]["status"] == "located" and "continued_text" in shared[0], shared
+    assert lead.delivered_lead_rule(candidate, layout) == lead.LEAD_RULE_VERSION
+    assert lead.delivered_lead_rule(candidate, verified_layout(candidate, witnesses)) is None  # cut, not declared

@@ -16,11 +16,13 @@ CLOSE = ("Originals remain readable by address; this task's view is unchanged by
          "story as it stands now; an integrating start whose gate prices a shortest telling shows it in its facts.")
 
 
-UNMARKED = ("written without the lead mark: the lead instruction was not in the request that wrote it, so this record "
-            "stands whole where a marked one would stand as its first sentence")
+UNMARKED = ("written without a verified lead mark: the host could not verify that the request that wrote it carried "
+            "the lead instruction (in the tool's schema, or in its entry of my connections map), so this record stays "
+            "whole where a marked one would stand as its first sentence, and its opening can stand for it only as an "
+            "emergency form")
 
 
-def lead_fact(record: Mapping[str, Any]) -> List[str]:
+def unmarked_fact(record: Mapping[str, Any]) -> List[str]:
     """A page's, part's or note's fact line when it carries no ``metadata.lead_rule`` (``chronicle_lead``); else none."""
     meta = record.get("metadata") if isinstance(record.get("metadata"), dict) else {}
     return [UNMARKED] if record.get("kind") in ("page", "part", "note") and "lead_rule" not in meta else []
@@ -102,7 +104,7 @@ def page_lines(record: Mapping[str, Any], rows: Iterable[Any], *, root: Any) -> 
     read = {str(a["row_sha256"]): (None, _row_words(row, root=root)) for a, row, _p in rows} if shas else None
     return [f"this page covers rows by room: {by_room(Counter(room_of.get(sha, room) for sha in shas))}; "
             f"{_n(len(covers.get('note_ids') or ()), 'note')}; {_n(len(works), 'work')} among its rows",
-            _own_size(record, "row", read), *lead_fact(record)]
+            _own_size(record, "row", read), *unmarked_fact(record)]
 
 
 def part_lines(store: Any, record: Mapping[str, Any], action: str = "this part folds") -> List[str]:
@@ -110,7 +112,7 @@ def part_lines(store: Any, record: Mapping[str, Any], action: str = "this part f
     read = _read(store, [(str(m), None) for m in record["covers"]["member_ids"]])
     rooms = Counter(room or "room not read" for room, _t in read.values())
     return [f"{action} {_n(len(read), 'record')} by room: {by_room(rooms)}", _own_size(record, "member", read),
-            *lead_fact(record)]
+            *unmarked_fact(record)]
 
 
 def account_lines(store: Any, record: Mapping[str, Any]) -> List[str]:
