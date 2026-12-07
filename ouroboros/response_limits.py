@@ -69,7 +69,9 @@ class ResponseLimit:
                                                if isinstance(routing, dict) else routing)  # an empty list excludes nothing
 
 
-def _target_or_provider(target: dict, routing: Any = None, *, drive_root: Any = None) -> Any:
+def _target_or_provider(target: dict, routing: Any = None, *, drive_root: Any = None, mind: bool = False) -> Any:
+    """The routing a ceiling is read for: a send's own, else the owner's route without the mind's layers, which may
+    yield at the send (``openrouter_chat_routing(mind=False)``); ``mind``: the whole composition (a catalog warm-up)."""
     if routing is not None:
         return routing
     from collections.abc import Mapping
@@ -93,7 +95,9 @@ def _target_or_provider(target: dict, routing: Any = None, *, drive_root: Any = 
         if not get_serving_preference(model, drive_root=drive_root):
             return {}
     if target.get("provider") == "openrouter" and model:
-        composed = openrouter_chat_routing(target, [], drive_root=drive_root)
+        # A copy: this read describes no send, and a send's own ``_routing_provenance`` (its drop, the pin a retry
+        # may relax) is read from its target after this runs inside that send (a helper's window probe).
+        composed = openrouter_chat_routing(dict(target), [], drive_root=drive_root, mind=mind)
         if composed:
             return composed
     return _resolve_or_provider(target.get("provider_routing"))
@@ -498,7 +502,7 @@ def probe_response_limit(drive_root, evidence, route: dict, *, read_failed: bool
         from ouroboros.openrouter_attribution import is_public_openrouter_api
 
         eff_base = str((eff_target.get("capability_route") or {}).get("dispatch_base_url") or base_url or "")
-        eff_or = _target_or_provider(eff_target, drive_root=drive_root)
+        eff_or = _target_or_provider(eff_target, drive_root=drive_root, mind=True)  # a send's check reads this catalog
         if (not eff_base or is_public_openrouter_api(eff_base)) and isinstance(eff_or, dict) and routing_admits_any_endpoint(eff_or):
             from ouroboros.pricing import _read_endpoint_catalog
 
@@ -621,7 +625,7 @@ def response_allowance(model: str, requested: int, *, use_local=False, model_rol
         from ouroboros.openrouter_attribution import is_public_openrouter_api
 
         eff_base = str((target.get("capability_route") or {}).get("dispatch_base_url") or target.get("base_url") or "")
-        eff_or = _target_or_provider(target, pinned_routing)
+        eff_or = _target_or_provider(target, pinned_routing, mind=True)
         if (not eff_base or is_public_openrouter_api(eff_base)) and isinstance(eff_or, dict) and routing_admits_any_endpoint(eff_or):
             from ouroboros.pricing import _read_endpoint_catalog
 

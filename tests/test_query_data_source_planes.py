@@ -254,6 +254,62 @@ def test_blobs_fall_back_to_the_owner_only_after_a_proven_local_miss(planes, mon
     assert owner_path.read_bytes() == owner_bytes  # reads never touch the owner's bytes
 
 
+@pytest.mark.parametrize("copy", ["absent", "corrupt"])
+@pytest.mark.parametrize("unread", [True, False], ids=["unread", "whole"])
+def test_a_failed_pack_copy_beside_an_unread_sidecar_waits_at_each_consumer(planes, monkeypatch, unread, copy):
+    """The helper plane packed one blob for task ``a`` and, ``unread``, for ``b`` too, whose sidecar its index build
+    could not read; then a's copy is gone or damaged. Beside that record the address waits at both consumers:
+    ``query_data`` answers ``evidence_unavailable`` with the copy's verdict and never reads the owner's bytes of the
+    same digest, and a working checkpoint's part raises the wait, never ``SharedValueMissing``; once the index is
+    repaired the plane's own copy answers both. With a whole index the same failed copy is settled: an absence falls
+    to the owner plane and is a missing part, damage stays the caller's ``evidence_corrupt``."""
+    from ouroboros import evidence_packs as packs
+    from ouroboros.shared_values import SharedValueMissing
+    from ouroboros.working_checkpoint import expand_working
+
+    monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "advanced")
+    helper, local = _registry(_contexts(planes)["helper"]), planes["helper"]
+    raw = b'{"bytes": "packed twice"}'
+    digest, loose = _blob(local, raw)
+    part = {"state": {"messages": [{"$shared": digest}]}}  # a working checkpoint naming it as a shared part
+    member, sidecar = [{"sha256": digest, "kind": "json", "size": len(raw)}], packs.packs_dir(local) / "b.members.json"
+    first, _ = packs.write_pack(local, "a", 1, member)
+    if unread:
+        packs.write_pack(local, "b", 1, member)
+        good = sidecar.read_bytes()
+        sidecar.write_bytes(b"{not json")
+    loose.unlink()
+    packs.ensure_index(local)
+    _blob(planes["canonical"], raw)  # the owner plane holds the same digest
+    if copy == "absent":
+        first.unlink()
+    else:  # its XZ no longer decodes behind a sound stream header
+        first.write_bytes(first.read_bytes()[:12].ljust(first.stat().st_size, b"\0"))
+    status, result = _query(helper, op="blob", sha256=digest)
+    if not unread:
+        if copy == "absent":
+            assert status == "ok" and result["source"]["plane"] == "canonical", result
+            with pytest.raises(SharedValueMissing):
+                expand_working(local, part)
+        else:
+            assert (status, result["code"], result["plane"]) == ("error", "query_failed", "caller"), result
+            assert "evidence_corrupt" in result["message"]
+            with pytest.raises(packs.EvidenceCorrupt):
+                expand_working(local, part)
+        return
+    assert (status, result["code"], result["reason"], result["plane"]) == (
+        "unavailable", "evidence_unavailable", "damaged", "caller"), result
+    assert copy in result["message"] and sidecar.name not in result["message"] and str(local) not in result["message"]
+    with pytest.raises(packs.EvidenceUnavailable) as waiting:
+        expand_working(local, part)
+    assert waiting.value.copy == copy
+    sidecar.write_bytes(good)
+    assert packs.ensure_index(local) == {"repaired": 1}
+    status, result = _query(helper, op="blob", sha256=digest)
+    assert status == "ok" and result["source"]["plane"] == "caller" and result["data"] == {"bytes": "packed twice"}
+    assert expand_working(local, part) == {"messages": [{"bytes": "packed twice"}]}
+
+
 def test_money_sql_reads_the_installations_one_ledger_from_any_focus(planes):
     """A drive of its own holds no money ledger, so a helper's db=money answered not_found while the
     installation's ledger stood; it reads the owner's, named as such, and the owner still reads its own."""

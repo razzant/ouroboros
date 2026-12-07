@@ -65,6 +65,11 @@ def _init_git_repo(repo):
     subprocess.run(["git", "config", "user.name", "Test"], cwd=str(repo), check=True)
 
 
+def _stage_marker(repo):
+    """``_make_agent_repo`` writes the (empty) marker to disk only; the index reader looks for it in the index."""
+    subprocess.run(["git", "add", "--", "ouroboros/__init__.py"], cwd=str(repo), check=True)
+
+
 def _stub_preflight_lanes(repo, monkeypatch):
     """Keep runner/checkout/proof real; stub only lane execution in composition tests."""
     from ouroboros import preflight_runner as pr
@@ -567,6 +572,73 @@ class TestSyntaxPreflightHelper:
         out = commit_admission.syntax_preflight_staged_py_files(repo, ["ok.py", "bad.py"])
         assert out is not None and "bad.py" in out and "- ok.py" not in out
 
+    def test_the_index_reader_confirms_absence_by_the_exact_name(self, tmp_path):
+        """A staged deletion of ``p.py`` whose name now holds ``p.py/child.py`` is absent (#2417): the entry below it
+        is not the file; that entry, named itself, is compiled from the index."""
+        repo = _make_agent_repo(tmp_path)
+        _init_git_repo(repo)
+        _stage_marker(repo)
+        (repo / "p.py").write_text("x = 1\n")
+        subprocess.run(["git", "add", "p.py"], cwd=repo, check=True)
+        subprocess.run(["git", "commit", "-qm", "p"], cwd=repo, check=True)
+        (repo / "p.py").unlink()
+        (repo / "p.py").mkdir()
+        (repo / "p.py" / "child.py").write_text("def f(:\n")
+        subprocess.run(["git", "add", "-A", "p.py"], cwd=repo, check=True)
+        assert commit_admission.syntax_preflight_staged_py_files(repo, ["p.py"], source="index") is None
+        out = commit_admission.syntax_preflight_staged_py_files(repo, ["p.py", "p.py/child.py"], source="index")
+        assert out is not None and "p.py/child.py:1:" in out and "- p.py:" not in out
+
+    def test_an_unreadable_staged_version_blocks_unchecked(self, tmp_path):
+        """A staged blob Git cannot read is neither absent nor valid: the check blocks and says it is unchecked."""
+        repo = _make_agent_repo(tmp_path)
+        _init_git_repo(repo)
+        _stage_marker(repo)
+        (repo / "lost.py").write_text("x = 1\n")
+        subprocess.run(["git", "add", "lost.py"], cwd=repo, check=True)
+        sha = subprocess.run(["git", "rev-parse", ":lost.py"], cwd=repo, check=True, capture_output=True,
+                             text=True).stdout.strip()
+        (repo / ".git" / "objects" / sha[:2] / sha[2:]).unlink()
+        out = commit_admission.syntax_preflight_staged_py_files(repo, ["lost.py"], source="index")
+        assert out is not None and "PREFLIGHT_BLOCKED" in out
+        assert "lost.py:?: its staged version could not be read" in out and "its syntax is unchecked" in out
+
+    @pytest.mark.parametrize("source", ["index", "worktree"])
+    def test_the_marker_is_read_in_the_same_projection_as_the_files(self, tmp_path, source):
+        """The empty marker counts by presence in the projection read: staged and gone from disk, the index check
+        compiles and the disk check skips; on disk and never staged, the reverse. Both sides hold a broken file."""
+        repo = _make_agent_repo(tmp_path)
+        _init_git_repo(repo)
+        (repo / "broken.py").write_text("def f(:\n")
+        subprocess.run(["git", "add", "broken.py"], cwd=repo, check=True)
+        if source == "index":
+            _stage_marker(repo)
+            (repo / "ouroboros" / "__init__.py").unlink()
+        for read, marker_there in ((source, True), ("worktree" if source == "index" else "index", False)):
+            out = commit_admission.syntax_preflight_staged_py_files(repo, ["broken.py"], source=read)
+            assert (out is not None and "broken.py:1:" in out) is marker_there, (read, out)
+
+    @pytest.mark.parametrize("source", ["index", "worktree"])
+    @pytest.mark.parametrize("data, blocked", [
+        (b"\xef\xbb\xbfvalue = 1\r\n", False),  # a BOM and CRLF line ends
+        (b"# -*- coding: latin-1 -*-\nname = '\xe9'\n", False),  # a PEP 263 declaration
+        (b"name = '\xff'\n", True),  # bytes the interpreter rejects without one
+    ])
+    def test_the_selected_side_compiles_as_the_interpreter_reads_its_bytes(self, tmp_path, source, data, blocked):
+        """Exact bytes of the chosen projection are compiled; the other side holds the opposite verdict, so reading
+        the wrong side, or text decoded with replacement, gives the wrong answer."""
+        repo = _make_agent_repo(tmp_path)
+        _init_git_repo(repo)
+        subprocess.run(["git", "config", "core.autocrlf", "false"], cwd=repo, check=True)
+        _stage_marker(repo)
+        other = b"value = 1\n" if blocked else b"value = (\n"
+        staged, disk = (data, other) if source == "index" else (other, data)
+        (repo / "probe.py").write_bytes(staged)
+        subprocess.run(["git", "add", "probe.py"], cwd=repo, check=True)
+        (repo / "probe.py").write_bytes(disk)
+        out = commit_admission.syntax_preflight_staged_py_files(repo, ["probe.py"], source=source)
+        assert (out is not None and "probe.py:" in out) is blocked, out
+
     def test_null_byte_source_is_blocked_as_preflight(self, tmp_path):
         """`compile()` raises ValueError (not SyntaxError) on null bytes; the check
         still blocks with an actionable PREFLIGHT_BLOCKED naming the file."""
@@ -767,17 +839,33 @@ def test_every_site_states_the_one_tests_rule_for_a_documentation_diff():
     assert "if not message and (not skip_tests or _managed_needs_proof):" in inspect.getsource(git._preflight_and_tests_gate)
 
 
-def test_a_syntax_error_blocks_before_the_tests_and_the_look(candidate, monkeypatch):
+@pytest.mark.parametrize("disk", [None, "value = 1\n"])  # the staged file as on disk, or a clean one since
+def test_a_syntax_error_blocks_before_the_tests_and_the_look(candidate, monkeypatch, disk):
+    """The staged version a commit takes is what compiles (#3544): a clean file on disk never hides it."""
     calls = []
     _suite(monkeypatch, calls)
     _look(monkeypatch, calls)
-    _make_agent_repo(candidate.repo_dir)
+    _stage_marker(_make_agent_repo(candidate.repo_dir))
     (candidate.repo_dir / "change.py").write_text("value = (\n")
     subprocess.run(["git", "add", "change.py"], cwd=candidate.repo_dir, check=True)
+    if disk is not None:
+        (candidate.repo_dir / "change.py").write_text(disk)
     result = _gate(candidate, preflight_reviewer="api-scout")
     assert result["status"] == "blocked" and result["block_reason"] == "preflight"
     assert "syntax errors:" in result["message"] and "change.py:1" in result["message"]
     assert calls == [] and candidate._commit_preflight["status"] == "not_performed"
+
+
+def test_a_clean_staged_version_passes_the_syntax_check_over_a_broken_file_on_disk(candidate, monkeypatch):
+    """The reverse direction: a broken unstaged edit of a cleanly staged file is not what the commit takes."""
+    calls = []
+    _suite(monkeypatch, calls)
+    _stage_marker(_make_agent_repo(candidate.repo_dir))
+    (candidate.repo_dir / "change.py").write_text("value = 1\n")
+    subprocess.run(["git", "add", "change.py"], cwd=candidate.repo_dir, check=True)
+    (candidate.repo_dir / "change.py").write_text("value = (\n")
+    result = _gate(candidate, skip_advisory_pre_review=True)
+    assert "syntax errors" not in str((result or {}).get("message", "")) and calls == ["tests"], result
 
 
 @pytest.mark.parametrize("choice, status", [

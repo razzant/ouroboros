@@ -718,7 +718,6 @@ UNROWED_SOURCE_KINDS = frozenset().union(
         "legacy_flat-*.md": "chronicle_import._import",
         "memory_fallback_response-*.md": "memory_fallback._refuse",
         "plan-dialogue-*-*.jsonl": "tools.plan_dialogue.attach_own_dialogue",
-        "plan-evidence-*.txt": "tools.plan_evidence.own_source_retention.retain",
         "plan-revision-*-*.json": "plan_record.retain_revision",
         "review-complete-brief-*.txt": "tools.review_brief_coupling._retrieving_brief",
         "{*,review-letter}-*.txt": "tools.review_brief_coupling._history_reader.reader",

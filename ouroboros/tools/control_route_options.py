@@ -18,7 +18,6 @@ Owner decisions 2026-12-05 (1A, 2B, 3A, 4A):
 
 from __future__ import annotations
 
-import copy
 import json
 from typing import Any, Dict, Mapping, Optional, Tuple
 
@@ -36,6 +35,8 @@ from ouroboros.serving_preferences import (
     clear_serving_preference,
     resolve_standing_layers,
     save_serving_preference,
+    set_work_route_choice,
+    work_route_state,
 )
 from ouroboros.tool_access_paths import canonical_data_root
 
@@ -266,17 +267,9 @@ def apply_switch_model_route_options(
                 "route preferences only at Full autonomy (route_scope='work' works for this wake)."
             )
     else:
-        # Work-scoped verified owner_words cannot be silently replaced or cleared by an uncited call.
-        cur_work_opts = getattr(ctx, "active_route_options", None)
-        cur_work_route = str(getattr(ctx, "active_route_options_route", "") or "")
-        cur_work_by = str(getattr(ctx, "active_route_options_by", "mind") or "mind")
-        if (
-            cur_work_by == "owner_words"
-            and isinstance(cur_work_opts, Mapping)
-            and cur_work_opts
-            and (not cur_work_route or canonical_route_key(cur_work_route) == canonical)
-            and not verified_owner
-        ):
+        # Work-scoped verified owner_words on this exact route cannot be replaced or cleared by an uncited call.
+        current = work_route_state(ctx).choice(canonical)
+        if current is not None and current.by == "owner_words" and current.options and not verified_owner:
             return None, (
                 f"⚠️ owner_words_protected: work-local route preference on '{canonical}' was set from owner_words; "
                 "cite owner_words to replace or clear it."
@@ -385,10 +378,11 @@ def apply_switch_model_route_options(
             return None, f"⚠️ {exc.code}: {exc.message}"
         _notify_route_preferences_changed(ctx)
     else:
-        # Work-scoped override: {} explicitly clears this work's mind layer (overriding configured_subagent options too).
-        setattr(ctx, "active_route_options", {} if clearing else copy.deepcopy(validated))
-        setattr(ctx, "active_route_options_route", canonical)
-        setattr(ctx, "active_route_options_by", "owner_words" if (verified_owner and not clearing) else "mind")
+        # This route's entry only: {} opts this work out of mind's standing layer (and a parent's attached
+        # options); other routes keep theirs, owner words with the basis they cite.
+        owned = verified_owner and not clearing
+        set_work_route_choice(ctx, canonical, {} if clearing else validated,
+                              by="owner_words" if owned else "mind", basis=verified_basis if owned else None)
 
     admitted = admitted_endpoints(catalog, proposed.provider, processing_mode=proc_mode, model=effective_route) if catalog else None
     quant_summary = catalog_quantization_summary(catalog, admitted) if catalog else {"catalog_complete": False}
@@ -434,49 +428,63 @@ def commit_route_options(ctx: Any, **kwargs: Any) -> Tuple[str, str]:
     return format_route_options_receipt(receipt or {}), ""
 
 
-def _cited_switch_succeeded(ctx: Any, text: str) -> bool:
-    """Verify ``cited_switch`` actually succeeded (``refuse()`` returns plain text without '⚠️')."""
-    from ouroboros.tools.tool_result import ToolResult, _published_tool_result
-
-    published = _published_tool_result(ctx, None)
-    if isinstance(published, ToolResult) and published.status != "ok":
-        return False
-    stripped = str(text or "").lstrip()
-    if not stripped or stripped.startswith("⚠️"):
-        return False
-    first_line = stripped.splitlines()[0].strip()
-    if first_line.startswith("{"):
-        try:
-            parsed = json.loads(first_line)
-            return isinstance(parsed, dict) and parsed.get("ok") is True
-        except ValueError:
-            return False
-    return first_line.startswith("OK")
-
-
 def run_cited_switch_with_route_options(ctx: Any, *, cited_switch: Any, refuse: Any, model: str, owner_words: str,
                                         scope: str, project_id: str, effort: str, model_as_typed: bool,
                                         ro_kw: Mapping[str, Any]) -> str:
-    """Handle ``owner_words`` / non-work ``scope`` in ``switch_model`` with pre-flight ``route_options`` validation."""
+    """Handle ``owner_words`` / non-work ``scope`` in ``switch_model`` with pre-flight ``route_options`` validation.
+
+    The options are checked against the route the switch will choose, resolved as the switch resolves it
+    (``control_models.resolve_model``: its lane, an id it refuses), before anything changes. A room or new work
+    that follows Main has no route of its own: options for it need an explicit ``route``. Only an applied switch
+    saves them; a requested, refused or unconfirmed one says so (#4951)."""
     route_options = ro_kw.get("route_options")
     ro_scope = str(ro_kw.get("route_scope") or "work").strip().lower()
     if route_options is not None and not (model or effort or scope != "work" or project_id):
         ro_note, ro_err = commit_route_options(ctx, owner_words=owner_words, **ro_kw)
         return refuse(ctx, ro_err) if ro_err else ro_note
-    if route_options is not None and scope in {"room", "new", "main"} and not str(model or "").strip() and ro_scope == "work":
-        return refuse(
-            ctx,
-            "invalid_route_scope: route_scope='work' cannot combine with non-work scope and empty model "
-            "(pass route_scope='standing' with explicit route, or name the model).",
-        )
-    if route_options is not None and (ro_err := preflight_route_options(ctx, owner_words=owner_words, target_model=model, **ro_kw)):
+    named, explicit = str(model or "").strip(), str(ro_kw.get("route") or "").strip()
+    follows_main = scope in {"room", "new"} and named in {"", "main"}  # ``cited_switch_outcome``'s own sentinel
+    nameless = follows_main or scope == "main" and not named
+    if route_options is not None and nameless and (ro_scope == "work" or not explicit):
+        return refuse(ctx, "invalid_route_scope: this choice names no route of its own (a room or new work that "
+                           "follows Main, or no model), so route_options would bind nothing there; pass "
+                           "route_scope='standing' with an explicit route, or name the model.")
+    target = None
+    if route_options is not None and not follows_main:
+        from ouroboros.tools.control_models import resolve_model
+
+        try:
+            choice, _note = resolve_model(named, model_as_typed=model_as_typed)
+            target = (choice["model"], bool(choice["use_local"]))
+        except ValueError:
+            pass  # the switch refuses this id itself, before any change, and the options stay unsaved
+    if route_options is not None and (target or explicit) and (ro_err := preflight_route_options(
+            ctx, owner_words=owner_words, target_model=target[0] if target else "",
+            target_local=bool(target and target[1]), **ro_kw)):
         return refuse(ctx, ro_err)
-    cited_out = cited_switch(ctx, model=model, owner_words=owner_words, scope=scope, project_id=project_id,
-                             effort=effort, model_as_typed=model_as_typed)
-    if route_options is not None and _cited_switch_succeeded(ctx, cited_out):
-        ro_note, ro_err = commit_route_options(ctx, owner_words=owner_words, target_model=model, **ro_kw)
-        return f"{cited_out}\n{f'⚠️ {ro_err}' if ro_err else ro_note}"
-    return cited_out
+    outcome = cited_switch(ctx, model=model, owner_words=owner_words, scope=scope, project_id=project_id,
+                           effort=effort, model_as_typed=model_as_typed)
+    if route_options is None:
+        return outcome.text
+    from ouroboros.tools.tool_result import ToolResult, _publish_tool_result, append_published_text
+
+    if outcome.state != "applied":  # this switch's own typed outcome: a request or a refusal saves no options
+        why = {"requested": "the model change is requested, not yet applied; send them again once it is confirmed",
+               "unconfirmed": "whether the model choice was saved is not confirmed; read the current choice (and "
+                              "this work's mailbox) before sending them again"}.get(
+            outcome.state, "the model choice did not apply")
+        return append_published_text(ctx, outcome.text, f"\nroute_options not saved: {why}.")
+    chosen = outcome.model or (target[0] if target else "")
+    ro_note, ro_err = commit_route_options(ctx, owner_words=owner_words, target_model=chosen,
+                                           target_local=outcome.use_local, **ro_kw)
+    if not ro_err:
+        return append_published_text(ctx, outcome.text, f"\n{ro_note}")
+    # Partial: the model choice above stands (no rollback over a choice that may already be newer); the
+    # options were not saved, e.g. the catalogue changed after the preflight.
+    return _publish_tool_result(ctx, ToolResult(
+        status="error", code="TOOL_REPORTED_FAILURE",
+        text=f"{outcome.text}\n⚠️ route_options not saved ({ro_err}); the model choice above stands.",
+        meta={"operation_outcome": "completed", "model_choice": "applied", "route_options": "not_saved"}))
 
 
 def validate_subagent_route_options(
@@ -484,28 +492,22 @@ def validate_subagent_route_options(
     *,
     route_spec: Mapping[str, Any],
     ctx: Any,
+    processing_mode: Optional[str] = None,
 ) -> Tuple[Optional[Dict[str, Any]], str, Dict[str, Any], str]:
     """Validate ``route_options`` passed to ``schedule_subagent`` against the child's captured route.
 
-    Returns ``(validated_dict, canonical_route, quantization_summary, "")`` on success
-    or ``(None, "", {}, refusal)`` on failure.
+    ``processing_mode`` is the tier the child's own sends ask (``subagent_runtime.run_processing`` of its snapshot);
+    without one, the scheduling work's. Returns ``(validated_dict, canonical_route, quantization_summary, "")`` on
+    success or ``(None, "", {}, refusal)`` on failure.
     """
     from ouroboros.llm_routing import _resolve_or_provider, openrouter_host_pins, resolve_target
     from ouroboros.pricing import read_openrouter_endpoint_catalog
     from ouroboros.tools.control_models import cyber_pro as is_cyber_pro
 
-    if route_spec.get("kind") != "api_model":
-        return None, "", {}, (
-            "⚠️ no_serving_choice_on_lane: route_options applies only to OpenRouter API-model subagents "
-            "(agent_session / subscription rows have no OpenRouter serving options)."
-        )
+    lane_refusal = _serving_lane_refusal(route_spec)
+    if lane_refusal:
+        return None, "", {}, lane_refusal
     target_id = str(route_spec.get("target_id") or "").strip()
-    parsed = parse_model_route(target_id, use_local=False)
-    if not parsed.valid or parsed.kind != "openrouter":
-        return None, "", {}, (
-            f"⚠️ no_serving_choice_on_lane: subagent route '{target_id}' ({parsed.kind or 'unknown'}) "
-            "has no OpenRouter serving options."
-        )
     try:
         validated = _parse_route_options_arg(raw_options)
     except RouteOptionsError as exc:
@@ -520,7 +522,7 @@ def validate_subagent_route_options(
     owner_words_opts, _standing = resolve_standing_layers(canonical, drive_root=drive_root)
     catalog, _obs = read_openrouter_endpoint_catalog(target_id, allow_live_fetch=False)
     host_pins = openrouter_host_pins(target_id, [])
-    proc_mode = _active_processing_mode(ctx, target)
+    proc_mode = _active_processing_mode(ctx, target) if processing_mode is None else str(processing_mode).strip()
     try:
         composed = compose_openrouter_routing(
             model=target_id,
@@ -539,17 +541,71 @@ def validate_subagent_route_options(
     return validated, canonical, quant_summary, ""
 
 
+def _serving_lane_refusal(route_spec: Mapping[str, Any]) -> str:
+    """The typed refusal for a child lane without OpenRouter serving options, or "" for an OpenRouter API child."""
+    if route_spec.get("kind") != "api_model":
+        return ("⚠️ no_serving_choice_on_lane: route_options applies only to OpenRouter API-model subagents "
+                "(agent_session / subscription rows have no OpenRouter serving options).")
+    from ouroboros.subagent_runtime import configured_actor_route
+
+    target_id = str(route_spec.get("target_id") or "").strip()
+    model, local = configured_actor_route({"route": route_spec}, {})  # the lane dispatch runs, `` (local)`` included
+    parsed = parse_model_route(model, use_local=local)
+    if parsed.local or not parsed.valid or parsed.kind != "openrouter":
+        return (f"⚠️ no_serving_choice_on_lane: subagent route '{target_id}' ({parsed.kind or 'unknown'}) "
+                "has no OpenRouter serving options.")
+    return ""
+
+
+def _asks_nothing(raw: Any) -> bool:
+    """Whether a child's ``route_options`` is ``{}`` (or its JSON text): the opt-out, or nothing on another lane."""
+    try:
+        return _parse_route_options_arg(raw) == {}
+    except RouteOptionsError:
+        return False
+
+
+def child_serving_note(configured: Any) -> str:
+    """The schedule result's line for options a child carries from its start, ``""`` when it carries none: an
+    opt-out says what it drops and what still binds, never a bare ``{}`` (#4951)."""
+    if not isinstance(configured, Mapping) or "route_options" not in configured:
+        return ""
+    options = configured.get("route_options")
+    summary = configured.get("route_options_quantization")
+    summary = summary if isinstance(summary, Mapping) else {}
+    effect = ("this child drops only my standing serving choice for its route" if options == {} else
+              "for this child alone, over my standing serving choice for its route")
+    bits = [f"route_options={json.dumps(options, ensure_ascii=False, sort_keys=True)} ({effect}; Settings, "
+            "my human's words and host pins still bind)"]
+    if summary.get("catalog_complete"):
+        admitted = ", ".join(summary.get("admitted_formats") or []) or "none"
+        excluded = ", ".join(summary.get("excluded_formats") or []) or "none"
+        bits.append(f"quantizations admitted=[{admitted}] excluded=[{excluded}]")
+    return "\nServing: " + "; ".join(bits)
+
+
 def attach_subagent_route_options(
     ctx: Any,
     fields: Mapping[str, Any],
     route_spec: Mapping[str, Any],
     configured_subagent: Dict[str, Any],
 ) -> Tuple[Dict[str, Any], str]:
-    """Validate and attach optional ``route_options`` (including explicit ``{}`` opt-out) onto a child's snapshot."""
-    if "route_options" not in fields or fields["route_options"] is None:
+    """Validate and attach a child's optional ``route_options`` onto its snapshot (#4951).
+
+    Omission, null and a blank string inherit: a filled form's default never opts out. On an OpenRouter child
+    ``{}`` is the deliberate opt-out from the mind's standing choice for that route (Settings, owner words and
+    host pins still bind; the schedule result names it); on any other lane ``{}`` changes nothing and other
+    options are refused before any start."""
+    raw = fields.get("route_options")
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
         return configured_subagent, ""
+    lane_refusal = _serving_lane_refusal(route_spec)
+    if lane_refusal:
+        return configured_subagent, ("" if _asks_nothing(raw) else lane_refusal)
+    from ouroboros.subagent_runtime import run_processing
+
     validated_ro, ro_route, quant_summary, ro_err = validate_subagent_route_options(
-        fields["route_options"], route_spec=route_spec, ctx=ctx,
+        raw, route_spec=route_spec, ctx=ctx, processing_mode=run_processing(configured_subagent),
     )
     if ro_err:
         return configured_subagent, ro_err
