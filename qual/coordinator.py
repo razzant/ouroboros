@@ -547,7 +547,7 @@ class Run:
     def n3_door_port_held(self, ev: dict) -> None:
         import negatives
 
-        ev.update(negatives.door_port_held(self))
+        negatives.door_port_held(self, ev)  # writes into ev as it goes, so a failed assert keeps the samples
 
 
 DISCLOSURES = [
@@ -561,15 +561,19 @@ DISCLOSURES = [
     "The Windows side runs as the runner account (an administrator); the negative checks use a separate "
     "temporary non-admin account. A packaged (frozen) Windows build is not exercised.",
     "Quit in s7 and n3 is the product's own Quit (quit on the launcher stop pipe). n3 also kills the server tree "
-    "abruptly and only reports what it saw: a hard crash may free the door port before the Job ends ssh.exe "
-    "(ARCHITECTURE ch.09). The branch where an unconfirmed SSH stop keeps the port bound after shutdown is forced "
-    "only in the portable test (tests/test_peer_door.py), not here.",
+    "abruptly and asserts the same: every tunnel ssh.exe holds its own handle to the door listener (round 7), so "
+    "none may be alive (exit code still 259) while the door port is not listening. The branch where an "
+    "unconfirmed SSH stop keeps the port bound after shutdown is forced only in the portable test "
+    "(tests/test_peer_door.py), not here.",
     "S6 drops ssh.exe right after the receiver records the letter; the exact moment between acceptance and "
     "the sender's receipt is best effort, not forced by a hook.",
     "N1: Windows lets another account bind 0.0.0.0 on the door's port beside the door's exclusive 127.0.0.1 "
     "listener (run 4). N1 measures that such a listener receives no Linux -> Windows connection while the door "
-    "listens; the hard-crash window in which the door's listener may close before the Job ends ssh.exe is not "
-    "exercised (ARCHITECTURE ch.09).",
+    "listens. That the door's address outlives the process that bound it, for as long as a tunnel ssh.exe holds "
+    "its handle, is the native pytest step's (qual-out/native-pytest.*), not N1's.",
+    "The native pytest step runs tests/test_peer_door.py, test_peer_win_ssh.py and test_platform_tcp_owner.py on "
+    "this runner before the scenarios; it is part of the verdict and fails unless both native H2 tests ran and "
+    "passed.",
 ]
 
 

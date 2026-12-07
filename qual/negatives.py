@@ -3,8 +3,8 @@
 The second account is created with a random password (never written to the report), runs small Python
 helpers through CreateProcessWithLogonW (the method Gate 0 G0-d proved on windows-2022/2025) and is
 deleted afterwards. Helpers write JSON into a shared scratch folder the coordinator reads.
-n3 samples the door port and the owned ssh.exe with psutil (a Windows dependency of the product, so present
-in the venv the coordinator runs in).
+n3 samples the door port with psutil (a Windows dependency of the product, so present in the venv the coordinator
+runs in) and the owned ssh.exe through process handles opened before the stop (their exit code).
 """
 from __future__ import annotations
 
@@ -271,65 +271,78 @@ def _squat_during(run, acct: Account, port: int, sender, place_id: str, tag: str
     return out
 
 
-def _door_port(run) -> int:
-    """The Windows door's port, read from the owned ssh.exe's ``-R <sock>:127.0.0.1:<door_port>``."""
+def _door_holders(run) -> tuple[int, set, set]:
+    """The Windows door's port, read from an owned ssh.exe's ``-R <sock>:127.0.0.1:<door_port>``; the owned ssh.exe
+    whose ``-R`` delivers there (the tunnels: each holds its own handle to the door listener); every owned ssh.exe."""
     import re
 
-    for proc in run.owned():
+    owned, door_port, holders = run.owned(), 0, set()
+    for proc in owned:
         if m := re.search(r"-R\s+\S+:127\.0\.0\.1:(\d+)", str(proc.get("CommandLine") or "")):
-            return int(m[1])
-    raise AssertionError("the Windows door port is not discoverable from the owned ssh.exe")
+            door_port = door_port or int(m[1])
+            if int(m[1]) == door_port:
+                holders.add(proc["ProcessId"])
+    assert door_port, "the Windows door port is not discoverable from the owned ssh.exe"
+    return door_port, holders, {p["ProcessId"] for p in owned}
 
 
-def door_port_held(run) -> dict:
-    """The door keeps its port while an owned ssh.exe lives (ARCHITECTURE ch.09).
+def _door_port(run) -> int:
+    return _door_holders(run)[0]
 
-    Sampled through the product's own Quit, where it must hold (no sample shows an owned ssh.exe alive while the
-    door port is not listening), and through an abrupt kill of the server tree, which is only reported (a hard
-    crash may free the port before the Job ends ssh.exe). Each stop is followed by a restart and a reopened link."""
+
+def door_port_held(run, ev: dict) -> dict:
+    """The door keeps its address while a tunnel ssh.exe that delivers to it lives (ARCHITECTURE ch.12).
+
+    Each tunnel ssh.exe holds its own handle to the door's exclusive listener (round 7), so through the product's
+    own Quit and through an abrupt kill of the server tree alike: no sample may show such an ssh.exe alive while the
+    door port is not listening, no owned ssh.exe may outlive the stop, and the port is free once they are gone.
+    Each stop is followed by a restart and a reopened link. Evidence is written into ``ev`` as it is gathered."""
     until = run.until  # the running coordinator's, stretched by --slow (an import would get a fresh SLOW = 1.0)
 
-    ev: dict = {}
     for case in ("graceful", "abrupt"):
         until(run.channel_up, 240, label=f"channel up before the {case} stop")
-        door_port, watched = _door_port(run), {p["ProcessId"] for p in run.owned()}
-        assert watched, f"no owned ssh.exe to watch before the {case} stop"
+        door_port, holders, owned = _door_holders(run)
+        assert holders, f"no tunnel ssh.exe to watch before the {case} stop"
         action = (lambda: run.win.quit_graceful(120)) if case == "graceful" else run.win.stop
-        ev[case] = _sample_stop(action, door_port, watched)
+        ev[case] = got = _sample_stop(action, door_port, holders, owned)
         run.win.start()
-        assert ev[case]["listening_before"], f"{case}: the door port {door_port} was not listening before the stop"
+        assert "sampler_error" not in got["marks"], f"{case}: the sampler failed, nothing proven: {got['marks']}"
+        assert got["listening_before"], f"{case}: the door port {door_port} was not listening before the stop"
     until(run.channel_up, 240, label="channel up after n3")
-    graceful = ev["graceful"]
-    assert graceful["action"].get("graceful"), f"the product's Quit did not finish by itself: {graceful['action']}"
-    assert graceful["samples"] >= 5, f"too few samples to judge: {graceful['samples']}"
-    assert not graceful["violation_count"], ("an owned ssh.exe was alive while the door port was not listening: "
-                                             f"{graceful['violations'][:5]}")
-    assert not graceful["owned_left"], f"owned ssh.exe outlived Quit: {graceful['owned_left']}"
+    assert ev["graceful"]["action"].get("graceful"), (
+        f"the product's Quit did not finish by itself: {ev['graceful']['action']}")
+    for case in ("graceful", "abrupt"):
+        got = ev[case]
+        assert got["samples"] >= 5, f"{case}: too few samples to judge: {got['samples']}"
+        assert not got["violation_count"], (f"{case}: a tunnel ssh.exe was alive while the door port was not "
+                                            f"listening: {got['violations'][:5]}")
+        assert not got["owned_left"], f"{case}: an owned ssh.exe outlived the stop: {got['owned_left']}"
+        assert got["free_at_end"], f"{case}: the door port was still listening after every owned ssh.exe ended"
     return ev
 
 
-def _sample_stop(action, door_port: int, watched: set) -> dict:
-    """Sample (door port listening, owned ssh.exe alive) every ~20 ms from before ``action`` until 3 s after it."""
+def _sample_stop(action, door_port: int, holders: set, owned: set) -> dict:
+    """Sample (door port listening, tunnel ssh.exe alive) every ~20 ms from before ``action`` until 3 s after it.
+
+    Alive is an exit code still STILL_ACTIVE (259), read through a handle opened before the stop. Windows sets the
+    exit code when a process's last thread ends and only then runs down its handles (the door listener's among
+    them), so an ssh.exe judged gone may still hold the port for a moment, never the reverse. The handle also pins
+    the process object: a reused PID cannot pass for it, and an exited ssh.exe whose object is still referenced
+    (by its Job or the server's Popen) is not taken for a live one."""
+    import _winapi
     import threading
 
     import psutil
 
-    born = {}
-    for pid in watched:
+    handles: dict = {}
+    for pid in owned:
         try:
-            born[pid] = psutil.Process(pid).create_time()
-        except psutil.Error:
-            pass
+            handles[pid] = _winapi.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        except OSError:
+            pass  # gone already: it cannot be alive at any sample
 
-    def owned_alive() -> list:
-        alive = []
-        for pid, created in born.items():
-            try:
-                if psutil.Process(pid).create_time() == created:  # the same process, not a reused PID
-                    alive.append(pid)
-            except psutil.Error:
-                pass
-        return alive
+    def alive(pids) -> list:
+        return [pid for pid in sorted(pids) if pid in handles and _winapi.GetExitCodeProcess(handles[pid]) == 259]
 
     def listening() -> bool:
         return any(c.status == psutil.CONN_LISTEN and c.laddr and c.laddr.port == door_port
@@ -338,34 +351,43 @@ def _sample_stop(action, door_port: int, watched: set) -> dict:
     samples, violations, marks, stop, t0 = [], [], {}, threading.Event(), time.monotonic()
 
     def sampler() -> None:
-        while not stop.is_set():
-            # The port first, then the processes: a process never comes back, so "alive" read after "not
-            # listening" proves that both held at the moment of the port read.
-            port_open = listening()
-            alive = owned_alive()
-            t = round(time.monotonic() - t0, 3)
-            samples.append((t, port_open, len(alive)))
-            if alive and not port_open:
-                violations.append({"t": t, "owned_alive": alive})
-            if not port_open:
-                marks.setdefault("port_free_at", t)
-            if not alive:
-                marks.setdefault("owned_gone_at", t)
-            time.sleep(0.02)
+        try:
+            while not stop.is_set():
+                # The port first, then the processes: an exit code never returns to 259, so "alive" read after
+                # "not listening" proves that both held at the moment of the port read.
+                port_open = listening()
+                live = alive(holders)
+                t = round(time.monotonic() - t0, 3)
+                samples.append((t, port_open, len(live)))
+                if live and not port_open:
+                    violations.append({"t": t, "holders_alive": live})
+                if not port_open:
+                    marks.setdefault("port_free_at", t)
+                if not live:
+                    marks.setdefault("holders_gone_at", t)
+                time.sleep(0.02)
+        except Exception as exc:  # noqa: BLE001 - reported: a sampler that died proves nothing
+            marks["sampler_error"] = f"{type(exc).__name__}: {exc}"[:300]
 
     thread = threading.Thread(target=sampler, name="n3-sampler", daemon=True)
     thread.start()
-    time.sleep(0.5)
-    marks["stop_called_at"] = round(time.monotonic() - t0, 3)
-    result = action()
-    marks["stop_returned_at"] = round(time.monotonic() - t0, 3)
-    time.sleep(3)
-    stop.set()
-    thread.join(10)
-    gone, free = marks.get("owned_gone_at"), marks.get("port_free_at")
-    return {"door_port": door_port, "watched": sorted(born), "action": result, "samples": len(samples),
-            "listening_before": bool(samples) and samples[0][1], "violation_count": len(violations),
-            "violations": violations[:20], "marks": marks, "owned_left": owned_alive(),
+    try:
+        time.sleep(0.5)
+        marks["stop_called_at"] = round(time.monotonic() - t0, 3)
+        result = action()
+        marks["stop_returned_at"] = round(time.monotonic() - t0, 3)
+        time.sleep(3)
+    finally:
+        stop.set()
+        thread.join(10)
+        left = alive(owned)  # before the handles close: a closed handle would hide a survivor
+        for handle in handles.values():
+            _winapi.CloseHandle(handle)
+    gone, free = marks.get("holders_gone_at"), marks.get("port_free_at")
+    return {"door_port": door_port, "holders": sorted(holders), "owned": sorted(owned), "action": result,
+            "samples": len(samples), "listening_before": bool(samples) and samples[0][1],
+            "violation_count": len(violations), "violations": violations[:20], "marks": marks, "owned_left": left,
+            "free_at_end": bool(samples) and not samples[-1][1],
             "free_before_gone_s": round(gone - free, 3) if gone is not None and free is not None and free < gone else 0,
             "first_samples": samples[:3], "last_samples": samples[-3:]}
 

@@ -199,6 +199,27 @@ jobs:
           git config user.name QualHarness; git config user.email qual@e2e.invalid
           uv sync --locked --group dev --no-install-project --python (Get-Command python).Source
 
+      # The product's own tests on this runner, before the pair starts. They include the native H2 proof
+      # (tests/test_peer_door.py::test_r7_h2_native_*): a child holding the door's listener, contained as a tunnel
+      # ssh.exe is, keeps 127.0.0.1:P bound after its parent closed every handle and after the parent exited; no
+      # bind of that address succeeds and a wildcard listener gets no connection for it until the child ends. Also
+      # the real pipe reads (PeekNamedPipe) and the live Winsock and TCP-table tests. Part of the verdict.
+      - name: Native Windows tests (door listener kept by its ssh.exe, real pipes, Winsock)
+        id: native
+        continue-on-error: true
+        shell: pwsh
+        working-directory: ouroboros
+        timeout-minutes: 25
+        run: |
+          New-Item -ItemType Directory -Force ..\qual-out | Out-Null
+          & .venv\Scripts\python.exe -m pytest -o "addopts=" -p no:cacheprovider -q -rsP --tb=short --timeout=300 `
+            --junitxml=..\qual-out\native-pytest.xml `
+            tests\test_peer_door.py tests\test_peer_win_ssh.py tests\test_platform_tcp_owner.py 2>&1 |
+            Tee-Object -FilePath ..\qual-out\native-pytest.txt
+          if ($LASTEXITCODE) { throw "native pytest exited $LASTEXITCODE" }
+          python ..\harness\qual\summarize.py --check-native ..\qual-out\native-pytest.xml
+          if ($LASTEXITCODE) { throw "the two native H2 tests did not both run and pass" }
+
       # windows-2025 is the windows-2025-vs2026 image: MSYS2 in C:\msys64 (not on PATH, no mingw packages) and
       # Chocolatey (actions/runner-images Windows2025-VS2026-Readme.md, toolset-2025-vs2026.json). The UCRT64
       # package brings qemu-img through its dependency qemu-image-util. Its dependencies also install python.exe,
@@ -349,7 +370,7 @@ jobs:
       - name: Summary
         if: always()
         shell: pwsh
-        run: python harness/qual/summarize.py qual-out/report.json
+        run: python harness/qual/summarize.py qual-out/report.json qual-out/native-pytest.xml
 
       - uses: actions/upload-artifact@v4
         if: always()
@@ -360,6 +381,6 @@ jobs:
           retention-days: 14
 
       - name: Verdict
-        if: steps.scenarios.outcome != 'success'
+        if: steps.scenarios.outcome != 'success' || steps.native.outcome != 'success'
         shell: pwsh
         run: exit 1

@@ -18,6 +18,10 @@ branch first.
     `%SystemRoot%\System32\OpenSSH\ssh.exe`. `side.py --role windows` starts a keyless server from the
     repository's own E2E stand (`tests/system_e2e/harness.py`, base interpreter as in the repository's fixture)
     plus a scripted stub model.
+  - **Native tests** before the pair starts: `tests/test_peer_door.py`, `test_peer_win_ssh.py` and
+    `test_platform_tcp_owner.py` on this runner (`qual-out/native-pytest.*`). They include the native H2 proof
+    (`test_r7_h2_native_*`, see n3) and the real pipe reads. The step is part of the verdict and fails unless
+    both H2 tests ran and passed (`summarize.py --check-native`).
   - **Linux side**: that image under QEMU TCG. It has a real Linux kernel and real OpenSSH `sshd` with the
     product defaults. The guest only boots, installs this run's keys, fetches this run's `side.py` and
     `scripts.py` and starts `qual-side.service` (`side.py --role linux`, output to the journal and the serial
@@ -41,7 +45,7 @@ branch first.
 | `start_logged.ps1` | starts a long-lived process on Windows so that it outlives its step and keeps its output |
 | `scripts.py` | named stub-model steps |
 | `coordinator.py`, `negatives.py` | scenarios and negative controls; `report.json` after each |
-| `summarize.py` | the job summary table |
+| `summarize.py` | the job summary (scenarios, then the native tests); `--check-native` gates the two H2 tests |
 | `run-1/` | facts, logs and the artifact of qualification run 1 (bring-up failure) |
 
 ## When a run hangs or fails, read
@@ -71,7 +75,7 @@ branch first.
 | s6_drop_without_duplicates | `ssh.exe` killed right after Linux accepted the letter; a fresh session comes up; exactly one task on Linux; the sender completes |
 | n1_second_account | a temporary non-admin account cannot read the descriptor or tokens, cannot bind the door's address `127.0.0.1:P` and gets no 2xx from the door with forged Host/Origin/XFF. If it can bind `0.0.0.0:P` (run 4: it can), that wildcard listener receives no connection while 3 Linux → Windows notes reach the door. A `-L` squatter gets 0 bytes while 3 Windows → Linux notes are sent (delivered or refused) |
 | n2_config_forwards | `qualfwd` (the `qualpeer` alias plus `LocalForward 19999`; the harness first checks it signs in) is refused 400 `ssh_config_forwards`; nothing listens on 19999 |
-| n3_door_port_held | sampled every ~20 ms through the product's own Quit: no moment with an owned `ssh.exe` alive and the door port not listening. The same sampling of an abrupt server kill is reported only |
+| n3_door_port_held | sampled every ~20 ms through the product's own Quit and through an abrupt kill of the server tree, both asserted: no moment with a tunnel `ssh.exe` (its `-R` delivers to the door) alive, by its exit code, while the door port is not listening; no owned `ssh.exe` outlives the stop; the port is free afterwards |
 | s7_quit_panic_revoke | the product's Quit leaves no owned `ssh.exe`; restart reopens the confirmed link; Panic ends the server by itself with exit code 99 and ends owned `ssh.exe`; restart after Panic does not reopen; Revoke removes the descriptor. An unrelated `ssh.exe` and a mimic whose command line names the link survive Quit, Panic and Revoke |
 
 ## Disclosed limits (also written into report.json)
@@ -86,6 +90,9 @@ branch first.
   packaged build is not exercised.
 - n3 forces no "unconfirmed SSH stop". The branch where the port stays bound after shutdown is covered by
   `tests/test_peer_door.py` only.
+- n1 measures what a wildcard listener of another account receives while the door listens. That the door's
+  address outlives the process that bound it is proven by the native tests, with a stand-in child, not with a
+  real `ssh.exe` after a crash of the real server.
 - S6's drop moment is best effort. Not covered: a door crash killing `ssh.exe` (PLAN negative 4) and the
   manual v2 invite flow.
 
@@ -104,18 +111,22 @@ GitHub run 47668775707, harness eaacbfa3, product 549fb1fa. The guest-image job 
 cancelled. QEMU now comes from MSYS2, Chocolatey is a bounded fallback that keeps its output, and the wait has
 per-phase budgets.
 
-## Run 4 (first native intro passed; classification in `review/FIX-REPORT-5.md`)
-GitHub run 47707738473, harness f2cf70fb, product a2186a7e. PASS: s1, s4, s6, n2, n3. The five failures were
-the harness's, read from the artifact and the product code:
-- **s2, s3, s5.** The stub read `body_text`, which holds the system prompt and every tool result but never the
-  assistant's own tool-call arguments. The receiver re-read the file forever because `read_file` shows
-  `runtime_data:<relative path>`, never the absolute path it looked for; s3 looked for a `"code"` key that product
-  refusals do not have (`"reason"`, `"refusal_code"`); s5's `expect="never"` matched the system prompt. s2 also
-  checked the sender's own short final for 100 000 characters.
-- **s7.** Panic was the product's (200), but the harness killed the server 0.3 s later, before Panic wrote
-  `state/panic_stop.flag` and the saved controls (they come last, just before `os._exit(99)`).
-- **n1.** It required every bind to fail, while Windows lets another account bind `0.0.0.0` beside the door's
-  exclusive `127.0.0.1` listener. The first assert also discarded the evidence.
+## Run 4 (first native intro passed; classification corrected in round 7, `review/FIX-REPORT-6.md`)
+GitHub run 47707738473, harness f2cf70fb, product a2186a7e. PASS: s1, s4, s6, n2, n3. Of the five failures:
+- **s2, s3.** The harness read the wrong fields. The stub read `body_text`, which holds the system prompt and
+  every tool result but never the assistant's own tool-call arguments; the receiver re-read the file forever
+  because `read_file` shows `runtime_data:<relative path>`, never the absolute path it looked for. s3 looked for
+  a `"code"` key that product refusals do not have (`"reason"`, `"refusal_code"`). s2 also checked the sender's
+  own short final for 100 000 characters.
+- **s5.** Only the timeout waiting for the Linux question is confirmed. A harness cause is plausible (its
+  `expect="never"` matched the system prompt). s2, s3 and s5 stay unverified on a2186a7e.
+- **n1.** The harness required every bind to fail, while Windows lets another account bind `0.0.0.0` beside the
+  door's exclusive `127.0.0.1` listener; the delivery check was never reached. The first assert also discarded
+  the evidence.
+- **s7.** A harness kill-timing error and a real general product limitation. Panic answered 200 and the harness
+  killed the server 0.3 s later, before Panic wrote `state/panic_stop.flag` and the saved controls (they come
+  last, just before `os._exit(99)`); after the restart SSH opened again. The limitation is the same on every
+  platform and is tracked outside this PR.
 
 Changes for run 5: scripts per task by a tag in the task text (`Ctl.route`), refusals by the product's keys,
 an expected word only in tool results, "already called" from the assistant's own tool calls, a step cap and an
@@ -123,3 +134,13 @@ anti-spin guard; s7 waits for the server's own exit (`/wait_exit`, rc 99); n1 me
 during Linux → Windows notes; s1 waits for `return_check_verified`; s4 keeps the door's 403 body; s6 checks the
 result; each scenario saves both sides' stub transcripts under `transcripts/`; `environment.ssh_version` records
 the System32 client's `-V` banner, which run 4 did not keep.
+
+## Changes for run 6 (round 7)
+- **Native tests** (see Topology): the product's three Windows test files run on the runner before the pair,
+  as part of the verdict. The two native H2 tests must run and pass.
+- **n3** now asserts the abrupt kill too. Every tunnel `ssh.exe` holds its own handle to the door listener, so
+  the port must stay listening while any of them is alive. "Alive" is the exit code still 259 (STILL_ACTIVE),
+  read through a handle opened before the stop: Windows sets it when the last thread ends, before the process's
+  handles close, and psutil's "process exists" also counted an exited `ssh.exe` whose object a Job or Popen still
+  referenced. Violations count only tunnel `ssh.exe`; every owned one must be gone after the stop and the port
+  free. Evidence is written as it is gathered.
