@@ -34,7 +34,7 @@ function providerCard(card, body) {
 // `credential`: a plain field Remove clears on the built-in key besides its secrets; `required`: an added
 // key cannot be saved without it. `choices`: a field that is one of a few stored words, chosen and never typed
 // (the key choices below); a card's `testNote` says what its Test sends when that differs from the common sentence.
-// `options`: a select asked only of a key whose server is Ollama. It is drawn hidden, as the consent box is, and
+// `options`: a select asked only where Ollama was found or seen. It is drawn hidden, as the consent box is, and
 // `paintServerCheck` (connection_server_check.js) shows it; where nothing shows it, the stored word travels as loaded.
 export const PROVIDER_CARDS = [
     {

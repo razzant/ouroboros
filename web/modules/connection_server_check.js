@@ -67,8 +67,8 @@ export function serverNote(entry, { moved = false } = {}) {
 
 /** Whether a consent can matter to the facts' server: private, naming no program, and no Ollama seen at its address. */
 export const consentMatters = (fact) => Boolean(fact) && !named(fact) && !fact.ollama;
-/** Whether the key's requests go to Ollama's own API: its last check found Ollama, or named no program where Ollama was
- *  seen (they then go there or nowhere). */
+/** Whether the key is asked what only Ollama hears: its last check found Ollama, or named no program at an address where
+ *  Ollama was seen. A request that does not go to Ollama's own API carries none of it. */
 const onOllama = (fact) => (named(fact) ? fact.checked.type === 'ollama' : Boolean(fact?.ollama));
 
 /**
