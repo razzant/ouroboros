@@ -1513,8 +1513,7 @@ def main() -> int:
 
         server.should_exit = True
 
-        # This bounds the graceful wait; the owned-work stop below has its own
-        # deadline inside the launcher's grace, then this thread exits.
+        # Bounds graceful wait; owned-work stop below has its own deadline, then this thread exits.
         force_exit_timeout_sec = 5 if _LAUNCHER_MANAGED else 30
         if not _uvicorn_exited.wait(timeout=force_exit_timeout_sec):
             log.warning("Uvicorn did not exit within %ss; finishing cleanup before restart",
@@ -1524,12 +1523,13 @@ def main() -> int:
             cleanup = _emergency_process_cleanup()
             restart_drained = _uvicorn_exited.is_set() and not _exit_signalled.is_set() and not panic_termination_requested()
             outcome = store_switch.switch_at_restart(DATA_DIR, REPO_DIR, cleanup, restart_drained=restart_drained)
+            if isinstance(outcome, dict) and outcome.get("source_containers_failed"):
+                raise RuntimeError(f"source container export failed: {outcome['source_containers_failed']}")
             if not _LAUNCHER_MANAGED:
                 if reset_launch is not None:
                     reset_launch.select_reset_reexec(outcome)
                 if _planned_delegate_restart_transaction_id:
                     from ouroboros.delegate_recovery import PLANNED_RESTART_TRANSACTION_ENV
-
                     os.environ[PLANNED_RESTART_TRANSACTION_ENV] = _planned_delegate_restart_transaction_id
                 _restart_current_process(args.host, actual_port)
         except Exception:

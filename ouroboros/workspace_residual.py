@@ -13,6 +13,15 @@ from __future__ import annotations
 import contextlib, hashlib, json, logging, os, pathlib, stat, subprocess, tempfile, time, zipfile
 from typing import Any, Dict, List, Optional, Tuple
 
+from ouroboros.workspace_residual_git import (
+    ResidualCaptureRefused as ResidualCaptureRefused,
+    capture_git_commits,
+    is_initializing_worktree_lock as is_initializing_worktree_lock,
+    readonly_patch_unsaved,
+    stamp_preflight_owner as stamp_preflight_owner,
+    sweep_abandoned_preflight_trees as sweep_abandoned_preflight_trees,
+)
+
 log = logging.getLogger(__name__)
 
 CAPTURE_UNPROVEN = "capture_unproven"
@@ -28,38 +37,12 @@ _NODE_LOCKFILES = ("package.json", "package-lock.json", "pnpm-lock.yaml", "yarn.
 _KEPT_UNHELD: Dict[str, tuple] = {}
 
 
-class ResidualCaptureRefused(ValueError):
-    """Typed refusal when workspace residuals cannot be safely represented in a container."""
-
-    def __init__(self, reason: str, message: str) -> None:
-        super().__init__(message)
-        self.reason = reason
-
-
 def _stat_of(path: pathlib.Path) -> Optional[List[int]]:
     try:
         seen = path.lstat()
     except OSError:
         return None
     return [seen.st_mode, seen.st_size, seen.st_dev, seen.st_ino, seen.st_mtime_ns, seen.st_ctime_ns]
-
-
-def is_initializing_worktree_lock(worktree: pathlib.Path, stderr: str = "") -> bool:
-    """True only when a worktree's Git lock reason is strictly ``initializing``."""
-    git_entry = pathlib.Path(worktree) / ".git"
-    try:
-        if git_entry.is_file() and not git_entry.is_symlink():
-            first = git_entry.read_text(encoding="utf-8", errors="replace").splitlines()[0].strip()
-            if first.lower().startswith("gitdir:"):
-                raw = first.split(":", 1)[1].strip()
-                gd = pathlib.Path(raw)
-                gd = gd if gd.is_absolute() else (pathlib.Path(worktree) / gd)
-                locked = gd / "locked"
-                if locked.is_file() and not locked.is_symlink():
-                    return locked.read_text(encoding="utf-8", errors="replace").strip().lower() == "initializing"
-    except (OSError, IndexError):
-        pass
-    return any(line.strip().lower() == "lock reason: initializing" for line in (stderr or "").splitlines())
 
 
 def _find_special_file(workspace_root: pathlib.Path, current: Optional[pathlib.Path] = None) -> Optional[str]:
@@ -408,11 +391,7 @@ def capture_workspace_to_container(
     patch_bytes = sw._git_env(path, "diff", "--binary", "--no-ext-diff", "--no-textconv", "--no-color", "HEAD", env=env).stdout
     staged_bytes = sw._git_env(path, "diff", "--cached", "--binary", "--no-ext-diff", "--no-textconv", "--no-color", "HEAD", env=env).stdout
     working_bytes = sw._git_env(path, "diff", "--binary", "--no-ext-diff", "--no-textconv", "--no-color", env=env).stdout
-    commits_bytes = b""
-    if commit_base == "__root__":
-        commits_bytes = sw._git_env(path, "format-patch", "--stdout", "--binary", "--root", "HEAD", env=env).stdout
-    elif commit_base:
-        commits_bytes = sw._git_env(path, "format-patch", "--stdout", "--binary", f"{commit_base}..HEAD", env=env).stdout
+    commits_bytes, bundle_bytes = capture_git_commits(path, commit_base, str(work.get("tip") or ""), env)
 
     all_paths = sorted(set(work.get("tracked") or []) | set(work.get("untracked") or []))
     if special := _find_special_file(path):
@@ -429,7 +408,10 @@ def capture_workspace_to_container(
             raise ResidualCaptureRefused(CAPTURE_UNPROVEN, f"special file cannot be captured: {rel}")
 
     totals = [0, 0, 0]
-    for patch_name, raw_patch in (("tracked.patch", patch_bytes), ("staged.patch", staged_bytes), ("working.patch", working_bytes), ("commits.patch", commits_bytes)):
+    for patch_name, raw_patch in (
+        ("tracked.patch", patch_bytes), ("staged.patch", staged_bytes),
+        ("working.patch", working_bytes), ("commits.patch", commits_bytes), ("commits.bundle", bundle_bytes),
+    ):
         if raw_patch:
             _put_verified_bytes(data_root, tid, f"{RESIDUAL_CATEGORY}/{source_tag}/{patch_name}", raw_patch, source_id=f"{source_tag}-{patch_name}", c_path=c_path, totals=totals)
     entries: Dict[str, Dict[str, Any]] = {}
@@ -449,8 +431,10 @@ def capture_workspace_to_container(
         else:
             raise ResidualCaptureRefused(CAPTURE_UNPROVEN, f"unsupported file type during capture: {rel}")
 
-    m_bytes = (json.dumps({"schema": 1, "source_tag": source_tag, "path": str(path), "tip": work.get("tip"),
-                           "commit_base": commit_base, "files": entries}, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+    bundle_rel = f"{RESIDUAL_CATEGORY}/{source_tag}/commits.bundle" if bundle_bytes else ""
+    m_doc = {"schema": 1, "source_tag": source_tag, "path": str(path), "tip": work.get("tip"),
+             "commit_base": commit_base, **({"bundle": bundle_rel} if bundle_rel else {}), "files": entries}
+    m_bytes = (json.dumps(m_doc, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
     m_rel = f"{RESIDUAL_CATEGORY}/{source_tag}/manifest.json"
     _put_verified_bytes(data_root, tid, m_rel, m_bytes, source_id=f"{source_tag}-manifest", c_path=c_path, totals=totals)
 
@@ -474,7 +458,7 @@ def capture_workspace_to_container(
         or _work_fingerprint(path, after_work) != before_fp
     ):
         raise ValueError("workspace modified during auto-capture")
-    return {"manifest": m_rel, "receipt": receipt_rel, "captured_count": len(entries), "released_caches": len(caches)}
+    return {"manifest": m_rel, "receipt": receipt_rel, "captured_count": len(entries), "released_caches": len(caches), **({"bundle": bundle_rel} if bundle_rel else {})}
 
 
 def _staged_diverging_paths(path: pathlib.Path) -> List[str]:
@@ -659,7 +643,6 @@ def _discard_refusal(row: Dict[str, Any], path: pathlib.Path, data_dir: Optional
 
 def _unsaved_paths_readonly(path: pathlib.Path, row: Dict[str, Any], unique: List[str], base: str, data_dir: Optional[Any]) -> List[str]:
     """Zero-write preview helper for ``discard_offer`` (never creates temp dirs or Git indexes)."""
-    from ouroboros import task_source_views as tsv
     from ouroboros.artifacts import stream_artifact_file
     from ouroboros.workspace_file_outputs import file_output_changes
 
@@ -676,7 +659,7 @@ def _unsaved_paths_readonly(path: pathlib.Path, row: Dict[str, Any], unique: Lis
             patch = artifacts / str(manifest.get("patch_name") or "workspace.patch")
             measured = stream_artifact_file(patch)
             if (measured["sha256"], measured["size"]) == (manifest.get("sha256"), manifest.get("patch_size")):
-                return [*differing, *tsv.readonly_patch_unsaved(path, remaining, base, patch)]
+                return [*differing, *readonly_patch_unsaved(path, remaining, base, patch)]
         except Exception:
             pass
     return [*differing, *remaining]
@@ -778,9 +761,11 @@ def verify_seat_ignored_before_release(
 
     if not (area.exists() or area.is_symlink()):
         return True
+    if (area / ".git").is_symlink():
+        return False
     excl = {EVIDENCE_DIRNAME, *_IGNORED_EVIDENCE_DIRS}
     cands = {r for rel in (ignored or ()) if (r := rel.rstrip("/")) and r.split("/", 1)[0] not in excl and os.path.lexists(area / r)}
-    if not (area / ".git").is_symlink() and (area / ".git").exists():
+    if (area / ".git").exists():
         try:
             cands.update(r for rel in (checkout_work(area).get("ignored") or ()) if (r := rel.rstrip("/")) and r.split("/", 1)[0] not in excl and os.path.lexists(area / r))
         except Exception:
@@ -808,7 +793,9 @@ def _seat_commit_base(area: pathlib.Path, work: Dict[str, Any], marker: Dict[str
     from ouroboros import subagent_worktrees as sw
 
     source = marker.get("source") if isinstance(marker.get("source"), dict) else {}
-    if (area / ".git").is_symlink() or not (area / ".git").exists():
+    if (area / ".git").is_symlink():
+        return None
+    if not (area / ".git").exists():
         return ""
     parent = str(source.get("parent") or "")
     tip = str(work.get("tip") or "")
@@ -832,7 +819,7 @@ def prepare_review_seat_release(
     from ouroboros.review_checking import _capture_directory
     from ouroboros.utils import atomic_write_json
 
-    if area.is_symlink():
+    if area.is_symlink() or (area / ".git").is_symlink():
         return {"ok": False, "reason": CAPTURE_UNPROVEN}
     if not area.is_dir():
         return {"ok": True, "receipt": {"status": "retained", "auto_captured": True, "cleanup_error": ""}}
@@ -873,69 +860,6 @@ def prepare_review_seat_release(
     except (OSError, subprocess.SubprocessError, ValueError):
         log.debug("Seat %s release preparation refused", home, exc_info=True)
         return {"ok": False, "reason": CAPTURE_UNPROVEN}
-
-
-def stamp_preflight_owner(container: pathlib.Path) -> None:
-    """Record current PID and kernel birth on a top-level preflight container (if owned)."""
-    from ouroboros.process_identity import process_kernel_birth
-    from ouroboros.test_environment import PREFLIGHT_OWNER_MARKER
-    from ouroboros.utils import atomic_write_json
-
-    if container.name.startswith("obs-preflight-") and container.is_dir():
-        atomic_write_json(container / PREFLIGHT_OWNER_MARKER, {"pid": os.getpid(), "birth": process_kernel_birth(os.getpid())})
-
-
-def sweep_abandoned_preflight_trees(repo: pathlib.Path, *, min_age_sec: float = 3600.0) -> int:
-    """Remove abandoned ``obs-preflight-*`` temp dirs whose recorded owner process is proven gone."""
-    from ouroboros import maintenance_jobs
-    from ouroboros.test_environment import (
-        PREFLIGHT_OWNER_MARKER, SCRATCH_CONTAINER_MARKER, SCRATCH_WORKSPACE,
-        default_temp_parent, retention_markers, session_scratch_parent,
-    )
-    from ouroboros.test_evidence import remove_scratch_tree
-
-    now, uid, removed = time.time(), getattr(os, "getuid", lambda: None)(), 0
-    for parent in dict.fromkeys((default_temp_parent(), session_scratch_parent())):
-        if not parent.is_dir():
-            continue
-        for entry in list(parent.iterdir()):
-            if not entry.name.startswith("obs-preflight-") or not entry.is_dir() or entry.is_symlink():
-                continue
-            try:
-                st = entry.lstat()
-                if (uid is not None and st.st_uid != uid) or (now - st.st_mtime < min_age_sec):
-                    continue
-                if not (entry / SCRATCH_CONTAINER_MARKER).is_file():
-                    continue
-                if retention_markers(entry):
-                    continue
-                owner_file = entry / PREFLIGHT_OWNER_MARKER
-                if not owner_file.is_file() or owner_file.is_symlink():
-                    continue
-                owner = json.loads(owner_file.read_text(encoding="utf-8"))
-                if maintenance_jobs.runner_alive({"runner": owner}) is not False:
-                    continue
-                wt = entry / SCRATCH_WORKSPACE / "repo"
-                if not (wt.exists() or wt.is_symlink()):
-                    wt = entry / "repo"
-                if wt.exists() or wt.is_symlink():
-                    res = subprocess.run(["git", "worktree", "remove", "--force", str(wt)],
-                                         cwd=str(repo), capture_output=True, text=True, timeout=15)
-                    if res.returncode and is_initializing_worktree_lock(wt, res.stderr):
-                        res = subprocess.run(["git", "worktree", "remove", "--force", "--force", str(wt)],
-                                             cwd=str(repo), capture_output=True, text=True, timeout=15)
-                        if res.returncode:
-                            subprocess.run(["git", "worktree", "unlock", str(wt)], cwd=str(repo), capture_output=True, text=True, timeout=15)
-                            res = subprocess.run(["git", "worktree", "remove", "--force", "--force", str(wt)],
-                                                 cwd=str(repo), capture_output=True, text=True, timeout=15)
-                    if res.returncode and "is not a working tree" not in (res.stderr or "").lower():
-                        continue
-                remove_scratch_tree(entry)
-                if not entry.exists():
-                    removed += 1
-            except (OSError, ValueError, subprocess.SubprocessError):
-                continue
-    return removed
 
 
 def try_adopt_unadopted_drive(

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import sqlite3
 from pathlib import Path
@@ -179,6 +180,17 @@ def test_retirement_vacuum_unlink_and_rollback_export(tmp_path):
     assert tss.retire_source(data, tid, ref["path"], reason="completed", note="archived_ok")
     assert tss.get_source_bytes(data, tid, ref["path"]) is None
     assert db_path.stat().st_size <= size_before
+
+    # Retiring an 8 MiB incompressible final source reclaims pages (< 10% of pre-retire size).
+    import os as _os
+    incomp = _os.urandom(8 * 1024 * 1024)
+    tid_v = "task-vacuum"
+    ref_v = tss.put_source(data, tid_v, "source_handles/context_checkpoints/big.bin", incomp, category="context_checkpoints", source_id="big")
+    db_v = tss.container_path_for_task(data, tid_v)
+    size_v_before = db_v.stat().st_size
+    assert size_v_before > 8 * 1024 * 1024
+    assert tss.retire_source(data, tid_v, ref_v["path"], reason="completed", note="reclaim")
+    assert db_v.stat().st_size < size_v_before // 10, f"expected shrinkage from {size_v_before}, got {db_v.stat().st_size}"
 
     # Deleting last source row seals and unlinks sources.sqlite + sidecars cleanly.
     assert tss.delete_source(data, tid, ref["path"])
@@ -442,3 +454,120 @@ def test_round4_registry_virtual_read_search_unlink_retry_and_corrupt_xz_repair(
                 list(tsv._iter_task_containers((data,), strict=True))
         finally:
             sh_p.chmod(0o755)
+
+
+def test_round5_fences_locks_repairs_piece_classification_and_vacuum_followup(tmp_path, monkeypatch):
+    import os as _os, sqlite3, threading, time
+    from ouroboros import delegate_output, observability, task_custody, task_finalization, task_source_views as tsv
+    from ouroboros.utils import write_bytes_atomic
+
+    data = tmp_path / "data"
+
+    # 1. Astra #3: fence closing after lock wait or after row 1 of merge raises PublicationClosed and logs 0 write_amp.
+    child = data / "task_drives" / "child-fence"
+    tid_f = "task-fence"
+    r1 = artifacts.store_actor_source_bytes(child, tid_f, category="context_checkpoints", source_id="f1", data=b"one", extension="txt")
+    r2 = artifacts.store_actor_source_bytes(child, tid_f, category="context_checkpoints", source_id="f2", data=b"two", extension="txt")
+    amp_path = data / tss.WRITE_AMP_RELPATH
+    amp_before = amp_path.read_text(encoding="utf-8") if amp_path.exists() else ""
+    wait_closed = [False]
+    real_cl = tss._container_lock
+
+    @contextlib.contextmanager
+    def close_during_lock(db_path, **kwargs):
+        with real_cl(db_path, **kwargs):
+            wait_closed[0] = True
+            yield
+
+    with monkeypatch.context() as mp, task_custody.publication_fence(lambda: wait_closed[0]):
+        mp.setattr(tss, "_container_lock", close_during_lock)
+        with pytest.raises(task_custody.PublicationClosed):
+            tss.put_source(data, "task-wait-fence", "source_handles/context_checkpoints/w.txt", b"w", category="context_checkpoints", source_id="w")
+    assert tss.get_source_bytes(data, "task-wait-fence", "source_handles/context_checkpoints/w.txt") is None
+    assert (amp_path.read_text(encoding="utf-8") if amp_path.exists() else "") == amp_before
+
+    with task_custody.publication_fence(lambda: tss.get_source_bytes(data, tid_f, r1["path"]) is not None):
+        with pytest.raises(task_custody.PublicationClosed):
+            tsv.merge_child_container(data, child, tid_f)
+    assert tss.get_source_bytes(data, tid_f, r1["path"]) == b"one"
+    assert tss.get_source_bytes(data, tid_f, r2["path"]) is None
+    assert (amp_path.read_text(encoding="utf-8") if amp_path.exists() else "") == amp_before
+
+    # 2. Astra #5: child writer vs settlement holding task_custody_lock never deadlocks on lock order.
+    child_l = data / "task_drives" / "child-lock"
+    tid_l = "task-lock-order"
+    artifacts.store_actor_source_bytes(child_l, tid_l, category="context_checkpoints", source_id="init", data=b"seed", extension="txt")
+    entered, w_err = threading.Event(), []
+
+    def child_writer():
+        try:
+            assert entered.wait(5)
+            artifacts.store_actor_source_bytes(child_l, tid_l, category="context_checkpoints", source_id="w2", data=b"from-writer", extension="txt")
+        except BaseException as exc:
+            w_err.append(exc)
+
+    th = threading.Thread(target=child_writer)
+    with task_custody.task_custody_lock(data, tid_l):
+        th.start()
+        entered.set()
+        time.sleep(0.05)  # writer waits on task_custody_lock first, NOT _db_lock
+        assert tsv.merge_child_container(data, child_l, tid_l) == 1
+    th.join(timeout=5)
+    assert not w_err
+
+    # 3. Astra #8: loose=True writes physical loose file even when bytes already exist in container.
+    existing = b"already-in-sqlite"
+    r_ex = artifacts.store_actor_source_bytes(data, "task-loose", category="context_checkpoints", source_id="pe", data=existing, extension="txt")
+    loose_p = artifacts.task_artifacts_dir(data, "task-loose") / r_ex["path"]
+    assert not loose_p.exists()
+    r_loose = artifacts.store_actor_source_bytes(data, "task-loose", category="context_checkpoints", source_id="pe", data=existing, extension="txt", loose=True)
+    assert loose_p.is_file() and loose_p.read_bytes() == existing and r_loose == r_ex
+
+    # 4. Astra #9: damaged legacy loose checkpoint is repaired into container from incoming bytes; corrupt SQLite fails closed.
+    tid_rep = "task-rep-loose"
+    good = b"known-good-repair-bytes"
+    ref_rep = artifacts.actor_source_reference(category="context_checkpoints", source_id="rep", data=good, extension="json")
+    bad_loose = artifacts.task_artifacts_dir(data, tid_rep) / ref_rep["path"]
+    write_bytes_atomic(bad_loose, b"corrupt-legacy-loose")
+    tsv.store_checkpoint_if_absent(data, tid_rep, ref_rep["path"], good, source_id="rep", fence=lambda: None)
+    assert tss.get_source_bytes(data, tid_rep, ref_rep["path"]) == good
+    bad_db = tss.container_path_for_task(data, "task-corrupt-db")
+    bad_db.parent.mkdir(parents=True, exist_ok=True)
+    bad_db.write_bytes(b"not a valid sqlite database at all")
+    with pytest.raises((tss.SourceContainerError, sqlite3.Error, evidence_packs.EvidenceCorrupt)):
+        tsv.store_checkpoint_if_absent(data, "task-corrupt-db", ref_rep["path"], good, source_id="rep", fence=lambda: None)
+
+    # 5. Opus A1 / Astra #10: real piece damage (bit flip, bad codec, missing piece) -> source_identity_mismatch / digest_mismatch.
+    for idx_p, sql_stmt in enumerate((
+        "UPDATE piece SET payload = X'DEADBEEF'",
+        "UPDATE piece SET codec = 'bogus'",
+        "DELETE FROM piece",
+    )):
+        tid_p = f"task-piece-dmg-{idx_p}"
+        r_p = artifacts.store_actor_source_bytes(data, tid_p, category="context_checkpoints", source_id="dmg", data=b"piece-integrity-body", extension="txt")
+        conn = sqlite3.connect(tss.container_path_for_task(data, tid_p), isolation_level=None)
+        conn.execute(sql_stmt)
+        conn.close()
+        res_obs = {"task_id": tid_p, "completion_observations": {"source_ref": r_p}}
+        assert task_finalization.completion_source_projection(data, tid_p, res_obs)["reason"] == "source_identity_mismatch"
+        del_res = {"delegate_terminal_reconciliation": {"terminal_runs": [{"run_id": "r1", "staged_output": {**r_p, "task_id": tid_p, "complete": True}}]}}
+        assert delegate_output.delegated_output_source_projection(data, del_res, r_p["sha256"])["reason"] == "source_identity_mismatch"
+        with pytest.raises(ValueError) as exc_info:
+            artifacts.read_actor_source_bytes(data, tid_p, r_p)
+        assert observability._task_source_failure_reason(exc_info.value) == "digest_mismatch"
+
+    # 6. Astra #12 multi-pass bounded vacuum_pending_container follow-up.
+    tid_vac = "task-vac-multi"
+    ref_vm = tss.put_source(data, tid_vac, "source_handles/context_checkpoints/mv.bin", _os.urandom(512 * 1024), category="context_checkpoints", source_id="mv")
+    db_vm = tss.container_path_for_task(data, tid_vac)
+    c_vm = tss._connect(db_vm, create=False)
+    c_vm.execute("BEGIN IMMEDIATE")
+    c_vm.execute("UPDATE source SET retired_at = 'now', retired_reason = 'test' WHERE rel_path = ?", (ref_vm["path"],))
+    c_vm.execute("DELETE FROM span WHERE rel_path = ?", (ref_vm["path"],))
+    tss._delete_orphan_pieces(c_vm)
+    c_vm.execute("COMMIT")
+    assert tss._vacuum_container(c_vm, max_pages=10) is False
+    c_vm.close()
+    assert tsv.container_has_packable_rows(data, tid_vac) is True
+    assert tss.vacuum_pending_container(db_vm, max_pages=4096) is True
+    assert tsv.container_has_packable_rows(data, tid_vac) is False

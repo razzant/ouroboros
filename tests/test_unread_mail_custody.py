@@ -596,3 +596,35 @@ def test_a_generation_closed_inside_a_mailbox_cleanup_writes_and_unlinks_nothing
     assert len(resolved) == len(manifest)
     for item in resolved:
         artifacts.stream_artifact_file(Path(item["abs_path"]), expected=item)
+
+
+def test_promote_owner_attachments_propagates_publication_closed_on_staged_and_container_refs(tmp_path):
+    """Neon / Opus A2 / Astra #4: PublicationClosed propagates past error wrapping in manifest & mailbox promotion."""
+    from ouroboros import observability
+
+    data = tmp_path / "data"
+    drive = headless.prepare_task_drive(data, TASK, "empty")
+    manifest = _staged(tmp_path, drive, 28, "fenced")
+    assert owner_mailbox.write_owner_message(drive, "many inputs", TASK, msg_id="m-closed", attachment_manifest=manifest)
+    rows = owner_mailbox.owner_attachment_manifest(drive, TASK, answers=True)
+    state = {"promoted_source_handle_count": 0, "pending_refs": [], "unavailable_refs": []}
+
+    with task_custody.publication_fence(lambda: True):
+        with pytest.raises(task_custody.PublicationClosed):
+            artifacts.materialize_inherited_attachment_manifest(rows, data, TASK)
+        with pytest.raises(task_custody.PublicationClosed):
+            owner_mailbox.promote_owner_attachments(data, drive, TASK, state)
+        with pytest.raises(task_custody.PublicationClosed):
+            observability.promote_child_task_refs(data, drive, TASK, {"status": "completed", "result": "ok"})
+    assert state["pending_refs"] == [] and state["unavailable_refs"] == []
+
+    # Removing loose manifest JSON exercises the container-backed >25 attachment_manifest_ref branch directly.
+    refs = []
+    owner_mailbox.owner_attachment_manifest(drive, TASK, _source_refs=refs, answers=True)
+    assert refs and len(refs) == 1
+    loose_manifest = artifacts.task_artifact_dir_path(drive, TASK) / refs[0]["path"]
+    loose_manifest.unlink(missing_ok=True)
+    with task_custody.publication_fence(lambda: True):
+        with pytest.raises(task_custody.PublicationClosed):
+            owner_mailbox.promote_owner_attachments(data, drive, TASK, state)
+    assert state["pending_refs"] == [] and state["unavailable_refs"] == []

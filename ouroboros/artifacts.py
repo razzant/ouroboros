@@ -19,7 +19,7 @@ from ouroboros.artifact_storage import clone_file, is_atomic_temp, temporary_sib
 from ouroboros.utils import atomic_write_json, file_identity, read_json_dict, update_json_locked, write_bytes_atomic
 from ouroboros.headless import ARTIFACT_STATUS_FAILED, ARTIFACT_STATUS_READY, SCRATCH_MANIFEST_NAME, task_artifacts_dir
 from ouroboros.outcome_receipt_store import is_verification_receipts_path
-from ouroboros.task_custody import fence_publication
+from ouroboros.task_custody import PublicationClosed, fence_publication
 from ouroboros.task_results import validate_task_id
 from ouroboros.task_source_store import SOURCE_CONTAINER_FILES
 
@@ -627,6 +627,8 @@ def materialize_inherited_attachment_manifest(
         return copied, ""
     except Exception as exc:
         remove_staged_attachments(copied)
+        if isinstance(exc, PublicationClosed):
+            raise
         return [], f"{type(exc).__name__}: {exc}"
 
 
@@ -822,7 +824,7 @@ def store_actor_source_bytes(
         already_stored = not target.is_symlink() and target.read_bytes() == bytes(data)
     except OSError:
         from ouroboros.evidence_packs import handle_info
-        already_stored = handle_info(drive_root, task_id, relative.as_posix()) is not None
+        already_stored = False if loose else handle_info(drive_root, task_id, relative.as_posix()) is not None
     if not already_stored:
         fence_publication()  # a closed publication generation writes no new source
         write_bytes_atomic(target, bytes(data), fsync=fsync)

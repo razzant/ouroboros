@@ -1111,3 +1111,14 @@ def test_a_checkout_moved_by_hand_gets_the_bindings_at_the_restart_exit(target_r
     assert failed["status"] == "no_intent" and "no space" in failed["bindings_failed"]
     rows = [json.loads(line) for line in (root / "logs" / "supervisor.jsonl").read_text(encoding="utf-8").splitlines()]
     assert any(row.get("type") == "bindings_export_failed" for row in rows)
+
+    # Astra #6: checkpoint arriving after preflight + failed final container export returns failed status & logs loudly.
+    from ouroboros import artifacts, task_source_views as tsv
+
+    artifacts.store_actor_source_bytes(root, "t-late-ckpt", category="context_checkpoints", source_id="c1", data=b"{}", extension="json")
+    monkeypatch.setattr(store_bindings, "export_for_older_body", lambda *_a, **_kw: {"status": "completed"})
+    monkeypatch.setattr(tsv, "materialize_containers_for_older_body", lambda *_a, **_kw: (_ for _ in ()).throw(OSError("disk full")))
+    c_fail = store_switch.switch_at_restart(root, repo, census)
+    assert c_fail["status"] == "failed" and "disk full" in c_fail["source_containers_failed"]
+    rows2 = [json.loads(line) for line in (root / "logs" / "supervisor.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert any(row.get("type") == "source_containers_export_failed" for row in rows2)

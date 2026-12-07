@@ -330,14 +330,18 @@ class BrowserGuard:
             try:
                 data = self._plain_read(target, left)
             except FileNotFoundError:
+                from ouroboros.task_source_store import SourceSizeExceeded
                 from ouroboros.task_source_views import read_virtual_handle_bytes
-                try:  # read virtual checkpoint bytes from sources.sqlite or .xz pack without extracting to disk
-                    data = read_virtual_handle_bytes(target)
+                try:
+                    data = read_virtual_handle_bytes(target, max_bytes=left)
+                except SourceSizeExceeded:
+                    data = None
                 except Exception as exc:  # noqa: BLE001 - a damaged container/pack restores nothing; the file stays absent
                     log.warning("MCP browser guard could not restore a packed upload file", exc_info=True)
                     return f"could not be restored from its evidence pack ({type(exc).__name__})", "", b""
-                if data is None:
-                    raise
+                else:
+                    if data is None:
+                        raise
         except FileNotFoundError:
             return "does not exist", "", b""
         except WalIndexRefused:
@@ -352,11 +356,7 @@ class BrowserGuard:
 
     @staticmethod
     def _plain_read(target: pathlib.Path, left: int) -> Optional[bytes]:
-        """At most ``left + 1`` bytes of a resolved non-work file, ``None`` when it is larger than ``left``. A link
-        swapped in as the final component fails and a FIFO never blocks. Read as read_file reads (the store's raw
-        reader): a WAL index is refused unopened and every other file is read through this process's shared
-        descriptor, whose close drops no lock of its SQLite connections. Its folder is held for search alone, as
-        read_file's path read crosses one it may not list (``--x``)."""
+        """Read at most ``left + 1`` bytes via shared ``ConfinedDirectory`` fd; None if larger, refusing symlinks/FIFOs/WALs."""
         from ouroboros.confined_files import ConfinedDirectory
 
         with ConfinedDirectory(target.parent, search_only=True) as directory:

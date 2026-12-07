@@ -705,3 +705,84 @@ def test_round3_safety_fixes_backslash_branch_seat_retirement_and_custody(tmp_pa
     with task_custody.task_custody_lock(data, "t-ad-stop"):
         with pytest.raises(task_custody.CustodyBusy):
             headless.retry_child_task_refs(data, drv_stop, "t-ad-stop", timeout_sec=0.05)
+
+
+def test_sweep_refuses_foreign_locked_worktree_captures_detached_merge_bundle_and_rejects_git_symlink(tmp_path, monkeypatch):
+    """Astra #1 (foreign worktree protection), Astra #2 (detached merge bundle), Opus A4 (.git symlink)."""
+    from ouroboros import task_source_store as tss, workspace_residual as wr
+    from ouroboros.test_environment import PREFLIGHT_OWNER_MARKER, SCRATCH_CONTAINER_MARKER, SCRATCH_WORKSPACE
+
+    # 1. Astra #1: Repo B's sweep must NEVER delete Repo A's manually locked worktree, while gitless scratch IS deleted.
+    repo_a = tmp_path / "repo_a"
+    repo_b = tmp_path / "repo_b"
+    for r in (repo_a, repo_b):
+        _init_repo(r)
+    temp_parent = tmp_path / "shared_tmp"
+    temp_parent.mkdir()
+    monkeypatch.setattr("ouroboros.test_environment.default_temp_parent", lambda: temp_parent)
+    monkeypatch.setattr("ouroboros.test_environment.session_scratch_parent", lambda: temp_parent)
+    foreign_c = temp_parent / "obs-preflight-foreign"
+    (foreign_c / SCRATCH_WORKSPACE).mkdir(parents=True)
+    (foreign_c / SCRATCH_CONTAINER_MARKER).write_text("x", encoding="utf-8")
+    (foreign_c / PREFLIGHT_OWNER_MARKER).write_text(json.dumps({"pid": 99999996, "birth": "dead"}), encoding="utf-8")
+    _git(repo_a, "worktree", "add", "--lock", "--reason", "operator_hold", "-B", "hold-a", str(foreign_c / SCRATCH_WORKSPACE / "repo"))
+    gitless_c = temp_parent / "obs-preflight-gitless"
+    (gitless_c / SCRATCH_WORKSPACE / "repo").mkdir(parents=True)
+    (gitless_c / SCRATCH_CONTAINER_MARKER).write_text("x", encoding="utf-8")
+    (gitless_c / PREFLIGHT_OWNER_MARKER).write_text(json.dumps({"pid": 99999995, "birth": "dead"}), encoding="utf-8")
+    old = time.time() - 7200.0
+    for c in (foreign_c, gitless_c):
+        os.utime(c, (old, old))
+    assert wr.sweep_abandoned_preflight_trees(repo_b, min_age_sec=3600.0) == 1
+    assert foreign_c.is_dir() and (foreign_c / SCRATCH_WORKSPACE / "repo").is_dir()
+    assert not gitless_c.exists()
+
+    # 2. Astra #2: Detached review seat with merge-only resolution captures verified bundle and recovers resolved file.
+    data = tmp_path / "data"
+    base_branch = _git(repo_a, "rev-parse", "--abbrev-ref", "HEAD").strip()
+    base_sha = _git(repo_a, "rev-parse", "HEAD").strip()
+    _git(repo_a, "checkout", "-q", "-b", "side")
+    (repo_a / "conflict.txt").write_text("side\n", encoding="utf-8")
+    _git(repo_a, "add", "conflict.txt")
+    _git(repo_a, "commit", "-q", "-m", "side")
+    side_sha = _git(repo_a, "rev-parse", "HEAD").strip()
+    _git(repo_a, "checkout", "-q", base_branch)
+    (repo_a / "conflict.txt").write_text("ours\n", encoding="utf-8")
+    _git(repo_a, "add", "conflict.txt")
+    _git(repo_a, "commit", "-q", "-m", "ours")
+    ours_sha = _git(repo_a, "rev-parse", "HEAD").strip()
+
+    seat_home = tmp_path / "seat"
+    seat_area = seat_home / "area"
+    seat_home.mkdir()
+    _git(repo_a, "worktree", "add", "--detach", str(seat_area), ours_sha)
+    subprocess.run(["git", "merge", "--no-commit", side_sha], cwd=seat_area, capture_output=True)
+    (seat_area / "conflict.txt").write_text("resolved-merge\n", encoding="utf-8")
+    _git(seat_area, "add", "conflict.txt")
+    _git(seat_area, "commit", "-q", "-m", "resolved merge")
+    merge_tip = _git(seat_area, "rev-parse", "HEAD").strip()
+    marker = {"source": {"kind": "git_tree", "parent": ours_sha}}
+    rel = wr.prepare_review_seat_release(data, "t-seat-merge", seat_area, seat_home, marker=marker)
+    assert rel["ok"] and rel["receipt"]["residual_capture"]["bundle"]
+    bundle_rel = rel["receipt"]["residual_capture"]["bundle"]
+    bundle_bytes = tss.get_source_bytes(data, "t-seat-merge", bundle_rel)
+    assert bundle_bytes
+    _git(repo_a, "worktree", "remove", "--force", str(seat_area))
+    rec = tmp_path / "recovered"
+    _git(repo_a, "clone", "-q", str(repo_a), str(rec))
+    _git(rec, "checkout", "-q", "--detach", ours_sha)
+    bundle_file = tmp_path / "seat.bundle"
+    bundle_file.write_bytes(bundle_bytes)
+    _git(rec, "fetch", str(bundle_file), "HEAD")
+    _git(rec, "checkout", "-q", "--detach", "FETCH_HEAD")
+    assert _git(rec, "rev-parse", "HEAD").strip() == merge_tip
+    assert (rec / "conflict.txt").read_text(encoding="utf-8") == "resolved-merge\n"
+
+    # 3. Opus A4: Symlinked .git fails closed everywhere without invoking git through the link.
+    bad_seat = tmp_path / "bad_seat"
+    bad_area = bad_seat / "area"
+    bad_area.mkdir(parents=True)
+    (bad_area / ".git").symlink_to(repo_a / ".git")
+    assert wr.verify_seat_ignored_before_release(data, "t-sym", bad_area, bad_seat, []) is False
+    assert wr._seat_commit_base(bad_area, {"tip": base_sha}, marker) is None
+    assert wr.prepare_review_seat_release(data, "t-sym", bad_area, bad_seat, marker=marker) == {"ok": False, "reason": wr.CAPTURE_UNPROVEN}

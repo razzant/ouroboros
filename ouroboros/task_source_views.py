@@ -118,7 +118,7 @@ def container_loose_checkpoints(
 
 
 def container_has_packable_rows(root: Any, task_id: str) -> bool:
-    """True when ``sources.sqlite`` for ``task_id`` has active non-saved-state checkpoint rows or pending unlink."""
+    """True when ``sources.sqlite`` for ``task_id`` has active non-saved-state checkpoint rows or pending cleanup."""
     from ouroboros.saved_state_retirement import worked_copy
 
     if container_loose_checkpoints(root, task_id, worked_copy, False, set()):
@@ -131,8 +131,8 @@ def container_has_packable_rows(root: Any, task_id: str) -> bool:
         if conn is None:
             return False
         with contextlib.closing(conn):
-            pend = conn.execute("SELECT value FROM meta WHERE key = 'unlink_pending'").fetchone()
-            return bool(pend and pend[0] == "1")
+            pend = conn.execute("SELECT 1 FROM meta WHERE key IN ('unlink_pending', 'vacuum_pending') AND value = '1'").fetchone()
+            return bool(pend)
     except (OSError, sqlite3.Error, ValueError):
         return True
 
@@ -157,10 +157,14 @@ def store_checkpoint_if_absent(
     drive_root: Any, task_id: str, rel_path: str, data: Optional[bytes] = None,
     *, source_id: str, fence: Callable[[], Any], file_path: Optional[pathlib.Path] = None,
 ) -> None:
-    """Write checkpoint into ``sources.sqlite`` unless verified readable copy already exists (repairs corrupt container)."""
+    """Write checkpoint into ``sources.sqlite`` unless verified readable copy already exists (repairs corrupt container/loose)."""
     from ouroboros import evidence_packs as packs
 
-    info = packs.handle_info(drive_root, task_id, rel_path)
+    try:
+        info = packs.handle_info(drive_root, task_id, rel_path)
+    except packs.EvidenceCorrupt:
+        tss.get_source_info(drive_root, task_id, rel_path)
+        info = None
     if info is not None:
         if tss.get_source_info(drive_root, task_id, rel_path) is None:
             if info.get("loose"):
@@ -240,116 +244,6 @@ def verify_parent_source_race(parent: Any, task_id: str, ref: Dict[str, Any], ra
         return False
 
 
-def _unquote_patch_path(token: str, prefix: str) -> str:
-    if len(token) >= 2 and token[0] == '"' and token[-1] == '"':
-        inner = token[1:-1]
-        out = bytearray()
-        i = 0
-        esc = {"a": 7, "b": 8, "t": 9, "n": 10, "v": 11, "f": 12, "r": 13, '"': 34, "\\": 92}
-        while i < len(inner):
-            ch = inner[i]
-            if ch == "\\" and i + 1 < len(inner):
-                nxt = inner[i + 1]
-                if nxt in esc:
-                    out.append(esc[nxt]); i += 2; continue
-                if nxt in "01234567" and i + 3 < len(inner) and all(c in "01234567" for c in inner[i + 1 : i + 4]):
-                    out.append(int(inner[i + 1 : i + 4], 8)); i += 4; continue
-            out.extend(ch.encode("utf-8", "surrogateescape")); i += 1
-        token = os.fsdecode(bytes(out))
-    return token[len(prefix):] if token.startswith(prefix) else token
-
-
-def _git_quote(rel: str) -> bytes:
-    raw = os.fsencode(rel)
-    if not any(b in (9, 10, 13, 34, 92) or b < 32 or b >= 127 for b in raw):
-        return raw
-    tbl = {7: b"\\a", 8: b"\\b", 9: b"\\t", 10: b"\\n", 11: b"\\v", 12: b"\\f", 13: b"\\r", 34: b'\\"', 92: b"\\\\"}
-    return b'"' + b"".join(tbl.get(b, bytes((b,)) if 32 <= b < 127 else f"\\{b:03o}".encode("ascii")) for b in raw) + b'"'
-
-
-def parse_patch_index_entries(patch_bytes: bytes) -> Dict[str, Tuple[str, str]]:
-    """Read-only parser mapping path -> ``(mode, new_oid_prefix)`` from a unified Git patch."""
-    out: Dict[str, Tuple[str, str]] = {}
-    chunks = re.split(rb"(?:^|\n)diff --git ", patch_bytes)
-    for chunk in chunks[1:]:
-        head = chunk.split(b"\n@@", 1)[0].split(b"\nGIT binary patch", 1)[0]
-        rel, mode, new_oid = "", "", ""
-        for raw_line in head.splitlines():
-            line = raw_line.decode("utf-8", "surrogateescape")
-            if line.startswith(("new file mode ", "new mode ")):
-                mode = line.split()[-1]
-            elif line.startswith("deleted file mode "):
-                mode, new_oid = line.split()[-1], "deleted"
-            elif line.startswith("index ") and ".." in line:
-                parts = line[6:].split()
-                rhs = parts[0].split("..", 1)[1]
-                if new_oid != "deleted":
-                    new_oid = "deleted" if rhs and set(rhs) == {"0"} else rhs
-                if len(parts) > 1 and not mode:
-                    mode = parts[1]
-            elif line.startswith(("+++ b/", '+++ "b/')) and not rel:
-                rel = _unquote_patch_path(line[4:].rstrip("\t"), "b/")
-            elif line.startswith(("--- a/", '--- "a/')) and new_oid == "deleted":
-                rel = _unquote_patch_path(line[4:].rstrip("\t"), "a/")
-        if not rel:
-            first = head.splitlines()[0].decode("utf-8", "surrogateescape") if head.splitlines() else ""
-            if " b/" in first:
-                rel = first.rsplit(" b/", 1)[1]
-        if rel:
-            out[rel] = (mode, new_oid)
-    return out
-
-
-def readonly_patch_unsaved(path: pathlib.Path, remaining: List[str], base: str, patch: pathlib.Path) -> List[str]:
-    """Verify ``remaining`` against ``patch`` and ``base`` with ZERO temp dirs and ZERO Git indexes."""
-    from ouroboros import subagent_worktrees as sw
-
-    entries = parse_patch_index_entries(patch.read_bytes())
-    env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0"}
-    base_oids: Dict[str, Tuple[str, str]] = {}
-    if base:
-        tree_raw = sw._git_env(path, "ls-tree", "-z", base, "--", *remaining, env=env, check=False).stdout
-        for item in tree_raw.split(b"\0"):
-            if b"\t" in item:
-                meta, r = item.split(b"\t", 1)
-                parts = meta.decode("ascii", "replace").split()
-                if len(parts) >= 3:
-                    base_oids[os.fsdecode(r)] = (parts[0], parts[2])
-    regular, live_oids, unsaved = [], {}, []
-    for rel in remaining:
-        try:
-            st = (path / rel).lstat()
-        except FileNotFoundError:
-            exp = entries.get(rel)
-            if not (exp and exp[1] == "deleted"):
-                unsaved.append(rel)
-            continue
-        if stat.S_ISLNK(st.st_mode):
-            oid = sw._git_env(path, "hash-object", "--no-filters", "--stdin", env=env,
-                             input_bytes=os.fsencode(os.readlink(path / rel))).stdout.decode().strip()
-            live_oids[rel] = ("120000", oid)
-        elif stat.S_ISREG(st.st_mode):
-            regular.append(rel)
-            live_oids[rel] = ("100755" if st.st_mode & stat.S_IXUSR else "100644", "")
-        else:
-            unsaved.append(rel)
-    if regular:
-        hashed = sw._git_env(path, "hash-object", "--no-filters", "--stdin-paths", env=env,
-                             input_bytes=b"".join(_git_quote(rel) + b"\n" for rel in regular)).stdout.decode().split()
-        if len(hashed) != len(regular):
-            return list(remaining)
-        for rel, oid in zip(regular, hashed):
-            live_oids[rel] = (live_oids[rel][0], oid)
-    for rel, (l_mode, l_oid) in live_oids.items():
-        if rel in entries:
-            e_mode, e_oid = entries[rel]
-            if not e_oid or e_oid == "deleted" or not l_oid.startswith(e_oid) or (e_mode and e_mode != l_mode):
-                unsaved.append(rel)
-        elif base_oids.get(rel) != (l_mode, l_oid):
-            unsaved.append(rel)
-    return unsaved
-
-
 def virtual_handle_names_at(directory: pathlib.Path) -> List[str]:
     """Combined sorted virtual entry names at ``directory`` (compat helper)."""
     return [name for name, _is_dir in virtual_entries_at(directory)]
@@ -369,7 +263,7 @@ def verify_virtual_retained_handle(root: Any, owner: str, relative: str, digest:
     return target
 
 
-def read_virtual_handle_bytes(target: pathlib.Path) -> Optional[bytes]:
+def read_virtual_handle_bytes(target: pathlib.Path, *, max_bytes: Optional[int] = None) -> Optional[bytes]:
     """Read raw virtual source bytes from ``sources.sqlite`` or ``.xz`` pack without loose extraction."""
     from ouroboros import evidence_packs as packs
 
@@ -381,13 +275,21 @@ def read_virtual_handle_bytes(target: pathlib.Path) -> Optional[bytes]:
         return None
     rel = pathlib.PurePosixPath(*rest).as_posix()
     try:
-        raw = tss.get_source_bytes(root, task_id, rel)
+        raw = tss.get_source_bytes(root, task_id, rel, max_bytes=max_bytes)
+    except tss.SourceSizeExceeded:
+        raise
     except (sqlite3.Error, ValueError) as exc:
         raise _translate_container_error(exc, rel) from exc
     if raw is not None:
         return raw
     if len(rest) == 3 and rest[:2] == packs.CHECKPOINTS_REL.parts:
         with contextlib.suppress(FileNotFoundError):
+            if max_bytes is not None:
+                info = packs.handle_info(root, task_id, rel)
+                if info is None:
+                    return None
+                if int(info["size"]) > max_bytes:
+                    raise tss.SourceSizeExceeded(f"{rel}: {info['size']} > {max_bytes}")
             return packs.handle_bytes(root, task_id, rel)
     return None
 
@@ -650,10 +552,35 @@ def child_container_error_reason(exc: Exception) -> str:
     return "child_artifact_store_unreadable"
 
 
+def export_sources_to_loose(
+    drive_root: Any, task_id: str, *, target_root: Any = None,
+    container_path: Any = None, categories: Optional[Iterable[str]] = None,
+) -> int:
+    """Materialize active sources from ``sources.sqlite`` back to loose files atomically."""
+    allowed_cats = set(categories) if categories is not None else None
+    rows = tss.list_sources(drive_root, task_id, include_retired=False, container_path=container_path)
+    base = pathlib.Path(target_root) if target_root is not None else pathlib.Path(drive_root) / "task_results" / "artifacts" / validate_task_id(task_id)
+    exported = 0
+    for row in rows:
+        if allowed_cats is not None and row["category"] not in allowed_cats:
+            continue
+        rel = row["path"]
+        dest = base / rel
+        if dest.is_file() and not dest.is_symlink():
+            with contextlib.suppress(OSError):
+                if hashlib.sha256(dest.read_bytes()).hexdigest() == row["sha256"]:
+                    continue
+        raw = tss.get_source_bytes(drive_root, task_id, rel, container_path=container_path)
+        if raw is not None:
+            write_bytes_atomic(dest, raw)
+            exported += 1
+    return exported
+
+
 def retry_pending_container_unlink(
     root: Any, task_id: str, *, revision: str, sweep: Any, report: Dict[str, Any], unlink_phase: Any, task_packable: Any,
 ) -> None:
-    """Retry unlinking an empty ``unlink_pending='1'`` container under custody/store barriers."""
+    """Retry unlinking an empty container or incrementally vacuuming freed pages under custody/store barriers."""
     from ouroboros.evidence_packer import plan_reader_proof, task_stamps
     from ouroboros.task_custody import task_custody_lock
 
@@ -672,6 +599,8 @@ def retry_pending_container_unlink(
                 return
             try:
                 res = tss.retry_unlink_empty_container(db_path, lock_timeout_sec=1.0)
+                if res is None:
+                    res = tss.vacuum_pending_container(db_path, lock_timeout_sec=1.0)
             except (PermissionError, tss.ContainerLockBusy):
                 res = False
         if res is True:
@@ -685,8 +614,12 @@ def retry_pending_container_unlink(
 def merge_child_container(canonical: pathlib.Path, drive: pathlib.Path, task_id: str, *, error_cls: Any = None,
                           stamp_out: Optional[List[Any]] = None) -> int:
     """Merge all active rows from child drive's ``sources.sqlite`` into ``canonical`` under child container lock."""
+    from ouroboros.task_custody import PublicationClosed
+
     try:
         return _merge_child_container_inner(canonical, drive, task_id, stamp_out=stamp_out)
+    except PublicationClosed:
+        raise
     except Exception as exc:
         if error_cls is not None:
             raise error_cls(exc) from exc
@@ -695,6 +628,8 @@ def merge_child_container(canonical: pathlib.Path, drive: pathlib.Path, task_id:
 
 def _merge_child_container_inner(canonical: pathlib.Path, drive: pathlib.Path, task_id: str, *,
                                  stamp_out: Optional[List[Any]] = None) -> int:
+    from ouroboros.task_custody import fence_publication
+
     child_db = tss.container_path_for_task(drive, task_id)
     if not child_db.exists():
         if stamp_out is not None:
@@ -703,10 +638,12 @@ def _merge_child_container_inner(canonical: pathlib.Path, drive: pathlib.Path, t
     if child_db.is_symlink() or not child_db.is_file():
         raise ValueError(f"unsafe child source container: {child_db}")
     with tss._container_lock(child_db, create_parent=False):
+        fence_publication()
         tss._seal_container_unlocked(child_db, strict=True)
         rows = tss.list_sources(drive, task_id, include_retired=False, container_path=child_db)
         merged, amp_totals = 0, {}
         for row in rows:
+            fence_publication()
             rel, sha, size, cat = row["path"], row["sha256"], int(row["size"]), row["category"]
             if tss.verify_source_sha256(canonical, task_id, rel, sha, size):
                 continue
@@ -722,6 +659,7 @@ def _merge_child_container_inner(canonical: pathlib.Path, drive: pathlib.Path, t
             merged += 1
         if stamp_out is not None:
             stamp_out[:] = [_container_disk_stamp(child_db)]
+    fence_publication()
     for cat, (logical, stored, cnt) in amp_totals.items():
         with contextlib.suppress(OSError, ValueError):
             tss.record_write_amp(canonical, logical_bytes=logical, stored_bytes=stored, category=cat, writes=cnt)

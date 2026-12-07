@@ -553,6 +553,47 @@ def test_main_graceful_restart_cleanup_avoids_port_sweep(monkeypatch, tmp_path, 
     assert exits == [server.RESTART_EXIT_CODE]
 
 
+def test_main_refuses_restart_when_source_container_export_fails(monkeypatch, tmp_path):
+    """Astra #6: a failed final source-container export prevents starting an incompatible older body."""
+    import server
+
+    class FakeServer:
+        def __init__(self, _config):
+            self.should_exit = False
+
+        def watch_launcher_stop(self):
+            pass
+
+        def run(self, *, sockets):
+            server._restart_requested.set()
+            return None
+
+    monkeypatch.setattr(server, "load_settings", lambda: {"OUROBOROS_SERVER_HOST": "127.0.0.1"})
+    monkeypatch.setattr(server, "parse_server_args", lambda *_a, **_k: SimpleNamespace(host="127.0.0.1", port=0, host_explicit=False))
+    monkeypatch.setattr(server, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(server, "get_network_auth_startup_warning", lambda _host: "")
+    monkeypatch.setattr(server, "validate_network_auth_configuration", lambda _host: "")
+    monkeypatch.setattr(server, "find_free_port", lambda _host, port, **_: port)
+    monkeypatch.setattr(server, "write_port_file", lambda *_a, **_k: None)
+    monkeypatch.setattr(server.uvicorn, "Config", lambda *a, **k: object())
+    monkeypatch.setattr(server, "_SignalStopServer", FakeServer)
+    monkeypatch.setattr(server, "_LAUNCHER_MANAGED", False)
+    census = {"worker_exits": {"unconfirmed": []}, "live_children": [], "owned_stop": {"state": "completed"}}
+    monkeypatch.setattr(server, "_emergency_process_cleanup", lambda **kw: census)
+    monkeypatch.setattr(server.store_switch, "switch_at_restart", lambda *_a, **_kw: {"status": "failed", "source_containers_failed": "OSError: disk full"})
+    restarts, exits = [], []
+    monkeypatch.setattr(server, "_restart_current_process", lambda *a, **kw: restarts.append((a, kw)))
+    monkeypatch.setattr(server.os, "_exit", exits.append)
+    monkeypatch.setattr(server, "_event_loop", None)
+    server._restart_requested.clear()
+    try:
+        server.main()
+    finally:
+        _stop_restart_watcher(server)
+    assert restarts == []
+    assert exits == [1]
+
+
 @pytest.mark.parametrize("launcher_managed", [True, False])
 def test_main_fault_exit_restarts_through_the_installs_own_restarter(monkeypatch, tmp_path, launcher_managed):
     """The Fault door's exit (ARCHITECTURE §9) at main()'s return. Launcher-managed: 1, no cleanup here (the launcher's

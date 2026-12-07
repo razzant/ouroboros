@@ -412,7 +412,7 @@ def _unavailable_basis(parent, child, task_id, result):
         facts = tuple((str(path), _path_fact(path)) for path in sorted(watched)) + _result_facts(parent, child, task_id)
     except OSError:
         return None
-    if any(isinstance(fact[0], str) and fact[0] not in {"FileNotFoundError", "NotADirectoryError"}
+    if any(isinstance(fact[0], str) and fact[0] not in {"FileNotFoundError", "NotADirectoryError", "empty_wal"}
            for _path, fact in facts):
         return None
     return (json.dumps((pending, unavailable), sort_keys=True, default=str), facts)

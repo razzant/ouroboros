@@ -245,6 +245,23 @@ def lacks_source_container_reader(repo_dir: Any, target_sha: str) -> bool:
     return target_file_bytes(repo_dir, target_sha, "ouroboros/task_source_store.py") is None
 
 
+def _export_source_containers(root: pathlib.Path, *, check_space: bool = False) -> Dict[str, Any]:
+    from ouroboros import task_source_views as tsv
+
+    drive_roots = [root, *store_import.descendant_drives(root)]
+    if check_space:
+        need_bytes = tsv.container_pending_restore_bytes(drive_roots)
+        try:
+            free = shutil.disk_usage(root).free
+        except OSError:
+            free = need_bytes
+        if free < need_bytes:
+            raise OSError(f"free space {free} below container restore {need_bytes} bytes")
+    report = {"packs": 0, "handles": 0, "bytes": 0}
+    tsv.materialize_containers_for_older_body(drive_roots, report)
+    return {"status": "restored", **report}
+
+
 def _bindings_refused(door: str, exc: BaseException) -> UnappliedSwitch:
     restore = "; use Restore on the Updates page" if door in ("boot_smoke_rollback", "safe_restart_fallback") else ""
     return UnappliedSwitch(False, "switch refused: the task bindings could not be written for the older version "
@@ -351,20 +368,8 @@ def switch_or_reset(root: Any, repo_dir: Any, *, target_sha: str, target_ref: st
             log.warning("Task bindings not exported; the %s switch is refused", door, exc_info=True)
             return _bindings_refused(door, exc)
     if lacks_source_container_reader(repo_dir, target_sha):
-        from ouroboros import task_source_views as tsv
-
         try:
-            drive_roots = [root, *store_import.descendant_drives(root)]
-            need_bytes = tsv.container_pending_restore_bytes(drive_roots)
-            try:
-                free = shutil.disk_usage(root).free
-            except OSError:
-                free = need_bytes
-            if free < need_bytes:
-                _abandon_bindings(root, bindings_out)
-                return UnappliedSwitch(False, f"switch refused: free space {free} below container restore {need_bytes} bytes", False)
-            report = {"packs": 0, "handles": 0, "bytes": 0}
-            tsv.materialize_containers_for_older_body(drive_roots, report)
+            _export_source_containers(root, check_space=True)
         except (OSError, sqlite3.Error, ValueError, evidence_packs.EvidenceCorrupt) as exc:
             _abandon_bindings(root, bindings_out)
             return UnappliedSwitch(False, f"switch refused: source containers could not be restored ({type(exc).__name__}: {exc})", False)
@@ -740,11 +745,7 @@ def run_switch_seam(root: Any, *, repo_dir: Any, owner: Optional[Owner] = None, 
             steps["bindings"] = store_bindings.export_for_older_body(root, door=intent["door"])
             _write_receipt(root, receipt)
         if lacks_source_container_reader(repo_dir, intent["target_sha"]):
-            from ouroboros import task_source_views as tsv
-
-            c_report = {"status": "restored", "packs": 0, "handles": 0, "bytes": 0}
-            tsv.materialize_containers_for_older_body([root, *store_import.descendant_drives(root)], c_report)
-            steps["source_containers"] = c_report
+            steps["source_containers"] = _export_source_containers(root)
             _write_receipt(root, receipt)
     except (OSError, store.StoreError, UsageAccountingError, sqlite3.Error, ValueError, evidence_packs.EvidenceCorrupt) as exc:
         receipt["export"] = {"status": "failed", "error": f"{type(exc).__name__}: {exc}", "at": utc_now_iso()}
@@ -968,23 +969,18 @@ def restart_preflight(root: Any, repo_dir: Any) -> str:
             return (f"Restart refused: the task bindings could not be written for the checked-out older version {head[:12]} "
                     f"({type(exc).__name__}: {exc}); this version keeps running; use Restore on the Updates page.")
     if need_containers:
-        from ouroboros import task_source_views as tsv
-
-        c_report = {"packs": 0, "handles": 0, "bytes": 0}
         try:
-            tsv.materialize_containers_for_older_body([root, *store_import.descendant_drives(root)], c_report)
+            _export_source_containers(root)
         except Exception as exc:
-            log.critical("Source containers not exported for the checked-out older tree %s; the restart is refused", head[:12],
-                         exc_info=True)
+            log.critical("Source containers not exported for the checked-out older tree %s; the restart is refused", head[:12], exc_info=True)
             return (f"Restart refused: the source containers could not be restored for the checked-out older version {head[:12]} "
                     f"({type(exc).__name__}: {exc}); this version keeps running; use Restore on the Updates page.")
     return ""
 
 
-def _export_for_checkout(root: pathlib.Path, repo_dir: Any, head: str) -> Dict[str, Any]:
+def _export_for_checkout(root: pathlib.Path, repo_dir: Any, head: str, *, blockers: Sequence[str] = ()) -> Dict[str, Any]:
     """A checkout moved outside the doors to a tree without the bindings or container reader: write back before older body starts."""
-    need_bindings = lacks_bindings_reader(repo_dir, head)
-    need_containers = lacks_source_container_reader(repo_dir, head)
+    need_bindings, need_containers = lacks_bindings_reader(repo_dir, head), lacks_source_container_reader(repo_dir, head)
     if not need_bindings and not need_containers:
         return {"status": "no_intent"}
     out: Dict[str, Any] = {"status": "no_intent"}
@@ -994,8 +990,7 @@ def _export_for_checkout(root: pathlib.Path, repo_dir: Any, head: str) -> Dict[s
         if done:
             out["bindings"] = done
         else:
-            wait_ready(root)
-            waited = True
+            wait_ready(root); waited = True
             try:
                 out["bindings"] = store_bindings.export_for_older_body(root, door="checkout")
             except Exception as exc:
@@ -1005,15 +1000,15 @@ def _export_for_checkout(root: pathlib.Path, repo_dir: Any, head: str) -> Dict[s
     if need_containers:
         if not waited:
             wait_ready(root)
-        from ouroboros import task_source_views as tsv
-
-        c_report = {"packs": 0, "handles": 0, "bytes": 0}
         try:
-            tsv.materialize_containers_for_older_body([root, *store_import.descendant_drives(root)], c_report)
-            out["source_containers"] = c_report
+            if blockers:
+                raise RuntimeError(f"quiescence_unconfirmed: {', '.join(blockers)}")
+            out["source_containers"] = _export_source_containers(root)
         except Exception as exc:
+            err = f"{type(exc).__name__}: {exc}"
             log.critical("Source containers not exported for the checked-out older tree %s", head[:12], exc_info=True)
-            out["source_containers_failed"] = f"{type(exc).__name__}: {exc}"
+            supervisor_row(root, "source_containers_export_failed", {"head": head, "error": err})
+            out["source_containers_failed"], out["status"] = err, "failed"
     return out
 
 
@@ -1053,7 +1048,7 @@ def switch_at_restart(root: Any, repo_dir: Any, cleanup: Any, *, restart_drained
         head = rev_parse(repo_dir, "HEAD")
         needs = switch_needs(repo_dir, head) if head else {}
         if not any(needs.get(name) for name in _DEFERRING):
-            return _export_for_checkout(root, repo_dir, head) if head else {"status": "no_intent"}
+            return _export_for_checkout(root, repo_dir, head, blockers=blockers) if head else {"status": "no_intent"}
         # T2: the checked-out tree already lacks the store, the dialogue store or its reader of a
         # thread held by reference (the agent's vcs_revert, a manual checkout) and no door recorded
         # the switch: the export runs before this exit with HEAD as the target; nothing resets twice.

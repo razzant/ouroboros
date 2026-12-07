@@ -1,28 +1,29 @@
-"""Exact single-use grants bind one task, source, pause and generation.
-An explicit Resume checks custody, controls, money and clocks under the queue's control seam.
-Grant and revocation mutate the queued carrier under the queue lock; the exact grant's
-custody observation runs off-lock, as do the tree observations of warm and answered roots.
-Automatic wakes stage a blocked handoff and publish outside Q. The durable row CAS opens it.
-An interrupted unconsumed grant returns to the same pause. A failed revocation keeps a typed hold.
-"""
+"""Exact single-use grants bind one task, source, pause and generation; custody observation runs off-Q.
+Automatic wakes stage a blocked handoff and publish outside Q; durable row CAS opens it.
+An interrupted unconsumed grant returns to the same pause; a failed revocation keeps a typed hold."""
 from __future__ import annotations
 
-import logging
-import pathlib
-import time
-import uuid
+import logging, pathlib, time, uuid
 from typing import Any, Dict, List, Optional
 
 from ouroboros.control_actor import observed_control_stop, resume_author
 from ouroboros.delegate_recovery import owner_restart_in_progress
-from ouroboros.work_stop import (
-    SELECTION_KEY, clear_refusal, continuation_refusal, hold_fact, release_refusal, retain_consumed_selection,
-)
+from ouroboros.work_stop import SELECTION_KEY, clear_refusal, continuation_refusal, hold_fact, release_refusal, retain_consumed_selection
 from ouroboros.utils import utc_now_iso
 
 log = logging.getLogger(__name__)
 # Facts of one ``observe_exact_resume`` read: the grant decides on them and records none of them.
 _OBSERVATION_ONLY = ("resume_fence_id", "local_resume_blockers", "start_money_refusal", "wake_allowance", "verified_source_ref")
+
+
+def _source_readable(result_root: pathlib.Path, task_id: str, ref: Any) -> bool:
+    from ouroboros.artifacts import read_actor_source_bytes
+
+    try:
+        read_actor_source_bytes(result_root, task_id, ref)
+        return True
+    except Exception:
+        return False
 
 
 def observe_exact_resume(q, task, task_id, result_root, *, gaps):
@@ -32,9 +33,10 @@ def observe_exact_resume(q, task, task_id, result_root, *, gaps):
     to stop (``request_stop``); an owner Pause or a retained sleep/authority park observes without cancelling.
     Money, Stop and the explicit choice about an unconfirmed start are decided on this observation by the grant.
     """
-    from ouroboros.budget_pause import observe_task_runs
+    from ouroboros.budget_pause import observe_task_runs, saved_budget_pause
     from ouroboros.owner_pause import fence_closed, read_fence
     from ouroboros.sleep_custody import RETAINED_REASONS
+    from ouroboros.task_results import load_task_result
     from supervisor.continuation_admission import action_writers
 
     tree = str(task.get("root_task_id") or task_id)
@@ -49,14 +51,17 @@ def observe_exact_resume(q, task, task_id, result_root, *, gaps):
     fence_id = str(fence.get("fence_id") or "")
     external["resume_fence_id"] = fence_id
     cp = task["_budget_pause"].get("checkpoint")
-    if isinstance(cp, dict) and cp.get("source_ref"):
-        from ouroboros.artifacts import read_actor_source_bytes
-        try:
-            read_actor_source_bytes(result_root, task_id, cp["source_ref"])
-            ok = True
-        except Exception:
-            ok = False
-        external["verified_source_ref"] = (cp["source_ref"], ok)
+    cands = [(str(task["_budget_pause"].get("pause_id") or ""), cp["source_ref"])] if isinstance(cp, dict) and cp.get("source_ref") else []
+    try:
+        durable_row = saved_budget_pause(load_task_result(result_root, task_id, strict=True) or {})
+    except Exception:
+        durable_row = {}
+    if isinstance(durable_row, dict) and durable_row.get("source_ref"):
+        pair = (str(durable_row.get("pause_id") or ""), durable_row["source_ref"])
+        if not any(p == pair[0] and r == pair[1] for p, r in cands):
+            cands.append(pair)
+    if cands:
+        external["verified_source_ref"] = [(pid, sref, _source_readable(result_root, task_id, sref)) for pid, sref in cands]
     # A saved loop is not proof that its handed tools/processes ended.
     try:
         blockers = action_writers(q, tree, drive_root=result_root, gaps=gaps if owner_paused else None, owner_pause_fence_id=fence_id if closed else "")
@@ -81,16 +86,9 @@ def observe_exact_resume(q, task, task_id, result_root, *, gaps):
 
 
 def _observe_wake_allowance(q, task, root):
-    """What a wake stopped at its daily allowance may be given, observed off Q for the grant to rebind. Only a PROVEN stop
-    is observed: any other pause is an ordinary Resume no forecast refuses, and an older locator of a proven stop answers
-    ``selection_authority_changed`` (read again). A live grant is observed as the pause it returns to: whether a queue
-    row carries it is decided once, under Q (``_retire_orphaned_grant``), and ``_wake_allowance_at_grant`` binds the
-    observation to that pause and grant."""
-    from ouroboros.budget_pause import (
-        RAIL_DISPATCH_REFUSED, RAIL_GRACEFUL_CEILING, STATE_PAUSED, STATE_RESUME_GRANTED, saved_budget_pause,
-    )
-    from ouroboros.consciousness_allowance import (allowance_resume_decision, allowance_stopped,
-                                                  fenced_allowance_members, wake_ceiling_metadata)
+    """Observe a stopped wake's daily allowance off-Q so grant binds to that pause and grant under Q."""
+    from ouroboros.budget_pause import RAIL_DISPATCH_REFUSED, RAIL_GRACEFUL_CEILING, STATE_PAUSED, STATE_RESUME_GRANTED, saved_budget_pause
+    from ouroboros.consciousness_allowance import allowance_resume_decision, allowance_stopped, fenced_allowance_members, wake_ceiling_metadata
     from ouroboros.consciousness_authority import is_own_clock_wake
     from ouroboros.contracts.task_contract import normalize_budget_profile
     from ouroboros.control_actor import owner_door_bound
@@ -192,18 +190,19 @@ def _sleep_policy_allows(task, row, result_root):
 
 def _resume_custody_refusal(result_root, task_id, row, external, owner_paused=False):
     """Exact source and off-lock custody observation must both authorize Resume."""
-    from ouroboros.artifacts import read_actor_source_bytes
     from ouroboros.budget_pause import EXTERNAL_STOP_CONFIRMED, set_budget_pause
     from ouroboros.sleep_custody import RETAINED_REASONS, return_allowed
 
     vsrc = external.pop("verified_source_ref", None) if isinstance(external, dict) else None
-    if isinstance(vsrc, tuple) and len(vsrc) == 2 and vsrc[0] == row["source_ref"] and not vsrc[1]:
-        return {"ok": False, "error": "pause_source_unreadable", "action": "cancel_or_new_run"}
-    if not (isinstance(vsrc, tuple) and len(vsrc) == 2 and vsrc[0] == row["source_ref"]):
-        try:
-            read_actor_source_bytes(result_root, task_id, row["source_ref"])
-        except Exception:
+    if isinstance(vsrc, list):
+        pid = str(row.get("pause_id") or "")
+        matched = next((e for e in vsrc if isinstance(e, tuple) and len(e) == 3 and e[0] == pid and e[1] == row["source_ref"]), None)
+        if matched is None:
+            return {"ok": False, "error": "selection_authority_changed"}
+        if not matched[2]:
             return {"ok": False, "error": "pause_source_unreadable", "action": "cancel_or_new_run"}
+    elif not _source_readable(result_root, task_id, row["source_ref"]):
+        return {"ok": False, "error": "pause_source_unreadable", "action": "cancel_or_new_run"}
     # Custody observed outside the queue lock by the caller, else read now.
     if not isinstance(external, dict):
         return {"ok": False, "error": "custody_observation_required"}
@@ -216,9 +215,10 @@ def _resume_custody_refusal(result_root, task_id, row, external, owner_paused=Fa
     reason = str(row.get("reason") or "")
     panel_owned = owner_paused or reason in {"owner", "authority"}
     unsettled = [r for r in (external.get("runs") or []) if isinstance(r, dict) and str(r.get("state") or "") != EXTERNAL_STOP_CONFIRMED and not (panel_owned and r.get("review_owned")) and r.get("independent_review") is not True]
-    if unsettled and reason in RETAINED_REASONS:
-        if return_allowed(task_id, row, external if reason == "sleep" else {**external, "runs": unsettled}):
-            unsettled = []  # same author's retained dependency, not a stop receipt
+    if unsettled and reason in RETAINED_REASONS and return_allowed(
+        task_id, row, external if reason == "sleep" else {**external, "runs": unsettled}
+    ):
+        unsettled = []  # same author's retained dependency, not a stop receipt
     if unsettled:
         try:
             set_budget_pause(result_root, task_id, {**row, "external_runs": external}, expected_pause_id=str(row.get("pause_id") or ""), expected_state=str(row.get("state") or ""))

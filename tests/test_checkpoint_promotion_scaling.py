@@ -335,23 +335,31 @@ def test_a_child_checkpoint_held_only_in_its_pack_is_copied_without_a_second_dec
         assert artifacts.read_actor_source_bytes(parent, task, ref) == originals[ref["path"]]
 
 
-def test_a_loose_child_checkpoint_is_still_linked_once_its_own_bytes_compare_equal(tmp_path):
+def test_legacy_loose_and_container_child_checkpoints_promote_into_parent_container(tmp_path):
+    from ouroboros import task_source_store as tss
     from tests._source_store_helpers import retained_source_exists
 
     parent, task = tmp_path / "canonical", "loose-child"
     parent.mkdir()
     child = headless.prepare_task_drive(parent, task, "empty")
     refs = _checkpoint_chain(child, task, 3)
+    legacy_loose = artifacts.store_actor_source_bytes(
+        child, task, category="context_checkpoints", source_id="legacy-loose",
+        data=b"legacy-physical-checkpoint", extension="json", loose=True,
+    )
+    child_legacy_file = artifacts.task_artifact_dir_path(child, task) / legacy_loose["path"]
+    assert child_legacy_file.is_file()
     loose_non_ckpt = artifacts.store_actor_source_bytes(
         child, task, category="tool_results", source_id="loose-note", data=b"loose-tool-source", extension="txt",
     )
     _rewritten, state = observability.promote_child_task_refs(
-        parent, child, task, {"review_evidence": {"source_refs": [refs[-1], loose_non_ckpt]}})
-    assert state["status"] == "complete" and state["promoted_source_handle_count"] == len(refs) + 1, state
-    for ref in refs:
+        parent, child, task, {"review_evidence": {"source_refs": [refs[-1], legacy_loose, loose_non_ckpt]}})
+    assert state["status"] == "complete" and state["promoted_source_handle_count"] == len(refs) + 2, state
+    for ref in [*refs, legacy_loose]:
         assert not (artifacts.task_artifact_dir_path(parent, task) / ref["path"]).exists()
         assert retained_source_exists(parent, task, ref)
         assert artifacts.read_actor_source_bytes(parent, task, ref) == artifacts.read_actor_source_bytes(child, task, ref)
+    assert tss.get_source_bytes(parent, task, legacy_loose["path"]) == b"legacy-physical-checkpoint"
     source = artifacts.task_artifact_dir_path(child, task) / loose_non_ckpt["path"]
     assert (artifacts.task_artifact_dir_path(parent, task) / loose_non_ckpt["path"]).stat().st_ino == source.stat().st_ino
 

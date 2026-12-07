@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple
 
 from ouroboros.task_results import validate_task_id
-from ouroboros.utils import read_json_dict, update_json_locked, write_bytes_atomic
+from ouroboros.utils import read_json_dict, update_json_locked
 
 SOURCE_CONTAINER_NAME = "sources.sqlite"
 SOURCE_CONTAINER_FILES = frozenset({
@@ -30,39 +30,23 @@ _BUSY_TIMEOUT_MS = 30000
 _FILE_READ_BLOCK = MAX_CHUNK_BYTES
 
 _VIEW_EXPORTS = frozenset({
-    "ContainerEntryStat",
-    "append_fallback_virtual_matches",
-    "child_container_error_reason",
-    "child_container_stamp",
-    "confined_container_handle",
-    "container_handle_bytes",
-    "container_handle_info",
-    "container_has_packable_rows",
-    "container_loose_checkpoints",
-    "container_member_bytes",
-    "container_packed_handle_packs",
-    "container_pending_restore_bytes",
-    "container_restore_checkpoint_handles",
-    "container_worked_copies",
-    "has_packable_container",
-    "has_virtual_source",
-    "materialize_containers_for_older_body",
-    "merge_child_container",
-    "merge_virtual_search",
-    "read_source_head",
-    "read_virtual_handle_bytes",
-    "retry_pending_container_unlink",
-    "seal_all_containers",
-    "search_container_sources",
-    "search_virtual_sources",
-    "store_checkpoint_if_absent",
-    "virtual_entries_at",
+    "ContainerEntryStat", "append_fallback_virtual_matches", "child_container_error_reason", "child_container_stamp",
+    "confined_container_handle", "container_handle_bytes", "container_handle_info", "container_has_packable_rows",
+    "container_loose_checkpoints", "container_member_bytes", "container_packed_handle_packs", "container_pending_restore_bytes",
+    "container_restore_checkpoint_handles", "container_worked_copies", "export_sources_to_loose", "has_packable_container",
+    "has_virtual_source", "materialize_containers_for_older_body", "merge_child_container", "merge_virtual_search",
+    "read_source_head", "read_virtual_handle_bytes", "retry_pending_container_unlink", "seal_all_containers",
+    "search_container_sources", "search_virtual_sources", "store_checkpoint_if_absent", "virtual_entries_at",
     "virtual_handle_names_at",
 })
 
 
 class SourceContainerError(ValueError):
     """Raised when an existing SQLite file is not a valid Ouroboros source container."""
+
+
+class SourceSizeExceeded(ValueError):
+    """Raised when a container read exceeds a caller-provided ``max_bytes`` budget."""
 
 
 class ContainerLockBusy(OSError):
@@ -159,43 +143,48 @@ def _container_lock(db_path: pathlib.Path, *, create_parent: bool = False, timeo
     from ouroboros.task_custody import holds_task_custody_lock, task_custody_lock
 
     lock_path = db_path.with_name(f"{db_path.name}.lock")
-    with _db_lock(db_path) as box, contextlib.ExitStack() as stack:
-        took_here = False
-        need_lock = box.depth == 0 and (create_parent or (db_path.parent.is_dir() and (db_path.exists() or lock_path.exists())))
-        if need_lock and (child := _child_drive_target(db_path)) is not None:
-            owner, drive, tid = child
-            if not holds_task_custody_lock(owner, tid):
-                existed_before = drive.is_dir()
-                if not stack.enter_context(task_custody_lock(owner, tid, timeout_sec=timeout_sec)):
-                    raise ContainerLockBusy(errno.EAGAIN, f"source container custody lock unavailable ({tid})")
-                if existed_before and not drive.is_dir():
-                    raise FileNotFoundError(f"child drive settled before container lock: {drive}")
-        if need_lock:
-            if create_parent:
-                db_path.parent.mkdir(parents=True, exist_ok=True)
-            if db_path.parent.is_dir() and not os.access(db_path.parent, os.W_OK | os.X_OK):
-                raise PermissionError(errno.EACCES, f"source container directory not writable: {db_path.parent}")
-            held: Dict[str, Any] = {}
-            fd = acquire_exclusive_file_lock(
-                lock_path, timeout_sec=timeout_sec, stale_sec=120.0, poll_sec=0.01,
-                owner_aware_stale=True, outcome=held,
-            )
-            if fd is None:
-                code = held.get("errno")
-                reason = held.get("reason") or "unknown"
-                msg = f"source container lock unavailable ({reason})"
-                cls = ContainerLockBusy if reason == "contention" else OSError
-                raise cls(code, msg) if isinstance(code, int) else cls(msg)
-            box.fd = fd
-            took_here = True
-        box.depth += 1
-        try:
-            yield
-        finally:
-            box.depth -= 1
-            if took_here and box.depth == 0:
-                fd, box.fd = box.fd, None
-                release_exclusive_file_lock(lock_path, fd)
+    custody = _child_drive_target(db_path)
+    for attempt in range(2):
+        with contextlib.ExitStack() as outer:
+            if custody is not None and not holds_task_custody_lock(custody[0], custody[2]):
+                if attempt or create_parent or (db_path.parent.is_dir() and (db_path.exists() or lock_path.exists())):
+                    existed_before = custody[1].is_dir()
+                    if not outer.enter_context(task_custody_lock(custody[0], custody[2], timeout_sec=timeout_sec)):
+                        raise ContainerLockBusy(errno.EAGAIN, f"source container custody lock unavailable ({custody[2]})")
+                    if existed_before and not custody[1].is_dir():
+                        raise FileNotFoundError(f"child drive settled before container lock: {custody[1]}")
+            with _db_lock(db_path) as box:
+                took_here = False
+                need_lock = box.depth == 0 and (create_parent or (db_path.parent.is_dir() and (db_path.exists() or lock_path.exists())))
+                if need_lock and custody is not None and not holds_task_custody_lock(custody[0], custody[2]):
+                    continue
+                if need_lock:
+                    if create_parent:
+                        db_path.parent.mkdir(parents=True, exist_ok=True)
+                    if db_path.parent.is_dir() and not os.access(db_path.parent, os.W_OK | os.X_OK):
+                        raise PermissionError(errno.EACCES, f"source container directory not writable: {db_path.parent}")
+                    held: Dict[str, Any] = {}
+                    fd = acquire_exclusive_file_lock(
+                        lock_path, timeout_sec=timeout_sec, stale_sec=120.0, poll_sec=0.01,
+                        owner_aware_stale=True, outcome=held,
+                    )
+                    if fd is None:
+                        code = held.get("errno")
+                        reason = held.get("reason") or "unknown"
+                        msg = f"source container lock unavailable ({reason})"
+                        cls = ContainerLockBusy if reason == "contention" else OSError
+                        raise cls(code, msg) if isinstance(code, int) else cls(msg)
+                    box.fd = fd
+                    took_here = True
+                box.depth += 1
+                try:
+                    yield
+                finally:
+                    box.depth -= 1
+                    if took_here and box.depth == 0:
+                        fd, box.fd = box.fd, None
+                        release_exclusive_file_lock(lock_path, fd)
+                return
 
 
 def _normalize_rel_path(rel_path: Any) -> str:
@@ -359,6 +348,17 @@ def _connect(
         raise
 
 
+def _find_anchor(haystack: Any, mv: memoryview, scan: int, limit: int) -> int:
+    while scan < limit:
+        idx = haystack.find(b",", scan, limit)
+        if idx == -1:
+            return limit
+        if idx >= 31 and (zlib.crc32(mv[idx - 31 : idx + 1]) & ANCHOR_MASK) == 0:
+            return idx + 1
+        scan = idx + 1
+    return limit
+
+
 def _chunk_bytes(data: bytes) -> Iterator[bytes]:
     """C-stdlib Anchor-CDC splitting on ``b','`` with 32-byte rolling CRC32 window."""
     length = len(data)
@@ -370,17 +370,7 @@ def _chunk_bytes(data: bytes) -> Iterator[bytes]:
         if length - pos <= MIN_CHUNK_BYTES:
             yield bytes(mv[pos:length])
             break
-        scan = pos + MIN_CHUNK_BYTES
-        limit = min(pos + MAX_CHUNK_BYTES, length)
-        cut = limit
-        while scan < limit:
-            idx = data.find(b",", scan, limit)
-            if idx == -1:
-                break
-            if idx >= 31 and (zlib.crc32(mv[idx - 31 : idx + 1]) & ANCHOR_MASK) == 0:
-                cut = idx + 1
-                break
-            scan = idx + 1
+        cut = _find_anchor(data, mv, pos + MIN_CHUNK_BYTES, min(pos + MAX_CHUNK_BYTES, length))
         yield bytes(mv[pos:cut])
         pos = cut
 
@@ -403,18 +393,8 @@ def _iter_file_chunks(file_path: pathlib.Path) -> Iterator[bytes]:
                 yield bytes(buf)
                 buf.clear()
                 break
-            limit = min(MAX_CHUNK_BYTES, len(buf))
-            scan = MIN_CHUNK_BYTES
-            cut = limit
             mv = memoryview(buf)
-            while scan < limit:
-                idx = buf.find(b",", scan, limit)
-                if idx == -1:
-                    break
-                if idx >= 31 and (zlib.crc32(mv[idx - 31 : idx + 1]) & ANCHOR_MASK) == 0:
-                    cut = idx + 1
-                    break
-                scan = idx + 1
+            cut = _find_anchor(buf, mv, MIN_CHUNK_BYTES, min(MAX_CHUNK_BYTES, len(buf)))
             yield bytes(mv[:cut])
             del mv
             del buf[:cut]
@@ -432,14 +412,14 @@ def _decompress_piece(codec: str, payload: bytes, expected_sha: str) -> bytes:
         try:
             raw = zlib.decompress(payload)
         except zlib.error as exc:
-            raise ValueError(f"piece decompress error: {exc}") from exc
+            raise ValueError(f"piece failed sha256 verification (decompress error): {exc}") from exc
     elif codec == "raw":
         raw = bytes(payload)
     else:
-        raise ValueError(f"unsupported piece codec: {codec!r}")
+        raise ValueError(f"piece failed sha256 verification (unsupported codec {codec!r})")
     actual = hashlib.sha256(raw).hexdigest()
     if actual != expected_sha:
-        raise ValueError(f"piece sha256 mismatch: expected {expected_sha}, got {actual}")
+        raise ValueError(f"piece failed sha256 verification: expected {expected_sha}, got {actual}")
     return raw
 
 
@@ -550,6 +530,8 @@ def _put_with_chunks(
     digest: str, size: int, category: str, source_id: str,
     container_path: Any = None, record_amp: bool = True, verify_existing: bool = False,
 ) -> Dict[str, Any]:
+    from ouroboros.task_custody import fence_publication
+
     db_path = _resolve_db_path(drive_root, task_id, container_path)
     now = _utc_now_iso()
     stored_delta = 0
@@ -571,6 +553,7 @@ def _put_with_chunks(
                 if reuse:
                     conn.execute("ROLLBACK")
                 else:
+                    fence_publication()
                     stored_delta, repaired = _store_chunk_iter(
                         conn, norm_rel, chunks_factory(), digest=digest, size=size,
                         category=category, source_id=source_id, now=now,
@@ -580,12 +563,14 @@ def _put_with_chunks(
                             pass
                     if existing:
                         _delete_orphan_pieces(conn)
+                    fence_publication()
                     conn.execute("COMMIT")
             except Exception:
                 with contextlib.suppress(sqlite3.Error):
                     conn.execute("ROLLBACK")
                 raise
     if record_amp and drive_root is not None:
+        fence_publication()
         with contextlib.suppress(OSError, ValueError):
             record_write_amp(drive_root, logical_bytes=size, stored_bytes=stored_delta, category=category)
     return {
@@ -697,14 +682,14 @@ def _iter_snapshot_chunks(
     total = 0
     for row in cur:
         if row["payload"] is None:
-            raise ValueError(f"missing piece {row['piece_sha']} for {norm_rel}")
+            raise ValueError(f"source {norm_rel} failed sha256 verification: missing piece {row['piece_sha']}")
         raw = _decompress_piece(row["codec"], row["payload"], row["piece_sha"])
         hasher.update(raw)
         total += len(raw)
         yield raw
     if total != expected_size or hasher.hexdigest() != expected_sha:
         raise ValueError(
-            f"source integrity verification mismatch (sha256) for {norm_rel}: size {total}/{expected_size}, sha {hasher.hexdigest()}/{expected_sha}"
+            f"source {norm_rel} failed sha256 verification: size {total}/{expected_size}, sha {hasher.hexdigest()}/{expected_sha}"
         )
 
 
@@ -770,9 +755,36 @@ def verify_source_sha256(
                         conn.execute("ROLLBACK")
 
 
+def _vacuum_container(conn: sqlite3.Connection, *, max_pages: int = 4096) -> bool:
+    conn.execute(f"PRAGMA incremental_vacuum({max(1, int(max_pages))})").fetchall()
+    rem = int(conn.execute("PRAGMA freelist_count").fetchone()[0])
+    mode = conn.execute("PRAGMA journal_mode").fetchone()
+    if mode and str(mode[0]).lower() == "wal":
+        with contextlib.suppress(sqlite3.Error):
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    had = conn.execute("SELECT 1 FROM meta WHERE key = 'vacuum_pending' AND value = '1'").fetchone() is not None
+    if (rem > 0) != had:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            if rem > 0:
+                conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('vacuum_pending', '1')")
+            else:
+                conn.execute("DELETE FROM meta WHERE key = 'vacuum_pending'")
+            conn.execute("COMMIT")
+        except Exception:
+            with contextlib.suppress(sqlite3.Error):
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+            raise
+        if mode and str(mode[0]).lower() == "wal":
+            with contextlib.suppress(sqlite3.Error):
+                conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    return rem == 0
+
+
 def get_source_bytes(
     drive_root: Any, task_id: str, rel_path: Any,
-    *, include_retired: bool = False, container_path: Any = None,
+    *, include_retired: bool = False, container_path: Any = None, max_bytes: Optional[int] = None,
 ) -> Optional[bytes]:
     """Read complete verified bytes for ``rel_path`` in a single snapshot transaction, or None if absent."""
     norm_rel = _normalize_rel_path(rel_path)
@@ -787,7 +799,14 @@ def get_source_bytes(
                 snap = _read_snapshot_chunks(conn, norm_rel, include_retired=include_retired)
                 if snap is None:
                     return None
-                return b"".join(snap[2])
+                if max_bytes is not None and snap[0] > max_bytes:
+                    raise SourceSizeExceeded(f"{norm_rel}: {snap[0]} > {max_bytes}")
+                buf = bytearray()
+                for chunk in snap[2]:
+                    if max_bytes is not None and len(buf) + len(chunk) > max_bytes:
+                        raise SourceSizeExceeded(f"{norm_rel}: > {max_bytes}")
+                    buf.extend(chunk)
+                return bytes(buf)
             finally:
                 with contextlib.suppress(sqlite3.Error):
                     if conn.in_transaction:
@@ -827,7 +846,7 @@ def retire_source(
                     conn.execute("ROLLBACK")
                 raise
             with contextlib.suppress(sqlite3.Error):
-                conn.execute("PRAGMA incremental_vacuum(64)")
+                _vacuum_container(conn)
             return True
 
 
@@ -912,6 +931,20 @@ def retry_unlink_empty_container(db_path: pathlib.Path, *, lock_timeout_sec: flo
         return _unlink_container_unlocked(target)
 
 
+def vacuum_pending_container(db_path: pathlib.Path, *, lock_timeout_sec: float = 1.0, max_pages: int = 4096) -> Optional[bool]:
+    """Reclaim remaining free pages in a ``vacuum_pending='1'`` container; ``None`` if none pending."""
+    target = pathlib.Path(db_path)
+    with _container_lock(target, create_parent=False, timeout_sec=lock_timeout_sec):
+        conn = _connect(target, create=False)
+        if conn is None:
+            return None
+        with contextlib.closing(conn):
+            pend = conn.execute("SELECT value FROM meta WHERE key = 'vacuum_pending'").fetchone()
+            if not (pend and pend[0] == "1"):
+                return None
+            return _vacuum_container(conn, max_pages=max_pages)
+
+
 def delete_source(
     drive_root: Any, task_id: str, rel_path: Any, *, container_path: Any = None, lock_timeout_sec: float = 30.0,
 ) -> bool:
@@ -944,38 +977,10 @@ def delete_source(
                 raise
             if not empty:
                 with contextlib.suppress(sqlite3.Error):
-                    conn.execute("PRAGMA incremental_vacuum(64)")
+                    _vacuum_container(conn)
         if empty and not _unlink_container_unlocked(db_path):
             return False
     return True
-
-
-def export_sources_to_loose(
-    drive_root: Any, task_id: str, *, target_root: Any = None,
-    container_path: Any = None, categories: Optional[Iterable[str]] = None,
-) -> int:
-    """Materialize active sources from ``sources.sqlite`` back to loose files atomically."""
-    allowed_cats = set(categories) if categories is not None else None
-    rows = list_sources(drive_root, task_id, include_retired=False, container_path=container_path)
-    base = (
-        pathlib.Path(target_root) if target_root is not None
-        else pathlib.Path(drive_root) / "task_results" / "artifacts" / validate_task_id(task_id)
-    )
-    exported = 0
-    for row in rows:
-        if allowed_cats is not None and row["category"] not in allowed_cats:
-            continue
-        rel = row["path"]
-        dest = base / rel
-        if dest.is_file() and not dest.is_symlink():
-            with contextlib.suppress(OSError):
-                if hashlib.sha256(dest.read_bytes()).hexdigest() == row["sha256"]:
-                    continue
-        raw = get_source_bytes(drive_root, task_id, rel, container_path=container_path)
-        if raw is not None:
-            write_bytes_atomic(dest, raw)
-            exported += 1
-    return exported
 
 
 def has_source_container(task_dir: Any) -> bool:

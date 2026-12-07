@@ -931,6 +931,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/delegate_result_taken.py" = "D07"  # a held delegated Git result: the engine told `taken` once its tree ends
 "ouroboros/historical_retirement.py" = "D07"  # one walk: old reviewer threads archived/released, minted registrations retired
 "ouroboros/workspace_residual.py" = "D07"  # finished copy/seat auto-capture into sources.sqlite and rebuildable cache release
+"ouroboros/workspace_residual_git.py" = "D07"  # worktree ownership proof, patch index parsing, verified Git bundle capture
 "ouroboros/workspace_copies.py" = "D07"
 "ouroboros/body_candidate.py" = "D07"  # own-body authoring candidate: one more kind of task-owned isolated copy
 "ouroboros/body_adoption.py" = "D10"  # restart-bound adoption of one exact candidate commit (authorize/arm/finalize)
@@ -1443,7 +1444,6 @@ allowed = [
   "D10->D04",
   "D10->D05",
   "D10->D06",
-  "D10->D07",
   "D10->D08",
   "D10->D12",
   "D10->D13",
@@ -1612,6 +1612,7 @@ lazy_only = [
   "D09->D20",
   "D10->D01",
   "D10->D03",
+  "D10->D07",
   "D10->D09",
   "D10->D11",
   "D10->D14",
