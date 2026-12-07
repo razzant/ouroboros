@@ -1306,7 +1306,7 @@ export function initSkills(ctx = {}) {
         const goto = event.target.closest('[data-skills-goto]');
         if (goto) { void section.open(goto.dataset.skillsGoto, { opener: goto }); return; }
         const reveal = event.target.closest('[data-skills-reveal]');  // a case's Open: its skill's own card
-        if (reveal) { requestInstalledSkill(reveal.dataset.skillsReveal, listingReadController); return; }
+        if (reveal) { requestInstalledSkill(reveal.dataset.skillsReveal, listingReadController, true); return; }
         const chip = event.target.closest('[data-installed-filter]');
         if (chip) { requestedSkill = ''; filter = chip.dataset.installedFilter; paintFilters(snapshot?.rawSkills ? projected() : null); applyInstalledFilter(); return; }
         const menuTrigger = event.target.closest('[data-skill-menu-trigger]');
@@ -1395,13 +1395,13 @@ export function initSkills(ctx = {}) {
         return true;
     }
 
-    // A card already on the page is revealed at once and nothing is read for it (a sign-in still waits for a fresh read).
-    // Otherwise opening Skills may already have started a read; one started before this request cannot settle it: the
-    // card may just have been installed. (`beforeOpen` is the newest read when the request began: each has its controller.)
-    function requestInstalledSkill(name, beforeOpen) {
+    // Opening Skills may already have started a read; one started before this request cannot settle it: the card may
+    // just have been installed or changed. (`beforeOpen` is the newest read when the request began: each has its
+    // controller.) A case's own Open (`local`) names a card of this page: shown at once, nothing read for it.
+    function requestInstalledSkill(name, beforeOpen, local = false) {
         requestedSkill = name;
-        if (!requestedService && revealRequestedSkill()) requestedSkill = '';
-        else void readInstalled({ quiet: true, join: listingReadController !== beforeOpen });
+        if (local && revealRequestedSkill()) { if (!listingOnWay) requestedSkill = ''; return; }
+        void readInstalled({ quiet: true, join: listingReadController !== beforeOpen });
     }
 
     // ---- Browse and Sources ---------------------------------------------------------------------
