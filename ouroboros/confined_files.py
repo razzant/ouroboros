@@ -49,40 +49,6 @@ import stat
 import sys
 from typing import Any, BinaryIO, Optional, Tuple
 
-_LIBC: Any = None
-
-
-def _rename_noreplace_dirfd(dir_fd: int, tmp_name: str, name: str) -> bool:
-    """Attempt native dirfd no-replace rename (macOS ``renameatx_np`` / Linux ``renameat2``)."""
-    import ctypes
-
-    global _LIBC
-    if _LIBC is None:
-        _LIBC = ctypes.CDLL(None, use_errno=True)
-    if sys.platform == "darwin":
-        fn = getattr(_LIBC, "renameatx_np", None)
-        flag = 4  # RENAME_EXCL
-    elif sys.platform.startswith("linux"):
-        fn = getattr(_LIBC, "renameat2", None)
-        flag = 1  # RENAME_NOREPLACE
-    else:
-        return False
-    if fn is None:
-        return False
-    fn.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
-    fn.restype = ctypes.c_int
-    ctypes.set_errno(0)
-    rc = fn(dir_fd, os.fsencode(tmp_name), dir_fd, os.fsencode(name), flag)
-    if rc == 0:
-        return True
-    err = ctypes.get_errno()
-    if err == errno.EEXIST:
-        raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), name)
-    if err in (errno.ENOSYS, errno.ENOTSUP, errno.EOPNOTSUPP, errno.EINVAL):
-        return False
-    raise OSError(err, os.strerror(err) if err else "rename_noreplace failed", name)
-
-
 def _link_or_noreplace_posix(dir_fd: int, tmp_name: str, name: str) -> None:
     """Publish ``tmp_name`` to ``name`` without overwriting on POSIX, including linkless filesystems."""
     try:
@@ -93,8 +59,6 @@ def _link_or_noreplace_posix(dir_fd: int, tmp_name: str, name: str) -> None:
     except OSError as exc:
         if exc.errno not in (errno.EOPNOTSUPP, errno.ENOTSUP, errno.ENOSYS, errno.EPERM):
             raise
-    if _rename_noreplace_dirfd(dir_fd, tmp_name, name):
-        return
     try:
         os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
     except FileNotFoundError:

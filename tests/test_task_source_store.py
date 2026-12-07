@@ -1366,7 +1366,6 @@ def test_container_hardening_locks_races_bounds_and_linkless_export(tmp_path, mo
             lcd.write_atomic_stream("a.txt", ".tmp-a", lambda out: out.write(b"first"), replace=False)
             with pytest.raises(FileExistsError):
                 lcd.write_atomic_stream("a.txt", ".tmp-b", lambda out: out.write(b"dup"), replace=False)
-            mp.setattr(cf, "_rename_noreplace_dirfd", lambda *_a, **_k: False)
             lcd.write_atomic_stream("b.txt", ".tmp-c", lambda out: out.write(b"fuse"), replace=False)
             with pytest.raises(FileExistsError):
                 lcd.write_atomic_stream("b.txt", ".tmp-d", lambda out: out.write(b"fuse-dup"), replace=False)
