@@ -373,3 +373,21 @@ def test_the_ledger_lists_a_typed_ok_answer_without_calling_it_a_failure(status,
     ledger = build_verification_ledger(task={}, loop_outcome=outcome, llm_trace=trace, artifact_bundle={})
     assert [entry["status"] for entry in ledger["entries"] if entry["kind"] == "tool_call"] == [status]
     assert ledger["summary"]["has_failures"] is fails
+
+
+def test_outcomes_recovery_uses_typed_artifact_flag():
+    """An output error is recovered by a later typed `artifact_registered` flag on the same output, never by a
+    marker in the (truncatable) result preview; without the flag it stays unresolved (C9.5)."""
+    from ouroboros.outcomes import _classify_tool_errors
+
+    def classify(registered):
+        later = {"tool": "run_command", "is_error": False, "status": "ok",
+                 "args": {"cmd": "build", "outputs": ["dist/app"]}, "result": "ok"}
+        return _classify_tool_errors({"tool_calls": [
+            {"tool": "run_command", "is_error": True, "status": "artifact_output_error",
+             "args": {"cmd": "build", "outputs": ["dist/app"]}, "result": "preview truncated, no marker here"},
+            {**later, "artifact_registered": True} if registered else later]})
+
+    recovered, unregistered = classify(True), classify(False)
+    assert recovered["recovered"] and not recovered["unresolved"]
+    assert unregistered["unresolved"] and not unregistered["recovered"]

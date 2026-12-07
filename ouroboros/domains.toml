@@ -858,7 +858,6 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/schedule_contract.py" = "D08"
 "ouroboros/secret_masking.py" = "D12"
 "ouroboros/credential_shapes.py" = "D13"
-"ouroboros/semantic_dedup.py" = "D15"
 "ouroboros/server_auth.py" = "D11"
 "ouroboros/browser_boundary.py" = "D11"
 "ouroboros/server_control.py" = "D09"

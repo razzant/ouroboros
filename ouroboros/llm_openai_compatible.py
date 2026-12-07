@@ -145,7 +145,7 @@ def local_endpoint(model: str, use_local: bool = False) -> str:
 
 
 def service_call_effort(model: str, use_local: bool = False) -> str:
-    """The reasoning a host service call asks (project naming, UI translation, semantic dedup, verdict extraction):
+    """The reasoning a host service call asks (project naming, UI translation, verdict extraction):
     ``none`` on the person's own model (``local_endpoint``), whose reasoning holds the slot their work waits on
     (council 28.11: a local 9B spent a name's whole 256 tokens reasoning and held the slot 6.2 s), ``low`` elsewhere.
     Safety and the memory draft keep ``low`` until their own comparison of verdicts and kept facts."""
