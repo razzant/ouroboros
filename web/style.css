@@ -5260,15 +5260,17 @@ textarea:not(:placeholder-shown) + .chat-drop-hint {
     width: calc(100% - 8px - var(--file-drop-covered, 0px));
     margin: calc(var(--space-1) - var(--space-2)) 4px 0;  /* half of the text row's upper padding is the line's */
 }
-/* Meanwhile the window softens around that field (DESIGN principle 2): what the sidebar and the rooms show, and the
-   other room's field, take the disabled opacity. No layer is added, so nothing stands between the pointer and the
-   page, and the lit field lies in no softened box. A room bar's groups soften, never the bar: its edge still hides
-   the rows that pass under it. Main beside a docked Project lies under the Project's scrim: while Main's field
-   receives, the scrim lifts. */
+/* Meanwhile the window softens around that field (DESIGN principle 2): what the sidebar and the rooms show and the
+   other room's field take the disabled opacity. No layer is added, so nothing stands between the pointer and the
+   page, and the lit field lies in no softened box. A room bar's groups soften, never the bar, and so does what a
+   room's open sheets hold (the Model sheet, the "+" menu, room search, Back to reading, a voice offer), never the
+   sheet: its surface still hides the rows that pass under it. Main beside a docked Project lies under the Project's
+   scrim: while Main's field receives, the scrim lifts. */
 :root[data-file-drop] :is(#primary-sidebar, .chat-panel-statusbar, #chat-messages, .chat-messages, .chat-toolbar-row,
     .chat-attachment-preview, #toast-stack),
 :root[data-file-drop] :is(.chat-page-header, .project-panel-bar) > :is(.app-page-leading, .app-page-title-block,
     .app-page-toolbar, .app-page-trailing, .rw-shade-anchor),
+:root[data-file-drop] :is(.model-sheet, .chat-plus-menu, .chat-find, .rw-back, .voice-offer) > *,
 :root[data-file-drop] :is(#chat-input-area, .chat-input-area):not(.drag-active) .chat-field {
     opacity: var(--control-disabled-opacity);
     transition: opacity var(--motion-fade) ease;

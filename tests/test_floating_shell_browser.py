@@ -1307,6 +1307,56 @@ def test_a_real_file_drag_that_ends_without_a_word_leaves_nothing_softened(shell
         assert facts[end] == rest, (end, facts)
 
 
+# A room's open sheet during a file drag: how much of itself the sheet's surface shows and how much each thing it holds
+# shows (its own opacity times every box it lies in), and whether it is still there.
+SHEET = """(selector) => { const sheet = document.querySelector(selector);
+    const shows = (el) => { let seen = 1; for (let n = el; n instanceof Element; n = n.parentElement) seen *= Number(getComputedStyle(n).opacity);
+        return Math.round(seen * 100) / 100; };
+    return sheet && { surface: shows(sheet), holds: [...new Set([...sheet.children].filter((part) => part.getClientRects().length).map(shows))] }; }"""
+
+
+def test_a_rooms_open_sheets_soften_with_the_rest_and_the_room_still_takes_the_file(shell_ui):
+    """A room's own sheets are no dialogs: with the desktop Model sheet or the "+" menu open, a file dragged over the
+    window still lights the room's field, and what the sheet holds softens with the rest of the window; its surface
+    stays whole, so the rows under it do not show through. Let go, the file is staged in the room. At rest the sheet
+    is at full strength."""
+    page = _desk(shell_ui)
+    facts = {"engine": shell_ui["engine"]}
+    held = """async ([x, y, sheet]) => { const at = document.elementFromPoint(x, y), transfer = new DataTransfer();
+        transfer.items.add(new File(['dropped'], 'dropped.txt', { type: 'text/plain' }));
+        const fire = (type) => at.dispatchEvent(new DragEvent(type, { bubbles: true, cancelable: true, dataTransfer: transfer, clientX: x, clientY: y }));
+        const rest = (%s)(sheet);
+        fire('dragenter'); fire('dragover');
+        await new Promise((resolve) => setTimeout(resolve, 400));
+        const during = (%s)(sheet), lit = [...document.querySelectorAll('.drag-active')].map((area) => area.id);
+        fire('drop');
+        return { rest, during, lit, receives_after: document.documentElement.dataset.fileDrop || null,
+            staged: document.querySelectorAll('#page-chat .attach-badge').length }; }""" % (SHEET, SHEET)
+    try:
+        sidebar = page.evaluate(MIDDLE, "#primary-sidebar")
+        # Open, its fade run.
+        opened = "selector => { const sheet = document.querySelector(selector); return Boolean(sheet) && getComputedStyle(sheet).opacity === '1'; }"
+        page.click("#chat-model-mode .chat-model-head")
+        page.wait_for_function(opened, arg=".ui-popup.model-sheet")
+        facts["modal"] = page.evaluate("() => document.querySelectorAll('dialog[open], [aria-modal=\"true\"]').length")
+        facts["model"] = page.evaluate(held, [*sidebar, ".ui-popup.model-sheet"])
+        page.keyboard.press("Escape")
+        page.wait_for_selector(".ui-popup.model-sheet", state="detached")
+        page.click("#page-chat #chat-plus")
+        page.wait_for_function(opened, arg=".chat-plus-menu")
+        facts["plus"] = page.evaluate(held, [*sidebar, ".chat-plus-menu"])
+    finally:
+        record(f"window-drop-open-sheets-{shell_ui['engine']}", facts)
+        page.close()
+    assert facts["modal"] == 0, ("the case: the desktop Model sheet is no dialog", facts)
+    for name, staged in (("model", 1), ("plus", 2)):
+        seen = facts[name]
+        assert seen["rest"] == {"surface": 1, "holds": [1]}, ("the case: the sheet is open, at full strength", name, seen)
+        assert seen["lit"] == ["chat-input-area"], ("the room under its own sheet still takes the file", name, seen)
+        assert seen["during"] == {"surface": 1, "holds": [SOFTENED]}, ("what it holds softens, its surface stays whole", name, seen)
+        assert seen["receives_after"] is None and seen["staged"] == staged, ("let go, the file is the room's", name, seen)
+
+
 # Presses that land in Main while a Project leaves it: the room and the control each click reached, and the socket's
 # command frames.
 CLICKS = """() => { window.__clicks = []; addEventListener('click', (event) => { const button = event.target.closest?.('button');
