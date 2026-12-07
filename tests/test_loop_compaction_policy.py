@@ -62,7 +62,7 @@ def test_a_saved_count_only_request_is_dropped_and_disclosed_without_a_materiali
                               "physical_source_ref": {"sha256": digest}})
     monkeypatch.setattr(model_send_seal, "read_context_observation_exposure",
                         lambda _ctx, _rows, ref, **_kw: ("redacted_projection", [
-                            {"unit_id": "unit:0:0:fixture", "raw_sha256": ref["sha256"]}]))
+                            {"unit_id": "unit:0:0:fixture", "raw_sha256": ref["sha256"]}], [ref["sha256"]]))
     state = json.loads(json.dumps(continuation_state(saved, source, {}, {}, 77, [], set())))
     messages = []
     restore_continuation_state(context.tools, state, messages, {}, {}, set())
@@ -72,6 +72,7 @@ def test_a_saved_count_only_request_is_dropped_and_disclosed_without_a_materiali
         view = getattr(resumed, name)
         assert view["exposure_version"] == model_send_seal.PHYSICAL_EXPOSURE_VERSION
         assert view["exposed_units"] == [{"unit_id": "unit:0:0:fixture", "raw_sha256": digest}]
+        assert view["physical_carriers"] == [digest]
 
     result = loop._run_round_compaction(messages, context)
     assert result is messages and result == source and resumed._pending_compaction is None

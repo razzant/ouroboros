@@ -53,6 +53,64 @@ def head_references(row: Dict[str, Any]) -> Dict[str, Any]:
     return {"held_heads": copy.deepcopy(row["held_heads"])} if names else {}
 
 
+def replay_input_evidence(row: Dict[str, Any]) -> Dict[str, Any]:
+    """Host facts on this start, not part of the wire body or its held-head storage encoding."""
+    return {key: copy.deepcopy(row[key]) for key in ("held_heads", "linked_source_bindings") if key in row}
+
+
+RETRY_INPUTS_UNVERIFIED = "retry_linked_inputs_unverified"
+
+
+def check_replay_inputs(ctx: Any, evidence: Dict[str, Any]) -> None:
+    """Re-prove current authority for a possible first send; do not render or replace the recorded payload."""
+    from ouroboros.delegate_resume import StartHeld
+    from ouroboros.held_note_sources import session_selection, session_sources_current
+    from ouroboros.held_notes import sent_heads
+
+    try:
+        selection = session_selection(ctx)
+        current = {(head["topic"], head["revision"]) for head in sent_heads(selection.entries)} if selection else set()
+        valid = (selection is not None and not selection.problem
+                 and all((head["topic"], head["revision"]) in current for head in evidence.get("held_heads", ()))
+                 and ("linked_source_bindings" not in evidence
+                      or session_sources_current(ctx, selection, evidence["linked_source_bindings"])))
+    except Exception as exc:  # missing or malformed evidence permits lookup only
+        raise StartHeld(RETRY_INPUTS_UNVERIFIED) from exc
+    if not valid:
+        raise StartHeld(RETRY_INPUTS_UNVERIFIED)
+
+
+def handoff_check(ctx: Any, gateway: Any, recovering: bool, replay_evidence: Any, held: Any, linked: Dict[str, str]):
+    """What a staging remote engine runs after its copy is staged and before its POST (``None``: nothing). A retry
+    re-proves its recorded inputs and, failing, stays pending (``StartHeld``). A fresh start that quotes linked rows
+    proves its captured heads and sources the same way, but nothing of this call is unknown yet: a failure refuses
+    unsent (``linked_inputs_withdrawn``) before its posting marker; the gateway's own unsent cleanup then retires
+    the copy and closes the permission, and ``_settle_failed_start`` calls the start definitely unrun only where
+    that closure is confirmed. Zero-link starts and local engines get no check."""
+    import functools
+
+    if not getattr(gateway, "stages_workspace", False):
+        return None
+    if recovering:
+        return functools.partial(check_replay_inputs, ctx, replay_evidence) if replay_evidence else None
+    if not linked:
+        return None
+    return functools.partial(withdrawn_before_post, ctx, {**({"held_heads": held} if held else {}),
+                                                         "linked_source_bindings": dict(linked)})
+
+
+def withdrawn_before_post(ctx: Any, evidence: Dict[str, Any]) -> None:
+    from ouroboros.delegate_resume import StartHeld
+    from ouroboros.gateways.claudexor import ClaudexorUnavailable
+
+    try:
+        check_replay_inputs(ctx, evidence)
+    except StartHeld as exc:
+        raise ClaudexorUnavailable("linked_inputs_withdrawn", "The captured note revisions and permission for the "
+                                   "linked words could not be confirmed after staging, so no run request was "
+                                   "submitted and no linked words were sent.") from exc
+
+
 def request_shape(body):
     """Bounded no-write evidence, never a replay envelope. A staged copy's return reads its producer's binding here."""
     body = body if isinstance(body, dict) else {}
@@ -99,7 +157,8 @@ def pending_invocations(
                 "operation_id": str(row.get("operation_id") or ""),
                 "request": row.get("request") if isinstance(row.get("request"), dict) else None,
                 "request_ref": row.get("request_ref"),
-                **head_references(row),
+                **replay_input_evidence(row),
+                **({"held_heads_inline": True} if row.get("held_heads_inline") else {}),
                 **({"request_shape": copy.deepcopy(row["request_shape"])} if "request_shape" in row else
                    {"request_shape": request_shape(row["request"])} if isinstance(row.get("request"), dict) else {}),
                 "route": str(row.get("route") or ""),
@@ -244,7 +303,10 @@ def current_rows(root, rows):
         source = facts["request"]
         for record in projected:
             record.update(decision_facts(facts))
-            record.update(store_facts(source), **head_references(source))  # a cached projection may predate a fact its row holds
+            # A cached projection may predate a fact its row holds. Retain both proof and storage encoding.
+            record.update(store_facts(source), **replay_input_evidence(source))
+            if source.get("held_heads_inline"):
+                record["held_heads_inline"] = True
             if isinstance(facts.get("containment_fault"), dict):  # the open row's own incident (``remote_stops``)
                 record["containment_fault"] = copy.deepcopy(facts["containment_fault"])
             if facts.get("remote_start_phase"):  # how far its remote start got (``remote_engines``)

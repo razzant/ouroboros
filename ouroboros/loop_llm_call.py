@@ -39,6 +39,7 @@ from ouroboros.model_wait import (
     RoundQuotaAttempt, OWNER_WORDS_WAITING, ModelWaitInterrupted, current_model_wait, model_wait_reason, propagate_model_control,
 )
 from ouroboros.llm_stream import LATER_OUTPUT_LIMIT_USAGE_KEY, ProviderStreamError
+from ouroboros.held_note_relay import LinkedRowsWithheld, queue_wait_admission, revalidate_acting
 from ouroboros.primary_route_observation import recorded_stream_403
 from ouroboros.openai_chat_dispatch import CUSTOM_RECEIPTS_USAGE_KEY, pop_custom_validation_receipts
 from ouroboros.llm_attempt import PROVIDER_POLICY_REFUSAL, _is_provider_policy_refusal, is_size_refusal, single_physical_send, track_physical_attempts
@@ -193,6 +194,11 @@ ROUND_STARTED_KEY = "_llm_round_started"
 # This call's attempts that carried the candidate its send seam admitted for my Max ask ({attempt: sha}, written by
 # ``loop_routes._FirstContactHint.heard``); a timeout repeat granted over one names it and its recipient (``exact_repeat_grant``).
 MAX_ASK_ATTEMPTS_KEY = "_max_ask_attempts"
+
+
+def round_sent_before(usage: Dict[str, Any], round_idx: Any) -> bool:
+    """Whether this logical round already started a send (``ROUND_STARTED_KEY``): its next one is prepared anew."""
+    return (usage.get(ROUND_STARTED_KEY) or {}).get("round_id") == f"{usage.get('execution_id')}:round:{round_idx}"
 
 
 def _save_timeout_repeat(usage: Dict[str, Any], *, failed: bool = False) -> None:
@@ -688,6 +694,8 @@ def classify_llm_exception(exc: Exception, safe_error: str = "") -> LlmErrorClas
     if isinstance(exc, ProcessingNotStarted):
         return LlmErrorClassification("provider_error", False, _exception_status_code(exc))
     if getattr(exc, "stream_rejected", False): return LlmErrorClassification("provider_error", False)  # complete wire judged unusable: a local verdict, never a same-model repeat
+    if isinstance(exc, LinkedRowsWithheld):  # the host's own refusal after a queue wait: a next attempt, if any, prepares anew
+        return LlmErrorClassification("provider_error", getattr(exc, "retryable", True), None, exc.code)
     if str(getattr(exc, "code", "")).startswith("ollama_") and hasattr(exc, "retryable"): return LlmErrorClassification(exc.kind, exc.retryable, _exception_status_code(exc), exc.code)  # native Ollama verdicts (llm_ollama_wire) type their own repeat
     if getattr(exc, "code", "") == "model_outcome_unknown":
         return LlmErrorClassification("provider_outcome_unknown", False)
@@ -1169,19 +1177,16 @@ def _send_main_candidate(
     from ouroboros.config import get_runtime_mode
     from ouroboros.consciousness_authority import effective_runtime_mode
     from ouroboros.llm_routing import with_work_route_options
+    from ouroboros.serving_preferences import work_route_state
 
-    work_opts = getattr(tool_ctx, "active_route_options", None) if tool_ctx is not None else None
-    work_route = str(getattr(tool_ctx, "active_route_options_route", "") or "") if work_opts is not None else ""
-    work_by = str(getattr(tool_ctx, "active_route_options_by", "mind") or "mind") if work_opts is not None else "mind"
-    if work_opts is None and tool_ctx is not None:
-        sub_cfg = (getattr(tool_ctx, "task_metadata", None) or {}).get("configured_subagent")
-        if isinstance(sub_cfg, dict) and isinstance(child_opts := sub_cfg.get("route_options"), dict):
-            work_opts, work_route = child_opts, str(sub_cfg.get("route_options_route") or "")
+    # This candidate's own route: a fallback candidate takes its own work options, never another route's.
+    work = work_route_state(tool_ctx).choice(model) if tool_ctx is not None and not use_local else None
     eff_rt_mode = effective_runtime_mode(get_runtime_mode(), getattr(tool_ctx, "task_metadata", None) or {}) if tool_ctx is not None else ""
     route_scope = (
         contextlib.nullcontext()
-        if work_opts is None and not eff_rt_mode
-        else with_work_route_options(work_opts, route=work_route, by=work_by, runtime_mode=eff_rt_mode)
+        if work is None and not eff_rt_mode
+        else with_work_route_options(work.options if work else None, route=model,
+                                     by=work.by if work else "mind", runtime_mode=eff_rt_mode)
     )
     # Main's clock line per physical send; the consumed one joins ``canonical_messages``.
     with model_concurrency.model_call_scope(model, use_local, deadline_ts), binding, route_scope, main_send_scope(
@@ -1310,7 +1315,7 @@ def call_llm_with_retry(
     replaces (a refused candidate's ordinary resend), whose limits and pauses go on. ``tools_optional``: every send
     asks it whether it may go without its catalogue (``loop_routes.catalogue_optional``; ``LLMClient.chat``)."""
     from ouroboros.model_slots import resolve_processing_preference
-    from ouroboros.physical_attempt_context import with_wire_admission
+    from ouroboros.physical_attempt_context import with_queue_wait_admission, with_wire_admission
     from ouroboros.transport_custody import LegacyResumeSend, legacy_resume_send, legacy_resume_send_available
     processing_preference = resolve_processing_preference(model_role, override=processing_preference)
     _replace_response_meta(response_meta_out)
@@ -1363,8 +1368,9 @@ def call_llm_with_retry(
         try:
             timed("event_put", emit_cognitive_operation_event, event_queue, task_id=task_id, operation_id=llm_call_id,
                   phase="started", kind="llm", task_attempt=task_attempt, execution_id=execution_id, round_id=round_id)
+            withheld = attempt > first_attempt and revalidate_acting(getattr(owner, "tool_context", None), messages, send_messages)
             if send_messages is None or TIMEOUT_REPEAT_KEY not in accumulated_usage or (letter_send and attempt == 1):
-                send_messages = initial_messages if attempt == 0 and initial_messages is not None else _prepare_main_messages(
+                withheld, send_messages = False, initial_messages if attempt == 0 and initial_messages is not None else _prepare_main_messages(
                     messages, model=model, model_role=model_role, model_account_override=account,
                     llm=llm, accumulated_usage=accumulated_usage, drive_root=drive_root, task_id=task_id,
                     event_queue=event_queue, use_local=use_local, task_attempt=task_attempt, deadline_ts=deadline_ts, round_idx=round_idx,
@@ -1426,8 +1432,9 @@ def call_llm_with_retry(
             attempts.prepared_messages(send_messages)
             wire = (lambda request, candidate, reservation: _admit_letter(letter, request, candidate, reservation)) if letter else None
             quota = RoundQuotaAttempt(accumulated_usage, activity_attempt, round_idx)
-            wire = exact_repeat_admission(accumulated_usage.get(TIMEOUT_REPEAT_KEY), wire, call_ids)
-            with (strict, with_wire_admission(wire), track_physical_attempts(attempts),
+            wire = exact_repeat_admission(accumulated_usage.get(TIMEOUT_REPEAT_KEY), wire, call_ids, withheld=withheld)
+            queued = queue_wait_admission(getattr(owner, "tool_context", None), messages, send_messages, candidate_predicate is not None)
+            with (strict, with_wire_admission(wire), with_queue_wait_admission(queued), track_physical_attempts(attempts),
                   observe_dispatch(attempts.dispatch_observer(call_identity, quota.seen))):
                 msg, usage = _send_main_candidate(
                     llm, kwargs, model=model, use_local=use_local, deadline_ts=deadline_ts,

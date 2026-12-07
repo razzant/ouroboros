@@ -393,7 +393,7 @@ def test_a_session_start_holds_the_heads_its_names_claim_whole_and_a_declared_on
     heads' too, only once a note claims the room. The work order and its fingerprint never move."""
     from ouroboros import held_notes
     from ouroboros.knowledge import resolve_knowledge_address, write_knowledge_note
-    from ouroboros.memory_view_events import CARRIED_NAMES
+    from ouroboros.memory_view_events import CARRIED_NAMES, carried_names
     from ouroboros.projects_registry import bind_task_to_project, create_project
     from ouroboros.subagent_work_order import DECLARED_SESSION_NOTE, session_host_references
     from ouroboros.tools import control
@@ -410,8 +410,11 @@ def test_a_session_start_holds_the_heads_its_names_claim_whole_and_a_declared_on
         return nanny, session_host_references(nanny, target_root=str(tmp_path), source_root=str(tmp_path))
 
     _event, _stored, plain = _schedule(_root(tmp_path), subagent_id="session-builder")
-    assert CARRIED_NAMES not in plain["metadata"]
+    assert carried_names(plain) == (f"room:{room}",)  # the source room survives even before any claim exists
+    plain_text, plain_fingerprint = compile_external_work_order(plain), work_order_fingerprint(plain)
     nanny, quiet = started(plain)
+    assert "## Held knowledge notes" not in quiet and nanny._session_held_heads is None
+    assert compile_external_work_order(plain) == plain_text and work_order_fingerprint(plain) == plain_fingerprint
     with monkeypatch.context() as patch:
         patch.setattr(held_notes, "turn_sections", lambda *_a, **_kw: [])
         assert started(plain)[1] == quiet and nanny._session_held_heads is None
@@ -543,19 +546,15 @@ def test_the_parent_is_told_what_a_child_and_a_session_start_with():
     start = next(tool for tool in delegate.get_tools() if tool.name == "delegate_start").schema["parameters"]["properties"]
     prompt = start["prompt"]["description"]
     context, selection = schedule["context"]["description"], schedule["input_sources"]["description"]
-    for text in (context, prompt):
-        for fact in ("my human's words", "marks", "knowledge outline", "none of my other memory"):
-            assert fact in text
-        assert "selected" in text and "knowledge_notes" in text
-        automatic = text.partition("Only shared input adds")[2].partition(".")[0]
-        assert "linked heads" in automatic
-        room_notes = automatic.replace("linked heads", "")
-        assert "room-claiming" in room_notes and "heads" in room_notes
-        assert "knowledge_notes" not in automatic
+    for text in (selection, prompt):
+        assert all(fact in text for fact in ("my human's words", "marks", "knowledge outline", "knowledge_notes"))
+    assert "Shared input adds claimed and linked note heads, not the whole room" in prompt
+    assert "new start or Continue can carry eligible linked sources' whole rows" in prompt
+    assert "refuses with ranges rather than cutting rows" in prompt
     assert "selections work with declared input" in schedule["knowledge_notes"]["description"]
     assert "even with declared input" in start["knowledge_notes"]["description"]
 
-    assert "input_sources" in context and "starting context" in context
+    assert "See input_sources for what the host adds" in context and "does not attach the whole conversation" in context
     for fact in ("reference context", "not instructions", "purpose", "prior decisions", "material paths", "work order"):
         assert fact in context
     assert "why the work exists" in prompt and "the host supplies the canonical work order" in prompt
@@ -569,6 +568,7 @@ def test_the_parent_is_told_what_a_child_and_a_session_start_with():
     assert "SYSTEM/BIBLE" in common and "task authority" in common
     assert "the body map" in common and "the body map" not in shared
     assert "room-claiming and linked note heads" in shared
+    assert "eligible linked sources' complete rows" in shared and "recorded link positions" in shared
     assert "my identity, life's top-level account" in shared and "originating words" not in selection
     # Declared excludes the automatic heads and the other shared inputs, not the explicit selection.
     assert ("without automatically loaded note heads or other shared memory (identity, life account, room page), "
@@ -707,7 +707,7 @@ def test_fresh_start_uses_only_the_versions_in_host_composed_blocks(tmp_path, mo
 
 def test_initial_session_carries_named_notes_whole_and_losing_a_note_leaves_a_gap(tmp_path, monkeypatch, named_session):
     """Exercise the automatic scheduled leaf, not only the references renderer."""
-    from ouroboros import delegate_custody as custody, held_notes, memory_view_events
+    from ouroboros import context_sections, delegate_custody as custody, held_notes, memory_view_events
     from ouroboros.subagent_bootstrap import _prepare_actor_first_bootstrap, bootstrap_before_context
     from ouroboros.subagent_runtime import delegate_start_entry, exact_start
     from ouroboros.subagent_work_order import NAMED_NOTES
@@ -715,12 +715,19 @@ def test_initial_session_carries_named_notes_whole_and_losing_a_note_leaves_a_ga
     engine, revisions, scheduled, dispatch = named_session
     head = "\n\nMEMORY DELIVERY (host instructions, separate from canonical work order)\n"
 
-    def started(session):
+    def started(session, *, linked_unread=False):
         nanny = _child(tmp_path, session)
         status = json.loads(bootstrap_before_context(nanny, session, dispatch))
         assert status["status"] == "configured_session_started", json.dumps(status, indent=2)
         request = engine.requests[-1]
-        assert request["prompt"] == compile_external_work_order(session)
+        canonical = compile_external_work_order(session)
+        if linked_unread:
+            prefix, sep, notice = request["prompt"].partition("\n\n[Host facts: new rows of a conversation ")
+            assert prefix == canonical and sep
+            assert notice.splitlines()[1:] == ["- the sources my held notes link could not be read at this start "
+                                               "(RuntimeError); none of their rows is shown here"]
+        else:
+            assert request["prompt"] == canonical
         return nanny, status["startup"], request["instructions"].split(head)[1]
 
     plain = scheduled()
@@ -770,8 +777,17 @@ def test_initial_session_carries_named_notes_whole_and_losing_a_note_leaves_a_ga
             "its text is not here.]\n\n" + _named_block(revisions, "Beta rules", "beta-rules")
             in gap and "ALPHA_DETAIL" not in gap)
     assert receipt["named_notes"]["gaps"] == [{**NAMED[0], "reason": "FileNotFoundError"}]
-    with monkeypatch.context() as patch:  # the marks and the outline cannot be read: the named notes still ride
-        patch.setattr(memory_view_events, "helper_names", lambda *_a, **_k: (_ for _ in ()).throw(RuntimeError("x")))
+    def unread(*_args, **_kwargs):
+        raise RuntimeError("synthetic read failure")
+
+    with monkeypatch.context() as patch:  # linked-source selection failed; named notes and ordinary memory survive
+        patch.setattr(memory_view_events, "helper_names", unread)
+        _, _, memory = started(broken_session, linked_unread=True)
+        assert "some claimed or linked note heads could not be read (RuntimeError)" in memory
+        assert _named_block(revisions, "Beta rules", "beta-rules") in memory
+    with monkeypatch.context() as patch:  # failure reading the outline is independent of source selection
+        patch.setattr(context_sections, "helper_navigation_sections", unread)
+        broken_session = scheduled(knowledge_notes=[NAMED[1]])
         _, _receipt, broken = started(broken_session)
     assert ("not yours.\n\nMy memory could not be read here (RuntimeError); this start carries no marks and no "
             "outline.\n\n## Named knowledge notes\n") in broken and "BETA_MORE\n\n\n" + held_notes.HELPER_NOTE in broken

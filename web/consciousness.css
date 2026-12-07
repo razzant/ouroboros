@@ -86,7 +86,7 @@ textarea.ui-control.consciousness-owner-words {
 }
 .cx-wake-time { color: var(--text-meta); font-variant-numeric: tabular-nums; }
 .cx-wake-text { min-width: 0; overflow-wrap: anywhere; color: var(--text-primary); }
-.cx-wake-outcome { font-size: var(--type-meta); color: var(--text-meta); }
+.cx-wake-outcome { font-size: var(--type-meta); line-height: inherit; color: var(--text-meta); }
 /* A narrow list (a phone, a narrow window): the time and the result share the first line, at its two ends, and the
    words take the whole width under them, as Dashboard › Consciousness lays its wakes; a long result wraps at its end. */
 @container wake-list (max-width: 30rem) {
@@ -190,7 +190,7 @@ textarea.ui-control.consciousness-owner-words {
 .consciousness-wake-facts.is-line { margin: 0; }
 .consciousness-wake-checks { display: flex; flex-wrap: wrap; gap: var(--space-1); }
 .consciousness-wake-checks .skills-chip { white-space: normal; overflow-wrap: anywhere; }
-.consciousness-wake-note-label { margin: var(--space-2) 0 var(--space-1); color: var(--text-meta); font-size: var(--type-meta); font-weight: 600; }
+.consciousness-wake-note-label { margin: var(--space-2) 0 var(--space-1); color: var(--text-meta); font-size: var(--type-meta); line-height: inherit; font-weight: 600; }
 .consciousness-wake-note { overflow-wrap: anywhere; color: var(--text-primary); }
 .consciousness-wake-note > :first-child { margin-top: 0; }
 .consciousness-wake-note > :last-child { margin-bottom: var(--space-2); }

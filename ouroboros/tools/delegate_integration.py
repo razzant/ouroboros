@@ -218,7 +218,8 @@ def _validated_invocation(drive: Any, retry_token: str, task_id: str,
                            retry_of=retry_token)
     body = record.get("request")
     prompt = body.get("prompt") if isinstance(body, dict) else None
-    if not isinstance(prompt, str) or not prompt:
+    if not isinstance(prompt, str) or (not prompt and not (
+            isinstance(thread := body.get("_thread_id"), str) and thread)):
         return None, _fail("delegate_start", "invocation_request_unrecorded",
                            "That invocation's durable row carries no canonical request "
                            "body, so it cannot be replayed byte-identically. Its outcome "
@@ -351,6 +352,7 @@ class _RetryBinding(NamedTuple):
     row_processing: Optional[str]  # the configured row's own tier as recorded; None on a row that recorded none
     named_notes: Optional[Dict[str, Any]]  # the knowledge notes the original start sent, by address and revision
     registration_workspace: Optional[str] = None  # the start's recorded workspace fact; None on an older row
+    source_evidence: Optional[Dict[str, Any]] = None
 
 
 def _resolve_retry_invocation(ctx: ToolContext, drive: pathlib.Path, retry_token: str, text: str, *,
@@ -370,6 +372,7 @@ def _resolve_retry_invocation(ctx: ToolContext, drive: pathlib.Path, retry_token
     authority target, and the recorded snapshot must still exist on disk.
     """
     from ouroboros.delegate_continuation import replayed_custody
+    from ouroboros.delegate_pending import replay_input_evidence
     from ouroboros.subagents import DelegatedRunShape, DelegationRoute
 
     record, refusal = _validated_invocation(
@@ -502,6 +505,7 @@ def _resolve_retry_invocation(ctx: ToolContext, drive: pathlib.Path, retry_token
         row_processing=record["row_processing"] if isinstance(record.get("row_processing"), str) else None,
         named_notes=deepcopy(record["named_notes"]) if isinstance(record.get("named_notes"), dict) else None,
         registration_workspace=record.get("registration_workspace"),
+        source_evidence=replay_input_evidence(record),
     ), None
 
 
@@ -1371,16 +1375,6 @@ def payload_host_instructions(text: str, skill_name: str) -> str:
         "review then re-runs before the new content is relied on.")
 
 
-def claimed_start_request(drive: pathlib.Path, *, actor_ctx: Any = None,
-                          initial_bootstrap: bool = False, serving_store_id: Any = "", gateway: Any = None,
-                          **request_row: Any) -> Tuple[bool, Dict[str, Any]]:
-    """The pre-POST custody decision; each private capture has its own admission."""
-    from ouroboros.delegate_start_claims import claimed_start_request as claim
-
-    return claim(drive, actor_ctx=actor_ctx, initial_bootstrap=initial_bootstrap,
-                 serving_store_id=serving_store_id, gateway=gateway, **request_row)
-
-
 def _payload_mutation_authority(
     ctx: ToolContext, drive: pathlib.Path, bucket: str, skill_name: str,
     binding: Any, access: str = "workspace_write", *, prior: Optional[_RunCustody] = None,
@@ -1580,7 +1574,6 @@ __all__ = [
     "_validated_invocation",
     "capture_terminal_patch_for_drive",
     "capture_stranded_patch",
-    "claimed_start_request",
     "integrate_payload_patch",
     "payload_content_hash",
     "payload_host_instructions",
