@@ -1,7 +1,9 @@
 """A legacy recorded scratch whose real ``obs-*`` directory has another device/inode is kept, never repaired.
 
-A reboot can renumber a device, so a valid ownership record may name a real scratch directory under an
-identity it no longer has; another run may still use that directory. Only that case becomes the visible
+A valid ownership record may name a real scratch directory under an identity it no longer has (another
+inode, or a device shift the macOS reboot rule does not accept); another run may still use that directory.
+A macOS reboot that only renumbers the minor device (same inode, on the parent's device, same major
+device) is verified again and released. Only an unverified identity becomes the visible
 hold ``identity_unverified``: the directory and its markers stay untouched, the record's exact bytes move
 into a ``<task>+scratch-<token>`` handoff entry of its own, and the rest of the retired drive (its other,
 proven scratch included) is released. A malformed, unreadable, vanished, foreign, linked or non-directory
@@ -15,6 +17,7 @@ import json
 import os
 import pathlib
 import tempfile
+import types
 
 import pytest
 
@@ -48,9 +51,9 @@ def _started(tmp_path, **kwargs):
 
 
 def _unverify(record: pathlib.Path) -> list:
-    """Renumber the recorded device as a reboot can: same real directory, another recorded identity."""
+    """Mutate recorded identity (inode shift) so legacy fallback rejects it as identity_unverified."""
     row = json.loads(record.read_text(encoding="utf-8"))
-    row["identity"] = [row["identity"][0] + 1, row["identity"][1]]
+    row["identity"] = [row["identity"][0] + 1, row["identity"][1] + 1]
     record.write_text(json.dumps(row), encoding="utf-8")
     return row["identity"]
 
@@ -71,7 +74,7 @@ def _settled(data, task_id="task-1"):
 
 
 def _two_scratch_drive(tmp_path):
-    """task-1's drive: snap-1 (an environment, its record renumbered) and snap-2 (proven, disposable)."""
+    """task-1's drive: snap-1 (an environment, its record unverified) and snap-2 (proven, disposable)."""
     data, held = _started(tmp_path)
     plain = pathlib.Path(_prepare(tmp_path, _Catalog(GRANTED), key="snap-2").scratch)
     (plain / "work.txt").write_text("disposable\n", encoding="utf-8")
@@ -122,7 +125,7 @@ def test_an_unverified_scratch_keeps_its_record_and_releases_its_proven_sibling(
 
 
 def test_negative_control_the_former_contract_pinned_the_whole_entry(tmp_path, monkeypatch):
-    """The defect this repairs: treating the renumbered identity as an invalid record kept the whole retired
+    """The defect this repairs: treating the unverified identity as an invalid record kept the whole retired
     drive (removal_failed) and with it the proven sibling's scratch. Reproduced by restoring that contract."""
     data, held, plain, _recorded, _bytes = _two_scratch_drive(tmp_path)
     entry = _settled(data)
@@ -249,6 +252,46 @@ def test_a_new_start_still_refuses_the_unverified_directory(tmp_path):
     assert row["holder"] == "task" and row["hold"] == "identity_unverified" and not row["valid"]
 
 
+def test_a_macos_reboot_renumbered_device_with_the_same_inode_is_released_and_a_link_stays_held(tmp_path, monkeypatch):
+    """A reboot that renumbers the volume's minor device leaves the same directory: same inode, on its parent's
+    device, same major device. That record is verified again and its scratch released; a link in its place is not."""
+    data, scratch = _started(tmp_path)
+    row = json.loads(_record(data).read_text(encoding="utf-8"))
+    row["identity"] = [row["identity"][0] + 1, row["identity"][1]]
+    _record(data).write_text(json.dumps(row), encoding="utf-8")
+    monkeypatch.setitem(session_scratch._legacy_identity_matches.__kwdefaults__, "darwin", False)
+    with pytest.raises(session_scratch.ScratchIdentityMismatch):
+        session_scratch.recorded_scratch(_record(data))  # the shift is accepted on macOS only
+    monkeypatch.setitem(session_scratch._legacy_identity_matches.__kwdefaults__, "darwin", True)
+    assert session_scratch.recorded_scratch(_record(data)) == scratch
+    report = release_finished_scratch(data, OVER)
+    assert report == {"released": [str(_record(data).parent.resolve())], "holds": [], "errors": []}
+    assert task_custody.remove_custody_trash(data)["removed"] == 1 and not scratch.exists()
+    data, scratch = _started(tmp_path / "linked")
+    row = json.loads(_record(data).read_text(encoding="utf-8"))
+    real = scratch.with_name(scratch.name + "-real")
+    scratch.rename(real)
+    scratch.symlink_to(real, target_is_directory=True)
+    row["identity"] = [real.lstat().st_dev + 1, real.lstat().st_ino]
+    _record(data).write_text(json.dumps(row), encoding="utf-8")
+    with pytest.raises(ValueError, match="not the recorded scratch directory"):
+        session_scratch.recorded_scratch(_record(data))
+
+
+def test_the_reboot_rule_needs_the_same_inode_the_parents_device_and_the_same_major_device():
+    match = session_scratch._legacy_identity_matches
+    makedev = getattr(os, "makedev", lambda major, minor: (major << 24) | minor)  # the rule's own fallback encoding
+    seen = types.SimpleNamespace(st_dev=makedev(1, 7), st_ino=42)
+    recorded = [makedev(1, 5), 42]
+    assert match(seen, recorded, windows=False, darwin=True, parent_dev=seen.st_dev)
+    assert not match(seen, [recorded[0], 43], windows=False, darwin=True, parent_dev=seen.st_dev), "another inode"
+    assert not match(seen, recorded, windows=False, darwin=True, parent_dev=seen.st_dev + 1), "a foreign parent"
+    assert not match(seen, recorded, windows=False, darwin=True, parent_dev=None), "no parent seen"
+    assert not match(seen, recorded, windows=False, darwin=False, parent_dev=seen.st_dev), "not macOS"
+    other = types.SimpleNamespace(st_dev=makedev(2, 7), st_ino=42)
+    assert not match(other, recorded, windows=False, darwin=True, parent_dev=other.st_dev), "another major device"
+
+
 def test_a_live_or_kept_tasks_record_waits_for_its_task_whatever_its_identity(tmp_path):
     data, scratch = _started(tmp_path, status="running")
     _unverify(_record(data))
@@ -259,7 +302,7 @@ def test_a_live_or_kept_tasks_record_waits_for_its_task_whatever_its_identity(tm
 
 
 def _nested_entry(tmp_path):
-    """A retired drive with a headless child's records: a renumbered one and a proven one."""
+    """A retired drive with a headless child's records: an unverified one and a proven one."""
     data = tmp_path / "data"
     parent = test_environment.session_scratch_parent()
     entry = data.joinpath(*TRASH, "task-1-0123456789ab")
@@ -271,7 +314,7 @@ def _nested_entry(tmp_path):
         owner = entry / "task_drives" / "child-1" / SESSION_SCRATCH_DIRNAME / key
         owner.mkdir(parents=True)
         (owner / "scratch.json").write_text(json.dumps({"schema_version": 1, "path": str(scratch),
-                                                       "identity": [seen.st_dev + renumber, seen.st_ino]}), encoding="utf-8")
+                                                       "identity": [seen.st_dev, seen.st_ino + renumber]}), encoding="utf-8")
         rows[key] = (scratch, (owner / "scratch.json").read_bytes())
     return data, entry, rows
 
