@@ -1098,6 +1098,15 @@ class BodyRuntime:
             targets = [(entry.run_id, self.seen.get(entry.run_id)) for entry in entries]
         try:
             supported = observation.wait_many_supported(gateway, timeout_sec=SHORT_POLL_TIMEOUT_SEC)
+        except ClaudexorUnavailable as exc:
+            # Only the catalog read escapes the question (its probe keeps its own outcomes): it says nothing about
+            # the wait route. A hole leaves the runs unanswered as below; any other failed read (an unread catalog
+            # among them) is "not supported this beat", as ``_observe`` reads it: nothing remembered, asked again.
+            if observation.is_observation_hole(exc):
+                self._unanswered(entries, exc, gateway)
+                return
+            supported = False
+        try:
             wake = observation.wait_attention(gateway, targets, wait_sec=_TICK_SEC if hold else 0.0,
                                               timeout_sec=SHORT_POLL_TIMEOUT_SEC) if supported else None
         except ClaudexorUnavailable as exc:

@@ -1555,9 +1555,18 @@ def test_a_cyber_pro_commit_adviser_still_running_keeps_its_own_round_beside_the
         assert (adviser_root / "docs" / "new_note.md").read_text(encoding="utf-8") == staged_note, "the adviser's stays"
 
     if collect == "reference":  # its settled record is read back at $0; the operation stays in its own custody
+        repo = Path(staged_body["repo"])
+        # #4987: the handback keeps the hand-staged bytes, so the hand unstages them to read the record back
+        # without the paid gate; a plain mixed reset (the cherry-pick ran with --no-commit and left no sequencer state)
+        assert not (repo / ".git" / "CHERRY_PICK_HEAD").exists()
+        assert shared.git(repo, "write-tree") == staged_body["staged_tree_sha"], "the handback kept the staged tree"
+        shared.git(repo, "reset", "-q")
         read = git_mod._commit_reviewed(ctx, review_reference=returned_reference(first))
         assert '"aggregate": "NOT_PERFORMED"' in read and "no new reviewer was sent" in read and len(sends) == 3, read
         assert not receptive or adviser_root.is_dir(), "the read-back leaves the adviser's custody and checkout"
+        assert shared.git(repo, "write-tree") == shared.git(repo, "rev-parse", "HEAD^{tree}"), "the read staged nothing"
+        shared.git(repo, "add", "-A")
+        assert shared.git(repo, "write-tree") == staged_body["staged_tree_sha"]
     again = call(**ask)
     later = sends[3:]
     assert [send["slot_id"] for send in later] == ["t2"] and later[0]["reconcile_only"] is True, (again, later)

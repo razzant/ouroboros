@@ -313,7 +313,10 @@ Four sizes. There is no fifth.
 | `--type-page` | 24px | Page / wizard step title, and display text (a login code) |
 
 Line heights: `--line-meta` (1.35) for short meta lines, `--line-body` (1.5) for
-prose, `--line-title` (1.3) for headings.
+prose, `--line-title` (1.3) for headings. Small text meant for several lines (a caption, a note, help) is never led
+tighter than `--line-meta`: its rule states that leading where it sets the size, or keeps the looser one its context
+gives. A one-line label keeps its control's leading, even when a long name wraps. A rule that sets the small size
+states its leading.
 
 Rules:
 
@@ -2077,7 +2080,7 @@ A chat transport shows such a request as the host's note on where to enter it, w
 
 A task that cannot continue without the owner is one System message in the feed, stamped when first seen: the task, one sentence (none where its own control already says it: a plain resume pause beside Resume), its own controls (revision-bound model access, Resume/Stop, children's included; activity counts each work once, its subagents within it). Sign-in, unobservable automatic access, disabled automatic continuation, budget pauses and Resume-only holds qualify; viable automatic account/quota recovery, queues, self-waking sleep, background scope verification and own Pause stay quiet. Deduplicate the same quiz/wait identity, not all waits on a task; once a complete census drops the row, its controls go inert and it leaves unseen at rest. Missing action evidence stays unavailable (a row no census names now keeps its message, its controls and Project reference withdrawn); visibility never authorizes login, budget changes or automatic Resume.
 
-Work a Panic stopped comes back only by choice: one System message, `Stopped by Panic`, names every room's such work from the host's census of saved work, each with a check box, none chosen, and the `Stop…` its card had. `Choose all N` counts the rows a read offers now; it and `nothing waits` stand only on today's census saying its list is whole. The host's own word that it is not stands until a read says it is, after the last answer and through a missing read; with no row read Main holds no message: a host still starting is said by its bar's `Starting…`, and a ready host's word is one toast per episode, claiming no Panic, stop or work, its Retry a read that says so again when the list still is not whole. It stands until a whole read ends the episode; one the person closed stays closed for that run of the host, and Main left and returned to, or the tab reloaded, shows it again only on a ready host's fresh word. A host silent on it is taken as neither. `Resume N selected` sends each chosen work's own Resume once, in census order, with the stop it was chosen under; each row says that stop's answer (accepted in its door's words, which is not running; refused in the host's; changed since chosen; no answer, never retried), an answer about a stop since changed reads as the earlier one's, and what was not chosen stays stopped. A work's Stop stands while its card grants it, whatever its Resume answered, and waits only for its own answer. Opening, reconnecting and repainting send nothing; the pill counts the message as one action and lands on its first box. It replaces only an owner-action card offering just that Resume; a card for anything else (a spending limit, a restart, model access) and a work the list cannot name keep their own.
+Work a Panic stopped comes back only by choice: one System message, `Stopped by Panic`, names every room's such work from the host's census of saved work, each with a check box, none chosen, and the `Stop…` its card had. `Choose all N` counts the rows a read offers now; it and `nothing waits` stand only on today's census saying its list is whole. The host's own word that it is not stands until a read says it is, after the last answer and through a missing read; with no row read Main holds no message: a host still starting is said by its bar's `Starting…`, a saved queue not in the host's custody is quiet (and withdraws a toast standing), and a ready host's failed census read is one toast per episode, claiming no Panic, stop or work, its Retry a read that says so again when the list still is not whole; a host that gives no reason, or one the page does not know, is judged by its word alone. It stands until a whole read or a quiet reason withdraws it, and Main left and returned to, or the tab reloaded, shows it again only on a ready host's fresh word. One the person closed stays closed for that run of the host, whole reads and quiet reasons included; the host's next run tells it again. A host silent on it is taken as neither. `Resume N selected` sends each chosen work's own Resume once, in census order, with the stop it was chosen under; each row says that stop's answer (accepted in its door's words, which is not running; refused in the host's; changed since chosen; no answer, never retried), an answer about a stop since changed reads as the earlier one's, and what was not chosen stays stopped. A work's Stop stands while its card grants it, whatever its Resume answered, and waits only for its own answer. Opening, reconnecting and repainting send nothing; the pill counts the message as one action and lands on its first box. It replaces only an owner-action card offering just that Resume; a card for anything else (a spending limit, a restart, model access) and a work the list cannot name keep their own.
 
 One amber pill among the composer's pills (their row, height and type, at its end; `--status-warn-*`) counts the unanswered questions and owner actions — `1 question`, `3 questions`, `1 action`, `4 waiting` — and shows only while one of them is off screen; a narrow row keeps the glyph and number. A room's mark and Ouroboros's picture (on his card, for a Project's) turn amber for the same questions; the sidebar feed holds the row of a listed Project whose room is the owner's turn for as long as Main's pill keeps its question (the same reads keep and drop both). Each press shows the next, oldest first, cycling: the card head lands under the chat header and the question text takes focus, never the answer field, so no touch keyboard opens; an action's landing focuses its explicit Resume while a press of it would act — the pill leads to the door, it never sends it. A question outside the loaded history mounts at its own date under the existing history note; there is no history seek.
 
@@ -2313,7 +2316,15 @@ from below its place) while the older cards emerge from the stack's place, all o
 `--ease-sheet` and nothing overshooting (owner, 25 Oct); folding moves no card, only the
 ledges settle under the front card; a new note slides 24 px in from the side its room
 lies on (Main from the left, a Project arriving in Main from the right); reduced motion
-fades and lets nothing travel. The capsules are real buttons with the touch hit area, the
+fades and lets nothing travel. In Main, clean completed background work cards (external
+place turns, quiet own-clock wake-ups, and clean quiet scheduled runs with no warnings,
+review flags, or messages sent to Main) join the same chronological stack beside relay
+notes (`chat_relay_deck.js`): a stack with background cards reads `N updates` (or `N+ updates`
+when the topmost stack touches the loaded history edge; relay-only stacks stay `N notes`),
+keeps the blue `Your words in N earlier notes` mark on the closed front card whenever a
+tucked note holds owner words, preserves open Details/Reviews/focus without auto-tucking,
+and keeps open cards as containers whose own controls act (`Details`, `Reviews N`, row menu).
+The capsules are real buttons with the touch hit area, the
 face is not a second tab stop, focus follows the stack's one control only when it had it,
 the ledges are hidden from assistive technology, and a column fanned at the bottom of a
 room that does not fit scrolls its first card under the header, folding returning to the
@@ -2322,7 +2333,8 @@ Telegram receives only a relay that passes his words, as plain text. Main keeps
 its one receipt line. A letter to the owner's other Ouroboros stays in its work's room: one state line, unstacked notes
 for its question, the answer and only a reply addressed to it. The row menu (right-click, Shift+F10, ContextMenu on the focused
 row, long press on touch) offers Reply, Copy, Open project and a work card's
-Resume, Pause and Stop… exactly when the card does. Esc/outside press closes it
+Turn into project, Resume, Pause and Stop… exactly when the card does (Turn into project
+is gated by the server's `convertible_to_project` rule on unbound convertible Main roots). Esc/outside press closes it
 and returns focus. Links, selected words and fields keep their native content menu;
 the desktop shell removes only commands that cannot work there (navigation away, stalls or no-ops).
 On touch the row sinks a little while held and lifts over the dimmed feed while its
@@ -2793,7 +2805,7 @@ attention or a bare outcome (owner 16.09: real work is a card, a greeting is
 nothing). Reviews, children, evidence, narration or tool errors give managed
 roots and direct turns the same card: a coined name or narration headline
 (`Task activity` when finished without either; untitled while Working), status,
-host-attested Stop, and `Turn into project` in Main unless bound. A naming refusal
+host-attested Stop, and server-gated `Turn into project` (`convertible_to_project`) on unbound convertible Main roots. A naming refusal
 explains why and leaves the card and button for explicit retry. Bound turns route
 later rows like `move_to_project`. The foot
 holds metadata and one action row: Turn into project, Resume, Stop…, one
@@ -3463,7 +3475,8 @@ value is written when its field is left, and its line says `Saved`, the value it
 secret: `Saved` alone). A change that waits says when in that line, as the server answers: from the next model
 call or wake, to new tasks, after restart, on the local model's restart; while a restart waits the row shows both
 values. A refusal keeps the typed text and says why. Raising Access, lowering a Safety level, opening to the
-network, turning automatic grants on and a removal ask first. An editor of several fields and the owner's rules
+network, turning automatic grants on, updating the local runtime past the version Ouroboros is verified with and a
+removal ask first. An editor of several fields and the owner's rules
 keep their own Save.
 
 **Claudexor engines** (a Settings page beside Accounts and keys): an engine runs Claude Code, Codex,

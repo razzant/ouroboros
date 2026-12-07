@@ -343,7 +343,9 @@ def confirm_computer(ctx: Any, snapshot: Mapping[str, Any], label: str, *, door:
         return None
     task, chat = _choice_context(ctx)
     raw = {key: value for key, value in args.items() if key not in {"computer_confirmation", "_resolved_binding"}}
-    selected = {key: value for key, value in snapshot.items() if key != "selected_at"}
+    # The card names the call and its recipient: host-captured context (when it was selected, the delegating
+    # work's level a queued Auto leaf starts from) is not part of either, so a repeat is the same card.
+    selected = {key: value for key, value in snapshot.items() if key not in ("selected_at", "work_effort")}
     fingerprint = _digest([door, task, chat, getattr(ctx, "project_id", "") or "", geometry, raw, selected])
     key = f"one-computer:{fingerprint}"
     quiz, _ = contact_identity(task, "quiz", {}, key)

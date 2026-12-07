@@ -325,7 +325,10 @@ def test_an_svg_task_file_keeps_bytes_and_view_but_gets_no_script_or_origin(tmp_
 def test_a_page_among_task_files_is_a_download_with_no_script_or_origin(tmp_path, name, kind):
     """A file a browser would run as a page (send_file's link and its card's Open reach it on this origin) keeps its
     exact bytes, type, HEAD and Range reads and is a download: opened any way it gets no script, no application
-    origin and no sniffing. A text file beside it keeps its headers."""
+    origin and no sniffing. A text file beside it keeps its headers. The platform's type registry names generic XML
+    either of its two standard types (Windows: text/xml); HTML and XHTML stay exact; type parameters do not matter."""
+    xml_types = {"application/xml", "text/xml"}
+    accepted = xml_types if kind in xml_types else {kind}
     data = tmp_path / "data"
     page = b"<!doctype html><title>report</title><p>inert</p>"
     stored = artifacts.store_task_artifact_bytes(data, TASK, name, page, kind="user_file")
@@ -335,7 +338,7 @@ def test_a_page_among_task_files_is_a_download_with_no_script_or_origin(tmp_path
     policy = {"content-security-policy": "sandbox", "x-content-type-options": "nosniff",
               "content-disposition": "attachment"}
     opened = client.get(url)
-    assert opened.content == page and opened.headers["content-type"].startswith(kind)
+    assert opened.content == page and opened.headers["content-type"].split(";", 1)[0].strip().lower() in accepted
     assert {header: opened.headers.get(header) for header in policy} == policy
     head = client.head(url)
     assert (head.status_code, head.content, head.headers["content-length"]) == (200, b"", str(len(page)))

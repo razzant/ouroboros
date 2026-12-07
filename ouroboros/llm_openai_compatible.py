@@ -24,6 +24,7 @@ from ouroboros.llm_attempt import (
 from ouroboros.llm_messages import (
     ALTERNATING_TURNS_KEY, BLOCK_ROLE_KEY, STABLE_PREFIX_BLOCKS_KEY, alternating_turns,
     normalize_replayed_tool_call_arguments, project_declared_system_prefix, project_local_system_prefix,
+    strip_empty_sdk_fields,
 )
 from ouroboros.reasoning_artifacts import redundant_reasoning_text
 from ouroboros.openai_responses import (
@@ -692,9 +693,7 @@ class _OpenAICompatibleLaneMixin:
 
         # OpenAI SDK model_dump() adds nullable fields that strict OpenAI-compatible
         # providers reject as extra inputs when the message re-enters conversation history.
-        for _sdk_field in ("refusal", "annotations", "audio", "function_call"):
-            if msg.get(_sdk_field) is None:
-                msg.pop(_sdk_field, None)
+        strip_empty_sdk_fields(msg)
         annotations = msg.get("annotations") if isinstance(msg.get("annotations"), list) else []
         web_sources: List[Dict[str, str]] = []
         for annotation in annotations:

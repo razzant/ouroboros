@@ -549,36 +549,61 @@ def look_marker(state: AdvisoryReviewState, repo_key: str, look: Dict[str, Any])
 
 
 def review_participation(record: Dict[str, Any]) -> str:
-    """Strongest evidence that any seat received the input, also readable from a portable merge receipt. The verdict
-    reduces the counted seats alone (``reduce_verdict``), so a counted seat refused before launch leaves it
-    NOT_DISPATCHED beside an adviser that answered: seats and answer counts speak first, a refusal only where none
-    shows a send, and a receipt's saved word (written by the rule of its day) never outranks an answer count."""
+    """Strongest evidence that any seat received the input, over the whole wave, also readable from a portable merge
+    receipt. The verdict reduces the counted seats alone (``reduce_verdict``), so a counted seat refused before launch
+    leaves it NOT_DISPATCHED beside an adviser that answered: seats and answer counts speak first. ``answered``: a current
+    seat, counted or adviser, holds a readable answer. ``sent``: an operation, current or one a Continue superseded
+    (``prior_operations``), proves its send (an observed dispatch, a malformed reply) without one. ``refused``, ``paused``
+    and ``prepared`` prove that no operation of any seat was sent (``refused``: the wave's own refusal, or a NOT_DISPATCHED
+    aggregate over operations each terminal unsent); an operation whose send is unresolved, like a seat or operation that
+    is no readable entry, leaves ``unknown``. Money and totals are no evidence of a send, and a receipt's saved word
+    (written by the rule of its day) never outranks an answer count."""
     from ouroboros.review_execution_projection import ledger_seat_for_read
-    from ouroboros.review_ledger import ANSWERED_STATUSES, VERDICT_NOT_DISPATCHED, row_verdict
+    from ouroboros.review_ledger import ANSWERED_STATUSES, VERDICT_NOT_DISPATCHED
+
+    def unsent_operation(operation: Dict[str, Any]) -> bool:
+        return operation.get("status") == "skipped" or "not_dispatched" in (
+            str(operation.get("status") or ""), str(operation.get("operation_state") or ""))
 
     aggregate = (record.get("verdict") or {}).get("aggregate") or record.get("aggregate")
-    refused = bool(record.get("dispatch_refusal")) or aggregate == VERDICT_NOT_DISPATCHED
+    refusal = bool(record.get("dispatch_refusal"))
+    refused = refusal or aggregate == VERDICT_NOT_DISPATCHED
     rows = record.get("rows") or []
+    rows = rows if isinstance(rows, (list, tuple)) else [None]
     unsent = 0
-    sent = paused = False
+    sent = paused = unresolved = False
     for row in rows:
         if not isinstance(row, dict):
+            unresolved = True
             continue
+        priors = row.get("prior_operations") or ()
+        for prior in priors if isinstance(priors, (list, tuple)) else (None,):  # never an answer of this wave, still its send
+            if not isinstance(prior, dict):
+                unresolved = True
+            elif not unsent_operation(prior):
+                if prior.get("physical_dispatch_observed") is True or prior.get("status") in {*ANSWERED_STATUSES, "parse_failure"}:
+                    sent = True
+                else:
+                    unresolved = True
         op, status = row.get("operation_state"), row.get("status")
         if op == "pending_dispatch" and row.get("owner_pause_preparing"):
             paused = True
             unsent += 1
-        elif status == "skipped" or row_verdict(row) == VERDICT_NOT_DISPATCHED:
+        elif unsent_operation(row):
             unsent += 1
         elif op == "pending_dispatch":
-            continue
+            unresolved = unresolved or not refusal  # never launched: proven unsent under the wave's own refusal only
         elif status in ANSWERED_STATUSES:
             return "answered"
         elif ledger_seat_for_read(row).get("physical_dispatch_observed") is True or status == "parse_failure":
             sent = True
+        else:
+            unresolved = True
     if rows:
         if sent:
             return "sent"
+        if unresolved:
+            return "unknown"
         if refused:
             return "refused"
         if unsent == len(rows):

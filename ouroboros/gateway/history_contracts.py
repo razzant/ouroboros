@@ -170,6 +170,8 @@ class HistoricalTerminal(CompletionLineFields, WorkTitleField, total=False):
     wake_silent: bool
     quiet_effective: bool
     schedule_report_only: bool
+    convertible_to_project: bool
+    main_message_sent: bool
 
 
 class DeclaredAuthor(TypedDict, total=False):
@@ -321,6 +323,8 @@ class ChatHistoryMessage(HostNoticeField, AgentNoteFields, CompletionLineFields,
     place_origin: Dict[str, Any]
     wake_silent: bool
     quiet_effective: bool
+    convertible_to_project: bool
+    main_message_sent: bool
     model_waits: Dict[str, Any]  # system_type task_model_wait: wait_id -> the wait's latest revision
     lifecycle_virtual: bool  # the running skill operation, rebuilt on every read, never stored
     review_group: Dict[str, Any]  # folded skill review attempts of one task-bound group

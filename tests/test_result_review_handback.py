@@ -394,9 +394,10 @@ def test_a_receipt_carries_another_waves_readiness_without_counting_that_review_
 
 def test_a_received_outcome_survives_the_checkpoint_and_shown_keeps_its_string_shape(tmp_path, monkeypatch):
     """The working checkpoint carries the trace as JSON: a tool-returned outcome stays received after a
-    round-trip. ``_result_review_shown`` stays a set of strings (an outcome identity each; a $0 refusal's is its
-    record id), so a restored JSON list still reads; a bare record id of a record with seat outcomes is not its
-    identity and hands that outcome back once, never suppresses it."""
+    round-trip, and so does a handback's full show (kept in the trace under its record id). ``_result_review_shown``
+    stays a set of strings (an outcome identity each; a $0 refusal's is its record id), so a restored JSON list still
+    reads; a bare record id of a record with seat outcomes, all that step and trace kept, is not its identity and
+    hands that outcome back once, never suppresses it."""
     ctx = _floor_ctx(tmp_path, monkeypatch)
     _produced_answer_protocol(monkeypatch)
     monkeypatch.setattr(substrate.ReviewCoordinator, "_run_slot", _seam([], {"t1": ADVISORY}))
@@ -417,8 +418,18 @@ def test_a_received_outcome_survives_the_checkpoint_and_shown_keeps_its_string_s
     assert keys and all(isinstance(key, str) for key in keys)
     host._result_review_shown = sorted(keys)  # a JSON-restored list
     assert result_review_at_delivery(host, ANSWER, trace, shown.append) is False and len(shown) == 1
-    host._result_review_shown = [trace["review_runs"][0]["record_id"]]  # a record id alone
-    assert result_review_at_delivery(host, ANSWER, trace, shown.append) is True and len(shown) == 2
+    from ouroboros.tools.review_result import RECEIVED
+
+    record_id = trace["review_runs"][0]["record_id"]
+    host._result_review_shown = [record_id]  # this step's own memory: a record id alone
+    kept = json.loads(json.dumps(continuation_state(host, [], trace, {}, 2, [], set()),
+                                 default=lambda value: {"opaque": 1}))["trace"]  # as the checkpoint carries it
+    assert set(kept[RECEIVED][record_id]["states"]) == set(keys), "the full show is kept under its record id"
+    assert result_review_at_delivery(host, ANSWER, kept, shown.append) is False and len(shown) == 1, "kept: received"
+    alone = {**copy.deepcopy(kept), RECEIVED: {record_id: {"states": [record_id]}}}  # nothing but the bare id kept
+    alone["review_runs"] = [{k: v for k, v in run.items() if k != "received_states"} for run in alone["review_runs"]]
+    assert result_review_at_delivery(host, ANSWER, alone, shown.append) is True and len(shown) == 2
+    assert result_review_at_delivery(host, ANSWER, alone, shown.append) is False and len(shown) == 2, "handed back once"
 
 
 @pytest.mark.parametrize("handback", ["whole", "request_only", "insertion_failed"])
@@ -439,7 +450,7 @@ def test_host_handback_acknowledges_only_inserted_outcome_text_at_its_checkpoint
             raise RuntimeError("transcript insertion failed")
         shown.append(text)
 
-    text = "New owner words only" if handback == "request_only" else _findings_text(ctx, record, blocking=False)
+    text = "New owner words only" if handback == "request_only" else _findings_text(ctx, record)
     if handback == "insertion_failed":
         with pytest.raises(RuntimeError, match="transcript insertion failed"):
             _show(ctx, insert, text, record, "findings")
@@ -850,9 +861,9 @@ def test_a_collected_review_that_changed_after_its_collection_rendered_is_handed
     monkeypatch.setattr(substrate.ReviewCoordinator, "_run_slot", _seam(sends))
     collect, rendered = review_collection.collect_change, []
 
-    def change_after_render(ctx_, reference, continue_seats=None):
-        assert continue_seats is None  # this is an ordinary free collection, not a continuation choice
-        payload = collect(ctx_, reference, continue_seats)
+    def change_after_render(ctx_, reference, continue_seats=None, *, read=False):
+        assert continue_seats is None and read is False  # an ordinary free collection, not a continuation or a read
+        payload = collect(ctx_, reference, continue_seats, read=read)
         rendered.append(json.dumps(payload))
         _revise_seat(review_ledger.ledger_root(ctx_), payload["record_id"], row={"status": "completed"},
                      outcome={"status": "interrupted"}, finding=LATE)  # a later answer of the same operation

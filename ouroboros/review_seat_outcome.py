@@ -2,14 +2,17 @@
 
 The response CAS remains the durable owner. This module finalizes its interpretation
 once, before publication; legacy collection uses the same saved request and parser.
+A seat with no producer outcome to read takes its typed row actor here too (``row_gap_actor``,
+``unread_outcome_actor``).
 """
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import logging
 from dataclasses import asdict
-from typing import Any, List, Mapping
+from typing import Any, List, Mapping, Optional
 
 from ouroboros.triad_review import (
     default_output_contract, parse_review_findings, parse_seat_answer, request_output_shape,
@@ -111,6 +114,37 @@ def finalize_seat_outcome(request: Any, slot: Any, actor: Any) -> dict:
                       **({"continuity": usage["review_continuity"]} if usage.get("review_continuity") else {})},
     }
     return actor.outcome
+
+
+UNREAD_OUTCOME = "review_outcome_unread"  # saved review bytes that exist but did not read now: a gap, never a loss
+
+
+def unread_outcome_actor(slot: Any, operation_id: str, row: Optional[dict], exc: BaseException) -> Any:
+    """A seat whose saved assignment or producer outcome is on disk but could not be read now (an ``OSError`` other
+    than a missing file): typed ``UNREAD_OUTCOME``, its answer neither lost nor re-sent, read again at $0 by the next
+    collection (``review_pause._settle_left_record`` leaves its record seat open, a final close too, until it reads)."""
+    actor = row_gap_actor(slot, operation_id, row, state="custody_lost", reason=(
+        f"Its saved review outcome could not be read now ({type(exc).__name__}: {exc}); a later read retries at $0."))
+    actor.failure_code = UNREAD_OUTCOME
+    return actor
+
+
+def row_gap_actor(slot: Any, operation_id: str, row: Optional[dict], *, state: str, reason: str) -> Any:
+    """A seat without a producer outcome, from its ledger row: a typed gap (``custody_lost``) or a proven zero-send
+    row (``not_dispatched``). ``review_operation`` re-exports it as ``_row_actor``."""
+    from ouroboros.review_records import ReviewActorRecord
+
+    row = row or {}
+    lost = state == "custody_lost"
+    usage = copy.deepcopy(dict(row.get("usage") or {}))
+    if lost and row.get("pending_invocation_id"):
+        usage.setdefault("pending_invocation_id", row["pending_invocation_id"])
+    return ReviewActorRecord(
+        slot_id=slot.slot_id, model=slot.model, status="error" if lost else "not_dispatched", error=reason,
+        failure_code="review_custody_lost" if lost else "", operation_id=operation_id,
+        operation_state=state, late_result_pending=lost, usage=usage,
+        prompt_ref=dict(row.get("prompt_ref") or {}), response_ref=dict(row.get("response_ref") or {}),
+        recovery_binding=dict(row.get("recovery_binding") or {}))
 
 
 def answer_received(usage_ctx: Any, request: Any, slot: Any) -> None:

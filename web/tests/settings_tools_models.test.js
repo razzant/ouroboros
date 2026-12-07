@@ -1844,6 +1844,47 @@ test("an install's own record outranks the last start's error, in its words, its
     assert.equal(page.container.querySelector('#local-model-diagnostics').hidden, true, 'no Details of the earlier start');
 });
 
+test('a first install asks nothing; an install over an installed runtime is an update the person confirms or cancels', async (t) => {
+    const page = await localModelPage(t);
+    const questions = [];
+    let answer = false;
+    page.ctx.ask = async (question) => { questions.push(question); return answer; };
+    // No runtime is installed: the server takes the verified version, and the press goes straight to it.
+    await page.status(state('offline', 'missing', { runtime_package_version: '', runtime_verified_version: '0.3.38' }));
+    await page.press(page.install);
+    assert.deepEqual([questions.length, page.asked.splice(0)], [0, [{ start_after_install: LAUNCH }]]);
+    // One is installed and could not read the file: the same press would take the newest release. Cancel sends nothing.
+    await page.status({ ...REFUSED, runtime_package_version: '0.3.19', runtime_verified_version: '0.3.38' });
+    await page.press(page.install);
+    assert.equal(questions.length, 1);
+    assert.deepEqual([questions[0].title, questions[0].confirmLabel, questions[0].bodyParams],
+        ['Update the local runtime?', 'Update', { installed: '0.3.19', verified: '0.3.38' }]);
+    // It says what pip takes and what follows if that is newer than the verified version; the newest may be the verified one.
+    assert.match(questions[0].body, /^This installs the newest llama-cpp-python release pip finds\. Installed now: \{installed\}\. Verified with Ouroboros: \{verified\}\. If it is newer than \{verified\}, Ouroboros has not checked it, and /);
+    assert.doesNotMatch(questions[0].body, /which Ouroboros has not checked/);
+    assert.deepEqual([page.asked, page.install.disabled, page.action()], [[], false, '']);
+    answer = true;
+    await page.press(page.install);
+    assert.deepEqual([questions.length, page.asked], [2, [{ start_after_install: LAUNCH }]]);
+    // The result names the version the install left, and the verified one when it is another.
+    for (const [version, text] of [['0.3.38', 'Offline · runtime 0.3.38 installed'],
+        ['0.3.40', 'Offline · runtime 0.3.40 installed · Ouroboros is verified with 0.3.38'], ['', 'Offline · runtime installed']]) {
+        const installed = state('offline', 'install_ok', { runtime_package_version: version, runtime_verified_version: '0.3.38' });
+        assert.equal(localModelStatusWords(installed).text, text);
+        assert.equal(localModelStatusWords(installed, { setup: true }).text, text, 'setup says the same');
+    }
+    // An install that went on to start the model says the version beside that model's state, while it loads and runs.
+    const started = (status, extra = {}) => state(status, 'ok', { started_after_install: true, runtime_package_version: '0.3.38',
+        runtime_verified_version: '0.3.38', context_length: 80000, gpu: { layers: -1, note: '' }, ...extra });
+    assert.equal(localModelStatusWords(started('ready')).text, 'Ready · context 80000 · on the GPU · runtime 0.3.38 installed');
+    assert.equal(localModelStatusWords(started('ready'), { setup: true }).text, 'Ready (ctx: 80000) · runtime 0.3.38 installed');
+    assert.equal(localModelStatusWords(started('loading', { runtime_package_version: '0.3.40' })).text,
+        'Loading · runtime 0.3.40 installed · Ouroboros is verified with 0.3.38');
+    assert.equal(localModelStatusWords(started('ready', { started_after_install: false })).text, 'Ready · context 80000 · on the GPU', 'a plain start says no install');
+    const missing = { error: 'Model file not found: /models/none.gguf', started_after_install: true };
+    assert.equal(localModelStatusWords(started('error', missing)).text, 'Error · Model file not found: /models/none.gguf · runtime 0.3.38 installed', 'a start the install asked for and that failed still names the engine');
+});
+
 test('a server that outlived its kill is still offered Stop, and a later Stop that ends it takes Stop away', async (t) => {
     const page = await localModelPage(t);
     const stop = page.container.querySelector('#btn-local-stop');

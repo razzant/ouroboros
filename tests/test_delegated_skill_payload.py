@@ -20,6 +20,7 @@ import pytest
 from ouroboros import delegate_custody as custody
 from ouroboros.unindexed import COPIES
 from tests._governance_docs_shared import architecture_text
+from tests._delegate_start_shared import _payload_ctx
 from ouroboros.subagent_worktrees import (
     find_execution_snapshot,
     provision_payload_snapshot,
@@ -48,45 +49,6 @@ def _seed_skill(data: pathlib.Path, name: str = "alpha", bucket: str = "external
     (skill / "plugin.py").write_text("VALUE = 1\n", encoding="utf-8")
     (skill / "notes.txt").write_text("PENDING\n", encoding="utf-8")
     return skill
-
-
-def _payload_ctx(tmp_path: pathlib.Path, monkeypatch):
-    """A genuine TOP-LEVEL context (self_modification profile, no workspace)."""
-    from ouroboros.tools.registry import ToolContext
-
-    repo = tmp_path / "repo"
-    repo.mkdir(exist_ok=True)
-    data = tmp_path / "data"
-    data.mkdir(exist_ok=True)
-    monkeypatch.setenv("OUROBOROS_DATA_DIR", str(data))
-    monkeypatch.setenv("OUROBOROS_SUBAGENT_WORKTREE_ROOT", str(tmp_path / "snaps"))
-    monkeypatch.setenv("OUROBOROS_SUBAGENT_HARNESS", "some-route=weak-model:low")
-    configured = {
-        "enabled": True,
-        "items": [{
-            "subagent_id": "payload-session",
-            "name": "Payload session",
-            "recommended_use": "Edit an exact delegated skill payload.",
-            "route": {
-                "kind": "agent_session",
-                "target_id": "some-route=weak-model",
-                "credential_profile_id": "",
-            },
-            "effort": "low",
-            "access": "workspace_write",
-        }],
-    }
-    monkeypatch.setenv("OUROBOROS_SUBAGENTS", json.dumps(configured))
-    ctx = ToolContext(repo_dir=repo, drive_root=data)
-    ctx.task_id = "t-payload"
-    ctx.task_metadata = {"root_task_id": "t-payload"}
-    from ouroboros.subagent_runtime import select_subagent_snapshot
-
-    ctx._payload_subagent_snapshot = select_subagent_snapshot(
-        {"OUROBOROS_SUBAGENTS": json.dumps(configured)},
-        subagent_id="payload-session",
-    )[0]
-    return ctx
 
 
 def _exact_payload_start(ctx, prompt: str, **params):
