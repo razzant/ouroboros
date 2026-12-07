@@ -7,6 +7,13 @@ import time
 from typing import Any, Dict, Optional
 
 
+def _call_name(call: Any) -> str:
+    """The function name of a call the SDK returned (an object) or a reader read (a dict)."""
+    function = call.get("function") if isinstance(call, dict) else getattr(call, "function", None)
+    name = function.get("name") if isinstance(function, dict) else getattr(function, "name", None)
+    return name if isinstance(name, str) else ""
+
+
 def run_tool_calling_test(port: int) -> Dict[str, Any]:
     """Run basic chat and tool-call checks against the local server.
 
@@ -133,17 +140,20 @@ def run_tool_calling_test(port: int) -> Dict[str, Any]:
         tool_calls = list(getattr(msg, "tool_calls", None) or []) if msg else []
         if msg and not tool_calls and getattr(msg, "content", None):
             from ouroboros.llm import LLMClient
-            from ouroboros.llm_local import counted_gemma4_tail
+            from ouroboros.llm_local import counted_gemma4_tail, counted_think_opened
             from ouroboros.local_reply_grammar import read_gemma4_reply
 
             # The lane's two readers (``llm_local._chat_local``), with what this very request's exact count says of how
             # its prompt ended; without such a count the reply's first marker alone decides, as in the lane.
-            tail = counted_gemma4_tail({"provider": "local", "local_input_measurement": counted}, payload)
+            target = {"provider": "local", "local_input_measurement": counted}
+            tail = counted_gemma4_tail(target, payload)
             reply = {"content": msg.content, "tool_calls": []}
             parsed = (read_gemma4_reply(reply, tools, tail=tail, tool_choice=payload["tool_choice"])
-                      or LLMClient._parse_tool_calls_from_content(reply, {"get_time"}))
+                      or LLMClient._parse_tool_calls_from_content(
+                          reply, {"get_time"}, think_opened=counted_think_opened(target, payload)))
             tool_calls = parsed.get("tool_calls") or []
-        if tool_calls:
+        # A call, and every call of the one tool it offered, read or returned: another beside it is no proof.
+        if tool_calls and all(_call_name(call) == "get_time" for call in tool_calls):
             result["tool_call_ok"] = True
         else:
             result["details"] = "Model returned text instead of tool_call"
