@@ -51,12 +51,15 @@ def _rewrite(path: pathlib.Path, data: bytes) -> None:
 def _repo(path):
     path.mkdir(parents=True)
     _git(path, "init", "-q")
-    for key, value in (("user.email", "t@example.com"), ("user.name", "t"), ("commit.gpgsign", "false")):
+    # The blob is b"two\n" and a checkout of it holds exactly those bytes: on Windows a text-mode write would add
+    # "\r" and ``core.autocrlf`` would convert the line end on checkout.
+    for key, value in (("user.email", "t@example.com"), ("user.name", "t"), ("commit.gpgsign", "false"),
+                       ("core.autocrlf", "false")):
         _git(path, "config", key, value)
-    (path / "a.txt").write_text("one\n", encoding="utf-8")
+    (path / "a.txt").write_bytes(b"one\n")
     _git(path, "add", "-A")
     _git(path, "commit", "-q", "-m", "base")
-    (path / "a.txt").write_text("two\n", encoding="utf-8")
+    (path / "a.txt").write_bytes(b"two\n")
     _git(path, "add", "-A")
     _git(path, "commit", "-q", "-m", "proposal")
     return path
