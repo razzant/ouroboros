@@ -9,6 +9,8 @@ import pathlib
 import shutil
 import socket
 import stat
+import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -741,6 +743,215 @@ def test_n_door_a_socket_that_cannot_be_duplicated_is_a_clear_bind_failure(windo
     finally:
         peer_channel.unregister_door_status(windows_door.root)
         sock.close()
+
+
+# ── R7 H2: every tunnel ssh.exe holds the Windows door's listener for its own lifetime ──
+
+def _door_registry(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> list:
+    """The Windows door's bind path on any platform: a plain loopback listener stands in for the exclusive bind; each
+    listener handed to an ssh.exe is recorded."""
+    from ouroboros import peer_win_endpoint, platform_tcp_owner
+
+    def listener(port: int = 0) -> socket.socket:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.bind(("127.0.0.1", port))
+        sock.listen(1)
+        return sock
+
+    handed: list = []
+    monkeypatch.setattr(peer_door, "_DOOR_SOCKETS", {})
+    monkeypatch.setattr(platform_tcp_owner, "bind_windows_exclusive_loopback", listener)
+    monkeypatch.setattr(platform_tcp_owner, "share_listener", lambda sock, pid: handed.append((sock, pid)))
+    monkeypatch.setattr(peer_channel, "ensure_door_dir", lambda root, create=True: tmp_path)
+    monkeypatch.setattr(peer_win_endpoint, "sweep_dead_descriptors", lambda root: [])
+    return handed
+
+
+def test_r7_h2_the_door_hands_only_a_listener_it_still_holds(tmp_path, monkeypatch):
+    """H2: ``hand_door_listener`` gives an ssh.exe the door's own listener on the rise's port, and only while the
+    door holds it: another port, or this one once the door closed it, is an ``OSError`` (the tunnel never runs)."""
+    handed = _door_registry(tmp_path, monkeypatch)
+    with peer_door._bound_windows_socket(tmp_path, main_port=None) as (sock, _door_dir, address):
+        port = sock.getsockname()[1]
+        assert address == f"127.0.0.1:{port}"
+        peer_door.hand_door_listener(port, 4242)
+        assert handed == [(sock, 4242)]
+        with pytest.raises(OSError, match="no letters door listener"):
+            peer_door.hand_door_listener(port + 1, 4242)
+    assert sock.fileno() == -1 and peer_door._DOOR_SOCKETS == {}
+    with pytest.raises(OSError, match=f"no letters door listener on port {port}"):
+        peer_door.hand_door_listener(port, 4243)
+    assert handed == [(sock, 4242)]
+
+
+_WINDOWS_ONLY = pytest.mark.skipif(sys.platform != "win32", reason="a listener kept by another process's handle")
+# A tunnel ssh.exe's stand-in: it never uses the handle it was given and runs until its stop file appears.
+_HOLDER = ("import os, sys, time\n"
+           "end = time.monotonic() + 300\n"
+           "while not os.path.exists(sys.argv[1]) and time.monotonic() < end:\n"
+           "    time.sleep(0.05)\n")
+
+
+def _listening(port: int) -> list[int]:
+    """Owner PIDs of the kernel's LISTEN rows for exactly ``127.0.0.1:port``."""
+    from ouroboros import platform_tcp_owner as tcp
+
+    return sorted(row.pid for row in tcp._read_rows(tcp._TCP_TABLE_OWNER_PID_LISTENER)
+                  if row.state == tcp._MIB_TCP_STATE_LISTEN and row.laddr == ("127.0.0.1", port))
+
+
+def _bind_refused(port: int, *, reuse: bool) -> bool:
+    probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        if reuse:
+            probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        probe.bind(("127.0.0.1", port))
+        return False
+    except OSError:
+        return True
+    finally:
+        probe.close()
+
+
+def _held_by_the_child_alone(port: int, stop, facts: dict) -> None:
+    """While only the child holds the door's listener: the row still listens, no bind of ``127.0.0.1:port``
+    succeeds, and a wildcard listener on the port gets no connection for ``127.0.0.1`` (the held listener's backlog
+    takes it). ``stop()`` ends the child; then the address is free and the wildcard gets those connections."""
+    from ouroboros import platform_tcp_owner as tcp
+
+    facts["listen_pids"] = _listening(port)  # recorded: the table keeps the PID that created the listener
+    assert facts["listen_pids"], f"127.0.0.1:{port} no longer listens: {facts}"
+    with pytest.raises(OSError):
+        tcp.bind_windows_exclusive_loopback(port).close()
+    assert _bind_refused(port, reuse=False) and _bind_refused(port, reuse=True), facts
+    wildcard = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        try:
+            wildcard.bind(("0.0.0.0", port))
+            wildcard.listen(4)
+            facts["wildcard"] = "bound"
+        except OSError as exc:
+            facts["wildcard"] = f"refused: {exc}"
+        client = socket.create_connection(("127.0.0.1", port), timeout=5)  # answered: the held listener's backlog
+        try:
+            if facts["wildcard"] == "bound":
+                wildcard.settimeout(1.0)
+                with pytest.raises(socket.timeout):
+                    wildcard.accept()[0].close()
+        finally:
+            client.close()
+        stop()
+        deadline = time.monotonic() + 5
+        while _listening(port):
+            assert time.monotonic() < deadline, f"127.0.0.1:{port} still listens after the child ended: {facts}"
+            time.sleep(0.05)
+        if facts["wildcard"] == "bound":  # control: with the listener gone the wildcard gets 127.0.0.1's connections
+            wildcard.settimeout(5.0)
+            client = socket.create_connection(("127.0.0.1", port), timeout=5)
+            accepted = wildcard.accept()[0]
+            client.close()
+            accepted.settimeout(5.0)
+            with contextlib.suppress(OSError):
+                accepted.recv(1)  # the client's FIN first: no connection is left waiting on the door's port
+            accepted.close()
+    finally:
+        wildcard.close()
+    deadline = time.monotonic() + 5
+    while not _port_free(port):
+        assert time.monotonic() < deadline, f"127.0.0.1:{port} was not freed: {facts}"
+        time.sleep(0.05)
+    print(f"H2 native: {facts}")
+
+
+@_WINDOWS_ONLY
+def test_r7_h2_native_a_contained_tunnel_child_alone_keeps_the_door_address(tmp_path):
+    """H2, native (FIX-BRIEF-6): a child given the door's listener the way a tunnel ssh.exe gets it (suspended, its
+    Job, the handle, resumed: ``contain_suspended_ssh``) keeps ``127.0.0.1:P`` bound after this process closed every
+    handle of its own, and frees it when it ends."""
+    from ouroboros import peer_win_ssh
+
+    stop_file = tmp_path / "stop"
+    with peer_door._bound_windows_socket(tmp_path, main_port=None) as (sock, _door_dir, _address):
+        port = sock.getsockname()[1]
+        child = subprocess.Popen([sys.executable, "-c", _HOLDER, str(stop_file)], stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                 **peer_win_ssh.windows_suspended_spawn_kwargs())
+        try:
+            peer_win_ssh.contain_suspended_ssh(child, lambda: False, door_port=port)
+        except BaseException:
+            child.kill()
+            child.wait(timeout=30)
+            peer_win_ssh.release_windows_job(child)
+            raise
+    with pytest.raises(OSError, match="no letters door listener"):
+        peer_door.hand_door_listener(port, child.pid)  # this process holds nothing on that port any more
+
+    def stop() -> None:
+        stop_file.write_text("stop", encoding="utf-8")
+        child.wait(timeout=30)
+
+    try:
+        _held_by_the_child_alone(port, stop, {"variant": "contained", "us": os.getpid(), "holder": child.pid})
+    finally:
+        if child.poll() is None:
+            stop_file.write_text("stop", encoding="utf-8")
+            child.wait(timeout=30)
+        peer_win_ssh.release_windows_job(child)
+
+
+# The process that binds the door, as the product does; it hands the listener to a suspended child, resumes it, closes
+# its own socket and exits. No Job: the child must outlive this parent, which kill-on-close would not allow.
+_BINDER = """
+import subprocess, sys
+from ouroboros import peer_door, platform_layer
+from ouroboros.peer_win_ssh import windows_suspended_spawn_kwargs
+
+root, holder, stop = sys.argv[1:4]
+with peer_door._bound_windows_socket(root, main_port=None) as (sock, _door_dir, _address):
+    port = sock.getsockname()[1]
+    child = subprocess.Popen([sys.executable, "-c", holder, stop], stdin=subprocess.DEVNULL,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **windows_suspended_spawn_kwargs())
+    try:
+        peer_door.hand_door_listener(port, child.pid)
+        resumed = platform_layer.resume_process(child.pid)
+    except BaseException:
+        child.kill()
+        raise
+    if not resumed:
+        child.kill()
+        raise SystemExit("the child could not be resumed")
+print(port, child.pid, flush=True)
+"""
+
+
+@_WINDOWS_ONLY
+def test_r7_h2_native_the_door_address_outlives_the_process_that_bound_it(tmp_path):
+    """H2, native: the process that bound the door has exited (every handle of its own closed by its exit too) while
+    the child it handed the listener to runs: ``127.0.0.1:P`` stays bound exactly as above, and is free once the
+    child ends."""
+    import _winapi
+
+    stop_file = tmp_path / "stop"
+    binder = subprocess.Popen([sys.executable, "-c", _BINDER, str(tmp_path), _HOLDER, str(stop_file)],
+                              cwd=pathlib.Path(peer_door.__file__).resolve().parents[1], stdin=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    out, err = binder.communicate(timeout=120)
+    assert binder.returncode == 0, err.decode("utf-8", "replace")
+    port, pid = (int(word) for word in out.split())
+    child = _winapi.OpenProcess(0x00100000 | 0x1000, False, pid)  # SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION
+    try:
+        assert _winapi.GetExitCodeProcess(child) == 259, "the child must still run"  # STILL_ACTIVE
+
+        def stop() -> None:
+            stop_file.write_text("stop", encoding="utf-8")
+            assert _winapi.WaitForSingleObject(child, 30000) == 0
+
+        _held_by_the_child_alone(port, stop, {"variant": "binder exited", "binder": binder.pid, "holder": pid})
+    finally:
+        if _winapi.WaitForSingleObject(child, 0) != 0:
+            stop_file.write_text("stop", encoding="utf-8")
+            _winapi.WaitForSingleObject(child, 30000)
+        _winapi.CloseHandle(child)
 
 
 def test_p6_peer_door_endpoints_and_shapes_match_mounted_routes():

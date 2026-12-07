@@ -163,8 +163,22 @@ def test_new_windows_modules_call_only_declared_win32_signatures() -> None:
         source = (root / name).read_text("utf-8")
         if name in new_modules:
             assert not re.search(r"\b(WinDLL|windll|CDLL|oledll|LoadLibrary)\b", source), name
-        calls = set(re.findall(r"\b_(?:kernel32|advapi32|iphlpapi|ntdll)\.([A-Za-z0-9_]+)\(", source))
+        calls = set(re.findall(r"\b_(?:kernel32|advapi32|iphlpapi|ntdll|ws2_32)\.([A-Za-z0-9_]+)\(", source))
         assert calls <= declared, (name, sorted(calls - declared))
+    assert "WSAIoctl" in declared  # share_listener's base-handle read
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="off Windows the base handle has no native reader")
+def test_sharing_the_door_listener_without_its_native_abi_raises_oserror() -> None:
+    """H2: handing the door's listener to ssh.exe fails closed (``OSError``), never silently, where it cannot work."""
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+    try:
+        with pytest.raises(OSError, match="the door listener could not be shared"):
+            tcp.share_listener(listener, os.getpid())
+    finally:
+        listener.close()
 
 
 def test_shared_state_parent_is_verified_but_its_dacl_is_left_alone(tmp_path: pathlib.Path,

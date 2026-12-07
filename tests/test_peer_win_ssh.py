@@ -673,10 +673,11 @@ def test_f3_the_request_read_while_the_tunnel_was_awaited_counts_only_in_its_own
     feeds: list[Any] = []
     starts = iter([setup, ""])  # the first attempt reads the request while its listener is awaited, the second never
 
-    def drain(_proc: Any, on_chunk: Any = None) -> tuple:
-        feeds.append(on_chunk)
+    def drain(_proc: Any, audit: Any = None) -> tuple:
+        audit.attach(lambda: b"", lambda _chunk: None)  # the drain's reader: its pipe holds nothing at the decision
+        feeds.append(audit.feed)
         if start := next(starts):
-            on_chunk(start.encode())
+            audit.feed(start.encode())
         return (lambda: tail), SimpleNamespace(join=lambda timeout=None: None)
 
     def probe(*_a: Any) -> tuple:
@@ -752,9 +753,9 @@ def test_rise_keeps_auditing_forwards_until_the_descriptor_is_published(tmp_path
              f"debug1: remote forward success for: listen {remote_end}:-2, connect 127.0.0.1:50222\n")
     feeds: list[Any] = []
 
-    def drain(_proc: Any, on_chunk: Any = None) -> tuple:
-        feeds.append(on_chunk)
-        on_chunk(setup.encode())
+    def drain(_proc: Any, audit: Any = None) -> tuple:
+        feeds.append(audit.feed)
+        audit.feed(setup.encode())
         return (lambda: setup + later), SimpleNamespace(join=lambda timeout=None: None)
 
     def probe(*_a: Any) -> tuple:
@@ -834,15 +835,17 @@ def test_containment_failure_waits_for_the_owner(tmp_path: pathlib.Path) -> None
 
 
 def _custody(monkeypatch: pytest.MonkeyPatch, layer: _Layer, *, record_fails: bool = False,
-             child: str = f"import sys; sys.stderr.write({BANNER!r})") -> None:
+             child: str = f"import sys; sys.stderr.write({BANNER!r})", wrap: Any = None) -> None:
     """``spawn_supervised`` with its real failure shape: on_spawn runs; on any error the child is killed and
     ``RuntimeError`` is raised from that error, its pipes left as the real one leaves them (open). By default
-    the child prints the Win32-OpenSSH banner."""
+    the child prints the Win32-OpenSSH banner; ``wrap(proc)`` may replace its streams first."""
     from ouroboros import process_custody
 
     def spawn_supervised(argv: list[str], *, on_spawn: Any, **_kw: Any) -> subprocess.Popen:
         proc = subprocess.Popen([sys.executable, "-c", child],
                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        if wrap is not None:
+            wrap(proc)
         try:
             on_spawn(proc)
             if record_fails:
@@ -850,7 +853,7 @@ def _custody(monkeypatch: pytest.MonkeyPatch, layer: _Layer, *, record_fails: bo
         except Exception as exc:
             proc.kill()
             proc.wait()
-            raise RuntimeError(f"could not start {argv[0]}") from exc
+            raise RuntimeError(f"spawned process could not enter durable custody: {exc}") from exc
         return proc
 
     monkeypatch.setattr(process_custody, "spawn_supervised", spawn_supervised)
@@ -917,6 +920,7 @@ def test_a_refused_contained_spawn_closes_its_pipes_and_is_not_current(tmp_path:
     holder = _holder(tmp_path, [])
     holder._link16, holder._remote_door_dir = "0123456789abcdef", DOOR
     _custody(monkeypatch, _Layer(), record_fails=True)
+    monkeypatch.setattr(peer_win_ssh, "_hand_door", lambda _port, _pid: None)  # the door listener is held (R7)
     monkeypatch.setattr(peer_win_ssh, "_free_loopback_port", lambda _exclude: 50111)
     spawned: list[Any] = []
     spawn = holder._spawn_master
@@ -1168,12 +1172,20 @@ def test_live_resolution_follows_the_product_rule(tmp_path: pathlib.Path, monkey
 
 
 # Round 5 (FIX-BRIEF-4, Opus wave 4). ssh.exe's stderr as a real pipe the holder's own drain reads: ``read1`` hands
-# out what was written and blocks when nothing is queued, so a test knows when every byte it wrote was handled.
+# out what was written and blocks when nothing is queued, ``take`` (``_read_ready``'s stand-in) never waits, so a test
+# knows when every byte it wrote was handled. ``hold`` (round 7) runs on each chunk once it has left the pipe, before
+# the reader has it: where Astra's sequence pauses the reader. ``stall`` (round 7) keeps the drain's own thread from
+# reading what is queued (``read1`` waits, ``take`` finds nothing); every other thread still reads it.
 class _Pipe:
     def __init__(self) -> None:
         self._queue, self._eof, self._asking = bytearray(), False, False
         self._cond = threading.Condition()
         self.closed = threading.Event()
+        self.hold: Any = None
+        self.stall = False
+
+    def _stalled(self) -> bool:
+        return self.stall and threading.current_thread().name.startswith("peer-ssh-stderr")
 
     def write(self, text: str) -> None:
         with self._cond:
@@ -1186,16 +1198,37 @@ class _Pipe:
             self._eof = True
             self._cond.notify_all()
 
+    def _hand_out(self, size: int) -> bytes:
+        n = len(self._queue) if size is None or size < 0 else min(size, len(self._queue))
+        chunk = bytes(self._queue[:n])
+        del self._queue[:n]
+        return chunk
+
+    def _held(self, chunk: bytes) -> bytes:
+        if chunk and self.hold is not None:
+            self.hold(chunk)
+        return chunk
+
     def read1(self, size: int = -1) -> bytes:
         with self._cond:
-            while not self._queue and not self._eof:
+            while (not self._queue or self._stalled()) and not self._eof:
                 self._asking = True
                 self._cond.notify_all()
                 self._cond.wait()
-            n = len(self._queue) if size is None or size < 0 else min(size, len(self._queue))
-            chunk = bytes(self._queue[:n])
-            del self._queue[:n]
-            return chunk
+            chunk = self._hand_out(size)
+        return self._held(chunk)
+
+    def take(self) -> Any:
+        """What is queued now (``b""``: nothing yet), ``None`` once the stream ended and nothing is left."""
+        with self._cond:
+            if not self._queue or self._stalled():
+                if self._eof and not self._queue:
+                    return None
+                self._asking = True
+                self._cond.notify_all()
+                return b""
+            chunk = self._hand_out(16384)
+        return self._held(chunk)
 
     def read_through(self) -> bool:
         """The drain asked for more after everything written so far: each earlier chunk was handled."""
@@ -1255,6 +1288,7 @@ def _piped_rise(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, *, befo
 
     published: list[Any] = []
     torn: list[Any] = []
+    monkeypatch.setattr(peer_win_ssh, "_read_ready", lambda stream: stream.take(), raising=False)
     monkeypatch.setattr(peer_win_ssh, "_free_loopback_port", lambda _exclude: 50111)
     monkeypatch.setattr(peer_win_ssh, "probe_windows_channel", probe)
     monkeypatch.setattr(peer_win_ssh, "_platform", lambda: SimpleNamespace(
@@ -1508,22 +1542,26 @@ def test_r5_f5_each_version_s_tag_form_is_read_exactly(tmp_path: pathlib.Path, m
     assert published == []
 
 
-def test_r5_f1_the_drain_hands_every_chunk_to_an_opt_in_reader_and_marks_the_end() -> None:
-    """F1: the shared drain gives each chunk it reads to an opt-in reader (POSIX passes none), then ``b""`` at the
-    end of the stream (no read error: ``why`` is empty); its kept tail is unchanged."""
+def test_r5_f1_the_drain_hands_every_chunk_to_the_audit_and_marks_the_end(monkeypatch: pytest.MonkeyPatch) -> None:
+    """F1, round 7: the Windows drain hands every chunk it reads to the forward audit before keeping it (the shared
+    POSIX drain is the base one, untouched), then records the end of the stream (no read error: nothing lost); its
+    kept tail is the last 32 KiB, byte for byte."""
+    monkeypatch.setattr(peer_win_ssh, "_read_ready", lambda stream: stream.take())
     proc = _PipedProc()
-    seen: list[bytes] = []
-    whys: list[str] = []
+    audit = peer_win_ssh.ForwardAudit(_ours(), 50111)
+    judged: list[bytes] = []
+    feed = audit._feed
+    audit._feed = lambda chunk: (judged.append(chunk), feed(chunk))[1]
     ended = threading.Event()
-    snapshot, reader = peer_ssh_exec.start_master_stderr_drain(
-        proc, ended.set, errors="surrogateescape",
-        on_chunk=lambda chunk, why="": (seen.append(chunk), whys.append(why)))
+    snapshot, reader = peer_win_ssh.start_audited_stderr_drain(proc, ended.set, audit)
     proc.stderr.write("a" * 40000 + "\r\n")
     proc.stderr.wait_read_through()
     proc.stderr.end()
     reader.join(timeout=5)
-    assert ended.is_set() and seen[-1] == b"" and b"".join(seen) == ("a" * 40000 + "\r\n").encode()
-    assert set(whys) == {""} and len(snapshot()) == peer_ssh_exec._STDERR_BUFFER_MAX_BYTES
+    state = audit.state()
+    assert ended.is_set() and b"".join(judged) == ("a" * 40000 + "\r\n").encode()
+    assert state.ended and state.lost == "" and state.stray is None
+    assert len(snapshot()) == peer_ssh_exec._STDERR_BUFFER_MAX_BYTES
 
 
 def test_r5_f1_a_line_the_audit_could_not_judge_fails_closed(tmp_path: pathlib.Path,
@@ -1678,35 +1716,45 @@ def test_r6_g2_stderr_that_ended_while_ssh_still_runs_refuses_before_publication
     assert "ended" in failure.detail and published == [] and len(torn) == 1
 
 
+@pytest.mark.parametrize("when", ["audited", "after_the_decision"])
 def test_r6_g2_the_drain_reports_the_end_and_a_read_error_before_closing_or_waiting(
-        monkeypatch: pytest.MonkeyPatch) -> None:
-    """G2: the opt-in reader learns that reading ended, with the read error, before the drain closes the stream and
-    before it waits for the process."""
+        monkeypatch: pytest.MonkeyPatch, when: str) -> None:
+    """G2: the audit holds the end of reading with its read error before the drain closes the stream and before it
+    waits for the process, whether reading failed while the audit read the pipe or after the decision."""
     events: list[Any] = []
     broken = OSError(32, "The pipe has been ended")  # Python makes errno 32 a BrokenPipeError
+    audit = peer_win_ssh.ForwardAudit(_ours(), 50111)
 
     class _Broken(_Pipe):
+        def take(self) -> Any:
+            if (chunk := super().take()) is None:
+                raise broken
+            return chunk
+
         def read1(self, size: int = -1) -> bytes:
             if chunk := super().read1(size):
                 return chunk
             raise broken
 
         def close(self) -> None:
-            events.append("close")
+            state = audit.state()
+            events.append(("close", state.ended, state.lost))
 
     proc = _PipedProc()
     proc.stderr = _Broken()
+    monkeypatch.setattr(peer_win_ssh, "_read_ready", lambda stream: stream.take())
     monkeypatch.setattr(peer_ssh_exec, "_quiet_wait", lambda _proc, _timeout: events.append("wait"))
     ended = threading.Event()
-    _snapshot, reader = peer_ssh_exec.start_master_stderr_drain(
-        proc, ended.set, errors="surrogateescape", on_chunk=lambda chunk, why=None: events.append((chunk, why)))
+    _snapshot, reader = peer_win_ssh.start_audited_stderr_drain(proc, ended.set, audit)
     proc.stderr.write("x\r\n")
     proc.stderr.wait_read_through()
+    if when == "after_the_decision":
+        assert audit.settle() is not None  # retired: the drain now reads on its own
     proc.stderr.end()
     reader.join(timeout=5)
     assert ended.is_set()
-    assert events == [(b"x\r\n", None), (b"", f"{type(broken).__name__}: {broken}"), "close", "wait"]
-    assert "The pipe has been ended" in events[1][1]
+    assert events == [("close", True, f"{type(broken).__name__}: {broken}"), "wait"]
+    assert "The pipe has been ended" in events[0][2]
 
 
 def test_r6_g2_the_end_of_reading_and_a_read_error_stay_in_the_audit() -> None:
@@ -1879,3 +1927,267 @@ def test_r6_g5_the_real_ssh_tests_recognise_every_openssh_banner(monkeypatch: py
             assert _local_openssh() == (sys.executable, version)
         except pytest.skip.Exception:
             pytest.fail(f"the real-SSH tests would skip on {banner!r}")
+
+
+# Round 7 (FIX-BRIEF-6, Astra R6): the publication decision covers every byte read before it; a cut or unread ``ssh -V``
+# is no version; every tunnel ssh.exe holds the door's listener for its own lifetime.
+@pytest.mark.parametrize("pause", ["taken", "kept"])
+def test_r7_h1_a_chunk_read_before_the_decision_is_judged_before_it(tmp_path: pathlib.Path,
+                                                                    monkeypatch: pytest.MonkeyPatch, pause: str) -> None:
+    """H1 (Astra R6, high), Astra's sequence: sshd's reply was seen, then the drain takes a hop's forward line out of
+    ssh.exe's stderr ("taken": the bytes left the pipe; "kept": they already show in the drain's diagnostic tail) and
+    stops there while the publication decision falls. A chunk that was read is never dropped: the decision covers it,
+    so the channel is refused, torn down and never published."""
+    taken, decided = threading.Event(), threading.Event()
+
+    def hold(chunk: bytes) -> None:
+        if _HOP.encode() in chunk:
+            taken.set()
+            decided.wait(0.5)  # the decision falls meanwhile, or waits for this read to be judged
+
+    verdict = peer_win_ssh.WindowsPeerSshHolder._publish_verdict
+
+    def publish_verdict(self: Any, *args: Any) -> Any:
+        try:
+            return verdict(self, *args)
+        finally:
+            decided.set()
+
+    monkeypatch.setattr(peer_win_ssh.WindowsPeerSshHolder, "_publish_verdict", publish_verdict)
+    if pause == "kept":
+        append = peer_ssh_exec._append_tail
+
+        def kept(tail: bytearray, chunk: bytes, limit: int) -> None:
+            append(tail, chunk, limit)
+            hold(chunk)
+
+        monkeypatch.setattr(peer_ssh_exec, "_append_tail", kept)
+
+    def read_hop(proc: Any) -> None:
+        if pause == "taken":
+            proc.stderr.hold = hold
+        proc.stderr.write(_HOP + "\r\n")
+        assert taken.wait(5.0)
+
+    _after_reply(monkeypatch, read_hop)
+    failure, published, torn = _confirmed_rise(tmp_path, monkeypatch)
+    assert failure is not None and published == [] and len(torn) == 1
+    assert (failure.reason, failure.subreason) == (REASON_SSH_CONFIG_FORWARDS, "verbose_audit")
+    assert "LOCALHOST:1080" in failure.detail
+
+
+def test_r7_h1_the_decision_reads_what_the_pipe_already_holds(tmp_path: pathlib.Path,
+                                                              monkeypatch: pytest.MonkeyPatch) -> None:
+    """H1: a hop's forward line is already in ssh.exe's stderr pipe when the decision falls, and the drain has not
+    read it (its thread is held). The decision itself takes what the pipe holds and judges it before anything is
+    published: refused, torn down, never published."""
+    def queue_hop(proc: Any) -> None:
+        proc.stderr.stall = True
+        proc.stderr.write(_HOP + "\r\n")  # queued in the pipe; the drain's thread does not get it
+
+    _after_reply(monkeypatch, queue_hop)
+    failure, published, torn = _confirmed_rise(tmp_path, monkeypatch)
+    assert failure is not None and published == [] and len(torn) == 1
+    assert (failure.reason, failure.subreason) == (REASON_SSH_CONFIG_FORWARDS, "verbose_audit")
+    assert "LOCALHOST:1080" in failure.detail
+
+
+def _writer(data: bytes) -> subprocess.Popen:
+    """A child that writes ``data`` to its stderr pipe, says ``ready`` on stdout once it is written, then waits."""
+    proc = _python(f"import sys, time\nsys.stderr.buffer.write({data!r}); sys.stderr.flush()\n"
+                   "sys.stdout.write('ready\\n'); sys.stdout.flush(); time.sleep(60)")
+    assert proc.stdout.readline().strip() == b"ready"
+    return proc
+
+
+def test_r7_h1_a_real_pipe_reads_what_it_holds_nothing_and_its_end() -> None:
+    """H1's reader over a real pipe (on Windows the native peek, elsewhere its POSIX twin): it returns what the pipe
+    holds without waiting, ``b""`` while nothing is there, and ``None`` once the writer is gone."""
+    proc = _writer(b"x\r\n")
+    try:
+        assert peer_win_ssh._read_ready(proc.stderr) == b"x\r\n"
+        assert peer_win_ssh._read_ready(proc.stderr) == b""
+    finally:
+        proc.kill()
+        proc.wait()
+    try:
+        deadline = time.monotonic() + 5
+        while (got := peer_win_ssh._read_ready(proc.stderr)) == b"":
+            assert time.monotonic() < deadline, "the pipe's end was never seen"
+            time.sleep(0.01)
+        assert got is None
+    finally:
+        proc.stdout.close()
+        proc.stderr.close()
+
+
+def test_r7_h1_the_decision_covers_a_real_pipe_read_or_unread() -> None:
+    """H1 over a real pipe and the real drain thread: a hop's forward line written before the decision is judged by
+    it, whether the drain already took it or it still waits in the pipe, and the drain's tail keeps it byte for byte.
+    After the decision the drain reads on its own and records the end before it closes the stream."""
+    line = (_HOP + "\r\n").encode()
+    proc, reader, ended = _writer(line), None, threading.Event()
+    try:
+        audit = peer_win_ssh.ForwardAudit(_ours(), 50111)
+        snapshot, reader = peer_win_ssh.start_audited_stderr_drain(proc, ended.set, audit)
+        deadline = time.monotonic() + 5
+        while (state := audit.settle()) is None:
+            assert time.monotonic() < deadline, "the decision never settled"
+            time.sleep(0.01)
+        assert state.stray is not None and "LOCALHOST:1080" in state.stray[0]
+        assert snapshot() == line.decode()
+    finally:
+        proc.kill()
+        proc.wait()
+        if reader is not None:
+            reader.join(timeout=5)
+        proc.stdout.close()
+        proc.stderr.close()
+    assert ended.is_set() and audit.state().ended
+
+
+@pytest.mark.parametrize("banner", ["OpenSSH_for_Windows_7.6p", "OpenSSH_for_Windows_9.5p", "OpenSSH_for_Windows_9.5",
+                                    "OpenSSH_for_Windows"])
+def test_r7_m1_a_release_cut_short_is_no_version_and_is_asked_again(tmp_path: pathlib.Path,
+                                                                     monkeypatch: pytest.MonkeyPatch, banner: str) -> None:
+    """M1 (Astra R6): a completed ``ssh -V`` whose release is cut short (Astra: ``7.6p`` gave ``ssh_too_old`` twice,
+    ``9.5p`` allowed the client twice, the second time from the cache). Only a whole ``X.YpZ`` token, or a banner that
+    goes on after naming none, is an answer: a cut one refuses retryably, is not cached, and the next rise asks again."""
+    asked: list[str] = []
+    answers = iter([PeerSshCommandResult(0, "", banner + "\r\n"),
+                    PeerSshCommandResult(0, "", _WIN32_BANNERS["9.5p2"] + "\r\n")])
+
+    def run_helper(argv: list[str], *_a: Any, **_k: Any) -> PeerSshCommandResult:
+        if argv[1:] == ["-V"]:
+            asked.append(argv[0])
+            return next(answers)
+        return PeerSshCommandResult(0, "hostname h\nlocalforward [127.0.0.1]:1 [x]:2\n", "")
+
+    monkeypatch.setattr(peer_win_ssh, "_run_helper", run_helper)
+    monkeypatch.setattr(peer_win_ssh, "_VERSION_CACHE", {})
+    _settled_ledger(monkeypatch)
+    holder = _holder(tmp_path, ["0000000000a1", "0000000000a2"])
+    holder._link16, holder._remote_door_dir = "0123456789abcdef", DOOR
+    monkeypatch.setattr(holder, "_spawn_master", lambda *_a: pytest.fail("no ssh.exe may start"))
+    failure = holder._establish_rise()[4]
+    assert failure is not None and (failure.reason, failure.subreason) == (REASON_SESSION_CLOSED, "ssh_version_unread")
+    assert peer_win_ssh._VERSION_CACHE == {}
+    again = holder._establish_rise()[4]
+    assert len(asked) == 2 and (again.reason, again.subreason) == (REASON_SSH_CONFIG_FORWARDS, "config")
+    assert peer_win_ssh.windows_ssh_version(banner) is None
+
+
+class _CutStream:
+    """A pipe whose first read returns ``first`` and whose next read fails (Astra: the reader swallowed the error)."""
+
+    def __init__(self, stream: Any, first: bytes) -> None:
+        self._stream, self._first = stream, first
+
+    def read1(self, _size: int = -1) -> bytes:
+        if self._first:
+            first, self._first = self._first, b""
+            return first
+        raise OSError(5, "Access is denied")
+
+    def close(self) -> None:
+        self._stream.close()
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._stream, name)
+
+
+def test_r7_m1_a_read_error_on_ssh_v_is_no_answer_and_is_asked_again(tmp_path: pathlib.Path,
+                                                                     monkeypatch: pytest.MonkeyPatch) -> None:
+    """M1 (Astra R6): what the Windows reader had read before an I/O error (here a whole-looking release) passed as
+    the answer of a completed ``ssh -V`` and was cached. A failed read is no answer: the result is not ok, the probe
+    refuses retryably, nothing is cached, and the next resolve asks again."""
+    ssh = tmp_path / "ssh.exe"
+    ssh.write_text("", encoding="utf-8")
+    monkeypatch.setattr(peer_win_ssh, "_VERSION_CACHE", {})
+    cut = (lambda proc: setattr(proc, "stderr", _CutStream(proc.stderr, b"OpenSSH_for_Windows_9.5p2")))
+    _custody(monkeypatch, _Layer(), wrap=cut)
+    done = peer_win_ssh._run_helper([str(ssh), "-V"], tmp_path, 5.0, shutdown_begun=lambda _closing: False)
+    assert not done.ok and done.reason == REASON_SESSION_CLOSED and "Access is denied" in done.stderr
+    with pytest.raises(peer_win_ssh.WindowsSshVersionUnread):
+        peer_win_ssh._windows_ssh_banner(str(ssh), tmp_path, lambda _closing: False)
+    assert peer_win_ssh._VERSION_CACHE == {}
+    _custody(monkeypatch, _Layer())
+    assert peer_win_ssh._windows_ssh_banner(str(ssh), tmp_path, lambda _closing: False) == BANNER.strip()
+
+
+def _contained_rise(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Any, Any, Any]:
+    """One ``_rise_once`` through the real ``_spawn_master`` and containment (custody faked by ``_custody``), ended
+    right after the spawn. Returns ``(failure, the spawned child or None, holder)``."""
+    holder = _holder(tmp_path, [])
+    holder._link16, holder._remote_door_dir = "0123456789abcdef", DOOR
+    monkeypatch.setattr(peer_win_ssh, "_free_loopback_port", lambda _exclude: 50111)
+    monkeypatch.setattr(holder, "_start_stderr_drain",
+                        lambda *_a, **_k: (lambda: "", SimpleNamespace(join=lambda timeout=None: None)))
+    monkeypatch.setattr(holder, "_await_tunnel",
+                        lambda *_a, **_k: PeerSshFailure(REASON_SESSION_CLOSED, "test_done", "", occurred_at=""))
+    monkeypatch.setattr(holder, "_teardown_master", lambda _proc, graceful: True)
+    spawned: list[Any] = []
+    spawn = holder._spawn_master
+
+    def recorded_spawn(argv: list[str], env: dict[str, str]) -> Any:
+        try:
+            return spawn(argv, env)
+        finally:
+            spawned.append(holder._current_proc)
+
+    monkeypatch.setattr(holder, "_spawn_master", recorded_spawn)
+    failure = holder._rise_once(sys.executable, "0000000000a1", 50222, 8765)[4]
+    child = spawned[0] if spawned else None
+    if child is not None:
+        child.wait(timeout=10)
+        for stream in (child.stdout, child.stderr):
+            if stream is not None:
+                stream.close()
+    return failure, child, holder
+
+
+def test_r7_h2_every_tunnel_ssh_holds_the_door_listener_before_it_runs(tmp_path: pathlib.Path,
+                                                                      monkeypatch: pytest.MonkeyPatch) -> None:
+    """H2 (Astra R6, high): the door's exclusive ``127.0.0.1`` listener must outlive every ssh.exe that can deliver a
+    letter to it, this process included. Each tunnel ssh.exe gets its own reference to that listener (the rise's own
+    door port) while it is still suspended in its Job: create, assign, door, resume."""
+    layer = _Layer()
+    _custody(monkeypatch, layer)
+    monkeypatch.setattr(peer_win_ssh, "_hand_door", lambda port, pid: layer.calls.append(("door", port, pid)),
+                        raising=False)
+    failure, child, _holder_ = _contained_rise(tmp_path, monkeypatch)
+    assert failure is not None and failure.subreason == "test_done" and child is not None
+    assert [call[0] for call in layer.calls[:4]] == ["create", "assign", "door", "resume"]
+    assert layer.calls[2] == ("door", 50222, child.pid)
+
+
+def test_r7_h2_a_door_listener_that_cannot_be_held_never_runs_the_tunnel_ssh(tmp_path: pathlib.Path,
+                                                                            monkeypatch: pytest.MonkeyPatch) -> None:
+    """H2: if the door's listener cannot be handed to the new ssh.exe, that ssh.exe never runs (its Job is closed,
+    nothing resumed) and the rise fails as a retryable ``door_not_ready``."""
+    layer = _Layer()
+    _custody(monkeypatch, layer)
+
+    def refuse(port: int, pid: int) -> None:
+        raise OSError(f"this process holds no letters door listener on port {port}")
+
+    monkeypatch.setattr(peer_win_ssh, "_hand_door", refuse, raising=False)
+    failure, child, holder = _contained_rise(tmp_path, monkeypatch)
+    assert (failure.reason, failure.subreason) == (REASON_SESSION_CLOSED, "door_not_ready")
+    assert "port 50222" in failure.detail and not [c for c in layer.calls if c[0] == "resume"]
+    assert ("close", "job-1") in layer.calls and holder._current_proc is None
+    holder.request_stop()  # the wait returns at once; the recorded state is what this checks
+    holder._wait_after_failure(failure, immediate=False)
+    assert holder.status().next_retry_at is not None
+
+
+def test_r7_h2_one_shot_helpers_never_hold_the_door_listener(tmp_path: pathlib.Path,
+                                                            monkeypatch: pytest.MonkeyPatch) -> None:
+    """H2: only a tunnel (it carries ``-R``) gets the door's listener; ``-V``, ``-G`` and one-shot commands never."""
+    layer = _Layer()
+    _custody(monkeypatch, layer)
+    monkeypatch.setattr(peer_win_ssh, "_hand_door", lambda port, pid: layer.calls.append(("door", port, pid)),
+                        raising=False)
+    assert peer_win_ssh._run_helper(["ssh.exe", "-V"], tmp_path, 5.0, shutdown_begun=lambda _closing: False).ok
+    assert [call[0] for call in layer.calls][:3] == ["create", "assign", "resume"]
+    assert not [call for call in layer.calls if call[0] == "door"]

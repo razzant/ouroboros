@@ -10,10 +10,12 @@ On Windows (an opener only, reached by its own ``ssh.exe`` ``-R`` forward) the d
 ``SO_EXCLUSIVEADDRUSE``, never the main port, serves without proxy headers, and additionally requires a direct
 numeric loopback client, ``Host: peer.localhost`` exactly and no ``Origin`` (a browser page cannot satisfy both).
 The exclusive bind keeps the address, not the port: another account may hold ``0.0.0.0`` on it, and such a
-listener may receive connections for ``127.0.0.1`` once the door's listener is gone. So uvicorn serves a duplicate
-of that socket and closes only the duplicate; the original stays bound until every owned ``ssh.exe`` is
-confirmed stopped (after an unconfirmed or failed stop this module holds it, beyond the server session that
-opened it, until a later confirmed stop or process exit; a crash of the whole process may free it first).
+listener may receive connections for ``127.0.0.1`` once the door's listener is gone. So the listener must outlive
+every ``ssh.exe`` whose ``-R`` delivers here: each tunnel ``ssh.exe`` gets its own handle to it before it first runs
+(:func:`hand_door_listener`), and the listener closes only with its last handle, after that process's last thread,
+whatever ends this process. Here, too, uvicorn serves a duplicate and closes only that; the original stays bound
+until every owned ``ssh.exe`` is confirmed stopped (after an unconfirmed or failed stop this module holds it,
+beyond the server session that opened it, until a later confirmed stop or process exit).
 """
 from __future__ import annotations
 
@@ -150,14 +152,38 @@ def _bound_windows_socket(root: Any, *, main_port: int | None):
     door_dir = peer_channel.ensure_door_dir(root, create=True)
     sweep_dead_descriptors(root)  # boot: a crashed server's descriptors name ssh.exe its Job already ended
     sock = windows_tcp_owner.bind_windows_exclusive_loopback(0)
+    port = 0
     try:
         port = int(sock.getsockname()[1])
         if main_port is not None and port == int(main_port):
             raise PeerLinkError("peer_door_bind_failed", "the letters door must never share the main port", 503)
+        with _DOOR_SOCKETS_LOCK:
+            _DOOR_SOCKETS[port] = sock
         yield sock, door_dir, f"127.0.0.1:{port}"
     finally:
-        with contextlib.suppress(OSError):
-            sock.close()
+        with _DOOR_SOCKETS_LOCK:  # no handle is handed out of a socket being closed
+            if _DOOR_SOCKETS.get(port) is sock:
+                del _DOOR_SOCKETS[port]
+            with contextlib.suppress(OSError):
+                sock.close()
+
+
+# The Windows door listeners this process holds, by port (see hand_door_listener).
+_DOOR_SOCKETS: dict[int, socket.socket] = {}
+_DOOR_SOCKETS_LOCK = threading.Lock()
+
+
+def hand_door_listener(port: int, pid: int) -> None:
+    """Give the suspended ``ssh.exe`` ``pid`` its own handle to the door listener on ``port`` (Windows; its ``-R``
+    delivers there), so that address stays bound while that process lives, after this one too. Raises ``OSError``
+    when this process holds no such listener or the handle could not be given; the caller then never runs it."""
+    from ouroboros.platform_layer import windows_tcp_owner
+
+    with _DOOR_SOCKETS_LOCK:
+        sock = _DOOR_SOCKETS.get(int(port))
+        if sock is None or sock.fileno() == -1:
+            raise OSError(f"this process holds no letters door listener on port {port}")
+        windows_tcp_owner.share_listener(sock, int(pid))
 
 
 @contextlib.contextmanager

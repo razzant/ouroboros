@@ -5,7 +5,8 @@ A Windows opener reaches its linked Ouroboros through ``ssh.exe``'s ``-L`` liste
 connection is attributed to that exact ``ssh.exe`` (PID and birth) through the kernel's own
 TCP table (``iphlpapi.GetExtendedTcpTable``), which works the same in a frozen build. The
 letters door binds ``127.0.0.1`` with ``SO_EXCLUSIVEADDRUSE`` (that address, not the port: see
-``bind_windows_exclusive_loopback``) and its state directory must be a real
+``bind_windows_exclusive_loopback``), each tunnel ``ssh.exe`` holds its own handle to that
+listener (``share_listener``), and its state directory must be a real
 directory (no reparse point) owned by this account before its owner-only DACL is applied.
 A file read from there is trusted only through the handle it is read from: that handle must
 name this account as owner and a DACL that lets no other account in.
@@ -192,8 +193,8 @@ def bind_windows_exclusive_loopback(port: int = 0) -> socket.socket:
     ``SO_EXCLUSIVEADDRUSE`` covers the specific address only: another account may still bind ``0.0.0.0`` on the
     same port. Winsock documents that bind as succeeding and covering every interface except this address; on
     windows-2025 plain and ``SO_REUSEADDR`` binds of ``127.0.0.1`` failed (10048, 10013) and the wildcard succeeded.
-    Once this socket is closed a wildcard listener may receive connections for ``127.0.0.1``, which is why the door
-    keeps it until its ``ssh.exe`` has stopped."""
+    Once the listener is gone a wildcard listener may receive connections for ``127.0.0.1``, which is why every
+    ``ssh.exe`` delivering to the door holds its own handle to it (:func:`share_listener`)."""
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     try:
         sock.setsockopt(socket.SOL_SOCKET, _SO_EXCLUSIVEADDRUSE, 1)
@@ -203,6 +204,36 @@ def bind_windows_exclusive_loopback(port: int = 0) -> socket.socket:
         sock.close()
         raise
     return sock
+
+
+_SIO_BASE_HANDLE = 0x48000022  # _WSAIOR(IOC_WS2, 34): the base service provider's handle, beneath any layered one
+
+
+def share_listener(sock: socket.socket, pid: int) -> None:
+    """Duplicate the listening socket's base handle into process ``pid`` (not inheritable there, never used by it).
+
+    The kernel endpoint closes with its last handle, so ``sock``'s address stays bound while ``pid`` holds this one:
+    after ``sock`` is closed, after this process ended, until ``pid``'s own handles are closed when it ends. Raise
+    ``OSError`` (fail closed) when the base handle cannot be read or duplicated."""
+    def share() -> None:
+        import _winapi
+        import ctypes
+        import ctypes.wintypes
+
+        from ouroboros.platform_layer import _ws2_32  # declared in platform_win32_abi; absent off Windows
+
+        base, size = ctypes.c_size_t(0), ctypes.wintypes.DWORD(0)
+        if _ws2_32.WSAIoctl(sock.fileno(), _SIO_BASE_HANDLE, None, 0, ctypes.byref(base), ctypes.sizeof(base),
+                            ctypes.byref(size), None, None) != 0 or not base.value:
+            raise OSError(f"SIO_BASE_HANDLE failed with Winsock error {ctypes.get_last_error()}")
+        target = _winapi.OpenProcess(_winapi.PROCESS_DUP_HANDLE, False, int(pid))
+        try:
+            _winapi.DuplicateHandle(_winapi.GetCurrentProcess(), base.value, target, 0, False,
+                                    _winapi.DUPLICATE_SAME_ACCESS)
+        finally:
+            _winapi.CloseHandle(target)
+
+    _fail_closed("the door listener could not be shared", share)
 
 
 def _is_reparse(path: pathlib.Path) -> bool:

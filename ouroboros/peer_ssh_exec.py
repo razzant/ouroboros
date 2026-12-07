@@ -788,36 +788,28 @@ def run_oneshot_command(
 
 
 def start_master_stderr_drain(
-    proc: subprocess.Popen, on_end: Callable[[], None], *, errors: str = "replace",
-    on_chunk: Optional[Callable[..., None]] = None,
+    proc: subprocess.Popen, on_end: Callable[[], None]
 ) -> Tuple[Callable[[], str], threading.Thread]:
-    """Keep the last 32 KiB of ``proc``'s stderr. ``on_chunk`` (opt-in; the Windows forward audit) receives every
-    chunk as it is read, then ``(b"", why)`` as soon as reading ends for any reason (``why``: the read error, else
-    ``""``), before the stream is closed or ``proc`` awaited."""
     tail = bytearray()
     buf_lock = threading.Lock()
 
     def _drain() -> None:
-        stream, why = proc.stderr, ""
-        try:
-            for chunk in (iter(lambda: stream.read1(_PIPE_CHUNK_BYTES), b"") if stream is not None else ()):
-                with buf_lock:
-                    _append_tail(tail, chunk, _STDERR_BUFFER_MAX_BYTES)
-                if on_chunk is not None:
-                    on_chunk(chunk)
-        except OSError as exc:
-            why = f"{type(exc).__name__}: {exc}"
-        finally:
-            if on_chunk is not None:
-                on_chunk(b"", why)
-            if stream is not None:
+        stream = proc.stderr
+        if stream is not None:
+            try:
+                for chunk in iter(lambda: stream.read1(_PIPE_CHUNK_BYTES), b""):
+                    with buf_lock:
+                        _append_tail(tail, chunk, _STDERR_BUFFER_MAX_BYTES)
+            except OSError:
+                pass
+            finally:
                 stream.close()
         _quiet_wait(proc, 0.2)
         on_end()
 
     def _snapshot() -> str:
         with buf_lock:
-            return tail.decode("utf-8", errors)
+            return tail.decode("utf-8", "replace")
 
     reader = threading.Thread(target=_drain, name=f"peer-ssh-stderr-{proc.pid}", daemon=True)
     reader.start()
