@@ -76,7 +76,7 @@ $env:OUROBOROS_E2E_DEEP = 'mock'
 python -I -S scripts/safe_test.py --evidence-dir $browserViewEvidence --timeout 420 -- $browserViewPython -B -m pytest -o addopts= -q -m integration tests/system_e2e/test_browser_view_acceptance.py
 ```
 
-The evidence directory includes the runner receipt, synthetic UI frames, the server log and scenario facts. The bundled browser and the owner Chrome profile are outside this run.
+The server runs a Git clone of the checkout's committed HEAD. The evidence directory includes the runner receipt, synthetic UI frames, the server log and scenario facts. The bundled browser and the owner Chrome profile are outside this run.
 
 ### Reading CI failure evidence
 

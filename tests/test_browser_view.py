@@ -1,6 +1,9 @@
 """Browser view arbitration, observation and the owner gateway boundary."""
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
+import json
+import multiprocessing
+import threading
 
 import pytest
 from starlette.applications import Starlette
@@ -8,6 +11,7 @@ from starlette.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
 from ouroboros.gateway import browser_view as gateway
+from ouroboros import browser_view_transport as transport
 from ouroboros.tools import browser_session, browser_view
 
 
@@ -100,3 +104,108 @@ def test_gateway_has_no_ticket_for_foreign_or_uncredentialled_network_client(mon
                 peer.send_json(payload)
                 peer.receive_json()
         assert denied.value.code == 4403
+
+
+def test_worker_view_drains_a_late_jpeg_before_reusing_the_pipe(monkeypatch):
+    client, worker = multiprocessing.Pipe()
+    view = transport.WorkerView(client)
+    header_sent = threading.Event()
+    release = threading.Event()
+    received = []
+
+    def serve():
+        with worker:
+            received.append(json.loads(worker.recv_bytes())[-1])
+            worker.send_bytes(b'{"state":"live","frame":true}')
+            header_sent.set()
+            if release.wait(5):
+                worker.send_bytes(b"old picture")
+                received.append(json.loads(worker.recv_bytes())[-1])
+                worker.send_bytes(b'{"state":"released"}')
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    try:
+        monkeypatch.setattr(transport, "_REPLY_WAIT", .3)
+        assert view.request("task", 1, "viewer", {"op": "frame"}) == ({"state": "busy"}, b"")
+        assert header_sent.is_set()
+        release.set()
+        monkeypatch.setattr(transport, "_REPLY_WAIT", 3)
+        assert view.request("task", 1, "viewer", {"op": "return"}) == ({"state": "released"}, b"")
+        assert received == [{"op": "frame"}, {"op": "return"}]
+    finally:
+        release.set()
+        view.close()
+        thread.join(5)
+
+
+def test_browser_view_checks_frame_and_redirect_facts_after_capture_and_before_input(monkeypatch):
+    allowed = True
+    change_on_read = False
+    checked = []
+    subframe = SimpleNamespace(url="http://127.0.0.1/frame")
+    keyboard = SimpleNamespace(insert_text=AsyncMock())
+    generation = SimpleNamespace(view_navigation=0, document_epoch=1, navigations=[])
+    ctx = SimpleNamespace(browser_state=generation)
+    owner = browser_session.owner_of(generation)
+
+    async def screenshot(**_kwargs):
+        nonlocal allowed
+        allowed = False
+        return b"discard this"
+
+    async def check(_ctx, _owner, targets):
+        checked.append(targets)
+        if change_on_read:
+            subframe.url = "http://127.0.0.1/changed"
+            generation.navigations.append(subframe.url)
+        return allowed
+
+    monkeypatch.setattr(browser_view, "authority", lambda _ctx: 0)
+    monkeypatch.setattr(browser_view, "navigation_allowed", check)
+    generation.page = SimpleNamespace(is_closed=lambda: False, url="http://127.0.0.1/",
+                                      frames=[subframe], screenshot=screenshot, keyboard=keyboard)
+
+    def send(**message):
+        return owner.run(browser_view.operate(ctx, generation, owner, "viewer", message), active=False)
+
+    try:
+        assert send(op="frame") == ({"state": "unavailable"}, b"")
+        assert checked == [("http://127.0.0.1/", subframe.url)] * 2
+        allowed = True
+        address = browser_view.identity(ctx, generation)
+        lease = send(op="take", **address)[0]["lease"]
+        change_on_read = True
+        assert send(op="input", **address, lease=lease, seq=1,
+                    event={"kind": "text", "text": "synthetic"}) == ({"state": "stale"}, b"")
+        keyboard.insert_text.assert_not_awaited()
+    finally:
+        assert owner.close()
+
+
+def test_browser_view_revokes_an_open_network_socket_when_password_changes(monkeypatch):
+    from ouroboros import server_auth
+
+    monkeypatch.delenv(server_auth.NETWORK_PASSWORD_KEY, raising=False)
+    password = "synthetic-test-password"
+    monkeypatch.setattr(server_auth, "get_configured_network_password", lambda: password)
+    requests = []
+
+    def worker(_task, _room, _viewer, message):
+        requests.append(message["op"])
+        return {"state": "unavailable"}, b""
+
+    monkeypatch.setattr(gateway, "worker_request", worker)
+    app = server_auth.NetworkAuthGate(Starlette(routes=gateway.browser_view_routes()))
+    headers = {"origin": "http://testserver", "x-ouroboros-password": password}
+    with TestClient(app, client=("192.0.2.1", 5000)) as client:
+        ticket = client.post("/api/owner/browser-view", headers=headers).json()["ticket"]
+        with client.websocket_connect("/ws/browser-view", headers=headers) as peer:
+            peer.send_json({"ticket": ticket, "task": "test-task", "room": 1})
+            assert peer.receive_json() == {"state": "ready"}
+            password = "changed-synthetic-password"
+            peer.send_json({"op": "frame"})
+            with pytest.raises(WebSocketDisconnect) as denied:
+                peer.receive_json()
+            assert denied.value.code == 4403
+    assert requests == ["disconnect"]

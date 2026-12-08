@@ -19,6 +19,7 @@ from ouroboros.browser_view_transport import request as worker_request
 MAX_CONNECTIONS = 32
 _TICKET_LIFETIME = 15
 _SOCKET_IDLE = 8
+_SOCKET_SEND = 3
 _MAX_COMMAND_RATE = .04
 _FRAME_INTERVAL = .3
 _TICKET_PATH = "/api/owner/browser-view"
@@ -36,7 +37,7 @@ def browser_view_routes():
 
     def actor(scope):
         if scope.get("browser_view_owner"):
-            return scope.get("widget_asset_owner"), scope.get("widget_asset_epoch")
+            return (scope["widget_asset_owner"], scope["widget_asset_epoch"], scope["browser_view_admission"])
         return None
 
     async def ticket(request: Request):
@@ -71,25 +72,28 @@ def browser_view_routes():
         connections.add(viewer)
         task = None
         try:
-            await websocket.accept()
+            await asyncio.wait_for(websocket.accept(), _SOCKET_SEND)
             hello = await receive(websocket)
             token, room = hello.get("ticket"), hello.get("room")
             receipt = tickets.pop(token, None) if isinstance(token, str) else None
             if (not receipt or receipt[0] <= time.monotonic() or receipt[1] != owner
-                    or type(room) is not int):
-                await websocket.close(code=4403)
+                    or type(room) is not int or not await valid(websocket)):
+                await close(websocket, 4403)
                 return
             from ouroboros.task_results import validate_task_id
 
             task = validate_task_id(hello.get("task"))
-            await websocket.send_json({"state": "ready"})
+            await send_json(websocket, {"state": "ready"})
             last, last_frame = 0.0, 0.0
             while True:
                 message = await receive(websocket)
+                if not await valid(websocket):
+                    await close(websocket, 4403)
+                    return
                 now = time.monotonic()
                 if message.get("op") == "frame":
                     if now - last_frame < _FRAME_INTERVAL:
-                        await websocket.send_json({"state": "busy"})
+                        await send_json(websocket, {"state": "busy"})
                         continue
                     last_frame = now
                 if now - last < _MAX_COMMAND_RATE:
@@ -97,13 +101,16 @@ def browser_view_routes():
                 last = time.monotonic()
                 reply, frame = await anyio.to_thread.run_sync(worker_request, task, room, viewer, message,
                                                                    limiter=worker_reads)
-                await websocket.send_json({**reply, "frame": bool(frame)})
+                if not await valid(websocket):
+                    await close(websocket, 4403)
+                    return
+                await send_json(websocket, {**reply, "frame": bool(frame)})
                 if frame:
-                    await websocket.send_bytes(frame)
+                    await asyncio.wait_for(websocket.send_bytes(frame), _SOCKET_SEND)
         except WebSocketDisconnect:
             pass
-        except (TimeoutError, asyncio.TimeoutError, ValueError, UnicodeError, KeyError):
-            await websocket.close(code=4400)
+        except (TimeoutError, ValueError, UnicodeError, KeyError):
+            await close(websocket, 4400)
         finally:
             connections.discard(viewer)
             if task is not None:
@@ -111,3 +118,18 @@ def browser_view_routes():
                                                limiter=worker_reads)
 
     return [Route(_TICKET_PATH, ticket, methods=["POST"]), WebSocketRoute(_SOCKET_PATH, socket)]
+
+
+async def valid(websocket):
+    return await asyncio.wait_for(websocket.scope["browser_view_valid"](), _SOCKET_SEND)
+
+
+async def send_json(websocket, payload):
+    await asyncio.wait_for(websocket.send_json(payload), _SOCKET_SEND)
+
+
+async def close(websocket, code):
+    try:
+        await asyncio.wait_for(websocket.close(code=code), _SOCKET_SEND)
+    except (TimeoutError, WebSocketDisconnect, OSError):
+        pass

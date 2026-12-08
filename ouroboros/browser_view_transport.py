@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 import threading
+import time
 import weakref
+from concurrent.futures import Future, TimeoutError
 
 MAX_FRAME = 4 * 1024 * 1024
 MESSAGE_LIMIT = 8192
@@ -15,30 +17,45 @@ class WorkerView:
     def __init__(self, pipe):
         self.pipe = pipe
         self.lock = threading.Lock()
+        self.pending = None
         weakref.finalize(self, pipe.close)
 
     def close(self):
         self.pipe.close()
 
     def request(self, task, room, viewer, message):
+        deadline = time.monotonic() + _REPLY_WAIT
         if not self.lock.acquire(timeout=_REPLY_WAIT):
             return {"state": "busy"}, b""
         try:
-            self.pipe.send_bytes(json.dumps([task, room, viewer, message], ensure_ascii=False).encode())
-            if not self.pipe.poll(_REPLY_WAIT):
-                raise TimeoutError
-            reply = json.loads(self.pipe.recv_bytes(MESSAGE_LIMIT))
-            frame = b""
-            if reply.pop("frame", False):
-                if not self.pipe.poll(_REPLY_WAIT):
-                    raise TimeoutError
-                frame = self.pipe.recv_bytes(MAX_FRAME)
-            return reply, frame
-        except (EOFError, OSError, ValueError):
-            self.close()
-            return {"state": "unavailable"}, b""
+            if self.pending is not None:
+                # The earlier caller timed out. Its exchange still owns both
+                # reply parts, even if the worker has only sent the header.
+                self.pending.result(timeout=max(0, deadline - time.monotonic()))
+                self.pending = None
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return {"state": "busy"}, b""
+            self.pending = reply = Future()
+            threading.Thread(target=self._exchange, args=(reply, task, room, viewer, message),
+                             name="browser-view-reply", daemon=True).start()
+            result = reply.result(timeout=remaining)
+            self.pending = None
+            return result
+        except TimeoutError:
+            return {"state": "busy"}, b""
         finally:
             self.lock.release()
+
+    def _exchange(self, result, task, room, viewer, message):
+        try:
+            self.pipe.send_bytes(json.dumps([task, room, viewer, message], ensure_ascii=False).encode())
+            reply = json.loads(self.pipe.recv_bytes(MESSAGE_LIMIT))
+            frame = self.pipe.recv_bytes(MAX_FRAME) if reply.pop("frame", False) else b""
+            result.set_result((reply, frame))
+        except (EOFError, OSError, ValueError, AttributeError):
+            self.close()
+            result.set_result(({"state": "unavailable"}, b""))
 
 
 def start_worker_view(pipe):

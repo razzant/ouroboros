@@ -18,6 +18,7 @@ from ouroboros.tools import browser_session
 log = logging.getLogger(__name__)
 OWNED = "The owner is controlling the task browser. Try again after they return control."
 LEASE_SECONDS = 8
+_OPERATION_WAIT = 8
 KEYS = frozenset({"Backspace", "Delete", "Enter", "Tab", "Shift+Tab", "Escape", "ArrowUp",
                   "ArrowDown", "ArrowLeft", "ArrowRight", "Home", "End", "PageUp",
                   "PageDown", "ControlOrMeta+a"})
@@ -93,8 +94,14 @@ def request(task_id, room, viewer, message):
     if generation.page is None:
         return {"state": "unavailable"}, b""
     owner = browser_session.owner_of(generation)
+
+    async def bounded_operation():
+        return await asyncio.wait_for(operate(ctx, generation, owner, viewer, message), _OPERATION_WAIT)
+
     try:
-        return owner.run(operate(ctx, generation, owner, viewer, message), clean=True, active=False)
+        return owner.run(bounded_operation(), clean=True, active=False)
+    except TimeoutError:
+        return {"state": "busy"}, b""
     except browser_session.BrowserSessionClosed:
         return {"state": "unavailable"}, b""
     except Exception as exc:
@@ -137,10 +144,17 @@ def identity(ctx, generation):
             "navigation": generation.view_navigation}
 
 
-async def navigation_allowed(ctx, generation, page):
-    from ouroboros.tools.browser import _navigation_block_reason, _readonly_subagent
+def navigation_targets(page, generation):
+    from ouroboros.tools.browser import _observed_navigation_targets
 
-    return not await _navigation_block_reason(page, generation, ctx, _readonly_subagent(ctx))
+    return tuple(dict.fromkeys((*_observed_navigation_targets(page, generation),
+                                *(frame.url for frame in getattr(page, "frames", ())))))
+
+
+async def navigation_allowed(ctx, owner, targets):
+    from ouroboros.tools.browser import _first_url_block, _readonly_subagent
+
+    return not await owner.decide(_first_url_block, targets, ctx, _readonly_subagent(ctx), between_calls=True)
 
 
 async def operate(ctx, generation, owner, viewer, message):
@@ -166,16 +180,27 @@ async def operate(ctx, generation, owner, viewer, message):
             generation.view_fence = fence
         if fence is None:
             return {"state": "unavailable"}, b""
-        if operation != "return":
-            if not await navigation_allowed(ctx, generation, page):
-                return {"state": "unavailable"}, b""
-            if identity(ctx, generation) != document:
-                return {"state": "stale"}, b""
+        targets = navigation_targets(page, generation)
+
+        def still_current():
+            return identity(ctx, generation) == document and navigation_targets(page, generation) == targets
+
+        async def check_navigation():
+            if not await navigation_allowed(ctx, owner, targets):
+                return "unavailable"
+            if not still_current():
+                return "stale"
+            return ""
+
+        if operation != "return" and (failure := await check_navigation()):
+            return {"state": failure}, b""
         if operation == "frame":
             frame = await page.screenshot(type="jpeg", quality=65, scale="css", timeout=2500)
             after = await owner.decide(authority, ctx, between_calls=True)
-            if after != fence or identity(ctx, generation) != document or len(frame) > MAX_FRAME:
+            if after != fence or not still_current() or len(frame) > MAX_FRAME:
                 return {"state": "stale"}, b""
+            if failure := await check_navigation():
+                return {"state": failure}, b""
             with state.lock:
                 state.expire()
                 if state.viewer == viewer:
@@ -185,8 +210,10 @@ async def operate(ctx, generation, owner, viewer, message):
             return {"state": "live", "mode": mode, "lease": lease, **document}, frame
         if operation != "return":
             current_fence = await owner.decide(authority, ctx, between_calls=True)
-            if identity(ctx, generation) != document or current_fence != fence:
+            if not still_current() or current_fence != fence:
                 return {"state": "stale"}, b""
+            if failure := await check_navigation():
+                return {"state": failure}, b""
         with state.lock:
             state.expire()
             if operation == "return":
@@ -215,14 +242,16 @@ async def operate(ctx, generation, owner, viewer, message):
             state.sequence = sequence
             state.input_pending = True
         try:
-            accepted = await apply_input(page, event)
+            accepted = await apply_input(page, event, still_current)
+            if not still_current():
+                return {"state": "stale"}, b""
             return {"state": "accepted" if accepted else "invalid"}, b""
         finally:
             with state.lock:
                 state.input_pending = False
 
 
-async def apply_input(page, event):
+async def apply_input(page, event, still_current):
     """Apply a bounded input vocabulary. Page JavaScript and arbitrary Playwright calls have no wire form."""
     kind = event.get("kind")
     if kind == "text":
@@ -249,6 +278,8 @@ async def apply_input(page, event):
         delta = event.get("delta")
         if type(delta) is int and abs(delta) <= 1500:
             await page.mouse.move(x, y)
+            if not still_current():
+                return False
             await page.mouse.wheel(0, delta)
             return True
     return False

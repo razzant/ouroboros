@@ -27,7 +27,10 @@ export function liveConversationSocket(path) {
 
 /** A single-use owner ticket is sent in the first frame, outside the URL and its access log. */
 export async function openBrowserView(task, room, signal) {
-    const { ticket } = await fetchJson('/api/owner/browser-view', { method: 'POST', signal });
+    const { ticket } = await withinRequestLifetime(
+        signal => fetchJson('/api/owner/browser-view', { method: 'POST', signal }),
+        { signal, lifetimeMs: 8000 },
+    );
     const url = new URL('/ws/browser-view', window.location.href);
     url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
     const socket = new WebSocket(url);

@@ -3,26 +3,21 @@ from __future__ import annotations
 
 import contextlib
 import json
-import pathlib
-import subprocess
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import httpx
 import pytest
-from playwright.sync_api import sync_playwright
 from websockets.exceptions import ConnectionClosed, InvalidStatus
 from websockets.sync.client import connect
 
 from ouroboros.test_evidence import diagnostic_directory
 from ouroboros.tools.browser import _pinned_chromium
 from tests.system_e2e.harness import (
-    LANE_MOCK,
     KeylessIsolatedServer,
     ModelGate,
     ScriptedStubModel,
     keyless_settings,
-    require_lane,
     write_settings_file,
 )
 
@@ -103,40 +98,12 @@ def _peer(base, task, room=1):
         yield peer
 
 
-def _copy_checkout(source, target):
-    """Copy the exact working bytes and local Git objects without moving or publishing refs."""
-    import shutil
+def test_owner_edits_the_same_worker_tab(e2e_clone, tmp_path):
+    from playwright.sync_api import sync_playwright
 
-    assert (source / ".git").is_dir(), "run from the isolated, ordinary checkout"
-    target.mkdir()
-    listed = subprocess.check_output(["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
-                                     cwd=source).decode("utf-8").split("\0")
-    for filename in set(listed) - {""}:
-        original = source / filename
-        if original.is_file():
-            material = target / filename
-            material.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(original, material)
-    git_dir = target / ".git"
-    git_dir.mkdir()
-    (git_dir / "config").write_text("[core]\n\trepositoryformatversion = 0\n\tbare = false\n", encoding="utf-8")
-    for part in ("HEAD", "index", "packed-refs", "shallow"):
-        if (source / ".git" / part).is_file():
-            shutil.copyfile(source / ".git" / part, git_dir / part)
-    for part in ("objects", "refs"):
-        if (source / ".git" / part).is_dir():
-            shutil.copytree(source / ".git" / part, git_dir / part)
-    assert subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=target) == subprocess.check_output(
-        ["git", "rev-parse", "HEAD"], cwd=source)
-
-
-def test_owner_edits_the_same_worker_tab(tmp_path):
-    require_lane(LANE_MOCK)
     evidence = diagnostic_directory(tmp_path / "evidence", "browser-view-5047", publish=True)
     root = tmp_path / "data"
     root.mkdir()
-    clone = tmp_path / "candidate"
-    _copy_checkout(pathlib.Path(__file__).resolve().parents[2], clone)
     opened = ModelGate(lambda body: "5047-view-form" in json.dumps(body), timeout=120)
     filled = ModelGate(lambda body: "Filled #shared-field" in json.dumps(body), timeout=120)
 
@@ -155,7 +122,7 @@ def test_owner_edits_the_same_worker_tab(tmp_path):
         with ScriptedStubModel(script, gate=hold) as model:
             settings = root / "settings.json"
             write_settings_file(settings, keyless_settings(model, OUROBOROS_MAX_WORKERS=1))
-            server = KeylessIsolatedServer(clone, root, settings, stdio_path=evidence / "server.log")
+            server = KeylessIsolatedServer(e2e_clone, root, settings, stdio_path=evidence / "server.log")
             try:
                 server.start(ready_timeout=120)
                 with sync_playwright() as pw:
@@ -163,6 +130,21 @@ def test_owner_edits_the_same_worker_tab(tmp_path):
                                                  headless=True, chromium_sandbox=True)
                     with contextlib.closing(browser):
                         page = browser.new_page(viewport={"width": 1280, "height": 800})
+                        page.add_init_script("""(() => {
+                            const Socket = window.WebSocket;
+                            window.WebSocket = class extends Socket {
+                                constructor(url) {
+                                    super(url);
+                                    if (!this.url.endsWith('/ws/browser-view')) return;
+                                    this.addEventListener('message', ({ data }) => {
+                                        if (window.freezeNextTake && typeof data === 'string'
+                                                && JSON.parse(data).state === 'taken') {
+                                            window.holdBrowserFrame = true;
+                                        }
+                                    });
+                                }
+                            };
+                        })()""")
                         events = []
 
                         def watch(socket):
@@ -265,7 +247,33 @@ def test_owner_edits_the_same_worker_tab(tmp_path):
                             assert _message(peer, "input", lease=old_lease, seq=1, **address,
                                             event={"kind": "text", "text": "STALE"})["state"] == "stale"
                             assert _message(peer, "return", lease=retaken["lease"], **address)["state"] == "released"
+                        page.evaluate("""() => {
+                            const decode = Image.prototype.decode;
+                            Image.prototype.decode = function () {
+                                if (window.holdBrowserFrame && this.src.startsWith('blob:')) {
+                                    window.browserFrameHeld = true;
+                                    return new Promise(resolve => { window.releaseBrowserFrame = resolve; });
+                                }
+                                return decode.call(this);
+                            };
+                            window.freezeNextTake = true;
+                        }""")
+                        view.get_by_role("button", name="Take control").click()
+                        page.wait_for_function("window.browserFrameHeld === true")
+                        assert events[-1] == ("received", "taken"), events
+                        last_frame = tile.locator("img").get_attribute("src")
                         view.get_by_role("button", name="Close browser").click()
+                        page.evaluate("""() => {
+                            window.holdBrowserFrame = false;
+                            window.releaseBrowserFrame();
+                        }""")
+                        page.wait_for_function(
+                            "([selector, previous]) => document.querySelector(selector)?.src !== previous",
+                            arg=[image, last_frame], timeout=4000,
+                        )
+                        _pixel(page, image, [37, 99, 235])
+                        with _peer(server.base_url, task) as peer:
+                            assert _message(peer, "frame")["mode"] == "agent"
                         filled.release.set()
                         result = server.wait_task(task, timeout=100)
                         assert result["status"] == "completed", result
@@ -280,6 +288,7 @@ def test_owner_edits_the_same_worker_tab(tmp_path):
                             "sha": server.current_sha(), "task": task, "terminal": result["status"], "carrier": "worker",
                             "agent_read_owner_value": True, "other_origin_denied": True,
                             "unrelated_viewer_denied": True, "old_lease_denied": True,
+                            "close_before_lease_frame_released_control": True,
                             "ended_view_unavailable": True,
                         }), encoding="utf-8")
             finally:

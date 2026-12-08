@@ -704,9 +704,20 @@ class NetworkAuthGate:
         from ouroboros.gateway.browser_view import browser_view_path
 
         if browser_view_path(path):
-            scope["browser_view_owner"] = is_loopback_host(_scope_client_host(scope)) or (
-                bool(password) and _is_authenticated(scope, password)
-            )
+            local = is_loopback_host(_scope_client_host(scope))
+            if local or (password and _is_authenticated(scope, password)):
+                scope["browser_view_owner"] = True
+                admission = self.widget_assets.admit(scope["widget_asset_owner"])
+                scope["browser_view_admission"] = admission
+
+                async def browser_view_valid():
+                    if admission.cancelled:
+                        return False
+                    current, current_epoch = await self._resolve()
+                    return (not admission.cancelled and current_epoch == epoch
+                            and (local or (bool(current) and _is_authenticated(scope, current))))
+
+                scope["browser_view_valid"] = browser_view_valid
         if not active:
             await self.app(scope, receive, send)
             return

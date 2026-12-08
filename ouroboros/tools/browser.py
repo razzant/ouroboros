@@ -712,15 +712,6 @@ async def _open_session(ctx: ToolContext, bs: Any, owner: Any, engine: str, requ
 
     bs.page.set_default_timeout(30000)
     browser_download.watch_document(bs.page, bs)
-    bs.view_navigation = 0
-
-    page = bs.page
-
-    def view_navigated(frame):
-        if frame == page.main_frame:
-            bs.view_navigation += 1
-
-    bs.page.on("framenavigated", view_navigated)
     # Requests exposed by Playwright share the target decision, between calls too.
     # Native HTTP redirect hops can bypass route callbacks and are checked after
     # navigation; that check withholds content, not the already-sent request.
@@ -1178,9 +1169,13 @@ async def _navigation_block_reason(page: Any, bs: Any, ctx: ToolContext, restric
     dispatched natively by then — a disclosed residual, not a pre-request guard.
     The hops are read on the loop; the decision (DNS, service identity) runs off it.
     """
-    targets = [str(getattr(page, "url", "") or ""), *getattr(bs, "navigations", [])]
+    targets = list(_observed_navigation_targets(page, bs))
     targets.extend(browser_download.redirect_targets(getattr(response, "request", None)))
     return await browser_session.owner_of(bs).decide(_first_url_block, list(dict.fromkeys(targets)), ctx, restricted)
+
+
+def _observed_navigation_targets(page, bs):
+    return (str(getattr(page, "url", "") or ""), *getattr(bs, "navigations", ()))
 
 
 def _first_url_block(targets: List[str], ctx: ToolContext, restricted: bool) -> str:

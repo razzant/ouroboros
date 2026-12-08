@@ -69,11 +69,19 @@ export function createBrowserViews({ chatId, ws, isVisible, withStableViewport }
             clearTimeout(timer);
             if (eligible()) timer = setTimeout(tick, delay);
         }
+        function awaitReply() {
+            clearTimeout(timer);
+            timer = setTimeout(() => {
+                stopConnection();
+                schedule(1600);
+            }, 12000);
+        }
         function pump() {
             if (pending || socket?.readyState !== WebSocket.OPEN || !queue.length) return false;
             const command = queue.shift();
             pending = command.op;
             socket.send(JSON.stringify(command));
+            awaitReply();
             return true;
         }
         function request(command) {
@@ -98,6 +106,7 @@ export function createBrowserViews({ chatId, ws, isVisible, withStableViewport }
                 socket = peer;
                 socket.binaryType = 'arraybuffer';
                 pending = 'ready';
+                awaitReply();
                 socket.addEventListener('message', async ({ data }) => {
                     if (generation !== thisGeneration) return;
                     if (typeof data === 'string') {
@@ -108,15 +117,12 @@ export function createBrowserViews({ chatId, ws, isVisible, withStableViewport }
                         }
                         const operation = pending;
                         pending = '';
-                        if (reply.state === 'unavailable') {
+                        if (reply.state === 'unavailable' || reply.state === 'stale') {
                             queue = [];
                             forgetFrame();
                         }
                         if (reply.state === 'stale') {
-                            queue = [];
-                            lease = '';
                             statusText('The page changed. Updating the view…');
-                            if (action) action.disabled = true;
                         }
                         if (reply.state === 'busy' && section) {
                             if (operation === 'input') queue = [];
@@ -169,7 +175,7 @@ export function createBrowserViews({ chatId, ws, isVisible, withStableViewport }
                 if (generation === thisGeneration) attempt = null;
             }
         }
-        function stopConnection() {
+        function stopConnection({ keepThumbnail = false } = {}) {
             generation += 1;
             clearTimeout(timer);
             timer = null;
@@ -180,11 +186,16 @@ export function createBrowserViews({ chatId, ws, isVisible, withStableViewport }
             pending = '';
             queue = [];
             header = null;
-            forgetFrame();
+            if (keepThumbnail) {
+                shown = null;
+                lease = '';
+            } else {
+                forgetFrame();
+            }
         }
         function stop() {
-            closeViewer(false);
-            stopConnection();
+            if (section) closeViewer(false);
+            else stopConnection();
         }
         function update() {
             if (!eligible()) {
@@ -211,8 +222,8 @@ export function createBrowserViews({ chatId, ws, isVisible, withStableViewport }
             section.close();
             section.remove();
             section = image = action = status = null;
-            if (lease || pending === 'take' || queue.length) stopConnection();
             if (!node.hidden) node.focus({ preventScroll: true });
+            stopConnection({ keepThumbnail: reconnect && eligible() });
             if (reconnect) update();
         }
         function open() {
