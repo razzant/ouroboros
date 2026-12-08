@@ -916,9 +916,10 @@ def _on_started(
     *,
     refresh_content_hash: Callable[[], str] | None = None,
     bound_content_hash: Dict[str, str] | None = None,
-    owned_job: Dict[str, str] | None = None,
+    owned_job: Dict[str, Any] | None = None,
     owner_attestation: bool = False,
     expected_content_hash: str = "",
+    expected_update: dict | None = None,
     reviewed_content_hash: str = "",
 ) -> Callable[[LifecycleJob], None]:
     def _callback(job: LifecycleJob) -> None:
@@ -934,7 +935,10 @@ def _on_started(
             raise _ReviewAlreadyRunning(previous)
         installed = str(refresh_content_hash() if refresh_content_hash is not None else content_hash)
         reviewed = reviewed_content_hash or installed  # a continuation reviews its record's bytes, not today's files
-        if expected_content_hash and installed != expected_content_hash:
+        from ouroboros.skill_install_record import read_install_record
+
+        update = (read_install_record(drive_root, skill_name) or {}).get("pending_update") or {}
+        if expected_content_hash and installed != expected_content_hash or expected_update not in (None, update):
             raise _InstallReviewSuperseded("The installed release changed before its review could start.")
         if bound_content_hash is not None:
             bound_content_hash["value"] = installed  # only these bytes may take the verdict, roll back or settle
@@ -955,7 +959,7 @@ def _on_started(
             "status": "running",
             "skill": skill_name,
             "content_hash": reviewed,
-            "job_id": job.id,
+            "job_id": job.id, "pending_update": update,  # the one kept update this job's end may settle
             "review_predecessor_job_id": str(previous.get("job_id") or ""),
             "lifecycle_status": job.status,
             "dedupe_key": job.dedupe_key,
@@ -976,12 +980,8 @@ def _on_started(
             skill_review_history.retain_job_receipt(drive_root, previous)
         _write_review_job(checkpoint, payload)
         if owned_job is not None:
-            owned_job["job_id"] = job.id  # the one record this caller may later time out
-            if owner_attestation:
-                from ouroboros.skill_install_record import read_install_record
-
-                pending = (read_install_record(drive_root, skill_name) or {}).get("pending_update") or {}
-                owned_job["update_digest"] = str(pending.get("digest") or "")
+            # The one record this caller may later time out, and the one kept update it may roll back.
+            owned_job.update(job_id=job.id, update=update)
         append_jsonl(
             _events_path(drive_root),
             {
@@ -1127,13 +1127,15 @@ def _on_finished(
 
 
 def _running_payload(skill_name: str, current: dict, gate: dict, ctx: Any, content_hash: str, *,
-                     requested_reference: dict | None) -> dict:
+                     requested_reference: dict | None, expected_update: dict | None = None) -> dict:
     from ouroboros.review_price import skill_review_progress
     from ouroboros.skill_review import skill_review_usage_root
 
     asked = requested_reference or {}  # a continuation joins only its own record, on the bytes that record reviewed
     if (current.get("content_hash") != (asked.get("content_hash") or content_hash) or
-            (requested_reference is not None and str(asked.get("record_id") or "") != current.get("record_id"))):
+            (requested_reference is not None and str(asked.get("record_id") or "") != current.get("record_id"))
+            or expected_update is not None and (current.get("pending_update") or {}) != expected_update):
+        # A landing's own review joins only a job that settles that landing's kept update; else it waits its turn.
         busy = str(current.get("content_hash") or "unknown")
         return {"skill": skill_name, "status": "pending", "content_hash": content_hash, "busy_content_hash": busy,
                 "code": "skill_review_busy", "error": "Review these files after the current review ends.",
@@ -1242,6 +1244,12 @@ def _finish_review_setup(ctx, skill_name, drive_root, repo_path, binding, progre
     executable_review = bool(persisted_gate and persisted_gate["executable_review"])
     if persisted_gate is not None:  # the payload and the result line say what this gate decided
         setattr(outcome, "review_gate", persisted_gate)
+    from ouroboros.skill_install_record import pending_files_set_aside
+
+    if pending_files_set_aside(drive_root, skill_name, reviewed):  # its update's settlement sets these files aside
+        for key, value in (("deps_status", deps_status), ("deps_error", ""), ("turn_on_when_ready", "not_ready")):
+            setattr(outcome, key, value)
+        return
     if executable_review:
         from ouroboros.skill_dependencies import ensure_skill_dependencies
 
@@ -1341,7 +1349,7 @@ def run_skill_review_lifecycle_blocking(
     _resolved_binding: ResolvedResourceBinding | None = None,
     requested_reference: dict | None = None,
     owner_attestation: bool = False,
-    expected_update_digest: str = "",
+    expected_update_digest: str = "", expected_update: dict | None = None,
     expected_content_hash: str = "",
     reviewers: Optional[list[str]] = None, reason: str = "", _panel: Any = None,
     progress: JobProgressTarget | None = None,
@@ -1387,7 +1395,7 @@ def run_skill_review_lifecycle_blocking(
 
     def duplicate(job: dict) -> dict:
         return _running_payload(skill_name, job, selected.review.gate_for(content_hash), ctx, content_hash,
-                                requested_reference=requested_reference)
+                                requested_reference=requested_reference, expected_update=expected_update)
 
     if not owner_attestation:
         running = read_review_job(drive_root, skill_name)
@@ -1406,7 +1414,7 @@ def run_skill_review_lifecycle_blocking(
     dedupe_key = f"review:{skill_name}" + (":owner_attestation" if owner_attestation else "")
     started_monotonic: Dict[str, float] = {}
     bound_content_hash: Dict[str, str] = {}
-    owned_job: Dict[str, str] = {}
+    owned_job: Dict[str, Any] = {}
     progress = progress or JobProgressTarget()  # an owner action hands its own handle through
     provenance = {**_review_provenance(ctx, source, skill_name), "panel": panel.facts if panel is not None else {}}
 
@@ -1484,6 +1492,7 @@ def run_skill_review_lifecycle_blocking(
                         owned_job=owned_job,
                         owner_attestation=owner_attestation,
                         expected_content_hash=expected_content_hash or expected_update_digest,
+                        expected_update=expected_update,
                         reviewed_content_hash=str((requested_reference or {}).get("content_hash") or ""),
                     ),
                     on_finished=_on_finished(
@@ -1521,13 +1530,16 @@ def run_skill_review_lifecycle_blocking(
                 def settle_update():
                     job = read_review_job(drive_root, skill_name)
                     digest = bound_content_hash.get("value") or content_hash
-                    # Only a review of the installed bytes settles their kept update; a continuation of an
-                    # earlier revision's record leaves it to the installed release's own review.
+                    update = owned_job["update"]
+                    # Only a review of the installed bytes settles their kept update, and the update's own review
+                    # also when those files changed meanwhile; a continuation of an earlier revision's record leaves
+                    # it to the installed release's own review.
                     if job.get("job_id") == owned_job["job_id"] and str(job.get("content_hash") or digest) == digest \
-                            and _skill_content_hash(drive_root, skill_name, repo_path, binding) == digest:
-                        return settle_pending_update(drive_root, skill_name, expected_digest=expected_update_digest
-                                or owned_job.get("update_digest") or digest,
-                                landing_failed=getattr(outcome, "deps_status", "") == "failed")
+                            and (update.get("digest") == digest
+                                 or _skill_content_hash(drive_root, skill_name, repo_path, binding) in {digest, ""}):
+                        return settle_pending_update(drive_root, skill_name, expected_digest=update.get("digest")
+                                or expected_update_digest or digest,  # edited files settle under the landed release
+                                landing_failed=getattr(outcome, "deps_status", "") == "failed", expected_update=update)
 
                 run_in_lane(drive_root, "update_settle", skill_name, settle_update)
 

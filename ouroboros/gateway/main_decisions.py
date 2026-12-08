@@ -19,7 +19,7 @@ log = logging.getLogger(__name__)
 _ATTENTION_ACTIVITY_KEYS = frozenset({
     "activity_id", "chat_id", "project_id", "project_name", "client_message_id",
     "kind", "phase", "started_at", "task_attempt", "turn_phase", "executor", "carrier",
-    "task_name", "suggested_name", "title", "last_line", "last_line_at", "tool_calls",
+    "task_name", "suggested_name", "title", "run_title", "last_line", "last_line_at", "tool_calls",
     "detached", "place_origin", "status", "outcome_axes", "reason_code",
     "cancel_origin", "finalization_recovery", "terminal_origin",
     "delegated_runs_unreconciled", "root_phase_checkpoint",

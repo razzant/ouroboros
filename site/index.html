@@ -300,7 +300,7 @@
 brew install --cask razzant/ouroboros/ouroboros</code></div>
         <div class="cmd-card"><span>Headless CLI</span><code>uv tool install "git+https://github.com/razzant/ouroboros.git<wbr>@ouroboros"</code></div>
         <div class="cmd-card"><span>Docker</span><code>git clone https://github.com/razzant/ouroboros.git &amp;&amp; cd ouroboros
-docker build -t ouroboros-web . &amp;&amp; docker run --rm -p 127.0.0.1:8765:8765 ouroboros-web</code></div>
+docker build -t ouroboros-web . &amp;&amp; docker compose -f packaging/docker/compose.yaml --profile image up</code></div>
       </div>
       <p class="install-note reveal">Bring your own model access: a Codex account, a provider key or a local GGUF model. <a href="/install/">Every download and the full setup →</a></p>
       <div class="follow reveal">

@@ -659,6 +659,9 @@ def test_pending_review_finish_delivers_over_a_running_review(tmp_path, monkeypa
 
 @pytest.mark.parametrize("runtime", ["pro", "cyber_pro"])
 def test_a_running_review_the_mind_started_is_waited_for_unless_it_chose_to_finish(tmp_path, monkeypatch, runtime):
+    """Collect the one running review under the subject its reviewers hold, even if the answer has changed.
+    An explicit finish delivers beside it without buying another review."""
+    import hashlib
     import pathlib
 
     import ouroboros.tools.review_result as review_result
@@ -673,27 +676,42 @@ def test_a_running_review_the_mind_started_is_waited_for_unless_it_chose_to_fini
     monkeypatch.setattr(review_result, "_result_rows", lambda ctx: rows)
     collected = []
     monkeypatch.setattr(review_result, "_collect_running",
-                        lambda ctx, content, record_id, subject: collected.append(record_id) or {
+                        lambda ctx, content, record_id, subject: collected.append((record_id, subject.diff_sha)) or {
                             "state": "pending", "record_id": record_id})
+    monkeypatch.setattr("ouroboros.tools.review_change.run_review_change", _never_requested)
     shown = []
 
     assert review_result.result_review_at_delivery(ctx, answer, {"tool_calls": []}, shown.append) is True, \
         "the default is to wait for the review the mind started (in Cyber Pro too)"
-    assert collected == ["rl-mind"] and "still running" in shown[0]
+    assert collected == [("rl-mind", subject.diff_sha)] and "still running" in shown[0]
     ctx._acceptance_pending_review_choice = "finish"
     assert review_result.result_review_at_delivery(ctx, answer, {"tool_calls": []}, shown.append) is False, \
         "an explicit finish is honoured"
-    rows[0]["subject"] = {"diff_sha": "another-answer"}
+
+    earlier = review_result._SUBJECT_HEAD + "The request, then the earlier answer."
+    earlier_sha, trace = hashlib.sha256(earlier.encode("utf-8")).hexdigest(), {"tool_calls": []}
+    monkeypatch.setattr(review_result, "_retained_subject_text",
+                        lambda _ctx, digest: earlier if digest == earlier_sha else "")
+    rows[0]["subject"] = {"diff_sha": earlier_sha, "tree_sha": "the-earlier-answer"}
     ctx._acceptance_pending_review_choice = "wait"
-    assert review_result.result_review_at_delivery(ctx, answer, {"tool_calls": []}, shown.append) is False, \
-        "a review of an earlier answer never holds this one"
+    assert review_result.result_review_at_delivery(ctx, answer, trace, shown.append) is True, \
+        "the running review of an earlier answer is the one awaited"
+    assert collected[1:] == [("rl-mind", earlier_sha)] and len(shown) == 2 and "still running" in shown[1]
+    ctx._acceptance_pending_review_choice = "finish"
+    assert review_result.result_review_at_delivery(ctx, answer, trace, shown.append) is False and len(shown) == 2
+    [run] = trace["review_runs"]
+    assert (run["record_id"], run["pending_finish"], run["earlier_revision"]) == ("rl-mind", True, True), run
+    assert run["reviewed_subject_sha"] == earlier_sha and run["binding_hash"] == subject.diff_sha, run
 
 
 # --- Transitions found by the second review round -----------------------------------------------
 
 def _sibling_spent_allowance(tmp_path, monkeypatch):
     """Two children of one root under Auto with one paid result review in the tree: the first child's PASS spends
-    it, so the second child's own call is refused at $0 (``review_change._refuse_exhausted``)."""
+    it, so the second child's own call is refused at $0 (``review_change._refuse_exhausted``). The returned trace holds
+    that call as the loop records it, with the receipt the tool itself published."""
+    from ouroboros.tools.review_change import _handle_review_change
+
     ctx = _floor_ctx(tmp_path, monkeypatch, mode="auto", root=False)
     monkeypatch.setenv("OUROBOROS_REVIEW_MAX_CYCLES", "1")
     sends: list[dict] = []
@@ -701,9 +719,14 @@ def _sibling_spent_allowance(tmp_path, monkeypatch):
     ctx.task_id = "first-child"
     assert run_review_change(ctx, subject="result", answer="The first child's answer.")["aggregate"] == "PASS"
     ctx.task_id = "second-child"
-    refused = run_review_change(ctx, subject="result", answer=ANSWER_2, goal="Check the second child's count")
+    trace = {"tool_calls": []}
+    refused, meta = _traced(ctx, trace, "review_change", _handle_review_change, subject="result", answer=ANSWER_2,
+                            goal="Check the second child's count")
     assert refused["aggregate"] == "NOT_DISPATCHED" and refused["dispatch_refusal"]["cap"] == 1
-    return ctx, sends, refused
+    receipt = meta["review_delivery"]
+    assert (receipt["record_id"], receipt["outcome_states"], receipt["verdict"]) == (
+        refused["record_id"], [], "NOT_DISPATCHED"), receipt
+    return ctx, sends, trace
 
 
 ANSWER_2 = "The second child counted 2."
@@ -720,9 +743,7 @@ def test_a_revision_keeps_the_review_chosen_for_its_result_after_a_refusal_as_af
     from ouroboros.outcomes import _review_axis
     from ouroboros.tools.review_result import result_review_at_delivery
 
-    ctx, sends, refused = _sibling_spent_allowance(tmp_path, monkeypatch)
-    receipt = {"record_id": refused["record_id"], "outcome_states": []}  # the tool's whole return of the refusal
-    trace, shown = {"tool_calls": [{"tool": "review_change", "tool_result_meta": {"review_delivery": receipt}}]}, []
+    (ctx, sends, trace), shown = _sibling_spent_allowance(tmp_path, monkeypatch), []
     if case == "new_task":
         ctx.task_id = "third-child"
         assert result_review_at_delivery(ctx, REVISED_2, {"tool_calls": []}, shown.append) is False and shown == []
@@ -744,11 +765,9 @@ def test_an_advisory_author_delivers_beside_its_chosen_reviews_refusal(tmp_path,
     from ouroboros.project_dialogue import outcome_phase
     from ouroboros.tools.review_result import result_review_at_delivery
 
-    ctx, sends, refused = _sibling_spent_allowance(tmp_path, monkeypatch)
-    receipt = {"record_id": refused["record_id"], "outcome_states": []}  # ``review_waiting.publish_delivery``'s shape
-    trace = {"tool_calls": [{"tool": "review_change", "tool_result_meta": {"review_delivery": receipt}}] if returned else []}
-    shown = []
+    (ctx, sends, trace), shown = _sibling_spent_allowance(tmp_path, monkeypatch), []
     if not returned:
+        trace = {"tool_calls": []}  # that call's return never reached its author
         assert result_review_at_delivery(ctx, ANSWER_2, trace, shown.append) is True and "NOT_DISPATCHED" in shown[0]
     assert result_review_at_delivery(ctx, ANSWER_2, trace, shown.append) is False
     assert len(shown) == (0 if returned else 1) and len(sends) == 3
@@ -1169,6 +1188,8 @@ def test_no_presentation_is_invented_for_a_new_execution_or_a_legacy_source(tmp_
 
     ctx, sends, trace, shown = _floor_review(tmp_path, monkeypatch, answers={"t1": CRITICAL})
     assert rr.result_review_at_delivery(ctx, "FINAL ANSWER: 2", trace, shown.append) is True
+    if legacy:  # a source that old holds no receipt of the handback in its trace either (``rr.RECEIVED``)
+        assert trace.pop(rr.RECEIVED)
     fresh, restored = cold_continuation(ctx, trace, monkeypatch, new_id=new_id, legacy=legacy)
     assert ctx._result_review_shown and fresh._result_review_pending == ""
     assert not (fresh._result_review_shown or fresh._result_review_request_asked or fresh._result_review_refused)
@@ -3654,6 +3675,27 @@ def test_a_verdict_a_handback_named_before_any_binding_stays_over_a_pending_fini
         assert review["pending_review"] == {"record_id": "rec-1", "subject_sha": "current"}, review
 
 
+def test_a_fail_named_by_a_whole_review_status_is_no_receipt_of_its_findings(monkeypatch):
+    """Auto, this exact answer: its author's whole ``review_status`` named the settled FAIL and none of its findings. The
+    delivery hands those back once, whole, and the author's next delivery is its informed decision over that FAIL;
+    nothing is requested."""
+    from ouroboros.tools import review_result as rr
+
+    record = _told("FAIL")
+    record["verdict"]["critical_findings"] = [{"item": "missing_section", "severity": "critical", "seat_id": "s1",
+                                               "reason": "The reply gives two of three findings."}]
+    _delivery_reads(monkeypatch, SimpleNamespace(diff_sha="current", tree_sha="answer"), [[record]], [record])
+    ctx, held = _reasoned("Deliver.", action="finish", answer="One answer"), []
+    trace = {"tool_calls": [{"tool": "review_status", "tool_result_meta": {
+        "wave_record_verdict": {"record_id": "rec-1", "verdict": "FAIL"}}}]}
+    assert rr._told_last(trace, "rec-1") == "FAIL" and not rr._own_receipts(trace, "rec-1")
+    assert rr.result_review_at_delivery(ctx, "One answer", trace, held.append) is True
+    assert ": FAIL." in held[0] and "The reply gives two of three findings." in held[0], held
+    assert rr.result_review_at_delivery(ctx, "One answer", trace, held.append) is False and len(held) == 1
+    [run] = trace["review_runs"]
+    assert run["aggregate"] == "FAIL" and run["informed_finish"]["outcomes"] == sorted(rr._outcome_keys(record)), run
+
+
 @pytest.mark.parametrize("later", ["PASS", "FAIL"])
 def test_an_unread_verdict_that_settled_anew_after_its_words_were_asked_is_told_once(monkeypatch, later):
     """The question about changed owner words named this review's PASS; a continued seat then settled the
@@ -3799,7 +3841,7 @@ def _traced(ctx, trace, tool, handler, *, partial=False, **args):
     meta = _typed_result_metadata(tool, text, False, ctx._active_builtin_tool_result)["tool_result_meta"]
     trace["tool_calls"].append({"tool": tool, "args": dict(args), "tool_result_meta": meta,
                                 **({"result_partial": True} if partial else {})})
-    return json.JSONDecoder().raw_decode(text)[0], meta
+    return json.JSONDecoder().raw_decode(text, text.index("{"))[0], meta  # a refusal's message precedes its payload
 
 
 @pytest.mark.parametrize("status_whole", [True, False])

@@ -202,6 +202,8 @@ test('failed child remains a compact local fact without owner-alarm semantics', 
         parent_task_id: 'root-working', subagent_task_id: 'child-failed',
         subagent_role: 'researcher', subagent_event: 'failed', status: 'failed',
         error: 'daemon unreachable', reason_code: 'delegated_custody_unreconciled',
+        // Like the parity fixture above: the custody cause is named only while its debt is owed (#1583).
+        delegated_runs_unreconciled: ['run-a1'],
     });
     assert.equal(child.phase, 'error');
     assert.equal(child.terminal, true);
@@ -209,6 +211,16 @@ test('failed child remains a compact local fact without owner-alarm semantics', 
     assert.equal(child.headline, 'researcher');
     assert.doesNotMatch(child.body, /delegated_custody_unreconciled/);
     assert.match(child.fullBody, /Some delegated work was never reconciled\./);
+    // Without the owed debt the cause is not invented; the recorded error still stands in Details.
+    const settled = summarizeChatLiveEvent({
+        type: 'send_message', is_progress: true, delegation_role: 'subagent',
+        parent_task_id: 'root-working', subagent_task_id: 'child-failed',
+        subagent_role: 'researcher', subagent_event: 'failed', status: 'failed',
+        error: 'daemon unreachable', reason_code: 'delegated_custody_unreconciled',
+    });
+    assert.equal(settled.phase, 'error');
+    assert.doesNotMatch(settled.fullBody, /never reconciled/);
+    assert.match(settled.fullBody, /daemon unreachable/);
     assert.doesNotMatch(child.fullBody, /Reason: /, 'no machine label in front of the owner sentence');
     assert.equal('ownerAlarm' in child, false);
     assert.equal('notification' in child, false);

@@ -8,6 +8,7 @@ import { createMySkillsDestination } from '../modules/skill_dialogs.js';
 import { opensDetail, publicationDisclosure } from '../modules/skill_presentation.js';
 import { browseCardState } from '../modules/skill_browse.js';
 import { installedSkillModel, installedSkillRowKey, patchInstalledSkillEnrichment, renderInstalledSkillCard } from '../modules/skill_card_renderer.js';
+import { pageModuleCases } from '../modules/host_modules.js';
 import { ResizeObserverStub } from './helpers/resize_observer.js';
 import { settle, Stub, world } from './helpers/settings_dom.js';
 import { countedFilterFaults } from './helpers/shared_parts.js';
@@ -46,6 +47,23 @@ test('search and chips stay above the one scroller; the views\' actions belong t
     for (const selector of ['#skills-update-all', '#skills-refresh', '.skills-tabs']) {
         assert.equal(page.querySelector(selector), null, `${selector} is not part of the views`);
     }
+});
+
+test('Skills starts with the page-module card, outside the list its filter and search hide; its row still counts skills', () => {
+    const page = new Stub('div');
+    page.innerHTML = skillsViewsTemplate();
+    const card = page.querySelector('#skills-page-modules');
+    assert.ok(card, 'the card has its place');
+    assert.equal(page.querySelector('#skills-pane-installed').children[0], card, 'first on Skills');
+    assert.equal(page.querySelector('#skills-list').contains(card), false, 'not a card the Installed filter or search reaches');
+    assert.match(card.className, /\bui-card\b/);
+    assert.equal(card.hasAttribute('hidden'), true, 'no case: no card');
+    // Two modules of one skill: two cases on the card, one skill that needs you on the section's Skills row.
+    const skill = { ...byName('weather'), enabled: true };
+    const facts = { held: [], faults: ['stt', 'tts'].map((id) => ({ key: `${skill.name}:${id}`, revision: 'r1', skill: skill.name,
+        reason: 'boom', current: true })) };
+    assert.equal(pageModuleCases(facts).length, 2);
+    assert.equal(installedFilterCounts([skill], facts).needs, 1);
 });
 
 test('the chip rails start at the column edge, and on a phone run to the page\'s edges as Logs\' rail does', () => {

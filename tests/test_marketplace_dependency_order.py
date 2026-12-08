@@ -188,7 +188,40 @@ def test_blocking_update_restores_previous_payload_and_dependencies(registry, fe
     assert registry.events == ["review"]
     assert (first.target_dir / "SKILL.md").read_bytes() == before
     assert read_deps_state(registry.drive, "demo", first.target_dir) == previous_deps
-    assert read_install_record(registry.drive, "demo")["update_rejected"]["version"] == "2.0.0"
+    rejected = read_install_record(registry.drive, "demo")["update_rejected"]
+    assert rejected["version"] == "2.0.0" and ("changed_files" in rejected) is (feedback == "stale")
+    if feedback == "stale":  # the edit made while the review ran is kept, outside the installed files
+        assert (registry.drive / rejected["changed_files"] / "changed.txt").read_text(encoding="utf-8") == "changed during review"
+
+
+@pytest.mark.parametrize("feedback", ["blockers", "warnings"], ids=["refused", "packages-fail"])
+def test_a_late_end_of_one_update_does_not_undo_the_next(registry, monkeypatch, feedback):
+    """While A's review runs, the same release lands again as B: neither A's refusal nor its package step touches B."""
+    from ouroboros import skill_review
+    from ouroboros.skill_install_record import update_backup_path
+
+    first = install.install_skill(registry.drive, registry.repo, slug="demo")
+    registry.feedback, registry.fail_packages, review_a = feedback, True, skill_review.review_skill
+    first_update, later = [], []
+
+    def owned():
+        return (read_install_record(registry.drive, "demo"), update_backup_path(registry.drive, "demo").read_bytes(),
+                (first.target_dir / "SKILL.md").read_bytes())
+
+    def review(ctx, name):
+        first_update.append(read_install_record(registry.drive, "demo")["pending_update"])
+        assert install.update_skill(registry.drive, registry.repo, sanitized_name="demo", version="2.0.0",
+                                    auto_review=False).ok
+        later.append(owned())
+        registry.events.clear()
+        return review_a(ctx, name)
+
+    monkeypatch.setattr(skill_review, "review_skill", review)
+    install.update_skill(registry.drive, registry.repo, sanitized_name="demo", version="2.0.0")
+
+    assert later[0][0]["pending_update"] != first_update[0] and b"2.0.0" in later[0][2]
+    assert update_backup_path(registry.drive, "demo").is_file(), read_install_record(registry.drive, "demo")
+    assert owned() == later[0] and registry.events == ["review"]
 
 
 @pytest.mark.parametrize("failure", ["download", "packages"])
@@ -262,3 +295,97 @@ def test_reload_exception_remains_separate_from_review_and_dependencies(registry
     assert result.ok and result.deps_status == "installed"
     assert result.review_status == "pending" and "reviewer unavailable" in result.review_error
     assert find_skill(registry.drive, "demo", repo_path="").manifest.version == "2.0.0"
+
+
+@pytest.mark.parametrize("packages", ["installed", "failed"])
+def test_an_obsolete_landing_leaves_the_newer_one_alone(registry, monkeypatch, packages):
+    """While A's review runs, an explicit overwrite lands the same release again as B. Neither keeps an update, so only
+    the landing itself tells them apart: A's packages, provenance, retention and rollback leave B alone."""
+    from ouroboros import skill_review
+    from ouroboros.marketplace.provenance import read_provenance
+
+    review_a, newer = skill_review.review_skill, {}
+    registry.fail_packages = packages == "failed"
+
+    def review(ctx, name):
+        result = review_a(ctx, name)
+        assert install.install_skill(registry.drive, registry.repo, slug="demo", overwrite=True, auto_review=False).ok
+        newer.update(record=read_install_record(registry.drive, "demo"), provenance=read_provenance(registry.drive, "demo"))
+        registry.events.clear()
+        return result
+
+    monkeypatch.setattr(skill_review, "review_skill", review)
+    install.install_skill(registry.drive, registry.repo, slug="demo")
+    assert registry.events == [] and find_skill(registry.drive, "demo", repo_path="") is not None
+    assert read_install_record(registry.drive, "demo") == newer["record"]
+    assert read_provenance(registry.drive, "demo") == newer["provenance"]
+
+
+def test_a_package_failure_keeps_a_repair_admitted_during_review(registry, monkeypatch):
+    """A Repair admitted on its own while the update's review ran stays installed when the update's packages fail."""
+    from ouroboros import skill_review
+
+    install.install_skill(registry.drive, registry.repo, slug="demo")
+    review_a = skill_review.review_skill
+
+    def review(ctx, name):
+        result = review_a(ctx, name)
+        skill_dir = find_skill(registry.drive, name, repo_path="").skill_dir
+        (skill_dir / "repair.txt").write_text("separately admitted repair", encoding="utf-8")
+        repaired = find_skill(registry.drive, name, repo_path="")
+        save_review_state(registry.drive, name, SkillReviewState(status="clean", content_hash=repaired.content_hash))
+        registry.fail_packages = True
+        return result
+
+    monkeypatch.setattr(skill_review, "review_skill", review)
+    result = install.update_skill(registry.drive, registry.repo, sanitized_name="demo", version="2.0.0")
+    assert not result.ok and result.deps_status == "failed"
+    loaded = find_skill(registry.drive, "demo", repo_path="")
+    assert loaded.manifest.version == "2.0.0" and (loaded.skill_dir / "repair.txt").is_file()
+    assert "pending_update" not in read_install_record(registry.drive, "demo")
+    assert not list(loaded.skill_dir.parent.glob(".rollback/demo.changed-*"))
+
+
+def test_cyber_update_files_changed_during_review_get_no_packages(registry, monkeypatch):
+    first = install.install_skill(registry.drive, registry.repo, slug="demo")
+    before = (first.target_dir / "SKILL.md").read_bytes()
+    registry.events.clear()
+    monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "cyber_pro")
+    registry.feedback = "stale"
+    result = install.update_skill(registry.drive, registry.repo, sanitized_name="demo", version="2.0.0")
+    assert registry.events == ["review"] and result.deps_status == "pending_review"
+    assert (first.target_dir / "SKILL.md").read_bytes() == before
+    rejected = read_install_record(registry.drive, "demo")["update_rejected"]
+    assert (registry.drive / rejected["changed_files"] / "changed.txt").read_text(encoding="utf-8") == "changed during review"
+
+
+@pytest.mark.parametrize("version", ["2.0.0", "1.0.0"], ids=["kept-release", "working-release"])
+def test_install_retry_leaves_a_kept_update_and_its_edit_to_their_settlement(registry, version):
+    """An ordinary Install retry over a kept ClawHub update is no partial install to repair: it declines before
+    touching the folder, the edit made in the update, or the update's snapshot and record; settlement then returns
+    the working release and keeps the edit aside."""
+    from ouroboros.skill_install_record import read_update_snapshot, settle_pending_update, update_backup_path
+
+    first = install.install_skill(registry.drive, registry.repo, slug="demo")
+    working = (first.target_dir / "SKILL.md").read_bytes()
+    assert install.update_skill(registry.drive, registry.repo, sanitized_name="demo", version="2.0.0",
+                                auto_review=False).ok
+    (first.target_dir / "edit.txt").write_text("inert local edit", encoding="utf-8")
+
+    def held():
+        snapshot, _data = read_update_snapshot(registry.drive, "demo")
+        return (read_install_record(registry.drive, "demo"), update_backup_path(registry.drive, "demo").read_bytes(),
+                (snapshot.backup_dir / "SKILL.md").read_bytes(),
+                {p.name: p.read_bytes() for p in first.target_dir.iterdir() if p.is_file()})
+
+    before = held()
+    assert before[0]["pending_update"] and before[2] == working and b"2.0.0" in before[3]["SKILL.md"]
+
+    retry = install.install_skill(registry.drive, registry.repo, slug="demo", version=version)
+
+    assert not retry.ok and "already exists" in retry.error
+    assert held() == before
+    assert settle_pending_update(registry.drive, "demo")["status"] == "restored"
+    assert (first.target_dir / "SKILL.md").read_bytes() == working
+    kept = read_install_record(registry.drive, "demo")["update_rejected"]["changed_files"]
+    assert (registry.drive / kept / "edit.txt").read_text(encoding="utf-8") == "inert local edit"
