@@ -713,6 +713,60 @@ def test_a_failed_read_wakes_its_waiters_and_releases_its_claim(monkeypatch):
     assert pricing._pricing_fetch_in_progress == set()
 
 
+@pytest.mark.parametrize("published", [True, False], ids=["published-as-the-wait-ends", "unfinished-at-the-deadline"])
+def test_a_joiner_decides_on_what_is_stored_when_its_wait_ends(monkeypatch, published):
+    """J (#5062): the read's owner stores a free row just as the joiner's wait times out (it holds the lock at its
+    notify until the joiner's deadline has passed), so the joiner looks at the entry under the reacquired lock and both
+    callers admit on one read. A read still unfinished at the deadline leaves the joiner unknown. One read each way."""
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Condition, Event
+    import ouroboros.pricing as pricing
+    from ouroboros import llm_pricing
+
+    entered, release, waiting, published_rows, resume = Event(), Event(), Event(), Event(), Event()
+    calls = []
+
+    class PausedAtPublication(Condition):
+        def wait(self, timeout=None):
+            waiting.set()
+            return super().wait(timeout)
+
+        def notify_all(self):
+            published_rows.set()  # stored; this lock stays held, so the joiner cannot look before its deadline
+            assert resume.wait(5)
+            super().notify_all()
+
+    def fetch(model, **kwargs):
+        calls.append(model)
+        entered.set()
+        assert release.wait(5)
+        return {"vendor": _tariff(_FREE)}
+
+    def zero():
+        return pricing.zero_tariff("vendor/tier-model", provider="openrouter", processing_mode="ordinary",
+                                   allow_live_fetch=True)
+    monkeypatch.setattr(llm_pricing, "fetch_openrouter_endpoint_pricing", fetch)
+    monkeypatch.setattr(pricing, "_pricing_lock", PausedAtPublication())
+    monkeypatch.setattr(pricing, "_FETCH_TIMEOUT_SEC", 0.3)  # the joiner's deadline, scaled
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(zero)
+        try:
+            assert entered.wait(2)
+            joined = pool.submit(zero)
+            assert waiting.wait(2)  # it joined the read in flight
+            if published:
+                release.set()
+                assert published_rows.wait(2)
+            time.sleep(0.6)  # past the joiner's deadline
+        finally:
+            release.set()
+            resume.set()
+        answers = first.result(timeout=5), joined.result(timeout=5)
+    assert calls == ["vendor/tier-model"]
+    assert answers == ((True, True) if published else (True, None))
+
+
 def _hold_endpoints(model, rows):
     """This process holds ``model``'s endpoint list fresh (``rows``: tag -> schedule), as a completed read leaves it."""
     import time
