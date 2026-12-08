@@ -1109,9 +1109,9 @@ def _dispatch_unified_review(ctx: ToolContext, commit_message: str, prepared: di
         return None
 
     if critical_fails:
-        # All parse issues get a parse_failure block reason.
-        all_parse = all("Could not parse" in f for f in critical_fails)
-        ctx._last_review_block_reason = "parse_failure" if all_parse else "critical_findings"
+        # Unparseable seats never reach this list (they are advisory above), so a
+        # critical answer is always a verdict, whatever words its reason uses.
+        ctx._last_review_block_reason = "critical_findings"
         record_override(ctx, "; ".join(critical_fails[:5]))
         _append_review_warning(
             ctx,
