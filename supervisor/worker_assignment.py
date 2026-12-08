@@ -748,7 +748,7 @@ def _assign_returned_turns(queue, remaining, unresolved_invalid_id_set) -> bool:
 
     The one predicate of queued work (``dispatch_choice.choose`` over this lane's rows: holds, money, Stop,
     placement, the launch's store gates, C2 and its repair), the launch and its revalidation, without what binds the
-    project pool alone: its fence, the owner's cap and the project lease. A dispatchable turn left without an idle
+    project pool alone: its fence, the owner's cap and the folder lane. A dispatchable turn left without an idle
     carrier is the lane's to start one for. False: the chooser blocked. The caller holds no lock."""
     from supervisor.conversation_lane import note_returns_waiting, ready_idle_carrier, resumes_on_lane
     from supervisor.dispatch_choice import choose

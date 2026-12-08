@@ -203,7 +203,7 @@ def test_assisted_abort_doors_return_saved_work(tmp_path, monkeypatch, door):
     assert system.control._quiesce_repo_writers("assisted") == []
     update_merge, _tx, metadata = _assisted(system, monkeypatch)
     # The assisted resolver's startup is allowed during an ACTIVE update. It
-    # must not consume the saved tasks or release their project leases early.
+    # must not consume the saved tasks or release their folder lanes early.
     assert system.workers.ensure_worker_pool_started(n=1, allow_disabled_restart=True)
     system.workers.assign_tasks()
     assert system.workers.RUNNING["saved"]["retained_for_boot"] is True
