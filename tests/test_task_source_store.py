@@ -132,6 +132,13 @@ def test_symlinked_layout_writes_reads_lists_and_searches_container(tmp_path, li
                                              fill=lambda sink: sink.write(b"tool output"))
     assert (task_dir / streamed["path"]).read_bytes() == b"tool output"
     assert artifacts.read_actor_source_bytes(data, tid, streamed) == b"tool output"
+    # The rollback export for an older body, through the switch's own entry, follows the same link.
+    from ouroboros import store_switch
+
+    exported = store_switch._export_source_containers(data, check_space=True)
+    assert exported["status"] == "restored" and not exported.get("skipped_containers"), exported
+    assert (task_dir / ref["path"]).read_bytes() == payload
+    assert (elsewhere / ("" if linked == "task_folder" else f"artifacts/{tid}/") / ref["path"]).read_bytes() == payload
 
 
 def test_malformed_ledger_lines_are_skipped_and_a_retirement_line_still_hides_its_row(tmp_path):

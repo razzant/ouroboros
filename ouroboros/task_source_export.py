@@ -261,8 +261,8 @@ def _materialize_container_rows(
         if not locked:
             return
         tss._seal_container_unlocked(db_path, strict=True)
-        _export_rows_locked(
-            root, tid, db_path, root, f"task_results/artifacts/{tid}/",
+        _export_rows_locked(  # confined from the task's own folder: a linked task_results or task folder is followed
+            root, tid, db_path, db_path.parent.parent, "",
             categories, EvidenceCorrupt, prefix="evidence_corrupt: ", report=report,
         )
 
@@ -294,7 +294,7 @@ def _container_pending_bytes(root_p: pathlib.Path, task_id: str, db_path: pathli
         validate_container_namespace(row["path"], row["category"], ValueError)
         if row["category"] == CHECKPOINT_CATEGORY and (d := source_handle_digest(row["path"])) and d != row["sha256"]:
             raise ValueError(f"checkpoint digest mismatch for {row['path']}")
-        existing = _confined_file_sha256(root_p, f"task_results/artifacts/{tid}/{row['path']}", ValueError)
+        existing = _confined_file_sha256(db_path.parent.parent, row["path"], ValueError)
         if existing == row["sha256"]:
             continue
         if existing is not None and not _can_replace_differing_loose(row["path"], row["category"], row["sha256"]):
