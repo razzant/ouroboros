@@ -183,6 +183,10 @@ def test_the_display_read_is_flat_against_history_and_unsent_rows(tmp_path):
     assert small == large, (small, large)
 
 
+def chains_states():
+    return {"dispatched", "unresolved", "reserved", "abandoned"}
+
+
 def _attempt_reads(monkeypatch):
     from ouroboros import usage_store
 
@@ -192,13 +196,13 @@ def _attempt_reads(monkeypatch):
     return reads
 
 
-@pytest.mark.parametrize("state", ["dispatched", "unresolved", "reserved", "abandoned", "unreadable"])
+@pytest.mark.parametrize("state", ["dispatched", "unresolved", "reserved", "abandoned", "unreadable", "shared_read_fails"])
 def test_a_roster_reads_its_trees_unanswered_sends_once_and_says_what_each_tree_alone_says(tmp_path, monkeypatch, state):
     """Three listed roots that wait and two ended roots whose helpers still run: the roster makes ONE attempt read
     for its listed roots and one for its unlisted live work (each tree's own read, which walks the tree's whole
     attempt history, made three and two), and every row says exactly what the tree's own read says, an unreadable
-    store included."""
-    from ouroboros import peer_roster, usage_store
+    store included. When only the shared read fails, every tree reads its own and no tail is lost."""
+    from ouroboros import owner_pause, peer_roster, usage_store
     from ouroboros.task_results import write_task_result
     from ouroboros.utils import utc_now_iso
     from supervisor import tree_census
@@ -210,8 +214,8 @@ def test_a_roster_reads_its_trees_unanswered_sends_once_and_says_what_each_tree_
         write_task_result(tmp_path, rid, "failed", title=rid)
         write_task_result(tmp_path, f"{rid}-c0", "completed", parent_task_id=rid, root_task_id=rid,
                           delegation_role="subagent", result="member")
-    _seed(tmp_path, _templates(tmp_path), [("dispatched" if state == "unreadable" else state, 2, rid, f"{rid}-c0")
-                                           for rid in (*ROOTS[:2], ended[0])])
+    seeded = state if state in chains_states() else "dispatched"
+    _seed(tmp_path, _templates(tmp_path), [(seeded, 2, rid, f"{rid}-c0") for rid in (*ROOTS[:2], ended[0])])
     write_queue_document(tmp_path / "state" / "queue_snapshot.json", {
         "ts": utc_now_iso(),
         "running": [{"id": f"{rid}-h", "task": {"id": f"{rid}-h", "parent_task_id": rid, "root_task_id": rid}}
@@ -224,6 +228,11 @@ def test_a_roster_reads_its_trees_unanswered_sends_once_and_says_what_each_tree_
             raise usage_store.UsageAccountingError("usage store unreadable")
 
         monkeypatch.setattr(usage_store, "read", unreadable)
+    if state == "shared_read_fails":
+        def failing(*_args, **_kwargs):
+            raise usage_store.UsageAccountingError("the shared read alone fails")
+
+        monkeypatch.setattr(owner_pause, "trees_model_requests", failing)
     reads = _attempt_reads(monkeypatch)
 
     def drawn():
@@ -241,9 +250,9 @@ def test_a_roster_reads_its_trees_unanswered_sends_once_and_says_what_each_tree_
     alone_roots, alone_other, alone = drawn()
     assert (roots, other) == (alone_roots, alone_other)
     if state != "unreadable":
-        assert (together, alone) == ((1, 1), (3, 2))
+        assert (together, alone) == (((3, 2) if state == "shared_read_fails" else (1, 1)), (3, 2))
     # The read is not idle: a tree with an unanswered send names it, a tree without one does not.
-    sent = state in {"dispatched", "unresolved"}
+    sent = state in {"dispatched", "unresolved", "shared_read_fails"}
     tails = {row["task_id"]: row.get("tails") or [] for row in roots}
     assert bool(tails["paused-a"]) is sent and bool(tails["paused-b"]) is sent and not tails["paused-c"]
     assert (len(other[0]["tails"]) > len(other[1]["tails"])) is sent

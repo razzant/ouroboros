@@ -377,20 +377,24 @@ def _live_trees(root: pathlib.Path, snapshot: Dict[str, Any], gaps: Optional[Lis
 
 
 def _handoff_reader(root: Any, roots: Any):
-    """``model_handoffs`` of one tree for ``_tree_tails``, from ONE read of every named tree's unanswered model sends
-    (``trees_model_handoffs``: the only states a tail names, the paused display's own read), made when the first tree
-    asks and never before; a tree that read did not name reads its own. One tree's own read walks its whole attempt
-    history, so a roster of N waiting trees asked N such walks."""
-    named, read = {str(tree) for tree in roots}, {}
+    """``model_handoffs`` of one tree for ``_tree_tails``, over ONE read of every named tree's unanswered model sends
+    (``trees_model_requests``: the only states a tail names, the paused display's own read), made when the first tree
+    asks and never before. A tree that read did not name, and every tree when that read fails as a whole, reads its
+    own as before: one failure never hides another tree's tail. One tree's own read walks its whole attempt history,
+    so a roster of N waiting trees asked N such walks."""
+    named, sent, tried = {str(tree) for tree in roots}, {}, []
 
     def of(root_id: str) -> List[Dict[str, Any]]:
-        from supervisor.continuation_admission import model_handoffs, trees_model_handoffs
+        from ouroboros.owner_pause import trees_model_requests
+        from supervisor.continuation_admission import model_handoffs
 
-        if not read:
-            read.update(trees_model_handoffs(root, sorted(named | {root_id})))
-        if root_id not in read:
-            read[root_id] = model_handoffs(root, root_id)
-        return read[root_id]
+        if not tried:
+            tried.append(True)
+            try:
+                sent.update(trees_model_requests(root, named | {root_id}))
+            except Exception:
+                log.debug("Roster: the shared read of unanswered model sends failed; each tree reads its own", exc_info=True)
+        return model_handoffs(root, root_id, **({"attempts": sent[root_id]} if root_id in sent else {}))
     return of
 
 
