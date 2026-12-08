@@ -260,20 +260,46 @@ def test_a_reached_limit_refuses_resume_only_for_work_that_needs_paid_admission(
     q, zero = SimpleNamespace(load_state=lambda: {}, DRIVE_ROOT=tmp_path), (lambda *_a, **_k: 0.0)
     monkeypatch.setattr("ouroboros.settings_setup_contract.resolve_total_budget_usd", lambda: 0.0)  # spent
     monkeypatch.setenv("OUROBOROS_MODEL", "claudexor::codex=gpt-6-astra")
-    assert budget_resume._global_money_refusal(q, zero, [{"id": "t"}]) is None
-    assert budget_resume._global_money_refusal(q, zero, []) is None  # it starts nothing that needs money
+    assert budget_resume._global_money_refusal(q, zero, [{"id": "t"}], tmp_path) is None
+    assert budget_resume._global_money_refusal(q, zero, [], tmp_path) is None  # it starts nothing that needs money
     monkeypatch.setenv("OUROBOROS_MODEL", "openai::gpt-5.2")  # an API route no catalog prices
-    assert budget_resume._global_money_refusal(q, zero, [{"id": "t"}])["error"] == "budget_still_exhausted"
+    assert budget_resume._global_money_refusal(q, zero, [{"id": "t"}], tmp_path)["error"] == "budget_still_exhausted"
     monkeypatch.setenv("OUROBOROS_MODEL", "vendor/free-model")
     tariffs.gate.clear()
-    assert budget_resume._global_money_refusal(q, zero, [{"id": "t"}])["error"] == "tariff_reading"
+    assert budget_resume._global_money_refusal(q, zero, [{"id": "t"}], tmp_path)["error"] == "tariff_reading"
     tariffs.gate.set()
-    assert tariffs.settled() and budget_resume._global_money_refusal(q, zero, [{"id": "t"}]) is None
+    assert tariffs.settled() and budget_resume._global_money_refusal(q, zero, [{"id": "t"}], tmp_path) is None
     monkeypatch.setenv("OUROBOROS_MODEL", "vendor/paid-model")
     with owner_door("api_task_resume"):
-        assert budget_resume._global_money_refusal(q, zero, [{"id": "t"}])["error"] == "budget_still_exhausted"
+        assert budget_resume._global_money_refusal(q, zero, [{"id": "t"}], tmp_path)["error"] == "budget_still_exhausted"
     assert [(model, thread == "pricing-warm") for model, thread, _q in tariffs.reads] == [
         ("vendor/free-model", True), ("vendor/paid-model", False)]
+
+
+@pytest.mark.parametrize("spent", ["payer", "supervisor_root"])
+def test_a_resume_reads_the_money_of_its_payer_root(tmp_path, monkeypatch, spent):
+    """A grant charges its payer (the task's ``budget_drive_root``: the grant's ``result_root``), so its Resume reads
+    that ledger, never the supervisor's own root: spent there, a paid route stays refused; spent only on the
+    supervisor's root, it resumes."""
+    from ouroboros import usage_store
+    from supervisor import budget_resume, state
+    from tests._usage_store_testing import fresh_tariff_reads
+
+    payer, own = tmp_path / "payer", tmp_path / "supervisor"
+    for root in (payer, own):
+        (root / "state").mkdir(parents=True)
+        usage_store.migrate_from_journal(root)
+    monkeypatch.setattr(state, "DRIVE_ROOT", own)
+    monkeypatch.setenv("OUROBOROS_DATA_DIR", str(own))
+    monkeypatch.setattr("ouroboros.config.SETTINGS_PATH", tmp_path / "settings.json")  # none saved: the env answers
+    monkeypatch.setenv("TOTAL_BUDGET", "5")
+    monkeypatch.setenv("OUROBOROS_MODEL", "openai::gpt-5.2")  # an API route no catalog prices: paid
+    fresh_tariff_reads(monkeypatch)
+    _charge_elsewhere(payer if spent == "payer" else own, 5.0)
+    q = SimpleNamespace(load_state=lambda: {}, DRIVE_ROOT=own)
+    task = {"id": "t", "budget_drive_root": str(payer)}
+    refusal = budget_resume._global_money_refusal(q, state.budget_remaining, [task], payer)
+    assert (refusal or {}).get("error") == ("budget_still_exhausted" if spent == "payer" else None)
 
 
 def test_resume_refuses_while_money_is_still_exhausted(tmp_path, monkeypatch):

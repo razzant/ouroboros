@@ -106,8 +106,8 @@ def test_owner_panic_selection_of_a_saved_checkpoint(gateway, monkeypatch, dispa
         with launch_lock(root, task_id, wait=False):
             reads.append(kind)
 
-    def global_money(_state, *, strict, allow_stale):
-        assert strict and not allow_stale
+    def global_money(_state, *, strict, allow_stale, drive_root):
+        assert strict and not allow_stale and drive_root == root  # the payer's own ledger
         observe_money("global")
         return 5.0
 

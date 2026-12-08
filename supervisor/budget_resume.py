@@ -518,7 +518,8 @@ def resume_warm_owner_pause_root(task_id: str, *, selected_by: str = "",
             q, root_task_id, drive_root=result_root, owner_pause_fence_id=fence_id, gaps=gaps))
     except Exception as exc:
         return {"ok": False, "error": "owner_pause_custody_unreadable", "detail": str(exc)[:200]}
-    refusal = _global_money_refusal(q, budget_remaining, [task]) or _root_money_refusal(result_root, task, root_task_id)
+    refusal = (_global_money_refusal(q, budget_remaining, [task], result_root)
+               or _root_money_refusal(result_root, task, root_task_id))
     if refusal:
         return refusal
     try:
@@ -655,19 +656,20 @@ def _warm_pause_clock_at(clock, wait):
     return parked.timestamp() if parked else None
 
 
-def _global_money_refusal(q: Any, budget_remaining: Any, starts: List[Dict[str, Any]], *,
+def _global_money_refusal(q: Any, budget_remaining: Any, starts: List[Dict[str, Any]], root: pathlib.Path, *,
                           read: str = "") -> Optional[Dict[str, Any]]:
     """A reached global limit refuses paid admission only: a Resume proceeds when nothing it ``starts`` needs it (owner
     2A's one question, ``usage_admission.global_limit_refusals``; a money pause asks it too), and their every send
-    still meets the reservation. The owner's own door (``owner_door_bound``) reads a tariff on its request's thread;
+    still meets the reservation. ``root`` is the payer's (the grant's ``result_root``): its ledger decides, never the
+    supervisor's default root. The owner's own door (``owner_door_bound``) reads a tariff on its request's thread;
     any other caller (the supervisor loop, a grant under Q) reads the cache, warms a cold tariff in the background and
     answers ``tariff_reading`` meanwhile."""
     from ouroboros.usage_admission import TARIFF_READING, global_limit_refusals
 
     try:
         # Authoritative, never the admit-only stale snapshot: a grant is money.
-        remaining = budget_remaining(q.load_state(), strict=True, allow_stale=False)
-        refused = list(global_limit_refusals(dict(enumerate(starts)), root=q.DRIVE_ROOT, read=read or (
+        remaining = budget_remaining(q.load_state(), strict=True, allow_stale=False, drive_root=root)
+        refused = list(global_limit_refusals(dict(enumerate(starts)), root=root, read=read or (
             "fetch" if owner_door_bound() else "warm")).values()) if remaining <= 0 else []
     except Exception:
         return {"ok": False, "error": "monetary_authority_unavailable"}
@@ -694,7 +696,7 @@ def observe_panic_resume_money(q, task, result_root, task_id, *, exact, external
     limit = resolve_total_budget_usd()
     tree = str(task.get("root_task_id") or task_id)
     tree_refusal = _root_money_refusal(result_root, task, tree) if check_tree else None
-    global_refusal = _global_money_refusal(q, state.budget_remaining, [task])
+    global_refusal = _global_money_refusal(q, state.budget_remaining, [task], result_root)
     return limit, check_tree, global_refusal or tree_refusal
 
 
@@ -979,7 +981,7 @@ def _grant_exact_resume(task: Dict[str, Any], pause: Dict[str, Any], *, selected
         return refusal
     check_tree = _exact_tree_money_required(pause, row.get("reason"), external)
     money = (_panic_money_refusal(panic_money, check_tree=check_tree) if panic_only else
-             _global_money_refusal(q, budget_remaining, [task], read="warm"))  # under Q: the observed tariff
+             _global_money_refusal(q, budget_remaining, [task], result_root, read="warm"))  # under Q: observed tariff
     if money:
         return money
     # Dispatch revalidates the queue row's lineage, including for older pause records.
@@ -1073,7 +1075,7 @@ def _grant_exact_resume(task: Dict[str, Any], pause: Dict[str, Any], *, selected
                 return {"ok": False, "error": "deadline_passed"}
             if any(cancel_pending(result_root, tid, strict=True) for tid in {root_task_id, task_id}):
                 return {"ok": False, "error": "cancel_intent_active"}
-            if refusal := _global_money_refusal(q, budget_remaining, [task], read="warm"):
+            if refusal := _global_money_refusal(q, budget_remaining, [task], result_root, read="warm"):
                 return refusal
             if technical and (refusal := _root_money_refusal(result_root, task, root_task_id)):
                 return refusal
@@ -1436,7 +1438,7 @@ def _late_phase_refusal(q: Any, root: pathlib.Path, task_id: str, row: Dict[str,
     deadline = task_deadline(row, late_phase=True)
     if deadline is not None and deadline <= utc_now():
         return {"ok": False, "error": "deadline_passed"}
-    refusal = _global_money_refusal(q, budget_remaining, members) or _root_money_refusal(
+    refusal = _global_money_refusal(q, budget_remaining, members, root) or _root_money_refusal(
         root, {**row, "id": task_id}, str(row.get("root_task_id") or task_id))
     if refusal:
         return refusal
