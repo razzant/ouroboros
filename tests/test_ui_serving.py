@@ -305,7 +305,33 @@ def test_a_matching_version_is_kept_any_other_revalidates_and_the_version_is_the
     assert fresh.headers["cache-control"] == KEPT and fresh.content == new
     for response in (stale, plain, head):
         assert response.status_code == 200 and response.headers["cache-control"] == REVALIDATED
-    assert stale.content == new and stale.headers["etag"] == fresh.headers["etag"]
+    assert stale.content == new
+
+
+def test_a_kept_answer_carries_exactly_the_bytes_its_version_names(tmp_path, monkeypatch):
+    """Keeping is decided on the bytes sent, never on a remembered fact: a file written while it is asked for
+    (here a memory that still names its old bytes, as such a race leaves it) is never kept under the version it
+    no longer has, and the address naming its new bytes still is."""
+    web = tmp_path / "repo" / "web"
+    web.mkdir(parents=True)
+    (web / "index.html").write_text('<!DOCTYPE html><html><head></head><body><script type="module" '
+                                    'src="/static/app.js"></script></body></html>', encoding="utf-8")
+    old, new = b"export const word = 'old';\n", b"export const word = 'new';\n"
+    before, after = hashlib.sha256(old).hexdigest()[:12], hashlib.sha256(new).hexdigest()[:12]
+    (web / "app.js").write_bytes(new)
+    monkeypatch.setattr(server_web.ProgramVersions, "version", lambda self, rel: before)
+    served = ServedUI(tmp_path / "repo")
+    with TestClient(Starlette(routes=[Route("/", served.index_page), *served.mounts()])) as client:
+        named = client.get("/").text
+        stale = client.get(f"/static/app.js?v={before}")
+        fresh = client.get(f"/static/app.js?v={after}")
+        held = client.get(f"/static/app.js?v={after}", headers={"If-None-Match": f'W/"{after}"'})
+        plain = client.get("/static/app.js")
+    assert f'src="/static/app.js?v={before}"' in named  # the memory still names the old bytes
+    assert stale.status_code == 200 and stale.content == new and stale.headers["cache-control"] == REVALIDATED
+    assert fresh.status_code == 200 and fresh.content == new and fresh.headers["cache-control"] == KEPT
+    assert fresh.headers["etag"] == f'"{after}"' and fresh.headers["content-type"] == plain.headers["content-type"]
+    assert held.status_code == 304 and held.headers["cache-control"] == KEPT and not held.content
 
 
 def test_only_the_builtin_index_is_compressed_html(tmp_path, monkeypatch):

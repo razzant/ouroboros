@@ -15,6 +15,7 @@ import hashlib
 import importlib.util
 import json
 import logging
+import mimetypes
 import os
 import pathlib
 import re
@@ -29,7 +30,7 @@ from urllib.parse import parse_qsl, quote
 import anyio.to_thread
 from starlette.datastructures import Headers, MutableHeaders
 from starlette.middleware import Middleware
-from starlette.responses import FileResponse, HTMLResponse, PlainTextResponse
+from starlette.responses import FileResponse, HTMLResponse, PlainTextResponse, Response
 from starlette.routing import Mount
 from starlette.staticfiles import StaticFiles
 
@@ -99,6 +100,7 @@ def read_author_kit_assets(repo_dir: pathlib.Path) -> dict[str, str]:
 
 
 _STATIC_REF = re.compile(r'\b(src|href)="/static/([^"?#]+)"')  # the index's own tags naming a /static file
+_VERSION = re.compile(r"[0-9a-f]{12}")
 
 
 def _signature(found: os.stat_result) -> tuple[int, int, int, int]:
@@ -109,12 +111,13 @@ class ProgramVersions:
     """The builtin program files named by their content: the first 12 hex of SHA-256 over a file's bytes.
 
     The builtin index maps every ``.js`` of the tree (``tests/`` and ``node_modules`` aside) and stamps the
-    files its own tags name; ``/static`` keeps a GET whose ``v`` is the file's current version. A digest is
-    remembered per relative path while the file's stat signature holds (modification and change times, size,
-    inode: a same-size write that restores the modification time still moves the change time, except on
-    Windows, where that time is the creation time). The memory never outgrows the tree: each index pass keeps
-    only the files it named. Reads and digests run off the event loop; index requests made while a pass runs
-    share it."""
+    files its own tags name. A ``/static`` GET whose ``v`` names the file's bytes gets exactly those bytes, read
+    once and proven by their own digest, kept without asking again: a file written while it is asked for is
+    never kept under a version it no longer has. For the index a digest is remembered per relative path while
+    the file's stat signature holds (modification and change times, size, inode: a same-size write that
+    restores the modification time still moves the change time, except on Windows, where that time is the
+    creation time). The memory never outgrows the tree: each index pass keeps only the files it named. Reads
+    and digests run off the event loop; index requests made while a pass runs share it."""
 
     def __init__(self, root: pathlib.Path):
         self._root = os.path.realpath(root)
@@ -182,15 +185,36 @@ class ProgramVersions:
         mapping = json.dumps({"imports": imports}, separators=(",", ":")).replace("<", "\\u003c")
         return _STATIC_REF.sub(stamp, html).replace("</head>", f'<script type="importmap">{mapping}</script></head>', 1)
 
-    async def requested(self, scope, static: StaticFiles) -> bool:
-        """Whether this GET's ``v`` is the current version of the file ``static`` serves for it."""
+    def kept(self, rel: str, wanted: str) -> bytes | None:
+        """``rel``'s bytes when they are version ``wanted``, else ``None``: one read, proven by its own digest,
+        never by a remembered fact. Blocking: call it off the event loop."""
+        try:
+            path = os.path.realpath(os.path.join(self._root, rel))
+            if os.path.commonpath([path, self._root]) != self._root or not os.path.isfile(path):
+                return None
+            with open(path, "rb") as file:
+                data = file.read()
+        except (OSError, ValueError):
+            return None
+        return data if hashlib.sha256(data).hexdigest()[:12] == wanted else None
+
+    async def answer(self, scope, static: StaticFiles) -> Response | None:
+        """A GET whose ``v`` names the bytes of the file ``static`` serves for it: those bytes (a 304 when the
+        browser already holds them), kept without asking again. ``None`` for any other request."""
         if scope.get("method") != "GET":
-            return False
-        wanted = dict(parse_qsl(scope.get("query_string", b"").decode("latin-1"))).get("v")
-        if not wanted:
-            return False
+            return None
+        wanted = dict(parse_qsl(scope.get("query_string", b"").decode("latin-1"))).get("v", "")
+        if not _VERSION.fullmatch(wanted):
+            return None
         rel = pathlib.PurePath(static.get_path(scope)).as_posix()
-        return await anyio.to_thread.run_sync(self.version, rel) == wanted
+        data = await anyio.to_thread.run_sync(self.kept, rel, wanted)
+        if data is None:
+            return None
+        headers = {"Cache-Control": BUILTIN_VERSIONED_CACHE.decode("ascii"), "ETag": f'"{wanted}"'}
+        asked = Headers(scope=scope).get("if-none-match", "")
+        if headers["ETag"] in (tag.strip().removeprefix("W/") for tag in asked.split(",")):
+            return Response(status_code=304, headers=headers)
+        return Response(data, media_type=mimetypes.guess_type(rel)[0] or "text/plain", headers=headers)
 
 
 class NoCacheStaticFiles:
@@ -198,8 +222,8 @@ class NoCacheStaticFiles:
 
     The builtin tree says ``private`` too: the Telegram proxy keeps exactly that answer and turns
     any other into ``no-store``, so a selected directory's files are never kept on the phone. With
-    ``versions`` (the builtin ``/static`` mount only), a GET whose ``v`` is the file's current version
-    answers ``BUILTIN_VERSIONED_CACHE`` on its 200 or 304 instead."""
+    ``versions`` (the builtin ``/static`` mount only), a GET whose ``v`` names the file's bytes is answered
+    by ``ProgramVersions.answer`` with ``BUILTIN_VERSIONED_CACHE`` instead."""
 
     def __init__(self, *, cache_control: bytes = b"no-cache, must-revalidate",
                  versions: ProgramVersions | None = None, **kwargs):
@@ -211,17 +235,19 @@ class NoCacheStaticFiles:
         if scope["type"] != "http":
             await self._app(scope, receive, send)
             return
-        kept = self._versions is not None and await self._versions.requested(scope, self._app)
+        kept = await self._versions.answer(scope, self._app) if self._versions is not None else None
+        if kept is not None:
+            await kept(scope, receive, send)
+            return
 
-        async def send_with_cache_control(message):
+        async def send_with_no_cache(message):
             if message["type"] == "http.response.start":
-                value = BUILTIN_VERSIONED_CACHE if kept and message["status"] in (200, 304) else self._cache_control
                 headers = [(k, v) for k, v in message.get("headers", []) if k.lower() != b"cache-control"]
-                headers.append((b"cache-control", value))
+                headers.append((b"cache-control", self._cache_control))
                 message = {**message, "headers": headers}
             await send(message)
 
-        await self._app(scope, receive, send_with_cache_control)
+        await self._app(scope, receive, send_with_no_cache)
 
 
 def _accepts_gzip(headers: Headers) -> bool:
