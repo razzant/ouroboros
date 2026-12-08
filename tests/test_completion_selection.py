@@ -710,7 +710,9 @@ def test_an_answer_held_for_new_input_is_selected_only_by_a_later_explicit_hash(
     sha = hashlib.sha256(b'Prepared answer').hexdigest()
     registry, ctx, trace, words = _held_offer(tmp_path, mail, consume_after=consume_after)
     assert trace['completion_refusals'][0]['reason'].startswith(cause)
-    assert registry._ctx._completion_offered == {'answer_sha256': sha, 'answer': 'Prepared answer', 'refusal': cause}
+    # No send wrote it here (no call's route on record), so a later choice delivers these words as written.
+    offered = {'answer_sha256': sha, 'answer': 'Prepared answer', 'refusal': cause, 'author': {}}
+    assert registry._ctx._completion_offered == offered
     assert f'kept unselected as answer_sha256={sha}' in _held_notice(ctx)
     assert getattr(registry._ctx, '_delivery_candidate', None) is None
     assert not getattr(registry._ctx, '_completion_selected', None), 'nothing selected'

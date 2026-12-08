@@ -21,6 +21,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from ouroboros.anthropic_native_custody import custody_private_key, scrub_native_custody
 from ouroboros.context_budget import ROW_ONLY_HOST_KEYS
 from ouroboros.llm_attempt import _VALID_CACHE_TTLS
+from ouroboros.local_request_pages import paged_rows
 from ouroboros.provider_models import normalize_model_identity
 from ouroboros.review_history_view import REVIEW_CONTEXT_INDEX_KEY, REVIEW_HISTORY_MESSAGE_KEY
 from ouroboros.tool_result_record import TOOL_RESULT_RECORD_KEY
@@ -69,6 +70,25 @@ HOST_ONLY_MESSAGE_KEYS = frozenset({
     DISPLAY_KEY,
 })
 DELIVERY_MESSAGE_KEYS = frozenset({"_call_frame_source", "_call_frame_digest"})
+# What a string-only role's text blocks are folded with in a send copy (``_copy_messages_with_cache_policy``).
+STRING_ROLE_JOIN = ""
+
+
+def system_spans(message: Any, separator: str) -> List[list]:
+    """Where a sender that folds a leading system message's blocks into one string with ``separator`` puts each:
+    ``[start, end]``, then the role its assembler gave the block where it gave one (``BLOCK_ROLE_KEY``), the record
+    the readers of the sent copy locate a block by (``wire_layout["system_spans"]``, ``context_assembly_trace``).
+    Read before the copy strips the roles; ``[]`` unless every block is a text block the fold takes whole."""
+    blocks = message.get("content") if isinstance(message, dict) and message.get("role") == "system" else None
+    if not isinstance(blocks, list) or not blocks or not all(
+            isinstance(block, dict) and str(block.get("type") or "text") == "text"
+            and isinstance(block.get("text"), str) for block in blocks):
+        return []
+    spans, start = [], 0
+    for block in blocks:
+        spans.append([start, start + len(block["text"]), *([block[BLOCK_ROLE_KEY]] if BLOCK_ROLE_KEY in block else [])])
+        start = spans[-1][1] + len(separator)
+    return spans
 
 
 def project_wire_messages(messages, *, delivery_marks=False):
@@ -288,10 +308,15 @@ def local_notice_end(*texts: str) -> str:
     return end
 
 
+def local_notice_head(end: str = LOCAL_NOTICE_END) -> str:
+    """The notice's opening: the ``[SYSTEM NOTICE]`` marker and ``HOST_CONTEXT_NOTICE_LOCAL`` naming ``end``."""
+    return f"[SYSTEM NOTICE]\n{_LOCAL_LEAD}{end}{_LOCAL_TRAIL}\n\n"
+
+
 def local_notice(body: str, end: str = LOCAL_NOTICE_END) -> str:
     """The host context a local server's send puts before the task (``split_local_system_prefix``), bounded on
-    both sides: the ``[SYSTEM NOTICE]`` marker and ``HOST_CONTEXT_NOTICE_LOCAL`` naming ``end``, ``body``, then ``end``."""
-    return f"[SYSTEM NOTICE]\n{_LOCAL_LEAD}{end}{_LOCAL_TRAIL}\n\n{body}\n{end}"
+    both sides: ``local_notice_head`` naming ``end``, ``body``, then ``end``."""
+    return f"{local_notice_head(end)}{body}\n{end}"
 
 
 def local_notice_body(text: Any, notice: Any) -> Optional[Tuple[int, int]]:
@@ -301,7 +326,7 @@ def local_notice_body(text: Any, notice: Any) -> Optional[Tuple[int, int]]:
     end, chars = (notice.get("end"), notice.get("chars")) if isinstance(notice, dict) else (None, None)
     if not isinstance(text, str) or not isinstance(end, str) or type(chars) is not int:
         return None
-    head, stop = f"[SYSTEM NOTICE]\n{_LOCAL_LEAD}{end}{_LOCAL_TRAIL}\n\n", chars - len(end) - 1
+    head, stop = local_notice_head(end), chars - len(end) - 1
     return (len(head), stop) if stop > len(head) and text.startswith(head) and text[stop:chars] == "\n" + end else None
 
 
@@ -419,7 +444,7 @@ def split_local_system_prefix(messages: List[Dict[str, Any]], *, end: str = "") 
 
 
 def project_local_system_prefix(
-    messages: List[Dict[str, Any]], *, end: str = "",
+    messages: List[Dict[str, Any]], *, end: str = "", layered: bool = False,
 ) -> tuple[List[Dict[str, Any]], int, Optional[Dict[str, Any]]]:
     """Project a declared leading system message for a local server's message-boundary cache.
 
@@ -444,6 +469,12 @@ def project_local_system_prefix(
     ``"alone"`` a message of its own), the notice's length and its end line. The sender carries it on
     the call's ``wire_layout`` to every reader of the sent copy, which never infers a notice from text
     a record or task could quote.
+
+    ``layered``: the paged form where C's head declares the room's closed pages and the first row is the person's
+    plain text (``local_request_pages.paged_rows``: each page a user message of its own, the changing rest, the one
+    end line, the person's words and the host rows glued after them in the last); its fact adds where each piece of C
+    and each glued row stands. A sender passes it only for a route whose template takes several user turns (a strict
+    one is decided before, ``local_role_order``) and a window that keeps the reply's floor beside the frames.
     """
     found = _declared_leading(messages)
     if found is None:
@@ -467,7 +498,12 @@ def project_local_system_prefix(
     system["content"] = kept
     body, rest = "\n\n".join(moved), [copy.deepcopy(m) for m in messages[1:]]
     first = rest[0] if rest and isinstance(rest[0], dict) and str(rest[0].get("role") or "") == "user" else None
-    notice = local_notice(body, end or local_notice_end(body, *_text_parts(first and first.get("content"))))
+    end = end or local_notice_end(body, *_text_parts(first and first.get("content")))
+    pages = bound.get("pages") if isinstance(bound, dict) else None  # the room's closed pages, in C after its head
+    if layered and len(moved) == 1 and (paged := paged_rows(local_notice_head(end), body, end, pages, first, rest[1:])):
+        rows, placed, taken = paged
+        return [system, *rows, *rest[1 + taken:]], len(moved), placed
+    notice = local_notice(body, end)
     opened = None if first is None else _opened_by_notice(notice, first.get("content"))
     if opened is None:
         rest.insert(0, {"role": "user", "content": notice})
@@ -778,7 +814,7 @@ class _MessageShapingMixin:
                 # String-only roles: text blocks fold into one string, so host
                 # metadata and block markers never reach the wire either; a row's
                 # seal mark renders after the fold (only that row becomes one block).
-                msg["content"] = "".join(
+                msg["content"] = STRING_ROLE_JOIN.join(
                     block.get("text", "") if isinstance(block, dict) else str(block)
                     for block in msg["content"]
                 )

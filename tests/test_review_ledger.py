@@ -1118,6 +1118,34 @@ def test_ledger_facts_take_this_waves_own_execution_rows_never_the_shared_projec
     assert facts["slot_executions"] == mine, "another surface's row for the same seat is not this wave's fact"
 
 
+def test_a_framed_commit_wave_is_recorded_as_its_own_round_and_a_frameless_record_is_unchanged(candidate, tmp_path):  # noqa: F811
+    """The commit surface's own facts through the record builder: the author's frames enter the recorded reuse
+    identity and the brief names them; a record without frames is, byte for byte, the record of facts that never
+    carried the key."""
+    from ouroboros.review_frames import frames_digest, freeze_frames_manifest
+    from ouroboros.tools import commit_gate
+    from tests.test_commit_review_task_evidence import _frames_manifest
+
+    ctx = candidate
+    git._reset_commit_review_state(ctx)
+    exhibit = freeze_frames_manifest(_frames_manifest(tmp_path / "shots"), data_root=ctx.drive_root, task_id="t-frames")
+
+    def facts_of(frames):
+        ctx._commit_review_frames = frames
+        return commit_gate._review_ledger_facts(ctx, "msg", goal="g", scope="s", pre_fingerprint={}, blocked=False,
+                                                block_reason="", combined_findings=None, dispatch_refusal=None, pending=False)
+
+    def emitted(facts):
+        return json.dumps({**rl.build_commit_gate_record(facts, record_id="one").to_dict(), "ts": ""})
+    plain_facts = facts_of({})
+    plain, framed = json.loads(emitted(plain_facts)), json.loads(emitted(facts_of(exhibit)))
+    assert framed["brief"]["frames"] == frames_digest(exhibit) and "frames" not in plain["brief"]
+    assert framed["fingerprints"]["reuse_key"] != plain["fingerprints"]["reuse_key"]
+    same = {"brief": plain["brief"], "fingerprints": plain["fingerprints"], "review_wave_id": plain["review_wave_id"]}
+    assert {**framed, **same} == plain  # nothing else of the record differs (each call names its own wave id)
+    assert emitted(plain_facts) == emitted({key: value for key, value in plain_facts.items() if key != "frames"})
+
+
 def test_tests_fact_is_passed_only_for_a_candidate_bound_proof(candidate, monkeypatch):  # noqa: F711,F811
     from ouroboros import commit_admission
     from ouroboros.tools import commit_gate

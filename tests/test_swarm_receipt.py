@@ -212,6 +212,83 @@ def test_sleep_selection_and_actual_wake_produce_only_observed_edges(tmp_path, m
     assert not any(e["from"] == "task:child" for e in swarm_receipt_sources._wait_edges(actors, waits))
 
 
+def test_tree_receipt_reads_measurement_producers_by_task_through_their_index(tmp_path):
+    """One home for a measurement: the receipt reads the producers of the tree's tasks (call, run and review, with
+    their account bindings) by task and first write through the index, never a scan; a body SQLite cannot read
+    as JSON still counts; no per-task copy is written and another tree's producer stays out."""
+    import math
+    from ouroboros import maintenance, store, store_hot_facts, store_import, subagent_metrics as metrics
+    from ouroboros import swarm_receipt_sources as sources
+    from ouroboros.usage_store import hold
+
+    write_task_result(tmp_path, "root", "completed")
+    write_task_result(tmp_path, "child", "completed", root_task_id="root", parent_task_id="root")
+    write_task_result(tmp_path, "other", "completed")
+    with hold(tmp_path) as txn:
+        txn.write({"attempt_id": "attempt", "kind": "external_unmetered", "state": "settled", "task_id": "child",
+                   "root_task_id": "root", "cost_usd": None, "provider": "test"})
+    base = {"row_id": "worker", "row_identity": {"kind": "api_model", "target_id": "test/model"}, "purpose": "execution",
+            "ts": "2026-10-22T00:00:00Z", "dispatched": True, "terminal": True, "answer_received": True}
+    run = ("run:r", "child", {"kind": "delegated_run", "start": "2026-10-22T00:00:01Z", "end": "2026-10-22T00:00:05Z",
+                              "terminal": True, "account": {"profile_id": "subscription"}})
+    for producer, task, fields in (  # a task's producers in first-write order, opposite to their ids
+            run, ("review:seat", "root", {"kind": "review", "terminal": True, "usage_ref": {"ledger_attempt_ids": ["seat"]}}),
+            ("call:c", "child", {"kind": "api_call", "requested_profile": "chosen",
+                                 "observed_route": {"credentialProfileId": "served"},
+                                 "usage_ref": {"ledger_attempt_ids": ["attempt"], "observed_attempt_id": "attempt"}}),
+            ("run:elsewhere", "other", {"kind": "delegated_run", "terminal": True}),
+            (*run[:2], {**run[2], "end": "2026-10-22T00:00:06Z"})):  # a re-publication keeps the first position
+        metrics.publish(tmp_path, {**base, "producer_id": producer, "task_id": task,
+                                   "actor": {"id": producer, "task_id": task, **fields}})
+    maintenance.run_job(tmp_path, "subagent_metrics")
+    with store.open_store(tmp_path, write=True) as txn:
+        txn.put_row(metrics.PRODUCERS, "run:nan", {**base, "producer_id": "run:nan", "task_id": "root", "duration_sec": math.nan,
+                    "actor": {"id": "run:nan", "task_id": "root", "kind": "delegated_run", "terminal": False}})
+        assert not [name for name in txn.set_names() if name.startswith("swarm_actors-")]
+
+    def read():
+        statements = []
+        with store.open_store(tmp_path, write=False) as txn:
+            txn.conn.set_trace_callback(statements.append)
+            measured = sources._measurements(txn, ["child", "root"])
+            txn.conn.set_trace_callback(None)
+            plans = [" ".join(row[3] for row in txn.conn.execute("EXPLAIN QUERY PLAN " + sql)) for sql in statements
+                     if "obligations" in sql]
+            return [event["producer_id"] for event in measured], plans, txn.meta("schema_version")
+
+    order = ["run:r", "call:c", "review:seat", "run:nan"]
+    measured, plans, _version = read()
+    assert measured == order
+    assert len(plans) == 2 and all("SEARCH obligations USING INDEX subagent_producers_by_task (" in plan
+                                   and "SCAN obligations" not in plan for plan in plans), plans
+    with store.open_store(tmp_path, write=True) as txn:  # a store the index's version step has not reached yet
+        txn.conn.execute("DROP INDEX subagent_producers_by_task")
+        txn.set_meta("schema_version", store_hot_facts.PRODUCER_TASK_VERSION - 1)
+    measured, plans, version = read()
+    assert (measured, version) == (order, store_hot_facts.PRODUCER_TASK_VERSION - 1)
+    assert not any("subagent_producers_by_task" in plan for plan in plans)
+    store_import.upgrade_current_schema(tmp_path)
+    measured, plans, version = read()
+    assert measured == order and version >= store_hot_facts.PRODUCER_TASK_VERSION
+    assert len(plans) == 2 and all("USING INDEX subagent_producers_by_task (" in plan for plan in plans), plans
+    inputs = sources.tree_inputs(tmp_path, "root")
+    actors = {actor["id"]: actor for actor in inputs["actors"]}
+    assert {"review:seat", "run:r", "run:nan"} <= set(actors) and not {"call:c", "run:elsewhere"} & set(actors)
+    assert actors["run:r"]["account"] == {"profile_id": "subscription"}
+    assert actors["run:r"]["start"] == "2026-10-22T00:00:01Z"
+    [attempt] = inputs["usage"]
+    assert (attempt["actor_id"], attempt["requested_profile"], attempt["observed_route"]) == (
+        "task:child", "chosen", {"credentialProfileId": "served"})
+    receipt.publish(tmp_path, "root")
+    before = load_task_result(tmp_path, "root")["swarm_receipt"]
+    metrics.publish(tmp_path, {**base, "producer_id": "review:seat", "task_id": "root", "actor": {
+        "id": "review:seat", "task_id": "root", "kind": "review", "terminal": True, "end": "2026-10-22T00:00:09Z",
+        "usage_ref": {"ledger_attempt_ids": ["seat"]}}})
+    after = load_task_result(tmp_path, "root")["swarm_receipt"]
+    seat = next(actor for actor in after["actor_intervals"] if actor["id"] == "review:seat")
+    assert after["revision"] > before["revision"] and seat["end"] == "2026-10-22T00:00:09Z", "a late answer revises it"
+
+
 def test_ordinary_task_writes_do_not_scan_tree_until_receipt_exists(tmp_path, monkeypatch):
     monkeypatch.setattr("ouroboros.swarm_receipt_sources.tree_inputs", lambda *a, **kw: pytest.fail("tree scan"))
     write_task_result(tmp_path, "root", "running")

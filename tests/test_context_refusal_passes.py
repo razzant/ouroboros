@@ -238,6 +238,11 @@ def test_first_contact_preference_reaches_the_next_real_chat_request(tmp_path, m
     from tests._first_contact import ANSWER, _episode, _run
     from tests._stand import lay_rooms, room_needle, FIRST_ROOM
     from tests.system_e2e.harness import ScriptedStubModel, StubHttpError
+    from ouroboros import local_request_pages
+
+    # The stub listens on loopback, the person's own server: its copy is the one notice here (a refused paged copy's
+    # first retry is ``test_context_retry_facts.test_a_refused_paged_copy_is_retried_as_its_one_notice_before_memory_folds``).
+    monkeypatch.setattr(local_request_pages, "pages_allowed", lambda _strict: False)
 
     class Numberless(ScriptedStubModel):
         def __init__(self):

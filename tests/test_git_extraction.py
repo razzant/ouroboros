@@ -138,12 +138,16 @@ def test_git_catalog_schema_bytes_and_handler_owners_are_stable():
     # One review history per work (31f085d86): review_rebuttal, which both aliases share, adds that every later code
     # review of this task reads it, whichever copy or checkout it reviews. That description is the only change from
     # 5b923344….
-    # skip_tests says it starts neither of the gate's runs and what reviewers are shown instead; that description is
-    # the only change from c3337f71….
-    # skip_tests names the runs recorded in this task's test evidence and test_reason says it may explain a skip and is
-    # shown to reviewers; reverting those two descriptions restores 3f412886….
+    # The author's frames reach every reviewer: both aliases take frames_manifest, the JSON manifest of the frames the
+    # author rendered of this change (ouroboros/review_frames.py). That one new property is the only change from
+    # c3337f71….
+    # One list of named tasks (#4536, #5166): wake_on in both aliases ends this wait on a selected task's letter or
+    # terminal (an older senders is read as tasks). That description is the only change from 316562f9….
+    # skip_tests says it starts neither of the gate's runs, names the runs recorded in this task's test evidence and
+    # what reviewers are shown instead; test_reason says it may explain a skip and is shown to reviewers. Those two
+    # descriptions are the only change from f8814f5e….
     assert hashlib.sha256(schema_bytes).hexdigest() == (
-        "26db975aed94bbcb240f7384485f64b2837c8eb6f760fbbce3a33ef29557612f"
+        "89f6554e36d8e92ce630f4d9bd4119fb6f930fadbba108b56f1a9b149570420a"
     )
     assert {
         entry.name: (entry.handler.__module__, entry.handler.__name__)

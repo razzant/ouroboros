@@ -108,17 +108,17 @@ def memory_limit(window: int, frame: int, extra: int = 0) -> int:
 
 FRAME_LIMIT = WINDOW - REPLY_FLOOR - work_floor(WINDOW) - MEMORY_CHOICE  # 36 808: the frame that leaves 20 000
 PROMISED_M = memory_limit(WINDOW, FRAME_LIMIT)  # 20 000: the memory promised beside a frame at its allowance
-# A fresh install's first-round frame F by part, without this machine's strings (``machine_free``); r33: 04.12.2026,
-# ouroboros bec455ec merged in 940c2063, three runs (spread 0): #4818/#4819's resident call_tool, tool descriptions and
-# guidance added 243 / 240 to rest and took 111 / 123 from governance (r22: 2bec396c, its tool texts and book index).
-# It may grow by FRAME_TOLERANCE (their spread rounded up to 50, at most 150); a change growing it more takes the
-# tokens from M(W) and re-measures these numbers, date and commit, in its PR.
+# A fresh install's first-round frame F by part, without this machine's strings (``machine_free``); 08.12.2026,
+# ouroboros 58205fba with the Council skill, three runs (spread 0); since 04.12.2026 (35 630 / 36 467, bec455ec):
+# #5041's owner-approved verification sentences and drift +100 / +111 (#5050), #5124's shorter skill cards -142 / -167,
+# the Council card +103 / +102. It may grow by FRAME_TOLERANCE (their spread rounded up to 50, at most 150); a change
+# growing it more takes the tokens from M(W) and re-measures these numbers, date and commit, in its PR.
 FRAME_PARTS = ("governance", "round_facts", "notices", "extension_tools", "rest")
 FRAME_REFERENCE = {
-    "qwen35": {"F": 35_630, "governance": 17_876, "round_facts": 525, "notices": 54, "extension_tools": 323,
-               "rest": 16_852},
-    "gemma4": {"F": 36_467, "governance": 18_213, "round_facts": 555, "notices": 60, "extension_tools": 450,
-               "rest": 17_189},
+    "qwen35": {"F": 35_691, "governance": 17_930, "round_facts": 519, "notices": 54, "extension_tools": 331,
+               "rest": 16_857},
+    "gemma4": {"F": 36_513, "governance": 18_272, "round_facts": 549, "notices": 60, "extension_tools": 460,
+               "rest": 17_172},
 }
 FRAME_TOLERANCE = 50
 

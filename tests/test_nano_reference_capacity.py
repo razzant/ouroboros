@@ -353,7 +353,7 @@ def test_the_instruction_is_drawn_by_the_products_own_renderers(monkeypatch):
     assert "  Model experience: Fixture experience line." in catalog.full_text  # the full form; Nano may send its
     assert "  Token effect: Fixture token effect." in catalog.full_text        # operative one beside a reader
     assert system.count("\n- anti-slop (instruction, v0.2.1") == 1 and _MANIFEST_READ in system
-    assert "Instructions: bucket='ouroboroshub', skill_name='anti-slop', path='SKILL.md'" in system
+    assert "\n  Instructions: bucket='ouroboroshub'\n" in system  # the card's bucket; the statement names the rest
     assert system.count("### anti-slop (version 0.2.1)") == 1 and "Fixture instruction body." in system
 
 

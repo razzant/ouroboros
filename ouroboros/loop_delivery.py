@@ -27,8 +27,8 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 from ouroboros import extension_late_result, working_checkpoint
 from ouroboros.config import get_context_mode
 from ouroboros.conversation_lease import follow_loop_admission
-from ouroboros.delivery_facts import FACTS_NOTED_CONTROL, note_delivery_facts as _note_delivery_facts
-from ouroboros.delivery_facts import noted, note_shown_review, show_replaced_answer
+from ouroboros.delivery_facts import FACTS_NOTED_CONTROL, note_delivery_facts as _note_delivery_facts, settle_repair
+from ouroboros.delivery_facts import answer_quiet, noted, note_shown_review, private_control_body, show_replaced_answer
 from ouroboros.finalization_timing import finalization_child_scope
 from ouroboros.loop_nudges import accept_handover_selection
 from ouroboros.observability import timed_phase
@@ -571,9 +571,7 @@ def hold_completion_response(content: Any, tools: ToolRegistry, ctx: Any, trace:
     """Keep each complete model row followed by host input, even on unchanged facts."""
     raw = _loop()._extract_plain_text_from_content(content)
     candidate = getattr(tools._ctx, "_delivery_candidate", None)
-    parsed, duplicate, embedded = _parse_delivery_control_body(raw)
-    private = bool(candidate and candidate.control_episode_seen and
-                   (duplicate or embedded or isinstance(parsed, dict) and "delivery_control" in parsed))
+    private = private_control_body(tools, raw)
     row = {"role": "assistant", "content": raw}
     # Older gates may already have recorded this response before their host notice.
     # Never deduplicate against an earlier model round with identical answer bytes.
@@ -772,7 +770,7 @@ def consume_completion_request(tools: ToolRegistry, ctx: Any, trace: dict, conte
             tool_ctx._acceptance_observation = previous
     if text is not None and not error:
         from ouroboros.delivery_facts import select_answer
-        candidate = select_answer(tools, ctx, trace, text, request, emit_progress)
+        candidate = select_answer(tools, ctx, trace, text, request, emit_progress, draft=offered is not None)
         _loop()._latch_final_answer_marker(trace, "" if candidate.quiet else text)  # quiet words latch no fallback
     if not error and request["action"] == "finish" and unseen:
         error = "unobserved_tool_results: read the completed results before finishing: " + ", ".join(str(c.get("tool")) for c in unseen)
@@ -1073,15 +1071,20 @@ def _parse_delivery_control_body(
     return None, False, False
 
 
+def selection_required(tools: ToolRegistry) -> bool:
+    """New prose now owes an explicit selection: ``_resolve_delivery_control`` holds it instead of keeping it."""
+    candidate = getattr(tools._ctx, "_delivery_candidate", None)
+    return candidate is not None and bool(
+        getattr(tools._ctx, "_delivery_control_required", False) or candidate.control_episode_seen
+        or candidate.finalization_control in _DELIVERY_HOLD_CONTROLS or _delivery_replace_required(candidate))
+
+
 def _resolve_delivery_control(content: Any, tools: ToolRegistry, ctx: Any, llm_trace: dict) -> tuple[str, str]:
     candidate = getattr(tools._ctx, "_delivery_candidate", None)
     raw = _loop()._extract_plain_text_from_content(content)
     if candidate is None:
         return "fresh", raw
-    required = bool(getattr(tools._ctx, "_delivery_control_required", False) or candidate.control_episode_seen
-                    or candidate.finalization_control in _DELIVERY_HOLD_CONTROLS
-                    or _delivery_replace_required(candidate))
-    if not required:
+    if not selection_required(tools):
         if candidate.finalization_control == "owner_revision_required":
             from ouroboros.loop_messages import acknowledge_acceptance_observation
             observed = getattr(tools._ctx, "_acceptance_observation", {})
@@ -1159,10 +1162,19 @@ def _void_presence_completion(tool_ctx: Any, messages: list) -> None:
         tool_ctx._presence_completion, tool_ctx._presence_completion_accepted = None, False
 
 
+def owed_repair(state: dict, candidate: Optional[DeliveryCandidate]) -> Optional[dict]:
+    """A restored owed diagram repair (``mermaid_repair.pending_locator``): its writer's, for the offer it names."""
+    locator, held = state["delivery"].get("_delivery_repair"), state["delivery"].get("_completion_held_sha256")
+    own = isinstance(locator, dict) and candidate is not None and locator.get("task_id") == state.get("task_id")
+    return locator if own and locator.get("sha256") == (held if locator.get("held") else candidate.content_sha256) else None
+
+
 def resume_delivery_candidate(tools: ToolRegistry, working: dict, schemas: list) -> bool:
     """Restore completion tools and identify an interrupted finalization boundary."""
     ctx = tools._ctx
     candidate = getattr(ctx, "_delivery_candidate", None)
+    if candidate is not None and getattr(ctx, "_delivery_repair", None) is not None:  # its repair's row shows first
+        settle_repair(tools)  # what that row left, read once; unreadable, the first round reads it (nothing is sent)
     at_candidate = bool(working and candidate and (
         (working.get("working") or {}).get("boundary") == "candidate"
         or (working.get("resume_point") or {}).get("phase") == "candidate"
@@ -1183,8 +1195,10 @@ def resume_delivery_candidate(tools: ToolRegistry, working: dict, schemas: list)
 
 
 def _prepare_delivery_candidate(content: Any, tools: ToolRegistry, limit_ctx: Any, llm_trace: dict,
-                                *, explicit: bool, resumed: bool) -> tuple[bool, Any]:
-    """Select/save prose before gates; recovery retains its old evidence binding."""
+                                *, explicit: bool, resumed: bool, repair_step: Optional[str] = None,
+                                kept: bool = False) -> tuple[bool, Any]:
+    """Select/save prose before gates; recovery, and a ``kept`` answer as its diagram repair left it, retain their old
+    evidence binding. With ``repair_step`` it is ready only once saved, its repair row named (``pending_locator``)."""
     control = "retained" if resumed else "fresh"
     if not (resumed or explicit):
         control, content = _loop()._resolve_delivery_control(content, tools, limit_ctx, llm_trace)
@@ -1193,25 +1207,24 @@ def _prepare_delivery_candidate(content: Any, tools: ToolRegistry, limit_ctx: An
     _loop()._project_child_result_dispositions(limit_ctx, llm_trace)
     held = getattr(tools._ctx, "_delivery_candidate", None)
     quiet_held = not explicit and getattr(held, "quiet", False)  # replaced even by empty prose, never published
-    from ouroboros.dialogue_provenance import presence_caller_binding
-    from ouroboros.loop_messages import owner_reply_owed
-    # Prose after one-shot facts inherits a silent selection (delivery_facts), but not while my human's reply is owed:
-    # then it is a fresh visible answer (a place-bound run's final is speech to its place, so it keeps the silence).
-    keep_quiet = quiet_held and noted(held) and not (owner_reply_owed(tools._ctx)
-                                                     and presence_caller_binding(tools._ctx) is None)
+    quiet = answer_quiet(tools, explicit=explicit)  # read before this answer replaces the one it may inherit from
     if resumed and quiet_held:
         return False, content  # a quiet selection lost with its execution id is chosen again
     fresh = control == "fresh" and (explicit or str(content or "").strip() or quiet_held)
-    candidate = held if not fresh or (explicit and held is not None) else _replace_delivery_candidate(
+    same = kept and isinstance(held, DeliveryCandidate) and held.full_text == str(content or "")
+    candidate = held if not fresh or (explicit and held is not None) or same else _replace_delivery_candidate(
         tools, limit_ctx, llm_trace, str(content or ""), control="candidate")
     if isinstance(candidate, DeliveryCandidate):
         if fresh:
+            from ouroboros.mermaid_repair import pending_locator
             candidate.finalization_control = "candidate"
-        selected = getattr(tools._ctx, "_completion_selected", None) or {}
-        candidate.quiet = schedule_report_ctx(tools._ctx) or keep_quiet or (explicit and bool(selected.get("wake_silent")))
+            tools._ctx._delivery_repair = pending_locator(tools._ctx, repair_step, candidate.content_sha256)
+        candidate.quiet = quiet
         content = candidate.full_text
-    if fresh or resumed:
-        working_checkpoint.save_or_log(limit_ctx, "candidate")  # this attempt survives another interruption
+    saved = (fresh or resumed) and working_checkpoint.save_or_log(limit_ctx, "candidate")  # survives an interruption
+    if repair_step is not None and not saved:  # no diagram repair waits on an unsaved answer
+        tools._ctx._delivery_repair = None
+        return False, content
     return True, content
 
 
@@ -1233,7 +1246,7 @@ def _no_tool_final_answer(
     incoming_messages: queue.Queue,
     owner_msg_seen: set,
     emit_progress: Callable[[str], None],
-    *, explicit_candidate: bool = False, resume_candidate: bool = False,
+    *, explicit_candidate: bool = False, resume_candidate: bool = False, kept_candidate: bool = False,
 ) -> Optional[Tuple[str, Dict[str, Any], Dict[str, Any]]]:
     """Run the no-tool finalization gates; ``None`` requests another model round."""
     messages = limit_ctx.messages
@@ -1257,8 +1270,8 @@ def _no_tool_final_answer(
     with finalization_child_scope():
         prior = getattr(tools._ctx, "_delivery_candidate", None)
         was_noted = noted(prior)
-        ready, content = _prepare_delivery_candidate(content, tools, limit_ctx, llm_trace,
-                                                     explicit=explicit_candidate, resumed=resume_candidate)
+        ready, content = _prepare_delivery_candidate(content, tools, limit_ctx, llm_trace, explicit=explicit_candidate,
+                                                     resumed=resume_candidate, kept=kept_candidate)
         if not ready and resume_candidate:
             return held("quiet_selection_lost")
         if ready:

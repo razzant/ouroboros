@@ -318,7 +318,8 @@ def test_a_room_keeps_its_first_model_until_it_follows_main(direct_server_with_d
             _close_project(page)
             _open_sheet(page, "#chat-model-mode")
             sheet = page.evaluate(_SHEET)
-            assert not [row for group in sheet["groups"] for row in group["rows"] if row["row"] == "main"], ("no row follows Main there", sheet)
+            main_rows = [row for group in sheet["groups"] for row in group["rows"] if row["row"] == "main"]
+            assert len(main_rows) == 1 and main_rows[0]["selected"] is True, ("Main row stands in Main chat sheet", sheet)
             assert page.evaluate(_LEAD).startswith("This model is set in Settings › Models."), page.evaluate(_LEAD)
             page.wait_for_timeout(600)
             frame(page, "06-main-chat-sheet-unchanged")

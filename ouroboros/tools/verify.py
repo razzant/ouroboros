@@ -81,8 +81,8 @@ def _interrupted_check(ended: BaseException, timeout: Any, *, started_ts: float,
     """``(why, output, facts)`` of a check that never returned: its timeout, or Stop now of an in-process turn
     (``CommandStopped``), whose host kill is claimed only once its exit was observed. A stopped check's output is
     the text captured at Stop (an observed exit does not prove it is all the process wrote); a timeout's is what its
-    wait handed back with it (``TimeoutExpired.stdout/.stderr``, decoded). A wait that returned neither stream (the
-    Stop-aware wait, Windows) gives ``None``: whether the check wrote anything is unknown, never "no output".
+    wait handed back with it (``TimeoutExpired.stdout/.stderr``, decoded). A wait whose reads returned neither stream
+    (``communicate_or_stop``) gives ``None``: whether the check wrote anything is unknown, never "no output".
     The receipt and the reply show the captured ``(stdout, stderr)`` masked and bounded (``check_output_views``).
     The process facts are published once, as for a completed run."""
     stopped = isinstance(ended, CommandStopped)

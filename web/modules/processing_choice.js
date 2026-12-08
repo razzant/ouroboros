@@ -16,7 +16,7 @@
  */
 import { openConfirmDialog } from './confirm_dialog.js';
 import { fmt, tr, translateString } from './i18n.js';
-import { PRICE_UNKNOWN, priceWords } from './route_editor_primitives.js';
+import { hasMediaConditionalCharge, PRICE_UNKNOWN, priceWords } from './route_editor_primitives.js';
 import { escapeHtmlAttr as esc } from './ui_primitives.js';
 import { routeSource, shortName } from './chat_model_routes.js';
 
@@ -159,9 +159,9 @@ export function tierExplanation(tier, { support = 'unknown', route = null, sourc
  * what the catalog lists, said so; never the model's Standard price, one endpoint's among several, a multiple of
  * anything, or what a call will be charged.
  */
-export function tierPriceWords(detail, tier) {
+export function tierPriceWords(detail, tier, { media = false } = {}) {
     const serving = tier && detail?.state === 'ok' && detail.complete ? detail.endpoints.filter((endpoint) => endpoint.mode === tier) : [];
-    if (!serving.length || serving.some((endpoint) => !priceWords(endpoint.price))) return '';
+    if (!serving.length || serving.some((endpoint) => !priceWords(endpoint.price) || (media && hasMediaConditionalCharge(endpoint)))) return '';
     const stated = new Set(serving.map((endpoint) => priceWords(endpoint.price, { unit: true })));
     if (stated.size === 1) return fmt('Listed at {price}.', { price: [...stated][0] });
     const figures = serving.flatMap((endpoint) => [endpoint.price, ...(Array.isArray(endpoint.price.tiers) ? endpoint.price.tiers : [])]);
@@ -176,11 +176,11 @@ export function tierPriceWords(detail, tier) {
  * transport is known to carry it), `priceOf(tier)` (a key's tier says what its endpoints list or
  * that its price is unknown; a subscription names none) and `explain(tier)`. `account`: '' Auto, null not known.
  */
-export function routeTiers({ index = null, route = null, account = '', detail = null, sourceLabel = '' } = {}) {
+export function routeTiers({ index = null, route = null, account = '', detail = null, sourceLabel = '', media = false } = {}) {
     const { lane, ceiling } = index?.tiers?.(route) || {};
     const supportOf = (tier) => tierSupport(index, route, tier, { account, detail });
     const priceOf = (tier) => (lane === 'api'
-        ? tierPriceWords(detail, tier) || `${translateString(PRICE_UNKNOWN)}.` : '');
+        ? tierPriceWords(detail, tier, { media }) || `${translateString(PRICE_UNKNOWN)}.` : '');
     const subscription = pinDecides(index, route);
     const accountLabel = !subscription ? '' : account == null ? tr('processing.account.unknown', 'Account not known')
         : account ? fmt('Pinned account {account}', { account }) : tr('processing.account.auto', 'Account: Auto');
@@ -425,7 +425,8 @@ export function createTierStrip({ doc = globalThis.document, id = 'tier', onChoo
         const made = event.target?.closest?.('[data-tier]');
         if (!made || made.hidden || made.getAttribute('aria-disabled') === 'true' || view.busy) return;
         const tier = made.dataset.tier;
-        if (tier === view.choice) return;
+        // A copied room tier can be pressed again to claim it as the room's own choice (clears processing_choice_copied).
+        if (tier === view.choice && !view.copied) return;
         onChoose(tier);
     };
     const onKey = (event) => {

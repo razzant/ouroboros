@@ -858,7 +858,7 @@ def test_short_of_memory_the_states_shrink_to_one_then_none_and_the_reply_stays(
     model = stand_in.Llama()
     stand_in.chat(model, _conversation("first"))
     cache = getattr(model, checkpoints._CACHE_ATTRIBUTE)
-    assert cache.roles == ["G"] and cache.valid_slots().keys() == {"G"}
+    assert cache.capacity == 2 and cache.valid_slots().keys() == {"G"}  # one state fewer; no turn start: no T
     assert cache.bytes == 64 + 4 * cache.slots["G"].n_tokens
     reply = stand_in.chat(model, _conversation("second"))
     assert _text(reply) == expected and cache.last["reason"] == "no_hit" and _cached(reply) == 0
@@ -870,7 +870,10 @@ def test_short_of_memory_the_states_shrink_to_one_then_none_and_the_reply_stays(
     model = stand_in.Llama()
     stand_in.chat(model, _conversation("first"))
     cache = getattr(model, checkpoints._CACHE_ATTRIBUTE)
-    assert cache.roles == [] and cache.slots == {} and cache.bytes == 0
+    assert cache.capacity == 1 and cache.slots == {} and cache.bytes == 0  # one state left: its two failed
+    with local_model_server._bound_template_arguments({}, 2):  # a paged request names its last message: T fails too
+        model.create_chat_completion(messages=_conversation("a page", {"role": "user", "content": "the rest"}))
+    assert cache.capacity == 0 and cache.slots == {} and cache.bytes == 0
     assert checkpoints.cache_stats(model) == checkpoints._NO_STATS  # a model without the layer from this request on
     reply = stand_in.chat(model, _conversation("second"))  # no states any more: the vendor's own reply
     assert _text(reply) == expected and "prompt_tokens_details" not in reply["usage"]
@@ -881,8 +884,26 @@ def test_short_of_memory_the_states_shrink_to_one_then_none_and_the_reply_stays(
     model = stand_in.Llama(state_size=768 * 1024)
     stand_in.chat(model, _conversation("first"))
     cache = getattr(model, checkpoints._CACHE_ATTRIBUTE)
-    assert cache.roles == ["G"] and 768 * 1024 < cache.bytes <= cache.max_bytes
+    assert cache.capacity == 2 and 768 * 1024 < cache.bytes <= cache.max_bytes
     assert _text(stand_in.chat(model, _conversation("second"))) == expected
+
+
+def test_short_of_memory_a_request_without_a_turn_start_keeps_its_state_where_t_was(stand_in, monkeypatch):
+    """Memory for one state: the paged request keeps its ``T``; the next request names no turn start (a helper's, a
+    one notice the window took) and keeps its ``G`` in the place ``T`` held, so its next round is no whole read."""
+    monkeypatch.setattr(checkpoints, "_allocate", bytearray)
+    monkeypatch.setenv(checkpoints.CACHE_MAX_MIB_ENV, "1")
+    model = stand_in.Llama(state_size=768 * 1024)
+    stand_in.chat(model, _conversation("first"))
+    cache = getattr(model, checkpoints._CACHE_ATTRIBUTE)
+    with local_model_server._bound_template_arguments({}, 2):
+        model.create_chat_completion(messages=_conversation("a page", {"role": "user", "content": "the rest"}))
+    assert cache.capacity == 1 and cache.valid_slots().keys() == {"T"}
+    stand_in.chat(model, _conversation("first"))
+    assert cache.capacity == 1 and cache.valid_slots().keys() == {"G"} and cache.bytes <= cache.max_bytes
+    reply = stand_in.chat(model, _conversation("first", {"role": "assistant", "content": "ok"},
+                                               {"role": "user", "content": "next"}))
+    assert cache.last["reason"] == "slot:G" and _cached(reply) > 0
 
 
 def test_short_of_memory_for_the_ids_the_role_is_given_up_as_for_a_buffer(stand_in):
@@ -899,7 +920,7 @@ def test_short_of_memory_for_the_ids_the_role_is_given_up_as_for_a_buffer(stand_
     model = stand_in.Llama()
     text, plan = _planned(model, Short("i", tokens), {"H0": 5, "G": 12})
     cache = getattr(model, checkpoints._CACHE_ATTRIBUTE)
-    assert plan.stats["reason"] == "cold" and cache.roles == ["G"] and cache.valid_slots() == {"G": 12}
+    assert plan.stats["reason"] == "cold" and cache.capacity == 2 and cache.valid_slots() == {"G": 12}
     assert cache.bytes == 64 + 4 * 12  # what the given-up role's buffer held is freed
     assert text == stand_in.Llama().create_completion(tokens, max_tokens=4)["choices"][0]["text"]
     assert _planned(model, tokens[:14] + [1, 2], {})[1].stats["reason"] == "slot:G"  # no read from the start again
@@ -963,24 +984,24 @@ def test_the_limit_holds_while_a_state_is_replaced_or_given_up(stand_in, monkeyp
     monkeypatch.setattr(checkpoints, "_allocate", allocate)
     stand_in.chat(model, _conversation("first"))
     cache = getattr(model, checkpoints._CACHE_ATTRIBUTE)
-    assert cache.roles == ["H0", "G"] and alive == [400 * 1024, 800 * 1024]
+    assert cache.capacity == 3 and alive == [400 * 1024, 800 * 1024]  # no turn start: no T
     model.ctx.state_size = 500 * 1024  # the next state of ``G`` is larger: 400 + 400 + 500 would pass the limit
     reply = stand_in.chat(model, _conversation("second"))
-    assert cache.roles == ["H0", "G"] and alive[2:] == [900 * 1024] and cache.bytes <= cache.max_bytes
+    assert cache.capacity == 3 and alive[2:] == [900 * 1024] and cache.bytes <= cache.max_bytes
     assert _cached(reply) == cache.slots["H0"].n_tokens
     assert sum(len(slot.ids) * 4 + len(slot.buf) for slot in cache.slots.values()) == cache.bytes
     model.ctx.state_size = 800 * 1024  # no room beside ``H0``, which this request is put back from: it is given up
     reply = stand_in.chat(model, _conversation("third"))
-    assert cache.roles == ["G"] and alive[3:] == [800 * 1024] and _cached(reply) > 0
+    assert cache.capacity == 2 and alive[3:] == [800 * 1024] and _cached(reply) > 0
     assert 800 * 1024 < cache.bytes <= cache.max_bytes
     model = stand_in.Llama(state_size=400 * 1024)
     stand_in.chat(model, _conversation("first"))
     held = getattr(model, checkpoints._CACHE_ATTRIBUTE).bytes  # both buffers and the ids behind them, to the byte
-    for limit, roles in ((held, ["H0", "G"]), (held - 1, ["G"])):
+    for limit, capacity in ((held, 3), (held - 1, 2)):
         model = stand_in.Llama(state_size=400 * 1024)
         checkpoints.cache_for(model).max_bytes = limit
         stand_in.chat(model, _conversation("first"))
-        assert getattr(model, checkpoints._CACHE_ATTRIBUTE).roles == roles
+        assert getattr(model, checkpoints._CACHE_ATTRIBUTE).capacity == capacity
 
 
 def test_a_state_that_does_not_go_back_whole_costs_a_full_read_not_an_error(stand_in):

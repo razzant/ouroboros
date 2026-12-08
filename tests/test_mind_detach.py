@@ -129,11 +129,11 @@ def test_unreadable_custody_root_is_an_explicit_detach_blocker(tmp_path, monkeyp
 def test_detach_bypasses_selector_readiness_but_keeps_ending_controls(tmp_path, monkeypatch):
     from ouroboros import model_sleep
 
-    monkeypatch.setattr(model_sleep, "wake_reason", lambda *_a: "control:finalize_now")
+    monkeypatch.setattr(model_sleep, "wake_reason", lambda *_a, **_k: "control:finalize_now")
     ctx, _limit, result = _arm(tmp_path, monkeypatch)
     assert result["error"] == "detach_control_pending"
     assert not getattr(ctx, "_model_sleep", None)
-    monkeypatch.setattr(model_sleep, "wake_reason", lambda *_a: "timeout")
+    monkeypatch.setattr(model_sleep, "wake_reason", lambda *_a, **_k: "timeout")
     ctx, _limit, result = _arm(tmp_path, monkeypatch)
     assert result["status"] == "detach_armed" and ctx._model_sleep
 

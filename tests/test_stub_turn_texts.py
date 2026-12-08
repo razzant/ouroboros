@@ -94,3 +94,36 @@ def test_a_half_framed_notice_fails_loudly():
     for broken in (text.replace("\n[END SYSTEM NOTICE]\n\n", "\n"), text.replace("[END SYSTEM NOTICE]\n\n" + OWN, "[END SYSTEM NOTICE]" + OWN)):
         with pytest.raises(NoticeFrameError):
             turn_texts({"messages": [body["messages"][0], {"role": "user", "content": broken}]})
+
+
+def test_a_paged_send_keeps_its_pages_out_and_the_turn_after_its_end_line():
+    """A paged local send (``local_request_pages``): the notice's header opens the first message, each closed page is a
+    message of its own and the turn's message holds the end line its first message named: the reader drops every page
+    and keeps what follows the end line, the person's words and the host rows glued after them; a sibling's marker in
+    the record never reaches the turn."""
+    import hashlib
+
+    from ouroboros.context_budget import bound_host_row
+    from ouroboros.llm_messages import STABLE_HEAD_KEY
+    from ouroboros.memory_view_parts import RoomLines, placed_pages
+
+    lines = ["## This room", "", "### Open conversation since x", f"[a; User; row:1] {SIBLING}",
+             "[b; Ouroboros; row:2] done", f"[c; User; row:3] {OWN} (it ends at [END SYSTEM NOTICE])", "",
+             "### This room now", "open"]
+    sink = RoomLines(lambda drawn, *how: drawn, {})
+    for line in lines:
+        sink.put(None, lambda line=line: [line], "room_row" if line.startswith("[") else "framing",
+                 [{"person": "User" in line}], "whole")
+    pages, room = {}, sink.text()
+    placed_pages(pages, {**sink.pages, "at": 0}, [room], room)
+    head = "Knowledge"
+    system = {"role": "system", STABLE_PREFIX_BLOCKS_KEY: 1, "content": [
+        {"type": "text", "text": "governance"},
+        {"type": "text", "text": f"{head}\n\n{room}", STABLE_HEAD_KEY: {"chars": len(head), "pages": pages}}]}
+    facts = bound_host_row("ouroboros_context_facts", "[CONTEXT_FACTS] round 1")
+    messages, _moved, fact = project_local_system_prefix([system, {"role": "user", "content": OWN}, facts], layered=True)
+    assert "pieces" in fact and fact["end"] == "[END SYSTEM NOTICE 2]" and len(messages) == 4
+    assert hashlib.sha256(room.encode()).hexdigest() == pages["room_sha256"]
+    assert turn_texts({"messages": messages}) == [OWN + "\n\n---\n\n" + facts["content"]]
+    later = [*messages, {"role": "assistant", "content": "ok"}, {"role": "user", "content": "[SYSTEM NOTICE continues: this room's record]\n\nmy own words"}]
+    assert turn_texts({"messages": later})[-1].startswith("[SYSTEM NOTICE continues")  # once past the turn, rows stay whole

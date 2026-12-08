@@ -285,165 +285,81 @@ def test_an_answered_roots_late_work_under_a_settling_pause_executes_and_keeps_i
     assert (work["activity"], work["transition"], work["live"]) == ("working", "pausing", True)
 
 
-def test_an_ended_episodes_lookup_only_start_stays_in_its_work_and_accepts_stop(tmp_path, monkeypatch):
-    from starlette.applications import Starlette
-    from starlette.routing import Route
-    from starlette.testclient import TestClient
-
-    from ouroboros import claudexor_daemon
-    from ouroboros.gateway.tasks import api_task_cancel
-    from ouroboros.task_results import write_task_result
-    from tests._owner_pause_ended_helpers import _decide, _pending, _snapshot, _tail_tree
-
-    starts = {}
-
-    def tail(root):
-        starts.update(_pending(root, "child-dead", "lost"))
-        _pending(root, "child-dead", "unselected")
-
-    queue, _, engine = _tail_tree(tmp_path, monkeypatch, root_status="completed", chat_id=42, tail=tail)
-    monkeypatch.setattr(claudexor_daemon, "read_owned_gateway", lambda **_kw: engine)
-    write_task_result(tmp_path, "first-episode", "completed", title="Original work", chat_id=42)
-    write_task_result(tmp_path, "root-1", "completed", metadata={"continuation": {
-        "work_id": "first-episode", "predecessor_task_id": "first-episode", "work_name": "Original work"}})
-    assert not queue.task_subtree_is_live("root-1") and _works(tmp_path) == []
-
-    assert _decide(tmp_path, starts)
-    _, snapshot = _snapshot(tmp_path)
-    assert snapshot["works_complete"], snapshot["works_gaps"]
-    [work] = snapshot["works"]
-    assert (work["work_id"], work["room"], work["episode"], work["outcome"]) == (
-        "first-episode", 42, {"task_id": "root-1", "live": False}, "completed")
-    assert (work["activity"], work["mark"], work["live"]) == ("unknown", "ring", False)
-    assert [(tail["state"], tail["ids"]) for tail in work["tails"]] == [("unknown", ["lost"])]
-    assert work["controls"] == [{"action": "stop", "target": "root-1", "scope": "cascade"}]
-    assert work["unbound_start"] is True, "the Stop confirmation reads this fact (task_control_menu.js)"
-
-    app = Starlette(routes=[Route("/api/tasks/{task_id}/cancel", api_task_cancel, methods=["POST"])])
-    app.state.drive_root = tmp_path
-    with TestClient(app) as client:
-        stop = client.post(f"/api/tasks/{work['controls'][0]['target']}/cancel", json={"cascade": True})
-    assert stop.status_code == 202 and stop.json()["cancel_state"] == "pending", stop.json()
-    assert engine.starts == engine.cancels == []  # unbound is not a remote run handle
-
-
-def test_an_accepted_lookup_only_start_keeps_its_ended_tree_in_the_model_roster(tmp_path, monkeypatch):
-    """Activity and Ouroboros's own roster read the same open custody (#3428): the ended tree of an accepted
-    unbound start is other_live_work, with the start as its unconfirmed tail — never a complete, empty roster."""
-    from ouroboros.live_works import live_works_present
-    from tests._owner_pause_ended_helpers import _decide, _pending, _tail_tree
-
-    def accepted(root):
-        assert _decide(root, _pending(root, "child-dead", "lost"))
-
-    queue, _, _ = _tail_tree(tmp_path, monkeypatch, root_status="completed", tail=accepted, chat_id=1)
-    assert queue.persist_queue_snapshot(reason="the roster reads the queue snapshot")
-    roster = live_works_present(tmp_path)
-    rows = roster.get("other_live_work")
-    assert rows, "the ended tree of an accepted start is live work the roster must list"
-    [row] = rows
-    assert (row["work_id"], row["root_status"]) == ("root-1", "completed")
-    assert [(tail["code"], tail["state"], tail["ids"]) for tail in row["tails"]] == [
-        ("external_runs_unconfirmed", "unknown", ["lost"])]
-    assert roster["incomplete"] is False, "the fix is inclusion, not a disclosed gap"
-
-
-def test_an_unreadable_lookup_only_root_is_an_addressed_gap_never_a_quiet_rebinding(tmp_path, monkeypatch):
-    """A failed batch read of a lookup-only root's record must not silently change the work's identity: the
-    projection names the unreadable root as an addressed gap and turns incomplete (#3428), without a second read."""
-    from ouroboros.gateway import work_projection
-    from ouroboros.task_results import write_task_result
-    from tests._owner_pause_ended_helpers import _decide, _pending, _tail_tree
-
-    def accepted(root):
-        assert _decide(root, _pending(root, "child-dead", "lost"))
-
-    _tail_tree(tmp_path, monkeypatch, root_status="completed", tail=accepted, chat_id=41)
-    write_task_result(tmp_path, "root-1", "completed", chat_id=41,
-                      metadata={"continuation": {"work_id": "original", "predecessor_task_id": "first",
-                                                 "work_name": "Whole work"}})
-    before = work_projection.works_snapshot(tmp_path, [], {}, complete=True)
-    assert [(work["work_id"], work["room"]) for work in before["works"]] == [("original", 41)]
-    assert before["works_complete"] and before["works_gaps"] == []
-
-    work_projection._RESULTS.clear()  # force the batch read of the tail root this projection would memoize
-    monkeypatch.setattr("ouroboros.task_results.load_task_results",
-                        lambda *_args: {"_unavailable": RuntimeError("store busy")})
-    after = work_projection.works_snapshot(tmp_path, [], {}, complete=True)
-    assert after["works_complete"] is False, "an unreadable record is never a complete projection"
-    assert [gap for gap in after["works_gaps"] if gap.get("task_id") == "root-1"], after["works_gaps"]
-
-
 def test_a_tail_only_work_on_an_unreadable_record_is_deferred_not_drawn(tmp_path, monkeypatch):
-    """The failed batch read could not say which work this tail stands for. Drawing the episode as its own
+    """The failed read could not say which work this tail stands for. Drawing the episode as its own
     work -- room=None, a work-level Stop, a `place_turn`-less phantom in room "0" -- would rest on the very
     read that failed (#3428): the address is deferred instead. The gap says it with the root's name, the read
     is incomplete. The verified side is the same incident one read later: when the read succeeds, the episode's
-    own record vouches for its identity, and that accepted-start work keeps its confirmed row, its room and
+    own record vouches for its identity, and the work of its open run keeps its confirmed row, its room and
     its Stop."""
     from ouroboros.gateway import work_projection
     from ouroboros import task_results
-    from tests._owner_pause_ended_helpers import _decide, _pending, _snapshot, _tail_tree
+    from tests._owner_pause_ended_helpers import _snapshot, _tail_tree
 
-    def accepted(root):
-        assert _decide(root, _pending(root, "child-dead", "lost"))
+    _tail_tree(tmp_path, monkeypatch, root_status="completed", chat_id=41)
+    work_projection._RESULTS.clear()  # force the read of the tail root this projection would memoize
+    real = task_results.load_task_result
 
-    _tail_tree(tmp_path, monkeypatch, root_status="completed", tail=accepted, chat_id=41)
-    work_projection._RESULTS.clear()  # force the batch read of the tail roots this projection would memoize
-    real_batch = task_results.load_task_results
+    def refused(root, task_id, *args, **kwargs):
+        if str(task_id) == "root-1":
+            raise RuntimeError("store busy")
+        return real(root, task_id, *args, **kwargs)
 
-    def refused(root, ids):
-        loaded = real_batch(root, ids)
-        if "root-1" in ids:
-            loaded = {**loaded, "root-1": {"_refused": RuntimeError("store busy")}}
-        return loaded
-
-    monkeypatch.setattr("ouroboros.task_results.load_task_results", refused)
-    _, snapshot = _snapshot(tmp_path)
+    monkeypatch.setattr("ouroboros.task_results.load_task_result", refused)
+    snapshot = work_projection.works_snapshot(tmp_path, [], {}, complete=True)
     assert snapshot["works_complete"] is False, snapshot["works_gaps"]
     assert all(work["work_id"] != "root-1" for work in snapshot["works"]), \
         "an unverified tail-only address is not drawn as a work"
     assert "0" not in snapshot["rooms"], "a deferred work leaves no phantom room either"
     assert any(gap.get("task_id") == "root-1" and gap.get("reason") == "episode_record_unavailable"
                for gap in snapshot["works_gaps"]), snapshot["works_gaps"]
-    # Verified side, same incident one read later: when the batch read succeeds, the episode's own record
-    # vouches for its identity -- that accepted-start work keeps its confirmed row, room and Stop.
+    # Verified side, same incident one read later: when the read succeeds, the episode's own record
+    # vouches for its identity -- the work keeps its confirmed row, room and Stop.
     work_projection._RESULTS.clear()
-    monkeypatch.setattr("ouroboros.task_results.load_task_results", real_batch)  # the read succeeds again
+    monkeypatch.setattr("ouroboros.task_results.load_task_result", real)  # the read succeeds again
     _, kept = _snapshot(tmp_path)
     assert kept["works_complete"] is True, kept["works_gaps"]
     [verified] = kept["works"]
-    assert (verified["work_id"], verified["room"], verified["confirmed"], verified["unbound_start"]) == (
-        "root-1", 41, True, True)
-    assert verified["controls"] == [{"action": "stop", "target": "root-1", "scope": "cascade"}], \
-        "a confirmed accepted-start work keeps its Stop while the unverified one is deferred"
+    assert (verified["work_id"], verified["room"], verified["confirmed"]) == ("root-1", 41, True)
+    assert {"action": "stop", "target": "root-1", "scope": "cascade"} in verified["controls"], \
+        "a confirmed work keeps its Stop while the unverified one is deferred"
 
 
-def test_a_live_episode_with_an_unreadable_record_keeps_its_row_and_stop(tmp_path, monkeypatch):
+@pytest.mark.parametrize("census", ["identity", "execution_only"])
+def test_a_live_episode_with_an_unreadable_record_keeps_its_row_and_stop(tmp_path, monkeypatch, census):
     """A census row vouches for the episode itself, so a failed read of its record cannot defer the live work:
     the row stays, says its addressed gap and reads unconfirmed -- the owner keeps Stop beside the fact that
-    the read failed (#3428)."""
+    the read failed (#3428), whichever read asked for the record: the row's own (``identity``: the census names
+    the episode, as the state read builds it) or the identity walk's (``execution_only``: a census entry that only
+    says the episode runs). The accepted start its finished helper holds stays shown beside that live work. Once
+    the record reads again, the same work is confirmed and the projection complete."""
     from ouroboros.gateway import work_projection
+    from ouroboros.gateway.state import _chat_activities_snapshot_safe
     from ouroboros import task_results
     from ouroboros.task_results import write_task_result
-    from tests._owner_pause_ended_helpers import _decide, _pending, _snapshot, _tail_tree
+    from tests._owner_pause_ended_helpers import _decide, _pending, _tail_tree
 
     def accepted(root):
         assert _decide(root, _pending(root, "child-dead", "lost"))
 
     _tail_tree(tmp_path, monkeypatch, root_status="running", tail=accepted, chat_id=41)
     write_task_result(tmp_path, "root-1", "running", chat_id=41)
+    raw, owners = {}, []
+    _chat_activities_snapshot_safe(tmp_path, work_facts=raw, decision_owners=owners)
+    assert raw["root-1"].get("root_task_id") == "root-1", "the state read's census names the episode"
+    if census == "execution_only":
+        raw = {task: {key: value for key, value in facts.items() if key in work_projection._EXECUTION_FACTS}
+               for task, facts in raw.items()}
     work_projection._RESULTS.clear()
-    real_batch = task_results.load_task_results
+    real = task_results.load_task_result
 
-    def refused(root, ids):
-        loaded = real_batch(root, ids)
-        if "root-1" in ids:
-            loaded = {**loaded, "root-1": {"_refused": RuntimeError("store busy")}}
-        return loaded
+    def refused(root, task_id, *args, **kwargs):
+        if str(task_id) == "root-1":
+            raise RuntimeError("store busy")
+        return real(root, task_id, *args, **kwargs)
 
-    monkeypatch.setattr("ouroboros.task_results.load_task_results", refused)
-    _, snapshot = _snapshot(tmp_path)
+    monkeypatch.setattr("ouroboros.task_results.load_task_result", refused)
+    snapshot = work_projection.works_snapshot(tmp_path, owners, raw)
     assert snapshot["works_complete"] is False
     [work] = snapshot["works"]
     assert (work["work_id"], work["room"], work["confirmed"]) == ("root-1", 41, False), \
@@ -451,6 +367,13 @@ def test_a_live_episode_with_an_unreadable_record_keeps_its_row_and_stop(tmp_pat
     assert work["gaps"] == [{"reason": "episode_record_unavailable", "task_id": "root-1"}], work["gaps"]
     assert "stop" in {control["action"] for control in work["controls"]}, "the owner keeps its Stop"
     assert [(tail["state"], tail["ids"]) for tail in work["tails"]] == [("unknown", ["lost"])]
+    assert work["unbound_start"] is True, "the Stop confirmation reads this fact (task_control_menu.js)"
+
+    work_projection._RESULTS.clear()
+    monkeypatch.setattr("ouroboros.task_results.load_task_result", real)  # the read succeeds again
+    kept = work_projection.works_snapshot(tmp_path, owners, raw)
+    [read] = kept["works"]
+    assert (kept["works_complete"], read["confirmed"], read.get("gaps")) == (True, True, None), kept["works_gaps"]
 
 
 def test_an_unreadable_earlier_episode_propagates_the_unverified_address(tmp_path, monkeypatch):
@@ -460,12 +383,9 @@ def test_an_unreadable_earlier_episode_propagates_the_unverified_address(tmp_pat
     from ouroboros.gateway import work_projection
     from ouroboros import task_results
     from ouroboros.task_results import write_task_result
-    from tests._owner_pause_ended_helpers import _decide, _pending, _snapshot, _tail_tree
+    from tests._owner_pause_ended_helpers import _snapshot, _tail_tree
 
-    def accepted(root):
-        assert _decide(root, _pending(root, "child-dead", "lost"))
-
-    _tail_tree(tmp_path, monkeypatch, root_status="completed", tail=accepted, chat_id=41)
+    _tail_tree(tmp_path, monkeypatch, root_status="completed", chat_id=41)
     write_task_result(tmp_path, "root-1", "completed", chat_id=41,
                       metadata={"continuation": {"predecessor_task_id": "first"}})
     work_projection._RESULTS.clear()
@@ -557,8 +477,8 @@ def test_an_ordinary_unaccepted_start_on_a_paused_tree_needs_no_second_read(tmp_
 
 def test_an_ordinary_pending_start_lists_no_roster_row(tmp_path, monkeypatch):
     """Recording ordinary starts changes ANSWERS, not doors: an ended tree held only by unaccepted pending
-    starts opens no Stop, draws no roster row and no card work -- the unaccepted / accepted / unavailable
-    distinction of #3428 stands, and the empty answered set costs no extra read."""
+    starts opens no Stop, draws no roster row and no card work (an accepted one neither:
+    ``test_settled_tree_run_stop``), and the empty answered set costs no extra read."""
     from ouroboros import peer_roster
     from ouroboros.live_works import live_works_present
     from tests._owner_pause_ended_helpers import _pending, _snapshot, _tail_tree
@@ -575,21 +495,18 @@ def test_an_ordinary_pending_start_lists_no_roster_row(tmp_path, monkeypatch):
     assert all(work["work_id"] != "root-1" for work in snapshot["works"])
 
 
-def test_an_answered_continue_with_its_predecessors_accepted_start_open_keeps_that_stop_and_says_its_own_outcome(
+def test_an_answered_continue_with_its_predecessors_run_open_keeps_its_doors_and_says_its_own_outcome(
         tmp_path, monkeypatch):
-    """The earlier episode failed with an accepted start nobody has settled; its Continue was admitted and answered.
+    """The earlier episode failed with a run nobody has settled; its Continue was admitted and answered.
     The work's episode is that answered Continue, so its card is the one the owner reads, and the word is that
-    episode's own, never the failed one's. The open start keeps the single Stop its custody owner holds; an unbound
-    start alone offers no Pause, keeping the addressed Stop confirmation intact."""
+    episode's own, never the failed one's. The open run keeps the Pause and the single Stop its custody owner
+    holds."""
     from ouroboros.gateway import work_projection
     from ouroboros.owner_continue import binding_sha
     from ouroboros.task_results import write_task_result
-    from tests._owner_pause_ended_helpers import _decide, _pending, _snapshot, _tail_tree
+    from tests._owner_pause_ended_helpers import _snapshot, _tail_tree
 
-    def accepted(root):
-        assert _decide(root, _pending(root, "child-dead", "lost"))
-
-    _tail_tree(tmp_path, monkeypatch, root_status="failed", tail=accepted, chat_id=41)
+    _tail_tree(tmp_path, monkeypatch, root_status="failed", chat_id=41)
     [before] = _snapshot(tmp_path)[1]["works"]
     assert (before["episode"], before["outcome"]) == ({"task_id": "root-1", "live": False}, "failed")
 
@@ -601,12 +518,13 @@ def test_an_answered_continue_with_its_predecessors_accepted_start_open_keeps_th
     write_task_result(tmp_path, "root-1-c", "completed", chat_id=41, root_task_id="root-1-c", delegation_role="root",
                       continuation_admission={"binding": binding, "binding_sha256": binding_sha(binding)},
                       metadata={"continuation": {"predecessor_task_id": "root-1"}})
-    work_projection._RESULTS.clear()  # the batch read of the tail roots sees the new records
+    work_projection._RESULTS.clear()  # the next read sees the new records
     _, snapshot = _snapshot(tmp_path)
     [answered] = snapshot["works"]
-    assert (answered["work_id"], answered["episode"], answered["outcome"], answered["unbound_start"]) == (
-        "root-1", {"task_id": "root-1-c", "live": False}, "completed", True)
-    assert answered["controls"] == [{"action": "stop", "target": "root-1", "scope": "cascade"}]
+    assert (answered["work_id"], answered["episode"], answered["outcome"]) == (
+        "root-1", {"task_id": "root-1-c", "live": False}, "completed")
+    assert answered["controls"] == [{"action": "pause", "target": "root-1"},
+                                    {"action": "stop", "target": "root-1", "scope": "cascade"}]
     assert snapshot["works_complete"] is True and snapshot["works_gaps"] == [], snapshot["works_gaps"]
 
 
@@ -763,19 +681,15 @@ def test_answered_continue_projects_unambiguous_controls_across_earlier_tails():
     assert [(c["action"], c["target"]) for c in two_roots["controls"]] == [("stop", "p1"), ("stop", "p2")]
 
 
-def test_unproven_continue_over_unbound_start_keeps_single_stop_and_unknown_outcome(tmp_path, monkeypatch):
-    """When an accepted unbound start outlives a Continue chain whose latest successor cannot be read, the work stays
-    unknown (never declared completed), keeps `unbound_start=True`, and offers one Stop without duplicate `stop_earlier`
-    or Pause so direct Stop confirmation stays intact."""
+def test_unproven_continue_over_an_open_run_keeps_one_stop_and_unknown_outcome(tmp_path, monkeypatch):
+    """When an open run outlives a Continue chain whose latest successor cannot be read, the work stays unknown
+    (never declared completed) and offers its run's Pause and one Stop, without a duplicate `stop_earlier`."""
     from ouroboros.gateway import work_projection
     from ouroboros.owner_continue import binding_sha
     from ouroboros.task_results import write_task_result
-    from tests._owner_pause_ended_helpers import _decide, _pending, _snapshot, _tail_tree
+    from tests._owner_pause_ended_helpers import _snapshot, _tail_tree
 
-    def accepted(root):
-        assert _decide(root, _pending(root, "child-dead", "lost"))
-
-    _tail_tree(tmp_path, monkeypatch, root_status="failed", tail=accepted, chat_id=41)
+    _tail_tree(tmp_path, monkeypatch, root_status="failed", chat_id=41)
     first_binding = {"verb": "continue", "predecessor_task_id": "root-1", "successor_task_id": "root-1-c",
                      "action_nonce": "nonce-1"}
     second_binding = {"verb": "continue", "predecessor_task_id": "root-1-c", "successor_task_id": "root-1-c2",
@@ -792,8 +706,9 @@ def test_unproven_continue_over_unbound_start_keeps_single_stop_and_unknown_outc
     work_projection._RESULTS.clear()
     _, snapshot = _snapshot(tmp_path)
     [work] = snapshot["works"]
-    assert (work["work_id"], work["episode"], work["activity"], work["live"], work["unbound_start"]) == (
-        "root-1", {"task_id": "root-1-c", "live": False}, "unknown", False, True)
+    assert (work["work_id"], work["episode"], work["live"]) == (
+        "root-1", {"task_id": "root-1-c", "live": False}, False)
     assert "outcome" not in work, "an unreadable later episode is never declared completed"
-    assert work["controls"] == [{"action": "stop", "target": "root-1", "scope": "cascade"}]
+    assert (work["activity"], work["controls"]) == ("unknown", [{"action": "pause", "target": "root-1"},
+                                                         {"action": "stop", "target": "root-1", "scope": "cascade"}])
     assert {"reason": "episode_record_unavailable", "task_id": "root-1-c2"} in snapshot["works_gaps"]

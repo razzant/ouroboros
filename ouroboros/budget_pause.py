@@ -579,6 +579,7 @@ def _exact_continuation_row(limit_ctx: Any, ctx: Any, *, pause_id: str, rail: st
                             reason_text: str, root_task_id: str, fault: dict,
                             local: Dict[str, Any], context_view: tuple | None = None, delivery_candidate: bool = False) -> Dict[str, Any]:
     """Observe external custody, store the ONE continuation source, build the row."""
+    from ouroboros.loop_output_exhaustion import pause_round
     from ouroboros.owner_wait import continuation_state, pause_resume_point, store_continuation_source
     from ouroboros.pause_notices import observe_pause_save
 
@@ -619,7 +620,7 @@ def _exact_continuation_row(limit_ctx: Any, ctx: Any, *, pause_id: str, rail: st
                        if key not in ("execution_status", "reason_code",
                                       "_best_effort_extracted", "budget_pause_hold", "_llm_round_started")}
     state = {
-        **continuation_state(ctx, messages, trace, usage_for_state, limit_ctx.round_idx,
+        **continuation_state(ctx, messages, trace, usage_for_state, pause_round(limit_ctx),
                              list(limit_ctx.tool_schemas or []), set(limit_ctx.owner_msg_seen or ()), context_view=context_view),
         "pause_id": pause_id, "reason": reason, "rail": rail, "scope": scope,
         "resume_point": point, "external_runs": external, "local_producers": local,
@@ -677,8 +678,8 @@ def _exact_continuation_row(limit_ctx: Any, ctx: Any, *, pause_id: str, rail: st
         "model_wait_quota_clock": (state.get("model_wait") or {}).get("quota_clock", {}),
     }
     if reason in (REASON_SLEEP, REASON_AUTHORITY):  # sent ordinary runs pass to the body's exact custody
-        from ouroboros.sleep_custody import request_fields, seen_interactions
-        row["project_id"] = str(getattr(ctx, "project_id", "") or (getattr(ctx, "task_metadata", None) or {}).get("project_id") or "")
+        from ouroboros.sleep_custody import custody_project, request_fields, seen_interactions
+        row["project_id"] = custody_project(ctx)
         try:
             transfer = request_fields(ctx, row)
         except ValueError as exc:  # an unbound or unknown sent run: ambiguous custody holds, never releases
@@ -1341,16 +1342,17 @@ def _resume_disclosure(ctx: Any, row: Dict[str, Any], state: Dict[str, Any], gra
     from ouroboros import model_sleep  # its wake notice, and who granted any Resume
 
     if str(row.get("reason") or "") == REASON_SLEEP and not pending:
-        slept = max(0.0, float(grant["consumed_at"]) - float(row.get("paused_at") or grant["consumed_at"]))
-        messages.append(model_sleep.wake_notice({**(row.get("sleep") or {}), "mode": "cold"},
-                                    str((row.get("sleep_ready") or {}).get("reason") or ""), slept, by=grant.get("by")))
+        ready, start = row.get("sleep_ready") or {}, grant["consumed_at"]  # it slept until ready; its turn came after
+        slept = max(0.0, float(ready.get("observed_at") or start) - float(row.get("paused_at") or ready.get("observed_at") or start))
+        messages.append(model_sleep.wake_notice({**(row.get("sleep") or {}), "mode": "cold"}, str(ready.get("reason") or ""), slept,
+                        by=grant.get("by"), ready_at=ready.get("observed_at"), granted_at=grant.get("granted_at_ts"), started_at=start))
         if row.get("external_custody"):
             messages.append({"role": "user", "content": (
                 "[SYSTEM NOTICE]\nThe body retained your exact external runs while you slept. "
                 "You remain their author and may inspect, answer, message or cancel them. "
                 "Retained output is not consumed or accepted. Current observations: "
                 + json.dumps(external, ensure_ascii=False))})
-        model_sleep.append_question_notice(ctx, str((row.get("sleep_ready") or {}).get("reason") or ""), messages,
+        model_sleep.append_question_notice(ctx, str(ready.get("reason") or ""), messages,
                                            shown=external if row.get("external_custody") else ())
         if owner_runs:  # the owner's Pause stopped or observed these runs while it slept
             messages.append({"role": "user", "content": "[SYSTEM NOTICE]\nWhile you slept the Pause stopped or observed "

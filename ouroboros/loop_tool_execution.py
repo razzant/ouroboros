@@ -27,7 +27,7 @@ from ouroboros.observability import new_call_id, persist_call
 from ouroboros.tool_call_log import (
     CALL_STARTED, CALL_SETTLED, CALL_WAIT_ENDED, append_call_row, append_failed, batch_member_settlement,
     claim_settlement, elapsed_ms, host_settlement, invocation_fields, new_invocation, persist_dispatch_source,
-    batch_member_not_started, start_log_field, worker_phrase, worker_position,
+    batch_member_not_started, batch_member_text, start_log_field, worker_phrase, worker_position,
 )
 from ouroboros.tool_capabilities import (
     FOREGROUND_MUTATIVE_TOOLS, call_segments, legacy_pool_response,
@@ -1159,6 +1159,7 @@ def handle_tool_calls(
     fit_candidate: Optional[FitCandidate] = None,
     tool_schemas: Optional[list] = None,
     project_results: Optional[Callable] = None,
+    ended_by: Optional[BaseException] = None,
 ) -> int:
     """Execute tool calls, append results, and return error count.
 
@@ -1166,12 +1167,15 @@ def handle_tool_calls(
     existing ``_measure_main_context_view`` fields) and ``tool_schemas`` the
     schemas the next send carries: together they let the result batch be
     delivered under the measured frame. Without them results are delivered
-    whole, best effort, and no cap is invented.
+    whole, best effort, without inventing a cap. A pre-batch ``ended_by`` closes all calls NOT STARTED, then propagates.
     """
     initial_count = len(llm_trace.get("tool_calls") or [])
-    results, control = execute_tool_batch(tool_calls, tools, drive_logs, task_id, stateful_executor, llm_trace)
-    if (control := typed_model_control(control)) is not None and not pause_control_kind(control):  # a raw one leaves typed
-        raise control
+    results, control = (execute_tool_batch(tool_calls, tools, drive_logs, task_id, stateful_executor, llm_trace)
+                        if ended_by is None else  # nothing was entered: each call's own settlement
+                        ([_left_by_control(tools, tc, ended_by, started=False, skipped=True) for tc in tool_calls], ended_by))
+    if (ended_by is None and (control := typed_model_control(control)) is not None and not pause_control_kind(control)
+            and (isinstance(control, ModelWaitInterrupted) or not getattr(control, "effect_not_started", False))):
+        raise control  # a raw one leaves typed; a refusal before its call's effect leaves below, after its results
     errors = process_tool_results(results, messages, llm_trace, emit_progress, tools=tools,
                                   fit_candidate=fit_candidate, tool_schemas=tool_schemas, project_results=project_results)
     from ouroboros.loop_nudges import observe_handover_work
@@ -1208,14 +1212,12 @@ def _unexpected_batch_error(tools: ToolRegistry, tc: Dict[str, Any], exc: BaseEx
 
 def _left_by_control(tools: ToolRegistry, tc: Dict[str, Any], control: BaseException, *, started: bool,
                      skipped: bool = False) -> Dict[str, Any]:
-    """What ending the batch left of one call. Only a never-entered call can say its effect did not happen."""
+    """What ending the batch left of one call (``batch_member_text``)."""
     label = call_label(str(tc.get("function", {}).get("name", "unknown") or "").strip())
     facts = batch_member_settlement(control, started=started, skipped=skipped)
     reason = facts.get("control_reason") or getattr(control, "control_reason", "") or type(control).__name__
-    return _batch_error_result(tools, tc, (
-        f"⚠️ TOOL_ERROR ({label}): {reason} interrupted this call before it returned. Its effect may have "
-        "happened and may still finish; check before repeating it." if started else
-        f"⚠️ TOOL_ERROR ({label}): NOT STARTED: {reason} ended this batch before the handler was entered."), meta=facts)
+    return _batch_error_result(tools, tc, batch_member_text(
+        label, reason, started=started, before_effect=getattr(control, "effect_not_started", False)), meta=facts)
 
 
 def execute_tool_batch(tool_calls: List[Dict[str, Any]], tools: ToolRegistry, drive_logs: pathlib.Path, task_id: str,
@@ -1501,7 +1503,7 @@ def process_tool_results(
             "tool_call_id": exec_result["tool_call_id"],
             "content": shown_result,
             TOOL_RESULT_RECORD_KEY: make_tool_result_record(
-                exec_result, shown_result, facts=typed_result_facts(exec_result),
+                exec_result, shown_result, facts=typed_result_facts(exec_result, whole=not result_partial),
                 source_ref=result_source_ref),
         })
         note_contribution(ctx, messages[-1], 'result_selection', form=(

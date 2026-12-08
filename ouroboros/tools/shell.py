@@ -55,11 +55,11 @@ from ouroboros.tools.shell_audit import (
     _allowed_output_roots,  # noqa: F401
 )
 from ouroboros.tools.shell_audit import REGISTER_OUTPUT_ADVICE, undeclared_outputs_meta, undeclared_outputs_note  # used here, not re-exported
+from ouroboros.tools.process_facts import describe_returncode as _describe_returncode
 from ouroboros.tools.shell_process import (  # noqa: F401
     _RUN_SHELL_DEFAULT_TIMEOUT_SEC,
     CommandStopped,
     _active_subprocesses,
-    _describe_returncode,
     _executor_can_run_cwd,
     _format_process_output,
     _kill_process_group,
@@ -74,7 +74,6 @@ from ouroboros.tools.shell_process import (  # noqa: F401
 )
 from ouroboros.tools.shell_effects import (  # noqa: F401
     _get_changed_files,
-    _get_diff_stat,
     _record_scratch_fingerprints,
     _resolve_git_root,
     _resolve_scratch_abs,
@@ -399,8 +398,9 @@ def _run_shell(
     run_env = apply_env_path_prepend(overlay_env(_shell_env_for_cwd(ctx, pathlib.Path(work_dir)), selected_env), node_resolution)
     record_runtime_selection(ctx, cmd, work_dir, run_env)
     timeout_sec = _resolve_effective_timeout(_RUN_SHELL_DEFAULT_TIMEOUT_SEC, ctx, override_sec=_timeout_override)
-    if refusal := command_start_refusal(ctx, "run_command", _timeout_override):  # last, beside the dispatch
-        return _pre_spawn_refusal(ctx, refusal)
+    tool = kwargs.get("_tool") or "run_command"  # run_script reaches this check through its own command
+    if refusal := command_start_refusal(ctx, tool, _timeout_override):  # last, beside the dispatch
+        return _pre_spawn_refusal(ctx, refusal, tool=tool)
     # Two clocks (D2-1): EPOCH feeds the st_mtime audit; MONOTONIC feeds durations.
     _command_start_epoch = time.time()
     _command_start_ts = time.monotonic()

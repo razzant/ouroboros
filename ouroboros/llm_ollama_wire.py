@@ -60,6 +60,9 @@ class OllamaUnsupportedRequest(OllamaIntegrityError, ProviderNotDispatched):
     code, kind = "ollama_unsupported_request", "bad_request"
 
 
+TEXT_JOIN = "\n"  # what a native row's text parts are joined with (``_content_rows``); a tool result's go without one
+
+
 def _content_rows(role, content, image_urls, notice_part=False, paired=False):
     """``notice_part``: the host put a local notice as this content's own leading part (its insertion fact).
     ``paired``: the copy a strict template accepts (``llm_messages.alternating_turns`` then bridges its rows), where
@@ -100,7 +103,7 @@ def _content_rows(role, content, image_urls, notice_part=False, paired=False):
             # that image's row, so it adds no row of its own and the other parts keep their rows and order.
             return [{**parts[1], "content": parts[0]["content"]}, *parts[2:]]
         return parts
-    separator = "" if role == "tool" else "\n"
+    separator = "" if role == "tool" else TEXT_JOIN
     return [{"role": role, "content": separator.join(part["content"] for part in parts)}]
 
 
@@ -208,20 +211,31 @@ def names_go_template(target):
     return bool(source) and source != GGUF_TEMPLATE
 
 
-def native_copy(target, messages, image_urls=None, alternating=None):
+def native_copy(target, messages, image_urls=None, alternating=None, paged=False):
     """``(projected messages, native rows)`` this lane sends for ``messages``: the local system projection (its
     insertion fact on ``target``'s ``wire_layout``), each row native and, where the route's record asks (or
     ``alternating``), each image paired with the text before it and the turns alternating, the fact beside
-    (``local_role_order``)."""
-    from ouroboros.llm_messages import ALTERNATING_TURNS_KEY, alternating_turns, project_local_system_prefix
+    (``local_role_order``). ``paged``: the paged form (``local_request_pages``) where neither that order nor a Go
+    template (which takes no checkpoint at a message's start) stands against it."""
+    from ouroboros.llm_messages import (
+        ALTERNATING_TURNS_KEY, STABLE_PREFIX_BLOCKS_KEY, alternating_turns, project_local_system_prefix, system_spans,
+    )
+    from ouroboros.local_request_pages import pages_allowed
     from ouroboros.local_role_order import alternating_route
 
-    messages, moved, notice = project_local_system_prefix(messages)  # a local server: its cache resumes at message boundaries
+    go = names_go_template(target)
+    strict = alternating if alternating is not None else not go and alternating_route(target, "ollama/chat")
+    declared = (messages[0] if messages and isinstance(messages[0], dict) else {}).get(STABLE_PREFIX_BLOCKS_KEY)
+    # a local server: its cache resumes at message boundaries
+    messages, moved, notice = project_local_system_prefix(messages, layered=paged and not go and pages_allowed(strict))
     target.pop("wire_layout", None)  # a reused target keeps no earlier build's notice
-    if moved:  # the per-call target carries the shape into usage (``llm_ollama._result``)
-        target["wire_layout"] = {"local_stable_prefix": True, "moved_blocks": moved, "notice": notice}
-    strict = alternating if alternating is not None else not names_go_template(target) and alternating_route(
-        target, "ollama/chat")
+    layout = {"local_stable_prefix": True, "moved_blocks": moved, "notice": notice} if moved else {}
+    if spans := system_spans(messages[0] if messages else None, TEXT_JOIN):  # its system row, before roles go
+        layout["system_spans"] = spans
+        if notice is not None:  # C's head, if any, is the range after the stable blocks
+            notice["stable_blocks"] = int(declared)
+    if layout:  # the per-call target carries the shape into usage (``llm_ollama._result``)
+        target["wire_layout"] = layout
     rows = native_messages(messages, image_urls, notice=notice, paired=strict)
     if strict:
         rows, fact = alternating_turns(rows)
@@ -244,10 +258,16 @@ def payload_for(target, messages, tools, reasoning_effort, max_tokens, tool_choi
     model's turns go to the Fallback models (``tools_refused``, ``llm_ollama._stamp_refusal``), told once per route.
     The messages, the effort and the reply format are as they were; a required or named choice is refused before as
     always, and ``none`` sends no catalogue as before."""
-    from ouroboros.llm_attempt import bound_reply_allowance
+    from ouroboros.llm_attempt import bound_reply_allowance, pages_fit
     from ouroboros.local_role_order import NO_WALK, OLLAMA, REFUSED, ROUTED, template_caution, tool_rows
     from ouroboros.openai_chat_dispatch import sanitize_function_tools
-    messages, rows = native_copy(target, messages, image_urls, alternating)
+    source, start = messages, len(image_urls or ())
+    messages, rows = native_copy(target, source, image_urls, alternating, paged=True)
+    if "pieces" in ((target.get("wire_layout") or {}).get("notice") or {}) and not pages_fit(
+            target, {"messages": messages, "tools": tools or [], "max_tokens": max_tokens}):
+        if image_urls is not None:
+            del image_urls[start:]  # the one notice's copy collects its images again
+        messages, rows = native_copy(target, source, image_urls, alternating)
     logical = {"model": target["resolved_model"], "messages": messages, "max_tokens": max_tokens}
     if tools and tool_choice != "none":
         if tool_choice != "auto":

@@ -731,15 +731,15 @@ def test_the_retired_deep_review_key_is_left_to_the_read_seam():
         assert kept["OUROBOROS_MODEL_DEEP_SELF_REVIEW"] == "openai/gpt-5.5-pro"
 
 
-def test_a_fresh_local_first_install_still_authors_safety_light(tmp_path, monkeypatch):
+def test_a_fresh_local_first_install_keeps_its_fresh_install_proofs(tmp_path, monkeypatch):
     """LOCAL-FIRST: LOCAL_MODEL_SOURCE is present at first launch, and the
     pre-wizard normalization DOES flag changes (here it clears a retired shipped
     Heavy default). The launcher must not persist that on a fresh
-    install — the save would create the settings file and silently cost the
-    wizard its safety-light authorship. Pins the launcher's actual decision:
-    persist only when the file already exists."""
+    install — the save would create the settings file and silently end the
+    fresh-install proofs (the install-time preset's ``preset_eligible``). Pins the
+    launcher's actual decision: persist only when the file already exists."""
     import ouroboros.config as cfg
-    from ouroboros.settings_setup_contract import wizard_authors_safety_light
+    from ouroboros.gateway.onboarding import _fresh_settings_file
 
     settings_path = tmp_path / "settings.json"
     monkeypatch.setattr(cfg, "SETTINGS_PATH", settings_path, raising=False)
@@ -755,11 +755,11 @@ def test_a_fresh_local_first_install_still_authors_safety_light(tmp_path, monkey
     assert not (changed and settings_path.exists()), (
         "a fresh install must not persist the pre-wizard normalization"
     )
-    assert wizard_authors_safety_light() is True
+    assert _fresh_settings_file() is True
 
     settings_path.write_text("{}", encoding="utf-8")
     assert (changed and settings_path.exists()), "an existing install still persists it"
-    assert wizard_authors_safety_light() is False
+    assert _fresh_settings_file() is False
 
     # ...and the pre-onboarding normalizers implement at least that decision. BOTH
     # have since gone further and persist nothing at all, which satisfies the

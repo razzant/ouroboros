@@ -60,6 +60,36 @@ def test_policy_projection_distinguishes_restart_and_next_task(tmp_path, monkeyp
     assert state["running_task_snapshot"] is True
 
 
+def test_an_idle_install_shows_the_level_now_that_its_next_task_gets(tmp_path, monkeypatch):
+    """The process column reads as ``get_safety_mode`` does outside a task, on the same document read: an idle new
+    install shows ``light`` now and next, before its first save and right after one that projects nothing into this
+    process (no "full now, light next task"); a file that omits the level shows ``full`` in both columns."""
+    import ouroboros.config as config
+    import ouroboros.gateway.settings as gateway
+    from ouroboros.gateway.owner_settings import _owner_update_settings, fields_on_saved_document, settings_read_view
+
+    monkeypatch.setattr(config, "SETTINGS_PATH", tmp_path / "settings.json")
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path)
+    for key in ("OUROBOROS_SAFETY_MODE", "OUROBOROS_CONSCIOUSNESS_SAFETY_MODE"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setattr(gateway, "_has_started_agent_tasks", lambda: False)
+
+    def shown() -> list:
+        read: dict = {}
+        settings, _document = settings_read_view(snapshot_out=read)
+        state = gateway._build_policy_state(settings, raw=read["raw"], unreadable=read["unreadable"])
+        rows = [state[axis] for axis in ("supervisor", "consciousness_supervisor")]
+        assert (config.get_safety_mode(), config.get_safety_mode("consciousness")) == tuple(
+            row["current_process"] for row in rows)
+        return [(row["current_process"], row["next_task"], row["source"], row["pending"]) for row in rows]
+
+    assert shown() == [("light", "light", "default", False), ("full", "full", "default", False)]
+    _owner_update_settings(fields_on_saved_document({"TOTAL_BUDGET": 25.0}))  # projects nothing into os.environ
+    assert shown() == [("light", "light", "saved", False), ("full", "full", "saved", False)]
+    config.SETTINGS_PATH.write_text(json.dumps({"TOTAL_BUDGET": 25.0}), encoding="utf-8")
+    assert shown()[0] == ("full", "full", "default", False)
+
+
 def test_settings_get_exposes_policy_state_in_existing_meta(monkeypatch):
     import ouroboros.gateway.settings as gateway
 

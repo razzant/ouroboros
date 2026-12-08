@@ -74,7 +74,9 @@ def test_a_finger_is_the_switchs_other_fact_and_opens_a_project_in_mains_place()
     css = _read("web/style.css")
     whole = css.split('html[data-layout="docked"][data-pointer="coarse"] .project-panel {', 1)[1].split("}", 1)[0]
     assert "width: 100%;" in whole and "box-shadow: none;" in whole and "border-left: none;" in whole, whole
-    hidden = css.split('html[data-layout="docked"][data-pointer="coarse"] .project-panel-backdrop,', 1)[1].split("}", 1)[0]
+    # No scrim while the Project is open; a closed one's clear scrim holds presses until the panel is hidden
+    # (tests/test_project_exit_presses_browser.py).
+    hidden = css.split('html[data-layout="docked"][data-pointer="coarse"] body.project-panel-open .project-panel-backdrop,', 1)[1].split("}", 1)[0]
     assert 'html[data-layout="docked"][data-pointer="coarse"] .project-panel > .resize-handle {' in hidden, hidden
     assert "display: none;" in hidden, hidden
     # The shell asks the door; the pointer queries outside theme.js are a closed list that only shrinks (a component's
