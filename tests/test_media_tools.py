@@ -321,7 +321,7 @@ def test_no_ffmpeg_names_the_run_script_workaround_only_to_a_caller_that_holds_r
     from ouroboros.tools.registry import ToolContext
 
     described = next(entry.schema["description"] for entry in media.get_tools() if entry.name == "extract_video_frames")
-    assert "view_image" not in described and "one JPEG per requested timestamp" in described, described
+    assert "view_image" not in described and "the paths of the JPEGs it could extract" in described, described
     monkeypatch.setattr(media, "_resolve_ffmpeg", lambda: None)
     author = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id="author")
     blind = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id="blind",
