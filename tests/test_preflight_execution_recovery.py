@@ -151,9 +151,9 @@ def test_nonrefused_gate_keeps_real_test_and_skip_exhibits(tmp_path, monkeypatch
             outcome, "skipped by the author (skip_tests)")
         exhibit = dict(ctx._preflight_execution)
         observed = exhibit.pop("observed", [])
-        # The author's skip is the author's own request, kept beside the gate's fact (a managed run ignores it).
-        assert exhibit.pop("author_request", None) == ({"skip_tests": True, "extra_tests": [], "full_tests": False,
-                                                        "test_reason": ""} if outcome == "managed_unbound" else None)
+        # The author's request is kept beside the gate's fact, all defaults included (a managed run ignores a skip).
+        assert exhibit.pop("author_request", None) == {"skip_tests": outcome == "managed_unbound", "extra_tests": [],
+                                                       "full_tests": False, "test_reason": ""}
         assert exhibit == {"status": "not_run", "reason": reason}
         assert tests == {"policy": "NOT_RUN", "result": "unknown", **(
             {"reason": "tests_proof_not_for_this_candidate"} if outcome.endswith("unbound") else {})}

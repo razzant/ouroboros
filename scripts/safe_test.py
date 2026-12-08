@@ -52,7 +52,7 @@ def _default_data_root() -> str:
     try:
         app_root = Path(os.environ.get("OUROBOROS_APP_ROOT", Path.home() / "Ouroboros"))
         return str(Path(os.environ.get("OUROBOROS_DATA_DIR", app_root / "data")))
-    except Exception:  # describing the caller's Node never stops the command
+    except Exception:  # an unreadable root (for the run's owner and its Node) never stops the command
         return ""
 
 

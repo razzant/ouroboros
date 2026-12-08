@@ -985,6 +985,7 @@ def _return_commit_feedback(ctx: ToolContext, message: str, started: float, befo
             degraded_reasons=getattr(ctx, "_review_degraded_reasons", []))
     from ouroboros.preflight_receipts import exhibit_summary
     from ouroboros.review_continuation import record_with_continuation_candidates
+    from ouroboros.review_projection import seat_verdicts
     from ouroboros.tools.review_collection import offered_now, shown_field
 
     root = pathlib.Path(ctx.drive_root)
@@ -1024,11 +1025,13 @@ def _return_commit_feedback(ctx: ToolContext, message: str, started: float, befo
     offers = offered_now(ctx, root, row, record) if record else {}
     if offers.get("continuable_seats"):
         choice += COMMIT_SEAT_CHOICE + " "
-    seats = _recorded_seat_verdicts(ctx, reference.get("review_record_id"))
+    wave = _recorded_review(ctx, reference.get("review_record_id"))
+    seats = seat_verdicts(wave) if wave else []
     text = ("Review outcome returned before commit" + (": reviewers are still running. " if pending else ". ") + note + choice +
             "Current files are preserved; no commit, tag or push occurred.\n" + json.dumps({"review_reference": reference,
             **({"seat_verdicts": seats} if seats else {}),
-            "tests_exhibit": exhibit_summary(getattr(ctx, "_preflight_execution", None)),
+            "tests_exhibit": exhibit_summary(wave.get("preflight_execution") or getattr(ctx, "_preflight_execution", None),
+                                             this_call=getattr(ctx, "_commit_tests_this_call", "")),
             "review_outcome": asdict(row) if row is not None else {}, **offers,
             **allowance_field(ctx, resolve_root_task_id(ctx), _current_review_tool_name(ctx))},
             ensure_ascii=False, default=str))
@@ -1036,19 +1039,18 @@ def _return_commit_feedback(ctx: ToolContext, message: str, started: float, befo
             "pre_fingerprint": before, "post_fingerprint": after}
 
 
-def _recorded_seat_verdicts(ctx: ToolContext, record_id: Any) -> List[Dict[str, Any]]:
-    """Who answered what on this attempt's ledger record (``review_projection.seat_verdicts``: the record's own
-    per-seat verdicts, nothing reduced here); ``[]`` when the attempt names no record or it cannot be read."""
+def _recorded_review(ctx: ToolContext, record_id: Any) -> Dict[str, Any]:
+    """This attempt's ledger record: who answered what (``review_projection.seat_verdicts``, nothing reduced here)
+    and the tests exhibit its seats were shown; ``{}`` when the attempt names no record or it cannot be read."""
     if not record_id:
-        return []
+        return {}
     try:
         from ouroboros import review_ledger
-        from ouroboros.review_projection import seat_verdicts
 
-        return seat_verdicts(review_ledger.load_record(review_ledger.ledger_root(ctx), str(record_id)) or {})
+        return review_ledger.load_record(review_ledger.ledger_root(ctx), str(record_id)) or {}
     except Exception:
-        log.debug("seat verdicts unavailable for review record %s", record_id, exc_info=True)
-        return []
+        log.debug("review record %s unavailable", record_id, exc_info=True)
+        return {}
 
 
 def watch_left_commit_review(ctx: ToolContext) -> bool:

@@ -815,7 +815,8 @@ def bind_execution_exhibit(exhibit: Any, frozen: Any, *, public: bool = False) -
     observed = [dict(entry) for entry in exhibit.get("observed") or [] if isinstance(entry, dict)]
     bound = {key: value for key, value in exhibit.items() if key != "observed"}
     if exhibit.get("status") == "passed" and (tested.get("head"), tested.get("tree")) != subject:
-        bound = {"status": "not_run", "reason": "the supplied test execution names another subject"}
+        bound = {"status": "not_run", "reason": "the supplied test execution names another subject",
+                 **{key: exhibit[key] for key in ("author_request",) if key in exhibit}}
         observed.insert(0, {"source": "hermetic_tests", "outcome": "passed", "tier": exhibit.get("tier", "full"),
                             "tested": dict(tested), "lanes": list(exhibit.get("lanes") or [])})
     root = str(getattr(getattr(frozen, "spec", None), "root", "") or "")
@@ -854,12 +855,12 @@ def _host_run_lines(entry: dict) -> list:
     """One run of this work's own on this candidate's bytes (``_host_runs``), by what its record states."""
     outcome, tested = str(entry.get("outcome")), entry.get("tested") or {}
     facts = [{"no_terminal": "no terminal record (still running, or its result could not be read)",
-              "not_started": f"the command did not start ({entry.get('launch_error') or 'no launch error recorded'})",
-              "stopped": f"stopped by {entry.get('stopped_by')}"}.get(outcome, "")]
+              "not_started": f"the command did not start ({json.dumps(entry.get('launch_error') or 'no launch error')})",
+              "stopped": f"stopped by {json.dumps(entry.get('stopped_by'))}"}.get(outcome, "")]
     facts += [f"exit {entry['exit']}" if "exit" in entry else "exit status not recorded" if outcome != "not_started"
-              else "", f"{entry['seconds']:g} s" if "seconds" in entry else "duration not recorded",
-              "" if "containment" not in entry else "process containment clean" if entry["containment"] == "clean"
-              else f"containment error: {entry['containment']}"]
+              else "", f"{entry['seconds']:g} s for the whole safe_test run" if "seconds" in entry
+              else "duration not recorded", "" if "containment" not in entry else "process containment clean"
+              if entry["containment"] == "clean" else f"containment error: {json.dumps(entry['containment'])}"]
     where = ("on the bytes of this candidate (same HEAD; the working copy's tree recorded before the command started "
              "equals the staged tree)" if entry.get("relation") == "same_bytes" else
              f"not on this candidate's bytes ({entry.get('relation') or 'not compared'})")
@@ -976,11 +977,12 @@ def _failure_lines(entry: dict) -> list:
 
 def with_author_request(exhibit: dict, ctx: Any, *, skip_tests: bool) -> dict:
     """The frozen exhibit plus the author's own test request to ``commit_reviewed`` (``skip_tests``, then the
-    ``extra_tests``/``full_tests``/``test_reason`` the gate binds), kept as the author's words; nothing is checked.
-    The words pass the run masker (the checkout and the data root as markers) and credential redaction."""
+    ``extra_tests``/``full_tests``/``test_reason`` as supplied, every requested module included), kept as the
+    author's words even when all are defaults; nothing is checked. The words pass the run masker (the checkout
+    and the data root as markers) and credential redaction."""
     from ouroboros.task_custody import canonical_owner_root
 
-    request = getattr(ctx, "_commit_test_request", None)
+    request = getattr(ctx, "_commit_test_words", None)
     request = request if isinstance(request, dict) else {}
     drive = getattr(ctx, "drive_root", "") or ""
     mask, used = _masker([(getattr(ctx, "repo_dir", None), "<repository>"),
@@ -988,27 +990,29 @@ def with_author_request(exhibit: dict, ctx: Any, *, skip_tests: bool) -> dict:
     stated = {"skip_tests": bool(skip_tests), "extra_tests": [_redacted(mask(str(path)))
                                                               for path in request.get("extra_tests") or ()],
               "full_tests": bool(request.get("full_tests")), "test_reason": _redacted(mask(str(request.get("test_reason") or "")))}
-    if not any(stated.values()):
-        return exhibit
     return {**exhibit, "author_request": {**stated, **({"masked_locations": [marker for marker in _PRIVATE if marker in used]}
                                                        if used else {})}}
 
 
-def exhibit_summary(exhibit: Any) -> dict:
-    """The frozen exhibit in brief for the author's ``commit_reviewed`` result: the gate's status and reason, each
-    observed run's source, relation and outcome, and on a skip whether a passing proof of this candidate went
-    unused: ``no`` when the process held one (the status then says ``passed``), else ``not_looked_up`` (a skip
-    computes no durable receipt identity, so whether one exists is unknown)."""
+def exhibit_summary(exhibit: Any, *, this_call: str = "") -> dict:
+    """The exhibit a wave's seats were shown, in brief, for the author's ``commit_reviewed`` result: the gate's
+    status and reason, the runs observed (a gap or a preparation finding is no run), each with its source,
+    relation, outcome and exit, the counted ones as their counts; ``tests_this_call`` says what the gate's tests
+    did in this call (``ran``, ``skipped``, ``forced despite skip_tests``, ``not started``), which on a replayed or
+    collected wave is not what produced the exhibit."""
     exhibit = exhibit if isinstance(exhibit, dict) else {}
-    observed = [entry for entry in exhibit.get("observed") or () if isinstance(entry, dict)]
-    summary = {"status": exhibit.get("status") or "unobserved", "observed_runs": len(observed),
-               "observed": [{key: entry[key] for key in ("source", "relation", "outcome", "exit") if key in entry}
-                            for entry in observed]}
+    runs = [entry for entry in exhibit.get("observed") or () if isinstance(entry, dict)
+            and entry.get("source") in ("hermetic_tests", "host_test_run", "host_test_runs")
+            and entry.get("outcome") != "unreadable"]
+    counted = {"runs", "nonzero_exit", "unrelated", "unreadable"}
+    summary = {"status": exhibit.get("status") or "unobserved",
+               "observed_runs": sum(entry.get("runs", 0) + entry.get("unreadable", 0) if entry.get("outcome") == "counted"
+                                    else 1 for entry in runs),
+               "observed": [{key: entry[key] for key in ("source", "relation", "outcome", "exit", *counted)
+                             if key in entry} for entry in runs]}
     if exhibit.get("reason"):
         summary["reason"] = exhibit["reason"]
-    if (exhibit.get("author_request") or {}).get("skip_tests"):
-        summary["skip_left_passing_proof"] = "no" if exhibit.get("status") == "passed" else "not_looked_up"
-    return summary
+    return {**summary, **({"tests_this_call": this_call} if this_call else {})}
 
 
 def _request_lines(request: Any) -> list:
@@ -1109,5 +1113,6 @@ def execution_material() -> list:
     return [execution_section(exhibit) for exhibit in (
         *passed, {"status": "not_run", "reason": "⟨reason⟩"}, {"status": "not_run"},
         {"status": "not_run", "observed": observed}, {"status": "⟨other⟩", "observed": observed},
-        *({"status": "⟨other⟩", "author_request": {"skip_tests": True, "extra_tests": ["⟨test⟩"], "test_reason": reason}}
-          for reason in ("⟨reason⟩", "")))]
+        *({"status": "⟨other⟩", "author_request": {"skip_tests": skip, "extra_tests": ["⟨test⟩"], "test_reason": reason,
+                                                   "masked_locations": list(_PRIVATE)}}
+          for reason in ("⟨reason⟩", "") for skip in (True, False)))]

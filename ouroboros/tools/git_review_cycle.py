@@ -619,6 +619,7 @@ def _reviewed_stage_cycle(
     # Subject evidence and memo are scoped to this exact attempt.
     ctx._last_review_subject_trees = set()
     ctx._managed_review_subject_memo = {}
+    ctx._commit_tests_this_call = "not run in this call"  # until this call's tests gate says otherwise
     classification_paths, snapshot_paths, stage_error = _git()._stage_candidate_for_review(
         ctx,
         commit_message,

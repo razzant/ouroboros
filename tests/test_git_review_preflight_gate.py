@@ -886,6 +886,32 @@ def test_a_failed_suite_blocks_every_commit_before_any_look(candidate, monkeypat
     # The refusal carries the failures; it offers no way around the gate.
     assert "failed targeted suite" in result["message"]
     assert "skip_tests" not in result["message"] and "OUROBOROS_PRE_PUSH_TESTS" not in result["message"]
+    assert "neither reviewed nor committed" in result["message"]
+
+
+def test_under_cyber_pro_the_red_preflight_text_says_the_panel_goes_on(monkeypatch):
+    """The same refusal text is the Cyber Pro warning and override record: there the panel continues, so the
+    text never says the candidate was neither reviewed nor committed."""
+    monkeypatch.setattr(git, "cyber_review_authority", lambda: True)
+    message = git._tests_preflight_block_message(False, "failed targeted suite")
+    assert "failed targeted suite" in message and "continues to the review panel" in message
+    assert "neither reviewed nor committed" not in message
+
+
+def test_the_authors_request_reaches_the_seats_whole_even_when_a_module_is_not_run(candidate, monkeypatch):
+    """Every requested module as supplied (one the preflight cannot run included) and an all-default request
+    are kept as the author's words."""
+    from ouroboros.test_selection import bind_commit_test_request
+
+    _suite(monkeypatch, [])
+    assert bind_commit_test_request(candidate, {"extra_tests": ["docs/notes.md"], "test_reason": "docs only"}) == ""
+    _gate(candidate, skip_tests=True, staged=_staged(candidate.repo_dir))
+    assert candidate._preflight_execution["author_request"] == {
+        "skip_tests": True, "extra_tests": ["docs/notes.md"], "full_tests": False, "test_reason": "docs only"}
+    assert bind_commit_test_request(candidate, {}) == ""
+    _gate(candidate, skip_tests=False, staged=_staged(candidate.repo_dir))
+    assert candidate._preflight_execution["author_request"] == {
+        "skip_tests": False, "extra_tests": [], "full_tests": False, "test_reason": ""}
 
 
 def _staged(repo):
@@ -933,7 +959,7 @@ def test_a_skipped_gate_shows_this_works_runs_on_its_bytes_and_counts_the_rest(c
     _recorded_run(candidate, command, at=2_000, returncode=1)
     (repo / "change.py").write_text("value = 2\n", encoding="utf-8")
     _recorded_run(candidate, command, at=3_000, without_worktree=True)
-    candidate._commit_test_request = {"extra_tests": [], "full_tests": False, "test_reason": ""}
+    candidate._commit_test_words = {"extra_tests": [], "full_tests": False, "test_reason": ""}
 
     assert _gate(candidate, skip_tests=True, staged=_staged(repo)) is None and calls == []
 
@@ -1021,7 +1047,7 @@ def test_a_command_keeps_its_arguments_and_hides_a_secret_flags_value(candidate,
     interpreter = str(candidate.drive_root / "venv" / "bin" / "python")
     _recorded_run(candidate, [interpreter, "scripts/run_tests.py", "--password", "plainvalue42", "--token=othervalue42",
                               "tests/test_x.py", "-k", "name"], at=1_000)
-    candidate._commit_test_request = {"extra_tests": [], "full_tests": False,
+    candidate._commit_test_words = {"extra_tests": [], "full_tests": False,
                                       "test_reason": f"ran {candidate.repo_dir}/tests/test_x.py"}
     _gate(candidate, skip_tests=True, staged=_staged(candidate.repo_dir))
     exhibit = candidate._preflight_execution
@@ -1143,6 +1169,8 @@ def test_a_performed_preflight_of_the_same_tree_never_answers_the_commit_panel(c
 
     from ouroboros import review_ledger as rl
 
+    from ouroboros.preflight_receipts import exhibit_summary
+
     look, panel, run = _cycle_with_a_look(candidate, monkeypatch, None)
     result = run()
     assert [(call.triad, call.coupling) for call in look.calls] == [(["api-scout"], [])]
@@ -1160,9 +1188,9 @@ def test_a_performed_preflight_of_the_same_tree_never_answers_the_commit_panel(c
     seats = handback["seat_verdicts"]
     assert {seat["seat_id"]: seat["verdict"] for seat in seats} == gate["verdict"]["per_row"]
     assert set(gate["verdict"]["per_row"].values()) == {"PASS"} and len(seats) == len(_panel_rows())
-    # And what the seats were shown about tests, in brief: the gate's own status, no skip fact on a run that ran.
-    assert handback["tests_exhibit"]["status"] == gate["preflight_execution"]["status"] == "not_run"
-    assert handback["tests_exhibit"]["observed_runs"] == 0 and "skip_left_passing_proof" not in handback["tests_exhibit"]
+    # And what the seats were shown about tests, in brief: the record's exhibit, and that this call's tests ran.
+    assert handback["tests_exhibit"] == {**exhibit_summary(gate["preflight_execution"]), "tests_this_call": "ran"}
+    assert handback["tests_exhibit"]["status"] == "not_run" and handback["tests_exhibit"]["observed_runs"] == 0
 
 
 def test_the_last_wave_of_the_allowance_goes_to_the_panel_and_the_look_is_said_not_performed(candidate, monkeypatch):

@@ -2162,11 +2162,14 @@ def test_a_timed_out_gate_command_is_named_as_the_gate_failing_not_as_a_test(
         raise subprocess.TimeoutExpired(cmd=["git", "worktree", "prune"], timeout=30)
 
     monkeypatch.setattr(preflight_runner, "run_node_tests", _stuck)
+    from ouroboros import preflight_inventory
+    recorded = []
+    monkeypatch.setattr(preflight_inventory, "record_failed_attempt", lambda *args: recorded.append(dict(args[-1])))
 
     result = run_hermetic_pytest(repo, timeout=120)
 
-    assert result and "the gate could not complete: Command '['git', 'worktree', 'prune']' timed out after 30" in result
-    assert "not a test)" in result and "pytest timed out" not in result, result
+    assert "gate_command_timeout" in [evidence.get("block_cause") for evidence in recorded]
+    assert result and "the gate could not complete" in result and "worktree" in result and "prune" in result
     assert [event[0] for event in events].count("pass") == 0
 
 

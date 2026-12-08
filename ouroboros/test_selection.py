@@ -384,7 +384,7 @@ def widening_properties() -> dict:
         "full_tests": {"type": "boolean", "default": False,
                        "description": "Request the full battery for broad or unresolved impact; explain in test_reason. Managed updates and adoption/evolution publication require full; local adoption may use an exact whole-delta selection. See DEVELOPMENT: The tiered commit and CI gates for publication limits."},
         "test_reason": {"type": "string", "default": "",
-                        "description": "Why extra_tests or full_tests widens verification; retained with the commit's test evidence."},
+                        "description": "Why extra_tests or full_tests widens verification, or why skip_tests is enough; retained with the commit's test evidence and shown to reviewers."},
     }
 
 
@@ -392,6 +392,7 @@ def bind_commit_test_request(ctx, kwargs) -> str:
     ctx._commit_call_notes = []  # a commit call's notes start here (``review_collection.note_commit_call``)
     request = {key: kwargs.pop(key, default) for key, default in
                (("extra_tests", []), ("full_tests", False), ("test_reason", ""))}
+    ctx._commit_test_words = {**request, "extra_tests": list(request["extra_tests"] or [])}  # as supplied: reviewers read them
     skipped: list = []
     try:
         request["extra_tests"] = validate_widening(Path(ctx.repo_dir), **{

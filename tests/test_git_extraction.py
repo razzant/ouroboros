@@ -140,8 +140,10 @@ def test_git_catalog_schema_bytes_and_handler_owners_are_stable():
     # 5b923344….
     # skip_tests says it starts neither of the gate's runs and what reviewers are shown instead; that description is
     # the only change from c3337f71….
+    # skip_tests names the runs recorded in this task's test evidence and test_reason says it may explain a skip and is
+    # shown to reviewers; reverting those two descriptions restores 3f412886….
     assert hashlib.sha256(schema_bytes).hexdigest() == (
-        "3f412886026d19899039770696993831e083420e5b1f42b35e4982cee29078c8"
+        "26db975aed94bbcb240f7384485f64b2837c8eb6f760fbbce3a33ef29557612f"
     )
     assert {
         entry.name: (entry.handler.__module__, entry.handler.__name__)
