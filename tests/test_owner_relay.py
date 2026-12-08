@@ -1412,11 +1412,15 @@ def test_reference_only_relay_quotes_one_read_of_the_askers_store(tmp_path, monk
     assert reads == [(str(source_drive), asker)]
 
 
-@pytest.mark.parametrize("passive", [True, False], ids=["reply-to-the-root", "other-context"])
-def test_a_copy_that_completes_a_citation_born_with_a_helper_keeps_a_passive_row_passive_for_the_helpers_below(tmp_path, passive):
-    """A helper born holding my human's Reply to its root by value (``went to root``) with its selected passage unread
-    takes the source from a later copy once; the row it then holds is still context that went to the root, so the
-    helper carries nothing of it down. Context carried plainly stays as it was: the same row, carried on as context."""
+@pytest.mark.parametrize("born_as, passive", [("went to root", True), ("went to root", False), ("held", False)],
+                         ids=["reply-copy-written-before", "other-context", "reply-now"])
+def test_a_copy_that_completes_a_citation_born_with_a_helper_keeps_the_rows_standing_for_the_helpers_below(
+        tmp_path, born_as, passive):
+    """A helper born holding my human's row by value with its selected passage unread takes the source from a later copy
+    once; the row it then holds keeps the standing it was born with. A Reply to its root born as the passive context
+    the code before this change handed (``went to root``, ``context_only``) stays context, carried nothing further
+    down; context carried plainly is carried on as context; the same Reply born now, a row of the tree (``held``), is
+    carried on below as a row that reached the work."""
     from ouroboros.owner_relay import _rows_to_carry, inject_relay, owner_quote, owner_row_address, owner_row_identity
     from ouroboros.owner_relay import relay_envelope
     from ouroboros.owner_words import FIELD
@@ -1427,12 +1431,13 @@ def test_a_copy_that_completes_a_citation_born_with_a_helper_keeps_a_passive_row
              "client_message_id": "owner-held", "text": "Which trail?", "reply_to": reference}
     address, digest = owner_row_address(owner), owner_row_identity(owner)["row_sha256"]
     full = {"address": reference["address"], "author": "Mira", "excerpt": excerpt, "role": "user", "text": "North trail."}
-    born = {"text": "Which trail?", "source": "owner_mailbox", "carrier": "went to root", "task_id": "root", "ts": owner["ts"],
+    born = {"text": "Which trail?", "source": "owner_mailbox", "carrier": born_as, "task_id": "root", "ts": owner["ts"],
             "ref": "chat 1 / owner-held", "row_sha256": digest,
             "reply_citation": {"address": reference["address"], "author": "Mira", "excerpt": excerpt, "role": "user",
                                "reply_view": "unread"}}
+    went = born_as.removeprefix("went to ") if born_as.startswith("went to ") else ""
     quote = owner_quote(tmp_path, {**owner, "_owner_source_root": str(tmp_path), "_owner_reply_target": full}, address=address)
-    fact = {"went_to": "root", "enrich": True, **({"context_only": True} if passive else {})}
+    fact = {"went_to": went, "enrich": True, **({"context_only": True} if passive else {})}
     entry = {"kind": "relay_entry", "msg_id": f"relay:carry-source:{address}:helper", "ts": "2026-11-04T09:03:00Z", "text": "",
              "relay": relay_envelope("carry-source", [quote], chat_id=1), "owner_rows": [quote["owner_row"]],
              "source_task_id": "root", "relay_canonical_root": str(tmp_path), "host_carried": fact}
@@ -1442,9 +1447,9 @@ def test_a_copy_that_completes_a_citation_born_with_a_helper_keeps_a_passive_row
     inject_relay(helper, entry, messages)
     held = held_owner_messages(helper)[address]
     assert held["_owner_reply_target"]["text"] == "North trail." and messages == [], "the source moved; no words again"
-    assert held["carried"] == {"went_to": "root", **({"context_only": True} if passive else {})}
+    assert held["carried"] == {"went_to": went, **({"context_only": True} if passive else {})}
     below = _rows_to_carry(helper, tmp_path)
-    assert [(item[1], item[3], item[5]) for item in below] == ([] if passive else [(address, "root", {})])
+    assert [(item[1], item[3], item[5]) for item in below] == ([] if passive else [(address, went, {})])
 
 
 def test_a_held_selection_with_only_a_preview_takes_a_later_source_once_and_an_addressed_flip_keeps_it(tmp_path):
@@ -1955,15 +1960,17 @@ def _replies(tmp_path, *words):
     return rows
 
 
-def test_each_direct_work_reply_is_owed_its_own_answer_and_reaches_the_tree_as_context(tmp_path):
+def test_each_direct_work_reply_is_owed_its_own_answer_and_reaches_the_tree_as_any_row(tmp_path):
     """My human's Reply addressed to this work is its own input, unlike a teller's quote: two Replies stay owed
     until an answer goes out to each one's relay (a self-started run cannot finish silent over the first while the
-    second is open), and the tree below hears them as context only, at the work's own address."""
+    second is open), and the tree below hears them as any row that reached the work, with no passive fact, while this
+    work alone owes the answers. Beside them, a row the source room answered while the work could not goes down as
+    passive context."""
     from ouroboros.loop_messages import owner_input_revision, owner_reply_owed
-    from ouroboros.owner_relay import _rows_to_carry, owner_quote
+    from ouroboros.owner_relay import ROUTED_BY_HEAD, _rows_to_carry, owner_quote
     from ouroboros.tools.control_runtime import _send_user_message
 
-    rows = _replies(tmp_path, "Change the priority?", "And drop the chart.")
+    *rows, (answered, handled) = _replies(tmp_path, "Change the priority?", "And drop the chart.", "Said while paused")
     root = context(tmp_path)
     root.task_id, root.event_queue, root._owner_directives = "planned-root", queue.Queue(), []
     root.task_metadata, root.messages = {"root_task_id": "planned-root"}, []
@@ -1974,6 +1981,9 @@ def test_each_direct_work_reply_is_owed_its_own_answer_and_reaches_the_tree_as_c
                                    canonical_root=tmp_path, work_reply=True)
         assert fresh
         relays.append(entry["relay"]["relay_id"])
+    write_relay(tmp_path, root.task_id, relay_id=f"handled:work-reply:{handled}", note="", chat_id=1, teller_task_id="",
+                quotes=[owner_quote(tmp_path, answered, address=handled)], canonical_root=tmp_path,
+                host_carried={"went_to": ROUTED_BY_HEAD, "handled_by_source_room": True})
     messages = []
     _drain_incoming_messages(messages, queue.Queue(), tmp_path, root.task_id, None, set(), owner_ctx=root)
     assert str(messages).count("The owner addressed this work directly") == 2
@@ -1981,9 +1991,9 @@ def test_each_direct_work_reply_is_owed_its_own_answer_and_reaches_the_tree_as_c
     assert all(not row.get("carried") for row in root._owner_directives)
     held = held_owner_messages(root)
     assert all(held[address]["carried"] == {"went_to": "", "work_reply": True} for _, address in rows)
-    carried = _rows_to_carry(root, tmp_path)
-    assert sorted(item[1] for item in carried) == sorted(address for _, address in rows)
-    assert all(item[3] == "planned-root" and item[5] == {"context_only": True} for item in carried)
+    carried = {item[1]: (item[3], item[5]) for item in _rows_to_carry(root, tmp_path)}
+    assert carried == {**{address: ("", {}) for _, address in rows},
+                       handled: (ROUTED_BY_HEAD, {"handled_by_source_room": True})}
     assert _send_user_message(root, "Both are done.", reply_to_relay=relays[1]).startswith("OK:")
     assert root.event_queue.qsize() == 1 and set(root._open_relays) == {relays[0]}
     assert owner_reply_owed(root), "one answer retires its own relay only; the first Reply stays owed"

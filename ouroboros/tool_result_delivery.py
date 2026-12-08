@@ -90,8 +90,10 @@ def compact_verification(fact: Any) -> Dict[str, Any]:
             if key in fact}
 
 
-def typed_result_facts(row: Mapping[str, Any]) -> Dict[str, Any]:
-    """Status, code, process facts and any check verdict the producer published; nothing read from the text."""
+def typed_result_facts(row: Mapping[str, Any], *, whole: bool = False) -> Dict[str, Any]:
+    """Status, code, process facts and any check verdict the producer published; nothing read from the text. The
+    producer's lead fact (``chronicle_lead.LEAD_FACT``) is kept only for a ``whole`` delivery of its reply."""
+    from ouroboros.chronicle_lead import LEAD_FACT
     from ouroboros.tools.process_facts import PROCESS_FACT_KEYS
 
     meta = row.get("result_meta") if isinstance(row.get("result_meta"), Mapping) else {}
@@ -109,6 +111,8 @@ def typed_result_facts(row: Mapping[str, Any]) -> Dict[str, Any]:
     facts.update({key: meta[key] for key in PROCESS_FACT_KEYS if key in meta})
     if verification := compact_verification(meta.get("verification")):
         facts["verification"] = verification
+    if whole and LEAD_FACT in (getattr(typed, "meta", None) or {}):
+        facts[LEAD_FACT] = typed.meta[LEAD_FACT]
     return facts
 
 

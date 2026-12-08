@@ -428,7 +428,8 @@ def test_self_worktree_provisioning_reports_external_git_probe_failure(tmp_path,
     )
     assert seen == [str(workspace.resolve())]
     assert constraint["mode"] == "local_readonly_subagent" and (root, mode) == (str(workspace), "external")
-    assert "failed to provision self_worktree" in detail and reason in detail
+    assert detail.startswith("Subagent rejected: invalid external workspace: workspace_root Git worktree could not be "
+                             "resolved: ") and reason in detail  # the validator's own refusal, not a provisioning one
     assert "fixture-password" not in detail and "fixture-user" not in detail and "\x1b" not in detail
     if failure == "nonzero":
         assert "***REDACTED***" in detail and detail.endswith("…") and len(detail) < 850

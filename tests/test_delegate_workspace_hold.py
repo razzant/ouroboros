@@ -1616,6 +1616,9 @@ def test_an_older_start_names_the_folder_its_producer_would_have_recorded(tmp_pa
         "execution_root": ({"execution_root": "/r/copy"}, {"request_ref": gone, "request_shape": {"execution": False}},
                            ["/r/copy"]),
         "unreadable": ({}, {"request_ref": gone}, [None]),
+        # row root A, request root B, body workspace C: every distinct folder its records name, never one of them
+        "three_folders": ({"execution_root": "/r/a"}, {"execution_root": "/r/b", "request": {
+            **readonly, "execution": {"workspaceRoot": "/r/c"}}}, ["/r/a", "/r/b", "/r/c"]),
         "no_scope": ({}, {"request": {"prompt": "x"}}, [None]),
         "nothing_recorded": ({}, {}, []),  # only the walk holds such an examined run as unknown (``run_uses``)
     }
@@ -1626,6 +1629,62 @@ def test_an_older_start_names_the_folder_its_producer_would_have_recorded(tmp_pa
     bodies.read(tmp_path)
     assert hold._recorded_folders(tmp_path, {}, request, bodies) == ["/r/scope"] and not bodies.cold
     assert list(bodies._read.values()) == [("", "/r/scope")], "only what the body says about its folders is kept"
+
+
+def test_an_older_starts_body_is_read_once_per_process_and_an_unreadable_one_at_every_decision(tmp_path, monkeypatch):
+    """Every registration's decision names the same older START bodies, and a sweep repeats every ten minutes: what a
+    body says about its folders is kept for the process per drive and source (``Bodies``), so each is read once. Only
+    a body that read is kept: an unreadable one is unknown for that decision and read again at the next, then kept.
+    Another source (other held heads) and another drive are other bodies. The historical walk, which can name far
+    more bodies than the live held set, neither reads from that memory nor adds to it."""
+    from ouroboros import delegate_pending
+
+    drive, other = tmp_path / "drive", tmp_path / "other"
+    said = {f"{n:064x}": {"prompt": "p", "scope": {"kind": "project", "root": f"/r/scope-{n}"},
+                          "execution": {"workspaceRoot": f"/r/copy-{n}"}} for n in range(3)}
+    requests = [{"task_id": "t-old", "request_ref": {"sha256": sha}} for sha in said]
+    folders = [["/r/row", f"/r/copy-{n}"] for n in range(3)]  # the row's root and the body's: all distinct, in order
+    reads, unreadable = [], set()
+
+    def request_body(root, row, **_how):
+        reads.append((str(root), row["request_ref"]["sha256"], bool(row.get("held_heads"))))
+        return None if row["request_ref"]["sha256"] in unreadable else said[row["request_ref"]["sha256"]]
+
+    monkeypatch.setattr(delegate_pending, "request_body", request_body)
+    monkeypatch.setattr(hold, "_BODY_FACTS", {})
+
+    def decide(root, rows, **how):  # one registration's decision: named under the lock, read after it, then asked
+        bodies = hold.Bodies(**how)
+        assert all(hold._recorded_folders(root, {"execution_root": "/r/row"}, row, bodies) == [None] for row in rows)
+        bodies.read(root)
+        assert not bodies.cold
+        return [hold._recorded_folders(root, {"execution_root": "/r/row"}, row, bodies) for row in rows]
+
+    for _sweep in range(2):
+        for _project in range(2):
+            assert decide(drive, requests) == folders
+    assert sorted(reads) == [(str(drive), sha, False) for sha in said], "each body once, whatever the passes"
+
+    reads.clear()
+    late = {"task_id": "t-old", "request_ref": {"sha256": "f" * 64}}
+    said["f" * 64], unreadable = {"prompt": "p", "scope": {"kind": "project", "root": "/r/late"}}, {"f" * 64}
+    assert decide(drive, [late]) == [[None]] and decide(drive, [late]) == [[None]]
+    assert len(reads) == 2, "an unreadable body is never kept: the next decision reads it again"
+    unreadable.clear()
+    assert decide(drive, [late]) == [["/r/row"]] and decide(drive, [late]) == [["/r/row"]]
+    assert len(reads) == 3, "and it is kept once it reads"
+
+    reads.clear()
+    assert decide(drive, [{**requests[0], "held_heads": [{"sha256": "a" * 64}]}]) == folders[:1]
+    assert reads == [(str(drive), next(iter(said)), True)], "other held heads are another source"
+    assert decide(other, requests[:1]) == folders[:1] and reads[-1][0] == str(other), "another drive shares nothing"
+
+    reads.clear()
+    walked = {"task_id": "t-old", "request_ref": {"sha256": "e" * 64}}
+    said["e" * 64] = {"prompt": "p", "scope": {"kind": "project", "root": "/r/walked"}}
+    assert decide(drive, [requests[0], walked], shared=False) == [folders[0], ["/r/row"]]
+    assert len(reads) == 2, "the walk reads its own bodies, a kept one included"
+    assert decide(drive, [walked]) == [["/r/row"]] and len(reads) == 3, "and leaves nothing behind for a live decision"
 
 
 @pytest.mark.parametrize("consumer", ["helper", "review_readonly"])

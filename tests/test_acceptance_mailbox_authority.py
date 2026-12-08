@@ -105,12 +105,15 @@ def test_direct_incoming_owner_input_still_prevents_final_seal(case):
     assert not ctx.incoming_messages.empty()
 
 
-@pytest.mark.parametrize("carriage", [{"went_to": "other-root", "context_only": True},
-                                      {"went_to": "routed:head", "handled_by_source_room": True}, None],
-                         ids=["context_only", "handled_by_source_room", "direct_work_reply"])
-def test_passive_carriage_never_holds_acceptance_but_a_direct_reply_does(case, carriage):
+@pytest.mark.parametrize("carriage, passive", [({"went_to": "other-root", "context_only": True}, True),
+                                               ({"went_to": "routed:head", "handled_by_source_room": True}, True),
+                                               (None, False), ({"went_to": ""}, False)],
+                         ids=["context_only", "handled_by_source_room", "direct_work_reply", "addressed_member_copy"])
+def test_passive_carriage_never_holds_acceptance_but_a_direct_reply_does(case, carriage, passive):
     """A row another work (or the source room) answers is passive: it neither refuses the source acknowledgement nor
-    reopens the seal. My human's direct Reply to this work is its input and keeps finalization open."""
+    reopens the seal. My human's direct Reply to this work is its input and keeps finalization open, and so does the
+    copy of a row that reached this work's tree (a member's copy of a Reply to its root among them): it is no passive
+    carriage."""
     from ouroboros.owner_relay import write_relay
 
     tool_ctx, _tools, ctx, trace, _candidate = case
@@ -118,7 +121,6 @@ def test_passive_carriage_never_holds_acceptance_but_a_direct_reply_does(case, c
     observed = capture_acceptance_observation(tool_ctx, trace, ctx.incoming_messages)
     write_relay(tool_ctx.drive_root, "root", relay_id="mail", note="", quotes=[], chat_id=1, teller_task_id="",
                 host_carried=carriage, work_reply=carriage is None)
-    passive = carriage is not None
     assert bool(acknowledge_acceptance_observation(tool_ctx, observed["owner_source_sha256"])) is passive
     assert _end_task_acceptance_fence(tool_ctx, outcome="terminal")
     assert calls[-1]["outcome"] == ("terminal" if passive else "revision")
