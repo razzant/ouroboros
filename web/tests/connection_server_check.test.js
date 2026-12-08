@@ -13,8 +13,12 @@ import { Stub } from './helpers/settings_dom.js';
 
 const COMPATIBLE = PROVIDER_CARDS.find((card) => card.kind === 'openai-compatible');
 const RISK = 'A server that does not show which program it runs may shorten a long conversation without saying so.';
-const AT = '2026-11-19T10:00:00Z';
-const DAY = /\S+ \d+/;
+// A day is the viewer's own, named as their device names it (`Nov 19` in English). The check and the sighting are two
+// local days, late in one and early in the other: a day taken from the wrong fact, or read in UTC, does not pass for it.
+const AT = new Date(2026, 10, 19, 23, 30).toISOString();
+const SEEN_AT = new Date(2026, 10, 18, 0, 30).toISOString();
+const [DAY, SEEN_DAY] = [19, 18].map((day) => new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric', timeZone: 'UTC' })
+    .format(Date.UTC(2026, 10, day)));
 
 test('the note names the server as known, from typed facts alone', () => {
     const state = (unidentified, options) => serverNote({ unidentified }, options).state;
@@ -40,30 +44,30 @@ test('an admission is told for the server that names no program, never for a nam
     assert.ok(said('prior').text.endsWith(`${RISK} This key may send to one: its server is on record answering a request before this check existed.`));
     assert.ok(said('consent').text.endsWith(RISK), 'the ticked box says the rest');
     assert.deepEqual(['', 'prior', 'consent'].map((admission) => said(admission).admission), ['', 'prior', 'consent'], 'the admission rides along for a reader that binds to it');
-    const seen = { type: 'ollama', version: '0.40.16', observed_at: AT };
+    const seen = { type: 'ollama', version: '0.40.16', observed_at: SEEN_AT };
     for (const admission of ['', 'prior', 'consent']) {
         const held = said(admission, { ollama: seen });
-        assert.match(held.text, /^Ollama 0\.40\.16 was seen at this address on .+\. Server type not confirmed at the last check on .+\. Nothing is sent there until this key's server identifies itself: let its metadata be read \(GET \/api\/version\) or use another key\.$/);
+        assert.equal(held.text, `Ollama 0.40.16 was seen at this address on ${SEEN_DAY}. Server type not confirmed at the last check on ${DAY}. Nothing is sent there until this key's server identifies itself: let its metadata be read (GET /api/version) or use another key.`);
         assert.doesNotMatch(held.text, /consent|set up before|is Ollama|may shorten/, 'a prior route or a consent changes nothing there, and what was seen is not what this server is');
     }
 });
 
 test('an Ollama the backend says is too old is told with its version and the version to update to, and nothing else decides it', () => {
     const own = { type: 'ollama', version: '0.12.5', update_to: '0.12.6', observed_at: AT };
-    const update = serverNote({ unidentified: { admission: 'consent', checked: own, ollama: { ...own } } });
+    // The address's sighting carries its own, earlier date: the update sentence says the check's day, never the sighting's.
+    const update = serverNote({ unidentified: { admission: 'consent', checked: own, ollama: { ...own, observed_at: SEEN_AT } } });
     assert.equal(update.state, 'update');
-    // The check date follows the platform locale ("19 нояб." or "Nov 19"); only its presence matters.
-    assert.match(update.text, /^Identified as Ollama 0\.12\.5 at the last check on .+\. It can silently truncate history: update Ollama to 0\.12\.6 or later\. Nothing is sent until then\.$/);
+    assert.equal(update.text, `Identified as Ollama 0.12.5 at the last check on ${DAY}. It can silently truncate history: update Ollama to 0.12.6 or later. Nothing is sent until then.`);
     assert.doesNotMatch(update.text, /consent|seen at this address/, 'no consent opens it, and the address-level word is not repeated for the key\'s own check');
     // The same version with no `update_to` is no verdict of this module: it compares nothing.
     const bare = serverNote({ unidentified: { admission: '', checked: { type: 'ollama', version: '0.12.5', observed_at: AT } } });
     assert.equal(bare.state, 'identified');
-    assert.match(bare.text, /^Identified as Ollama 0\.12\.5 at the last check on .+\.$/);
+    assert.equal(bare.text, `Identified as Ollama 0.12.5 at the last check on ${DAY}.`);
     assert.doesNotMatch(bare.text, /update|truncate/);
     // An old Ollama seen at the address, by whichever key: the hold's own words, with what it needs, never "this server is Ollama".
-    const held = serverNote({ unidentified: { admission: '', ollama: { type: 'ollama', version: '0.12.5', update_to: '0.12.6', observed_at: AT }, checked: { type: 'unknown', observed_at: AT } } });
+    const held = serverNote({ unidentified: { admission: '', ollama: { type: 'ollama', version: '0.12.5', update_to: '0.12.6', observed_at: SEEN_AT }, checked: { type: 'unknown', observed_at: AT } } });
     assert.equal(held.state, 'held');
-    assert.match(held.text, /^Ollama 0\.12\.5 was seen at this address on .+\. It can silently truncate history until updated to 0\.12\.6 or later\. Server type not confirmed/);
+    assert.ok(held.text.startsWith(`Ollama 0.12.5 was seen at this address on ${SEEN_DAY}. It can silently truncate history until updated to 0.12.6 or later. Server type not confirmed at the last check on ${DAY}. `), held.text);
     assert.doesNotMatch(held.text, /Identified as/, 'an address-level observation is no identification of this key\'s server');
 });
 
