@@ -547,8 +547,16 @@ def test_the_next_start_read_compares_the_arms_reduced_forms_in_the_floor_notes_
     assert 'floor steps' not in text and 'F5a' not in text and 'same in both arms' not in text
     assert not any(word in text for word in ('moved', 'stand as', 'stands as', 'may rise', 'because'))
     rows = [line for line in text.splitlines() if line.startswith('- ') and ': starts ' not in line]
-    held = [n for n, line in enumerate(rows) if line.startswith('- Holding the room (tokens), ')]
-    assert held and held == list(range(len(rows) - len(held), len(rows)))  # reduced forms first, then holding kinds
+    was, now = (fit['arms'][name]['holding'] for name in ('now', 'with this selection'))
+    held = [line for line in rows if line.startswith('- Holding the room (tokens), ')]
+    # A holding row for exactly the kinds whose tokens differ (the consumer's Low -> Max read pins rows by value).
+    assert len(held) == sum(was.get(kind, 0) != now.get(kind, 0) for kind in {**was, **now})
+    assert rows[len(rows) - len(held):] == held
+    # The renderer's order alone, on this fit with one arm's holding emptied: every reduced-form row, then the holding rows.
+    emptied = {**fit, 'arms': {**fit['arms'], 'with this selection': {**fit['arms']['with this selection'], 'holding': {}}}}
+    rows = [line for line in mc.counterfactual_lines(emptied) if line.startswith('- ') and ': starts ' not in line]
+    held = [line for line in rows if line.startswith('- Holding the room (tokens), ')]
+    assert held and rows[:len(rows) - len(held)] and rows[len(rows) - len(held):] == held and all(' -> 0' in r for r in held)
     # A roomy frame where nothing steps down but sizes change: the real holding rows, never the "same" line.
     roomy = scale.build(tmp_path, monkeypatch, window=1_000_000)
     whole = mv.snapshot_from_json(roomy.core.memory_view_json)
