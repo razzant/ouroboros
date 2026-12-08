@@ -432,4 +432,3 @@ def test_an_edge_whose_cited_revision_the_journal_lost_cites_nothing_so_later_co
     block = _block(_story(tmp_path), g)
     assert f"that revision of {a1} is not in this chronicle" in block  # the source line names the loss, not the words
     assert f"- correction by me of page {a1} (room {alpha}, " in block and "  A1 FIX AFTER THE LOSS" in block
-
