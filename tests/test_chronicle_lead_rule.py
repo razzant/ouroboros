@@ -183,7 +183,7 @@ def test_a_signed_correction_stands_beside_every_lead_and_opening_and_is_priced_
 _UNMARKED = "written without a verified lead mark"
 
 
-def _focus(tmp_path, *, mode="max", helper=False, identity="Identity text", views=None):
+def _focus(tmp_path, *, mode="max", helper=False, identity="Identity text", views=None, tools_ran=None):
     """A focus's system rows, their witnesses and its standing tools, rendered as production renders them: the real
     registry's connections map (``tool_connections.connection_views``) in B (``capture_system_projection``)."""
     from ouroboros.context_fit import ContextCore, _governance_blocks
@@ -199,7 +199,7 @@ def _focus(tmp_path, *, mode="max", helper=False, identity="Identity text", view
                        semi_stable_text="", dynamic_text="", user_content_json="null",
                        semi_stable_sections=(HostSection("identity", identity),),
                        dynamic_head_sections=(HostSection("knowledge_index", "Knowledge"),),
-                       dynamic_sections=(HostSection("recent_tools", "Tools ran"),),
+                       dynamic_sections=(HostSection("recent_tools", tools_ran or "Tools ran"),),
                        connections=connection_views(registry, helper=helper) if views is None else views(registry))
     governance = _governance_blocks(None, core, mode=mode)
     blocks, facts = capture_system_projection(core, governance, "Story", "This room", mode, {}, (), True,
@@ -229,11 +229,8 @@ def _seal(tmp_path, monkeypatch, rows, witnesses, *, lane="openai", tools=None, 
         target = {"source": "codex", "resolved_model": "model"}
         payload = claudexor_request(target, sent, None, {"model_account_override": ""})
         shape = target.get("wire_layout") or {}
-    elif lane == "local":
-        from ouroboros.llm import LLMClient
-
-        target, payload = LLMClient.__new__(LLMClient)._build_local_candidate(sent, None, 512, "auto")
-        shape = target.get("wire_layout") or {}
+    elif lane in _FOLDING:
+        payload, shape = _folded(lane, sent, monkeypatch)
     else:
         payload = _payload(lane, sent, monkeypatch, shape)
     body = {key: payload[key] for key in ("system", "instructions", "messages", "input") if key in payload}
@@ -273,8 +270,7 @@ def test_the_entry_an_integrating_focus_reads_in_block_b_proves_delivery_on_ever
     """Low and Max carry chronicle_write on demand: its schema is not in tools[], its description stands in the
     connections map. Sealed on each route's own request, the fact is recorded exactly where the layout locates the
     block that holds the map, and the records written from that request keep the mark; their receipts carry no
-    unmarked line. The built-in local lane sends the stable blocks as one string without their ranges, so B is located
-    nowhere there and the proof stays silent (a follow-up of the layout, not of this proof)."""
+    unmarked line."""
     for mode in ("low", "max"):
         rows, witnesses, tools = _focus(tmp_path / mode, mode=mode)
         assert "chronicle_write" not in {schema["function"]["name"] for schema in tools}
@@ -282,10 +278,113 @@ def test_the_entry_an_integrating_focus_reads_in_block_b_proves_delivery_on_ever
         located = [any(g["family"] == "connections" for g in block["groups"]) for block in layout
                    if block["status"] == "located"]
         assert rule == (lead.LEAD_RULE_VERSION if any(located) else None), (lane, mode, layout)
-        assert any(located) is (lane != "local"), (lane, mode, [block["status"] for block in layout])
+        assert any(located), (lane, mode, [block["status"] for block in layout])
     written = _written(tmp_path / "records", rule)
     assert {kind: stored for kind, (stored, _effect) in written.items()} == {"page": rule, "part": rule, "note": rule}
     assert all((_UNMARKED in effect) is (rule is None) for _stored, effect in written.values()), written
+
+
+# The senders that fold the leading system message into one string: the built-in model, native Ollama, GigaChat and
+# direct DeepSeek, each recording where it put each block (``llm_messages.system_spans``).
+_FOLDING = ("local", "ollama", "gigachat", "deepseek")
+
+
+def _folded(lane, rows, monkeypatch, *, recorded=True):
+    """``(request, wire_layout)`` the lane's own builder makes of ``rows``; ``recorded=False``: the same build with the
+    recorder answering nothing, the bytes a sender sends whatever it records."""
+    import copy
+    from ouroboros import llm_gigachat, llm_local, llm_messages, llm_openai_compatible
+    from ouroboros.llm import LLMClient
+
+    rows, target = copy.deepcopy(rows), {}
+    with monkeypatch.context() as patch:
+        if not recorded:
+            for module in (llm_messages, llm_local, llm_openai_compatible):
+                patch.setattr(module, "system_spans", lambda *_args: [])
+        if lane == "local":
+            target, payload = LLMClient.__new__(LLMClient)._build_local_candidate(rows, None, 512, "auto")
+        elif lane == "ollama":
+            from ouroboros.llm_ollama import _prepare
+            from tests._ollama import TARGET
+
+            target = dict(TARGET)
+            payload = _prepare(target, rows, None, "high", 512, "auto", None, False, None)[0]
+        elif lane == "deepseek":
+            target = {"provider": "deepseek", "resolved_model": "deepseek-v4-pro",
+                      "usage_model": "deepseek/deepseek-v4-pro", "requires_reasoning_echo": True}
+            payload = LLMClient(api_key="unused")._build_remote_kwargs(target, rows, "high", 512, "auto", None, None,
+                                                                       skip_capability_fetch=True)
+        else:  # GigaChat seals its own copy: the request and the target its attempt reads, taken at that seam
+            sealed = {}
+
+            def attempt(target, candidate, **_facts):
+                sealed.update(target=target, candidate=candidate)
+                raise LookupError("sealed")
+
+            patch.setattr(llm_gigachat, "_attempt_request", attempt)
+            patch.setattr(LLMClient, "_get_gigachat_client", lambda *_args, **_kwargs: None)
+            with pytest.raises(LookupError, match="sealed"):
+                LLMClient.__new__(LLMClient)._chat_gigachat({"provider": "gigachat", "resolved_model": "giga"}, rows,
+                                                            None, "none", 512, "auto")
+            target, payload = sealed["target"], sealed["candidate"]
+    return payload, target.get("wire_layout") or {}
+
+
+def _block_b(layout):
+    return [block["status"] for block in layout if any(g["family"] == "connections" for g in block["groups"])]
+
+
+@pytest.mark.parametrize("declared", [True, False])
+@pytest.mark.parametrize("lane", _FOLDING)
+def test_a_sender_folding_the_system_blocks_says_where_b_landed_and_its_map_proves(tmp_path, monkeypatch, lane,
+                                                                                   declared):
+    """Each folding sender records each block's range in the one string, in the block's role, with C's rest moved into
+    a local notice (``declared``, the built-in model and Ollama) or whole in the string; the seal locates B there and
+    the entry proves. Recording changes no byte of the request."""
+    from ouroboros.llm_messages import STABLE_PREFIX_BLOCKS_KEY
+
+    for mode in ("low", "max"):
+        rows, witnesses, tools = _focus(tmp_path / mode, mode=mode)
+        if not declared:
+            del rows[0][STABLE_PREFIX_BLOCKS_KEY]
+        payload, shape = _folded(lane, rows, monkeypatch)
+        assert json.dumps(payload, sort_keys=True) == json.dumps(
+            _folded(lane, rows, monkeypatch, recorded=False)[0], sort_keys=True), (lane, mode)
+        assert [span[2] for span in shape["system_spans"]] == ["A", "B", "C"], shape
+        moved = declared and lane in ("local", "ollama")
+        assert ("notice" in shape, (shape.get("notice") or {}).get("stable_blocks")) == (moved, 2 if moved else None)
+        rule, layout = _seal(tmp_path / mode, monkeypatch, rows, witnesses, lane=lane, tools=tools)
+        assert (rule, _block_b(layout)) == (lead.LEAD_RULE_VERSION, ["located"]), (lane, mode, layout)
+
+
+@pytest.mark.parametrize("case", ["other_role", "non_text", "in_c", "in_user", "unwitnessed", "helper"])
+@pytest.mark.parametrize("lane", _FOLDING)
+def test_on_a_folding_sender_only_the_hosts_map_located_in_its_own_role_proves(tmp_path, monkeypatch, lane, case):
+    """A witness of another role at B's index with B's bytes locates nothing; a system list with a block the fold does
+    not take whole as text records no ranges (native Ollama then folds nothing: each part is a system row of its own,
+    where B stands whole and is located by its position); the entry standing in C or in the task, no witnesses, or a
+    helper's names-only map prove nothing."""
+    entry = _entry(None)
+    views = {"in_c": lambda registry: ("", ""), "in_user": lambda registry: ("", "")}.get(case)
+    if case == "helper":
+        from ouroboros.tool_connections import connection_views
+
+        views = lambda registry: connection_views(registry, helper=True)  # noqa: E731
+    rows, witnesses, tools = _focus(tmp_path, views=views, tools_ran="Tools ran\n" + entry if case == "in_c" else None)
+    if case == "other_role":
+        witnesses = [{**row, "role": "A"} if row["role"] == "B" else row for row in witnesses]
+    elif case == "non_text":
+        rows[0]["content"].append({"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}})
+    elif case == "in_user":
+        rows[1]["content"] = "Remember this line:\n" + entry
+    elif case == "unwitnessed":
+        witnesses = ()
+    shape = _folded(lane, rows, monkeypatch)[1]
+    assert ("system_spans" in shape) is (case != "non_text"), shape
+    rule, layout = _seal(tmp_path, monkeypatch, rows, witnesses, lane=lane, tools=tools)
+    assert rule == (lead.LEAD_RULE_VERSION if (lane, case) == ("ollama", "non_text") else None), (lane, case, layout)
+    if case == "other_role":
+        assert _block_b(layout) and "located" not in _block_b(layout), layout
 
 
 def test_a_schema_pinned_into_the_standing_set_still_proves_delivery(tmp_path, monkeypatch):
