@@ -1591,9 +1591,13 @@ def test_the_default_limit_is_one_for_a_local_engine_and_none_elsewhere_unless_c
 
 def test_a_yield_keeps_the_work_on_its_route():
     """``capacity_refusal`` reads a yielded attempt as the install's own queue: no failure of the model, so no
-    fallback (``loop_transport.fallback_chain_allowed``)."""
+    fallback (``loop_transport.fallback_chain_allowed``). The code it reads is the one ``loop_llm_call`` stamps from the
+    real classifier, which reads the yield's own ``code`` (review r6)."""
+    from ouroboros.loop_llm_call import classify_llm_exception
     from ouroboros.transport_custody import YieldedToOwnerTurn
 
+    stamped = classify_llm_exception(YieldedToOwnerTurn("gave way", cut_error="ReadError")).provider_code
+    assert stamped == YieldedToOwnerTurn.code and mc.capacity_refusal({"_last_llm_provider_code": stamped})
     assert mc.capacity_refusal({"_last_llm_provider_code": YieldedToOwnerTurn.code})
     assert mc.capacity_refusal({"_last_llm_provider_code": mc.ModelSlotUnavailable.code})
     assert not mc.capacity_refusal({"_last_llm_provider_code": "rate_limited"})
