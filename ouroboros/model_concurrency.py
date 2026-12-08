@@ -72,6 +72,7 @@ _LOCK = threading.Lock()
 _LOCAL: dict[tuple[int, str], _LocalRoute] = {}
 _DEADLINE = contextvars.ContextVar("model_slot_deadline", default=None)
 _NOTE = contextvars.ContextVar("model_slot_note", default=None)
+_AWAITED = contextvars.ContextVar("model_slot_owner_action", default=False)
 
 
 class ModelSlotUnavailable(ProviderNotDispatched):
@@ -98,8 +99,23 @@ def capacity_refusal(usage: object) -> bool:
         ModelSlotUnavailable.code, YieldedToOwnerTurn.code)
 
 
+@contextlib.contextmanager
+def owner_action_calls():
+    """Rank the calls made in this context as a turn the owner awaits: an action the owner took and waits for the
+    answer of outside a turn (the Settings Test of the built-in model, ``local_model_probe``). It queues with the
+    owner's turns in arrival order, a background holder gives it the slot, and it is never cut for another."""
+    token = _AWAITED.set(True)
+    try:
+        yield
+    finally:
+        _AWAITED.reset(token)
+
+
 def _owner_awaits() -> bool:
-    """This call belongs to a turn the owner awaits; an unreadable binding queues it as background."""
+    """This call belongs to a turn the owner awaits or to an action of theirs (``owner_action_calls``); an unreadable
+    binding queues it as background."""
+    if _AWAITED.get():
+        return True
     try:
         from ouroboros.model_wait import owner_awaits_current_call
 

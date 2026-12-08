@@ -20,7 +20,10 @@ def run_tool_calling_test(port: int) -> Dict[str, Any]:
     Both probes are ordinary generations of the built-in model: each takes the server's own queue slot
     (``model_concurrency.built_in_route``) inside its physical sender, as the local lane's sends do, so a
     probe never opens beside a generation and the server's own count cannot enter while one is open. The
-    send time starts after that slot, so a queued probe reports its own generation, not its wait.
+    send time starts after that slot, so a queued probe reports its own generation, not its wait. The owner
+    pressed Test and waits for its answer, so its sends rank as a turn the owner awaits
+    (``model_concurrency.owner_action_calls``): in arrival order with their chat turns, a background
+    generation gives way to them, and a yield never cuts or fails the Test.
 
     The slot names THIS server's endpoint (the port read once at probe start, the one ``start_server``
     accepted) because the client below sends there: ``built_in_route`` otherwise names the lane's configured
@@ -30,7 +33,7 @@ def run_tool_calling_test(port: int) -> Dict[str, Any]:
     """
     from openai import OpenAI
     from ouroboros.local_model_server import LOCAL_WIRE_API_KEY
-    from ouroboros.model_concurrency import built_in_route, limit_physical_send
+    from ouroboros.model_concurrency import built_in_route, limit_physical_send, owner_action_calls
     from ouroboros.usage_accounting import (
         AttemptRequest,
         UsageAccountingError,
@@ -72,7 +75,8 @@ def run_tool_calling_test(port: int) -> Dict[str, Any]:
                 elapsed["send"] = time.monotonic() - started
 
         def _attempt() -> Any:
-            return execute_physical_attempt(request, limit_physical_send(route, _send))
+            with owner_action_calls():  # the owner's own action, awaited like a turn of theirs
+                return execute_physical_attempt(request, limit_physical_send(route, _send))
 
         if current_usage_scope() is not None:
             response = _attempt()
