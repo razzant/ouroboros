@@ -1185,8 +1185,7 @@ def main(argv=()):
             _show_windows_message(
                 "Ouroboros — Startup Failed",
                 "Windows UI runtime initialization failed.\n\n"
-                f"{reason}\n\n"
-                f"{log_hint(_log_dir)}",
+                f"{reason}\n\n" + log_hint(_log_dir),
             )
             return
 
