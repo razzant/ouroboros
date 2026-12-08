@@ -481,6 +481,28 @@ def test_anything_else_falls_through_to_the_pin_and_downloads_nothing_unpinned(w
     assert len(said) == (1 if warned else 0), caplog.text
 
 
+def test_a_kept_probe_answering_undecodable_bytes_is_a_failed_verification_and_the_pin_starts(world, monkeypatch,
+                                                                                              caplog):
+    """A damaged kept copy whose own ``--probe`` exits 1 with one byte that is not UTF-8 is refused like any other
+    failed verification (Astra rvd1 blocker 1): one WARNING naming the typed probe refusal, then the pin's path (its
+    preparation runs and the pin starts); nothing escapes the selection and the kept build is not spawned."""
+    real_run, pinned = subprocess.run, ["fixture-pin-node", "fixture-pin-entry"]
+
+    def damaged_probe(argv, **kwargs):  # the real decode path: a real child writes the byte the probe reads
+        if argv[-1] != "--probe":
+            return real_run(argv, **kwargs)
+        return real_run([sys.executable, "-c", "import sys; sys.stderr.buffer.write(bytes([255])); sys.exit(1)"],
+                        **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", damaged_probe)
+    monkeypatch.setattr(world.runtime, "ensure", lambda: world.ensures.append(1) or pinned)
+    with caplog.at_level(logging.WARNING, logger=served.__name__):
+        assert world.daemon.ensure_running() is world.endpoint
+    assert world.spawned == [pinned] and world.ensures == [1]
+    [said] = [record for record in caplog.records if "cannot start from its kept copy" in record.getMessage()]
+    assert "runtime_probe_failed" in said.getMessage(), said.getMessage()
+
+
 def test_an_override_runs_and_its_failure_names_no_managed_build(world, monkeypatch, tmp_path):
     """``OUROBOROS_CLAUDEXOR_BIN`` set: that binary starts (no kept build, no record consulted), and its failed start is
     rowed as the override's, so after unsetting it no surface says the pin or the kept build was refused."""
@@ -701,6 +723,35 @@ def test_accounts_reads_a_stopped_engine_through_the_standing(world, monkeypatch
     (world.config_dir / served.SERVED_ENGINE_FILE).unlink()
     plain = world.daemon.status_dict()
     assert plain["runtime"]["state"] == "update_available" and "engine_standing" not in plain, "today's projection"
+
+
+@pytest.mark.parametrize("case", ["failed_preparation", "override_error", "pin_error", "damaged_pin_tree"])
+def test_a_failed_lower_pin_preparation_never_hides_a_running_newer_engine(world, monkeypatch, case):
+    """The real ``status_dict`` while the kept 6.6.4 serves above the pin (Neon rvd1 F1, Astra should-fix 4): one failed
+    preparation of the lower pin (an offline remote-installer press) leaves ``newer_serving`` and the standing beside
+    it, though nothing retries that preparation; an invalid ``OUROBOROS_CLAUDEXOR_BIN``, the pin's own error and a
+    damaged pin tree still ask for repair."""
+    from ouroboros import claudexor_runtime as runtime, engine_pin_policy
+
+    monkeypatch.setattr(engine_pin_policy, "main_on_owned_engine", lambda: None)
+    _serving(world, monkeypatch, KEPT_VERSION, KEPT_BUILD)
+    with pytest.raises(runtime.ClaudexorRuntimeError):
+        world.runtime.ensure()  # the lower pin's preparation, offline: the manager keeps its error
+    assert world.runtime.status(running=True, engine_version=KEPT_VERSION, engine_build_sha=KEPT_BUILD)["last_error"]
+    if case == "override_error":
+        monkeypatch.setenv("OUROBOROS_CLAUDEXOR_BIN", str(world.data / "no-such-claudexord"))
+    elif case == "pin_error":
+        broken = runtime.ClaudexorRuntimeManager(None)
+        broken._pin_error = broken._last_error = "runtime_pin_invalid: fixture"
+        monkeypatch.setattr(runtime, "get_runtime_manager", lambda: broken)
+    elif case == "damaged_pin_tree":
+        (world.cx / world.pin.install_name).mkdir(parents=True)  # present, without its metadata
+    status = world.daemon.status_dict()
+    if case == "failed_preparation":
+        assert status["runtime"]["state"] == "newer_serving" and status["engine_standing"]
+        assert "kept copy of 6.6.4" in status["engine_standing"]
+    else:
+        assert status["runtime"]["state"] == "error", case
 
 
 _MIND = """

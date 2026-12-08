@@ -688,10 +688,10 @@ class ClaudexorRuntimeManager:
             # a damaged installation and the UI must offer Fix, not Install.
             state = "error"
             last_error = last_error or "managed runtime files are incomplete or fail identity checks"
+        elif newer_serving and not override_error:  # a live newer engine outranks a failed lower-pin preparation
+            state = "newer_serving"
         elif last_error and (pin is not None or self._pin_error or override_error):
             state = "error"
-        elif newer_serving:  # not installed yet is no update either: ensure installs the lower tree and attaches
-            state = "newer_serving"
         elif pin is not None and (
             installed_meta
             or (
@@ -1495,7 +1495,7 @@ class ClaudexorRuntimeManager:
                 [command[0], command[-1], "--probe"],
                 capture_output=True,
                 text=True,
-                encoding="utf-8",
+                encoding="utf-8", errors="replace",  # a damaged copy's bytes are its typed refusal below, never a crash
                 timeout=_PROBE_TIMEOUT_SEC,
                 env=env,
                 **subprocess_hidden_kwargs(),
