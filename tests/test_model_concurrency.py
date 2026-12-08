@@ -401,7 +401,16 @@ def test_the_same_turn_s_work_after_its_answer_queues_as_background(tmp_path):
 
 
 def test_async_cancellation_has_no_orphan_ticket(monkeypatch, isolated_queue):
+    """An async waiter cancelled in line leaves no ticket; an async sender in line (``limit_physical_send``) does not
+    begin its send before its slot and the checks after it, and sends once admitted."""
+    from ouroboros import llm_attempt
+
     monkeypatch.setenv("OUROBOROS_MODEL_MAX_CONCURRENCY", "1")
+    monkeypatch.setattr(llm_attempt, "require_physical_dispatch_window", lambda: None)
+    started = []
+
+    async def send():
+        started.append(len(_records(isolated_queue, "slot")))
 
     async def run():
         async def wait():
@@ -418,6 +427,15 @@ def test_async_cancellation_has_no_orphan_ticket(monkeypatch, isolated_queue):
             with pytest.raises(asyncio.CancelledError):
                 await task
             assert not _records(isolated_queue, "ticket")
+            queued = asyncio.ensure_future(mc.limit_physical_send({**ROUTE, "usage_model": "model"}, send)())
+            for _ in range(100):
+                if _records(isolated_queue, "ticket"):
+                    break
+                await asyncio.sleep(0.01)
+            await asyncio.sleep(0.2)  # several of the waiter's polls
+            assert _records(isolated_queue, "ticket") and not started, "the send began before its slot"
+        await queued
+        assert started == [1]  # sent once, holding the slot it waited for
         async with mc.model_call_slot_async("model", route=ROUTE):
             assert len(_records(isolated_queue, "slot")) == 1
     asyncio.run(run())
