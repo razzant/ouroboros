@@ -114,18 +114,26 @@ SUBROOT_ALIASES = {
     # The import lock is beside skill_state_dir, so deleting that skill's state
     # cannot make a concurrent acquirer lock another inode.
     ".*-extension-imports.lock": "state/skills/.*-extension-imports.lock",
+}
+
+# A spelling the scan misplaces at the data root, corrected only in the one module
+# whose audited constructor produces it: the same name written at the data root by
+# any other module still reads as a data-root path (and still needs its own row).
+# Each maps to every data path the constructor really names; none means it names no
+# data path.
+CALL_SITE_ALIASES = {
     # read_snapshot (skill_source_catalog.py:410) reads `view_cache_dir(drive_root,
     # row) / SNAPSHOT_FILENAME`; view_cache_dir (skill_source_git.py:69) returns the
     # repository cache `state/skill_sources/repos/<key>` for a repository-root view
     # and its `views/<path-key>` otherwise, two returns no single prefix settles.
-    # The skill-source row lists both snapshots; this names the first.
-    "catalog.json": "state/skill_sources/repos/*/catalog.json",
+    ("ouroboros/skill_source_catalog.py", "catalog.json"): (
+        "state/skill_sources/repos/*/catalog.json", "state/skill_sources/repos/*/views/*/catalog.json"),
     # install_isolated_dependencies (marketplace/isolated_deps.py:695) spells a work
     # build's cache `work_state_dir(drive_root, name) / "dependency_cache"`, where
     # work_state_dir is execution_domain.skill_state_dir under an import alias: the
-    # work domain's own folder outside the data root, else the service's skill state
-    # folder, which the other branch (:697) spells as this same path.
-    "dependency_cache": "state/skills/*/dependency_cache",
+    # work domain's own folder outside the data root. The service's own cache is the
+    # other branch (:697), which the scan spells as `state/skills/*/dependency_cache`.
+    ("ouroboros/marketplace/isolated_deps.py", "dependency_cache"): (),
 }
 
 # The same human promise for a parameter whose NAME is the audited root, read
@@ -312,6 +320,7 @@ class _PathResolver:
     """
 
     def __init__(self, root: pathlib.Path) -> None:
+        self.root = root
         self.trees: dict[pathlib.Path, ast.AST] = {}
         self.consts: dict[pathlib.Path, dict[str, str]] = {}
         self.source_consts: dict[pathlib.Path, dict[str, str]] = {}
@@ -636,6 +645,11 @@ class _PathResolver:
         return (f"task_results/artifacts/*/source_handles/{category}/"
                 f"{safe_id}-*.{safe_extension}")
 
+    def _aliased(self, rel: str) -> tuple[str, ...]:
+        """The data paths a scanned spelling stands for, after the audited corrections."""
+        site = CALL_SITE_ALIASES.get((self.current.relative_to(self.root).as_posix(), rel))
+        return site if site is not None else (SUBROOT_ALIASES.get(rel, rel),)
+
     def paths(self) -> set[str]:
         found: set[str] = set()
         for path in self.trees:
@@ -653,18 +667,18 @@ class _PathResolver:
                             cur = cur.left
                         rel, ok = self.resolve(node, consts, local)
                         if ok and _is_named(rel):
-                            found.add(SUBROOT_ALIASES.get(rel, rel))
+                            found.update(self._aliased(rel))
                     elif isinstance(node, ast.Call) \
                             and _call_name(node) in DATA_REL_CALL_NAMES and node.args:
                         literal = _literal_segment(node.args[0])
                         if literal:
                             rel = _normalize([literal])
                             if rel:
-                                found.add(SUBROOT_ALIASES.get(rel, rel))
+                                found.update(self._aliased(rel))
                     elif isinstance(node, ast.Call) and _call_name(node) == UNINDEXED_CALL:
                         rel, ok = self.resolve(node, consts, local)
                         if ok and _is_named(rel):
-                            found.add(SUBROOT_ALIASES.get(rel, rel))
+                            found.update(self._aliased(rel))
                     elif isinstance(node, ast.Call) and _call_name(node) == "store_continuation_source" and len(node.args) >= 3:
                         name = node.args[2]
                         if isinstance(name, ast.BinOp) and isinstance(name.op, ast.Add) and isinstance(name.left, ast.Constant):
@@ -754,13 +768,13 @@ UNRESOLVED_SPELLINGS = frozenset({
     # quarantine / lock names), gateway/logs.py + memory.py + supervisor/
     # state.py (bounded log tail, rotation helper). ``state/*`` left this set
     # when the per-target payload mutation lock gave the bare ``state`` token
-    # a documented resolvable writer. ``skills/*/*``, the skill payload roots
-    # resolved from a validated relpath (bucket + name: config.py,
-    # contracts/skill_payload_policy.py, skill_payload_binding.py,
-    # tools/core.py), left it when the `skills/<source>/<name>/**` row that
-    # owns them spelled a skill's `.ouroboros_env/` with bucket and name as
-    # wildcards, as its install staging spelling already names `skills/*`.
+    # a documented resolvable writer.
     "logs/*",
+    # skill payload roots resolved from a validated relpath (bucket + name):
+    # config.py, contracts/skill_payload_policy.py, skill_payload_binding.py,
+    # tools/core.py — the `skills/<source>/<name>/**` row owns them. (`skills/*`
+    # itself is named by that row's per-bucket install staging spelling.)
+    "skills/*/*",
 })
 
 # --- doc parsing -----------------------------------------------------------
@@ -1056,8 +1070,9 @@ def test_an_undocumented_writer_path_is_caught():
     everything under a top-level folder of that name, and a relative ``<token>/checkout.json``
     for any top-level name, so a new writer passed with no row of its own.
     """
-    undocumented = {"does_not_exist.json", *(f"{plane}/does_not_exist.json" for plane in (
-        "state", "memory", "tmp", "cache", "assets", "tmp_scripts"))}
+    undocumented = {"does_not_exist.json", "logs/does_not_exist.jsonl", "skills/new_bucket/does_not_exist.json",
+                    *(f"{plane}/does_not_exist.json" for plane in (
+                        "state", "memory", "tmp", "cache", "assets", "tmp_scripts"))}
     # A file inside a row's own directory, a sidecar of the row about bare names, and a skill
     # job's own child folder stay covered.
     documented = {"state/i18n/ru.json", "state/skill_lifecycle.lock", "state/skills/x/jobs/y/assets/z.png"}
@@ -1151,7 +1166,8 @@ def test_no_parameter_rooted_spelling_lands_at_the_data_ROOT():
     per-skill state under ``state/skills/<name>/``. At the root they were
     certified by the basename / bare-token fallbacks — covered by accident,
     documented nowhere they actually live. Every such spelling belongs in
-    ``SUBROOT_ALIASES`` with its call-site audit.
+    ``SUBROOT_ALIASES`` with its call-site audit, or in ``CALL_SITE_ALIASES``
+    when one module's constructor alone spells it.
     """
     misrooted = sorted(
         path for path in scan_data_paths()
