@@ -572,9 +572,7 @@ def counterfactual_start_shape(plan):
             return [by_name[name] for name in names], [{"role": "user", "content": text} for text in notices]
 
         shape["tool_frames"] = lambda mode: frame(mode == "nano")
-        preferred = modes.get(plan.preferred_mode == "nano")
-        return shape, len(preferred[0]) if preferred is not None else None
-    return shape, len(plan.start_schema_names(plan.preferred_mode) or ())
+    return shape
 
 
 def _frame_choices(tool_schemas, *, resident, nano_base, low_tools, nano_tools, tool_frames,

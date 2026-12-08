@@ -352,7 +352,7 @@ class _Snapshot:
     ``memo`` holds facts one capture derives once."""
 
     def __init__(self, tables, tail_scope, memo=()):
-        records, folded, sealed, marks, state, acting, self.parts, *tail = self.tables = tables
+        records, folded, sealed, marks, state, acting, self.parts, *tail = tables
         self.acting, self.tail_scope, self.acting_by_room = sorted(acting), tail_scope, {}
         for row in self.acting:
             self.acting_by_room.setdefault(row[1], []).append(row)

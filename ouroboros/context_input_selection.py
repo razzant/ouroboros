@@ -505,7 +505,7 @@ def start_view(plan: Any, user_content_json: str) -> Tuple[Any, str]:
     return cf._view_projections(
         core, {form: cf._governance_blocks(None, core, mode=form) for form in ("max", "low")}, user_content_json,
         preferred=plan.preferred_mode, window_tokens=record.total_equivalent, known_window=record.usable is not None,
-        output_reserve=plan.output_reserve_tokens, window_record=record, **cf.counterfactual_start_shape(plan)[0],
+        output_reserve=plan.output_reserve_tokens, window_record=record, **cf.counterfactual_start_shape(plan),
         working_reserve_tokens=plan.working_reserve_tokens, provider=plan.provider,
         nano_base=getattr(plan, "start_nano_base", None), reasoning_effort=getattr(plan, "start_reasoning_effort", ""),
         base_url=getattr(plan, "route_base_url", ""))
