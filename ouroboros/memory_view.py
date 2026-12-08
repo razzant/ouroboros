@@ -1168,7 +1168,7 @@ def _rows_line(room: Mapping[str, Any], items: List[Dict[str, Any]]) -> str:
 
 def _story_line(items: List[Dict[str, Any]]) -> str:
     return (f"{len(items)} older pages and parts by address, {items[0]['period']} → {items[-1]['period']}; "
-            "memory_read(story=true, start=0) lists every id and its exact reader.")
+            "memory_read(story=true, start=0) lists every current id and its exact reader.")
 
 
 def _facts_line(room: Mapping[str, Any], items: List[Dict[str, Any]]) -> str:

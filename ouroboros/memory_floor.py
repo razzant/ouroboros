@@ -764,9 +764,10 @@ def carried_story_floor(value: Any) -> Dict[str, Any]:
 def inherited_pairs(snapshot: Optional[mv.MemoryViewSnapshot]) -> frozenset:
     """The story forms my parent held when it scheduled me (``MemoryViewSnapshot.story_floor``), found again in this
     capture: each form whose place lies in a carried range and whose record my parent's capture had read (its
-    ``sequence``), each retold room it held as one line, and the story list with them. A record sealed since and every
-    form no range names stay whole, so nothing is finer than my parent held and nothing less. Empty for any other view.
-    These forms are the slice my role names (BIBLE P1), never the window's cut: every start walk begins from them."""
+    ``sequence``), each retold room it held as one line (by id: a transfer published there since joins its line), and
+    the story list with them. A page or part sealed since and every form no range names stay whole, so nothing is finer
+    than my parent held. Empty for any other view. These forms are the slice my role names (BIBLE P1), never the
+    window's cut: every start walk begins from them."""
     floor = getattr(snapshot, "story_floor", None)
     if not floor:
         return frozenset()
