@@ -572,19 +572,22 @@ def test_a_native_seat_cuts_frames_into_its_own_scratch_never_the_reviewed_tasks
 @pytest.mark.parametrize("settles", ["while_the_episode_runs", "during_its_removal"])
 def test_an_abandoned_frame_call_leaves_no_scratch_behind_its_episode(tmp_path, monkeypatch, settles):
     """Astra r2: a frame call abandoned at its bound can still write after the episode's removal listed the scratch
-    and before its last rmdir. A worker that settles after its episode ended removes that scratch itself; one that
-    settles while the episode still runs leaves the scratch, and its frame, to the episode's own removal."""
+    and before its last rmdir. A worker that finishes after its episode ended removes that scratch itself, before its
+    call settles (Astra r3: nothing that waits for settled work may see it done first); one that finishes while the
+    episode still runs leaves the scratch, and its frame, to the episode's own removal."""
     import os
+    import shutil
 
     from ouroboros import model_wait
     from ouroboros.tools import media
 
     started, resume, settled, roots, futures = threading.Event(), threading.Event(), threading.Event(), [], []
-    resolve, wait, remove = media._resolve_local_file, model_wait.future_result, os.rmdir
-    test_thread = threading.current_thread()
+    resolve, wait, remove, rmtree = media._resolve_local_file, model_wait.future_result, os.rmdir, shutil.rmtree
+    test_thread, workers, worker_removals = threading.current_thread(), [], []
 
     def resolving(ctx, *args, **kwargs):  # the worker is inside the cut, before its frame folder, until released
         roots.append(pathlib.Path(ctx.task_metadata["native_episode_scratch"]))
+        workers.append(threading.current_thread())
         started.set()
         assert resume.wait(20)
         return resolve(ctx, *args, **kwargs)
@@ -596,7 +599,7 @@ def test_an_abandoned_frame_call_leaves_no_scratch_behind_its_episode(tmp_path, 
         assert started.wait(20)
         raise TimeoutError("fixture bound")
 
-    def release():  # added after the episode's own callback, so it fires once that one has run
+    def release():  # a done-callback: it fires once the worker's own removal, if any, has run
         futures[0].add_done_callback(lambda _: settled.set())
         resume.set()
         assert settled.wait(20)
@@ -605,6 +608,11 @@ def test_an_abandoned_frame_call_leaves_no_scratch_behind_its_episode(tmp_path, 
         if settles == "during_its_removal" and roots and pathlib.Path(path) == roots[0] and not resume.is_set():
             release()
         return remove(path, *args, **kwargs)
+
+    def removing(path, *args, **kwargs):  # the worker's own removal runs before its call settles
+        if workers and threading.current_thread() is workers[0]:
+            worker_removals.append(futures[0].done())
+        return rmtree(path, *args, **kwargs)
 
     def ffmpeg(cmd, **_kwargs):
         pathlib.Path(cmd[-1]).write_bytes(b"frame")
@@ -624,6 +632,7 @@ def test_an_abandoned_frame_call_leaves_no_scratch_behind_its_episode(tmp_path, 
     monkeypatch.setattr("ouroboros.tools.shell._tracked_subprocess_run", ffmpeg)
     monkeypatch.setattr(model_wait, "future_result", bound)
     monkeypatch.setattr(os, "rmdir", rmdir)
+    monkeypatch.setattr(shutil, "rmtree", removing)
     clip = tmp_path / "repo" / "clip.mp4"
     clip.parent.mkdir()
     clip.write_bytes(b"clip")
@@ -640,3 +649,4 @@ def test_an_abandoned_frame_call_leaves_no_scratch_behind_its_episode(tmp_path, 
     if settles == "while_the_episode_runs":
         assert len(seen) == 1, "a worker settling while its episode runs leaves the scratch and its frame"
     assert not roots[0].exists(), "a finished episode leaves no scratch, a late frame included"
+    assert worker_removals == ([False] if settles == "during_its_removal" else []), worker_removals

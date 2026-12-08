@@ -1093,10 +1093,19 @@ class NativeToolRoundReviewExecutor(ReviewSlotExecutor):
         remaining = dispatch_deadline_remaining_sec()
         if remaining is not None:
             timeout = min(timeout, max(0.0, remaining))
+        scratch = (getattr(getattr(registry, "_ctx", None), "task_metadata", None) or {}).get("native_episode_scratch")
+
         def execute():
             from ouroboros.delegate_output import staged_read_delivery_scope
-            with staged_read_delivery_scope():
-                return registry.execute_result(name, args)
+            try:
+                with staged_read_delivery_scope():
+                    return registry.execute_result(name, args)
+            finally:
+                # A loose worker may still write into the episode's scratch (a frame), even while the episode's
+                # own removal runs. Finishing after the episode ended, it removes that scratch before its future
+                # settles, so nothing that waits for settled work sees it done first; earlier, it leaves it.
+                if scratch and self._episode_ended:
+                    shutil.rmtree(scratch, ignore_errors=True)
 
         with abandoned_on_timeout(timeout) as submit:
             from ouroboros.tool_custody import submit_tool_future
@@ -1116,11 +1125,6 @@ class NativeToolRoundReviewExecutor(ReviewSlotExecutor):
                 # re-raises the exact object it settled with inside the bound.
                 if future.done() and future.exception() is exc:
                     raise
-                # The loose worker may still write into the episode's scratch (a frame), even while the episode's
-                # own removal runs: settling after the episode ended, it removes that scratch; earlier, it leaves it.
-                if scratch := (getattr(context, "task_metadata", None) or {}).get("native_episode_scratch"):
-                    future.add_done_callback(
-                        lambda _: shutil.rmtree(scratch, ignore_errors=True) if self._episode_ended else None)
                 raise _ToolAbandoned(tool_timeout_text(name, timeout)) from None
             finally:
                 release()
