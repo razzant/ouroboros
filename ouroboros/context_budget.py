@@ -52,18 +52,22 @@ START_BOUND_KEY = "_completes_start"  # A return's row completes this start (``s
 # exchange stays whole. "partial": the reply showed more than the row holds, so the row alone proves nothing.
 NATIVE_TOOL_FOLD_HOLD_KEY = "_native_tool_fold_hold"
 NATIVE_VISIBLE_SOURCE_KEY = "_native_visible_source"
+FACTS_DELTA_KEY = "_facts_delta_state"  # Structured static-facts baseline bound to an intact context-facts row (5A).
 # Provenance of the outer row only: every send copy, estimate and compact view drops these there, never inside native
 # payloads, schemas or tool arguments, where same-named fields stay opaque.
 ROW_ONLY_HOST_KEYS = frozenset({REPLY_SOURCE_SHA_KEY, OWNER_INPUT_STAMP_KEY, START_BOUND_KEY,
-                                NATIVE_TOOL_FOLD_HOLD_KEY, NATIVE_VISIBLE_SOURCE_KEY})
+                                NATIVE_TOOL_FOLD_HOLD_KEY, NATIVE_VISIBLE_SOURCE_KEY, FACTS_DELTA_KEY})
 
 
-def bound_host_row(kind: str, text: str) -> Dict[str, Any]:
+def bound_host_row(kind: str, text: str, *, extra: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
     """A typed host row bound to its exact visible text (``HOST_TEXT_SHA_KEY``)."""
     import hashlib
 
-    return {"role": "user", HOST_CONTEXT_KIND_KEY: kind, "content": text,
-            HOST_TEXT_SHA_KEY: hashlib.sha256(text.encode("utf-8")).hexdigest()}
+    row: Dict[str, Any] = {"role": "user", HOST_CONTEXT_KIND_KEY: kind, "content": text,
+                           HOST_TEXT_SHA_KEY: hashlib.sha256(text.encode("utf-8")).hexdigest()}
+    if extra:
+        row.update(extra)
+    return row
 
 
 def host_row_intact(row: Any) -> bool:
@@ -75,30 +79,34 @@ def host_row_intact(row: Any) -> bool:
             and row.get(HOST_TEXT_SHA_KEY) == hashlib.sha256(content.encode("utf-8")).hexdigest())
 
 
-def over_target_cue(*, input_only: bool, compact_callable: bool) -> str:
+def over_target_cue(*, input_only: bool, compact_callable: bool, window_capped: bool = False) -> str:
     """Factual 1A meaning clause for crossing a mode's economic target (never coercive, never a gate)."""
     fold = "compact_context folds finished stages with notes and exact addresses"
     if not input_only:
         return fold if compact_callable else ""
-    base = "this mode's input target is economy, not a limit — nothing in view is evicted for it"
+    base = ("Low's 250K target is capped by this window's reply reserve" if window_capped
+            else "this mode's input target is economy, not a limit — nothing in view is evicted for it")
     return f"{base}; {fold}" if compact_callable else base
 
 
 _FACTS_SEG_PREFIXES = (
-    "round ", "mode ", "model ", "window ", "memory ", "target ", "target room ", "input ",
-    "predicted free ", "free unknown", "over target ", "largest by kind ", "own notes ",
-    "cache ", "own ", "cumulative ", "shared wallet ", "hard tree cap ", "in-task cost ceiling ",
+    "round ", "mode ", "model ", "window ", "memory: ", "memory ", "Max room ", "my other conversations ",
+    "target ", "target room ", "input ", "predicted free ", "free unknown", "over target ",
+    "largest by kind ", "own notes ", "previous usable input cache ", "cache ", "last response ",
+    "history changes ", "images in view ", "before this round's size pass", "own ", "cumulative ",
+    "shared wallet: ", "shared wallet ", "hard tree cap ", "in-task cost ceiling ",
     "task tree spend ", "whole-work group spend ", "quota ", "Main room ", "cached catalog tariff ",
-    "tariff ", "elapsed ", "waited ", "observed tool results ", "self-authored focus", "own focus",
-    "FINAL ANSWER", "nanny", "time and nanny", "earlier ", "superseded ",
+    "tariff ", "time sampled ", "elapsed ", "waited ", "observed tool results ", "self-authored focus",
+    "own focus", "FINAL ANSWER", "nanny", "time and nanny", "Earlier ", "earlier ", "superseded ",
 )
+_QUOTABLE_FACTS_SEGMENTS = ("model ", "self-authored focus", "own focus")
 
 
 def _split_facts_segments(body: str) -> list[str]:
-    """Split a ``[CONTEXT_FACTS]`` header on `` | `` without tearing quoted owner citations."""
+    """Fallback splitter for legacy ``[CONTEXT_FACTS]`` headers lacking structured ``FACTS_DELTA_KEY``."""
     segs: list[str] = []
     for piece in body.split(" | "):
-        if segs and not piece.startswith(_FACTS_SEG_PREFIXES):
+        if segs and segs[-1].startswith(_QUOTABLE_FACTS_SEGMENTS) and not piece.startswith(_FACTS_SEG_PREFIXES):
             segs[-1] = f"{segs[-1]} | {piece}"
         else:
             segs.append(piece)
@@ -108,8 +116,10 @@ def _split_facts_segments(body: str) -> list[str]:
 def facts_delta_baseline(messages: Any) -> Tuple[Dict[str, str], bool, str]:
     """Read the static baseline and over-target state from intact delivered ``[CONTEXT_FACTS]`` rows in view.
 
-    Resets after any compaction capsule, host-state retirement, view renewal, physical cut, or pause/sleep
-    resume notice so the next facts row re-emits the full static baseline and re-arms the 1A over-target cue.
+    Prefers structured ``FACTS_DELTA_KEY`` host metadata (immune to multiline citations and producer wording)
+    with a fallback to header parsing for synthetic/legacy rows. Resets after any compaction capsule,
+    host-state retirement, view renewal, physical cut, or pause/sleep resume notice so the next facts row
+    re-emits the full static baseline and re-arms the 1A over-target cue.
     Returns ``(carried_static, over_target_active, over_target_cue_shown)``.
     """
     from ouroboros.context_compaction import _capsule_metadata
@@ -130,6 +140,17 @@ def facts_delta_baseline(messages: Any) -> Tuple[Dict[str, str], bool, str]:
             over_active, cue_shown = False, ""
             continue
         if kind != "ouroboros_context_facts" or not host_row_intact(row):
+            continue
+        structured = row.get(FACTS_DELTA_KEY)
+        if isinstance(structured, Mapping):
+            for key in ("mode", "model", "window", "target", "tariff", "subagents"):
+                if key in structured:
+                    val = str(structured.get(key) or "")
+                    if val or key == "tariff":
+                        carried[key] = val
+            if "over_target_active" in structured:
+                over_active = bool(structured.get("over_target_active"))
+                cue_shown = str(structured.get("over_target_cue_shown") or "") if over_active else ""
             continue
         first, _, rest = str(content or "").partition("\n")
         if first.startswith("[CONTEXT_FACTS] "):
@@ -159,12 +180,12 @@ def facts_delta_baseline(messages: Any) -> Tuple[Dict[str, str], bool, str]:
             carried["subagents"] = rest.splitlines()[0]
     return carried, over_active, cue_shown
 
-# Owner-selected Low's total-context economy/short-window target. This is an
-# elastic target, not a provider admission ceiling: Phase 2 measures the sealed
-# Main input plus its unchanged response reserve against T and the selected
-# route capacity W, requests at most one useful reclaim pass, then sends best
-# effort. Crossing T never creates a task failure. Low 250K and Nano 85K are the
-# owner's choice of 2026-09-29.
+# Owner-selected Low's input-only economy target (2A, 2026-12-08; original Low 250K /
+# Nano 85K choice 2026-09-29): bounds input directly as ``min(250K, W - R)`` when the
+# route window W is known (else 250K), without charging the reply reserve against it.
+# It is purely economic, never a provider limit or automatic host-eviction trigger (1A):
+# over it, ordinary fresh tool outputs stay unblinded inside W and the facts row offers
+# a factual non-coercive cue pointing to ``compact_context`` when callable.
 OWNER_LOW_TARGET_TOKENS = 250_000
 
 # Nano's owner-selected target sizes what the host adds to the request unasked (the
@@ -335,6 +356,26 @@ def exact_reply_shortfall(*, caller_max_tokens: int, nano: bool, input_tokens: i
     return window_tokens is not None and int(window_tokens) > 0 and int(window_tokens) - int(input_tokens) < floor
 
 
+def target_bounds_start(
+    target_tokens: Optional[int], window_tokens: Optional[int], output_reserve_tokens: Optional[int],
+    *, margin_count: int = 1, boundary_tokens: Optional[int] = None, input_only: bool = False,
+) -> bool:
+    """Whether ``target_tokens`` strictly tightens the start bound compared to ``window_tokens``."""
+    tgt = int(target_tokens) if target_tokens is not None and int(target_tokens) > 0 else None
+    if tgt is None:
+        return False
+    win = int(window_tokens) if window_tokens is not None and int(window_tokens) > 0 else None
+    if win is None:
+        return True
+    if not input_only:
+        return tgt < win
+    reserve = max(0, int(output_reserve_tokens or 0))
+    phys_input = max(0, win - reserve)
+    phys_margin = math.ceil((min(win, boundary_tokens) if boundary_tokens else win) / RECLAIM_LOW_WATER_DIVISOR) * margin_count
+    tgt_margin = math.ceil((min(tgt, boundary_tokens) if boundary_tokens else tgt) / RECLAIM_LOW_WATER_DIVISOR) * margin_count
+    return (tgt - tgt_margin) < (phys_input - phys_margin)
+
+
 def request_context_budget(
     *, window_tokens: Optional[int], output_reserve_tokens: Optional[int], non_memory_tokens: int,
     target_tokens: Optional[int] = None, calibration_ratio: float = 1.0, margin_count: int = 1, boundary_tokens: Optional[int] = None,
@@ -345,12 +386,13 @@ def request_context_budget(
     The boundary is the smaller known of an owner target and the route window;
     with neither known every allowance is ``None`` (unknown evidence never
     prohibits a route). When ``target_input_only`` is true (owner-selected Low),
-    ``target_tokens`` bounds input directly (capped by ``window - reserve`` when
-    the window is known) rather than charging the reply reserve against it.
-    Input and returned allowances use estimator tokens; boundary, reserve, margin
-    and free space use calibrated tokens. Unknown reply space gives an explicitly
-    optimistic upper estimate, never a known zero or native-fit proof. A zero
-    margin count measures a physical frame without a working reserve.
+    ``target_tokens`` bounds input directly (capped by the physical window's own
+    start bound whenever the window is tighter) rather than charging the reply
+    reserve against it. Input and returned allowances use estimator tokens;
+    boundary, reserve, margin and free space use calibrated tokens. Unknown reply
+    space gives an explicitly optimistic upper estimate, never a known zero or
+    native-fit proof. A zero margin count measures a physical frame without a
+    working reserve.
     """
     ratio = max(float(calibration_ratio or 1), 0.01)
     reserve = max(0, int(output_reserve_tokens or 0))
@@ -358,11 +400,19 @@ def request_context_budget(
     win = int(window_tokens) if window_tokens is not None and int(window_tokens) > 0 else None
     tgt = int(target_tokens) if target_tokens is not None and int(target_tokens) > 0 else None
     if target_input_only and tgt is not None:
-        boundary = min(tgt, win) if win is not None else tgt
-        effective_input: Optional[int] = min(tgt, max(0, win - reserve)) if win is not None else tgt
-        margin = math.ceil((min(boundary, boundary_tokens) if boundary_tokens else boundary) / RECLAIM_LOW_WATER_DIVISOR) * margin_count
+        if win is not None:
+            phys_input = max(0, win - reserve)
+            phys_margin = math.ceil((min(win, boundary_tokens) if boundary_tokens else win) / RECLAIM_LOW_WATER_DIVISOR) * margin_count
+            tgt_margin = math.ceil((min(tgt, boundary_tokens) if boundary_tokens else tgt) / RECLAIM_LOW_WATER_DIVISOR) * margin_count
+            if (tgt - tgt_margin) < (phys_input - phys_margin):
+                boundary, effective_input, margin = min(tgt, win), min(tgt, phys_input), tgt_margin
+            else:
+                boundary, effective_input, margin = win, phys_input, phys_margin
+        else:
+            boundary, effective_input = tgt, tgt
+            margin = math.ceil((min(tgt, boundary_tokens) if boundary_tokens else tgt) / RECLAIM_LOW_WATER_DIVISOR) * margin_count
         free: Optional[int] = effective_input - measured
-        target_deficit: Optional[int] = max(0, measured - effective_input)
+        target_deficit: Optional[int] = max(0, measured - tgt)
     else:
         known = [v for v in (tgt, win) if v is not None]
         boundary = min(known) if known else None

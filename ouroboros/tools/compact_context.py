@@ -855,7 +855,10 @@ def _inspect(ctx, observed: dict, *, offset: int, not_applied=()) -> str:
                      " It holds every remaining unit; there is no next page."))
 
 
-def _compact_context(ctx, keep_last_n: int | None = None, *, inspect: bool = False, offset: int = 0,
+_UNSET = object()
+
+
+def _compact_context(ctx, keep_last_n: object = _UNSET, *, inspect: bool = False, offset: int = 0,
                      expected_view_revision: str = "", working_note: str | None = None,
                      keep_unit_ids: List[str] | None = None, replace_note_ids: List[str] | None = None,
                      restore_unit_refs: List[dict] | None = None,
@@ -885,12 +888,19 @@ def _compact_context(ctx, keep_last_n: int | None = None, *, inspect: bool = Fal
             return _publish_tool_result(ctx, ToolResult(status="error", code="TOOL_REPORTED_FAILURE",
                 text="Context view unavailable: this actor has no recorded model-send observation yet."))
         ctx._inspected_context_view = observed
-        carried = (("working_note", working_note), ("keep_last_n", keep_last_n), ("keep_unit_ids", keep_unit_ids),
-                   ("replace_note_ids", replace_note_ids), ("restore_unit_refs", restore_unit_refs),
-                   ("schema_names", schema_names), ("review_transfers", review_transfers),
-                   ("review_notes", review_notes), ("view_address", view_address), ("fold_last_n", fold_last_n),
+        carried = (("working_note", working_note), ("keep_last_n", None if keep_last_n is _UNSET else keep_last_n),
+                   ("keep_unit_ids", keep_unit_ids), ("replace_note_ids", replace_note_ids),
+                   ("restore_unit_refs", restore_unit_refs), ("schema_names", schema_names),
+                   ("review_transfers", review_transfers), ("review_notes", review_notes),
+                   ("view_address", view_address), ("fold_last_n", fold_last_n),
                    ("expected_view_revision", expected_view_revision or None))  # it lists the producing send's view
         return _inspect(ctx, observed, offset=offset, not_applied=[name for name, value in carried if value is not None])
+    if keep_last_n is None:
+        return _publish_tool_result(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR", text=(
+            "keep_last_n is a whole number from 0 to 20 (0 folds all eligible non-standing tool units). "
+            "Current context is unchanged.")))
+    if keep_last_n is _UNSET:
+        keep_last_n = None
     if working_note is None and restore_unit_refs:
         if (any(value is not None for value in (keep_last_n, keep_unit_ids, replace_note_ids, schema_names, fold_last_n))
                 or review_transfers or review_notes):

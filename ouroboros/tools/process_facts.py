@@ -508,7 +508,7 @@ def note_settings_file_cleanup(outcome, kept, *, preparation_refused=False):
 
 
 def _attach_runtime_selection_header(text: str, provenance) -> str:
-    """Place a real selected runtime as a concise plain-text header line before STDOUT; omit empty stubs."""
+    """Place a real selected runtime as a concise plain-text header line before child output; omit empty stubs."""
     if not isinstance(provenance, dict) or not provenance.get("selected_path"):
         return text
     details = ", ".join(p for p in (str(provenance.get("source") or ""), str(provenance.get("version") or "")) if p)
@@ -516,10 +516,17 @@ def _attach_runtime_selection_header(text: str, provenance) -> str:
     if text.startswith("exit_code="):
         first, sep, rest = text.partition("\n")
         return f"{first}\n{header}" + (f"\n{rest}" if sep else "")
+    if text.startswith("verify_and_record "):
+        first, sep, rest = text.partition("\n")
+        if ". Host-attested receipt recorded." in first:
+            first = first.replace(". Host-attested receipt recorded.", f" [{header}]. Host-attested receipt recorded.", 1)
+        elif ". Receipt recorded." in first:
+            first = first.replace(". Receipt recorded.", f" [{header}]. Receipt recorded.", 1)
+        else:
+            first = f"{first}\n{header}"
+        return first + (f"\n{rest}" if sep else "")
     if "\nSTDOUT:" in text:
         return text.replace("\nSTDOUT:", f"\n{header}\nSTDOUT:", 1)
-    if ". Host-attested receipt recorded." in text:
-        return text.replace(". Host-attested receipt recorded.", f" [{header}]. Host-attested receipt recorded.", 1)
     return f"{text}\n\n{header}"
 
 

@@ -695,7 +695,9 @@ def narrowed_by_window(contents: Mapping[str, Tuple[Any, Mapping[str, Any], str]
     facts = contents[mode][1] or {}
     floor = facts.get("floor") or {}
     target = context_budget.context_mode_limits(preferred, preferred, state.output_reserve)[0]
-    budget = bool(target) and target < state.window_record.total_equivalent
+    budget = (floor.get("budget_allowance_tokens") is not None if "budget_allowance_tokens" in floor else
+              context_budget.target_bounds_start(target, state.window_record.total_equivalent, state.output_reserve,
+                                                 margin_count=2, input_only=preferred == "low"))
     steps = floor.get("steps") or {}
     cut = any(steps.values())
     owners = budget and not (floor.get("ordinary_unfit") and steps.get("F7"))  # no physical fold: the budget cut alone
@@ -1080,7 +1082,7 @@ def _view_projections(core: ContextCore, governance: Mapping[str, Tuple[Any, ...
             slack=max(slack, slack + host_saving - asked) if running else slack,  # a trial's growth buys no host outline
             root=core.section_root, task_id=core.section_task_id, bare=lambda forms: measure(selected, sent, forms),
             allowance=host_allowances["margin" if kept is None or start_work else "physical"],
-            budget_mode=selected if kept is None and target and (target + reserve if selected == "low" else target) < window else None,
+            budget_mode=selected if kept is None and host_allowances["budget"] is not None else None,
             window_bound=host_allowances["window"], retain=retain,  # the window's own start bound, whatever target frames the start
             optional_walk=frame_view if snapshot else None, map_held=tellings_only,  # a numberless first pass yields no Map
             # The Map: whole while every memory item of this frame stands at a telling or better beside it (BIBLE P1).
@@ -1094,7 +1096,8 @@ def _view_projections(core: ContextCore, governance: Mapping[str, Tuple[Any, ...
 
     sent, fixed, reserve, window, boundary, allowances, receipts = timed(f"fit.frame_{mode}", frame, mode)
     def work():
-        return math.ceil(min(boundary or window, limits(mode)[0] or window) / context_budget.RECLAIM_LOW_WATER_DIVISOR) * levels
+        t = limits(mode)[0]
+        return math.ceil(min(boundary or window, ((t + reserve if mode == "low" else t) if t else None) or window) / context_budget.RECLAIM_LOW_WATER_DIVISOR) * levels
 
     if (kept is None or start_work) and mode == "max":
         forms = section_views(sections[mode], receipts)

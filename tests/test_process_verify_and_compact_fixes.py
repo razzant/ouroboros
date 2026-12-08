@@ -127,3 +127,34 @@ def test_bugfix6_compact_context_keep_last_n_zero_and_one(tmp_path):
     kept1 = set(ctx._pending_compaction["keep_unit_ids"])
     assert tool_ids[-1] in kept1
     assert not (kept1 & set(tool_ids[:-1])), f"keep_last_n=1 must not keep older tool units, kept={kept1}"
+
+    # Explicit JSON null (keep_last_n=None) is rejected with TOOL_ARG_ERROR while omission remains valid.
+    ctx._pending_compaction = None
+    out_null = _compact_context(ctx, working_note="note", keep_last_n=None)
+    assert "TOOL_ARG_ERROR" in out_null or "whole number from 0 to 20" in out_null
+    assert ctx._pending_compaction is None
+
+
+def test_runtime_selection_header_never_splits_verifier_stdout_literal():
+    body = (
+        "verify_and_record [explicit_command] PASS: exit=0; root=r, cwd=c; "
+        "criterion_source=agent_defined (self-authored check). Host-attested receipt recorded.\n\n"
+        "Preamble line from verifier\nSTDOUT:\nreal verifier payload"
+    )
+    attached = _attach_runtime_selection_header(body, {"selected_path": "/usr/bin/python3", "source": "system"})
+    first_line, _, rest = attached.partition("\n")
+    assert "Runtime selection: /usr/bin/python3" in first_line
+    assert rest == "\nPreamble line from verifier\nSTDOUT:\nreal verifier payload"
+
+
+def test_verify_and_record_artifact_observation_fail_shows_criterion_source(tmp_path):
+    from ouroboros.tools.verify import _verify_and_record
+
+    ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id="t-verify-art")
+    res = _verify_and_record(
+        ctx,
+        contract_kind="artifact_observation",
+        artifact_paths=[str(tmp_path / "missing-deliverable.txt")],
+    )
+    assert "FAIL:" in res
+    assert "criterion_source=agent_defined (self-authored check)" in res

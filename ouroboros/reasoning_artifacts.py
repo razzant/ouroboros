@@ -69,55 +69,88 @@ def redundant_reasoning_text(message: Dict[str, Any]) -> bool:
             and "".join(entry["text"] for entry in details) == flat)
 
 
-def project_wire_reasoning(message: Any, *, provider: str = "") -> Any:
+def project_wire_reasoning(message: Any, *, provider: str = "", keep_reasoning_details: Optional[bool] = None) -> Any:
     """Project one message to the reasoning fields that actually travel on ``provider``'s wire.
 
     Shared by the OpenRouter wire builder and the canonical context estimator so canonical ``P``
     never double-counts reasoning carriers the wire omits:
-    - redundant ``reasoning`` duplicating ``reasoning_details`` is stripped on every route;
-    - ``reasoning_content`` is stripped on OpenRouter and non-echo direct routes, and preserved
-      on direct DeepSeek, MiniMax, generic ``openai-compatible``, or unspecified routes.
+    - ``openrouter`` keeps ``reasoning_details``, strips ``reasoning_content`` and redundant flat ``reasoning``;
+    - ``deepseek`` keeps ``reasoning_content``, strips ``reasoning`` and ``reasoning_details``;
+    - generic ``openai-compatible`` keeps ``reasoning_content``, strips ``reasoning`` and (unless
+      ``keep_reasoning_details`` is true) ``reasoning_details``;
+    - ``minimax`` keeps ``reasoning_content`` and ``reasoning_details``, strips redundant flat ``reasoning``;
+    - non-echo providers (``openai``, ``anthropic``, ``gemini``, ``zai``, ``cloudru``, ``local``) strip
+      ``reasoning_content`` and redundant flat ``reasoning``.
     """
-    if not isinstance(message, dict):
+    if not isinstance(message, dict) or message.get("role") != "assistant":
         return message
     prov = str(provider or "").strip().lower()
     drop_rc = prov in _NON_ECHO_REASONING_CONTENT_PROVIDERS and "reasoning_content" in message
-    drop_redundant = redundant_reasoning_text(message)
-    if not (drop_rc or drop_redundant):
+    if prov == "deepseek":
+        drop_flat = "reasoning" in message
+        drop_details = "reasoning_details" in message
+    elif prov == "openai-compatible":
+        drop_flat = "reasoning" in message
+        drop_details = (keep_reasoning_details is not True) and ("reasoning_details" in message)
+    else:
+        drop_flat = redundant_reasoning_text(message)
+        drop_details = False
+    if not (drop_rc or drop_flat or drop_details):
         return message
     projected = dict(message)
     if drop_rc:
         projected.pop("reasoning_content", None)
-    if drop_redundant:
+    if drop_flat:
         projected.pop("reasoning", None)
+    if drop_details:
+        projected.pop("reasoning_details", None)
     return projected
 
 
-def reasoning_row_chars(row: Any, compact_json) -> int:
-    """Compact JSON characters contributed by reasoning carriers on one already-projected canonical row."""
+def reasoning_row_chars(row: Any, compact_json, *, raw_row: Any = None) -> int:
+    """Compact JSON characters contributed by reasoning carriers on one canonical row.
+
+    Accounts for Chat reasoning fields, thinking/reasoning content blocks, OpenAI Responses native
+    reasoning receipt items (without exposing opaque payloads), and local ``_display`` reasoning preambles.
+    """
     if not isinstance(row, dict) or row.get("role") != "assistant":
         return 0
+    total_r = 0
     has_key = any(key in row for key in ("reasoning", "reasoning_details", "reasoning_content"))
     content = row.get("content")
     has_block = isinstance(content, list) and any(
         isinstance(b, dict) and str(b.get("type") or "").strip().lower() in _REASONING_CONTENT_BLOCK_TYPES
         for b in content
     )
-    if not (has_key or has_block):
-        return 0
-    stripped = {k: v for k, v in row.items() if k not in ("reasoning", "reasoning_details", "reasoning_content")}
-    if has_block and isinstance(content, list):
-        stripped["content"] = [
-            b for b in content
-            if not (isinstance(b, dict) and str(b.get("type") or "").strip().lower() in _REASONING_CONTENT_BLOCK_TYPES)
-        ]
-    return max(0, len(compact_json(row)) - len(compact_json(stripped)))
+    if has_key or has_block:
+        stripped = {k: v for k, v in row.items() if k not in ("reasoning", "reasoning_details", "reasoning_content")}
+        if has_block and isinstance(content, list):
+            stripped["content"] = [
+                b for b in content
+                if not (isinstance(b, dict) and str(b.get("type") or "").strip().lower() in _REASONING_CONTENT_BLOCK_TYPES)
+            ]
+        total_r += max(0, len(compact_json(row)) - len(compact_json(stripped)))
+    src = raw_row if isinstance(raw_row, dict) else row
+    from ouroboros.openai_responses_custody import RESPONSES_RECEIPT_KEY, validated_items
+    if RESPONSES_RECEIPT_KEY in src:
+        validated = validated_items(src)
+        if validated is not None:
+            r_items = [item for item in validated[1] if isinstance(item, dict) and item.get("type") == "reasoning"]
+            if r_items:
+                total_r += len(compact_json(r_items))
+    from ouroboros.llm_messages import DISPLAY_KEY
+    display = src.get(DISPLAY_KEY)
+    if isinstance(display, dict) and isinstance(src.get("content"), str) and isinstance(display.get("text"), str):
+        extra = len(src["content"]) - len(display["text"])
+        if extra > 0:
+            total_r += extra
+    return total_r
 
 
 def split_reasoning_parts(messages, units, weights, *, provider: str, first_user: int, system_origins,
                           producer_kind, block_label, compact_json):
     """Build ``(kind, name, rows, chars)`` parts with assistant reasoning split into its own ``reasoning`` kind."""
-    r_chars = [reasoning_row_chars(project_wire_reasoning(m, provider=provider), compact_json) for m in messages]
+    r_chars = [reasoning_row_chars(project_wire_reasoning(m, provider=provider), compact_json, raw_row=m) for m in messages]
     covered = {i for unit in units for i in range(unit.start, unit.end + 1)}
     parts = []
     for unit in units:

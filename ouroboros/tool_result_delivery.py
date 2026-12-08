@@ -485,11 +485,15 @@ def _measured_frame(
     p_min, p_whole = _tokens(minimum), _tokens(whole)
     # Stand-ins size allocation only; minimum_view_unfit is measured below
     # with actual source outcomes (a failed persistence has a shorter envelope).
-    # Only physical window capacity and the single-batch eighth bound fresh unasked
-    # deliveries; an economic target T never blinds fresh tool outputs (1A).
-    room = None if capacity is None else capacity - reserve - p_min  # what requested and unasked forms physically have
-    free = boundary - reserve - p_min  # informational frame room (int whenever boundary is known)
-    unsolicited_allowance = eighth if room is None else max(0, min(room, eighth))
+    # Owner-selected Low's input-only target (1A/2A) never blinds fresh tool outputs
+    # (only physical window capacity and the single-batch eighth bound them); Nano's
+    # total-budget target keeps its existing delivery rules untouched.
+    low_input_only = target_input is not None
+    room = None if capacity is None else capacity - reserve - p_min  # what requested forms may use
+    free = ((min(target_input, capacity - reserve) if capacity is not None else target_input) - p_min
+            if low_input_only else boundary - reserve - p_min)
+    unsolicited_allowance = ((eighth if room is None else max(0, min(room, eighth)))
+                             if low_input_only else max(0, min(free, eighth)))
     # Body chars beyond each minimum envelope.
     body_chars = [max(0, len(text) - len(envelopes[index])) for index, text in enumerate(texts)]
     # What each call asked to see: the whole produced form, or a head+tail view.
@@ -499,8 +503,9 @@ def _measured_frame(
                    requested_room_tokens=room, unsolicited_allowance_tokens=unsolicited_allowance)
     whole_fits = (room is None or p_whole + reserve <= capacity) and all(wants[i] >= len(texts[i]) for i in wants)
     complete = "complete" if room is not None else "capacity_unknown"
-    if whole_fits and p_whole - p_min <= unsolicited_allowance:
-        return rows, {**receipt, "status": complete}  # every body together inside the unasked share and physical room
+    if (whole_fits and p_whole - p_min <= unsolicited_allowance
+            and (low_input_only or p_whole + reserve <= boundary)):
+        return rows, {**receipt, "status": complete}  # every body together inside the unasked share and allowed room
     # Every chosen form whole beside the minimum unasked envelopes, as ONE request: the
     # measured cost of what the calls chose on THIS transcript, and so of the unasked rest.
     chosen_contents = [form(i, wants[i]) if i in wants else envelopes[i] for i in range(count)]
@@ -528,8 +533,9 @@ def _measured_frame(
     unsolicited_tokens = max(0.0, p_whole - p_chosen - requested_rate * sum(
         len(full[i]) - len(chosen_contents[i]) for i in wants if chosen_contents[i] is not full[i]))
     unsolicited_rate = max(unsolicited_tokens, 1) / max(sum(body_chars[i] for i in range(count) if i not in wants), 1)
-    # Unsolicited bodies stay inside their single-batch eighth and physical window room.
-    if whole_fits and unsolicited_tokens <= unsolicited_allowance:
+    # Unsolicited bodies stay inside their eighth and allowed room (physical window for Low; total target for Nano).
+    if (whole_fits and unsolicited_tokens <= unsolicited_allowance
+            and (low_input_only or not unsolicited_tokens or p_whole + reserve <= boundary)):
         return rows, {**receipt, "status": complete}
 
     allocation = [wants.get(i, 0) if i in protected else 0 for i in range(count)]
@@ -540,14 +546,16 @@ def _measured_frame(
         for index, chars in _water_fill({i: want for i, want in wants.items() if i not in protected},
                 int(max(0, room - sum(body_costs[i] for i in protected)) / requested_rate)).items():
             allocation[index] = chars
-        requested_tokens = float(room)  # chosen forms already saturate physical room; zero room left for unasked bodies
-    left = float("inf") if room is None else room - requested_tokens
+        requested_tokens = float(room) if low_input_only else sum(allocation[i] for i in wants) * requested_rate
+    left = ((float("inf") if room is None else room) if low_input_only
+            else min(free, float("inf") if room is None else room)) - requested_tokens
     pool = int(max(0.0, min(left, float(unsolicited_allowance))) / unsolicited_rate)
     for index, chars in _water_fill({i: body_chars[i] for i in range(count) if requests[i] is None}, pool).items():
         allocation[index] = chars
-    # Explain the bound that actually allocated this batch: the single-batch eighth
-    # or physical window capacity (never economic target pressure).
+    # Explain the bound that actually allocated this batch (Nano keeps target_pressure; Low uses eighth/physical only).
     unasked_bounds = {"unsolicited_share": float(eighth)}
+    if target is not None and not low_input_only:
+        unasked_bounds["target_pressure"] = target - reserve - p_min - requested_tokens
     if capacity is not None:
         unasked_bounds["physical_pressure"] = capacity - reserve - p_min - requested_tokens
     binding = min(unasked_bounds.values())
@@ -591,9 +599,11 @@ def _measured_frame(
         receipt["measurements"] += 1
         body_tokens = max(0, _tokens(final) - _tokens(without_unsolicited))
         receipt["unsolicited_body_tokens"] = body_tokens
-        # Physical window capacity shrinks chosen and unasked bodies; the single-batch eighth caps unasked batches only.
+        # Physical window capacity shrinks chosen and unasked bodies; Low's input-only target never shrinks unasked bodies.
         capacity_over = _tokens(final) + reserve - requested_capacity if capacity is not None else 0
-        economy_over = max(0, body_tokens - unsolicited_allowance)
+        economy_over = (max(0, body_tokens - unsolicited_allowance) if low_input_only
+                        else max(body_tokens - unsolicited_allowance,
+                                 _tokens(final) + reserve - boundary if body_tokens else 0))
         over = max(capacity_over, economy_over)
         # An unasked overshoot cannot take space from chosen forms that fit
         # beside the minimum unasked envelopes. Both eligibility and cost use

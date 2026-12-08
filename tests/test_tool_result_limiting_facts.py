@@ -11,7 +11,7 @@ from tests._tool_result_delivery_shared import measured_fit
 from tests.test_tool_result_delivery import _ctx, _deliver, _row, _view_json
 
 
-def test_automatic_view_uses_single_batch_share_never_target_pressure_and_can_be_read(tmp_path):
+def test_automatic_empty_view_names_target_pressure_and_can_be_read(tmp_path):
     ctx = _ctx(tmp_path)
     reg = ToolRegistry(repo_dir=ctx.repo_dir, drive_root=ctx.drive_root)
     reg.set_context(ctx)
@@ -27,12 +27,9 @@ def test_automatic_view_uses_single_batch_share_never_target_pressure_and_can_be
                               messages=[{"role": "user", "content": "Prior context. " * 2000}])
     delivered = messages[-1]["content"]
     view = _view_json(delivered)
-    # 1A: economic target never blinds fresh output to empty when physical window has room;
-    # the giant single batch stays capped by its structural eighth (unsolicited_share).
-    assert view["shown_ranges"] and view["omitted_ranges"]
+    assert view["shown_ranges"] == []
     diagnostic = view.get("delivery", {})
-    assert "unsolicited_share" in diagnostic.get("limiters", []), diagnostic
-    assert "target_pressure" not in diagnostic["limiters"], diagnostic
+    assert "target_pressure" in diagnostic.get("limiters", []), diagnostic
     assert "physical_pressure" not in diagnostic["limiters"], diagnostic
     assert diagnostic["capacity_tokens"] == 100_000
     assert any(frame[-1]["content"] == delivered for frame in candidates)
@@ -41,16 +38,43 @@ def test_automatic_view_uses_single_batch_share_never_target_pressure_and_can_be
     name = reader.pop("tool")
     reread = reg.execute(name, reader)
     recovered = delivered_source_prefix(ctx.last_read_view, reread, len(reread))
-    normalized = text.replace("\r\n", "\n")
-    omitted_start, omitted_end = view["omitted_ranges"][0]
-    assert recovered == normalized[omitted_start:omitted_end]
+    assert recovered == text.replace("\r\n", "\n")
     retained = ctx.drive_root / "task_results/artifacts" / ctx.task_id / reader["path"]
     assert retained.read_bytes() == text.encode()
 
 
+def test_low_input_only_target_uses_single_batch_share_never_target_pressure(tmp_path):
+    ctx = _ctx(tmp_path)
+    reg = ToolRegistry(repo_dir=ctx.repo_dir, drive_root=ctx.drive_root)
+    reg.set_context(ctx)
+    text = "An exact process observation.\r\n" * 3000
+    measure = measured_fit(window=100_000, target=2_000, reserve=500)
+
+    def fit(messages, schemas):
+        fact = measure(messages, schemas)
+        return {**fact, "target_input_tokens": 2_000}
+
+    messages, _ = _deliver(ctx, [_row("c1", "run_command", text)], fit,
+                           messages=[{"role": "user", "content": "Prior context. " * 2000}])
+    delivered = messages[-1]["content"]
+    view = _view_json(delivered)
+    assert view["shown_ranges"] and view["omitted_ranges"]
+    diagnostic = view.get("delivery", {})
+    assert "unsolicited_share" in diagnostic.get("limiters", []), diagnostic
+    assert "target_pressure" not in diagnostic["limiters"], diagnostic
+    assert "physical_pressure" not in diagnostic["limiters"], diagnostic
+    reader = dict(view["read_omitted"])
+    name = reader.pop("tool")
+    reread = reg.execute(name, reader)
+    recovered = delivered_source_prefix(ctx.last_read_view, reread, len(reread))
+    normalized = text.replace("\r\n", "\n")
+    omitted_start, omitted_end = view["omitted_ranges"][0]
+    assert recovered == normalized[omitted_start:omitted_end]
+
+
 @pytest.mark.parametrize("window,target,args,prefix,expected", [
     (100_000, None, {}, 0, {"unsolicited_share"}),
-    (None, 2_000, {}, 2000, {"capacity_unknown", "unsolicited_share"}),
+    (None, 2_000, {}, 2000, {"capacity_unknown", "target_pressure"}),
     (2_000, None, {"view_head_chars": 100_000, "view_tail_chars": 0}, 0, {"physical_pressure"}),
 ])
 def test_each_measured_limiter_is_carried_inside_the_actual_view(tmp_path, window, target, args, prefix, expected):

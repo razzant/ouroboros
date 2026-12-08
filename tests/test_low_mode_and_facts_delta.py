@@ -69,7 +69,8 @@ def test_1a_low_over_target_never_blinds_ordinary_outputs_while_giant_batch_stay
     ctx = _ctx(tmp_path)
     prior = [{"role": "user", "content": "Prior context. " * 25_000}]
     ordinary = "normal stdout line\n" * 600  # ~3k tokens: inside W and under min(T, W)/8 = 31.25k
-    fit = measured_fit(window=1_000_000, target=OWNER_LOW_TARGET_TOKENS, reserve=65_536)
+    base_fit = measured_fit(window=1_000_000, target=OWNER_LOW_TARGET_TOKENS, reserve=65_536)
+    fit = lambda messages, schemas: {**base_fit(messages, schemas), "target_input_tokens": OWNER_LOW_TARGET_TOKENS}
     messages, _ = _deliver(ctx, [_row("c1", "run_command", ordinary)], fit,
                            messages=[*prior, {"role": "user", "content": "x" * 950_000}])
     # Even well over 250k Low target, an ordinary result inside physical W is delivered whole.
@@ -83,6 +84,13 @@ def test_1a_low_over_target_never_blinds_ordinary_outputs_while_giant_batch_stay
     assert view["shown_ranges"] and view["omitted_ranges"]
     assert "unsolicited_share" in view["delivery"]["limiters"]
     assert "target_pressure" not in view["delivery"]["limiters"]
+
+    # Owner Nano (85K total target, no target_input_tokens) keeps its total-budget delivery rule untouched.
+    nano_fit = measured_fit(window=1_000_000, target=OWNER_NANO_TARGET_TOKENS, reserve=8_192)
+    messages_nano, _ = _deliver(ctx, [_row("c3", "run_command", ordinary)], nano_fit,
+                                messages=[{"role": "user", "content": "x" * 340_000}])
+    nano_view = _view_json(messages_nano[-1]["content"])
+    assert nano_view["shown_ranges"] == [] and "target_pressure" in nano_view["delivery"]["limiters"]
 
 
 def test_2a_low_target_is_input_only_while_nano_keeps_total_target():
@@ -220,7 +228,13 @@ def test_bugfix2_wire_reasoning_single_counted_and_anchor_v2_ignores_legacy_p():
     assert "reasoning" not in or_proj and "reasoning_content" not in or_proj and "reasoning_details" in or_proj
 
     ds_proj = project_wire_reasoning(msg, provider="deepseek")
-    assert "reasoning" not in ds_proj and "reasoning_content" in ds_proj and "reasoning_details" in ds_proj
+    assert "reasoning" not in ds_proj and "reasoning_content" in ds_proj and "reasoning_details" not in ds_proj
+
+    compat_proj = project_wire_reasoning(msg, provider="openai-compatible")
+    assert "reasoning" not in compat_proj and "reasoning_content" in compat_proj and "reasoning_details" not in compat_proj
+
+    mm_proj = project_wire_reasoning(msg, provider="minimax")
+    assert "reasoning" not in mm_proj and "reasoning_content" in mm_proj and "reasoning_details" in mm_proj
 
     # Canonical estimator on OpenRouter counts the reasoning once, matching wire projection.
     single_msg = {"role": "assistant", "content": "Done.", "reasoning_details": [{"type": "reasoning.text", "text": thought}]}
@@ -290,6 +304,126 @@ def test_bugfix3_emergency_view_is_linear_preserves_assistant_prose_and_drops_em
         messages, req, rung="unseen_bodies", drive_root=tmp_path, task_id="t1", measure_candidate=counting_measure,
     )
     assert receipt.status == "applied" and receipt.goal_reached
-    # O(N) batched measurement: 1 before-count + 1-2 batch verifications, never 25+ O(N^2) calls!
-    assert calls <= 4, f"expected O(N) batched measurement, got {calls} calls"
+    # O(N) batched measurement: 1 before-count + 1 baseline + 1-2 batch verifications, never 25+ O(N^2) calls!
+    assert calls <= 5, f"expected O(N) batched measurement, got {calls} calls"
     assert len(rebuilt) < len(messages)
+
+
+def test_2a_floor_allowances_never_invert_margin_over_window_on_256k_to_337k():
+    from ouroboros.memory_floor import floor_allowances
+
+    for win in (200_000, 262_144, 272_000, 320_000, 335_000, 400_000, 1_000_000):
+        a = floor_allowances(
+            window_tokens=win, output_reserve_tokens=65_536, non_memory_tokens=40_000,
+            target_tokens=OWNER_LOW_TARGET_TOKENS, calibration_ratio=1.0, work_room_levels=2,
+            target_input_only=True,
+        )
+        assert a["margin"] <= a["window"], f"W={win}: margin={a['margin']} > window={a['window']}"
+        if win >= 400_000:
+            assert a["budget"] is not None and a["margin"] < a["window"]
+        elif win <= 335_000:
+            assert a["budget"] is None and a["margin"] == a["window"]
+
+
+def test_5a_structured_facts_delta_handles_real_clock_memory_multiline_citation_scoped_rebuild_and_tool_less():
+    from ouroboros.context_budget import FACTS_DELTA_KEY, bound_host_row
+    from ouroboros.loop_messages import _build_context_facts
+    from ouroboros.transcript_prefix import SCOPED_SANCTION_ATTR
+
+    # Structured baseline survives live clock ("time sampled ..."), multiline model citation with " | model ",
+    # tariff withdrawal, scoped prefix rebuild, and tool-less routes (priced_schemas -> None).
+    tool_ctx = SimpleNamespace(
+        task_started_at=1_700_000_000.0,
+        last_model_reply_at=None,
+        model_choice_citation='Keep this\n| model fake-injected',
+    )
+    ctx = SimpleNamespace(
+        round_idx=1,
+        active_context_mode="low",
+        active_model="openai/gpt-5.4",
+        messages=[],
+        tool_schemas=[{"type": "function", "function": {"name": "compact_context"}}],
+        tools=SimpleNamespace(_ctx=tool_ctx, available_tools=lambda: ["compact_context"]),
+        context_fit_plan=SimpleNamespace(provider="openrouter", rendered_mode="low", preferred_mode="low"),
+        accumulated_usage={
+            "_context_profile": "owner_low",
+            "_context_prompt_estimate": 265_000,
+            "_context_reply_allowance_tokens": 65_536,
+            "_context_response_reserve_tokens": 65_536,
+            "_context_capacity_total_tokens": 1_000_000,
+            "_context_target_total_tokens": 250_000,
+            "_context_target_input_tokens": 250_000,
+        },
+    )
+    line1, state1 = _build_context_facts(ctx, now=1_700_000_060.0)
+    assert "mode " in line1 and "window " in line1 and "over target 15,000 (" in line1
+    assert "compact_context folds" in line1
+    ctx.messages.append(bound_host_row("ouroboros_context_facts", line1, extra={FACTS_DELTA_KEY: state1}))
+
+    # Round 2 with same state: mode/model/window/target/cue stay suppressed even with live clock & multiline citation!
+    ctx.round_idx = 2
+    line2, state2 = _build_context_facts(ctx, now=1_700_000_120.0)
+    assert " | window " not in line2 and " | mode " not in line2 and " | target " not in line2
+    assert "compact_context folds" not in line2
+    ctx.messages.append(bound_host_row("ouroboros_context_facts", line2, extra={FACTS_DELTA_KEY: state2}))
+
+    # Scoped system/tools prefix rebuild resets baseline once!
+    ctx.round_idx = 3
+    setattr(ctx, SCOPED_SANCTION_ATTR, {"tools": "ceiling_changed"})
+    line3, _ = _build_context_facts(ctx, now=1_700_000_180.0)
+    assert " | window " in line3 and "compact_context folds" in line3
+    delattr(ctx, SCOPED_SANCTION_ATTR)
+
+    # Window-capped Low (W - R < 250K) never claims "nothing in view is evicted for it".
+    ctx.messages.clear()
+    ctx.round_idx = 1
+    ctx.accumulated_usage["_context_capacity_total_tokens"] = 200_000
+    ctx.accumulated_usage["_context_target_input_tokens"] = 134_464
+    ctx.accumulated_usage["_context_prompt_estimate"] = 140_000
+    line_cap, _ = _build_context_facts(ctx, now=1_700_000_240.0)
+    assert "capped by this window's reply reserve" in line_cap
+    assert "nothing in view is evicted for it" not in line_cap
+
+    # Tool-less route (empty sent schemas) omits compact_context suggestion.
+    ctx.tool_schemas = []
+    line_notools, _ = _build_context_facts(ctx, now=1_700_000_300.0)
+    assert "compact_context folds" not in line_notools
+
+
+def test_bugfix3_unit_facts_uses_shown_content_and_responses_display_reasoning_split():
+    from ouroboros.context_compaction import context_units, unit_kind
+    from ouroboros.context_measurement import _compact_json
+    from ouroboros.llm_messages import DISPLAY_KEY
+    from ouroboros.openai_responses_custody import retain_items
+    from ouroboros.reasoning_artifacts import reasoning_row_chars
+
+    # Local tool-call row with hidden reasoning preamble in raw content + visible text in _display.
+    messages = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "task"},
+        {
+            "role": "assistant",
+            "content": "<think>PRIVATE REASONING PREAMBLE " * 30 + "</think>Visible progress sentence.",
+            DISPLAY_KEY: {"text": "Visible progress sentence."},
+            "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "run_command", "arguments": '{"command":"ls"}'}}],
+        },
+        {"role": "tool", "tool_call_id": "c1", "content": "ok"},
+    ]
+    u = next(u for u in context_units(messages, scope="dialogue") if unit_kind(messages, u) == "tool")
+    facts = _unit_facts(messages, u)
+    assert "Visible progress sentence." in facts
+    assert "PRIVATE REASONING PREAMBLE" not in facts
+    assert reasoning_row_chars(messages[2], _compact_json, raw_row=messages[2]) > 500
+
+    # OpenAI Responses native encrypted reasoning item counted as reasoning without leaking payload.
+    resp_msg = retain_items(
+        {"role": "assistant", "content": "Checking.", "tool_calls": [{"id": "fc_1", "type": "function", "function": {"name": "run_command", "arguments": '{"command":"pwd"}'}}]},
+        [
+            {"type": "reasoning", "id": "rs_1", "encrypted_content": "E" * 2000},
+            {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Checking."}]},
+            {"type": "function_call", "call_id": "fc_1", "name": "run_command", "arguments": '{"command":"pwd"}'},
+        ],
+        {"provider": "openai", "resolved_model": "gpt-5.4", "api_surface": "responses", "base_url": "https://api.openai.com/v1"},
+        "completed",
+    )
+    assert reasoning_row_chars(resp_msg, _compact_json, raw_row=resp_msg) >= 2000

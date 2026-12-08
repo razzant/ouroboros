@@ -1,6 +1,6 @@
 # 2. Startup / Onboarding Flow
 
-Read my boot path before changing launch, onboarding or first settings: failure leaves me unstarted. Packaged seed or managed checkout runs launcher checks, gateway onboarding, atomic first-settings/preset save (preserving absent `settings.json` for fresh-install latches), optional supervisor start once configured, and post-Panic automatic-launch gating ([DEPLOYMENT](../DEPLOYMENT.md#containers)).
+Read my boot path before changing launch, onboarding or first settings: failure leaves me unstarted. Packaged seed or managed checkout runs launcher checks, boot normalization (preserving absent `settings.json` for fresh-install latches), gateway onboarding, atomic first-settings/preset save on completion, optional supervisor start once configured, and post-Panic automatic-launch gating ([DEPLOYMENT](../DEPLOYMENT.md#containers)).
 
 Automatic intent (`--launch-intent automatic`, direct server `OUROBOROS_LAUNCH_INTENT=automatic`) passes `launcher_bootstrap.automatic_launch_allowed`: after Panic it exits 0 before startup with marker intact. Launcher intent overrides inherited child intent; owner/default starts normally.
 

@@ -98,6 +98,13 @@ def _interrupted_check(ended: BaseException, timeout: Any, *, started_ts: float,
     return why, output, facts
 
 
+def _criterion_source_note(receipt: dict) -> str:
+    """Format criterion_source provenance for recorded verification verdicts."""
+    c_src = str(receipt.get("criterion_source") or "")
+    return ("; criterion_source=agent_defined (self-authored check)" if c_src == "agent_defined"
+            else (f"; criterion_source={c_src}" if c_src else ""))
+
+
 def _publish_verification(ctx: ToolContext, text: str, receipt: dict, *, compared: bool, detail: str = "") -> str:
     """Publish the recorded criterion verdict beside the call's own outcome (#1585).
 
@@ -856,9 +863,10 @@ def _verify_and_record(
             receipt.update({k: v for k, v in _facts.items() if k in _RECEIPT_PROCESS_KEYS})
             if not append_verification_receipt(drive_root, task_id, redact_process_data(receipt)):
                 return _receipt_custody_failure(kind, why) + f"\n\n{shown}"  # the source may already be durable: keep its address
+            src_note = _criterion_source_note(receipt)
             return _publish_verification(ctx, (
                 f"verify_and_record [{kind}] FAIL: {why}. "
-                f"root={binding.root}, cwd={binding.target_path}. Receipt recorded."
+                f"root={binding.root}, cwd={binding.target_path}{src_note}. Receipt recorded."
             ) + f"\n\n{shown}", receipt, compared=False, detail=receipt["summary"])
         except Exception as refused:  # refused before any argv ran: no verdict, no receipt; anything else propagates
             return start_refused_result(ctx, refused, tool="verify_and_record", where=f"root={binding.root}, cwd={binding.target_path}", started_ts=_check_started_ts)
@@ -922,12 +930,7 @@ def _verify_and_record(
             ) + f"\n\n{shown}"
         verdict = "PASS" if passed else "FAIL"
         exp_note = f" expected={expected_s!r}" if expected_s else ""
-        c_src = str(receipt.get("criterion_source") or "")
-        src_note = (
-            "; criterion_source=agent_defined (self-authored check)"
-            if c_src == "agent_defined"
-            else (f"; criterion_source={c_src}" if c_src else "")
-        )
+        src_note = _criterion_source_note(receipt)
         mask_note = f"\n\n{exit_masking_note(_mask_reasons)}" if _masked and rc == 0 else ""
         return _publish_verification(ctx, (
             f"verify_and_record [{kind}] {verdict}: exit={rc}{exp_note}; "
@@ -951,7 +954,8 @@ def _verify_and_record(
                 "the active profile can read). Receipt recorded."
             )
         verdict = "OBSERVED" if obs_status == "observed" else "FAIL"
-        text = f"verify_and_record [artifact_observation] {verdict}: {detail}. Host-attested receipt recorded."
+        src_note = _criterion_source_note(receipt) if obs_status == "fail" else ""
+        text = f"verify_and_record [artifact_observation] {verdict}: {detail}{src_note}. Host-attested receipt recorded."
         return _publish_verification(ctx, text, receipt, compared=False, detail=detail) if obs_status == "fail" else text
 
     # no_visible_machine_contract: an honest escape hatch — no host run, the agent's

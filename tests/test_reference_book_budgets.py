@@ -103,6 +103,11 @@ def book_growth_verdict(book_id: str, base, tip, mode: str) -> tuple[bool, str]:
     if mode == "warn":
         return True, (f"{name} grows by {tip - base} bytes; advisory for outside contributors and forks. "
                       "Official maintainers will make room at integration.")
+    if book_id.startswith("first_request_"):
+        return False, (f"{name} grew by {tip - base} bytes ({base} -> {tip}); a change ends the assembled first "
+                       "request (messages + tools[]) no larger than at its base, so pay in the same surface as "
+                       "DEVELOPMENT \"Paying down a size cap\" says "
+                       "(the owner's book-growth label on the PR is the only exception).")
     return False, (f"{name} grew by {tip - base} bytes ({base} -> {tip}); a change ends BIBLE.md, the prompts "
                    "and the Body Map no larger than at its base, so pay in the same text as DEVELOPMENT "
                    "\"Paying down a size cap\" says "
@@ -184,6 +189,24 @@ def test_book_growth_verdict(base, tip, mode, passes, said):
     verdict = book_growth_verdict(BODY_MAP_TEXT, base, tip, mode)
     assert verdict[0] is passes
     assert (said in verdict[1]) if said else verdict[1] == ""
+
+
+def test_first_request_ratchet_is_symmetric_across_git_and_archive_and_includes_connections():
+    """Symmetry + wording guard for 4A: identical revision in a git checkout vs git archive
+    produces 0-byte self-bias, and first-request verdict messages name the assembled first request."""
+    import subprocess
+    from tests._first_request_budget import _cached_revision_sizes
+
+    ok, msg = book_growth_verdict("first_request_low_max", 1000, 1001, "block")
+    assert not ok and "assembled first request" in msg
+    sizes_head = _cached_revision_sizes(str(REPO.resolve()), "HEAD")
+    assert sizes_head is not None
+    assert sizes_head["first_request_low_max"] > 100_000
+    assert sizes_head["first_request_nano"] > 50_000
+    dirty = subprocess.run(["git", "status", "--porcelain"], cwd=str(REPO), capture_output=True, text=True).stdout.strip()
+    if not dirty:
+        sizes_tip = _cached_revision_sizes(str(REPO.resolve()), "")
+        assert sizes_tip == sizes_head, f"self-bias between checkout and git archive: {sizes_tip} vs {sizes_head}"
 
 
 def _book_tree(root, chapter="# One\n\nWhat this part gives me.\n", atlas=True):

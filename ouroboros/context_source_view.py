@@ -518,14 +518,13 @@ def _unit_facts(messages: Sequence[Mapping[str, Any]], unit: _AtomicUnit, *, err
     A recorded outcome other than ``ok`` keeps its result text verbatim (``error_text``) when that text is no longer
     than the record naming it: the error a work must act on is not reduced to a size, while a long log leaves its
     exact reader (and a record that would not save room leaves the body in place, ``emergency_address_view``)."""
+    from ouroboros.llm_messages import shown_content
+
     rows = compaction._view_source_messages(messages[unit.start:unit.end + 1])
     lines, texts = [f"Unit {unit.unit_id}: tool, {unit.context_size_tokens} tokens estimated"], []
-    prose = compaction._plain_text(rows[0].get("content")) if rows else None
+    prose = compaction._plain_text(shown_content(rows[0])) if rows else None
     if prose and prose.strip():
-        stripped = prose.strip()
-        shown_prose = (stripped if len(stripped) <= _FACT_ARGUMENTS_CHARS
-                       else f"{stripped[:_FACT_ARGUMENTS_CHARS]}... <{len(stripped)} chars>")
-        lines.append(f"  assistant: {shown_prose}")
+        lines.append(f"  assistant: {prose.strip()}")
     results = {str(row.get("tool_call_id") or ""): row for row in rows if str(row.get("role") or "") == "tool"}
     from ouroboros.tools.tool_discovery import unwrap_tool_call_function
 
@@ -832,7 +831,9 @@ def emergency_address_view(
     # and the assembled candidate is verified by ``measure`` once per batch until the goal
     # is reached (or eligible units run out).
     goal = int(request.reclaim_goal_tokens)
-    base_delta = 0
+    # Price any fixed per-candidate overhead once (e.g. a fresh [CONTEXT_FACTS] row carried by every
+    # candidate copy, #4207) so adjacent units can amortize it together while staying O(N).
+    base_delta = min(0, before_tokens - measure(list(messages))) if measure_candidate is not None else 0
     facts_by_id = {u.unit_id: _unit_facts(messages, u) for u in eligible}
 
     def _build_candidate(chosen: Sequence[_AtomicUnit]):
@@ -866,26 +867,40 @@ def emergency_address_view(
         candidate, c_refs = compaction._materialize_replacements(messages, proposal)
         return candidate, c_refs, refs_out
 
-    def _unit_est_saving(u: _AtomicUnit, contiguous: bool) -> int:
+    def _unit_raw_saving(u: _AtomicUnit) -> int:
         fact_tokens = compaction._context_tokens_for_messages([{"role": "user", "content": facts_by_id[u.unit_id]}], density)
-        overhead = 0 if contiguous else 48  # capsule envelope tokens once per contiguous group
-        return int(u.context_size_tokens) - fact_tokens - overhead
+        return int(u.context_size_tokens) - fact_tokens
+
+    # Pre-group eligible units into maximal contiguous runs so the 48-token capsule envelope is
+    # amortized across adjacent small units rather than skipping every unit of a profitable run.
+    profitable: List[tuple[_AtomicUnit, int]] = []
+    run: List[tuple[_AtomicUnit, int]] = []
+    for u in eligible:
+        raw_gain = _unit_raw_saving(u)
+        if raw_gain <= 0:
+            if run and sum(g for _, g in run) > 48:
+                profitable.extend((ru, rg - (48 if i == 0 else 0)) for i, (ru, rg) in enumerate(run))
+            run = []
+            continue
+        if run and run[-1][0].end + 1 != u.start:
+            if sum(g for _, g in run) > 48:
+                profitable.extend((ru, rg - (48 if i == 0 else 0)) for i, (ru, rg) in enumerate(run))
+            run = []
+        run.append((u, raw_gain))
+    if run and sum(g for _, g in run) > 48:
+        profitable.extend((ru, rg - (48 if i == 0 else 0)) for i, (ru, rg) in enumerate(run))
 
     rebuilt, capsule_refs, reclaimed = messages, [], base_delta
     selected: List[_AtomicUnit] = []
     source_refs: List[Dict[str, Any]] = []
     cursor = 0
-    while cursor < len(eligible) and reclaimed < goal:
-        needed = max(1, goal - max(0, reclaimed))
+    while cursor < len(profitable) and reclaimed < goal:
+        needed = max(1, goal - reclaimed)
         batch: List[_AtomicUnit] = []
         est_gain = 0
-        while cursor < len(eligible) and (est_gain < needed or not batch):
-            u = eligible[cursor]
+        while cursor < len(profitable) and (est_gain < needed or not batch):
+            u, gain = profitable[cursor]
             cursor += 1
-            prev_end = (batch[-1].end if batch else (selected[-1].end if selected else -2))
-            gain = _unit_est_saving(u, contiguous=(prev_end + 1 == u.start))
-            if gain <= 0:
-                continue  # skip non-economic unit without breaking O(N)
             batch.append(u)
             est_gain += gain
         if not batch:

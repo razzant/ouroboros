@@ -805,10 +805,11 @@ def measure_main_fit(
     the reclaim goal (deficit + ``reclaim_low_water_margin``) and the reply allowance are facts for
     the round and recovery. A known window with no tool-result room starts the same refusal
     passes before sending (owner revision, 20 October 2026); an unknown window never does.
-    Both deficits count the mode's reply floor or the route's larger working reserve; the reply the
-    candidate will actually get is ``reply_allowance_tokens``. The recorded target facts compare the
-    whole candidate; the reclaim goal, the reply and tool delivery are sized without a directly required
-    handbook (``required_book_addition``), which only the capacity deficit charges, beside that reply.
+    Owner-selected Low's 250K target is input-only (``min(250K, usable)`` when the window is known,
+    else 250K) and purely economic (never sets an automatic reclaim goal). Nano's target and
+    physical capacity count the mode's reply floor or larger working reserve; the reply the
+    candidate actually gets is ``reply_allowance_tokens``. Recorded target facts compare the whole
+    candidate; reclaim goal, reply and tool delivery size without a directly required handbook.
     """
     from ouroboros.capability_evidence import canonical_evidence_root, is_known
     from ouroboros.context_budget import (
@@ -980,6 +981,7 @@ def _physical_context_for_fit(disposition: MainFitDisposition, plan: Any = None)
         window_witness_bound=getattr(measurement, "window_witness_bound", False),
         window_observation_fp=measurement.window_observation_fp,
         requested_load_window=getattr(measurement, "requested_load_window", None),
+        target_input_tokens=getattr(measurement, "target_input_tokens", None),
         required_book_tokens=measurement.required_book_tokens, preferred_mode=measurement.preferred_mode,
         mode_cause=measurement.mode_cause, no_memory_tokens=measurement.no_memory_tokens,
         window_boundary_tokens=measurement.window_boundary_tokens,

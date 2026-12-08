@@ -1539,7 +1539,7 @@ def get_tools() -> List[ToolEntry]:
                         'lock, applies and stages changed files into the recorded target, and never commits. A terminal '
                         "owner's orphan may return to its original target inside the configured projects/worktrees roots, "
                         'including manually placed folders, under current write authority; no workspace is rebound. '
-                        'Skill-payload runs apply LIVE into the non-Git payload with content-hash CAS (nothing is '
+                        'Skill-payload runs do a LIVE apply into the non-Git payload with content-hash CAS (nothing is '
                         'staged into your active root) and make its review stale before reuse. Ordinary-folder copies use '
                         'the complete engine manifest and per-file baseline. Select files with paths; retain the rest. After '
                         'partial/refused apply, keep files written or already present and retry only the rest as a new '
@@ -1548,7 +1548,7 @@ def get_tools() -> List[ToolEntry]:
                         'folder that replaced an original file/link: the engine cannot reproduce it on the baseline copy. A '
                         'delivered folder removed after the check may be recreated. If an older apply lacked complete '
                         'delivery records, compare then reject. Direct-folder work already changed the source. Apply '
-                        'acknowledges it. Reject cannot undo it or promise rollback. Reject unapplied copies explicitly. '
+                        'acknowledges it; reject cannot undo it or promise rollback. Reject unapplied copies explicitly. '
                         'Conflicts retain snapshot and results. A Git run whose private copy is gone with no usable capture '
                         'and no pinned or Git-held result can only be rejected: that reject records the result as lost, '
                         "keeps what a failed capture saved and applies nothing. A Git run's new .review-evidence/ files are "

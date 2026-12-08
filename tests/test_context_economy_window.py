@@ -75,12 +75,9 @@ def test_a_chosen_page_above_the_target_inside_a_known_window_arrives_whole(tmp_
     assert receipt["status"] == "projected" and receipt["capacity_tokens"] == 200_000
     assert receipt["boundary_tokens"] == TARGET and receipt["target_excess_tokens"] > 0
     assert receipt["requested_room_tokens"] > receipt["free_tokens"]
-    # 1A: economic target never blinds the fresh unasked log to empty when physical room exists;
-    # the log keeps its single-batch eighth head+tail view with its retained exact source.
+    # The unasked log keeps the economy: no target room is left after the page, so it shows by address.
     log = _view_json(messages[2]["content"])
-    eighth = math.ceil(TARGET / RECLAIM_LOW_WATER_DIVISOR)
-    assert log["shown_ranges"] and log["omitted_ranges"] and receipt["unsolicited_body_tokens"] <= eighth
-    assert trace["tool_calls"][1]["result_source_status"] == "ready"
+    assert log["shown_ranges"] == [] and trace["tool_calls"][1]["result_source_status"] == "ready"
     assert "[host] slow build" in messages[2]["content"] and "PRODUCER_RESULT_SOURCE_JSON=" in messages[2]["content"]
     assert messages[3]["content"] == "ok"  # anti-growth: a tiny result is never replaced by a longer envelope
     # One complete candidate: owner words and the producer footer were measured with the bodies, and the
@@ -110,9 +107,8 @@ def test_an_unknown_window_keeps_the_chosen_form_and_the_unasked_economy(tmp_pat
     receipt = trace["tool_result_delivery"][0]
     assert receipt["status"] == "capacity_unknown" and receipt["capacity_tokens"] is None  # never a fit or unfit claim
     assert messages[1]["content"] == page  # not pre-cut by the target
+    assert _view_json(messages[2]["content"])["shown_ranges"] == []
     eighth = math.ceil(TARGET / RECLAIM_LOW_WATER_DIVISOR)
-    log_view = _view_json(messages[2]["content"])
-    assert log_view["shown_ranges"] and log_view["omitted_ranges"]  # 1A: capped by eighth, never blinded by T
     assert receipt["unsolicited_allowance_tokens"] <= eighth and receipt["unsolicited_body_tokens"] <= eighth
     # A named head/tail view is honoured exactly, however far past the target.
     text = "H" * 150_000 + "MIDDLE" + "T" * 150_000
