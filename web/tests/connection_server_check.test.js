@@ -43,7 +43,7 @@ test('an admission is told for the server that names no program, never for a nam
     const seen = { type: 'ollama', version: '0.40.16', observed_at: AT };
     for (const admission of ['', 'prior', 'consent']) {
         const held = said(admission, { ollama: seen });
-        assert.match(held.text, /^Ollama 0\.40\.16 was seen at this address on \S+ \d+\. Server type not confirmed at the last check on \S+ \d+\. Nothing is sent there until this key's server identifies itself: let its metadata be read \(GET \/api\/version\) or use another key\.$/);
+        assert.match(held.text, /^Ollama 0\.40\.16 was seen at this address on .+\. Server type not confirmed at the last check on .+\. Nothing is sent there until this key's server identifies itself: let its metadata be read \(GET \/api\/version\) or use another key\.$/);
         assert.doesNotMatch(held.text, /consent|set up before|is Ollama|may shorten/, 'a prior route or a consent changes nothing there, and what was seen is not what this server is');
     }
 });
@@ -52,17 +52,18 @@ test('an Ollama the backend says is too old is told with its version and the ver
     const own = { type: 'ollama', version: '0.12.5', update_to: '0.12.6', observed_at: AT };
     const update = serverNote({ unidentified: { admission: 'consent', checked: own, ollama: { ...own } } });
     assert.equal(update.state, 'update');
-    assert.match(update.text, /^Identified as Ollama 0\.12\.5 at the last check on \S+ \d+\. It can silently truncate history: update Ollama to 0\.12\.6 or later\. Nothing is sent until then\.$/);
+    // The check date follows the platform locale ("19 нояб." or "Nov 19"); only its presence matters.
+    assert.match(update.text, /^Identified as Ollama 0\.12\.5 at the last check on .+\. It can silently truncate history: update Ollama to 0\.12\.6 or later\. Nothing is sent until then\.$/);
     assert.doesNotMatch(update.text, /consent|seen at this address/, 'no consent opens it, and the address-level word is not repeated for the key\'s own check');
     // The same version with no `update_to` is no verdict of this module: it compares nothing.
     const bare = serverNote({ unidentified: { admission: '', checked: { type: 'ollama', version: '0.12.5', observed_at: AT } } });
     assert.equal(bare.state, 'identified');
-    assert.match(bare.text, /^Identified as Ollama 0\.12\.5 at the last check on \S+ \d+\.$/);
+    assert.match(bare.text, /^Identified as Ollama 0\.12\.5 at the last check on .+\.$/);
     assert.doesNotMatch(bare.text, /update|truncate/);
     // An old Ollama seen at the address, by whichever key: the hold's own words, with what it needs, never "this server is Ollama".
     const held = serverNote({ unidentified: { admission: '', ollama: { type: 'ollama', version: '0.12.5', update_to: '0.12.6', observed_at: AT }, checked: { type: 'unknown', observed_at: AT } } });
     assert.equal(held.state, 'held');
-    assert.match(held.text, /^Ollama 0\.12\.5 was seen at this address on \S+ \d+\. It can silently truncate history until updated to 0\.12\.6 or later\. Server type not confirmed/);
+    assert.match(held.text, /^Ollama 0\.12\.5 was seen at this address on .+\. It can silently truncate history until updated to 0\.12\.6 or later\. Server type not confirmed/);
     assert.doesNotMatch(held.text, /Identified as/, 'an address-level observation is no identification of this key\'s server');
 });
 

@@ -771,7 +771,12 @@ test('room returns by a whole minute after its instant, in a named zone, never e
     const now = Date.UTC(2026, 10, 10, 19, 0);
     assert.equal(roomTimeText('2026-11-10T21:40:30+00:00', { now, timeZone: 'UTC' }), '21:41 UTC');
     assert.equal(roomTimeText('2026-11-10T21:41:00+00:00', { now, timeZone: 'UTC' }), '21:42 UTC', 'after the instant itself');
-    assert.equal(roomTimeText('2026-11-10T21:40:30+00:00', { now, timeZone: 'Europe/Moscow' }), 'Nov 11, 00:41 GMT+3',
+    // The month name and zone label follow the platform locale; the expectation is built with the
+    // same platform calls, so the test holds in any locale while still proving the date is carried.
+    const moscowAt = new Date(Math.floor(Date.parse('2026-11-10T21:40:30+00:00') / 60000) * 60000 + 60000);
+    assert.equal(roomTimeText('2026-11-10T21:40:30+00:00', { now, timeZone: 'Europe/Moscow' }),
+        `${moscowAt.toLocaleDateString([], { month: 'short', day: 'numeric', timeZone: 'Europe/Moscow' })}, ` +
+        moscowAt.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false, timeZoneName: 'short', timeZone: 'Europe/Moscow' }),
         'another day there carries its date');
     assert.equal(roomTimeText('2026-11-10T18:59:00+00:00', { now, timeZone: 'UTC' }), '', 'a passed instant says nothing');
     assert.equal(roomTimeText('', { now }), '');

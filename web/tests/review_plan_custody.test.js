@@ -6,6 +6,7 @@ import {
     planReviewGroupFromTaskDetail,
     renderReviewsSection,
 } from '../modules/review_presentation.js';
+import { sinceLocalTime } from '../modules/utils.js';
 
 const FINGERPRINT = '1ef46f0328c4a52973d7cd9aa23e7ab5301a257eab72379a4637ac67e0855852';
 
@@ -253,7 +254,6 @@ test('a plan wave of a task that is not running is a recorded gap, never live wo
 // same platform API the renderer uses; the suite must pass in any timezone.
 const localClock = (iso) => new Date(iso)
     .toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false });
-const localDay = (iso) => new Date(iso).toLocaleDateString([], { month: 'short', day: 'numeric' });
 const todayAt = (hour, minute) => {
     const at = new Date();
     at.setHours(hour, minute, 0, 0);
@@ -296,7 +296,9 @@ test('a wait that began on an earlier day names that day too', () => {
     const sent = daysAgoAt(1, 23, 50);
     const group = planGroup({ custody_pending: true, actors: [{ ...AWAITING, awaiting_since: sent }] });
     const [line] = availabilityLines(group.attempts[0], ' · awaiting');
-    assert.equal(line, `codex=gpt-6-astra · awaiting · since ${localDay(sent)} ${localClock(sent)}`);
+    // The renderer's own formatter is the oracle: its day wording follows the interface language,
+    // not the test platform's locale.
+    assert.equal(line, `codex=gpt-6-astra · awaiting${sinceLocalTime(sent)}`);
     assert.doesNotMatch(line, /^.* · awaiting · since \d{2}:\d{2}$/);
 });
 
