@@ -45,14 +45,21 @@ def paged_capture(capture: Any) -> bool:
 
 def pages_allowed(strict: bool) -> bool:
     """Whether a send may take the paged form at all: its route's template takes several user turns (a strict one
-    is known before the copy is made: ``local_role_order.alternating_route``) and it is no size recovery's retry (an
-    automatic pass: the one notice is the first smaller copy, before any memory is changed). A single send (a letter,
-    a resume, a timeout's repeat) takes the form its gates give the same view, as its original did: the one notice
-    of a Main copy already ends in several user rows (the clock's among them), so no template that refuses the pages
-    takes it either, and a letter's refusal has its own plain request (``loop_llm_call``)."""
-    from ouroboros.usage_accounting import current_physical_attempt_context
+    is known before the copy is made: ``local_role_order.alternating_route``), it is no size recovery's retry (an
+    automatic pass: the one notice is the first smaller copy, before any memory is changed) and no Max asked back
+    from a temporary Low (the call's predicate names its work's room, ``loop_routes._FirstContactHint.start_room``):
+    that send's seam keeps the work's room beside the whole reply (``max_unfit``) by the final copy's count, which
+    the paged choice cannot know before the copy is built, and its view changes from Low's, so the cache has little
+    to give it; it goes as its one notice, as it did before the pages, and the frames never keep it out. A single
+    send (a letter, a resume, a timeout's repeat) takes the form its gates give the same view, as its original did:
+    the one notice of a Main copy already ends in several user rows (the clock's among them), so no template that
+    refuses the pages takes it either, and a letter's refusal has its own plain request (``loop_llm_call``)."""
+    from ouroboros.usage_accounting import current_physical_attempt_context, current_physical_attempt_predicate
 
-    return not (strict or getattr(current_physical_attempt_context(), "automatic_pass_used", False))
+    context = current_physical_attempt_context()
+    asked = getattr(current_physical_attempt_predicate(), "start_room", None)
+    return not (strict or getattr(context, "automatic_pass_used", False) or (
+        callable(asked) and getattr(context, "rendered_mode", "") == "max" and asked() is not None))
 
 
 def paged_route_system(target: Dict[str, Any], messages: List[Dict[str, Any]], tools: Any,

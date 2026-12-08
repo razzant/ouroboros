@@ -848,11 +848,9 @@ def bound_reply_allowance(target: Dict[str, Any], payload: Dict[str, Any]) -> Di
     window = context.capacity_total_tokens if context is not None else None
     if target.get("provider") == "local":
         window = target.get("context_window_tokens") if target.get("context_window_confirmed") else window
-    if measured and "pieces" in ((target.get("wire_layout") or {}).get("notice") or {}) and (
-            int(measured.get("context_window") or window or 0) - int(measured["input_tokens"]) < payload[field]
-            or _asked_max_room(context) is not None and not pages_fit(target, payload, whole=True)):
-        raise LocalContextTooLargeError("a paged copy's frames would take room the reply or a Max's work has: "
-                                        "its one notice goes")
+    if (measured and "pieces" in ((target.get("wire_layout") or {}).get("notice") or {})
+            and int(measured.get("context_window") or window or 0) - int(measured["input_tokens"]) < payload[field]):
+        raise LocalContextTooLargeError("a paged copy's frames would take room the reply has: its one notice goes")
     if context is None or (context.rendered_mode != "nano" and payload[field] <= MAIN_REPLY_RESERVE_TOKENS):
         return priced_for(payload, context) if helper else payload  # only a context built here is bound
     from ouroboros.send_clock import one_notice_form
@@ -882,9 +880,8 @@ def pages_fit(target: Dict[str, Any], payload: Dict[str, Any], *, whole: bool = 
     notice, so no frame is ever paid by memory. ``whole``: the built-in model's copy, whose exact count leaves no slack,
     is checked with the whole reply ceiling the send would carry (its route's own reply limit applied) instead of the
     floor, by its calibrated estimate before it is counted, so a copy the frames would cost reply room is not counted
-    twice. A Max I asked back is checked as its send seam checks it (``loop_routes.max_unfit``): the whole reply and
-    the work's room beside it, by an exact count where there is one, so the frames never keep out a Max its one notice
-    would bring back. Without a Main view, a known window or a reply field the paged copy stays."""
+    twice. A Max I asked back takes no pages at all (``local_request_pages.pages_allowed``). Without a Main view, a
+    known window or a reply field the paged copy stays."""
     from types import SimpleNamespace
 
     from ouroboros.context_budget import MAIN_REPLY_RESERVE_TOKENS, NANO_MIN_HEADROOM_TOKENS
@@ -901,26 +898,16 @@ def pages_fit(target: Dict[str, Any], payload: Dict[str, Any], *, whole: bool = 
     if context is None or field is None or not window:
         return True
     measured = _exact_local_measurement(target, payload)
-    window = int(measured.get("context_window") or window) if measured else window
     size = int(measured["input_tokens"]) if measured else math.ceil(
         bounded_prompt_tokens_for_payload(payload, 0) * float(context.measurement_density or 1.0))
-    work = _asked_max_room(context)
-    floor = wire_reply_ceiling(payload[field], response_limit_for_target(target), target, {}, context) if (
-        whole or work is not None) else min(
+    floor = wire_reply_ceiling(payload[field], response_limit_for_target(target), target, {}, context) if whole else min(
         NANO_MIN_HEADROOM_TOKENS if context.rendered_mode == "nano" else MAIN_REPLY_RESERVE_TOKENS, payload[field])
     reserve = main_context_response_reserve(SimpleNamespace(  # the admission's own reserve, at the reply's floor
         physical_context=context, max_completion_tokens=floor, working_reserve_tokens=0,
         provider=str(target.get("provider") or ""), candidate_measurement_kind="canonical_json_v1"))
     record = getattr(context, "window_record", None) if not measured else None
-    room = record.input_room(reserve, under_way=work is None) if record is not None else None
-    return (window - reserve if room is None else room) - size - (pending_line_tokens() if work is None else work) >= 0
-
-
-def _asked_max_room(context: Any) -> Optional[int]:
-    """The work's room the send seam keeps beside the whole reply for a Max I asked back (``loop_routes.max_unfit``,
-    named by the call's predicate), None for every other send."""
-    start = getattr(current_physical_attempt_predicate(), "start_room", None)
-    return start() if callable(start) and getattr(context, "rendered_mode", "") == "max" else None
+    room = record.input_room(reserve, under_way=True) if record is not None else None
+    return (window - reserve if room is None else room) - size - pending_line_tokens() >= 0
 
 
 def released_local_max_refusal(error: BaseException, prior_id: str | None, observed_ids: set[str]) -> bool:
