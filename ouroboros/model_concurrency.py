@@ -170,7 +170,8 @@ def stated_local_engine(target) -> bool:
 
     Native Ollama by its own record of the model (``llm_ollama._model_record`` ``local_model``: its ``/api/show`` names
     a chat model with a file of its own, asked by no cloud tag), never by a window: an unloaded model's window is
-    retired (``llm_ollama_policy.forget_load``) and a cloud model's is stated too. Another compatible server by its own
+    retired (``llm_ollama_policy.forget_load``) and a cloud model's is stated too; a send that read ``/api/show`` itself
+    goes by that answer (``ollama_local_model``), saved or not. Another compatible server by its own
     window (capability evidence from ``server_metadata``: llama.cpp, vLLM; an owner's window acknowledgement keeps the
     statement beneath it) or by the program its last check before a send identified (``llm_ollama_guard.
     checked_program``: llama.cpp, LM Studio). A gateway on a private address forwarding to a cloud model, an unknown
@@ -193,7 +194,8 @@ def stated_local_engine(target) -> bool:
         if not isinstance(record, dict):
             record = (ce._read(ce.canonical_evidence_root()).get("native_protocols") or {}).get(native_target_key(target))
         if isinstance(record, dict) and record.get("protocol") == "ollama":
-            return record.get("local_model") is True
+            fresh = target.get("ollama_local_model")
+            return (record.get("local_model") if fresh is None else fresh) is True
         if checked_program(target) in {name for name, _path, _shaped in PROGRAM_DOCUMENTS}:
             return True
         identity = target.get("capability_route") or target
@@ -605,7 +607,8 @@ def limit_physical_send(route: dict, send: Callable, *, after_wait: Callable | N
     only an ``Exception`` is read (a cancellation or an exit stays its own). The wrapper is the one the executor calls
     again for the same prepared request after such a yield (``llm_attempt._execute_candidate``): that request predates
     the turn it gave way to, so each later send of it passes what a send that waited in line passes, the sender's own
-    re-read (``after_wait``) and its caller's admission, before its cut, even when its slot is free at once."""
+    re-read (``after_wait``) and its caller's admission, before its cut, even when its slot is free at once. The cut
+    reaches a send only while its route, as that re-read leaves it, is still a local engine's."""
     from ouroboros.llm_attempt import require_physical_dispatch_window
     from ouroboros.net_transport import SendCut, send_cut_scope
     from ouroboros.physical_attempt_context import queue_wait_admission
@@ -614,6 +617,9 @@ def limit_physical_send(route: dict, send: Callable, *, after_wait: Callable | N
     model = str(route.get("usage_model") or route.get("resolved_model") or "")
     local = str(route.get("provider") or "") == "local"
     gave_way = []  # an attempt of this prepared request gave its slot to a turn the owner awaits
+
+    def own_cut(cut):  # the send's own facts, read again at its slot: a route that is no local engine's now (a tag
+        return cut if cut is not None and _local_engine(local, route) else None  # gone to a cloud model) is never cut
 
     def yielded_or_own(cut, error):
         yielded = _yielded(cut, error)
@@ -629,7 +635,7 @@ def limit_physical_send(route: dict, send: Callable, *, after_wait: Callable | N
                 _after_queue(after_wait, queue_wait_admission())
                 check_queued_send()  # Pause may have arrived during the metadata read.
             require_physical_dispatch_window()
-            with send_cut_scope(cut):
+            with send_cut_scope(own_cut(cut)):
                 try:
                     return send()
                 except Exception as error:
@@ -647,7 +653,7 @@ def limit_physical_send(route: dict, send: Callable, *, after_wait: Callable | N
                 await presend_read_off_loop(lambda admission=queue_wait_admission(): _after_queue(after_wait, admission))
                 check_queued_send()
             require_physical_dispatch_window()
-            with send_cut_scope(cut):
+            with send_cut_scope(own_cut(cut)):
                 try:
                     return await send()
                 except Exception as error:

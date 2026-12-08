@@ -461,7 +461,7 @@ def test_a_tag_that_now_selects_a_cloud_model_is_no_local_engine_for_the_send_th
     server = install_http(_Ollama(["completion"]))
     target = _compatible_target(monkeypatch, OLLAMA)
     _send(tools_optional=True)
-    assert engines == [True] and stated_local_engine(dict(target))
+    assert engines and all(engines) and stated_local_engine(dict(target))  # read at its queue and at its send
     server.shown.update(remote_host="https://ollama.com:443", remote_model="mock-model",
                         manifests=[{"digest": "sha256:cloud", "selected": True}])
     reads, engines[:] = len(server.shows), []
@@ -469,7 +469,33 @@ def test_a_tag_that_now_selects_a_cloud_model_is_no_local_engine_for_the_send_th
     record = next(iter(ce._read(ce.canonical_evidence_root())["native_protocols"].values()))
     assert len(server.shows) == reads + 1 and (record["digest"], record["selected"], record["local_model"]) == (
         "sha256:test-model", "sha256:cloud", False)  # this send's own read; /api/ps names the old runner still
-    assert engines == [False] and not stated_local_engine(dict(target))
+    assert engines and not any(engines) and not stated_local_engine(dict(target))
+
+
+def test_a_send_whose_own_read_finds_a_cloud_model_is_no_local_engine_even_when_its_record_is_not_saved(
+        install_http, monkeypatch, data_root):  # noqa: F811
+    """Review r6 (Astra): the send's own ``/api/show`` now finds a cloud model, but saving the record loses (another
+    writer, a busy store), so the stored row still names a local model. This send is no local engine's all the same:
+    its own answer, not the saved row, decides its queue and its cut (``model_concurrency.stated_local_engine``)."""
+    from ouroboros import model_concurrency as mc
+
+    engines, local_engine = [], mc._local_engine
+    monkeypatch.setattr(mc, "_local_engine", lambda use_local, route: engines.append(local_engine(use_local, route))
+                        or engines[-1])
+    server = install_http(_Ollama(["completion"]))
+    _compatible_target(monkeypatch, OLLAMA)
+    _send(tools_optional=True)
+    assert engines and all(engines)
+    server.shown.update(remote_host="https://ollama.com:443", remote_model="mock-model",
+                        manifests=[{"digest": "sha256:cloud", "selected": True}])
+    store = ce._store_evidence
+    monkeypatch.setattr(ce, "_store_evidence", lambda root, kind, *args, **kwargs: (
+        False if kind == "native_protocols" else store(root, kind, *args, **kwargs)))
+    engines[:] = []
+    _send(tools_optional=True)
+    record = next(iter(ce._read(ce.canonical_evidence_root())["native_protocols"].values()))
+    assert record["local_model"] is True  # the save lost: the stored row still names the local model
+    assert engines and not any(engines)
 
 
 def test_a_record_kept_before_it_said_where_its_model_runs_is_read_again_by_the_next_send(

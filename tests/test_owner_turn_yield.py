@@ -440,7 +440,7 @@ def test_a_compatible_send_that_gave_way_reads_its_route_again_before_its_cut(mo
     """Review r6 (Б1) on the OpenAI-compatible route: the send after a yield, its slot free at once, reads its route
     again (``llm_ollama.limit_compatible_send``'s ``after_wait``) before its cut is bound, as a send that waited in
     line does: that read occupies no engine, and a cut reaching it would rewrite its own refusal as the yield."""
-    from ouroboros import llm_ollama
+    from ouroboros import llm_ollama, llm_ollama_guard
 
     for name in ("execute_physical_attempt_async", "execute_physical_attempt"):
         monkeypatch.setattr(llm_attempt, name, functools.partial(getattr(ua, name), extractor=_extract))
@@ -450,6 +450,8 @@ def test_a_compatible_send_that_gave_way_reads_its_route_again_before_its_cut(mo
         reads.append(net_transport._SEND_CUT.get()) or ("", "")))
     target = {"provider": "openai-compatible", "base_url": "http://127.0.0.1:8080/v1",
               "usage_model": "openai-compatible::m", "ollama_probe_no_proxy": True}
+    llm_ollama_guard.note_check(target, "llama.cpp")  # a local engine, as an earlier send's own check identified it
+    assert mc.stated_local_engine(target)
     request = ua.AttemptRequest(model="m", provider="openai-compatible", reservation_usd=.2)
 
     def send():
@@ -575,6 +577,105 @@ def test_a_refusal_the_server_gave_stays_its_own_when_the_owners_call_arrives_wh
     refusal = outcome["background"]
     assert isinstance(refusal, httpx.HTTPStatusError) and refusal.response.status_code == 400, refusal
     assert arrived.is_set() and outcome["owner"] == "its slot" and len(chats) == 1
+
+
+def test_a_queued_send_whose_tag_now_selects_a_cloud_model_is_not_cut_for_the_owner(tmp_path, monkeypatch, scope,
+                                                                                   install_http):
+    """Review r6 (Astra; A1 through a wait): a background native Ollama send waits in the local engine's queue, and
+    meanwhile its tag comes to select a cloud model; its own read at its slot (``_native_send``'s ``confirm``) finds
+    it. From that read on it is no local engine's send: a call of a turn the owner awaits on another local model of the
+    same server does not cut it (a cut would send the cloud request twice), and it is sent once and answered."""
+    import contextlib
+
+    from ouroboros import config, llm_ollama
+    from ouroboros.utils import atomic_write_json
+    from tests._ollama import MESSAGES, TOOLS
+
+    monkeypatch.setenv("OUROBOROS_MODEL_MAX_CONCURRENCY", "")  # a local engine: one request at a time
+    monkeypatch.setattr(config, "SETTINGS_PATH", tmp_path / "settings.json")
+    atomic_write_json(tmp_path / "settings.json", {})
+    monkeypatch.setattr(llm_attempt, "execute_physical_attempt",
+                        functools.partial(ua.execute_physical_attempt, extractor=_extract))
+    mc.reset_for_tests()
+    local = {"model_info": {"general.architecture": "qwen35", "qwen35.context_length": 131072},
+             "capabilities": ["completion"], "manifests": [{"digest": "sha256:local", "selected": True}]}
+    shown = {"doc": local}
+
+    def ollama(request):
+        document = {"/api/version": {"version": "0.40.16"}, "/api/show": shown["doc"], "/api/ps": {"models": [
+            {"name": "mock-model", "digest": "sha256:runner", "context_length": 80_000}]}}.get(request.url.path)
+        return httpx.Response(200, json=document) if document else httpx.Response(404, json={"error": "not found"})
+
+    install_http(ollama)
+    target = dict(TARGET)
+    with httpx.Client() as client:
+        reader = llm_ollama._metadata_reader(client, target)
+        assert llm_ollama._drive(llm_ollama._discover(target), reader)
+        window, load = llm_ollama._drive(llm_ollama._load_window(target, 0, leave=True), reader)
+    _, request = llm_ollama._prepare(target, MESSAGES, TOOLS, "high", 64, "auto", None, False, None, window,
+                                     tools_optional=True)
+    assert "tools_withheld" in target["wire_layout"] and load == 80_000 and mc.stated_local_engine(target)
+    sends, held, sending, tried, outcome = [], [], threading.Event(), threading.Event(), {}
+    cut = net_transport.SendCut.cut
+    monkeypatch.setattr(net_transport.SendCut, "cut", lambda self: (cut(self), tried.set()))
+
+    def physical(load):
+        sends.append((mc.stated_local_engine(target), load))
+        if len(sends) > 1:
+            return "answer"  # sent a second time
+        near, far = socket.socketpair()
+        held.append(far)
+        try:
+            if (bound := net_transport._SEND_CUT.get()) is not None:
+                bound.record(near)  # as ``cuttable_transport`` records the connection it opens
+            sending.set()
+            near.settimeout(30)
+            if near.recv(1) == b"":
+                raise ConnectionError("its connection was shut")
+            return "answer"
+        finally:
+            near.close()
+
+    def background():
+        try:
+            with ua.usage_scope(scope):
+                outcome["background"] = llm_attempt._execute_candidate(
+                    request, llm_ollama._native_send(target, physical, True, 0, window, load, request), None)
+        except BaseException as error:  # the test reads it
+            outcome["background"] = error
+
+    other = {**target, "resolved_model": "another-local-model", "usage_model": "openai-compatible::another",
+             "ollama_record": {"protocol": "ollama", "local_model": True}}  # another local model of that server
+
+    def owner_again():
+        with mc.owner_action_calls(), mc.model_call_slot(other["usage_model"], route=other):
+            outcome["owner"] = "its slot"
+
+    queue, worker = tmp_path / "state" / "model_concurrency", threading.Thread(target=background, name="background")
+    with mc.owner_action_calls(), mc.model_call_slot(other["usage_model"], route=other):  # the owner's turn holds it
+        worker.start()
+        until = time.monotonic() + 30
+        while not list(queue.glob("*/*.ticket")) and time.monotonic() < until:
+            time.sleep(0.01)
+        assert list(queue.glob("*/*.ticket")), "the background send never waited in line"
+        shown["doc"] = {**local, "remote_host": "https://ollama.com:443", "remote_model": "mock-model",
+                        "manifests": [{"digest": "sha256:cloud", "selected": True}]}
+    assert sending.wait(30)
+    again = threading.Thread(target=owner_again, name="owner")
+    again.start()
+    try:
+        assert tried.wait(30)  # the owner's next call waits, and the holder's watch asks for its cut
+        with contextlib.suppress(OSError):
+            held[0].sendall(b"x")  # the cloud answer arrives
+    finally:
+        worker.join(30)
+        again.join(30)
+        for sock in held:
+            sock.close()
+    assert outcome == {"background": "answer", "owner": "its slot"}, outcome
+    assert sends == [(False, 80_000)], "the cloud request was sent again"
+    assert not any(row.get("settle_reason") == YieldedToOwnerTurn.code for row in attempt_rows_in_start_order(tmp_path))
+    mc.reset_for_tests()
 
 
 def _native_ollama():

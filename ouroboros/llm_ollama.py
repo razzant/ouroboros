@@ -437,6 +437,7 @@ def _load_window(target, requested, *, sizing_only=False, leave=False):
             if not recognized and not extra:
                 raise OllamaRouteUnsettledError("Ollama returned invalid model metadata; request not sent")
             updated = _model_record(shown, digest, version, target["resolved_model"]) if recognized else None
+            target["ollama_local_model"] = (updated or {}).get("local_model")  # this send's own answer, saved or not
             if extra and recognized:  # read for the tools: the record keeps its window and its freshness, the
                 updated = {**{key: value for key, value in record.items() if key not in ("tools", "selected")},
                            **({"tools": updated.get("tools"), "selected": updated.get("selected", ""),
