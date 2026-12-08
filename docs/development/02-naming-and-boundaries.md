@@ -67,7 +67,7 @@ Never add static model-price tables, prefix tariffs or numeric fallbacks—they 
 
 ### Anti-pattern: content-derived identity for host-minted records
 
-Capture host-minted record identity at ingress and pass it by value (`origin_message_ref`), never re-querying text hashes, equality or prefixes, which post-ingress edits break (content hashes remain valid for integrity checks or content-addressing only). Consuming seams require the typed ref or closed absence enum, raising on omission (`bind_task_to_project(..., *, origin)`, `tests/test_projects_v6640.py`); use `semantic_dedup` over string equality for fuzzy entities, but distinguish shared work identity from provenance: moving one task moves no siblings from its message (ARCHITECTURE §6 "Project placement"; `tests/test_one_work_placement.py`).
+Capture host-minted record identity at ingress and pass it by value (`origin_message_ref`), never re-querying text hashes, equality or prefixes, which post-ingress edits break (content hashes remain valid for integrity checks or content-addressing only). Consuming seams require the typed ref or closed absence enum, raising on omission (`bind_task_to_project(..., *, origin)`, `tests/test_projects_v6640.py`); for fuzzy entities sameness is the mind's judgment, never string equality, but distinguish shared work identity from provenance: moving one task moves no siblings from its message (ARCHITECTURE §6 "Project placement"; `tests/test_one_work_placement.py`).
 
 Exception: ingress-less verification receipts reconcile by one typed `(kind, value)` key, never cross-kind, since per-component fallbacks are order-dependent, not an equivalence relation; keying fails safe (`ouroboros/_outcome_receipts.py`, `tests/test_v678_receipt_reconciliation.py`). Generalizing rules (review-only): report via the deciding projection; keep closed-kind properties in total lookups raising on gaps; drive comparison, hashing, counting and projection from one canonical derivation; version stored rendering changes and reason both ways, since unknown must not clear a red.
 
@@ -103,7 +103,7 @@ Guards: `tests/test_image_capability_contract.py` keeps images for unseen models
 
 Where to look under `ouroboros/`:
 
-- Requests: [image contracts](../IMAGE_GENERATION.md#direct-api-contracts) (`tools/imagegen.py`, `gateways/image_api.py`), DeepSeek Search query limits (`gateways/search_api.py`), schema ceilings (`provider_models.py`). A shared Go session ID mixes conversations (`opencode_go.py`).
+- Requests: [image contracts](../IMAGE_GENERATION.md#direct-api-contracts) (`tools/imagegen.py`, `gateways/image_api.py`), DeepSeek Search query limits (`gateways/search_api.py`), schema ceilings (`provider_models.py`). A shared Go session ID mixes conversations (`opencode_go.py`); QwenCloud's region, token, effort and quota rules (`qwencloud.py`).
 - Cost and turn state: cache boundaries (`llm_attempt.py`), shared Codex prefixes with per-conversation turn state (`llm_claudexor.py`), live tariffs for cost and budget accounting (`pricing.py`, `llm_pricing.py`).
 - Effort and history: tier maps (`provider_models.py`), forced calls that fail with thinking (`llm_openai_compatible.py`), prefix changes that retire signed reasoning (`transcript_prefix.py`), sealed cross-provider replay (`reasoning_artifacts.py`).
 - Routing and choices: filtering can narrow failover (`llm_routing.py`); stale Ultra support can hide or send a tier (`transport_custody.py`). ID aliases and migration of retired defaults must preserve saved choices (`provider_models.py`, `server_runtime.py`).

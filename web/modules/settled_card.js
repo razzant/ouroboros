@@ -7,14 +7,15 @@
 
 import { syncResultFilesItem } from './result_files.js';
 import { syncReviewGateItem } from './review_gate_card.js';
-import { cardMetaKeys, closingWords, isReplayEvidenceRow, noteToolHostMetrics, positiveTaskTerminalFact, renderLiveCardMeta, toolEvidenceIncomplete, toolEvidenceView } from './chat_activity.js';
-import { referencesTaskOnly } from './chat_row_placement.js';
-import { childCauseFacts, isTerminalTaskDetail, taskCancelPending, taskDoneIsTerminal, taskTerminalPhase } from './log_events.js';
+import { cardMetaKeys, closingWords, isReplayEvidenceRow, noteToolHostMetrics, positiveTaskTerminalFact, renderLiveCardMeta, TERMINAL_SUBAGENT_EVENTS, toolEvidenceIncomplete, toolEvidenceView } from './chat_activity.js';
+import { anchorCard, referencesTaskOnly } from './chat_row_placement.js';
+import { childCauseFacts, childFailureText, childLineCause, isTerminalTaskDetail, taskCancelPending, taskDoneIsTerminal, taskTerminalPhase } from './log_events.js';
 import { selectedRoute } from './harness_presentation.js';
 import { isoMicros, plainCauseText } from './utils.js';
 import { READ_EPOCH, syncContinueAction } from './task_continue.js';
 import { noteOrigin } from './task_origin.js';
 import { measure } from './layout_batch.js';
+import { observeChildStart } from './task_phase_chip.js';
 import { fetchTaskDetailStrict, withinRequestLifetime } from './api_client.js';
 
 function handoverAttempt(detail) {
@@ -187,6 +188,78 @@ export function hydrateRevealedChildren(record, records, hydrate) {
     }
 }
 
+// A successful read or notice can name a failure alongside an already published report. A different attempt cannot.
+const selectedChildAttempt = record => Math.max(record.cardAttempt ?? -1, record.childAttempt ?? -1,
+    attemptOf(record.answerRow) ?? -1);
+export function reconcileFailedChildDetail(record, id, detail, settleChildFrom) {
+    const attempt = attemptOf(detail) ?? -1;
+    if (!record?.isSubagent || detail?.task_id !== id || !isTerminalTaskDetail(detail)
+            || taskTerminalPhase(detail) !== 'error' || attempt !== selectedChildAttempt(record)) return false;
+    const prior = record.childFailure?.attempt === attempt ? record.childFailure : null;
+    const next = childLineCause({ ...detail, subagent_event: 'failed' }).failure;
+    if (record.finished && record.phaseEl?.dataset.phase === 'error' && (!next || prior && (next.priority < prior.priority
+            || next.priority === prior.priority && next.source.kind === prior.source.kind
+                && next.source.value === prior.source.value))) return false;
+    if (!acceptLiveFrame({ ...detail, ts: detail.terminal_time?.occurred_at || detail.updated_at || detail.ts },
+            false, () => record)) return false;
+    if (record.answerRow && (attemptOf(record.answerRow) ?? -1) === attempt) {
+        // An addressed report is already on the card. A read adds its ending and diagnostics, not another report.
+        const { result, ...ending } = detail;
+        return settleChildFrom(id, { ...ending, _result_text_present: typeof result === 'string' && Boolean(result) });
+    }
+    return settleChildFrom(id, detail);
+}
+
+function noteChildFailure(record, evt, summary) {
+    const attempt = attemptOf(evt) ?? -1;
+    if (summary.terminal && attempt >= selectedChildAttempt(record)) {
+        const previous = record.childFailure;
+        if (summary.phase !== 'error' || previous?.attempt !== attempt) record.childFailure = null;
+        const failure = summary.childFailure;
+        if (failure && failure.priority >= (record.childFailure?.priority || 0)) {
+            record.childFailure = { attempt, priority: failure.priority, source: failure.source };
+        }
+    }
+}
+
+export function childFailureLine(record) {
+    const failure = record.childFailure;
+    return record.isSubagent && record.finished && record.phaseEl?.dataset.phase === 'error'
+        && failure?.attempt === selectedChildAttempt(record) ? childFailureText(failure.source) : null;
+}
+
+export const SUBAGENT_LIFECYCLE_EVENTS = new Set(['scheduled', 'running', 'interrupted', ...TERMINAL_SUBAGENT_EVENTS]);
+
+/** Apply the same lifecycle projection for live, replayed and stored child endings. The caller owns room placement. */
+export function childLifecycleWriter({ registerChild, routeSubagentProgressToCard, summarizeSubagentCardFrame,
+    subagentTerminalChildren, getSubagentCardRecord, attachTaskDetailReviews, queueTaskLiveUpdate }) {
+    return (evt, tsValue) => {
+        const child = registerChild(evt);
+        if (!child) return undefined;  // not a subagent frame: callers fall through
+        const { childId, parentId, role } = child;
+        const event = String(evt.subagent_event || '').toLowerCase();
+        // Worker narration also carries subagent_event="progress": activity, not a lifecycle row. Its key keeps a later
+        // terminal frame from overwriting the only full narration disclosure.
+        if (!SUBAGENT_LIFECYCLE_EVENTS.has(event)) {
+            return routeSubagentProgressToCard(childId, evt);
+        }
+        const rawTs = tsValue || new Date().toISOString();
+        const summary = summarizeSubagentCardFrame(evt, childId, {}, rawTs);
+        if (!summary) return false;
+        summary.dedupeKey = `subagent-lifecycle:${childId}`;
+        // Interrupted is retryable and therefore non-terminal; the canonical
+        // projector owns that distinction for both live and replay paths.
+        if (summary.terminal) subagentTerminalChildren.add(childId);
+        const record = getSubagentCardRecord(childId, parentId, role, rawTs);
+        anchorCard(record, rawTs);
+        observeChildStart(record, evt);
+        noteChildFailure(record, evt, summary);
+        const reviewsChanged = attachTaskDetailReviews(childId, evt);
+        const updated = queueTaskLiveUpdate(summary, childId, rawTs);
+        return Boolean(reviewsChanged || updated);
+    };
+}
+
 // Present a child's own terminal source through the existing subagent lifecycle path. The frame carries the
 // cause facts the source actually stated and only the text it actually carries: a fact or a word the source did
 // not give is never invented here, and each truncation flag travels beside the text it truncates.
@@ -204,7 +277,6 @@ export function terminalChildFrame(childId, info, evt, phase = taskTerminalPhase
         result_truncated: evt.result_truncated, trace_summary_truncated: evt.trace_summary_truncated,
         // Only the text this frame carries.
         ...Object.fromEntries(['result', 'trace_summary', 'error'].filter((key) => evt[key]).map((key) => [key, evt[key]])),
-        reason_code: evt.reason_code || '',
         ...cardMetaKeys(evt),
         // The physical attempt it ends: a normal task_done frame names it only in its `execution_owner` (attemptOf).
         task_attempt: attemptOf(evt),
@@ -288,14 +360,22 @@ export function syncClosingSentence(record, detail) {
 // named the run, its name, schedule and place.
 const ENDING_WORDS = ['wake_summary', 'wake_line', 'named_by_summary', 'suggested_name', 'title', 'schedule_name', 'place_origin', 'initiator', 'continue_requester', 'convertible_to_project', 'main_message_sent', 'schedule_report_only'];
 
+function takeOwnTimeTitle(facts, source) {
+    if (source?.own_time_title === true) facts.own_time_title = true;
+    else delete facts.own_time_title;
+}
+
 /** The terminal facts a replayed history row froze for its card (chat.js `historicalTerminals`, settled through
  *  `noteTaskDetails`): its durable terminal, the current outcome's phase, and its ending's words. */
 export function historicalTerminalFacts(row) {
     const frozen = row.historical_terminal;
     const current = row.current_outcome;
-    return { ...frozen, phase: (attemptOf(frozen) === attemptOf(current) && current?.outcome_phase) || frozen.phase,
-        ...((attemptOf(row) === attemptOf(frozen)) && Object.fromEntries(
-            ENDING_WORDS.filter(key => row[key] != null).map(key => [key, row[key]]))) };
+    const attempt = attemptOf(frozen);
+    const sameAttempt = attemptOf(row) === attempt;
+    const facts = { ...frozen, phase: (attempt === attemptOf(current) && current?.outcome_phase) || frozen.phase,
+        ...(sameAttempt && Object.fromEntries(ENDING_WORDS.filter(key => row[key] != null).map(key => [key, row[key]]))) };
+    if (sameAttempt && row.suggested_name != null) takeOwnTimeTitle(facts, row);
+    return facts;
 }
 
 export function attemptOf(row) {
@@ -506,6 +586,7 @@ export function replayedTerminalRecords(messages, cards, historicalTerminals) {
         const revision = attemptOf(frozen) === attemptOf(row.current_outcome) && row.current_outcome?.revision;
         if (revision) frozen.revision = revision;
         if (known && known.ts === frozen.ts && known.task_attempt === frozen.task_attempt) {
+            if (frozen.suggested_name == null && known.suggested_name != null) takeOwnTimeTitle(frozen, known);
             for (const key of ENDING_WORDS) frozen[key] ??= known[key];
             if (known.revision && (!revision || isoMicros(revision) < isoMicros(known.revision))) {
                 frozen.phase = known.phase;
@@ -548,6 +629,8 @@ export function replayedTerminalRecords(messages, cards, historicalTerminals) {
         const source = fromOtherAttempt ? { ...historical, task_id: id, task_attempt: outcomeAttempt, terminal_time: null }
             : { ...row, ...historical };
         const detail = { ...source, ...(typeof outcome === 'object' && outcome), status, task_terminal_status: status };
+        const named = [outcome, historical, !fromOtherAttempt && row].find((item) => item?.suggested_name != null);
+        takeOwnTimeTitle(detail, detail.suggested_name != null ? named : null);
         if (current?.outcome_phase && !current.terminal_delivery) delete detail.terminal_delivery;
         if (detail.outcome_final === false || !taskDoneIsTerminal(detail)) continue;
         // A receipt can retain a delivery warning that its lifecycle alone cannot reproduce.
@@ -588,6 +671,10 @@ export function replayedTerminalRecords(messages, cards, historicalTerminals) {
                     && solve.llm_call_id && solve.llm_call_id === retained.llm_call_id
                     && typeof frozen.quiet_effective === 'boolean') ending.detail.quiet_effective ??= frozen.quiet_effective;
             continue;
+        }
+        // The host's stamp is lent only with the very name it stamps; the record's title and line keep their own keys.
+        if (ending.detail.suggested_name == null && frozen.suggested_name != null) {
+            takeOwnTimeTitle(ending.detail, frozen);
         }
         for (const key of [...ENDING_WORDS, 'quiet_effective']) {
             if (frozen[key] != null && ending.detail[key] == null) ending.detail[key] = frozen[key];

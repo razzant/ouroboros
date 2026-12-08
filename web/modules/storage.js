@@ -22,7 +22,7 @@ import { escapeHtmlAttr, escapeHtmlText } from './utils.js';
 import { DOTS, durationLabel, formatBytes, isSize, largestPartsHtml, number, plural, signedBytes as signed, whenLabel } from './storage_format.js';
 import { DELETED_ROWS, deletedProjectsHtml } from './storage_deleted.js';
 import { removerLine, removersRunning } from './storage_removers.js';
-import { mountTabSettings } from './dashboard.js';
+import { mountTabSettings, setDashboardAnswerText } from './dashboard.js';
 import { EMPTY_LIST, MANUAL_ROWS, OUTDATES_PLAN, acceptPage, attemptSentences, confirmCopy, doorOffered, excludedCount, lostNotice, manualConfirmCopy, manualFacts, manualKnown, manualOf, notStarted, payloadConfirmCopy, payloadFacts, payloadOf, resultSentences, savedGroups, trayHtml, trayState } from './storage_free.js';
 
 export { durationLabel, formatBytes, whenLabel };
@@ -240,11 +240,12 @@ function diskHtml(response, now) {
 
 /** The hero's words (style.css "The Dashboard tab body"): the whole footprint, its count's age and growth; the free
  *  space of the disk stands under it only while there is no count yet. */
-function summaryHtml(response, { readFailed, now }) {
-    const count = response?.count;
-    const value = count ? formatBytes(count.bytes) : readFailed ? fmt('Could not be read') : !response ? fmt('Loading…') : fmt('Not measured yet');
-    return `<p class="dashboard-hero-kicker">Space used by Ouroboros</p><p class="dashboard-hero-figure storage-total${count ? '' : ' is-unknown'}" data-i18n-fmt="storage.total">${text(value)}</p>
-        ${count ? countLines(count, now) : diskHtml(response, now)}
+const storageHero = (value = '', count = null) => `<p class="dashboard-hero-kicker">Space used by Ouroboros</p><p class="dashboard-hero-figure storage-total${count ? '' : ' is-unknown'}" data-i18n-fmt="storage.total">${text(value)}</p>`;
+const storageValue = (count, empty) => count ? formatBytes(count.bytes) : fmt(empty);
+const emptyValue = (response, readFailed) => readFailed ? 'Could not be read' : response ? 'Not measured yet' : 'Loading…';
+
+function summaryMetaHtml(response, { readFailed, now }) {
+    return `${response?.count ? countLines(response.count, now) : diskHtml(response, now)}
         ${readFailed ? '<p class="ui-status storage-status" data-tone="warn">Storage status could not be read. Showing the last answer.</p>' : ''}`;
 }
 
@@ -319,12 +320,14 @@ export const freeOf = (response) => response?.free || { state: 'idle', groups: [
  *  Stop and the door are offered, and the flow for the owner's state (see `trayHtml`). */
 export function renderStorage(response, { pending = false, readFailed = false, now = new Date(), tray = null, deletedShown = {} } = {}) {
     const state = storageState(response);
-    const counting = state === 'counting' || (pending && !response?.count);
-    const busy = Boolean(pending || response?.counting);
-    const label = counting ? 'Measuring…' : response?.count ? 'Refresh sizes' : state === 'failed' ? 'Try again' : 'Measure sizes';
+    const counting = state === 'counting';
+    const label = counting || (pending && !response?.count) ? 'Measuring…' : response?.count ? 'Refresh sizes' : state === 'failed' ? 'Try again' : 'Measure sizes';
+    const value = storageValue(response?.count, emptyValue(response, readFailed));
+    const summaryMeta = summaryMetaHtml(response, { readFailed, now });
     return {
         state,
-        summary: summaryHtml(response, { readFailed, now }),
+        value,
+        summary: storageHero(value, response?.count) + summaryMeta, summaryMeta,
         facts: countFactsHtml(response?.count),
         bar: barHtml(response, now),
         status: countStatusHtml(response, now),
@@ -332,8 +335,8 @@ export function renderStorage(response, { pending = false, readFailed = false, n
         places: placesHtml(response, now, deletedShown),
         tray: response ? trayHtml(freeOf(response), tray || { checked: new Set(), dismissed: false }, response.retention_days ?? 7, { volume: response.volume, now }) : '',
         door: Boolean(response) && doorOffered(trayState(freeOf(response), tray?.dismissed)),
-        measure: { label, busy },
-        stop: Boolean(response?.counting),
+        measure: { label, busy: Boolean(pending || counting) },
+        stop: counting,
     };
 }
 
@@ -354,7 +357,7 @@ function patch(node, html, painted) {
     node.querySelectorAll('[data-share]').forEach((element) => element.style?.setProperty('--storage-share', element.dataset.share));
 }
 
-export function initStorage({ state, mount } = {}) {
+export function initStorage({ state, mount, onTabAnswer = null } = {}) {
     if (!mount) return null;
     const page = document.createElement('div');
     page.id = 'page-storage';
@@ -363,7 +366,7 @@ export function initStorage({ state, mount } = {}) {
         <section class="storage-summary ui-card" aria-label="Space used by Ouroboros">
             <p class="storage-announce" data-storage-live role="status" aria-live="polite"></p>
             <div class="dashboard-hero">
-                <div class="storage-summary-text" data-storage-summary></div>
+                <div class="storage-summary-text" data-storage-summary>${storageHero()}<div class="storage-summary-text" data-storage-summary-meta></div></div>
                 <div class="dashboard-hero-actions storage-summary-actions">
                     <button type="button" class="btn btn-default" data-storage-action="measure">Measure sizes</button>
                     <button type="button" class="btn btn-default" data-storage-action="stop" hidden>Stop</button>
@@ -385,7 +388,7 @@ export function initStorage({ state, mount } = {}) {
     `;
     mount.appendChild(page);
     const regions = {
-        summary: page.querySelector('[data-storage-summary]'),
+        summary: page.querySelector('[data-storage-summary-meta]'),
         facts: page.querySelector('[data-storage-facts]'),
         status: page.querySelector('[data-storage-status]'),
         bar: page.querySelector('[data-storage-bar]'),
@@ -417,6 +420,7 @@ export function initStorage({ state, mount } = {}) {
     const retention = mountTabSettings(page.querySelector('[data-storage-settings]'), 'storage', { state, onSaved: () => void refresh() });
     const scroller = page;
     const details = page.querySelector('[data-storage-details]');
+    const total = page.querySelector('.storage-total');
     const painted = new Map();
     let response = null;
     let readFailed = false;
@@ -447,12 +451,19 @@ export function initStorage({ state, mount } = {}) {
         if (run && !ui.runSeen) Object.assign(ui, { runSeen: true, dismissed: false, postUnknown: false, confirming: false });
     }
 
+    const repaintValue = () => { if (!disposed) setDashboardAnswerText(total, storageValue(response?.count, emptyValue(response, readFailed))); };
     function paint() {
         syncPlan();
         const view = renderStorage(response, { pending: measuring, readFailed, tray: ui, deletedShown });
         const top = scroller.scrollTop;
         const flowHeld = regions.tray.contains(document.activeElement) || document.activeElement === door;
-        patch(regions.summary, view.summary, painted);
+        total.classList.toggle('is-unknown', !response?.count);
+        setDashboardAnswerText(total, view.value);
+        patch(regions.summary, view.summaryMeta, painted);
+        if (response || readFailed) {
+            const count = response?.count, empty = emptyValue(response, readFailed);
+            onTabAnswer?.({ key: count ? count.bytes ?? 'unknown size' : empty, say: () => storageValue(count, empty), repaint: repaintValue });
+        }
         patch(regions.facts, view.facts, painted);
         details.hidden = !view.facts;
         if (live.textContent !== view.announce) live.textContent = view.announce;
