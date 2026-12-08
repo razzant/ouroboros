@@ -187,6 +187,40 @@ def test_source_launcher_cold_start_switches_inside_the_launcher_process(scene):
     _adopted_tree_checks(scene)
 
 
+@pytest.mark.parametrize("handed_off", [True, False])
+def test_a_switch_hands_the_launcher_it_starts_the_panic_mark_of_the_handoff(tmp_path, monkeypatch, handed_off):
+    """#5015 r4 F5: launcher.py's REAL prologue over the real hook. A source handoff's successor that meets an armed
+    switch in its first package import is replaced before ``main()``: the launcher started in its place is handed the
+    predecessor's Panic mark beside the marker it counts by, as this one was, so its starts stay automatic and a newer
+    Panic stops them. A mark without its marker is not handed on, and the new launcher's children see neither."""
+    from ouroboros.launcher_bootstrap import LAUNCHER_HANDOFF_ENV, PANIC_CARRIED_ENV, handed_panic_input
+    from tests import body_candidate_support
+
+    prologue, boundary, _rest = (pathlib.Path(__file__).resolve().parents[1] / "launcher.py").read_text(
+        encoding="utf-8").partition("\nfrom ouroboros.config import (")
+    assert boundary, "the prologue ends at launcher.py's first module-level package import"
+    monkeypatch.setattr(body_candidate_support, "LAUNCHER_PY", prologue + f"""
+from ouroboros import mod_a
+
+with open(os.environ["TOY_REPORT"], "a", encoding="utf-8") as fh:
+    fh.write(json.dumps({{"gen": mod_a.GEN, "mark": _handed_mark, "handed_off": _reset_legacy_input, "left": [
+        name for name in ({LAUNCHER_HANDOFF_ENV!r}, {PANIC_CARRIED_ENV!r}) if name in os.environ]}}) + "\\n")
+""")
+    scene, mark = Scene(tmp_path, monkeypatch), {"dev": 1, "inode": 2, "mtime_ns": 3, "ctime_ns": 4, "size": 6}
+    scene.commit()
+    scene.authorize()
+    scene.arm()
+
+    booted = scene.boot("--no-ui", entry="launcher.py", **{PANIC_CARRIED_ENV: json.dumps(mark)},
+                        **({LAUNCHER_HANDOFF_ENV: "1"} if handed_off else {}))
+
+    assert booted.returncode == 0, booted.stderr
+    assert [(row["gen"], row["left"]) for row in scene.reports()] == [("GEN_CAND", [])], "one launcher, past the switch"
+    told = scene.reports()[0]
+    assert handed_panic_input(told["mark"], told["handed_off"]) == (mark if handed_off else None)
+    _adopted_tree_checks(scene)
+
+
 def test_launcher_managed_server_hands_over_with_exit_42_and_leaves_dependencies_to_the_launcher(scene, tmp_path):
     scene.commit()
     handoff = scene.authorize()

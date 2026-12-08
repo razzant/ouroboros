@@ -51,6 +51,11 @@ if __name__ == "__main__":
         from ouroboros.launcher_windows_runtime import refuse_while_setup_changes
 
         refuse_while_setup_changes(sys.executable, sys.argv[1:])
+    if _reset_legacy_input and _handed_mark is not None:
+        # An armed code switch replaces this process inside this import: its launcher is handed the mark and its marker.
+        os.environ.update(OUROBOROS_LAUNCHER_HANDOFF="1", OUROBOROS_PANIC_CARRIED=_handed_mark)
+        import ouroboros  # noqa: F401
+        del os.environ["OUROBOROS_LAUNCHER_HANDOFF"], os.environ["OUROBOROS_PANIC_CARRIED"]
 
 from ouroboros.config import (
     AGENT_SERVER_PORT,
@@ -91,7 +96,7 @@ from ouroboros.launcher_onboarding import (
 )
 from ouroboros.launcher_background import (Background, DesktopApi, activate_running_instance, background_env, other_copy_line,
                                            request_panic_consciousness_start, request_tray_cleanup,
-                                           restore_tray_after_handoff, stop_tray_before_exit)
+                                           restore_tray_after_handoff, stop_tray_before_exit, yield_to_panic_exit)
 from ouroboros.launcher_server_reaper import QuitEngineStop, reap_same_install_strays as _reap_same_install_strays_impl
 from ouroboros.launcher_context_menu import attach_every_window, enable_quote_menu
 from ouroboros.launcher_readiness import wait_for_server as _wait_for_server
@@ -258,7 +263,7 @@ _agent_start: object = None  # _SPAWNING inside Popen; then, on Windows, the pub
 _agent_stopping: object = None  # the published child a stop already asked to end; a later stop only waits for it
 _server_record_retire_lock = threading.Lock()  # the two retirers of state/server_process.json
 _shutdown_event = threading.Event()
-_panic_exiting = threading.Event()  # set first by _panic_exit, the exit's one owner then: no teardown beside it (#5015)
+_panic_exiting = threading.Event()  # _panic_exit owns the process: every other end yields to it (#5015)
 _quit = QuitEngineStop(LAUNCHER_STOP_GRACE_SEC)  # only an explicit Quit ends the owned engine (ARCHITECTURE §9)
 # Set by _request_agent_restart(): the next agent exit is a REQUESTED recycle
 # (first-run configuration adopted), not a crash — same shape as the exit-code-42
@@ -605,17 +610,19 @@ def stop_agent() -> bool:
 def _retire_agent(proc, reason: str, panic: bool = False) -> bool:
     """A reaped generation: retire its publication, the Job it owned and its record; a later one's stay."""
     global _agent_proc, _agent_job, _agent_start, _agent_stopping
+    if panic := panic or getattr(proc, "returncode", None) == PANIC_EXIT_CODE:
+        _panic_exiting.set()  # before a stop that waited for this child returns: the lifecycle thread exits (#5015)
     with _agent_lock:  # its Job ends under the lock: a stop waiting here meets no starter of this generation
         job = _agent_job if _agent_proc is proc else None
         if _agent_proc is proc:  # no start begins before the loop retired its generation
             _agent_proc = _agent_job = _agent_start = _agent_stopping = None
-        _quit.retire(job, terminate=terminate_job, close=close_job,
-                     panic=panic or getattr(proc, "returncode", None) == PANIC_EXIT_CODE)  # Panic's exit never waits
+        _quit.retire(job, terminate=terminate_job, close=close_job, panic=panic)  # Panic's exit never waits
     return _cleanup_recorded_server_group_for_pid(proc.pid, reason)
 
 
 def _startup_teardown(reason: str, stopped: bool) -> None:
     """A startup exit after ``stop_agent``: stop identity-proven servers, never stale companion rows; then Quit's."""
+    yield_to_panic_exit(_panic_exiting)  # its server exited by Panic while that stop waited
     _quit.stop_engine(server_stopped=not _cleanup_recorded_server_process(reason) and stopped)
 
 
@@ -701,10 +708,11 @@ def _await_generation_endpoint(proc, *, port_file_cleared: bool, abort_event=Non
 
 
 def _kill_orphaned_children(reason: str = "window_close", ports: bool = True) -> None:
-    """Shared close/Panic final cleanup (not the startup stray sweep)."""
+    """Shared close/Panic final cleanup (not the startup stray sweep); ``proven``: the limited close's proof (#5015)."""
     from ouroboros.launcher_server_reaper import kill_runtime_orphans
+    from ouroboros.process_custody import proven_companions as proven
 
-    kill_runtime_orphans(DATA_DIR, _cleanup_recorded_server_process, reason=reason, log=log, ports=ports)
+    kill_runtime_orphans(DATA_DIR, _cleanup_recorded_server_process, reason=reason, log=log, ports=ports, proven=proven)
 
 
 def _panic_exit(sweep: bool = True) -> None:
@@ -734,9 +742,10 @@ def _panic_exit(sweep: bool = True) -> None:
     except Exception:
         log.error("Panic exit cleanup failed; the launcher exits anyway", exc_info=True)
     finally:
-        with suppress(Exception):
+        try:
             stop_tray_before_exit(release_pid_lock, wait=0)
-        os._exit(0)
+        finally:
+            os._exit(0)
 
 
 def agent_lifecycle_loop(port: int = AGENT_SERVER_PORT, carried: Optional[dict] = None) -> None:
@@ -770,7 +779,8 @@ def agent_lifecycle_loop(port: int = AGENT_SERVER_PORT, carried: Optional[dict] 
         proc = start_agent(port)  # None when the latch came during its preparation: begin refuses then
         if _shutdown_event.is_set():
             stop_agent()
-            break
+            if getattr(proc, "returncode", None) != PANIC_EXIT_CODE:  # a Panic it accepted meanwhile exits below
+                break
 
         actual_port = _await_generation_endpoint(proc, port_file_cleared=port_file_cleared, abort_event=_shutdown_event)
         if actual_port is None:
@@ -791,6 +801,7 @@ def agent_lifecycle_loop(port: int = AGENT_SERVER_PORT, carried: Optional[dict] 
         # server accepted and died before that code; read before the latch this launcher's own Panic sets first (#5015).
         standing = "panic" if exit_code == PANIC_EXIT_CODE else standing_panic(DATA_DIR, carried, log, stopping)
         if standing:  # a Quit's exit reads nothing: no re-read delays it
+            _panic_exiting.set()  # decided: no close starts its teardown during the retirement
             _retire_agent(proc, "agent_exit", standing == "panic")
             log.info("Panic stop (exit code %d, input %s) — shutting down completely.", exit_code, standing)
             _panic_exit(standing == "panic")  # the server already exited: orphans, the pid lock, the whole process
@@ -1114,43 +1125,33 @@ def _run_headless_main(url: str, port: int, lifecycle_thread: threading.Thread) 
     """Browser-mode replacement for the main webview window (Linux headless): print the URL, best-effort open the
     browser, keep the process alive until shutdown. CRITICAL: the keep-alive loop also watches the lifecycle thread,
     which the crash fuse ends WITHOUT setting _shutdown_event. A Panic's exit is _panic_exit's alone, on that thread:
-    this one parks, no teardown beside it (#5015). sys.exit (not os._exit) is correct without a webview. Never returns.
-    """
+    this one only waits for it (#5015). sys.exit (not os._exit) is correct without a webview. Never returns."""
     if not _shutdown_event.is_set():
-        # A signal can land between main()'s startup check and this entry:
-        # no URL announcement / browser launch mid-shutdown — straight to
-        # teardown (the keep-alive loop returns immediately).
+        # A signal can land between main()'s startup check and this entry: no URL announcement / browser launch
+        # mid-shutdown — straight to teardown (the keep-alive loop returns immediately).
         log.info("Headless mode: serving the UI at %s", url)
         if _external_ui:
             print(f"Ouroboros is running at {url}. UI is owned by the host.", flush=True)
         else:
-            print(
-                f"Ouroboros is running at {url}. No GUI backend (GTK/QT) — "
-                "opening in your default browser. Press Ctrl-C to stop.",
-                flush=True,
-            )
+            print(f"Ouroboros is running at {url}. No GUI backend (GTK/QT) — opening in your default browser. "
+                  "Press Ctrl-C to stop.", flush=True)
             _open_browser_detached(url)
-    # Handlers were installed in main() BEFORE the lifecycle thread started;
-    # the browser open above rides a daemon thread because stdlib can resolve
-    # a console browser (GenericBrowser) that blocks for its whole lifetime.
+    # Handlers were installed in main() BEFORE the lifecycle thread started; the browser open above rides a daemon
+    # thread because stdlib can resolve a console browser (GenericBrowser) that blocks for its whole lifetime.
     while not _shutdown_event.wait(1.0):
         if not lifecycle_thread.is_alive():
-            log.error(
-                "Agent lifecycle thread exited without a shutdown request "
-                "(crash fuse); shutting down."
-            )
+            log.error("Agent lifecycle thread exited without a shutdown request (crash fuse); shutting down.")
             break
-    while _panic_exiting.is_set():  # _panic_exit ends the process: no stop or port sweep beside it (#5015)
-        time.sleep(3600)
+    yield_to_panic_exit(_panic_exiting)  # no stop or port sweep beside it (#5015)
     requested_shutdown = _shutdown_event.is_set()
     stopped = stop_agent()
+    yield_to_panic_exit(_panic_exiting)  # its server exited by Panic while the stop waited
     if _external_host_update is not None:
         lifecycle_thread.join()  # The hook observes shutdown and owns its bounded reap.
     _kill_orphaned_children(reason="headless_shutdown" if requested_shutdown else "crash_fuse")
     _quit.stop_engine(server_stopped=stopped)  # a signal's Quit only, before atexit releases the PID lock
-    # NO explicit release_pid_lock(): sys.exit runs the atexit-registered
-    # release, and a second release would unconditionally unlink a lock a
-    # NEWER launcher may own (explicit calls stay only on os._exit paths).
+    # NO explicit release_pid_lock(): sys.exit runs the atexit-registered release, and a second release would
+    # unconditionally unlink a lock a NEWER launcher may own (explicit calls stay only on os._exit paths).
     sys.exit(0 if requested_shutdown else 1)
 
 
@@ -1210,10 +1211,7 @@ def main(argv=()):
                 time.sleep(0.5)
                 port = _read_port_file()
             existing_url = f"http://127.0.0.1:{port}"
-            print(
-                f"Ouroboros is already running at {existing_url}",
-                file=sys.stderr,
-            )
+            print(f"Ouroboros is already running at {existing_url}", file=sys.stderr)
             # Desktop-icon launches have no visible stderr, so the notice
             # alone reads as "Open does nothing". Surface the running
             # instance the same way a fresh headless boot would — open the
@@ -1227,7 +1225,7 @@ def main(argv=()):
         return
 
     import atexit
-    finalizer = lambda: stop_tray_before_exit(release_pid_lock)
+    finalizer = lambda: (yield_to_panic_exit(_panic_exiting), stop_tray_before_exit(release_pid_lock))
     atexit.register(finalizer)
 
     if handed is not None and (standing := standing_panic(DATA_DIR, handed, log)):
@@ -1238,23 +1236,26 @@ def main(argv=()):
         log.info("Window closing — graceful shutdown.")  # an owner's exit set _quit.requested, a UI failure never
         from ouroboros.launcher_bootstrap import stop_bootstrap_commands
         stop_bootstrap_commands()
-        if background.panic.is_set() or _panic_exiting.is_set():
+        if background.panic_owns_exit():
             return  # Panic owns persistence and hard exit, never ordinary teardown over it
         if _webview_window is None:
             if _agent_proc is not None or _agent_start is not None:  # published, or still inside its Popen
-                _startup_teardown("startup_quit", stop_agent())
+                stopped = stop_agent()
+                if background.panic_owns_exit():
+                    return  # as below
+                _startup_teardown("startup_quit", stopped)
             _quit.stop_engine(server_stopped=True)  # decided once; a server stop's unconfirmed exit stays disclosed
             background.end_setup(release_pid_lock, webview.windows)  # an app quit exits here, else main returns
             return  # no stale companion rows
         stopped = stop_agent()
-        if background.panic.is_set():
+        if background.panic_owns_exit():
             return  # accepted during the stop: no ordinary teardown or exit over it
         _kill_orphaned_children()  # starters gone first: Quit's engine stop is the exit's last decision
         background.leave(release_pid_lock, decide=lambda: _quit.stop_engine(server_stopped=stopped))
 
     # Listen before the long boot: a manual second launch meanwhile is kept and opens the window once it exists.
     background = None if _headless else Background(_on_closing, _read_port_file, _shutdown_event,
-        panic_child=lambda: (_agent_proc, _agent_job), owner_exit=_quit.requested)
+        panic_child=lambda: (_agent_proc, _agent_job), owner_exit=_quit.requested, panic_exiting=_panic_exiting)
     if background is not None:
         background.listen(PID_FILE)
         atexit.unregister(finalizer)  # after CLR's unload registration: dispose the icon while CLR still lives
@@ -1372,8 +1373,7 @@ def main(argv=()):
             server_ready, actual_port = _await_server_ready(port, _shutdown_event, lifecycle_thread)
 
     if _shutdown_event.is_set():
-        while _panic_exiting.is_set():  # the lifecycle's _panic_exit owns exit; a return here would end it early
-            time.sleep(3600)
+        yield_to_panic_exit(_panic_exiting)  # the lifecycle's _panic_exit owns exit; a return here would end it early
         if background is not None and background.panic.is_set():
             return  # the non-daemon Panic owner, not a startup-failure window, owns exit
         # Startup shutdown is no failure; stop owned/proven servers, never stale companion rows.

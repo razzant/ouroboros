@@ -33,7 +33,7 @@ _HELD: dict = {}  # a data folder's real path -> the unreceived input its queue 
 _WINDOWS = os.name == "nt"
 _BINARY = getattr(os, "O_BINARY", 0)
 _NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
-_CHMOD_NOFOLLOW = {"follow_symlinks": False} if os.chmod in os.supports_follow_symlinks else {}
+_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
 _CONFIRM_SEC = 2.0  # the writer's bound on confirming the name: the hard exit's own wait (PANIC_INPUT_BOUND_SEC)
 
 
@@ -73,18 +73,26 @@ def panic_input_path(root) -> Path:
 def panic_input(root) -> dict:
     """The Panic input's identity, ``{}`` for none: Panic exactly when the file's bytes, stripped, are ``panic``. The
     one rule of every reader (launcher gates and carried mark, boot door and receipt); any other content, an emptied
-    file included, is none. A read error other than a confirmed absence raises (``installation_panic`` and the
-    launcher's gates fail closed on it)."""
+    file included, is none. Anything but a regular file at the name (``read_input``) and a read error other than a
+    confirmed absence raise (``installation_panic`` and the launcher's gates fail closed on it)."""
     path = panic_input_path(root)
     try:
         os.lstat(path)
-        with path.open("rb") as stream:
-            content = stream.read().strip()
-            held = os.fstat(stream.fileno())
+        content, identity = read_input(path)
     except FileNotFoundError:
         confirm_absent(path)
         return {}
-    return _identity(held) if content == b"panic" else {}
+    return identity if content == b"panic" else {}
+
+
+def read_input(path: Path) -> tuple[bytes, dict]:
+    """The stripped bytes and the identity of the regular file at the input's name, through a link too. The open never
+    waits (a FIFO has no writer to wait for) and the descriptor's type is checked before a byte is read, so a file that
+    is replaced by anything else meanwhile is refused as well: that raises, an input nobody can read (#5015)."""
+    with open(path, "rb", opener=lambda name, flags: os.open(name, flags | _NONBLOCK)) as stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            raise OSError(errno.EIO, "Panic's input is not a regular file", str(path))
+        return stream.read().strip(), _identity(os.fstat(stream.fileno()))
 
 
 def _identity(stat) -> dict:
@@ -94,8 +102,8 @@ def _identity(stat) -> dict:
 
 def panic_received(root, identity: dict, *, strict: bool = False) -> bool:
     """Whether the controls store's receipt names ``identity``. A receipt its recovery left awaiting confirmation
-    (``_recovery.unconfirmed``, as ``supervisor.state.control_value`` reads it) names nothing: unknown, so a strict
-    read raises and any other reads it as not received, the input still Panic (#5015)."""
+    (``_receipt_unknown``) names nothing: unknown, so a strict read raises and any other reads it as not received,
+    the input still Panic (#5015)."""
     try:
         with (Path(root) / "state" / "state.json").open(encoding="utf-8") as stream:
             state = json.load(stream)
@@ -105,12 +113,23 @@ def panic_received(root, identity: dict, *, strict: bool = False) -> bool:
         return False
     if strict and not isinstance(state, dict):
         raise ValueError("Panic receipt state is not an object")
-    recovery = state.get("_recovery") if isinstance(state, dict) else None
-    if isinstance(recovery, dict) and PANIC_RECEIPT in (recovery.get("unconfirmed") or ()):
+    if _receipt_unknown(state):
         if strict:
             raise ValueError("Panic receipt awaits confirmation after a recovered state")
         return False
     return bool(identity and isinstance(state, dict) and state.get(PANIC_RECEIPT) == identity)
+
+
+def _receipt_unknown(state) -> bool:
+    """Whether a recovered state leaves its receipt unknown: named in ``_recovery.unconfirmed`` as
+    ``supervisor.state.control_value`` reads it, or a mark of a shape its writer never makes, which proves nothing."""
+    recovery = state.get("_recovery") if isinstance(state, dict) else None
+    if not isinstance(recovery, dict):
+        return recovery is not None
+    unconfirmed = recovery.get("unconfirmed")
+    if not isinstance(unconfirmed, list):
+        return unconfirmed is not None
+    return PANIC_RECEIPT in unconfirmed or not all(isinstance(key, str) for key in unconfirmed)
 
 
 def receipt_names(root, identity: dict) -> bool:
@@ -171,7 +190,8 @@ def extinguish_input(root, identity: dict) -> bool:
     keeps reading Panic to raw readers, as a standing Panic would, until it is removed. A hard link another process
     adds after this check shares the file and so its emptying. An empty file is no input to any reader since
     81fd6932, the Android shell included; bodies before it read an empty file as Panic until it is removed
-    (docs/PERSISTENCE.md). True when this call emptied it; never raises."""
+    (docs/PERSISTENCE.md). True when this call emptied it and the name, looked at again, still holds that empty file:
+    an input that took the name after its check is the caller's to judge (#5015). Never raises."""
     path = panic_input_path(root)
     try:
         entry = os.lstat(path)
@@ -185,7 +205,8 @@ def extinguish_input(root, identity: dict) -> bool:
         if (identity and held.st_dev and held.st_ino and held.st_nlink == 1 and stat.S_ISREG(held.st_mode)
                 and (held.st_dev, held.st_ino) == (entry.st_dev, entry.st_ino) and _identity(held) == identity):
             os.ftruncate(fd, 0)
-            return True
+            named = os.lstat(path)
+            return _regular(named) and (named.st_dev, named.st_ino, named.st_size) == (held.st_dev, held.st_ino, 0)
     except OSError:  # an input that cannot be emptied stays as it is: its receipt is logical only
         pass
     finally:
@@ -204,7 +225,8 @@ def write_panic_input(root, placed=None, *, within: float = _CONFIRM_SEC) -> Non
     written descriptor; when the name moved meanwhile (another publisher), and always on Windows, which renames no
     open file, the file now at the name is checked and flushed that way, again while the name keeps moving, for at
     most ``within`` seconds. Unconfirmed: a zero identity (some FUSE, SMB and Windows volumes: nothing binds the
-    name to the flushed file), a name holding anything else, a link or a non-regular file.
+    name to the flushed file), a name holding anything else, a link or a non-regular file, and on Windows a read-only
+    file at the name, an older input's included (``_refuse_read_only``).
 
     Limits: macOS ``fsync`` is not ``F_FULLFSYNC``. Windows syncs no folder, and a POSIX filesystem refusing a
     folder ``fsync`` (EINVAL, ENOSYS, ENOTSUP) is not synced either (``fsync_folder``): there the confirmation
@@ -228,9 +250,11 @@ def write_panic_input(root, placed=None, *, within: float = _CONFIRM_SEC) -> Non
                 view = view[written:]
             if _WINDOWS:
                 os.close(fd)
-                fd = -1
-                with contextlib.suppress(OSError):  # an older read-only flag: Windows replaces no such file
-                    _writable(path, os.lstat(path))
+                fd, older = -1, None
+                with contextlib.suppress(OSError):  # none, or one it cannot examine: the rename itself answers
+                    older = os.lstat(path)
+                if older is not None:
+                    _refuse_read_only(path, older)
             replace_atomic(temp, path)
         except BaseException:
             if fd >= 0:  # closed first: Windows deletes no open file, so the temp file would stay (#5015)
@@ -268,14 +292,12 @@ def _holds(path: Path, held) -> bool:
     return _regular(named) and (named.st_dev, named.st_ino) == (held.st_dev, held.st_ino)
 
 
-def _writable(path: Path, entry) -> None:
-    """Windows: make the regular file ``entry`` (the name's own ``lstat``) writable, only when it is read-only; a
-    link or reparse point is never changed or followed. A file another name also holds (``st_nlink`` above 1) is
-    never changed either: Windows changes a file's attribute, every name's, by any of its names (#5015)."""
+def _refuse_read_only(path: Path, entry) -> None:
+    """Windows replaces and flushes no read-only file, and its attribute is changed by name only: a link that took the
+    name since ``entry`` (its ``lstat``) would be followed there. So it is never changed: the input is unconfirmed until
+    someone removes that file (#5015). No ``PermissionError``: a retry never helps it."""
     if _regular(entry) and not entry.st_mode & stat.S_IWRITE:
-        if entry.st_nlink > 1:
-            raise OSError(errno.EMLINK, "Panic's input name shares its file with another name", str(path))
-        os.chmod(path, stat.S_IREAD | stat.S_IWRITE, **_CHMOD_NOFOLLOW)
+        raise OSError(errno.EROFS, "a read-only file holds the name of Panic's input", str(path))
 
 
 def _confirm_named_input(path: Path, deadline: float) -> None:
@@ -308,10 +330,10 @@ def _flushed_at_name(path: Path) -> bool:
         entry = os.lstat(path)
         if not _regular(entry):
             raise OSError(errno.ELOOP, "the name is not a regular file", str(path))
-        _writable(path, entry)  # another publisher's read-only file: Windows flushes only a writable handle
+        _refuse_read_only(path, entry)
         fd = os.open(path, os.O_RDWR | _BINARY)
     else:  # non-blocking: a FIFO at the name is refused below, never waited on
-        fd = os.open(path, os.O_RDONLY | _NOFOLLOW | getattr(os, "O_NONBLOCK", 0))
+        fd = os.open(path, os.O_RDONLY | _NOFOLLOW | _NONBLOCK)
     try:
         held = os.fstat(fd)
         if not stat.S_ISREG(held.st_mode) or not (held.st_dev and held.st_ino):
@@ -338,5 +360,6 @@ if __name__ == "__main__":  # Android's installation gate, before any product im
         sys.exit(2)  # the shell falls back to the file
     if pending:
         sys.exit(0)
-    print("no-panic", flush=True)  # an explicit absence: exit 1 alone is also how the shell's entry fails (#5015)
+    if "--answer" in sys.argv[2:]:  # an explicit absence: exit 1 alone is also how the shell's entry fails (#5015)
+        print("no-panic", flush=True)  # only when asked: an older core-control passes this output on as its own
     sys.exit(1)

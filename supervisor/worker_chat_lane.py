@@ -1313,11 +1313,12 @@ def _remote_after_panic(root) -> None:
     threading.Thread(target=run, name="remote-after-panic", daemon=True).start()
 
 
-def _unemptied_input(root, received: dict):
-    """What the input's name holds once ``extinguish_input`` left the received input ``received`` (#5015): ``{}``
-    when it is still that very file (another link, no file identity, not writable: one error names it to remove) or
-    no input at all, so this start goes on; a different input, a new Panic, to hold by; ``None`` when it cannot be
-    read, so nothing resumes."""
+def _unemptied_input(root, received: dict, *, receiving: bool = False):
+    """What the input's name holds when ``extinguish_input`` did not leave it empty of the received input
+    ``received`` (#5015): ``{}`` when it is still that very file (another link, no file identity, not writable: one
+    error names it to remove) or no input at all, so this start goes on; a different input, a new Panic, to hold by;
+    ``None`` when it cannot be read, so nothing resumes. ``receiving``: the start that took the receipt, which holds
+    its work whatever the name holds."""
     from ouroboros.installation_stop import panic_input, panic_input_path
 
     try:
@@ -1326,8 +1327,8 @@ def _unemptied_input(root, received: dict):
         log.error("Panic input unreadable after its receipt; it is kept and nothing resumes.", exc_info=True)
         return None
     if named == received:
-        log.error("Received Panic input %s cannot be emptied, so it stays: remove it. This start goes on.",
-                  panic_input_path(root))
+        log.error("Received Panic input %s cannot be emptied, so it stays: remove it.%s", panic_input_path(root),
+                  "" if receiving else " This start goes on.")
     elif named:
         log.error("Panic input %s changed after its receipt: a new Panic stands.", panic_input_path(root))
     return {} if named == received else named
@@ -1397,7 +1398,7 @@ def auto_resume_after_restart() -> None:
             if remote:
                 _remote_after_panic(root)
             if not extinguish_input(root, identity):
-                _unemptied_input(root, identity)  # named once; a newer input holds the next start
+                _unemptied_input(root, identity, receiving=True)  # named once; a newer input holds the next start
             return
         if restart:
             return

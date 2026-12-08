@@ -398,6 +398,33 @@ def test_a_last_look_that_does_not_finish_in_time_hands_nothing_over(hand_over, 
     assert looks[1:] == ["panic-handoff-look"]
 
 
+@pytest.mark.parametrize("windows", [False, True])
+@pytest.mark.parametrize("accepted", ["quit", "panic"])
+def test_a_quit_or_panic_accepted_during_the_last_look_hands_nothing_over(hand_over, monkeypatch, windows, accepted):
+    """#5015 r4 F5: the last look may read for a second, and its gate answers ``""`` to a stop accepted meanwhile (that
+    stop owns the exit). Admission is asked after the look, right before the exec or the spawn: no successor starts."""
+    from ouroboros import installation_stop
+
+    (context(hand_over.tmp_path).data_dir / "state").mkdir(parents=True)
+    fence, shutdown, read, reads = (bootstrap_module._SourceHandoff(), threading.Event(),
+                                    installation_stop.panic_input, [])
+
+    def panic_input(data):
+        reads.append(threading.current_thread().name)
+        found = read(data)
+        if reads[-1] == "panic-handoff-look":  # the last look is reading now
+            shutdown.set() if accepted == "quit" else fence.claim_stop()
+        return found
+
+    monkeypatch.setattr(bootstrap_module, "source_handoff", fence)
+    monkeypatch.setattr(installation_stop, "panic_input", panic_input)
+    hand_over(["--no-ui"], windows=windows, carried={}, cancelled=shutdown.is_set)
+    steps = [call if isinstance(call, str) else call[0] for call in hand_over.calls]
+    assert reads == [threading.current_thread().name, "panic-handoff-look"], "both looks ran, the last one to its end"
+    assert hand_over.standing == "" and steps == ["remove icon", "release"] + (
+        [] if windows else ["acquire", "restore shell"]), "no exec, no spawn"
+
+
 def test_the_first_look_runs_on_the_callers_thread_and_the_window_waits_only_on_the_last(hand_over, monkeypatch):
     """#5015 X5: no AppKit main thread waits on a disk read: the look after the probe runs on the calling thread
     before any window is asked to leave full screen; the barrier's turn runs only the bounded last look."""
@@ -417,23 +444,27 @@ def test_a_mark_counts_only_beside_its_handoff_marker():
     assert bootstrap_module.handed_panic_input(None, True) is None
 
 
-def test_launcher_takes_the_mark_off_the_environment_before_its_module_code(tmp_path):
-    """#5015 X5: the mark leaves the environment in launcher.py's stdlib prologue, before the package imports and the
-    module code below them, whose helpers may start children before ``main()``."""
+@pytest.mark.parametrize("marker", [None, "1"])
+def test_launcher_takes_the_mark_off_the_environment_before_its_module_code(tmp_path, marker):
+    """#5015 X5, r4 F5: the mark leaves the environment in launcher.py's prologue, before the imports and the module
+    code below it, whose helpers may start children before ``main()``; beside its marker it is there only for the
+    package's first import, which an armed code switch may replace this process in (``tests/test_body_adoption.py``)."""
     probe = ("import multiprocessing, os, runpy, sys\n"
              "def seen():\n"
-             "    print(os.environ.get('OUROBOROS_PANIC_CARRIED', '<none>'), flush=True)\n"
+             "    print([os.environ.get(name) for name in ('OUROBOROS_LAUNCHER_HANDOFF', 'OUROBOROS_PANIC_CARRIED')],\n"
+             "          flush=True)\n"
              "    raise SystemExit(0)\n"
              "multiprocessing.freeze_support = seen\n"
              f"sys.argv = [{str(REPO_ROOT / 'launcher.py')!r}, '--no-ui']\n"
              f"runpy.run_path({str(REPO_ROOT / 'launcher.py')!r}, run_name='__main__')\n")
     env = {key: value for key, value in os.environ.items() if not key.startswith("OUROBOROS_")}
     env.update(PYTHONPATH=str(REPO_ROOT), PYTHONDONTWRITEBYTECODE="1", HOME=str(tmp_path / "home"),
-               OUROBOROS_APP_ROOT=str(tmp_path / "app"), OUROBOROS_PANIC_CARRIED="{}")
+               OUROBOROS_APP_ROOT=str(tmp_path / "app"), OUROBOROS_PANIC_CARRIED="{}",
+               **({MARK: marker} if marker else {}))
     result = subprocess.run([sys.executable, "-c", probe], cwd=str(tmp_path), env=env, capture_output=True,
                             text=True, timeout=120)
     assert result.returncode == 0, result.stderr[-2000:]
-    assert result.stdout.strip().splitlines()[-1] == "<none>"
+    assert result.stdout.strip().splitlines()[-1] == "[None, None]"
 
 
 @pytest.mark.parametrize("carried", [None, {}, {"dev": 1, "inode": 2, "mtime_ns": 3, "ctime_ns": 4, "size": 5}])

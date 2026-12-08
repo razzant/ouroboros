@@ -1,13 +1,16 @@
 """Status discloses the last verified installed host APK, and opens without a receipt."""
 import contextlib
 import os
+import shutil
 import signal
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 
 SOURCE = Path(__file__).resolve().parents[1] / "bootstrap" / "core-control"
+READER = Path(__file__).resolve().parents[2] / "ouroboros" / "installation_stop.py"
 ANCHOR = "base=/data/local/ouroboros-phone\n"
 CAVEAT = "not Git HEAD"
 HISTORICAL = "historical; not proof of a live process"
@@ -30,13 +33,13 @@ def phone(tmp_path):
     state.mkdir(parents=True)
     (state / "server_port").write_text("8765", encoding="utf-8")
 
-    def status():
+    def status(*action):
         env = os.environ.copy()
         fake_bin = base / "fake-bin"
         if fake_bin.exists():
             env["PATH"] = str(fake_bin) + os.pathsep + env["PATH"]
-        with subprocess.Popen(["sh", str(script), "status"], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                              text=True, start_new_session=True) as process:
+        with subprocess.Popen(["sh", str(script), *(action or ("status",))], env=env, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, text=True, start_new_session=True) as process:
             try:
                 out, err = process.communicate(timeout=30)
             except subprocess.TimeoutExpired:  # the whole group: a subshell left reading the flag never outlives it
@@ -138,40 +141,98 @@ def test_panic_reader_failure_falls_back_to_the_file(phone, code, said, content,
     assert ("Stopped with Panic" in result.stdout) is pending
 
 
-@pytest.mark.parametrize("reader", [None, 2], ids=["old_body", "reader_failed"])
+def _reader(state, mode):
+    """The phone tree's Panic reader: the real one run over this tree by the Linux entry, one that fails before its
+    answer, or none (an old body). The last two leave core-control its raw read."""
+    if mode == "old_body":
+        return
+    _entry(state, success=False)
+    base = state.parents[4]
+    module = base / "rootfs/opt/ouroboros/repo/ouroboros/installation_stop.py"
+    module.parent.mkdir(parents=True)
+    shutil.copy2(READER, module)
+    run = "exit 2" if mode == "reader_failed" else (
+        f'shift; script=$1; data=$2; shift 2; exec "{sys.executable}" "{base}/rootfs$script" "{base}/rootfs$data" "$@"')
+    (base / "bin/enter-linux").write_text(
+        f'#!/bin/sh\ncase "$*" in *installation_stop.py*) {run};; *) exit 1;; esac\n', encoding="utf-8")
+
+
+_READERS = pytest.mark.parametrize("reader", ["reader", "reader_failed", "old_body"])
+
+
+@_READERS
 @pytest.mark.parametrize("kind,pending", [
-    ("absent", False), ("directory", True), ("dangling_link", True), ("unreadable", True), ("fifo", True),
+    ("absent", False), ("no_folder", False), ("link_to_empty", False), ("link_to_panic", True), ("directory", True),
+    ("dangling_link", True), ("unreadable", True), ("fifo", True), ("device", True), ("closed_folder", True),
+    ("closed_ancestor", True), ("file_for_folder", True),
 ])
-def test_the_raw_read_fails_closed(phone, reader, kind, pending):
-    """#5015: only a missing entry reads as no Panic; one the raw read cannot read is Panic."""
+def test_both_reads_fail_closed(phone, reader, kind, pending):
+    """#5015: only an entry proven missing reads as no Panic, for the body's reader and for the raw read alike. One
+    that cannot be read is Panic: a folder on its way that cannot be searched hides it as well as its own mode. Only a
+    regular file is read, so a FIFO is never waited on."""
     state, status = phone
-    if reader is not None:
-        _entry(state, success=False)
-        base = state.parents[4]
-        module = base / "rootfs/opt/ouroboros/repo/ouroboros/installation_stop.py"
-        module.parent.mkdir(parents=True)
-        module.touch()
-        (base / "bin/enter-linux").write_text(
-            '#!/bin/sh\ncase "$*" in *installation_stop.py*) exit %d;; *) exit 1;; esac\n' % reader,
-            encoding="utf-8")
-    flag = state / "panic_stop.flag"
-    if kind == "directory":
+    _reader(state, reader)
+    flag, other, closed = state / "panic_stop.flag", state / "other", None
+    if kind in {"unreadable", "closed_folder", "closed_ancestor"} and os.geteuid() == 0:
+        pytest.skip("root reads whatever the mode")
+    if kind == "no_folder":
+        shutil.rmtree(state)
+    elif kind == "file_for_folder":
+        shutil.rmtree(state)
+        state.write_bytes(b"")
+    elif kind == "directory":
         flag.mkdir()
     elif kind == "dangling_link":
         flag.symlink_to(state / "missing")
-    elif kind == "unreadable":
-        if os.geteuid() == 0:
-            pytest.skip("root reads a mode-000 file")
-        flag.write_text("panic", encoding="utf-8")
-        flag.chmod(0)
+    elif kind.startswith("link_to_"):
+        other.write_bytes(b"panic" if kind == "link_to_panic" else b"")
+        flag.symlink_to(other)
+    elif kind == "device":
+        flag.symlink_to("/dev/null")
     elif kind == "fifo":  # #5015 X6: never read, so never waited on: unknown, Panic
-        if not hasattr(os, "mkfifo"):
-            pytest.skip("no FIFO on this platform")
         os.mkfifo(flag)
+    elif kind != "absent":
+        flag.write_bytes(b"")  # no input to whoever can read it
+        closed = {"unreadable": flag, "closed_folder": state, "closed_ancestor": state.parent}[kind]
+        closed.chmod(0)
     try:
         result = status()
     finally:
-        if kind == "unreadable":
-            flag.chmod(0o600)
+        if closed is not None:
+            closed.chmod(0o700)
     assert result.returncode == 0, result.stderr
     assert ("Stopped with Panic" in result.stdout) is pending, result.stdout
+
+
+@_READERS
+def test_both_reads_apply_one_rule_to_the_bytes(phone, reader):
+    """#5015: Panic exactly when the bytes, stripped of ASCII whitespace on both sides, are ``panic``. The raw read
+    used to strip trailing newlines only, so an input the body's reader honours was none to it."""
+    state, status = phone
+    _reader(state, reader)
+    for content in (b"panic", b"panic\n", b" panic", b"\r\n\tpanic \x0b\x0c\n", b"\x0c\x0bpanic", b"", b" \n\t ",
+                    b"pa nic", b"panic!", b"panicpanic", b"panic\n\nx", b"Panic", b"pani", b"panic\x00", b"\x1cpanic",
+                    b"\xc2\xa0panic"):
+        (state / "panic_stop.flag").write_bytes(content)
+        result = status()
+        assert result.returncode == 0, result.stderr
+        assert ("Stopped with Panic" in result.stdout) is (content.strip() == b"panic"), (content, result.stdout)
+
+
+@_READERS
+def test_an_automatic_start_says_its_own_word_only(phone, reader):
+    """#5015: the app compares the whole output, so nothing the reader says may reach it."""
+    state, status = phone
+    _reader(state, reader)
+    base = state.parents[4]
+    for name in ("setsid", "unshare"):  # nothing is started; the entry still runs for the reader
+        tool = base / "fake-bin" / name
+        tool.parent.mkdir(exist_ok=True)
+        tool.write_text("#!/bin/sh\n" + ("exit 0\n" if name == "setsid" else 'shift 2\nexec "$@"\n'), encoding="utf-8")
+        tool.chmod(0o755)
+    payload = base / "rootfs/opt/ouroboros/launcher/current/launcher.py"
+    payload.parent.mkdir(parents=True)
+    payload.touch()
+    assert status("start", "automatic").stdout == "starting\n"
+    (state / "panic_stop.flag").write_bytes(b"panic")
+    assert status("start", "automatic").stdout == "stopped\n"

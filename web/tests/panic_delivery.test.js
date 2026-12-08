@@ -71,21 +71,29 @@ test('legacy queued Panic is discarded at reconnect while ordinary chat survives
     } finally { delete globalThis.WebSocket; }
 });
 
-test('a desktop bridge call that throws never reached the launcher: one attempt on the captured socket', async (t) => {
+test('a desktop bridge call that throws is unconfirmed and never resent over the captured socket', async (t) => {
     const env = installDomDouble();
     t.after(env.restore);
     t.after(() => delete globalThis.pywebview);
-    for (const panic_stop of [async () => { throw Error('bridge unavailable'); }, () => { throw Error('sync'); }]) {
-        globalThis.pywebview = { api: { panic_stop } };
+    // The launcher may have taken Panic before its answer was lost: a socket attempt would be a second request.
+    for (const thrown of [async () => { throw Error('reply lost'); }, () => { throw Error('sync'); }]) {
+        let calls = 0;
+        globalThis.pywebview = { api: { panic_stop: () => { calls++; return thrown(); } } };
         const socket = liveSocket();
         let accepted = 0;
         await panicWithoutSocket({}, socket, () => { accepted++; });
-        assert.equal(accepted, 1, 'the server acknowledged the one socket attempt');
-        assert.deepEqual(socket.sent, [{ type: 'command', cmd: '/panic', client_surface: {} }]);
-        await panicWithoutSocket({}, null, () => { accepted++; });  // no live socket: reported, nothing else tried
-        assert.equal(accepted, 1);
+        assert.equal(calls, 1, 'one press, one request');
+        assert.equal(accepted, 0, 'no answer is no acceptance');
+        assert.deepEqual(socket.sent, [], 'nothing is resent over the socket');
     }
     assert.equal(env.doc.body.querySelectorAll('.toast').length, 2);
+    assert.match(env.doc.body.textContent, /Panic was not confirmed\. Use Panic in the tray or menu bar\./);
+    delete globalThis.pywebview;  // no bridge before the call: the captured socket is the one door
+    const socket = liveSocket();
+    let accepted = 0;
+    await panicWithoutSocket({}, socket, () => { accepted++; });
+    assert.equal(accepted, 1);
+    assert.equal(socket.sent.length, 1);
 });
 
 test('only a saved stop is acceptance: unconfirmed and an older launcher\'s bare stopping are final', async (t) => {

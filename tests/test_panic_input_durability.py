@@ -1,10 +1,11 @@
-"""Panic's saved input (#5015, rounds 1 and 2): its writer, boot's emptying, the hard exit's waits, the data folder.
+"""Panic's saved input (#5015, rounds 1 to 4): its writer, boot's emptying, the hard exit's waits, the data folder.
 
 Every write here is a real one in the test's own data folder; no stop runs and no process is signalled.
 """
 from __future__ import annotations
 
 import errno
+import json
 import os
 import stat
 import threading
@@ -31,9 +32,10 @@ def _join_publications():
             assert not thread.is_alive()
 
 
+@pytest.mark.skipif(os.name == "nt", reason="Windows replaces no read-only file: there the input is unconfirmed (F8)")
 def test_an_older_read_only_flag_never_fails_a_new_input(tmp_path):
-    """R5: the new file is owner-writable whatever an older flag's mode, so one read-only flag never makes every
-    later Panic unconfirmed."""
+    """R5, POSIX: a rename replaces a file of any mode and the new one is owner-writable, so one read-only flag never
+    makes every later Panic unconfirmed."""
     flag = _flag(tmp_path)
     flag.parent.mkdir()
     flag.write_bytes(b"panic")
@@ -106,21 +108,44 @@ def test_two_concurrent_publishers_both_confirm(tmp_path, monkeypatch):
 
 
 def test_the_windows_shape_closes_renames_and_confirms_through_the_name(tmp_path, monkeypatch):
-    """R5, Windows simulated: no open file is renamed. The writer closes its file, replaces an older read-only flag
-    (Windows replaces none such) and confirms through a writable handle on the name, making a read-only file there
-    writable for it."""
-    monkeypatch.setattr(installation_stop, "_WINDOWS", True)
-    flag = _flag(tmp_path)
+    """R5, Windows simulated: no open file is renamed. The writer closes its file, replaces an older flag and confirms
+    through a writable handle on the name."""
+    _windows_shape(monkeypatch)
+    flag, real_open, real_close, real_replace = _flag(tmp_path), os.open, os.close, os.replace
+    opened, open_at_rename, confirming = {}, [], []
+
+    def tracked_open(path, flags, *args, **kwargs):
+        fd = real_open(path, flags, *args, **kwargs)
+        opened[fd] = os.path.basename(os.fspath(path))
+        if opened[fd] == flag.name:
+            confirming.append(flags & (os.O_RDONLY | os.O_WRONLY | os.O_RDWR))
+        return fd
+
+    def tracked_close(fd):
+        opened.pop(fd, None)
+        real_close(fd)
+
+    def tracked_replace(src, dst, **kwargs):
+        open_at_rename.append([held for held in opened.values() if held.startswith(f".{flag.name}")])
+        real_replace(src, dst, **kwargs)
+
     flag.parent.mkdir()
-    flag.write_bytes(b"panic")
-    flag.chmod(0o444)
-    write_panic_input(tmp_path, placed=lambda: flag.chmod(0o444))  # read-only again before the confirmation
-    assert flag.read_bytes() == b"panic" and flag.stat().st_mode & stat.S_IWUSR
+    flag.write_bytes(b"older")
+    monkeypatch.setattr(os, "open", tracked_open)
+    monkeypatch.setattr(os, "close", tracked_close)
+    monkeypatch.setattr(os, "replace", tracked_replace)
+    write_panic_input(tmp_path)
+    assert open_at_rename == [[]] and confirming == [os.O_RDWR] and flag.read_bytes() == b"panic"
+
+
+def _stat_with(result, **changed):
+    """A stat result's own fields, some of them as another filesystem or system would report them."""
+    fields = {name: getattr(result, name) for name in dir(result) if name.startswith("st_")}
+    return SimpleNamespace(**{**fields, **changed})
 
 
 def _zero_identity(result):
-    fields = {name: getattr(result, name) for name in dir(result) if name.startswith("st_")}
-    return SimpleNamespace(**{**fields, "st_dev": 0, "st_ino": 0})
+    return _stat_with(result, st_dev=0, st_ino=0)
 
 
 def _windows_shape(monkeypatch):
@@ -246,41 +271,79 @@ def test_a_write_that_makes_no_progress_fails_instead_of_spinning(tmp_path, monk
     assert len(stalled) == 1 and not list((tmp_path / "state").iterdir())
 
 
+def _read_only_at_the_name(flag, *, names=1):
+    """A read-only file at the input's name, held by ``names`` names; returns them."""
+    flag.parent.mkdir(exist_ok=True)
+    if flag.exists():
+        flag.unlink()
+    flag.write_bytes(b"panic")
+    held = [flag, *(flag.with_name(f"other-name-{n}") for n in range(1, names))]
+    for other in held[1:]:
+        os.link(flag, other)
+    flag.chmod(0o444)
+    return held
+
+
+@pytest.mark.parametrize("names", [1, 2])
 @pytest.mark.parametrize("when", ["older", "placed"])
-def test_the_windows_shape_never_changes_a_file_another_name_holds(tmp_path, monkeypatch, when):
-    """#5015 X7, Windows simulated: Windows changes a file's read-only attribute for every name of it, so a read-only
-    file another name also holds is never made writable. An older flag of that kind is only replaced; one that takes
-    the name after the rename leaves the input unconfirmed. The other name stays read-only either way."""
+def test_the_windows_shape_never_changes_a_read_only_file_at_the_name(tmp_path, monkeypatch, when, names):
+    """#5015 F8 (Astra; X7 before it), Windows simulated: the read-only attribute is changed by name only there, so a
+    link that took the name since the writer's look would be followed, and every other name of the file changes with
+    it. The writer changes none: a read-only file at the name, older than the write or placed after its rename, leaves
+    the input unconfirmed at once (no retry helps it), as it was, and no temporary file stays."""
     _windows_shape(monkeypatch)
-    flag, other = _flag(tmp_path), tmp_path / "state" / "other-name"
-    flag.parent.mkdir()
-    other.write_bytes(b"panic")
-    other.chmod(0o444)
-
-    def linked():
-        if flag.exists():
-            flag.unlink()
-        os.link(other, flag)
-
+    flag, held, changed, slept = _flag(tmp_path), [], [], []
     if when == "older":
-        linked()
-        if os.name == "nt":  # Windows replaces no read-only file: the input stays unconfirmed (docs/PERSISTENCE.md)
-            with pytest.raises(OSError):
-                write_panic_input(tmp_path)
-        else:
-            write_panic_input(tmp_path)
-            assert flag.read_bytes() == b"panic" and not os.path.samefile(flag, other)
-    else:
-        with pytest.raises(OSError):
-            write_panic_input(tmp_path, placed=linked)
-        assert os.path.samefile(flag, other)
-    assert not other.stat().st_mode & stat.S_IWUSR
+        held = _read_only_at_the_name(flag, names=names)
+    real_chmod, placing = os.chmod, []
+
+    def placed():
+        placing.append(True)
+        if when == "placed":
+            held.extend(_read_only_at_the_name(flag, names=names))
+        placing.clear()
+
+    def chmod(path, mode, *args, **kwargs):
+        if not placing:
+            changed.append(path)
+        real_chmod(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(os, "chmod", chmod)
+    monkeypatch.setattr(installation_stop.time, "sleep", slept.append)
+    with pytest.raises(OSError) as refused:
+        write_panic_input(tmp_path, placed=placed)
+    assert refused.value.errno == errno.EROFS and not isinstance(refused.value, PermissionError)
+    assert changed == [] and slept == []
+    assert len(held) == names and sorted(flag.parent.iterdir()) == sorted(held)
+    assert all(name.read_bytes() == b"panic" and not name.stat().st_mode & stat.S_IWUSR for name in held)
 
 
-@pytest.mark.parametrize("shape", ["hard_link", "zero_identity", "other_identity"])
+def test_a_read_only_flag_leaves_the_press_unconfirmed_and_the_stop_runs(tmp_path, monkeypatch):
+    """#5015 F8, at the door: on Windows a read-only file at the name makes this Panic unconfirmed until someone removes
+    it. The press is accepted and its stop runs at once, the door's confirmation and the exit's own last write both
+    answer "not saved" without spending their bounds, and the file is as it was."""
+    import time
+
+    _windows_shape(monkeypatch)
+    flag, stopped, started = _flag(tmp_path), threading.Event(), time.monotonic()
+    _read_only_at_the_name(flag)
+    bridge = SimpleNamespace(panic=server_control.PanicIngress(stopped.set, tmp_path))
+    try:
+        assert server_control.request_panic(bridge, "/panic", data_dir=tmp_path) is True and stopped.wait(5)
+        assert server_control.panic_input_written(30, tmp_path) is False
+        assert server_control._panic_input_saved(tmp_path) is False
+        assert time.monotonic() - started < 10  # answered by the refusal, never by the bound
+    finally:
+        _join_publications()
+        _join_ingress()
+    assert flag.read_bytes() == b"panic" and not flag.stat().st_mode & stat.S_IWUSR
+
+
+@pytest.mark.parametrize("shape", ["hard_link", "zero_identity", "other_identity", "reparse"])
 def test_boot_empties_only_the_singly_linked_file_its_receipt_names(tmp_path, monkeypatch, shape):
     """R6: emptying in place needs a regular, singly linked file with a real identity, the one its receipt names.
-    Anything ambiguous keeps reading Panic, as a standing Panic would, until it is removed."""
+    Anything ambiguous keeps reading Panic, as a standing Panic would, until it is removed. ``reparse``: a Windows
+    reparse point reports a regular file's mode, so its attribute is what tells it apart (Carbon R4-3)."""
     write_panic_input(tmp_path)
     flag = _flag(tmp_path)
     if shape == "hard_link":
@@ -293,12 +356,16 @@ def test_boot_empties_only_the_singly_linked_file_its_receipt_names(tmp_path, mo
         received = panic_input(tmp_path)
         if shape == "other_identity":
             received = {**received, "mtime_ns": received["mtime_ns"] + 1}
-        extinguish_input(tmp_path, received)
+        if shape == "reparse":
+            real_lstat = os.lstat
+            m.setattr(os, "lstat", lambda path, *a, **kw: _stat_with(
+                real_lstat(path, *a, **kw), st_file_attributes=stat.FILE_ATTRIBUTE_REPARSE_POINT))
+        assert extinguish_input(tmp_path, received) is False
     assert flag.read_bytes() == b"panic"
     if shape == "hard_link":
         assert (tmp_path / "another-name").read_bytes() == b"panic"
     write_panic_input(tmp_path)  # control: the plain case still empties
-    extinguish_input(tmp_path, panic_input(tmp_path))
+    assert extinguish_input(tmp_path, panic_input(tmp_path)) is True
     assert flag.read_bytes() == b""
 
 
@@ -410,36 +477,64 @@ def test_a_press_latches_its_stop_before_the_data_folder_is_walked(tmp_path, mon
         _join_ingress()
 
 
-def test_the_bridge_door_writes_and_confirms_the_doors_own_folder(tmp_path):
-    """W2 (Carbon C-1): an embedded Host Service or a custom drive root passes its folder through the bridge's door,
-    which writes there and nowhere else; that is what the door confirms."""
-    server_folder, door_folder = tmp_path / "server", tmp_path / "door"
-    bridge = SimpleNamespace(panic=server_control.PanicIngress(lambda: None, server_folder))
+@pytest.mark.parametrize("runner", ["thread", "caller"])
+def test_the_bridge_door_writes_confirms_and_stops_in_the_presss_own_folder(tmp_path, monkeypatch, runner):
+    """W2 (Carbon C-1), F4 (Astra): an embedded Host Service or a custom drive root passes its folder through the
+    bridge's door, which writes there and nowhere else; that is what the door confirms, and its stop gets that folder,
+    not the one the door was built for. A press that names none, or the door's own, calls the stop as it was bound.
+    ``caller``: no thread starts for the stop, so the press itself runs it."""
+    server_folder, door_folder, stops = tmp_path / "server", tmp_path / "door", []
+    door = server_control.PanicIngress(lambda *folder: stops.append(folder), server_folder)
+    if runner == "caller":
+        real_start = threading.Thread.start
+
+        def start(thread):
+            if thread.name == "panic-ingress":
+                raise RuntimeError("can't start new thread (simulated)")
+            real_start(thread)
+
+        monkeypatch.setattr(threading.Thread, "start", start)
     try:
-        assert server_control.request_panic(bridge, "/panic", data_dir=door_folder) is True
+        assert server_control.request_panic(SimpleNamespace(panic=door), "/panic", data_dir=door_folder) is True
         assert server_control.panic_input_written(2, door_folder) is True
+        _join_ingress()
+        assert stops == [(door_folder,)] and not _flag(server_folder).exists()
+        assert door.request("/panic") is True and door.request("/panic", data_dir=server_folder) is True
+        assert server_control.panic_input_written(2, server_folder) is True
+        _join_ingress()
     finally:
         _join_publications()
         _join_ingress()
-    assert _flag(door_folder).read_bytes() == b"panic" and not _flag(server_folder).exists()
+    assert stops[1:] == [(), ()] and _flag(door_folder).read_bytes() == b"panic"
 
 
 @pytest.mark.parametrize("door", ["bridge", "startup"])
 def test_the_servers_doors_and_their_stop_keep_one_data_folder(tmp_path, monkeypatch, door):
-    """X4 (round 3, Astra; Carbon C3-2): the server's own wiring, the dialogue's bridge door the lifespan binds to its
-    drive root and the startup callback a door reaches before any bridge, hands the stop (``_startup_owner_command``
-    to ``_execute_panic_stop``) the folder the door published to. The coordinator's own write, its confirmation and
-    its drain stay there: nothing lands in the process's configured folder. Only the coordinator's body is a stand-in
-    that writes and confirms as its last step does; no stop runs and no process is signalled."""
+    """X4 (round 3, Astra; Carbon C3-2), F4 (round 4, Astra): the server's own wiring, the dialogue's bridge door the
+    lifespan binds to its drive root and the startup callback a door reaches before any bridge, hands the stop
+    (``_startup_owner_command`` to ``_execute_panic_stop``) the folder the press named, here another one than the
+    bridge was built for. The coordinator's own write, its confirmation, its drain and its last settings write (the
+    controls turned Off) stay there: nothing of them lands in the bridge's folder, and the process's configured one
+    keeps its controls. Only the coordinator's body is a stand-in that runs its real last steps; no stop runs and no
+    process is signalled."""
     import server
-    from supervisor import events, message_bus, state
+    from supervisor import events, message_bus
+    from tests._budget_pause_exact_helpers import _install_queue
+    from tests.test_state_authority import _prior
 
-    started, custom, stops = tmp_path / "started", tmp_path / "custom", []
+    started, built, custom, stops = tmp_path / "started", tmp_path / "built", tmp_path / "custom", []
+    _queue, state, _workers = _install_queue(started, monkeypatch)
+    state.save_state(_prior())
+    for folder in (built, custom):
+        (folder / "state").mkdir(parents=True)
+        (folder / "state/state.json").write_text(json.dumps(_prior()), encoding="utf-8")
 
     def coordinator(_consciousness, _kill_workers, *, data_dir, panic_exit_code, log):
         stops.append(data_dir)
         server_control.publish_panic_input(data_dir)
-        assert server_control._panic_input_saved(data_dir) is True  # the real coordinator's last write attempt
+        assert server_control._panic_input_saved(data_dir) is True  # the real coordinator's last write attempts
+        server_control._persist_panic_controls(data_dir)
+        stops.append("saved")
 
     monkeypatch.setattr(server, "DATA_DIR", started)
     monkeypatch.setattr(server, "_execute_panic_stop_impl", coordinator)
@@ -449,12 +544,11 @@ def test_the_servers_doors_and_their_stop_keep_one_data_folder(tmp_path, monkeyp
     monkeypatch.setattr(message_bus, "LocalChatBridge", lambda _settings: SimpleNamespace())
     monkeypatch.setattr(message_bus, "init", lambda **_kw: None)
     monkeypatch.setattr(message_bus, "try_get_bridge", lambda: None)
-    monkeypatch.setattr(state, "load_state", lambda: {})
     monkeypatch.setattr(utils, "set_log_sink", lambda _sink: None)
     monkeypatch.setattr(events, "make_server_log_sink", lambda *_a: None)
     try:
         if door == "bridge":
-            accepted = server_control.request_panic(server._open_dialogue({}, drive_root=custom), "/panic",
+            accepted = server_control.request_panic(server._open_dialogue({}, drive_root=built), "/panic",
                                                     data_dir=custom)
         else:
             accepted = server_control.request_panic(None, "/panic", data_dir=custom,
@@ -464,8 +558,11 @@ def test_the_servers_doors_and_their_stop_keep_one_data_folder(tmp_path, monkeyp
     finally:
         _join_publications()
         _join_ingress()
-    assert stops == [custom], stops
-    assert _flag(custom).read_bytes() == b"panic" and not _flag(started).exists()
+    assert stops == [custom, "saved"], stops
+    assert _flag(custom).read_bytes() == b"panic" and not _flag(started).exists() and not _flag(built).exists()
+    consciousness = {folder.name: json.loads((folder / "state/state.json").read_text(encoding="utf-8"))[
+        "bg_consciousness_enabled"] for folder in (started, built, custom)}
+    assert consciousness == {"started": True, "built": True, "custom": False}
 
 
 @pytest.mark.skipif(os.name == "nt", reason="Windows resolves '..' lexically: link\\.. is the link's own folder")

@@ -73,12 +73,16 @@ def test_received_panic_survives_failed_emptying_and_a_new_panic_is_new(tmp_path
     "before_open",
     pytest.param("after_open", marks=pytest.mark.skipif(
         os.name == "nt", reason="a POSIX interleave: Windows refuses to replace a file open without delete sharing")),
+    pytest.param("after_check", marks=pytest.mark.skipif(
+        os.name == "nt", reason="a POSIX interleave: Windows refuses to replace a file open without delete sharing")),
     "sharing",
 ])
 def test_emptying_never_touches_a_newer_input(tmp_path, monkeypatch, newer):
-    """Another process's Panic may replace the name around boot's emptying; no lock and no second look (#5015).
-    ``sharing`` is the Windows shape on every platform: the other writer, on its own thread, is refused while the
-    emptying's descriptor is open (a sharing violation), and its bounded retry lands once that descriptor closed."""
+    """Another process's Panic may replace the name around boot's emptying; no lock (#5015). ``after_check``: between
+    the descriptor's check and its emptying, so the old file is emptied and the name is looked at again: it holds
+    another file, and the answer is never "emptied" (F3). ``sharing`` is the Windows shape on every platform: the other
+    writer, on its own thread, is refused while the emptying's descriptor is open (a sharing violation), and its
+    bounded retry lands once that descriptor closed, after the answer."""
     import threading
     from ouroboros import installation_stop, utils
     from ouroboros.utils import write_bytes_atomic
@@ -113,15 +117,21 @@ def test_emptying_never_touches_a_newer_input(tmp_path, monkeypatch, newer):
             assert refused.wait(5)
         return fd
 
+    def checking(fd):
+        checked = os.fstat(fd)
+        if newer == "after_check":
+            write_bytes_atomic(flag, b"panic")
+        return checked
+
     def closing(fd):
         os.close(fd)
         held.clear()
 
     with monkeypatch.context() as m:
         m.setattr(installation_stop, "os", SimpleNamespace(
-            lstat=os.lstat, open=racing_open, fstat=os.fstat, ftruncate=os.ftruncate, close=closing, O_RDWR=os.O_RDWR))
+            lstat=os.lstat, open=racing_open, fstat=checking, ftruncate=os.ftruncate, close=closing, O_RDWR=os.O_RDWR))
         m.setattr(utils, "os", _SharingOs())
-        installation_stop.extinguish_input(tmp_path, received)
+        assert installation_stop.extinguish_input(tmp_path, received) is (newer == "sharing")
         if newer == "sharing":
             writer.join(5)
             assert not writer.is_alive()
@@ -251,6 +261,7 @@ def test_a_received_input_that_cannot_be_emptied_lets_later_starts_resume(tmp_pa
     assert flag.read_bytes() == b"panic" and not installation_panic(tmp_path) and not panic_blocks_wake(tmp_path)
     named = [record for record in caplog.records if str(flag) in record.getMessage()]
     assert [record.levelno for record in named] == [logging.ERROR]
+    assert "This start goes on" in named[0].getMessage()
 
 
 def _boot_stubs(monkeypatch, workers):
@@ -308,7 +319,7 @@ def test_a_received_input_left_in_place_is_read_again_before_anything_resumes(tm
 def test_the_start_that_takes_the_receipt_names_an_input_it_cannot_empty(tmp_path, monkeypatch, caplog, after):
     """#5015 X3: the start that took the receipt reads the name again when the emptying fails, as later starts do:
     the same file is named once, as one to remove; a new input written since is named as a new Panic standing,
-    never as one to remove."""
+    never as one to remove. This start holds its work, so its message never says it goes on (Opus R4-5)."""
     import logging
 
     from ouroboros import installation_stop
@@ -340,7 +351,57 @@ def test_the_start_that_takes_the_receipt_names_an_input_it_cannot_empty(tmp_pat
     named = [record.getMessage() for record in caplog.records
              if record.levelno == logging.ERROR and str(flag) in record.getMessage()]
     assert len(named) == 1 and ("remove it" in named[0]) is (after == "same"), named
+    assert "goes on" not in named[0]
     assert installation_panic(tmp_path) is (after == "new")
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows replaces and removes no file a handle holds open")
+@pytest.mark.parametrize("during", ["replaced", "rewritten", "removed"])
+def test_an_input_that_arrives_while_the_received_one_is_emptied_is_a_new_panic(tmp_path, monkeypatch, during):
+    """#5015 F3 (Astra): a Panic took the name between boot's check of the received file (``fstat``) and its emptying
+    (``ftruncate``), or an older launcher rewrote that very file right after it. The name is looked at again before
+    anything resumes: the new input stands as Panic, its controls Off and the old receipt unchanged, and neither the
+    recovery step nor ``pending_restart_verify.json`` starts work. A name only removed holds nothing (control)."""
+    from ouroboros import installation_stop
+    from ouroboros.utils import write_bytes_atomic
+    from supervisor import worker_chat_lane
+    from tests.test_state_authority import _prior
+
+    _q, state, workers = _install_queue(tmp_path, monkeypatch)
+    state.save_state(_prior())
+    flag = tmp_path / "state/panic_stop.flag"
+    installation_stop.write_panic_input(tmp_path)
+    os.utime(flag, ns=(10**18, 10**18))  # received long ago: a rewrite shows even in a coarse file clock
+    received = panic_input(tmp_path)
+    state.update_state(lambda live: live.update({PANIC_RECEIPT: received}), confirm=(PANIC_RECEIPT,))
+    (tmp_path / "state/pending_restart_verify.json").write_text("{}", encoding="utf-8")
+    raced = []
+
+    class _RacingOs:
+        def __getattr__(self, name):
+            return getattr(os, name)
+
+        @staticmethod
+        def ftruncate(fd, size):
+            raced.append(size)
+            if during == "replaced":
+                write_bytes_atomic(flag, b"panic")
+            if during == "removed":
+                flag.unlink()
+            os.ftruncate(fd, size)
+            if during == "rewritten":
+                flag.write_bytes(b"panic")
+
+    monkeypatch.setattr(installation_stop, "os", _RacingOs())
+    admitted, recovered = _boot_stubs(monkeypatch, workers)
+    worker_chat_lane.auto_resume_after_restart()
+    assert raced == [0] and state.load_state()[PANIC_RECEIPT] == received
+    if during == "removed":
+        assert recovered == [7] and admitted == [7] and not installation_panic(tmp_path)
+        return
+    assert recovered == [] and admitted == [], "neither the recovery step nor the restart's auto-resume ran"
+    assert flag.read_bytes() == b"panic" and installation_panic(tmp_path)
+    assert state.load_state()["bg_consciousness_enabled"] is False
 
 
 def test_a_receipt_a_recovered_state_has_not_confirmed_names_no_input(tmp_path, monkeypatch):
@@ -375,6 +436,42 @@ def test_a_receipt_a_recovered_state_has_not_confirmed_names_no_input(tmp_path, 
     recovered(identity, "owner_chat_id")
     assert installation_stop.receipt_names(tmp_path, identity) and not installation_panic(tmp_path, strict_receipt=True)
     assert installation_stop.door_input(tmp_path) == {} and launcher_bootstrap.standing_panic(tmp_path, {}, log) == ""
+
+
+_UNKNOWN_MARKS = [True, False, 0, "", "backup", [], [PANIC_RECEIPT], *({"unconfirmed": shape} for shape in (
+    True, False, 0, 7, "", PANIC_RECEIPT, {}, {PANIC_RECEIPT: True}, [7], [[PANIC_RECEIPT]], ["owner_chat_id", None]))]
+_KNOWN_MARKS = [None, {}, {"unconfirmed": None}, {"unconfirmed": []}, {"unconfirmed": ["owner_chat_id"]}]
+
+
+@pytest.mark.parametrize("mark", _UNKNOWN_MARKS + _KNOWN_MARKS, ids=lambda mark: json.dumps(mark))
+def test_a_recovery_mark_of_any_unexpected_shape_leaves_the_receipt_unknown(tmp_path, monkeypatch, mark):
+    """#5015 F2 (Astra): the store's recovery writes an object whose ``unconfirmed`` is a list of names. Any other shape
+    proves nothing about the receipt beside it, so it is unknown in every reader, and none raises anything but its own
+    refusal: the gates and the boot door keep the input as Panic, the strict readers raise ``ValueError``, the launcher
+    takes its limited close. No mark, or a list that does not name the receipt, leaves the receipt known."""
+    import logging
+
+    from ouroboros import installation_stop, launcher_bootstrap
+
+    (tmp_path / "state").mkdir()
+    (tmp_path / "state/panic_stop.flag").write_bytes(b"panic")
+    identity, log = panic_input(tmp_path), logging.getLogger(__name__)
+    monkeypatch.setattr(launcher_bootstrap.time, "sleep", lambda _seconds: None)
+    state = {PANIC_RECEIPT: identity, "_recovery": mark}
+    (tmp_path / "state/state.json").write_text(json.dumps(state), encoding="utf-8")
+    known = mark in _KNOWN_MARKS
+    assert installation_stop.panic_received(tmp_path, identity) is known
+    assert installation_panic(tmp_path) is not known
+    assert installation_stop.door_input(tmp_path) == ({} if known else identity)
+    assert launcher_bootstrap.standing_panic(tmp_path, {}, log) == ("" if known else "unreadable")
+    for strict_read, answer in ((lambda: installation_stop.panic_received(tmp_path, identity, strict=True), True),
+                                (lambda: installation_stop.receipt_names(tmp_path, identity), True),
+                                (lambda: installation_panic(tmp_path, strict_receipt=True), False)):
+        if known:
+            assert strict_read() is answer
+        else:
+            with pytest.raises(ValueError):
+                strict_read()
 
 
 def test_a_start_after_a_state_recovery_takes_the_input_its_copied_receipt_names_as_panic(tmp_path, monkeypatch):
@@ -691,6 +788,47 @@ def test_one_byte_rule_and_only_a_read_error_keeps_the_installation_veto(tmp_pat
     assert evolution_lifecycle.evolution_stop_reason({}) == "panic_flag_unknown"
 
 
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="no FIFO on this system")
+@pytest.mark.parametrize("entry", ["fifo", "device", "link_to_fifo"])
+@pytest.mark.parametrize("reader", ["panic_input", "installation_panic", "door_input", "import_legacy_restart"])
+def test_an_input_that_is_no_regular_file_is_refused_before_it_is_read(tmp_path, reader, entry):
+    """#5015 F6 (Astra): the type is checked before a byte is read, and nothing waits: a FIFO (no writer ever comes) or
+    a device at the name, or behind a link there, is an input nobody can read. The gates keep it as Panic, as the shell
+    beside them does; the readers that name the input raise. Each read runs on its own thread, so one that waits fails
+    this test instead of hanging it."""
+    import threading
+
+    from ouroboros import installation_stop
+
+    flag = tmp_path / "state/panic_stop.flag"
+    flag.parent.mkdir()
+    pipe = flag if entry == "fifo" else tmp_path / "pipe"
+    if entry == "device":
+        flag.symlink_to(os.devnull)
+    else:
+        os.mkfifo(pipe)
+        if entry == "link_to_fifo":
+            flag.symlink_to(pipe)
+    read = getattr(dr if reader == "import_legacy_restart" else installation_stop, reader)
+    answers = []
+
+    def look():
+        try:
+            answers.append(read(tmp_path))
+        except OSError as exc:
+            answers.append(type(exc))
+
+    looking = threading.Thread(target=look, name="fixture-reader", daemon=True)
+    looking.start()
+    looking.join(5)
+    waited = looking.is_alive()
+    if waited:  # an older reader waits in its open: one writer that comes and goes ends it
+        os.close(os.open(pipe, os.O_WRONLY | os.O_NONBLOCK))
+        looking.join(5)
+    assert not waited and not looking.is_alive()
+    assert answers == [{"installation_panic": True, "door_input": None}.get(reader, OSError)]
+
+
 @pytest.mark.parametrize("entry", [
     pytest.param("mode", marks=pytest.mark.skipif(os.name == "nt", reason="Windows reads a file of any mode")),
     "folder",  # unreadable on every system
@@ -766,8 +904,13 @@ def test_android_reader_cli_recognizes_the_receipt_without_product_import(tmp_pa
     state.mkdir()
     (state / "panic_stop.flag").write_text("panic", encoding="utf-8")
     command = [sys.executable, "-I", "-S", installation_stop.__file__, str(tmp_path)]
-    assert subprocess.run(command, check=False).returncode == 0
+
+    def answer(*arguments):
+        done = subprocess.run([*command, *arguments], check=False, capture_output=True, text=True)
+        return done.returncode, done.stdout.strip()
+
+    assert answer() == answer("--answer") == (0, "")
     (state / "state.json").write_text(json.dumps({PANIC_RECEIPT: panic_input(tmp_path)}), encoding="utf-8")
-    absent = subprocess.run(command, check=False, capture_output=True, text=True)
-    assert absent.returncode == 1 and absent.stdout.strip() == "no-panic"  # its own answer, never just exit 1 (#5015)
+    assert answer("--answer") == (1, "no-panic")  # its own answer, never just exit 1 (#5015)
+    assert answer() == (1, "")  # an older core-control passes this output on as its own: exit codes only (Opus R4-1)
     assert subprocess.run(command[:-1], check=False, capture_output=True).returncode == 2

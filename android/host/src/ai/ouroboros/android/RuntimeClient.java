@@ -27,11 +27,12 @@ final class RuntimeClient {
         return request(path, method, new JSONObject());
     }
 
-    /** Panic over HTTP: done only when the core says its stop is saved ({@code "persisted": true}); any other
-     *  success, an older core's answered before its save included, confirms nothing (#5015). */
+    /** Panic over HTTP: done only when the core says its stop is saved ({@code "persisted": true}, that very value:
+     *  optBoolean takes the string "true" too); any other success, an older core's answered before its save
+     *  included, confirms nothing (#5015). */
     static JSONObject panic() throws Exception {
         JSONObject reply = request("/api/command", "POST", new JSONObject().put("cmd", "/panic"));
-        if (reply == null || !reply.optBoolean("persisted"))
+        if (reply == null || !Boolean.TRUE.equals(reply.opt("persisted")))
             throw new Unconfirmed("The core did not say the stop is saved", null);
         return reply;
     }

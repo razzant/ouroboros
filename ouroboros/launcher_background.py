@@ -47,6 +47,7 @@ from ouroboros.desktop_autostart import BACKGROUND_ENV, keep_running_choice, set
 from ouroboros.desktop_notifications import UNAVAILABLE, capability, native_notifier, platform_name, refused
 from ouroboros.launcher_appearance import NativeAppearance
 from ouroboros.launcher_page_zoom import PageZoom
+from ouroboros.launcher_server_reaper import yield_to_panic_exit
 from ouroboros.launcher_window_chrome import WindowChrome
 from ouroboros.platform_layer import request_native_attention, signal_pid
 
@@ -426,7 +427,7 @@ class Background:
     """The desktop window's close policy, its indicator (None where there is none) and the way back."""
 
     def __init__(self, exit_launcher, read_port, shutdown_event, *, panic_child=lambda: (None, None),
-                 owner_exit=None) -> None:
+                 owner_exit=None, panic_exiting=None) -> None:
         cls = indicator_class()
         self._close = exit_launcher  # the launcher's close body: stop the agent, clean up, ``leave``
         self._closing = False  # that body runs now, on the one closer thread
@@ -450,6 +451,7 @@ class Background:
         self.app_quit = threading.Event()  # AppKit's terminate before the main window waits for this process's exit
         self.owner_exit = owner_exit or threading.Event()  # set when an owner gesture, not a lost UI, exits
         self.panic = threading.Event()
+        self.panic_exiting = panic_exiting or threading.Event()  # the lifecycle's Panic exit owns the process (#5015)
         self.window = None
         self.native_ready = False
         self.indicator = cls(self) if cls is not None else None
@@ -636,6 +638,13 @@ class Background:
                 with self._closer_lock:
                     self._closing = self._owner_late = False
 
+    def panic_owns_exit(self) -> bool:
+        """True once this launcher's own Panic was accepted: its non-daemon coordinator persists and exits, so the
+        caller returns. The lifecycle's Panic exit owns the process too: this thread never returns over it
+        (``yield_to_panic_exit``)."""
+        yield_to_panic_exit(self.panic_exiting)
+        return self.panic.is_set()
+
     def leave(self, release_lock, code: int = 0, *, decide=lambda: None) -> None:
         """The close body's terminal exit: make the Quit decision (``decide``: Quit's engine stop, ``"not_requested"``
         without one) while the icon and its Panic stay, remove the icon, release the lock, then exit, unless an accepted
@@ -646,7 +655,7 @@ class Background:
         made = []  # this exit's decisions, True for a stop
 
         def decided(removed: bool) -> None:
-            while not self.panic.is_set():
+            while not self.panic_owns_exit():
                 with self._closer_lock:
                     owed = not made or (self._owner_late and not made[-1] and len(made) < 2)
                     self._owner_late = False
@@ -662,15 +671,18 @@ class Background:
         decided(removed=False)
         stop_tray_before_exit(last_decision_then_release)
         with self._terminal:
-            if not self.panic.is_set():
+            if not (self.panic.is_set() or self.panic_exiting.is_set()):
                 os._exit(code)
+        yield_to_panic_exit(self.panic_exiting)  # no wait under the lock Panic's acceptance takes
         with self._closer_lock:  # Panic owns the exit: this one did not leave, so admission is no longer closed
             self._sealed = False
 
     def ended_before_main(self, decide) -> None:
         """A pre-main window whose close ends the app returned its loop: with no exit admitted, the owner closed it,
         a Quit by ``closing``'s rule without close hooks (unless keep-running is saved), then ``decide`` (Quit's engine
-        stop). An admitted exit's body decided already; an accepted Panic owns the exit, so nothing waits here."""
+        stop). An admitted exit's body decided already; an accepted Panic owns the exit, so nothing waits here, and
+        the lifecycle's Panic exit is never returned over."""
+        yield_to_panic_exit(self.panic_exiting)
         owner = keep_running_choice() != "true"
         with self._closer_lock:
             if self._admitted or self.panic.is_set():

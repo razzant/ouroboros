@@ -305,10 +305,13 @@ class PanicIngress:
         self._owner = [False, None]
 
     def request(self, text: str, *, source="web", user_id=0, chat_id=0, evidence=None, data_dir=None) -> bool:
-        """``data_dir``: the door's data folder, whose publication it confirms (default: this door's)."""
+        """``data_dir``: the door's data folder, whose publication it confirms (default: this door's). The stop is
+        bound to this door's own folder; a press for another one takes that folder to it (``stop(folder)``), so its
+        input, its stop and its controls keep one (#5015)."""
         if self._stop is None or not str(text).strip().lower().startswith("/panic"):
             return False
         root = self._data_dir if data_dir is None else pathlib.Path(data_dir)
+        stop = self._stop if root == self._data_dir else lambda: self._stop(root)
         pair = self._owner[1]
         if source != "web":
             positive = type(user_id) is int and type(chat_id) is int and user_id > 0 and chat_id > 0
@@ -323,7 +326,7 @@ class PanicIngress:
         # Do not wait for the supervisor, the chat ingress lock, a fresh state
         # read, or a shared executor slot. Existing emergency owners do the stop.
         try:
-            threading.Thread(target=self._stop, name="panic-ingress", daemon=True).start()
+            threading.Thread(target=stop, name="panic-ingress", daemon=True).start()
             started = True
         except Exception:
             started = False
@@ -344,7 +347,7 @@ class PanicIngress:
             logging.getLogger(__name__).exception("Panic source recording unavailable")
         if not started:
             # Acceptance is irrevocable: the restart watcher already yields to us.
-            self._stop()
+            stop()
         return True
 
 
@@ -356,7 +359,7 @@ def request_panic(bridge, text: str, *, startup_owner_command=None, evidence=Non
     senders need the bridge's positively bound owner pair even during startup,
     or a slot the door observed positively free (``PanicIngress``).
     ``data_dir``: the door's data folder, whose publication it confirms (the bridge's door's and the startup
-    callback's); the startup callback's stop takes it too, so its own writes and drain stay there (#5015).
+    callback's); either stop takes it too, so its own writes and drain stay there (#5015).
     """
     panic = getattr(bridge, "panic", None)
     identity = {"source": source, "user_id": user_id, "chat_id": chat_id}
@@ -902,15 +905,16 @@ def _write_panic_flag(data_dir: pathlib.Path) -> None:
 
 def _persist_panic_controls(data_dir: pathlib.Path) -> None:
     """Panic is an owner stop: disable evolution and consciousness as KNOWN controls
-    (short lock, never unlocked), record the evolution stop intent, close the campaign
-    without git cleanup and drop a queued promotion. Each step is independent."""
+    (short lock, never unlocked) in ``data_dir``, the folder its input is saved in, record the
+    evolution stop intent, close the campaign (both beside this process's queue) without git
+    cleanup and drop a queued promotion. Each step is independent."""
     from ouroboros.post_task_evolution import drop_pending_request
     from supervisor import state
     from supervisor.evolution_lifecycle import complete_evolution_campaign, record_evolution_stop_intent
 
     failures = []
     for step in (
-        lambda: state.update_state(_panic_controls, confirm=PANIC_CONTROL_KEYS, lock_timeout_sec=0.5),
+        lambda: state.update_state_for(data_dir, _panic_controls, confirm=PANIC_CONTROL_KEYS, lock_timeout_sec=0.5),
         lambda: record_evolution_stop_intent("panic", "panic stop"),
         # cleanup_worktree=False: Panic never runs git stash/reset; the flag + boot reconcile own it.
         lambda: complete_evolution_campaign("panic stop", status="stopped", cleanup_worktree=False),

@@ -250,7 +250,7 @@ def test_foreground_service_type_discloses_background_location_grant(lifecycle_j
     lifecycle_java(scenario)
 
 
-REPLY_STUBS = {  # Android's org.json: a checked JSONException, and a cut object does not parse
+REPLY_STUBS = {  # Android's org.json: a checked JSONException, a cut object does not parse, optBoolean takes "true"
     "org/json/JSONException.java": """package org.json; public class JSONException extends Exception {
         public JSONException(String m) { super(m); }}""",
     "org/json/JSONObject.java": """package org.json; public class JSONObject {
@@ -262,7 +262,12 @@ REPLY_STUBS = {  # Android's org.json: a checked JSONException, and a cut object
         }
         public JSONObject put(String key, Object value) throws JSONException {
             text = "{\\"" + key + "\\":\\"" + value + "\\"}"; return this; }
-        public boolean optBoolean(String key) { return text.replace(" ", "").contains("\\"" + key + "\\":true"); }
+        public Object opt(String key) {
+            String flat = text.replace(" ", ""), name = "\\"" + key + "\\":";
+            if (!flat.contains(name)) return null;
+            String value = flat.substring(flat.indexOf(name) + name.length()).split("[,}]")[0];
+            return value.equals("true") || value.equals("false") ? (Object) Boolean.valueOf(value) : value.replace("\\"", ""); }
+        public boolean optBoolean(String key) { return "true".equalsIgnoreCase(String.valueOf(opt(key))); }
         public String toString() { return text; }}""",
     "ai/ouroboros/android/ReplyTest.java": """package ai.ouroboros.android;
 public class ReplyTest {
@@ -290,6 +295,8 @@ def _reply(status, body, length=None, headers=""):
 _CORE = {  # what the scripted core does once it has read one whole request
     "ok": lambda c, _l: c.sendall(_reply("200 OK", b'{"status":"ok","persisted":true}')),
     "old_core": lambda c, _l: c.sendall(_reply("200 OK", b'{"status":"ok"}')),  # answered before any save
+    "said_true": lambda c, _l: c.sendall(_reply("200 OK", b'{"status":"ok","persisted":"true"}')),
+    "said_false": lambda c, _l: c.sendall(_reply("200 OK", b'{"status":"ok","persisted":false}')),
     "unconfirmed": lambda c, _l: c.sendall(_reply("503 Service Unavailable",
                                                   b'{"error":"not saved","code":"panic_unconfirmed"}')),
     "refusal": lambda c, _l: c.sendall(_reply("503 Service Unavailable",
@@ -378,6 +385,8 @@ def runtime_reply(tmp_path_factory):
 @pytest.mark.parametrize("behaviour,outcome", [
     ("ok", 'OK {"status":"ok","persisted":true}'),
     ("old_core", "UNCONFIRMED The core did not say the stop is saved"),  # a success without the saved stop
+    ("said_true", "UNCONFIRMED The core did not say the stop is saved"),  # a string is not the core's own answer
+    ("said_false", "UNCONFIRMED The core did not say the stop is saved"),
     ("unconfirmed", "UNCONFIRMED HTTP 503"),
     ("refusal", "FAILED java.io.IOException: HTTP 503"),  # a complete refusal: no stop was taken
     ("refused", "FAILED java.net.ConnectException"),  # never connected: ordinary failure

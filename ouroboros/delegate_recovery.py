@@ -163,16 +163,13 @@ def prepare_owner_restart(root: Any, *, legacy: bool = False) -> dict:
 
 def import_legacy_restart(root: Any) -> None:
     """Translate old flags once at boot, never from a work decision."""
-    from ouroboros.installation_stop import _identity, extinguish_input
+    from ouroboros.installation_stop import extinguish_input, panic_input_path, read_input
 
     row = active_restart_transaction(root)
-    state = pathlib.Path(root) / "state"
-    old_flag = state / _LEGACY_RESTART_FLAG
-    compat = state / "panic_stop.flag"
+    old_flag = pathlib.Path(root) / "state" / _LEGACY_RESTART_FLAG
     try:
-        with compat.open("rb") as stream:  # bytes, as every reader of that file (``installation_stop.panic_input``)
-            legacy = stream.read().strip() == _LEGACY_RESTART_BYTE.encode()
-            old_byte = _identity(os.fstat(stream.fileno())) if legacy else {}
+        content, identity = read_input(panic_input_path(root))  # bytes, never waiting: as every reader of that file
+        old_byte = identity if content == _LEGACY_RESTART_BYTE.encode() else {}
     except FileNotFoundError:
         old_byte = {}
     if old_flag.exists() or old_byte:

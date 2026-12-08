@@ -1,7 +1,8 @@
 """Launcher process cleanup: startup stray discovery and final recorded-owner teardown.
 
 ``kill_runtime_orphans`` is the close/Panic finalizer for recorded server and
-companions; ``QuitEngineStop`` then ends the owned engine on an explicit Quit only.
+companions; ``QuitEngineStop`` then ends the owned engine on an explicit Quit only;
+``yield_to_panic_exit`` keeps every other end of the launcher from running beside a Panic exit.
 The discovery sweep described below runs only at startup.
 
 A launcher that holds the single-instance pid lock is, by that lock, the only actor entitled to run
@@ -63,16 +64,31 @@ REAP_PASSES = 3
 _SETTLE_SEC = 0.05
 # How long a signalled pid gets to actually die before it is counted a survivor.
 _CONFIRM_DEADLINE_SEC = 1.0
+PANIC_EXIT_WAIT_SEC = 30.0  # another exit's longest wait for the Panic exit that owns the process
 
 
-def kill_runtime_orphans(data_dir, cleanup_recorded_server, *, reason: str, log, ports: bool = True) -> None:
+def yield_to_panic_exit(exiting: threading.Event) -> None:
+    """What every other end of the launcher asks before its teardown, and again after a stop that waited: once the
+    lifecycle's Panic exit owns the process (``launcher._panic_exit``), this thread only waits for its ``os._exit``.
+    No cleanup runs beside it, and no return ends its daemon thread early. An exit that never gets there (a disk that
+    hangs) is ended here after ``PANIC_EXIT_WAIT_SEC`` (#5015)."""
+    if exiting.is_set():
+        time.sleep(PANIC_EXIT_WAIT_SEC)
+        os._exit(0)
+
+
+def kill_runtime_orphans(data_dir, cleanup_recorded_server, *, reason: str, log, ports: bool = True,
+                         proven=None) -> None:
     """Final cleanup shared by close/Panic, separate from the startup stray sweep.
 
     Journal the trigger here: stop_agent usually consumed the server row already.
     Main/Host Service listeners die with their server; companion PIDs/ports remain
     the disclosed legacy exception. Boot-time Quit never calls this cleanup.
-    ``ports=False`` (the launcher's close over a Panic input it cannot read): the
-    recorded PIDs only, no listener on a recorded port is killed (#5015).
+    ``ports=False`` (the launcher's close over a Panic input or receipt it cannot read, no
+    evidence of a Panic): the limited close. It signals only what is proven this
+    installation's own: the companions ``proven`` returns (the launcher passes the custody
+    ledger's proof by measured identity; none without it), and no listener on a recorded
+    port (#5015).
     """
     log.info("Tearing down runtime orphans (%s)", reason)
     try:  # an unreadable record raises exactly when reads under state/ fail: the rest of the cleanup still runs (#5015)
@@ -83,7 +99,7 @@ def kill_runtime_orphans(data_dir, cleanup_recorded_server, *, reason: str, log,
     try:
         companions = json.loads((data_dir / "state" / "extension_companions.json").read_text(encoding="utf-8"))
         if isinstance(companions, dict):
-            for item in companions.values():
+            for item in companions.values() if ports else (proven(data_dir, companions, log) if proven else []):
                 if not isinstance(item, dict):
                     continue
                 try:
@@ -95,8 +111,11 @@ def kill_runtime_orphans(data_dir, cleanup_recorded_server, *, reason: str, log,
                         _pl.kill_process_on_port(int(companion_port))
                     except (TypeError, ValueError, OSError):
                         pass
-    except Exception:
+    except FileNotFoundError:
         pass
+    except Exception:
+        if not ports:
+            log.warning("Recorded companions cannot be read (%s): unconfirmed, none is stopped", reason, exc_info=True)
     for child in __import__("multiprocessing").active_children():
         try:
             _pl.force_kill_pid(child.pid)

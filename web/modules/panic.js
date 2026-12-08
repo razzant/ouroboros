@@ -19,18 +19,15 @@ export async function panicWithoutSocket(surface, socket = null, onAccepted) {
     if (typeof bridge === 'function') {
         // Accepted only once the launcher saved the stop for the next start (``persisted``, #5015). Any other
         // answer, an older launcher's bare ``stopping`` included, is final: the launcher has it, nothing resends.
-        // A call that threw brought no answer: the captured live socket below gets its one attempt (a repeat
-        // of a Panic the launcher did take stops nothing twice).
-        let resolved = false, accepted = false;
+        // A call that threw is final too: the launcher may have taken Panic before the answer was lost, and a
+        // socket attempt would be a second request. The socket serves only a page without the bridge.
+        let accepted = false;
         try {
             const reply = await bridge();
-            resolved = true;
             accepted = reply?.status === 'stopping' && reply?.persisted === true;
-        } catch { /* Try the captured live socket once. */ }
-        if (resolved) {
-            if (accepted) onAccepted?.(); else failed();
-            return;
-        }
+        } catch { /* No answer: unconfirmed, never resent. */ }
+        if (accepted) onAccepted?.(); else failed();
+        return;
     }
     // A WebSocket belongs to one server connection. HTTP can reconnect to a
     // successor; this door must not. No client/server clock comparison is needed.

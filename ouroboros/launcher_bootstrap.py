@@ -915,7 +915,8 @@ def exec_source_launcher(context: BootstrapContext, argv: list[str], *, release_
     That mark is read again (``standing_panic``) after the import probe, on the calling thread, never the AppKit main
     thread: a Panic standing returns its verdict with the shell untouched, for the caller's Panic exit. After the
     teardown, right before the exec or the spawn, one last look within ``HANDOFF_PANIC_LOOK_SEC`` (``final``): a Panic
-    then is returned too, under the retaken lock; a look that does not finish in time hands nothing over (#5015).
+    then is returned too, under the retaken lock; a look that does not finish in time hands nothing over. Admission is
+    asked after that look, the last step before the exec or the spawn: a Quit or Panic accepted during it wins (#5015).
     """
     from ouroboros.platform_layer import IS_WINDOWS, inherited_console_kwargs
 
@@ -963,13 +964,13 @@ def exec_source_launcher(context: BootstrapContext, argv: list[str], *, release_
     if not IS_WINDOWS:
         released = False
 
-        def replace() -> None:  # Stop is checked again after unlock, Panic's claim included
+        def replace() -> None:  # Stop is checked again after unlock and the last look, Panic's claim included
             nonlocal released, standing
             if source_handoff.begin(cancelled):
                 before_release()
                 release_lock()
                 released = True
-                if source_handoff.begin(cancelled) and not (standing := final()):
+                if not (standing := final()) and source_handoff.begin(cancelled):
                     os.execve(command[0], command, env)  # returns only by raising
 
         if standing := check():

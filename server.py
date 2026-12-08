@@ -1007,11 +1007,11 @@ def _startup_owner_command(command: str, *, send_kwargs=None, source="web", user
             and _supervisor_ready.is_set() and try_get_bridge() is not None):
         return None  # Preserve the ready transport's ordinary metadata/acceptance path.
 
-    def execute():
+    def execute(accepted=None):  # a Panic door's other folder than the one it was built for (#5015)
         from supervisor import workers
 
         if verb == "/panic":
-            _execute_panic_stop(_consciousness, workers.kill_workers, data_dir)
+            _execute_panic_stop(_consciousness, workers.kill_workers, data_dir if accepted is None else accepted)
             return True
         if source != "web":
             from ouroboros.server_control import external_owner_binding

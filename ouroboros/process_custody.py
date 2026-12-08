@@ -509,6 +509,32 @@ def _read_ledger(drive_root: pathlib.Path) -> List[Dict[str, Any]]:
     return _read_ledger_records(drive_root, strict=False)[1]
 
 
+def proven_companions(drive_root: pathlib.Path, companions: dict, log) -> list:
+    """The launcher's recorded companions (``extension_companions.json``) whose live process is measurably the one this
+    installation started: what its limited close may signal (``launcher_server_reaper.kill_runtime_orphans``, #5015).
+
+    That record names a PID and no birth: a later process may hold it. This ledger's own row of that start (same PID
+    and purpose, as ``record_process`` writes it) carries the measured start time and command, so it alone is proof,
+    while both still match. Any other live PID, with no row, another identity or a ledger nobody can read, is named in
+    one line of ``log`` and left running."""
+    rows = {(int(row["pid"]), str(row.get("purpose") or "")): row for row in _read_ledger(drive_root)}
+    proven, unconfirmed = [], []
+    for item in companions.values():
+        try:
+            pid, purpose = int(item.get("pid") or 0), f"companion:{item.get('skill_name')}:{item.get('name')}"
+            row = rows.get((pid, purpose[:200]))  # as ``record_process`` writes it
+            if row is not None and _fingerprint_matches(row, require_measured=True):
+                proven.append(item)
+            elif pid_is_alive(pid):
+                unconfirmed.append(f"{purpose} pid={pid}")
+        except Exception:  # a malformed row or a failed measurement: unconfirmed, and the others are still looked at
+            unconfirmed.append(str(item)[:200])
+    if unconfirmed:
+        log.warning("Recorded companions not confirmed as this installation's own are left running: %s",
+                    "; ".join(unconfirmed))
+    return proven
+
+
 def _rewrite_ledger(
     drive_root: pathlib.Path, entries: List[Dict[str, Any]], *,
     previous: Optional[bytes] = None, settled: Any = (),

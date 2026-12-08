@@ -24,7 +24,7 @@ def dns_java(tmp_path):
     stub.write_text('package org.json; public class JSONObject { public JSONObject() {} '
                     'public JSONObject(String s) throws JSONException {} public String toString() { return "{}"; } '
                     'public JSONObject put(String k, Object v) throws JSONException { return this; } '
-                    'public boolean optBoolean(String k) { return false; } }')
+                    'public Object opt(String k) { return null; } }')
     checked = stub.parent / "JSONException.java"  # Android's checked parse error, which request() catches
     checked.write_text('package org.json; public class JSONException extends Exception {'
                        ' public JSONException(String m) { super(m); } }')
