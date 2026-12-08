@@ -14,6 +14,7 @@ import time
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple
 
 from ouroboros import confined_files as cf, source_retention, task_source_store as tss, utils  # noqa: F401
+from ouroboros import task_source_views as tsv
 from ouroboros.task_results import validate_task_id
 
 CHECKPOINT_CATEGORY = tss.CHECKPOINT_CATEGORY
@@ -190,26 +191,6 @@ def _write_confined_stream(
         raise
 
 
-def _retired_set_for(root: Any, task_id: str) -> set:
-    from ouroboros.saved_state_retirement import retired_lines
-
-    if root is None:
-        return set()
-    return {
-        (str(item.get("folder") or ""), str(item.get("name") or ""), item.get("sha256"))
-        for item in retired_lines(pathlib.Path(root), task_id, strict=True)
-    }
-
-
-def _is_retired_row(retired: set, rel_path: str, sha256: str) -> bool:
-    if not retired:
-        return False
-    parts = pathlib.PurePosixPath(rel_path).parts
-    if len(parts) != 3 or parts[0] != "source_handles" or parts[1] not in ("context_checkpoints", "working"):
-        return False
-    return (parts[1], parts[2], sha256) in retired or (parts[1], parts[2], None) in retired
-
-
 def _can_replace_differing_loose(rel_path: str, category: str, row_sha: str) -> bool:
     from ouroboros.source_retention import source_handle_digest
 
@@ -224,13 +205,13 @@ def _export_rows_locked(
 
     allowed_cats = set(categories) if categories is not None else None
     try:
-        retired = _retired_set_for(drive_root, tid)
+        retired = tsv.retired_keys(drive_root, tid)
     except (OSError, ValueError) as exc:
         raise error_cls(f"{prefix}unreadable retirement ledger for {tid}: {exc}") from exc
     rows = [
         row for row in tss.list_sources(drive_root, tid, include_retired=False, container_path=db_path)
         if (allowed_cats is None or row["category"] in allowed_cats)
-        and not _is_retired_row(retired, row["path"], row["sha256"])
+        and not tsv.row_retired(retired, row["path"], row["sha256"])
     ]
     if not rows:
         return 0
@@ -305,10 +286,10 @@ def _container_pending_bytes(root_p: pathlib.Path, task_id: str, db_path: pathli
 
     allowed_cats = set(categories) if categories is not None else None
     tid = validate_task_id(task_id)
-    retired = _retired_set_for(root_p, tid)
+    retired = tsv.retired_keys(root_p, tid)
     total = 0
     for row in tss.list_sources(root_p, task_id, include_retired=False, container_path=db_path):
-        if (allowed_cats is not None and row["category"] not in allowed_cats) or _is_retired_row(retired, row["path"], row["sha256"]):
+        if (allowed_cats is not None and row["category"] not in allowed_cats) or tsv.row_retired(retired, row["path"], row["sha256"]):
             continue
         validate_container_namespace(row["path"], row["category"], ValueError)
         if row["category"] == CHECKPOINT_CATEGORY and (d := source_handle_digest(row["path"])) and d != row["sha256"]:
@@ -535,7 +516,7 @@ def _merge_child_container_inner(
                 stamp_out[:] = [_container_disk_stamp(child_db)]
             return 0
         fence_publication()
-        retired_ledger = _retired_set_for(canonical, task_id) | _retired_set_for(drive, task_id)
+        retired_ledger = tsv.retired_keys(canonical, task_id) | tsv.retired_keys(drive, task_id)
         tss._seal_container_unlocked(child_db, strict=True)
         rows = tss.list_sources(drive, task_id, include_retired=False, container_path=child_db)
         merged = 0
@@ -551,7 +532,7 @@ def _merge_child_container_inner(
             if (d := source_handle_digest(row["path"])) and d != row["sha256"]:
                 raise ValueError(f"child checkpoint digest mismatch: {row['path']}")
             fence_publication()
-            if _is_retired_row(retired_ledger, row["path"], row["sha256"]):
+            if tsv.row_retired(retired_ledger, row["path"], row["sha256"]):
                 continue
             try:
                 merged += _merge_single_row(canonical, drive, task_id, child_db, row, amp_totals)
