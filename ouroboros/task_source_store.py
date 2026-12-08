@@ -534,8 +534,8 @@ def read_write_amp(drive_root: Any) -> Optional[Dict[str, Any]]:
             "ratio": float(data.get("ratio") or 0.0), "writes": int(data.get("writes") or 0), "updated_at": str(data.get("updated_at") or "")}
 
 
-def _store_chunk_iter(conn: sqlite3.Connection, norm_rel: str, chunks: Iterable[bytes], *, digest: str, size: int, category: str, source_id: str, now: str) -> Tuple[int, bool]:
-    stored_delta, repaired = 0, False
+def _store_chunk_iter(conn: sqlite3.Connection, norm_rel: str, chunks: Iterable[bytes], *, digest: str, size: int, category: str, source_id: str, now: str) -> int:
+    stored_delta = 0
     conn.execute("DELETE FROM span WHERE rel_path = ?", (norm_rel,))
     hasher, seen_size = hashlib.sha256(), 0
     it = iter(chunks)
@@ -547,18 +547,8 @@ def _store_chunk_iter(conn: sqlite3.Connection, norm_rel: str, chunks: Iterable[
                 "INSERT OR IGNORE INTO piece(sha256, raw_size, codec, payload) VALUES (?, ?, ?, ?)",
                 (c_sha, len(chunk), codec, payload),
             )
-            if cur.rowcount:
+            if cur.rowcount:  # an existing piece of this sha is reused as stored; reads verify it
                 stored_delta += len(payload)
-            else:
-                prev = conn.execute("SELECT codec, payload FROM piece WHERE sha256 = ?", (c_sha,)).fetchone()
-                try:
-                    if prev is None:
-                        raise ValueError("missing piece")
-                    _decompress_piece(prev["codec"], prev["payload"], c_sha)
-                except (ValueError, zlib.error):
-                    conn.execute("INSERT OR REPLACE INTO piece(sha256, raw_size, codec, payload) VALUES (?, ?, ?, ?)", (c_sha, len(chunk), codec, payload))
-                    stored_delta += len(payload)
-                    repaired = True
             conn.execute("INSERT INTO span(rel_path, seq, piece_sha) VALUES (?, ?, ?)", (norm_rel, seq, c_sha))
             hasher.update(chunk)
             seen_size += len(chunk)
@@ -574,7 +564,7 @@ def _store_chunk_iter(conn: sqlite3.Connection, norm_rel: str, chunks: Iterable[
         "source_id=excluded.source_id, sha256=excluded.sha256, size=excluded.size, stored_at=excluded.stored_at, "
         "retired_at=NULL, retired_reason=NULL, retired_note=NULL", (norm_rel, str(category), str(source_id), digest, size, now))
     conn.execute("DELETE FROM meta WHERE key = 'unlink_pending'")
-    return stored_delta, repaired
+    return stored_delta
 
 
 def _put_with_chunks(
@@ -583,6 +573,10 @@ def _put_with_chunks(
     container_path: Any = None, record_amp: bool = True, verify_existing: bool = False,
     preserve_retired: bool = False, conflict_on_diff: bool = False,
 ) -> Dict[str, Any]:
+    """Write one source under the container lock; an identical active row is reused without reading it back.
+
+    ``verify_existing`` is accepted for existing callers and changes nothing: reads verify every piece.
+    """
     from ouroboros.task_custody import fence_publication
     db_path = _resolve_db_path(drive_root, task_id, container_path)
     now = _utc_now_iso()
@@ -603,21 +597,11 @@ def _put_with_chunks(
                     if conflict_on_diff and (not same_payload or (is_retired and not preserve_retired)):
                         raise SourcePathConflict(f"conflicting source already exists at {norm_rel}")
                 reuse = bool(existing and existing["sha256"] == digest and int(existing["size"]) == size and existing["retired_at"] is None)
-                broken_existing = False
-                if reuse and verify_existing:
-                    try:
-                        for _ in _iter_snapshot_chunks(conn, norm_rel, digest, size):
-                            pass
-                    except ValueError:
-                        reuse, broken_existing = False, True
                 if reuse:
                     conn.execute("ROLLBACK")
                 else:
                     fence_publication()
-                    stored_delta, repaired = _store_chunk_iter(conn, norm_rel, chunks_factory(), digest=digest, size=size, category=category, source_id=source_id, now=now)
-                    if repaired or broken_existing:
-                        for _ in _iter_snapshot_chunks(conn, norm_rel, digest, size):
-                            pass
+                    stored_delta = _store_chunk_iter(conn, norm_rel, chunks_factory(), digest=digest, size=size, category=category, source_id=source_id, now=now)
                     if existing:
                         _delete_orphan_pieces(conn)
                     fence_publication()
@@ -632,24 +616,37 @@ def put_source(
     drive_root: Any, task_id: str, rel_path: Any, data: bytes, *, category: str,
     source_id: str, container_path: Any = None, record_amp: bool = True, verify_existing: bool = False,
 ) -> Dict[str, Any]:
-    """Store ``data`` inside ``sources.sqlite`` with chunk-level deduplication."""
+    """Store ``data`` inside ``sources.sqlite`` with chunk-level deduplication.
+
+    An existing identical row is reused without reading it back; ``verify_existing`` is accepted for existing
+    callers and changes nothing.
+    """
     norm_rel, raw_bytes = _normalize_rel_path(rel_path), bytes(data)
     return _put_with_chunks(drive_root, task_id, norm_rel, lambda: _chunk_bytes(raw_bytes), digest=hashlib.sha256(raw_bytes).hexdigest(), size=len(raw_bytes),
-                            category=category, source_id=source_id, container_path=container_path, record_amp=record_amp, verify_existing=verify_existing)
+                            category=category, source_id=source_id, container_path=container_path, record_amp=record_amp)
 
 
 def put_source_file(
     drive_root: Any, task_id: str, rel_path: Any, file_path: pathlib.Path, *, category: str,
     source_id: str, container_path: Any = None, record_amp: bool = True, verify_existing: bool = False,
+    digest: Optional[str] = None, size: Optional[int] = None,
 ) -> Dict[str, Any]:
-    """Stream ``file_path`` into ``sources.sqlite`` in bounded memory."""
-    norm_rel, src, hasher, size = _normalize_rel_path(rel_path), pathlib.Path(file_path), hashlib.sha256(), 0
-    with open(src, "rb") as stream:
-        while block := stream.read(1 << 20):
-            hasher.update(block)
-            size += len(block)
-    return _put_with_chunks(drive_root, task_id, norm_rel, lambda: _iter_file_chunks(src), digest=hasher.hexdigest(), size=size,
-                            category=category, source_id=source_id, container_path=container_path, record_amp=record_amp, verify_existing=verify_existing)
+    """Stream ``file_path`` into ``sources.sqlite`` in bounded memory.
+
+    A caller that already hashed the file passes ``digest`` and ``size`` and the file is read once more, to chunk
+    it (the chunking pass still checks those bytes); otherwise it is hashed here first. ``verify_existing`` is
+    accepted for existing callers and changes nothing.
+    """
+    norm_rel, src = _normalize_rel_path(rel_path), pathlib.Path(file_path)
+    if digest is None or size is None:
+        hasher, size = hashlib.sha256(), 0
+        with open(src, "rb") as stream:
+            while block := stream.read(1 << 20):
+                hasher.update(block)
+                size += len(block)
+        digest = hasher.hexdigest()
+    return _put_with_chunks(drive_root, task_id, norm_rel, lambda: _iter_file_chunks(src), digest=digest, size=int(size),
+                            category=category, source_id=source_id, container_path=container_path, record_amp=record_amp)
 
 
 def _row_to_info(row: sqlite3.Row, db_path: pathlib.Path) -> Dict[str, Any]:

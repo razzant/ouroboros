@@ -219,47 +219,14 @@ def container_packed_handle_packs(root: Any, task_id: str) -> Dict[str, str]:
     return out
 
 
-def _reconcile_corrupt_loose(drive_root: Any, task_id: str, rel_path: str, expected_sha: str, expected_size: int, fence: Callable[[], Any]) -> None:
-    from ouroboros import confined_files as cf
-
-    tid = validate_task_id(task_id)
-    root_p = pathlib.Path(drive_root)
-    parts = cf.relative_parts(str(rel_path).replace("\\", "/"))
-    if not parts or not root_p.is_dir():
-        return
-    with tss._container_lock(tss.container_path_for_task(root_p, tid), create_parent=False, anchor=root_p) as locked:
-        if not locked:
-            return
-        with contextlib.ExitStack() as stack:
-            try:
-                directory = stack.enter_context(cf.ConfinedDirectory(root_p))
-                for part in ("task_results", "artifacts", tid, *parts[:-1]):
-                    directory = stack.enter_context(directory.child(part))
-                fh, _st = directory.open(parts[-1])
-                with fh:
-                    file_id = directory.identity(held=fh)
-                    h, size = hashlib.sha256(), 0
-                    for chunk in iter(lambda: fh.read(1 << 20), b""):
-                        size += len(chunk)
-                        h.update(chunk)
-            except (FileNotFoundError, NotADirectoryError):
-                return
-            except OSError as exc:
-                if exc.errno in (errno.ELOOP, errno.ENOTDIR):
-                    return
-                raise
-            if (size, h.hexdigest()) != (int(expected_size), expected_sha) and tss.verify_source_sha256(
-                drive_root, task_id, rel_path, expected_sha, int(expected_size),
-            ):
-                fence()
-                directory.unlink_if_same(parts[-1], file_id)
-
-
 def store_checkpoint_if_absent(
     drive_root: Any, task_id: str, rel_path: str, data: Optional[bytes] = None,
     *, source_id: str, fence: Callable[[], Any], file_path: Optional[pathlib.Path] = None,
 ) -> None:
-    """Write checkpoint into ``sources.sqlite`` unless verified matching bytes already exist."""
+    """Write checkpoint into ``sources.sqlite`` unless a copy of these bytes is already in place.
+
+    A streamed file is hashed once here and read once more to chunk it; an existing container row is not read back.
+    """
     from ouroboros import evidence_packs as packs
     from ouroboros.source_retention import source_handle_digest
 
@@ -292,19 +259,12 @@ def store_checkpoint_if_absent(
             except Exception:
                 pass
         else:
-            verified = False
-            with contextlib.suppress(ValueError, OSError, sqlite3.Error):
-                verified = bool(tss.verify_source_sha256(drive_root, task_id, rel_path, in_sha, in_size))
-            if verified:
-                _reconcile_corrupt_loose(drive_root, task_id, rel_path, in_sha, in_size, fence)
-                return
+            return  # the container row already holds these bytes; reads verify every piece
     fence()
     if file_path is not None:
-        tss.put_source_file(drive_root, task_id, rel_path, file_path, category=CHECKPOINT_CATEGORY, source_id=source_id, verify_existing=True)
+        tss.put_source_file(drive_root, task_id, rel_path, file_path, category=CHECKPOINT_CATEGORY, source_id=source_id, digest=in_sha, size=in_size)
     else:
-        tss.put_source(drive_root, task_id, rel_path, b"" if data is None else data, category=CHECKPOINT_CATEGORY, source_id=source_id, verify_existing=True)
-    if (sinfo := tss.get_source_info(drive_root, task_id, rel_path)) is not None:
-        _reconcile_corrupt_loose(drive_root, task_id, rel_path, sinfo["sha256"], int(sinfo["size"]), fence)
+        tss.put_source(drive_root, task_id, rel_path, b"" if data is None else data, category=CHECKPOINT_CATEGORY, source_id=source_id)
 
 
 def virtual_entries_at(directory: pathlib.Path, *, include_packs: bool = True) -> List[Tuple[str, bool]]:

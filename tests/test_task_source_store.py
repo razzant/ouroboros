@@ -446,10 +446,19 @@ def test_corrupt_shared_chunk_repair_and_streaming_memory(tmp_path):
     with pytest.raises(ValueError):
         tss.get_source_bytes(data, tid, "source_handles/context_checkpoints/a.bin")
 
-    # Repair via put_source on A repairs the shared chunk so BOTH A and B verify and read cleanly.
-    tss.put_source(data, tid, "source_handles/context_checkpoints/a.bin", body_a, category="context_checkpoints", source_id="a", verify_existing=True)
-    assert tss.get_source_bytes(data, tid, "source_handles/context_checkpoints/a.bin") == body_a
-    assert tss.get_source_bytes(data, tid, "source_handles/context_checkpoints/b.bin") == body_b
+    # A duplicate write reuses the row without reading any piece back; reads still catch the damaged shared piece.
+    decompressed: list = []
+    real_decompress = tss._decompress_piece
+    tss._decompress_piece, saved = (lambda *a, **k: (decompressed.append(1), real_decompress(*a, **k))[1]), tss._decompress_piece
+    try:
+        tss.put_source(data, tid, "source_handles/context_checkpoints/a.bin", body_a, category="context_checkpoints", source_id="a")
+        tss.put_source(data, tid, "source_handles/context_checkpoints/c.bin", shared + b"TAIL_C," * 200, category="context_checkpoints", source_id="c")
+    finally:
+        tss._decompress_piece = saved
+    assert decompressed == []
+    for name in ("a.bin", "b.bin", "c.bin"):
+        with pytest.raises(ValueError, match="piece failed sha256"):
+            tss.get_source_bytes(data, tid, f"source_handles/context_checkpoints/{name}")
 
     # Streaming first chunk of ~2.5 MiB incompressible source allocates far below whole payload size.
     rng_bytes = b"".join(hashlib.sha256(i.to_bytes(4, "big")).digest() for i in range(80000))  # ~2.56 MB
@@ -779,7 +788,7 @@ def test_fencing_vacuum_pending_loose_repair_and_confinement(tmp_path, monkeypat
     assert tss.vacuum_pending_container(db_vp, max_pages=4096) is True
     assert tsv.container_has_packable_rows(data, tid_vp) is False
 
-    # 3. store_checkpoint_if_absent repairs corrupt legacy loose file and unlinks damaged loose file once container verifies.
+    # 3. store_checkpoint_if_absent writes the good bytes to the container beside a corrupt legacy loose file.
     tid_lr = "task-loose-repair"
     rel_lr = "source_handles/context_checkpoints/owner-wait-lr.json"
     loose_lr = evidence_packs._handle_path(data, tid_lr, rel_lr)
@@ -788,7 +797,6 @@ def test_fencing_vacuum_pending_loose_repair_and_confinement(tmp_path, monkeypat
     good_lr = b'{"repaired": true}\n'
     tsv.store_checkpoint_if_absent(data, tid_lr, rel_lr, good_lr, source_id="lr", fence=lambda: None)
     assert tss.get_source_bytes(data, tid_lr, rel_lr) == good_lr
-    assert not loose_lr.exists()
 
     # 4. verify_virtual_retained_handle validates sha256 without decompressing piece payloads.
     digest_lr = hashlib.sha256(good_lr).hexdigest()
@@ -801,6 +809,11 @@ def test_fencing_vacuum_pending_loose_repair_and_confinement(tmp_path, monkeypat
     assert decomp == []
     with pytest.raises(ValueError, match="sha256"):
         tsv.verify_virtual_retained_handle(data, tid_lr, rel_lr, "0" * 64, target_lr)
+
+    # A damaged loose copy is not removed on write: rollback export names it as a conflict until it goes.
+    with pytest.raises(ValueError, match="conflicting loose file"):
+        tse.container_pending_restore_bytes([data])
+    loose_lr.unlink()
 
     # 5. Export / materialization & pending restore bytes confine intermediate parent symlinks.
     if hasattr(_os, "symlink"):
@@ -819,7 +832,7 @@ def test_fencing_vacuum_pending_loose_repair_and_confinement(tmp_path, monkeypat
         with pytest.raises(evidence_packs.EvidenceCorrupt, match="unsafe"):
             tse.materialize_containers_for_older_body([data], report)
 
-    # 6. Crash-interrupted loose repair self-heals on retry and pack_task succeeds.
+    # 6. A corrupt loose copy beside a verified container row: the write reuses the row and reads answer from it.
     tid_retry = "task-repair-retry"
     good_retry = b'{"ok": "repaired"}\n'
     sha_retry = hashlib.sha256(good_retry).hexdigest()
@@ -830,25 +843,17 @@ def test_fencing_vacuum_pending_loose_repair_and_confinement(tmp_path, monkeypat
     corrupt_loose.write_bytes(b'{"corrupt_interrupted": ')
     fences = []
     tsv.store_checkpoint_if_absent(data, tid_retry, rel_retry, good_retry, source_id="retry", fence=lambda: fences.append(1))
-    assert fences == [1]
-    assert not corrupt_loose.exists()
-    from ouroboros import evidence_packer
-
-    with evidence_packer.pack_sweep(data) as swp_retry:
-        swp_retry.unknown = False
-        with monkeypatch.context() as mp:
-            mp.setattr(evidence_packer, "plan_reader_proof", lambda *_a, **_k: None)
-            pack_out = evidence_packs.pack_task(data, tid_retry, sweep=swp_retry)
-    assert int(pack_out.get("packed") or 0) >= 1 and evidence_packs.handle_bytes(data, tid_retry, rel_retry) == good_retry
+    assert fences == []
+    assert evidence_packs.handle_bytes(data, tid_retry, rel_retry) == good_retry
 
 
 def test_container_export_merge_and_views_edge_cases(tmp_path: Path, monkeypatch):
-    import hashlib, os as _os, sqlite3, threading
+    import os as _os, sqlite3, threading
     from ouroboros import evidence_packs, task_source_export as tse, task_source_store as tss, task_source_views as tsv
 
     data = tmp_path / "data"
 
-    # 1. Dual-corrupt (corrupt container row + corrupt loose checkpoint) repairs container and removes corrupt loose file.
+    # 1. Dual-corrupt (corrupt container row + corrupt loose checkpoint): the write replaces the container row.
     tid_dual = "task-dual-corrupt"
     rel_dual = "source_handles/context_checkpoints/owner-wait-dual.json"
     good_dual = b'{"dual": "healed"}\n'
@@ -862,21 +867,6 @@ def test_container_export_merge_and_views_edge_cases(tmp_path: Path, monkeypatch
     loose_dual.write_bytes(b'{"corrupt_loose": ')
     tsv.store_checkpoint_if_absent(data, tid_dual, rel_dual, good_dual, source_id="dual-fix", fence=lambda: None)
     assert tss.get_source_bytes(data, tid_dual, rel_dual) == good_dual
-    assert not loose_dual.exists()
-
-    # 2. Propagated unlink OSError when removing corrupt loose checkpoint against valid container.
-    tid_unlink = "task-unlink-err"
-    good_u = b'{"ok": 1}\n'
-    rel_u = f"source_handles/context_checkpoints/owner-wait-{hashlib.sha256(good_u).hexdigest()}.json"
-    tss.put_source(data, tid_unlink, rel_u, good_u, category="context_checkpoints", source_id="u")
-    loose_u = evidence_packs._handle_path(data, tid_unlink, rel_u)
-    loose_u.parent.mkdir(parents=True, exist_ok=True)
-    loose_u.write_bytes(b"corrupt")
-    real_unlink = _os.unlink
-    with monkeypatch.context() as mp:
-        mp.setattr(_os, "unlink", lambda p, *a, **k: (_ for _ in ()).throw(PermissionError("eperm")) if str(p) == loose_u.name else real_unlink(p, *a, **k))
-        with pytest.raises(PermissionError, match="eperm"):
-            tsv.store_checkpoint_if_absent(data, tid_unlink, rel_u, good_u, source_id="u", fence=lambda: None)
 
     # 3. task_results symlink refusal in _iter_task_containers(..., strict=True) / materialize.
     if hasattr(_os, "symlink"):
@@ -1461,28 +1451,6 @@ def test_tier_name_vfs_wal_lifecycle_confined_export_and_ledger_recovery(tmp_pat
         mp.setattr(cf, "sync_file", lambda fh: (synced_files.append(fh.fileno()), real_sync_file(fh)))
         assert tse.export_sources_to_loose(exp_root, "t-col") == 0
     assert synced_files
-
-    # 5. _reconcile_corrupt_loose confines ancestors & refuses unlink if inode swapped.
-    good_cp = b'{"ok":1}\n'
-    good_sha = hashlib.sha256(good_cp).hexdigest()
-    cp_rel = f"source_handles/context_checkpoints/c-{good_sha}.json"
-    rec_root = tmp_path / "rec_root"
-    tss.put_source(rec_root, "t-rec", cp_rel, good_cp, category=tss.CHECKPOINT_CATEGORY, source_id="rc")
-    loose_cp = rec_root / "task_results" / "artifacts" / "t-rec" / cp_rel
-    loose_cp.parent.mkdir(parents=True, exist_ok=True)
-    loose_cp.write_bytes(b"corrupt")
-    with monkeypatch.context() as mp:
-        real_verify = tss.verify_source_sha256
-
-        def _swap_during_verify(*args, **kwargs):
-            ok = real_verify(*args, **kwargs)
-            loose_cp.unlink()
-            loose_cp.write_bytes(good_cp)
-            return ok
-
-        mp.setattr(tss, "verify_source_sha256", _swap_during_verify)
-        tsv._reconcile_corrupt_loose(rec_root, "t-rec", cp_rel, good_sha, len(good_cp), lambda: None)
-    assert loose_cp.read_bytes() == good_cp
 
     # 6. Torn ledger tail is skipped and a non-object line is skipped without raising;
     #    interrupted retirement remains visible in container_worked_copies; child ledger blocks merge resurrection.
