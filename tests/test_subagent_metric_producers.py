@@ -41,14 +41,14 @@ def test_api_history_selects_original_identity_and_observed_call_accounts(tmp_pa
     assert usage[0]["observed_route"]["credentialProfileId"] == "served"
 
 
-def _ledger(root, attempt, steps):
+def _ledger(root, attempt, steps, previous=None):
     from ouroboros.usage_store import hold
 
-    previous = None
     for state, seconds, extra in steps:
         with hold(root) as txn:
             previous = txn.write({"attempt_id": attempt, "kind": "attempt", "state": state,
                 "task_id": "task", "root_task_id": "task", "ts": f"2026-10-22T00:00:{seconds}Z", **extra}, previous)
+    return previous
 
 
 @pytest.mark.parametrize("case", ["settled", "late", "retried", "unnamed"])
@@ -174,6 +174,81 @@ def test_an_administrative_close_is_no_duration_before_or_after_the_never_starte
     assert metrics.read(tmp_path, "worker")["rows"][0]["duration_samples"]["count"] == 0, "a re-offer"
     assert _cursor_lost(tmp_path)
     assert metrics.read(tmp_path, "worker")["rows"][0]["duration_samples"]["count"] == 0, "a replay"
+
+
+def _producer_facts(root, *names):
+    import json
+    from ouroboros import store
+
+    with store.open_store(root, write=False) as txn:
+        producers = [txn.get_row(metrics.PRODUCERS, "call:" + name) for name in names]
+    lines = (root / "logs/events.jsonl").read_text(encoding="utf-8").splitlines()
+    row = metrics.read(root, "worker")["rows"][0]
+    return ([(producer["terminal"], producer["dispatched"], producer.get("duration_sec")) for producer in producers],
+            {key: row[key] for key in ("terminal", "pending", "dispatched", "duration_samples")},
+            sum(json.loads(line).get("type") == metrics.EVENT for line in lines))
+
+
+def test_a_known_later_value_of_a_call_replaces_the_stored_one(tmp_path):
+    """A call first seen dispatched, unsettled and not usable is later settled and usable: it moves from pending
+    to terminal with its 5 s sample. A sent call the ledger later proves never dispatched learns False over True."""
+    task = {"id": "task", "configured_subagent": {"selected_subagent_id": "worker",
+        "route": {"kind": "api_model", "target_id": "test/model"}}}
+    answered = {"llm_call_id": "answered", "model": "test/model", "response_ref": {"call_id": "response"},
+                "usable_solve_response": False, "ledger_attempt_ids": ["a"], "physical_attempt_id": "a"}
+    sent = {"llm_call_id": "sent", "model": "test/model", "dispatched": True, "failure_code": "provider_error",
+            "ledger_attempt_ids": ["s"], "physical_attempt_id": "s"}
+    answered_row = _ledger(tmp_path, "a", [("reserved", "00", {}), ("dispatched", "02", {})])
+    sent_row = _ledger(tmp_path, "s", [("reserved", "00", {})])
+    record_task_execution(task, {"llm_call_refs": [answered, sent]}, drive_root=tmp_path)
+    maintenance.run_job(tmp_path, "subagent_metrics")
+    assert _producer_facts(tmp_path, "answered", "sent") == ([(False, True, None), (True, True, None)], {
+        "terminal": 1, "pending": 1, "dispatched": 2, "duration_samples": {"count": 0, "sum_sec": 0}}, 2)
+    _ledger(tmp_path, "a", [("settled", "07", {})], answered_row)
+    _ledger(tmp_path, "s", [("released", "01", {})], sent_row)
+    record_task_execution(task, {"llm_call_refs": [{**answered, "usable_solve_response": True}, sent]},
+                          drive_root=tmp_path)
+    maintenance.run_job(tmp_path, "subagent_metrics")
+    assert _producer_facts(tmp_path, "answered", "sent") == ([(True, True, 5), (True, False, None)], {
+        "terminal": 2, "pending": 0, "dispatched": 1, "duration_samples": {"count": 1, "sum_sec": 5}}, 4)
+
+
+def test_a_duration_only_the_fold_measured_survives_a_late_price_receipt_and_a_lost_cursor(tmp_path):
+    """The line is published while another writer holds the store, so it carries no duration; the attempt settles
+    before the fold, which alone learns the 5 s; a late price receipt and a replay after a lost cursor keep it."""
+    import sqlite3
+    from ouroboros import store, usage_accounting
+    from ouroboros.store_import import ensure_current_store
+    from ouroboros.subagent_metric_events import task_execution
+
+    ensure_current_store(tmp_path, with_children=False)
+    binding = {"receipt_namespace": "test-provider", "opaque_request": "one"}
+    attempt = {"provider": "test-provider", "model": "test/model", "provider_receipt_binding": binding,
+               "cost_final": False}
+    dispatched = _ledger(tmp_path, "a", [("reserved", "00", attempt), ("dispatched", "02", attempt)])
+    task = {"id": "task", "configured_subagent": {"selected_subagent_id": "worker",
+        "route": {"kind": "api_model", "target_id": "test/model"}}}
+    call = {"llm_call_id": "call", "model": "test/model", "usable_solve_response": True,
+            "response_ref": {"call_id": "response"}, "ledger_attempt_ids": ["a"], "physical_attempt_id": "a"}
+    holder = sqlite3.connect(store.store_path(tmp_path), isolation_level=None)
+    holder.execute("BEGIN IMMEDIATE")
+    try:
+        with store.acquisition_budget(0):
+            task_execution(tmp_path, task, {"llm_call_refs": [call]})
+    finally:
+        holder.execute("ROLLBACK")
+        holder.close()
+    with store.open_store(tmp_path, write=False) as txn:
+        assert txn.get_row(metrics.PRODUCERS, "call:call") is None, "the held store took no fold"
+    _ledger(tmp_path, "a", [("settled", "07", {**attempt, "cost_usd": 0.6})], dispatched)
+    maintenance.run_job(tmp_path, "subagent_metrics")
+    measured = _producer_facts(tmp_path, "call")
+    assert measured == ([(True, True, 5)], {"terminal": 1, "pending": 0, "dispatched": 1,
+                                            "duration_samples": {"count": 1, "sum_sec": 5}}, 1)
+    assert usage_accounting.apply_provider_price_receipt(tmp_path, "a", {
+        "attempt_id": "a", "provider": "test-provider", "binding": binding, "cost_usd": 0.25,
+        "evidence_ref": {"sha256": "test-price"}})["status"] == "applied"
+    assert _cursor_lost(tmp_path) and _producer_facts(tmp_path, "call") == measured
 
 
 @pytest.mark.parametrize("received", [True, False])
