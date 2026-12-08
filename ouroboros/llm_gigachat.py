@@ -31,6 +31,8 @@ from ouroboros.transport_custody import single_physical_send_active
 
 log = logging.getLogger(__name__)
 
+_TEXT_JOIN = ""  # what a message's blocks are folded with (``_gigachat_text``)
+
 # True only while one accounted ``client.chat`` runs on its sender thread.
 _ACCOUNTED_SEND: contextvars.ContextVar[bool] = contextvars.ContextVar("gigachat_accounted_send", default=False)
 
@@ -225,7 +227,7 @@ class _GigaChatLaneMixin:
                     parts.append(str(block.get("text", "")))
                 else:
                     parts.append(str(block))
-            return "".join(parts)
+            return _TEXT_JOIN.join(parts)
         return str(content or "")
 
     @classmethod
@@ -336,6 +338,13 @@ class _GigaChatLaneMixin:
         target["requested_reasoning_effort"] = reasoning_effort
 
         client = self._get_gigachat_client(target, timeout=timeout)
+        from ouroboros.llm_messages import system_spans
+
+        # Where the fold puts each block of the leading system message, which placement keeps first and as it is
+        # (``_normalize_system_message_placement``), for the readers of the sealed copy (``_attempt_request``).
+        target.pop("wire_layout", None)
+        if spans := system_spans(messages[0] if messages else None, _TEXT_JOIN):
+            target["wire_layout"] = {"system_spans": spans}
 
         payload: Dict[str, Any] = {
             "model": str(target.get("resolved_model") or ""),

@@ -176,9 +176,12 @@ On a local route only the send's insertion fact in the sealed manifest
 (`local_notice`) attests the host's notice: a block whose head ends the system
 item and whose rest sits inside the notice gets the same two ranges, and the
 first turn the notice opened is located by that fact alone, never by text that
-reads like a notice. The person's own server is sent
-the system item as one string; the ranges its sender gave each block in it, each
-with the block's role (`system_spans`: A, D, B or C, kept beside that fact),
+reads like a notice. The person's own server, the built-in model, native
+Ollama, GigaChat and direct DeepSeek are sent the system item as one string
+(a native Ollama system message that carries a non-text part is not sent as
+one string and records no ranges);
+the ranges its sender gave each block in it, each
+with the block's role (`system_spans`: A, D, B or C, kept in that manifest),
 locate each block at its own range and only in its own role (a range with no
 recorded role locates nothing), and the stable blocks that fact counts before C
 (`stable_blocks`) make C's head the range after them, at the end of the string.
