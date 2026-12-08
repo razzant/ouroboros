@@ -393,8 +393,11 @@ Engine documents use `attachment_paths` (§3a).
 physical source does not carry the caller's logical grant into the receiver. Root
 names are each reader's own: a receiver whose `system_repo` or `active_workspace` does
 not hold the selected source is asked under its other repository root that does (a
-body candidate is its author's `system_repo` and its scheduled child's folder);
-receipts keep the selector's root.
+body candidate is its author's `system_repo`, and the folder of a child started in it
+or inheriting it). Receipts keep the selector's root; where the selector's spelling
+would name another place for the receiver (another root, or the same root over another
+base), the receiver is shown its own root and the exact source (`read_as`), in its first
+input, its work order and the retained `inputs.json`.
 Both must admit read, copy and hash, including the receiver's project-journal scope
 and the retained focus-source catalogue's role restriction. `delegate_git_range` also checks fixed VCS
 scopes and introspection of exact historical entries. A receiver-relative protected

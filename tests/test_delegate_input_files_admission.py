@@ -136,8 +136,8 @@ def test_a_native_child_receives_and_reads_the_retained_copies_through_the_real_
     first = _text_of(content)
     assert "[SELECTED INPUT FILES]" in first and "read_file(path=<its absolute path below>)" in first
     assert first.index("[EXPECTED_OUTPUT]") < first.index("[SELECTED INPUT FILES]") < first.index("[HANDOFF CONTRACT]")
-    for row in rows:
-        assert f"- task_drive:{row['path']} -> {row['local']} (sha256 {row['sha256']}, {row['size']} bytes)" in first
+    for row in rows:  # each in the child's own words: its task drive is not the parent's
+        assert f"- task_drive:{row['source']} -> {row['local']} (sha256 {row['sha256']}, {row['size']} bytes)" in first
     assert ("explicitly selected input files (input_files)" in dynamic) is (sources == "declared")
     text = _native_read(rt, payload, monkeypatch, path=rows[0]["local"])
     assert "parent brief" in text and "edited" not in text, text
@@ -199,7 +199,7 @@ def test_a_session_childs_selection_crosses_admission_snapshot_and_bootstrap_to_
     assert receipt["status"] == "configured_session_started", receipt
     (_, _, body), = engine.of("run")
     assert body["prompt"] == child._configured_actor_bootstrap["canonical_work_order"]
-    assert "SELECTED INPUT FILES" in body["prompt"] and f"- task_drive:brief.md (sha256 {digest}" in body["prompt"]
+    assert "SELECTED INPUT FILES" in body["prompt"] and f"- task_drive:{row['source']} (sha256 {digest}" in body["prompt"]
     assert "edited" not in body["prompt"]
     [started] = receipt["startup"]["input_files"]
     assert started["retained"] == row["local"] and started["source"] == row["source"] and started["sha256"] == digest

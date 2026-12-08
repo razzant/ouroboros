@@ -354,9 +354,15 @@ def _agreed_input_identity(*requirements: dict) -> dict:
     return expected
 
 
+def _place(binding: Any) -> tuple:
+    """Where a reader's relative spelling under this binding's root resolves: its root and that root's own base."""
+    return binding.root, binding.logical_base_path or binding.base_path
+
+
 def _admit_file_selection(readers: tuple, row: dict, *, scheduled: bool) -> tuple[Any, dict, str]:
     """Two readers admit one physical address before integrity checks or materialization; the third value is the
-    receiving reader's own root for it where that differs from the selector's (``reader_root``), else ``""``."""
+    receiving reader's own root for it wherever the selector's spelling would name another place for that reader
+    (another root, or the same root over another base, an inherited folder's included), else ``""``."""
     from ouroboros.delegate_git_range import reader_root
     from ouroboros.tool_access import placed_source_handle_digest
 
@@ -365,7 +371,6 @@ def _admit_file_selection(readers: tuple, row: dict, *, scheduled: bool) -> tupl
     args = {key: value for key, value in row.items() if value}
     source = selected_read_binding(caller, args, defer_reads=retained_checks)
     admit_selected_source(caller, source, copy_checks=copy_checks)
-    own = source.root
     if scheduled:
         # A selector is the caller's spelling. Pin its (possibly re-anchored) original
         # address under the recipient's own root before the recipient resolves its read.
@@ -384,7 +389,7 @@ def _admit_file_selection(readers: tuple, row: dict, *, scheduled: bool) -> tupl
         raise PermissionError(PRESENCE_RESOURCE_BLOCKED)
     for verify in retained.values():
         expected = _agreed_input_identity(expected, verify())
-    return source, expected, (own if own != source.root else "")
+    return source, expected, (received.root if _place(received) != _place(source) else "")
 
 
 def _prepared_copy_identity(ctx: Any, binding: Any) -> Optional[dict]:
@@ -743,7 +748,7 @@ def _work_delivery(ctx: Any, invocation_id: str, root: Optional[pathlib.Path], r
 
 
 def _manifest_row(row, local):
-    return {**{key: row[key] for key in ("root", "source", "git_range", "sha256", "size") if key in row},
+    return {**{key: row[key] for key in ("root", "read_as", "source", "git_range", "sha256", "size") if key in row},
             "local": local, "selected_path": row["path"], "source_sha256": row["sha256"], "source_size": row["size"]}
 
 

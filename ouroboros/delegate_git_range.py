@@ -68,24 +68,21 @@ def _unsafe_win_part(part):
 
 def reader_root(reader, root, path):
     """A receiving ``reader``'s own name for the place its selecting caller names ``root``. The two repository roots
-    are each reader's own spelling (a body candidate is its author's ``system_repo`` and its scheduled child's folder);
-    every other root names one place for both. The label stays wherever this reader's root of that name holds ``path``
-    (one folder can carry both names, and a grant may name one of them); elsewhere the deepest of this reader's
-    repository roots that holds it answers, as its own reads (inherited folders included) would reach it."""
+    are each reader's own spelling (a body candidate is its author's ``system_repo``, and the folder of a child started
+    in it or inheriting it); every other root keeps its name. The label stays wherever this reader's root of that name
+    holds ``path`` (one folder can carry both names, and a grant may name one of them); elsewhere this reader's other
+    repository root answers where it holds the path, as its own reads (inherited folders included) would reach it."""
     from ouroboros.tool_access import path_is_relative_to, profile_readable_root_paths
 
     if root not in ROOTS:
         return root
-    holders = [(label, base) for label, base in profile_readable_root_paths(reader)
-               if label in ROOTS and path_is_relative_to(path, base)]
-    if any(label == root for label, _base in holders):
-        return root
-    if not holders:
-        own = ", ".join(dict.fromkeys(f"{label}={base}" for label, base in profile_readable_root_paths(reader)
-                                      if label in ROOTS))
+    own = [(label, base) for label, base in profile_readable_root_paths(reader) if label in ROOTS]
+    held = {label for label, base in own if path_is_relative_to(path, base)}
+    if not held:
+        listed = ", ".join(dict.fromkeys(f"{label}={base}" for label, base in own)) or "none"
         raise ValueError(f"{path} (the selector's {root}) is in no repository root the receiving child reads "
-                         f"({own or 'none'}); start it with workspace_root=<that folder>, or select a copy it can read")
-    return max(holders, key=lambda holder: len(holder[1].parts))[0]
+                         f"({listed}); start it with workspace_root=<that folder>, or select a copy it can read")
+    return root if root in held else held.pop()
 
 
 def _admit_path(readers, source, name, admission):
@@ -164,7 +161,7 @@ def range_binding(readers, spec, admission):
             })
             if selected.repository_path != repo or selected.target_path != entry:
                 raise PermissionError(PRESENCE_RESOURCE_BLOCKED)
-        scopes.append((selected.root if selected is not None else own, selected))  # a fixed root is its own name
+        scopes.append((own, selected))  # read under the reader's own name; a fixed VCS grant keeps its own
     source = (binding, scopes)
     # Admit the scope itself, not every protected descendant: changed entries are checked individually below.
     _admit_path(readers, source, path, admission)
@@ -293,6 +290,6 @@ def materialize_range(readers, source, spec, dest, admission):
             view, info["text_view"] = text_view
             products.append(view)
         out.write('\n], "patch": ' + json.dumps(info) + '}\n')
-    read_as = source[1][-1][0]  # the receiving reader's own name for the repository (``reader_root``)
+    _caller, (read_as, _fixed) = source[1]  # the receiving reader's own name for the repository (``reader_root``)
     return [{"root": binding.root, "path": product.name, "source": str(repo), "git_range": {**commits, "path": path},
              **({"read_as": read_as} if read_as != binding.root else {}), "_origin": product} for product in products]

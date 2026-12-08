@@ -454,7 +454,10 @@ def test_schedule_copies_the_selection_before_queueing_and_the_work_order_names_
     assert "prepared: inputs: 1 file, 13 bytes, retained before queueing (prepared is not read)" in result
     assert row["local"] not in result
     order = compile_external_work_order(saved)
-    assert "SELECTED INPUT FILES" in order and "- task_drive:brief.md" in order
+    # A task drive is each task's own: the child is shown the parent's file by its exact path, which its own
+    # task_drive (lineage included) resolves to the very file, not ``task_drive:brief.md`` in its own drive.
+    assert row["read_as"] == "task_drive" and row["root"] == "task_drive"
+    assert "SELECTED INPUT FILES" in order and f"- task_drive:{row['source']}" in order
     (drive / "brief.md").write_bytes(b"edited after queueing\n")
     assert pathlib.Path(row["local"]).read_bytes() == b"parent brief\n", "the queued copy is immutable"
 
@@ -1826,12 +1829,29 @@ def test_a_fixed_vcs_repository_names_one_physical_scope_in_both_reader_folders(
         with pytest.raises(InputSelectionError) as restricted:
             schedule_selected_inputs(ctx, [entry], f"restricted-{index}", workspace_root=str(ctx.repo_dir))
         assert "PRESENCE_RESOURCE_BLOCKED" in restricted.value.results[0]["detail"], (name, value)
-    # A grant that fixes vcs_read's root names the place in that reader's own spelling: one folder carries both names
-    # here, and a range selected as its system_repo is read where the grant points, not refused under the other name.
-    fix(argument("root", "active_workspace"))
-    tied = schedule_selected_inputs(ctx, [{"git_range": {**entry["git_range"], "root": "system_repo"}}], "fixed-root",
-                                    workspace_root=str(ctx.repo_dir))
-    assert all(row["status"] == "prepared" for row in tied) and {row["source"] for row in tied} == {str(repo)}
+    # Reading and comparing are two addresses: one folder carries both names here, a read granted under one of them
+    # and a comparison fixed to the other each stand where their own grant points; with no comparison grant, refused.
+    from dataclasses import replace
+    from ouroboros.presence_authority import presence_ceiling_from_context, presence_ceiling_payload
+
+    _presence(ctx, ("system_repo", "source/removed"), ("active_workspace", "source/removed"), vcs=True,
+              vcs_bindings=(*scope, argument("root", "active_workspace")))
+    ceiling = presence_ceiling_from_context(ctx)
+
+    def grants(read_root, vcs_root):
+        ctx.task_contract["capability_ceiling"] = presence_ceiling_payload(replace(ceiling, resource_grants=tuple(
+            replace(grant, operations=tuple(op for op, root in (("read", read_root), ("vcs", vcs_root))
+                                            if grant.root == root))
+            for grant in ceiling.resource_grants if grant.root in (read_root, vcs_root))))
+
+    split = {"git_range": {**entry["git_range"], "root": "system_repo"}}
+    grants("system_repo", "active_workspace")
+    allowed = schedule_selected_inputs(ctx, [split], "split-grants", workspace_root=str(ctx.repo_dir))
+    assert all(row["status"] == "prepared" for row in allowed) and {row["source"] for row in allowed} == {str(repo)}
+    grants("system_repo", "")
+    with pytest.raises(InputSelectionError):
+        schedule_selected_inputs(ctx, [split], "no-comparison", workspace_root=str(ctx.repo_dir))
+    assert not (_retained_home(ctx) / "scheduled-no-comparison").exists()
     fix()
     monkeypatch.setattr(delegate_git_range, "materialize_range", lambda *_a: pytest.fail("range not admitted"))
     with pytest.raises(InputSelectionError) as refused:
@@ -2081,6 +2101,40 @@ def test_a_scheduled_reader_has_the_serving_body_its_worker_binds_beside_a_paren
                                  workspace_root=str(project))
     assert "is in no repository root the receiving child reads" in refused.value.results[0]["detail"]
     assert not (_retained_home(ctx) / "scheduled-project-child").exists()
+
+
+def test_the_child_reads_the_label_it_is_shown_as_the_very_source_it_received(tmp_path, monkeypatch):
+    """Each reader resolves a root name over its own base: whatever spelling the parent used (an absolute path whose
+    root each infers, its own ``system_repo`` for its candidate, its own folder that the child only inherits), the
+    child's own resolution of the selection it is shown reaches the file whose bytes it holds, and so does the
+    retained ``inputs.json``. A spelling both readers resolve alike keeps the parent's words."""
+    import json
+
+    from ouroboros.delegate_readonly_inputs import receiving_reader, schedule_selected_inputs, selection_label
+    from ouroboros.delegate_readonly_inputs import selected_read_binding, selection_entries
+
+    ctx, _selected, _drive = _scheduler(tmp_path, monkeypatch)
+    serving, candidate, project = ctx.repo_dir, tmp_path / "candidate", tmp_path / "project"
+    for root, content in ((candidate, "candidate"), (project, "project"), (serving, "serving")):
+        root.mkdir(exist_ok=True)
+        (root / "same.md").write_text(content + "\n", encoding="utf-8")
+    ctx.serving_repo_dir, ctx.repo_dir, ctx.system_repo_dir = serving, candidate, candidate
+    ctx.workspace_root, ctx.workspace_mode = project, "read_only"
+    child = receiving_reader(ctx, child_task_id="labels", workspace_root=str(candidate))
+    for name, entry, expected in (("inferred", {"path": str(candidate / "same.md")}, "candidate"),
+                                  ("explicit", {"root": "system_repo", "path": "same.md"}, "candidate"),
+                                  ("inherited", {"root": "active_workspace", "path": "same.md"}, "project")):
+        [row] = schedule_selected_inputs(ctx, selection_entries([entry]), name, workspace_root=str(candidate))
+        assert pathlib.Path(row["local"]).read_text(encoding="utf-8") == expected + "\n", name
+        shown_root, shown_path = selection_label(row).split(":", 1)
+        reached = selected_read_binding(child, {"root": shown_root, "path": shown_path}).target_path
+        assert reached == pathlib.Path(row["source"]) and row["read_as"] == "active_workspace", (name, row)
+        [manifest] = [item for item in json.loads((_retained_home(ctx) / f"scheduled-{name}" / "inputs.json").read_text(
+            encoding="utf-8")) if item.get("source") == row["source"] and "local" in item]
+        assert manifest["root"] == row["root"] and manifest["read_as"] == "active_workspace", (name, manifest)
+    [kept] = schedule_selected_inputs(ctx, [{"root": "active_workspace", "path": "same.md"}], "same-place",
+                                      workspace_root=str(project))
+    assert "read_as" not in kept and selection_label(kept) == "active_workspace:same.md"
 
 
 @pytest.mark.parametrize("child_folder", ["candidate", "inherited"])
