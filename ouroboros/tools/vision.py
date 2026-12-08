@@ -375,7 +375,8 @@ def _allowed_file_roots(ctx: Any = None, *, include_user_files: bool = True) -> 
     ``profile_readable_root_paths``, instead of a hand-maintained private list
     that drifted: view_image could not see subagent_projects/deliverables while
     verify could — the wave3 r8/r9 copy-shuffle. The existing image-specific
-    roots also participate in independent admission, before home confinement.
+    roots also participate in independent admission, before home confinement, as
+    does a native review episode's own scratch (``native_episode_scratch``).
     ``view_image`` stays image-only with a fail-closed MIME
     sniff + size cap, and a path admitted only through the user_files home root
     still clears the user_files secret/runtime guards
@@ -393,6 +394,8 @@ def _allowed_file_roots(ctx: Any = None, *, include_user_files: bool = True) -> 
     # still apply after admission; these roots do not bypass those checks.
     roots = [_base / "uploads", _base / "state" / "skills"]
     if ctx is not None:
+        if scratch := (getattr(ctx, "task_metadata", None) or {}).get("native_episode_scratch"):
+            roots.append(pathlib.Path(scratch).resolve())  # a native review episode's own frames (removed at its end)
         try:
             from ouroboros.tools.registry import active_repo_dir_for
             roots.append(pathlib.Path(active_repo_dir_for(ctx)).expanduser().resolve())
@@ -810,9 +813,9 @@ def get_tools() -> List[ToolEntry]:
                     "about it directly (vision-capable models). Resource class: local_file_to_model — it "
                     "reads a local file and attaches it into your context; it is NOT a web tool and works "
                     "even when web/network access is disabled. LOCAL PATHS ONLY (inside the task workspace, "
-                    "uploads dir, or the task's artifact_store/task_drive — e.g. frames from "
-                    "extract_video_frames under artifact_store/video_frames, or staged attachments under "
-                    "artifact_store/attachments); no URLs. Typical flow: after list_files reveals an image file "
+                    "uploads dir, or the task's artifact_store/task_drive — e.g. staged attachments under "
+                    "artifact_store/attachments — and the frames extract_video_frames returns); no URLs. "
+                    "Typical flow: after list_files reveals an image file "
                     "(.png/.jpg/.jpeg/.gif/.webp) — including one you rendered yourself, e.g. a chart or a "
                     "rendered toolpath — call view_image(path) and then analyze it inline. Prefer this over "
                     "vlm_query when you need to reason about the image yourself rather than ask a separate model."
@@ -822,7 +825,7 @@ def get_tools() -> List[ToolEntry]:
                     "properties": {
                         "path": {
                             "type": "string",
-                            "description": "Local image path: relative to the active workspace (list_files' default root), or absolute inside the workspace, uploads dir, the skill-state tree (data/state/skills) or the task's artifact_store/task_drive (e.g. a frame path extract_video_frames returned).",
+                            "description": "Local image path: relative to the active workspace (list_files' default root), or absolute inside the workspace, uploads dir, the skill-state tree (data/state/skills) or the task's artifact_store/task_drive, or a frame path extract_video_frames returned.",
                         },
                     },
                     "required": ["path"],

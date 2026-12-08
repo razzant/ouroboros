@@ -4,7 +4,9 @@ Owns the streamed `workspace.patch` and `workspace_patch.json` pair — patch
 baseline resolution (including the unborn-HEAD empty-tree case and the acting
 subagent `base_sha` binding), the bounded git process helpers the capture runs
 on, the declared-scratch and untracked eligibility filtering (git's binary
-verdict for a whole inventory in one process), the moved-HEAD
+verdict for a whole inventory in one process), the included untracked files'
+new-file diffs (at the worktree's top every regular file's from one index diff,
+byte for byte what one ``git diff --no-index`` per file printed), the moved-HEAD
 tripwire for a private self worktree, and the empty manifest a failed
 finalization falls back to. The static eligibility rules live in
 ``workspace_patch_rules``; the task-drive, child-result and artifact
@@ -13,7 +15,9 @@ finalization owners stay with ``headless``.
 
 from __future__ import annotations
 
+import codecs
 import json
+import mmap
 import os
 import pathlib
 import re
@@ -271,17 +275,8 @@ def write_workspace_patch_artifacts(
                 errors=errors,
                 diagnostics=diagnostics,
             )
-            for rel in included_untracked:
-                if total_size:
-                    total_size += _write_patch_separator(fh)
-                total_size += _append_git_output(
-                    ["git", "diff", "--no-index", "--binary", "--no-ext-diff", "--no-textconv", "--no-color", "--", os.devnull, rel],
-                    root,
-                    fh,
-                    allow_rc={0, 1},
-                    errors=errors,
-                    diagnostics=diagnostics,
-                )
+            total_size = _append_untracked_patches(root, included_untracked, fh, total_size, errors=errors,
+                                                   diagnostics=diagnostics)
     head_errors: List[Dict[str, Any]] = []
     current_head = _git_stdout(["git", "rev-parse", "--verify", "HEAD"], root, allow_rc={0}, errors=head_errors).strip()
     # Only isolated copies keep HEAD fixed to their provisioned baseline.
@@ -508,19 +503,6 @@ def baseline_blob_sizes(root: pathlib.Path, base_ref: str, *, errors: List[Dict[
     return sizes
 
 
-def _head_reflog_exists(root: pathlib.Path) -> bool:
-    path_text = _git_stdout(["git", "rev-parse", "--git-path", "logs/HEAD"], root, allow_rc={0}).strip()
-    if not path_text:
-        return False
-    path = pathlib.Path(path_text)
-    if not path.is_absolute():
-        path = root / path
-    try:
-        return work_domain.is_file(path) and (work_domain.lstat(path) if work_domain.is_work(path) else path.stat()).st_size > 0
-    except OSError:
-        return False
-
-
 def _looks_like_git_oid(value: str) -> bool:
     text = str(value or "").strip()
     return 7 <= len(text) <= 64 and all(ch in "0123456789abcdefABCDEF" for ch in text)
@@ -539,15 +521,18 @@ def _git_bytes(
     *,
     allow_rc: Iterable[int] = (0,),
     errors: Optional[List[Dict[str, Any]]] = None,
+    env: Optional[Dict[str, str]] = None, data: Optional[bytes] = None, timeout: float = 30,
 ) -> bytes:
+    """``cmd``'s standard output; ``env`` adds variables to the host Git environment, ``data`` is its input."""
     from ouroboros.git_observation import host_git_env
     try:
         result = work_domain.run(
             list(cmd),
             cwd=str(cwd),
             capture_output=True,
-            timeout=30,
-            env=host_git_env(),
+            timeout=timeout,
+            env=host_git_env({**os.environ, **env} if env else None),
+            input=data,
         )
     except subprocess.TimeoutExpired:
         if errors is not None:
@@ -577,10 +562,12 @@ def _append_git_output(
     allow_rc: set[int],
     errors: List[Dict[str, Any]],
     diagnostics: List[Dict[str, Any]],
+    env: Optional[Dict[str, str]] = None, timeout: float = 30,
 ) -> int:
     from ouroboros.git_observation import host_git_env
     if work_domain.is_work(cwd):  # the same command, run as the work domain
-        return _append_work_git_output(cmd, cwd, fh, allow_rc=allow_rc, errors=errors, diagnostics=diagnostics)
+        return _append_work_git_output(cmd, cwd, fh, allow_rc=allow_rc, errors=errors, diagnostics=diagnostics,
+                                       env=env, timeout=timeout)
     written_box = {"value": 0}
     read_errors: List[str] = []
     try:
@@ -590,7 +577,7 @@ def _append_git_output(
                 cwd=str(cwd),
                 stdout=subprocess.PIPE,
                 stderr=stderr_fh,
-                env=host_git_env(),
+                env=host_git_env({**os.environ, **env} if env else None),
             )
             assert proc.stdout is not None
 
@@ -608,7 +595,7 @@ def _append_git_output(
             reader = threading.Thread(target=_reader, name="workspace-patch-git-stdout", daemon=True)
             reader.start()
             try:
-                proc.wait(timeout=30)
+                proc.wait(timeout=timeout)
             except subprocess.TimeoutExpired:
                 try:
                     proc.kill()
@@ -653,13 +640,14 @@ def _append_git_output(
 
 
 def _append_work_git_output(cmd: Sequence[str], cwd: pathlib.Path, fh: BinaryIO, *, allow_rc: set[int],
-                            errors: List[Dict[str, Any]], diagnostics: List[Dict[str, Any]]) -> int:
+                            errors: List[Dict[str, Any]], diagnostics: List[Dict[str, Any]],
+                            env: Optional[Dict[str, str]] = None, timeout: float = 30) -> int:
     """``_append_git_output`` for a work tree: the command runs as the work domain, its output appended once it ended."""
     from ouroboros.git_observation import host_git_env
 
     try:
-        done, written = work_domain.run_into(fh, list(cmd), cwd=str(cwd), stderr=subprocess.PIPE, env=host_git_env(),
-                                             timeout=30)
+        done, written = work_domain.run_into(fh, list(cmd), cwd=str(cwd), stderr=subprocess.PIPE,
+                                             env=host_git_env({**os.environ, **env} if env else None), timeout=timeout)
     except subprocess.TimeoutExpired:
         errors.append({"type": "git_timeout", "command": list(cmd), "message": "git command timed out"})
         return 0
@@ -677,6 +665,157 @@ def _write_patch_separator(fh: BinaryIO) -> int:
     data = b"\n"
     fh.write(data)
     return len(data)
+
+
+# The per-path command's diff options; the one batched diff keeps them (``_new_file_spans``).
+_NEW_FILE_DIFF = ("--binary", "--no-ext-diff", "--no-textconv", "--no-color")
+
+
+def _append_untracked_patches(root: pathlib.Path, rels: Sequence[str], fh: BinaryIO, total: int, *,
+                              errors: List[Dict[str, Any]], diagnostics: List[Dict[str, Any]]) -> int:
+    """Append each untracked path's new-file diff in ``rels`` order, a separator before each once anything precedes
+    it: the bytes ``git diff --no-index -- <null> <path>`` prints path by path. One index diff prints the regular
+    files where it can (``_new_file_spans``); a path it did not print as a new file (a link, a folder such as an
+    untracked nested repository, a path gone since the listing, or every path where the batch cannot run) keeps that
+    per-path command, whose meaning there an index diff does not share: it follows a link to a folder and compares
+    ``<folder>/null``, and prints nothing for a path it cannot open. The batch's bytes wait beside the patch, on its
+    volume. Returns the running total; after a recorded error nothing more is written (the capture publishes none)."""
+    regular = [rel for rel in rels if _regular_file(root / rel)]
+    name = getattr(fh, "name", None)
+    with tempfile.TemporaryFile(dir=os.path.dirname(name) if isinstance(name, str) and os.path.isabs(name) else None) as batch:
+        spans = _new_file_spans(root, regular, batch, diagnostics=diagnostics) if regular and not errors else {}
+        for rel in rels:
+            if errors:
+                break
+            if total:
+                total += _write_patch_separator(fh)
+            if rel in spans:
+                total += _copy_span(batch, fh, *spans[rel])
+            else:
+                total += _append_git_output(["git", "diff", "--no-index", *_NEW_FILE_DIFF, "--", os.devnull, rel], root,
+                                            fh, allow_rc={0, 1}, errors=errors, diagnostics=diagnostics)
+    return total
+
+
+def _regular_file(path: pathlib.Path) -> bool:
+    try:
+        return stat.S_ISREG(work_domain.lstat(path).st_mode)
+    except OSError:
+        return False
+
+
+def _new_file_spans(root: pathlib.Path, rels: Sequence[str], out: BinaryIO, *,
+                    diagnostics: List[Dict[str, Any]]) -> Dict[str, Tuple[int, int]]:
+    """One ``git diff`` printing the regular files ``rels`` as new files into ``out``: each one's segment as
+    ``(offset, size)``, byte for byte what the per-path command prints at the worktree's top. They are intent-to-add
+    entries of a private index (``add -N`` reads no content; it writes at most the empty blob into the repository's
+    store); ``core.filemode=true`` reads an executable's mode from the disk as the per-path command does; sparse rules
+    and a split index stay off the private index at both steps (Git crashes reading it as a sparse one); the name
+    prefixes are the per-path command's, read from its own header for a stdin input (``diff.mnemonicPrefix`` prints
+    ``1/``/``2/`` there, ``i/``/``w/`` in an index diff). Only at the top: below it the per-path command reads
+    attributes and abbreviates object names differently by Git version (2.53 as if the workspace were the top), so no
+    batch matches it there. One file differs on purpose: a file named ``-``, which the per-path command read from its
+    standard input and the batch prints as the file. Whatever keeps the batch from running or from matching (below the top, a managed domain naming no
+    staging root, a Git before 2.26, a file gone before ``add -N``, a failed diff, a header naming a path it was not
+    given, prefixes it cannot tell apart) leaves every path to the per-path command with an advisory note."""
+    def unavailable(detail: str) -> Dict[str, Tuple[int, int]]:
+        out.seek(0)
+        out.truncate()
+        diagnostics.append({"reason": "untracked_patch_batch_unavailable", "advisory": True, "detail": detail[:300]})
+        return {}
+
+    setup: List[Dict[str, Any]] = []
+    if _git_bytes(["git", "rev-parse", "--show-prefix"], root, errors=setup).strip() or setup:
+        return unavailable(json.dumps(setup[:1]) if setup else "the workspace is a folder below its worktree's top")
+    prefixes = _diff_prefixes(_git_bytes(["git", "diff", "--no-index", *_NEW_FILE_DIFF, "--", os.devnull, "-"], root,
+                                         allow_rc={0, 1}, errors=setup, data=b"\n"))
+    if setup or not prefixes:
+        return unavailable(json.dumps(setup[:1] or [{"prefixes": False}]))
+    try:
+        folder = work_domain.private_dir(root, "ouroboros-untracked-patch-")
+    except (OSError, ValueError) as exc:
+        return unavailable(f"{type(exc).__name__}: {exc}")
+    try:
+        env = {"GIT_INDEX_FILE": str(folder / "index"), "GIT_LITERAL_PATHSPECS": "1"}
+        bound = 30.0 * len(rels)  # the 30 s each per-path command had, for the one call that replaces them
+        private = ("-c", "core.filemode=true", "-c", "core.sparseCheckout=false", "-c", "core.splitIndex=false")
+        _git_bytes(["git", *private, "add", "-f", "-N", "--pathspec-from-file=-", "--pathspec-file-nul"], root,
+                   errors=setup, env=env, timeout=bound,
+                   data=b"".join(rel.encode("utf-8", "surrogateescape") + b"\0" for rel in rels))
+        if setup:
+            return unavailable(json.dumps(setup[:1]))
+        source, target = (os.fsdecode(prefix) for prefix in prefixes)
+        failed: List[Dict[str, Any]] = []
+        _append_git_output(["git", *private, "diff", "--ita-invisible-in-index", "--no-renames", f"--src-prefix={source}",
+                            f"--dst-prefix={target}", *_NEW_FILE_DIFF], root, out, allow_rc={0}, errors=failed,
+                           diagnostics=diagnostics, env=env, timeout=bound)
+        if failed:
+            return unavailable(json.dumps(failed[:1]))
+        spans = _segment_spans(out, {rel.encode("utf-8", "surrogateescape"): rel for rel in rels}, prefixes)
+        return spans if spans is not None else unavailable("a batched diff header named a path it was not given")
+    finally:
+        work_domain.discard(folder)
+
+
+def _segment_spans(out: BinaryIO, wanted: Dict[bytes, str],
+                   prefixes: Tuple[bytes, bytes]) -> Optional[Dict[str, Tuple[int, int]]]:
+    """Each wanted path's new-file segment of the batched diff in ``out`` as ``(offset, size)``. A segment that is no
+    new file (a file deleted after ``add -N`` reads as removed) is left to the per-path command; ``None`` when a
+    segment names no wanted path, or one twice."""
+    out.flush()
+    size = out.seek(0, os.SEEK_END)
+    if not size:
+        return {}
+    spans: Dict[str, Tuple[int, int]] = {}
+    seen = set()
+    with mmap.mmap(out.fileno(), 0, access=mmap.ACCESS_READ) as view:
+        starts = [0]
+        while (found := view.find(b"\ndiff --git ", starts[-1])) >= 0:
+            starts.append(found + 1)
+        for begin, end in zip(starts, [*starts[1:], size]):
+            line_end = view.find(b"\n", begin, end)
+            rel = wanted.get(_header_path(view[begin:line_end], prefixes)) if line_end > begin else None
+            if rel is None or rel in seen or view[begin:begin + 11] != b"diff --git ":
+                return None
+            seen.add(rel)
+            if view[line_end + 1:line_end + 15] == b"new file mode ":
+                spans[rel] = (begin, end - begin)
+    return spans
+
+
+def _diff_prefixes(probe: bytes) -> Optional[Tuple[bytes, bytes]]:
+    """The two name prefixes the per-path command prints, from its header for a stdin input (named ``-``); ``None``
+    for prefixes Git quotes or one header splits two ways (a prefix holding ``- ``), which leaves every path to it."""
+    line = probe.partition(b"\n")[0]
+    rest = line[len(b"diff --git "):]
+    first, sep, second = rest.partition(b"- ")
+    usable = (line.startswith(b"diff --git ") and sep and second.endswith(b"-") and b'"' not in line
+              and rest.count(b"- ") == 1)
+    return (first, second[:-1]) if usable else None
+
+
+def _header_path(line: bytes, prefixes: Tuple[bytes, bytes]) -> bytes:
+    """The path a ``diff --git`` line names under its command's two prefixes, or ``b""``. A name Git quotes (a
+    control character, a quote, a backslash, or a non-ASCII byte under ``core.quotePath``) is decoded."""
+    (source, target), rest = prefixes, line[len(b"diff --git "):]
+    if rest[:1] == b'"':
+        end = 1
+        while end < len(rest) and rest[end:end + 1] != b'"':
+            end += 2 if rest[end:end + 1] == b"\\" else 1
+        name = codecs.escape_decode(rest[1:end])[0] if end < len(rest) else b""
+        return name[len(source):] if name.startswith(source) else b""
+    size, odd = divmod(len(rest) - len(source) - len(target) - 1, 2)
+    name = rest[len(source):len(source) + size]
+    return name if not odd and rest == source + name + b" " + target + name else b""
+
+
+def _copy_span(source: BinaryIO, sink: BinaryIO, offset: int, size: int) -> int:
+    source.seek(offset)
+    written = 0
+    while written < size and (chunk := source.read(min(size - written, 1024 * 1024))):
+        sink.write(chunk)
+        written += len(chunk)
+    return written
 
 
 # PEM private-key header (any label: RSA/EC/DSA/OPENSSH/ENCRYPTED/none). This is
