@@ -977,6 +977,18 @@ def _reset_local_role_order_records_between_tests(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _reset_local_request_pages_memory_between_tests(monkeypatch):
+    """A local server's paged candidates and the turns that sent their one notice (``local_request_pages``) belong
+    to the test whose sends recorded them: left behind, a turn id another test reuses (the helpers' ``x:round:1``)
+    takes no pages there. Read from ``sys.modules``, as above."""
+    from collections import deque
+
+    if (pages := sys.modules.get("ouroboros.local_request_pages")) is not None:
+        monkeypatch.setattr(pages, "_PAGED", deque(maxlen=64))
+        monkeypatch.setattr(pages, "_ONE_NOTICE_TURNS", deque(maxlen=64))
+
+
+@pytest.fixture(autouse=True)
 def _unlatch_supervisor_event_bus_between_tests(monkeypatch):
     """A TestClient lifespan runs the server shutdown, whose ``workers.shutdown_event_q()``
     latches ``_EVENT_Q_SHUTDOWN`` for the rest of the xdist worker; the next test in that
