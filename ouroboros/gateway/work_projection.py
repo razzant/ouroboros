@@ -749,7 +749,7 @@ def _project(drive_root: Any, owners: List[Mapping[str, Any]], raw: Dict[str, Ma
         # no work and adds no Stop target: its tree stands beside ``roots``, never in them. A tree whose record did
         # not open may belong to any listed work: that unknown is a named gap (``_work_of`` marks it unverified).
         if any(lookup_only for _, lookup_only in starts):
-            entry = groups.get(_work_of(tree, raw, obs, memo)[0])
+            entry = groups.get(tree) or groups.get(_work_of(tree, raw, obs, memo)[0])  # a work's own id needs no read
             if entry is not None:
                 entry.setdefault("start_trees", set()).add(tree)
             elif tree in obs.unreadable:

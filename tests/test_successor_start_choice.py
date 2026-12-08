@@ -265,6 +265,51 @@ def test_the_roster_says_the_carried_start_on_the_waiting_continue_never_on_its_
     assert "other_live_work" not in roster, roster
 
 
+def _snapshot_without_pred(root, monkeypatch):
+    """The works projection of one pass on which the first episode's own record cannot be read (a busy store)."""
+    from ouroboros import task_results
+    from ouroboros.gateway import work_projection
+    from ouroboros.gateway.state import _chat_activities_snapshot_safe
+
+    raw, owners = {}, []
+    _chat_activities_snapshot_safe(root, work_facts=raw, decision_owners=owners)
+    work_projection._RESULTS.clear()
+    real = task_results.load_task_result
+
+    def refused(drive, task_id, *args, **kwargs):
+        if str(task_id) == PRED:
+            raise RuntimeError("store busy")
+        return real(drive, task_id, *args, **kwargs)
+
+    monkeypatch.setattr("ouroboros.task_results.load_task_result", refused)
+    return work_projection.works_snapshot(root, owners, raw)
+
+
+@pytest.mark.parametrize("ended", [False, True], ids=["live_continue", "ended_continue_with_its_own_run"])
+def test_the_start_tree_that_is_the_works_own_id_attaches_without_reading_it(tmp_path, monkeypatch, ended):
+    """The work of a released Continue is keyed by its first episode, the start's tree: that tree is the work, so an
+    unreadable record of it neither defers the work nor leaves an unnamed incompleteness. Ended, the Continue's own
+    open run still lists the work under the first episode's id, with the Stop on the Continue's tree."""
+    from ouroboros.task_results import STATUS_FAILED, write_task_result
+
+    _queue, workers, successor = _held_continue(tmp_path, monkeypatch)
+    choice, = _resume("owner", selected=successor)["acceptable_unknown"]
+    assert _resume("owner", [choice], selected=successor)["ok"]
+    if ended:  # its own run survives the provider failure that ended it
+        assert dc.record_started(tmp_path, dc.RunCustody(run_id="run-own", task_id=successor, root_task_id=successor,
+                                                         route_id="codex", model="m", ledger_root=str(tmp_path)))
+        workers.PENDING[:] = [row for row in workers.PENDING if row["id"] != successor]
+        write_task_result(tmp_path, successor, STATUS_FAILED, result="provider failure")
+    snapshot = _snapshot_without_pred(tmp_path, monkeypatch)
+    [work] = snapshot["works"]
+    assert (work["work_id"], work.get("unbound_start"), work["confirmed"]) == (PRED, True, True), work
+    assert LOST in _unconfirmed(work["tails"]), work["tails"]
+    assert {control["target"] for control in work["controls"] if control["action"] in {"stop", "stop_earlier"}} == {
+        successor}, work["controls"]
+    if not ended:
+        assert (snapshot["works_complete"], snapshot["works_gaps"]) == (True, []), snapshot["works_gaps"]
+
+
 @pytest.mark.parametrize("case", [
     "mode_absent", "agent_mode", "writable_execution", "thread_turn", "project_input", "continue_unrecorded",
     "host_access_missing", "store_unproven", "head_writer", "head_other_tree", "head_other_store", "running_leaf",
