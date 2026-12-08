@@ -714,13 +714,15 @@ def registered_source_payload(payload: Mapping[str, Any]) -> Optional[Mapping[st
                  if item.candidate.candidate_sha256 == digest), None)
 
 
-def note_wire_send_succeeded(capture: Any, target: Optional[Dict[str, Any]] = None, *, unpriced_add_on: bool = False) -> None:
+def note_wire_send_succeeded(capture: Any, target: Optional[Dict[str, Any]] = None, *,
+                             unpriced_add_on: bool = False, has_nontext_input: bool = False) -> None:
     state = _WIRE_CALL_STATE.get()
     if not isinstance(capture, PhysicalAttemptCapture):
         return
     if target is not None:
         target["received_attempt_id"] = capture.attempt_id
         target["received_unpriced_add_on"] = unpriced_add_on
+        target["received_has_nontext_input"] = bool(has_nontext_input)
     if state.current and capture.candidate_raw_sha256 == state.current.candidate.candidate_sha256:
         _WIRE_CALL_STATE.set(replace(state, settled=(state.current, capture)))
 

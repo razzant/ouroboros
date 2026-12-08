@@ -173,6 +173,7 @@ _ADDED_OWNERS = {
     "_authored_role_option_with_owner": model_slots,
     "_effective_slot_view": model_slots,
     "migrate_retired_processing_preference": model_slots,
+    "apply_retired_processing_for_env_slots": model_slots,
     "_legacy_env_processing_preference": model_slots,
     "normalize_model_role_options": model_slots,
     "model_role_option": model_slots,

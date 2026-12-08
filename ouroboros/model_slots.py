@@ -13,7 +13,7 @@ import dataclasses
 import copy
 import json
 import logging
-from typing import Mapping
+from typing import AbstractSet, Mapping
 
 from ouroboros.settings_defaults import SETTINGS_DEFAULTS
 from ouroboros.settings_integrity import runtime_setting
@@ -147,7 +147,9 @@ def model_role_option(key: str, role: str, *, settings: dict | None = None, mode
     computer, and quietly sending under that engine's Auto account instead would
     spend an account the owner did not choose. A model of another kind (an API key, the local runtime) is no
     engine of the configured route either: its pin reads Auto, never the configured engine's. Processing is no
-    engine fact. ``use_local`` is the send's real lane, never its text (``parse_model_route``).
+    engine fact. Inherited tiers and context windows apply only while ``(model, use_local)`` matches the owning
+    role's physical route (``_same_physical_route``); an explicit override to another destination never carries
+    the followed role's tier or window. ``use_local`` is the send's real lane, never its text (``parse_model_route``).
     """
     value, owner = _authored_role_option_with_owner(key, role, settings=settings)
     if (model is not None and value and owner != role
@@ -335,6 +337,42 @@ def migrate_retired_processing_preference(loaded: dict) -> bool:
             and not str(loaded.get("OUROBOROS_MAIN_CHAT_PROCESSING") or "").strip()):
         loaded["OUROBOROS_MAIN_CHAT_PROCESSING"] = legacy
     return True
+
+
+def apply_retired_processing_for_env_slots(settings: dict, raw: object, env_authored: AbstractSet[str]) -> None:
+    """Extend retired ``OUROBOROS_PROCESSING_PREFERENCE`` migration to role slots authored via environment variables."""
+    if (not env_authored or not isinstance(raw, Mapping) or PROCESSING_PREFERENCE_KEY not in raw
+            or MODEL_PROCESSING_PREFERENCES_KEY in env_authored):
+        return
+    slot_keys = (*MODEL_ROLE_SETTINGS.values(), "OUROBOROS_MAIN_CHAT_MODEL",
+                 *(f"USE_LOCAL_{r.upper()}" for r in ("main", *ROLE_FOLLOWS, "websearch")))
+    if not any(key in env_authored for key in slot_keys):
+        return
+    try:
+        legacy = normalize_processing_preference(raw.get(PROCESSING_PREFERENCE_KEY))
+        raw_prefs, _ = normalize_model_role_options(
+            MODEL_PROCESSING_PREFERENCES_KEY, raw.get(MODEL_PROCESSING_PREFERENCES_KEY),
+        )
+        prefs, _ = normalize_model_role_options(
+            MODEL_PROCESSING_PREFERENCES_KEY, settings.get(MODEL_PROCESSING_PREFERENCES_KEY),
+        )
+    except ValueError:
+        return
+    if not legacy:
+        return
+    changed = False
+    for role in (*ROLE_FOLLOWS, "websearch"):
+        if _role_breaks_follow(role, settings=settings) and not raw_prefs.get(role) and not prefs.get(role):
+            prefs[role] = legacy
+            changed = True
+    if changed:
+        settings[MODEL_PROCESSING_PREFERENCES_KEY] = normalize_model_role_options(
+            MODEL_PROCESSING_PREFERENCES_KEY, prefs,
+        )[1]
+    if ("OUROBOROS_MAIN_CHAT_MODEL" in env_authored
+            and str(settings.get("OUROBOROS_MAIN_CHAT_MODEL") or "").strip()
+            and not str(settings.get("OUROBOROS_MAIN_CHAT_PROCESSING") or "").strip()):
+        settings["OUROBOROS_MAIN_CHAT_PROCESSING"] = legacy
 
 
 def _legacy_env_processing_preference() -> str:

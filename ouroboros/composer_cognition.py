@@ -37,6 +37,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import logging
 import os
 import re
 from pathlib import Path
@@ -44,6 +45,8 @@ from typing import Any, Mapping
 
 from ouroboros.context_mode_compat import normalize_context_mode, owner_declared_low
 from ouroboros.settings_scales import EFFORT_FORMAT_KEY, EFFORT_RANGE_KEYS, effort_range, normalize_subagents_mode
+
+log = logging.getLogger(__name__)
 
 COGNITION_KEYS = ("OUROBOROS_CONTEXT_MODE", *EFFORT_RANGE_KEYS, "OUROBOROS_SUBAGENTS_MODE")
 # The Main chat's own model (a route label, blank: follows Main) and tier (blank: Default) for new work there.
@@ -240,7 +243,7 @@ def new_room_choice(settings: Mapping[str, Any] | None = None, assigned: Mapping
     copy_main_tier = False
     if named["kind"] == "model":
         choice, copied = named, given.get("model_choice_copied") is True
-        copy_main_tier = not tier and _matches_main_route(named)
+        copy_main_tier = chat_choice["kind"] == "main" and not tier and _matches_main_route(named)
     elif choice["kind"] != "model":
         choice = _main_start_choice()
         copy_main_tier = not tier
@@ -331,28 +334,37 @@ def _update_room(drive_root: Any, project_id: str, change) -> Any:
     return answer
 
 
+def _apply_project_model_choice(project: dict, current: dict) -> tuple[dict, dict, str, bool]:
+    from ouroboros.remote_recipients import judge_room_choice
+
+    judge_room_choice(project, current)  # refuses before anything changes
+    previous = project_model_choice(project)
+    project.pop("model_choice_copied", None)  # every write here is a choice made for this room
+    if current != previous and project.pop("processing_choice_copied", None) is True:
+        # A tier copied once from Main drops when the room rejoins Main or moves to another model.
+        project.pop("processing_choice", None)
+    if current == MAIN_REFERENCE:
+        project.pop("model_choice", None)
+    else:
+        project["model_choice"] = current
+    return previous, current, project_processing_choice(project), project.get("processing_choice_copied") is True
+
+
+def update_project_model_choice_with_processing(drive_root: Any, project_id: str,
+                                                choice: Mapping[str, Any]) -> tuple[dict, dict, str, bool]:
+    """Save this room's model choice and return ``(previous, current, processing_choice, processing_choice_copied)``
+    from the same registry write lock, avoiding a second read after commit."""
+    current = normalize_model_choice(choice)
+    return _update_room(drive_root, project_id, lambda project: _apply_project_model_choice(project, current))
+
+
 def update_project_model_choice(drive_root: Any, project_id: str, choice: Mapping[str, Any]) -> tuple[dict, dict]:
     """Save this room's model choice. An explicit room tier stays, while a copied tier seed
     (``processing_choice_copied``) drops when switching models or rejoining Main. Every door (the composer,
     a request in chat) writes here: a model of its own on a server engine is judged on the row as this write
     reads it, and the owner's consent lands in the same write (``remote_recipients.judge_room_choice``)."""
-    from ouroboros.remote_recipients import judge_room_choice
-
-    current = normalize_model_choice(choice)
-
-    def change(project: dict) -> tuple[dict, dict]:
-        judge_room_choice(project, current)  # refuses before anything changes
-        previous = project_model_choice(project)
-        project.pop("model_choice_copied", None)  # every write here is a choice made for this room
-        if current != previous and project.pop("processing_choice_copied", None) is True:
-            # A tier copied once from Main drops when the room rejoins Main or moves to another model.
-            project.pop("processing_choice", None)
-        if current == MAIN_REFERENCE:
-            project.pop("model_choice", None)
-        else:
-            project["model_choice"] = current
-        return previous, current
-    return _update_room(drive_root, project_id, change)
+    previous, current, _, _ = update_project_model_choice_with_processing(drive_root, project_id, choice)
+    return previous, current
 
 
 def update_project_processing_choice(drive_root: Any, project_id: str, tier: Any) -> tuple[str, str]:
@@ -452,12 +464,25 @@ def ensure_project_cognition(drive_root: Any, *, baseline: Mapping[str, Any] | N
             registry._save(drive_root, data)
 
 
+def _migration_data_root(settings_path: Path) -> Path:
+    """Data root for a settings write: supports split ``OUROBOROS_SETTINGS_PATH`` and isolated tests."""
+    from ouroboros import config
+
+    parent = settings_path.parent
+    if (parent / "state").is_dir():
+        return parent
+    if settings_path.resolve() == Path(config.SETTINGS_PATH).resolve():
+        return Path(config.DATA_DIR)
+    return parent
+
+
 def ensure_project_processing_migrated(drive_root: Any, raw_settings: Mapping[str, Any] | None = None) -> int:
     """One-time upgrade migration for retired ``OUROBOROS_PROCESSING_PREFERENCE`` on concrete Project rooms.
 
     Copies a valid non-empty legacy global tier onto active concrete Project rooms whose ``processing_choice`` is
     blank, guarded by ``state/migrations.json`` so it runs at most once per install and never overwrites later edits.
-    Leaves the watermark unstamped when targeting another data root or when settings/registry cannot be read cleanly.
+    Leaves the watermark unstamped when targeting another data root or when settings/registry cannot be read cleanly,
+    and preserves a pending tier in ``state/migrations.json`` if primary ``projects.json`` recovery is still in flight.
     """
     from ouroboros import config, projects_registry as registry
     from ouroboros.model_slots import PROCESSING_PREFERENCE_KEY, normalize_processing_preference
@@ -465,7 +490,8 @@ def ensure_project_processing_migrated(drive_root: Any, raw_settings: Mapping[st
     from ouroboros.settings_integrity import read_settings_json_strict
     from ouroboros.startup_migrations import stamp, watermarks
 
-    if watermarks(drive_root).get("retired_global_processing_rooms_v1"):
+    marks = watermarks(drive_root)
+    if marks.get("retired_global_processing_rooms_v1"):
         return 0
     if raw_settings is None:
         if Path(drive_root).resolve() != Path(config.DATA_DIR).resolve():
@@ -482,12 +508,19 @@ def ensure_project_processing_migrated(drive_root: Any, raw_settings: Mapping[st
             legacy = normalize_processing_preference(raw_settings.get(PROCESSING_PREFERENCE_KEY))
         except ValueError:
             legacy = ""
+    if not legacy and marks.get("retired_global_processing_rooms_pending"):
+        try:
+            legacy = normalize_processing_preference(marks.get("retired_global_processing_rooms_pending"))
+        except ValueError:
+            legacy = ""
     migrated = 0
     path = registry._registry_path(drive_root)
     if legacy:
         if not path.exists():
             if not could_be_first_registry(drive_root):
-                return 0  # recoverable primary loss: wait until registry recovery completes
+                if marks.get("retired_global_processing_rooms_pending") != legacy:
+                    stamp(drive_root, retired_global_processing_rooms_pending=legacy)
+                return 0  # recoverable primary loss: keep pending tier until registry recovery completes
         else:
             with registry._file_write_lock(path):
                 data = registry._load(drive_root, strict=True, project_id="")
@@ -499,7 +532,10 @@ def ensure_project_processing_migrated(drive_root: Any, raw_settings: Mapping[st
                         migrated += 1
                 if migrated:
                     registry._save(drive_root, data)
-    stamp(drive_root, retired_global_processing_rooms_v1=1)
+    done_marks: dict[str, Any] = {"retired_global_processing_rooms_v1": 1}
+    if marks.get("retired_global_processing_rooms_pending"):
+        done_marks["retired_global_processing_rooms_pending"] = ""
+    stamp(drive_root, **done_marks)
     return migrated
 
 
@@ -508,10 +544,23 @@ def preserve_project_cognition(settings: Mapping[str, Any], settings_path: Path,
     """Settings-write prologue; the caller already owns the settings file lock. A write leaving each document key
     Main's cognition reads as ``saved`` holds it cannot move it, whatever the environment supplies: no registry read."""
     from ouroboros import config
-    from ouroboros.model_slots import PROCESSING_PREFERENCE_KEY
+    from ouroboros.model_slots import PROCESSING_PREFERENCE_KEY, normalize_processing_preference
+    from ouroboros.startup_migrations import stamp, watermarks
 
     if isinstance(saved, Mapping) and PROCESSING_PREFERENCE_KEY in saved:
-        ensure_project_processing_migrated(settings_path.parent, raw_settings=saved)
+        migration_root = _migration_data_root(settings_path)
+        try:
+            ensure_project_processing_migrated(migration_root, raw_settings=saved)
+        except Exception as exc:
+            # Never abort an unrelated settings write when the project registry is corrupt or locked;
+            # record the pending tier so the next boot finishes migrating recovered rooms.
+            try:
+                legacy = normalize_processing_preference(saved.get(PROCESSING_PREFERENCE_KEY))
+                if legacy and not watermarks(migration_root).get("retired_global_processing_rooms_v1"):
+                    stamp(migration_root, retired_global_processing_rooms_pending=legacy)
+            except Exception:
+                pass
+            log.warning("Deferred retired global processing room migration during settings write: %s", exc)
 
     if saved is not None and all(saved.get(key) == settings.get(key) for key in (
             *COGNITION_KEYS, "OUROBOROS_CONTEXT_MODE_AUTO_LOW", EFFORT_FORMAT_KEY)):

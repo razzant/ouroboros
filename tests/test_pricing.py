@@ -834,6 +834,77 @@ def test_send_time_nontext_input_evaluated_at_pricing_seam_cold_and_warm(monkeyp
     }
 
 
+def test_openrouter_conditional_media_duplicates_model_level_and_post_send_consistency(monkeypatch):
+    """PartialEndpointCatalog.duplicates raw dicts, model-level conditional media on tiered calls,
+    and post-send multimodal normalization all stay consistent without breaking token-billed vision."""
+    from ouroboros.pricing import (
+        PartialEndpointCatalog, PricingSchedule, estimate_cost_optional, normalize_usage_cost,
+        openrouter_has_conditional_media,
+    )
+    from ouroboros.request_wire_recovery import note_wire_send_succeeded
+
+    # 1. PartialEndpointCatalog.duplicates holds raw summary dicts (no .source) — media meter still detected.
+    token_ep = PricingSchedule((1.0, None, None, 4.0), source={"processing": "standard"})
+    partial_media = PartialEndpointCatalog(
+        rows={"ep1": token_ep},
+        duplicates=({"tag": "ep2", "pricing": {"prompt": "0.000001", "completion": "0.000004", "image": "0.002"}},),
+    )
+    partial_token = PartialEndpointCatalog(
+        rows={"ep1": token_ep},
+        duplicates=({"tag": "ep2", "pricing": {"prompt": "0.000001", "completion": "0.000004"}},),
+    )
+    monkeypatch.setattr("ouroboros.pricing.display_tariffs", lambda provider: ({}, ""))
+    monkeypatch.setattr("ouroboros.pricing._read_endpoint_catalog", lambda *_a, **_k: partial_media)
+    assert openrouter_has_conditional_media("google/gemini-4-neon") is True
+    monkeypatch.setattr("ouroboros.pricing._read_endpoint_catalog", lambda *_a, **_k: partial_token)
+    assert openrouter_has_conditional_media("google/gemini-token-vision") is False
+
+    # 2. Model-level conditional media gates tiered processing_mode when has_nontext_input=True,
+    #    even if an endpoint row omitted the media key; text-only still prices linearly.
+    media_model = PricingSchedule((1.0, None, None, 4.0), source={"conditional_charges": ["image"]})
+    monkeypatch.setattr("ouroboros.pricing.display_tariffs",
+                        lambda provider: ({"google/gemini-4-neon": media_model}, ""))
+    monkeypatch.setattr("ouroboros.pricing.get_pricing",
+                        lambda provider=None, model=None, allow_live_fetch=True: {"ep1": token_ep})
+    assert estimate_cost_optional("google/gemini-4-neon", 1000, 1000, provider="openrouter",
+                                  processing_mode="default", has_nontext_input=True) is None
+    assert estimate_cost_optional("google/gemini-4-neon", 1000, 1000, provider="openrouter",
+                                  processing_mode="default", has_nontext_input=False) == pytest.approx(0.005)
+
+    # 3. Post-send multimodal OpenRouter normalization (cold endpoint cache, provider omits cost):
+    #    marks provider_reported_cost_only so neither llm_openai_compatible nor normalize_usage_cost invents a text price.
+    from ouroboros.llm import LLMClient
+    from ouroboros.usage_accounting import PhysicalAttemptCapture
+
+    target = {
+        "provider": "openrouter", "base_url": "https://openrouter.ai/api/v1",
+        "resolved_model": "google/gemini-4-neon", "usage_model": "google/gemini-4-neon",
+    }
+    cap = PhysicalAttemptCapture(attempt_id="a-media", provider="openrouter", model="google/gemini-4-neon",
+                                 state="settled", candidate_measurement_kind="canonical_json_v1",
+                                 candidate_raw_sha256="x")
+    note_wire_send_succeeded(cap, target, unpriced_add_on=False, has_nontext_input=True)
+    assert target["received_has_nontext_input"] is True
+    monkeypatch.setattr("ouroboros.pricing.display_tariffs", lambda provider: ({}, ""))
+    monkeypatch.setattr("ouroboros.pricing._read_endpoint_catalog", lambda *_a, **_k: {})
+    monkeypatch.setattr("ouroboros.pricing.get_pricing",
+                        lambda provider=None, model=None, allow_live_fetch=True: {"google/gemini-4-neon": token_ep})
+    resp = {
+        "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "seen"}}],
+        "usage": {"prompt_tokens": 1000, "completion_tokens": 1000, "total_tokens": 2000},
+    }
+    client = LLMClient()
+    _, usage = client._normalize_remote_response(resp, target=target, skip_cost_fetch=True)
+    assert usage["cost"] is None and usage.get("provider_reported_cost_only") is True
+    norm_cost, _, _, norm_est = normalize_usage_cost(usage, model="google/gemini-4-neon", use_local=False)
+    assert norm_cost is None and norm_est is False
+    # Reverse: pure token-billed cached endpoint estimates linearly when provider omits cost.
+    monkeypatch.setattr("ouroboros.pricing._read_endpoint_catalog", lambda *_a, **_k: {"ep1": token_ep})
+    _, usage_tok = client._normalize_remote_response(resp, target=target, skip_cost_fetch=True)
+    assert usage_tok["cost"] == pytest.approx(0.005) and usage_tok["cost_estimated"] is True
+    assert not usage_tok.get("provider_reported_cost_only")
+
+
 def test_classify_openrouter_tariff_cumulative_overrides_and_zero_text_bad_cache():
     """Per-key cumulative length overrides catch inherited distinct internal_reasoning, and $0/$0 with
     an unreadable optional cache rate never publishes a free label."""

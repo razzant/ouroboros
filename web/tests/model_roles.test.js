@@ -1902,3 +1902,21 @@ test('roleSummaryWords shows Main manual window on All-models-local and hides it
     const mainRow = mixedRows.find((r) => r.slot.slot === 'main');
     assert.equal(roleBreaksFollow(lightRow, mainRow, (s) => s === 'light'), true);
 });
+
+test('local follower subpage does not duplicate window text when both inherited and local windows are present', async (t) => {
+    const page = await readsPage(t, {
+        OUROBOROS_MODEL: 'fixture-local.gguf', USE_LOCAL_MAIN: 'true',
+        OUROBOROS_MODEL_LIGHT: '', USE_LOCAL_LIGHT: 'true',
+        OUROBOROS_MODEL_CONTEXT_WINDOWS: JSON.stringify({ main: 131072 }),
+    }, {
+        only: false, slots: ['main', 'light'],
+        localSlot: (slot) => slot === 'main' || slot === 'light',
+        answer: (url) => (url.includes('provider_id=local')
+            ? { items: [{ use_local: true, value: 'fixture-local.gguf', max_context_window: 131072 }], read_state: 'ok' }
+            : { items: [], model_sources: [], read_state: 'ok' }),
+    });
+    const statuses = page.host.querySelectorAll('[data-model-role-status]');
+    assert.equal(statuses.length, 2);
+    const lightStatus = statuses[1].textContent;
+    assert.equal((lightStatus.match(/131K window/g) || []).length, 1, `expected single window label, got: ${lightStatus}`);
+});

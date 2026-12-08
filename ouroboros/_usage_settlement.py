@@ -281,7 +281,7 @@ def settlement_fields(reservation, usage, cost_usd, cost_final, *, estimate_cost
                          "cache_write_tokens_by_ttl": split, "prompt_cache_ttl": pricing_ttl},
             allow_live_fetch=False,
             provider=reservation.provider,
-            has_nontext_input=reservation.has_nontext_input,
+            has_nontext_input=bool(getattr(reservation, "has_nontext_input", False)),
             **({"processing_mode": pricing_mode} if pricing_mode else {}),
         )
         cost_final = False

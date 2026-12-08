@@ -451,3 +451,139 @@ def test_inherited_vision_tier_and_window_do_not_leak_onto_other_physical_route(
     # On a different physical route (e.g. vlm_query(model="openai::gpt-5-mini")): neither leaks!
     assert model_slots.resolve_processing_preference("vision", model="openai::gpt-5-mini", use_local=False) == ""
     assert model_slots.model_role_option(WINDOWS, "vision", model="openai::gpt-5-mini", use_local=False) == 0
+
+
+def test_detached_main_chat_does_not_copy_main_tier_onto_new_room(isolated_runtime):  # noqa: F811
+    """Detached Main Chat on its own model with blank tier does not copy Main's tier onto a new room
+    even if the room's assigned start model matches Main's route."""
+    settings = {
+        "OUROBOROS_MODEL": MAIN_MODEL,
+        ROLES: json.dumps({"main": "economy"}),
+        "OUROBOROS_MAIN_CHAT_MODEL": OTHER_MODEL,
+        "OUROBOROS_MAIN_CHAT_PROCESSING": "",
+    }
+    res = composer_cognition.new_room_choice(
+        settings=settings,
+        assigned={"model_choice": {"kind": "model", "model": MAIN_MODEL, "use_local": False}},
+    )
+    assert res["model_choice"] == {"kind": "model", "model": MAIN_MODEL, "use_local": False}
+    assert "processing_choice" not in res and "processing_choice_copied" not in res
+    # Positive direction: when Main Chat follows Main (blank), starting on Main's route DOES copy Main's tier once.
+    following = composer_cognition.new_room_choice(
+        settings={**settings, "OUROBOROS_MAIN_CHAT_MODEL": ""},
+        assigned={"model_choice": {"kind": "model", "model": MAIN_MODEL, "use_local": False}},
+    )
+    assert following["processing_choice"] == "economy" and following["processing_choice_copied"] is True
+
+
+def test_model_waitable_reads_use_local_lane_for_local_main_follower(isolated_runtime):  # noqa: F811
+    """@model_waitable binds ``use_local`` (not ``use_local_model``) so local followers keep inherited tier."""
+    from ouroboros.model_wait import model_waitable
+
+    save_owner({
+        "OUROBOROS_MODEL": "local-qwen",
+        "USE_LOCAL_MAIN": True,
+        "OUROBOROS_MODEL_LIGHT": "",
+        "USE_LOCAL_LIGHT": True,
+        ROLES: json.dumps({"main": "fast"}),
+    })
+    seen = {}
+
+    class DummyClient:
+        @model_waitable
+        def send(self, *, model="", model_role="light", processing_preference=None, use_local=False):
+            seen["tier"] = processing_preference
+            return processing_preference
+
+    assert DummyClient().send(model="local-qwen", model_role="light", use_local=True) == "fast"
+    assert seen["tier"] == "fast"
+
+
+def test_split_path_deferred_recovery_and_corrupt_registry_room_migration(isolated_runtime, tmp_path, monkeypatch):  # noqa: F811
+    """Room migration handles split SETTINGS_PATH/DATA_DIR, recoverable primary projects.json loss across a
+    settings write, and corrupt-registry containment without blocking unrelated settings saves."""
+    from ouroboros.startup_migrations import watermarks
+
+    # 1. Split settings path (settings.json outside DATA_DIR) migrates rooms under DATA_DIR.
+    split_cfg_dir = tmp_path / "split_cfg"
+    split_cfg_dir.mkdir()
+    split_data_dir = tmp_path / "split_data"
+    split_data_dir.mkdir()
+    monkeypatch.setattr(config, "DATA_DIR", split_data_dir)
+    monkeypatch.setattr(config, "SETTINGS_PATH", split_cfg_dir / "settings.json")
+    monkeypatch.setenv("OUROBOROS_DATA_DIR", str(split_data_dir))
+    monkeypatch.setenv("OUROBOROS_SETTINGS_PATH", str(split_cfg_dir / "settings.json"))
+    room = projects.create_project(split_data_dir, "split-room", origin="owner_ui")
+    composer_cognition.update_project_model_choice(
+        split_data_dir, room["id"], {"kind": "model", "model": OTHER_MODEL, "use_local": False},
+    )
+    (split_cfg_dir / "settings.json").write_text(
+        json.dumps({"OUROBOROS_MODEL": MAIN_MODEL, GLOBAL: "economy"}), encoding="utf-8",
+    )
+    config.save_settings({**config.load_settings(), "OUROBOROS_MODEL": MAIN_MODEL})
+    reloaded = projects.get_project(split_data_dir, room["id"], strict=True)
+    assert reloaded["processing_choice"] == "economy"
+    assert watermarks(split_data_dir).get("retired_global_processing_rooms_v1") == 1
+
+    # 2. Recoverable missing primary projects.json: settings write records pending tier; after recovery, boot finishes!
+    rec_dir = tmp_path / "rec_data"
+    rec_dir.mkdir()
+    monkeypatch.setattr(config, "DATA_DIR", rec_dir)
+    monkeypatch.setattr(config, "SETTINGS_PATH", rec_dir / "settings.json")
+    monkeypatch.setenv("OUROBOROS_DATA_DIR", str(rec_dir))
+    monkeypatch.setenv("OUROBOROS_SETTINGS_PATH", str(rec_dir / "settings.json"))
+    rec_room = projects.create_project(rec_dir, "recovered-room", origin="owner_ui")
+    composer_cognition.update_project_model_choice(
+        rec_dir, rec_room["id"], {"kind": "model", "model": OTHER_MODEL, "use_local": False},
+    )
+    reg_path = rec_dir / "state" / "projects.json"
+    saved_reg_bytes = reg_path.read_text(encoding="utf-8")
+    backup_dir = rec_dir / "state" / "backups"
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    (backup_dir / "projects.json.bak").write_text(saved_reg_bytes, encoding="utf-8")
+    reg_path.unlink()
+    (rec_dir / "settings.json").write_text(
+        json.dumps({"OUROBOROS_MODEL": MAIN_MODEL, GLOBAL: "standard"}), encoding="utf-8",
+    )
+    # Settings write purges OUROBOROS_PROCESSING_PREFERENCE while primary projects.json is missing.
+    config.save_settings({**config.load_settings(), "OUROBOROS_MODEL": MAIN_MODEL})
+    assert not watermarks(rec_dir).get("retired_global_processing_rooms_v1")
+    assert watermarks(rec_dir).get("retired_global_processing_rooms_pending") == "standard"
+    # Registry is later restored from backup; next boot completes room migration using the pending watermark!
+    reg_path.write_text(saved_reg_bytes, encoding="utf-8")
+    assert composer_cognition.ensure_project_processing_migrated(rec_dir) == 1
+    assert projects.get_project(rec_dir, rec_room["id"], strict=True)["processing_choice"] == "standard"
+    assert watermarks(rec_dir).get("retired_global_processing_rooms_v1") == 1
+    assert watermarks(rec_dir).get("retired_global_processing_rooms_pending") == ""
+
+    # 3. Corrupt projects.json does not abort an unrelated settings write and preserves pending tier.
+    bad_dir = tmp_path / "bad_data"
+    bad_dir.mkdir()
+    monkeypatch.setattr(config, "DATA_DIR", bad_dir)
+    monkeypatch.setattr(config, "SETTINGS_PATH", bad_dir / "settings.json")
+    (bad_dir / "state").mkdir(parents=True, exist_ok=True)
+    (bad_dir / "state" / "projects.json").write_text("{corrupt", encoding="utf-8")
+    (bad_dir / "settings.json").write_text(
+        json.dumps({"OUROBOROS_MODEL": MAIN_MODEL, GLOBAL: "fast"}), encoding="utf-8",
+    )
+    config.save_settings({**config.load_settings(), "OUROBOROS_MODEL": MAIN_MODEL})
+    assert not watermarks(bad_dir).get("retired_global_processing_rooms_v1")
+    assert watermarks(bad_dir).get("retired_global_processing_rooms_pending") == "fast"
+
+
+def test_env_authored_role_slot_preserves_retired_global_processing_on_upgrade(isolated_runtime, monkeypatch):  # noqa: F811
+    """An operator env var setting OUROBOROS_MODEL_LIGHT on a multi-direct install with a disk retired global tier
+    keeps that tier on Light (and Safety following Light), matching the upgrade notice."""
+    doc = {
+        "OPENAI_API_KEY": "sk-openai-test",
+        "ANTHROPIC_API_KEY": "sk-ant-test",
+        "OUROBOROS_MODEL": "anthropic::claude-sonnet-4-5",
+        GLOBAL: "fast",
+    }
+    monkeypatch.setenv("OUROBOROS_MODEL_LIGHT", "openai::gpt-5-mini")
+    effective = config.settings_of_document(doc, present=True)
+    assert resolve_processing_preference("main", settings=effective) == "fast"
+    assert resolve_processing_preference("light", settings=effective) == "fast"
+    assert resolve_processing_preference("safety", settings=effective) == "fast"
+    msg = upgrade_notices.processing_preference_retired_notice(doc, effective, {})
+    assert "Light" in msg and "Fast" in msg

@@ -586,9 +586,16 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
             const price = only && catalogPrice && !effectiveTier && effectiveSource(row).split('@')[0] === 'openrouter'
                 ? fmt('Catalog rate · {price}', { price: catalogPrice }) : catalogPrice;
             const unlisted = rowCatalog?.read_state === 'ok' && !rowCatalog.items.length;
+            const routed = !local && !remoteNote(row) && !keyNote(row) && !note && Boolean(row.model);  // the line is about the model's own route
+            // A local role may keep a cloud id in its slot: its window is the local model's own row, never that id's.
+            const listed = local ? (catalogs.get('provider_id=local')?.items ?? catalog.items).find(item => item.use_local) : currentItem(row);
+            const size = !hold && (local || (routed && !(sourceId(row) && unlisted))) ? windowWords(row.windowPreview?.window?.tokens
+                || listed?.max_context_window || listed?.context_window) : '';
+            const sized = size && fmt('{window} window', { window: size });
             const sameLaneInherit = !row.model && row.source === 'inherit' && !roleBreaksFollow(row, mainRow(), localSlot);
             const inheritFacts = sameLaneInherit && !remoteNote(row) && !keyNote(row) && !note
-                ? [tierNamed(heldTier) ? tierWord(heldTier) : '', !row.context && effectiveContext ? fmt('{window} window', { window: windowWords(effectiveContext) }) : ''].filter(Boolean) : [];
+                ? [tierNamed(heldTier) ? tierWord(heldTier) : '',
+                   !row.context && effectiveContext && !(local && sized) ? fmt('{window} window', { window: windowWords(effectiveContext) }) : ''].filter(Boolean) : [];
             const inheritLine = inheritFacts.length ? `${fmt('Uses {name}', { name: inheritName(row) })} · ${inheritFacts.join(' · ')}` : `Uses ${inheritName(row)}.`;
             const localLine = local && inheritFacts.length ? `Uses the local runtime · ${inheritFacts.join(' · ')}` : 'Uses the local runtime.';
             const plain = !row.model && row.slot.slot === 'fallback' && !localFallbackValue(row, rows) ? 'Choose a model or remove this fallback.'
@@ -599,13 +606,8 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
             // The model's window beside how it is paid, in the model list's words (DESIGN "Onboarding density"): the
             // window this route is sized with when the server knows one, else the one its catalog publishes; an
             // unknown window is omitted. Where it comes from stays in the fold below.
-            const routed = !local && !remoteNote(row) && !keyNote(row) && !note && Boolean(row.model);  // the line is about the model's own route
-            // A local role may keep a cloud id in its slot: its window is the local model's own row, never that id's.
-            const listed = local ? (catalogs.get('provider_id=local')?.items ?? catalog.items).find(item => item.use_local) : currentItem(row);
-            const size = !hold && (local || (routed && !(sourceId(row) && unlisted))) ? windowWords(row.windowPreview?.window?.tokens
-                || listed?.max_context_window || listed?.context_window) : '';
-            const sized = size && fmt('{window} window', { window: size });
             const modelFacts = !sized ? plain : routed && !sourceId(row) ? `${price || translateString(PRICE_UNKNOWN)} · ${sized}`
+                : local && inheritFacts.length ? `${translateString(plain)} · ${sized}.`
                 : `${translateString(plain)} ${sized}.`;
             status.textContent = (translateString(sourceIssue.trim()) + ' ' + modelFacts).trim();
             // A price or a window is composed through the translation seam: the overlay leaves such a line alone.

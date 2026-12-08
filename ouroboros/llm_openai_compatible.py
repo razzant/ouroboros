@@ -800,6 +800,7 @@ class _OpenAICompatibleLaneMixin:
 
             usage.update(settled_cost_facts(usage))  # its attempt row's pinned amount, never a fresh price
         counts = text_token_counts(usage)  # the ledger's reading: an unreported count stays None, never 0
+        has_nontext_input = bool(target.get("received_has_nontext_input"))
         if (usage.get("cost") is None and not usage.get("cost_invalid") and not usage.get("provider_reported_cost_only")
                 and any(counts)):
             from ouroboros._usage_settlement import has_nontext_usage
@@ -807,18 +808,24 @@ class _OpenAICompatibleLaneMixin:
 
             # The ledger's rules: reported audio or image usage is never priced as text, and a malformed count is
             # no observed zero. A reported bill stays.
-            estimated_cost = None if has_nontext_usage(usage) or malformed else estimate_cost_optional(
+            nontext_usage = has_nontext_usage(usage)
+            estimated_cost = None if nontext_usage or malformed else estimate_cost_optional(
                 usage["resolved_model"],
                 *counts,
                 cache_usage=cache_pricing_usage(usage, written, write_split),
                 allow_live_fetch=not skip_cost_fetch,
                 provider=usage["provider"],
+                **({"has_nontext_input": True} if has_nontext_input else {}),
                 **({"processing_mode": observed_processing_mode(usage["provider"], usage)}
                    if usage.get("processing") else {}),
             )
             if estimated_cost is not None:
                 usage["cost"] = estimated_cost
                 usage["cost_estimated"] = True
+            elif has_nontext_input and usage["provider"] == "openrouter" and not nontext_usage and not malformed:
+                # Prevent downstream display normalizers (pricing.normalize_usage_cost) from re-estimating
+                # an unverified or media-metered OpenRouter multimodal call from the model-level catalog.
+                usage["provider_reported_cost_only"] = True
         if usage.get("cost") is None:
             usage["cost"] = None
             if malformed:  # settlement's own fact: the loop's estimator stays off the malformed count as well

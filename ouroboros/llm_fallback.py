@@ -48,6 +48,7 @@ from ouroboros.llm_attempt import (
     single_physical_send_active,
 )
 from ouroboros.deadline_utils import physical_dispatch_timeout
+from ouroboros.pricing import openrouter_has_conditional_media
 from ouroboros.pricing_catalog import pin_tariff
 from ouroboros.llm_stream import consume_stream, consume_stream_async
 from ouroboros.openai_responses import responses_route
@@ -602,11 +603,11 @@ class _RecoveryLadderMixin:
                     limit_compatible_send(target, dispatch, self._resolve_remote_target),
                     _before_dispatch(target, candidate, request),
                 )
-                from ouroboros.pricing import openrouter_has_conditional_media
                 note_wire_send_succeeded(
                     last_physical_attempt_capture(), target,
                     unpriced_add_on=request.unpriced_add_on or (
                         request.has_nontext_input and openrouter_has_conditional_media(request.model)),
+                    has_nontext_input=request.has_nontext_input,
                 )
                 note_accepted(target, candidate, result)  # a local route's answer disproves its display facts
                 prior_capture = strongest_dispatch_capture(prior_capture, last_physical_attempt_capture())
@@ -827,11 +828,11 @@ class _RecoveryLadderMixin:
                     limit_compatible_send(target, dispatch, self._resolve_remote_target),
                     _before_dispatch(target, candidate, request),
                 )
-                from ouroboros.pricing import openrouter_has_conditional_media
                 note_wire_send_succeeded(
                     last_physical_attempt_capture(), target,
                     unpriced_add_on=request.unpriced_add_on or (
                         request.has_nontext_input and openrouter_has_conditional_media(request.model)),
+                    has_nontext_input=request.has_nontext_input,
                 )
                 await note_accepted_async(target, candidate, result)  # as the sync send; store work off the loop
                 prior_capture = strongest_dispatch_capture(prior_capture, last_physical_attempt_capture())

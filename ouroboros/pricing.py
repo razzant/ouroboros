@@ -240,17 +240,30 @@ def processing_pool(endpoints: Mapping[str, tuple], mode: str, *, prompt_tokens:
 
 
 def _row_has_conditional_media(row: Any) -> bool:
-    from ouroboros.llm_pricing import OPENROUTER_MEDIA_METERS
+    from ouroboros.llm_pricing import OPENROUTER_MEDIA_METERS, classify_openrouter_tariff
 
-    return bool(row and OPENROUTER_MEDIA_METERS.intersection(
+    if not row:
+        return False
+    if isinstance(row, Mapping):
+        charges = row.get("conditional_charges")
+        if charges is None and isinstance(row.get("pricing"), Mapping):
+            _, charges = classify_openrouter_tariff(row.get("pricing"))
+        return bool(OPENROUTER_MEDIA_METERS.intersection(charges or ()))
+    return bool(OPENROUTER_MEDIA_METERS.intersection(
         getattr(row, "source", {}).get("conditional_charges") or ()))
+
+
+def _model_catalog_has_conditional_media(raw: str) -> bool:
+    from ouroboros.llm_pricing import openrouter_endpoint_slug
+
+    catalog, _ = display_tariffs("openrouter")
+    slug = openrouter_endpoint_slug(raw) or normalize_model_identity(raw)
+    return _row_has_conditional_media(catalog.get(slug) or catalog.get(normalize_model_identity(raw)))
 
 
 def openrouter_has_conditional_media(model: str) -> bool:
     """Whether any known OpenRouter tariff for ``model`` carries a non-zero conditional media meter
     (``image``, ``audio``, ``video``, etc.) that text-token rates do not bound."""
-    from ouroboros.llm_pricing import openrouter_endpoint_slug
-
     raw = str(model or "").strip()
     if not raw:
         return False
@@ -259,9 +272,7 @@ def openrouter_has_conditional_media(model: str) -> bool:
                      if isinstance(rows, PartialEndpointCatalog) else list(rows.values()))
     if any(_row_has_conditional_media(row) for row in endpoint_rows):
         return True
-    catalog, _ = display_tariffs("openrouter")
-    slug = openrouter_endpoint_slug(raw) or normalize_model_identity(raw)
-    return _row_has_conditional_media(catalog.get(slug) or catalog.get(normalize_model_identity(raw)))
+    return _model_catalog_has_conditional_media(raw)
 
 
 def _endpoint_cost(row: tuple, prompt_tokens: int, completion_tokens: int,
@@ -463,6 +474,8 @@ def estimate_cost_optional(model: str, prompt_tokens: Optional[int], completion_
                 or (mode is None and processing_mode != "ordinary")):
             return None  # no public slug: nothing to price it by, and no scan of the whole catalogue
         endpoints = get_pricing(provider=route, model=raw_model, allow_live_fetch=allow_live_fetch)
+        if has_nontext_input and _model_catalog_has_conditional_media(raw_model):
+            return None
         if mode is None:
             return _ordinary_bound(endpoints, prompt_tokens, completion_tokens, cache_usage,
                                    has_nontext_input=has_nontext_input)

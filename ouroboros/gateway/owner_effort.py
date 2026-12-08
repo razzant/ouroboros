@@ -14,7 +14,8 @@ from starlette.routing import Route
 from ouroboros.composer_cognition import (
     MAIN_CHAT_MODEL_KEY, MAIN_CHAT_PROCESSING_KEY, chat_consent_word, main_chat_choice, main_chat_saved,
     main_chat_route_setting, main_cognition, model_choice_token, normalize_model_choice,
-    request_project_id, update_project_cognition, update_project_model_choice, update_project_processing_choice,
+    request_project_id, update_project_cognition, update_project_model_choice_with_processing,
+    update_project_processing_choice,
 )
 from ouroboros.gateway._helpers import request_drive_root, request_json_or
 from ouroboros.gateway.owner_settings import (
@@ -302,14 +303,11 @@ def _api_owner_chat_model_sync(request: Request, body: Any) -> JSONResponse:
         extra_processing: dict = {}
         if project_id:
             try:  # its own model on a server engine: the owner's consent lands in this same room write
-                previous, choice = update_project_model_choice(request_drive_root(request), project_id, choice)
+                previous, choice, room_tier, room_tier_copied = update_project_model_choice_with_processing(
+                    request_drive_root(request), project_id, choice)
             except ValueError as exc:
                 return unsaved_error(str(exc), 404, code="project_unavailable")
-            from ouroboros import projects_registry as _projects
-            from ouroboros.composer_cognition import project_processing_choice
-            _row = _projects.get_project(request_drive_root(request), project_id) or {}
-            extra_processing = {"processing_choice": project_processing_choice(_row),
-                                "processing_choice_copied": _row.get("processing_choice_copied") is True}
+            extra_processing = {"processing_choice": room_tier, "processing_choice_copied": room_tier_copied}
         else:
             previous, choice = write_main_chat_model(request, choice)
         result = {"ok": True, "project_id": project_id, "model_choice": choice, "previous_model_choice": previous,
