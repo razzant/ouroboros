@@ -19,9 +19,11 @@ Contract (both ways):
 
 - every scanned path the scan can NAME must be covered by a backticked path
   pattern in the first column of a PERSISTENCE.md inventory row;
-- a bare file name in a row's first cell names a file inside that row's own
-  directory, unless the row itself is about bare names (its first token has no
-  ``/``), so a new ``state/<name>.json`` needs its own row;
+- a bare name (one segment: a file or a folder) in a row's first cell names
+  something inside that row's own directory, and so does a relative wildcard
+  (first segment ``*``), unless the row itself is about bare names (its first
+  token has no ``/``), so a new ``state/<name>.json`` or ``tmp/<name>`` needs
+  its own row;
 - a family wildcard proves nothing about a name: an unresolved scan segment is
   certified only by a row segment that spells its own wildcard, never by a
   literal row (``state/*`` is not evidence about ``state/state.json``). The
@@ -112,6 +114,18 @@ SUBROOT_ALIASES = {
     # The import lock is beside skill_state_dir, so deleting that skill's state
     # cannot make a concurrent acquirer lock another inode.
     ".*-extension-imports.lock": "state/skills/.*-extension-imports.lock",
+    # read_snapshot (skill_source_catalog.py:410) reads `view_cache_dir(drive_root,
+    # row) / SNAPSHOT_FILENAME`; view_cache_dir (skill_source_git.py:69) returns the
+    # repository cache `state/skill_sources/repos/<key>` for a repository-root view
+    # and its `views/<path-key>` otherwise, two returns no single prefix settles.
+    # The skill-source row lists both snapshots; this names the first.
+    "catalog.json": "state/skill_sources/repos/*/catalog.json",
+    # install_isolated_dependencies (marketplace/isolated_deps.py:695) spells a work
+    # build's cache `work_state_dir(drive_root, name) / "dependency_cache"`, where
+    # work_state_dir is execution_domain.skill_state_dir under an import alias: the
+    # work domain's own folder outside the data root, else the service's skill state
+    # folder, which the other branch (:697) spells as this same path.
+    "dependency_cache": "state/skills/*/dependency_cache",
 }
 
 # The same human promise for a parameter whose NAME is the audited root, read
@@ -234,13 +248,15 @@ def _own_nodes(scope: ast.AST, *, skip_classes: bool = False) -> list[ast.AST]:
 
 
 def _scanned_files(root: pathlib.Path) -> list[pathlib.Path]:
-    # A synthetic test root has neither entry file, so only present ones are listed; every listed
-    # module must read and parse (``_PathResolver`` fails by name otherwise).
+    # Every listed module must read and parse (``_PathResolver`` fails by name otherwise). The checkout
+    # always lists both entry files, so a moved one fails the scan; a synthetic test root has neither,
+    # so only present ones are listed there.
+    real = root.resolve() == REPO
     return sorted(
         p
         for p in list(root.glob("ouroboros/**/*.py"))
         + list(root.glob("supervisor/**/*.py"))
-        + [entry for entry in (root / "server.py", root / "launcher.py") if entry.exists()]
+        + [entry for entry in (root / "server.py", root / "launcher.py") if real or entry.exists()]
         if "__pycache__" not in p.parts
     )
 
@@ -303,7 +319,7 @@ class _PathResolver:
         for path in _scanned_files(root):
             try:
                 tree = ast.parse(path.read_text(encoding="utf-8"))
-            except (OSError, SyntaxError) as exc:
+            except (OSError, SyntaxError, UnicodeError) as exc:
                 # Skipping it would silently drop every path only this module spells.
                 raise RuntimeError(f"persistence scan cannot read {path}: {exc}") from exc
             self.trees[path] = tree
@@ -738,13 +754,13 @@ UNRESOLVED_SPELLINGS = frozenset({
     # quarantine / lock names), gateway/logs.py + memory.py + supervisor/
     # state.py (bounded log tail, rotation helper). ``state/*`` left this set
     # when the per-target payload mutation lock gave the bare ``state`` token
-    # a documented resolvable writer.
+    # a documented resolvable writer. ``skills/*/*``, the skill payload roots
+    # resolved from a validated relpath (bucket + name: config.py,
+    # contracts/skill_payload_policy.py, skill_payload_binding.py,
+    # tools/core.py), left it when the `skills/<source>/<name>/**` row that
+    # owns them spelled a skill's `.ouroboros_env/` with bucket and name as
+    # wildcards, as its install staging spelling already names `skills/*`.
     "logs/*",
-    # skill payload roots resolved from a validated relpath (bucket + name):
-    # config.py, contracts/skill_payload_policy.py, skill_payload_binding.py,
-    # tools/core.py — the `skills/<source>/<name>/**` row owns them. (`skills/*`
-    # itself is named by that row's per-bucket install staging spelling.)
-    "skills/*/*",
 })
 
 # --- doc parsing -----------------------------------------------------------
@@ -786,18 +802,21 @@ def _row_folder(head: str) -> str:
 
 
 def _scoped_tokens(tokens: list[str]) -> list[str]:
-    """A bare file name (one segment with a dot) names a file in its row's own directory.
+    """A bare name (one segment: a file or a folder) names something in its row's own directory.
 
     Read globally, the ``state/i18n/`` row's ``<tag>.json`` (the token ``*.json``) answered for
-    every ``.json`` path anywhere, so a new writer passed with no row of its own. A row whose
-    first token has no ``/`` is about bare names (``settings.json``, the ``*.lock`` sidecars)
-    and keeps them global.
+    every ``.json`` path anywhere, and the job row's child folder ``tmp`` for every path under a
+    top-level ``tmp/``, so a new writer passed with no row of its own. A relative wildcard (first
+    segment ``*``) is rooted the same way: read globally, it stood for every top-level folder. A
+    row whose first token has no ``/`` is about bare names (``settings.json``, the ``*.lock``
+    sidecars) and keeps them global.
     """
     head = tokens[0]
     if "/" not in head:
         return tokens
     folder = _row_folder(head)
-    return [f"{folder}/{token}" if "/" not in token and "." in token else token for token in tokens]
+    return [f"{folder}/{token}" if "/" not in token or token.split("/", 1)[0] == "*" else token
+            for token in tokens]
 
 
 def doc_rows(text: str) -> list[list[str]]:
@@ -862,15 +881,22 @@ def _covers(scan_path: str, pattern: str, scan_prefix_ok: bool = True) -> bool:
     pat_segs = pattern.split("/")
     if _match(scan_segs, pat_segs, scan_prefix_ok):
         return True
-    # Bare filename tokens (contain a dot, single segment) also cover a path
-    # by basename. ``doc_rows`` leaves them only in a row about bare names
-    # (``settings.json``, the ``*.lock`` sidecars); any other row's bare file
-    # name is already rooted in that row's directory. Only a NAMED leaf may be
-    # matched this way: a wildcard leaf would be certified by any dotted token
-    # (``*.lock`` used to answer for every unresolved path).
+    # Bare file-name tokens (one segment with a dot) also cover a path by
+    # basename. ``doc_rows`` leaves bare names only in a row about bare names
+    # (``settings.json``, the ``*.lock`` sidecars); any other row's bare name,
+    # a file or a folder, is already rooted in that row's directory. Only a
+    # NAMED leaf may be matched this way: a wildcard leaf would be certified by
+    # any dotted token (``*.lock`` used to answer for every unresolved path).
     if len(pat_segs) == 1 and "." in pat_segs[0] and "*" not in scan_segs[-1]:
         return _seg_match(scan_segs[-1], pat_segs[0])
     return False
+
+
+def _undocumented(paths, text: str) -> set[str]:
+    """The forward check's one computation: the paths no row's first-cell pattern covers."""
+    patterns = [token for row in doc_rows(text) for token in row]
+    assert patterns, "PERSISTENCE.md inventory tables not found"
+    return {path for path in paths if not any(_covers(path, pattern) for pattern in patterns)}
 
 
 # --- tests -----------------------------------------------------------------
@@ -893,13 +919,7 @@ def test_skill_cache_paths_keep_their_actual_state_owner():
 
 def test_every_scanned_path_has_an_inventory_row():
     """Every path the scan can NAME has a row; the rest is audited, not assumed."""
-    text = DOC.read_text(encoding="utf-8")
-    patterns = [token for row in doc_rows(text) for token in row]
-    assert patterns, "PERSISTENCE.md inventory tables not found"
-    uncovered = {
-        path for path in scan_data_paths()
-        if not any(_covers(path, pattern) for pattern in patterns)
-    }
+    uncovered = _undocumented(scan_data_paths(), DOC.read_text(encoding="utf-8"))
     undocumented = sorted(uncovered - UNRESOLVED_SPELLINGS)
     assert not undocumented, (
         "data/-relative paths written by the runtime but absent from "
@@ -1029,17 +1049,29 @@ def test_a_fabricated_inventory_row_is_caught_as_stale():
 
 
 def test_an_undocumented_writer_path_is_caught():
-    """A path no row names must fail the forward check, whatever file names other rows list.
+    """A path no row names must fail the forward check, whatever names other rows list.
 
     The ``state/i18n/`` row's ``<tag>.json`` used to read as a bare ``*.json`` that answered for
-    every ``.json`` path anywhere, so a new writer passed with no row of its own.
+    every ``.json`` path anywhere, a child folder (the job row's ``tmp/``, ``assets/``) for
+    everything under a top-level folder of that name, and a relative ``<token>/checkout.json``
+    for any top-level name, so a new writer passed with no row of its own.
     """
-    patterns = [token for row in doc_rows(DOC.read_text(encoding="utf-8")) for token in row]
-    for path in ("state/does_not_exist.json", "memory/does_not_exist.json", "logs/does_not_exist.jsonl"):
-        assert not any(_covers(path, pattern) for pattern in patterns), path
-    # A file inside the row's own directory, and a sidecar of the row about bare names, stay covered.
-    assert any(_covers("state/i18n/ru.json", pattern) for pattern in patterns)
-    assert any(_covers("state/skill_lifecycle.lock", pattern) for pattern in patterns)
+    undocumented = {"does_not_exist.json", *(f"{plane}/does_not_exist.json" for plane in (
+        "state", "memory", "tmp", "cache", "assets", "tmp_scripts"))}
+    # A file inside a row's own directory, a sidecar of the row about bare names, and a skill
+    # job's own child folder stay covered.
+    documented = {"state/i18n/ru.json", "state/skill_lifecycle.lock", "state/skills/x/jobs/y/assets/z.png"}
+    assert _undocumented(undocumented | documented, DOC.read_text(encoding="utf-8")) == undocumented
+
+
+@pytest.mark.parametrize("source", [b"def (\n", b"\xff"], ids=["syntax", "undecodable"])
+def test_an_unreadable_module_fails_the_scan_by_name(tmp_path, source):
+    """Skipping a module the scan cannot read or parse would drop every path only it spells."""
+    broken = tmp_path / "ouroboros" / "broken.py"
+    broken.parent.mkdir(parents=True)
+    broken.write_bytes(source)
+    with pytest.raises(RuntimeError, match="broken.py"):
+        scan_data_paths(tmp_path)
 
 
 # --- red-first pins (stage-2 fix wave, lane persistence-inventory) ----------
