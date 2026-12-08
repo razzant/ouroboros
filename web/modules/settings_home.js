@@ -7,7 +7,8 @@
  * snapshot, the shared accounts store as it stands, and the status reads of tool servers, skills, places, updates,
  * storage and start at sign-in, none of which starts anything. Showing the home starts no daemon, no provider call,
  * no catalogue read and no disk walk; a fact that was not read says so. Ouroboros's card lists what waits for the
- * owner here (`needRows`), in its voice; search matches the words on screen and the words they replaced
+ * owner here (`needRows`), in its voice, a page module that stopped or is held in this page among it (the page's own
+ * runtime, host_modules.js, followed as it changes); search matches the words on screen and the words they replaced
  * (`searchSettings`), and its last line hands the words to Ouroboros as an unsent draft in Main. */
 
 import { apiClient, fetchJson, withinRequestLifetime } from './api_client.js';
@@ -22,6 +23,7 @@ import { consciousnessMark } from './consciousness_words.js';
 import { getContributions } from './contributions.js';
 import { refreshActionKind, verificationBadge } from './harness_accounts.js';
 import { sourcePresentation } from './harness_presentation.js';
+import { getHostModules, pageModuleCases } from './host_modules.js';
 import { START_FAILED_LEAD, bootPhase, createHostStart, startingStatus, supervisorReady } from './host_starting_status.js';
 import { fmt, tr, translateString } from './i18n.js';
 import { configuredServerCount, mcpNeedsSignIn, mcpServerOn, mcpStatusSeen, refreshStatus } from './mcp_settings.js';
@@ -29,6 +31,7 @@ import { modelCatalog, watchModelCatalog } from './model_catalog_store.js';
 import { ownSourceMark } from './model_source_mark.js';
 import { readNotifyPrefs } from './notifications.js';
 import { PAGE_ICONS, SHELL_ICONS, controlIcon, fluentIcon } from './page_icons.js';
+import { openSkillsFor } from './place_sheet.js';
 import { readSkills, skillForms } from './settings_extension_forms.js';
 import { extensionsPageOf, isDoorId, settingsDoorName, settingsPageFor } from './settings_pages.js';
 import { policyValueLabel } from './settings_policy.js';
@@ -62,9 +65,10 @@ const needsSignIn = (row) => row.enabled !== false && verificationBadge(row).ton
 const serverName = (server) => String(server?.name || server?.label || server?.id || server?.slug || '');
 
 /**
- * What waits for the owner here, one row each: `{ kind, id, text, note, owner, action, open | run }`. `facts` holds what
- * was read (`undefined`: not read yet, nothing is said; `null`: the read failed): `accounts` `{ read, rows, kind }`
- * from the shared accounts store, `tools` the tool servers' status, `settings` the settings document. An account row
+ * What waits for the owner here, one row each: `{ kind, id, text, note, owner, action, open | run | skill | start }`.
+ * `facts` holds what was read (`undefined`: not read yet, nothing is said; `null`: the read failed): `accounts`
+ * `{ read, rows, kind }` from the shared accounts store, `tools` the tool servers' status, `settings` the settings
+ * document, `pageModules` this page's page-module facts (one row per case: Start it in place, or Open its skill). An account row
  * stands only over an accounts facet that was really read. The list never says that nothing waits, and never what
  * was not read: that is the answer of the row it concerns.
  */
@@ -93,6 +97,10 @@ export function needRows(facts = {}) {
         rows.push({ kind: 'tool-sign-in', id: String(server.id ?? serverName(server)), owner: true, action: 'Open',
             open: `tools/${encodeURIComponent(String(server.id ?? serverName(server)))}`,
             text: fmt('MCP server {name} needs sign-in', { name: serverName(server) }) });
+    }
+    for (const item of pageModuleCases(facts.pageModules || {})) {
+        rows.push({ kind: 'page-module', id: item.id, owner: true, action: item.label, text: item.text, note: item.note,
+            ...(item.action === 'start' ? { start: item } : { skill: item.skill }) });
     }
     const restart = settings?._meta?.restart_state;
     if (restart?.restart_required || restart?.restart_source_unknown_keys?.length) {
@@ -161,14 +169,17 @@ function toolsWords(tools) {
         owner: servers.some(mcpNeedsSignIn) };
 }
 
-/** Extensions' one door: its skills and its MCP servers, with independent read outcomes; sign-in is the owner's move. */
-function extensionsWords(skills, tools) {
+/** Extensions' one door: its skills and its MCP servers, with independent read outcomes, then how many page-module
+ *  cases wait in this page; a sign-in and a case are the owner's move. */
+function extensionsWords(skills, tools, pageModules) {
     const parts = [];
     if (skills !== undefined) parts.push(Array.isArray(skills?.skills) ? count(skills.skills.length, '{n} skill', '{n} skills') : fmt(NOT_CHECKED));
     const servers = tools ? toolsWords(tools) : tools === null ? fmt('MCP status unavailable') : undefined;
     if (servers !== undefined) parts.push(typeof servers === 'string' ? servers : servers.text);
+    const waiting = pageModuleCases(pageModules || {}).length;
+    if (waiting) parts.push(count(waiting, '{n} needs you', '{n} need you'));
     if (!parts.length) return undefined;
-    return { text: parts.join(' · '), owner: Boolean(servers?.owner) };
+    return { text: parts.join(' · '), owner: Boolean(servers?.owner) || waiting > 0 };
 }
 
 function updateWords(update) {
@@ -203,7 +214,7 @@ function modelsAnswer(s) {
 }
 
 export function homeAnswers(facts = {}) {
-    const { settings, state, accounts, tools, skills, places, update, storage, autostart, device = {} } = facts;
+    const { settings, state, accounts, tools, skills, places, update, storage, autostart, pageModules, device = {} } = facts;
     const out = {};
     const say = (to, fact, words) => {
         if (fact === undefined) return;
@@ -237,7 +248,7 @@ export function homeAnswers(facts = {}) {
         const n = computersFromSettings(s)?.engines.length || 0;
         return n ? count(n, 'This computer and {n} server engine', 'This computer and {n} server engines') : fmt('This computer');
     });
-    const extensions = extensionsWords(skills, tools);
+    const extensions = extensionsWords(skills, tools, pageModules);
     if (extensions !== undefined) out['page:skills'] = extensions;
     say('appearance', device.theme, (theme) => (['system', 'light', 'dark'].includes(theme) ? fmt({ system: 'System', light: 'Light', dark: 'Dark' }[theme]) : undefined));
     say('notifications', device.notify, (prefs) => fmt(!prefs.enabled ? 'Off on this device' : prefs.sound ? 'On, with sound' : 'On, silent'));
@@ -410,9 +421,10 @@ export const homeFactsSeen = () => seenFacts || {};
  * hide(), stateApplied(data), dispose() }`: `mark` names the row whose page is shown beside the home; `search` puts words
  * into the search field and shows their results, until the first press on them (words the owner typed stay);
  * `refresh(names)` says the home is on screen, reads those sources (all of them when it comes on screen) and repaints;
- * `hide` says it is not; `stateApplied` takes each snapshot the page's sequencer applied.
+ * `hide` says it is not; `stateApplied` takes each snapshot the page's sequencer applied. `modules` is the page's
+ * page-module runtime (host_modules.js), whose facts the card and the Extensions row follow as they change.
  */
-export function mountSettingsHome(root, { open, ctx = {}, store = claudexorStatus, ask = openConfirmDialog } = {}) {
+export function mountSettingsHome(root, { open, ctx = {}, store = claudexorStatus, ask = openConfirmDialog, modules = getHostModules() } = {}) {
     root.innerHTML = `<div class="settings-column settings-home-column">
         <section class="ui-card settings-being settings-voice" data-settings-card aria-label="Ouroboros">
             <span class="settings-being-avatar" aria-hidden="true"></span>
@@ -443,7 +455,7 @@ export function mountSettingsHome(root, { open, ctx = {}, store = claudexorStatu
         const sources = modelCatalog.catalog()?.model_sources;
         return Array.isArray(sources) ? sources : [];
     };
-    const facts = { device: {} };
+    const facts = { device: {}, pageModules: modules?.pageModuleFacts?.() };
     facts.modelSources = heldModelSources();
     seenFacts = facts;
     let current = '';
@@ -516,12 +528,12 @@ export function mountSettingsHome(root, { open, ctx = {}, store = claudexorStatu
         const glyphs = liveGlyphs(facts);
         listEl.querySelectorAll('[data-settings-open]').forEach((row) => {
             const to = row.dataset.settingsOpen;
-            const answer = answers[to];
-            if (answer) {
-                const words = row.querySelector('[data-settings-answer]');
-                if (words.textContent !== answer.text) words.textContent = answer.text;
-                paintStatusMark(row.querySelector('.settings-door-mark'), answer.owner ? { shape: 'dot', hue: 'owner' } : {});
-            }
+            // A row whose fact is not read yet keeps what it shows. Extensions alone says nothing then: its last
+            // page-module case can go before its own reads settle, and its count must go with it.
+            const answer = answers[to] || (to === 'page:skills' ? { text: '', owner: false } : null);
+            const words = answer && row.querySelector('[data-settings-answer]');
+            if (words && words.textContent !== answer.text) words.textContent = answer.text;
+            if (answer) paintStatusMark(row.querySelector('.settings-door-mark'), answer.owner ? { shape: 'dot', hue: 'owner' } : {});
             paintRowMark(row, glyphs);
             if (to === current) row.setAttribute('aria-current', 'page'); else row.removeAttribute('aria-current');
         });
@@ -630,6 +642,7 @@ export function mountSettingsHome(root, { open, ctx = {}, store = claudexorStatu
         paintCard();
         try {
             if (row.run === 'restart') await confirmAndSendRestart({ openConfirmDialog: ask, ws: ctx.ws });
+            else if (row.start) modules?.startHeldModule?.(row.start.key, row.start.revision);  // its facts repaint the home
             else if (row.run) await read(row.run);
         } finally {
             busy = '';
@@ -651,6 +664,7 @@ export function mountSettingsHome(root, { open, ctx = {}, store = claudexorStatu
         if (need) {
             const row = needs.find((each) => each.kind === need.dataset.needs && each.id === need.dataset.needId);
             if (row?.open) open(row.open, { opener: hit('[data-need-action]') });
+            else if (row?.skill) openSkillsFor({ skill: row.skill });
             else if (row) void runNeed(row);
             return;
         }
@@ -712,6 +726,8 @@ export function mountSettingsHome(root, { open, ctx = {}, store = claudexorStatu
         paintRows();
     };
     const offStore = store.subscribe((view) => { readAccounts(view); paintCard(); paintRows(); }, { visible: () => false });
+    // A page module that stops, is held or is started again, while the home or the card is on screen or not.
+    const offModules = modules?.onFactsChange?.(() => { facts.pageModules = modules.pageModuleFacts(); paint(); });
     const offCatalog = watchModelCatalog((catalog) => {
         facts.modelSources = Array.isArray(catalog?.model_sources) ? catalog.model_sources : [];
         if (!hidden) paintMarks();
@@ -761,6 +777,7 @@ export function mountSettingsHome(root, { open, ctx = {}, store = claudexorStatu
         dispose() {
             hide();
             offStore();
+            offModules?.();
             offCatalog();
             offs.forEach((off) => off?.());
             root.removeEventListener('click', onClick);
