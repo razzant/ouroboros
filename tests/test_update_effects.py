@@ -374,16 +374,22 @@ def test_the_main_chat_depends_on_this_engine_through_the_route_its_work_runs_on
     from ouroboros import composer_cognition, engine_pin_policy, route_choice
 
     choice = {"kind": "model", "model": chat[0], "use_local": chat[1]} if chat else {"kind": "main"}
+    follow = route_choice.following_route  # the settings loader itself follows other roles' routes
+
+    def main_follows(answer):
+        return lambda role_name, *a, **k: answer(role_name) if role_name == "main" else follow(role_name, *a, **k)
+
     monkeypatch.setattr(composer_cognition, "main_chat_choice", lambda *_a, **_k: {"model_choice": choice})
-    monkeypatch.setattr(route_choice, "following_route", lambda role_name, *_a, **_k: role if role_name == "main" else None)
+    monkeypatch.setattr(route_choice, "following_route", main_follows(lambda _main: role))
     assert engine_pin_policy.main_on_owned_engine() is expected
 
     def unreadable(*_a, **_k):
         raise OSError("settings unreadable")
 
-    for name, module in (("main_chat_choice", composer_cognition), ("following_route", route_choice)):
+    for name, module, broken in (("main_chat_choice", composer_cognition, unreadable),
+                                 ("following_route", route_choice, main_follows(unreadable))):
         with monkeypatch.context() as patch:
-            patch.setattr(module, name, unreadable)
+            patch.setattr(module, name, broken)
             if chat and name == "following_route":
                 continue  # a chat with its own model never asks the role
             assert engine_pin_policy.main_on_owned_engine() is None, f"unreadable {name}: unknown, never a guess"

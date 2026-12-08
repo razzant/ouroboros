@@ -566,6 +566,31 @@ def test_a_floor_exit_harvested_by_an_attach_to_a_live_engine_owes_no_row(monkey
     assert not (stand.config_dir / REFUSAL_FILE).exists(), "a live engine answers: no refusal stands"
 
 
+@pytest.mark.parametrize("document", ["absent", "undecodable", "unreadable"])
+def test_main_is_voiceless_only_by_one_strict_read_of_the_settings(monkeypatch, tmp_path, document):
+    """Astra B2, Neon SHOULD-FIX 2: the floor row's route is one strict settings snapshot. A saved document that cannot
+    be decoded or read leaves the Main chat's route unknown, so no Main row rests on the launch configuration's guess
+    (the mind's facts still carry the refusal); an installation with no saved document runs, and is read, on its
+    launch configuration, here this engine."""
+    from ouroboros import config, engine_pin_policy
+
+    real = engine_pin_policy.main_on_owned_engine
+    stand = _floor_stand(monkeypatch, tmp_path)
+    monkeypatch.setattr(engine_pin_policy, "main_on_owned_engine", real)
+    settings = tmp_path / "settings.json"
+    monkeypatch.setattr(config, "SETTINGS_PATH", settings)
+    monkeypatch.setenv("OUROBOROS_MODEL", "claudexor::codex=gpt-6.2-sol")
+    if document == "undecodable":
+        settings.write_text("{", encoding="utf-8")
+    elif document == "unreadable":
+        settings.mkdir()  # present, and no document can be read from it on any platform
+    stand.fail_once()
+    said = document == "absent"
+    assert real() is (True if said else None)
+    assert len(_owed_floor_rows(stand.data_dir)) == int(said)
+    assert _episode(stand)["notice"] == ("owed" if said else None)
+
+
 def test_a_refusal_first_met_in_a_worker_goes_out_on_the_workers_own_bus(monkeypatch, tmp_path, caplog):
     """Neon SHOULD-FIX 4: a carrier has no server bus; its refusal rides the queue that worker owns, at once, with
     no traceback, and the supervisor sends it as any owed row."""

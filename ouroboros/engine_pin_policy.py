@@ -110,16 +110,19 @@ def floor_refusal_lines(version: str, *, main: bool | None = None) -> list:
 def main_on_owned_engine() -> bool | None:
     """Whether new work in the Main chat runs on this computer's own Claudexor engine, as admission binds it
     (``route_choice.capture_lead``): the chat's own model choice when it names one (the composer's), else Main's
-    followed route; read by the one route grammar, a valid ``claudexor`` route naming no remote engine. ``None``
-    when unreadable."""
+    followed route, both from one strict read of the settings; read by the one route grammar, a valid ``claudexor``
+    route naming no remote engine. ``None`` when unreadable: a saved document that cannot be read or decoded is
+    unknown, never the launch configuration's guess; with no saved document the launch configuration is the route."""
+    from ouroboros import config
     from ouroboros.composer_cognition import main_chat_choice
     from ouroboros.provider_models import parse_model_route
     from ouroboros.route_choice import following_route
 
     try:
-        choice = main_chat_choice()["model_choice"]
+        settings = config.load_settings(strict=True)
+        choice = main_chat_choice(settings)["model_choice"]
         model, local = ((choice["model"], bool(choice["use_local"])) if choice.get("kind") == "model"
-                        else following_route("main"))
+                        else following_route("main", read=settings.get))
         route = parse_model_route(model, use_local=local)
     except Exception:
         log.debug("The Main chat's route is unreadable; its dependence on this engine stays unsaid", exc_info=True)
