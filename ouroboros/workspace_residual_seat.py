@@ -76,14 +76,16 @@ def _seat_commit_base(
 
 def prepare_review_seat_release(
     data_root: pathlib.Path, task_id: str, area: pathlib.Path, home: pathlib.Path, *, marker: Optional[Dict[str, Any]] = None,
+    receipt: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """Auto-capture uncaptured diffs/commits/files, list the released Git-ignored entries and write a durable receipt."""
+    """Auto-capture uncaptured diffs/commits/files, list the released Git-ignored entries and write a durable receipt.
+    ``receipt``: the seat's own durable capture receipt; the residual capture adds what its patch rules left out."""
     from ouroboros.utils import atomic_write_json
 
     if area.is_symlink():
         return {"ok": False, "reason": CAPTURE_UNPROVEN}
     if not area.is_dir():
-        return {"ok": True, "receipt": {"status": "retained", "auto_captured": True, "cleanup_error": ""}}
+        return {"ok": True, "receipt": receipt or {"status": "retained", "auto_captured": True, "cleanup_error": ""}}
     try:
         if marker is None:
             try:
@@ -109,6 +111,8 @@ def prepare_review_seat_release(
             capture = capture_workspace_to_container(
                 pathlib.Path(data_root), task_id, area, work, ignored, source_tag=f"seat-{tag}", commit_base=commit_base, git=git_meta,
             )
+        if receipt is not None:  # the seat's own receipt stands; the container's manifest names what joined it
+            return {"ok": True, "receipt": {**receipt, **({"residual_capture": capture} if capture else {})}}
         evidence_dir = _capture_dir(home, marker)
         receipt = {
             "status": "retained", "auto_captured": True, "evidence_dir": str(evidence_dir),
