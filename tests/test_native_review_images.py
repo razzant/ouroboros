@@ -492,3 +492,30 @@ def test_a_result_seat_reads_produced_pdf_and_deck_text_from_their_exact_copies(
     sent = json.dumps([[m for m in call["messages"] if m["role"] != "assistant"] for call in reviewer.calls]
                       + [reviewer.calls[0]["tools"]], ensure_ascii=False)
     assert "enable_tools" not in sent
+
+
+def test_a_view_the_author_declares_reaches_a_native_reviewer_from_its_retained_copy(tmp_path, monkeypatch):
+    """K14 W6, the road with the product's ordinary tools: a view of the result the author looked at reaches reviewers
+    only as a produced file. Written in the task's scratch and declared by run_script's outputs=[...], it is listed by
+    produced_material with a retained copy, and a native episode opens that copy with view_image; an undeclared
+    scratch file beside it is not listed."""
+    from ouroboros.tools.review_result import produced_material
+    from tests._fake_home_registry import _registry_under_fake_home
+
+    monkeypatch.setattr("ouroboros.safety.check_safety", lambda *a, **k: (True, ""))
+    monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "light")
+    registry, _repo, data, _desktop = _registry_under_fake_home(tmp_path, monkeypatch)
+    registry._ctx.task_id = "t-native"
+    view = io.BytesIO()
+    Image.new("RGB", (48, 24), (200, 30, 30)).save(view, format="PNG")
+    script = ("from pathlib import Path\n"
+              f"Path('view.png').write_bytes(bytes.fromhex({view.getvalue().hex()!r}))\n"
+              f"Path('draft.png').write_bytes(bytes.fromhex({view.getvalue().hex()!r}))\n")
+    ran = registry.execute("run_script", {"script": script, "cwd": "task_drive", "outputs": ["view.png"]})
+    assert "exit_code=0" in ran, ran
+    rows = {pathlib.Path(row["path"]).name: row for row in produced_material(registry._ctx)["files"]}
+    assert "draft.png" not in rows and rows["view.png"].get("retained"), rows
+    executor, llm = _executor(tmp_path, rows["view.png"]["retained"], data=data)
+    result = executor.execute()
+    assert _receipt(result)["delivered"], _receipt(result)
+    assert base64.b64decode(_parts(llm.calls[1])[0]["image_url"]["url"].split(",", 1)[1]) == view.getvalue()

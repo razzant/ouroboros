@@ -1559,7 +1559,9 @@ def get_tools() -> List[ToolEntry]:
         "subject": {"type": "string", "enum": list(PUBLIC_SUBJECT_KINDS),
                     "description": ("base..head = commits between two revisions; index = staged; worktree = live; "
                                     "system = the whole installed system (surface=system only); result = this "
-                                    "task's result against what was asked.")},
+                                    "task's result against what was asked: reviewers get the reply and the produced "
+                                    "files frozen by digest, so a view of the result you looked at (a page, a slide, "
+                                    "a frame) reaches them only as a produced file.")},
         "base": _string("Base revision (required for base..head; index/worktree default HEAD)."),
         "head": _string("Head revision (base..head only)."),
         "surface": _string("change = the panel review; preflight = one named row's early look; system = /review; "
