@@ -1295,9 +1295,9 @@ def get_tools() -> List[ToolEntry]:
         ToolEntry("delegate_start", {
             "name": "delegate_start",
             "description": (
-                "Start and supervise a configured agent-session; use schedule_subagent for API actors. While it runs, "
-                "each round you take re-reads your whole view; a nanny watching it reads its own smaller view. Round "
-                "facts record the size. Subscription "
+                "Start and supervise a configured agent-session; schedule_subagent runs API actors and, on this row, "
+                "a nanny watching from its own view. While it runs, your rounds send your whole view; round facts "
+                "state its size where measured. Subscription "
                 "is requested, not guaranteed free: expired auth, paid routes or fallback may bill. Read terminal "
                 "cost in delegate_wait (zero, billed, estimated, undisclosed); time, quota and a worker slot also count. "
                 "Root and route cannot widen authority; access only lowers native rights. In engine-scoped state "

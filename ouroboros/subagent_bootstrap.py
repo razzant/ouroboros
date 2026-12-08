@@ -898,10 +898,10 @@ def append_startup_receipt(
         # Facts, no wait plan: the leaf reads for itself, the nanny chooses when to wait (owner 2026-12-08, 2=A).
         guidance = (
             "The engine accepted this start of the exact configured leaf; the receipt carries the id to supervise "
-            "it by, and delegate_wait reads its state. The leaf reads its assignment and the code itself. What it "
-            "reports is evidence to check. Waiting is your decision: call delegate_wait when you want its facts; a "
-            "round you take while it works re-reads your whole view, at the size your round facts record, and "
-            "auxiliary children stay yours to schedule. Never rebuild its work. "
+            "it by, and delegate_wait reads its state. The leaf has its assignment and its workspace to read for "
+            "itself. What it reports is evidence to check. Waiting is your decision: call delegate_wait when you "
+            "want its facts; a round you take while it works re-reads your whole view, at the size your round facts "
+            "record, and auxiliary children stay yours to schedule. Never rebuild its work. "
             "Replay an unresolved start with retry_of; an explicit selector and new "
             "prompt create an independent run. Every captured result still needs your disposition."
         )

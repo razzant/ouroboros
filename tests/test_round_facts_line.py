@@ -220,6 +220,31 @@ def test_a_priced_route_keeps_its_dollars_and_only_a_reported_count_is_stated(tm
     assert " | own recorded cost $0.41 | " in line and "own recorded tokens" not in line and "Σ" not in line
 
 
+def test_a_cache_count_reported_without_the_prompts_total_stands_on_its_own():
+    """A provider can report cache reads, or writes, while the prompt's total stays unknown: each known count is
+    stated on its own, never dropped with the unknown total, and a hit share or an uncached rest only where the
+    counts it needs are known; a nanny's growth since its anchor reads the same way."""
+    from ouroboros.event_usage import REPORTED_TOKENS_KEY, format_cumulative_token_fact
+
+    def counts(**known):
+        return {"prompt_tokens": None, "cached_tokens": None, "cache_write_tokens": None, "completion_tokens": None,
+                **known}
+
+    def fact(**known):
+        return format_cumulative_token_fact({REPORTED_TOKENS_KEY: counts(**known)})
+
+    assert fact(cached_tokens=321, completion_tokens=6) == "own recorded tokens cached 321, Σoutput 6"
+    assert fact(cached_tokens=321) == "own recorded tokens cached 321"
+    assert fact(cache_write_tokens=50) == "own recorded tokens cache_write 50"
+    assert fact(prompt_tokens=1_000, cached_tokens=250, completion_tokens=6) == (
+        "own recorded tokens Σprompt 1,000 (cached 250, 25%; uncached 750), Σoutput 6")
+    assert fact(prompt_tokens=1_000, completion_tokens=6) == "own recorded tokens Σprompt 1,000, Σoutput 6"
+    assert fact() == ""
+    grown = format_cumulative_token_fact({REPORTED_TOKENS_KEY: counts(cached_tokens=500, completion_tokens=9)},
+                                         baseline=counts(cached_tokens=179, completion_tokens=3), label="tokens")
+    assert grown == "tokens cached 321, Σoutput 6"
+
+
 def test_a_nanny_row_states_the_cumulative_tokens_once_and_their_growth_since_a_start(tmp_path, monkeypatch):
     """The row's own cost part already states the task's cumulative tokens, so the nanny segment does not repeat a
     count from task start; after a delegate_start it adds their growth since that call, beside its dollars."""
@@ -247,9 +272,10 @@ def test_a_nanny_row_states_the_cumulative_tokens_once_and_their_growth_since_a_
     line = context.messages[-1]["content"]
     assert line.count("own recorded tokens") == 1
     assert "own recorded tokens Σprompt 190,000 (cached 155,000, 82%; uncached 35,000), Σoutput 4,200 | " in line
-    assert ("own recorded cost unknown (no provider price recorded) since the last delegate_start/schedule_subagent "
-            "call (round 2); tokens Σprompt 50,000 (cached 45,000, 90%; uncached 5,000), Σoutput 700 since the last "
-            "delegate_start/schedule_subagent call (round 2); these anchors are requests") in line
+    assert ("own recorded cost unknown (no provider price recorded), tokens Σprompt 50,000 (cached 45,000, 90%; "
+            "uncached 5,000), Σoutput 700 since the last delegate_start/schedule_subagent call (round 2); these anchors "
+            "are requests") in line
+    assert line.count("since the last delegate_start/schedule_subagent call") == 1
 
 
 def test_tool_counts_come_from_the_loop_usage_carrier(tmp_path, monkeypatch):

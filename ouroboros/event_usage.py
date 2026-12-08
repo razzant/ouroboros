@@ -94,8 +94,9 @@ def anthropic_token_counts(raw: Any) -> dict[str, int | None]:
 
 
 def format_cumulative_token_fact(usage: Any, *, baseline: Any = None, label: str = "own recorded tokens") -> str:
-    """A running total's reported tokens as facts-line words: prompt (cached, hit share, uncached), a nonzero
-    cache write and output; ``""`` when neither prompt nor output is known.
+    """A running total's reported tokens as facts-line words: the prompt with its cached part, and the hit share and
+    uncached rest where both counts are known; a cache read on its own where the prompt's total is not; a nonzero
+    cache write; output. ``""`` when none of them is known.
 
     Reads only the cumulative ``reported_tokens`` fact ``llm_pricing.add_usage`` keeps, unknown per counter
     once any summed call left it unreported, never the billing-shaped counters beside it, whose zero may stand
@@ -115,19 +116,15 @@ def format_cumulative_token_fact(usage: Any, *, baseline: Any = None, label: str
             bval = token_count(base.get(key))
             vals[key] = None if cur is None or bval is None else max(0, cur - bval)
     p, c, cw, out = vals["prompt_tokens"], vals["cached_tokens"], vals["cache_write_tokens"], vals["completion_tokens"]
-    if p is None and out is None:
-        return ""
     bits: list[str] = []
-    if p is not None:
-        if c is not None and p > 0:
-            uncached = max(0, p - c)
-            bits.append(f"Σprompt {p:,} (cached {c:,}, {100.0 * c / p:.0f}%; uncached {uncached:,})")
-        elif c is not None:
-            bits.append(f"Σprompt {p:,} (cached {c:,})")
-        else:
-            bits.append(f"Σprompt {p:,}")
+    if p is not None and c is not None and p > 0:
+        bits.append(f"Σprompt {p:,} (cached {c:,}, {100.0 * c / p:.0f}%; uncached {max(0, p - c):,})")
+    elif p is not None:
+        bits.append(f"Σprompt {p:,}" + (f" (cached {c:,})" if c is not None else ""))
+    elif c is not None:  # a cache read reported while the prompt's total is not
+        bits.append(f"cached {c:,}")
     if cw:
         bits.append(f"cache_write {cw:,}")
     if out is not None:
         bits.append(f"Σoutput {out:,}")
-    return f"{label} {', '.join(bits)}"
+    return f"{label} {', '.join(bits)}" if bits else ""

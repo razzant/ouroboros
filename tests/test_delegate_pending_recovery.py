@@ -508,11 +508,11 @@ def test_a_crash_successor_adopting_what_another_reader_bound_names_its_recorded
 
 _ACCEPTED_LEAF = (
     "The engine accepted this start of the exact configured leaf; the receipt carries the id to supervise it by, and "
-    "delegate_wait reads its state. The leaf reads its assignment and the code itself. What it reports is evidence to "
-    "check. Waiting is your decision: call delegate_wait when you want its facts; a round you take while it works "
-    "re-reads your whole view, at the size your round facts record, and auxiliary children stay yours to schedule. "
-    "Never rebuild its work. Replay an unresolved start with retry_of; an explicit selector and new prompt create an "
-    "independent run. Every captured result still needs your disposition.")
+    "delegate_wait reads its state. The leaf has its assignment and its workspace to read for itself. What it "
+    "reports is evidence to check. Waiting is your decision: call delegate_wait when you want its facts; a round you "
+    "take while it works re-reads your whole view, at the size your round facts record, and auxiliary children stay "
+    "yours to schedule. Never rebuild its work. Replay an unresolved start with retry_of; an explicit selector and new "
+    "prompt create an independent run. Every captured result still needs your disposition.")
 _CONTINUING = ("is unobserved. Use delegate_wait for a known run, or retry_of with the exact pending_invocation_id to "
                "resolve a pending start. Use the restored conversation and custody facts to decide; do not repeat "
                "completed effects or resend an unresolved invocation under a new identity. A further delegate_start "
@@ -572,11 +572,11 @@ _FIRST_ROUND_NOTES = {  # receipt -> the guidance beside it; "\n" ends a note th
 @pytest.mark.parametrize("shape", list(_FIRST_ROUND_NOTES))
 def test_an_accepted_leafs_first_note_states_facts_and_every_other_receipt_keeps_its_words(tmp_path, shape):
     """The note a nanny's first round reads beside the receipt of the leaf the host started for it (or of a run a
-    crash successor adopted with no end known) states facts and leaves when to wait to the nanny: the leaf reads its
-    assignment and the code itself, its report is evidence to check, a round taken while it works re-reads the whole
-    view at the size the round facts record, and auxiliary children stay the nanny's to schedule. It no longer asks
-    the nanny to prepare its verification beside the running leaf (owner, 8 Dec 2026, "2. A"). Every other receipt's
-    note keeps its words byte for byte."""
+    crash successor adopted with no end known) states facts and leaves when to wait to the nanny: the leaf has its
+    assignment and its workspace to read for itself, its report is evidence to check, a round taken while it works
+    re-reads the whole view at the size the round facts record, and auxiliary children stay the nanny's to schedule.
+    It no longer asks the nanny to prepare its verification beside the running leaf (owner, 8 Dec 2026, "2. A").
+    Every other receipt's note keeps its words byte for byte."""
     from ouroboros import subagent_bootstrap
     from ouroboros.engine_facts import engine_pool_line
 

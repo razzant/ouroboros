@@ -176,7 +176,7 @@ def nanny_burn_fact(ctx: Any) -> str:
     tokens = baseline.get("tokens")  # set with the dollar anchor by a start/schedule call only
     tok_fact = format_cumulative_token_fact(usage, baseline=tokens, label="tokens") if isinstance(tokens, dict) else ""
     return (f"nanny: {rounds} own rounds since the last delegate verb call ({_anchor(baseline.get('round'))}); "
-            f"own recorded cost {money} {since_cost}" + (f"; {tok_fact} {since_cost}" if tok_fact else "")
+            f"own recorded cost {money}" + (f", {tok_fact}" if tok_fact else "") + f" {since_cost}"
             + "; these anchors are requests, not confirmed runs")
 
 
