@@ -332,11 +332,15 @@ test('the Dashboard lists no places: no card and no place read at mount, show, p
     controller.destroy();
 });
 
+// The panel and, in it, the page's one body, which takes the page's presses (live_pages.js moves it between two lists).
 function fakeMount() {
     const regions = new Map();
-    return {
+    const body = { scrollTop: 0, addEventListener() {}, removeEventListener() {}, dispatchEvent() {}, getClientRects: () => [{}],
+        contains: () => false, closest: () => null };
+    const mount = {
         innerHTML: '',
         regions,
+        firstElementChild: body,
         querySelector(selector) {
             if (!regions.has(selector)) regions.set(selector, { innerHTML: '', textContent: '', dataset: {}, querySelector: () => null, querySelectorAll: () => [], closest: () => null,
                 children: [], addEventListener() {}, removeEventListener() {} });
@@ -344,6 +348,8 @@ function fakeMount() {
         },
         addEventListener() {}, removeEventListener() {},
     };
+    body.parentElement = mount;
+    return mount;
 }
 
 test('while the full snapshot is not served, /api/state still gives the status; no place list is painted', async () => {
@@ -513,7 +519,7 @@ for (const rich of [true, false]) test(`opened ${rich ? 'fenced code' : 'plain'}
     assert.equal(mounted.length, 0, 'closed notes do not acquire Markdown resources');
     const row = mount.querySelector('[data-wake]'), details = row.querySelector('details'), note = row.querySelector('.consciousness-wake-note');
     details.open = true;
-    await mount.fire('toggle', { target: details });
+    await mount.firstElementChild.fire('toggle', { target: details });
     assert.equal(mounted[0][0], note, 'mount into the actual note element');
     assert.equal(mounted[0][1], next.recentWakes[0].note);
     assert.equal(enhanced.length, rich ? 1 : 0);
@@ -523,24 +529,24 @@ for (const rich of [true, false]) test(`opened ${rich ? 'fenced code' : 'plain'}
     assert.equal(row.querySelector('.consciousness-wake-note'), note);
     assert.equal(mounted.length, 1);
     details.open = false;
-    await mount.fire('toggle', { target: details });
+    await mount.firstElementChild.fire('toggle', { target: details });
     assert.equal(destroyed[0], note);
     const reopened = row.querySelector('details');
     reopened.open = true;
-    await mount.fire('toggle', { target: reopened });
+    await mount.firstElementChild.fire('toggle', { target: reopened });
     assert.equal(mounted.length, 2);
     // A queued close can race a refresh removing its row; cleanup belongs to removal too.
     reopened.open = false;
     next = { ...next, recentWakes: [] };
     await controller.refresh();
-    await mount.fire('toggle', { target: reopened });
+    await mount.firstElementChild.fire('toggle', { target: reopened });
     assert.equal(destroyed.length, 2);
     assert.equal(mount.querySelector('[data-wake]'), null);
     next = { ...next, recentWakes: [wake('214a31b6')] };
     await controller.refresh();
     const last = mount.querySelector('[data-wake]').querySelector('details');
     last.open = true;
-    await mount.fire('toggle', { target: last });
+    await mount.firstElementChild.fire('toggle', { target: last });
     controller.destroy(); controller = null;
     assert.equal(destroyed.length, 3, 'teardown releases an open note too');
 });
@@ -574,10 +580,10 @@ test('a focus row door opens the place sheet on that conversation; an unknown ro
         openSheet: (place, options) => opened.push([place.id, options.openRoomChatId]) });
     await controller.refresh();
     const [known, later] = mount.querySelectorAll('[data-cx-open-room]');
-    await mount.fire('click', { target: known });
+    await mount.firstElementChild.fire('click', { target: known });
     assert.deepEqual(opened, [[slack.id, 1099511627777]], 'the sheet opens on the row\'s conversation');
     assert.equal(reads, 1, 'nothing is read before a press; one read for it');
-    await mount.fire('click', { target: later });
+    await mount.firstElementChild.fire('click', { target: later });
     assert.equal(reads, 2, 'each press reads the places as they stand');
     assert.deepEqual(opened[1], [slack.id, 1099511627778], 'a room captured after an earlier press opens');
     assert.equal(later.disabled, false);
@@ -585,7 +591,7 @@ test('a focus row door opens the place sheet on that conversation; an unknown ro
     snapshot.recentWakes = [...snapshot.recentWakes, orphan];
     await controller.refresh();
     const lost = mount.querySelectorAll('[data-cx-open-room]')[2];
-    await mount.fire('click', { target: lost });
+    await mount.firstElementChild.fire('click', { target: lost });
     assert.equal(reads, 3);
     assert.equal(opened.length, 2, 'a room no place owns even after a fresh read opens nothing');
     assert.equal(lost.disabled, true);
@@ -645,16 +651,16 @@ test('a second press during the door\'s read is ignored; a failed read leaves th
         openSheet: (place, options) => opened.push([place.id, options.openRoomChatId]) });
     await controller.refresh();
     const [late, lost] = mount.querySelectorAll('[data-cx-open-room]');
-    const first = mount.fire('click', { target: late });
+    const first = mount.firstElementChild.fire('click', { target: late });
     await new Promise((resolve) => setImmediate(resolve));
-    await mount.fire('click', { target: late });
+    await mount.firstElementChild.fire('click', { target: late });
     assert.equal(reads, 1, 'the second press starts no second read');
     settle({ places: [slack], connectors: [], migrationProblems: [] });
     await first;
     assert.deepEqual(opened, [[slack.id, 1099511627778]], 'one sheet for two presses');
     assert.equal(late.disabled, false);
     fail = true;
-    await mount.fire('click', { target: lost });
+    await mount.firstElementChild.fire('click', { target: lost });
     assert.equal(opened.length, 1);
     assert.equal(lost.disabled, false, 'a failed read is not absence: the door stays');
     assert.match(mount.querySelector('[data-cx-status]').textContent, /Places could not be read: HTTP 503/, 'the tab names the failed read');
@@ -699,7 +705,7 @@ test('a read that never reached Ouroboros says so in owner words; a server answe
     controller = initConsciousnessDashboard({ mount, state: { activePage: 'chat' }, read: async () => snapshot,
         readPlacesFn: async () => { throw new TypeError('Load failed'); } });
     await controller.refresh();
-    await mount.fire('click', { target: mount.querySelector('[data-cx-open-room]') });
+    await mount.firstElementChild.fire('click', { target: mount.querySelector('[data-cx-open-room]') });
     const door = mount.querySelector('[data-cx-status]').textContent;
     assert.match(door, /Places could not be read: Couldn(?:'|&#39;)t reach Ouroboros\./);
     assert.doesNotMatch(door, /Load failed/);
@@ -932,11 +938,11 @@ test('a language change says the headline, coverage and list names again in plac
     const toggle = mount.querySelector('[data-cx-act="toggle"]');
     const details = mount.querySelector('.consciousness-details');
     details.open = true;
-    await mount.fire('toggle', { target: details });
+    await mount.firstElementChild.fire('toggle', { target: details });
     const row = mount.querySelector('[data-wake]'), line = row.querySelector('.consciousness-wake-summary');
     const more = row.querySelector('.consciousness-wake-more');
     more.open = true;
-    await mount.fire('toggle', { target: more });
+    await mount.firstElementChild.fire('toggle', { target: more });
     const heading = mount.querySelector('.consciousness-headline');
     toggle.focus();
     applyPayload({ language: 'ru', english: false, revision: 2, entries: {
@@ -1037,7 +1043,7 @@ test('a language change says populated wake rows again in place, from the facts 
     const [closed, open, focus] = ['214a31b6', 'w-summary', 'w-focus-bot'].map(row);
     const more = open.querySelector('.consciousness-wake-more');
     more.open = true;
-    await mount.fire('toggle', { target: more });
+    await mount.firstElementChild.fire('toggle', { target: more });
     const label = more.querySelector('summary'), note = open.querySelector('.consciousness-wake-note');
     const line = open.querySelector('.consciousness-wake-summary');
     label.focus();
@@ -1082,7 +1088,7 @@ test('a language change says populated wake rows again in place, from the facts 
     assert.ok(closed.querySelector('summary') === saidLabel);
     // Closed, the row takes in the newer read, in the new words.
     more.open = false;
-    await mount.fire('toggle', { target: more });
+    await mount.firstElementChild.fire('toggle', { target: more });
     assert.match(row('w-summary').textContent, /20 вызовов · 12 раундов/);
     // The overlay never walks a row; neither an authored name nor a filled sentence is offered for translation.
     assert.equal(closed.hasAttribute('data-i18n-skip'), true);
@@ -1132,7 +1138,7 @@ test('the open spending Details say the host\'s causes again in place; a place k
     const { mount, document, controller, speak } = await languageTab(t, { read: async () => snapshot });
     const details = mount.querySelector('.consciousness-details');
     details.open = true;
-    await mount.fire('toggle', { target: details });
+    await mount.firstElementChild.fire('toggle', { target: details });
     const label = details.querySelector('summary');
     label.focus();
     const causes = details.querySelectorAll('dt'), [unpriced, names] = details.querySelectorAll('.consciousness-foot');
@@ -1163,7 +1169,7 @@ test('a language change says an open focus wake\'s head again around its place a
     const row = mount.querySelector('[data-wake="w-focus-bot"]'), head = row.querySelector('.consciousness-wake-head');
     const more = row.querySelector('.consciousness-wake-more');
     more.open = true;
-    await mount.fire('toggle', { target: more });
+    await mount.firstElementChild.fire('toggle', { target: more });
     const door = more.querySelector('[data-cx-open-room]');
     door.focus();
     const nodes = [...head.childNodes], [where, , name] = nodes;

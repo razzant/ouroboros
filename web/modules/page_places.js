@@ -21,6 +21,7 @@
  *     (another folder, a filtered list) is its page's to place.
  * A page that moves a remembered box itself (`scrollTop`, `scrollTo`, `scroll`, `scrollBy`, `scrollIntoView`: a new
  * circle's form at the top) has moved the place with it, so a repaint in the same moment never undoes that move. */
+import { landLivePages } from './live_pages.js';
 import { revealPastFade } from './scroll_fade.js';
 
 export const OWN_PLACE = '.chat-messages, #chat-messages, #page-logs';
@@ -156,14 +157,18 @@ export function initPagePlaces({ doc = document, win = window, drops = () => dro
     restore.forget = (root) => {
         for (const box of places.keys()) if (!box.isConnected || root?.contains(box)) places.delete(box);
     };
-    // A forward jump starts the visible destination anew; its captured return still owns the old reading place.
+    // A forward jump starts the visible destination anew; its captured return still owns the old reading place. A page
+    // two lists show that is still on its way into the destination (live_pages.js) starts anew when it arrives.
+    const anew = (box) => {
+        if (!box.scrollTop && !box.scrollLeft) return;
+        box.scrollTop = box.scrollLeft = 0;
+        remember(box);
+    };
     restore.land = (root) => {
         for (const box of [root, ...(root?.querySelectorAll('*') || [])]) {
-            if (!box || box.matches(OWN_PLACE) || !box.getClientRects().length) continue;
-            if (!box.scrollTop && !box.scrollLeft) continue;
-            box.scrollTop = box.scrollLeft = 0;
-            remember(box);
+            if (box && !box.matches(OWN_PLACE) && box.getClientRects().length) anew(box);
         }
+        landLivePages(root, anew);
     };
     // A return owns a snapshot of the retained place, not a second navigation stack. The room's feed and Logs
     // still restore through their reading owners. Keep nearby anchors too: a row may disappear while away. A box left

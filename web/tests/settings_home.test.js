@@ -18,6 +18,8 @@ import { createHolds } from '../modules/holds.js';
 import { createHostModules } from '../modules/host_modules.js';
 import { createHostStart } from '../modules/host_starting_status.js';
 import { modelCatalog } from '../modules/model_catalog_store.js';
+import { initDashboard } from '../modules/dashboard.js';
+import { hostLivePage, mountLivePage, settingsShows } from '../modules/live_pages.js';
 import { initSettings } from '../modules/settings.js';
 import { bindSettingRows, readSettings, settingsRow, writeEntry } from '../modules/settings_controls.js';
 import { askOuroboros, beingState, homeAnswers, mountSettingsHome, needRows } from '../modules/settings_home.js';
@@ -124,20 +126,20 @@ test('a row answers its fact, says when it was not read, and marks the owner\'s 
     assert.equal(text('page:skills'), '2 skills · 1 of 3 MCP servers on');
     assert.equal(text('tools'), undefined);
     assert.equal(text('page:circles'), '1 place');
-    assert.equal(text('dashboard:storage'), 'Not measured');
-    assert.equal(text('dashboard:evolution'), 'State unknown');
+    assert.equal(text('storage'), 'Not measured');
+    assert.equal(text('evolution'), 'State unknown');
     assert.equal(text('computer'), 'Starts by hand');
     assert.equal(text('appearance'), 'Dark');
     assert.equal(text('notifications'), 'On, silent');
     assert.equal(text('voice'), 'Dictation not chosen');
     // The owner's move: a stop by the spending limit, a consciousness held by its allowance, an update that waits.
-    assert.deepEqual(['dashboard:costs', 'dashboard:consciousness', 'dashboard:updates', 'models', 'rules'].map((to) => answers[to].owner),
+    assert.deepEqual(['costs', 'consciousness', 'updates', 'models', 'rules'].map((to) => answers[to].owner),
         [true, true, true, false, false]);
-    assert.equal(text('dashboard:consciousness'), 'Stopped by its spending limit');
+    assert.equal(text('consciousness'), 'Stopped by its spending limit');
     // The same rows without the trouble carry no mark; an empty rules text says Empty.
     const calm = homeAnswers({ settings: { ...settings, OUROBOROS_SAFETY_OWNER_RULES: '' },
         state: { ...state, main_attention: [], bg_consciousness_state: { status: 'idle', detail: 'Awake' } }, update: { managed: true, check_ok: true, current_version: '7.10.2' } });
-    assert.deepEqual(['dashboard:costs', 'dashboard:consciousness', 'dashboard:updates'].map((to) => calm[to].owner), [false, false, false]);
+    assert.deepEqual(['costs', 'consciousness', 'updates'].map((to) => calm[to].owner), [false, false, false]);
     assert.equal(calm.rules.text, 'Empty');
     // Main whose key cannot send, or that waits for the owner to choose one of two keys, says so in the owner's colour.
     const main = (patch) => homeAnswers({ settings: { ...settings, ...patch, _meta: { ...settings._meta, ...patch._meta } } }).models;
@@ -149,7 +151,7 @@ test('a row answers its fact, says when it was not read, and marks the owner\'s 
     // Not read yet: no answer is claimed. A read that failed says so, and an unread accounts facet never prints a count.
     assert.deepEqual(homeAnswers({}), {});
     const failed = homeAnswers({ settings: null, state: null, tools: null, storage: null, update: null, skills: null, places: null });
-    for (const to of ['models', 'agents', 'rules', 'permissions', 'dashboard:storage', 'dashboard:costs', 'dashboard:updates']) {
+    for (const to of ['models', 'agents', 'rules', 'permissions', 'storage', 'costs', 'updates']) {
         assert.equal(failed[to].text, 'Not checked', to);
     }
     assert.deepEqual(failed['page:skills'], { text: 'Not checked · MCP status unavailable', owner: false });
@@ -180,7 +182,7 @@ test('Host computer and Updates answer on every host: who can open it where the 
     assert.equal(computer({ autostart: null, settings: null }), 'Not checked');
     assert.equal(computer({ autostart: { state: 'unavailable' }, settings: null }), 'Not checked');
     // Updates: the running version from the state snapshot until the status read answers, then what that read says.
-    const updates = (facts) => homeAnswers(facts)['dashboard:updates']?.text;
+    const updates = (facts) => homeAnswers(facts).updates?.text;
     assert.equal(updates({ state: { version: '7.10.2' } }), 'Version 7.10.2');
     assert.equal(updates({ state: {} }), undefined, 'no version, no claim');
     assert.equal(updates({ state: { version: '7.10.2' }, update: { managed: true, check_ok: true, current_version: '7.10.2' } }), 'Up to date · 7.10.2');
@@ -188,7 +190,7 @@ test('Host computer and Updates answer on every host: who can open it where the 
     // An update that waits says what it brings, in the owner's colour: the row's name already says Updates, and the
     // list's one line keeps the number whole ("Update available: 163 ne…" lost it).
     const waiting = { managed: true, check_ok: true, available: true, safe_to_apply: true, current_version: '7.10.2' };
-    assert.deepEqual(homeAnswers({ update: { ...waiting, latest_version: '7.10.2', behind: 163 } })['dashboard:updates'], { text: '163 new changes', owner: true });
+    assert.deepEqual(homeAnswers({ update: { ...waiting, latest_version: '7.10.2', behind: 163 } }).updates, { text: '163 new changes', owner: true });
     assert.equal(updates({ update: { ...waiting, latest_version: '7.11.0' } }), '7.10.2 → 7.11.0');
 });
 
@@ -496,7 +498,7 @@ test('showing the home reads only what is passive: no catalogue, no review pool,
     assert.doesNotMatch(card.textContent, /nothing/i);
     const answer = (to) => content.querySelector(`[data-settings-open="${to}"]`).querySelector('[data-settings-answer]').textContent;
     // The Accounts row says nothing it did not read: no count of accounts, and no keys from a document that lists none.
-    assert.deepEqual(['models', 'rules', 'page:skills', 'dashboard:storage', 'accounts'].map(answer),
+    assert.deepEqual(['models', 'rules', 'page:skills', 'storage', 'accounts'].map(answer),
         ['glm-5.3', 'Empty', '1 skill · No MCP servers', 'Not measured', '']);
     await settle();
     assert.deepEqual(statusReads, [], 'still no read of the status and no wake');
@@ -755,7 +757,23 @@ test('the Context door shows Main and nothing else: with a project room open it 
     assert.deepEqual(dashboard, [['costs', { row: 'TOTAL_BUDGET' }]]);
 });
 
-test('all seven Settings doors use ordinary navigation; a page\'s door retains its level for the shell return', async (t) => {
+test('a page of Settings that names one of the pages both lists show by its Dashboard door opens it here; the same door from outside opens the Dashboard', async (t) => {
+    const { env, state, showPage, layers } = world(t);
+    const dashboard = [];
+    let door = null;
+    registerSettingsPage('test-live-door', { title: 'Door', mount(_body, { ctx }) { door = ctx.openSettings; } });
+    const controls = initSettings({ state, ws: env.ws, showPage, layers, openDashboardTab: (...args) => dashboard.push(args), setBeforePageLeave() {} });
+    await controls.open('test-live-door');
+    await settle();
+    door('dashboard:costs', { row: 'TOTAL_BUDGET' });
+    assert.deepEqual([state.activePage, state.settingsPath, dashboard], ['settings', 'costs', []], 'opened under Settings, where the person is');
+    door('dashboard:logs');
+    assert.deepEqual(dashboard, [['logs', { row: '' }]], 'a page of the Dashboard alone is a door there, as before');
+    await controls.open('dashboard:costs', { row: 'TOTAL_BUDGET' });
+    assert.deepEqual(dashboard.at(-1), ['costs', { row: 'TOTAL_BUDGET' }], 'from outside Settings the door opens the Dashboard');
+});
+
+test('the two Settings doors use ordinary navigation, and the five pages both lists show open here; a page\'s door retains its level for the shell return', async (t) => {
     const { env, content, state, shown, showPage, layers } = world(t);
     const dashboard = [];
     const controls = initSettings({ state, ws: env.ws, showPage, layers,
@@ -769,23 +787,35 @@ test('all seven Settings doors use ordinary navigation; a page\'s door retains i
     home.clientHeight = 500;
     home.getBoundingClientRect = () => ({ top: 0, bottom: 500 });
     home.querySelectorAll('[data-settings-open]').forEach((row) => { row.getBoundingClientRect = () => ({ top: 0, bottom: 40 }); });
-    const doors = ['page:skills', 'page:circles', 'dashboard:costs', 'dashboard:consciousness',
-        'dashboard:evolution', 'dashboard:updates', 'dashboard:storage'];
-    for (const destination of doors) {
+    // What lives elsewhere is a door: it leaves, drawn with ↗ and marked as leaving.
+    for (const destination of ['page:skills', 'page:circles']) {
         const row = home.querySelector(`[data-settings-open="${destination}"]`);
-        assert.ok(row, destination);
+        assert.ok(row?.hasAttribute('data-section-out'), destination);
         await home.fire('click', { target: row });
         await settle();
-        const [kind, name] = destination.split(':');
         if (destination === 'page:skills') {
             const [page, options] = shown.at(-1);
             const { opener, resume, ...rest } = options;
             assert.deepEqual([page, rest], ['skills', { row: '', key: 'skills:' }]);
             assert.ok(opener === row);
             assert.equal(resume, true);
-        } else if (kind === 'page') assert.deepEqual(shown.at(-1), [name, {}]);
-        else assert.deepEqual(dashboard.at(-1), [name, { row: '' }]);
+        } else assert.deepEqual(shown.at(-1), ['circles', {}]);
     }
+    // Consciousness, Evolution, Costs, Updates and Storage are rows like any other: no ↗, no destination in the name,
+    // and a press opens the page as a level of Settings, the Dashboard never asked.
+    await controls.open('');
+    const left = shown.length;
+    for (const name of ['consciousness', 'evolution', 'costs', 'updates', 'storage']) {
+        assert.equal(home.querySelector(`[data-settings-open="dashboard:${name}"]`), null, `${name}: no door to the Dashboard`);
+        const row = home.querySelector(`[data-settings-open="${name}"]`);
+        assert.deepEqual([row.hasAttribute('data-section-out'), row.getAttribute('aria-label')], [false, null], name);
+        await home.fire('click', { target: row });
+        await settle();
+        assert.deepEqual([state.activePage, state.settingsPath, row.getAttribute('aria-current')], ['settings', name, 'page'], name);
+        assert.deepEqual(content.querySelectorAll('.settings-live-page').filter((level) => !level.hidden).map((level) => level.dataset.settingsPage), [name],
+            `${name} is the one level on screen`);
+    }
+    assert.deepEqual([dashboard, shown.length], [[], left], 'no door was taken');
     // The page that moved to Extensions (MCP servers) opens there now. A Settings page with a door to
     // Main, drawn and bound by the real row machinery (settings_controls.js), keeps the level contract:
     // an ordinary jump, and the shell's return restores the same node.
@@ -912,7 +942,8 @@ test('a Settings door keeps one history entry from the list or a page, and a ref
     const { createLayerStack } = await import('../modules/layers.js');
     const { createPageNavigation } = await import('../modules/page_navigation.js');
     const { registerSettingsPage } = await import('../modules/settings_pages.js');
-    for (const origin of ['list', 'one-column', 'two-pane']) for (const door of ['page:skills', 'dashboard:costs']) for (const allowed of [true, false]) {
+    // The list's own doors, and from a page a door to a page of the Dashboard that only the Dashboard shows.
+    for (const origin of ['list', 'one-column', 'two-pane']) for (const door of ['page:skills', origin === 'list' ? 'page:circles' : 'dashboard:logs']) for (const allowed of [true, false]) {
         await t.test(`${origin}/${door}/${allowed}`, async (sub) => {
             const { env, content, state } = world(sub);
             const calls = [];
@@ -952,7 +983,7 @@ test('a Settings door keeps one history entry from the list or a page, and a ref
             assert.deepEqual(calls, hadLayer || allowed ? ['push'] : [], 'the handover never consumes and replaces an existing history entry');
             assert.equal(layers.size(), hadLayer || allowed ? 1 : 0);
             assert.equal(layers.top(), allowed ? 'page-return-1' : hadLayer ? 'settings-level-1' : null);
-            assert.equal(state.activePage, allowed ? (door === 'page:skills' ? 'skills' : 'dashboard') : 'settings');
+            assert.equal(state.activePage, allowed ? { 'page:skills': 'skills', 'page:circles': 'circles', 'dashboard:logs': 'dashboard' }[door] : 'settings');
             if (allowed) {
                 assert.equal(layers.returnPage().back.label, 'Settings');
                 layers.back('escape'); await settle();
@@ -1144,13 +1175,13 @@ test('the Updates row takes the update status the version row or the Updates pag
     const own = gates.shift();
     shareStatusRead(found, updateReadTicket(), 'row');        // the version row's read, asked after it
     await settle();
-    const seen = { taken: answer('dashboard:updates') };
+    const seen = { taken: answer('updates') };
     own.resolve(reply(qa({ warnings: ['official_status_requires_check'] })));
     await settle();
-    seen.olderOwn = answer('dashboard:updates');
+    seen.olderOwn = answer('updates');
     shareStatusRead(qa({ warnings: ['status_error:fatal: index.lock'] }), updateReadTicket(), 'page');
     await settle();
-    seen.failedShared = answer('dashboard:updates');
+    seen.failedShared = answer('updates');
     void home.refresh(['update']);
     await settle();
     gates.shift().resolve(reply(found));
@@ -1160,10 +1191,10 @@ test('the Updates row takes the update status the version row or the Updates pag
     const late = updateReadTicket();
     env.window.dispatchEvent(new CustomEvent('ouro:settings-updated', { detail: { source: 'settings-row', page: 'updates', row: 'OUROBOROS_UPDATE_CHANNEL' } }));
     await settle();
-    seen.saved = answer('dashboard:updates');
+    seen.saved = answer('updates');
     shareStatusRead(found, late, 'row');
     await settle();
-    seen.leftAnswer = answer('dashboard:updates');
+    seen.leftAnswer = answer('updates');
     assert.deepEqual(seen, { taken: '7.13.3 → 7.14.0', olderOwn: '7.13.3 → 7.14.0', failedShared: '7.13.3 → 7.14.0',
         shared: ['row:qa', 'home:qa'], saved: 'Update status is unknown', leftAnswer: 'Update status is unknown' });
     assert.equal(env.calls.filter((call) => call === '/api/update/status').length, 2, 'only the home\'s own reads went out');
@@ -1181,7 +1212,7 @@ test('the Updates row orders its own answers like the other readers\': a status 
     const resolution = (tx) => ({ ...found, update_tx: { active: true, attempt_id: 'tx-7', task_id: 'resolve-1', restart_required: false, ...tx },
         update_progress: { operation_id: 'op-7', active: false, result: 'assisted_started', stage: 'applying', outcome: '', tx_attempt_id: 'tx-7',
             started_at: '2026-12-06T12:11:00Z', stage_started_at: '2026-12-06T12:11:30Z', current_generation: true } });
-    const read = async (body) => { void home.refresh(['update']); await settle(); gates.shift().resolve(reply(body)); await settle(); return answer('dashboard:updates'); };
+    const read = async (body) => { void home.refresh(['update']); await settle(); gates.shift().resolve(reply(body)); await settle(); return answer('updates'); };
     const seen = { found: await read(found), unread: await read(unread()) };
     seen.passed = await read(resolution({ phase: 'pending_boot_smoke', pre_restart_smoke: 'passed' }));
     seen.earlierStage = await read(resolution({ phase: 'committing_assisted' }));
@@ -1303,12 +1334,12 @@ test('an answer is painted though another source was read meanwhile: a slow sour
     const { home, answer } = listHome(t, content, { stateSnapshots: snapshots });
     const held = home.refresh(['places', 'state']);
     await home.refresh(['settings']);
-    assert.deepEqual([answer('page:circles'), answer('dashboard:evolution'), answer('models')], ['', 'Off', 'glm-5.3']);
+    assert.deepEqual([answer('page:circles'), answer('evolution'), answer('models')], ['', 'Off', 'glm-5.3']);
     places.resolve(reply({ places: [{}, {}] }));
     state.resolve(reply({ evolution_enabled: true }));
     await held;
     await settle();
-    assert.deepEqual([answer('page:circles'), answer('dashboard:evolution')], ['2 places', 'On']);
+    assert.deepEqual([answer('page:circles'), answer('evolution')], ['2 places', 'On']);
 });
 
 test('the row of a page that is left reads its sources again, a setting\'s row and one that is not; a save reads its page\'s row', async (t) => {
@@ -1367,21 +1398,59 @@ test('the Updates row\'s own read that fails (503) erases nothing and outranks n
     await settle();
     gates.shift().resolve(reply({ error: 'starting' }, 503));
     await settle();
-    const seen = { firstFailed: answer('dashboard:updates') };
+    const seen = { firstFailed: answer('updates') };
     void home.refresh(['update']);
     await settle();
     gates.shift().resolve(reply(found));
     await settle();
-    seen.read = answer('dashboard:updates');
+    seen.read = answer('updates');
     const page = updateReadTicket();                  // the Updates page's read, asked before the home's next one
     void home.refresh(['update']);
     await settle();
     gates.shift().resolve(reply({ error: 'starting' }, 503));
     await settle();
-    seen.ownFailed = answer('dashboard:updates');
+    seen.ownFailed = answer('updates');
     shareStatusRead(qa({ available: true, safe_to_apply: true, latest_version: '7.14.1', checked_at: '2026-12-06T12:55:00Z', check_ok: true }), page, 'page');
     await settle();
-    seen.lateWhole = answer('dashboard:updates');
+    seen.lateWhole = answer('updates');
     assert.deepEqual(seen, { firstFailed: 'Not checked', read: '7.13.3 → 7.14.0', ownFailed: '7.13.3 → 7.14.0', lateWhole: '7.13.3 → 7.14.1' });
     assert.equal(env.calls.filter((call) => call === '/api/update/status').length, 3);
+});
+
+test('the row of a page Settings shows says what that page says, as its Dashboard row then does from the same answer, and the home\'s own answer otherwise', async (t) => {
+    // The home first, then the Dashboard, then the page (app.js's order). Costs says its meter's words for its row
+    // (dashboard.js setTabAnswer); the home's own answer for it is the header's budget, which this state cannot say.
+    const { env, content, state } = world(t);
+    Object.assign(state, { activePage: 'settings', dashboardActiveSubtab: 'activity', settingsPath: '' });
+    const { home, answer } = listHome(t, content);
+    await home.refresh();
+    await settle();
+    const dashboard = initDashboard({ state });
+    const panel = dashboard.page.querySelector('#dashboard-panel-costs');
+    const body = new Stub('div'); body.className = 'dashboard-body';
+    panel.appendChild(body);
+    const unmount = mountLivePage('costs', { state, body });
+    hostLivePage('costs', new Stub('section'));
+    t.after(() => {  // with the globals they were mounted with, which the fixture has given back by then
+        const kept = { window: globalThis.window, document: globalThis.document };
+        Object.assign(globalThis, { window: env.window, document: env.document });
+        try { unmount(); dashboard.destroy(); } finally { Object.assign(globalThis, kept); }
+    });
+    const rail = () => dashboard.page.querySelector('[data-dashboard-tab="costs"]').querySelector('[data-dashboard-answer]').textContent;
+    // What Settings says when its top level changes: the seam first (settings.js paint), then the page announced.
+    const level = (path) => {
+        state.settingsPath = path;
+        settingsShows(path, 'opened');
+        env.window.dispatchEvent(new CustomEvent('ouro:settings-page-shown', { detail: { path, place: 'settings' } }));
+    };
+    const own = answer('costs');
+    assert.equal(own, 'Unavailable', 'the home\'s own answer: no spend is known to this state');
+    dashboard.setTabAnswer('costs', { text: '$4 of $10' });
+    assert.deepEqual([answer('costs'), rail()], [own, own], 'said, and on screen under neither list: each row keeps the home\'s answer');
+    level('costs');
+    assert.deepEqual([answer('costs'), rail()], ['$4 of $10', '$4 of $10'], 'Settings shows the page: its row says the page\'s words, and so does the Dashboard\'s');
+    dashboard.setTabAnswer('costs', { text: '$5 of $10' });
+    assert.equal(answer('costs'), '$5 of $10', 'said again as the page says something new');
+    level('models');
+    assert.deepEqual([answer('costs'), rail()], [own, own], 'the page has left: the home\'s own answer again');
 });
