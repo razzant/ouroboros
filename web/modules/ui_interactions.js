@@ -25,7 +25,9 @@ function focusable(root) {
  * onEscape belongs to the caller's result contract (confirm/input/Project).
  * `preventScroll` returns focus without scrolling its container, for an opener
  * in a scrolled feed whose place must not move. `returnFocus` may be a function
- * read at close, for an opener a repaint may replace while the dialog is open.
+ * read at close, for an opener a repaint may replace while the dialog is open;
+ * it is asked only when focus goes back, so what it does to show the opener
+ * happens for a real return alone.
  */
 export function bindDialogFocus(dialog, {
     initialFocus,
@@ -77,8 +79,8 @@ export function bindDialogFocus(dialog, {
         disposeBodyFade();
         const ownedFocus = dialog.contains(doc.activeElement) || doc.activeElement === doc.body;
         if (originalTabIndex === null) dialog.removeAttribute('tabindex');
-        const target = typeof returnFocus === 'function' ? returnFocus() : returnFocus;
-        if (restoreFocus && ownedFocus && target && available(target)) target.focus({ preventScroll });
+        const target = !restoreFocus || !ownedFocus ? null : typeof returnFocus === 'function' ? returnFocus() : returnFocus;
+        if (target && available(target)) target.focus({ preventScroll });
     };
 }
 

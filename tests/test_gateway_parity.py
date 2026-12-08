@@ -346,7 +346,7 @@ def test_gateway_contract_endpoint_index_matches_router_and_types(tmp_path):
         "status", "outcome_axes", "reason_code", "cancel_origin", "delegated_runs_unreconciled", "root_phase_checkpoint",
         "timeout_retry_from", "original_task_id", "finalization_recovery", "terminal_origin",
         "finishing_reviews", "late_work", "can_resume", "close_expired", "cancelable", "presence_pause",
-        "last_line", "last_line_at", "tool_calls", "detached", "place_origin", "project_name", "lead", "processing",
+        "run_title", "last_line", "last_line_at", "tool_calls", "detached", "place_origin", "project_name", "lead", "processing",
     }, "ActiveChatActivity adds optional outcome/retry/review evidence without changing required activity facts"
     from ouroboros.physical_attempt_context import ContextAttemptFact
 
@@ -355,13 +355,14 @@ def test_gateway_contract_endpoint_index_matches_router_and_types(tmp_path):
     question_keys |= {"status", "outcome_axes", "reason_code", "cancel_origin", "delegated_runs_unreconciled", "root_phase_checkpoint",
                       "timeout_retry_from", "original_task_id", "finalization_recovery", "terminal_origin"}
     question_keys |= {"finishing_reviews", "late_work", "can_resume", "close_expired", "cancelable", "presence_pause"}
-    question_keys |= {"last_line", "last_line_at", "tool_calls", "detached", "place_origin", "project_name"}
+    question_keys |= {"run_title", "last_line", "last_line_at", "tool_calls", "detached", "place_origin", "project_name"}
     assert {key: value for key, value in activity_fields.items() if key not in question_keys} == get_type_hints(ActiveDirectTurn, include_extras=True), (
         "ActiveChatActivity must mirror ActiveDirectTurn's field shape so one client reducer hydrates both"
     )
     from ouroboros.gateway.schema import json_schema_for
 
-    activity_schema = json_schema_for(ActiveChatActivity)
+    activity_schema = json_schema_for(ActiveChatActivity).copy()
+    activity_schema["properties"] = activity_schema["properties"].copy()
     context_schema = activity_schema["properties"]["context_attempt"]
     assert set(context_schema["properties"]["previous"]["properties"]) == set(ContextAttemptFact.__annotations__) - {"previous"}
     assert activity_schema["properties"].pop("required_question")["type"] == "object"
@@ -380,6 +381,14 @@ def test_gateway_contract_endpoint_index_matches_router_and_types(tmp_path):
     for field, kind in {"last_line": "string", "last_line_at": "string", "tool_calls": "integer",
                         "detached": "boolean", "place_origin": "object", "project_name": "string"}.items():
         assert activity_schema["properties"].pop(field)["type"] == kind
+    run_title = activity_schema["properties"].pop("run_title")
+    assert run_title["type"] == "object"
+    assert set(run_title["required"]) == {"text", "task_attempt"}
+    assert run_title["properties"] == {
+        "text": {"type": "string"}, "task_attempt": {"type": "integer"},
+        "own_time_title": {"enum": [True]},  # Optional stamp of host origin, not the spelling of the title.
+    }
+    assert run_title["properties"]["own_time_title"]["enum"][0] is True
     assert not question_keys & set(activity_schema["required"])
     assert activity_schema == json_schema_for(ActiveDirectTurn), (
         "the shared activity shape must preserve flat keys, types and requiredness"
