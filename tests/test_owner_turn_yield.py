@@ -12,11 +12,14 @@ import threading
 import time
 from types import SimpleNamespace
 
+import httpx
 import pytest
 
 from ouroboros import llm_attempt, model_concurrency as mc, net_transport, usage_accounting as ua
 from ouroboros.transport_custody import (
     YieldedToOwnerTurn, attempt_end_known, outcome_unknown_on_chain, single_physical_send)
+from tests._ollama import TARGET, OllamaHTTP, chat, completed
+from tests._ollama import install_http as install_http  # noqa: F401 - fixture
 from tests._usage_store_testing import attempt_rows_in_start_order
 from tests.test_pause_model_receiver import _extract, scope as scope  # noqa: F401 - the ledger's task scope fixture
 
@@ -126,6 +129,21 @@ def test_a_yielded_send_gives_back_the_refusal_notices_it_carried(tmp_path):
     assert usage[REFUSED_SENDS_KEY] == [{"physical_attempt_id": "earlier"}]
 
 
+def _until_gone(connection):
+    """Compute for a request until its client leaves: the seconds that took (None after 20 s)."""
+    started, left = time.monotonic(), None
+    connection.settimeout(0.02)
+    while left is None and time.monotonic() - started < 20:
+        try:
+            if connection.recv(1, socket.MSG_PEEK) == b"":
+                left = time.monotonic() - started
+        except socket.timeout:
+            continue
+        except OSError:
+            left = time.monotonic() - started
+    return left
+
+
 def _engine():
     """A loopback OpenAI-compatible engine: the first request asking to hold computes until its client leaves (and
     records how long that took); every other request answers at once."""
@@ -138,17 +156,7 @@ def _engine():
             body = self.rfile.read(int(self.headers.get("content-length") or 0)).decode()
             if "hold" in body and not holding.is_set():
                 holding.set()
-                started, left = time.monotonic(), None
-                self.connection.settimeout(0.02)
-                while left is None and time.monotonic() - started < 20:
-                    try:
-                        if self.connection.recv(1, socket.MSG_PEEK) == b"":
-                            left = time.monotonic() - started
-                    except socket.timeout:
-                        continue
-                    except OSError:
-                        left = time.monotonic() - started
-                held.append(left)
+                held.append(_until_gone(self.connection))
                 return
             reply = json.dumps({"id": "chatcmpl-1", "object": "chat.completion", "created": 1, "model": "local-model",
                                 "choices": [{"index": 0, "message": {"role": "assistant", "content": "answer"},
@@ -228,5 +236,140 @@ def test_on_a_loopback_engine_the_owners_call_cuts_a_background_send_that_goes_a
     assert len(rows) == 3 and (rows[0]["settle_reason"], rows[0]["cost_usd"], bool(rows[0]["cost_final"])) == (
         "yielded_to_owner_turn", 0.0, True)
     assert all(row["state"] == "settled" for row in rows)
+    assert [event["physical_attempt_id"] for event in _events(tmp_path) if event["type"] == "llm_call_yielded"] == [
+        rows[0]["attempt_id"]]
+
+
+
+class _LocalOllama(OllamaHTTP):
+    """``tests._ollama.OllamaHTTP`` whose model is a file of its own (``model_info`` names its architecture: a local
+    engine) in the manifest ``manifest`` names, not loaded until a chat loads it."""
+
+    def __init__(self, window=80_000):
+        super().__init__(window=window, loaded=False)
+        self.manifest = "sha256:local"
+
+    def __call__(self, request):
+        if request.url.path == "/api/show":
+            return httpx.Response(200, json={
+                "model_info": {"general.architecture": "qwen35", "qwen35.context_length": 131072},
+                "capabilities": ["completion"], "manifests": [{"digest": self.manifest, "selected": True}]})
+        return super().__call__(request)
+
+
+@pytest.mark.parametrize("case", ["its own load", "a load made while it waited unsent", "a load it does not fit",
+                                  "another manifest"])
+def test_after_a_wait_a_cold_request_goes_only_under_the_load_its_own_attempt_made(install_http, monkeypatch, case):
+    """``llm_ollama._native_send``, Auto, prepared cold: its first attempt loads the model and gives way; after the
+    wait the same request goes under that load. Any other change still holds it, as before: a load another call made
+    while its first attempt waited unsent, a load the prepared request does not fit, another manifest under the tag."""
+    from ouroboros.llm_ollama_wire import OllamaRouteUnsettledError
+
+    server = install_http(_LocalOllama(window=64 if case == "a load it does not fit" else 80_000))
+    unsent = case == "a load made while it waited unsent"
+
+    def reply(_body):
+        if len(server.posts) == 1 and not unsent:
+            raise YieldedToOwnerTurn("gave way", cut_error="ReadError")  # the cut, once Ollama loaded the model
+        return completed()
+
+    def queued(route, send, *, after_wait=None):
+        def dispatch():
+            if server.posts or unsent:  # a wait in the queue, then its re-read
+                server.loaded = True  # another call loaded it meanwhile, or this request's own first attempt did
+                server.manifest = "sha256:another" if case == "another manifest" else server.manifest
+                after_wait()
+            return send()
+        return dispatch
+
+    server.reply = reply
+    monkeypatch.setattr(mc, "limit_physical_send", queued)
+    if case == "its own load":
+        assert chat(window=0)[0]["content"] == "391" and len(server.posts) == 2
+        return
+    with pytest.raises(OllamaRouteUnsettledError, match="changed while waiting"):
+        chat(window=0)
+    assert len(server.posts) == (0 if unsent else 1)
+
+
+def _native_ollama():
+    """``_LocalOllama`` on a loopback socket: the first chat asking to hold loads its model and computes until its
+    client leaves (recorded in ``held``); every other request is the fake's own answer."""
+    fake, held, holding = _LocalOllama(), [], threading.Event()
+
+    class Native(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def _answer(self):
+            body = self.rfile.read(int(self.headers.get("content-length") or 0))
+            if self.path == "/api/chat" and b"HOLD-UNTIL-CUT" in body and not holding.is_set():
+                fake.loaded = True  # Ollama loads the model for the request it starts
+                holding.set()
+                held.append(_until_gone(self.connection))
+                return
+            reply = fake(httpx.Request(self.command, f"http://127.0.0.1{self.path}", content=body))
+            self.send_response(reply.status_code)
+            self.send_header("content-type", reply.headers.get("content-type", "application/json"))
+            self.send_header("content-length", str(len(reply.content)))
+            self.end_headers()
+            self.wfile.write(reply.content)
+
+        do_GET = do_POST = _answer
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Native)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server, fake, held, holding
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_a_cold_native_ollama_background_send_that_gave_way_goes_again_and_is_answered(tmp_path, monkeypatch, scope,
+                                                                                       asynchronous):
+    """Auto on native Ollama with the model not loaded: a background call's own send loads it and computes; a call of
+    a turn the owner awaits arrives, the background send gives way and the owner's call is answered. The model going
+    from cold to the load that send itself made is no change of the route: re-read after the wait (the same manifest,
+    a load the prepared request fits), the same request goes again under that load and is answered, with no provider
+    error. Its first attempt is one yielded attempt; the answered one settles as usual."""
+    from ouroboros import capability_evidence as ce, llm_ollama
+
+    server, fake, held, holding = _native_ollama()
+    monkeypatch.setattr(ce, "canonical_evidence_root", lambda: tmp_path / "capability-evidence")
+    awaited = contextvars.ContextVar("owner_awaits", default=False)
+    monkeypatch.setattr(mc, "_owner_awaits", lambda: awaited.get())
+    monkeypatch.setenv("OUROBOROS_MODEL_MAX_CONCURRENCY", "")
+    base_url, outcome = f"http://127.0.0.1:{server.server_address[1]}/v1", {}
+
+    def call(name, text):
+        awaited.set(name == "owner")
+        target = {**TARGET, "base_url": base_url}
+        kwargs = dict(target=target, messages=[{"role": "user", "content": text}], tools=None, reasoning_effort="high",
+                      max_tokens=64, tool_choice="auto", no_proxy=True, window=0)
+        try:
+            with ua.usage_scope(scope):
+                assert llm_ollama.is_ollama(target, True, before_send=True)
+                message, _usage = (asyncio.run(llm_ollama.chat_ollama_async(**kwargs)) if asynchronous
+                                   else llm_ollama.chat_ollama(**kwargs))
+            outcome[name] = message["content"]
+        except BaseException as error:  # pragma: no cover - reported to the test
+            outcome[name] = error
+
+    try:
+        background = threading.Thread(target=call, args=("background", "HOLD-UNTIL-CUT: a long read"), name="background")
+        background.start()
+        assert holding.wait(30)
+        owner = threading.Thread(target=call, args=("owner", "How many days are in a week?"), name="owner")
+        owner.start()
+        owner.join(30)
+        background.join(30)
+    finally:
+        server.shutdown()
+    assert outcome == {"owner": "391", "background": "391"}
+    assert held and held[0] is not None and held[0] < 10  # the server saw the background's client leave
+    assert [post["messages"][-1]["content"][:14] for post in fake.posts] == ["How many days ", "HOLD-UNTIL-CUT"]
+    rows = attempt_rows_in_start_order(tmp_path)
+    assert [row["state"] for row in rows] == ["settled"] * 3 and not any(row.get("physical_failure") for row in rows)
+    assert [row.get("settle_reason") == "yielded_to_owner_turn" for row in rows] == [True, False, False]
     assert [event["physical_attempt_id"] for event in _events(tmp_path) if event["type"] == "llm_call_yielded"] == [
         rows[0]["attempt_id"]]
