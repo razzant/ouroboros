@@ -428,29 +428,6 @@ def trees_model_handoffs(custody_root: Any, roots: Any) -> Dict[str, List[Dict[s
     return {root: model_handoffs(custody_root, root, attempts=attempts.get(root) or []) for root in roots}
 
 
-def trees_open_attempts(custody_root: Any, roots: Any) -> Dict[str, Any]:
-    """Every root's whole open attempt set (``tree_model_requests``' rows and order) over ONE read, for
-    ``roster_model_handoffs`` across the live trees of one context build. An unreadable store is one fact
-    (``{"_unavailable": exc}``), never none."""
-    from ouroboros.owner_pause import trees_open_model_requests
-
-    roots = [str(root) for root in roots]
-    try:
-        return trees_open_model_requests(custody_root, roots) if roots else {}
-    except Exception as exc:
-        return {"_unavailable": exc}
-
-
-def roster_model_handoffs(custody_root: Any, predecessor: str, batch: Optional[Dict[str, Any]] = None) -> List[Dict[str, Any]]:
-    """``model_handoffs`` over ``trees_open_attempts``' one read: a root the read did not ask (or no read)
-    reads itself; an unreadable read answers as the single read would: unknown, never none."""
-    if batch and "_unavailable" in batch:
-        return [{"kind": "attempt_custody_unreadable", "detail": str(batch["_unavailable"])[:200]}]
-    if not batch or predecessor not in batch:
-        return model_handoffs(custody_root, predecessor)
-    return model_handoffs(custody_root, predecessor, attempts=batch[predecessor])
-
-
 _RUNNING_KINDS = frozenset({"running_member", "dispatchable_member", "late_phase_running", "owned_process"})
 
 

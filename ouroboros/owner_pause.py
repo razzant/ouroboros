@@ -1073,21 +1073,11 @@ def trees_model_requests(root_drive: Any, root_task_ids: Iterable[str]) -> Dict[
     handoffs a display names over every paused tree, one transaction, not one per tree. Admission's
     ``tree_model_requests`` keeps the whole open set, whose reserved rows tie damaged members to their
     tree. Raises when unreadable: unknown, never none."""
-    return _grouped_attempts(root_drive, root_task_ids, "handoff_attempt_rows")
-
-
-def trees_open_model_requests(root_drive: Any, root_task_ids: Iterable[str]) -> Dict[str, list]:
-    """``tree_model_requests`` of many roots in ONE read: each root's whole open set, rows and order as that
-    read gives them (reserved rows included). Raises when unreadable: unknown, never none."""
-    return _grouped_attempts(root_drive, root_task_ids, "roots_open_attempt_rows")
-
-
-def _grouped_attempts(root_drive: Any, root_task_ids: Iterable[str], reader: str) -> Dict[str, list]:
     from ouroboros import usage_store
 
     roots = sorted({str(root) for root in root_task_ids})
     with usage_store.read(root_drive) as txn:
-        captured = getattr(txn, reader)(roots)
+        captured = txn.handoff_attempt_rows(roots)
     grouped: Dict[str, list] = {root: [] for root in roots}
     for attempt in usage_store.decode_attempts(captured):
         grouped.setdefault(str(attempt.get("root_task_id") or ""), []).append(attempt)

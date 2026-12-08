@@ -429,13 +429,6 @@ class Txn:
                        "AND root_task_id IN (SELECT value FROM json_each(?))",
                        (_json(sorted(map(str, root_task_ids))),), _ATTEMPT_CAPTURE)
 
-    def roots_open_attempt_rows(self, root_task_ids: Iterable[str]) -> Captured:
-        """``open_attempt_rows`` of several roots in ONE step, one pass over the open-set index: decoded
-        (``decode_attempts``: write order) and grouped by root, each list is that root's single read."""
-        return capture(self.conn, f"SELECT {', '.join(_ATTEMPT_CAPTURE)} FROM attempts INDEXED BY attempts_open "
-                       f"WHERE {_OPEN_PREDICATE} AND root_task_id IN (SELECT value FROM json_each(?))",
-                       (_json(sorted(map(str, root_task_ids))),), _ATTEMPT_CAPTURE)
-
     def summary_rows(self, reads: Sequence[Tuple[str, str, str]]) -> Captured:
         """The summary rows ``reads`` names, in ONE step, for ``SummaryRows`` after the read closed: ``(scope,
         key, "key")`` one row, ``(scope, prefix, "prefix")`` the keys under ``"<prefix>|"``, ``(scope, "",

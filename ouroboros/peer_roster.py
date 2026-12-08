@@ -376,13 +376,31 @@ def _live_trees(root: pathlib.Path, snapshot: Dict[str, Any], gaps: Optional[Lis
     return trees
 
 
+def _handoff_reader(root: Any, roots: Any):
+    """``model_handoffs`` of one tree for ``_tree_tails``, from ONE read of every named tree's unanswered model sends
+    (``trees_model_handoffs``: the only states a tail names, the paused display's own read), made when the first tree
+    asks and never before; a tree that read did not name reads its own. One tree's own read walks its whole attempt
+    history, so a roster of N waiting trees asked N such walks."""
+    named, read = {str(tree) for tree in roots}, {}
+
+    def of(root_id: str) -> List[Dict[str, Any]]:
+        from supervisor.continuation_admission import model_handoffs, trees_model_handoffs
+
+        if not read:
+            read.update(trees_model_handoffs(root, sorted(named | {root_id})))
+        if root_id not in read:
+            read[root_id] = model_handoffs(root, root_id)
+        return read[root_id]
+    return of
+
+
 def _tree_tails(root: Any, tree: Optional[Dict[str, Any]], fence: Any, root_task_id: str = "", *,
-                unavailable: Any = None, attempts: Optional[Dict[str, Any]] = None) -> List[Dict[str, Any]]:
+                unavailable: Any = None, handoffs: Any = None) -> List[Dict[str, Any]]:
     """The card and roster share the typed run, its member's observation (plus what the body's dated record last saw,
     in past words, for a worker with no observer) and the words for each tail. Unbound starts come from the tree's
     own ``_live_trees`` custody read whenever that read built the entry -- one coherent snapshot -- and fall back to
-    a fresh read with gap disclosure only when ``starts`` was not recorded. ``attempts``: the build's ONE read of
-    every live tree's open attempts (``trees_open_attempts``); without it the tree reads its own."""
+    a fresh read with gap disclosure only when ``starts`` was not recorded. ``handoffs``: a roster's shared
+    ``_handoff_reader``; without one the tree reads its own model handoffs."""
     from ouroboros.gateway import work_status as ws  # D01->D11 is lazy-only
     from ouroboros.gateway.work_projection import (
         _typed_unbound, observe_member_runs, unbound_run_tails, unconfirmed_stops,
@@ -409,7 +427,7 @@ def _tree_tails(root: Any, tree: Optional[Dict[str, Any]], fence: Any, root_task
             observed[(str(entry.task_id), str(entry.run_id), str(getattr(entry, "invocation_id", "") or ""))] = run
     if observed:
         observe_member_runs(root, observed, recorded=True)
-    from supervisor.tree_census import roster_model_handoffs
+    from supervisor.continuation_admission import model_handoffs
     root_task_id = root_task_id or str(fence.get("root_task_id") or "")
     entries = tree.get("starts")
     if fence and root_task_id:
@@ -434,7 +452,8 @@ def _tree_tails(root: Any, tree: Optional[Dict[str, Any]], fence: Any, root_task
         unavailable["unbound_starts"] = "custody_rows_undecodable"
     tails = ws.work_tails([task for task in tree["running"] if task not in parked], runs,
                           reviewing=fence.get("state") == "paused" and bool(fence.get("finishing_reviews")))
-    return tails + (ws.model_tails(roster_model_handoffs(root, root_task_id, attempts)) if root_task_id else [])
+    return tails + (ws.model_tails((handoffs or (lambda tree_id: model_handoffs(root, tree_id)))(root_task_id))
+                    if root_task_id else [])
 
 
 def _presence_task(task: Dict[str, Any]) -> bool:
@@ -447,9 +466,9 @@ def _compact_root(task_id: str, task: Dict[str, Any], *, status: str,
                   canonical_root: Optional[pathlib.Path] = None,
                   queue_row: Optional[Dict[str, Any]] = None,
                   trees: Optional[Dict[str, Dict[str, Any]]] = None,
-                  results: Optional[Dict[str, Any]] = None, attempts: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+                  results: Optional[Dict[str, Any]] = None, handoffs: Any = None) -> Dict[str, Any]:
     """One roster row; ``results``: every listed root's stored result from ONE read (``load_task_results``);
-    ``attempts``: the live trees' open attempts from ONE read (``_tree_tails``)."""
+    ``handoffs``: the roster's ``_handoff_reader``."""
     row = {
         "task_id": task_id,
         "title": str(task.get("title") or "").strip(),
@@ -529,7 +548,7 @@ def _compact_root(task_id: str, task: Dict[str, Any], *, status: str,
         # Only a waiting root lists its tails; a failed read leaves the other tails intact.
         unavailable = row.get("unavailable", {})
         tails = _tree_tails(canonical_root, (trees or {}).get(task_id), stored.get("owner_pause"), task_id, unavailable=unavailable,
-                            attempts=attempts)
+                            handoffs=handoffs)
         if tails:
             row["tails"] = tails
         if unavailable:
@@ -537,14 +556,12 @@ def _compact_root(task_id: str, task: Dict[str, Any], *, status: str,
     return row
 
 
-def independent_roots(drive_root: pathlib.Path, *, attempts: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+def independent_roots(drive_root: pathlib.Path) -> Dict[str, Any]:
     """Every host-listed active independent root, compact (id, title, room, status).
 
     Rows come from the queue snapshot (running, then pending), inline moved authors from the Presence census.
     Subagents (a parent or the subagent role) are not independent roots. ``incomplete`` combines missing/unreadable/stale
     snapshots, incomplete Presence observations, unreadable bindings and delegated custody. Never raises.
-    ``attempts`` (a context build's empty dict): filled with ONE read of every live tree's open attempts, which
-    each tree's tails use here and in ``unlisted_live_work``; without it each tree reads its own.
     """
     root = pathlib.Path(drive_root)
     snapshot = _load_queue_snapshot(root)
@@ -579,15 +596,13 @@ def independent_roots(drive_root: pathlib.Path, *, attempts: Optional[Dict[str, 
     presence = resolved_presence_turns(root)
     moved = [fact["task_id"] for fact in presence["roots"] if fact["state"] == "running" and fact["task_id"] not in seen]
     results = load_task_results(root, [task_id for task_id, *_rest in listed] + moved)
-    if attempts is not None:
-        from supervisor.tree_census import trees_open_attempts
-        attempts.update(trees_open_attempts(root, {*(task_id for task_id, *_rest in listed), *moved, *trees}))
+    handoffs = _handoff_reader(root, {*(task_id for task_id, *_rest in listed), *moved, *trees})
     with one_read():  # every listed root's room from one read of the bindings, never one per root
         rows: List[Dict[str, Any]] = [
             _compact_root(task_id, task, status=status, canonical_root=root, queue_row=queue_row, trees=trees, results=results,
-                          attempts=attempts)
+                          handoffs=handoffs)
             for task_id, task, status, queue_row in listed]
-        rows += _moved_presence_roots(root, presence, seen, trees, gaps, results=results, attempts=attempts)
+        rows += _moved_presence_roots(root, presence, seen, trees, gaps, results=results, handoffs=handoffs)
     return {
         "roots": rows,
         "presence_turns": presence["roots"],
@@ -598,7 +613,7 @@ def independent_roots(drive_root: pathlib.Path, *, attempts: Optional[Dict[str, 
 
 def _moved_presence_roots(root: pathlib.Path, presence: Dict[str, Any], seen: set, trees: Dict[str, Any],
                           gaps: List[str], *, results: Optional[Dict[str, Any]] = None,
-                          attempts: Optional[Dict[str, Any]] = None) -> List[Dict[str, Any]]:
+                          handoffs: Any = None) -> List[Dict[str, Any]]:
     """Live inline Presence authors a move bound to a Project, wherever they run (``resolved_presence_turns``):
     Project works addressed like any root. An unmoved turn stays its place's, never a roster row."""
     from ouroboros.projects_registry import project_id_for_task
@@ -618,17 +633,17 @@ def _moved_presence_roots(root: pathlib.Path, presence: Dict[str, Any], seen: se
         if moved:
             seen.add(task_id)
             rows.append({**_compact_root(task_id, fact["row"], status="running", canonical_root=root, trees=trees,
-                                         results=results, attempts=attempts),
+                                         results=results, handoffs=handoffs),
                          "inline_presence": True})
     return rows
 
 
-def unlisted_live_work(drive_root: pathlib.Path, listed: set, *, attempts: Optional[Dict[str, Any]] = None) -> List[Dict[str, Any]]:
+def unlisted_live_work(drive_root: pathlib.Path, listed: set) -> List[Dict[str, Any]]:
     """Live work whose own root is not a listed root: helpers that outlived their ended lead (the queue's running
     and waiting counts), and what of the tree still runs as the owner's card types it (``tails``: helpers its
     Pause has not parked, external runs, review work, runs nobody can confirm). Facts only, never a tell_task
     target (``independent_roots`` stays the address book). Never raises; an unreadable source yields no rows (the
-    roster discloses freshness). ``attempts``: ``independent_roots``' one read of the open attempts."""
+    roster discloses freshness)."""
     from ouroboros.projects_registry import project_binding_for_task
     from ouroboros.task_results import load_task_result
     from ouroboros.work_stop import stop_presentation
@@ -640,7 +655,9 @@ def unlisted_live_work(drive_root: pathlib.Path, listed: set, *, attempts: Optio
         log.debug("Unlisted live work: queue snapshot unreadable", exc_info=True)
         snapshot = {}
     rows = []
-    for root_id, tree in sorted(_live_trees(root, snapshot).items()):
+    live = _live_trees(root, snapshot)
+    handoffs = _handoff_reader(root, live.keys() - set(listed))  # one read for every unlisted tree, when one asks
+    for root_id, tree in sorted(live.items()):
         if root_id in listed:
             continue
         if not (tree["running"] or tree["pending"] or tree["runs"]
@@ -666,7 +683,7 @@ def unlisted_live_work(drive_root: pathlib.Path, listed: set, *, attempts: Optio
                         if view["stop"] or view["refusal"] else {}),
                      "root_status": str(stored.get("status") or "unknown"), "helpers_running": len(tree["running"]),
                      "helpers_waiting": tree["pending"], "tails": _tree_tails(root, tree, stored.get("owner_pause"), root_id, unavailable=unavailable,
-                                                  attempts=attempts),
+                                                                                  handoffs=handoffs),
                      **({"unavailable": unavailable} if unavailable else {})})
     return rows
 
