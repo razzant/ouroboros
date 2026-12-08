@@ -72,6 +72,7 @@ import { composerHeightAtRest, syncShortRoom } from './composer_fold.js';
 import { mountEmptyChatWelcome } from './welcome_preference.js';
 import { createChatReplies } from './chat_reply.js';
 import { createHistoryReveal } from './chat_history_reveal.js';
+import { createSubagentsGroupController, selectScrollStep } from './chat_live_timeline.js';
 import { createChatRowMenu } from './chat_row_menu.js';
 import { clearTransientRoutingAnnotations } from './routing_receipt.js';
 import {
@@ -141,6 +142,7 @@ import {
     subagentTwin,
     mergeStickyCostMeta,
     applyToolObservation,
+    markToolFoldDisconnected,
     noteToolHostMetrics,
     projectCollapsedActivity,
     positiveTaskTerminalFact,
@@ -211,6 +213,7 @@ export function createChatInstance({
         ${roomBarHtml({ asPanel, title })}
         <div id="chat-messages"></div>
         <div id="chat-input-area">${ROOM_EDGE_HTML}
+            <span id="chat-scroll-step" class="chat-scroll-step" data-i18n-authored hidden></span>
             <div class="chat-input-wrap">
                 <button class="chat-scroll-bottom-btn ui-hit-area" id="chat-scroll-bottom" type="button" aria-label="Scroll to latest message" title="Scroll to latest message">
                     ${fluentIcon('arrow-down', 16, 'regular')}
@@ -241,6 +244,7 @@ export function createChatInstance({
     const focusPanel = asPanel ? container.closest?.('.project-panel') : null;
     const pageHeader = page.querySelector('.chat-page-header') || (asPanel ? focusPanel?.querySelector?.('.project-panel-bar') : null);
     const scrollBottomBtn = byId('scroll-bottom');
+    const scrollStep = byId('scroll-step');
     const scrollActivityDot = scrollBottomBtn?.querySelector('.chat-scroll-activity-dot');
     let nestedSubagentsExpanded = false;
     let _remoteActivityDepth = 0;
@@ -266,6 +270,11 @@ export function createChatInstance({
         stampNodeTimestamp,
         onDomWrite: withStableViewport,
         replies, composer: () => composer,
+        isReplayActive: () => _historyReplayActive,
+        canMergeMedia: (existing, bubble) => {
+            stampNodeOrder(bubble);
+            return !tl?.hasPendingRunBetween(existing, bubble);
+        },
     });
     // A text row as its bubble and doors (chat_text_bubble.js); addMessage keeps its identity and its place.
     const drawTextBubble = createTextBubbles({ chatMedia, replies, feed: messagesDiv, isMain, ownProjectId: projectId,
@@ -322,6 +331,7 @@ export function createChatInstance({
     // One derived physical coverage/status for the mounted reading window.
     let historyWindow = null;
     let _hasNewActivity = false;
+    let scrollStepOutage = false, scrollDisconnectedAt = -Infinity;
     // A room leaving the screen or away (room_retire.js): not shown, not read; `outageAway`: the sends a disconnect doubted.
     let leaving = false;
     let visit = 0, historyReadAbort = null, outageAway = null;
@@ -331,7 +341,7 @@ export function createChatInstance({
     const liveCardBound = createLiveCardBound(LIVE_CARD_CAP);
     const liveCardRecords = new Map();
     // The server's work projection (work_status.js), re-read on facts only.
-    let roomWork = null, workState = emptyWorkState();
+    let roomWork = null, tl = null, workState = emptyWorkState();
     const reread = () => void refreshHeaderControlState();
     // A wait creates its task record; its open/closed state feeds the block predicate, so the block appears and leaves
     // with the controls (the record and its no-reopen wait ledger stay).
@@ -342,10 +352,23 @@ export function createChatInstance({
     });
     const cardRowAnchors = createPlacedCardAnchors({ repaint: record => renderLiveCardTimeline(record),
         updateCount: updateLiveCardCount, withStableViewport });
+    let timelineOrderSeq = 0;
+    const nodeOrderSeq = new WeakMap();
+    let _replayRowSeq = null;
+    function stampNodeOrder(node, seq = _replayRowSeq?.get(_historyRow)) {
+        if (!node) return;
+        const next = Number.isFinite(seq) ? seq : ++timelineOrderSeq;
+        const prev = nodeOrderSeq.get(node);
+        if (prev === undefined || next < prev) nodeOrderSeq.set(node, next);
+    }
     // A card let go for good: its node and per-card facts beside it (a reusable slot keeps them: disposeLiveCard).
     function forgetLiveCard(id) {
+        const record = liveCardRecords.get(id);
+        const parent = liveCardRecords.get(record?.parentGroupId);
         disposeLiveCard(id);
         for (const facts of [subagentChildParents, subagentTerminalChildren, explicitCardExpansion, reviewDisclosureByTask]) facts.delete(id);
+        if (parent) { if (!tl?.reconcile()) { updateLiveCardCount(parent); tl?.sync(parent); } }
+        else if (record && !record.isSubagent) tl?.onBarrierRemoved(record.root);
     }
     function disposeLiveCard(id, preserveWaits = false) {
         if (!preserveWaits) modelWaits.forget(id);
@@ -356,8 +379,20 @@ export function createChatInstance({
         record?.regions?.forEach((dispose) => dispose());
         record?.episodeDisclosureDispose?.();
         if (record) disposeCardModel(record);
-        if (record?.episodeDisclosure) releaseMessageNode(record.episodeDisclosure);
-        if (record?.root) releaseMessageNode(record.root);
+        const removedWorklogNeighbors = [];
+        if (tl?.hasSplitRuns?.(id)) {
+            for (const child of messagesDiv.children) {
+                if (child.classList?.contains('chat-worklog-run') && child.dataset?.worklogFor === id) {
+                    let next = child.nextElementSibling;
+                    while (next && (next.hidden || !next.classList?.contains('chat-bubble'))) next = next.nextElementSibling;
+                    if (next) removedWorklogNeighbors.push(next);
+                }
+            }
+        }
+        tl?.removeWorkLogs?.(id);
+        if (removedWorklogNeighbors.length) replies.syncDerivedQuotesFor(removedWorklogNeighbors);
+        if (record?.episodeDisclosure) releaseMessageNode(record.episodeDisclosure, { deferBarrier: true });
+        if (record?.root) releaseMessageNode(record.root, { deferBarrier: true });
         cardRowAnchors.forget(record);
         liveCardRecords.delete(id);
     }
@@ -503,8 +538,12 @@ export function createChatInstance({
             restore: (r, hold) => { const changed = restoreCardActivity(r, hold); return markReviewAnchor(r) || changed; },
             meta: renderLiveCardMeta, controls: syncCancelRunButton, finish: finishLiveCardMutation, note: noteTaskDetails,
             missing: observeMissingManagedTask, summary: appendTaskSummaryToLiveCard,
-            collapse: (record) => (explicitCardExpansion.delete(record.groupId), record.root.dataset.expanded === '1'
-                && setLiveCardExpanded(record, false)) } });
+            collapse: (record) => {
+                explicitCardExpansion.delete(record.groupId);
+                const collapsed = record.root.dataset.expanded === '1' && setLiveCardExpanded(record, false);
+                const folded = !_syncPass1Active && !_historyReplayActive && tl?.hasSplitRuns(record.groupId) ? tl.reconcile() : false;
+                return Boolean(collapsed || folded);
+            } } });
     const episodes = createTaskEpisodes({ records: liveCardRecords, reanchor: reanchorTaskCard, renamed: (record) => (portals.relabel(record), syncCardHeadline(record)),
         activity: (record) => currentActivity(record), follow: portals.follow,
         expand: (record) => { setLiveCardExpanded(record, true); hydrateShownDetails(record); revealChildDetails(record); }, meta: renderLiveCardMeta });
@@ -550,11 +589,12 @@ export function createChatInstance({
 
     function hydrateStateSnapshot(data, snapshotRequestedAt = Infinity) {
         if (destroyed || leaving) return;
+        if (wsUp() && snapshotRequestedAt >= scrollDisconnectedAt && Array.isArray(data?.works) && data.supervisor_ready === true) scrollStepOutage = false;
         if (data) void refreshChildProjectHolds();
         const before = workState;
         workState = reconcileWorkState(workState, data, chatId, wsUp(), snapshotRequestedAt);
         if (Array.isArray(data?.works)) settleAbsentChildren(snapshotRequestedAt);
-        withStableViewport(() => applyCardWorkViews(liveCardRecords, workState));
+        withStableViewport(() => { const changed = applyCardWorkViews(liveCardRecords, workState); return tl?.syncAll() || changed; });
         chatDecision.syncWorks(workState);
         changedOffers(liveCardRecords, before, workState).filter(r => !isPortal(r)).forEach(syncCancelRunButton);
         syncHeaderControlState(data ?? { accounting: { available: false } });
@@ -577,6 +617,7 @@ export function createChatInstance({
             }
         }
         syncChatStatus();
+        updateScrollButton();
     }
 
     // A page-wide state read taken after this room's own change, coalesced behind one in flight (app.js polls).
@@ -650,12 +691,24 @@ export function createChatInstance({
             return false;
         }
         return withStableViewport(() => {
+            stampNodeOrder(node);
+            const trackBarrier = !_syncPass1Active && !_historyReplayActive
+                && Boolean(tl?.hasChronologicalRuns?.() || tl?.hasSubagents?.());
+            const prevBefore = isMounted ? node.previousElementSibling : null;
+            const nextBefore = isMounted ? node.nextElementSibling : null;
             // Typing stays last in this room's own column.
             const last = messagesDiv.lastElementChild;
             const typing = last?.classList?.contains('typing-bubble') ? last : messagesDiv.querySelector('.typing-bubble');
             insertTimelineNode(messagesDiv, node, typing, replaySelection);
             noteBubbleKeys(node);
+            const moved = !isMounted || node.previousElementSibling !== prevBefore || node.nextElementSibling !== nextBefore;
             replies.syncDerivedQuotes(node);  // a landing row may repeat, or stop repeating, the quote below it
+            if (isMounted && moved && nextBefore) {
+                let oldBelow = nextBefore;
+                while (oldBelow && (oldBelow.hidden || !oldBelow.classList?.contains('chat-bubble'))) oldBelow = oldBelow.nextElementSibling;
+                if (oldBelow) replies.syncDerivedQuotesFor([oldBelow]);
+            }
+            if (trackBarrier) tl.onBarrierInserted(node, { wasMounted: isMounted, moved });
             return true;
         }, {
             forceFollow: Boolean(options.forceStick),
@@ -671,9 +724,24 @@ export function createChatInstance({
     ) {
         if (!record || seen.has(record.groupId)) return false;
         seen.add(record.groupId);
-        const parent = record.isSubagent && liveCardRecords.get(record.parentGroupId);  // a child alone: its own rows
-        if (parent) return reanchorTaskCard(parent, rawTs, { suppressDomInsert }, seen);
-        if (!anchorCard(record, rawTs, _historyRow?.ts === rawTs && _historyRow.history_position)) return false;
+        const at = _historyRow?.ts === rawTs && _historyRow.history_position;
+        const hadTs = Boolean(record.root?.dataset?.ts);
+        const moved = anchorCard(record, rawTs, at);
+        const gainedTs = !hadTs && Boolean(record.root?.dataset?.ts);
+        stampNodeOrder(record.root);
+        if (record.isSubagent) {
+            const parent = liveCardRecords.get(record.parentGroupId);  // a child alone: its own rows
+            const parentMoved = parent ? reanchorTaskCard(parent, rawTs, { suppressDomInsert }, seen) : false;
+            if (!moved && !gainedTs) return parentMoved;
+            if (suppressDomInsert || _syncPass1Active) {
+                record._anchorOrderDirty = true;
+                return true;
+            }
+            ensureLiveCardVisible(record, { reorderExisting: true });
+            record._anchorOrderDirty = false;
+            return true;
+        }
+        if (!moved) return false;
         if (suppressDomInsert || _syncPass1Active) {
             record._anchorOrderDirty = true;
             return true;
@@ -739,6 +807,7 @@ export function createChatInstance({
             renderLiveCardMeta(record);
             reanchorTaskCard(record, anchor, { suppressDomInsert });
             ensureLiveCardVisible(record, { suppressDomInsert });
+            if (!_syncPass1Active && !_historyReplayActive && record.toolFold) tl?.syncWorkLog?.(record);
             return Boolean(changed || liveCardProjectionChanged(before, record));
         });
     }
@@ -981,8 +1050,8 @@ export function createChatInstance({
         });
     }
 
-    function revealChildDetails(record) {
-        hydrateRevealedChildren(record, liveCardRecords, hydrateCardReviews);
+    function revealChildDetails(record, container = null) {
+        hydrateRevealedChildren(record, liveCardRecords, hydrateCardReviews, container);
     }
 
     function hydrateShownDetails(record, wasOpen = false) {
@@ -1315,22 +1384,21 @@ export function createChatInstance({
         return container;
     }
 
-    // A child's frame reanchors its parent's card (one this room has or just minted) at the frame's time.
+    // A child's frame reanchors itself and its parent's card (one this room has or just minted) at the frame's time.
     function getSubagentCardRecord(childId = '', parentId = '', role = '', rawTs = '') {
         const existing = liveCardRecords.get(childId);
         const childBefore = captureLiveCardProjection(existing);
         const parentBefore = captureLiveCardProjection(liveCardRecords.get(parentId));
         let record = null;
         withStableViewport(() => {
-            record = getSubagentCardRecordMutation(childId, parentId, role);
-            if (rawTs) reanchorTaskCard(record, rawTs);
+            record = getSubagentCardRecordMutation(childId, parentId, role, 0, rawTs);
             return liveCardProjectionChanged(childBefore, record)
                 || liveCardProjectionChanged(parentBefore, liveCardRecords.get(parentId));
         });
         return record;
     }
 
-    function getSubagentCardRecordMutation(childId = '', parentId = '', role = '', depth = 0) {
+    function getSubagentCardRecordMutation(childId = '', parentId = '', role = '', depth = 0, rawTs = '') {
         if (!childId || !parentId) return null;
         const existing = liveCardRecords.get(childId);
         const record = existing || createLiveCardRecord(childId, {
@@ -1339,6 +1407,7 @@ export function createChatInstance({
             role,
         });
         const promoted = !record.isSubagent;
+        const parentChanged = Boolean(existing && record.parentGroupId !== parentId);
         record.isSubagent = true;
         record.parentGroupId = parentId;
         record.subagentRole = role || record.subagentRole || '';
@@ -1357,14 +1426,49 @@ export function createChatInstance({
             record.root.dataset.subagentRole = record.subagentRole;
         }
         if (existing && !explicitCardExpansion.has(childId)) {
-            setLiveCardExpanded(record, nestedSubagentsExpanded);
+            setLiveCardExpanded(record, nestedSubagentsExpanded, { explicit: false });
+        }
+        const moved = rawTs ? reanchorTaskCard(record, rawTs, { suppressDomInsert: true }) : false;
+        if (!rawTs) stampNodeOrder(record.root);
+        if (_syncPass1Active) return record;
+        const structural = !existing || promoted || parentChanged || moved || Boolean(record._anchorOrderDirty);
+        if (!structural && tl?.isMountedInParentGroup(record, liveCardRecords.get(parentId))) {
+            return record;
         }
         const container = ensureSubagentContainer(parentId, depth);
-        if (container && record.root.parentNode !== container) {
-            container.appendChild(record.root);
+        if (!container) {
+            if (moved) {
+                ensureLiveCardVisible(record, { reorderExisting: true });
+                record._anchorOrderDirty = false;
+            }
+            return record;
         }
         const parentRecord = liveCardRecords.get(parentId);
-        if (parentRecord) updateLiveCardCount(parentRecord);
+        if (!_historyReplayActive && parentRecord) {
+            let ancestor = parentRecord;
+            for (let hops = 0; hops < 32 && ancestor?.isSubagent; hops += 1) ancestor = liveCardRecords.get(ancestor.parentGroupId);
+            if (ancestor?._anchorOrderDirty && ancestor.root?.isConnected) {
+                ensureLiveCardVisible(ancestor, { reorderExisting: true });
+            }
+        }
+        if (parentRecord && !parentRecord.isSubagent && !isPortal(parentRecord)
+                && parentRecord.root?.isConnected && tl) {
+            if (!_historyReplayActive) {
+                tl.reconcile();
+                record._anchorOrderDirty = false;
+            }
+            return record;
+        }
+        if (record.root.parentNode !== container) {
+            container.appendChild(record.root);
+        }
+        if (parentRecord) {
+            updateLiveCardCount(parentRecord);
+            if (!_historyReplayActive && tl) {
+                tl.reconcile();
+                record._anchorOrderDirty = false;
+            } else tl?.syncSub(parentRecord);
+        }
         return record;
     }
 
@@ -1373,21 +1477,51 @@ export function createChatInstance({
         { suppressDomInsert = false, reorderExisting = false } = {},
     ) {
         if (!record || suppressDomInsert || _syncPass1Active) return;
-        const container = record.isSubagent ? ensureSubagentContainer(record.parentGroupId) : null;
-        if (container) {
-            replies.syncCard(record, true);
-            // The container nests a lineage-known parent (#636); the recursion
-            // carries the chain up to the inserted root.
-            if (record.root.parentNode !== container) container.appendChild(record.root);
-            const parentRecord = liveCardRecords.get(record.parentGroupId);
-            ensureLiveCardVisible(parentRecord);
-            updateLiveCardCount(parentRecord);
-            return;
+        if (record.isSubagent) {
+            const existingParent = liveCardRecords.get(record.parentGroupId);
+            if (!reorderExisting && !record._anchorOrderDirty && tl?.isMountedInParentGroup(record, existingParent)) {
+                replies.syncCard(record, true);
+                return;
+            }
+            const container = ensureSubagentContainer(record.parentGroupId);
+            if (container) {
+                replies.syncCard(record, true);
+                const parentRecord = liveCardRecords.get(record.parentGroupId);
+                ensureLiveCardVisible(parentRecord, { reorderExisting: Boolean(parentRecord?._anchorOrderDirty) });
+                if (parentRecord && !parentRecord.isSubagent && !isPortal(parentRecord)
+                        && parentRecord.root?.isConnected && tl) {
+                    if (!_historyReplayActive) {
+                        tl.reconcile();
+                        record._anchorOrderDirty = false;
+                    }
+                    return;
+                }
+                const attached = record.root.parentNode !== container;
+                if (attached) container.appendChild(record.root);
+                if (parentRecord && (attached || reorderExisting || record._anchorOrderDirty)) {
+                    updateLiveCardCount(parentRecord);
+                    if (!_historyReplayActive && tl) {
+                        tl.reconcile();
+                        record._anchorOrderDirty = false;
+                    } else tl?.syncSub(parentRecord);
+                }
+                return;
+            }
         }
         syncBlockChrome(record);
+        const wasHidden = Boolean(record.root?.hidden);
         episodes.sync(record);
-        if (blockVisible(record)) insertMessageNode(record.root, { reorderExisting });
-        else if (record.root.parentNode === messagesDiv) record.root.remove();
+        const hidRoot = !wasHidden && Boolean(record.root?.hidden);
+        const reorder = Boolean(reorderExisting || record._anchorOrderDirty);
+        if (blockVisible(record)) {
+            insertMessageNode(record.root, { reorderExisting: reorder });
+            if (reorder) record._anchorOrderDirty = false;
+        } else if (record.root.parentNode === messagesDiv) {
+            record.root.remove();
+            if (!_syncPass1Active && !_historyReplayActive) tl?.onBarrierRemoved(record.root);
+        }
+        if (!_syncPass1Active && !_historyReplayActive && ((hidRoot && (tl?.hasChronologicalRuns?.() || tl?.hasSubagents?.()))
+                || (isPortal(record) && tl?.hasSplitRuns(record.groupId)))) tl.reconcile();
     }
 
     function discloseLiveCard(record, expanded = true) {
@@ -1395,7 +1529,7 @@ export function createChatInstance({
         setLiveCardExpanded(record, expanded);
     }
 
-    function setLiveCardExpanded(record, expanded) {
+    function setLiveCardExpanded(record, expanded, { explicit = true } = {}) {
         const mutate = () => {
             if (!record?.root) return false;
             const value = expanded ? '1' : '0';
@@ -1404,6 +1538,8 @@ export function createChatInstance({
             // First expansion materializes its deferred timeline.
             if (expanded && record._timelineDirty) renderLiveCardTimeline(record);
             syncLiveCardToggle(record);
+            if (record.finished && expanded && explicit) tl?.expand(record, true);
+            if (record.finished && !expanded && record.subagentsEl) { delete record.groupChoice; tl?.sync(record); }
             refitCollapsedActivity(record);
             if (expanded && !record.episodeDisclosure) revealChildDetails(record);
             return Boolean(record.root.isConnected);
@@ -1417,15 +1553,15 @@ export function createChatInstance({
         const value = nestedSubagentsExpanded ? '1' : '0';
         const cards = [...liveCardRecords.values()].filter(r => r.isSubagent
             && !explicitCardExpansion.has(r.groupId) && r.root?.dataset?.expanded !== value);
-        if (!cards.length) return;
+        if (!cards.length && !tl) return;
         withStableViewport(() => {
             let changed = false;
             for (const record of cards) {
-                if (!setLiveCardExpanded(record, nestedSubagentsExpanded)) continue;
+                if (!setLiveCardExpanded(record, nestedSubagentsExpanded, { explicit: false })) continue;
                 changed = true;
                 if (nestedSubagentsExpanded && !leaving) hydrateOpenSettledChild(record, hydrateCardReviews);
             }
-            return changed;
+            return tl?.syncAll() || changed;
         });
     }
 
@@ -1507,7 +1643,7 @@ export function createChatInstance({
     function reconcileAuthoredHeadline(record, summary, rawTs) {
         if (!summary.human || !summary.headline) return;
         const previous = record.lastHumanHeadlineSource, shown = previous?.preview || '';
-        const incoming = { time: Date.parse(rawTs), position: _historyRow?.history_position,
+        const incoming = { at: rawTs, time: isoMicros(rawTs), position: _historyRow?.history_position,
             preview: authoredLine(record, summary) || shown };
         if (Number.isFinite(previous?.time) && (!Number.isFinite(incoming.time) || incoming.time < previous.time)) return;
         if (incoming.time === previous?.time && (compareHistoryPosition(incoming.position, previous.position) < 0
@@ -1557,6 +1693,7 @@ export function createChatInstance({
                 renderLiveCardTimeline(record);
                 updateLiveCardCount(record);
                 if (!record.isSubagent) reanchorTaskCard(record, rawTs, { suppressDomInsert });
+                tl?.syncWorkLog?.(record);
             }
             if (summary.modelExecution) record.modelExecution = summary.modelExecution;
             renderLiveCardMeta(record, summary.costProjection);
@@ -1657,6 +1794,7 @@ export function createChatInstance({
             timelineChanged = patchTimelineItemAt(record.items[patchIndex], record);
         }
         ensureLiveCardVisible(record, { suppressDomInsert });
+        tl?.syncSub(record);
         hideTypingIndicatorOnly();
         // Log task_done bypasses finishLiveCard; settle Cancel and its marker.
         if (record.finished) settleLiveCard(record, wasFinished);
@@ -1677,6 +1815,7 @@ export function createChatInstance({
         if (record.toolFold) {
             upsertToolFoldRow(record, noteToolHostMetrics(record, {}), '', '');
             renderLiveCardTimeline(record);
+            tl?.syncWorkLog?.(record);
         }
         cancelableTaskIds.delete(record.groupId);
         missingManagedTaskIds.delete(record.groupId);
@@ -1704,6 +1843,7 @@ export function createChatInstance({
         syncCardHeadline(record); renderLiveCardMeta(record);
         settleLiveCard(record, wasFinished);
         ensureLiveCardVisible(record);
+        tl?.syncSub(record);
         if (activeLiveGroupId === record.groupId) activeLiveGroupId = '';
         syncChatStatus();
         return Boolean(typingBefore !== typingEl.style.display
@@ -1767,14 +1907,26 @@ export function createChatInstance({
         };
         if (['parentId', 'role', 'model'].every((k) => next[k] === prev[k])) return;
         subagentChildParents.set(childId, next);
+        const parentChanged = prev.parentId !== next.parentId;
+        const existing = liveCardRecords.get(childId);
+        const reclassified = Boolean(next.parentId && existing?.isSubagent === false);
         // Lineage reclassifies a root-shaped shell the moment it is learned,
         // whatever the frame that carries it goes on to render.
-        if (next.parentId && liveCardRecords.get(childId)?.isSubagent === false) {
+        if (reclassified) {
             ensureLiveCardVisible(getSubagentCardRecord(childId, next.parentId, next.role));
         }
         for (const sid of subagentChildParents.keys()) {
             const rec = liveCardRecords.get(sid);
             if (rec?.isSubagent) { syncCardHeadline(rec); renderLiveCardMeta(rec); }
+        }
+        if (existing && parentChanged && !reclassified) {
+            if (!_syncPass1Active && !_historyReplayActive) tl?.reconcile();
+            else {
+                tl?.sync(liveCardRecords.get(next.parentId));
+                if (prev.parentId) tl?.sync(liveCardRecords.get(prev.parentId));
+            }
+        } else if (existing?.isSubagent) {
+            tl?.syncSub(existing);
         }
     }
 
@@ -1806,11 +1958,14 @@ export function createChatInstance({
             + (twin ? ` (${record.groupId.slice(0, 8)})` : '');
     }
 
+    const rowTimestamp = (raw, row = _historyRow) => raw
+        || (_historyReplayActive || row?.history_id || row?.history_position ? '' : new Date().toISOString());
+
     function updateLiveCardFromProgressMessage(msg, { grantCancelAuthority = true } = {}) {
         if (msg?.system_type === 'task_checkpoint') return updateLiveCardFromLogEvent({ ...msg, type: 'task_checkpoint', is_progress: false });
         if (msg?.system_type === 'subagent_admission_notice') msg = admissionRefusalRow(msg);  // its parent's row, never the child's
         const taskId = msg?.task_id || '';
-        const rawTs = msg?.ts || new Date().toISOString();
+        const rawTs = rowTimestamp(msg?.ts, msg);
         if (!taskId) return false;
         modelWaits.observe(taskId, msg);
         let changed = !_historyReplayActive && noteToolMetrics(taskId, msg, rawTs);
@@ -1864,7 +2019,7 @@ export function createChatInstance({
         if (!SUBAGENT_LIFECYCLE_EVENTS.has(event)) {
             return routeSubagentProgressToCard(childId, evt);
         }
-        const rawTs = tsValue || new Date().toISOString();
+        const rawTs = rowTimestamp(tsValue, evt);
         const summary = summarizeSubagentCardFrame(evt, childId, {}, rawTs);
         if (!summary) return false;
         summary.dedupeKey = `subagent-lifecycle:${childId}`;
@@ -1872,7 +2027,6 @@ export function createChatInstance({
         // projector owns that distinction for both live and replay paths.
         if (summary.terminal) subagentTerminalChildren.add(childId);
         const record = getSubagentCardRecord(childId, parentId, role, rawTs);
-        anchorCard(record, rawTs);
         observeChildStart(record, evt);
         const reviewsChanged = attachTaskDetailReviews(childId, evt);
         const updated = queueTaskLiveUpdate(summary, childId, rawTs);
@@ -1884,7 +2038,7 @@ export function createChatInstance({
     function routeSubagentProgressToCard(childId, msg, ownLine = false) {  // ownLine: the child's own words
         const content = String(msg?.content || msg?.text || '').trim();
         if (!content) return false;
-        const rawTs = msg?.ts || new Date().toISOString();
+        const rawTs = rowTimestamp(msg?.ts, msg);
         const record = childCard(childId, rawTs);
         if (ownLine && isChildAnswer(record, msg)) return false;
         const preserveTerminal = Boolean(record?.finished && (ownLine || subagentTerminalChildren.has(childId)));
@@ -1906,7 +2060,7 @@ export function createChatInstance({
 
     function routeSubagentFinalMessageToCard(childId, msg, ending) {
         const text = String(msg?.content || msg?.text || '').trim();
-        const rawTs = msg?.ts || new Date().toISOString();
+        const rawTs = rowTimestamp(msg?.ts, msg);
         const record = childCard(childId, rawTs);
         if (drawOwedLine(childId, takeChildAnswer(record, msg, attemptOf, ending?.stamp))) return true;
         const summary = summarizeSubagentCardFrame(msg, childId, { content: '', text: '', result: text, subagent_event: 'completed' }, rawTs);
@@ -1952,7 +2106,7 @@ export function createChatInstance({
         if (!isGroupedTaskEvent(evt)) return false;
         const taskId = getLogTaskGroupId(evt) || '', late = evt.current_outcome;
         if (!taskId) return false;
-        const rawTs = late?.revision || evt.ts || evt.timestamp || new Date().toISOString();
+        const rawTs = rowTimestamp(late?.revision || evt.ts || evt.timestamp, evt);
         // Skill lifecycle belongs to its explicit owner.
         const review = attachReviewFromRow(evt, rawTs);
         if (review !== undefined) return review;
@@ -1997,7 +2151,9 @@ export function createChatInstance({
         withStableViewport, address => rememberMessageKey(`window|${address}`), () => self?.keptRanges,
         address => windowReturn.release(address));
     function addMessage(text, role, markdown = false, timestamp = null, isProgress = false, opts = {}) {
-        const { meta, ts, legacyKey, messageKey, deliveryKey } = messageIdentity(text, role, timestamp, isProgress, opts, chatId);
+        const { meta, ts, legacyKey, messageKey, deliveryKey } = messageIdentity(
+            text, role, timestamp, isProgress, _historyReplayActive ? { ...opts, fromHistory: true } : opts, chatId,
+        );
         const bubbles = () => [...messagesDiv.querySelectorAll('.chat-bubble')];
         const delivered = deliveryKey && seenMessageKeys.has(deliveryKey) && bubbles().find(node => node.dataset.deliveryId === opts.deliveryId);
         if (delivered) return recordBubble(delivered);
@@ -2078,7 +2234,7 @@ export function createChatInstance({
                     // A retained successor still owns this physical episode's content/controller.
                     || record.episodeDisclosure?.isConnected
                     || (!record.finished && !record.historicalUnavailable)
-                    || historyNodeIsProtected(record.root, messagesDiv));
+                    || isCardProtected(record));
         });
         for (const id of due) {
             forgetLiveCard(id);
@@ -2114,6 +2270,7 @@ export function createChatInstance({
                 });
 
                 const endings = replayedTerminalRecords(messages, liveCardRecords, historicalTerminals);
+                _replayRowSeq = new Map(messages.map((row) => [row, ++timelineOrderSeq]));
                 // First pass builds card state without DOM insertion.
                 _syncPass1Active = true;
                 try { for (const msg of messages) {
@@ -2269,6 +2426,8 @@ export function createChatInstance({
                         renderLiveCardMeta(record);
                     }
                 }
+                tl?.reconcile();
+                for (const record of liveCardRecords.values()) record._anchorOrderDirty = false;
                 for (const row of messages) {
                     const record = liveCardRecords.get(row.presentation_owner_task_id || row.task_id);
                     if (!record) continue;
@@ -2294,6 +2453,7 @@ export function createChatInstance({
             }, { remoteContent: reportActivity });
         } finally {
             _historyRow = null;
+            _replayRowSeq = null;
             _historyReplayActive = false;
             _historyAppending = false;
             replayKeys = null; replaySelection = null;
@@ -2496,7 +2656,17 @@ export function createChatInstance({
         const label = busy ? 'Loading latest messages…' : retry ? 'Retry loading latest messages'
             : _hasNewActivity ? 'New activity — scroll to latest message'
             : 'Scroll to latest message';
+        // Only a vouched live root in this room may annotate the existing return door with its authored note
+        // (narration or update_focus, compared by exact event time and room/task identity).
+        const step = (!busy && !retry && !reading.stick && wsUp() && !scrollStepOutage && !reading.nearBottom() && isInstanceVisible())
+            ? selectScrollStep({ works: workState.works, activeDirectActivities, liveCardRecords, chatId, isForegroundLiveCard, isPortal })
+            : { note: '', taskId: '', at: '' };
+        const note = step.note;
+        if (scrollStep && scrollStep.textContent !== note) scrollStep.textContent = note;
+        if (scrollStep && scrollStep.hidden !== !note) scrollStep.hidden = !note;
         scrollBottomBtn.setAttribute('aria-label', label);
+        if (note && scrollStep) scrollBottomBtn.setAttribute('aria-describedby', scrollStep.id);
+        else scrollBottomBtn.removeAttribute('aria-describedby');
         scrollBottomBtn.title = label;
         scrollBottomBtn.setAttribute('aria-busy', String(busy));
         if (scrollActivityDot) scrollActivityDot.hidden = !_hasNewActivity;
@@ -2677,19 +2847,52 @@ export function createChatInstance({
         .filter(node => node.dataset.historyId === id);
     const retainedHistoryIds = () => new Set([...retainedRecentIds(),
         ...[...pageHistoryIds.values()].flatMap(ids => [...ids])]);
+    function splitSiblingsFor(taskId) {
+        if (!taskId || !tl?.hasSplitRuns?.(taskId)) return [];
+        const out = [];
+        for (const child of messagesDiv.children) {
+            if ((child.classList?.contains('chat-worklog-run') && child.dataset?.worklogFor === taskId)
+                || (child.classList?.contains('chat-subagents-run') && child.dataset?.subagentsFor === taskId)) {
+                out.push(child);
+            }
+        }
+        return out;
+    }
+    function cardProtectedNodes(record) {
+        if (!record) return [];
+        if (record.isSubagent) {
+            const host = record.root?.parentElement;
+            return host?.classList?.contains('chat-subagents-run') ? [host] : [];
+        }
+        return splitSiblingsFor(record.groupId);
+    }
+    function isCardProtected(record) {
+        return Boolean(record) && [record.root, ...cardProtectedNodes(record)]
+            .some(node => historyNodeIsProtected(node, messagesDiv));
+    }
     function isHistoryPageProtected(descriptor) {
         const ids = pageHistoryIds.get(descriptor.id) || new Set();
         if (historyStamps(messagesDiv).some(([id, node]) => ids.has(id) && historyNodeIsProtected(node, messagesDiv))) return true;
         return [...liveCardRecords.values()].some(record =>
             [...(record.historyIds || [])].some(id => ids.has(id))
-            && [record.summaryButtonEl, record.footEl, record.reviewsHostEl].some(node => historyNodeIsProtected(node, messagesDiv)));
+            && [record.summaryButtonEl, record.footEl, record.reviewsHostEl, record.worklogEl, ...cardProtectedNodes(record)]
+                .some(node => historyNodeIsProtected(node, messagesDiv)));
     }
 
     // One retirement path per message node: media, decision views and markdown go with it.
-    function releaseMessageNode(node) {
+    function releaseMessageNode(node, { deferBarrier = false } = {}) {
+        const inFeed = node?.parentNode === messagesDiv;
+        const wasFeedBarrier = inFeed && !deferBarrier && !_syncPass1Active && !_historyReplayActive
+            && Boolean((tl?.hasChronologicalRuns?.() || tl?.hasSubagents?.()) && tl.isBarrier(node));
+        let nextBelow = inFeed ? node.nextElementSibling : null;
+        while (nextBelow && (nextBelow.hidden || !nextBelow.classList?.contains('chat-bubble'))) {
+            nextBelow = nextBelow.nextElementSibling;
+        }
         sharedRead.release(node);
         replies.release(node);
         chatMedia.release(node); chatDecision.releaseViews(node); destroyChatMarkdown(node); node.remove();
+        if (wasFeedBarrier) tl.onBarrierRemoved(node);
+        if (nextBelow) replies.syncDerivedQuotesFor([nextBelow]);
     }
 
     function releaseHistoryIds(ids) {
@@ -2706,9 +2909,22 @@ export function createChatInstance({
         const due = new Set([...ids].filter(id => !retained.has(id)));
         const held = new Set([...due].filter(id => (byId.get(id) || []).some(node => historyNodeIsProtected(node, messagesDiv))));
         const kept = keepSelection(document);
-        const heldCards = new Set([...liveCardRecords].filter(([, record]) => ([...(record.historyIds || [])].some(key => due.has(key))
-            || record.items.some(item => due.has(item.historyId || item.sourceHistoryId)))
-            && historyNodeIsProtected(record.root, messagesDiv)).map(([id]) => id));
+        const recordMatchesDue = (record) => [...(record.historyIds || [])].some(key => due.has(key))
+            || record.items.some(item => due.has(item.historyId || item.sourceHistoryId));
+        const heldCards = new Set();
+        for (const [id, record] of liveCardRecords) {
+            const ownerId = record.root?.dataset?.episodeOf;
+            const owner = ownerId ? liveCardRecords.get(ownerId) : null;
+            if (!recordMatchesDue(record) && !(owner && recordMatchesDue(owner))) continue;
+            if (!isCardProtected(record)) continue;
+            heldCards.add(id);
+            for (let hostId = ownerId; hostId && !heldCards.has(hostId);
+                hostId = liveCardRecords.get(hostId)?.root?.dataset?.episodeOf) {
+                heldCards.add(hostId);
+            }
+        }
+        let removedBarrier = false;
+        const trackEvictedBarriers = Boolean(tl?.hasChronologicalRuns?.() || tl?.hasSubagents?.());
         for (const id of ids) {
             if (retained.has(id)) { pendingHistoryEvictions.delete(id); continue; }
             const nodes = byId.get(id) || [];
@@ -2719,9 +2935,11 @@ export function createChatInstance({
             for (const node of nodes) {
                 const wrapper = node.closest('.chat-bubble');
                 if (node.dataset.letterPart) seenMessageKeys.delete(node.dataset.messageKey);
-                releaseMessageNode(node);
+                if (trackEvictedBarriers && node.parentNode === messagesDiv && tl.isBarrier(node)) removedBarrier = true;
+                releaseMessageNode(node, { deferBarrier: true });
                 if (wrapper && wrapper !== node && !wrapper.querySelector('.chat-gallery-item, .chat-file-item, .chat-quiz-card')) {
-                    releaseMessageNode(wrapper);
+                    if (trackEvictedBarriers && wrapper.parentNode === messagesDiv && tl.isBarrier(wrapper)) removedBarrier = true;
+                    releaseMessageNode(wrapper, { deferBarrier: true });
                 }
             }
             seenMessageKeys.delete(`history:${id}`);
@@ -2734,11 +2952,20 @@ export function createChatInstance({
         const at = new Map([...liveCardRecords].filter(([, record]) => record.items.some(item => released.has(item.historyId || item.sourceHistoryId)))
             .map(([id, record]) => [id, { scroll: timelineScroll(record), kept }]));
         for (const [id, record] of [...liveCardRecords].reverse()) {
+            const recordIds = [...(record.historyIds || [])];
+            const releasedKeys = recordIds.filter(key => released.has(key));
+            const wouldEmpty = releasedKeys.length > 0 && releasedKeys.length === recordIds.length;
             let affected = false;
-            for (const key of record.historyIds || []) {
-                if (released.has(key)) affected = record.historyIds.delete(key) || affected;
+            if (wouldEmpty && heldCards.has(id)) {
+                for (const key of releasedKeys) pendingHistoryEvictions.add(key);
+            } else {
+                for (const key of releasedKeys) {
+                    if (record.historyIds.delete(key)) affected = true;
+                }
             }
-            const items = record.items.filter(item => !released.has(item.historyId || item.sourceHistoryId));
+            const items = wouldEmpty && heldCards.has(id)
+                ? record.items
+                : record.items.filter(item => !released.has(item.historyId || item.sourceHistoryId));
             if (items.length !== record.items.length) {
                 record.items = items;
                 renderLiveCardTimeline(record, at.get(id));
@@ -2746,12 +2973,13 @@ export function createChatInstance({
             }
             if (!affected || record.historyIds?.size || activeDirectActivities.has(id)
                     || record.episodeDisclosure?.isConnected
-                    || record.subagentsEl?.querySelector('.chat-live-card')
+                    || tl?.hasMountedChildren(id)
                     || heldCards.has(id)) continue;
             if (!record.finished && !record.historicalUnavailable && !record.historicalUnconfirmed) continue;
             forgetLiveCard(id);
             historicalTerminals.delete(id);
         }
+        if (removedBarrier && (tl?.hasChronologicalRuns?.() || tl?.hasSubagents?.())) tl.reconcile();
     }
 
     // A room's news waits until it is the room shown and leaves when it is covered or left (room_notice.js).
@@ -2782,6 +3010,7 @@ export function createChatInstance({
             if (descriptor.direction === 'latest' && admitted) {
                 if (historyLoaded) lastHistorySyncSucceeded = true;
                 withStableViewport(() => releaseHistoryIds(new Set([...oldRecentIds,
+                    ...pendingHistoryEvictions,
                     ...historyStamps(messagesDiv).map(([id]) => id)])));
                 readReceipt.settle();
             } else if (!isRecent) {
@@ -2825,6 +3054,7 @@ export function createChatInstance({
     const handleHistoryLanguage = () => withStableViewport(() => {
         syncLoadOlderControl();
         for (const record of liveCardRecords.values()) { renderLiveCardMeta(record); resayLiveCard(record); }  // its line's own words (modelWords, clockLabel), its disclosures'
+        tl?.syncAll();
         replies.retranslateDerivedQuotes();  // a mounted derived question quote's lead, room label and aria follow the new dictionary
     });
     window.addEventListener('ouro:language-changed', handleHistoryLanguage);
@@ -3299,6 +3529,8 @@ export function createChatInstance({
     onWs(SERVER_ANSWERS_EVENT, () => syncChatStatus());
     roomProfile.listen(onWs);  // a socket's proof (an owed saved text, kept sends), the registry's word on the room
     function showOutage(doubted) {
+        scrollStepOutage = true;
+        scrollDisconnectedAt = Date.now();
         unconfirmed.unsettle(doubted);
         workState = reconcileWorkState(workState, null, chatId);
         mainWaiting?.setConnected(false);
@@ -3311,10 +3543,12 @@ export function createChatInstance({
                 if (isPortal(record)) continue;
                 record.childDetailRead = undefined;
                 if (record.isSubagent) record.parkedOffline = true;  // this client's own park, not the server's view
+                if (!record.finished && record.toolFold && markToolFoldDisconnected(record, true)) changed = true;
                 changed = syncParkedPhase(record, 'unknown', activeDirectActivities.get(id)) || changed;
             }
-            return changed;
+            return tl?.syncAll() || changed;
         });
+        updateScrollButton();
         hostStart.forget();
         portals.retire();
         hideTypingIndicatorOnly();
@@ -3322,11 +3556,33 @@ export function createChatInstance({
         syncHeaderControlState({ accounting: { available: false } });
     }
 
+    tl = createSubagentsGroupController({
+        records: liveCardRecords,
+        feed: messagesDiv,
+        isNestedExpandedByDefault: () => nestedSubagentsExpanded,
+        withStableViewport,
+        onChildReveal: revealChildDetails,
+        chatId,
+        getWorkState: () => scrollStepOutage ? null : workState,
+        isPortal,
+        ensureInlineContainer: ensureSubagentContainer,
+        updateCount: updateLiveCardCount,
+        seqOf: (node) => nodeOrderSeq.get(node) ?? 0,
+        hasKnownChildren: () => subagentChildParents.size > 0,
+        hasChildrenForParent: (parentId) => {
+            for (const info of subagentChildParents.values()) {
+                if (info.parentId === parentId) return true;
+            }
+            return false;
+        },
+        isExplicitlyExpanded: (id) => explicitCardExpansion.get(id) === true,
+        onFeedNeighborsChanged: (bubbles) => replies.syncDerivedQuotesFor(bubbles),
+    });
     const revealQuestion = (taskId, quizId, options) => chatDecision.revealQuestion(
         taskId, quizId, projectId, chatId, appendQuizMessage, isInstanceVisible,
         () => { const current = reading.claim(); reading.stick = false; return current; }, reading.scroll, options);
     const historyReveal = createHistoryReveal({ pager: historyPager, reading, feed: messagesDiv, records: liveCardRecords,
-        present: isInstanceVisible, expand: discloseLiveCard,
+        present: isInstanceVisible, expand: discloseLiveCard, expandSubagents: (...a) => tl?.expand(...a),
         hydrate: hydrateShownDetails, pin: cardRowAnchors.pin });
     roomWork = createRoomWork({ page, asPanel, ws, statusBadge, messagesDiv, reading, stateSnapshots, revealQuestion,
         works: () => workState, liveCardRecords, pendingSubmissions, pendingSuggestedNames,

@@ -28,10 +28,10 @@ const HELD_FRAMES = 12;     // a width that held this long has stopped moving (c
 // What changes a row's size besides its text and children: its classes, a part hidden or opened, an inline size,
 // a picture's source, a note a deck tucks away or brings back, the ledges a stack's front card reserves room for
 // (chat_relay_deck.js).
-const RESIZING = ['class', 'hidden', 'open', 'style', 'src', 'data-deck-tucked', 'data-deck-edges'];
+const RESIZING = ['class', 'hidden', 'open', 'style', 'src', 'data-deck-tucked', 'data-deck-edges', 'data-group-expanded'];
 // What on the page's root restyles every row: the theme, the layout, the language and its direction.
 const RESTYLING = ['data-theme', 'data-layout', 'lang', 'dir'];
-const ROWS = '.chat-bubble, .chat-live-card';  // the rows that sleep; a history control or notice never does
+const ROWS = '.chat-bubble, .chat-live-card, .chat-subagents-run';  // the rows that sleep; a history control or notice never does
 const NEAR = '100% 0px';  // within the feed's own height above and below its view
 const WINDOW_SIZED = '.review-facts[open] > .review-facts-body, .skill-review-full, .widget-json pre, .widget-chart-canvas';
 

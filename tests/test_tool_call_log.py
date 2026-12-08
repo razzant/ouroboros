@@ -688,3 +688,147 @@ def test_the_timeout_and_hint_sentences_are_hardcoded_independent_of_the_constan
     assert late_hint(None, {"invocation_id": "a" * 32}) == (
         " If its result is saved, a later turn of this work may be given an address to read it.")
     assert late_hint(None, {}) == ""
+
+
+def test_safe_tool_target_strict_repo_allowlist_and_privacy_denials(tmp_path):
+    """Privacy contract: permit ONLY a simple relative repo path on exact builtin file tools
+    (read_file, write_file, edit_text). Deny commands, queries, URLs, generic file lists,
+    special roots, dotfiles, absolute/private paths, arbitrary args, and MCP/other tools."""
+    from ouroboros.tool_call_log import replay_evidence, safe_tool_target
+
+    # Allowed: simple benign relative repo paths on exact builtin file tools.
+    assert safe_tool_target("read_file", {"path": "web/modules/chat_work_log.js"}) == "web/modules/chat_work_log.js"
+    assert safe_tool_target("write_file", {
+        "path": "src/app.py", "content": "RAW_FILE_BODY_NEVER_EXPOSED",
+    }) == "src/app.py"
+    assert safe_tool_target("edit_text", {
+        "path": "web/style.css", "root": "active_workspace", "old_str": "a", "new_str": "b",
+    }) == "web/style.css"
+    assert safe_tool_target("read_file", {"path": "docs/DESIGN.md", "root": "system_repo"}) == "docs/DESIGN.md"
+
+    # Denied: commands/argv (including synthetic secret in curl), queries, URLs (including bearer in URL path).
+    assert safe_tool_target("run_command", {
+        "cmd": "curl -H 'Authorization: Bearer EXAMPLE_NOT_A_REAL_CREDENTIAL' https://api.example.com/v1/secret",
+    }) == ""
+    assert safe_tool_target("run_script", {"cmd": ["python3", "-c", "print(1)"], "path": "scripts/x.py"}) == ""
+    assert safe_tool_target("search_code", {
+        "query": "Authorization Bearer EXAMPLE_NOT_A_REAL_CREDENTIAL in config", "path": "src",
+    }) == ""
+    assert safe_tool_target("browse_page", {
+        "url": "https://example.com/api/bearer/EXAMPLE_NOT_A_REAL_CREDENTIAL/profile?k=v",
+    }) == ""
+    assert safe_tool_target("web_search", {"query": "synthetic secret token EXAMPLE_NOT_A_REAL_CREDENTIAL"}) == ""
+
+    # Denied: generic file lists, arbitrary labels/target/name, other builtin tools, and MCP/gateway tools with matched keys.
+    assert safe_tool_target("write_file", {"files": [{"path": "src/a.py", "content": "x"}]}) == ""
+    assert safe_tool_target("list_files", {"path": "web/modules"}) == ""
+    assert safe_tool_target("edit_batch", {"path": "src/a.py", "edits": []}) == ""
+    assert safe_tool_target("send_user_message", {"text": "Private owner reply body"}) == ""
+    assert safe_tool_target("presence_finish", {"path": "ignored.txt", "text": "secret"}) == ""
+    assert safe_tool_target("mcp_read_file", {"path": "src/app.py"}) == ""
+    assert safe_tool_target("call_mcp_tool", {"tool_name": "read_file", "path": "src/app.py"}) == ""
+    assert safe_tool_target("custom_tool", {"path": "src/app.py", "target": "src/app.py", "name": "foo"}) == ""
+    assert safe_tool_target("read_file", {"path": "src/app.py"}, via="call_mcp_tool") == ""
+
+    # Denied: special roots, absolute paths, traversal, dotfiles, URLs/credentials in path, private-data filenames.
+    for denied_args in (
+        {"path": "a.txt", "root": "runtime_data"},
+        {"path": "a.txt", "root": "artifact_store"},
+        {"path": "a.txt", "root": "user_files"},
+        {"path": "a.txt", "root": "task_drive"},
+        {"path": "a.txt", "root": "skill_payload", "bucket": "external", "skill_name": "demo"},
+        {"path": "/etc/passwd"},
+        {"path": "/Users/example/private.txt"},
+        {"path": "../outside.py"},
+        {"path": ".env"},
+        {"path": "config/.env.local"},
+        {"path": "data/state/dialog.sqlite"},
+        {"path": "state/settings.json"},
+        {"path": "certs/server.pem"},
+        {"path": "config/api_key.json"},
+        {"path": "https://example.com/bearer/EXAMPLE_NOT_A_REAL_CREDENTIAL"},
+    ):
+        assert safe_tool_target("read_file", denied_args) == "", f"should deny {denied_args!r}"
+
+    # Real dispatch + replay parity for allowed file tool, denied command tool, and MCP-routed call (via).
+    registry = _Registry(tmp_path, lambda *_: ToolResult(status="ok", code="OK", text="RAW_TOOL_OUTPUT_SECRET"))
+    _call(registry, tmp_path, call_id="c-file", name="write_file", args={
+        "path": "src/app.py", "content": "RAW_FILE_BODY_NEVER_EXPOSED", "api_key": "sk-secret-value",
+    })
+    _call(registry, tmp_path, call_id="c-cmd", name="run_command", args={
+        "cmd": "curl -H 'Authorization: Bearer EXAMPLE_NOT_A_REAL_CREDENTIAL' https://api.example.com",
+    })
+    logs = tmp_path / "child" / "logs"
+    mcp_tc = {
+        "id": "c-mcp",
+        "via": "call_mcp_tool",
+        "function": {"name": "read_file", "arguments": json.dumps({"path": "src/app.py"})},
+    }
+    execution._execute_with_timeout(registry, mcp_tc, logs, 5, "task-1")
+
+    file_frames = [f for f in registry.frames if f.get("tool_call_id") == "c-file"
+                   and f.get("type") in {"tool_call_started", "tool_call", "tool_call_finished"}]
+    assert file_frames and all(f.get("display_target") == "src/app.py" for f in file_frames)
+    cmd_frames = [f for f in registry.frames if f.get("tool_call_id") == "c-cmd"]
+    assert cmd_frames and all("display_target" not in f for f in cmd_frames)
+    mcp_frames = [f for f in registry.frames if f.get("tool_call_id") == "c-mcp"]
+    assert mcp_frames and all("display_target" not in f for f in mcp_frames)
+
+    evidence = replay_evidence(tmp_path / "child", "task-1")
+    settled_by_tool = [(obs["tool"], obs.get("target")) for obs in evidence["observations"] if obs["fact"] == "settled"]
+    assert settled_by_tool == [("write_file", "src/app.py"), ("run_command", None), ("read_file", None)]
+    assert all(isinstance(obs.get("elapsed_ms"), int) and obs["elapsed_ms"] >= 0
+               for obs in evidence["observations"] if obs["fact"] == "settled")
+    dumped = json.dumps(evidence["observations"])
+    assert "RAW_TOOL_OUTPUT_SECRET" not in dumped
+    assert "RAW_FILE_BODY_NEVER_EXPOSED" not in dumped
+    assert "EXAMPLE_NOT_A_REAL_CREDENTIAL" not in dumped
+
+
+def test_replay_evidence_keeps_distinct_same_tool_invocations_and_non_ok_buckets(tmp_path):
+    """Multiple invocations of the same tool name stay separate with their own target and duration,
+    and non-ok non-error buckets (like inspection_required) preserve recorded_status on replay."""
+    from ouroboros.tool_call_log import replay_evidence
+
+    registry = _Registry(tmp_path, lambda *_: ToolResult(status="ok", code="OK", text="ok"))
+    _call(registry, tmp_path, call_id="c1", name="read_file", args={"path": "alpha.py"})
+    _call(registry, tmp_path, call_id="c2", name="read_file", args={"path": "beta.py"})
+    _call(registry, tmp_path, call_id="c3", name="read_file", args={"path": "alpha.py"})
+    registry.handler = lambda *_: ToolResult(status="ok", code="INTEGRATION_INSPECTION_REQUIRED", text="capture ready")
+    _call(registry, tmp_path, call_id="c4", name="integrate_delegated_patch", args={"run_id": "r1"})
+
+    evidence = replay_evidence(tmp_path / "child", "task-1")
+    settled = [obs for obs in evidence["observations"] if obs["fact"] == "settled"]
+    assert len(settled) == 4
+    assert len({obs["key"] for obs in settled}) == 4
+    assert [obs.get("target") for obs in settled] == ["alpha.py", "beta.py", "alpha.py", None]
+    assert all(isinstance(obs["elapsed_ms"], int) and obs["elapsed_ms"] >= 0 for obs in settled)
+    assert settled[3]["status"] == "ok" and settled[3]["recorded_status"] == "inspection_required"
+
+
+def test_work_log_replays_the_published_focus_not_the_arguments_or_result_text(tmp_path):
+    from ouroboros.tool_call_log import replay_evidence
+
+    registry = _Registry(tmp_path, lambda *_: ToolResult(status="ok", code="OK", text="private receipt",
+                                                         meta={"published_focus": "Public progress line"}))
+    for name in ("update_focus", "read_file"):
+        _call(registry, tmp_path, call_id=name, name=name, args={"text": "unpublished proposal"})
+    evidence = replay_evidence(tmp_path / "child", "task-1")["observations"]
+    assert [r["publishedFocus"] for r in evidence if "publishedFocus" in r] == ["Public progress line"]
+    assert next(r for r in evidence if "publishedFocus" in r)["tool"] == "update_focus"
+    assert "private receipt" not in str(evidence) and "unpublished proposal" not in str(evidence)
+
+
+def test_work_log_target_respects_real_batch_and_projects_only_typed_outcome(tmp_path):
+    from ouroboros.tool_call_log import replay_evidence, safe_tool_target
+
+    assert not safe_tool_target("write_file", {"files": [{"path": "src/actual.js", "content": "ok"}],
+                                               "path": "src/unused.js"})
+    r = _Registry(tmp_path, lambda *_: ToolResult(status="ok", code="OK", text="request queued",
+                                                   meta={"operation_outcome": "unknown"}))
+    _call(r, tmp_path, name="pr_merge")
+    settled, = (o for o in replay_evidence(tmp_path / "child", "task-1")["observations"] if o["fact"] == "settled")
+    assert settled["operationOutcome"] == "unknown"
+    frames = [f for f in r.frames if f.get("type") in ("tool_call", "tool_call_finished")]
+    assert {f["type"] for f in frames} == {"tool_call", "tool_call_finished"}
+    assert all(f["tool_result_meta"]["operation_outcome"] == "unknown" for f in frames)

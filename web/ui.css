@@ -228,6 +228,10 @@
     --voice-owner: #103e7f;
     --voice-ouroboros: #76162b;
     --voice-ouroboros-card: #76162b;
+    /* Tray steps inside the Ouroboros work card (grouped subagents, live thought disclosure):
+       dark uses the opaque lighter cherry voice steps; light restates a slightly deeper rose step below. */
+    --voice-ouroboros-tray: #832336;
+    --voice-ouroboros-tray-hover: #8f263a;
     /* A note between works (DESIGN "Replies"): the voice one quiet step back toward the room, its hover a step less;
        the cards peeking below a stack's front card are that material flattened toward the room again, each level
        more. Flat colours: the ledges carry the rest shadow, which an opacity would fade with them. Written as values
@@ -451,6 +455,8 @@
     --voice-owner: #e9eef9;
     --voice-ouroboros: #fdf2f4;
     --voice-ouroboros-card: #fff8f9;
+    --voice-ouroboros-tray: #faebec;
+    --voice-ouroboros-tray-hover: #f8e7ea;
     /* The note between works: the work card's rose as a value under the note's own name (the card's token stays the
        card's), hovering to the voice; on white a card behind lies in the front card's shadow, a deeper step of the
        accent ladder, not a paler one. */
@@ -522,7 +528,7 @@
    property resolves where it is declared, so the aliases :root computed (the legacy muted ink, the card bodies, the
    crimson word, the failure word) are restated here. Inside the owner's voice its links, focus and quiet words take
    the owner's readable blue. A light document keeps every inherited value. */
-:root:not([data-theme="light"]) :is(.chat-bubble.assistant, .chat-live-card, .settings-voice) {
+:root:not([data-theme="light"]) :is(.chat-bubble.assistant, .chat-live-card, .chat-subagents-run, .settings-voice) {
     --text-primary: #fcf9f9;
     --assistant-text: var(--text-primary);
     --text-secondary: #ebd9da;
@@ -1108,7 +1114,7 @@ html[data-layout="stack"] { --card-pad: var(--space-4) 18px; }
    - svg[data-glyph="fluent"] — a glyph of the Fluent set (page_icons.js fillIcon, the shell's SHELL_ICONS): filled
      with the text colour and never stroked wherever it sits, so a selector that strokes hand-drawn icons never
      outlines it.
-   - .ouro-ui .keyboard-open .chat-bubble .assistant .user .chat-live-card .settings-voice .place-note .is-owner
+   - .ouro-ui .keyboard-open .chat-bubble .assistant .user .chat-live-card .chat-subagents-run .settings-voice .place-note .is-owner
      .md-code-block .app-page-header .app-page-title-block .app-page-title-row .app-page-lead .shell-back
      .settings-gauge — context, not parts: their owners' classes that recipes here read (the product documents' root,
      a phone keyboard's state, the voices' materials with the owner's note in a place's sheet, a code block's hover,

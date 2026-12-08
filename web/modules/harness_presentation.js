@@ -371,7 +371,7 @@ export function executorIdentityMarkup(chip, { model = '' } = {}) {
  *  dispatch (log_events' `undispatched`) is worded at paint from its recorded harness and request, with any report it kept;
  *  every other sentence stays as recorded. */
 export function executorTitle(chip) {
-    if (!chip?.undispatched) return chip?.title || '';
+    if (!chip?.undispatched) return chip?.title || (chip?.harness ? harnessPresentation(chip.harness).label : '');
     const name = harnessPresentation(chip.harness).label, model = chip.undispatched.model;
     const words = model ? fmt('Selected {name}, model {model} (requested); no dispatch was recorded before it ended', { name, model })
         : fmt('Selected {name}; no dispatch was recorded before it ended', { name });
@@ -384,6 +384,14 @@ export function executorTitle(chip) {
 export function modelWords(fact) {
     if (typeof fact !== 'object' || !fact) return String(fact || '');
     return fact.requested ? fmt('requested {model}', { model: fact.model }) : String(fact.model || '');
+}
+
+/** Whether an executor chip states only the bare harness name with no exception phrase,
+ *  so compact nested subagent rows can hide the duplicate chip beside their accessible driver avatar mark. */
+export function isBareExecutorChip(chip) {
+    if (!chip) return false;
+    const label = String(chip.label || '').trim();
+    return !label.includes(META_PART_SEPARATOR);
 }
 
 /** A task attempt as cards compare it (`task_attempt`: a frame's integer, an observation's decimal string), or null. */

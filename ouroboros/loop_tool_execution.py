@@ -26,8 +26,8 @@ from ouroboros.late_tool_results import late_hint, late_watch_fields, record_cal
 from ouroboros.observability import new_call_id, persist_call
 from ouroboros.tool_call_log import (
     CALL_STARTED, CALL_SETTLED, CALL_WAIT_ENDED, append_call_row, append_failed, claim_settlement, elapsed_ms,
-    host_settlement, invocation_fields, new_invocation, start_log_field, persist_dispatch_source, worker_phrase,
-    worker_position,
+    finished_tool_meta, host_settlement, invocation_fields, live_tool_row, new_invocation, start_log_field,
+    persist_dispatch_source, worker_phrase, worker_position,
 )
 from ouroboros.tool_capabilities import (
     FOREGROUND_MUTATIVE_TOOLS, call_segments, legacy_pool_response,
@@ -72,7 +72,7 @@ def _emit_live_log(tools: ToolRegistry, payload: Dict[str, Any]) -> None:
     (C4.4) — only the root is bound, so without lineage the child's log stays in main."""
     tool_ctx = getattr(tools, "_ctx", None)
     event_queue = getattr(tool_ctx, "event_queue", None)
-    enriched = dict(payload)
+    enriched = live_tool_row(payload)
     from ouroboros.task_finalization import schedule_report_ctx
     if enriched.get("tool") == "presence_finish" and schedule_report_ctx(tool_ctx):
         enriched.pop("args", None)  # the exact call remains in the task's own retained evidence
@@ -965,8 +965,7 @@ def _emit_finished(tools: ToolRegistry, live: Dict[str, Any], result: Dict[str, 
         "status": result_meta.get("status"),
         **_process_fact_fields(result_meta),
         **({"verification": result_meta["verification"]} if "verification" in result_meta else {}),
-        **({"tool_result_meta": {key: published[key] for key in ("refused_step", "control_reason") if key in published}}
-           if published.get("refused_step") is True else {}),
+        **finished_tool_meta(live.get("tool"), published),
         "result_preview": sanitize_tool_result_for_log(truncate_for_log(result.get("result", ""), 500)),
         **extra,
     })

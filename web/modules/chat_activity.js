@@ -1,13 +1,13 @@
 // Pure chat-activity helpers shared by chat.js and dependency-free node tests:
 // live-card presentation projections (moved verbatim from chat.js) plus the
 // census snapshot hydration. The room's status word is the server's (work_status.js).
-import { META_PART_SEPARATOR, compactModel, coordinatorLine, executorIdentityMarkup, executorTitle, harnessPresentation, modelWords, selectionLane } from './harness_presentation.js';
+import { META_PART_SEPARATOR, compactModel, coordinatorLine, executorIdentityMarkup, executorTitle, harnessPresentation, isBareExecutorChip, modelWords, selectionLane } from './harness_presentation.js';
 import { cardCoordinator, executorModelFact, modelText, requestedFact } from './executor_card_facts.js';
 import { effortChipMarkup, effortFact } from './effort_chip.js';
 import { resultFilesItemHtml } from './result_files.js';
 import { modelHandoverFact } from './model_handover.js';
 import { taskSourceDownloadUrl, taskReviewSourceUrl, readState } from './api_client.js';
-import { childLineCause, formatLogDuration, modelExecutionView, serviceOutputLinksHtml, summarizeChatLiveEvent } from './log_events.js';
+import { childLineCause, formatLogDuration, modelExecutionView, safeVerificationFact, serviceOutputLinksHtml, summarizeChatLiveEvent } from './log_events.js';
 import { connectionLabel, routeConnectionId } from './connection_labels.js';
 import { fitText, fullText } from './text_fit.js';
 import { delegatedActivityBodyHtml, delegatedHeadline, delegatedLineView } from './delegated_activity.js';
@@ -25,6 +25,7 @@ import {
     accountedUpperBoundWithChildren, formatMsgTime, formatUsdKnown,
     escapeHtmlAttr,
     escapeHtmlText as escapeHtml,
+    isoMicros,
     renderMarkdown,
 } from './utils.js';
 import { formatLimitUsd } from './storage_format.js';
@@ -230,8 +231,28 @@ export function buildTimelineItemHtml(item, record) {
  * replace them without either side double counting.
  */
 function ensureToolFold(record) {
-    if (!record.toolFold) record.toolFold = { calls: new Map(), host: null };
+    if (!record.toolFold) record.toolFold = { calls: new Map(), host: null, nextSeq: 0, disconnected: false };
     return record.toolFold;
+}
+
+function earliestIso(a, b) {
+    if (!a) return b || '';
+    if (!b) return a;
+    const am = isoMicros(a), bm = isoMicros(b);
+    if (Number.isFinite(am) && Number.isFinite(bm)) return bm < am ? b : a;
+    return Number.isFinite(am) ? a : Number.isFinite(bm) ? b : a;
+}
+
+function latestIso(a, b) {
+    if (!a) return b || '';
+    if (!b) return a;
+    const am = isoMicros(a), bm = isoMicros(b);
+    if (Number.isFinite(am) && Number.isFinite(bm)) return bm > am ? b : a;
+    return Number.isFinite(am) ? a : Number.isFinite(bm) ? b : a;
+}
+
+function finiteNonNegativeMs(value) {
+    return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? Math.round(value) : null;
 }
 
 /**
@@ -242,25 +263,85 @@ function ensureToolFold(record) {
 export function noteToolCall(record, observation) {
     const key = observation?.key;
     if (!record || !key) return record;
-    const { calls } = ensureToolFold(record);
+    const fold = ensureToolFold(record);
+    const { calls } = fold;
+    if (observation.live === true) fold.disconnected = false;
     const prev = calls.get(key);
     const fact = observation.fact || (['ok', 'error'].includes(observation.status) ? 'settled' : 'started');
-    const next = { ...prev,
+    const rawTs = typeof observation.ts === 'string' && observation.ts ? observation.ts : '';
+    const next = {
+        ...prev,
+        key,
+        seq: prev?.seq ?? ++fold.nextSeq,
         receipt: prev?.receipt ?? Boolean(observation.receipt),
         tool: observation.tool || prev?.tool || '',
+        target: observation.target || prev?.target || '',
+        firstTs: earliestIso(prev?.firstTs || '', rawTs),
+        lastTs: latestIso(prev?.lastTs || '', rawTs),
     };
     if (fact === 'settled') {
         const provisional = (settled) => settled.hostError || settled.status === 'interrupted';  // tool_call_log.HOST_SETTLED_STATUSES
-        if (!next.settlement || (provisional(next.settlement) && !provisional(observation))) {
+        const elapsed = finiteNonNegativeMs(observation.elapsedMs ?? observation.elapsed_ms);
+        const replace = !next.settlement || (provisional(next.settlement) && !provisional(observation));
+        const same = next.settlement?.status === observation.status && Boolean(next.settlement?.hostError) === Boolean(observation.hostError);
+        if (replace || same) {
+            const prior = replace ? {} : prev;
             next.settlement = { status: observation.status, hostError: Boolean(observation.hostError) };
-            next.receipt = Boolean(observation.receipt);
+            next.receipt = Boolean(prior?.receipt || observation.receipt);
+            next.elapsedMs = prior?.elapsedMs ?? elapsed ?? undefined;
+            next.settledTs = prior?.settledTs || rawTs;
+            next.controlReason = observation.controlReason || observation.diagnostic?.control_reason || observation.tool_result_meta?.control_reason || prior?.controlReason || '';
+            next.recordedStatus = observation.recordedStatus || observation.recorded_status || observation.diagnostic?.status || prior?.recordedStatus || '';
+            next.operationOutcome = observation.operationOutcome || prior?.operationOutcome || '';
+            next.refusedStep = Boolean(prior?.refusedStep || observation.refusedStep || observation.tool_result_meta?.refused_step === true);
+            const rawExit = observation.exitCode ?? observation.exit_code ?? observation.diagnostic?.exit_code;
+            next.exitCode = Number.isInteger(rawExit) ? rawExit : prior?.exitCode;
+            const rawSignal = observation.signal ?? observation.diagnostic?.signal;
+            next.signal = typeof rawSignal === 'string' && rawSignal ? rawSignal : (prior?.signal || '');
+            next.timedOut = Boolean(prior?.timedOut || observation.timedOut || observation.timed_out === true);
+            const rawVer = observation.verification || observation.tool_result_meta?.verification;
+            next.verification = safeVerificationFact(rawVer) || prior?.verification || null;
+            next.checkFailed = Boolean(prior?.checkFailed || observation.checkFailed || next.verification?.status === 'fail');
+            next.publishedFocus = next.tool === 'update_focus' && observation.status === 'ok' ? observation.publishedFocus || prior?.publishedFocus || '' : '';
         }
-    } else if (fact === 'wait_ended') next.waitEnded = true;
-    else next.started = true;
-    next.live = !record.finished && (next.live || observation.live === true || (!observation.fact && observation.status === 'calling'));
+    } else if (fact === 'wait_ended') {
+        next.waitEnded = true;
+        const waited = finiteNonNegativeMs(observation.waitedMs ?? observation.waited_ms);
+        if (waited !== null) next.waitedMs = waited;
+        if (rawTs) next.waitEndedTs = rawTs;
+    } else {
+        next.started = true;
+        if (rawTs) next.startedTs = earliestIso(prev?.startedTs || '', rawTs);
+    }
+    next.live = !record.finished && !fold.disconnected
+        && (next.live || observation.live === true || (!observation.fact && observation.status === 'calling'));
     next.status = next.settlement?.status || (next.waitEnded ? 'wait_ended' : next.live ? 'calling' : 'unknown');
     calls.set(key, next);
     return record;
+}
+
+/**
+ * Outage/reconnect truth for in-flight live calls: while disconnected, no unsettled
+ * call is claimed to be running; history replay on reconnect clears the flag and
+ * restores recorded outcomes or gaps.
+ */
+export function markToolFoldDisconnected(record, disconnected = true) {
+    const fold = record?.toolFold;
+    if (!fold) return false;
+    const nextDisconnected = Boolean(disconnected);
+    let changed = fold.disconnected !== nextDisconnected;
+    fold.disconnected = nextDisconnected;
+    if (nextDisconnected) {
+        for (const call of fold.calls.values()) {
+            const nextStatus = call.settlement?.status || (call.waitEnded ? 'wait_ended' : 'unknown');
+            if (call.live || call.status !== nextStatus) {
+                call.live = false;
+                call.status = nextStatus;
+                changed = true;
+            }
+        }
+    }
+    return changed;
 }
 
 /**
@@ -274,8 +355,14 @@ export function noteToolCall(record, observation) {
  * is never explicitly emptied while the turn counts calls.
  */
 export function noteToolHostMetrics(record, host) {
-    for (const observation of host?.evidence?.observations || []) applyToolObservation(record, observation);
+    const observations = host?.evidence?.observations || [];
+    for (const observation of observations) noteToolCall(record, observation);
     const fold = ensureToolFold(record);
+    if (observations.length && record.items?.length) {
+        const recovered = new Set(observations.map(o => o.key).filter(k => fold.calls.get(k)?.settlement?.status === 'ok'));
+        record.items = record.items.filter(item => !recovered.has(item.dedupeKey));
+    }
+    if (host?.evidence) fold.disconnected = false;
     if (host?.evidence?.coverage) { fold.coverage = host.evidence.coverage; fold.legacy = host.evidence.legacy; }
     if (record.finished) for (const call of fold.calls.values()) {
         call.live = false;
@@ -292,7 +379,12 @@ export function noteToolHostMetrics(record, host) {
         completion: host?.completion == null ? (known.completion ?? null) : Math.max(host.completion, known.completion ?? 0),
         counts,
     };
-    return toolEvidenceView(record.toolFold);
+    const view = toolEvidenceView(fold);
+    if (observations.length) {
+        record.toolCalls = view.calls;
+        record.toolErrors = view.errors;
+    }
+    return view;
 }
 
 /**
@@ -350,15 +442,31 @@ export function toolEvidenceView(fold = null) {
         : Math.max(Number.isInteger(host?.errors) ? host.errors : 0, observedErrors);
     const liveCounts = new Map();
     for (const call of live) liveCounts.set(call.tool, (liveCounts.get(call.tool) || 0) + 1);
+    const orderedTimed = [];
+    const orderedUntimed = [];
+    for (const call of live) {
+        const time = call.firstTs ? isoMicros(call.firstTs) : NaN;
+        if (Number.isFinite(time)) orderedTimed.push({ call, time });
+        else orderedUntimed.push(call);
+    }
+    orderedTimed.sort((a, b) => (a.time - b.time) || ((a.call.seq || 0) - (b.call.seq || 0)));
+    orderedUntimed.sort((a, b) => (a.seq || 0) - (b.seq || 0));
+    const invocations = [...orderedTimed.map((entry) => entry.call), ...orderedUntimed];
+    const toolCounts = (host?.counts && typeof host.counts === 'object'
+        ? Object.entries(host.counts) : [...liveCounts])
+        .filter(([name, n]) => name && Number(n) > 0)
+        .map(([name, n]) => [name, Number(n)]);
+    const hasWaitEnded = live.some((call) => call.waitEnded) || Boolean(fold?.legacy?.wait_ended);
+    const hasUnknown = Boolean(calls && (live.some((call) => ['unknown', 'wait_ended'].includes(call.status)) || fold?.legacy?.unknown));
+    const hasActive = live.some((call) => call.status === 'calling');
     const headline = !calls && partial ? tr('task.tools.history_incomplete', 'Tool history incomplete')
         : fmt(calls === 1 ? '{n} tool call' : '{n} tool calls', { n: calls });
     return {
         phase: errors > 0 ? 'warn'
-            : ((!host && live.some((call) => call.status === 'calling')) ? 'calling' : 'result'),
+            : ((!host && hasActive) ? 'calling' : 'result'),
         headline: headline + (errors > 0 ? ` · ${fmt(errors === 1 ? '{n} error' : '{n} errors', { n: errors })}` : '')
-            + (live.some(call => call.waitEnded) || fold?.legacy?.wait_ended ? ` · ${tr('task.tools.wait_ended', 'wait ended')}` : '')
-            + (calls && (live.some(call => ['unknown', 'wait_ended'].includes(call.status)) || fold?.legacy?.unknown)
-                ? ` · ${tr('task.tools.outcome_unknown', 'outcome unknown')}` : ''),
+            + (hasWaitEnded ? ` · ${tr('task.tools.wait_ended', 'wait ended')}` : '')
+            + (hasUnknown ? ` · ${tr('task.tools.outcome_unknown', 'outcome unknown')}` : ''),
         body: '',
         fullBody: (partial || bounded ? (partial ? tr('task.tools.incomplete', 'Invocation evidence is incomplete.')
             : tr('task.tools.bounded_window', 'Only recent tool history was read.'))
@@ -372,6 +480,19 @@ export function toolEvidenceView(fold = null) {
             || !toolEvidenceIncomplete(coverage) && live.length >= calls && live.every((call) => call.receipt)),
         calls,
         errors,
+        invocations,
+        toolCounts,
+        hasWaitEnded,
+        hasUnknown,
+        hasActive,
+        gap: {
+            partial,
+            bounded,
+            disconnected: Boolean(fold?.disconnected),
+            legacyCalls: fold?.legacy?.calls || 0,
+            unreadCount: Math.max(0, calls - live.length),
+            source: coverage?.source || '',
+        },
     };
 }
 
@@ -1378,10 +1499,25 @@ function withTrailingSeparator(part) {
     return part + META_SEP_HTML;
 }
 
-function metaLineHtml(parts) {
-    const kept = parts.filter(Boolean);
-    return kept.map((part, index) => `<span class="chat-live-meta-part">${index < kept.length - 1
-        ? withTrailingSeparator(part) : part}</span>`).join('');
+function metaLineHtml(parts, { hasExecutor = false, detailOnlyExecutor = false, hasExecutorModel = false } = {}) {
+    const kept = [];
+    parts.forEach((part, idx) => {
+        if (!part) return;
+        if (idx === 0 && hasExecutor && hasExecutorModel) {
+            const cut = part.lastIndexOf(META_PART_SEPARATOR);
+            if (cut >= 0) {
+                kept.push({ html: part.slice(0, cut), executor: true, bare: detailOnlyExecutor });
+                kept.push({ html: part.slice(cut + META_PART_SEPARATOR.length), executor: false, bare: false });
+                return;
+            }
+        }
+        kept.push({ html: part, executor: idx === 0 && hasExecutor, bare: detailOnlyExecutor });
+    });
+    return kept.map(({ html, executor, bare }, index) => {
+        const cls = executor ? 'chat-live-meta-part chat-live-meta-executor-part' : 'chat-live-meta-part';
+        const attr = executor ? ` data-executor-detail-only="${bare ? '1' : '0'}"` : '';
+        return `<span class="${cls}"${attr}>${index < kept.length - 1 ? withTrailingSeparator(html) : html}</span>`;
+    }).join('');
 }
 
 // The card's facts beyond its compact line: labelled rows of its own details block (a nested child
@@ -1464,7 +1600,7 @@ export function renderLiveCardMeta(record, { agentModel = record?.agentModel || 
             ...cost,
             headClock ? '' : clock,
         ].filter(Boolean).map(text),
-    ]);
+    ], chip ? { hasExecutor: true, detailOnlyExecutor: isBareExecutorChip(chip) || chip.outcomeUnknown, hasExecutorModel: Boolean(modelWords(fact)) } : undefined);
     const clockChanged = paintHeadClock(record, headClock ? clock : '');
     const factsChanged = paintLiveFacts(record, portal ? [] : [
         ['Executor', escapeHtml(executorTitle(chip))],

@@ -30,7 +30,9 @@ disclosed on the later rows. Nothing here vetoes execution.
 
 from __future__ import annotations
 
+import math
 import pathlib
+import re
 import threading
 import time
 import uuid
@@ -39,7 +41,7 @@ from contextlib import contextmanager
 from typing import Any, Dict, Iterable, List, Optional
 
 from ouroboros._outcome_tool_errors import SAFETY_HELD_STATUSES
-from ouroboros.utils import append_jsonl, truncate_for_log
+from ouroboros.utils import append_jsonl, sanitize_tool_result_for_log, truncate_for_log
 
 CALL_STARTED = "tool_call_started"
 CALL_SETTLED = "tool_call"
@@ -289,6 +291,113 @@ def logical_calls(rows: Iterable[Dict[str, Any]]) -> List[Dict[str, Any]]:
     return calls
 
 
+# Strict privacy allowlist for work-log display targets: ONLY exact builtin repo file tools
+# reading/writing a single relative repo path (`read_file`, `write_file`, `edit_text`).
+# Never commands/argv, queries, URLs, generic file lists, arbitrary labels, MCP/gateway tools,
+# special roots, absolute paths, dotfiles, or private-data/credential filenames.
+_SAFE_REPO_FILE_TOOL_FIELDS: Dict[str, str] = {
+    "read_file": "path",
+    "write_file": "path",
+    "edit_text": "path",
+}
+_SAFE_REPO_ROOTS = frozenset({"", "active_workspace", "system_repo"})
+_SAFE_PATH_SEGMENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+_PRIVATE_TOP_DIRS = frozenset({
+    "data", "state", "logs", "memory", "secrets", "secret", "credentials", "private",
+    "tmp", "var", "etc", "users", "home", "root",
+})
+_PRIVATE_SUFFIXES = frozenset({
+    ".pem", ".key", ".p12", ".pfx", ".jks", ".kdbx",
+    ".sqlite", ".sqlite3", ".db", ".env", ".secret", ".secrets", ".credentials", ".token",
+})
+_PRIVATE_SUBSTRINGS = (
+    "secret", "credential", "password", "passwd", "token", "private_key",
+    "apikey", "api_key", "bearer", "oauth", "keychain", "htpasswd",
+    "id_rsa", "id_ed25519", "cookies", "chat_history", "dialog", "scratchpad", "wallet",
+)
+_KNOWN_OK_BUCKETS = frozenset({"ok", "ok_autocorrected"})
+
+
+def safe_tool_target(tool: Any, args: Any, *, via: Any = None) -> str:
+    """Strict, privacy-safe target summary for one tool invocation.
+
+    Permits at most a simple relative repo path for exact builtin file tools
+    (``read_file``, ``write_file``, ``edit_text`` on default/repo roots, with benign
+    relative path segments and no dotfiles, URLs, credentials, absolute paths, or
+    private-data filenames). Every other tool — including commands, queries, URLs,
+    MCP/gateway calls (``via``), generic file lists, and arbitrary args — returns ``""``
+    so the UI shows the tool name alone.
+    """
+    if via:
+        return ""
+    tool_name = str(tool or "").strip()
+    field = _SAFE_REPO_FILE_TOOL_FIELDS.get(tool_name)
+    if not field or not isinstance(args, dict):
+        return ""
+    if tool_name == "write_file" and args.get("files"):
+        return ""  # The writer uses the batch, not its optional top-level path.
+    raw_root = args.get("root")
+    if raw_root is not None:
+        if not isinstance(raw_root, str) or raw_root.strip() not in _SAFE_REPO_ROOTS:
+            return ""
+    if args.get("bucket") or args.get("skill_name"):
+        return ""
+    raw = args.get(field)
+    if not isinstance(raw, str) or not raw or len(raw) > 120 or raw != raw.strip():
+        return ""
+    if any(ch in raw for ch in ("\\", ":", "@", "?", "#", "~", "\x00")) or any(ch.isspace() for ch in raw):
+        return ""
+    if raw.startswith("/") or raw.endswith("/") or "//" in raw:
+        return ""
+    segments = raw.split("/")
+    if not segments or len(segments) > 16:
+        return ""
+    if segments[0].casefold() in _PRIVATE_TOP_DIRS:
+        return ""
+    for seg in segments:
+        if not _SAFE_PATH_SEGMENT_RE.match(seg):
+            return ""
+        folded = seg.casefold()
+        if any(word in folded for word in _PRIVATE_SUBSTRINGS):
+            return ""
+    basename = segments[-1].casefold()
+    if any(basename.endswith(ext) for ext in _PRIVATE_SUFFIXES):
+        return ""
+    if sanitize_tool_result_for_log(raw) != raw:
+        return ""
+    return raw
+
+
+def _non_negative_ms(value: Any) -> Optional[int]:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if not math.isfinite(value) or value < 0:
+        return None
+    return int(round(value))
+
+
+def live_tool_row(payload):
+    """The inline label is host-derived, never an arbitrary field from a handler."""
+    row = dict(payload)
+    row.pop("display_target", None)
+    if row.get("type") in {CALL_STARTED, CALL_SETTLED, CALL_WAIT_ENDED, "tool_call_finished"}:
+        if target := safe_tool_target(row.get("tool"), row.get("args"), via=row.get("via")):
+            row["display_target"] = target
+    return row
+
+
+def finished_tool_meta(tool, published):
+    """Only typed presentation facts follow a settlement onto the companion finished frame."""
+    fields = {}
+    if published.get("refused_step") is True:
+        fields.update((k, published[k]) for k in ("refused_step", "control_reason") if k in published)
+    if (outcome := published.get("operation_outcome")) is not None:
+        fields["operation_outcome"] = outcome if outcome in ("completed", "completed_no_effect") else "unknown"
+    if tool == "update_focus" and isinstance(published.get("published_focus"), str):
+        fields["published_focus"] = published["published_focus"]
+    return {"tool_result_meta": fields} if fields else {}
+
+
 def replay_evidence(drive_root: pathlib.Path, task_id: str, want: int = 200, *, iter_objects=None,
                     list_archives=None, memory=None, stat=None) -> Dict[str, Any]:
     """Bounded canonical invocation facts for history, independent of frozen wait metrics.
@@ -310,17 +419,30 @@ def replay_evidence(drive_root: pathlib.Path, task_id: str, want: int = 200, *, 
             legacy["wait_ended"] |= row.get("type") == CALL_WAIT_ENDED
             legacy["unknown"] |= row.get("type") == CALL_STARTED
             continue  # separate observations, never guessed joins to modern/live calls
+        via = (call.get("settled") or {}).get("via") or (call.get("started") or {}).get("via")
+        target = safe_tool_target(
+            call.get("tool"),
+            (call.get("settled") or {}).get("args")
+            or (call.get("started") or {}).get("args")
+            or call.get("args"),
+            via=via,
+        )
         base = {"key": f"tool:{task_id}:{call['invocation_id']}", "tool": call.get("tool"),
-                "receipt": bool(routing_action_for_tool(call.get("tool")))}
+                "receipt": bool(routing_action_for_tool(call.get("tool"))),
+                **({"target": target} if target else {})}
         for slot, fact in (("started", "started"), ("wait_ended", "wait_ended"), ("settled", "settled")):
             row = call.get(slot)
             if row is not None:
+                elapsed = _non_negative_ms(row.get("elapsed_ms")) if slot == "settled" else None
+                waited = _non_negative_ms(row.get("waited_ms")) if slot == "wait_ended" else None
                 observations.append({**base, "fact": fact, "live": False,
                     "receipt": base["receipt"] or row.get("completion_control") is True,
                     "hostError": row.get("status") == "host_error",
                     # The row's own recorded host time, as written; a row without one stays without
                     # (never reconstructed), so a reader can order a call by its first observation.
                     **({"ts": row["ts"]} if isinstance(row.get("ts"), str) and row["ts"] else {}),
+                    **({"elapsed_ms": elapsed} if elapsed is not None else {}),
+                    **({"waited_ms": waited} if waited is not None else {}),
                     **(_settled_evidence(row, call.get("started") or {}) if slot == "settled" else {"status": "unknown"})})
     return {"observations": observations, "legacy": legacy, "coverage": coverage}
 
@@ -351,7 +473,14 @@ def _settled_evidence(row: Dict[str, Any], started: Dict[str, Any]) -> Dict[str,
     held = status in SAFETY_HELD_STATUSES or is_plain_step_refusal(row)
     failed = bool(row.get("is_error")) or status == "host_error"
     if not held and status != HOST_INTERRUPTED and not failed and status not in _HANDLED_TOOL_REFUSALS:
-        return {"status": "ok", **_check_verdict(row)}
+        extra = {"recorded_status": status} if isinstance(status, str) and status and status not in _KNOWN_OK_BUCKETS else {}
+        meta = row.get("tool_result_meta")
+        if isinstance(meta, dict) and isinstance(meta.get("operation_outcome"), str):
+            value = meta["operation_outcome"]
+            extra["operationOutcome"] = value if value in ("completed", "completed_no_effect") else "unknown"
+        if row.get("tool") == "update_focus" and isinstance(meta, dict) and isinstance(meta.get("published_focus"), str):
+            extra["publishedFocus"] = meta["published_focus"]
+        return {"status": "ok", **extra, **_check_verdict(row)}
     counted = "held" if held else status if status == HOST_INTERRUPTED or not failed else "error"
     if refusal := _refusal_evidence(row):
         return {"status": counted, **_check_verdict(row), **refusal}

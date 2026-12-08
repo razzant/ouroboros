@@ -262,7 +262,7 @@ export function keepSelection(doc) {
 }
 
 const intactRange = ([start, , end]) => start.isConnected && end.isConnected;
-function restoreSelection(doc, scope, { active, caret, selection, ranges, endpoints }, partial = false) {
+export function restoreSelection(doc, scope, { active, caret, selection, ranges, endpoints }, partial = false) {
     if (active && scope.contains?.(active) && doc.activeElement !== active) restoreFocusWithoutReveal(active);
     if (caret) restoreTextControlCaret(active, caret);
     const connected = partial ? ranges.filter(intactRange) : ranges.every(intactRange) ? ranges : [];
@@ -515,10 +515,11 @@ export function createLiveCardTimelineRenderer({ withStableViewport, buildTimeli
 const CARD_HEADER = [
     '[data-live-summary-button]', '[data-live-title]', '[data-live-activity]',
     '[data-live-meta]', '.chat-live-actions', '.chat-live-project-card-btn',
+    '.chat-subagents-group-btn', '.chat-worklog-btn',
 ];
 
 // Each separately scrolling box clips only its own content.
-const BOUNDED_BOX = '[data-live-timeline], .chat-live-line-body-full, [data-review-attempt-detail]';
+const BOUNDED_BOX = '[data-live-timeline], .chat-live-line-body-full, [data-review-attempt-detail], .chat-worklog-list';
 const TRANSIENT_NOTE = '.msg-routing-annotation, .msg-routing-actions, .msg-pending, [data-ingress-unconfirmed]';
 
 /** An explicit exact-line landing scrolls every clipping owner before the feed. */
@@ -546,6 +547,13 @@ function updateInnerFade(previous, line) {
  * Capture the first timestamped node in the read band and restore its exact offset after a mutation.
  */
 export function createTimelineAnchors({ messagesDiv, liveCardRecords, band = () => null }) {
+    const closestClass = (el, className) => {
+        for (let cur = el; cur && cur !== messagesDiv; cur = cur.parentElement) {
+            if (cur.classList?.contains?.(className)) return cur;
+        }
+        return null;
+    };
+
     function captureVisibleTimelineAnchor(excludeNode = null, { inPlace = true } = {}) {
         // Anchor a timestamped message, not Load older or a typing bubble.
         const nodes = Array.from(messagesDiv.children).filter(
@@ -589,15 +597,19 @@ export function createTimelineAnchors({ messagesDiv, liveCardRecords, band = () 
         // child summary or timeline line. Preserve that visible boundary, not
         // merely the root card whose own top may be far above the viewport.
         let node = topNode;
-        if (!topNode.dataset?.historyId && !topNode.classList.contains('chat-live-card')) {
+        if (!topNode.dataset?.historyId && !topNode.classList.contains('chat-live-card')
+                && !topNode.classList.contains('chat-subagents-run')
+                && !topNode.classList.contains('chat-worklog-run')) {
             // Media owns a layout wrapper around keyed bubbles, the saved preview (chat_preview.js) its rows.
             // Save the physical child being read, not an unidentifiable wrapper.
             node = [...(topNode.querySelectorAll?.('[data-history-id], [data-preview-history-id]') || [])]
                 .find(child => child.getBoundingClientRect().bottom > bandTop) || topNode;
         }
-        if (topNode.classList.contains('chat-live-card')) {
+        if (topNode.classList.contains('chat-live-card') || topNode.classList.contains('chat-subagents-run')
+                || topNode.classList.contains('chat-worklog-run')) {
             const selector = [
-                '.chat-live-card', '[data-live-summary-button]', '[data-live-title]', '[data-live-activity]',
+                '.chat-live-card', '.chat-subagents-group-btn', '.chat-worklog-btn', '.chat-worklog-row',
+                '[data-live-summary-button]', '[data-live-title]', '[data-live-activity]',
                 '[data-live-meta]', '.chat-live-actions', '.chat-live-line', '[data-review-section]',
                 '[data-review-hydrate-status]', '[data-review-group]', '[data-review-attempt]',
                 '[data-review-attempt-detail]', '.chat-live-project-card-btn',
@@ -690,6 +702,50 @@ export function createTimelineAnchors({ messagesDiv, liveCardRecords, band = () 
             card = card.parentElement?.closest?.('.chat-live-card') || null;
         }
 
+        const splitRun = node.classList?.contains('chat-subagents-run') ? node
+            : (node.matches?.('.chat-subagents-group-btn') ? closestClass(node, 'chat-subagents-run') : null);
+        const splitGroupChildId = splitRun
+            ? (Array.from(splitRun.children || []).find((c) => c.classList?.contains('chat-live-card')
+                && c.classList.contains('subagent'))?.dataset?.taskId || '')
+            : '';
+        const splitHistoryId = splitRun?.dataset?.historySource && splitRun.dataset.historyOffset
+            ? `${splitRun.dataset.historySource}:${splitRun.dataset.historyOffset}` : '';
+        const nodeHistoryId = (el) => el?.dataset?.sourceHistoryId || el?.dataset?.historyId
+            || (el?.dataset?.historySource && el.dataset.historyOffset
+                ? `${el.dataset.historySource}:${el.dataset.historyOffset}` : '');
+        const worklogWrap = node.classList?.contains('chat-worklog') ? node
+            : (node.matches?.('.chat-worklog-btn, .chat-worklog-row') ? closestClass(node, 'chat-worklog') : null);
+        const worklogTaskId = worklogWrap
+            ? (worklogWrap.dataset?.worklogFor
+                || worklogWrap.querySelector?.('.chat-worklog-btn')?.dataset?.worklogToggle
+                || cardChain[0]?.taskId || '')
+            : '';
+        const worklogRow = Boolean(worklogWrap && node.matches?.('.chat-worklog-row'));
+        const worklogMatchedRow = worklogRow
+            ? node
+            : (worklogWrap
+                ? (Array.from(worklogWrap.querySelectorAll?.('.chat-worklog-row') || [])
+                    .find((row) => row.dataset?.worklogKey) || null)
+                : null);
+        const worklogKey = worklogMatchedRow?.dataset?.worklogKey || '';
+        const worklogOwner = worklogTaskId ? liveCardRecords.get(worklogTaskId) : null;
+        const worklogMatchedItem = worklogKey && worklogOwner?.items
+            ? worklogOwner.items.find((it) => (it.dedupeKey === worklogKey || it.dedupeKey === `${worklogKey}:check`
+                || it.occurrenceKey === worklogKey) && (it.sourceHistoryId || it.historyId))
+            : null;
+        const worklogFallbackItem = !worklogMatchedItem && worklogOwner?.items
+            ? worklogOwner.items.find((it) => it.sourceHistoryId || it.historyId)
+            : null;
+        const worklogHistoryId = worklogWrap
+            ? (nodeHistoryId(worklogMatchedRow)
+                || worklogMatchedItem?.sourceHistoryId || worklogMatchedItem?.historyId
+                || nodeHistoryId(worklogWrap)
+                || (worklogOwner?.root?.dataset?.historySource && worklogOwner.root.dataset.historyOffset
+                    ? `${worklogOwner.root.dataset.historySource}:${worklogOwner.root.dataset.historyOffset}` : '')
+                || worklogOwner?.root?.dataset?.sourceHistoryId || worklogOwner?.root?.dataset?.historyId
+                || (worklogOwner?.historyIds?.size ? worklogOwner.historyIds.values().next().value : '')
+                || worklogFallbackItem?.sourceHistoryId || worklogFallbackItem?.historyId || '')
+            : '';
         const ts = topNode.dataset?.ts || '';
         const anchorRole = CARD_HEADER.find((candidate) => node.matches?.(candidate)) || '';
         const lineKey = node.matches?.('.chat-live-line') ? (node.dataset?.liveLineKey || '') : '';
@@ -701,8 +757,14 @@ export function createTimelineAnchors({ messagesDiv, liveCardRecords, band = () 
             // The line's physical source selects its page; its immutable row or
             // lifecycle key below selects the line inside that page's mixed card.
             historyId: lineItem?.historyId || lineItem?.sourceHistoryId
+                || worklogHistoryId
                 || node.closest?.('[data-history-id]')?.dataset?.historyId
-                || node.dataset?.previewHistoryId || topNode.dataset?.historyId || '',
+                || node.dataset?.previewHistoryId || topNode.dataset?.historyId
+                || splitHistoryId || '',
+            ...(splitGroupChildId ? { splitGroupChildId } : {}),
+            ...(worklogTaskId ? { worklogTaskId } : {}),
+            ...(worklogKey ? { worklogKey } : {}),
+            ...(worklogRow ? { worklogRow: true } : {}),
             reviewKey: ['reviewAttemptDetail', 'reviewAttempt', 'reviewGroup', 'reviewSection']
                 .find(key => node.dataset?.[key]) || '',
             reviewValue: node.dataset?.reviewAttemptDetail || node.dataset?.reviewAttempt
@@ -775,7 +837,43 @@ export function createTimelineAnchors({ messagesDiv, liveCardRecords, band = () 
             return false;
         };
 
-        if (restoreNode(anchor.node, anchor.offset)) return true;
+        const isHidden = (el) => {
+            for (let cur = el; cur && cur !== messagesDiv; cur = cur.parentElement) {
+                if (cur.hidden) return true;
+            }
+            return false;
+        };
+        const worklogOwnerOf = (wrap) => wrap?.dataset?.worklogFor
+            || wrap?.querySelector?.('.chat-worklog-btn')?.dataset?.worklogToggle
+            || wrap?.closest?.('.chat-live-card')?.dataset?.taskId || '';
+        const ownsLiveAnchor = (node) => {
+            if (!node) return false;
+            if (anchor.splitGroupChildId) {
+                if (isHidden(node)) return false;
+                const group = (node.classList?.contains('chat-subagents') || node.classList?.contains('chat-subagents-run'))
+                    ? node : (closestClass(node, 'chat-subagents') || closestClass(node, 'chat-subagents-run'));
+                if (!group || isHidden(group)) return false;
+                return Array.from(group.children || []).some((c) => c.classList?.contains('chat-live-card')
+                    && c.classList.contains('subagent') && c.dataset?.taskId === anchor.splitGroupChildId);
+            }
+            if (anchor.worklogTaskId || anchor.worklogKey) {
+                if (isHidden(node)) return false;
+                const wrap = node.classList?.contains('chat-worklog') ? node : closestClass(node, 'chat-worklog');
+                if (!wrap || isHidden(wrap)) return false;
+                if (anchor.worklogTaskId && worklogOwnerOf(wrap) !== anchor.worklogTaskId) return false;
+                if (anchor.worklogRow) {
+                    if (!node.matches?.('.chat-worklog-row')) return false;
+                    return !anchor.worklogKey || node.dataset?.worklogKey === anchor.worklogKey;
+                }
+                if (anchor.worklogKey) {
+                    return Array.from(wrap.querySelectorAll?.('.chat-worklog-row') || [])
+                        .some((row) => row.dataset?.worklogKey === anchor.worklogKey);
+                }
+            }
+            return true;
+        };
+
+        if (ownsLiveAnchor(anchor.node) && restoreNode(anchor.node, anchor.offset)) return true;
         // The saved node found: its owner timeline puts it back at its offset
         // there (that scroll moves the node), then its own box scrolls. A box
         // that is missing, or an own box that cannot reach its scroll, is not
@@ -783,7 +881,7 @@ export function createTimelineAnchors({ messagesDiv, liveCardRecords, band = () 
         // still takes the exact feed offset, and a reflowed earlier row only
         // moves the box around it.
         const restoreSaved = (node) => {
-            const timeline = node.closest?.('[data-live-timeline]'), inner = innerBox(node);
+            const timeline = node.closest?.('[data-live-timeline]') || closestClass(node, 'chat-worklog-list'), inner = innerBox(node);
             let settled = true;
             if (Number.isFinite(anchor.timelineOffset)) {
                 const offset = () => node.getBoundingClientRect().top - timeline.getBoundingClientRect().top;
@@ -800,8 +898,59 @@ export function createTimelineAnchors({ messagesDiv, liveCardRecords, band = () 
             return restoreNode(node, anchor.offset) && (settled || !exact);
         };
 
+        if (anchor.splitGroupChildId) {
+            const child = liveCardRecords.get(anchor.splitGroupChildId);
+            const parent = child?.root?.parentElement;
+            const group = parent && (parent.classList?.contains('chat-subagents') || parent.classList?.contains('chat-subagents-run'))
+                && !isHidden(parent) ? parent : null;
+            if (group) {
+                const target = anchor.anchorRole
+                    ? (Array.from(group.children || []).find((c) => c.matches?.(anchor.anchorRole)) || group)
+                    : group;
+                if (!isHidden(target) && isRendered(target)) return restoreSaved(target);
+                if (target !== group && isRendered(group)) return restoreSaved(group);
+            }
+            if (exact) return false;
+        }
+        if (anchor.worklogTaskId) {
+            const record = liveCardRecords.get(anchor.worklogTaskId);
+            const wraps = Array.from(messagesDiv.querySelectorAll?.('.chat-worklog') || [])
+                .filter((el) => worklogOwnerOf(el) === anchor.worklogTaskId && !isHidden(el) && isRendered(el));
+            if (record?.worklogEl && messagesDiv.contains(record.worklogEl) && !isHidden(record.worklogEl)
+                    && isRendered(record.worklogEl) && !wraps.includes(record.worklogEl)) {
+                wraps.push(record.worklogEl);
+            }
+            let matchedWrap = null, matchedRow = null;
+            if (anchor.worklogKey) {
+                for (const wrap of wraps) {
+                    const row = Array.from(wrap.querySelectorAll?.('.chat-worklog-row') || [])
+                        .find((item) => item.dataset?.worklogKey === anchor.worklogKey);
+                    if (row) { matchedWrap = wrap; matchedRow = row; break; }
+                }
+            } else if (!exact || wraps.length === 1) {
+                matchedWrap = wraps[0] || null;
+            }
+            if (matchedWrap) {
+                if (anchor.worklogRow) {
+                    if (matchedRow && !isHidden(matchedRow) && isRendered(matchedRow)) return restoreSaved(matchedRow);
+                    if (!exact) {
+                        const btn = Array.from(matchedWrap.children || []).find((c) => c.matches?.('.chat-worklog-btn')) || matchedWrap;
+                        if (!isHidden(btn) && isRendered(btn)) return restoreSaved(btn);
+                        if (btn !== matchedWrap && isRendered(matchedWrap)) return restoreSaved(matchedWrap);
+                    }
+                } else {
+                    const target = anchor.anchorRole
+                        ? (Array.from(matchedWrap.children || []).find((c) => c.matches?.(anchor.anchorRole)) || matchedWrap)
+                        : matchedWrap;
+                    if (!isHidden(target) && isRendered(target)) return restoreSaved(target);
+                    if (target !== matchedWrap && isRendered(matchedWrap)) return restoreSaved(matchedWrap);
+                }
+            }
+            if (exact) return false;
+        }
         const historyId = anchor.historyId || anchor.id;
-        if (historyId && !anchor.lineKey && !anchor.reviewKey && !anchor.anchorRole) {
+        if (historyId && !anchor.lineKey && !anchor.reviewKey && !anchor.anchorRole
+                && !anchor.splitGroupChildId && !anchor.worklogTaskId && !anchor.worklogKey) {
             const node = Array.from(messagesDiv.querySelectorAll('[data-history-id]'))
                 .find(item => item.dataset.historyId === historyId);
             if (isRendered(node)) return restoreSaved(node);
@@ -828,7 +977,7 @@ export function createTimelineAnchors({ messagesDiv, liveCardRecords, band = () 
                     && candidate.closest('.chat-live-card') === ownerCard);
             if (isRendered(line)) return restoreSaved(line);
         }
-        if (ownerCard && anchor.anchorRole) {
+        if (ownerCard && anchor.anchorRole && !anchor.worklogTaskId && !anchor.splitGroupChildId) {
             const roleNode = Array.from(ownerCard.querySelectorAll(anchor.anchorRole))
                 .find((candidate) => candidate.closest('.chat-live-card') === ownerCard);
             if (isRendered(roleNode)) return restoreSaved(roleNode);
@@ -842,7 +991,14 @@ export function createTimelineAnchors({ messagesDiv, liveCardRecords, band = () 
         }
         if (cardOnly) return restoreFallback();
 
-        let node = isRendered(anchor.topNode) ? anchor.topNode : null;
+        const topNodeOwned = anchor.topNode && (
+            (!anchor.splitGroupChildId && !anchor.worklogTaskId)
+            || (!anchor.topNode.classList?.contains?.('chat-worklog')
+                && !anchor.topNode.classList?.contains?.('chat-subagents-run')
+                && !anchor.topNode.classList?.contains?.('chat-subagents'))
+            || ownsLiveAnchor(anchor.topNode)
+        );
+        let node = topNodeOwned && isRendered(anchor.topNode) ? anchor.topNode : null;
         if (!node && anchor.clientMessageId) {
             node = Array.from(messagesDiv.children).find(
                 (item) => item.dataset?.clientMessageId === anchor.clientMessageId
@@ -869,7 +1025,7 @@ export function createTimelineAnchors({ messagesDiv, liveCardRecords, band = () 
             .map(({ historyId, clientMessageId, offset }) => ({ historyId, clientMessageId, offset }));
         // A bounded box scrolls on its own: the node keeps its offset inside its
         // owner timeline, and its own full output or Review detail its scroll.
-        const timeline = node?.closest?.('[data-live-timeline]'), inner = node && innerBox(node);
+        const timeline = node?.closest?.('[data-live-timeline]') || closestClass(node, 'chat-worklog-list'), inner = node && innerBox(node);
         return { ...fields, cardChain: (cardChain || []).map(({ taskId, offset }) => ({ taskId, offset })),
             ...(savedFallbacks.length ? { fallbacks: savedFallbacks } : {}),
             ...(timeline && messagesDiv.contains(timeline) ? { timelineOffset:

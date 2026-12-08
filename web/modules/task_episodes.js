@@ -214,7 +214,7 @@ export function createTaskEpisodes({ records, reanchor, activity, follow = () =>
             const codes = disclosure.querySelector('.chat-episode-codes');
             codes.textContent = reasonCodesNote(facts.codes);
             codes.hidden = !codes.textContent;
-            for (const content of [previous.detailsEl, previous.timelineEl, previous.reviewSummaryEl,
+            for (const content of [previous.worklogEl, previous.detailsEl, previous.timelineEl, previous.reviewSummaryEl,
                 previous.reviewsHostEl, previous.subagentsEl]) {
                 if (content && content.parentNode !== disclosure) { disclosure.appendChild(content); changed = true; }
             }

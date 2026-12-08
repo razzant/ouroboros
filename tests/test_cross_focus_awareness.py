@@ -41,8 +41,10 @@ def test_root_focus_persists_and_terminal_race_refuses(tmp_path, monkeypatch):
     assert "FOCUS_SOURCE_UNRESOLVED" in refused and "JOURNAL_READ_SNAPSHOT_CHANGED" in refused
     assert "focus" not in read_result(tmp_path, "root")
     assert events == []
+    ctx._active_builtin_tool_result = None
     result = _update_focus(ctx, "Investigating the migration seam", {"reader": "journal_read", "project_id": "alpha"})
     assert result.startswith("OK: focus[root]")
+    assert dict(ctx._active_builtin_tool_result.meta) == {"published_focus": "Investigating the migration seam"}
     stored = read_result(tmp_path, "root")
     assert stored["focus"]["text"] == "Investigating the migration seam"
     assert events[0]["type"] == "task_focus_updated"

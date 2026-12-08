@@ -244,7 +244,7 @@ const CONTROL_KIND = {
     execution_deadline: 'time_limit', absolute_ceiling: 'time_limit', spend_limit_global: 'spend_limit',
     spend_limit_root: 'spend_limit', task_ended: 'task_ended', "the call's end": 'call_end',  // live_tool_lane.CALL_END
 };
-const interruptedBy = (reason) => {
+export const interruptedBy = (reason) => {
     const kind = Object.hasOwn(CONTROL_KIND, reason) ? CONTROL_KIND[reason] : 'other';
     return tr(`task.interrupted.${kind}`, INTERRUPTED_BY[kind]);
 };

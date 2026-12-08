@@ -179,8 +179,9 @@ export function hydrateOpenSettledChild(record, hydrate) {
     measure(needed, visible => { if (visible) hydrate(record.groupId, null, needed); });
 }
 
-export function hydrateRevealedChildren(record, records, hydrate) {
-    const host = record.episodeDisclosure || record.root;
+export function hydrateRevealedChildren(record, records, hydrate, container = null) {
+    const host = container || record?.episodeDisclosure || record?.root;
+    if (!host) return;
     for (const child of host.querySelectorAll('.chat-live-card.subagent[data-expanded="1"][data-finished="1"]')) {
         hydrateOpenSettledChild(records.get(child.dataset.taskId), hydrate);
     }

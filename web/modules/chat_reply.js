@@ -26,7 +26,7 @@ export const REPLY_ICON = '<svg viewBox="0 0 16 16" width="14" height="14" fill=
 const TARGET_MS = 1600;
 const HEADER_CLEARANCE = 72;
 const ROLE_NAMES = ['user', 'assistant', 'system'];
-const ROWS = '.chat-bubble, .chat-live-card';
+const ROWS = '.chat-bubble, .chat-live-card, .chat-subagents-run, .chat-worklog-run';
 
 /** The row a host-derived quote would repeat: the visible row right above `node` (its own work card is part of it). */
 function rowAbove(node) {
@@ -463,6 +463,17 @@ export function createChatReplies({ chatId, feed, input, composerArea = null, ke
         return true;
     }
 
+    function syncDerivedQuotesFor(bubbles) {
+        decks.schedule();
+        let changed = false;
+        for (const bubble of bubbles || []) {
+            if (bubble?.isConnected && bubble.classList?.contains('chat-bubble')) {
+                if (syncDerivedQuote(bubble)) changed = true;
+            }
+        }
+        return changed;
+    }
+
     function syncDerivedQuotes(around = null) {
         decks.schedule();  // a landed row may join, split or end a run of notes
         if (!around) {
@@ -624,6 +635,7 @@ export function createChatReplies({ chatId, feed, input, composerArea = null, ke
         start,
         syncCard,
         syncDerivedQuotes,
+        syncDerivedQuotesFor,
         reveal,
         draws,
         /** The room's search of its saved messages (chat_search.js): Cmd+F on a Mac, Ctrl+F elsewhere, and "+". */

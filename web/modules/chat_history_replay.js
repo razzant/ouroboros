@@ -152,7 +152,9 @@ export function messageIdentity(text, role, timestamp, isProgress, opts, chatId)
         'systemType', 'taskId', 'projectId', 'projectName', 'taskName', 'handoffId',
         'originId', 'completionLimitation', 'deliveryId', 'letterPartKey',
     ].map(key => [key, opts[key] || '']));
-    const ts = timestamp || new Date().toISOString();
+    const fromHistory = Boolean(opts?.fromHistory || opts?.historyId || opts?.historyPosition
+        || opts?.reply?.history_id || opts?.reply?.history_position);
+    const ts = timestamp || (fromHistory ? '' : new Date().toISOString());
     meta.ownerChatId = ownerRowRoom(opts.reply, chatId);
     const legacyKey = buildMessageKey(role, text, ts, { ...meta, isProgress, chatId });
     return { meta, ts, legacyKey, messageKey: messagePlacementKey(opts, legacyKey),

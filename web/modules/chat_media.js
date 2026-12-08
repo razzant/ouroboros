@@ -267,6 +267,8 @@ export function createChatMedia({
     onDomWrite = (mutate) => mutate(),
     replies = null,
     composer = () => null,
+    isReplayActive = () => false,
+    canMergeMedia = () => true,
 }) {
     const disposers = new Set();
     const resourceOwners = new Map();
@@ -323,7 +325,8 @@ export function createChatMedia({
         const role = msg.role === 'user' ? 'user' : 'assistant';
         const bubble = document.createElement('div');
         bubble.className = `chat-bubble ${role}`;
-        const rawTs = msg.ts || new Date().toISOString();
+        const fromHistory = isReplayActive() || Boolean(msg.history_id || msg.history_position);
+        const rawTs = msg.ts || (fromHistory ? '' : new Date().toISOString());
         const timeFmt = formatMsgTime(rawTs);
         const timeHtml = timeFmt
             ? `<div class="msg-time" title="${escapeHtmlAttr(timeFmt.full)}">${escapeHtml(timeFmt.short)}</div>`
@@ -954,7 +957,7 @@ export function createChatMedia({
         const sourceAfter = !msg.history_id || Number(existing?.dataset.ts) < Date.parse(msg.ts || '')
             || Number(existing?.dataset.ts) === Date.parse(msg.ts || '')
                 && Number(existing?.dataset.historyOffset) <= Number(msg.history_position?.offset);
-        if (existing && isFeedTailWrapper(existing) && sourceAfter) {
+        if (existing && isFeedTailWrapper(existing) && sourceAfter && canMergeMedia(existing, bubble)) {
             const grid = existing.querySelector(gridSelector);
             if (!grid) return false;
             grid.appendChild(item);

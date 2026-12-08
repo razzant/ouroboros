@@ -17,7 +17,7 @@
  *   hydrate?: (record: Object, wasOpen: boolean) => void, // the card owner decides if shown Details need a read
  * }} owners
  */
-export function createHistoryReveal({ pager, reading, feed, records, present, expand = () => {}, hydrate = () => {}, pin = () => {} }) {
+export function createHistoryReveal({ pager, reading, feed, records, present, expand = () => {}, expandSubagents = () => {}, hydrate = () => {}, pin = () => {} }) {
     // One history read for a navigation (the pager lets a window read in flight finish first): null once
     // the reader has moved on.
     async function read(isCurrent, load, claim = true) {
@@ -30,8 +30,12 @@ export function createHistoryReveal({ pager, reading, feed, records, present, ex
     // Where a landing for a task goes: its card, else its own row of the conversation, else the exact
     // row the read named; null when the page holds nothing of it to show.
     function landing(taskId, anchor) {
-        const card = records.get(taskId)?.root;
-        if (card?.isConnected) return card;
+        const record = records.get(taskId);
+        const card = record?.root;
+        if (card?.isConnected) {
+            if (record.isSubagent) expandSubagents(record);
+            return card;
+        }
         const own = [...feed.querySelectorAll('[data-task-id]')].find((node) => node.dataset.taskId === taskId);
         if (own) return own;
         const id = anchor?.history_id;
@@ -67,6 +71,7 @@ export function createHistoryReveal({ pager, reading, feed, records, present, ex
             const record = [...records.values()].find(record => record.root?.dataset.portal !== '1' && record.items?.some(names));
             for (let owner = record; owner && !opened.has(owner); owner = records.get(owner.parentGroupId)) {
                 if (owner.root?.dataset.portal === '1') return null;
+                if (owner.isSubagent) expandSubagents(owner);
                 disclose(owner);
                 if (owner.episodeDisclosure) owner.episodeDisclosure.open = true;
             }
@@ -74,6 +79,7 @@ export function createHistoryReveal({ pager, reading, feed, records, present, ex
         }
         for (let node = target?.parentElement; node && node !== feed; node = node.parentElement) {
             if (node.matches?.('details')) node.open = true;
+            if (node.classList?.contains('chat-subagents')) expandSubagents(node);
             const record = records.get(node.dataset.taskId);
             if (node.matches?.('.chat-live-card') && record) disclose(record);
         }
@@ -112,7 +118,11 @@ export function createHistoryReveal({ pager, reading, feed, records, present, ex
             const card = anchor?.cardChain?.find((link) => link.node?.dataset?.historySource)?.node.dataset;
             const id = anchor?.historyId || (card ? `${card.historySource}:${card.historyOffset}` : '')
                 || anchor?.fallbacks?.find((f) => f.historyId)?.historyId || '';
-            return { anchor, cursor: (id && pager.pageOf?.(id)) || null, present };
+            const worklogIds = anchor?.worklogTaskId ? [...(records.get(anchor.worklogTaskId)?.historyIds || [])] : [];
+            const cursor = (id && pager.pageOf?.(id))
+                || worklogIds.map((hid) => pager.pageOf?.(hid)).find(Boolean)
+                || null;
+            return { anchor, cursor, present };
         },
         // The page around a task: `{ target }` to land on; `{ state }` 'absent' (no message of it in this
         // room's history), 'moved' (another room's) or 'unknown' (the read could not tell, or its drawn page

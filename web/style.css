@@ -4004,21 +4004,424 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
 
 /* Helpers' outcomes belong to their root's Details (owner 09.11, A): under a FINISHED root that is collapsed, a finished
    helper card folds away (the Details disclosure's accessible name still counts "N children"); a helper still running,
-   or one with a running helper of its own, stays in view (the live picture of the work), and an open root shows every
-   helper under its facts and timeline as before. The same rule holds at every depth. A helper folds as the root settles,
-   at its own settle when it finishes later, or when the last running helper it holds finishes. */
-.chat-live-card[data-finished="1"]:not([data-expanded="1"]) > .chat-subagents > .chat-live-card.subagent[data-finished="1"]:not(:has(.chat-live-card[data-finished="0"])) {
+   or one with a running helper of its own, stays in view (the live picture of the work), and an open root or an
+   explicitly opened subagent group shows every helper. */
+.chat-live-card[data-finished="1"]:not([data-expanded="1"]) > .chat-subagents:not([data-group-expanded="1"]) > .chat-live-card.subagent[data-finished="1"]:not(:has(.chat-live-card[data-finished="0"])),
+.chat-subagents.chat-subagents-run[data-parent-finished="1"]:not([data-group-expanded="1"]) > .chat-live-card.subagent[data-finished="1"]:not(:has(.chat-live-card[data-finished="0"])) {
     display: none;
 }
 
-/* The folded container keeps no blank band of its own; while a helper stays in view under it, the inset stays. */
-.chat-live-card[data-finished="1"]:not([data-expanded="1"]) > .chat-subagents {
+/* The folded container keeps no blank band of its own; while a group trigger or live helper stays in view, the inset stays. */
+.chat-live-card[data-finished="1"]:not([data-expanded="1"]) > .chat-subagents:not([data-subagent-count]) {
     margin-block-end: 0;
 }
 
 .chat-live-card[data-finished="1"]:not([data-expanded="1"]) > .chat-subagents:has(> .chat-live-card.subagent[data-finished="0"], > .chat-live-card.subagent .chat-live-card[data-finished="0"]) {
     margin-block-end: var(--space-3);
 }
+
+/* Keep the one card, its controls and status sources. The group is a quiet disclosure,
+   not a second feed or a copy of the children. Brand colour identifies a driver only. */
+.chat-subagents:where([data-subagent-count]) { padding-inline: 0; border: 0; gap: 0; margin-inline: var(--space-3); }
+.chat-live-card:not([data-finished="1"]) > .chat-subagents[data-group-expanded="0"] > .chat-live-card.subagent,
+.chat-subagents.chat-subagents-run:not([data-parent-finished="1"])[data-group-expanded="0"] > .chat-live-card.subagent { display: none; }
+/* Chronological feed-level subagent launch group (split from its parent card by an intervening message or row):
+   uses the same Ouroboros work-card surface, measure, rest shadow, and collapsible disclosure as inline groups. */
+.chat-subagents.chat-subagents-run {
+    align-self: flex-start;
+    width: var(--feed-measure);
+    margin: 0;
+    padding: var(--space-1) var(--space-2);
+    border: 0;
+    border-radius: var(--radius-object);
+    background: var(--voice-ouroboros-card);
+    box-shadow: var(--elev-rest);
+    overflow: hidden;
+    container-type: inline-size;
+    container-name: livecard;
+}
+.chat-subagents.chat-subagents-run[data-group-expanded="1"],
+.chat-subagents.chat-subagents-run[data-parent-finished="1"]:has(> .chat-live-card.subagent[data-finished="0"], > .chat-live-card.subagent .chat-live-card[data-finished="0"]) {
+    padding-block-end: var(--space-2);
+}
+.chat-subagents-group-btn {
+    display: flex; align-items: center; gap: var(--space-2); min-width: 0; width: 100%; min-height: 44px;
+    padding: var(--space-1) var(--space-2); background: transparent; border: 0; border-radius: var(--radius-inner);
+    font: inherit; text-align: start; color: var(--text-secondary); cursor: pointer;
+}
+@media (hover: hover) { .chat-subagents-group-btn:hover { background: var(--voice-ouroboros-tray); } }
+.chat-subagents-group-btn:focus-visible { outline: 2px solid var(--focus-accent-border); outline-offset: -2px; }
+.chat-subagents-group-btn[aria-expanded="true"] > svg { transform: rotate(180deg); }
+.chat-subagents-copy { flex: 1; min-width: 0; display: grid; gap: 2px; font-size: var(--type-meta); line-height: 1.3; }
+.chat-subagents-copy strong { color: var(--text-primary); font-weight: 600; }
+.chat-subagents-status-text { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.chat-subagents-avatars { display: inline-flex; align-items: center; flex: none; }
+.chat-agent-circle, .chat-agent-overflow {
+    width: 24px; height: 24px; flex: none; display: inline-grid; place-items: center; border-radius: 50%;
+    background: var(--surface-object-opaque); color: var(--text-primary);
+}
+/* An external SVG does not inherit the circle's currentColor. Only Codex uses black monochrome artwork. */
+:root:not([data-theme="light"]) .chat-agent-circle > img[data-avatar-driver="codex"] { filter: invert(1); }
+.chat-agent-overflow { width: auto; min-width: 24px; padding-inline: 5px; font-size: var(--type-meta); font-weight: 600; background: var(--voice-ouroboros-tray-hover); color: var(--text-primary); }
+.chat-subagents-avatars > * + * { margin-inline-start: -6px; box-shadow: -2px 0 var(--voice-ouroboros-card); }
+.chat-row-avatar { position: absolute; inset-inline-start: var(--space-2); inset-block-start: var(--space-2); }
+.chat-subagents[data-subagent-count] > .chat-live-card.subagent { margin: 0; box-shadow: none; border-radius: 0; background: var(--voice-ouroboros-tray); }
+.chat-subagents[data-subagent-count] > .chat-live-card.subagent + .chat-live-card.subagent { border-top: 1px solid var(--divider); }
+.chat-subagents[data-subagent-count] > .chat-live-card.subagent:nth-child(2) { border-start-start-radius: var(--radius-inner); border-start-end-radius: var(--radius-inner); }
+.chat-subagents[data-subagent-count] > .chat-live-card.subagent:last-child { border-end-start-radius: var(--radius-inner); border-end-end-radius: var(--radius-inner); }
+.chat-subagents[data-subagent-count] > .chat-live-card.subagent > .chat-live-summary-button { position: relative; padding-block: 6px 2px; padding-inline: 40px var(--space-2); }
+.chat-subagents[data-subagent-count] > .chat-live-card.subagent > .chat-live-foot { padding-block: 0 4px; padding-inline: 40px var(--space-2); }
+/* A dot in a single row repeats its own canonical phase; the collapsed stack has no dots. */
+.chat-row-avatar::after { content: ''; position: absolute; inset: auto -1px -1px auto; width: 7px; height: 7px; border-radius: 50%; background: var(--text-meta); box-shadow: 0 0 0 2px var(--voice-ouroboros-tray); }
+.chat-live-summary-button:has(> .chat-live-summary [data-chip-tone="live"]) > .chat-row-avatar::after { background: var(--tone-crimson-word); }
+.chat-live-summary-button:has(> .chat-live-summary [data-chip-tone="ok"]) > .chat-row-avatar::after { background: var(--green); }
+.chat-live-summary-button:has(> .chat-live-summary [data-chip-tone="failed"]) > .chat-row-avatar::after { background: var(--red); }
+.chat-live-summary-button:has(> .chat-live-summary [data-chip-tone="owner"]) > .chat-row-avatar::after { background: var(--amber); }
+.chat-subagents[data-subagent-count] .chat-live-summary { align-items: center; }
+.chat-subagents[data-subagent-count] .chat-live-title { order: -1; flex: 1; min-width: 0; }
+.chat-subagents[data-subagent-count] .chat-live-summary-main { flex: 0 1 auto; }
+/* Compact nested subagent rows already carry an accessible driver avatar mark and keep exact harness facts in Details:
+   hide duplicate identity and absent-outcome chips with their separator; keep model, actionable exceptions and timing. */
+.chat-subagents[data-subagent-count] > .chat-live-card.subagent > .chat-live-foot .chat-live-meta-executor-part[data-executor-detail-only="1"] { display: none; }
+.chat-subagents[data-subagent-count] > .chat-live-card.subagent > .chat-live-foot:not(:has(> .chat-live-meta > :not(.chat-live-meta-executor-part[data-executor-detail-only="1"]), > .chat-live-foot-end > .chat-live-review-summary:not([hidden]), > .chat-live-foot-end > .chat-live-actions > *)) { display: none; }
+.chat-live-card[data-portal="1"] > .chat-live-thinking,
+.chat-live-thinking[hidden] { display: none; }
+.chat-live-thinking { margin: 0 20px var(--space-2); }
+.chat-thinking-btn {
+    display: flex; align-items: center; gap: var(--space-2); width: 100%; min-width: 0; min-height: 36px;
+    padding: var(--space-1) var(--space-2); background: var(--voice-ouroboros-tray); border: 0; border-radius: var(--radius-inner);
+    font: inherit; font-size: var(--type-meta); line-height: var(--line-meta); text-align: start; color: var(--text-secondary); cursor: pointer;
+    transition: var(--motion-tone);
+}
+@media (hover: hover) { .chat-thinking-btn:hover { background: var(--voice-ouroboros-tray-hover); } }
+.chat-thinking-btn:focus-visible { outline: 2px solid var(--focus-accent-border); outline-offset: -2px; }
+.chat-thinking-btn[aria-expanded="true"] { border-end-start-radius: 0; border-end-end-radius: 0; }
+.chat-thinking-btn[aria-expanded="true"] > .chat-live-chevron { transform: rotate(180deg); }
+.chat-thinking-label { color: var(--text-primary); font-weight: 500; white-space: nowrap; flex: none; }
+.chat-thinking-preview { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: var(--text-secondary); }
+.chat-thinking-time { flex: none; white-space: nowrap; color: var(--text-meta); font-variant-numeric: tabular-nums; margin-inline-start: auto; }
+.chat-thinking-btn > .chat-live-chevron { flex: none; }
+.chat-thinking-time[hidden] + .chat-live-chevron { margin-inline-start: auto; }
+.chat-thinking-body {
+    padding: 0 var(--space-3) var(--space-2); background: var(--voice-ouroboros-tray);
+    border-end-start-radius: var(--radius-inner); border-end-end-radius: var(--radius-inner);
+}
+.chat-thinking-body[hidden] { display: none; }
+.chat-thinking-text {
+    margin: 0; padding-top: var(--space-1); border-top: 1px solid var(--divider);
+    font-size: var(--type-meta); line-height: 1.45; color: var(--text-secondary);
+    overflow-wrap: anywhere; white-space: pre-wrap;
+}
+@media (pointer: coarse) { .chat-thinking-btn { min-height: 44px; } }
+
+/* Compact borderless T3-style work-log timeline: summarizes consecutive relevant tool calls by observed
+   tool counts, expands in place into an indented scrollable per-invocation list, and splits cleanly across
+   intervening visible speech barriers without adding a second card frame. */
+.chat-live-card[data-portal="1"] > .chat-worklog,
+.chat-worklog[hidden] { display: none; }
+.chat-live-card > .chat-worklog { margin: 0 20px var(--space-2); }
+.chat-live-card.subagent > .chat-worklog { margin: 0 var(--space-2) var(--space-1); }
+.chat-subagents[data-subagent-count] > .chat-live-card.subagent > .chat-worklog { margin-inline: 40px var(--space-2); }
+.chat-worklog.chat-worklog-run {
+    align-self: flex-start;
+    width: var(--feed-measure);
+    max-width: 100%;
+    margin: 0;
+    padding: 0 var(--space-1);
+    border: 0;
+    background: transparent;
+    box-shadow: none;
+}
+.chat-worklog-btn {
+    display: flex;
+    align-items: center;
+    gap: var(--space-2);
+    width: 100%;
+    min-width: 0;
+    min-height: 30px;
+    padding: 4px var(--space-2);
+    background: transparent;
+    border: 0;
+    border-radius: var(--radius-inner);
+    font: inherit;
+    font-size: var(--type-body);
+    line-height: var(--line-meta);
+    text-align: start;
+    color: var(--text-secondary);
+    cursor: pointer;
+    transition: var(--motion-tone);
+}
+@media (hover: hover) { .chat-worklog-btn:hover { background: var(--tone-quiet-hover); } }
+.chat-worklog-btn:focus-visible { outline: 2px solid var(--focus-accent-border); outline-offset: -2px; }
+.chat-worklog-btn[aria-expanded="true"] > .chat-live-chevron { transform: rotate(180deg); }
+.chat-worklog-glyph {
+    flex: none;
+    display: inline-grid;
+    place-items: center;
+    width: 14px;
+    height: 14px;
+    color: var(--text-meta);
+}
+.chat-worklog[data-tone="live"] > .chat-worklog-btn > .chat-worklog-glyph { color: var(--status-live-fg, var(--tone-crimson-word)); }
+.chat-worklog[data-tone="warn"] > .chat-worklog-btn > .chat-worklog-glyph { color: var(--status-warn-fg); }
+.chat-worklog[data-tone="error"] > .chat-worklog-btn > .chat-worklog-glyph { color: var(--status-error-fg); }
+.chat-worklog-counts {
+    flex: 0 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+    font-weight: 500;
+    color: var(--text-secondary);
+}
+.chat-worklog[data-tone="live"] > .chat-worklog-btn > .chat-worklog-counts { color: var(--text-primary); }
+.chat-worklog-meta {
+    flex: 0 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+    color: var(--text-meta);
+}
+.chat-worklog-meta::before { content: "· "; }
+.chat-worklog[data-tone="error"] > .chat-worklog-btn > .chat-worklog-meta { color: var(--status-error-fg); }
+.chat-worklog[data-tone="warn"] > .chat-worklog-btn > .chat-worklog-meta { color: var(--status-warn-fg); }
+.chat-worklog[data-tone="live"] > .chat-worklog-btn > .chat-worklog-meta { color: var(--status-live-fg, var(--tone-crimson-word)); }
+.chat-worklog-header-time {
+    flex: none;
+    white-space: nowrap;
+    margin-inline-start: auto;
+    font-variant-numeric: tabular-nums;
+    color: var(--text-meta);
+}
+.chat-worklog-btn > .chat-live-chevron { flex: none; color: var(--text-meta); }
+.chat-worklog-header-time[hidden] + .chat-live-chevron { margin-inline-start: auto; }
+.chat-worklog-list {
+    margin: 2px 0 4px var(--space-2);
+    padding: 2px 0 2px var(--space-2);
+    border-inline-start: 1.5px solid var(--divider);
+    max-height: 240px;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+}
+.chat-worklog-list[hidden] { display: none; }
+.chat-worklog-list { overscroll-behavior: contain; }
+.chat-worklog-tool[hidden] { display: none; }
+.chat-worklog-row:has(.chat-worklog-tool[hidden]) .chat-worklog-target { font-family: inherit; }
+.chat-worklog-row {
+    display: flex;
+    flex-direction: column;
+    border-radius: var(--radius-inner);
+    font-size: var(--type-meta);
+    line-height: var(--line-meta);
+    color: var(--text-secondary);
+    transition: var(--motion-tone);
+}
+.chat-worklog-row-head,
+.chat-worklog-row-btn {
+    position: relative;
+    display: flex;
+    align-items: center;
+    gap: var(--space-2);
+    width: 100%;
+    min-width: 0;
+    min-height: 26px;
+    padding: 3px 6px;
+    border: 0;
+    border-radius: var(--radius-inner);
+    background: transparent;
+    font: inherit;
+    line-height: inherit;
+    text-align: start;
+    color: inherit;
+    transition: var(--motion-tone);
+}
+.chat-worklog-row-head {
+    user-select: text;
+    -webkit-user-select: text;
+}
+.chat-worklog-row-btn {
+    cursor: pointer;
+}
+@media (hover: hover) {
+    .chat-worklog-row-btn:hover { background: var(--tone-quiet-hover); }
+}
+.chat-worklog-row-btn:focus-visible { outline: 2px solid var(--focus-accent-border); outline-offset: -2px; }
+.chat-worklog-row-glyph {
+    flex: none;
+    display: inline-grid;
+    place-items: center;
+    width: 14px;
+    height: 14px;
+    color: var(--text-meta);
+}
+.chat-worklog-row[data-status="calling"] .chat-worklog-row-glyph { color: var(--status-live-fg, var(--tone-crimson-word)); }
+.chat-worklog-row[data-status="error"] .chat-worklog-row-glyph { color: var(--status-error-fg); }
+.chat-worklog-row:is([data-status="wait_ended"], [data-status="held"], [data-status="interrupted"], [data-status="refused"], [data-status="check_failed"], [data-status="inspection_required"]) .chat-worklog-row-glyph { color: var(--status-warn-fg); }
+.chat-worklog-main {
+    flex: 1 1 0;
+    min-width: 0;
+    display: flex;
+    align-items: baseline;
+    gap: 6px;
+    overflow: hidden;
+}
+.chat-worklog-tool {
+    flex: none;
+    max-width: 45%;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+    font-size: var(--type-body);
+    color: var(--text-secondary);
+}
+.chat-worklog-tool:has(+ .chat-worklog-target[hidden]) {
+    max-width: 100%;
+    color: var(--text-primary);
+}
+.chat-worklog-target {
+    flex: 1 1 0;
+    min-width: 0;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+    font-family: var(--font-mono);
+    font-size: calc(var(--type-body) - 1px);
+    color: var(--text-primary);
+}
+.chat-worklog-target[hidden] { display: none; }
+.chat-worklog-time {
+    flex: none;
+    white-space: nowrap;
+    font-size: calc(var(--type-meta) - 1px);
+    font-variant-numeric: tabular-nums;
+    color: var(--text-meta);
+}
+.chat-worklog-time[hidden] { display: none; }
+.chat-worklog-status {
+    flex: none;
+    white-space: nowrap;
+    font-size: calc(var(--type-meta) - 1px);
+    font-weight: 500;
+    color: var(--text-meta);
+}
+.chat-worklog-status[data-tone="live"] { color: var(--status-live-fg, var(--tone-crimson-word)); }
+.chat-worklog-status[data-tone="warn"] { color: var(--status-warn-fg); }
+.chat-worklog-status[data-tone="error"] { color: var(--status-error-fg); }
+.chat-worklog-row-chevron {
+    flex: none;
+    display: inline-grid;
+    place-items: center;
+    width: 14px;
+    height: 14px;
+    color: var(--text-meta);
+    transition: var(--motion-tone), transform var(--motion-fade) var(--ease-sheet);
+}
+.chat-worklog-row-chevron > svg {
+    width: 12px;
+    height: 12px;
+}
+@media (prefers-reduced-motion: reduce) {
+    .chat-worklog-row-chevron { transition: none; }
+}
+@media (hover: hover) {
+    .chat-worklog-row-btn:hover > .chat-worklog-row-chevron { color: var(--text-primary); }
+}
+.chat-worklog-row-btn[aria-expanded="true"] > .chat-worklog-row-chevron {
+    color: var(--text-primary);
+    transform: rotate(90deg);
+}
+/* Ordinary settled actions need no repeated Done badge. Their full timing and
+   outcome stay accessible; interruptions and errors remain visible, and an open
+   row hands timing to its subordinate inline detail rather than repeating it. */
+.chat-worklog-row[data-row-expanded="1"] .chat-worklog-time,
+.chat-worklog-row:not(:focus-within):not(:hover) .chat-worklog-time,
+.chat-worklog-row[data-quiet-success="true"]:not(:focus-within):not(:hover) .chat-worklog-status,
+.chat-worklog-row[data-quiet-success="true"][data-row-expanded="1"] .chat-worklog-status {
+    position: absolute;
+    inline-size: 1px;
+    block-size: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+}
+.chat-worklog-detail {
+    margin: 1px 6px 5px 28px;
+    padding: 2px 0 2px var(--space-2);
+    border-inline-start: 1.5px solid var(--divider);
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+    user-select: text;
+    -webkit-user-select: text;
+}
+.chat-worklog-row[data-row-expanded="1"] { background: var(--tone-quiet-hover); }
+.chat-worklog-row-btn[aria-expanded="true"] { background: transparent; }
+@media (prefers-reduced-motion: no-preference) {
+    .chat-worklog-list:not([hidden]), .chat-worklog-detail:not([hidden]) {
+        animation: worklog-reveal var(--motion-fade) var(--ease-sheet);
+    }
+}
+@keyframes worklog-reveal { from { opacity: 0; } to { opacity: 1; } }
+.chat-worklog-detail[hidden] { display: none; }
+.chat-worklog-detail-path {
+    font-family: var(--font-mono);
+    font-size: calc(var(--type-meta) - 1px);
+    line-height: 1.4;
+    color: var(--text-primary);
+    overflow-wrap: anywhere;
+}
+.chat-worklog-detail-path[hidden] { display: none; }
+.chat-worklog-detail-note {
+    font-size: var(--type-meta);
+    line-height: 1.4;
+    color: var(--text-secondary);
+    overflow-wrap: anywhere;
+    white-space: pre-wrap;
+}
+.chat-worklog-detail-note[hidden] { display: none; }
+.chat-worklog-detail-note[data-tone="live"] { color: var(--status-live-fg, var(--tone-crimson-word)); }
+.chat-worklog-detail-note[data-tone="warn"] { color: var(--status-warn-fg); }
+.chat-worklog-detail-note[data-tone="error"] { color: var(--status-error-fg); }
+.chat-worklog-detail-meta {
+    font-size: calc(var(--type-meta) - 1px);
+    line-height: 1.35;
+    color: var(--text-meta);
+    font-variant-numeric: tabular-nums;
+    overflow-wrap: anywhere;
+}
+.chat-worklog-detail-meta[hidden],
+.chat-worklog-detail-tool[hidden],
+.chat-worklog-detail-sep[hidden],
+.chat-worklog-detail-facts[hidden] { display: none; }
+.chat-worklog-detail-tool {
+    font-family: var(--font-mono);
+}
+@media (max-width: 600px) {
+    .chat-worklog-btn { flex-wrap: wrap; }
+    .chat-worklog-counts { white-space: normal; }
+    .chat-worklog-target { white-space: normal; overflow-wrap: anywhere; }
+    .chat-worklog-detail { margin-inline-start: 20px; }
+}
+@container chatcol (max-width: 620px) {
+    .chat-worklog-detail { margin-inline-start: 20px; }
+}
+.chat-worklog-gap {
+    padding: 4px 6px 2px;
+    font-size: calc(var(--type-meta) - 1px);
+    line-height: 1.35;
+    color: var(--text-meta);
+}
+.chat-worklog-gap[hidden] { display: none; }
+@media (pointer: coarse) {
+    .chat-worklog-btn { min-height: 44px; }
+    .chat-worklog-row-btn { min-height: var(--touch-target-min, 44px); }
+}
+.chat-scroll-step { position: absolute; bottom: calc(100% + var(--space-1)); inset-inline-end: calc(var(--room-gutter, 16px) + var(--control-h-float) + var(--space-2)); max-width: min(32rem, calc(100% - var(--control-h-float) - 48px)); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: var(--type-meta); pointer-events: none; padding: 4px 10px; border-radius: var(--pill-radius); color: var(--text-secondary); background: var(--surface-float); box-shadow: var(--elev-float); }
+.chat-scroll-step[hidden] { display: none; }
+body.keyboard-open [data-short-room] .chat-scroll-step { display: none; }
 
 /* The one narrow-column rule: any chat column of 620px or less (a phone, a
    narrow Project panel) gives bubbles and root cards its full width, without the

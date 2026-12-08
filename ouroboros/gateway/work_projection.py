@@ -30,9 +30,8 @@ log = logging.getLogger(__name__)
 # documents that projection held anyway; the results are shared read-only.
 _RESULTS: Dict[str, Dict[str, Tuple[tuple, dict]]] = {}
 _RESULTS_LOCK = threading.Lock()
-# The census's execution facts for a member (gateway/state.py), never a work's identity.
-_EXECUTION_FACTS = frozenset({"running", "owner_pause_warm", "owner_wait", "cancel_pending", "nothing_to_stop",
-                              "tail_unknown"})
+# Only a recorded name or continuation edge can identify a work; execution and focus cannot.
+_IDENTITY_FACTS = frozenset({"continuation", "original_task_id", "suggested_name", "title"})
 
 
 def _first_name(*sources: Mapping[str, Any]) -> str:
@@ -338,7 +337,7 @@ def _work_of(root_id: str, raw: Mapping[str, Mapping[str, Any]], obs: _Observati
             break
         facts = raw.get(current) or {}
         # A census entry that only says whether the episode runs carries no identity: its stored result does.
-        source = facts if set(facts) - _EXECUTION_FACTS else obs.result(current) or {}
+        source = facts if _IDENTITY_FACTS.intersection(facts) else obs.result(current) or {}
         continuation = _continuation(source)
         if continuation.get("work_id"):
             work_id = str(continuation["work_id"])
@@ -800,11 +799,20 @@ def _project(drive_root: Any, owners: List[Mapping[str, Any]], raw: Dict[str, Ma
         if verdicts is not None:  # the work keeps its home; where each of its owner actions stands is the measurement's
             for member in members:
                 ws.settle_actions(member, str(room_row.get("chat_id") or 0), verdicts, moved, unconfirmed)
+        current_id = str(episode["task_id"])
+        durable = obs.result(current_id) if current_row is not None else None
+        raw_focus = (facts or {}).get("focus")
+        stored = durable or {}
+        focus = raw_focus if isinstance(raw_focus, dict) and raw_focus.get("author_task_id", current_id) == current_id else None
+        stored_focus = stored.get("focus")
+        if not current_row or stored.get("status") in _TRULY_TERMINAL_STATUSES:
+            focus = None  # a settled author cannot still publish a live step through a lagging census
+        elif isinstance(stored_focus, dict) and stored_focus.get("author_task_id") == current_id and stored_focus.get("text"):
+            focus = stored_focus  # canonical publication precedes the queue notification; roll_up_work strips source details
         work = ws.roll_up_work(work_id, members, episode=episode, name=name, room=room_row.get("chat_id"),
-                               focus=(facts or {}).get("focus"), runs=entry["runs"], outcome=outcome,
+                               focus=focus, runs=entry["runs"], outcome=outcome,
                                gaps=[{"reason": "episode_record_unavailable", "task_id": root}
                                      for root in sorted(entry["roots"] & obs.unverified)])
-        current_id = str(episode["task_id"])
         # The root owns a queue/direct row, an open run or an accepted lookup-only start: the cascade Stop
         # already reaches each (queue_transitions.task_subtree_is_live). No other unknown start adds a Stop target.
         # Every other root is the earlier attempt; a retry attempt's own original stands for the same episode. An
@@ -821,7 +829,6 @@ def _project(drive_root: Any, owners: List[Mapping[str, Any]], raw: Dict[str, Ma
                                    earlier_check=checkable)
         from ouroboros.owner_model import eligibility
 
-        durable = obs.result(current_id) if current_row is not None else None
         if (durable and current_state["activity"] in {"working", "queued", "waiting"}
                 and not eligibility(durable) and durable.get("status") not in _TRULY_TERMINAL_STATUSES):
             controls.append({"action": "model", "target": current_id})

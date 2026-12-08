@@ -211,12 +211,61 @@ function toolCallKey(evt, groupId) {
     return `tool:${groupId}:observation:${legacyToolObservations.get(evt)}`;
 }
 
-const toolObservation = (evt, groupId, status) => ({
-    key: toolCallKey(evt, groupId), status, receipt: Boolean(evt.routing_action) || evt.completion_control === true, tool: evt.tool || '',
-    fact: (evt.type || evt.event) === 'tool_call_started' ? 'started'
-        : ['tool_call_timeout', 'tool_timeout'].includes(evt.type || evt.event) ? 'wait_ended' : 'settled',
-    hostError: evt.status === 'host_error', live: evt._live_tool_frame === true,
-});
+export function safeVerificationFact(ver) {
+    if (!ver || typeof ver !== 'object' || ver.status !== 'fail') return null;
+    const out = { status: 'fail' };
+    if (typeof ver.contract_kind === 'string' && ver.contract_kind) out.contract_kind = ver.contract_kind;
+    if (typeof ver.kind === 'string' && ver.kind) out.kind = ver.kind;
+    if (typeof ver.expected_match === 'string' && ver.expected_match) out.expected_match = ver.expected_match;
+    if (typeof ver.matched === 'boolean') out.matched = ver.matched;
+    if (typeof ver.paths_named === 'boolean') out.paths_named = ver.paths_named;
+    return out;
+}
+
+function toolObservation(evt, groupId, status) {
+    const type = evt.type || evt.event;
+    const ts = typeof evt.ts === 'string' && evt.ts ? evt.ts
+        : typeof evt.timestamp === 'string' && evt.timestamp ? evt.timestamp : '';
+    const target = typeof evt.display_target === 'string' ? evt.display_target : '';
+    const elapsedMs = typeof evt.elapsed_ms === 'number' && Number.isFinite(evt.elapsed_ms) && evt.elapsed_ms >= 0
+        ? Math.round(evt.elapsed_ms)
+        : typeof evt.duration_sec === 'number' && Number.isFinite(evt.duration_sec) && evt.duration_sec >= 0
+            ? Math.round(evt.duration_sec * 1000) : null;
+    const waitedMs = typeof evt.waited_ms === 'number' && Number.isFinite(evt.waited_ms) && evt.waited_ms >= 0
+        ? Math.round(evt.waited_ms) : null;
+    const controlReason = typeof evt.control_reason === 'string' && evt.control_reason ? evt.control_reason
+        : typeof evt.tool_result_meta?.control_reason === 'string' && evt.tool_result_meta.control_reason
+            ? evt.tool_result_meta.control_reason : '';
+    const fact = type === 'tool_call_started' ? 'started'
+        : ['tool_call_timeout', 'tool_timeout'].includes(type) ? 'wait_ended' : 'settled';
+    const recordedStatus = fact === 'settled' && typeof evt.status === 'string' && evt.status ? evt.status : '';
+    const verification = fact === 'settled'
+        ? safeVerificationFact(evt.verification || evt.tool_result_meta?.verification) : null;
+    return {
+        key: toolCallKey(evt, groupId),
+        status,
+        receipt: Boolean(evt.routing_action) || evt.completion_control === true,
+        tool: evt.tool || '',
+        fact,
+        hostError: evt.status === 'host_error',
+        live: evt._live_tool_frame === true,
+        ...(ts ? { ts } : {}),
+        ...(target ? { target } : {}),
+        ...(evt.tool === 'update_focus' && fact === 'settled' && status === 'ok'
+            && typeof evt.tool_result_meta?.published_focus === 'string'
+            ? { publishedFocus: evt.tool_result_meta.published_focus } : {}),
+        ...(elapsedMs !== null ? { elapsedMs } : {}),
+        ...(waitedMs !== null ? { waitedMs } : {}),
+        ...(fact === 'settled' && Number.isInteger(evt.exit_code) ? { exitCode: evt.exit_code } : {}),
+        ...(fact === 'settled' && typeof evt.signal === 'string' && evt.signal ? { signal: evt.signal } : {}),
+        ...(fact === 'settled' && evt.timed_out === true ? { timedOut: true } : {}),
+        ...(verification ? { checkFailed: true, verification } : {}),
+        ...(typeof evt.tool_result_meta?.operation_outcome === 'string' ? { operationOutcome: evt.tool_result_meta.operation_outcome } : {}),
+        ...(controlReason ? { controlReason } : {}),
+        ...(recordedStatus ? { recordedStatus } : {}),
+        ...(evt.tool_result_meta?.refused_step === true ? { refusedStep: true } : {}),
+    };
+}
 
 function describeStartupChecks(checks) {
     if (!checks || typeof checks !== 'object') return '';

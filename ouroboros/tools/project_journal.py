@@ -927,8 +927,14 @@ def _update_focus(ctx: ToolContext, text: str, source_ref: Any, work_name: Any =
                     log.debug("work name event failed for %s", target, exc_info=True)
     receipt = f"OK: focus[{task_id}] updated (authored_at={focus['authored_at']})."
     if named:
-        return f"{receipt} Work name set: {named!r}."
-    return f"{receipt} work_name ignored: {naming_refused}." if naming_refused else receipt
+        receipt += f" Work name set: {named!r}."
+    elif naming_refused:
+        receipt += f" work_name ignored: {naming_refused}."
+    # Give the chat work log only the accepted public line, never the source it cites
+    # or the proposed text of a refused update. Keep the existing string receipt.
+    from ouroboros.tools.tool_result import ToolResult, _publish_tool_result
+    return _publish_tool_result(ctx, ToolResult(status="ok", code="OK", text=receipt,
+                                                meta={"published_focus": focus["text"]}))
 
 
 def journal_tail_digest(project_id: str, *, limit: int = 40) -> str:

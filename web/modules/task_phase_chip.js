@@ -19,19 +19,31 @@ export function liveCardCountBits(notes, children) {
 }
 
 // The count beside Details says those bits for the card's own notes and its direct child cards (a nested card
-// counts its own), written only on change.
-function directSubagentCount(record) {
-    return record?.subagentsEl?.querySelectorAll(':scope > .chat-live-card.subagent').length || 0;
+// counts its own; a root counts both inline children and split chronological feed runs), written only on change.
+function directSubagentNodesCount(container) {
+    if (!container?.children) return 0;
+    let count = 0;
+    for (const node of container.children) {
+        if (node?.classList?.contains('chat-live-card') && node.classList.contains('subagent')) count += 1;
+    }
+    return count;
+}
+
+function splitSubagentCount(record) {
+    if (!record || record.isSubagent) return 0;
+    return Number.isFinite(record.splitSubagentCount) && record.splitSubagentCount > 0
+        ? record.splitSubagentCount : 0;
 }
 
 export function updateLiveCardCount(record) {
     if (!record?.countEl) return;
-    const children = directSubagentCount(record);
-    // Children keep the card's opened facts and notes short (style.css), so they stay in reach below them.
+    const inlineChildren = directSubagentNodesCount(record.subagentsEl);
+    const totalChildren = inlineChildren + splitSubagentCount(record);
+    // Inline children keep the card's opened facts and notes short (style.css), so they stay in reach below them.
     const flagged = 'children' in record.root.dataset;
-    if (children > 0 && !flagged) record.root.dataset.children = '1';
-    else if (!children && flagged) delete record.root.dataset.children;
-    const bits = liveCardCountBits(record.items.length, children);
+    if (inlineChildren > 0 && !flagged) record.root.dataset.children = '1';
+    else if (!inlineChildren && flagged) delete record.root.dataset.children;
+    const bits = liveCardCountBits(record.items.length, totalChildren);
     const hidden = bits.length === 0;
     const text = bits.join(' · ');
     if (record.countEl.hidden !== hidden) record.countEl.hidden = hidden;

@@ -118,7 +118,7 @@ export function executorChip(evt, known = null) {
         // A dispatched route's terminal record without run evidence stays explicitly unknown. A selection that ended before any
         // dispatch (cancelled while queued, refused at admission) had no run to lose: it keeps its executor and request (`undispatched`,
         // worded at paint: executorTitle), no missing-receipt warning or promise of one, unless its card saw a start (`dispatchedEnd`, cardExecutorChip).
-        const unknown = { ...chip(false, 'run outcome unknown', `The ${name} route was assigned${modelClause}, but this terminal record has no delegated-run evidence; the run outcome is unknown${report && `. ${report}`}`), ended, dispatched: true, ...history };
+        const unknown = { ...chip(false, 'run outcome unknown', `The ${name} route was assigned${modelClause}, but this terminal record has no delegated-run evidence; the run outcome is unknown${report && `. ${report}`}`), outcomeUnknown: true, ended, dispatched: true, ...history };
         if (ended) return base.dispatched ? unknown : { ...chip(false, '', `Selected ${name}${modelClause}; no dispatch was recorded before it ended`), ended, undispatched: { model: asked || '' }, dispatchedEnd: unknown };
         // Evidence rides TERMINAL frames only, so a live frame proves nothing
         // either way, and under the pre-start charter the leaf usually IS running
@@ -187,6 +187,7 @@ export function executorChip(evt, known = null) {
         : unresolved ? 'unverified' : 'failed';
     const okPart = `${ok} ok${notOk ? `, ${notOk} ${notOkWord}` : ''}`;
     const unsettled = Math.max(0, started - settled);
+    const outcomeUnknown = !counted && !notOk && !unsettled;
     const phrase = notOk ? (settled === 1 ? `run ${notOkWord}` : `${notOk} of ${settled} runs ${notOkWord}`)
         : unsettled ? `${unsettled} of ${started} runs not settled` : (counted ? '' : 'run outcome unknown');
     const accessClauses = [];
@@ -209,7 +210,8 @@ export function executorChip(evt, known = null) {
     const settledRunModel = singleSuccess && models.length === 1 ? models[0] : '';
     const modelPart = models.length ? ` — ${settledRunModel ? 'successful run model' : 'models observed across settled runs'}: ${models.join(', ')}` : '';
     return receipt({ ...chip(true, phrase, withSubstrate(`Delegated to your ${name} account — ${runsPart} settled${counted ? ` (${okPart})` : ''}, ${costPart}`)
-        + unresolvedTitle + unsettledTitle + accessPart + modelPart), settledRunModel });
+        + unresolvedTitle + unsettledTitle + accessPart + modelPart + (outcomeUnknown ? ' — run outcome unknown' : '')), settledRunModel,
+        ...(outcomeUnknown && { outcomeUnknown }) });
 }
 
 // Sticky-card precedence (adversarial wave B-ADV-2): an evidence-bearing (receipt) chip is never downgraded by a later

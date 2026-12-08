@@ -1076,8 +1076,8 @@ def _chat_activities_snapshot(drive_root, task_bindings, direct_rows, pending_ro
         from ouroboros.gateway.work_projection import tree_review_reads
         for task_id, row, started_at in running_rows:
             if task_id in census_ids:  # a conversation turn the lane carries is already its own direct row,
-                if work_facts is not None and not owners_only and row.get("silence_attention"):  # its silence: RUNNING's
-                    work_facts.setdefault(task_id, {})["silence_attention"] = row["silence_attention"]
+                if work_facts is not None and not owners_only and (extra := {k: row[k] for k in ("silence_attention", "focus") if row.get(k)}):
+                    work_facts.setdefault(task_id, {}).update(extra)
                 continue
             if task_id:
                 root = _census_is_root(task_id, row, availability)

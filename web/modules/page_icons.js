@@ -101,6 +101,19 @@ export function renderSkillIcon(spec, { size = 16, className = '' } = {}) {
 // (effort_chip.js wraps it in its own 20×20 filled svg).
 export const PIN_BODY = regular('pin');
 
+// Compact 14px work-log category glyphs (one per action family, decorative beside the real tool/target words).
+const worklogSvg = (body) => strokeIcon(body, 14).replace('<svg ', '<svg aria-hidden="true" focusable="false" ');
+export const WORKLOG_ICONS = {
+    note: fillIcon(filled('brain-circuit'), 14),
+    read: worklogSvg('<path d="M2 12s3.5-6 10-6 10 6 10 6-3.5 6-10 6-10-6-10-6Z"/><circle cx="12" cy="12" r="2.75"/>'),
+    terminal: worklogSvg('<polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/>'),
+    edit: worklogSvg('<path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/>'),
+    search: worklogSvg('<circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/>'),
+    web: worklogSvg('<circle cx="12" cy="12" r="9"/><path d="M3 12h18"/><path d="M12 3a14 14 0 0 1 0 18"/><path d="M12 3a14 14 0 0 0 0 18"/>'),
+    tool: worklogSvg('<path d="M14.7 6.3a4 4 0 0 0-5.4 5.4l-5.3 5.3a1.5 1.5 0 0 0 2.1 2.1l5.3-5.3a4 4 0 0 0 5.4-5.4l-2.3 2.3-2.1-2.1 2.3-2.3Z"/>'),
+    chevronRight: fillIcon(regular('chevron-right'), 14),
+};
+
 // The shell's control glyphs, each once: back (‹), the one close (×), the one more (⋯), the
 // chevron, the magnifier of Find a project, the plus and the minus beside it (the reader's zoom), a Project row's Pin
 // and its slashed Unpin, and the move grip (⠿) of a Widgets card. Fluent Regular (actions inside controls); a control's
