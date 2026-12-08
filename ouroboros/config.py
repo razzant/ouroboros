@@ -429,8 +429,7 @@ def get_context_mode() -> str:
     snap = _settings_integrity._TASK_SETTINGS.get()
     if snap is not None and snap.settings.get("OUROBOROS_CONTEXT_MODE"):
         return normalize_context_mode(snap.settings["OUROBOROS_CONTEXT_MODE"])
-    default_val = str(defaults_for_settings_document(SETTINGS_PATH.exists())["OUROBOROS_CONTEXT_MODE"])
-    return normalize_context_mode(_settings_file_value("OUROBOROS_CONTEXT_MODE", default_val))
+    return normalize_context_mode(_saved_or_default("OUROBOROS_CONTEXT_MODE"))
 
 
 def get_owner_context_mode() -> str:
@@ -459,10 +458,16 @@ def _settings_file_value(key: str, default: str) -> str:
     there turns ``max -> low`` into ``low -> low`` and the gate opens. Absent/corrupt = the fail-closed default."""
     try:
         disk_settings = json.loads(SETTINGS_PATH.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, ValueError):  # ValueError: bytes that are not UTF-8, text that is not JSON
         return default
     value = disk_settings.get(key, default) if isinstance(disk_settings, dict) else default
     return str(value if _disk_setting_present(value) else default)
+
+
+def _saved_or_default(key: str) -> str:
+    """A disk-authored setting as read outside a task: its saved value, else what an absent key reads with or without
+    a settings document (``defaults_for_settings_document``), an unreadable one included."""
+    return _settings_file_value(key, str(defaults_for_settings_document(SETTINGS_PATH.exists())[key]))
 
 
 def _guard_context_mode_lowering(settings: dict, *, allow_context_lowering: bool = False) -> None:
@@ -518,6 +523,10 @@ def prepare_settings_for_persist(settings: dict, *, authored_keys: Sequence[str]
             if "OUROBOROS_CONTEXT_MODE_AUTO_LOW" in stored and "OUROBOROS_CONTEXT_MODE_AUTO_LOW" not in settings:
                 carried["OUROBOROS_CONTEXT_MODE_AUTO_LOW"] = stored["OUROBOROS_CONTEXT_MODE_AUTO_LOW"]
             settings = {**carried, **settings}
+    if isinstance(stored, dict):  # a saved Safety level the write leaves out stays: its absence would move the level in
+        # force (the owner's to the existing document's Full); only the writer's ``unset``, applied after, removes it.
+        settings = {**{key: stored[key] for key in ("OUROBOROS_SAFETY_MODE", "OUROBOROS_CONSCIOUSNESS_SAFETY_MODE")
+                       if key in stored and key not in settings}, **settings}
     carry_fresh_low = (stored is None and not env_context
                        and settings.get("OUROBOROS_CONTEXT_MODE") == "low")
     prepared = {k: v for k, v in settings.items() if k not in unauthored and not (
@@ -529,6 +538,21 @@ def prepare_settings_for_persist(settings: dict, *, authored_keys: Sequence[str]
             and (carry_fresh_low or "OUROBOROS_CONTEXT_MODE" in authored or _settings_file_value("OUROBOROS_CONTEXT_MODE", ""))
         )
         and str(v) == str(doc_defaults.get(k, "")))}
+    if stored is None:  # this write creates the document: once it exists, an absent owner key reads the existing
+        # document's Full and an owner key alone seeds the own-life one, so a new install's two levels land with it.
+        # Only the owner's level may be left to the operator's variable or the deployment: the next locked read
+        # saves an own-life level whatever the environment says, and no level is ever copied from the environment.
+        for key in ("OUROBOROS_SAFETY_MODE", "OUROBOROS_CONSCIOUSNESS_SAFETY_MODE"):
+            factory, named = str(SETTINGS_DEFAULTS[key]), settings.get(key)
+            if _disk_setting_present(named) and (key in authored or str(named).strip().lower() != factory):
+                prepared[key] = named  # this write's own choice: the ratchet below judges it
+            elif key == "OUROBOROS_SAFETY_MODE" and (
+                    key in authored or os.environ.get(key) or _deployment_policy.choice_refusal(key, factory)):
+                prepared.pop(key, None)  # the variable or the deployment decides, or took back the owner's named Full
+            else:
+                prepared[key] = factory
+        # Each level where this write's own view has it, so a later save that changes nothing writes the same bytes.
+        prepared = {key: prepared[key] for key in (*settings, *prepared) if key in prepared}
     if GITHUB_LOCAL_REVISION not in authored:
         prepared.pop(GITHUB_LOCAL_REVISION, None)
         if stored and GITHUB_LOCAL_REVISION in stored:
@@ -565,9 +589,10 @@ def _guard_safety_mode_lowering(settings: dict, *, allow_safety_lowering: bool =
     if runtime_mode_at_least(get_runtime_mode(), "cyber_pro"):
         return
     raw = _settings_integrity.read_settings_json_verified(SETTINGS_PATH)
-    previous = normalize_consciousness_safety(raw if isinstance(raw, dict) else {})
+    previous = {**defaults_for_settings_document(SETTINGS_PATH.exists()),
+                **normalize_consciousness_safety(raw if isinstance(raw, dict) else {})}
     for key in ("OUROBOROS_SAFETY_MODE", "OUROBOROS_CONSCIOUSNESS_SAFETY_MODE"):
-        previous_mode = normalize_safety_mode(previous.get(key, "full"))
+        previous_mode = normalize_safety_mode(previous[key])
         next_mode = normalize_safety_mode(settings.get(key, previous_mode))
         if _SAFETY_MODE_RANK[next_mode] < _SAFETY_MODE_RANK[previous_mode] and not allow_safety_lowering:
             raise PermissionError(
@@ -961,32 +986,20 @@ def save_settings(
     settings: dict,
     *,
     allow_elevation: bool = False,
-    onboarding_safety_default: bool = False,
 ) -> None:
     """Persist a view; only an owner writer's authored_keys authors a first saved-choice key.
 
     Existing SAVED_CHOICE_SETTINGS survive; changed values alone are not authorship. Elevation
     after initialization is refused (``allow_elevation`` then inert); production calls
     ``initialize_runtime_mode_baseline`` before agent code. Outside Cyber Pro, context lowering
-    needs the owner path; the retired auto-Low flag stays false. ``onboarding_safety_default``
-    allows only a fresh install (no settings file) to choose ``OUROBOROS_SAFETY_MODE="light"``."""
+    needs the owner path; the retired auto-Low flag stays false."""
     _guard_live_settings_write()
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     fd = _acquire_settings_lock()
     if fd is None:
         raise TimeoutError(f"Could not acquire settings lock {_settings_lock_path()} within 2 seconds")
     try:
-        authored_keys: tuple[str, ...] = ()
-        allow_safety_lowering = False
-        if onboarding_safety_default:
-            wants_light = str(settings.get("OUROBOROS_SAFETY_MODE", "") or "").strip().lower() == "light"
-            if wants_light and not SETTINGS_PATH.exists():
-                settings = {**settings, "OUROBOROS_CONSCIOUSNESS_SAFETY_MODE": "full"}
-                authored_keys = ("OUROBOROS_SAFETY_MODE", "OUROBOROS_CONSCIOUSNESS_SAFETY_MODE")
-                allow_safety_lowering = True
-        settings = prepare_settings_for_persist(
-            settings, authored_keys=authored_keys,
-            allow_safety_lowering=allow_safety_lowering)
+        settings = prepare_settings_for_persist(settings)
         # Baseline: the in-process pin, else the STRICTEST of the inherited env pin and disk. The env pin
         # exists only so a subprocess inherits the parent's ratchet, so it may only TIGHTEN — letting it
         # RAISE the baseline would be the caller-controlled "previous value" hole of _settings_file_value

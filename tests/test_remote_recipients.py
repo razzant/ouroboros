@@ -485,6 +485,8 @@ def test_main_moves_only_with_the_answer_to_that_exact_preview_and_keeping_the_c
     _root, client = composer
     if configured:
         _write({**_disk(), "OUROBOROS_SAFETY_MODE": "full", "OUROBOROS_CONSCIOUSNESS_SAFETY_MODE": "full"})
+    else:  # a document from before the levels were saved: the fixture's creating write saved both, so drop them
+        _write({key: value for key, value in _disk().items() if key not in safety_config.SUPERVISOR_AXES})
     before = _disk()
     assert ("OUROBOROS_CONSCIOUSNESS_SAFETY_MODE" in before) == configured
     before_bytes = config.SETTINGS_PATH.read_bytes()

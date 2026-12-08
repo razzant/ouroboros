@@ -237,10 +237,10 @@ VALID_SAFETY_MODES = ("full", "light", "off")
 
 
 def normalize_safety_mode(value: Any) -> str:
-    """Clamp caller-supplied safety mode to the closed enum (full / light / off)."""
-    default_val = str(SETTINGS_DEFAULTS["OUROBOROS_SAFETY_MODE"])
+    """A coverage level as written (full / light / off); any other text, blank included, reads ``full``: a typo
+    never lowers coverage. The value of an ABSENT key is the reader's to supply (``defaults_for_settings_document``)."""
     text = str(value or "").strip().lower()
-    return text if text in VALID_SAFETY_MODES else default_val
+    return text if text in VALID_SAFETY_MODES else "full"
 
 
 _SAFETY_MODE_RANK = {"full": 2, "light": 1, "off": 0}
@@ -393,10 +393,12 @@ def optional_bound_value(key: str, raw: Any) -> Optional[int]:
 
 # Defaults that an existing settings document keeps when it omits the key: optional numeric bounds stay on their
 # finite legacy values, and existing installs without an explicit context-mode choice stay on Max (while brand-new
-# installs without settings.json start on Low, owner 30.11.2026 2B + 1A).
+# installs without settings.json start on Low, owner 30.11.2026 2B + 1A), and without a saved coverage of the
+# owner's work stay on Full (a brand-new install starts on Light, owner 07.12.2026).
 EXISTING_DOCUMENT_DEFAULTS: dict[str, Any] = {
     **OPTIONAL_BOUND_LEGACY,
     "OUROBOROS_CONTEXT_MODE": "max",
+    "OUROBOROS_SAFETY_MODE": "full",
 }
 
 
