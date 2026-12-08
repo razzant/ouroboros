@@ -17,7 +17,9 @@ Main hears once which calls moved to its local model. The limit of requests at o
 became the owner's own number: an install whose document still shows the 3 earlier releases saved by
 themselves hears once that it now reads as not set. A role nobody set no longer takes an API key's defaults
 beside a subscription Main: an install whose Light or Fallback models ran on a key that way hears once where they
-run now. (Which reviewers run is no longer a notice
+run now. An install without a settings file runs the work its owner gives it on Outgoing (owner, 7 Dec 2026), and an
+older one whose level no variable and no deployment floor holds hears once that it moved there (owner, 8 Dec 2026).
+(Which reviewers run is no longer a notice
 of this module: the review lanes became rows of the subagent catalog, and the
 migration's own one-time report — ``server_maintenance._startup_review_pool_notice``
 — says which rows run now.)
@@ -57,7 +59,9 @@ LIGHT_LOCAL_NOTICE_KEY = "light_local_box_notified"
 MODEL_CAP_NOTICE_KEY = "model_cap_notified"
 SUBAGENT_CAP_NOTICE_KEY = "subagent_cap_notified"
 SUBSCRIPTION_ROLES_NOTICE_KEY = "subscription_roles_notified"
-BORN_SETTLED_NOTICE_KEYS = (COMMAND_TIMEOUT_NOTICE_KEY, LIGHT_LOCAL_NOTICE_KEY, SUBSCRIPTION_ROLES_NOTICE_KEY)
+FILELESS_COVERAGE_NOTICE_KEY = "fileless_coverage_notified"
+BORN_SETTLED_NOTICE_KEYS = (COMMAND_TIMEOUT_NOTICE_KEY, LIGHT_LOCAL_NOTICE_KEY, SUBSCRIPTION_ROLES_NOTICE_KEY,
+                            FILELESS_COVERAGE_NOTICE_KEY)
 JUDGED_BY_FACTS_NOTICE_KEYS = (OPTIONAL_BOUNDS_NOTICE_KEY, REVIEW_ENFORCEMENT_NOTICE_KEY, MODEL_CAP_NOTICE_KEY,
                                SUBAGENT_CAP_NOTICE_KEY, LEGACY_MEMORY_NOTICE_KEY)
 _CALL_CEILING_KEY = "OUROBOROS_PER_CALL_TIMEOUT_CEILING_SEC"
@@ -247,6 +251,21 @@ def subscription_roles_notice(document: Optional[Mapping[str, Any]], settings: M
             + "; ".join(moved) + ". To put a role on a key again, choose its model in Settings › Models.") if moved else ""
 
 
+def fileless_coverage_notice(document: Optional[Mapping[str, Any]], environ: Mapping[str, str]) -> str:
+    """The line owed once to an older install moved to Outgoing (``light``; owner, 7 and 8 Dec 2026): no settings
+    document (``None``), no ``OUROBOROS_SAFETY_MODE`` in ``environ`` (an empty one is none) and no deployment floor
+    refusing ``light``. One whose owner chat is not bound at a start hears it at the first start that finds one bound;
+    a save that creates the file before that start leaves it untold, on ``light``."""
+    from ouroboros.deployment_policy import choice_refusal
+
+    if document is not None or environ.get("OUROBOROS_SAFETY_MODE") or choice_refusal("OUROBOROS_SAFETY_MODE", "light"):
+        return ""
+    return ("🛡️ Since this update an install without a settings file runs the work you give it on Outgoing: the Safety "
+            "Supervisor reads outgoing actions first, but no longer the selected commands and edits it read on "
+            "+ Commands. This install has no settings file, so the work you give it now runs that way. To go back, "
+            "choose + Commands for “Work you gave it” in Settings › Permissions and checks.")
+
+
 def model_cap_notice(document: Optional[Mapping[str, Any]], settings: Mapping[str, Any]) -> str:
     """The owner-facing sentence that a saved 3 in "Requests at once per model" reads as not set (owner 13.11, 6A).
 
@@ -398,6 +417,10 @@ def startup_upgrade_notices(settings: Mapping[str, Any]) -> None:
             text = subagent_cap_notice(_raw_settings_document(), settings or {})
             if text:
                 owed.append((SUBAGENT_CAP_NOTICE_KEY, text, "subagent_cap_notice"))
+        if not state.get(FILELESS_COVERAGE_NOTICE_KEY):
+            text = fileless_coverage_notice(_raw_settings_document(), os.environ)
+            if text:
+                owed.append((FILELESS_COVERAGE_NOTICE_KEY, text, "fileless_coverage_notice"))
         if not state.get(LEGACY_MEMORY_NOTICE_KEY) and message_bus.DATA_DIR:
             try:
                 text = legacy_memory_notice(legacy_memory_facts(message_bus.DATA_DIR))
