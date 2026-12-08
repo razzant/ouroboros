@@ -53,18 +53,16 @@ def validate_container_namespace(
 def _iter_task_containers(
     roots: Iterable[Any], *, deadline: Optional[float] = None, strict: bool = False,
 ) -> Iterator[Tuple[pathlib.Path, str, pathlib.Path]]:
+    """Every task container under ``roots``, directory links followed. ``strict`` (the rollback export and its
+    seal) raises on an unreadable artifacts folder and yields every container entry, a readable file or not, so
+    the caller skips and records the one it cannot open (``_skip_record``)."""
     for root in roots:
         if deadline is not None and time.monotonic() > deadline:
             return
-        tr_dir = pathlib.Path(root) / "task_results"
-        art_dir = tr_dir / "artifacts"
-        if tss._is_link_or_junction(tr_dir) or tss._is_link_or_junction(art_dir):
-            if strict:
-                raise PermissionError(f"unsafe artifacts symlink: {tr_dir if tss._is_link_or_junction(tr_dir) else art_dir}")
-            continue
+        art_dir = pathlib.Path(root) / "task_results" / "artifacts"
         try:
             listing = os.scandir(art_dir)
-        except FileNotFoundError:
+        except (FileNotFoundError, NotADirectoryError):
             continue
         except OSError:
             if strict:
@@ -74,32 +72,35 @@ def _iter_task_containers(
             for entry in listing:
                 if deadline is not None and time.monotonic() > deadline:
                     return
-                if entry.is_symlink() or tss._is_link_or_junction(pathlib.Path(entry.path)):
-                    if strict:
-                        raise PermissionError(f"unsafe task artifacts symlink: {entry.path}")
+                if not entry.is_dir():
                     continue
-                if not entry.is_dir(follow_symlinks=False):
-                    continue
-                sh_dir = pathlib.Path(entry.path) / "source_handles"
-                db_path = sh_dir / tss.SOURCE_CONTAINER_NAME
-                if strict:
-                    if tss._is_link_or_junction(sh_dir):
-                        raise PermissionError(f"unsafe source_handles symlink: {sh_dir}")
-                    try:
-                        st = db_path.lstat()
-                    except (FileNotFoundError, NotADirectoryError):
-                        continue
-                    if stat.S_ISLNK(st.st_mode) or tss._is_link_or_junction(db_path) or not stat.S_ISREG(st.st_mode):
-                        raise PermissionError(f"unsafe source container: {db_path}")
-                    yield pathlib.Path(root), entry.name, db_path
-                elif db_path.is_file() and not tss._is_link_or_junction(db_path):
+                db_path = pathlib.Path(entry.path) / "source_handles" / tss.SOURCE_CONTAINER_NAME
+                if db_path.is_file() or (strict and os.path.lexists(db_path)):
                     yield pathlib.Path(root), entry.name, db_path
 
 
-def seal_all_containers(drive_root: Any, *, strict: bool = False, wal_only: bool = False) -> None:
-    """Seal every ``sources.sqlite`` under ``drive_root`` before a body handoff."""
-    for root, _task_id, db_path in _iter_task_containers((drive_root,), strict=strict):
-        tss.seal_container(db_path, strict=strict, anchor=root, wal_only=wal_only)
+def _container_errors() -> Tuple[type, ...]:
+    """What one container can raise when it cannot be read, locked or sealed (``ContainerLockBusy`` is an ``OSError``)."""
+    from ouroboros.evidence_packs import EvidenceCorrupt
+    from ouroboros.store import StoreError
+
+    return (EvidenceCorrupt, tss.SourceContainerBusy, sqlite3.Error, OSError, ValueError, StoreError)
+
+
+def _skip_record(task_id: str, db_path: pathlib.Path, exc: BaseException) -> Dict[str, str]:
+    return {"task_id": str(task_id), "container": str(db_path), "error": f"{type(exc).__name__}: {exc}"}
+
+
+def seal_all_containers(drive_root: Any, *, strict: bool = False, wal_only: bool = False) -> List[Dict[str, str]]:
+    """Seal every ``sources.sqlite`` under ``drive_root`` before a body handoff. A container that cannot be sealed is
+    skipped and returned (``_skip_record``); the others are sealed."""
+    skipped: List[Dict[str, str]] = []
+    for root, task_id, db_path in _iter_task_containers((drive_root,), strict=strict):
+        try:
+            tss.seal_container(db_path, strict=strict, anchor=root, wal_only=wal_only)
+        except _container_errors() as exc:
+            skipped.append(_skip_record(task_id, db_path, exc))
+    return skipped
 
 
 def _confined_parts(base: pathlib.Path, rel: str, error_cls: Any, prefix: str = "") -> List[str]:
@@ -285,53 +286,68 @@ def _materialize_container_rows(
         )
 
 
-def container_pending_restore_bytes(roots: Iterable[Any], *, categories: Optional[Iterable[str]] = None) -> int:
+def container_pending_restore_bytes(
+    roots: Iterable[Any], *, categories: Optional[Iterable[str]] = (CHECKPOINT_CATEGORY,),
+) -> int:
+    """Raw bytes of the checkpoint rows a rollback export would write. A container that cannot be read is skipped
+    (the export skips and records it the same way)."""
+    total = 0
+    for root, task_id, db_path in _iter_task_containers(roots, strict=True):
+        try:
+            total += _container_pending_bytes(pathlib.Path(root), task_id, db_path, categories)
+        except _container_errors():
+            continue
+    return total
+
+
+def _container_pending_bytes(root_p: pathlib.Path, task_id: str, db_path: pathlib.Path, categories: Optional[Iterable[str]]) -> int:
     from ouroboros.source_retention import source_handle_digest
 
     allowed_cats = set(categories) if categories is not None else None
+    tid = validate_task_id(task_id)
+    retired = _retired_set_for(root_p, tid)
     total = 0
-    for root, task_id, db_path in _iter_task_containers(roots, strict=True):
-        tid, root_p = validate_task_id(task_id), pathlib.Path(root)
-        retired = _retired_set_for(root_p, tid)
-        for row in tss.list_sources(root, task_id, include_retired=False, container_path=db_path):
-            if (allowed_cats is not None and row["category"] not in allowed_cats) or _is_retired_row(retired, row["path"], row["sha256"]):
-                continue
-            validate_container_namespace(row["path"], row["category"], ValueError)
-            if row["category"] == CHECKPOINT_CATEGORY and (d := source_handle_digest(row["path"])) and d != row["sha256"]:
-                raise ValueError(f"checkpoint digest mismatch for {row['path']}")
-            existing = _confined_file_sha256(root_p, f"task_results/artifacts/{tid}/{row['path']}", ValueError)
-            if existing == row["sha256"]:
-                continue
-            if existing is not None and not _can_replace_differing_loose(row["path"], row["category"], row["sha256"]):
-                raise ValueError(f"conflicting loose file at {row['path']}; refusing overwrite")
-            total += int(row["size"])
+    for row in tss.list_sources(root_p, task_id, include_retired=False, container_path=db_path):
+        if (allowed_cats is not None and row["category"] not in allowed_cats) or _is_retired_row(retired, row["path"], row["sha256"]):
+            continue
+        validate_container_namespace(row["path"], row["category"], ValueError)
+        if row["category"] == CHECKPOINT_CATEGORY and (d := source_handle_digest(row["path"])) and d != row["sha256"]:
+            raise ValueError(f"checkpoint digest mismatch for {row['path']}")
+        existing = _confined_file_sha256(root_p, f"task_results/artifacts/{tid}/{row['path']}", ValueError)
+        if existing == row["sha256"]:
+            continue
+        if existing is not None and not _can_replace_differing_loose(row["path"], row["category"], row["sha256"]):
+            raise ValueError(f"conflicting loose file at {row['path']}; refusing overwrite")
+        total += int(row["size"])
     return total
 
 
 def container_restore_checkpoint_handles(roots: Iterable[Any], report: Dict[str, Any]) -> None:
-    for root, task_id, db_path in _iter_task_containers(roots, strict=True):
-        _materialize_container_rows(root, task_id, db_path, report, categories=(CHECKPOINT_CATEGORY,))
+    materialize_containers_for_older_body(roots, report)
 
 
 def materialize_containers_for_older_body(roots: Iterable[Any], report: Dict[str, Any]) -> None:
-    """Materialize all active container sources (checkpoints + residuals) before rolling back."""
+    """Write the checkpoint rows of every container back as loose files before rolling back (no older body reads
+    ``workspace_residual`` rows). A container that cannot be read, locked or sealed is skipped and listed in
+    ``report["skipped_containers"]``; the others are exported and its bytes stay on disk."""
     for root, task_id, db_path in _iter_task_containers(roots, strict=True):
-        _materialize_container_rows(root, task_id, db_path, report, categories=None)
+        try:
+            _materialize_container_rows(root, task_id, db_path, report, categories=(CHECKPOINT_CATEGORY,))
+        except _container_errors() as exc:
+            report.setdefault("skipped_containers", []).append(_skip_record(task_id, db_path, exc))
 
 
 def _container_disk_stamp(db_path: pathlib.Path) -> Any:
-    if tss._is_link_or_junction(db_path.parent):
-        raise ValueError(f"unsafe container parent symlink: {db_path.parent}")
     parts: List[Any] = []
     any_present = False
     for suffix in ("", "-wal", "-journal"):
         p = pathlib.Path(f"{db_path}{suffix}")
         try:
-            st = p.lstat()
+            st = p.stat()
         except FileNotFoundError:
             parts.append((p.name, None))
             continue
-        if stat.S_ISLNK(st.st_mode) or tss._is_link_or_junction(p) or not stat.S_ISREG(st.st_mode):
+        if not stat.S_ISREG(st.st_mode):
             raise ValueError(f"unsafe child source container: {p}")
         any_present = True
         parts.append((p.name, st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns))
@@ -339,7 +355,7 @@ def _container_disk_stamp(db_path: pathlib.Path) -> Any:
 
 
 def child_container_stamp(drive: pathlib.Path, task_id: str) -> Any:
-    """Zero-SQLite ``lstat`` stamp over ``drive``'s container + WAL/journal (``'absent'`` when none)."""
+    """Zero-SQLite ``stat`` stamp over ``drive``'s container + WAL/journal (``'absent'`` when none)."""
     return _container_disk_stamp(tss.container_path_for_task(drive, task_id))
 
 
@@ -354,25 +370,6 @@ def child_container_error_reason(exc: Exception) -> str:
     if isinstance(exc, ValueError) and not isinstance(exc, tss.SourceContainerError):
         return "child_artifact_store_unsafe"
     return "child_artifact_store_unreadable"
-
-
-def export_sources_to_loose(
-    drive_root: Any, task_id: str, *, target_root: Any = None,
-    container_path: Any = None, categories: Optional[Iterable[str]] = None,
-) -> int:
-    """Materialize active sources from ``sources.sqlite`` back to loose files atomically under lock."""
-    tid = validate_task_id(task_id)
-    db_path = tss._resolve_db_path(drive_root, tid, container_path)
-    if not os.path.lexists(db_path):
-        return 0
-    if tss._is_link_or_junction(db_path) or not db_path.is_file():
-        raise ValueError(f"unsafe source container: {db_path}")
-    with tss._container_lock(db_path, create_parent=False, anchor=drive_root) as locked:
-        if not locked:
-            return 0
-        tss._seal_container_unlocked(db_path, strict=True)
-        base, rel_prefix = (pathlib.Path(target_root), "") if target_root is not None else (pathlib.Path(drive_root), f"task_results/artifacts/{tid}/")
-        return _export_rows_locked(pathlib.Path(drive_root), tid, db_path, base, rel_prefix, categories, ValueError)
 
 
 def merge_child_container(

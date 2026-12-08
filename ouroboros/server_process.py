@@ -904,13 +904,12 @@ _FAULT_EXIT_CODE: Optional[int] = None  # the decision taken, so main's return a
 
 
 def bind_fault_exit(host: str, port: int, *, launcher_managed: bool, repo_dir: pathlib.Path,
-                    cleanup: Callable[[], Any], restart: Callable[..., Any],
-                    data_dir: Optional[pathlib.Path] = None) -> None:
+                    cleanup: Callable[[], Any], restart: Callable[..., Any]) -> None:
     """``main()`` binds the fault door's one exit decision before serving: its own return and the backstop
     timer take the same one (``fault_exit``), so neither can leave a direct install down."""
     global _FAULT_EXIT
     _FAULT_EXIT = functools.partial(_decide_fault_exit, host, port, launcher_managed=launcher_managed,
-                                    repo_dir=repo_dir, cleanup=cleanup, restart=restart, data_dir=data_dir)
+                                    repo_dir=repo_dir, cleanup=cleanup, restart=restart)
 
 
 def fault_exit() -> int:
@@ -932,14 +931,12 @@ def fault_exit() -> int:
 
 
 def _decide_fault_exit(host: str, port: int, *, launcher_managed: bool, repo_dir: pathlib.Path,
-                       cleanup: Callable[[], Any], restart: Callable[..., Any],
-                       data_dir: Optional[pathlib.Path] = None) -> int:
+                       cleanup: Callable[[], Any], restart: Callable[..., Any]) -> int:
     """The Fault door's exit decision (ARCHITECTURE §9); ``fault_exit`` takes it once.
 
     Launcher-managed installs (desktop, Linux browser fallback, managed Docker, systemd, Android) return 1:
     the launcher's crash path restarts the same code (sleep 2 + 3 s, fuse 5 in 120 s) and spares the shared
-    daemon; never 42 (no sync, dependency install, handoff, store switch or adoption) and never 99 (unless
-    43 applies when an older readerless checkout requires halting before relaunch). Direct
+    daemon; never 42 (no sync, dependency install, handoff, store switch or adoption) and never 99. Direct
     installs (plain Docker, Colab, ``ouroboros server``, bare POSIX) run the pre-exec census first
     (``_emergency_process_cleanup`` with ``_restart_requested`` clear: no adoption, no pin stop, surviving
     children force-killed), drop any planned-restart transaction and hand over through
@@ -950,14 +947,6 @@ def _decide_fault_exit(host: str, port: int, *, launcher_managed: bool, repo_dir
     """
     if _stop_source not in FAULT_CAUSES or _restart_requested.is_set():
         return 0
-    if data_dir is not None:
-        from ouroboros import store_switch
-        from ouroboros.config import EXPORT_REFUSED_EXIT_CODE
-
-        if store_switch.checkout_needs_container_export(data_dir, repo_dir):
-            log.critical("Server generation ended (%s); exiting %d because checked-out body lacks source container reader",
-                         _stop_source, EXPORT_REFUSED_EXIT_CODE)
-            return EXPORT_REFUSED_EXIT_CODE
     if launcher_managed:
         log.critical("Server generation ended (%s); exiting 1 for the launcher's restart", _stop_source)
         return 1

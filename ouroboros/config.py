@@ -184,7 +184,6 @@ from ouroboros.settings_integrity import (  # noqa: E402, F401 — public config
 )
 
 RESTART_EXIT_CODE = 42
-EXPORT_REFUSED_EXIT_CODE = 43
 PANIC_EXIT_CODE = 99
 AGENT_SERVER_PORT = 8765
 

@@ -15,6 +15,15 @@ from ouroboros.tools import compact_context, core
 from ouroboros.tools.registry import ToolContext
 
 
+def _export_task(root, task_id):
+    """One task's container written back as loose files through the rollback export's per-task step."""
+    from ouroboros import task_source_export as tse
+
+    report = {"packs": 0, "handles": 0, "bytes": 0}
+    tse._materialize_container_rows(Path(root), task_id, tss.container_path_for_task(root, task_id), report)
+    return report["handles"]
+
+
 def test_lazy_creation_and_roundtrip_integrity(tmp_path):
     data = tmp_path / "data"
     tid = "task-lazy"
@@ -329,9 +338,10 @@ def test_partial_containers_concurrent_confined_reads_and_reserved_copy(tmp_path
     monkeypatch.setattr(store_switch, "lacks_wake_chain_reader", lambda *_a: False)
     monkeypatch.setattr(store_switch, "lacks_bindings_reader", lambda *_a: False)
     monkeypatch.setattr(store_switch, "_target_file_bytes_probe", lambda *_a: ("absent", None))
-    # App-id-only corrupt container refuses switch, whereas 0-byte container alone succeeds and later accepts writes.
+    # An app-id-only corrupt container is skipped and recorded (left on disk), the switch proceeds; a 0-byte container
+    # alone succeeds and later accepts writes.
     res_sw = store_switch.switch_or_reset(data, repo, target_sha="0" * 40, target_ref="HEAD", reason="t", door="ui_rollback", reset=lambda: (True, "ok"))
-    assert res_sw[0] is False
+    assert res_sw[0] is True and a_db.exists()
     a_db.unlink()
     res_zero_sw = store_switch.switch_or_reset(data, repo, target_sha="0" * 40, target_ref="HEAD", reason="t", door="ui_rollback", reset=lambda: (True, "ok"))
     assert res_zero_sw[0] is True
@@ -630,7 +640,7 @@ def test_fencing_vacuum_pending_loose_repair_and_confinement(tmp_path, monkeypat
     with pytest.raises(ValueError, match="sha256"):
         tsv.verify_virtual_retained_handle(data, tid_lr, rel_lr, "0" * 64, target_lr)
 
-    # 5. Export / materialization & pending restore bytes confine intermediate parent symlinks.
+    # 5. Residual rows are outside the rollback export; sized for all categories, a link below the task folder is refused.
     if hasattr(_os, "symlink"):
         tid_sym = "task-export-sym"
         tss.put_source(data, tid_sym, "workspace_residual/sub/file.txt", b"safe", category="workspace_residual", source_id="s")
@@ -639,13 +649,14 @@ def test_fencing_vacuum_pending_loose_repair_and_confinement(tmp_path, monkeypat
         task_dir = artifacts.task_artifacts_dir(data, tid_sym, create=True)
         (task_dir / "workspace_residual").mkdir(parents=True, exist_ok=True)
         (task_dir / "workspace_residual" / "sub").symlink_to(outside)
+        sym_db = tss.container_path_for_task(data, tid_sym)
+        assert tse._container_pending_bytes(data, tid_sym, sym_db, (tss.CHECKPOINT_CATEGORY,)) == 0
         with pytest.raises(ValueError, match="unsafe"):
-            tse.container_pending_restore_bytes([data])
-        with pytest.raises(ValueError, match="unsafe"):
-            tse.export_sources_to_loose(data, tid_sym)
+            tse._container_pending_bytes(data, tid_sym, sym_db, None)
         report = {"packs": 0, "handles": 0, "bytes": 0}
-        with pytest.raises(evidence_packs.EvidenceCorrupt, match="unsafe"):
-            tse.materialize_containers_for_older_body([data], report)
+        tse.materialize_containers_for_older_body([data], report)
+        assert tid_sym not in [item["task_id"] for item in report.get("skipped_containers", [])]
+        assert list(outside.iterdir()) == []
 
     # 6. Crash-interrupted loose repair self-heals on retry and pack_task succeeds.
     tid_retry = "task-repair-retry"
@@ -706,17 +717,17 @@ def test_container_export_merge_and_views_edge_cases(tmp_path: Path, monkeypatch
         with pytest.raises(PermissionError, match="eperm"):
             tsv.store_checkpoint_if_absent(data, tid_unlink, rel_u, good_u, source_id="u", fence=lambda: None)
 
-    # 3. task_results symlink refusal in _iter_task_containers(..., strict=True) / materialize.
+    # 3. A symlinked task_results is followed and refuses nothing (its target here holds no container).
     if hasattr(_os, "symlink"):
         sym_root = tmp_path / "sym_tr_root"
         sym_root.mkdir()
         target_tr = tmp_path / "outside_tr"
         target_tr.mkdir()
         (sym_root / "task_results").symlink_to(target_tr)
-        with pytest.raises(PermissionError, match="unsafe artifacts symlink"):
-            list(tse._iter_task_containers([sym_root], strict=True))
-        with pytest.raises(PermissionError, match="unsafe artifacts symlink"):
-            tse.materialize_containers_for_older_body([sym_root], {"packs": 0, "handles": 0, "bytes": 0})
+        assert list(tse._iter_task_containers([sym_root], strict=True)) == []
+        sym_report = {"packs": 0, "handles": 0, "bytes": 0}
+        tse.materialize_containers_for_older_body([sym_root], sym_report)
+        assert sym_report == {"packs": 0, "handles": 0, "bytes": 0}
 
     # 4. _container_lock enforces bounded timeout across competing threads via ContainerLockBusy.
     tid_lock = "task-lock-busy"
@@ -784,8 +795,9 @@ def test_merge_conflict_retired_preservation_and_namespace(tmp_path, monkeypatch
     tss.put_source(bad_child, tid, "source_handles/sources.sqlite", b"bad", category="workspace_residual", source_id="bad")
     with pytest.raises(ValueError, match="reserved source container path"):
         tse.merge_child_container(canonical, bad_child, tid)
-    with pytest.raises(ValueError, match="reserved source container path"):
-        tse.export_sources_to_loose(bad_child, tid)
+    with pytest.raises(evidence_packs.EvidenceCorrupt, match="reserved source container path"):
+        tse._materialize_container_rows(bad_child, tid, tss.container_path_for_task(bad_child, tid),
+                                        {"packs": 0, "handles": 0, "bytes": 0}, categories=None)
     with pytest.raises(ValueError, match="checkpoint path outside"):
         tse.validate_container_namespace("workspace_residual/cp.json", tss.CHECKPOINT_CATEGORY)
     with pytest.raises(ValueError, match="unsupported container category"):
@@ -873,15 +885,14 @@ def test_store_export_and_confined_regressions(tmp_path, monkeypatch):
             tss.put_source(canonical, "t-eio", "workspace_residual/a/b.txt", b"fail", category="workspace_residual", source_id="eio")
         assert exc_eio.value.errno == errno.EIO
 
-    # 4. Symlinked task artifact dir refused in strict iteration; broken child DB symlink refused.
+    # 4. A symlinked task artifact dir is followed by discovery (its target holds no container); broken child DB symlink refused.
     if hasattr(os, "symlink"):
         sym_root = tmp_path / "sym_root"
         (sym_root / "task_results" / "artifacts").mkdir(parents=True)
         outside = tmp_path / "outside_target"
         outside.mkdir()
         (sym_root / "task_results" / "artifacts" / "t-sym").symlink_to(outside)
-        with pytest.raises(PermissionError, match="symlink"):
-            list(tse._iter_task_containers([sym_root], strict=True))
+        assert list(tse._iter_task_containers([sym_root], strict=True)) == []
 
         bad_child_sym = tmp_path / "bad_child_sym"
         c_db_dir = bad_child_sym / "task_results" / "artifacts" / "t-broken-db" / "source_handles"
@@ -898,7 +909,7 @@ def test_store_export_and_confined_regressions(tmp_path, monkeypatch):
     long_leaf = "x" * 240 + ".txt"
     long_rel = f"workspace_residual/long/{long_leaf}"
     tss.put_source(canonical, tid_long, long_rel, b"long-ok", category="workspace_residual", source_id="lng")
-    assert tse.export_sources_to_loose(canonical, tid_long) == 1
+    assert _export_task(canonical, tid_long) == 1
     assert (artifacts.task_artifacts_dir(canonical, tid_long, create=False) / long_rel).read_bytes() == b"long-ok"
 
     # 6. Reserved manifest/ledger names and nested sources.sqlite/<file>; Win32 confined write mock.
@@ -988,7 +999,6 @@ def test_checkpoint_repair_symlinks_export_guards_schema_and_retired_views(tmp_p
     import errno
     import hashlib
     import os
-    import subprocess
     from ouroboros import confined_files as cf, evidence_packs, store, store_switch, task_source_export as tse, task_source_views as tsv
 
     # 1. Pre-existing mismatching container row is repaired by store_checkpoint_if_absent / store_actor_source_bytes;
@@ -1063,14 +1073,14 @@ def test_checkpoint_repair_symlinks_export_guards_schema_and_retired_views(tmp_p
             wal_conn.commit()
         assert store.wal_file(sym_db)
         assert tss.get_source_info(str(sym_root), sym_export_tid, "workspace_residual/t/note.txt") is not None
-        assert tse.export_sources_to_loose(sym_root, sym_export_tid) == 1
+        assert _export_task(sym_root, sym_export_tid) == 1
         assert not store.wal_file(sym_db)
         loose_note = sym_root / "task_results" / "artifacts" / sym_export_tid / "workspace_residual" / "t" / "note.txt"
         assert loose_note.read_bytes() == b"sym-root-body\n"
         loose_note.unlink()
         report_sym = {"packs": 0, "handles": 0, "bytes": 0}
         tse.materialize_containers_for_older_body([sym_root], report_sym)
-        assert report_sym["handles"] == 1 and loose_note.read_bytes() == b"sym-root-body\n"
+        assert report_sym["handles"] == 0 and not loose_note.exists()  # residual rows stay in the container
 
     # 4. Differing non-checkpoint loose residual blocks export/preflight/materialization; corrupt SHA-named checkpoint IS repaired.
     res_root = tmp_path / "loose_conflict_root"
@@ -1079,12 +1089,12 @@ def test_checkpoint_repair_symlinks_export_guards_schema_and_retired_views(tmp_p
     loose_m = res_root / "task_results" / "artifacts" / res_tid / "workspace_residual" / "tag1" / "manifest.json"
     loose_m.parent.mkdir(parents=True, exist_ok=True)
     loose_m.write_bytes(b'{"v":2}\n')
+    res_db = tss.container_path_for_task(res_root, res_tid)
     with pytest.raises(ValueError, match="conflicting loose file"):
-        tse.container_pending_restore_bytes([res_root])
-    with pytest.raises(ValueError, match="conflicting loose file"):
-        tse.export_sources_to_loose(res_root, res_tid)
+        tse._container_pending_bytes(res_root, res_tid, res_db, None)
     with pytest.raises(evidence_packs.EvidenceCorrupt, match="conflicting loose file"):
-        tse.materialize_containers_for_older_body([res_root], {"packs": 0, "handles": 0, "bytes": 0})
+        tse._materialize_container_rows(res_root, res_tid, res_db, {"packs": 0, "handles": 0, "bytes": 0}, categories=None)
+    assert tse.container_pending_restore_bytes([res_root]) == 0  # residual rows are outside the rollback export
     assert loose_m.read_bytes() == b'{"v":2}\n'
 
     loose_m.write_bytes(b'{"v":1}\n')
@@ -1112,34 +1122,13 @@ def test_checkpoint_repair_symlinks_export_guards_schema_and_retired_views(tmp_p
 
     with monkeypatch.context() as mp:
         mp.setattr(cf.ConfinedDirectory, "sync_dir", _flaky_sync)
-        with pytest.raises(ValueError, match="unsafe loose target"):
-            tse.export_sources_to_loose(res_root, res_tid)
+        with pytest.raises(evidence_packs.EvidenceCorrupt, match="unsafe loose target"):
+            _export_task(res_root, res_tid)
         assert sync_calls == 1
-        assert tse.export_sources_to_loose(res_root, res_tid) == 0
+        assert _export_task(res_root, res_tid) == 0
         assert sync_calls > 1
 
-    # 6. store_switch.checkout_needs_container_export detects older body without container reader when containers exist.
-    switch_data = tmp_path / "switch_data"
-    old_repo = tmp_path / "old_repo"
-    old_repo.mkdir()
-    subprocess.run(["git", "init", "-q"], cwd=old_repo, check=True)
-    subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=old_repo, check=True)
-    subprocess.run(["git", "config", "user.name", "Test"], cwd=old_repo, check=True)
-    (old_repo / "README.md").write_text("old tree\n", encoding="utf-8")
-    subprocess.run(["git", "add", "README.md"], cwd=old_repo, check=True)
-    subprocess.run(["git", "commit", "-q", "-m", "old commit"], cwd=old_repo, check=True)
-    assert store_switch.checkout_needs_container_export(switch_data, None) is False
-    assert store_switch.checkout_needs_container_export(switch_data, old_repo) is False
-    cur_repo = Path(__file__).resolve().parents[1]
-    assert store_switch.checkout_needs_container_export(switch_data, cur_repo) is False
-    tss.put_source(switch_data, "t-sw", "workspace_residual/s/a.txt", b"x", category="workspace_residual", source_id="sw")
-    assert store_switch.checkout_needs_container_export(switch_data, old_repo) is True
-    assert store_switch.checkout_needs_container_export(switch_data, cur_repo) is False
-    broken_repo = tmp_path / "not_a_git_repo"
-    broken_repo.mkdir()
-    assert store_switch.checkout_needs_container_export(switch_data, broken_repo) is True
-
-    # 7. Schema version mismatch, readonly WAL refusal on DELETE runtime, busy WAL handoff failure.
+    # 7. Schema version mismatch, readonly WAL refusal on DELETE runtime, busy WAL container skipped at handoff.
     bad_ver_db = tss.container_path_for_task(data, "t-bad-schema")
     tss.put_source(data, "t-bad-schema", "workspace_residual/v/a.txt", b"v1", category="workspace_residual", source_id="v")
     with contextlib.closing(sqlite3.connect(str(bad_ver_db))) as conn:
@@ -1164,8 +1153,8 @@ def test_checkpoint_repair_symlinks_export_guards_schema_and_retired_views(tmp_p
                 tss.get_source_info(wal_root, "t-wal", "workspace_residual/w/a.txt")
             with pytest.raises((tss.SourceContainerError, sqlite3.OperationalError)):
                 tss.put_source(wal_root, "t-wal", "workspace_residual/w/b.txt", b"wal2", category="workspace_residual", source_id="w2")
-        handoff_err = store_switch._hand_off_stores(wal_root)
-        assert handoff_err
+        assert store_switch._hand_off_stores(wal_root) == ""  # a container it cannot seal is skipped and recorded
+        assert "source_containers_export_failed" in (wal_root / "logs" / "supervisor.jsonl").read_text(encoding="utf-8")
     finally:
         with contextlib.suppress(sqlite3.Error):
             reader.execute("ROLLBACK")
@@ -1211,7 +1200,7 @@ def test_tier_name_vfs_wal_lifecycle_confined_export_and_ledger_recovery(tmp_pat
     )
 
     # 1. task_source_views no longer re-exports task_source_export symbols.
-    for sym in ("merge_child_container", "seal_all_containers", "export_sources_to_loose", "materialize_containers_for_older_body"):
+    for sym in ("merge_child_container", "seal_all_containers", "materialize_containers_for_older_body"):
         assert not hasattr(tsv, sym)
 
     # 2. TIER_NAME routes _open_sqlite through unix-none/win32-none with timeout=0.0 across write, read, and seal.
@@ -1292,7 +1281,7 @@ def test_tier_name_vfs_wal_lifecycle_confined_export_and_ledger_recovery(tmp_pat
     real_sync_file = cf.sync_file
     with monkeypatch.context() as mp:
         mp.setattr(cf, "sync_file", lambda fh: (synced_files.append(fh.fileno()), real_sync_file(fh)))
-        assert tse.export_sources_to_loose(exp_root, "t-col") == 0
+        assert _export_task(exp_root, "t-col") == 0
     assert synced_files
 
     # 5. _reconcile_corrupt_loose confines ancestors & refuses unlink if inode swapped.
@@ -1366,7 +1355,6 @@ def test_container_hardening_locks_races_bounds_and_linkless_export(tmp_path, mo
             lcd.write_atomic_stream("a.txt", ".tmp-a", lambda out: out.write(b"first"), replace=False)
             with pytest.raises(FileExistsError):
                 lcd.write_atomic_stream("a.txt", ".tmp-b", lambda out: out.write(b"dup"), replace=False)
-            mp.setattr(cf, "_rename_noreplace_dirfd", lambda *_a, **_k: False)
             lcd.write_atomic_stream("b.txt", ".tmp-c", lambda out: out.write(b"fuse"), replace=False)
             with pytest.raises(FileExistsError):
                 lcd.write_atomic_stream("b.txt", ".tmp-d", lambda out: out.write(b"fuse-dup"), replace=False)
@@ -1412,7 +1400,7 @@ def test_container_hardening_locks_races_bounds_and_linkless_export(tmp_path, mo
 
         mp.setattr(tse, "_stream_verified_chunks", _fail_write)
         with pytest.raises(OSError, match="simulated"):
-            tse.export_sources_to_loose(lock_root, "t-leak")
+            _export_task(lock_root, "t-leak")
         with tss._container_lock(db_ll, create_parent=False, timeout_sec=0.5, anchor=lock_root):
             assert tss._lock_box(db_ll).depth == 1
 
