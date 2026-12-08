@@ -39,6 +39,7 @@ CHAT_VERSION = 11
 WORKSPACE_VERSION = 13
 CUSTODY_START_VERSION = 14
 LEGACY_PLAN_READER_VERSION = 16
+PRODUCER_TASK_VERSION = 17
 VERSIONS = (VERSION, LIST_VERSION, ORIGIN_VERSION, CHAT_VERSION, WORKSPACE_VERSION)
 JOB = "hot_facts"
 TASK_COLUMNS = {
@@ -75,6 +76,12 @@ _WORKSPACE_SQL = ("CASE WHEN json_valid({body}) THEN COALESCE(json_extract({body
                   "NULLIF(json_extract({body}, '$.execution_root'), ''), NULLIF(json_extract({body}, '$.request_event.execution_root'), ''), "
                   "json_extract({body}, '$.request_event.request.execution.workspaceRoot')) END")
 CUSTODY_WORKSPACE = _WORKSPACE_SQL.format(body="facts")
+# The task of a measurement producer (``subagent_metrics.PRODUCERS``), the tree receipt's read of it. Any writer's row is
+# indexed, an older body's included; '' without a task; NULL for a body SQLite cannot read as JSON (NaN, Infinity),
+# which the receipt passes to Python (``swarm_receipt_sources._measurements``).
+PRODUCER_TASK = "(CASE WHEN json_valid(facts) THEN COALESCE(json_extract(facts,'$.task_id'),'') END)"
+PRODUCERS_BY_TASK_INDEX = (f"CREATE INDEX IF NOT EXISTS subagent_producers_by_task ON obligations({PRODUCER_TASK})"
+                           " WHERE set_name='subagent_metric_producers'")
 # A rollback's old writer still updates the index: derive from the enduring STARTED fact, not a new
 # writer column. Zero orders missing/corrupt observations separately; only explicit non-use is NULL.
 CUSTODY_START_ORDER = (
@@ -150,6 +157,7 @@ INDEXES = (
     "CREATE INDEX IF NOT EXISTS custody_request_root ON obligations(set_name,request_root_task_id,id) "
     "WHERE set_name IN ('custody_open','custody_refused')",
     f"CREATE INDEX IF NOT EXISTS custody_request_underived ON obligations(set_name,id) WHERE {REQUEST_UNDERIVED}",
+    PRODUCERS_BY_TASK_INDEX,
 )
 # Old custody writers UPSERT facts without advancing the new sequence. Invalidate
 # their projections in that SAME transaction; task REPLACE writers already do so.
@@ -188,6 +196,8 @@ def upgrade(txn, held: int, target: int) -> None:
         txn.conn.execute("CREATE INDEX IF NOT EXISTS tasks_underived_legacy_plan_reader ON tasks(task_id) "
                          "WHERE legacy_plan_reader IS NULL")
         txn.conn.execute(LEGACY_PLAN_READERS_INDEX)
+    if held < PRODUCER_TASK_VERSION <= target:
+        txn.conn.execute(PRODUCERS_BY_TASK_INDEX)  # an expression over the stored facts: no backfill, no writer column
 
 
 def _upgrade_projections(txn) -> None:
