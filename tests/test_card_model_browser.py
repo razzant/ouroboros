@@ -196,16 +196,6 @@ def _serve(page, stand: Stand) -> None:
 
 
 _CARDS = """() => {
-    const attached = (part, fact) => {
-        const sep = part?.querySelector('.chat-live-meta-sep');
-        if (!sep || sep.hidden) return true;
-        const words = sep.parentElement.querySelector('.card-model-words');
-        const range = document.createRange();
-        if (words) range.selectNodeContents(words);
-        const last = words ? [...range.getClientRects()].at(-1) : fact.getBoundingClientRect();
-        const box = sep.getBoundingClientRect(), middle = (box.top + box.bottom) / 2;
-        return Boolean(last) && middle >= last.top - 0.5 && middle <= last.bottom + 0.5;
-    };
     const text = (node) => (node ? node.innerText.replace(/\\s+/g, ' ').trim() : null);
     const probe = document.createElement('span');
     probe.style.color = 'var(--status-warn-fg)';
@@ -214,20 +204,26 @@ _CARDS = """() => {
     probe.remove();
     const cards = {};
     for (const card of document.querySelectorAll('.chat-live-card[data-task-id]')) {
+        const slot = card.querySelector('[data-live-model]');
         const part = card.querySelector('.card-model');
         const fact = part?.querySelector('.card-model-fact');
         const box = card.getBoundingClientRect();
+        const summary = card.querySelector(':scope > .chat-live-summary-button');
+        const actionBtn = card.querySelector(':scope > .chat-live-foot .chat-live-actions button');
+        const factBox = fact?.getBoundingClientRect() || null;
+        const summaryGap = factBox && summary ? Math.round((factBox.top - summary.getBoundingClientRect().bottom) * 10) / 10 : null;
+        const actionGap = factBox && actionBtn ? Math.round((actionBtn.getBoundingClientRect().top - factBox.bottom) * 10) / 10 : null;
         cards[card.dataset.taskId] = {
-            // The source gives way before a long model. WebKit omits that zero-width text from innerText;
-            // the retained wording and the button's accessible name still name both.
-            separatorAttached: attached(part, fact), fact: fact?.textContent.replace(/\\s+/g, ' ').trim() || null,
+            fact: fact?.textContent.replace(/\\s+/g, ' ').trim() || null,
             label: fact?.getAttribute('aria-label'), tag: fact?.tagName || null, basis: part?.dataset.basis || null,
+            warnBtn: Boolean(fact?.classList.contains('btn-warn')),
             why: text(part?.querySelector('.card-model-why .card-model-words')), pending: text(part?.querySelector('.card-model-pending .card-model-words')),
             amber: Boolean(fact) && getComputedStyle(fact).color === warn,
-            first: Boolean(part) && card.querySelector('[data-live-meta]').firstElementChild === part,
+            first: Boolean(part && slot) && !slot.hidden && slot.firstElementChild === part,
             meta: text(card.querySelector('[data-live-meta]')),
+            summaryGap, actionGap,
             box: [box.left, box.top, box.width, box.height].map((value) => Math.round(value * 10) / 10),
-            over: [...card.querySelectorAll('[data-live-meta], [data-live-meta] *')]
+            over: [...card.querySelectorAll('[data-live-model], [data-live-model] *, [data-live-meta], [data-live-meta] *')]
                 .filter((node) => node.getClientRects().length && node.getBoundingClientRect().right > box.right + 0.5).map((node) => node.className),
         };
     }
@@ -315,7 +311,6 @@ def _walk(page, url: str, shots: pathlib.Path, tag: str, transcript: int | None)
 
     def held(seen: dict) -> None:
         assert seen["wide"] <= 0, (tag, seen["wide"])
-        assert all(card["separatorAttached"] for card in seen["cards"].values()), (tag, "a separator stays with its last fact", seen)
         assert not any(card["over"] for card in seen["cards"].values()), (tag, {k: v["over"] for k, v in seen["cards"].items()})
 
     # 1. The cards: a follower, a model of the owner's choice, a queued work, a fallback in amber, a fact the server
@@ -325,20 +320,25 @@ def _walk(page, url: str, shots: pathlib.Path, tag: str, transcript: int | None)
     held(seen)
     assert all(cards[task]["first"] for task in stand.leads), (tag, cards)
     assert (cards["t-follow"]["fact"], cards["t-follow"]["tag"], cards["t-follow"]["why"], cards["t-follow"]["basis"]) == \
-        ("Codex · gpt-6-astra", "BUTTON", "", "main"), cards["t-follow"]
+        ("gpt-6-astra", "BUTTON", "", "main"), cards["t-follow"]
     assert (cards["t-own"]["fact"], cards["t-own"]["why"], cards["t-own"]["basis"]) == \
-        ("OpenRouter · kimi-k3-thinking-preview", "you chose it", "own"), cards["t-own"]
-    assert cards["t-own"]["label"] == "This work's model: kimi-k3-thinking-preview, OpenRouter, you chose it", cards["t-own"]
-    assert cards["t-queued"]["tag"] == "BUTTON" and cards["t-queued"]["fact"] == "Codex · gpt-6-astra", cards["t-queued"]
+        ("kimi-k3-thinking-preview", "you chose it", "own"), cards["t-own"]
+    assert cards["t-own"]["label"] == "kimi-k3-thinking-preview, OpenRouter, you chose it", cards["t-own"]
+    assert cards["t-queued"]["tag"] == "BUTTON" and cards["t-queued"]["fact"] == "gpt-6-astra", cards["t-queued"]
     fell = cards["t-fallback"]
     assert fell["fact"].startswith("fallback from Settings · claude-opus-5.5 · since 02:14"), fell
-    assert (fell["why"], fell["basis"], fell["amber"]) == ("left Main (gpt-6-astra)", "fallback", True), fell
+    assert (fell["why"], fell["basis"], fell["amber"], fell["warnBtn"]) == ("left Main (gpt-6-astra)", "fallback", True, True), fell
     assert not any(cards[task]["amber"] for task in ("t-follow", "t-own", "t-queued", "t-plain")), "only a fallback is amber"
     assert "$" not in fell["fact"] + fell["why"], "no money on the amber line"
     assert (cards["t-plain"]["tag"], cards["t-plain"]["fact"], cards["t-plain"]["why"]) == \
-        ("SPAN", "OpenRouter · glm-5.3", "Ouroboros switched to it"), "no offered control: plain text"
+        ("SPAN", "glm-5.3", "Ouroboros switched to it"), "no offered control: plain text"
     assert cards["t-old"]["fact"] is None and "gpt-6-astra" in cards["t-old"]["meta"], "no fact: the line it has today"
-    assert "gpt-6-astra" not in cards["t-plain"]["meta"].replace(cards["t-plain"]["fact"], ""), "the line names the model once"
+    assert "gpt-6-astra" not in cards["t-plain"]["meta"], "the meta line no longer duplicates the live model"
+    if page.evaluate("() => matchMedia('(pointer: coarse)').matches"):
+        for task in ("t-follow", "t-own", "t-queued", "t-fallback"):
+            assert cards[task]["summaryGap"] is not None and cards[task]["summaryGap"] >= 7.5, (tag, task, cards[task])
+            if cards[task]["actionGap"] is not None:
+                assert cards[task]["actionGap"] >= 15.5, (tag, task, cards[task])
     _show(page, "t-queued")
     shoot("1-cards")
 
@@ -442,7 +442,7 @@ def _walk(page, url: str, shots: pathlib.Path, tag: str, transcript: int | None)
                            timeout=15_000)
     seen = page.evaluate(_CARDS)
     held(seen)
-    assert (seen["cards"]["t-follow"]["fact"], seen["cards"]["t-follow"]["pending"]) == ("Codex · gpt-6-astra", "→ glm-5.3 at the next step"), seen["cards"]["t-follow"]
+    assert (seen["cards"]["t-follow"]["fact"], seen["cards"]["t-follow"]["pending"]) == ("gpt-6-astra", "→ glm-5.3 at the next step"), seen["cards"]["t-follow"]
     _quiet(page)
     _show(page, "t-follow")
     shoot("7-pending")

@@ -1137,6 +1137,7 @@ export function createChatInstance({
                 <div class="chat-live-activity" data-live-activity></div>
             </div>
             <div class="chat-live-foot" data-live-foot>
+                <div class="chat-live-model" data-live-model hidden></div>
                 <div class="chat-live-meta" data-live-meta></div>
                 <div class="chat-live-foot-end" data-live-foot-end></div>
             </div>
@@ -1163,6 +1164,7 @@ export function createChatInstance({
             disclosureEl: part('disclosure'),
             footEl: part('foot'),
             footEndEl: part('foot-end'),
+            modelEl: part('model'),
             metaEl: part('meta'),
             reviewSummaryEl: part('review-summary'),
             toggleEl: part('toggle'),
@@ -2665,7 +2667,8 @@ export function createChatInstance({
         if (historyStamps(messagesDiv).some(([id, node]) => ids.has(id) && historyNodeIsProtected(node, messagesDiv))) return true;
         return [...liveCardRecords.values()].some(record =>
             [...(record.historyIds || [])].some(id => ids.has(id))
-            && [record.summaryButtonEl, record.footEl, record.reviewsHostEl].some(node => historyNodeIsProtected(node, messagesDiv)));
+            && (Boolean(record.modelEl?.querySelector?.('[aria-expanded="true"]'))
+                || [record.summaryButtonEl, record.footEl, record.reviewsHostEl].some(node => historyNodeIsProtected(node, messagesDiv))));
     }
 
     // One retirement path per message node: media, decision views and markdown go with it.

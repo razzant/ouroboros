@@ -12,6 +12,7 @@ from starlette.routing import Route
 from starlette.testclient import TestClient
 
 from ouroboros.gateway.task_model import api_task_model
+from ouroboros.model_slots import task_model_binding
 from ouroboros.task_results import load_task_result, write_task_result
 from ouroboros import lead_fact, loop, owner_wait, route_choice
 from ouroboros.tools.registry import ToolRegistry
@@ -121,9 +122,10 @@ def test_fallback_exits_refuse_a_queued_work(host, action):
 
 @pytest.mark.parametrize("fields,code", [
     ({"parent_task_id": "parent", "root_task_id": "parent", "delegation_role": "subagent"}, "not_a_root_task"),
-    ({"_presence_turn": True}, "presence_model_unsupported"),
+    ({"metadata": {"execution_transport": "live_call"}}, "live_call_model_unsupported"),
+    ({"_presence_turn": True, "execution_owner": {"kind": "presence", "executor": "inline_call"}}, "live_call_model_unsupported"),
 ])
-def test_non_roots_and_presence_are_refused(host, fields, code):
+def test_non_roots_and_live_calls_are_refused(host, fields, code):
     queued(host, **fields)
     response = act(host, model=B)
     assert response.status_code == 409 and response.json()["reason_code"] == code
@@ -334,7 +336,8 @@ def test_stale_worker_results_keep_the_host_primary_and_follow_choice(host):
     assert act(host, "follow", request_id="follow").status_code == 200
     write_task_result(host[0], "work", "completed", metadata=stale["metadata"])
     saved = load_task_result(host[0], "work")
-    assert saved["metadata"]["lead"] == {"source": "main"} and saved["metadata"]["model_role"] == "main"
+    assert saved["metadata"]["lead"] == {"source": "main"} and saved["metadata"]["model_role"] == "consciousness"
+    assert task_model_binding({"task_metadata": saved["metadata"]})[0] == "main"
     assert saved["owner_model"]["request_id"] == "follow"
 
 
@@ -759,14 +762,14 @@ def test_forced_finalization_wait_does_not_spin_or_consume_a_primary_act(host, m
         assert ctx.active_model == B
 
 
-@pytest.mark.parametrize("kind", ["presence", "direct"])
+@pytest.mark.parametrize("kind", ["live_call", "direct"])
 def test_model_control_is_absent_when_the_owner_act_cannot_hold(host, monkeypatch, kind):
     from ouroboros.gateway.state import _chat_activities_snapshot_safe
     from ouroboros.gateway.work_projection import works_snapshot
     from supervisor import active_activity
 
-    if kind == "presence":
-        queued(host, _presence_turn=True, execution_owner={"kind": "presence"})
+    if kind == "live_call":
+        queued(host, _presence_turn=True, execution_owner={"kind": "presence", "executor": "inline_call"})
     else:
         registry = active_activity.DirectActivityRegistry()
         monkeypatch.setattr(active_activity, "get_direct_activity_registry", lambda: registry)
@@ -1008,3 +1011,176 @@ def test_a_model_selected_on_a_card_retains_the_press_as_its_basis(host, monkeyp
     assert load_task_result(host[0], "work")["metadata"]["lead"] == carrier
     assert lead_fact.project_lead(task=task, queued=True)["cited"] == {"text": label, "clipped": False}
     assert f"«{label}»" in lead_fact.chooser_words(carrier["source"], carrier)
+
+
+def test_presence_text_turn_supports_card_acts_mirrors_narrowly_and_blocks_wait(host, monkeypatch):
+    from ouroboros.task_carrier import owner_wait_surface
+
+    save_owner({"OUROBOROS_MODEL": A, "OUROBOROS_MODEL_CONSCIOUSNESS": C,
+                "OUROBOROS_MODEL_PROCESSING_PREFERENCES": {"main": "fast", "consciousness": "economy"}})
+    # Sparse lane seed in RUNNING (like presence_seed_task: drive_root set, no model_role/lead/focus blob).
+    seed = {"id": "place-1", "root_task_id": "place-1", "_presence_turn": True, "drive_root": str(host[0]),
+            "metadata": {"source": "presence", "presence_request_waits": True}}
+    host[2].RUNNING["place-1"] = {
+        "task": seed, "attempt": 1,
+        "lead": {"model": C, "use_local": False, "basis": "consciousness"},
+    }
+    write_task_result(host[0], "place-1", "running", source="presence",
+                      execution_owner={"kind": "presence", "lane": "conversation", "executor": "worker"},
+                      metadata={"source": "presence", "model_role": "consciousness",
+                                "presence_event_identity": "ev-1", "focus_work_here": "HUGE_PROMPT_BLOB"})
+    # Place card tier resolves Consciousness's tier (economy), not Main's (fast), even on the sparse seed.
+    tier_fact = lead_fact.processing_fields(seed, host[2].RUNNING["place-1"]["lead"])["processing"]
+    assert tier_fact["resolved"] == "economy"
+    # Switch primary model: accepted, narrow mirror keeps focus_work_here out of RUNNING seed.
+    resp = act(host, task_id="place-1", model=B, request_id="p-set")
+    assert resp.status_code == 200 and resp.json()["applied"] == "next_step"
+    assert "focus_work_here" not in seed["metadata"]
+    assert seed["metadata"]["presence_request_waits"] is True
+    assert seed["metadata"]["lead"] == {"source": "owner", "model": B, "use_local": False}
+    # Follow Main keeps metadata.model_role == "consciousness" (preserving effort rules) while binding Main.
+    resp_follow = act(host, "follow", task_id="place-1", request_id="p-follow")
+    assert resp_follow.status_code == 200
+    saved = load_task_result(host[0], "place-1")
+    assert saved["metadata"]["lead"] == {"source": "main"}
+    assert saved["metadata"]["model_role"] == "consciousness"
+    assert task_model_binding({"task_metadata": saved["metadata"]})[0] == "main"
+    # Wait is refused with dedicated wait_model_unsupported on Presence fallback (including resumed pooled owner).
+    host[2].RUNNING["place-1"]["lead"] = {"model": C, "use_local": False, "basis": "fallback", "role": "fallback:0",
+                                          "primary": {"model": A, "use_local": False, "basis": "main"}}
+    resp_wait = act(host, "wait", task_id="place-1", request_id="p-wait")
+    assert resp_wait.status_code == 409
+    assert resp_wait.json()["reason_code"] == "wait_model_unsupported"
+    assert "cannot wait" in resp_wait.json()["error"].lower()
+    # Even if execution_owner became pooled (resumed moved Presence turn), wait surface stays False.
+    resumed_durable = {**saved, "execution_owner": {"kind": "pooled", "lane": "project", "executor": "worker"}}
+    assert owner_wait_surface({"id": "place-1"}, resumed_durable) is False
+    # Promoted schedule_task root (metadata.presence without source="presence"/presence_event_identity) keeps wait.
+    promoted = {"id": "sched-1", "source": "schedule", "execution_owner": {"kind": "pooled"},
+                "metadata": {"presence": {"place_id": "gh"}}}
+    assert owner_wait_surface(promoted, promoted) is True
+
+
+def test_legacy_light_presence_return_and_follow_main(host, monkeypatch):
+    from ouroboros.owner_model import apply_current, recorded_primary
+
+    save_owner({"OUROBOROS_MODEL": A, "OUROBOROS_MODEL_LIGHT": B})
+    task = {"id": "light-1", "root_task_id": "light-1", "_presence_turn": True, "drive_root": str(host[0]),
+            "metadata": {"source": "presence", "model": B, "use_local_model": False}}
+    host[2].RUNNING["light-1"] = {
+        "task": task, "attempt": 1,
+        "lead": {"model": C, "use_local": False, "basis": "fallback", "role": "fallback:0",
+                 "primary": {"model": B, "use_local": False, "basis": "light"}},
+    }
+    write_task_result(host[0], "light-1", "running", source="presence",
+                      execution_owner={"kind": "presence", "lane": "conversation", "executor": "worker"},
+                      metadata=dict(task["metadata"]))
+    assert recorded_primary(load_task_result(host[0], "light-1")) == {"model": B, "use_local": False, "role": "main"}
+    # Return restores the captured Light model B rather than Main A.
+    assert act(host, "return", task_id="light-1", request_id="l-ret").status_code == 200
+    _, ctx = turn(host, monkeypatch, metadata=dict(task["metadata"]))
+    ctx.task_id = "light-1"
+    ctx.active_model, ctx.active_use_local = C, False
+    assert apply_current(ctx) is True
+    assert ctx.primary_route["model"] == B and ctx.task_model_override == B and ctx.task_route_source == "presence"
+    # Follow Main binds Main A and does not revert to legacy metadata.model B on rebind.
+    assert act(host, "follow", task_id="light-1", request_id="l-follow").status_code == 200
+    saved = load_task_result(host[0], "light-1")
+    route_choice.bind_task_route(ctx, saved["metadata"], presence=True)
+    assert ctx.task_model_override is None
+    assert route_choice.opening_role(ctx) == "main"
+
+
+def test_moved_presence_saved_turn_preserves_owner_model_and_processing(host):
+    from ouroboros.presence_carrier import adopt_saved_records, saved_turn_record
+
+    seed = {"id": "moved-1", "root_task_id": "moved-1", "_presence_turn": True, "chat_id": 7,
+            "drive_root": str(host[0]),
+            "metadata": {"source": "presence", "presence_event_identity": "ev-moved", "presence_request_waits": True}}
+    host[2].RUNNING["moved-1"] = {"task": seed, "attempt": 1,
+                                  "lead": {"model": A, "use_local": False, "basis": "consciousness"}}
+    write_task_result(host[0], "moved-1", "running", source="presence",
+                      task_contract={"capability_ceiling": {}},
+                      metadata={"source": "presence", "presence_event_identity": "ev-moved",
+                                "model_role": "consciousness", "presence": {"observed_text": "hi"}})
+    assert act(host, task_id="moved-1", model=B, request_id="m-set").status_code == 200
+    assert host[3].post("/api/tasks/moved-1/model",
+                        json={"request_id": "m-tier", "action": "processing", "processing": "fast"}).status_code == 200
+    parked = saved_turn_record(seed, host[0], carried={
+        "id": "moved-1", "chat_id": 7, "task_contract": {"capability_ceiling": {}},
+        "metadata": {"source": "presence", "presence_event_identity": "ev-moved", "model_role": "consciousness"}})
+    assert parked is not None
+    assert parked["owner_model"]["request_id"] == "m-set"
+    assert parked["owner_processing"]["request_id"] == "m-tier"
+    assert parked["metadata"]["lead"] == {"source": "owner", "model": B, "use_local": False}
+    assert parked["metadata"]["processing"] == {"source": "owner", "tier": "fast"}
+    # Adopt on restore picks up a newer durable owner decision (including explicit Default reset).
+    assert host[3].post("/api/tasks/moved-1/model",
+                        json={"request_id": "m-tier-def", "action": "processing", "processing": ""}).status_code == 200
+    adopt_saved_records([parked], host[0])
+    assert parked["owner_processing"]["request_id"] == "m-tier-def"
+    assert parked["metadata"]["processing"] == {"source": "default"}
+
+
+def test_work_projection_gates_presence_queue_custody_and_emits_can_wait_false(host):
+    from ouroboros.gateway.work_projection import works_snapshot
+
+    write_task_result(host[0], "carried-p", "running", source="presence",
+                      execution_owner={"kind": "presence", "lane": "conversation", "executor": "worker"},
+                      metadata={"source": "presence", "model_role": "consciousness", "presence_event_identity": "e1"})
+    write_task_result(host[0], "standalone-p", "running", source="presence",
+                      execution_owner={"kind": "presence"},
+                      metadata={"source": "presence", "model_role": "consciousness", "presence_event_identity": "e2"})
+    activities = [
+        {"activity_id": "carried-p", "root_task_id": "carried-p", "chat_id": 1, "kind": "presence",
+         "phase": "working", "executor": "worker", "started_at": 10.0,
+         "lead": {"model": C, "use_local": False, "basis": "consciousness"}},
+        {"activity_id": "standalone-p", "root_task_id": "standalone-p", "chat_id": 1, "kind": "presence",
+         "phase": "working", "started_at": 11.0,
+         "lead": {"model": C, "use_local": False, "basis": "consciousness"}},
+    ]
+    raw = {
+        "carried-p": {"running": True, "queue_custodied": True, "_presence_turn": True},
+        "standalone-p": {"running": True, "queue_custodied": False},
+    }
+    works = works_snapshot(host[0], activities, raw)["works"]
+    by_id = {w["work_id"]: w for w in works}
+    carried_model = [c for c in by_id["carried-p"]["controls"] if c["action"] == "model"]
+    assert carried_model == [{"action": "model", "target": "carried-p", "can_wait": False}]
+    standalone_model = [c for c in by_id["standalone-p"]["controls"] if c["action"] == "model"]
+    assert standalone_model == []
+
+
+def test_follow_main_checks_standing_remote_consent_without_start_stamp_and_replay_skips_preview(host, monkeypatch):
+    from ouroboros import remote_recipients as recipients
+
+    running(host)
+    seen_calls = []
+
+    def fake_refusal(root, task_id, model, use_local, category, *, own=True, role="lead", task=None, durable=False):
+        seen_calls.append((role, own, model))
+        if role == "main":
+            return "Sending to the server engine is not confirmed for Main."
+        return ""
+
+    monkeypatch.setattr(recipients, "work_choice_refusal", fake_refusal)
+    resp = act(host, "follow", request_id="follow-remote")
+    assert resp.status_code == 409
+    assert resp.json()["reason_code"] == "remote_recipient_unconfirmed"
+    assert seen_calls == [("main", False, A)]
+
+    # Duplicate confirmed request_id replays saved receipt without re-running _confirmed preview.
+    preview_calls = []
+
+    def fake_judge(*args, **kwargs):
+        preview_calls.append(args)
+        if len(preview_calls) > 1:
+            raise recipients.RecipientPreview({"needed": True, "recipients": [{"name": "vps"}], "fingerprint": "fp"}, "preview")
+        return None
+
+    monkeypatch.setattr(recipients, "judge_work_switch", fake_judge)
+    first = act(host, model=B, request_id="dup-remote")
+    assert first.status_code == 200 and len(preview_calls) == 1
+    replay = act(host, model=B, request_id="dup-remote")
+    assert replay.status_code == 200 and replay.json() == first.json()
+    assert len(preview_calls) == 1

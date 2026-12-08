@@ -881,11 +881,18 @@ def _project(drive_root: Any, owners: List[Mapping[str, Any]], raw: Dict[str, Ma
         controls = ws.controls_for(current_state, current_row, earlier_live=earlier,
                                    live_roots=ended + logical + earlier, presence_turn=presence_turn,
                                    earlier_check=checkable)
+        from ouroboros.task_carrier import owner_wait_surface
         from ouroboros.owner_model import eligibility
 
+        raw_row = raw.get(current_id) or {}
         if (durable and current_state["activity"] in {"working", "queued", "waiting"}
+                and raw_row.get("queue_custodied", True) is not False
+                and not (current_row.get("kind") == "presence" and not current_row.get("executor"))
                 and not eligibility(durable) and durable.get("status") not in _TRULY_TERMINAL_STATUSES):
-            controls.append({"action": "model", "target": current_id})
+            model_control: dict[str, Any] = {"action": "model", "target": current_id}
+            if not owner_wait_surface(raw_row, durable):
+                model_control["can_wait"] = False
+            controls.append(model_control)
         # A Stop whose own target's door has nothing to reach is no control; every other target keeps its Stop.
         controls = [control for control in controls if not (
             control["action"] in {"stop", "stop_earlier"} and (raw.get(control["target"]) or {}).get("nothing_to_stop"))]

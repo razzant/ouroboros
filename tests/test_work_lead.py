@@ -85,7 +85,7 @@ def test_legacy_light_presence_keeps_its_basis_without_a_place_carrier(focus, ob
     ctx.active_model, ctx.active_use_local = model, local
     assert ctx.task_route_source == "presence" and "lead" not in ctx.task_metadata
     leads.publish_lead(ctx)
-    assert ctx.event_queue.get_nowait()["lead"] == {"model": B, "use_local": False, "basis": "place"}
+    assert ctx.event_queue.get_nowait()["lead"] == {"model": B, "use_local": False, "basis": "light"}
 
 
 @pytest.mark.parametrize("source,basis", [("switch_model", "mind"), ("fallback", "fallback")])

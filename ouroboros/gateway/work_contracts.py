@@ -405,6 +405,7 @@ class WorkControl(TypedDict):
     target: str  # the exact task id the door acts on.
     scope: NotRequired[str]  # single | cascade | work.
     close_expired: NotRequired[str]  # exact park offer, only for close.
+    can_wait: NotRequired[bool]  # False when this turn cannot open an owner model wait (only for model).
 
 
 class WorkEpisode(TypedDict):

@@ -459,11 +459,11 @@ _QUEUE_FACTS = ("_attempt", "_budget_pause", "_budget_pause_resume", "_working_r
                 "_budget_pause_hold", "_resume_selection", "_continuation_prepared", "queued_at", "priority",
                 "_queue_seq", "root_task_id", "drive_root", "budget_drive_root", "detached_at", "detached_by",
                 "_execution_handoff_sec", "_execution_consumed_sec", "execution_timeout_sec", "admitted_dispatch",
-                "budget_resumed_at")
+                "budget_resumed_at", "owner_model", "owner_processing")
 # What the durable row the turn's own start wrote holds of its built task (``agent._persist_running_record``).
 _STORED_FIELDS = ("chat_id", "actor_id", "project_id", "workspace_root", "workspace_mode", "memory_mode",
                   "task_contract", "metadata", "origin_message_ref", "origin_message_text", "model",
-                  "use_local_model", "root_task_id")
+                  "use_local_model", "root_task_id", "owner_model", "owner_processing")
 _CARRIER: contextvars.ContextVar = contextvars.ContextVar("presence_saved_carrier", default=None)
 
 
@@ -649,6 +649,10 @@ def saved_turn_record(task: Mapping[str, Any], drive_root: Any, *, carried: Any 
         metadata["resource_intent"] = {"kind": "explicit_resource"}
     if kept := kept_allowance_lift(task):  # the owner's lift the queue row keeps
         lift_allowance(base, kept)
+    from ouroboros.owner_model import preserve_carrier
+    if isinstance(stored, Mapping) and stored:
+        base = preserve_carrier(stored, base)
+    base = preserve_carrier(task, base)
     return base
 
 
@@ -672,10 +676,12 @@ def adopt_saved_records(rows: Any, drive_root: Any) -> None:
             if not (isinstance(task, dict) and task.get("_presence_turn")):
                 continue
             if _saved_record(task):
-                root = Path(task.get("budget_drive_root") or drive_root)
+                root = Path(task.get("budget_drive_root") or task.get("drive_root") or drive_root)
                 stored = load_task_result(root, str(task.get("id") or "")) or {}
                 if _identity(stored) == _identity(task):
                     lift_allowance(task, kept_allowance_lift(stored))
+                    from ouroboros.owner_model import preserve_carrier
+                    task.update(preserve_carrier(stored, task))
             elif moved_text_turn(drive_root, str(task.get("id") or ""), task.get("metadata")):
                 record = park_record(task, drive_root)
                 for key in (PRESENCE_RUN_KEY, "_conversation_prepare", "_execution_owner", "execution_owner", "worker_id"):

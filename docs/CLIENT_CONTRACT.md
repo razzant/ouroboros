@@ -264,9 +264,11 @@ a recorded follow reads Main now. `pending` names the next route without changin
 known next scope (even on the same model if its binding changes); a Return or Wait can retry a primary with an
 unpublished override, so no next basis is asserted for that retry. Missing facts remain unknown.
 
-Running and queued roots with a durable record offer `{action: "model", target: "<task_id>"}` in `works[].controls`.
+Running and queued queue-custodied text-loop roots with a durable record (including Place focus wakes and Presence
+text turns) offer `{action: "model", target: "<task_id>", can_wait?: false}` in `works[].controls` (`can_wait: false`
+marks turns whose surface cannot park on an owner wait card, such as Presence turns).
 `POST /api/tasks/{task_id}/model` accepts `{request_id, action: "set"|"follow"|"return"|"wait"|"keep"|"processing", model?, use_local?, processing?, recipient_confirmation?}`;
-only `set` takes model/locality, only `processing` takes `processing` (`""` Default, `standard`, `fast`, `economy`, `ultrafast`). A `set` on a server engine this work's context has not consented to is refused before the act (§13 Remote engines); the route it is on, sent as a `set`, is where its own confirmation is given and, like any `set`, makes that route its own choice.
+only `set` takes model/locality, only `processing` takes `processing` (`""` Default, `standard`, `fast`, `economy`, `ultrafast`). A `set` or `keep` on a server engine this work's context has not consented to is refused before the act (§13 Remote engines); the route it is on, sent as a `set`, is where its own confirmation is given and, like any `set`, makes that route its own choice. `follow` checks standing remote consent (`durable=True`) for Main before switching, and keeps `metadata.model_role` intact while setting `metadata.lead = {source: "main"}`.
 The response is `200 {ok: true, task_id, applied: "next_step"|"at_start", lead}` (`processing` instead of `lead` for a tier act).
 A tier act is its own decision (`owner_processing`, `metadata.processing`): it applies from the next logical call and to
 new subagents without a tier of their own, which take the work's tier, Default's (Main's) included; started ones keep
@@ -279,12 +281,12 @@ account and adapter state; neither its listing nor that submission is an entitle
 An older build cannot read a saved Main `ultrafast`: choose Default or Standard for Main before rolling back.
 Set/keep make an owner primary and record a recent model; follow returns to Main. Return/wait/keep require a fallback.
 The durable record wins over mail order and saved routes; retry the same `request_id` for the same acknowledgement,
-including after another press. Unknown/finished work (`task_not_live`), children (`not_a_root_task`), Presence
-(`presence_model_unsupported`), absent durable records (`model_control_unavailable`), invalid requests/models
+including after another press (replays check saved receipts before remote preview). Unknown/finished work (`task_not_live`), children (`not_a_root_task`), realtime voice calls
+(`live_call_model_unsupported`; older builds sent `presence_model_unsupported`), wait-ineligible turns on `action: "wait"` (`wait_model_unsupported`), absent durable records (`model_control_unavailable`), invalid requests/models
 (`task_model_invalid`), missing ids (`request_id_required`) and incompatible state (`model_action_state`) are typed refusals.
 A failed wake/queue publication or recent-model write answers 503 with `model_wake_failed`,
 `model_queue_publish_failed` or `model_recents_pending`; the primary may already be saved, so reuse the request id.
-Direct turns without a durable record, Presence and portals offer no model control. The agent browser cannot press
+Direct turns without a durable record, standalone non-queue Presence rows, realtime calls and portals offer no model control. The agent browser cannot press
 this endpoint or `/api/owner/chat-model` outside unrestricted agency.
 
 - **Projects:** `projects` (a capped feed; all: `GET /api/projects?all=1`), `project_messages_revision` (opaque token of listable Project dates and sources, not Main/place-only messages; `null` while undated), `project_listable_count` (listable active/deleting rows; `null` when unreadable, and while `project_chat_ids` is `null`: with no rows in `projects`, keep the rows you show; rows it carries are the feed) and `project_chat_ids` (every reservation, tombstones too, for room isolation; `[]` is no Projects, `null` is a registry that names no room it can vouch for (unreadable, missing with prior evidence, or holding only invalid rows): keep the held set).

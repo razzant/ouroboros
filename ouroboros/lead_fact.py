@@ -43,7 +43,9 @@ def primary_basis(ctx: Any) -> str:
     if source == "switch_model":
         return "mind"
     if source == "presence":
-        return "place"
+        # Non-Place Presence turns with a start-captured model (presence_runner.py:1039-1042)
+        # copy following_route("light"); publishing "light" keeps older clients honest ("follows Light").
+        return "light"
     return str((getattr(ctx, "primary_route", None) or {}).get("role") or "main")
 
 
@@ -281,6 +283,23 @@ def processing_fact(metadata: Any, last: Any = None, route: Any = None) -> dict:
 RECEIPT_FIELDS = ("requested", "submitted", "submittedNative", "observed", "observedNative", "reason")
 
 
+def _lead_primary_role(lead: Mapping | None) -> str:
+    """The primary route's binding role read from a published lead fact, or '' when absent.
+
+    Avoids resolving a sparse conversation-lane seed (which omits ``model_role`` and ``lead``
+    for Place focus wakes) to Main when the worker already published its real basis.
+    """
+    if not isinstance(lead, Mapping):
+        return ""
+    primary = lead.get("primary") if isinstance(lead.get("primary"), Mapping) else lead
+    basis = str(primary.get("basis") or "").strip().lower()
+    if basis in MODEL_ROLE_SETTINGS and basis != "fallback":
+        return basis
+    if basis in route_choice.LEAD_SOURCES and basis != "mind":
+        return route_choice.LEAD_ROLE
+    return ""
+
+
 def processing_fields(task: Mapping | None, lead: Mapping | None = None) -> dict:
     """The card's tier fact of a root (``/api/state`` only: the model's routing context does not carry it)."""
     task = task if isinstance(task, Mapping) else {}
@@ -289,17 +308,24 @@ def processing_fields(task: Mapping | None, lead: Mapping | None = None) -> dict
     task = dict(task)
     lead = lead or task.get("lead") or {}
     control = task.get("owner_model") or {}
-    changing = control.get("request_id") and control["request_id"] != task.get("_lead_request_id")
-    role = str(lead.get("role") or "") if lead.get("basis") == "fallback" and not changing else ""
+    changing = bool(control.get("request_id") and control["request_id"] != task.get("_lead_request_id"))
     # The destination these calls are bound to, as their sends bind it: the acting route, or the primary an accepted
     # act hands over to at the next step. Read only for a tier confirmed for one destination.
     shown = lead.get("pending") if changing and isinstance(lead.get("pending"), Mapping) else lead
+    primary_role = _lead_primary_role(shown) if changing else _lead_primary_role(lead)
+    if changing and not primary_role:
+        # Return/Wait omit pending.basis; keep the known primary's role (or admitted metadata on early POST).
+        primary_role = _lead_primary_role(lead)
+    if lead.get("basis") == "fallback" and not changing:
+        role = str(lead.get("role") or "")
+    else:
+        role = primary_role
 
     def acting():
         return route_binding(str(shown.get("model") or ""), bool(shown.get("use_local")), role or task_model_binding(task)[0])
 
     fact = processing_fact(task.get("metadata"), task.get("processing_last"), acting)
-    fact["resolved"] = task_processing_preference(task, model_role=role, route=acting)
+    fact["resolved"] = task_processing_preference(task, model_role=role, route=acting, primary_role=primary_role)
     return {"processing": fact}
 
 

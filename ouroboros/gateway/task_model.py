@@ -6,10 +6,10 @@ import asyncio
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
-from ouroboros.gateway._helpers import json_error, json_exception, request_json_or
+from ouroboros.gateway._helpers import json_error, json_exception, request_drive_root, request_json_or
 from ouroboros.gateway.schema import validate_ingress
 from ouroboros.gateway.work_contracts import TaskModelRequest
-from ouroboros.owner_model import ModelActRefused, request as request_model
+from ouroboros.owner_model import ModelActRefused, has_saved_receipt, request as request_model
 
 
 async def api_task_model(request: Request) -> JSONResponse:
@@ -52,7 +52,9 @@ async def api_task_model(request: Request) -> JSONResponse:
     except ValueError as exc:
         return json_error(str(exc), 400, task_id=task_id, reason_code="task_model_invalid")
     try:
-        if body["action"] in {"set", "keep"} and (found := await asyncio.to_thread(_confirmed, request, task_id, body, answer)):
+        if (body["action"] in {"set", "keep"}
+                and not await asyncio.to_thread(has_saved_receipt, task_id, body["request_id"], root=request_drive_root(request))
+                and (found := await asyncio.to_thread(_confirmed, request, task_id, body, answer))):
             body = {**body, "recipient": found}  # the act carries the recipient the owner confirmed for this work
         result = await asyncio.to_thread(request_model, task_id, body)
     except (recipients.RecipientsUnconfirmed, recipients.RecipientPreview) as exc:  # nothing accepted

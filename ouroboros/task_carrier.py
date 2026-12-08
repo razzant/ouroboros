@@ -61,6 +61,33 @@ def carrier_executor(task) -> str:
     return executor if executor in EXECUTORS else ""
 
 
+def is_live_call(task) -> bool:
+    """A realtime call of any origin: its transport drives the turn, never the text loop."""
+    return (carrier_executor(task) == EXECUTOR_INLINE_CALL
+            or _mapping(_mapping(task).get("metadata")).get("execution_transport") is not None)
+
+
+def owner_wait_surface(task, durable=None) -> bool:
+    """Whether a root work has an owner-facing model wait surface at all.
+
+    Direct and moved Presence turns (including resumed moved turns whose queue
+    ``execution_owner`` became ``pooled``) and bounded program returns never open
+    one. Promoted independent roots (``schedule_task``) carry ``metadata.presence``
+    without ``presence_event_identity`` or ``source="presence"`` and stay allowed.
+    """
+    from ouroboros.extension_late_result import restricted_return
+
+    for row in (task, durable):
+        if not isinstance(row, dict):
+            continue
+        meta = _mapping(row.get("metadata"))
+        if (row.get("_presence_turn") or execution_kind(row) == "presence"
+                or row.get("source") == "presence" or meta.get("presence_event_identity")
+                or restricted_return(row)):
+            return False
+    return True
+
+
 def admitted_opening(task, current, incoming) -> dict:
     """A write's fields (``write_task_result``'s ``_field_projector`` over the stored ``current``) for the
     ``task`` its supervisor or carrier admitted: ``incoming``, plus, for a direct owner turn (the owner door's own
@@ -73,7 +100,7 @@ def admitted_opening(task, current, incoming) -> dict:
     own = str(task.get("id") or "")
     if (task.get("_is_direct_chat") is not True or task.get("_presence_turn") or task.get("admission_author")
             or task.get("parent_task_id") or str(task.get("root_task_id") or own) != own
-            or meta.get("execution_transport") is not None or carrier_executor(task) == EXECUTOR_INLINE_CALL
+            or is_live_call(task)
             or meta.get("work_kind") != "owner" or not isinstance(ref, dict) or not ref
             or ref.get("chat_id") != task.get("chat_id")
             or "_is_direct_chat" in row and (row["_is_direct_chat"] is not True or row.get("chat_id") is not None)):
