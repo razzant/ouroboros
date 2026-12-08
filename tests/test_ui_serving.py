@@ -363,7 +363,8 @@ def test_only_the_builtin_index_is_compressed_html(tmp_path, monkeypatch):
 
 def test_a_mini_app_index_carries_versions_only_when_its_bridge_says_it_keeps_them():
     """A bridge that does not say so (an older or locally edited copy is kept on update) would turn every kept
-    answer into no-store, so its Mini App gets the index an unversioned core serves, uncompressed."""
+    answer into no-store, so its Mini App gets the index an unversioned core serves; compressed, which every bridge
+    relays raw."""
     miniapp = {"X-Ouroboros-Telegram-MiniApp": "1", "Accept-Encoding": "gzip"}
     served = ServedUI(REPO)
     app = Starlette(routes=[Route("/", served.index_page)], middleware=server_web.TEXT_COMPRESSION)
@@ -372,11 +373,38 @@ def test_a_mini_app_index_carries_versions_only_when_its_bridge_says_it_keeps_th
         older = client.get("/", headers=miniapp)
         bridged = client.get("/", headers={**miniapp, "X-Ouroboros-Telegram-Static-Versions": "1"})
         expected = unversioned.get("/", headers=miniapp)
-    assert older.text == expected.text and "content-encoding" not in older.headers
+    assert older.text == expected.text and older.headers["content-encoding"] == "gzip"
     assert 'data-ouroboros-host="telegram"' in older.text and "importmap" not in older.text and "?v=" not in older.text
     assert 'data-ouroboros-host="telegram"' in bridged.text and bridged.headers["content-encoding"] == "gzip"
     assert _imports(bridged.text) and f'src="/static/app.js?v={_version(WEB / "app.js")}"' in bridged.text
 
+
+
+@pytest.mark.skipif(os.name == "nt", reason="a directory link needs a privilege on Windows")
+def test_a_tree_reached_through_a_link_that_moves_is_versioned_where_it_now_points(tmp_path):
+    """A release layout serves the builtin tree through a link it moves to the next release while the server runs: the
+    index's versions and the kept bytes follow the link, as the index itself and an ordinary /static GET do."""
+    words = {"a": b"export const word = 'old';\n", "b": b"export const word = 'new';\n"}
+    for name, body in words.items():
+        web = tmp_path / "releases" / name / "web"
+        web.mkdir(parents=True)
+        (web / "index.html").write_text('<!DOCTYPE html><html><head></head><body><script type="module" '
+                                        'src="/static/app.js"></script></body></html>', encoding="utf-8")
+        (web / "app.js").write_bytes(body)
+    repo = tmp_path / "repo"
+    repo.symlink_to(tmp_path / "releases" / "a", target_is_directory=True)
+    served = ServedUI(repo)
+    old, new = (hashlib.sha256(words[name]).hexdigest()[:12] for name in "ab")
+    with TestClient(Starlette(routes=[Route("/", served.index_page), *served.mounts()])) as client:
+        before = client.get("/").text
+        repo.unlink()
+        repo.symlink_to(tmp_path / "releases" / "b", target_is_directory=True)
+        after = client.get("/").text
+        kept = client.get(f"/static/app.js?v={new}")
+        stale = client.get(f"/static/app.js?v={old}")
+    assert f'src="/static/app.js?v={old}"' in before and f'src="/static/app.js?v={new}"' in after
+    assert kept.headers["cache-control"] == KEPT and kept.content == words["b"]
+    assert stale.headers["cache-control"] == REVALIDATED and stale.content == words["b"]
 
 _NOISE = b"".join(hashlib.sha256(bytes([n])).hexdigest().encode() for n in range(200))  # gzips to over 1 KiB
 

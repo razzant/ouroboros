@@ -120,10 +120,15 @@ class ProgramVersions:
     and digests run off the event loop; index requests made while a pass runs share it."""
 
     def __init__(self, root: pathlib.Path):
-        self._root = os.path.realpath(root)
+        self._tree = root
         self._lock = threading.Lock()
         self._known: dict[str, tuple[tuple[int, int, int, int], str]] = {}
         self._pass: asyncio.Task | None = None
+
+    @property
+    def _root(self) -> str:
+        """The tree where it points now: one reached through a link that moves follows it, as a /static GET does."""
+        return os.path.realpath(self._tree)
 
     def version(self, rel: str) -> str:
         """``rel``'s version, ``""`` unless it is a regular file inside the tree that held still while it was
@@ -439,13 +444,14 @@ def make_index_page(web_dir: pathlib.Path, head=None, versions: ProgramVersions 
                 # hint. Bootstrap navigates to this document, so it needs its own SDK.
                 html = html.replace("<html", '<html data-ouroboros-host="telegram"', 1)
                 html = html.replace("<head>", '<head><script async src="https://telegram.org/js/telegram-web-app.js"></script>', 1)
-            if versions is not None and (not telegram or _request.headers.get(TELEGRAM_STATIC_VERSIONS_HEADER) == "1"):
-                try:
-                    html = await versions.index(html)
-                    gzip_page(_request)
-                except Exception:  # an optional response fact never takes the interface down
-                    log.warning("the builtin index's program versions could not be read; it is served without them",
-                                exc_info=True)
+            if versions is not None:
+                gzip_page(_request)  # every bridge relays compressed bodies raw
+                if not telegram or _request.headers.get(TELEGRAM_STATIC_VERSIONS_HEADER) == "1":
+                    try:
+                        html = await versions.index(html)
+                    except Exception:  # an optional response fact never takes the interface down
+                        log.warning("the builtin index's program versions could not be read; it is served without them",
+                                    exc_info=True)
             return HTMLResponse(_core_owned(html, head(_request) if head else ""), headers=_NO_STORE)
         return HTMLResponse("<html><body><h1>Ouroboros — web/ not found</h1></body></html>", status_code=404)
 
