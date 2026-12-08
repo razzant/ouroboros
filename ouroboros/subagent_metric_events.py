@@ -7,7 +7,8 @@ from ouroboros.subagent_metrics import publish
 
 def _call_evidence(root, usage_ref):
     """Addressed ledger stamps of the call's own attempts (``usage_ref``), never prices, inferred execution time
-    or a log scan; a call that names no attempts stays unknown."""
+    or a log scan; a call that names no attempts stays unknown. Only what the ledger knows is returned: an unknown
+    never replaces what the call's measurement already holds (``subagent_metrics.keep_measured``)."""
     from ouroboros import usage_store
     from ouroboros.swarm_receipt import instant
 
@@ -33,9 +34,7 @@ def _call_evidence(root, usage_ref):
                 "duration_basis": "sum_of_physical_dispatch_to_settlement_seconds",
                 "queue": {"basis": "reservation_to_dispatch", "samples": len(queues),
                           "sum_sec": sum(queues), "attempts": len(rows)}}
-        if facts["dispatched"] is None:
-            facts.pop("dispatched")  # Missing ledger clocks cannot erase a directly received response.
-        return facts
+        return {key: value for key, value in facts.items() if value is not None}
     except Exception:
         return {}
 

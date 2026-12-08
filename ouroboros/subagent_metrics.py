@@ -96,6 +96,20 @@ OWED = "state/subagent_metrics.owed"
 TAKEN = "state/subagent_metrics.taken"
 
 
+def keep_measured(event, previous):
+    """A model call's measured facts outlive a later look that does not know them: a re-offer, a replay, or a ledger
+    read after a late price receipt FILLS what this observation lacks (its attempts, dispatch, duration and its
+    basis, queue) from the stored producer of the same call; a known new value still replaces."""
+    if (event.get("actor") or {}).get("kind") != "api_call" or not previous:
+        return event
+    if (previous.get("actor") or {}).get("usage_ref"):
+        event["actor"].setdefault("usage_ref", copy.deepcopy(previous["actor"]["usage_ref"]))
+    for key in ("dispatched", "duration_sec", "duration_basis", "queue"):
+        if event.get(key) is None and previous.get(key) is not None:
+            event[key] = copy.deepcopy(previous[key])
+    return event
+
+
 def _projection(root, events):
     """Capture addressed inputs, then fold with no store transaction held."""
     addresses = set()
@@ -118,13 +132,11 @@ def _projection(root, events):
         producer = str(event["producer_id"])
         observed.add(producer)
         previous = values.get((PRODUCERS, producer))
-        actor = event.get("actor") or {}
-        if actor.get("kind") == "api_call":
+        if (event.get("actor") or {}).get("kind") == "api_call":
             # A call names its own ledger attempts; an older line without them keeps the stored row's (as ``publish``).
             from ouroboros.subagent_metric_events import _call_evidence
-            if ((previous or {}).get("actor") or {}).get("usage_ref"):
-                actor.setdefault("usage_ref", copy.deepcopy(previous["actor"]["usage_ref"]))
-            event.update(_call_evidence(root, actor.get("usage_ref")))
+            keep_measured(event, previous)
+            event.update(_call_evidence(root, event["actor"].get("usage_ref")))
         if previous == event or previous and previous.get("terminal") is True and event.get("terminal") is False:
             continue
         if previous and _group(previous) != _group(event):
@@ -389,6 +401,8 @@ def retire_rows(root):
 
 
 def job_due(root, row, facts, child):
+    # Retired rows are the child's question only: the server's look reads no store for them, and they alone never
+    # start a child; the removal rides the children that run for another reason.
     if row.get("state") in {"pending", "running"}:
         return True
     if row.get("state") == "failed":
@@ -401,8 +415,6 @@ def job_due(root, row, facts, child):
 
 
 def run_job(root, should_stop):
-    # Retired rows are the child's question only: the server's look reads no store for them, and they alone never
-    # start a child; the removal rides the children that run for another reason.
     from ouroboros import maintenance_jobs
     from ouroboros.jsonl_tail import JsonlChainSnapshot
 
@@ -457,8 +469,7 @@ def publish(root, event):
                 previous = txn.get_row(PRODUCERS, str(event["producer_id"])) or {}
         except Exception:
             pass  # Duplicate suppression cannot prevent the canonical append.
-        if (event.get("actor") or {}).get("kind") == "api_call" and (previous.get("actor") or {}).get("usage_ref"):
-            event["actor"].setdefault("usage_ref", copy.deepcopy(previous["actor"]["usage_ref"]))
+        keep_measured(event, previous)
         if {key: value for key, value in event.items() if key != "ts"} != {
                 key: value for key, value in previous.items() if key != "ts"}:
             event["ts"] = event.get("ts") or previous.get("ts") or utc_now_iso()

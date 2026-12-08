@@ -88,6 +88,56 @@ def test_api_duration_samples_use_the_calls_own_ledger_stamps(tmp_path, case):
         assert row["duration_basis"] == "sum_of_physical_dispatch_to_settlement_seconds"
 
 
+def test_a_measured_call_keeps_its_duration_through_a_late_price_receipt_replay_and_reoffer(tmp_path):
+    """A call answered on time keeps what was measured when a later provider price receipt marks its attempt late:
+    a replay after a lost cursor and a re-offer fill from the stored producer, and a re-offer appends nothing,
+    also without its attempt list and over a producer enriched without them."""
+    import json
+    from ouroboros import store, usage_accounting
+    from ouroboros.usage_store import hold
+
+    binding, previous = {"receipt_namespace": "test-provider", "opaque_request": "one"}, None
+    for state, seconds in (("reserved", 0), ("dispatched", 2), ("settled", 7)):
+        with hold(tmp_path) as txn:
+            previous = txn.write({"attempt_id": "a", "kind": "attempt", "provider": "test-provider", "model": "test/model",
+                                  "task_id": "task", "root_task_id": "task", "provider_receipt_binding": binding,
+                                  "state": state, "ts": f"2026-10-22T00:00:0{seconds}Z", "cost_final": False,
+                                  "cost_usd": 0.6 if state == "settled" else None}, previous)
+    task = {"id": "task", "configured_subagent": {"selected_subagent_id": "worker",
+        "route": {"kind": "api_model", "target_id": "test/model"}}}
+    call = {"llm_call_id": "call", "model": "test/model", "usable_solve_response": True,
+            "response_ref": {"call_id": "response"}, "ledger_attempt_ids": ["a"], "physical_attempt_id": "a"}
+    listless = {key: value for key, value in call.items() if key not in {"ledger_attempt_ids", "physical_attempt_id"}}
+    record_task_execution(task, {"llm_call_refs": [call]}, drive_root=tmp_path)
+    maintenance.run_job(tmp_path, "subagent_metrics")
+
+    def facts():
+        with store.open_store(tmp_path, write=False) as txn:
+            producer = txn.get_row(metrics.PRODUCERS, "call:call")
+        lines = (tmp_path / "logs/events.jsonl").read_text(encoding="utf-8").splitlines()
+        row = metrics.read(tmp_path, "worker")["rows"][0]
+        return (producer["duration_sec"], producer["dispatched"], row["duration_samples"], row["dispatched"],
+                sum(json.loads(line).get("type") == metrics.EVENT for line in lines))
+
+    measured = facts()
+    assert measured == (5, True, {"count": 1, "sum_sec": 5}, 1, 1)
+    assert usage_accounting.apply_provider_price_receipt(tmp_path, "a", {
+        "attempt_id": "a", "provider": "test-provider", "binding": binding, "cost_usd": 0.25,
+        "evidence_ref": {"sha256": "test-price"}})["status"] == "applied"
+    with store.open_store(tmp_path, write=True) as txn:
+        txn.conn.execute("DELETE FROM meta WHERE key=?", (metrics.CURSOR,))
+    assert metrics.catch_up(tmp_path) and facts() == measured, "a replay after a lost cursor"
+    for reference in (call, listless):
+        record_task_execution(task, {"llm_call_refs": [reference]}, drive_root=tmp_path)
+        assert facts() == measured, "a re-offer appends nothing and changes no total"
+    with store.open_store(tmp_path, write=True) as txn:  # a producer an earlier body enriched without the list
+        producer = txn.get_row(metrics.PRODUCERS, "call:call")
+        txn.put_row(metrics.PRODUCERS, "call:call", {**producer, "actor": {
+            key: value for key, value in producer["actor"].items() if key != "usage_ref"}})
+    record_task_execution(task, {"llm_call_refs": [listless]}, drive_root=tmp_path)
+    assert facts() == measured
+
+
 @pytest.mark.parametrize("received", [True, False])
 def test_real_api_error_producer_separates_received_output_from_usability(wire_env, received):
     from ouroboros import store
