@@ -1,0 +1,51 @@
+name: Mermaid delivery qualification
+on:
+  push:
+    branches: ['qual/4927-mermaid-ceeda145']
+permissions:
+  contents: read
+jobs:
+  check:
+    name: Mermaid / ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ceeda1453178dfd6c3e1afc169844786e8998675
+          persist-credentials: false
+      - uses: ./.github/actions/setup-python-env
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '24.22.3'
+      - name: Check the product tree and exercise the shipped checker and delivery path
+        shell: python
+        env:
+          OUROBOROS_PREFLIGHT_TEST_WORKERS: '1'
+          PYTHONUTF8: '1'
+        run: |
+          import os, pathlib, subprocess, sys, xml.etree.ElementTree as ET
+          def output(*args):
+              return subprocess.check_output(args, text=True).strip()
+          assert output('git', 'rev-parse', 'HEAD^{tree}') == '113bc9b4468e094727ba1378fa2322d211e4ccad'
+          assert output('node', '--version') == 'v24.22.3'
+          tests = [
+              'test_the_runner_loads_only_nodes_own_modules_and_files_of_the_tree_it_unpacked',
+              'test_the_runner_reads_diagrams_as_the_chat_does_and_judges_them_as_the_browser_does',
+              'test_a_repair_rewrites_only_the_lines_of_the_diagrams_it_corrects',
+              'test_its_own_window_ends_a_sent_repair_and_its_unknown_attempt_stays_named',
+          ]
+          folder = pathlib.Path(os.environ['RUNNER_TEMP']) / 'mermaid-qa'
+          folder.mkdir()
+          junit = folder / 'cases.xml'
+          subprocess.run([sys.executable, 'scripts/run_tests.py', '--evidence-dir', str(folder / 'runs'),
+                          '-o', 'addopts=', '-q', '-rfEs', '--tb=short', '--junitxml=' + str(junit),
+                          *['tests/test_mermaid_delivery.py::' + name for name in tests]], check=True)
+          cases = list(ET.parse(junit).iter('testcase'))
+          assert sorted(x.get('name') for x in cases) == sorted(tests), 'missing or unexpected cases'
+          assert not any(x.find(k) is not None for x in cases for k in ('skipped', 'failure', 'error'))
+          print('MERMAID_QUALIFIED: 4 named cases, no skips, tree 113bc9b4')
