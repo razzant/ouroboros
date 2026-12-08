@@ -406,8 +406,8 @@ def _refresh_root_cost_after_naming(drive_root: Any, task_id: str) -> None:
 def _light_shares_turn_slot(light: Tuple[str, bool], turn_lead: Optional[Dict[str, Any]]) -> bool:
     """Whether the Light naming call on ``light`` would queue on the local model the named turn runs on: one address
     (``llm_openai_compatible.local_endpoint``, loopback names as one, ``server_window.one_loopback_name``) that is the
-    built-in model's, or a server that stated itself a local engine (``server_window.stated_local_engine``, the rule
-    the model queue's own default reads too). A gateway on a private address forwarding to a cloud model shares no
+    built-in model's, or a server that stated itself a local engine (``model_concurrency.stated_local_engine``, the
+    model queue's own rule). A gateway on a private address forwarding to a cloud model shares no
     model slot, and its name keeps the call.
 
     The turn runs on the model it carries (``turn_lead``, ``route_choice.task_lead``: a Main chat's own choice),
@@ -415,8 +415,9 @@ def _light_shares_turn_slot(light: Tuple[str, bool], turn_lead: Optional[Dict[st
     try:
         from ouroboros.llm_openai_compatible import local_endpoint
         from ouroboros.llm_routing import resolve_target
+        from ouroboros.model_concurrency import stated_local_engine
         from ouroboros.route_choice import following_route
-        from ouroboros.server_window import one_loopback_name, stated_local_engine
+        from ouroboros.server_window import one_loopback_name
 
         turn = (str(turn_lead["model"]), bool(turn_lead["use_local"])) if turn_lead else following_route("main")
         slot = one_loopback_name(local_endpoint(*light))

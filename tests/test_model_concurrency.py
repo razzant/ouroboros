@@ -1497,13 +1497,13 @@ def _window_stated(tmp_path, route):
 
 
 def test_a_local_engine_is_one_that_stated_itself_and_native_ollama_by_its_own_record(monkeypatch, tmp_path):
-    """``server_window.stated_local_engine``, read from records alone: the built-in model; a private compatible server
+    """``model_concurrency.stated_local_engine``, read from records alone: the built-in model; a private compatible server
     by its own window or by the program its last check named; native Ollama by its record of the model alone, so an
     unloaded model (no window) is one and a cloud model (with a window) is none. A gateway that stated nothing, a
     public API and an unreadable record are none."""
     from ouroboros import capability_evidence as ce, llm_ollama_guard
     from ouroboros.llm_ollama_policy import native_target_key
-    from ouroboros.server_window import stated_local_engine
+    from ouroboros.model_concurrency import stated_local_engine
 
     monkeypatch.setattr(ce, "canonical_evidence_root", lambda: tmp_path)
     assert stated_local_engine({"provider": "local"}) and not stated_local_engine(None)

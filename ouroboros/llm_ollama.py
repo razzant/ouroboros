@@ -287,7 +287,7 @@ def _model_record(shown, digest, version, model):
     ``digest``: the loaded runner's (``/api/ps``), what the record is fresh for; ``selected``: the manifest ``show``
     selected, the identity of its ``tools`` statement (``llm_ollama_policy.shown_manifest``); ``local_model``: a chat
     model that runs on this server, loaded or not (``llm_ollama_policy.local_chat_model``), the one statement that makes
-    the route a local engine (``server_window.stated_local_engine``); a record kept before it reads as none."""
+    the route a local engine (``model_concurrency.stated_local_engine``); a record kept before it reads as none."""
     from ouroboros.utils import utc_now_iso
     source = {"template_source": shown["template_source"]} if isinstance((shown or {}).get("template_source"), str) else {}
     return {"protocol": "ollama", "version": version, "source": "/api/version+/api/ps+/api/show",

@@ -368,7 +368,7 @@ def test_ollama_states_no_tools_only_for_a_chat_model_that_runs_here(shown, mode
 def test_the_native_record_says_whether_its_model_runs_on_this_server(shown, model, local):
     """``llm_ollama._model_record``'s ``local_model``, by the same reading as the tools statement
     (``llm_ollama_policy.local_chat_model``): what makes a native route a local engine whether its model is loaded or
-    not (``server_window.stated_local_engine``). A record kept without ``/api/show`` (a model Ollama lacks) names none."""
+    not (``model_concurrency.stated_local_engine``). A record kept without ``/api/show`` (a model Ollama lacks) names none."""
     from ouroboros import llm_ollama
 
     assert llm_ollama._model_record(shown, "sha256:d", "0.40.16", model)["local_model"] is local
@@ -450,10 +450,10 @@ def test_a_tag_that_now_selects_a_cloud_model_is_no_local_engine_for_the_send_th
         install_http, monkeypatch, data_root):  # noqa: F811
     """The tag of a loaded local model now selects a cloud manifest (``remote_host``, ``remote_model``) while
     ``/api/ps`` still names the old runner. The send's own ``/api/show`` says so, and its record stops naming the route
-    a local engine at once (``server_window.stated_local_engine``): that very send takes no default queue and arms no
-    cut (``model_concurrency``), and the saved record says the same to the next one."""
+    a local engine at once (``model_concurrency.stated_local_engine``): that very send takes no default queue and
+    arms no cut (``model_concurrency``), and the saved record says the same to the next one."""
     from ouroboros import model_concurrency as mc
-    from ouroboros.server_window import stated_local_engine
+    from ouroboros.model_concurrency import stated_local_engine
 
     engines, local_engine = [], mc._local_engine
     monkeypatch.setattr(mc, "_local_engine", lambda use_local, route: engines.append(local_engine(use_local, route))

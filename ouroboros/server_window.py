@@ -196,50 +196,6 @@ def one_loopback_name(endpoint: str) -> str:
     return urlunsplit((parts.scheme, f"127.0.0.1:{port}" if port else "127.0.0.1", parts.path, parts.query, ""))
 
 
-def stated_local_engine(target: Any) -> bool:
-    """Whether a resolved route reaches a model engine of the person's own that stated itself one: the built-in model,
-    or their llama.cpp, vLLM, LM Studio or Ollama on a private or tailnet address (``llm_openai_compatible.
-    local_server_route``). Its calls share one computation, so a call the owner awaits goes first on it
-    (``model_concurrency``) and a naming call does not wait behind a turn on it (``project_naming``). Read from the
-    records alone, never fetched.
-
-    Native Ollama by its own record of the model (``llm_ollama._model_record`` ``local_model``: its ``/api/show`` names
-    a chat model with a file of its own, asked by no cloud tag), never by a window: an unloaded model's window is
-    retired (``llm_ollama_policy.forget_load``) and a cloud model's is stated too. Another compatible server by its own
-    window (capability evidence from ``server_metadata``: llama.cpp, vLLM; an owner's window acknowledgement keeps the
-    statement beneath it) or by the program its last check before a send identified (``llm_ollama_guard.
-    checked_program``: llama.cpp, LM Studio). A gateway on a private address forwarding to a cloud model, an unknown
-    proxy and a server that has not stated itself yet are none; so is a record that cannot be read."""
-    if not isinstance(target, dict):
-        return False
-    if str(target.get("provider") or "").strip().lower() == "local":
-        return True
-    from ouroboros.llm_openai_compatible import local_server_route
-
-    if not local_server_route(target):
-        return False
-    try:
-        from ouroboros import capability_evidence as ce
-        from ouroboros.llm_ollama_guard import checked_program
-        from ouroboros.llm_ollama_policy import native_target_key
-
-        record = target.get("ollama_record")
-        if not isinstance(record, dict):
-            record = (ce._read(ce.canonical_evidence_root()).get("native_protocols") or {}).get(native_target_key(target))
-        if isinstance(record, dict) and record.get("protocol") == "ollama":
-            return record.get("local_model") is True
-        if checked_program(target) in {name for name, _path, _shaped in PROGRAM_DOCUMENTS}:
-            return True
-        identity = target.get("capability_route") or target
-        evidence = ce.probe(ce.canonical_evidence_root(), provider=target.get("provider", ""),
-                            model=str(identity.get("model") or target.get("usage_model") or ""),
-                            base_url=identity.get("base_url", ""), allow_fetch=False, target=target,
-                            api_key=target.get("api_key", ""))
-        return SOURCE_SERVER_METADATA in (evidence.source, (evidence.server_window or {}).get("source"))
-    except Exception:
-        return False
-
-
 #: Names no public DNS serves (RFC 6762, RFC 8375, ICANN .internal) and the usual router/compose suffixes.
 PRIVATE_SUFFIXES = (".local", ".localhost", ".lan", ".internal", ".home.arpa", ".localdomain")
 
