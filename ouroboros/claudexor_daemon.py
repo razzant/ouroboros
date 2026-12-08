@@ -52,6 +52,7 @@ import shlex
 import subprocess
 import threading
 import time
+from stat import S_ISREG
 from typing import Any, Dict, Literal, Optional
 
 from ouroboros.claudexor_startup_failure import (
@@ -169,16 +170,20 @@ def _descriptor_identity() -> Optional[tuple]:
     return (stat.st_ino, stat.st_mtime_ns, stat.st_size)
 
 
-def owned_daemon_provisioned() -> bool:
+def owned_daemon_provisioned(*, strict: bool = False) -> bool:
     """Has the owner ever provisioned the owned daemon? (descriptor exists)
 
     This is the D30 cutover predicate: default daemon discovery prefers the
     owned home exactly from the moment this is True, and the moment is an
     owner action (first login/connect), never a silent boot-time switch.
+    ``strict``: a descriptor that cannot be examined (not merely absent)
+    raises its ``OSError``, unknown rather than unprovisioned.
     """
     try:
-        return owned_descriptor_path().is_file()
-    except OSError:
+        return S_ISREG(owned_descriptor_path().stat().st_mode)
+    except OSError as exc:
+        if strict and not isinstance(exc, (FileNotFoundError, NotADirectoryError)):
+            raise
         return False
 
 

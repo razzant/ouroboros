@@ -130,7 +130,7 @@ def test_the_preview_says_an_engine_effect_that_could_not_be_checked(ctx, monkey
     from ouroboros import claudexor_daemon, update_impact
     from ouroboros.tools.git_rollback import _rollback_to_target
 
-    monkeypatch.setattr(claudexor_daemon, "owned_daemon_provisioned", lambda: True)
+    monkeypatch.setattr(claudexor_daemon, "owned_daemon_provisioned", lambda **_kw: True)
     monkeypatch.setattr(claudexor_daemon, "read_owned_gateway", lambda **_kw: pytest.fail("no pin, no handshake"))
     monkeypatch.setattr(update_impact, "main_on_owned_engine", lambda: None)
     preview = _rollback_to_target(ctx, target="HEAD", confirm=False)  # this repository has no pin file

@@ -4,7 +4,7 @@ engine's home.
 Claudexor's data is forward-only: an engine raises a floor in its data root, and an older one then refuses that data
 (``StartupFailureClass.ENGINE_FLOOR``). Whether this checkout's pin is below what already served, or was already
 refused there, is a fact every process needs without asking the engine: the mind's runtime facts after a Restore
-(``off_pin_line``), Accounts, Main's one row, and the decided cold-start fallback after them
+(``off_pin_line``), Accounts, Main's one row, Restore's own inspection, and the decided cold-start fallback after them
 (council r3, item 28e), which reads the same record.
 
 ``DATA_DIR/claudexor/ouroboros-served-engine.json`` (schema 1: ``schema_version``, ``version``, ``build_sha``,

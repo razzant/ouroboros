@@ -10,9 +10,10 @@ Keeping the newer engine does not make its forward-only data readable by the low
 (docs/PERSISTENCE.md). Going back to such a pin stays the owner's choice, said loudly and concretely and never
 refused (owner, 07.12.2026, item 28 option A): ``engine_pin_lines`` says it before the move (a live handshake) and to
 the mind after it (the durable record of what served, ``claudexor_served_engine``), ``floor_refusal_lines`` once the
-lower pin's engine refused the data, ``unchecked_lines`` when the effect could not be checked. Two readers of live
-facts sit beside them: ``main_on_owned_engine`` (whether new work in the Main chat runs on this computer's engine) and
-``_explicit_clause`` (``OUROBOROS_CLAUDEXOR_BIN`` overrides the pin at a cold start). Only when the Main chat positively
+lower pin's engine refused the data, ``refused_target_lines`` for a move made after such a refusal,
+``unchecked_lines`` when the effect could not be checked. Two readers of live facts sit beside them:
+``main_on_owned_engine`` (whether new work in the Main chat runs on this computer's engine) and ``_explicit_clause``
+(``OUROBOROS_CLAUDEXOR_BIN`` overrides the pin at a cold start). Only when the Main chat positively
 runs on that engine does the host write a Main row (``say_floor_refusal``, DESIGN "Chat authorship and System rows":
 no mind can speak); otherwise the mind's runtime facts and Accounts carry it.
 """
@@ -97,6 +98,20 @@ def unchecked_lines(reason: str, *, main: bool | None = None) -> list:
     return [f"The engine effect of this change could not be checked: {reason}. Engine data cannot be downgraded: if "
             "the selected version pins an older Claudexor than the one that used this data, its engine cannot start "
             "here.", *_main_clause(main)]
+
+
+def refused_target_lines(refused: str, target: str | None, *, main: bool | None = None) -> list:
+    """A move's effect once this computer's engine already refused ``refused`` on data a newer engine used (the
+    standing floor refusal, ``claudexor_served_engine``): a target pin at or below it cannot open that data either;
+    whether a newer or unread one can is not known here (the engine's floor is never read)."""
+    said = f"Claudexor {refused} could not open this computer's engine data: a newer Claudexor already used it."
+    if target and (target == refused or release_below(target, refused)):
+        said += (f" The selected version pins {target}, which cannot open it either: nothing runs on this engine "
+                 "until an update to a version that pins a newer Claudexor.")
+    else:
+        named = f"{target}, which the selected version pins," if target else "the selected version's Claudexor"
+        said += f" Whether {named} can open it could not be checked."
+    return [said, *_main_clause(main)]
 
 
 def floor_refusal_lines(version: str, *, main: bool | None = None) -> list:

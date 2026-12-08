@@ -154,7 +154,7 @@ def _point_owned_home(monkeypatch, config_dir: pathlib.Path, data_dir: pathlib.P
     monkeypatch.setattr(owned, "owned_descriptor_path",
                         lambda: config_dir / "daemon" / "control-api.json")
     monkeypatch.setattr(owned, "owned_daemon_provisioned",
-                        lambda: (config_dir / "daemon" / "control-api.json").is_file())
+                        lambda **_kw: (config_dir / "daemon" / "control-api.json").is_file())
     import ouroboros.config as config_mod
     monkeypatch.setattr(config_mod, "DATA_DIR", data_dir)
 

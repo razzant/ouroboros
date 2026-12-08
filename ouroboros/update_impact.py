@@ -6,7 +6,8 @@ import re
 import sqlite3
 import sys
 
-from ouroboros.engine_pin_policy import engine_pin_lines, engine_pin_transition, main_on_owned_engine, unchecked_lines
+from ouroboros.engine_pin_policy import (engine_pin_lines, engine_pin_transition, main_on_owned_engine,
+                                         refused_target_lines, unchecked_lines)
 
 
 def _pin_at(repo_dir, sha):
@@ -85,25 +86,28 @@ def update_effects(plan: dict) -> dict:
     }
 
 
-def engine_impact(repo_dir, sha: str) -> dict:
+def engine_impact(repo_dir, sha: str, *, unresolved: str = "") -> dict:
     """What moving the code to ``sha`` does to this computer's own engine, said before Restore or ``vcs_rollback`` is
     confirmed (never a refusal): the pin rule's transition for the target's pin against one attach-only handshake
     (never a start; bounded like the Restart Claudexor preview's, so a dialog never waits on a wedged engine; none
-    without a target pin to compare), and the lines it says (``engine_pin_lines``: none for an unprovisioned home or an
+    without a target pin to compare), and the lines it says (``engine_pin_lines``: none for a fresh home or an
     unchanged or forward pin). This process's pin answers for an engine that did not answer; the Main chat's route says
-    whether Main goes silent with it. A read that leaves the effect unknown (the home's state, the target's pin, this
-    process's pin behind a silent engine) is said as such (``unchecked_lines``). Never raises: what could not be read
-    is ``error``."""
+    whether Main goes silent with it. A floor refusal this engine data already gave (the standing episode,
+    ``claudexor_served_engine``) is said as the known consequence for the target's pin (``refused_target_lines``),
+    descriptor or not. A read that leaves the effect unknown (a home whose descriptor cannot be examined, a target that
+    could not be resolved, ``unresolved`` being why, or whose pin could not be read, this process's pin behind a silent
+    engine) is said as such (``unchecked_lines``). Never raises: what could not be read is ``error``."""
     from ouroboros.claudexor_daemon import owned_daemon_provisioned, read_owned_gateway
     from ouroboros.claudexor_runtime import get_runtime_manager
+    from ouroboros.claudexor_served_engine import standing_refusal
     from ouroboros.gateways.claudexor import SHORT_POLL_TIMEOUT_SEC
 
-    pin = serving = current = None
-    errors, unknown = [], ""
+    pin = serving = current = refused = None
+    errors, unknown = ([unresolved], "the selected version could not be resolved") if unresolved else ([], "")
     try:
-        provisioned = owned_daemon_provisioned()
-    except Exception as exc:  # unknown, never taken for an empty home
-        provisioned, unknown = None, "this computer's engine could not be read"
+        provisioned = owned_daemon_provisioned(strict=True)
+    except Exception as exc:  # a descriptor that cannot be examined: unknown, never taken for a fresh home
+        provisioned, unknown = None, unknown or "this computer's engine could not be read"
         errors.append(str(exc))
     try:
         pin = _pin_at(repo_dir, sha)
@@ -123,9 +127,13 @@ def engine_impact(repo_dir, sha: str) -> dict:
                 errors.append(str(pin_exc))
             if current is None:
                 unknown = "the engine did not answer and this version's own Claudexor pin could not be read"
+    if serving is None:  # a serving engine ended any refusal; otherwise one already given is known, not guessed
+        refused = standing_refusal()
     transition = {**engine_pin_transition(pin, serving), "source_sha": sha, "error": "; ".join(errors)}
-    if provisioned is False:
-        return {**transition, "lines": []}  # no engine data here to be refused
+    if provisioned is False and refused is None:
+        return {**transition, "lines": []}  # a fresh home: no engine data here to be refused
     main = main_on_owned_engine()
+    if refused is not None:
+        return {**transition, "lines": refused_target_lines(refused["pin_version"], pin and pin.version, main=main)}
     lines = engine_pin_lines(transition, current_pin=current, main=main)
     return {**transition, "lines": lines or (unchecked_lines(unknown, main=main) if unknown else [])}
