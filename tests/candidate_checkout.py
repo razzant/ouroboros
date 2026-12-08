@@ -35,6 +35,7 @@ import subprocess
 import sys
 import tempfile
 import urllib.request
+from urllib.parse import unquote
 
 from ouroboros.test_environment import bundled_git_paths, retain_tree, retention_markers
 from ouroboros.utils import file_identity
@@ -100,6 +101,36 @@ def require_running_supervisor(state):
         raise CandidateError(f"CANDIDATE_SERVER_UNAVAILABLE: {state.get('supervisor_error') or 'no worker pool'}")
 
 
+# The builtin index names each program file by its content version (ouroboros/server_web.py ProgramVersions):
+# one import map, and ``?v=`` on the /static files its own tags name.
+_IMPORT_MAP = re.compile(rb'<script type="importmap">(.*?)</script>', re.S)
+_STAMPED = re.compile(rb'(\b(?:src|href)="/static/([^"?#]+))\?v=([0-9a-f]{12})"')
+
+
+def _without_versions(page: bytes, files: dict) -> bytes:
+    """``page`` without the versions it names, each proven to be the digest of this candidate's own file."""
+    def version(rel: str) -> bytes:
+        entry = files.get("web/" + rel)
+        return hashlib.sha256(entry[0]).hexdigest()[:12].encode() if entry else b""
+
+    mapping = _IMPORT_MAP.search(page)
+    if mapping:
+        try:
+            imports = json.loads(mapping[1])["imports"].items()
+        except (ValueError, KeyError, TypeError, AttributeError):
+            raise AssertionError("web/index.html") from None
+        for key, value in imports:
+            rel = unquote(key.removeprefix("/static/"))
+            assert value.encode() == key.encode() + b"?v=" + version(rel), "web/index.html"
+        page = page[:mapping.start()] + page[mapping.end():]
+
+    def unstamp(match: re.Match) -> bytes:
+        assert match[3] == version(match[2].decode("utf-8")), "web/index.html"
+        return match[1] + b'"'
+
+    return _STAMPED.sub(unstamp, page)
+
+
 def assert_served_candidate(url, checkout, data_dir, pid, candidate):
     """Bind a healthy server to its owned PID, this checkout's bytes and its Python.
 
@@ -135,7 +166,8 @@ def assert_served_candidate(url, checkout, data_dir, pid, candidate):
         else:
             # Appearance derives from the installation at read time. The preview scope is frozen
             # at boot and may be generation-only, so prove its exact slot and format, not its value.
-            # All bytes before and after that one value must still match the checkout and owner marker.
+            # All bytes before and after that one value must still match the checkout and owner marker,
+            # once the program versions the index names are proven to be this checkout's own files.
             scope = appearance_scope(data_dir)
             facts = UI_OWNER_MARKER + (f'<meta name="{APPEARANCE_SCOPE_META}" content="{scope}">' if scope else "")
             prefix, head, suffix = index.partition(b"<head>")
@@ -143,7 +175,8 @@ def assert_served_candidate(url, checkout, data_dir, pid, candidate):
             expected_head = prefix + head + facts.encode() + opening
             assert head and served_index.startswith(expected_head), "web/index.html"
             value, closing, tail = served_index[len(expected_head):].partition(b'">')
-            assert closing and re.fullmatch(rb"[0-9a-f]{16}", value) and tail == suffix, "web/index.html"
+            assert closing and re.fullmatch(rb"[0-9a-f]{16}", value), "web/index.html"
+            assert _without_versions(tail, candidate.state.files) == suffix, "web/index.html"
     assert _fetch(url + tree + "/modules/api_client.js") == candidate.state.files["web/modules/api_client.js"][0], (
         "web/modules/api_client.js")
     assert _fetch(url + tree + SENTINEL_ROUTE.removeprefix("/static")) == candidate.sentinel_bytes, (

@@ -677,6 +677,7 @@ const ctx = {
 getNotifier().attach({
     ws,
     ownerVisibleChat: (chatId) => chatId === 1 || state.projectChatIds.has(chatId),
+    onUnknownRoom: () => refreshProjectsNav(true),  // a frame of a room not learned yet: one state read, then it is heard
 });
 getNotifier().configure({
     showToast,
@@ -767,6 +768,8 @@ document.addEventListener('visibilitychange', () => {
     // Back on screen the live selection is the rooms' own; the copy kept while hidden would undo its later end. A room
     // under the drawer holds none: its copy waits for the drawer to close.
     if (!document.hidden) rooms.forgetShownSelections([mainChat], { keepCovered: true });
+    // Hidden, the page reads no state. Shown again it reads once: a room through its return (its socket `open`), else here.
+    if (!document.hidden && state.activePage !== 'chat') refreshProjectsNav(true);
 });
 
 let projectNavigationGeneration = 0;
@@ -1508,9 +1511,10 @@ ws.on('projects_changed', (msg) => {
     refreshProjectsNav();
     projectsNav.refresh();
 });
-// The page's state read: every 3 s while a room is on screen (Main or a Project) in a shown page, every 20 s anyway.
+// The page's state read, only while the page is shown: every 3 s while a room is on screen (Main or a Project), every
+// 20 s on any other page; none while hidden, and once when shown again (the visibilitychange listener above).
 setInterval(function pollShownRoomState() { if (state.activePage === 'chat' && !document.hidden) refreshProjectsNav(false); }, 3000);
-setInterval(() => refreshProjectsNav(false), 20000);
+setInterval(() => { if (!document.hidden && state.activePage !== 'chat') refreshProjectsNav(false); }, 20000);
 settingsControls = initSettings({ ...ctx, layers });
 dashboardControls = initDashboard({ ...ctx, layers });
 logsControls = initLogs({ ...ctx, mount: document.getElementById('dashboard-panel-logs'), setControls: dashboardControls.setControls });
