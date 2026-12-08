@@ -57,6 +57,7 @@ STEPS: Dict[str, str] = {
     "restore_kept_changes": "Put your local changes back with the Git command that comes with this message.",
     "inspect_then_restore_kept_changes": ("The automatic restore was interrupted: check the current files first, then put "
                                           "your local changes back with the Git command that comes with this message."),
+    "update_ouroboros": "Update Ouroboros to a newer version in Dashboard → Updates.",
 }
 _STEP_CODE = "code:notice.step."
 _MISSES: Dict[str, set] = {}

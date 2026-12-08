@@ -955,9 +955,9 @@ class TestVitalsFact:
             assert vitals["wal_gate"] == context_runtime_facts.WAL_GATE and "reinstall" not in vitals["wal_gate"]
 
     def test_the_engine_off_this_versions_pin_reaches_the_mind_without_an_engine_call(self, tmp_path, monkeypatch):
-        """Item 28b: a newer engine kept serving is a runtime fact the mind reads (DESIGN: a host fact goes to its
-        carrier; the mind decides whether and how to tell its owner), from what this process already holds: preparing
-        the turn asks the engine nothing."""
+        """Item 28b/28d: a newer engine kept serving, and this pin's start refused on its data, are runtime facts the
+        mind reads (DESIGN: a host fact goes to its carrier; the mind decides whether and how to tell its owner), from
+        what this process already holds: preparing the turn asks the engine nothing."""
         from types import SimpleNamespace
 
         from ouroboros import claudexor_daemon, claudexor_runtime, engine_pin_policy
@@ -985,6 +985,18 @@ class TestVitalsFact:
         assert line.endswith("(6.6.4: as this process last proved it by handshake)") and line in vitals_line(vitals)
         for version in ("6.6.3", "6.6.2", ""):  # the pin itself, an older engine, nothing proven here: no key
             proven.engine_version = version
+            assert "engine_pin" not in self._runtime(env)[1]["vitals"]
+        # This pin's start refused on newer data: the trap sprung, read from the journal's start-failure record.
+        self._journal(tmp_path, [{"ts": "2026-10-25T19:40:00+00:00", "at": "2026-10-25T19:40:00+00:00",
+                                  "type": "claudexor_daemon_start_failed", "classification": "engine_floor",
+                                  "pin_version": "6.6.3", "pin_build": "c" * 40, "latched": True}])
+        line = self._runtime(env)[1]["vitals"]["engine_pin"]
+        assert line.startswith("Claudexor 6.6.3, which this version pins, could not open its data: a newer Claudexor "
+                               "already used it. Nothing runs on this engine until an update")
+        assert "Main runs on another route" in line and line.endswith("(start refused, observed 2026-10-25T19:40:00+00:00)")
+        for row in ({"classification": "heap_exhausted", "pin_version": "6.6.3"},
+                    {"classification": "engine_floor", "pin_version": "6.6.2"}):  # another class; an earlier pin's
+            self._journal(tmp_path, [{"ts": "2026-10-25T19:41:00+00:00", "type": "claudexor_daemon_start_failed", **row}])
             assert "engine_pin" not in self._runtime(env)[1]["vitals"]
 
     def test_an_unreadable_journal_or_a_failing_source_never_breaks_the_section(self, tmp_path, monkeypatch):

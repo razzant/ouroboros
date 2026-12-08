@@ -885,6 +885,10 @@ class OwnedClaudexorDaemon:
                 self._last_start_failure = record
         log.warning("Owned Claudexor start failed (latched=%s): %s", latched, start_failure_detail(record))
         self._supervisor_row(start_failure_row(record, latched=latched))
+        if latched:  # a refusal on newer data: the owner's row only when no mind can speak (said, never selected)
+            from ouroboros.engine_pin_policy import say_floor_refusal
+
+            say_floor_refusal(record)
         return record
 
     def _startup_diagnostic(self, pids: set[int]) -> str:

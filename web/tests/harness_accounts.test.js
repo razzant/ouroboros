@@ -2317,6 +2317,26 @@ test('daemon status appends observed stop and measured heap without changing rea
     assert.match(daemonStatusLine(payload).text, /seen 2026-10-08 13:55 UTC/);
 });
 
+test('a start this pin lost to newer engine data promises no automatic start and names the way out', () => {
+    // Item 28d: the engine this version pins refused data a newer engine already used (engine_floor in the saved
+    // start-failure record, a diagnostic name): "starts automatically" would be false until an update.
+    const floor = { classification: 'engine_floor', phase: 'startup', exit_code: 1, engine_version: '4.3.0' };
+    const payload = (last_exit) => ({ daemon: { state: 'stale', last_exit,
+        runtime: { state: 'ready', version: '4.3.0', target_version: '4.3.0' } } });
+    const refused = daemonStatusLine(payload(floor));
+    assert.equal(refused.tone, 'error');
+    assert.match(refused.text, /^Claudexor 4\.3\.0, which this Ouroboros version pins, could not open its data: a newer Claudexor already used it\. Update Ouroboros to a version that pins a newer Claudexor\./);
+    assert.doesNotMatch(refused.text, /starts automatically/);
+    assert.match(refused.text, /Last stop: engine floor during startup \(exit code 1\) · engine 4\.3\.0/);
+    // Silent where it does not hold: another class, an earlier pin's refusal (an update since), no record.
+    for (const other of [{ ...floor, classification: 'heap_exhausted' }, { ...floor, engine_version: '4.2.0' }, null]) {
+        const idle = daemonStatusLine(payload(other));
+        assert.equal(idle.tone, 'muted');
+        assert.match(idle.text, /starts automatically on the next login or delegated run/);
+        assert.doesNotMatch(idle.text, /could not open its data/);
+    }
+});
+
 // ---------------------------------------------------------------------------
 // A provider's page as Settings mounts it (settings_accounts.js draws this frame): the family's rows through their keyed
 // repaint (harness_account_rows.js). Where the engine cannot install the program a current read finds absent, a saved

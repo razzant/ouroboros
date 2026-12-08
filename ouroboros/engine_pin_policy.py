@@ -9,8 +9,10 @@ engine's own restart is the Accounts action (``claudexor_restart``).
 Keeping the newer engine does not make its forward-only data readable by the lower pin on a later cold start
 (docs/PERSISTENCE.md). Going back to such a pin stays the owner's choice, said loudly and concretely and never
 refused (owner, 07.12.2026, item 28 option A): ``engine_pin_lines`` says it before the move and to the mind after
-it. ``main_on_owned_engine`` is the one reader of live settings here: whether Main loses its voice with this
-computer's engine.
+it, ``floor_refusal_lines`` once the lower pin's engine refused the data. ``main_on_owned_engine`` is the one
+reader of live settings here: whether Main loses its voice with this computer's engine. Only then does the host
+write a Main row (``say_floor_refusal``, DESIGN "Chat authorship and System rows": no mind can speak); otherwise the
+mind's runtime facts and Accounts carry it.
 """
 
 import logging
@@ -73,6 +75,14 @@ def engine_pin_lines(transition: dict, *, current_pin=None, main: bool | None = 
     return []
 
 
+def floor_refusal_lines(version: str, *, main: bool | None = None) -> list:
+    """The trap sprung: the start of ``version`` (the pin the start-failure record names) was refused because a newer
+    engine already used this data (``StartupFailureClass.ENGINE_FLOOR``: a diagnostic name, never a selector)."""
+    return [f"Claudexor {version}, which this version pins, could not open its data: a newer Claudexor already used "
+            "it. Nothing runs on this engine until an update to a version that pins a newer Claudexor.",
+            *_main_clause(main)]
+
+
 def main_on_owned_engine() -> bool | None:
     """Whether Main's configured route runs on this computer's own Claudexor engine: Main's following route read by
     the one route grammar, a valid ``claudexor`` route naming no remote engine. ``None`` when unreadable."""
@@ -86,3 +96,30 @@ def main_on_owned_engine() -> bool | None:
         log.debug("Main's route is unreadable; its dependence on this engine stays unsaid", exc_info=True)
         return None
     return route.kind == "claudexor" and route.valid and not route.connection
+
+
+def say_floor_refusal(record: dict) -> str:
+    """The owner's one Main row when this version's engine refused data a newer engine used (``record``: the classified
+    start failure) and no mind can speak: Main's route runs on this engine (unknown counts as that). One typed notice
+    (``host_notice``: phrase, step, details) through the owed outbox under one id per pin, so the latch's release
+    retries, a status read and every other process's refusal of the same pin add none. The diagnostic class decides
+    only what is said, never a spawn, stop or retry. The outbox's word, "" when nothing is said; never raises."""
+    try:
+        if record.get("classification") != "engine_floor" or main_on_owned_engine() is False:
+            return ""
+        from ouroboros.claudexor_startup_failure import start_failure_detail
+        from ouroboros.config import DATA_DIR
+        from ouroboros.host_notice import phrase
+        from supervisor.schedule_notes import owner_chat_id
+        from supervisor.terminal_delivery import enqueue_terminal_delivery_outcome
+
+        text, said = phrase("engine_floor_notice", "Main cannot answer: Claudexor {version}, which this version of "
+                            "Ouroboros uses, cannot open data a newer Claudexor already used.", step="update_ouroboros",
+                            details=start_failure_detail(record), version=record["pin_version"])
+        return enqueue_terminal_delivery_outcome(DATA_DIR, {
+            "type": "send_message", "chat_id": owner_chat_id(DATA_DIR), "task_id": "", "text": text, "role": "system",
+            "system_type": "engine_floor_notice", "progress_meta": said,
+            "delivery_id": f"engine_floor:{record['pin_version']}:{record['pin_build']}"})
+    except Exception:
+        log.warning("The engine floor notice was not queued", exc_info=True)
+        return ""

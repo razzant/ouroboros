@@ -407,6 +407,69 @@ def test_an_own_child_reaped_on_the_attach_path_is_rowed_but_never_latched(monke
     assert len(stand.spawned) == 1
 
 
+def _owed_floor_rows(data_dir: pathlib.Path) -> list:
+    from supervisor.terminal_delivery import pending_deliveries
+
+    return [row for row in pending_deliveries(data_dir) if row.get("system_type") == "engine_floor_notice"]
+
+
+@pytest.mark.parametrize("main", [True, False], ids=["Main on this engine", "Main elsewhere"])
+def test_a_floor_refusal_tells_the_owner_once_and_only_when_no_mind_can_speak(monkeypatch, tmp_path, main):
+    """Item 28d (DESIGN "Chat authorship and System rows"): this pin's start refused on newer data is a standalone
+    Main row only when Main's route runs on this engine, one typed notice (phrase, step, details) owed under one id
+    per pin: a status read, the latch's refusals and the sweep's retries of that pin add none. When Main runs
+    elsewhere the mind's runtime facts carry it and the host writes nothing. The class only words it: the latch,
+    spawn and retry stay exactly as for any other class."""
+    import queue
+
+    from ouroboros import engine_pin_policy
+    from supervisor import schedule_notes, workers
+    from supervisor.terminal_delivery import register_delivery
+
+    stand = _Stand(monkeypatch, tmp_path, returncode=1, banner=_FLOOR_BELOW)
+    events = queue.Queue()
+    monkeypatch.setattr(workers, "get_event_q", lambda **_kw: events)
+    monkeypatch.setattr(schedule_notes, "owner_chat_id", lambda root: 42)
+    monkeypatch.setattr(engine_pin_policy, "main_on_owned_engine", lambda: main)
+    first = stand.fail_once()
+    assert "startup_failure=engine_floor" in str(first) and stand.manager._last_start_failure is not None
+    if not main:
+        assert _owed_floor_rows(stand.data_dir) == [] and events.empty()
+        return
+    [row] = _owed_floor_rows(stand.data_dir)
+    assert row["delivery_id"] == "engine_floor:3.11.0:" + "b" * 40
+    assert (row["chat_id"], row["task_id"], row["role"], row["system_type"]) == (42, "", "system", "engine_floor_notice")
+    assert row["text"] == ("Main cannot answer: Claudexor 3.11.0, which this version of Ouroboros uses, cannot open "
+                           "data a newer Claudexor already used.")
+    notice = row["progress_meta"]["notice"]
+    assert (notice["code"], notice["step"], notice["values"]) == ("engine_floor_notice", "update_ouroboros",
+                                                                   {"version": "3.11.0"})
+    assert "startup_failure=engine_floor" in notice["details"] and "selected_version=3.11.0" in notice["details"]
+    stand.manager.status_dict()
+    stand.fail_once()  # latched: refused at once, no spawn, nothing recorded
+    assert stand.manager.clear_start_failure_latch(cleared_by="supervisor_sweep") is True
+    stand.fail_once()  # the sweep's one retry spawns and is refused again on the same pin
+    assert len(stand.spawned) == 2 and len(_owed_floor_rows(stand.data_dir)) == 1
+    sent = [events.get_nowait() for _ in range(events.qsize())]
+    assert sent and {event["delivery_id"] for event in sent} == {row["delivery_id"]}
+    register_delivery(stand.data_dir, row["delivery_id"], emitted=sent[0])  # the supervisor's send landed
+    assert stand.manager.clear_start_failure_latch(cleared_by="supervisor_sweep") is True
+    stand.fail_once()
+    assert len(stand.spawned) == 3 and _owed_floor_rows(stand.data_dir) == [] and events.empty()
+
+
+def test_other_start_failures_write_no_floor_row(monkeypatch, tmp_path):
+    from ouroboros import engine_pin_policy
+    from supervisor import workers
+
+    stand = _Stand(monkeypatch, tmp_path, returncode=1, banner=_LEASE_BUSY)
+    monkeypatch.setattr(workers, "get_event_q", lambda **_kw: pytest.fail("no row for another class"))
+    monkeypatch.setattr(engine_pin_policy, "main_on_owned_engine", lambda: True)
+    stand.fail_once()
+    assert stand.manager._last_start_failure["classification"] == "writer_lease_contended"
+    assert _owed_floor_rows(stand.data_dir) == []
+
+
 def _gate_log_read(monkeypatch):
     """Hold a harvest inside its log read so something else can happen meanwhile."""
     import threading

@@ -521,9 +521,10 @@ function daemonBaseStatusLine(payload, { checking = false, reads = null } = {}) 
         return { tone: 'muted', explainsUnread: true, text: 'No accounts connected yet. Connect installs Claudexor and starts Ouroboros’s own agent daemon automatically.' };
     }
     if (status === 'stale') {
-        // An idle owned home and an observed crash share this liveness state.
-        // daemonStatusLine appends any saved exit fact without changing tone;
-        // the next explicit wake or delegated run still owns restart policy.
+        // An idle owned home and an observed crash share this liveness state; daemonStatusLine appends any saved exit fact. The next
+        // wake or delegated run owns restart policy, but this pin's start refused on newer data (engine_floor, a diagnostic name) promises none.
+        const floor = daemon.last_exit?.classification === 'engine_floor' && daemon.last_exit.engine_version === runtime.target_version;
+        if (floor) return { tone: 'error', explainsUnread: true, text: `Claudexor ${runtime.target_version}, which this Ouroboros version pins, could not open its data: a newer Claudexor already used it. Update Ouroboros to a version that pins a newer Claudexor.` };
         return { tone: 'muted', explainsUnread: true, text: `Claudexor${version} is installed; the agent daemon is not running. It starts automatically on the next login or delegated run.` };
     }
     if (status === 'foreign_daemon') {
