@@ -453,7 +453,8 @@ def execution_exhibit(ctx: Any, *, otherwise: str = "") -> dict:
     those it observed collecting none; an undisclosed outcome names no lane, since
     the recipe says which lanes were started, not which ran a test. A ``not_run``
     keeps the run it is about in ``observed``: the latest run of this process when it
-    minted no green proof, or the green run whose proof covers other bytes.
+    minted no green proof, or the green run whose proof covers other bytes; then
+    this work's own ``scripts/safe_test.py`` runs (``_host_runs``).
     """
     from ouroboros.commit_admission import PreflightTestProof, preflight_test_proof_matches
 
@@ -461,17 +462,19 @@ def execution_exhibit(ctx: Any, *, otherwise: str = "") -> dict:
     completed = getattr(ctx, "_preflight_tests_passed", None) is True
     if not completed or not isinstance(proof, PreflightTestProof):
         run = None if completed else _latest_run(ctx)
+        observed = ([run] if run else []) + _host_runs(ctx)
         return {"status": "not_run", "reason": otherwise or (
             "the run completed but minted no proof of the tested subject" if completed
             else "no green hermetic run covers this candidate" if run
-            else "no green hermetic run (disabled or no applicable suite)"), **({"observed": [run]} if run else {})}
+            else "no green hermetic run (disabled or no applicable suite)"),
+            **({"observed": observed} if observed else {})}
     try:
         bound = preflight_test_proof_matches(ctx, ctx.repo_dir, require_full=False)
     except Exception:
         bound = False
     if not bound:
         return {"status": "not_run", "reason": "the green run's proof does not cover this candidate",
-                "observed": [_green_run(ctx, proof)]}
+                "observed": [_green_run(ctx, proof), *_host_runs(ctx)]}
     event = dict(getattr(ctx, "_preflight_test_disclosure", None) or {})
     if (event.get("head"), event.get("tree"), event.get("index_tree")) != (proof.head, proof.tree, proof.index_tree):
         event = {}
@@ -684,6 +687,43 @@ def _latest_run(ctx: Any) -> Optional[dict]:
     return run
 
 
+def _host_runs(ctx: Any) -> list:
+    """This work's own ``scripts/safe_test.py`` runs (``test_evidence.recorded_runs`` of the task's evidence),
+    each related to the staged candidate of ``ctx.repo_dir`` (``test_evidence.run_relation``): observations, never
+    proof. The command and diagnoses are credential-redacted with the run's locations as markers; the evidence is
+    addressed under the data root. A lookup that fails is one named gap, never "no runs"."""
+    from ouroboros import test_evidence
+    from ouroboros.preflight_runner import _run_git
+    from ouroboros.task_custody import canonical_owner_root
+
+    task, drive = str(getattr(ctx, "task_id", "") or ""), getattr(ctx, "drive_root", "") or ""
+    if not task or not drive:
+        return []
+    try:
+        runs = test_evidence.recorded_runs(test_evidence.task_evidence_parent(drive, task))
+    except Exception as exc:
+        return [{"source": "host_test_runs", "outcome": "unreadable", "why": type(exc).__name__}]
+    try:
+        head, tree = (_run_git(pathlib.Path(ctx.repo_dir), args) for args in (["rev-parse", "HEAD"], ["write-tree"]))
+        candidate = (head.stdout.strip(), tree.stdout.strip()) if not (head.returncode or tree.returncode) else None
+    except Exception:
+        candidate = None
+    observed = []
+    for found in runs:
+        facts, source = dict(found), found.get("source") or {}
+        mask, used = _masker([(found["run"], "<test evidence>"), (source.get("repository"), "<repository>"),
+                              (found.get("scratch"), "<test scratch>")])
+        facts.update({key: _redacted(mask(str(facts[key]))) for key in ("launch_error", "containment") if key in facts},
+                     command=_redacted(mask(" ".join(map(str, found["command"])))))
+        relation = (test_evidence.run_relation(source, *candidate) if candidate else
+                    {"relation": "unverified", "why": "the reviewed candidate could not be bound"})
+        observed.append({**{key: value for key, value in facts.items() if key not in ("run", "scratch", "source")},
+                         "source": "host_test_run", "runner": "scripts/safe_test.py", **relation,
+                         "evidence": found["run"].relative_to(canonical_owner_root(drive)).as_posix(),
+                         **({"masked_locations": [marker for marker in _PRIVATE if marker in used]} if used else {})})
+    return observed
+
+
 def with_preparation_finding(exhibit: Any, message: str, *, continued_under: str) -> dict:
     """The wave's exhibit plus a deterministic review-preparation finding the wave
     continued past (Advisory, Cyber Pro): seats read it beside the test facts. Those
@@ -767,7 +807,39 @@ def _quoted(text: Any) -> list:
     return ["    | " + line for line in str(text or "").splitlines()]
 
 
+def _host_run_lines(entry: dict) -> list:
+    """One run of this work's own (``_host_runs``): what it recorded and how its bytes relate to this candidate."""
+    outcome, cases, tested = str(entry.get("outcome")), entry.get("cases"), entry.get("tested") or {}
+    facts = [{"no_terminal": "no terminal record (still running, or its result could not be read)",
+              "not_started": f"the command could not start ({entry.get('launch_error')})",
+              "stopped": f"stopped by {entry.get('stopped_by')}"}.get(outcome, "")]
+    facts += [f"exit {entry['exit']}" if "exit" in entry else "",
+              f"{cases['passed']} test cases passed, {cases['failed']} failed" if isinstance(cases, dict)
+              else "test case counts not recorded",
+              f"{entry['seconds']:g} s" if "seconds" in entry else "duration not recorded",
+              "" if "containment" not in entry else "process containment clean" if entry["containment"] == "clean"
+              else f"containment error: {entry['containment']}"]
+    where = {"same_bytes": "on the bytes of this candidate (same HEAD; the tested working tree is its staged tree)",
+             "other_bytes": f"on OTHER bytes (differs: {', '.join(entry.get('differs') or ()) or 'unnamed'})"}.get(
+        str(entry.get("relation")), f"its relation to this candidate is unverified ({entry.get('why') or 'not compared'})")
+    lines = [f"- A run of this work's own ({entry.get('runner')}): " + "; ".join(fact for fact in facts if fact)
+             + f"; {where}. Command: {json.dumps(entry.get('command'))}. Evidence: {entry.get('evidence')} (under the "
+             "data root)." + (f" Tested HEAD {tested.get('head')}, working tree {tested.get('tree')}, index "
+                              f"{tested.get('index_tree')}." if tested else "")
+             + " An observation, not proof: the status above is the only proof claim."]
+    masked = [marker for marker in entry.get("masked_locations") or () if marker in _PRIVATE]
+    if masked:
+        lines.append("  The run's own locations are shown as "
+                     + "; ".join(f"{marker} ({_PRIVATE[marker]})" for marker in masked) + ".")
+    return lines
+
+
 def _observation_lines(entry: dict) -> list:
+    if entry.get("source") == "host_test_run":
+        return _host_run_lines(entry)
+    if entry.get("source") == "host_test_runs":
+        return [f"- This work's own recorded test runs could not be read ({entry.get('why') or 'unknown'}): none is "
+                "shown, which does not mean none ran."]
     if entry.get("source") == "review_preparation":
         return [f"- Review preparation's deterministic checks reported a finding and this wave continued under "
                 f"{entry.get('continued_under') or 'non-blocking enforcement'}. Those checks stop at their first "
@@ -852,11 +924,31 @@ def _failure_lines(entry: dict) -> list:
     return lines
 
 
+def with_author_request(exhibit: dict, request: Any, *, skip_tests: bool) -> dict:
+    """The frozen exhibit plus the author's own test request to ``commit_reviewed`` (``skip_tests``, then the
+    ``extra_tests``/``full_tests``/``test_reason`` the gate binds), kept as the author's words; nothing is checked."""
+    request = request if isinstance(request, dict) else {}
+    stated = {"skip_tests": bool(skip_tests), "extra_tests": [str(path) for path in request.get("extra_tests") or ()],
+              "full_tests": bool(request.get("full_tests")), "test_reason": _redacted(request.get("test_reason"))}
+    return {**exhibit, "author_request": stated} if any(stated.values()) else exhibit
+
+
+def _request_lines(request: Any) -> list:
+    if not isinstance(request, dict) or not request:
+        return []
+    reason = str(request.get("test_reason") or "")
+    return [f"The author's test request (the author's statement, not a host fact): skip_tests "
+            f"{json.dumps(bool(request.get('skip_tests')))}, extra_tests {json.dumps(request.get('extra_tests') or [])}, "
+            f"full_tests {json.dumps(bool(request.get('full_tests')))}; reason: "
+            f"{json.dumps(reason) if reason else 'no reason given'}."]
+
+
 def execution_section(exhibit: Any) -> str:
     """The seat-visible text of a frozen exhibit; ``""`` when none was supplied."""
     exhibit = exhibit if isinstance(exhibit, dict) else {}
     status = exhibit.get("status")
     observed = [entry for entry in exhibit.get("observed") or [] if isinstance(entry, dict)]
+    request = _request_lines(exhibit.get("author_request"))
     if status == "passed":
         tested = exhibit.get("tested") or {}
         how = {"executed": "executed by the hermetic runner in this process",
@@ -883,7 +975,7 @@ def execution_section(exhibit: Any) -> str:
                 f"{tested.get('index_tree')}. Evidence: {how}.\n"
                 "Unsigned host fact, not a verdict: decide yourself which further checks this change needs.")
     elif status == "not_run" and not observed:
-        return ("## Preflight test execution (host fact)\n"
+        text = ("## Preflight test execution (host fact)\n"
                 f"NOT_RUN: {exhibit.get('reason') or 'no hermetic run covers this candidate'}. "
                 "No passing test result is claimed for this candidate.")
     elif status == "not_run":
@@ -891,14 +983,14 @@ def execution_section(exhibit: Any) -> str:
                 "No passing test result is claimed for this candidate (proof status NOT_RUN: "
                 f"{exhibit.get('reason') or 'no hermetic run covers this candidate'}). NOT_RUN names the missing "
                 "proof only; the runs and checks below did happen.")
-    elif observed:
+    elif observed or request:
         text = "## Preflight test execution (host fact)\nNo test execution was supplied for this subject."
     else:
         return ""
     if observed:
         text += "\nObserved (host facts, not verdicts, never proof):\n" + "\n".join(
             line for entry in observed for line in _observation_lines(entry))
-    return text
+    return "\n".join([text, *request])
 
 
 def execution_material() -> list:
@@ -920,11 +1012,21 @@ def execution_material() -> list:
                    **{**failures, "failed_listed": None if coverage == "partial" else 1}}
                   for coverage, source, masked in (("final", "pass_reading", list(_PRIVATE)), ("partial", "pass_reading", []),
                                                    ("unavailable", "inventory", list(_PRIVATE)), ("not_recorded", "inventory", []),
-                                                   ("⟨coverage⟩", "⟨source⟩", [])))]
+                                                   ("⟨coverage⟩", "⟨source⟩", []))),
+                *({"source": "host_test_run", "runner": "⟨runner⟩", "outcome": outcome, "exit": 1, "stopped_by": "⟨stop⟩",
+                   "launch_error": "⟨error⟩", "containment": containment, "seconds": 1, "cases": cases, "relation": relation,
+                   "command": "⟨command⟩", "evidence": "⟨address⟩", "differs": ["⟨field⟩"], "why": "⟨why⟩", "tested": tested,
+                   "masked_locations": list(_PRIVATE)}
+                  for outcome in ("exited", "stopped", "not_started", "no_terminal", "⟨other⟩")
+                  for relation in ("same_bytes", "other_bytes", "⟨other⟩")
+                  for containment, cases in (("clean", {"passed": 1, "failed": 1}), ("⟨error⟩", None))),
+                {"source": "host_test_run"}, {"source": "host_test_runs", "why": "⟨why⟩"}]
     passed = [{"status": "passed", "evidence": evidence, "tested": tested, "receipt": "⟨receipt⟩",
                "receipt_origin": {"⟨key⟩": "⟨value⟩"}, "lanes": lanes, "empty_lanes": ["⟨lane⟩"], "tier": "selected",
                "files": ["⟨file⟩"], "omitted_files": 1, "rule": "⟨rule⟩"}
               for evidence in ("executed", "process_proof", "receipt", "⟨other⟩") for lanes in ([], ["⟨lane⟩"])]
     return [execution_section(exhibit) for exhibit in (
         *passed, {"status": "not_run", "reason": "⟨reason⟩"}, {"status": "not_run"},
-        {"status": "not_run", "observed": observed}, {"status": "⟨other⟩", "observed": observed})]
+        {"status": "not_run", "observed": observed}, {"status": "⟨other⟩", "observed": observed},
+        *({"status": "⟨other⟩", "author_request": {"skip_tests": True, "extra_tests": ["⟨test⟩"], "test_reason": reason}}
+          for reason in ("⟨reason⟩", "")))]

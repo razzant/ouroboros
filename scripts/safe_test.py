@@ -133,11 +133,12 @@ def main() -> int:
     root = Path(tempfile.mkdtemp(prefix="ob-", suffix=".noindex", dir=parent)).resolve()
     # The boundary replaces OUROBOROS_DATA_DIR with scratch state. Carry only the
     # caller's data-root fact to stage two so the existing private-copy record can
-    # select task-owned evidence; no task data or credentials cross the boundary.
-    owner_data_root = os.environ.get("OUROBOROS_DATA_DIR", "") or os.environ.get("OUROBOROS_OWNER_DATA_ROOT", "")
-    # Where stage two looks for the caller's prepared pinned Node, by record only: that value, else the
-    # launchers' own default (``launch_roots.data_dir``), read before the boundary replaces HOME.
-    node_data_root = owner_data_root or _default_data_root()
+    # select task-owned evidence and find the caller's prepared pinned Node; no task
+    # data or credentials cross the boundary. Without either variable it is the
+    # launchers' own default (``launch_roots.data_dir``), read before the boundary
+    # replaces HOME: a run started inside a private copy still records under its task.
+    owner_data_root = (os.environ.get("OUROBOROS_DATA_DIR", "") or os.environ.get("OUROBOROS_OWNER_DATA_ROOT", "")
+                       or _default_data_root())
     try:
         env = boundary(root, repo, keep=(
             "OUROBOROS_RUN_UI_SMOKE", "OUROBOROS_EXPECT_BROWSER_ENGINES",
@@ -177,15 +178,15 @@ def main() -> int:
             "import sys; sys.dont_write_bytecode=True; "
             "sys.path.insert(0, sys.argv[1]); "
             "from ouroboros.safe_test_supervisor import main; "
-            "raise SystemExit(main(sys.argv[2], sys.argv[1], sys.argv[8:], "
+            "raise SystemExit(main(sys.argv[2], sys.argv[1], sys.argv[7:], "
             "evidence_parent=sys.argv[3] or None, keep=sys.argv[4]=='1', "
             "timeout=float(sys.argv[5]) if sys.argv[5] else None, "
-            "owner_data_root=sys.argv[6] or None, node_data_root=sys.argv[7] or None))"
+            "owner_data_root=sys.argv[6] or None))"
         )
         return _wait_owning(
             [sys.executable, "-I", "-S", "-c", bootstrap, str(repo), str(root),
              str(args.evidence_dir.resolve()) if args.evidence_dir else "", "1" if args.keep else "0",
-             repr(args.timeout) if args.timeout is not None else "", owner_data_root, node_data_root, *command],
+             repr(args.timeout) if args.timeout is not None else "", owner_data_root, *command],
             repo, env,
         )
     finally:

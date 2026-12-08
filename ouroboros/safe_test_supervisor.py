@@ -130,8 +130,7 @@ def _record_source(repo: Path, destination: Path) -> str:
     return gap
 
 
-def main(root, repo, command, evidence_parent=None, keep=False, timeout=None, owner_data_root=None,
-         node_data_root=None) -> int:
+def main(root, repo, command, evidence_parent=None, keep=False, timeout=None, owner_data_root=None) -> int:
     root, repo = Path(root), Path(repo)
     evidence = None
     proc = None
@@ -142,6 +141,7 @@ def main(root, repo, command, evidence_parent=None, keep=False, timeout=None, ow
     execution = "not_run"
     requested: list[int] = []
     previous = {}
+    began = time.monotonic()
 
     def request_stop(signum, _frame):
         requested.append(signum)  # The first decides; later ones never interrupt teardown.
@@ -162,7 +162,7 @@ def main(root, repo, command, evidence_parent=None, keep=False, timeout=None, ow
 
         # The caller's pinned Node, one executable read by its record, when its environment carried none
         # (a shell outside Ouroboros, with or without OUROBOROS_DATA_DIR): the scratch root prepared none.
-        carry_pinned_node(env, node_data_root or owner_data_root)
+        carry_pinned_node(env, owner_data_root)
         from ouroboros.test_environment import retain_diagnostic_outputs
         retain_diagnostic_outputs(root, env, cwd=repo)
         # All ordinary UI producers already honour this explicit destination.
@@ -246,7 +246,8 @@ def main(root, repo, command, evidence_parent=None, keep=False, timeout=None, ow
         # Both writes carry every observed fact; only the evidence error, cleanup and retention move on.
         facts = {"command": command, "returncode": code, "containment_error": reap_error, "launch_error": launch_error,
                  "source_gap": source_gap, "scratch": str(root), "execution": execution, "stopped": stopped,
-                 "interrupt_escalation": escalation, "evidence_fallback": fallback}
+                 "interrupt_escalation": escalation, "evidence_fallback": fallback,
+                 "elapsed_seconds": round(time.monotonic() - began, 1)}
         if evidence is not None and not why:
             # Commit the result before deleting anything it describes. A failed
             # evidence write is itself a reason to keep the source tree.

@@ -480,14 +480,16 @@ def _preflight_and_tests_gate(
         # recorded by the shared admission helper (commit_admission SSOT).
     elif not message:
         ctx.emit_progress_fn("Tests preflight skipped (skip_tests).")
-    from ouroboros.preflight_receipts import execution_exhibit  # frozen for the author's look and the panel
+    from ouroboros.preflight_receipts import execution_exhibit, with_author_request  # frozen for the look and panel
     if message and reason in {"preflight", "infra_failure"}:
         # This invocation never reached the tests, even if ctx holds an earlier proof.
-        ctx._preflight_execution = {"status": "not_run", "reason": (
+        exhibit = {"status": "not_run", "reason": (
             f"tests not started: deterministic preflight refused ({reason}): {message}")}
     else:
-        ctx._preflight_execution = execution_exhibit(ctx, otherwise="tests preflight did not pass" if reason == (
+        exhibit = execution_exhibit(ctx, otherwise="tests preflight did not pass" if reason == (
             "tests_preflight_blocked") else "skipped by the author (skip_tests)" if skip_tests and not _managed_needs_proof else "")
+    ctx._preflight_execution = with_author_request(exhibit, getattr(ctx, "_commit_test_request", None),
+                                                   skip_tests=skip_tests)
     if message and cyber_review_authority():
         from ouroboros.tools.review import _handle_review_block_or_warning
 

@@ -40,6 +40,14 @@ EVIDENCE_RUN_MARKER = "OUROBOROS_TEST_EVIDENCE_RUN.txt"
 _LISTED_GAPS = 5  # a display bound; source.json keeps every gap
 
 
+def task_evidence_parent(data_root, task_id) -> Path:
+    """A task's test evidence, beside its other retained sources (PERSISTENCE ``source_handles/test-evidence``)."""
+    from ouroboros.artifacts import task_artifact_dir_path
+    from ouroboros.task_custody import canonical_owner_root
+
+    return task_artifact_dir_path(canonical_owner_root(data_root), task_id) / "source_handles" / "test-evidence"
+
+
 def _private_copy_evidence_parent(repo, data_root=None) -> Path | None:
     """Return the registered copy owner's task evidence parent, if this is a private copy.
 
@@ -51,16 +59,13 @@ def _private_copy_evidence_parent(repo, data_root=None) -> Path | None:
     if not data_root:
         return None
     try:
-        from ouroboros.artifacts import task_artifact_dir_path
         from ouroboros.private_copy_read import record_at
-        from ouroboros.task_custody import canonical_owner_root
 
         row = record_at(Path(repo).resolve(), data_root)
         task_id = str(row.get("task_id") or "").strip() if row else ""
         if not task_id:
             return None
-        return (task_artifact_dir_path(canonical_owner_root(data_root), task_id)
-                / "source_handles" / "test-evidence")
+        return task_evidence_parent(data_root, task_id)
     except Exception:
         # A copy without a readable owner is not a reason to invent task custody or
         # stop a verification command. Its ordinary checkout-parent evidence remains visible.
@@ -304,14 +309,105 @@ def _source_record(repo, destination, git) -> dict:
             # A vanished, unreadable or too-long input is a named gap in an
             # incomplete recipe; each caller decides what that gap prevents.
             gaps.append({"path": relative, "error": f"{type(exc).__name__}: {exc}"})
+    try:  # the files the command reads as one tree (tracked edits and untracked inputs, run outputs excluded by name)
+        git("add", "-A", "--", ".", *(f":(exclude,literal){path}" for path in sorted(excluded)))
+        worktree = {"tree": git("write-tree").decode().strip()}
+    except (OSError, subprocess.SubprocessError) as exc:  # a named gap of this field, never of the whole recipe
+        worktree = {"tree": None, "error": f"{type(exc).__name__}: {exc}"}
     record = {"repository": str(repo), "head": head, "base": base,
               "source_snapshot": "incomplete" if gaps else "complete",
               "input_scope": "Git tracked candidate, non-ignored untracked regular files, and symlink text; link target "
                              "contents unrecorded; run outputs (this destination, marked runs) excluded by name",
-              "diff_sha256": hashlib.sha256(diff).hexdigest(), "index": index, "untracked": inputs,
+              "diff_sha256": hashlib.sha256(diff).hexdigest(), "index": index, "worktree": worktree, "untracked": inputs,
               "excluded_outputs": sorted(excluded), "gaps": gaps}
     write_record(destination / "source.json", record)
     return record
+
+
+def _record_or_none(path):
+    try:
+        value = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def _case_counts(run: Path):
+    """Passed and failed test cases the run's pytest sessions exported (``pytest/<session>/results.json``,
+    ``tests/ci_evidence.py``); ``None`` when no session exported or one cannot be read: unknown, never zero."""
+    counts, sessions = {"passed": 0, "failed": 0}, sorted((run / "pytest").glob("*/results.json"))
+    for path in sessions:
+        reports = (_record_or_none(path) or {}).get("reports")
+        if not isinstance(reports, list):
+            return None
+        cases = {}
+        for row in (row for row in reports if isinstance(row, dict)):
+            if row.get("outcome") == "failed":
+                cases[row.get("nodeid")] = "failed"
+            elif row.get("outcome") == "passed" and row.get("phase") == "call":
+                cases.setdefault(row.get("nodeid"), "passed")
+        for outcome in counts:
+            counts[outcome] += sum(value == outcome for value in cases.values())
+    return counts if sessions else None
+
+
+def _run_facts(run: Path, command: list, result) -> dict:
+    """What one run's ``result.json`` says (``None``: still running or unreadable), each fact only when recorded."""
+    if result is None:
+        return {"run": run, "command": command, "outcome": "no_terminal"}
+    stopped, launch = str(result.get("stopped") or ""), str(result.get("launch_error") or "")
+    return {"run": run, "command": command, "outcome": "not_started" if launch else "stopped" if stopped else "exited",
+            **({"exit": result["returncode"]} if type(result.get("returncode")) is int else {}),
+            **({"stopped_by": stopped} if stopped else {}), **({"launch_error": launch} if launch else {}),
+            "containment": str(result.get("containment_error") or "") or "clean", "scratch": result.get("scratch"),
+            **({"seconds": result["elapsed_seconds"]} if type(result.get("elapsed_seconds")) in (int, float) else {})}
+
+
+def recorded_runs(parent) -> list[dict]:
+    """The command runs ``scripts/safe_test.py`` recorded directly beneath ``parent`` (one task's evidence), in
+    the order they started: each run's folder, command and terminal facts (``_run_facts``), case counts
+    (``cases``, absent when not recorded) and ``source/source.json`` (``None`` when unreadable). Runs of other
+    owners (the hermetic gate's record a verdict, not a command) and runs nested inside a run are not read.
+    A parent that cannot be listed raises ``OSError``."""
+    try:
+        folders = [path for path in Path(parent).iterdir() if path.name.startswith("run-")]
+    except FileNotFoundError:
+        return []
+    runs = []
+    for run in folders:
+        owner, result = _record_or_none(run / "owner.json"), _record_or_none(run / "result.json")
+        if isinstance(command := (result or owner or {}).get("command"), list):
+            try:
+                started = (run / "owner.json").stat().st_mtime
+            except OSError:
+                started = 0.0
+            cases = _case_counts(run)
+            runs.append((started, run.name, {**_run_facts(run, command, result), **({"cases": cases} if cases else {}),
+                                              "source": _record_or_none(run / "source" / "source.json")}))
+    return [found for _started, _name, found in sorted(runs, key=lambda item: item[:2])]
+
+
+def run_relation(source, head: str, tree: str) -> dict:
+    """How a run's recorded source relates to a candidate: ``head`` and its staged ``tree``.
+
+    ``other_bytes`` names each recorded difference (HEAD; the tested working tree; any untracked input, which a
+    staged candidate cannot hold; the run's index beside them). ``same_bytes`` needs a complete record whose
+    tested working tree is the staged tree over the same HEAD. Anything else is ``unverified``, with why.
+    ``tested`` (HEAD, working tree, index) comes with a complete record that names its working tree."""
+    if not isinstance(source, dict) or not source.get("head"):
+        return {"relation": "unverified", "why": "no readable source record"}
+    worktree, index = (source.get("worktree") or {}).get("tree"), (source.get("index") or {}).get("tree")
+    complete = source.get("source_snapshot") == "complete" and not source.get("gaps")
+    tested = {"tested": {"head": source["head"], "tree": worktree, "index_tree": index}} if complete and worktree else {}
+    differs = [name for name, differ in (("head", source["head"] != head),
+                                         ("working tree", bool(worktree) and worktree != tree),
+                                         ("untracked", bool(source.get("untracked")))) if differ]
+    if differs:
+        return {"relation": "other_bytes", "differs": differs + (["index"] if index != tree else []), **tested}
+    if not tested:
+        return {"relation": "unverified", "why": "the recorded source is incomplete" if not complete
+                else "the record names no tested working tree"}
+    return {"relation": "same_bytes", **tested}
 
 
 # Inside one producer folder of a test owner's destination: that producer declared the folder's output for

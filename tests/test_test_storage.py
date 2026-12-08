@@ -55,14 +55,17 @@ def test_safe_test_registered_private_copy_routes_implicit_evidence_to_task_stor
     assert b"TASK_OWNED_EVIDENCE" in next(evidence.glob("command-*/stdout.bin")).read_bytes()
 
 
-def test_safe_test_routes_private_copy_evidence_via_owner_locator_without_data_dir(tmp_path, monkeypatch):
-    """When claudexord strips OUROBOROS_DATA_DIR and supplies OUROBOROS_OWNER_DATA_ROOT,
-    implicit safe_test private-copy evidence routing still reaches the task store."""
+@pytest.mark.parametrize("locator", ["owner_data_root", "default_data_root"])
+def test_safe_test_routes_private_copy_evidence_without_data_dir(tmp_path, monkeypatch, locator):
+    """When claudexord strips OUROBOROS_DATA_DIR and supplies OUROBOROS_OWNER_DATA_ROOT, or a shell sets
+    neither and the data root is the launchers' default, implicit safe_test private-copy evidence routing
+    still reaches the task store."""
     from ouroboros import artifacts, subagent_worktrees
 
-    data = tmp_path / "owner_data"
+    home = tmp_path / "home"
+    data = tmp_path / "owner_data" if locator == "owner_data_root" else home / "Ouroboros" / "data"
     temp_parent = tmp_path / "temp"
-    data.mkdir()
+    data.mkdir(parents=True)
     temp_parent.mkdir()
     task_id = "safe-test-owner-locator-task"
     subagent_worktrees._put_record({"path": str(REPO), "task_id": task_id}, data)
@@ -70,7 +73,11 @@ def test_safe_test_routes_private_copy_evidence_via_owner_locator_without_data_d
     env.pop("OUROBOROS_DATA_DIR", None)
     env.pop("OUROBOROS_APP_ROOT", None)
     env.pop("OUROBOROS_TEST_EVIDENCE_ROOT", None)
-    env["OUROBOROS_OWNER_DATA_ROOT"] = str(data)
+    env.pop("OUROBOROS_OWNER_DATA_ROOT", None)
+    if locator == "owner_data_root":
+        env["OUROBOROS_OWNER_DATA_ROOT"] = str(data)
+    else:
+        env["HOME"] = env["USERPROFILE"] = str(home)
     monkeypatch.delenv("OUROBOROS_TEST_EVIDENCE_ROOT", raising=False)
     # Run safe_test.py from a subprocess that unsets OUROBOROS_DATA_DIR itself, bypassing
     # conftest._isolated_child_env's automatic injection of the outer pytest data root.
