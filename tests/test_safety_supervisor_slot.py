@@ -121,8 +121,7 @@ def test_physical_checker_captures_inherited_or_explicit_route(monkeypatch, tmp_
     values = {"OUROBOROS_MODEL_SAFETY": checker if explicit else "", "OUROBOROS_MODEL_LIGHT": light,
               "USE_LOCAL_LIGHT": str(local),
               "OUROBOROS_MODEL_ACCOUNTS": {"light": "light-account"},
-              "OUROBOROS_MODEL_PROCESSING_PREFERENCES": {"light": "economy"},
-              "OUROBOROS_PROCESSING_PREFERENCE": "standard"}
+              "OUROBOROS_MODEL_PROCESSING_PREFERENCES": {"light": "economy", "safety": "standard" if explicit else ""}}
     monkeypatch.setattr(model_slots, "runtime_setting", lambda key, default="": values.get(key, default))
     monkeypatch.setattr(safety, "_SAFETY_STORM_UNTIL", 0)
     monkeypatch.setattr(safety, "_get_safety_prompt", lambda: "Fixture checker")
@@ -137,6 +136,46 @@ def test_physical_checker_captures_inherited_or_explicit_route(monkeypatch, tmp_
     assert calls[0]["model_role"] == "safety"
     assert calls[0]["model_account_override"] == ("light-account" if pinned and not explicit else "")
     assert calls[0]["processing_preference"] == ("standard" if explicit else "economy")
+
+
+def test_empty_safety_over_local_light_does_not_leak_cloud_main_options_through_safety_py(monkeypatch, tmp_path):
+    """Parity test against protected ``safety.py:1024``: when empty Light uses the local model under a cloud Main,
+    an empty Safety Supervisor follows Light's local lane and must NOT inherit cloud Main's window, pin, or tier."""
+    from ouroboros import llm_observability, model_slots, safety
+
+    values = {
+        "OUROBOROS_MODEL": "claudexor::codex=gpt-6-astra",
+        "USE_LOCAL_MAIN": "false",
+        "OUROBOROS_MODEL_LIGHT": "",
+        "USE_LOCAL_LIGHT": "true",
+        "OUROBOROS_MODEL_SAFETY": "",
+        "OUROBOROS_MODEL_ACCOUNTS": {"main": "cloud-pin"},
+        "OUROBOROS_MODEL_CONTEXT_WINDOWS": {"main": 1_000_000},
+        "OUROBOROS_MODEL_PROCESSING_PREFERENCES": {"main": "fast"},
+    }
+    monkeypatch.setattr(model_slots, "runtime_setting", lambda key, default="": values.get(key, default))
+    monkeypatch.setattr(safety, "_SAFETY_STORM_UNTIL", 0)
+    monkeypatch.setattr(safety, "_get_safety_prompt", lambda: "Fixture checker")
+    calls = []
+    monkeypatch.setattr(
+        llm_observability, "chat_observed",
+        lambda _client, **kwargs: (calls.append(kwargs) or {"content": '{"status":"SAFE","reason":"ok"}'}, {}),
+    )
+    safety._safety_model_call(
+        client=object(), ctx=SimpleNamespace(task_id="fixture", drive_root=tmp_path),
+        tool_name="fixture", light_model="claudexor::codex=gpt-6-astra", use_local=True,
+        call_type="safety_check", user_prompt="Fixture subject", on_usage=lambda _u: None,
+    )
+    assert calls[0]["processing_preference"] == ""
+    assert calls[0]["model_account_override"] == ""
+    assert model_slots.model_role_option(model_slots.MODEL_CONTEXT_WINDOWS_KEY, "safety", settings=values) == 0
+    assert model_slots.model_role_option(model_slots.MODEL_ACCOUNTS_KEY, "safety", settings=values) == ""
+    assert model_slots.model_role_option(model_slots.MODEL_PROCESSING_PREFERENCES_KEY, "safety", settings=values) == ""
+    # With Light NOT on a local break, empty Safety keeps its extended inheritance from Main (including Ultrafast).
+    cloud_values = {**values, "USE_LOCAL_LIGHT": "false", "OUROBOROS_MODEL_PROCESSING_PREFERENCES": {"main": "ultrafast"}}
+    assert model_slots.model_role_option(model_slots.MODEL_CONTEXT_WINDOWS_KEY, "safety", settings=cloud_values) == 1_000_000
+    assert model_slots.model_role_option(model_slots.MODEL_ACCOUNTS_KEY, "safety", settings=cloud_values) == "cloud-pin"
+    assert model_slots.model_role_option(model_slots.MODEL_PROCESSING_PREFERENCES_KEY, "safety", settings=cloud_values) == "ultrafast"
 
 
 @pytest.mark.parametrize("change", [

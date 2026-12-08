@@ -100,6 +100,33 @@ def _memory_text(view: Any, role: str) -> str:
     return f"{role} default with " + ", ".join(f"{key}={value}" for key, value in sorted(view.items()))
 
 
+def story_text(facts: Mapping[str, Any]) -> str:
+    """The story a scheduled helper starts with, from the request, the level its intent carries (``floor``, decided
+    once: ``control_scheduling._story_floor_intent``) and my own view's measure (``held``: my story's tokens as I hold
+    it now, 0 when I hold none, None where no view of mine gives a level), never a simulation of its start (owner,
+    6 Dec 2026): a ``story`` the view knows says whole or none, a nanny and a declared start hold none, and a
+    default child starts at my level where its intent carries it or my view holds my story whole, else whole. Under
+    a start kept from before a sleep (``kept``) that level and size are my memory's fit now, the view this process
+    captured (``section_floor.own_view``), not the start in view: said as such."""
+    from ouroboros.memory_view import _explicit_problem
+
+    view, held = facts.get("view"), facts.get("held")
+    asked = view.get("story") if isinstance(view, Mapping) and not _explicit_problem(view) else None
+    if facts.get("declared") or asked is False or (asked is None and facts.get("role") == "nanny"):
+        return "no story"
+    if asked is True:
+        return "my story whole, as its start fits it"
+    if not facts.get("floor") and not held:  # no level carried: I hold none, or no view of mine gives one
+        reason = "I hold none to start it from" if held == 0 else "no view of mine gives a level to start it from"
+        return f"my story whole, as its start fits it: {reason} (story=false sends none)"
+    if facts.get("kept"):
+        size = f"about {held:,} tokens estimated from characters" if held else "its size unknown"
+        return (f"my story at the level my memory fits at now, {size}; the start I hold was kept from before my "
+                "sleep (story=true sends it whole, false none)")
+    size = f"about {held:,} tokens as I hold it, estimated from characters" if held else "its size in my view unknown"
+    return f"my story at my level, {size} (story=true sends it whole, false none)"
+
+
 def owner_words_text(task: Mapping[str, Any], *, session: bool) -> str:
     """How many rows of my human's words the work carries by value: never a reply target (another author's words)
     nor a press or card input without words (their act, carried as such). A session's work order carries its rows,
@@ -147,8 +174,9 @@ def build(facts: Mapping[str, Any]) -> Receipt:
     gaps), ``access`` (``(subject, text, applied)`` grants; ``applied`` None is not known
     yet, False says nothing about it), ``inputs`` (prepared rows; None: nothing selected), ``inputs_outside``
     (how many of them lie outside a session's folder), ``inputs_when``, ``inputs_note``, ``lineage`` (automatic
-    copies: ``(count, bytes)``), ``memory_view`` (``view``, ``role``, ``session_leaf``), ``owner_words`` (the
-    record's fields, or a measured line) and ``assignment`` (``(text, stage)``: what was measured)."""
+    copies: ``(count, bytes)``), ``memory_view`` (``view``, ``role``, ``session_leaf``; at scheduling also ``held``,
+    ``floor``, ``kept`` and ``declared``, which its story names: ``story_text``), ``owner_words`` (the record's fields, or a measured line)
+    and ``assignment`` (``(text, stage)``: what was measured)."""
     differences: List[str] = []
     if ignored := facts.get("access_ignored"):
         differences.append(f"access={ignored[0]!r} ignored for subagent_id={ignored[1]!r} (api_model); "
@@ -183,7 +211,8 @@ def build(facts: Mapping[str, Any]) -> Receipt:
         counted = NO_RECORD if isinstance(lineage, str) else f"{_plural(lineage[0], 'file')}, {lineage[1]} bytes"
         summary.append((PREPARED, "inputs: automatic lineage, " + counted))
     if view:
-        summary.append((REQUESTED, "memory view: " + _memory_text(view.get("view"), view["role"])))
+        summary.append((REQUESTED, "memory view: " + _memory_text(view.get("view"), view["role"])
+                        + (f"; {story_text(view)}" if "held" in view else "")))
     if "owner_words" in facts:
         words = facts["owner_words"]
         told = words if isinstance(words, str) else owner_words_text(words or {}, session=bool(facts.get("session")))

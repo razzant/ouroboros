@@ -20,6 +20,7 @@ class Node {
     setAttribute(name, value) { this.attributes[name] = String(value); }
     removeAttribute(name) { delete this.attributes[name]; }
     append(...nodes) { for (const node of nodes) { node.parent?.childNodes.splice(node.parent.childNodes.indexOf(node), 1); node.parent = this; this.childNodes.push(node); } }
+    appendChild(node) { this.append(node); return node; }
     replaceWith(...nodes) {
         const siblings = this.parent.childNodes, at = siblings.indexOf(this);
         for (const node of nodes) { if (node.parent) node.parent.childNodes.splice(node.parent.childNodes.indexOf(node), 1); node.parent = this.parent; }
@@ -111,6 +112,16 @@ test('a $$ in code nested in a quote or list item never pairs with the prose aft
         assert.match(html, /<p>after <strong>bold<\/strong> \$\$b_1 \*c\*\$\$<\/p>/, source);
         assert.doesNotMatch(html, /<img|<a\b|<https:|OUROBOROSLATEX/, source);
     }
+});
+
+test('a quote whose blocks do not spell its text stays marked\'s own reading, its math with it', () => {
+    // A repeated link definition is read without a token, so the page cannot place the code in it (`nestedCode`
+    // without marked's trace stops there): the whole quote stays the author's code to the math reader.
+    const source = '> [q]: https://e.test/1\n>\n> [q]: https://e.test/2\n>\n>     echo $$ <https://x.test> \\(\n>\n'
+        + '> after **bold** $$b_1 *c*$$';
+    assert.equal(renderChatMarkdown(source), markedAlone(source));
+    assert.match(renderChatMarkdown(source), /<pre><code>echo \$\$ &lt;https:\/\/x\.test&gt; \\\(\n<\/code><\/pre>/);
+    assert.match(renderChatMarkdown(source), /\$\$b_1 <em>c<\/em>\$\$/);
 });
 
 test('a task item keeps its checkbox and its prose, and its math stays the author text', () => {
@@ -242,6 +253,57 @@ test('in a room\'s message the row link is a link its room follows; anywhere els
     renderChatMarkdown(`[x](${ADDRESS})`);
     assert.deepEqual(elsewhere.childNodes.map(node => node.tagName), ['STRONG'], 'a document or a Place shows the words');
     found = {};
+});
+
+test('a finished text draws closed and EOF-terminated mermaid fences', () => {
+    const body = 'flowchart LR\n  A --> B';
+    const drawn = (text, options) => {
+        const host = new Node('div');
+        const pre = new Node('pre');
+        const code = Object.assign(new Node('code'), { classList: ['language-mermaid'], textContent: `${body}\n` });
+        pre.append(code);
+        host.append(pre);
+        code.parentElement = pre;
+        found = { 'pre > code': [code] };
+        renderChatMarkdown(text, options);
+        found = {};
+        // A diagram holds its source; otherwise inspect the fallback source to make a regression legible.
+        return host.childNodes.map((node) => [node.className, node.textContent ?? node.childNodes[2].childNodes[0].textContent]);
+    };
+    const diagram = [['md-mermaid', `${body}\n`]];
+    for (const text of [`\`\`\`mermaid\n${body}\n\`\`\``, `\`\`\`mermaid\n${body}`, `> \`\`\`mermaid\n> ${body.replace('\n', '\n> ')}\n\nafter`]) {
+        assert.deepEqual(drawn(text), diagram, text);
+        assert.deepEqual(drawn(text, { rowLinks: true }), diagram, `a room's message: ${text}`);
+        assert.deepEqual(drawn(text, { softBreaks: true }), diagram, `history or a document: ${text}`);
+    }
+});
+
+// The page reads a fence's language from the class marked writes, and an HTML parser turns each reference there into
+// its character: only an `&` written `&amp;` reaches the page as the author's `&`. So the page draws exactly the fences
+// whose first word is literally `mermaid`, the ones the server's check reads (`isDiagram`, #4927).
+test('a fence language reaches the page as written, so an entity never makes a block a diagram', () => {
+    const classOf = (lang) => renderChatMarkdown(`\`\`\`${lang}\nflowchart LR\n  A --> B\n\`\`\``)
+        .match(/<code class="([^"]*)"/)[1];
+    assert.equal(classOf('mermaid'), 'language-mermaid');
+    assert.equal(classOf('&#109;ermaid'), 'language-&amp;#109;ermaid', 'the page reads &#109;ermaid, not mermaid');
+    assert.equal(classOf('mermaid&#32;wide'), 'language-mermaid&amp;#32;wide', 'a reference to a space splits no class');
+    assert.equal(classOf('a<b'), 'language-a&amp;#60;b', '`<` travels as its stand-in');
+    const shown = (text, read) => {
+        const host = new Node('div');
+        const pre = new Node('pre');
+        const code = Object.assign(new Node('code'), { classList: [`language-${read}`], textContent: 'flowchart LR\n' });
+        pre.append(code);
+        host.append(pre);
+        code.parentElement = pre;
+        found = { 'pre > code': [code] };
+        renderChatMarkdown(text);
+        found = {};
+        const [block] = host.childNodes;
+        return [block.className, block.childNodes[0]?.textContent];
+    };
+    assert.deepEqual(shown('```&#109;ermaid\nflowchart LR\n```', '&#109;ermaid'), ['md-code-block', '&#109;ermaid']);
+    assert.deepEqual(shown('```a<b\nflowchart LR\n```', 'a&#60;b'), ['md-code-block', 'a<b'], 'its label reads the `<`');
+    assert.deepEqual(shown('```mermaid\nflowchart LR\n```', 'mermaid'), ['md-mermaid', undefined]);
 });
 
 // An address a message may not follow (a relative path, a script, a near miss of a row's) leaves no anchor to look

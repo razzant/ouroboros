@@ -335,6 +335,32 @@ def _delivered_rows(current: Dict[str, Any], *, strict: bool = False) -> List[st
     return []
 
 
+def answer_stands(drive_root: Any, delivery_id: str, standing: Optional[Dict[str, Any]]) -> bool:
+    """Whether these words would meet an answer already standing, so that they are never shown. With ``standing`` (a
+    work Reply's one answer, registered once): history records it or cannot rule it out, or the outbox keeps the id in
+    any disposition. Without it (any other answer under this id): the id is delivered, so the supervisor suppresses
+    this copy; a pending or exhausted one may still send it. An unlocked read for a caller that skips work on words
+    never shown (#4927's diagram repair), as strict as registration's own and in its order
+    (``supervisor.terminal_delivery.register_pending_delivery``): a delivered id is read first, then every map and the
+    owed row the registration reads; whatever it would refuse raises, never reading as no answer, and the locked
+    registration still decides."""
+    current = _read_registry(drive_root)
+    if delivery_id in _delivered_rows(current, strict=True):
+        return True
+    pending = _mapping_rows(current, "pending", strict=True)
+    exhausted, superseded = (_mapping_rows(current, key, strict=True) for key in ("exhausted", "superseded"))  # both
+    kept = delivery_id in exhausted or delivery_id in superseded
+    if standing is not None and (kept or isinstance(pending.get(delivery_id), dict)
+                                 or standing.get("recorded", False) is not False):
+        return True
+    if not kept and delivery_id in pending and not isinstance(pending[delivery_id], dict):
+        raise ValueError(f"terminal-delivery registry pending row for {delivery_id} is malformed")
+    if not kept and delivery_id not in pending:  # a new owed row's document keeps these maps as they are
+        for key in ("receipts", "answer_bindings"):
+            _mapping_rows(current, key, strict=True)
+    return False
+
+
 def _dispatch_attempts(row: Dict[str, Any]) -> Optional[int]:
     """Prospective budget only: absence records no new entries; invalid is unknown."""
     value = row.get("dispatch_attempts", 0)

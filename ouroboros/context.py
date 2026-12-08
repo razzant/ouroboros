@@ -1292,13 +1292,19 @@ def _capture_memory_view(task: Dict[str, Any], canonical_root: pathlib.Path, ctx
     """``(ViewSpec, MemoryViewSnapshot, its canonical JSON)``, captured once from the canonical root.
 
     A declared request's spec is the role's with its omissions (``_declared_omissions``). ``rendered`` receives the
-    rows of my human's words the view printed (``capture_memory_view``)."""
+    rows of my human's words the view printed (``capture_memory_view``). A default child's view holds the story level
+    its parent carried (``story_floor``), which every start walk of this capture reads
+    (``memory_floor.inherited_pairs``)."""
+    from dataclasses import replace
+    from ouroboros.memory_floor import carried_story_floor
     from ouroboros.memory_view import capture_memory_view, snapshot_json
 
     spec = _view_spec(task, canonical_root, ctx)
     if declared:
         spec = _declared_omissions(task, spec)
     snapshot = capture_memory_view(canonical_root, task, spec, rendered=rendered)
+    if spec.role == "child" and spec.story and task.get("story_floor"):  # an integrating focus holds the whole (P1)
+        snapshot = replace(snapshot, story_floor=carried_story_floor(task["story_floor"]))
     return spec, snapshot, snapshot_json(snapshot)
 
 

@@ -173,11 +173,20 @@ test('a card\'s time and position are one row\'s; a later row\'s position only n
 });
 
 test('log timestamps include the date outside today', () => {
-    const now = new Date('2026-07-18T12:00:00Z');
-    const today = normalizeLogTs('2026-07-18T12:00:00Z', now);
-    const older = normalizeLogTs('2025-07-18T10:00:00Z', now);
-    assert.doesNotMatch(today, /2026/);
-    assert.match(older, /2025/);
+    // Local clocks, worded as the device's locale words them (`12:00:00`; `Jul 18, 2025, 10:00:00` in English).
+    const now = new Date(2026, 6, 18, 12, 0);
+    const clock = (hours, minutes = 0) => new Date(Date.UTC(2026, 6, 18, hours, minutes)).toLocaleTimeString([], { hour12: false, timeZone: 'UTC' });
+    const dayOf = (year, date) => new Date(Date.UTC(year, 6, date)).toLocaleDateString([], { year: 'numeric', month: 'short', day: 'numeric', timeZone: 'UTC' });
+    const day = dayOf(2025, 18);
+    assert.equal(normalizeLogTs(now.toISOString(), now), clock(12));
+    for (const hours of [0, 10, 23]) {  // the first and last hours are another day in UTC, east or west of it
+        assert.equal(normalizeLogTs(new Date(2025, 6, 18, hours).toISOString(), now), `${day}, ${clock(hours)}`);
+    }
+    // Neighbours across local midnight: 23:30 seen at 00:30 is yesterday here, though both share one UTC date anywhere
+    // but near UTC itself; 00:30 seen at 23:30 is today here, though their UTC dates differ east and west of it.
+    const justAfter = new Date(2026, 6, 18, 0, 30);
+    assert.equal(normalizeLogTs(new Date(2026, 6, 17, 23, 30).toISOString(), justAfter), `${dayOf(2026, 17)}, ${clock(23, 30)}`);
+    assert.equal(normalizeLogTs(justAfter.toISOString(), new Date(2026, 6, 18, 23, 30)), clock(0, 30));
 });
 
 test('durable chat media accepts only the closed task-artifact URL shape', () => {

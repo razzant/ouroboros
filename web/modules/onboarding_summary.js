@@ -79,7 +79,7 @@ export function createSummaryStep({ contract = {}, state, consciousness, localSl
     const reviewer = (row, seat) => [seat?.target || row.route?.target_id || row.subagent_id,
         ...(seat ? [`Computer: ${computerLabel(seat.engine)}`, seat.pin ? `Account: ${seat.pin}` : 'Auto rotation'] : []),
         `Effort: ${row.effort || 'Auto'}`,
-        `Processing: ${processingIntentLabel(row.processing_preference, state.processingPreference)}`].filter(Boolean).join(' · ');
+        `Processing: ${processingIntentLabel(row.processing_preference, '')}`].filter(Boolean).join(' · ');
 
     function parts(read) {
         const connected = read.subscription && !read.api

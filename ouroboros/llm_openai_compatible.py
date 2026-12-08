@@ -39,10 +39,16 @@ from ouroboros.llm_capability_policy import (
     normalize_reasoning_effort,
 )
 from ouroboros.llm_routing import _resolve_or_provider, openrouter_chat_routing
-from ouroboros.openrouter_attribution import apply_chat_compression_policy, disable_context_compression, is_public_openrouter_api
+from ouroboros.openrouter_attribution import (
+    apply_chat_compression_policy,
+    disable_context_compression,
+    is_public_openrouter_api,
+    seal_openrouter_session_id,
+)
 from ouroboros.provider_models import (
     normalize_deepseek_reasoning_effort,
     normalize_minimax_reasoning_effort,
+    normalize_openrouter_reasoning_effort,
     normalize_zai_reasoning_effort,
 )
 from ouroboros.request_wire_recovery import (
@@ -481,6 +487,9 @@ class _OpenAICompatibleLaneMixin:
             if redundant_reasoning_text(message):
                 message.pop("reasoning")
         effort = normalize_reasoning_effort(reasoning_effort)
+        public_openrouter = provider == "openrouter" and is_public_openrouter_api(target.get("base_url"))
+        wire_effort = normalize_openrouter_reasoning_effort(effort) if public_openrouter else effort
+        _stage_effort_clamp_disclosure(effort, wire_effort, resolved_model)
         raw_return_reasoning = runtime_setting("OUROBOROS_RETURN_REASONING")
         return_reasoning = (
             True if raw_return_reasoning is None
@@ -489,7 +498,7 @@ class _OpenAICompatibleLaneMixin:
         cache_model = resolved_model.strip().lstrip("~")
         allow_message_cache = supports_message_cache_control(resolved_model)
         extra_body: Dict[str, Any] = {
-            "reasoning": {"effort": effort, "exclude": not return_reasoning},
+            "reasoning": {"effort": wire_effort, "exclude": not return_reasoning},
         }
         cache_identity = self._explicit_cache_affinity_identity(
             str(target.get("usage_model") or resolved_model),
@@ -501,7 +510,10 @@ class _OpenAICompatibleLaneMixin:
         if cache_identity:
             # The OpenAI SDK forwards extra_body members as top-level
             # OpenRouter request fields; session_id provides sticky routing.
+            target["openrouter_session_base"] = cache_identity
             extra_body["session_id"] = cache_identity
+        else:
+            target.pop("openrouter_session_base", None)
 
         server_web_tool = self._openrouter_main_web_search_tool() if (tools and allow_server_web_search) else None
         kwargs: Dict[str, Any] = {
@@ -545,7 +557,7 @@ class _OpenAICompatibleLaneMixin:
         # The public /models catalogue doesn't describe another API namespace,
         # even when both use OpenRouter's dialect and the same model id.
         dropped: List[str] = []
-        if provider == "openrouter" and is_public_openrouter_api(target.get("base_url")):
+        if public_openrouter:
             # A no-proxy worker uses only its already-warm public cache. The ordinary
             # path may also adopt the recorded public catalogue. Unknown means no stripping.
             supported = None
@@ -567,6 +579,7 @@ class _OpenAICompatibleLaneMixin:
             extra_body["provider"] = routing
         apply_chat_compression_policy(target.get("base_url"), kwargs)
         apply_processing_preference(target, kwargs)
+        seal_openrouter_session_id(target, kwargs)
         if (allow_message_cache and cache_model.startswith("anthropic/")
                 and (layout := self._cache_declared_system_context(messages, kwargs))):
             target["wire_layout"] = layout
@@ -787,6 +800,7 @@ class _OpenAICompatibleLaneMixin:
 
             usage.update(settled_cost_facts(usage))  # its attempt row's pinned amount, never a fresh price
         counts = text_token_counts(usage)  # the ledger's reading: an unreported count stays None, never 0
+        has_nontext_input = bool(target.get("received_has_nontext_input"))
         if (usage.get("cost") is None and not usage.get("cost_invalid") and not usage.get("provider_reported_cost_only")
                 and any(counts)):
             from ouroboros._usage_settlement import has_nontext_usage
@@ -794,18 +808,24 @@ class _OpenAICompatibleLaneMixin:
 
             # The ledger's rules: reported audio or image usage is never priced as text, and a malformed count is
             # no observed zero. A reported bill stays.
-            estimated_cost = None if has_nontext_usage(usage) or malformed else estimate_cost_optional(
+            nontext_usage = has_nontext_usage(usage)
+            estimated_cost = None if nontext_usage or malformed else estimate_cost_optional(
                 usage["resolved_model"],
                 *counts,
                 cache_usage=cache_pricing_usage(usage, written, write_split),
                 allow_live_fetch=not skip_cost_fetch,
                 provider=usage["provider"],
+                **({"has_nontext_input": True} if has_nontext_input else {}),
                 **({"processing_mode": observed_processing_mode(usage["provider"], usage)}
                    if usage.get("processing") else {}),
             )
             if estimated_cost is not None:
                 usage["cost"] = estimated_cost
                 usage["cost_estimated"] = True
+            elif has_nontext_input and usage["provider"] == "openrouter" and not nontext_usage and not malformed:
+                # Prevent downstream display normalizers (pricing.normalize_usage_cost) from re-estimating
+                # an unverified or media-metered OpenRouter multimodal call from the model-level catalog.
+                usage["provider_reported_cost_only"] = True
         if usage.get("cost") is None:
             usage["cost"] = None
             if malformed:  # settlement's own fact: the loop's estimator stays off the malformed count as well
@@ -813,8 +833,8 @@ class _OpenAICompatibleLaneMixin:
         usage["cost_final"] = bool(
             usage.get("cost") is not None and not usage.get("cost_estimated")
         )
-        # Merge the tier note staged at build (DeepSeek/MiniMax/Z.ai projections); normal
-        # dispatch adaptation is disclosed through usage.request_wire.
+        # Merge the tier note staged at build (DeepSeek/MiniMax/Z.ai/QwenCloud/public-OpenRouter projections);
+        # normal dispatch adaptation is disclosed through usage.request_wire.
         _clamp_note = self._pop_effort_clamp_disclosure()
         if _clamp_note:
             usage["reasoning_effort_clamped"] = _clamp_note
