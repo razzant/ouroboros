@@ -94,6 +94,7 @@ def request(task_id, room, viewer, message):
     if generation.page is None:
         return {"state": "unavailable"}, b""
     owner = browser_session.owner_of(generation)
+    is_input = message.get("op") == "input"
 
     async def bounded_operation():
         return await asyncio.wait_for(operate(ctx, generation, owner, viewer, message), _OPERATION_WAIT)
@@ -101,13 +102,13 @@ def request(task_id, room, viewer, message):
     try:
         return owner.run(bounded_operation(), clean=True, active=False)
     except TimeoutError:
-        return {"state": "busy"}, b""
+        return {"state": "input_unknown" if is_input else "busy"}, b""
     except browser_session.BrowserSessionClosed:
-        return {"state": "unavailable"}, b""
+        return {"state": "input_unknown" if is_input else "unavailable"}, b""
     except Exception as exc:
         # Page/transport errors may quote page content and input. Only the type is diagnostic.
         log.debug("Browser view operation failed (%s)", type(exc).__name__)
-        return {"state": "unavailable"}, b""
+        return {"state": "input_unknown" if is_input else "unavailable"}, b""
 
 
 def authority(ctx):

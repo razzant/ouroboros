@@ -1,6 +1,7 @@
 """Browser view arbitration, observation and the owner gateway boundary."""
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
+import asyncio
 import json
 import multiprocessing
 import threading
@@ -13,6 +14,26 @@ from starlette.websockets import WebSocketDisconnect
 from ouroboros.gateway import browser_view as gateway
 from ouroboros import browser_view_transport as transport
 from ouroboros.tools import browser_session, browser_view
+
+
+def test_local_input_timeout_does_not_claim_the_operation_was_refused(monkeypatch):
+    observed = []
+
+    async def delayed_ack(_ctx, _generation, _owner, _viewer, message):
+        observed.append(message["op"])
+        await asyncio.sleep(10)
+
+    generation = SimpleNamespace(page=object())
+    ctx = SimpleNamespace(browser_state=generation, current_chat_id=1)
+    monkeypatch.setattr(browser_view, "_contexts", {"task": ctx})
+    monkeypatch.setattr(browser_view, "_OPERATION_WAIT", .05)
+    monkeypatch.setattr(browser_view, "operate", delayed_ack)
+    try:
+        assert browser_view.request("task", 1, "viewer", {"op": "input"}) == ({"state": "input_unknown"}, b"")
+        assert browser_view.request("task", 1, "viewer", {"op": "frame"}) == ({"state": "busy"}, b"")
+        assert observed == ["input", "frame"]
+    finally:
+        assert browser_session.owner_of(generation).close()
 
 
 def test_observation_is_passive_and_owner_lease_serializes_agent_and_input(monkeypatch):
