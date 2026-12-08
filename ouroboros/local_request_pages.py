@@ -29,6 +29,7 @@ OPEN_LABEL = "### Open conversation (continued)\n"
 # any memory is changed; its retry, an automatic pass, takes no pages (``pages_allowed``).
 ONE_NOTICE_STEP = "one_notice"
 _PAGED: deque = deque(maxlen=64)  # the raw digests of the last paged candidates this process prepared
+_REFUSED: deque = deque(maxlen=64)  # those of them size recovery found refused (``paged_capture``)
 
 
 def note_paged(digest: str) -> None:
@@ -37,8 +38,13 @@ def note_paged(digest: str) -> None:
 
 
 def paged_capture(capture: Any) -> bool:
-    """Whether a refused candidate (a capture or a pre-dispatch refusal's facts) was a paged copy this process prepared."""
-    return bool(getattr(capture, "candidate_raw_sha256", None)) and capture.candidate_raw_sha256 in _PAGED
+    """Whether the candidate a size refusal names (a capture or a pre-dispatch refusal's facts) was a paged copy this
+    process prepared; size recovery asks it, which marks that candidate for its one notice (``one_notice_of``)."""
+    digest = getattr(capture, "candidate_raw_sha256", None)
+    if not digest or digest not in _PAGED:
+        return False
+    _REFUSED.append(digest)
+    return True
 
 
 def pages_allowed(strict: bool) -> bool:
@@ -54,11 +60,12 @@ def pages_allowed(strict: bool) -> bool:
 
 
 def one_notice_of(failed: Any, request: Any) -> bool:
-    """Whether ``request`` takes the one notice where the refused ``failed`` was a paged copy this process prepared:
-    the same view without its frames, a size recovery's smaller copy (``context_anchor.retry_smaller``) though its
-    host rows, no longer sharing the turn's message, may make it the larger in bytes."""
+    """Whether ``request`` takes the one notice where ``failed`` was a paged copy size recovery found refused
+    (``paged_capture``): the same view without its frames, that recovery's smaller copy
+    (``context_anchor.retry_smaller``) though its host rows, no longer sharing the turn's message, may make it the
+    larger in bytes. No other comparison (an exhausted reply's, say) takes it so."""
     layout = getattr(request, "sealed_layout", None) or {}
-    return paged_capture(failed) and "pieces" not in (layout.get("local_notice") or {})
+    return getattr(failed, "candidate_raw_sha256", None) in _REFUSED and "pieces" not in (layout.get("local_notice") or {})
 
 
 def page_cuts(body: str, pages: Any) -> Optional[Tuple[List[Tuple[int, int]], bool]]:

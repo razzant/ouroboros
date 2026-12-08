@@ -6,6 +6,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+from dataclasses import replace
 
 import pytest
 
@@ -400,11 +401,14 @@ def test_a_refused_paged_copy_is_retried_as_its_one_notice_first():
     note_paged("a" * 64)
     assert paged_capture(SimpleNamespace(candidate_raw_sha256="a" * 64)) and ONE_NOTICE_STEP == "one_notice"
     assert not paged_capture(SimpleNamespace(candidate_raw_sha256="b" * 64)) and not paged_capture(SimpleNamespace())
-    # Its one notice may be the larger in bytes (the host rows leave the turn's message): still its smaller copy.
-    failed = SimpleNamespace(candidate_raw_sha256="a" * 64, candidate_context_size_bytes=190_114)
+    # Its one notice may be the larger in bytes (the host rows leave the turn's message): still its smaller copy, once
+    # size recovery found that paged copy refused; any other comparison (an exhausted reply's) goes by bytes.
+    note_paged("c" * 64)
+    failed = SimpleNamespace(candidate_raw_sha256="c" * 64, candidate_context_size_bytes=190_114)
     single = SimpleNamespace(candidate_context_size_bytes=190_169, sealed_layout={"local_notice": {"message": 1}})
     paged = SimpleNamespace(candidate_context_size_bytes=190_169, sealed_layout={"local_notice": {"pieces": []}})
-    assert retry_smaller(failed, single) and not retry_smaller(failed, paged)
+    assert not retry_smaller(failed, single)
+    assert paged_capture(failed) and retry_smaller(failed, single) and not retry_smaller(failed, paged)
     assert not retry_smaller(SimpleNamespace(candidate_raw_sha256="b" * 64, candidate_context_size_bytes=190_114), single)
 
 
@@ -454,11 +458,12 @@ def test_a_paged_copy_gets_the_reply_its_one_notice_gets_and_never_less():
         paged, single = (bound_reply_allowance(*copies[layered])["max_tokens"] for layered in (True, False))
     assert 8_192 < paged == single < 65_536
     target, payload = copies[True]
-    for window, fits in ((80_000, True), (30_000, False)):  # the built-in model counts exactly: no slack to spend
+    for window, fits, mode in ((80_000, True, "nano"), (30_000, False, "nano"), (80_000, True, "max"),
+                               (30_000, False, "max")):  # the built-in model counts exactly: no slack to spend
         measured = {"supported": True, "input_is_exact": True, "input_tokens": 12_000, "context_window": window,
                     "native_input_sha256": local_model_server.input_fingerprint({**payload, "max_tokens": 20_000})}
         built_in = {**target, "provider": "local", "local_input_measurement": measured}
-        with ua.bind_physical_attempt_context(_nano(window)):
+        with ua.bind_physical_attempt_context(replace(_nano(window), rendered_mode=mode)):
             if fits:
                 assert bound_reply_allowance(built_in, {**payload, "max_tokens": 20_000})["max_tokens"] == 20_000
             else:
@@ -537,3 +542,18 @@ def test_a_paged_copy_its_exact_count_finds_short_is_counted_again_as_its_one_no
             paged=True)
     assert counted == [True, False] and "pieces" not in target["wire_layout"]["notice"]
     assert candidate["max_tokens"] == 20_000 and local_model_server.TURN_START_FIELD not in json.dumps(candidate)
+
+
+def test_the_built_in_models_pages_are_checked_against_the_reply_its_route_would_send(monkeypatch):
+    """Before its count the built-in model's paged copy is checked with the whole reply ceiling its send would carry,
+    its route's own reply limit applied: a copy that fits beside a 4 096-token reply is not taken for one that a
+    20 000-token default would not fit."""
+    from ouroboros import response_limits, usage_accounting as ua
+    from ouroboros.llm_attempt import pages_fit
+
+    payload = {"messages": [{"role": "user", "content": "word " * 50_000}], "max_tokens": 20_000}  # ~62k tokens
+    with ua.bind_physical_attempt_context(_nano(80_000)):
+        assert not pages_fit({"provider": "local"}, payload, whole=True)
+        limit = response_limits.ResponseLimit(max_output_tokens=4_096, status="confirmed", source="route_refusal")
+        monkeypatch.setattr(response_limits, "response_limit_for_target", lambda _target: limit)
+        assert pages_fit({"provider": "local"}, payload, whole=True)

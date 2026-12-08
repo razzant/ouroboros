@@ -844,19 +844,21 @@ def bound_reply_allowance(target: Dict[str, Any], payload: Dict[str, Any]) -> Di
     limit = response_limit_for_target(target)
     payload = {**payload, field: wire_reply_ceiling(payload[field], limit, target, sealed_provider_routing(payload) or {}, context)}
     context = context or _helper_attempt_context(target, payload)
+    measured = _exact_local_measurement(target, payload)
+    window = context.capacity_total_tokens if context is not None else None
+    if target.get("provider") == "local":
+        window = target.get("context_window_tokens") if target.get("context_window_confirmed") else window
+    if (measured and "pieces" in ((target.get("wire_layout") or {}).get("notice") or {})
+            and int(measured.get("context_window") or window or 0) - int(measured["input_tokens"]) < payload[field]):
+        raise LocalContextTooLargeError("a paged copy's frames would take room the reply has: its one notice goes")
     if context is None or (context.rendered_mode != "nano" and payload[field] <= MAIN_REPLY_RESERVE_TOKENS):
         return priced_for(payload, context) if helper else payload  # only a context built here is bound
     from ouroboros.send_clock import one_notice_form
 
     nano = context.rendered_mode == "nano"
-    window, measured = context.capacity_total_tokens, _exact_local_measurement(target, payload)
-    if target.get("provider") == "local":
-        window = target.get("context_window_tokens") if target.get("context_window_confirmed") else window
     sized, shortfall, input_tokens, window = window_reply_candidate(payload if measured else one_notice_form(
         payload, target), field, context, window, measured, helper=helper, nano=nano)
     candidate = {**payload, field: sized[field]}
-    if measured and sized[field] < payload[field] and "pieces" in ((target.get("wire_layout") or {}).get("notice") or {}):
-        raise LocalContextTooLargeError("a paged copy's frames would take room the reply has: its one notice goes")
     if shortfall:
         request = _attempt_request(target, priced_for(candidate, context) if helper else candidate)
         error = LocalContextTooLargeError(
@@ -876,13 +878,16 @@ def pages_fit(target: Dict[str, Any], payload: Dict[str, Any], *, whole: bool = 
     Above the floor the reply is sized as the one notice's (``bound_reply_allowance``), the frames held by the
     estimate's slack, so they never turn a send the one notice's copy would make into a refusal; the fit priced the one
     notice, so no frame is ever paid by memory. ``whole``: the built-in model's copy, whose exact count leaves no slack,
-    is checked with the whole reply ceiling instead of the floor, by its calibrated estimate before it is counted, so a
-    copy the frames would cost reply room is not counted twice. Without a Main view, a known window or a reply field the
+    is checked with the whole reply ceiling the send would carry (its route's own reply limit applied) instead of the
+    floor, by its calibrated estimate before it is counted, so a copy the frames would cost reply room is not counted
+    twice. Without a Main view, a known window or a reply field the
     paged copy stays."""
     from types import SimpleNamespace
 
     from ouroboros.context_budget import MAIN_REPLY_RESERVE_TOKENS, NANO_MIN_HEADROOM_TOKENS
     from ouroboros.context_fit import bounded_prompt_tokens_for_payload
+    from ouroboros.llm_helper_window import wire_reply_ceiling
+    from ouroboros.response_limits import response_limit_for_target
     from ouroboros.send_clock import pending_line_tokens
 
     context = current_physical_attempt_context() or _helper_attempt_context(target, payload)
@@ -895,7 +900,7 @@ def pages_fit(target: Dict[str, Any], payload: Dict[str, Any], *, whole: bool = 
     measured = _exact_local_measurement(target, payload)
     size = int(measured["input_tokens"]) if measured else math.ceil(
         bounded_prompt_tokens_for_payload(payload, 0) * float(context.measurement_density or 1.0))
-    floor = payload[field] if whole else min(
+    floor = wire_reply_ceiling(payload[field], response_limit_for_target(target), target, {}, context) if whole else min(
         NANO_MIN_HEADROOM_TOKENS if context.rendered_mode == "nano" else MAIN_REPLY_RESERVE_TOKENS, payload[field])
     reserve = main_context_response_reserve(SimpleNamespace(  # the admission's own reserve, at the reply's floor
         physical_context=context, max_completion_tokens=floor, working_reserve_tokens=0,
