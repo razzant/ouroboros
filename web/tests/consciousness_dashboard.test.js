@@ -1168,7 +1168,7 @@ test('the open spending Details say the host\'s causes again in place; a place k
 });
 
 test('a language change says an open focus wake\'s head again around its place and sender: the same nodes, whichever side the name stands', async (t) => {
-    const focus = { ...wake('w-focus-bot'), chatId: 1099511627777, phase: 'running' };
+    const focus = { ...wake('w-focus-bot'), chatId: 1099511627777, phase: 'working' };
     const { mount, document, speak, keys } = await languageTab(t, { read: async () => ({ ...full(), recentWakes: [focus] }) });
     const row = mount.querySelector('[data-wake="w-focus-bot"]'), head = row.querySelector('.consciousness-wake-head');
     const more = row.querySelector('.consciousness-wake-more');
@@ -1186,7 +1186,7 @@ test('a language change says an open focus wake\'s head again around its place a
         return count;
     });
     const said = () => [...head.childNodes].map((node) => node.textContent);
-    const dot = '\u00a0· ', english = ['mail', `${dot}as `, 'Ouroboros bot', `${dot}Done · no message`, '', `${dot}5 min`];
+    const dot = '\u00a0· ', english = ['mail', `${dot}as `, 'Ouroboros bot', `${dot}Working`, '', `${dot}5 min`];
     assert.deepEqual(said(), english);
     const kept = (counts) => {
         assert.ok(row.querySelector('.consciousness-wake-head') === head, 'the same head');
@@ -1196,16 +1196,16 @@ test('a language change says an open focus wake\'s head again around its place a
         assert.ok(row.querySelector('.consciousness-wake-more') === more && more.open, 'the same fold, open');
         assert.ok(document.activeElement === door, 'the focused door stays focused');
     };
-    const ru = { 'code:task.headline.quiet': 'Готово · без сообщения', '{n} min': '{n} мин',
+    const ru = { 'code:task.headline.working': 'Работает', '{n} min': '{n} мин',
         'code:consciousness.open_room': 'Открыть разговор', mail: 'НЕЛЬЗЯ', 'Ouroboros bot': 'НЕЛЬЗЯ' };
     speak(5, { ...ru, 'as {label}': 'как {label}' });
     kept([0, 0, 1, 1, 1]);
-    assert.deepEqual(said(), ['mail', `${dot}как `, 'Ouroboros bot', `${dot}Готово · без сообщения`, '', `${dot}5 мин`]);
+    assert.deepEqual(said(), ['mail', `${dot}как `, 'Ouroboros bot', `${dot}Работает`, '', `${dot}5 мин`]);
     assert.equal(door.textContent, 'Открыть разговор ↗');
     // A template that puts the name first: the words on both sides of it change, the duration's stay unwritten.
     speak(6, { ...ru, 'as {label}': '{label} пишет' });
     kept([0, 0, 2, 2, 1]);
-    assert.deepEqual(said(), ['mail', dot, 'Ouroboros bot', ` пишет${dot}Готово · без сообщения`, '', `${dot}5 мин`]);
+    assert.deepEqual(said(), ['mail', dot, 'Ouroboros bot', ` пишет${dot}Работает`, '', `${dot}5 мин`]);
     speak(0, {});
     kept([0, 0, 3, 3, 2]);
     assert.deepEqual(said(), english);
