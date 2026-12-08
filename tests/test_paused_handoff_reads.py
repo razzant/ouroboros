@@ -228,11 +228,15 @@ def test_a_roster_reads_its_trees_unanswered_sends_once_and_says_what_each_tree_
             raise usage_store.UsageAccountingError("usage store unreadable")
 
         monkeypatch.setattr(usage_store, "read", unreadable)
-    if state == "shared_read_fails":
-        def failing(*_args, **_kwargs):
-            raise usage_store.UsageAccountingError("the shared read alone fails")
+    asked, shared = [], owner_pause.trees_model_requests
 
-        monkeypatch.setattr(owner_pause, "trees_model_requests", failing)
+    def recording(drive, named):
+        asked.append(sorted(named))
+        if state == "shared_read_fails":
+            raise usage_store.UsageAccountingError("the shared read alone fails")
+        return shared(drive, named)
+
+    monkeypatch.setattr(owner_pause, "trees_model_requests", recording)
     reads = _attempt_reads(monkeypatch)
 
     def drawn():
@@ -246,6 +250,7 @@ def test_a_roster_reads_its_trees_unanswered_sends_once_and_says_what_each_tree_
     roots, other, together = drawn()
     assert sorted(row["task_id"] for row in roots if row.get("waiting")) == sorted(ROOTS)
     assert [row["work_id"] for row in other] == list(ended)
+    assert asked == [sorted(ROOTS), sorted(ended)]  # each list's shared read names the trees that list draws, no other
     monkeypatch.setattr(peer_roster, "_handoff_reader", lambda root, named: None)  # every tree reads its own
     alone_roots, alone_other, alone = drawn()
     assert (roots, other) == (alone_roots, alone_other)

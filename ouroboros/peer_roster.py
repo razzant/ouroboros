@@ -600,7 +600,7 @@ def independent_roots(drive_root: pathlib.Path) -> Dict[str, Any]:
     presence = resolved_presence_turns(root)
     moved = [fact["task_id"] for fact in presence["roots"] if fact["state"] == "running" and fact["task_id"] not in seen]
     results = load_task_results(root, [task_id for task_id, *_rest in listed] + moved)
-    handoffs = _handoff_reader(root, {*(task_id for task_id, *_rest in listed), *moved, *trees})
+    handoffs = _handoff_reader(root, {*(task_id for task_id, *_rest in listed), *moved})  # the rows this list draws
     with one_read():  # every listed root's room from one read of the bindings, never one per root
         rows: List[Dict[str, Any]] = [
             _compact_root(task_id, task, status=status, canonical_root=root, queue_row=queue_row, trees=trees, results=results,
