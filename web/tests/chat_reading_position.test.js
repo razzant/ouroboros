@@ -514,6 +514,79 @@ for (const order of ['clamp-scroll-first', 'reflow-first']) for (const poll of [
     });
 }
 
+test('a reply before reflow keeps the clamp of a taller desktop window, not a keyboard or content clamp', () => {
+    for (const [layout, pointer, touch, grow, keepsClamp] of [
+        ['docked', 'fine', 0, 'both', true],
+        ['docked', 'fine', 0, 'neither', false],
+        ['stack', 'fine', 0, 'both', true],
+        ['stack', 'fine', 0, 'visual', false],
+        ['stack', 'coarse', 1, 'visual', false],
+        ['stack', 'coarse', 1, 'both', false],
+        ['docked', 'coarse', 1, 'both', false],
+    ]) {
+        const { reading, feed, room, m } = shortRoom();
+        const view = { innerWidth: 620, innerHeight: grow === 'visual' ? 570 : 150, navigator: { maxTouchPoints: touch },
+            visualViewport: { height: 150, scale: 1 } };
+        feed.ownerDocument = { documentElement: { dataset: { layout, pointer } }, defaultView: view };
+        reading.remember(true);
+        if (grow === 'both') view.innerHeight += 420;
+        if (grow !== 'neither') view.visualViewport.height += 420;
+        room(420);
+        assert.equal(m(), 519);
+        reading.mutate(() => {
+            feed.scrollHeight += 200;
+            reading.replyArrived({ parentElement: feed });
+            return true;
+        }, { remoteContent: true });
+        assert.deepEqual([m(), reading.stick], [keepsClamp ? 519 : 319, false], `${layout}/${pointer}/${touch}/${grow}`);
+        if (!keepsClamp) {
+            if (grow === 'both') view.innerHeight -= 420;
+            if (grow !== 'neither') view.visualViewport.height -= 420;
+            reading.reflow(() => room(-420));
+            assert.equal(m(), 99, 'the place the room held is reachable again');
+        }
+    }
+});
+
+for (const axis of ['width', 'height']) for (const live of [false, true]) test(`a desktop ${axis} clamp keeps the ${live ? 'unreconciled' : 'saved'} place until an ordinary reply lands`, () => {
+    const { reading, feed, rows, room, m } = shortRoom();
+    if (live) for (const row of rows) {
+        delete row.historyId;
+        row.matches = selector => selector.startsWith('.chat-bubble:is(.user,.assistant)');
+    }
+    const view = { innerWidth: 620, innerHeight: 150, navigator: { maxTouchPoints: 0 },
+        visualViewport: { height: 150, scale: 1 } };
+    feed.ownerDocument = { documentElement: { dataset: { layout: 'stack', pointer: 'fine' } }, defaultView: view };
+    reading.remember(true);
+    const resize = direction => {
+        if (axis === 'height') {
+            view.innerHeight += 420 * direction;
+            view.visualViewport.height = view.innerHeight;
+            room(420 * direction);
+        } else {
+            view.innerWidth += 200 * direction;
+            // Fewer wraps shift these rows up 200 px and the end of the feed up 240 px.
+            for (const row of rows) row.y -= 200 * direction;
+            feed.scrollHeight -= 240 * direction;
+            feed.scrollTop = feed.scrollTop;
+        }
+    };
+    const visibleOffset = axis === 'height' ? 519 : 139;
+    resize(1); reading.scroll(); reading.reflow();
+    assert.equal(m(), visibleOffset);
+    reading.mutate(() => true); // an intervening state poll
+    reading.mutate(() => true, { remoteContent: true }); // an update, not a new reply
+    resize(-1); reading.reflow(); reading.scroll();
+    assert.equal(m(), 99, 'the pre-resize row comes back before any new reply');
+    resize(1); reading.reflow(); reading.scroll();
+    reading.mutate(() => {
+        feed.scrollHeight += 200;
+        reading.replyArrived({ parentElement: feed });
+        return true;
+    }, { remoteContent: true });
+    assert.deepEqual([m(), reading.stick], [visibleOffset, false], 'the reply leaves the visible passage in place');
+});
+
 test('a held place comes back as far as each smaller room allows, follows a reply in, and yields to the reader\'s own move', () => {
     let { reading, feed, room, m } = shortRoom();
     reading.reflow(() => room(420));

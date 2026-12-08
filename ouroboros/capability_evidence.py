@@ -1429,8 +1429,11 @@ def probe(drive_root: Any, *, ask: Optional[Dict[str, Any]] = None, target: Opti
     from dataclasses import asdict, replace
     from ouroboros.response_limits import probe_response_limit
 
+    from ouroboros.qwencloud import is_qwencloud_target
     from ouroboros.server_window import private_host
-    if target and route["provider"] == "openai-compatible" and private_host(target.get("base_url")):
+    if is_qwencloud_target(target):  # its endpoint serves no model list (``ouroboros.qwencloud``): nothing to read
+        route["allow_fetch"] = False
+    elif target and route["provider"] == "openai-compatible" and private_host(target.get("base_url")):
         if target.get("default_headers"):
             route["headers"] = target["default_headers"]
         if not (target.get("api_key") or target.get("keyless")):

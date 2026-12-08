@@ -1666,12 +1666,12 @@ Refresh and other reads' Retry preserve place. New reading gestures,
 even in bounded boxes, or navigation supersede pending ↓ or questions.
 Failed full-output reads keep capped previews; collapse and expand to retry,
 with no Retry control.
-Wheels, swipes and keys scroll bounded boxes until their edge. Scrollbar drags
-follow new replies only on release at the live edge; wheel, swipe or key
-scrolling follows when it ends there. Expansion or full output preserves place;
-only a newer line moves a card timeline to its end. New replies stay below
-without moving the passage. A picture still loading above the passage grows up
-out of view; one the reader is on grows down.
+Wheels, swipes and keys scroll bounded boxes until their edge. Following starts
+when scrolling ends at the live edge (for drags, on release), not when a desktop
+resize clamps the passage. Replies stay below without moving the passage shown at their arrival.
+Returning to the earlier desktop size before a reply, or bringing back the phone keyboard, restores the held place.
+Expansion or full output preserves place; only a newer line moves a card timeline to its end. Pictures grow up above the
+passage or down in it.
 
 Reading far back releases newest pages, bounding retention as replies arrive.
 Disconnected fragments or uncertain coverage show
@@ -3951,10 +3951,10 @@ while it reconnects: the room's bar says Reconnecting….
 ### A repaint keeps the reading place
 
 A page that draws again what it shows (a poll, a reconnect, a saved row)
-leaves every box where the owner scrolled it: only the owner, or the page on purpose, moves it, and a page that shows
-something else in the same box (another folder) sends it to its top itself. A page draws in one step, since a box
-emptied now and filled later has lost its place. Putting back a box that an engine drops as it is drawn again is one
-module's work, not each page's (`web/modules/page_places.js`); a room's feed and the Logs list keep their own reading
+leaves every box where the owner scrolled it: only the owner, or the page on purpose, moves it, and a page showing
+something else there (another folder) sends it to its top itself. It draws in one step: a box emptied now and filled
+later loses its place. A row saying the same keeps its nodes, and rows move around a selected one (`kept_rows.js`).
+Putting back a box an engine drops is one module's work (`page_places.js`); a room's feed and Logs keep their own
 place. In Accounts, More stays put through release, updates and close, even at the list's end.
 
 ### Haptics

@@ -9,7 +9,9 @@
 // of them writes at once (`keyHeads`, `mountKeyPage`, below).
 import { apiClient } from './api_client.js';
 import { adoptConnectionLabels, connectionLabel } from './connection_labels.js';
-import { API_PROVIDER_ORDER, apiConnections, apiProviderLabel, compatibleEndpoint, connectionReferencesText, parseModelSource } from './route_editor_primitives.js';
+import { connectionUsage } from './connection_usage.js';
+import { API_PROVIDER_ORDER, apiConnections, apiProviderLabel, compatibleEndpoint, connectionReferencesText } from './route_editor_primitives.js';
+import { QWENCLOUD, QWENCLOUD_NOTE, QWENCLOUD_TEST_NOTE, isQwenCloudRow, qwenCloudAddress, qwenCloudDraftProblem, qwenCloudTestHint, withQwenCloudChoice } from './qwencloud_preset.js';
 import { CONFIRMS, bindSettingRows, commitSetting, outcomeLine, readSettings, setButtonBusy, settingsRow } from './settings_controls.js';
 import { checkerFieldsNote, checkerReads, checkerUses, deploymentOf } from './settings_policy.js';
 import { rowById } from './settings_rows.js';
@@ -23,6 +25,7 @@ import { setResult } from './ui_primitives.js';
 import { escapeHtmlAttr as escapeHtml } from './utils.js';
 
 export const CONNECTIONS_KEY = 'OUROBOROS_CONNECTIONS';
+export { connectionUsage };
 
 /** The rows of the setting: its JSON list, or that list's text (an environment value). */
 export function connectionRows(value) {
@@ -43,46 +46,6 @@ export function connectionNameFor(label, taken = []) {
         const candidate = `${base.slice(0, 32 - String(n).length - 1).replace(/-+$/, '')}-${n}`;
         if (!used.has(candidate)) return candidate;
     }
-}
-
-/**
- * Which saved roles and Agents rows name each API source (`kind` or `kind@name`), in the owner's words:
- * the roles by name ("Main", "Fallback 2"), then the Agents rows as a count ("3 agents"). A role left
- * empty uses another role and names nothing itself.
- */
-export function connectionUsage(settings = {}, slots = []) {
-    const used = new Map();
-    const subagents = new Map();
-    const sourceOf = (value) => {
-        const raw = String(value || '').trim();
-        const { source } = parseModelSource(raw);
-        return raw && !/^(subscription|remote):/.test(source) ? source : '';  // a remote engine's route names no key
-    };
-    const note = (value, label) => {
-        const source = sourceOf(value);
-        if (!source) return;
-        if (!used.has(source)) used.set(source, []);
-        used.get(source).push(label);
-    };
-    for (const slot of slots || []) {
-        const value = settings?.[slot.settingKey];
-        if (slot.slot !== 'fallback') { note(value, String(slot.label || slot.slot || '').replace(/ Model$/, '')); continue; }
-        String(value || '').split(',').map((entry) => entry.trim()).filter(Boolean)
-            .forEach((entry, index) => note(entry, `Fallback ${index + 1}`));
-    }
-    let roster = settings?.OUROBOROS_SUBAGENTS;
-    if (typeof roster === 'string') {
-        try { roster = JSON.parse(roster); } catch { roster = null; }
-    }
-    for (const row of Array.isArray(roster?.items) ? roster.items : []) {
-        const source = row?.route?.kind === 'agent_session' ? '' : sourceOf(row?.route?.target_id);
-        if (source) subagents.set(source, (subagents.get(source) || 0) + 1);
-    }
-    for (const [source, count] of subagents) {
-        if (!used.has(source)) used.set(source, []);
-        used.get(source).push(`${count} agent${count === 1 ? '' : 's'}`);
-    }
-    return used;
 }
 
 /** A row's status word and meta line: what is true of this key now (docs/DESIGN.md §6). `legacyAddress`:
@@ -705,6 +668,7 @@ export function mountKeyPage(container, { path, ctx = {}, test = (body) => apiCl
     let settings = null;
     let asRead = '';        // the stored row this form was drawn from: a save over a newer one is refused
     let kind = key.kind || PROVIDER_CARDS[0].kind;
+    let preset = false;     // a new key chosen as QwenCloud (qwencloud_preset.js): an OpenAI Compatible draft it fills, checks and saves with its profile
     let rows = null;
     let generation = 0;     // an edit ends the Test in flight
     let gone = false;
@@ -715,6 +679,8 @@ export function mountKeyPage(container, { path, ctx = {}, test = (body) => apiCl
     const card = () => cardOf(kind);
     const find = (selector) => container.querySelector(selector);
     const fieldInput = (field) => find(`[data-connection-field="${field.rowField}"]`);
+    const fieldOf = (name) => card().fields.find((field) => field.rowField === name);
+    const qwen = () => preset || isQwenCloudRow(storedRow());  // this key is QwenCloud's: its own checks and words
     const typed = (field) => { const input = fieldInput(field); return field.secret ? input?.value || '' : (input?.value || '').trim(); };
     const changed = (field) => { const input = fieldInput(field); return input?.dataset.forceClear === '1' || typed(field) !== (input?.dataset.appliedValue ?? ''); };
     const say = (line) => { said = line; setResult(find('[data-editor-result]'), line || {}); markTestCode(find('[data-editor-result]'), line?.code || ''); };
@@ -744,7 +710,7 @@ export function mountKeyPage(container, { path, ctx = {}, test = (body) => apiCl
         const form = connectionFieldsHtml(card(), builtin ? {} : { uid, name: key.name, label: stored?.label, values: stored || {}, draft: key.fresh }, { choices: true });
         withheld = '';
         const provider = key.fresh ? `<div class="form-field ui-field"><label for="${uid}-kind">Provider</label><select id="${uid}-kind" class="ui-control" data-key-kind>${
-            PROVIDER_CARDS.map((each) => `<option value="${each.kind}"${each.kind === kind ? ' selected' : ''}>${escapeHtml(each.title)}</option>`).join('')}</select></div>` : '';
+            withQwenCloudChoice(PROVIDER_CARDS).map(([value, title]) => `<option value="${value}"${value === (preset ? QWENCLOUD.choice : kind) ? ' selected' : ''}>${escapeHtml(title)}</option>`).join('')}</select></div>` : '';
         const legacy = builtin && kind === 'openai' && rowById('OPENAI_BASE_URL');
         const legacyFixed = legacy && checkerReads(deployment, legacy.id);
         const legacyRow = legacyFixed ? { ...legacy, meta: checkerFieldsNote(['Legacy OpenAI Base URL']) } : legacy;
@@ -760,8 +726,8 @@ export function mountKeyPage(container, { path, ctx = {}, test = (body) => apiCl
                     <button type="button" class="btn btn-default" data-connection-test>Test</button>
                     <span class="ui-result" data-editor-result role="status" aria-live="polite"></span>
                 </div>
-                <p class="settings-card-note">${card().testNote || 'Test sends one short model request. Provider charges may apply.'}</p>
-                ${card().note ? `<p class="settings-card-note">${card().note}</p>` : ''}
+                <p class="settings-card-note">${qwen() ? QWENCLOUD_TEST_NOTE : card().testNote || 'Test sends one short model request. Provider charges may apply.'}</p>
+                ${qwen() || card().note ? `<p class="settings-card-note" ${qwen() ? 'data-qwencloud-note' : ''}>${qwen() ? QWENCLOUD_NOTE : card().note}</p>` : ''}
             </section>
             ${legacy ? `<section class="ui-card settings-card"><details class="ui-disclosure" data-settings-fold><summary>More: legacy base address</summary>
                 <div class="settings-rows">${settingsRow(legacyRow)}</div></details></section>` : ''}
@@ -779,6 +745,8 @@ export function mountKeyPage(container, { path, ctx = {}, test = (body) => apiCl
             input[field.options ? 'disabled' : 'readOnly'] = held;
             if (held) input.closest('.form-field')?.querySelector('.secret-clear')?.setAttribute('hidden', '');
         }
+        // What the QwenCloud choice fills is typed into the draft, never stored until Save.
+        if (preset) [find('[data-connection-label]').value, fieldInput(fieldOf('base_url')).value] = [QWENCLOUD.label, QWENCLOUD.baseUrl];
         const borrowed = builtin && !fixed ? card().fields.filter((field) => checkerReads(deployment, field.settingKey)) : [];
         Object.assign(find('[data-connection-fixed-fields]'), { textContent: checkerFieldsNote(borrowed.map((field) => field.label)), hidden: !borrowed.length });
         if (fixed) container.querySelectorAll('.accounts-key-form input').forEach((input) => { input.readOnly = true; });
@@ -821,6 +789,8 @@ export function mountKeyPage(container, { path, ctx = {}, test = (body) => apiCl
             const text = typed(field);
             if (text || (field.rowField in original && !field.options)) value[field.rowField] = text; else delete value[field.rowField];  // no choice, no word
         }
+        // A QwenCloud key is saved with its profile, at its endpoint's one spelling (the server's `canonical_row`).
+        if (qwen()) Object.assign(value, { profile: QWENCLOUD.profile, base_url: qwenCloudAddress(value.base_url) || value.base_url });
         return value;
     }
 
@@ -837,6 +807,7 @@ export function mountKeyPage(container, { path, ctx = {}, test = (body) => apiCl
         for (const field of card().fields) if (changed(field)) overrides[builtin ? field.settingKey : field.rowField] = typed(field).trim();
         const consent = consentValue();  // Test checks what a save of this form would allow, and saves none of it
         if (consent !== null) overrides[builtin ? card().consent.settingKey : card().consent.rowField] = consent;
+        if (preset) overrides.profile = QWENCLOUD.profile;  // a QwenCloud draft not saved yet is tested as one
         return builtin ? builtinTestRequest(kind, overrides, flatDraft())
             : { provider_id: kind, connection: key.name || connectionNameFor(find('[data-connection-label]')?.value, takenNames()), overrides };
     }
@@ -844,6 +815,8 @@ export function mountKeyPage(container, { path, ctx = {}, test = (body) => apiCl
 
     async function runTest() {
         const button = find('[data-connection-test]');
+        const lacking = presetProblem();  // nothing is sent while the draft has no key or no QwenCloud region's address
+        if (lacking) { lacking.input?.setAttribute('aria-invalid', 'true'); say({ text: `Not tested. ${lacking.message}`, tone: 'danger' }); return; }
         const sent = generation;
         setButtonBusy(button, true);
         say({ text: 'Testing…', tone: 'muted' });
@@ -858,14 +831,26 @@ export function mountKeyPage(container, { path, ctx = {}, test = (body) => apiCl
         // The list's head says it short; the key's own line carries the server's words.
         if (!key.fresh && !moved()) TESTS.set(id(), { text: verdict.code ? guardChip(verdict.code) : verdict.text, tone: verdict.tone });
         withheld = nextOutcome(answered, withheld);  // what the check withheld for decides the box (connection_server_check.js)
-        say(verdict);
+        const hint = qwen() ? qwenCloudTestHint(answered) : '';
+        say(hint ? { ...verdict, text: `${verdict.text}. ${hint}` } : verdict);
         paintServer();
+    }
+
+    /** What a QwenCloud draft lacks before a Save or Test sends anything (`qwenCloudDraftProblem`), as `{ input, message }`; null. */
+    function presetProblem() {
+        if (!qwen()) return null;
+        const [address, secret] = [fieldOf('base_url'), fieldOf('api_key')];
+        const said = qwenCloudDraftProblem({ profile: true, before: (fieldInput(address)?.dataset.appliedValue ?? '').trim(),
+            after: typed(address), apiKey: typed(secret), kept: !key.fresh && Boolean(fieldInput(secret)?.dataset.appliedValue) && !changed(secret) });
+        return said ? { input: fieldInput(fieldOf(said.field)), message: said.message } : null;
     }
 
     /** What a save would refuse here, as `{ input, message }`; null when it may go. */
     function refusal() {
         const label = find('[data-connection-label]');
         if (key.fresh && !label.value.trim()) return { input: label, message: `${card().title}: name the new key.` };
+        const lacking = presetProblem();  // QwenCloud's own checks (qwencloud_preset.js)
+        if (lacking) return lacking;
         for (const field of builtin ? [] : card().fields.filter((item) => item.required)) {
             if (!typed(field).trim()) return { input: fieldInput(field), message: `${card().title}: enter the ${field.label}.` };
         }
@@ -980,7 +965,8 @@ export function mountKeyPage(container, { path, ctx = {}, test = (body) => apiCl
     };
     const onChange = (event) => {
         if (!event.target?.matches?.('[data-key-kind]')) return;
-        kind = event.target.value;
+        preset = event.target.value === QWENCLOUD.choice;
+        kind = preset ? QWENCLOUD.kind : event.target.value;
         draw();
         find('[data-key-kind]')?.focus?.();
     };
