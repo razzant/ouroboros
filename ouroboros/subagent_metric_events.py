@@ -7,8 +7,9 @@ from ouroboros.subagent_metrics import publish
 
 def _call_evidence(root, usage_ref):
     """Addressed ledger stamps of the call's own attempts (``usage_ref``), never prices, inferred execution time
-    or a log scan; a call that names no attempts stays unknown. Only what the ledger knows is returned: an unknown
-    never replaces what the call's measurement already holds (``subagent_metrics.keep_measured``)."""
+    or a log scan; a call that names no attempts stays unknown. An administrative close (``abandoned``) is no physical
+    duration. Only what the ledger knows is returned: an unknown never replaces what the call's measurement already
+    holds (``subagent_metrics.keep_measured``)."""
     from ouroboros import usage_store
     from ouroboros.swarm_receipt import instant
 
@@ -17,14 +18,15 @@ def _call_evidence(root, usage_ref):
         if not ids:
             return {}
         with usage_store.read(root, allow_stale=True) as txn:
-            rows = [txn.conn.execute("SELECT state,ts_reserved,ts_dispatched,ts_final,late_receipt FROM attempts WHERE attempt_id=?",
-                                     (attempt,)).fetchone() for attempt in ids]
+            rows = [txn.conn.execute("SELECT state,settle_reason,ts_reserved,ts_dispatched,ts_final,late_receipt "
+                                     "FROM attempts WHERE attempt_id=?", (attempt,)).fetchone() for attempt in ids]
         if any(row is None for row in rows):
             return {}
         spans, queues = [], []
         for row in rows:
             reserve, start, end = (instant(row[key]) for key in ("ts_reserved", "ts_dispatched", "ts_final"))
-            if row["state"] == "settled" and not row["late_receipt"] and start is not None and end is not None and end >= start:
+            timed = row["state"] == "settled" and not row["late_receipt"] and row["settle_reason"] != "abandoned"
+            if timed and start is not None and end is not None and end >= start:
                 spans.append(end - start)
             if reserve is not None and start is not None and start >= reserve:
                 queues.append(start - reserve)

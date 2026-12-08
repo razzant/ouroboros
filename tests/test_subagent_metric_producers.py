@@ -138,6 +138,44 @@ def test_a_measured_call_keeps_its_duration_through_a_late_price_receipt_replay_
     assert facts() == measured
 
 
+def _cursor_lost(root):
+    from ouroboros import store
+
+    with store.open_store(root, write=True) as txn:
+        txn.conn.execute("DELETE FROM meta WHERE key=?", (metrics.CURSOR,))
+    return metrics.catch_up(root)
+
+
+def test_an_administrative_close_is_no_duration_before_or_after_the_never_started_proof(tmp_path, monkeypatch):
+    """An attempt the abandonment writer closed has no physical duration: the call counts its dispatch and no
+    sample, and after the never-started release a re-offer and a replay after a lost cursor still hold none. A
+    genuine settle keeps its sample: ``test_a_measured_call_keeps_its_duration_through_a_late_price_receipt_...``."""
+    from ouroboros import usage_accounting as ua
+    from ouroboros.transport_custody import ProviderNotDispatched, release_pre_dispatch_attempt
+
+    for name, value in (("OUROBOROS_DATA_DIR", tmp_path), ("OUROBOROS_SETTINGS_PATH", tmp_path / "settings.json"),
+                        ("TOTAL_BUDGET", 100)):
+        monkeypatch.setenv(name, str(value))
+    attempt = ua.reserve_attempt(ua.AttemptRequest(model="test/model", provider="openai", reservation_usd=1.25,
+                                                   drive_root=tmp_path, task_id="task", root_task_id="task"))
+    ua.mark_dispatched(attempt)
+    assert ua.terminalize_abandoned_attempt(attempt, reason="owner ended") == "settled"
+    task = {"id": "task", "configured_subagent": {"selected_subagent_id": "worker",
+        "route": {"kind": "api_model", "target_id": "test/model"}}}
+    call = {"llm_call_id": "call", "model": "test/model", "failure_code": "provider_outcome_unknown",
+            "ledger_attempt_ids": [attempt.attempt_id], "physical_attempt_id": attempt.attempt_id}
+    record_task_execution(task, {"llm_call_refs": [call]}, drive_root=tmp_path)
+    maintenance.run_job(tmp_path, "subagent_metrics")
+    row = metrics.read(tmp_path, "worker")["rows"][0]
+    assert row["dispatched"] == 1 and row["duration_samples"]["count"] == 0
+    assert release_pre_dispatch_attempt(attempt, ProviderNotDispatched("engine proves not_started"))
+    record_task_execution(task, {"llm_call_refs": [call]}, drive_root=tmp_path)
+    maintenance.run_job(tmp_path, "subagent_metrics")
+    assert metrics.read(tmp_path, "worker")["rows"][0]["duration_samples"]["count"] == 0, "a re-offer"
+    assert _cursor_lost(tmp_path)
+    assert metrics.read(tmp_path, "worker")["rows"][0]["duration_samples"]["count"] == 0, "a replay"
+
+
 @pytest.mark.parametrize("received", [True, False])
 def test_real_api_error_producer_separates_received_output_from_usability(wire_env, received):
     from ouroboros import store
