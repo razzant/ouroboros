@@ -258,6 +258,14 @@ def test_tree_receipt_reads_measurement_producers_by_task_through_their_index(tm
     [attempt] = inputs["usage"]
     assert (attempt["actor_id"], attempt["requested_profile"], attempt["observed_route"]) == (
         "task:child", "chosen", {"credentialProfileId": "served"})
+    receipt.publish(tmp_path, "root")
+    before = load_task_result(tmp_path, "root")["swarm_receipt"]
+    metrics.publish(tmp_path, {**base, "producer_id": "review:seat", "task_id": "root", "actor": {
+        "id": "review:seat", "task_id": "root", "kind": "review", "terminal": True, "end": "2026-10-22T00:00:09Z",
+        "usage_ref": {"ledger_attempt_ids": ["seat"]}}})
+    after = load_task_result(tmp_path, "root")["swarm_receipt"]
+    seat = next(actor for actor in after["actor_intervals"] if actor["id"] == "review:seat")
+    assert after["revision"] > before["revision"] and seat["end"] == "2026-10-22T00:00:09Z", "a late answer revises it"
 
 
 def test_ordinary_task_writes_do_not_scan_tree_until_receipt_exists(tmp_path, monkeypatch):

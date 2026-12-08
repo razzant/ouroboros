@@ -117,6 +117,44 @@ def test_model_rounds_write_no_rows_and_an_older_call_line_keeps_the_stored_atte
     assert [tuple(found) for found in rows()] == before
 
 
+def test_retired_rows_go_in_batches_in_the_child_resume_and_repeat_and_nothing_else_goes(tmp_path, monkeypatch):
+    """The per-call join rows and the per-task copies leave in short batches, only in the maintenance job: a pass
+    the child stops is continued, rows an older body writes again are removed again, a boot removes nothing."""
+    from ouroboros import maintenance, maintenance_jobs, store
+    from ouroboros.store_import import ensure_current_store
+
+    metrics.publish(tmp_path, event())
+    retired = [("subagent_metric_call_sources", f"c{n}") for n in range(5)] + [
+        (metrics.set_name("swarm_actors", task), f"p{n}") for task in ("a", "b") for n in range(3)]
+    with store.open_store(tmp_path, write=True) as txn:
+        for name, key in retired + [("swarm_actorsX", "neighbour"), (metrics.set_name("swarm_waits", "a"), "w")]:
+            txn.put_row(name, key, {"key": key})
+
+    def rows():
+        with store.open_store(tmp_path, write=False) as txn:
+            return {tuple(found) for found in txn.conn.execute("SELECT set_name, id FROM obligations")}
+
+    def due():
+        return metrics.job_due(tmp_path, maintenance_jobs.job(tmp_path, metrics.JOB) or {}, {}, False)
+
+    everything = rows()
+    ensure_current_store(tmp_path, with_children=False)
+    metrics.publish(tmp_path, event("another"))
+    assert set(retired) <= rows() and due(), "a boot and a publication remove nothing; the job is due"
+    kept = rows() - set(retired)
+    monkeypatch.setattr(metrics, "RETIRE_BATCH", 2)
+    looks = []
+    assert metrics.run_job(tmp_path, lambda: looks.append(1) or len(looks) > 2) == {"state": "pending", "items": 4}
+    assert len(rows() - kept) == len(retired) - 4 and due(), "a stopped pass leaves the rest due"
+    maintenance.run_job(tmp_path, metrics.JOB)
+    assert rows() == kept and not due()
+    with store.open_store(tmp_path, write=True) as txn:
+        txn.put_row(metrics.set_name("swarm_actors", "a"), "again", {})
+    assert due()
+    maintenance.run_job(tmp_path, metrics.JOB)
+    assert rows() == kept and everything - set(retired) <= kept
+
+
 def test_cursor_recovers_missed_publication_rotation_and_passive_reads(tmp_path, monkeypatch):
     from ouroboros import swarm_rollup
     metrics.publish(tmp_path, event())
