@@ -184,12 +184,28 @@ class RemotePermissionResponse(TypedDict, total=False):
     message: str
 
 
+class RemoteImpactEngine(TypedDict):
+    """The same target's effect on this computer's own Claudexor (``update_impact.engine_impact``): the pin rule's
+    transition (``engine_pin_policy``) and the lines it says, empty for an unchanged or forward pin; never a refusal."""
+
+    target: Optional[Dict[str, str]]  # the target's pin (version, build_sha); null when it pins none or is unreadable
+    serving: Optional[Dict[str, str]]  # the engine's own handshake; null when it did not answer or is not provisioned
+    action: str  # keep | replace | unknown
+    direction: str  # unchanged | backward | forward | same_release | unordered | unknown
+    data_direction: str  # forward_only
+    source_sha: str
+    error: str  # what could not be read, "" when nothing failed
+    lines: List[str]
+
+
 class RemoteImpactResponse(TypedDict):
-    """``GET /api/update/remote-impact``: what a code change to ``target`` does to connected computers."""
+    """``GET /api/update/remote-impact``: what a code change to ``target`` does to connected computers (``supported``,
+    ``lines``) and to this computer's own engine (``engine``)."""
 
     target: str
     supported: bool
     lines: List[str]
+    engine: RemoteImpactEngine
 
 
 class SshHostsResponse(TypedDict):
@@ -392,6 +408,7 @@ __all__ = [
     "RemoteRunPlace",
     "EngineConnectionsResponse",
     "RemotePermissionResponse",
+    "RemoteImpactEngine",
     "RemoteImpactResponse",
     "SshHostsResponse",
     "RemoteCopyReleaseResponse",

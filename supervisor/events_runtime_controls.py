@@ -487,9 +487,10 @@ def _handle_owner_message_injected(evt: Dict[str, Any], ctx: Any) -> None:
 
 def _handle_rollback_request(evt: Dict[str, Any], ctx: Any) -> None:
     """The agent's ``vcs_rollback`` (P4-S): the UI Rollback button's own procedure, off the event
-    loop. Every writer is stopped first (the requesting task included), so the outcome reaches
+    loop, on the commit the tool previewed (``target_sha``; a request without one names its ref).
+    Every writer is stopped first (the requesting task included), so the outcome reaches
     the owner's chat, not the tool's answer; a fence refusal names its blockers there."""
-    target = str(evt.get("target") or evt.get("target_sha") or "").strip()
+    target = str(evt.get("target_sha") or evt.get("target") or "").strip()
     if not target:
         return
 

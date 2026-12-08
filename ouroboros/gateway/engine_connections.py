@@ -156,8 +156,11 @@ async def api_engine_connection_ssh_hosts(_request: Request) -> JSONResponse:
 def _remote_impact(target: str) -> Dict[str, Any]:
     """The report every code-changing door says in Main, for a dialog before it is confirmed: ``supported`` when the
     target tree knows connected computers (nothing changes for them), else the report's lines. An unresolvable or
-    absent target is not known to support them."""
+    absent target is not known to support them. ``engine`` is the same target's effect on this computer's own engine
+    (``update_impact.engine_impact``), computed apart from that report: ``supported`` and ``lines`` speak of connected
+    computers alone, and a target that knows them all skips the report (``store_switch._prepare_remote_switch``)."""
     from ouroboros import config, remote_engines
+    from ouroboros.update_impact import engine_impact
     from supervisor.git_ops import git_capture
 
     sha = ""
@@ -165,7 +168,7 @@ def _remote_impact(target: str) -> Dict[str, Any]:
         rc, out, _error = git_capture(["git", "rev-parse", "--verify", f"{target}^{{commit}}"])
         sha = out.strip() if rc == 0 else ""
     lines = remote_engines.downgrade_report(remote_engines.target_kinds(config.REPO_DIR, sha) if sha else None)["lines"]
-    return {"target": sha, "supported": not lines, "lines": lines}
+    return {"target": sha, "supported": not lines, "lines": lines, "engine": engine_impact(config.REPO_DIR, sha)}
 
 
 async def api_update_remote_impact(request: Request) -> JSONResponse:

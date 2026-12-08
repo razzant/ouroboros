@@ -1370,10 +1370,10 @@ export function initUpdates({ mount, state, ws }) {
 
     // The owner decides by a version's name and date; the exact commit is the confirmation's Details.
     async function rollback({ target, label = target, when = '' }) {
-        const remote = await remoteImpactText(apiClient, target);  // sessions on connected computers, said before the press
+        const remote = await remoteImpactText(apiClient, target, { engine: true });  // this engine and connected computers, said before the press
         const confirmed = await openConfirmDialog({
             title: 'Restore an earlier version',
-            body: `Go back to ${label}${when ? ` from ${when}` : ''}?\n\nRunning work will be interrupted, a rescue snapshot will be saved, and the server will restart. Nothing will be pushed. Engine data cannot be downgraded.${remote}`,
+            body: `Go back to ${label}${when ? ` from ${when}` : ''}?\n\nRunning work will be interrupted, a rescue snapshot will be saved, and the server will restart. Nothing will be pushed.${remote}`,
             details: { summary: 'Details', rows: [{ label: 'Exact target', value: target }] },
             confirmLabel: 'Restore',
             danger: true,

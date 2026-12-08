@@ -1,10 +1,12 @@
 """The agent's rollback: a ``rollback_request`` the supervisor answers through the UI door (P4-S).
 
 The tool never resets the checkout inside a worker. A confirmed call emits one
-``rollback_request`` event; the supervisor runs the Rollback button's own procedure
-(``gateway.control.rollback_through_door``: lock, stop every writer, the authority switch
-intent or the restore, restart), so the other tasks are interrupted at once and the facts
-the store holds are exported before an older tree runs. The tool answers «requested».
+``rollback_request`` event bound to the commit the preview named (a tag is peeled to it); the supervisor runs the
+Rollback button's own procedure on that commit (``gateway.control.rollback_through_door``: lock, stop every writer,
+the authority switch intent or the restore, restart), so the other tasks are interrupted at once and the facts
+the store holds are exported before an older tree runs. The tool answers «requested». The preview and that answer
+say what Restore's dialog says: the effect on this computer's own engine and on connected computers; the owner chose
+warning, never refusal (07.12.2026), so ``confirm=true`` proceeds as it always did.
 """
 
 from __future__ import annotations
@@ -26,6 +28,17 @@ def _git(repo_dir: pathlib.Path, *args: str) -> Tuple[int, str]:
     return result.returncode, result.stdout.strip()
 
 
+def _engine_impact(repo_dir: pathlib.Path, resolved: str) -> str:
+    """What the target does to this computer's own engine (``update_impact.engine_impact``, the lines Restore's
+    dialog says); "" when nothing changes for it or it cannot be read."""
+    try:
+        from ouroboros.update_impact import engine_impact
+
+        return "".join(f"  {line}\n" for line in engine_impact(repo_dir, resolved)["lines"])
+    except Exception:
+        return ""
+
+
 def _remote_impact(repo_dir: pathlib.Path, resolved: str) -> str:
     """The same report every code-changing door says in Main (``remote_engines.downgrade_report``), when the target
     does not know connected computers; "" otherwise or when it cannot be read."""
@@ -44,12 +57,12 @@ def _rollback_to_target(ctx: ToolContext, target: str, confirm: bool = False) ->
         return "⚠️ ROLLBACK_ERROR: target parameter is required (tag name or commit SHA)."
     repo_dir = pathlib.Path(getattr(ctx, "serving_repo_dir", None) or ctx.repo_dir)  # rollback is of the RUNNING body
     try:
-        rc, resolved = _git(repo_dir, "rev-parse", "--verify", target)
+        rc, resolved = _git(repo_dir, "rev-parse", "--verify", f"{target}^{{commit}}")  # the commit a tag names
     except Exception as e:
         return f"⚠️ ROLLBACK_ERROR: git rev-parse failed: {e}"
     if rc != 0:
         return f"⚠️ ROLLBACK_ERROR: Cannot resolve '{target}' — not a valid tag or SHA."
-    remote = _remote_impact(repo_dir, resolved)
+    engine, remote = _engine_impact(repo_dir, resolved), _remote_impact(repo_dir, resolved)
     if not confirm:
         try:
             msg = _git(repo_dir, "log", "-1", "--format=%s", resolved)[1]
@@ -60,6 +73,7 @@ def _rollback_to_target(ctx: ToolContext, target: str, confirm: bool = False) ->
             f"Will reset current branch to {target} ({resolved[:8]}):\n"
             f"  Target commit: {msg}\n"
             f"  Current HEAD:  {head_sha[:8]}\n\n"
+            + (f"Claudexor on this computer after this change:\n{engine}\n" if engine else "")
             + (f"Connected computers after this change:\n{remote}\n" if remote else "")
             + "A rescue snapshot of any uncommitted changes will be created first; every running task is "
             "interrupted and the server restarts.\n"
@@ -77,6 +91,7 @@ def _rollback_to_target(ctx: ToolContext, target: str, confirm: bool = False) ->
     return (f"✅ Rollback to {target} ({resolved[:8]}) requested. The supervisor stops every running task "
             "(this one included), restores the checkout — or records the authority switch an older tree needs "
             "and performs it at the restart exit — and restarts the server."
+            + (f"\nClaudexor on this computer after this change:\n{engine}" if engine else "")
             + (f"\nConnected computers after this change (also said in Main before the code changes):\n{remote}"
                if remote else ""))
 

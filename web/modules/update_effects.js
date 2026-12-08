@@ -46,17 +46,31 @@ export function updateEffectsText(preflight, { replace = false } = {}) {
 /** The heading the confirmation gives what a version change does to connected computers' sessions. */
 export const REMOTE_IMPACT_HEADING = 'Connected computers after this change';
 export const REMOTE_IMPACT_UNREAD = 'Effect on connected computers could not be read';
+export const ENGINE_IMPACT_UNREAD = 'Effect on Claudexor and on connected computers could not be read';
+
+const saidLines = (lines) => (Array.isArray(lines) ? lines.filter((line) => typeof line === 'string' && line.trim()) : []);
+
+/**
+ * Restore's engine paragraph: the server's one sentence of what the target pin does to this computer's own engine
+ * (`engine.lines`, ouroboros/engine_pin_policy.py), never Apply's task, Python or SQLite lines; '' when it says nothing.
+ */
+export function engineImpactText(engine) {
+    const lines = saidLines(engine?.lines);
+    return lines.length ? `\n\n${lines.join(' ')}` : '';
+}
 
 /**
  * What Restore, Replace or Update does to sessions on connected computers (GET /api/update/remote-impact,
  * `{supported, lines}`), as the paragraph the confirmation adds after its body: '' when the target keeps them
  * (`supported`) or says nothing, the heading and the server's plain lines otherwise, and a failed read said, never
- * blocking. `target` is a ref or sha; '' lets the server use the update's own target.
+ * blocking. `target` is a ref or sha; '' lets the server use the update's own target. `engine` (Restore) puts the
+ * same answer's engine paragraph first; Update and Replace say the engine in their own effects.
  */
-export async function remoteImpactText(api, target = '') {
+export async function remoteImpactText(api, target = '', { engine = false } = {}) {
     let answer;
-    try { answer = await api.updateRemoteImpact(target); } catch { return `\n\n${REMOTE_IMPACT_UNREAD}.`; }
-    const lines = Array.isArray(answer?.lines) ? answer.lines.filter((line) => typeof line === 'string' && line.trim()) : [];
-    if (answer?.supported !== false || !lines.length) return '';
-    return `\n\n${REMOTE_IMPACT_HEADING}\n${lines.join('\n')}`;
+    try { answer = await api.updateRemoteImpact(target); } catch { return `\n\n${engine ? ENGINE_IMPACT_UNREAD : REMOTE_IMPACT_UNREAD}.`; }
+    const said = engine ? engineImpactText(answer?.engine) : '';
+    const lines = saidLines(answer?.lines);
+    if (answer?.supported !== false || !lines.length) return said;
+    return `${said}\n\n${REMOTE_IMPACT_HEADING}\n${lines.join('\n')}`;
 }

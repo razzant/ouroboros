@@ -34,6 +34,9 @@ def test_apply_discloses_before_post_and_applied_card_restores_locally(engine, w
                "runtime": {"installed": {"python": "3.10.19", "sqlite": "3.50.4"},
                            "bundle": {"python": "3.10.22", "sqlite": "3.53.1"}}}
     calls = []
+    # Restore's engine paragraph is the server's sentence (engine_pin_policy.engine_pin_lines), never Apply's lines.
+    engine_said = ["Claudexor 4.6.1 is serving now. The selected version pins the older 4.5.0, so 4.6.1 keeps serving.",
+                   "Main runs on this engine, so Main does not answer while it cannot start."]
 
     class Handler(SimpleHTTPRequestHandler):
         def log_message(self, *_args):
@@ -59,6 +62,8 @@ def test_apply_discloses_before_post_and_applied_card_restores_locally(engine, w
             body = status
         elif path == "/api/update/preflight":
             body = {"merge_plan": plan, "effects": effects}
+        elif path == "/api/update/remote-impact":
+            body = {"target": base, "supported": True, "lines": [], "engine": {"lines": engine_said}}
         elif path in {"/api/update/apply", "/api/git/rollback"}:
             body = {"status": "ok", "restarting": True, "message": "Nothing was pushed."}
         route.fulfill(content_type="application/json", body=json.dumps(body))
@@ -89,6 +94,7 @@ def test_apply_discloses_before_post_and_applied_card_restores_locally(engine, w
                                  "4.5.0 → 4.6.0", "end all its active runs", "work: unknown",
                                  "forward-only", "3.10.19", "3.50.4", "3.10.22", "3.53.1"]:
                         assert fact in text
+                    assert engine_said[0] not in text, "Apply and Replace keep their own engine paragraph"
                     before = len([path for path, _body in calls if path == "/api/update/apply"])
                     dialog.get_by_role("button", name="Cancel", exact=True).click()
                     assert len([path for path, _body in calls if path == "/api/update/apply"]) == before
@@ -107,7 +113,11 @@ def test_apply_discloses_before_post_and_applied_card_restores_locally(engine, w
                 page.goto(url)
                 page.locator("#updates-attempt-restore").click()
                 dialog = page.get_by_role("dialog")
-                assert "Nothing will be pushed" in dialog.inner_text()
+                text = dialog.inner_text()
+                assert "Nothing will be pushed" in text and "Engine data cannot be downgraded" not in text
+                assert engine_said[0] in text and engine_said[1] in text, "Restore names both versions before the press"
+                for apply_only in ("Running tasks stop", "3.10.19", "Currently active engine work"):
+                    assert apply_only not in text
                 assert not any(path == "/api/git/rollback" for path, _body in calls)
                 dialog.locator("[data-confirm-ok]").click()
                 page.wait_for_function("document.querySelector('#btn-update-primary').disabled")

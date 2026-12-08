@@ -70,3 +70,27 @@ test('a version change says what it does to connected computers before its press
     const source = (await import('node:fs')).readFileSync(new URL('../modules/updates.js', import.meta.url), 'utf8');
     assert.equal(source.match(/remoteImpactText\(apiClient/g).length, 3, 'Restore, Update and Replace each ask before confirming');
 });
+
+test('Restore says the server engine sentence before its press, never Apply lines, and a failed read never blocks', async () => {
+    const { ENGINE_IMPACT_UNREAD, engineImpactText, remoteImpactText } = await import('../modules/update_effects.js');
+    const said = ['Claudexor 6.6.4 is serving now. The selected version pins the older 6.6.3, so 6.6.4 keeps serving.',
+        'Once it stops, 6.6.3 cannot start with the data 6.6.4 used.', ''];
+    const api = (answer) => ({ updateRemoteImpact: async () => { if (answer instanceof Error) throw answer; return answer; } });
+    const engine = (answer) => remoteImpactText(api(answer), 'v1', { engine: true });
+    // The engine paragraph comes first, alone when connected computers keep their sessions, then the computers'.
+    assert.equal(await engine({ supported: true, lines: [], engine: { lines: said } }), `\n\n${said[0]} ${said[1]}`);
+    assert.equal(await engine({ supported: false, lines: ['build-box: stops'], engine: { lines: said } }),
+        `\n\n${said[0]} ${said[1]}\n\nConnected computers after this change\nbuild-box: stops`);
+    // Silent for an unchanged or forward pin (no lines); Update and Replace never take this paragraph.
+    assert.equal(await engine({ supported: true, lines: [], engine: { lines: [] } }), '');
+    assert.equal(await remoteImpactText(api({ supported: true, lines: [], engine: { lines: said } }), 'v1'), '');
+    assert.equal(engineImpactText(undefined), '');
+    for (const apply of ['Running tasks stop', 'Python', 'SQLite', 'Currently active engine work']) {
+        assert.ok(!(await engine({ supported: true, lines: [], engine: { lines: said } })).includes(apply), apply);
+    }
+    // A failed read says both are unknown and returns at once: Restore anyway stays possible.
+    assert.equal(await engine(new Error('HTTP 500')), `\n\n${ENGINE_IMPACT_UNREAD}.`);
+    const source = (await import('node:fs')).readFileSync(new URL('../modules/updates.js', import.meta.url), 'utf8');
+    assert.match(source, /remoteImpactText\(apiClient, target, \{ engine: true \}\)/, 'Restore asks for its engine paragraph');
+    assert.doesNotMatch(source, /Engine data cannot be downgraded/, 'the fixed sentence gave way to the concrete one');
+});

@@ -65,6 +65,35 @@ def test_rollback_confirm_emits_the_request_and_answers_requested(ctx):
     assert subprocess.run(["git", "status", "--porcelain"], cwd=ctx.repo_dir, capture_output=True, text=True).stdout == ""
 
 
+def test_preview_and_confirm_say_the_engine_and_bind_the_commit_the_preview_named(ctx, monkeypatch):
+    """Item 28a: the preview and the confirmed answer carry what Restore's dialog says
+    (``update_impact.engine_impact``); ``confirm=true`` proceeds as before (the owner chose warning, never
+    refusal); an annotated tag is executed as the commit it named, never as a ref that may move."""
+    from ouroboros import update_impact
+    from ouroboros.tools.git_rollback import _rollback_to_target
+
+    repo = ctx.repo_dir
+    subprocess.run(["git", "tag", "-a", "v1", "-m", "release v1"], cwd=repo, capture_output=True, check=True)
+    commit = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True, text=True).stdout.strip()
+    tag_object = subprocess.run(["git", "rev-parse", "v1"], cwd=repo, capture_output=True, text=True).stdout.strip()
+    assert tag_object != commit
+    asked = []
+    said = ["Claudexor 6.6.4 is serving now. The selected version pins the older 6.6.3, so 6.6.4 keeps serving.",
+            "Main runs on this engine, so Main does not answer while it cannot start."]
+    monkeypatch.setattr(update_impact, "engine_impact", lambda repo_dir, sha: asked.append(sha) or {"lines": said})
+    preview = _rollback_to_target(ctx, target="v1", confirm=False)
+    assert f"Claudexor on this computer after this change:\n  {said[0]}\n  {said[1]}\n" in preview
+    assert "confirm=true" in preview and commit[:8] in preview
+    ctx.event_queue, ctx.task_id = queue.Queue(), "task-1"
+    answer = _rollback_to_target(ctx, target="v1", confirm=True)
+    assert "requested" in answer and said[0] in answer and said[1] in answer and "ROLLBACK_ERROR" not in answer
+    event = ctx.event_queue.get_nowait()
+    assert event["target"] == "v1" and event["target_sha"] == commit, "the commit the preview named, not the tag object"
+    assert asked == [commit, commit]
+    monkeypatch.setattr(update_impact, "engine_impact", lambda repo_dir, sha: {"lines": []})
+    assert "Claudexor on this computer" not in _rollback_to_target(ctx, target="v1", confirm=False)
+
+
 def test_rollback_confirm_failure(ctx):
     from ouroboros.tools.git_rollback import _rollback_to_target
     ctx.event_queue = queue.Queue()

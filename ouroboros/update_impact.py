@@ -1,21 +1,12 @@
-"""Read-only, target-bound Apply effects; no engine start, stop or durable state."""
+"""Read-only, target-bound effects of a version change (Apply, Replace, Restore, ``vcs_rollback``); no engine start,
+stop or durable state."""
 
 import platform
 import re
 import sqlite3
 import sys
 
-from ouroboros.engine_pin_policy import engine_pin_transition
-
-
-def _pin_at(sha):
-    from ouroboros.claudexor_runtime import load_runtime_pin
-    from supervisor.git_ops import git_capture
-
-    if not sha:
-        return None
-    rc, raw, _error = git_capture(["git", "show", f"{sha}:ouroboros/claudexor_runtime_pin.json"])
-    return load_runtime_pin(data=raw.encode("utf-8")) if rc == 0 else None
+from ouroboros.engine_pin_policy import engine_pin_lines, engine_pin_transition, main_on_owned_engine
 
 
 def _bundle_runtime(sha):
@@ -37,6 +28,8 @@ def update_effects(plan: dict) -> dict:
     from ouroboros.claudexor_daemon import owned_daemon_provisioned, read_owned_gateway
     from ouroboros.claudexor_exit_facts import runtime_facts
     from ouroboros.gateways.claudexor import SHORT_POLL_TIMEOUT_SEC
+    from ouroboros.store_switch import next_engine_pin
+    from supervisor.git_ops import current_repo_dir
 
     serving, active = None, None
     observation_error = ""
@@ -57,7 +50,7 @@ def update_effects(plan: dict) -> dict:
     def transition(sha):
         error = ""
         try:
-            pin = _pin_at(sha)
+            pin = next_engine_pin(current_repo_dir(), sha)
         except Exception as exc:
             pin, error = None, str(exc)
         return {**engine_pin_transition(pin, serving), "source_sha": sha,
@@ -75,3 +68,30 @@ def update_effects(plan: dict) -> dict:
                                   "executable": sys.executable},
                     "bundle": _bundle_runtime(target), "changed_by_apply": False},
     }
+
+
+def engine_impact(repo_dir, sha: str) -> dict:
+    """What moving the code to ``sha`` does to this computer's own engine, said before Restore or ``vcs_rollback`` is
+    confirmed (never a refusal): the pin rule's transition for the target's pin against one attach-only handshake
+    (never a start, bounded like the Restart Claudexor preview's, so a dialog never waits on a wedged engine), and the
+    lines it says (``engine_pin_lines``: none for an unprovisioned home or an unchanged or forward pin). This process's
+    pin answers for an engine that did not answer; Main's route says whether Main goes silent with it. Never raises:
+    what could not be read is ``error``."""
+    from ouroboros.claudexor_daemon import owned_daemon_provisioned, read_owned_gateway
+    from ouroboros.claudexor_runtime import get_runtime_manager
+    from ouroboros.gateways.claudexor import SHORT_POLL_TIMEOUT_SEC
+    from ouroboros.store_switch import next_engine_pin
+
+    pin, serving, provisioned, error = None, None, False, ""
+    try:
+        pin = next_engine_pin(repo_dir, sha)
+        provisioned = owned_daemon_provisioned()
+        if provisioned:
+            with read_owned_gateway(timeout_sec=SHORT_POLL_TIMEOUT_SEC) as gateway:
+                serving = (gateway.engine_version, gateway.engine_build_sha)
+    except Exception as exc:
+        error = str(exc)
+    transition = {**engine_pin_transition(pin, serving), "source_sha": sha, "error": error}
+    lines = (engine_pin_lines(transition, current_pin=get_runtime_manager().pin if serving is None else None,
+                              main=main_on_owned_engine()) if provisioned else [])
+    return {**transition, "lines": lines}
