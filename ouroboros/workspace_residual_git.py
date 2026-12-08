@@ -1,9 +1,12 @@
-"""Host-isolated Git worktree inspection, patch verification, bundle capture, and batch secret scanning for workspace residuals."""
+"""Host-isolated Git worktree inspection, patch verification and bundle capture for workspace residuals."""
 
 from __future__ import annotations
 
-import contextlib, hashlib, json, os, pathlib, re, shutil, stat, subprocess, time
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple
+import contextlib, hashlib, json, logging, os, pathlib, re, shutil, stat, subprocess, time
+from typing import Any, Dict, List, Mapping, Optional, Tuple
+
+
+log = logging.getLogger(__name__)
 
 
 class ResidualCaptureRefused(ValueError):
@@ -423,7 +426,11 @@ def host_git_capture_env(
     try:
         ceiling = area.parent if (not is_work or work_domain.is_work(area.parent)) else None
         cap_env = safe_git_env(ceiling=ceiling)
-        res = _git_run(control, "init", "--template=", env=cap_env, check=False)
+        # The control repository borrows the source's objects, so it takes the source's object format (read as text).
+        head_sha = str(layout["head_sha"] or "")
+        sha256 = len(head_sha) == 64 or bool(re.search(
+            r"(?im)^\s*objectformat\s*=\s*sha256\s*$", _read_regular_text(layout["common_dir"] / "config") or ""))
+        res = _git_run(control, "init", "--template=", *(["--object-format=sha256"] if sha256 else []), env=cap_env, check=False)
         if res.returncode != 0:
             raise ResidualCaptureRefused("capture_unproven", f"could not initialize control git dir: {control}")
         alternates = control / ".git" / "objects" / "info" / "alternates"
@@ -446,7 +453,6 @@ def host_git_capture_env(
         _write_ctrl_bytes(info_dir / "attributes", b"* -text -eol -crlf -ident -filter -working-tree-encoding\n", is_work)
         if exc_text := _read_regular_text(layout["common_dir"] / "info" / "exclude", limit=1024 * 1024):
             _write_ctrl_bytes(info_dir / "exclude", exc_text.encode("utf-8"), is_work)
-        head_sha = str(layout["head_sha"] or "")
         if head_sha:
             kind = _git_run(area, *_SAFE_GIT_FLAGS, "cat-file", "-t", head_sha, env=op_env, check=False)
             if kind.returncode != 0 or kind.stdout.strip() != b"commit":
@@ -561,16 +567,15 @@ def safe_index_path(path: pathlib.Path, git: Optional[Mapping[str, Any]] = None)
     return (layout["admin_dir"] / "index") if layout and layout.get("admin_dir") else None
 
 
-def safe_git_diffs(path: pathlib.Path, exclude_paths: Iterable[str] = (), *, git: Optional[Mapping[str, Any]] = None) -> Tuple[bytes, bytes, bytes]:
+def safe_git_diffs(path: pathlib.Path, *, git: Optional[Mapping[str, Any]] = None) -> Tuple[bytes, bytes, bytes]:
     if _resolve_host_git_layout(path, git) is None:
         return b"", b"", b""
-    ps = ["--", ".", *(f":(exclude,literal){rel}" for rel in sorted(exclude_paths))] if exclude_paths else []
     diff_flags = (*_SAFE_GIT_FLAGS, "diff", "--binary", "--no-ext-diff", "--no-textconv", "--no-color", "--ignore-submodules=all")
     with host_git_capture_env(path, git=git, preserve_index=True) as (op_env, _layout):
         return (
-            _git_run(path, *diff_flags, "HEAD", *ps, env=op_env).stdout,
-            _git_run(path, *diff_flags, "--cached", "HEAD", *ps, env=op_env).stdout,
-            _git_run(path, *diff_flags, *ps, env=op_env).stdout,
+            _git_run(path, *diff_flags, "HEAD", env=op_env).stdout,
+            _git_run(path, *diff_flags, "--cached", "HEAD", env=op_env).stdout,
+            _git_run(path, *diff_flags, env=op_env).stdout,
         )
 
 
@@ -587,18 +592,18 @@ def safe_has_diff(path: pathlib.Path, *, git: Optional[Mapping[str, Any]] = None
 
 def capture_git_commits(
     path: pathlib.Path, commit_base: str, tip: str, env: Optional[Dict[str, str]] = None, *, git: Optional[Mapping[str, Any]] = None,
-) -> Tuple[bytes, bytes, List[str]]:
+) -> Tuple[bytes, bytes]:
     """Capture unpushed commit patches and (for merge/patchless ranges) a verified bundle under host-owned Git."""
     del env  # Always execute strictly inside host_git_capture_env, never child config.
     from ouroboros import work_domain
 
     if not commit_base:
-        return b"", b"", []
+        return b"", b""
     rev_spec = "HEAD" if commit_base == "__root__" else f"{commit_base}..HEAD"
     with host_git_capture_env(path, git=git) as (op_env, _layout):
         count = int(_git_run(path, *_SAFE_GIT_FLAGS, "rev-list", "--count", rev_spec, env=op_env).stdout.strip() or "0")
         if count == 0:
-            return b"", b"", []
+            return b"", b""
         fp_flags = (*_SAFE_GIT_FLAGS, "format-patch", "--stdout", "--binary", "--no-ext-diff", "--no-textconv", "--no-show-signature")
         fp_args = ("--root", "HEAD") if commit_base == "__root__" else (rev_spec,)
         res = _git_run(path, *fp_flags, *fp_args, env=op_env, check=False)
@@ -609,7 +614,6 @@ def capture_git_commits(
             raise ResidualCaptureRefused("commits_unprotected", f"commit patches exceed size bound ({rev_spec})")
         merges = _git_run(path, *_SAFE_GIT_FLAGS, "rev-list", "--merges", rev_spec, env=op_env).stdout.strip()
         bundle_bytes = b""
-        covered_args: List[str] = ["HEAD"] if commit_base == "__root__" else [rev_spec]
         if merges or not commits_bytes:
             if not tip:
                 raise ResidualCaptureRefused("commits_unprotected", f"missing HEAD tip for bundle capture ({rev_spec})")
@@ -643,78 +647,7 @@ def capture_git_commits(
                 raise ResidualCaptureRefused("commits_unprotected", f"could not create verified bundle for {rev_spec}: {exc}") from exc
             if not bundle_bytes:
                 raise ResidualCaptureRefused("commits_unprotected", f"empty bundle for {rev_spec}")
-            covered_args = bundle_args
-        return commits_bytes, bundle_bytes, covered_args
-
-
-def _collect_raw_diff_oids(raw: bytes, oids: set[str], excl: set[str] = frozenset()) -> None:
-    """Collect non-gitlink, non-zero object OIDs from ``--raw -z`` diff/log streams."""
-    tokens = raw.split(b"\0")
-    i = 0
-    while i + 1 < len(tokens):
-        hdr = tokens[i].lstrip(b"\n")
-        if not hdr.startswith(b":"):
-            i += 1
-            continue
-        rpath = os.fsdecode(tokens[i + 1])
-        i += 2
-        parts = hdr[1:].decode("ascii", "replace").split()
-        if len(parts) < 4 or rpath in excl:
-            continue
-        for mode, oid in ((parts[0], parts[2]), (parts[1], parts[3])):
-            if mode not in ("000000", "160000") and _HEX_SHA_RE.match(oid) and set(oid) != {"0"}:
-                oids.add(oid)
-
-
-def _run_git_bytes(area: pathlib.Path, args: Iterable[str], env: Dict[str, str], *, timeout: int = 300) -> bytes:
-    return _git_run(area, *_SAFE_GIT_FLAGS, *args, env=env, check=True, timeout=timeout).stdout
-
-
-def scan_git_objects_for_secrets(
-    area: pathlib.Path, rev_args: Iterable[str], secret_values: Any,
-    *, git: Optional[Mapping[str, Any]] = None, include_staged_exclude: Optional[Iterable[str]] = None,
-    staged_base: Optional[str] = None,
-) -> bool:
-    """Stream commits, trees, preimages, and blobs across ``rev_args`` + staged deltas via ``scan_git_objects_batch``."""
-    if not secret_values:
-        return False
-    rev_list = list(rev_args or ())
-    if not rev_list and include_staged_exclude is None:
-        return False
-    from ouroboros import delegate_named_evidence
-
-    excl = set(include_staged_exclude or ())
-    try:
-        with host_git_capture_env(area, git=git, preserve_index=(include_staged_exclude is not None)) as (op_env, layout):
-            oids: set[str] = set()
-            if rev_list:
-                obj_raw = _run_git_bytes(area, ("rev-list", "--objects", *rev_list), op_env).decode("utf-8", "replace")
-                for line in obj_raw.splitlines():
-                    tok = line.split(None, 1)[0] if line else ""
-                    if _HEX_SHA_RE.match(tok):
-                        oids.add(tok)
-                # Include deleted/modified preimage blobs from ^base so reverse binary/text patch hunks are screened too.
-                log_raw = _run_git_bytes(
-                    area, ("log", "--format=", "--raw", "--no-abbrev", "-z", "--no-renames", "--no-show-signature", "-m", *rev_list), op_env,
-                )
-                _collect_raw_diff_oids(log_raw, oids)
-            if include_staged_exclude is not None:
-                if staged_base:
-                    diff_cmds = [("diff", "--cached", "--raw", "--no-abbrev", "-z", "--no-renames", "--ignore-submodules=all", str(staged_base))]
-                else:
-                    diff_cmds = [("diff", "--cached", "--raw", "--no-abbrev", "-z", "--no-renames", "--ignore-submodules=all", "HEAD")] if layout.get("head_sha") else []
-                    diff_cmds.append(("diff", "--raw", "--no-abbrev", "-z", "--no-renames", "--ignore-submodules=all"))
-                for d_cmd in diff_cmds:
-                    _collect_raw_diff_oids(_run_git_bytes(area, d_cmd, op_env), oids, excl)
-            if not oids:
-                return False
-            return bool(delegate_named_evidence.scan_git_objects_batch(
-                area, sorted(oids), op_env, secret_values, flags=_SAFE_GIT_FLAGS, expect_blob=False, short_circuit=True,
-            ))
-    except ResidualCaptureRefused:
-        raise
-    except Exception as exc:
-        raise ResidualCaptureRefused("installation_secret", f"could not prove git object secret safety: {exc}") from exc
+        return commits_bytes, bundle_bytes
 
 
 def is_initializing_worktree_lock(worktree: pathlib.Path, stderr: str = "") -> bool:
@@ -762,8 +695,34 @@ def _repo_worktrees_registry(repo: pathlib.Path) -> Optional[pathlib.Path]:
     return None
 
 
+# Test scratch retained for a reaped runner failure stays this long after its owner died, for diagnosis.
+_RETAINED_PREFLIGHT_MIN_AGE_SEC = 24 * 3600.0
+_REAPED_RUNNER_FAILURES = ("git worktree removal failed:", "scratch release failed:")
+
+
+def _reaped_runner_failure_text(markers: List[pathlib.Path]) -> str:
+    """The retention text when every line of every marker is a reaped runner failure, else ``""`` (held)."""
+    from ouroboros.test_environment import RETENTION_MARKER
+
+    texts: List[str] = []
+    for marker in markers:
+        if marker.name != RETENTION_MARKER or marker.is_symlink():
+            return ""  # a subtree that could not be walked
+        try:
+            text = marker.read_text(encoding="utf-8")
+        except (OSError, UnicodeError):
+            return ""
+        lines = [line for line in text.splitlines() if line.strip()]
+        if not lines or not all(line.startswith(_REAPED_RUNNER_FAILURES) for line in lines):
+            return ""
+        texts.append(text.strip())
+    return "\n".join(texts)
+
+
 def sweep_abandoned_preflight_trees(repo: pathlib.Path, *, min_age_sec: float = 3600.0) -> int:
-    """Remove abandoned ``obs-preflight-*`` temp dirs whose recorded owner process is proven gone."""
+    """Remove abandoned ``obs-preflight-*`` temp dirs whose recorded owner process is proven gone. A tree the runner
+    retained only for a reaped failure (worktree removal, scratch release) goes once it is a day old; any other
+    retention (an unproven teardown, an explicit keep or diagnostic destination, incomplete evidence) holds it."""
     from ouroboros import maintenance_jobs
     from ouroboros.test_environment import (
         PREFLIGHT_OWNER_MARKER, SCRATCH_CONTAINER_MARKER, SCRATCH_WORKSPACE,
@@ -783,8 +742,13 @@ def sweep_abandoned_preflight_trees(repo: pathlib.Path, *, min_age_sec: float = 
                 st = entry.lstat()
                 if (uid is not None and st.st_uid != uid) or (now - st.st_mtime < min_age_sec):
                     continue
-                if not (entry / SCRATCH_CONTAINER_MARKER).is_file() or retention_markers(entry):
+                if not (entry / SCRATCH_CONTAINER_MARKER).is_file():
                     continue
+                retained = ""
+                if markers := retention_markers(entry):
+                    retained = _reaped_runner_failure_text(markers)
+                    if not retained or now - st.st_mtime < _RETAINED_PREFLIGHT_MIN_AGE_SEC:
+                        continue
                 owner_file = entry / PREFLIGHT_OWNER_MARKER
                 if not owner_file.is_file() or owner_file.is_symlink():
                     continue
@@ -822,6 +786,8 @@ def sweep_abandoned_preflight_trees(repo: pathlib.Path, *, min_age_sec: float = 
                                                      cwd=str(repo), capture_output=True, text=True, timeout=15)
                         if res.returncode and not ("is not a working tree" in (res.stderr or "").lower() and not gd.exists()):
                             continue
+                if retained:
+                    log.info("Sweeping dead-owner preflight tree %s retained for: %s", entry, retained)
                 remove_scratch_tree(entry)
                 if not entry.exists():
                     removed += 1
@@ -857,11 +823,10 @@ def _readlink_confined_leaf(directory: Any, root: pathlib.Path, parts: List[str]
 
 
 def inspect_and_stage_workspace_path(
-    root: pathlib.Path, rel: str, stage_path: pathlib.Path, secret_values: Any,
+    root: pathlib.Path, rel: str, stage_path: pathlib.Path,
 ) -> Dict[str, Any]:
-    """Inspect ``rel`` via held parent descriptor and stage regular files once with ``SecretScan``."""
+    """Inspect ``rel`` via held parent descriptor and stage regular files once."""
     from ouroboros import confined_files as cf
-    from ouroboros.secret_masking import SecretScan
 
     parts = _workspace_rel_parts(rel)
     try:
@@ -877,35 +842,22 @@ def inspect_and_stage_workspace_path(
             fh, opened_st = directory.open(parts[-1])
             with fh:
                 mode_bits = stat.S_IMODE(opened_st.st_mode)
-                scan = SecretScan(secret_values) if secret_values else None
-                hasher, size, secret_hit = hashlib.sha256(), 0, False
+                hasher, size = hashlib.sha256(), 0
                 fd = os.open(stage_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
                 dst_open = os.fdopen(fd, "wb")
                 try:
                     while block := fh.read(1 << 20):
                         hasher.update(block)
                         size += len(block)
-                        if not secret_hit and scan is not None:
-                            scan.write(block)
-                            if scan.found:
-                                secret_hit = True
-                                dst_open.close()
-                                with contextlib.suppress(OSError):
-                                    stage_path.unlink()
-                                continue
-                        if not secret_hit:
-                            dst_open.write(block)
+                        dst_open.write(block)
                 except Exception:
                     with contextlib.suppress(Exception):
                         dst_open.close()
                     with contextlib.suppress(OSError):
                         stage_path.unlink()
                     raise
-                if not secret_hit:
-                    dst_open.close()
+                dst_open.close()
                 fp_token = f"F:{mode_bits}:{size}:{hasher.hexdigest()}".encode("ascii")
-                if secret_hit:
-                    return {"type": "omitted_installation_secret", "fp_token": fp_token}
                 return {
                     "type": "file",
                     "mode": mode_bits,

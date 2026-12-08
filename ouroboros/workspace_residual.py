@@ -25,7 +25,6 @@ from ouroboros.workspace_residual_git import (
     safe_index_path,
     safe_staged_diverging_paths,
     safe_work_fingerprint_index,
-    scan_git_objects_for_secrets,
     stamp_preflight_owner as stamp_preflight_owner,
     sweep_abandoned_preflight_trees as sweep_abandoned_preflight_trees,
     update_digest_for_workspace_path,
@@ -84,6 +83,11 @@ def _find_special_file(workspace_root: pathlib.Path, current: Optional[pathlib.P
     return None
 
 
+def is_nested_repository_entry(workspace_root: pathlib.Path, rel_path: str) -> bool:
+    """An ignored directory entry holding a ``.git`` (Git lists a nested repository as one entry): never a cache."""
+    return os.path.lexists(pathlib.Path(workspace_root) / str(rel_path).rstrip("/") / ".git")
+
+
 def is_rebuildable_cache_path(workspace_root: pathlib.Path, rel_path: str) -> bool:
     """True only when ``rel_path`` sits inside a structurally verified rebuildable cache."""
     parts = pathlib.PurePosixPath(str(rel_path).lstrip("/")).parts
@@ -93,6 +97,8 @@ def is_rebuildable_cache_path(workspace_root: pathlib.Path, rel_path: str) -> bo
     if root.is_symlink():
         return False
     leaf = root.joinpath(*parts)
+    if is_nested_repository_entry(root, rel_path):
+        return False
     max_dir_idx = len(parts) if (not leaf.is_symlink() and leaf.is_dir()) else len(parts) - 1
     for idx in range(max_dir_idx):
         name = parts[idx]
@@ -371,13 +377,10 @@ def _put_verified_file(data_root: pathlib.Path, tid: str, rel_path: str, file_pa
     return str(res["sha256"]), int(res["size"])
 
 
-def _has_installation_secrets(payload: bytes, secret_values: Any) -> bool:
-    if not secret_values or not payload:
-        return False
-    from ouroboros.secret_masking import SecretScan
-    scan = SecretScan(secret_values)
-    scan.write(payload)
-    return scan.found
+def _cache_receipt_bytes(path: pathlib.Path, caches: List[str]) -> bytes:
+    receipt = {"schema": 1, "policy": "fork_2a_rebuildable_caches", "path": str(path),
+               "released_caches": [{"path": rel, "size": (path / rel).lstat().st_size if (path / rel).is_file() else 0} for rel in caches]}
+    return (utils.json_dumps_utf8(receipt, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
 
 
 def capture_workspace_to_container(
@@ -385,7 +388,7 @@ def capture_workspace_to_container(
     *, source_tag: str, record_receipt: bool = True, commit_base: str = "", git: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Persist diffs, staged/working deltas, files, commits, and cache receipt into ``sources.sqlite``."""
-    from ouroboros import secret_masking, task_source_store as tss
+    from ouroboros import task_source_store as tss
 
     if path.is_symlink() or not path.is_dir() or ((path / ".git").is_symlink() and not (git and git.get("objects"))):
         raise ResidualCaptureRefused(CAPTURE_UNPROVEN, f"workspace missing or symlink: {path}")
@@ -401,8 +404,6 @@ def capture_workspace_to_container(
         raise ResidualCaptureRefused(CAPTURE_UNPROVEN, f"special file cannot be captured: {special}")
     if held_gitlinks := work.get("held_gitlinks"):
         raise ResidualCaptureRefused("nested_repository", f"changed or populated gitlink cannot be captured: {held_gitlinks[0]}")
-    secret_values = secret_masking.installation_secret_bytes()
-    secret_paths: set[str] = set()
     staged_files: List[Tuple[str, pathlib.Path, str]] = []
     staged_tokens: Dict[str, bytes] = {}
     entries: Dict[str, Dict[str, Any]] = {}
@@ -411,15 +412,12 @@ def capture_workspace_to_container(
         stage_root = pathlib.Path(stage_dir)
         for idx, rel in enumerate(all_paths):
             stage_file = stage_root / f"blob-{idx}"
-            info = inspect_and_stage_workspace_path(path, rel, stage_file, secret_values)
+            info = inspect_and_stage_workspace_path(path, rel, stage_file)
             tok = info.pop("fp_token", None)
             if isinstance(tok, bytes):
                 staged_tokens[rel] = tok
             kind = info["type"]
-            if kind == "omitted_installation_secret":
-                secret_paths.add(rel)
-                entries[rel] = {"type": "omitted_installation_secret"}
-            elif kind == "file":
+            if kind == "file":
                 raw_leaf = pathlib.PurePosixPath(rel.replace("\\", "/")).name
                 safe_leaf = re.sub(r"[^A-Za-z0-9._-]", "_", raw_leaf)[:64].rstrip(". ") or "blob"
                 blob_rel = f"{RESIDUAL_CATEGORY}/{source_tag}/blobs/{hashlib.sha256(os.fsencode(rel)).hexdigest()[:12]}-{safe_leaf}"
@@ -428,8 +426,8 @@ def capture_workspace_to_container(
             else:
                 entries[rel] = info
 
-        patch_bytes, staged_bytes, working_bytes = safe_git_diffs(path, secret_paths, git=git)
-        commits_bytes, bundle_bytes, rev_args = capture_git_commits(path, commit_base, str(work.get("tip") or ""), git=git)
+        patch_bytes, staged_bytes, working_bytes = safe_git_diffs(path, git=git)
+        commits_bytes, bundle_bytes = capture_git_commits(path, commit_base, str(work.get("tip") or ""), git=git)
         bundle_rel = f"{RESIDUAL_CATEGORY}/{source_tag}/commits.bundle" if bundle_bytes else ""
         m_doc = {"schema": 1, "source_tag": source_tag, "path": str(path), "tip": work.get("tip"),
                  "commit_base": commit_base, **({"bundle": bundle_rel} if bundle_rel else {}), "files": entries}
@@ -438,18 +436,8 @@ def capture_workspace_to_container(
         r_bytes: Optional[bytes] = None
         receipt_rel = ""
         if record_receipt and caches:
-            receipt = {"schema": 1, "policy": "fork_2a_rebuildable_caches", "path": str(path),
-                       "released_caches": [{"path": rel, "size": (path / rel).lstat().st_size if (path / rel).is_file() else 0} for rel in caches]}
-            r_bytes = (utils.json_dumps_utf8(receipt, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+            r_bytes = _cache_receipt_bytes(path, caches)
             receipt_rel = f"{RESIDUAL_CATEGORY}/{source_tag}/residual_receipt.json"
-        if (
-            any(_has_installation_secrets(buf, secret_values) for buf in (patch_bytes, staged_bytes, working_bytes, commits_bytes, m_bytes, r_bytes or b""))
-            or any(_has_installation_secrets(os.fsencode(rel), secret_values) for rel in all_paths)
-            or any(_has_installation_secrets(os.fsencode(rel), secret_values) for rel in caches)
-            or _has_installation_secrets(os.fsencode(source_tag), secret_values)
-            or scan_git_objects_for_secrets(path, rev_args, secret_values, git=git, include_staged_exclude=secret_paths)
-        ):
-            raise ResidualCaptureRefused("installation_secret", "workspace diff, metadata, or commit contains installation secret")
 
         # Verify workspace immutability (including what staging actually read) BEFORE publishing into sources.sqlite.
         staged_fp = _fingerprint_from_tokens(before_idx, work.get("tip"), staged_tokens)
@@ -521,6 +509,8 @@ def plain_copy_verdict(row: Dict[str, Any], data_dir: Optional[Any] = None, *, p
                 mp = artifacts / "workspace_patch.json"
                 if mp.is_file() and str(json.loads(mp.read_text(encoding="utf-8")).get("status") or "").lower() == "failed":
                     return keep
+        if any(is_nested_repository_entry(path, rel) for rel in work["ignored"]):
+            return {**keep, "residual_class": "nested_repository"}
         caches, non_cache = classify_ignored_paths(path, work["ignored"])
         if non_cache:
             if stamp is not None and (fact := _stat_of(path / non_cache[0])) is not None and not isinstance(result.get(OWNER_KEEP), dict):
@@ -562,36 +552,19 @@ def plain_copy_verdict(row: Dict[str, Any], data_dir: Optional[Any] = None, *, p
         return keep
 
 
-def finalize_body_candidate_capture(data_dir: Any, row: Dict[str, Any], verdict: Dict[str, Any], now: Dict[str, Any]) -> bool:
-    """Persist unique work & disclosed cache receipts for a removing body-candidate verdict; fail closed."""
-    tracked = list(now.get("tracked") or ())
-    loose = list(now.get("loose") or ())
+def record_body_candidate_caches(data_dir: Any, row: Dict[str, Any], verdict: Dict[str, Any]) -> None:
+    """Best effort: name the rebuildable caches a removed body candidate takes with it (its pin holds its work)."""
     caches = list(verdict.get("caches") or ())
+    if not caches:
+        return
     try:
         path = pathlib.Path(str(row["path"]))
-        if not path.is_dir():
-            return not (tracked or loose or caches)
-        raw = safe_checkout_work(path)
-        excluded = list(now.get("excluded") or ())
-        if (
-            raw.get("tip") != now.get("tip")
-            or set(raw.get("tracked") or ()) != set(tracked)
-            or (set(raw.get("untracked") or ()) | set(raw.get("ignored") or ())) != (set(loose) | set(excluded))
-            or not (set(caches) <= (set(raw.get("untracked") or ()) | set(raw.get("ignored") or ())))
-        ):
-            return False
-        if not (tracked or loose or caches):
-            return True
-        capture_workspace_to_container(
-            pathlib.Path(data_dir), str(row.get("task_id") or ""), path,
-            {"tip": raw.get("tip"), "tracked": tracked, "untracked": loose, "ignored": list(raw.get("ignored") or ()),
-             "_expected_untracked": list(raw.get("untracked") or ())},
-            caches, source_tag=f"body-{str(row.get('candidate_id') or 'cand')[:12]}",
-        )
-        return True
+        tag = f"body-{str(row.get('candidate_id') or 'cand')[:12]}"
+        tid, c_path = _container_target(pathlib.Path(data_dir), str(row.get("task_id") or ""), f"{path}:{tag}")
+        _put_verified_bytes(pathlib.Path(data_dir), tid, f"{RESIDUAL_CATEGORY}/{tag}/residual_receipt.json", _cache_receipt_bytes(path, caches),
+                            source_id=f"{tag}-receipt", c_path=c_path, totals=[0, 0, 0])
     except Exception:
-        log.debug("Body candidate container capture failed for %s", row.get("path"), exc_info=True)
-        return False
+        log.warning("Body candidate cache receipt not recorded for %s", row.get("path"), exc_info=True)
 
 
 def kept_as_before(row: Dict[str, Any], data_dir: Optional[Any] = None) -> bool:
@@ -794,14 +767,9 @@ def _is_transient_adopt_error(exc: BaseException) -> bool:
         errno.EINTR,
     }
     sqlite_transient = ("database or disk is full", "disk is full", "database is locked", "database table is locked", "database schema is locked", "out of memory")
-    queue: List[Optional[BaseException]] = [exc]
+    cur: Optional[BaseException] = exc
     seen: set = set()
-    for _ in range(32):
-        if not queue:
-            break
-        cur = queue.pop(0)
-        if cur is None or id(cur) in seen:
-            continue
+    while cur is not None and id(cur) not in seen:
         seen.add(id(cur))
         if isinstance(cur, (CustodyBusy, StoreBusy, PublicationClosed, ContainerLockBusy, SourceContainerBusy, BlockingIOError)):
             return True
@@ -810,17 +778,12 @@ def _is_transient_adopt_error(exc: BaseException) -> bool:
         if store.busy(cur):
             return True
         if isinstance(cur, (sqlite3.Error, StoreError)):
-            code = getattr(cur, "sqlite_errorcode", None)
+            code = getattr(cur, "sqlite_errorcode", None)  # Python 3.11+; 3.10 has only the message
             if code is not None and (int(code) & 0xFF) in {5, 6, 7, 13}:
                 return True
-            msg = str(cur).lower()
-            if any(pat in msg for pat in sqlite_transient):
+            if any(pat in str(cur).lower() for pat in sqlite_transient):
                 return True
-        queue.append(cur.__cause__)
-        if cur.__cause__ is None and cur.__context__ is not None:
-            queue.append(cur.__context__)
-        if cur.args and isinstance(cur.args[0], BaseException):
-            queue.append(cur.args[0])
+        cur = cur.__cause__ or cur.__context__
     return False
 
 
