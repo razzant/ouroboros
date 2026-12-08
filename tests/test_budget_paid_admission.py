@@ -606,6 +606,49 @@ def test_at_the_limit_a_row_its_admission_holds_is_neither_paused_nor_given_a_ca
     assert load_task_result(tmp_path, "held") is None
 
 
+@pytest.mark.parametrize("hold", ["receipt", "hold", "refusal"])
+def test_at_the_limit_the_pre_pass_asks_nothing_about_a_row_another_hold_keeps(tmp_path, monkeypatch, hold):
+    """L1 (#5062): the pause sweep and the chooser skip a row another hold keeps before they read the tick's answer, so
+    the pre-pass resolves no route for it (an unresolvable one would log every tick); an ordinary row beside it is
+    asked and, its route unresolvable at the reached limit, paused."""
+    from ouroboros import usage_admission
+    from supervisor.task_admission import ADMISSION_RECEIPT_HOLD
+
+    held = {"receipt": {ADMISSION_RECEIPT_HOLD: "an-admission"},  # an admission whose receipt is unknown
+            "hold": {"_budget_pause_hold": {"reason": "saved_work_hold", "door": "panic"}},  # an explicit hold
+            "refusal": {"_owner_hold": True}}[hold]  # a continuation refusal
+    monkeypatch.setenv("OUROBOROS_MODEL", "claudexor@gone::codex=gpt-6-astra")  # an engine that does not resolve
+    monkeypatch.setenv("USE_LOCAL_MAIN", "")
+    _queue, _state, workers, sent = _install_queue(tmp_path, monkeypatch)
+    asked, route = [], usage_admission.task_route
+    monkeypatch.setattr(usage_admission, "task_route", lambda task: asked.append(task.get("id")) or route(task))
+    row = {"admitted_dispatch": "none", "type": "task", "chat_id": 0, "priority": 1}
+    workers.PENDING.extend([{"id": "held", **row, **held}, {"id": "ordinary", **row}])
+    workers.assign_tasks()
+    assert asked == ["ordinary"] and sent == []
+    rows = {task["id"]: task for task in workers.PENDING}
+    assert "_budget_pause" not in rows["held"]
+    assert rows["ordinary"]["_budget_pause"]["status"] == "paused_before_dispatch"
+
+
+def test_an_unresolvable_route_logs_its_traceback_once_per_work_and_error(data_root, monkeypatch, caplog):
+    """L1 (#5062): a loop door asks about an unresolvable route on every pass while the limit stays reached; its
+    traceback is logged once per work and error in this process, its repeats at debug."""
+    import logging
+    from ouroboros import usage_admission
+
+    monkeypatch.setattr(usage_admission, "_UNRESOLVED_LOGGED", set())
+    monkeypatch.setenv("TOTAL_BUDGET", "1")
+    monkeypatch.setenv("OUROBOROS_MODEL", "claudexor@gone::codex=gpt-6-astra")
+    _reach_global_limit(data_root)
+    with caplog.at_level(logging.DEBUG, logger=usage_admission.__name__):
+        for _ in range(2):
+            assert usage_admission.global_limit_refusals({"queued": {"id": "queued", "metadata": {}}}, root=data_root,
+                                                         read="warm") == {"queued": True}
+    said = [(record.levelno, bool(record.exc_info)) for record in caplog.records if "unresolved" in record.getMessage()]
+    assert said == [(logging.WARNING, True), (logging.DEBUG, False)]
+
+
 def _scheduled_child(kind, target, parent_route, tid="child", root="root"):
     """A configured child exactly as the scheduler queues it (``build_scheduled_task_payload``): its frozen row and
     the parent's frozen cognition, no resolved model (dispatch resolves it later)."""

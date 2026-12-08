@@ -1017,6 +1017,9 @@ def _display_read(root: pathlib.Path, decide: Callable[[Any, bool], Any]) -> Any
 READS = ("fetch", "warm", "cache")  # what a caller may do for a tariff its process does not hold fresh
 _READING = object()  # a ``warm`` read of the tariff is in flight
 TARIFF_READING = "tariff_reading"  # a loop door's typed answer while that read is in flight: asked again next tick
+# The (work, error) pairs whose unresolved route this process logged with a traceback (``global_limit_refusals``):
+# one entry per distinct failing work and error text it met, never evicted, gone at exit.
+_UNRESOLVED_LOGGED: set = set()
 
 
 def task_route(task: Mapping[str, Any]) -> Tuple[str, bool, str, bool]:
@@ -1099,7 +1102,9 @@ def global_limit_refusals(works: Mapping[Any, Any], *, root: Any = None, read: s
     ledger, then one exact read (``_deciding_read``) decides the limit and each route's settled model cash together.
     ``read`` is what the caller may do for a tariff this process does not hold fresh: ``fetch`` reads it on this
     thread (joining a read in flight), ``warm`` starts one background read, ``cache`` (a display) reads nothing and
-    decides on one display read. An unreadable ledger raises; each door keeps its own typed outcome for it."""
+    decides on one display read. An unreadable ledger raises; each door keeps its own typed outcome for it. A route
+    that does not resolve pays, its traceback logged once per work and error in this process (``_UNRESOLVED_LOGGED``)
+    and its repeats at debug: a loop door asks again every pass while the limit stays reached."""
     from ouroboros import usage_accounting as ua
 
     if read not in READS:
@@ -1117,8 +1122,13 @@ def global_limit_refusals(works: Mapping[Any, Any], *, root: Any = None, read: s
         try:
             route = work if isinstance(work, tuple) else task_route(work)
             evidence[key] = routes[route] = routes.get(route) or _route_evidence(route, read)
-        except Exception:
-            log.warning("The route of %s is unresolved; at the reached limit it pays", key, exc_info=True)
+        except Exception as exc:
+            seen = (work if isinstance(work, tuple) else str(work.get("id") or key), f"{type(exc).__name__}: {exc}")
+            if seen in _UNRESOLVED_LOGGED:
+                log.debug("The route of %s is still unresolved (%s); at the reached limit it pays", key, seen[1])
+            else:
+                _UNRESOLVED_LOGGED.add(seen)
+                log.warning("The route of %s is unresolved; at the reached limit it pays", key, exc_info=True)
             evidence[key] = None
 
     def decide(txn: Any, reached: bool) -> Dict[Any, Optional[bool]]:
