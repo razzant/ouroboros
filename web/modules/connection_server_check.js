@@ -1,7 +1,8 @@
-// What a private compatible key says of the server at its address, and when it offers the consent box: one place for
-// both hosts of a key's form (Settings' key page, the first-run wizard's rows). The words are composed from typed facts:
-// the saved ones (`_meta.connections[].unidentified`, ouroboros/llm_ollama_guard.py `connection_facts`) and a Test's
-// own answer (`code`). Nothing here compares versions: the backend says which Ollama is too old (`update_to`).
+// What a private compatible key says of the server at its address, when it offers the consent box and what it asks only
+// of Ollama: one place for both hosts of a key's form (Settings' key page, the first-run wizard's rows). The words are
+// composed from typed facts: the saved ones (`_meta.connections[].unidentified`, ouroboros/llm_ollama_guard.py
+// `connection_facts`) and a Test's own answer (`code`). Nothing here compares versions: the backend says which Ollama is
+// too old (`update_to`).
 // docs/DESIGN.md §7 Accounts; docs/CLIENT_CONTRACT.md §4.
 
 const RISK = 'A server that does not show which program it runs may shorten a long conversation without saying so.';
@@ -66,13 +67,16 @@ export function serverNote(entry, { moved = false } = {}) {
 
 /** Whether a consent can matter to the facts' server: private, naming no program, and no Ollama seen at its address. */
 export const consentMatters = (fact) => Boolean(fact) && !named(fact) && !fact.ollama;
+/** Whether the key is asked what only Ollama hears: its last check found Ollama, or named no program at an address where
+ *  Ollama was seen. A request that does not go to Ollama's own API carries none of it. */
+const onOllama = (fact) => (named(fact) ? fact.checked.type === 'ollama' : Boolean(fact?.ollama));
 
 /**
- * The key's consent box and note, painted from what is known now: `entry` the saved facts of the key, `moved` that the
- * address typed differs from the one they speak of, `outcome` what a Test of this draft was withheld for (`guardCode`;
- * it stays until the address changes). The box is offered by that Test when it asked for the consent, else by the
- * facts, and while it is ticked, to be withdrawn; a Test that found a hold or an old Ollama takes the offer back, since
- * no consent lifts either.
+ * The key's consent box, its note and the field asked only of Ollama, painted from what is known now: `entry` the
+ * saved facts of the key, `moved` that the address typed differs from the one they speak of, `outcome` what a Test of
+ * this draft was withheld for (`guardCode`; it stays until the address changes). The box is offered by that Test when it
+ * asked for the consent, else by the facts, and while it is ticked, to be withdrawn; a Test that found a hold or an old
+ * Ollama takes the offer back, since no consent lifts either.
  */
 export function paintServerCheck(scope, { entry = null, moved = false, outcome = '' } = {}) {
     const label = scope.querySelector('.accounts-key-consent');
@@ -86,6 +90,8 @@ export function paintServerCheck(scope, { entry = null, moved = false, outcome =
         label.hidden = !reason;
         if (reason) label.dataset.consentOffer = reason; else delete label.dataset.consentOffer;
     }
+    const ollama = scope.querySelector('[data-connection-ollama]');
+    if (ollama) ollama.hidden = moved || !onOllama(entry?.unidentified);
     const note = scope.querySelector('[data-connection-unidentified]');
     if (!note) return;
     const { state, text, admission } = serverNote(entry, { moved });

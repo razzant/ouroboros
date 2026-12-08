@@ -945,8 +945,8 @@ async def api_local_model_test(request: Request) -> JSONResponse:
         return json_exception(e)
 
 
-_DEDICATED_KEY, _DEDICATED_URL, _COMPATIBLE_CONSENT = (
-    PROVIDER_KINDS["openai-compatible"].flat_key(field) for field in ("api_key", "base_url", "continue_unconfirmed"))
+_DEDICATED_KEY, _DEDICATED_URL, *_COMPATIBLE_CHOICES = (PROVIDER_KINDS["openai-compatible"].flat_key(field) for field in (
+    "api_key", "base_url", "continue_unconfirmed", "ollama_keep_alive"))
 # The built-in compatible connection's two pairs, key setting → address setting (``compatible_endpoint``).
 # Discovery and Test name the pair a draft reaches, since both may be saved, even for one address: a kept
 # key is read from the named pair and never guessed from an address.
@@ -1141,10 +1141,11 @@ def _run_provider_test(provider_id: str, overrides: dict[str, str], connection: 
         else:
             settings = _builtin_test_settings(provider_id, settings, draft)
         read = lambda field: settings.get(PROVIDER_KINDS[provider_id].flat_key(field))  # noqa: E731
-    problem = next((field for field in ("region", "plan", "api_surface") if choice_error(provider_id, field, read(field))), "")
+    unknown = {"region": "unknown MiniMax region", "plan": "unknown Z.ai plan", "api_surface": "unknown OpenAI API",
+               "ollama_keep_alive": "unknown time to keep the model loaded"}
+    problem = next((field for field in unknown if choice_error(provider_id, field, read(field))), "")
     if problem:
-        return {"error": {"region": "unknown MiniMax region", "plan": "unknown Z.ai plan",
-                          "api_surface": "unknown OpenAI API"}[problem], "_http_status": 400}
+        return {"error": unknown[problem], "_http_status": 400}
     settings[CONNECTIONS_KEY] = rows
     seed_new_api_surfaces(settings, before)  # a draft not saved yet is tested on the API its save would store
     # A named pair is as ready as the runtime reads it: a legacy address without its key sends nothing.
@@ -1226,7 +1227,7 @@ def _pair_test_settings(settings: dict, overrides: dict[str, str], key_setting: 
     draft reaches (``compatible_endpoint``), with no historical fallback and no key from the other pair."""
     pair = (key_setting, _COMPATIBLE_PAIRS[key_setting])
     other = [key for item in _COMPATIBLE_PAIRS.items() if item != pair for key in item]
-    carried = (*pair, _COMPATIBLE_CONSENT)  # the key's consent belongs to either pair
+    carried = (*pair, *_COMPATIBLE_CHOICES)  # the key's own choices (its consent, Ollama's keep-alive) belong to either pair
     return {**settings, **{key: value for key, value in overrides.items() if key in carried}, **dict.fromkeys(other, "")}
 
 
