@@ -1009,3 +1009,155 @@ def test_excluded_path_is_never_opened_for_a_product_patch(tmp_path, monkeypatch
     out = tmp_path / "out"
     capture.write_workspace_patch_artifacts(copy, out, task=task)
     assert b"feature.py" in (out / "workspace.patch").read_bytes()
+
+
+# --- #3747: the untracked files' diffs come from one Git call, byte for byte the per-file command's ---
+
+def _per_file_patch(root, rels, *, before=0):
+    """The loop the capture ran until #3747: one ``git diff --no-index`` per untracked path, a separator before each
+    once any bytes precede it."""
+    from ouroboros.git_observation import host_git_env
+
+    pieces, total = [], before
+    for rel in rels:
+        if total:
+            pieces.append(b"\n")
+            total += 1
+        done = subprocess.run(["git", "diff", "--no-index", "--binary", "--no-ext-diff", "--no-textconv", "--no-color",
+                               "--", os.devnull, rel], cwd=root, capture_output=True, env=host_git_env())
+        assert done.returncode in (0, 1), done.stderr
+        pieces.append(done.stdout)
+        total += len(done.stdout)
+    return b"".join(pieces)
+
+
+def _loose_objects(repo):
+    return {path.parent.name + path.name for path in (repo / ".git" / "objects").glob("??/*")}
+
+
+def _untracked_shapes(root):
+    """Every shape the batched diff must print as the per-file command did; returns the entries that command keeps
+    (a link, a link to a folder, an untracked nested repository), which an index diff would read otherwise."""
+    files = {".gitattributes": b"*.txt text eol=lf\n*.dat filter=upper\n", "text.md": b"one\ntwo\n", "empty": b"",
+             "blob.bin": bytes(range(256)) * 4, "run.sh": b"#!/bin/sh\ntrue\n", "a b  c.md": b"spaces\n",
+             "naïve-файл.md": b"utf-8\n", "crlf.txt": b"one\r\ntwo\r\n",
+             "cleaned.dat": b"lower case\n", "new/deep/file.md": b"deep\n", "tail.md": b"no newline"}
+    if os.name != "nt":  # illegal in Win32 file names
+        files["odd\nname"] = b"newline in the name\n"
+    for rel, data in files.items():
+        (root / rel).parent.mkdir(parents=True, exist_ok=True)
+        (root / rel).write_bytes(data)
+    (root / "run.sh").chmod(0o755)
+    kept = ["vendor/"]
+    repository(root / "vendor", unborn=True)  # listed as "vendor/"; the per-file command prints nothing for it
+    if os.name != "nt":
+        os.symlink("text.md", root / "link")
+        os.symlink("new", root / "folder-link")  # the per-file command follows it and compares folder-link/null
+        kept += ["link", "folder-link"]
+    return kept
+
+
+@pytest.mark.parametrize("setup", ["base", "unborn", "filemode_false", "mnemonic_prefix", "workspace_below_top"])
+def test_untracked_diffs_from_one_git_call_keep_the_per_file_bytes(tmp_path, setup):
+    """Text, empty, binary, executable, link, spaced/non-ASCII/newline names, CRLF under a text attribute, a clean
+    filter, a nested folder: the bytes the per-file loop wrote, from one index diff, separators included, and no
+    content blob in the project's object store. Links, a link to a folder and a nested repository keep the per-file
+    command (it follows the folder link; it prints nothing for either folder)."""
+    from ouroboros import workspace_patch_capture as capture
+
+    repo = repository(tmp_path / "repo", unborn=setup == "unborn")
+    git(repo, "config", "filter.upper.clean", "tr a-z A-Z")
+    if setup == "filemode_false":
+        git(repo, "config", "core.filemode", "false")
+    if setup == "mnemonic_prefix":  # the per-file command prints 1/ and 2/ here, an index diff i/ and w/
+        git(repo, "config", "diff.mnemonicPrefix", "true")
+    root = repo / "work" if setup == "workspace_below_top" else repo
+    root.mkdir(exist_ok=True)
+    kept = _untracked_shapes(root)
+    rels = capture._git_path_list(["git", "ls-files", "-z", "--others", "--exclude-standard"], root)
+    stored = _loose_objects(repo)
+    expected = _per_file_patch(root, rels, before=len(b"tracked"))
+    errors, diagnostics = [], []
+    with tempfile.TemporaryFile() as patch:
+        patch.write(b"tracked")
+        total = capture._append_untracked_patches(root, rels, patch, len(b"tracked"), errors=errors,
+                                                  diagnostics=diagnostics)
+        patch.seek(0)
+        written = patch.read()
+    assert errors == [] and written == b"tracked" + expected and total == len(written)
+    assert b"GIT binary patch" in expected and (b"new file mode 100755" in expected or os.name == "nt")
+    commands = [row.get("command", []) for row in diagnostics]
+    assert sorted(command[-1] for command in commands if "--no-index" in command) == sorted(kept)
+    assert len([command for command in commands if "--ita-invisible-in-index" in command]) == 1
+    assert len(commands) == 1 + len(kept), diagnostics
+    assert _loose_objects(repo) == stored
+
+
+def test_a_capture_diffs_its_untracked_files_in_one_git_call(tmp_path):
+    """The capture's own patch: the tracked diff, then the untracked files' bytes from one batched command and no
+    per-file ``--no-index`` process (the loop that kept #3747's parent waiting 316 s)."""
+    repo = repository(tmp_path / "repo")
+    (repo / "tracked.md").write_bytes(b"old\n")
+    commit(repo)
+    (repo / "tracked.md").write_bytes(b"new\n")
+    for number in range(12):
+        (repo / "src" / f"part-{number}").mkdir(parents=True)
+        (repo / "src" / f"part-{number}" / "module.py").write_text(f"VALUE = {number}\n", encoding="utf-8")
+    _, manifest = write_workspace_patch_artifacts(repo, tmp_path / "out", task={})
+    assert manifest["status"] == ARTIFACT_STATUS_READY_WITH_CHANGES, manifest["errors"]
+    assert len(manifest["untracked_included"]) == 12
+    tracked = git(repo, "diff", "--binary", "--no-ext-diff", "--no-textconv", "--no-color", manifest["base_ref"], "--")
+    patch = (tmp_path / "out" / "workspace.patch").read_bytes()
+    assert patch == tracked + _per_file_patch(repo, manifest["untracked_included"], before=len(tracked))
+    commands = [row["command"] for row in manifest["diagnostics"] if "command" in row]
+    assert not [command for command in commands if "--no-index" in command], "the per-file loop is back"
+    assert len(commands) == 2 and "--ita-invisible-in-index" in commands[1], commands
+
+
+def test_a_file_deleted_after_its_intent_to_add_keeps_the_per_file_answer(tmp_path, monkeypatch):
+    """A file removed between ``add -N`` and the diff reads as removed there; the per-file command answers for it
+    (nothing, for a path it cannot open), never a deletion of a file the target never had."""
+    from ouroboros import workspace_patch_capture as capture
+
+    root = repository(tmp_path / "repo")
+    rels = ["a.md", "b.md", "c.md"]
+    for rel in rels:
+        (root / rel).write_text(f"{rel}\n", encoding="utf-8")
+    run_git = capture._git_bytes
+
+    def remove_after_add(cmd, cwd, **options):
+        output = run_git(cmd, cwd, **options)
+        if "add" in cmd:
+            (root / "b.md").unlink()
+        return output
+
+    monkeypatch.setattr(capture, "_git_bytes", remove_after_add)
+    errors, diagnostics = [], []
+    with tempfile.TemporaryFile() as patch:
+        capture._append_untracked_patches(root, rels, patch, 0, errors=errors, diagnostics=diagnostics)
+        patch.seek(0)
+        written = patch.read()
+    assert errors == [] and written == _per_file_patch(root, rels)
+    assert b"deleted file" not in written and b"b.md" not in written
+    assert [row["command"][-1] for row in diagnostics if "--no-index" in row.get("command", [])] == ["b.md"]
+
+
+def test_a_failed_batched_diff_fails_the_capture_as_a_failed_per_file_diff_did(tmp_path, monkeypatch):
+    """The error keeps the per-file loop's shape (``git_error`` with its command, code and stderr), the partial patch
+    is discarded, and no per-file command runs after it."""
+    from ouroboros import workspace_patch_capture as capture
+
+    repo = repository(tmp_path / "repo")
+    (repo / "a.md").write_text("a\n", encoding="utf-8")
+    append = capture._append_git_output
+
+    def failing_batch(cmd, cwd, fh, **options):
+        return append([*cmd, "--no-such-option"] if "--ita-invisible-in-index" in cmd else cmd, cwd, fh, **options)
+
+    monkeypatch.setattr(capture, "_append_git_output", failing_batch)
+    _, manifest = capture.write_workspace_patch_artifacts(repo, tmp_path / "out", task={})
+    assert manifest["status"] == ARTIFACT_STATUS_FAILED and manifest["patch_size"] == 0
+    [error] = manifest["errors"]
+    assert error["type"] == "git_error" and "--ita-invisible-in-index" in error["command"] and error["stderr"], error
+    assert not (tmp_path / "out" / "workspace.patch").exists()
+    assert not [row for row in manifest["diagnostics"] if "--no-index" in row.get("command", [])]

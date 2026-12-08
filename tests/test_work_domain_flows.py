@@ -241,6 +241,33 @@ def test_a_workspace_at_the_mapping_root_lists_reads_searches_and_captures(env, 
     assert b"VALUE = 2" in (env.root / "capture" / "workspace.patch").read_bytes()
 
 
+@pytest.mark.parametrize("staging", [True, False], ids=["staging_root", "no_staging_root"])
+def test_a_work_capture_diffs_untracked_files_in_one_container_call(env, monkeypatch, staging):
+    """#3747 in the work domain: the batched diff's private index and object store live under ``staging_root``
+    and it runs in the container; a domain naming no staging root keeps the per-file command there, with an
+    advisory note. Either way the patch holds that command's bytes and the service opens nothing in the tree by
+    its own pathname."""
+    from ouroboros.workspace_patch_capture import write_workspace_patch_artifacts
+
+    docker = _managed(env, monkeypatch, **({"staging_root": str(env.work / "staging")} if staging else {}))
+    repo = _work_repo(env.work / "app", {"README.md": "readme\n"})
+    for rel, text in (("src/new.py", "NEW = 1\n"), ("notes with space.md", "notes\n")):
+        (repo / rel).parent.mkdir(parents=True, exist_ok=True)
+        (repo / rel).write_text(text, encoding="utf-8")
+    task = {"metadata": {"workspace_preflight": {"git": {"head": _git(repo, "rev-parse", "HEAD").decode().strip()}}}}
+    with service_effects_on(env.work, allowed_opens=(str(env.work),)) as seen:
+        _records_out, manifest = write_workspace_patch_artifacts(repo, env.root / "capture", task=task)
+    assert seen == [], seen
+    assert manifest["status"] == "ready_with_changes", manifest["errors"]
+    per_file = [subprocess.run(["git", "diff", "--no-index", "--binary", "--no-ext-diff", "--no-textconv", "--no-color",
+                                "--", os.devnull, rel], cwd=repo, capture_output=True).stdout
+                for rel in manifest["untracked_included"]]
+    assert len(per_file) == 2 and (env.root / "capture" / "workspace.patch").read_bytes() == b"\n".join(per_file)
+    assert len(attached(docker, "--ita-invisible-in-index")) == len(attached(docker, "--pathspec-from-file")) == staging
+    unavailable = [row for row in manifest["diagnostics"] if row.get("reason") == "untracked_patch_batch_unavailable"]
+    assert bool(unavailable) is not staging, manifest["diagnostics"]
+
+
 def test_an_unlistable_work_subtree_is_a_hold_or_a_failure_never_an_empty_success(env, monkeypatch):
     """A folder the service cannot list is never read as empty: a scratch's retention counts it as a hold, a
     folder output's packaging fails, and a workspace's named evidence asks retention, which records the failure."""
