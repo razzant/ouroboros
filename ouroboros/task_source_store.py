@@ -32,7 +32,8 @@ class SourceContainerBusy(SourceContainerError):
     """Named by callers that classify container contention; the rollback-journal container no longer raises it."""
 
 class SourceContainerUnreadable(SourceContainerError):
-    """Raised when a container in a directory this process cannot write still holds a WAL log."""
+    """Raised when a container in a directory this process cannot write cannot be opened and a WAL log or a rollback
+    journal beside it may hold rows the file lacks."""
 
 class SourceSizeExceeded(ValueError):
     """Raised when a container read exceeds a caller-provided ``max_bytes`` budget."""
@@ -302,18 +303,32 @@ def _convert_from_wal(conn: sqlite3.Connection) -> None:
 
 
 def _open_read_only(db_path: pathlib.Path, *, tier: str, deadline: Optional[float] = None) -> sqlite3.Connection:
-    """Open a container in a directory this process cannot write: a rollback-journal file ``mode=ro``; a WAL header
-    with no log, or an empty one, as immutable (nothing can write here); a WAL header with a log is unreadable."""
-    from ouroboros import store
-
-    mode = "ro"
-    if store.wal_file(db_path):
-        with contextlib.suppress(FileNotFoundError):
-            if os.lstat(f"{db_path}-wal").st_size > 0:
-                raise SourceContainerUnreadable(f"WAL source container with a log in a read-only directory: {db_path}")
-        mode = "ro&immutable=1"
-    return _open_configured(_file_uri(db_path, mode), db_path, uri=True, readonly=True, tier=tier,
-                            timeout_sec=_remaining_timeout(deadline))
+    """Open and verify a container in a directory this process cannot write: ``mode=ro`` first, whatever the header
+    says (a WAL log beside it is read through its ``-shm``). Only when that fails and neither a non-empty ``-wal`` nor
+    a ``-journal`` lies beside the file is it opened immutable (nothing can write here, and no log or hot journal
+    holds rows the file lacks); otherwise it is unreadable."""
+    timeout_sec = _remaining_timeout(deadline)
+    conn = _open_configured(_file_uri(db_path, "ro"), db_path, uri=True, readonly=True, tier=tier,
+                            timeout_sec=timeout_sec)
+    try:
+        _verify_container_identity(conn, db_path)
+        return conn
+    except sqlite3.OperationalError as exc:
+        conn.close()
+        wal = pathlib.Path(f"{db_path}-wal")
+        if os.path.lexists(f"{db_path}-journal") or (wal.exists() and wal.stat().st_size > 0):
+            raise SourceContainerUnreadable(f"source container with a log in a read-only directory: {db_path}") from exc
+    except BaseException:
+        conn.close()
+        raise
+    conn = _open_configured(_file_uri(db_path, "ro&immutable=1"), db_path, uri=True, readonly=True, tier=tier,
+                            timeout_sec=timeout_sec)
+    try:
+        _verify_container_identity(conn, db_path)
+        return conn
+    except BaseException:
+        conn.close()
+        raise
 
 
 def _connect(
@@ -326,7 +341,7 @@ def _connect(
     Where this process can write the container's directory the connection is read-write: SQLite rolls back a
     crashed writer's journal itself, the first write open creates the schema of an empty file, and a container whose
     header still says WAL is converted (``_convert_from_wal``; the caller holds the container lock). Elsewhere it
-    is read-only (``_open_read_only``)."""
+    is read-only (``_open_read_only``, which verifies the identity itself)."""
     from ouroboros import store
 
     if not create:
@@ -350,10 +365,12 @@ def _connect(
     else:
         conn = _open_read_only(db_path, tier=tier, deadline=deadline)
     try:
+        if not writable:
+            return conn
         if create and conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone() is None:
             _init_container_schema(conn)
         _verify_container_identity(conn, db_path)
-        if writable and store.wal_file(db_path):
+        if store.wal_file(db_path):
             _convert_from_wal(conn)
         return conn
     except BaseException:

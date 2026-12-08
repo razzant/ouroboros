@@ -126,16 +126,24 @@ def test_a_container_in_a_read_only_directory_reads_without_writing(tmp_path):
         db_path.parent.chmod(0o755)
         wal_path.parent.chmod(0o755)
 
+    latest_rel, latest = "source_handles/context_checkpoints/latest.json", b'{"latest":1}'
+    sidecar_files = [Path(f"{wal_path}{suffix}") for suffix in ("-wal", "-shm")]
     with contextlib.closing(sqlite3.connect(str(wal_path), isolation_level=None)) as holder:
-        holder.execute("PRAGMA wal_autocheckpoint = 0")
-        holder.execute("INSERT INTO meta(key, value) VALUES ('probe', '1')")  # a committed frame stays in the log
-        assert Path(f"{wal_path}-wal").stat().st_size > 0
+        holder.execute("PRAGMA journal_mode = WAL")
+        holder.execute("SELECT COUNT(*) FROM meta").fetchone()  # held open: the conversion is refused, the log stays
+        tss.put_source(data, "task-ro-wal", latest_rel, latest, category="context_checkpoints", source_id="latest")
+        assert wal_path.read_bytes()[18:20] == b"\x02\x02" and sidecar_files[0].stat().st_size > 0
         try:
+            for path in (wal_path, *sidecar_files):
+                path.chmod(0o444)
             wal_path.parent.chmod(0o555)
-            with pytest.raises(tss.SourceContainerUnreadable):
-                tss.get_source_bytes(data, "task-ro-wal", next(iter(wal_rows)))
+            assert tss.get_source_bytes(data, "task-ro-wal", latest_rel) == latest  # a row only in the log reads
+            for wal_rel, raw in wal_rows.items():
+                assert tss.get_source_bytes(data, "task-ro-wal", wal_rel) == raw
         finally:
             wal_path.parent.chmod(0o755)
+            for path in (wal_path, *sidecar_files):
+                path.chmod(0o644)
 
 
 def _put_rows_in_turn(root, task_id, prefix, count):
