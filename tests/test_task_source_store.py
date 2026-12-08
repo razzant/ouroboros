@@ -425,6 +425,16 @@ def test_anchored_read_reads_the_container_in_place(tmp_path, monkeypatch):
         assert len(snapshots) == 1
 
 
+def test_read_write_amp_returns_none_for_a_malformed_record(tmp_path):
+    root = tmp_path / "data"
+    tss.record_write_amp(root, logical_bytes=10, stored_bytes=4, category="context_checkpoints")
+    assert tss.read_write_amp(root)["writes"] == 1
+    path = root / tss.WRITE_AMP_RELPATH
+    for bad in ({"writes": 1, "logical_bytes": "many"}, {"writes": "x"}, {"writes": 2, "ratio": [1]}):
+        path.write_text(json.dumps(bad), encoding="utf-8")
+        assert tss.read_write_amp(root) is None
+
+
 def test_corrupt_shared_chunk_repair_and_streaming_memory(tmp_path):
     import hashlib
     import tracemalloc

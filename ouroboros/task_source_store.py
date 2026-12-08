@@ -525,13 +525,16 @@ def record_write_amp(
 
 
 def read_write_amp(drive_root: Any) -> Optional[Dict[str, Any]]:
-    """Read persisted write-amplification summary without creating state files."""
+    """Read persisted write-amplification summary without creating state files; ``None`` when absent or malformed."""
     path = pathlib.Path(drive_root) / WRITE_AMP_RELPATH if drive_root else None
     data = read_json_dict(path) if (path and path.is_file()) else None
     if not isinstance(data, dict) or not data.get("writes"):
         return None
-    return {"logical_bytes": int(data.get("logical_bytes") or 0), "stored_bytes": int(data.get("stored_bytes") or 0),
-            "ratio": float(data.get("ratio") or 0.0), "writes": int(data.get("writes") or 0), "updated_at": str(data.get("updated_at") or "")}
+    try:
+        return {"logical_bytes": int(data.get("logical_bytes") or 0), "stored_bytes": int(data.get("stored_bytes") or 0),
+                "ratio": float(data.get("ratio") or 0.0), "writes": int(data.get("writes") or 0), "updated_at": str(data.get("updated_at") or "")}
+    except (TypeError, ValueError, OverflowError):
+        return None
 
 
 def _store_chunk_iter(conn: sqlite3.Connection, norm_rel: str, chunks: Iterable[bytes], *, digest: str, size: int, category: str, source_id: str, now: str) -> int:
