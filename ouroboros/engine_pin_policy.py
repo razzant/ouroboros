@@ -12,8 +12,8 @@ refused (owner, 07.12.2026, item 28 option A): ``engine_pin_lines`` says it befo
 the mind after it (the durable record of what served, ``claudexor_served_engine``), ``floor_refusal_lines`` once the
 lower pin's engine refused the data, ``refused_target_lines`` for a move made after such a refusal,
 ``unchecked_lines`` when the effect could not be checked. Two readers of live facts sit beside them:
-``main_on_owned_engine`` (whether new work in the Main chat runs on this computer's engine) and ``_explicit_clause``
-(``OUROBOROS_CLAUDEXOR_BIN`` overrides the pin at a cold start). Only when the Main chat positively
+``main_on_owned_engine`` (whether new work in the Main chat runs on this computer's engine) and ``_explicit_binary``
+(``OUROBOROS_CLAUDEXOR_BIN`` names the binary a cold start runs instead of the pin). Only when the Main chat positively
 runs on that engine does the host write a Main row (``say_floor_refusal``, DESIGN "Chat authorship and System rows":
 no mind can speak); otherwise the mind's runtime facts and Accounts carry it.
 """
@@ -55,13 +55,12 @@ def _main_clause(main: bool | None) -> list:
             else "Main runs on another route and keeps answering."]
 
 
-def _explicit_clause() -> str:
-    """The cold start's qualifier while ``OUROBOROS_CLAUDEXOR_BIN`` names the engine binary (the runtime's ``override``
-    source): that binary starts instead of the pin."""
-    from ouroboros.claudexor_runtime import _explicit_binary
+def _explicit_binary() -> bool:
+    """Whether ``OUROBOROS_CLAUDEXOR_BIN`` names the engine binary (the runtime's ``override`` source): a cold start
+    runs that binary instead of the pin."""
+    from ouroboros.claudexor_runtime import _explicit_binary as named
 
-    said = " OUROBOROS_CLAUDEXOR_BIN overrides the pin here: a cold start runs the binary it names."
-    return said if _explicit_binary()[0] else ""
+    return bool(named()[0])
 
 
 def engine_pin_lines(transition: dict, *, current_pin=None, main: bool | None = None,
@@ -73,22 +72,28 @@ def engine_pin_lines(transition: dict, *, current_pin=None, main: bool | None = 
     then (``claudexor_served_engine``), said as what served this data, never as serving now. An engine that did not
     answer: only what the pins show against ``current_pin`` (this process's), never a version that was not read and
     never "stopped" from a failed probe. ``main`` is whether the Main chat runs on this engine (``None``: unknown,
-    unsaid); ``subject`` names the pinned side (the selected version before a move, this version after it). Nothing
-    for an unchanged, forward, unordered or unknown pin."""
+    unsaid); ``subject`` names the pinned side (the selected version before a move, this version after it). While
+    ``OUROBOROS_CLAUDEXOR_BIN`` names the binary, "nothing runs until an update" is said of the pin only and that
+    binary gets its own conditional sentence. Nothing for an unchanged, forward, unordered or unknown pin."""
     target = (transition.get("target") or {}).get("version")
     serving = (transition.get("serving") or {}).get("version")
+    explicit = _explicit_binary()
     if transition.get("action") == "keep" and transition.get("direction") == "backward":
         first = (f"Claudexor {serving} served this computer's engine data (recorded {served_at}). {subject} pins the "
                  f"older {target}; a restart keeps {serving} serving while it runs." if served_at else
                  f"Claudexor {serving} is serving now. {subject} pins the older {target}, so {serving} keeps serving.")
-        return [first, f"Once it stops ({_STOPS}), {target} cannot start with the data {serving} used, and nothing "
-                f"runs on this engine until an update to a version that pins {serving} or newer.{_explicit_clause()}",
-                *_main_clause(main)]
+        stops = f"Once it stops ({_STOPS}), {target} cannot start with the data {serving} used"
+        until = f"until an update to a version that pins {serving} or newer"
+        cold = (f"{stops}: on the pin alone, nothing runs on this engine {until}. A cold start here runs the binary "
+                f"OUROBOROS_CLAUDEXOR_BIN names instead, which starts only if it is {serving} or newer."
+                if explicit else f"{stops}, and nothing runs on this engine {until}.")
+        return [first, cold, *_main_clause(main)]
     current = str(getattr(current_pin, "version", "") or "")
     if serving is None and target and current and release_below(target, current):
         return [f"Current code pins {current}. {subject} pins {target}. The engine's data minimum could not be "
-                f"checked. If {current} has opened this data, {target} cannot start with it.{_explicit_clause()}",
-                *_main_clause(main)]
+                f"checked. If {current} has opened this data, {target} cannot start with it." + (
+                    " OUROBOROS_CLAUDEXOR_BIN overrides the pin here: a cold start runs the binary it names."
+                    if explicit else ""), *_main_clause(main)]
     return []
 
 

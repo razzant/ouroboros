@@ -204,19 +204,25 @@ def test_a_lower_pin_beside_a_newer_engine_says_both_versions_what_stops_it_and_
 
 
 def test_an_explicit_engine_binary_qualifies_the_cold_start(monkeypatch, tmp_path):
-    """Astra C8: while OUROBOROS_CLAUDEXOR_BIN names the engine binary (the runtime's own override), a cold start runs
-    that binary instead of the pin, so the sentence says so; without it, nothing is added."""
+    """Astra C8, N2: while OUROBOROS_CLAUDEXOR_BIN names the engine binary (the runtime's own override), a cold start
+    runs that binary instead of the pin: "nothing runs until an update" is said of the pin alone and the binary gets
+    its own conditional sentence; without it, the categorical sentence stands and nothing is added."""
     from ouroboros.engine_pin_policy import engine_pin_lines, engine_pin_transition
 
     binary = tmp_path / "claudexord"
     binary.write_text("", encoding="utf-8")
     kept = engine_pin_transition(_pin("6.6.3"), ("6.6.4", "d" * 40))
     monkeypatch.setenv("OUROBOROS_CLAUDEXOR_BIN", str(binary))
+    assert engine_pin_lines(kept)[1].endswith(
+        "6.6.3 cannot start with the data 6.6.4 used: on the pin alone, nothing runs on this engine until an update to "
+        "a version that pins 6.6.4 or newer. A cold start here runs the binary OUROBOROS_CLAUDEXOR_BIN names instead, "
+        "which starts only if it is 6.6.4 or newer.")
     said = " OUROBOROS_CLAUDEXOR_BIN overrides the pin here: a cold start runs the binary it names."
-    assert engine_pin_lines(kept)[1].endswith(said)
     assert engine_pin_lines(engine_pin_transition(_pin("6.6.3"), None), current_pin=_pin("6.6.4"))[0].endswith(said)
     monkeypatch.delenv("OUROBOROS_CLAUDEXOR_BIN")
     assert not any("OUROBOROS_CLAUDEXOR_BIN" in line for line in engine_pin_lines(kept))
+    assert engine_pin_lines(kept)[1].endswith(
+        ", and nothing runs on this engine until an update to a version that pins 6.6.4 or newer.")
 
 
 @pytest.mark.parametrize("serving", [("6.6.3", "c" * 40), ("6.6.2", "d" * 40), ("6.6.3", "d" * 40), ("v6.6.4", "d" * 40)],
