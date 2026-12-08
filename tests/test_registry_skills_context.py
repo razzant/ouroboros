@@ -413,11 +413,11 @@ def test_every_admitted_skill_keeps_purpose_and_trigger_in_each_catalogue_form(t
         # An enabled skill no review admits is one line after the cards, never a card (п.57: once per install).
         assert text.count("unadmitted") == 1 and "\n- unadmitted " not in text.split("Enabled, not ready")[0]
         assert "list_skills" not in text
-    # #4818: a skill's tool names are Connections' (Block B); the full form keeps their count, the compact neither.
-    pointer = "  Tools: 12 registered tools (listed in Connections)"
-    assert pointer in part.full_text and "Model experience" in part.full_text
-    assert pointer not in part.operative_view and "Model experience" not in part.operative_view
-    assert all("desk_tool_0" not in text for text in (part.full_text, part.operative_view))
+    # #4831: an extension card says what the installation is, never where a focus's tools are: that is the focus's
+    # own Connections map and tool list (the card once pointed there for tools it did not have).
+    assert "Model experience" in part.full_text and "Model experience" not in part.operative_view
+    assert all("  Tools:" not in text and "Connections" not in text and "desk_tool_0" not in text
+               for text in (part.full_text, part.operative_view))
 
 
 @pytest.mark.parametrize(("long_description", "profile"), [

@@ -1158,6 +1158,41 @@ def test_a_file_dropped_over_the_band_uploads(files_ui):
         page.close()
 
 
+def test_a_real_file_let_go_on_files_uploads_under_the_windows_file_drags(files_ui, tmp_path):
+    """Files keeps its own drop while the window takes file drags for the rooms (window_file_drop.js): the page cancels
+    the drag and names its drop effect before the event reaches the window, which then leaves both alone. A drop effect
+    of "none" written there would make the engine refuse the drop, which a dispatched event cannot show, so Chromium's
+    protocol drags a real file to the list's head (WebKit has no such door): the overlay shows while it is held, no
+    room's field lights, and the drop asks for the upload."""
+    if files_ui["engine"] != "chromium":
+        pytest.skip("only Chromium's protocol drives a real file drag")
+    dropped = tmp_path / "upload.txt"
+    dropped.write_text("upload body", encoding="utf-8")
+    page, fixture = _files_at(files_ui, 1280, 800, False)
+    box, before = page.locator("#files-search").bounding_box(), fixture["uploads"]
+    drag = page.context.new_cdp_session(page)
+
+    def send(kind):
+        drag.send("Input.dispatchDragEvent", {"type": kind, "x": box["x"] + box["width"] / 2, "y": box["y"] + box["height"] / 2,
+                                              "data": {"items": [], "files": [str(dropped)], "dragOperationsMask": 1}})
+
+    for kind in ("dragEnter", "dragOver"):
+        send(kind)
+    page.wait_for_selector(".files-layout.drag-active")
+    held = page.evaluate("() => [document.querySelectorAll('.chat-input-area.drag-active, #chat-input-area.drag-active').length,"
+                         " document.documentElement.dataset.fileDrop || null]")
+    send("drop")
+    drag.detach()
+    for _ in range(200):
+        if fixture["uploads"] > before:
+            break
+        page.wait_for_timeout(25)
+    assert held == [0, None], ("no room's field lights over Files", held)
+    assert fixture["uploads"] == before + 1, ("the real drop asks for the upload", fixture["uploads"])
+    assert page.locator(".files-layout.drag-active").count() == 0, "the overlay leaves after the drop"
+    page.close()
+
+
 def test_words_dragged_onto_the_filter_stay_the_browsers_own_drop(files_ui):
     """Only a drag that carries files is Files' to take (C-6 review, Astra A-R2-1): the page leaves any other drag to the
     browser, so words dragged onto the filter edit it as in any field, with no drop overlay and no upload, in the band

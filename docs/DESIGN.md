@@ -52,7 +52,8 @@ gradient behind content or on an object, and no glows, textures, outlines or neu
    reader and file dialogs keep their near-opaque modal sheet over a scrim. The toast, a file's preview, the drop card,
    the restart card, the file dialog, the document reader and the Project panel rest on the one float shadow, and a
    staged file on the rest shadow; the veils behind the setup wizard, a files drop and an open Project soften with one
-   faint filter (`--scrim-filter`), so the room behind them still reads.
+   faint filter (`--scrim-filter`), so the room behind them still reads. During a file drag the window softens around
+   the receiving room's field.
 3. **Colour says who and what.** Each voice colours its own objects: the owner blue,
    Ouroboros rose (its answers, its work cards and its card in the sidebar alike), System amber (gold on dark), a
    Project fuchsia. A role keeps its hue family in both themes and the theme gives it its
@@ -737,8 +738,10 @@ at all (owner 03.11).
 
 **"+" holds the composer's actions.** Where the paperclip stood, "+" (More actions, a
 finger-sized target that keeps the row's height) opens a menu sheet above itself: Attach
-file first, then the sections later controls add, each under its label; drag and paste
-still attach, and a pointer that opens it from the field leaves the focus in the field.
+file first, then the sections later controls add, each under its label, and a pointer
+that opens it from the field leaves the focus in the field. Pasted images and dropped
+files stage in the room. During a file drag only the receiving field lights and names
+its room; a dialog takes no attachment.
 The dictation mic has a slot between the field and Send that takes no room until an
 engine is chosen. Contributed chips have a slot at the end of the capsule row that takes
 only the room the capsules leave (never a second line: the chips that do not fit fold
@@ -2240,13 +2243,17 @@ addressee is answered by its source room. The quote stays the exact row he press
 a card has its own Reply, and Resume, Pause and Stop… stay the card’s own.
 The host hands his words over at once, with no separate Main turn. A reading work takes them at its next step, a
 long step delays the answer; a queued work at its first drain; a sleeping work wakes unless a hold keeps it asleep.
-Other work reading now in the source or the work’s room hears them as context only: no second answer, no wake. A work
-not reading now (last drain closed, result settled, or a Stop, Pause, money pause or other hold keeps it) or unable
-to answer keeps that state, the room answers from what the work saved, and a Reply lifts none of them; a paused work
-finds the words as context later. If a write began but its outcome is not confirmed, his message says it may not have
-arrived, no other turn answers in its place, and the work may still read and answer. A late quiz answer is not such
-a Reply. Answers stay in the room where he wrote, one row under his words, which also show in the work’s room.
-Neither is a copy, and neither folds away.
+The work’s own helpers and open sessions hear them at once as any message to that work: a sleeping helper wakes, a
+session takes them live where its engine allows, else with its next continuation; only the work answers.
+Other work reading now in the source or the work’s room hears them as context only: no second answer, no wake, and
+nothing of them is carried to that work’s running helpers or sessions. A work not reading now (last drain closed, result settled,
+or a Stop, Pause, money pause or other hold keeps it) or unable to answer keeps that state, the room answers from
+what the work saved, and a Reply lifts none of them; a paused work finds the words as context later; a work that
+reads but cannot answer keeps them as a quiet context copy: its helpers hear them as context, its sessions get no
+frame. If a write began but its outcome is not confirmed, his message says it may not have arrived, no other turn
+answers in its place, and the work may still read and answer. A late quiz answer is not such a Reply. Answers stay
+in the room where he wrote, one row under his words, which also show in the work’s room. Neither is a copy, and
+neither folds away.
 Saved bubbles offer Reply beside Copy and in the row menu; work cards and the rows inside them use the
 menu, questions their own field. Select words in one message for **Reply to quote** beside them or
 in the native Mac menu alongside Copy and Look Up. On touch, **Select text** opens native handles.
@@ -2400,7 +2407,10 @@ capsule, lists what folds; with no room even for it (a phone's row, which Ourobo
 leads), each chip is listed in "+" under its skill's name. A skill's trusted page module works
 only through its small context (its provider, a notice, words into the draft)
 and never draws into the composer or the feed. A module that fails is off for
-this page with one notice naming it; the rest of the page keeps working.
+this page and the rest of the page keeps working. One ordinary notice names it
+once and leaves by itself; the module stands as a case: a row on the card that
+starts Extensions › Skills and an entry on Ouroboros's card in Settings, each
+with Open to its skill, counted on Settings' Extensions row (`1 needs you`).
 The owner hides or shows each placed control (chip, "+" item, reply action) in the skill's Details or its card's ⋯ menu, one saved choice for all windows; skill and card stay, and Stop / Start is separate.
 
 **A start the page did not outlive is not repeated by itself.** A page
@@ -2412,8 +2422,9 @@ pressed. The host writes each start to a ledger on this device before the code
 runs and clears it once the page outlived the start; whatever the next open finds
 there is not started by itself. A held card rests as its words with Open, a held
 widget as its facade with Start, both with the one line `Held back: the page
-stopped while this was starting last time.`; held page modules are named in one
-notice with Start it. The owner's press starts it (an app without the state it
+stopped while this was starting last time.`; held page modules are named once in
+one ordinary notice with Start it, and each stands as a case in the same places,
+with Start it while the page runs and Open after its Panic. The owner's press starts it (an app without the state it
 saved, which may be the cause), and a new revision of the code starts as usual.
 Code that stops the page later than a second after its start is not held; Close,
 Stop or the skill's switch stops it. The way out of a page that froze is the

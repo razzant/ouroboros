@@ -1,7 +1,9 @@
-"""One web Reply on a work's card: which physical attempt answers, and which live readers hear it as context.
+"""One web Reply on a work's card: which physical attempt answers, how that work's own tree hears it, and which
+other live readers hear it as context.
 
-Invented works on a temporary data root, the real store, mailboxes, intake facts and Project bindings; only the
-accepted owner row's quote is a fixed fake (``_host_quote`` is the host door's own concern).
+Invented works on a temporary data root, the real store, mailboxes, intake facts and Project bindings. Where only the
+reader is chosen, the accepted owner row's quote is a fixed fake (``_host_quote`` is the host door's own concern); the
+room's door itself (``_door``) takes a saved row and quotes it as the host does.
 """
 from __future__ import annotations
 
@@ -10,12 +12,14 @@ import types
 
 import pytest
 
-from ouroboros import work_reply
+from ouroboros import owner_relay, work_reply
 from ouroboros.conversation_lease import follow_loop_admission, open_author_intake, root_intake
 from ouroboros.owner_mailbox import _mailbox_path
 from ouroboros.owner_relay import ROUTED_BY_HEAD
 from ouroboros.server_routing_context import RootSnapshot
 from ouroboros.task_results import write_task_result
+
+_HOST_QUOTE, _CARRY = work_reply._host_quote, owner_relay.carry_at_receipt  # the door's own, before any test fakes them
 
 QUOTE = {"source": {"address": "row:1@2026-11-23T10:00:00Z#aaaa", "chat_id": 1, "ts": "2026-11-23T10:00:00Z",
                     "label": "Main"}, "text": "Use the smaller set.", "attachments": [],
@@ -305,7 +309,7 @@ def test_owner_words_count_only_on_an_active_acceptance_fence(fence, moved):
     assert (fence or {}).get("owner_message_generation", 0) == int(moved)
 
 
-# --- The two edges of the contract: the loop's end, and the tree's passive copy -------------------------------------
+# --- The two edges of the contract: the loop's end, and the work's own tree -----------------------------------------
 
 
 def test_the_reply_after_the_loops_last_drain_and_after_its_end_reaches_the_source_room(world):
@@ -333,66 +337,316 @@ def test_a_crashed_writers_open_intake_is_no_preparation(world, monkeypatch):
     assert not _mail(world, "work")
 
 
-def test_an_addressed_reply_carries_passive_copies_to_its_own_live_helpers_at_receipt(world, monkeypatch):
-    from ouroboros import delegate_interactions
+def _reply_row(world, quoted, text="Use the smaller set.", files=()):
+    """My human's web Reply on ``quoted``'s card, saved in Main: the row the door accepted, its reference the work card
+    as acceptance resolves it (``chat_references.resolve_reply``: address, author and preview) and links to the work."""
+    from ouroboros import dialogue_store
+    from ouroboros.chat_references import resolve_reply
 
-    placed = []  # the shared receipt carriage frames ordinary rows into open sessions; a passive copy takes none
-    monkeypatch.setattr(delegate_interactions, "place_at_receipt", lambda *args: placed.append(args))
+    card = resolve_reply(world.root, f"task:{quoted}") or {"address": f"task:{quoted}"}
+    row = {"chat_id": 1, "direction": "in", "source": "web", "ts": "2026-11-23T10:00:00+00:00", "text": text,
+           "client_message_id": f"reply-to-{quoted}", "reply_to": {**card, "work_task_id": quoted},
+           **({"attachments": list(files)} if files else {})}
+    dialogue_store.append(world.root, "chat", row)
+    return row
+
+
+def _door(world, monkeypatch, row):
+    """The room's door takes the accepted Reply ``row`` (``server_owner_routing._route_owner_message``), quoted as the
+    host quotes it; the receipt's session placements are joined. Returns the row's address."""
+    from ouroboros import server_owner_routing
+    from ouroboros.owner_relay import owner_row_address, owner_row_source
+
+    threads, turns = [], world.__dict__.setdefault("turns", [])
+    monkeypatch.setattr(work_reply, "_host_quote", _HOST_QUOTE)
+    monkeypatch.setattr(owner_relay, "carry_at_receipt", lambda *a, **k: threads.append(_CARRY(*a, **k)) or threads[-1])
+    monkeypatch.setattr(server_owner_routing, "_decision_turn_metadata", lambda _c, _chat, _id, metadata, _r, **_k: metadata)
+    world.ctx.handle_chat_direct = lambda *args, **_kw: turns.append(args[:2])
+    server_owner_routing._route_owner_message(object(), world.ctx, {
+        "chat_id": 1, "text": row["text"], "client_message_id": row["client_message_id"], "log_text": row["text"],
+        "origin_message_ref": owner_row_source(row)[0], "accepted_source_row": row,
+        "task_metadata": {"reply_reference": dict(row["reply_to"])}})
+    for thread in threads:
+        if thread is not None:
+            thread.join(10)
+            assert not thread.is_alive()
+    return owner_row_address(row)
+
+
+def _member(world, tid, parent, root, status="running"):
+    write_task_result(world.root, tid, status, chat_id=1, title=tid, parent_task_id=parent, root_task_id=root,
+                      delegation_role="subagent")
+
+
+def _helper_ctx(world, tid, parent, root):
+    from tests._delegate_start_shared import _ctx
+
+    ctx = _ctx(world.root, tid)
+    ctx.task_metadata = {"root_task_id": root, "parent_task_id": parent, "delegation_role": "subagent"}
+    ctx._owner_directives, ctx.task_attempt = [], 1
+    return ctx
+
+
+def _posts(stub):
+    """``(run_id, frame address)`` of every frame POST the stub engine received."""
+    return [(post["run_id"], json.loads(post["text"])["frame"]["owner_words"]["address"]) for post in stub.posts]
+
+
+@pytest.fixture
+def custody():
+    from ouroboros import delegate_custody
+
+    delegate_custody._CUSTODY.clear()
+    yield
+    delegate_custody._CUSTODY.clear()
+
+
+def test_a_delivered_reply_reaches_its_works_live_tree_at_receipt_as_any_row_and_only_the_work_answers(
+        world, monkeypatch, custody):
+    """The door delivers my human's Reply to the work, which alone answers it; at once its tree hears it as any row that
+    reached the work: each live helper's mail (one ``carry`` entry, ``reached this work``, no answer owed, no relay
+    opened; a sleeping helper woken), one frame for each open session on a route with live input, a helper's and the
+    work's own, ``unsupported`` where the route takes none. A review's session gets nothing. The helper's drain shows
+    the words as addressed to it, stages the file and lists the row as its own work's for Safety, with the work card
+    it replies to as acceptance captured it. A replayed door adds nothing. Beside it, another root reading the room
+    keeps its quiet observer copy: it is not woken, neither its helper nor its session hears anything of the Reply,
+    and neither it nor its helper lists the Reply for Safety."""
+    from ouroboros import delegate_message_store as frames, model_sleep, owner_words as ow
+    from ouroboros.chat_uploads import claim_refs, store_upload
+    from ouroboros.delegate_interactions import place_rows_into_runs
+    from ouroboros.loop_messages import owner_reply_owed
+    from ouroboros.owner_mailbox import OwnerMailboxPeek
+    from tests._delegate_start_shared import _Stub, _install, _open_run, _row
+    from tests._helper_owner_words_shared import _drain
+
+    _path, ref = store_upload(b"regional figures", "regions.txt", data_dir=world.root)
+    claim_refs([ref], world.root)
+    for tid in ("target", "observer"):
+        _running(world, _root(tid))
+        assert open_author_intake(world.root, tid, f"work:{tid}", attempt=1)
+        _member(world, f"{tid}-helper", tid, tid)
+    _member(world, "target-done", "target", "target", status="completed")
+    for run, task, root, extra in (("run-live", "target-helper", "target", {}),
+                                   ("run-deaf", "target-helper", "target", {"route_id": "deaf-route"}),
+                                   ("run-review", "target-helper", "target", {"source": "review_substrate"}),
+                                   ("run-root", "target", "target", {}),
+                                   ("run-observer", "observer-helper", "observer", {})):
+        _open_run(world.root, run, task_id=task, root_task_id=root, **extra)
+    stub = _install(monkeypatch, _Stub(result={"outcome": "delivered", "reason": ""},
+                                       harnesses=[_row(), _row("deaf-route", live_input="none")]))
+    sleeper = _helper_ctx(world, "target-helper", "target", "target")
+    assert model_sleep.wake_reason(sleeper, {"senders": ["someone-else"]}) == ""  # asleep: nothing for it yet
+    row = _reply_row(world, "target", files=[ref])
+    address = _door(world, monkeypatch, row)
+    assert [entry.get("work_reply") for entry in _mail(world, "target")] == [True], "the work alone owes the answer"
+    (entry,) = _mail(world, "target-helper")
+    assert (entry["msg_id"], entry["host_carried"], entry["source_task_id"]) == (
+        f"relay:carry:{address}:target-helper", {"went_to": ""}, "target")
+    assert not entry.get("work_reply") and entry["owner_rows"][0]["text"] == row["text"]
+    assert not _mail(world, "target-done")
+    assert model_sleep.wake_reason(sleeper, {"senders": ["someone-else"]}) == "control:relay_entry"
+    assert sorted(_posts(stub)) == [("run-live", address), ("run-root", address)], "one frame per live-input session"
+    [wire] = [json.loads(post["text"]) for post in stub.posts if post["run_id"] == "run-live"]
+    assert (wire["kind"], wire["frame"]["relation"], wire["frame"]["source_task_id"]) == ("task_message", "starter",
+                                                                                          "target-helper")
+    assert wire["text"] == "\n".join([  # the bytes the helper's session receives, exactly
+        f"[Owner words quoted verbatim; {row['ts']}; Main; carried to this work by the host (reached this work); "
+        f"handle {address}]", row["text"],
+        "[Host reference: the message these owner words reply to; context, not the owner's words]",
+        json.dumps(row["reply_to"], ensure_ascii=False),  # the work card as acceptance captured it, whole
+        "[Host-retained attachments]", json.dumps([ref], ensure_ascii=False),
+        "[Host fact: the attachments named above are retained by the host; the task that started this session holds "
+        "them and can be asked for them.]"])
+    assert [(f["outcome"], f["untold"]) for f in frames.placed_words(sleeper, "run-deaf")] == [("unsupported", True)]
+    assert frames.placed_words(sleeper, "run-review") == [] and frames.placed_words(sleeper, "run-observer") == []
+    _door(world, monkeypatch, row)  # the door replayed: nothing more is written or sent
+    assert len(_mail(world, "target-helper")) == 1 and len(stub.posts) == 2 and len(_mail(world, "target")) == 1
+    messages, controls = _drain(sleeper, [{"role": "user", "content": "your assignment"}])
+    said = "\n".join(str(message["content"]) for message in messages)
+    assert controls["owner_carried_addressed"] == [address]
+    assert "carried to this work by the host (reached this work)" in said and row["text"] in said
+    assert "[Host attachment delivery]" in said and "regions.txt" in said, "its file is staged for the helper"
+    [source] = [item for item in ow.safety_sources(sleeper) if item.get("msg_id") == address]
+    assert source["carried"] is True and source["content"] == row["text"], "the work's own row for Safety"
+    assert not owner_reply_owed(sleeper) and not getattr(sleeper, "_open_relays", None)
+    # The other root reading the room: its quiet copy wakes no one and goes down to none of its tree.
+    (observed,) = _mail(world, "observer")
+    assert observed["host_carried"] == {"went_to": "target", "context_only": True}
+    assert not OwnerMailboxPeek(waking_only=True).pending(world.root, "observer", set(), 1)
+    observer = _helper_ctx(world, "observer", "", "observer")
+    observer.task_metadata = {"root_task_id": "observer", "delegation_role": "root"}
+    _drain(observer)
+    assert not _mail(world, "observer-helper") and not any(address in line for line in place_rows_into_runs(observer))
+    assert frames.placed_words(observer, "run-observer") == [] and len(stub.posts) == 2
+    observing_helper = _helper_ctx(world, "observer-helper", "observer", "observer")
+    _drain(observing_helper)
+    for watcher in (observer, observing_helper):  # neither lists another work's Reply as its own for Safety
+        assert not [item for item in ow.safety_sources(watcher) if item.get("msg_id") == address]
+
+
+def test_a_reply_to_a_message_of_the_work_is_listed_for_safety_with_that_message(world, monkeypatch, custody):
+    """The card case's control: my human's Reply to a message the work wrote (its chat row, linked to the work at
+    acceptance) reaches the work's live helper, whose Safety check lists it with the message it answers, read whole."""
+    from ouroboros import dialogue_store, owner_words as ow
+    from ouroboros.chat_chain import format_address, row_address
+    from ouroboros.chat_references import resolve_reply
+    from tests._helper_owner_words_shared import _drain
+
     _running(world, _root("target"))
-    write_task_result(world.root, "helper", "running", chat_id=1, title="helper",
-                      parent_task_id="target", root_task_id="target", delegation_role="subagent")
     assert open_author_intake(world.root, "target", "work:target", attempt=1)
-    delivery = _route(world, "target")
-    assert (delivery.outcome, delivery.logical, delivery.target) == ("delivered", "target", "target")
-    work_reply.carry_reply_to_members(world.root, delivery)
-    (entry,) = _mail(world, "helper")
-    assert entry["host_carried"] == {"went_to": "target", "context_only": True}
-    assert not entry.get("work_reply"), "a passive copy owes no answer"
-    assert [row.get("work_reply") for row in _mail(world, "target")] == [True], "the answering work gets no extra copy"
-    work_reply.carry_reply_to_members(world.root, delivery)  # a retried carriage writes nothing more
-    assert len(_mail(world, "helper")) == 1
-    assert not placed, "a passive copy is not a delivery: no session frame"
+    _member(world, "helper", "target", "target")
+    asked = {"chat_id": 1, "direction": "out", "ts": "2026-11-23T09:00:00+00:00", "text": "Shall I print the samples?"}
+    dialogue_store.append(world.root, "chat", asked)
+    message = format_address(row_address(asked))
+    row = {"chat_id": 1, "direction": "in", "source": "web", "ts": "2026-11-23T10:00:00+00:00", "text": "Yes, print them.",
+           "client_message_id": "reply-to-row", "reply_to": {**resolve_reply(world.root, message), "work_task_id": "target"}}
+    dialogue_store.append(world.root, "chat", row)
+    address = _door(world, monkeypatch, row)
+    assert [entry.get("work_reply") for entry in _mail(world, "target")] == [True]
+    helper = _helper_ctx(world, "helper", "target", "target")
+    _drain(helper)
+    [source] = [item for item in ow.safety_sources(helper) if item.get("msg_id") == address]
+    assert source["carried"] is True and source["reply_to"]["address"] == message
+    assert "Shall I print the samples?" in source["reply_to"]["text"]
 
 
-def test_a_physical_retrys_helpers_under_the_logical_root_get_the_passive_copy(world):
+@pytest.mark.parametrize("state", ["paused", "held", "finished", "unconfirmed"])
+def test_a_reply_its_work_cannot_take_now_reaches_nothing_of_its_tree(world, monkeypatch, custody, state):
+    """No delivery, no carriage: a paused, held or finished addressee is answered by its source room, and a write whose
+    outcome is unconfirmed is no delivery; in each, nothing goes down the work's tree at receipt and no session is
+    framed (the room's answer and the unconfirmed copy's readers are the door's other contracts)."""
+    from ouroboros import owner_pause, utils
+    from tests._delegate_start_shared import _Stub, _install, _open_run
+
+    if state == "finished":
+        write_task_result(world.root, "target", "completed", chat_id=1, title="target", delegation_role="root",
+                          root_task_id="target", result="Done.")
+    else:
+        _running(world, _root("target", **({"_owner_hold": {"reason": "test"}} if state == "held" else {})))
+        assert open_author_intake(world.root, "target", "work:target", attempt=1)
+    _member(world, "helper", "target", "target")
+    _open_run(world.root, "run-live", task_id="helper", root_task_id="target")
+    stub = _install(monkeypatch, _Stub(result={"outcome": "delivered", "reason": ""}))
+    if state == "paused":
+        monkeypatch.setattr(owner_pause, "read_fence", lambda _root, key: (
+            {"state": owner_pause.FENCE_PAUSED} if key == "target" else {}))
+    if state == "unconfirmed":  # the append lands, its receipt is lost
+        append = utils.append_jsonl
+        monkeypatch.setattr(utils, "append_jsonl", lambda path, *a, **k: append(path, *a, **k) and path != _mailbox_path(
+            world.root, "target"))
+    _door(world, monkeypatch, _reply_row(world, "target"))
+    assert [bool(entry.get("work_reply")) for entry in _mail(world, "target")] == {
+        "paused": [False], "held": [False], "finished": [], "unconfirmed": [True]}[state]
+    assert not _mail(world, "helper") and stub.posts == [], "no copy, no wake and no frame down its tree"
+
+
+@pytest.mark.parametrize("fault", ["quote", "placement"])
+def test_a_carriage_that_fails_after_the_reply_is_delivered_breaks_nothing_of_the_delivery(
+        world, monkeypatch, custody, fault):
+    """The work's letter is written before its tree is carried. A carriage that fails there, the tree's quote of the row
+    or a session placement that cannot start, is logged and leaves the delivery whole: the work holds its one letter,
+    the other reading work its quiet copy, the room a delivered receipt. What the receipt did not carry, the work's
+    drain does (members are mailed before sessions are placed, so a failed placement leaves the helper its copy)."""
+    from ouroboros import delegate_interactions, server_owner_routing
+    from tests._delegate_start_shared import _Stub, _install, _open_run
+    from tests._helper_owner_words_shared import _drain
+
+    for tid in ("target", "observer"):
+        _running(world, _root(tid))
+        assert open_author_intake(world.root, tid, f"work:{tid}", attempt=1)
+    _member(world, "helper", "target", "target")
+    _open_run(world.root, "run-live", task_id="helper", root_task_id="target")
+    stub = _install(monkeypatch, _Stub(result={"outcome": "delivered", "reason": ""}))
+    raised, receipts, quote, place = [], [], owner_relay.owner_quote, delegate_interactions.place_at_receipt
+
+    def fail(*_args, **_kwargs):
+        raised.append(fault)
+        raise OSError("simulated carriage fault")
+
+    if fault == "quote":  # the work's own letter is quoted first; the tree's quote of the row, after that letter, fails
+        monkeypatch.setattr(owner_relay, "owner_quote", lambda *a, **k: fail() if _mail(world, "target") else quote(*a, **k))
+    else:
+        monkeypatch.setattr(delegate_interactions, "place_at_receipt", fail)
+    monkeypatch.setattr(server_owner_routing, "_record_routing_receipt", lambda *_a, **kwargs: receipts.append(kwargs))
+    address = _door(world, monkeypatch, _reply_row(world, "target"))
+    assert raised == [fault], "the fault was met once, by the tree's carriage"
+    assert [entry.get("work_reply") for entry in _mail(world, "target")] == [True], "the work keeps its one letter"
+    assert [entry["host_carried"] for entry in _mail(world, "observer")] == [{"went_to": "target", "context_only": True}]
+    assert [(receipt["target"], receipt["status"]) for receipt in receipts] == [("target", "delivered")]
+    assert len(_mail(world, "helper")) == {"quote": 0, "placement": 1}[fault] and stub.posts == []
+    monkeypatch.setattr(owner_relay, "owner_quote", quote)
+    monkeypatch.setattr(delegate_interactions, "place_at_receipt", place)
+    target = _helper_ctx(world, "target", "", "target")
+    target.task_metadata = {"root_task_id": "target", "delegation_role": "root"}
+    _drain(target)
+    assert [entry["msg_id"] for entry in _mail(world, "helper")] == [f"relay:carry:{address}:helper"], "its drain carries"
+
+
+def test_a_retrys_reply_reaches_the_helpers_and_sessions_under_both_of_its_attempts(world, monkeypatch, custody):
+    """A hard-timeout retry (saved by an older version) answers under its logical root: the door carries the Reply to
+    the helpers born under either attempt and frames every open session of the logical tree, the retry's own included.
+    The cascade from the physical attempt alone would miss the session of a helper parented to the earlier attempt;
+    the settled predecessor gets nothing, and the retry no copy of its own Reply."""
+    from ouroboros.delegate_custody_reconcile import tree_open_runs
+    from tests._delegate_start_shared import _Stub, _install, _open_run
+
     _retry(world)  # ``first`` interrupted; ``second`` runs under the logical root ``first``
-    write_task_result(world.root, "helper", "running", chat_id=1, title="helper",
-                      parent_task_id="first", root_task_id="first", delegation_role="subagent")
     assert open_author_intake(world.root, "second", "work:second", attempt=1)
-    delivery = _route(world, "first")  # the old card names the logical root
-    assert (delivery.outcome, delivery.target, delivery.logical) == ("delivered", "second", "first")
-    work_reply.carry_reply_to_members(world.root, delivery)
-    (entry,) = _mail(world, "helper")
-    assert entry["host_carried"] == {"went_to": "second", "context_only": True}
+    _member(world, "early", "first", "first")
+    _member(world, "late", "second", "first")
+    for run, task in (("run-second", "second"), ("run-early", "early"), ("run-late", "late")):
+        _open_run(world.root, run, task_id=task, root_task_id="first")  # a START records its ctx's root
+    assert {run.run_id for run in tree_open_runs(world.root, "second")} == {"run-second", "run-late"}
+    stub = _install(monkeypatch, _Stub(result={"outcome": "delivered", "reason": ""}))
+    address = _door(world, monkeypatch, _reply_row(world, "first"))  # the old card names the logical root
+    for helper in ("early", "late"):
+        (entry,) = _mail(world, helper)
+        assert (entry["msg_id"], entry["host_carried"], entry["source_task_id"]) == (
+            f"relay:carry:{address}:{helper}", {"went_to": ""}, "first")
+    assert sorted(_posts(stub)) == [("run-early", address), ("run-late", address), ("run-second", address)]
     assert not _mail(world, "first"), "the settled predecessor gets nothing"
-    assert [row.get("work_reply") for row in _mail(world, "second")] == [True], "the retry answers; no copy of its own Reply"
+    assert [row.get("work_reply") for row in _mail(world, "second")] == [True], "the retry answers; no copy of its own"
 
 
-def test_the_recipients_drain_catch_up_writes_the_same_passive_copy_once(world, monkeypatch):
-    """The receipt copy and the recipient's drain catch-up (``carry_to_members`` over the held ``work_reply`` row) name
-    the same passive entry, so the catch-up writes nothing new — no repeat, no conflicting bytes."""
-    from ouroboros.owner_relay import carry_to_members, owner_quote, owner_row_address
+def test_the_recipients_drain_and_round_top_write_and_frame_nothing_twice(world, monkeypatch, custody):
+    """The receipt's copies and frames, then the recipient's own drain over its held Reply (``carry_to_members``) and
+    its round top (``place_rows_into_runs``): the same address and relay id, so no member is written again and no
+    session takes a second frame; the round top tells the work once what the host placed in its session. Beside it,
+    a row its source room answered while the work was paused goes down only as passive context: a ``carry-context`` copy that wakes no one, with no frame."""
+    from ouroboros.delegate_interactions import place_rows_into_runs
+    from ouroboros.owner_mailbox import passive_mail
+    from tests._delegate_start_shared import _Stub, _install, _open_run
+    from tests._helper_owner_words_shared import _drain
 
-    row = {"direction": "in", "source": "web", "chat_id": 1, "text": "Use the smaller set.",
-           "ts": "2026-11-23T10:00:00Z", "client_message_id": "owner-reply"}
-    quote = owner_quote(world.root, {**row, "_owner_source_root": str(world.root)}, address=owner_row_address(row))
-    monkeypatch.setattr(work_reply, "_host_quote", lambda *_a: dict(quote))
     _running(world, _root("target"))
-    write_task_result(world.root, "helper", "running", chat_id=1, title="helper",
-                      parent_task_id="target", root_task_id="target", delegation_role="subagent")
     assert open_author_intake(world.root, "target", "work:target", attempt=1)
-    delivery = _route(world, "target")
-    assert delivery.outcome == "delivered"
-    work_reply.carry_reply_to_members(world.root, delivery)
-    assert len(_mail(world, "helper")) == 1
-    # the recipient holds its addressed Reply as inject_relay leaves it, then its drain reconciles the tree
-    held = {**quote["owner_row"], "_owner_source_root": str(world.root), "carried": {"went_to": "", "work_reply": True}}
-    ctx = types.SimpleNamespace(drive_root=world.root, task_id="target", task_attempt=1,
-                                task_metadata={"root_task_id": "target", "delegation_role": "root"},
-                                _held_owner_messages={quote["source"]["address"]: held},
-                                _carriage_memo=None, _last_scheduled_subagents=[])
-    carry_to_members(ctx, delivered=True)
-    assert len(_mail(world, "helper")) == 1, "the catch-up recognizes the receipt copy and writes nothing new"
+    _member(world, "helper", "target", "target")
+    for run, task in (("run-helper", "helper"), ("run-root", "target")):
+        _open_run(world.root, run, task_id=task, root_task_id="target")
+    stub = _install(monkeypatch, _Stub(result={"outcome": "delivered", "reason": ""}))
+    address = _door(world, monkeypatch, _reply_row(world, "target"))
+    assert len(_mail(world, "helper")) == 1 and len(stub.posts) == 2
+    answered = {"chat_id": 1, "direction": "in", "source": "web", "ts": "2026-11-23T09:00:00+00:00",
+                "text": "Said while it was paused", "client_message_id": "handled-1"}
+    handled = owner_relay.owner_row_address(answered)
+    owner_relay.write_relay(world.root, "target", relay_id=f"handled:work-reply:{handled}", note="", chat_id=1,
+                            quotes=[owner_relay.owner_quote(world.root, answered, address=handled)], teller_task_id="",
+                            canonical_root=world.root,
+                            host_carried={"went_to": ROUTED_BY_HEAD, "handled_by_source_room": True})
+    target = _helper_ctx(world, "target", "", "target")
+    target.task_metadata = {"root_task_id": "target", "delegation_role": "root"}
+    _drain(target)
+    assert owner_relay.held_owner_messages(target)[address]["carried"]["work_reply"] is True
+    mail = {entry["msg_id"]: entry for entry in _mail(world, "helper")}
+    assert set(mail) == {f"relay:carry:{address}:helper", f"relay:carry-context:{handled}:helper"}, "nothing twice"
+    assert mail[f"relay:carry-context:{handled}:helper"]["host_carried"] == {
+        "went_to": ROUTED_BY_HEAD, "handled_by_source_room": True}
+    told = place_rows_into_runs(target)
+    assert told == [f"[Host fact: my human's row {address} for session run run-root: delivered]"]
+    assert len(stub.posts) == 2 and handled not in {addr for _run, addr in _posts(stub)}, "no frame twice, none passive"
+    assert place_rows_into_runs(target) == [] and len(stub.posts) == 2
+    assert passive_mail(mail[f"relay:carry-context:{handled}:helper"]), "the room's answered row wakes no one"
+    assert not passive_mail(mail[f"relay:carry:{address}:helper"]), "the Reply is the helper's work's own input"
 
 
 # --- One attempt, several handoffs: a loop's close or dead writer speaks for its own handoff alone --------------------

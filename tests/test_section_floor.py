@@ -1042,8 +1042,9 @@ def test_a_low_start_the_window_cannot_hold_steps_the_body_map_to_its_parts(tmp_
     files = sorted(path for path in Path(core.section_root).rglob("*") if path.is_file())
     pairwise = memory_counterfactual.counterfactual_starts(cold, {"same": syn.snapshot()})
     facts = fresh.low_projection.memory_facts
-    assert pairwise["measured"] and pairwise["arms"]["same"] == {
-        "mode": fresh.initial_mode, "max_room": facts.get("max_room"), "steps": dict(facts["floor"]["steps"]),
+    assert pairwise["measured"] and pairwise["arms"]["same"] == {  # its reduced forms and what holds the room
+        "mode": fresh.initial_mode, "max_room": facts.get("max_room"), "forms": facts["floor"]["forms"],
+        "holding": facts["floor"]["holding"]["tokens"],
         "host": [(row["section_id"], row["tokens_saved"]) for row in facts.get("host_sections_addressed", ())]}
     assert sorted(path for path in Path(core.section_root).rglob("*") if path.is_file()) == files
 
