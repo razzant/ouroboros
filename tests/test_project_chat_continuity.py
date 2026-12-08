@@ -258,7 +258,9 @@ def test_api_state_emits_combined_activities_field(tmp_path, monkeypatch):
 
 
 def test_active_chat_activity_contract_mirrors_direct_turn_shape():
-    from ouroboros.gateway.contracts import ActiveChatActivity, ActiveDirectTurn, StateResponse
+    from typing import get_args, get_type_hints
+
+    from ouroboros.gateway.contracts import ActiveChatActivity, ActiveDirectTurn, ActivityRunTitle, StateResponse
 
     fields = ActiveChatActivity.__annotations__
     additional_keys = {
@@ -272,15 +274,17 @@ def test_active_chat_activity_contract_mirrors_direct_turn_shape():
         "finalization_recovery", "terminal_origin",
         # K8 census facts for every chat (project_id is already a direct-turn field).
         "last_line", "last_line_at", "tool_calls", "detached", "place_origin", "project_name",
+        # A wake title is paired with the census attempt, not an ordinary direct-turn field.
+        "run_title",
         # A moved text Presence turn takes the owner's Pause (#2566).
         "presence_pause",
     }
     assert {key: value for key, value in fields.items() if key not in additional_keys} == ActiveDirectTurn.__annotations__
     assert set(fields) - set(ActiveDirectTurn.__annotations__) == additional_keys
-    from typing import get_type_hints
     hints = get_type_hints(ActiveChatActivity, include_extras=True)
     for key in additional_keys:
         assert "NotRequired" in str(hints[key])
+    assert get_args(hints["run_title"]) == (ActivityRunTitle,)
     assert "active_chat_activities" in StateResponse.__annotations__
 
 

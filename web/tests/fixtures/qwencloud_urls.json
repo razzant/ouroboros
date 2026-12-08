@@ -1,0 +1,48 @@
+{
+ "_about": "QwenCloud pay-as-you-go Base URL spellings: the one exact set ouroboros/qwencloud.py is_qwencloud_payg and web/modules/qwencloud_preset.js isQwenCloudUrl both accept (#5018); key_moves: [saved Base URL, new Base URL, whether a QwenCloud key's kept key would move] for qwencloud_key_moves and qwenCloudDraftProblem, both rows carrying the profile.",
+ "accepted": [
+  "https://maas.qwencloudapi.com/compatible-mode/v1",
+  "https://ap-southeast-1.maas.qwencloudapi.com/compatible-mode/v1",
+  "https://cn-beijing.maas.qwencloudapi.com/compatible-mode/v1",
+  "https://eu-central-1.maas.qwencloudapi.com/compatible-mode/v1",
+  "https://cn-hongkong.maas.qwencloudapi.com/compatible-mode/v1",
+  "https://ap-northeast-1.maas.qwencloudapi.com/compatible-mode/v1",
+  "https://us-east-1.maas.qwencloudapi.com/compatible-mode/v1",
+  "https://eu-central-1.maas.qwencloudapi.com/compatible-mode/v1/",
+  "HTTPS://EU-Central-1.MAAS.QwenCloudAPI.com/compatible-mode/v1",
+  "  https://us-east-1.maas.qwencloudapi.com/compatible-mode/v1\n"
+ ],
+ "rejected": [
+  "https://eu-central-1.maas.qwencloudapi.com./compatible-mode/v1",
+  "https://eu-central-1.maas.qwencloudapi.com:443/compatible-mode/v1",
+  "https://eu-central-1.maas.qwencloudapi.com:/compatible-mode/v1",
+  "https://eu-central-1.maas.qwencloudapi.com//compatible-mode/v1",
+  "https://eu-central-1.maas.qwencloudapi.com/compatible-mode/./v1",
+  "https://eu-central-1.maas.qwencloudapi.com/compatible-mode/v1/../v1",
+  "https://eu-central-1.maas.qwencloudapi.com/compatible-mode/v1//",
+  "https://eu-central-1.maas.qwencloudapi.com/Compatible-Mode/v1",
+  "https://eu-central-1.maas.qwencloudapi.com/compatible-mode/v1?",
+  "https://eu-central-1.maas.qwencloudapi.com/compatible-mode/v1#",
+  "https://user@eu-central-1.maas.qwencloudapi.com/compatible-mode/v1",
+  "http://eu-central-1.maas.qwencloudapi.com/compatible-mode/v1",
+  "https://token-plan.maas.qwencloudapi.com/compatible-mode/v1",
+  "https://eu-west-9.maas.qwencloudapi.com/compatible-mode/v1",
+  "https://eu-central-1.maas.qwencloudapi.com/v1",
+  "https://eu-central-1.maas.qwencloudapi.com/compatible-mode/v1/chat",
+  "https://eu-central-1.maas.qwencloudapi.com/compatible-mode/\tv1",
+  "https://eu-central-1.maas.qwencloudapi.com%2E/compatible-mode/v1",
+  "https://qwen.example/compatible-mode/v1",
+  "https://llm.example.com/v1",
+  "http://127.0.0.1:8080/v1",
+  "https://[eu-central-1.maas.qwencloudapi.com/compatible-mode/v1",
+  "",
+  "not a url"
+ ],
+ "key_moves": [
+  ["https://eu-central-1.maas.qwencloudapi.com/compatible-mode/v1", "https://eu-central-1.maas.qwencloudapi.com/compatible-mode/v1/", false],
+  ["https://eu-central-1.maas.qwencloudapi.com/compatible-mode/v1", "HTTPS://EU-CENTRAL-1.MAAS.QWENCLOUDAPI.COM/compatible-mode/v1", false],
+  ["https://eu-central-1.maas.qwencloudapi.com/compatible-mode/v1", " https://eu-central-1.maas.qwencloudapi.com/compatible-mode/v1/\n", false],
+  ["https://eu-central-1.maas.qwencloudapi.com/compatible-mode/v1", "https://us-east-1.maas.qwencloudapi.com/compatible-mode/v1", true],
+  ["https://maas.qwencloudapi.com/compatible-mode/v1", "https://ap-southeast-1.maas.qwencloudapi.com/compatible-mode/v1", true]
+ ]
+}

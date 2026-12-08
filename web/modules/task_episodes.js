@@ -15,6 +15,17 @@ import { fmt, tr } from './i18n.js';
 import { outcomeTone } from './task_phase_chip.js';
 import { attemptOf, keepsHeldLine, ownsClosingSentence, repeatsTiedSentence } from './settled_card.js';
 
+export const workTitle = (name, ownTimeTitle) => name && ownTimeTitle === true ? tr('task.title.own_time', 'Own time') : name;
+
+// This title and its stamp travel together. An unnumbered queue row is not its census row.
+export function verifiedRunTitle(activity, taskId, attempt) {
+    const title = activity?.run_title;
+    return taskId && activity?.activity_id === taskId && activity.kind !== 'presence'
+        && Number.isSafeInteger(attempt) && attempt >= 0 && activity.task_attempt === attempt
+        && title?.task_attempt === attempt && typeof title.text === 'string' && title.text.trim()
+        ? title : null;
+}
+
 export function admittedSuccessor(row) {
     const admitted = (link) => (link && typeof link === 'object' && link.state === 'admitted' ? link.successor_task_id : '');
     return String(admitted(row?.continued_by) || admitted(row?.continuation_offer) || '').trim();
@@ -32,11 +43,16 @@ function withoutContinue(name) {
  *  never by the host's "Continue: " prefix; a continuation of a work nobody named yet says so: the host names such a
  *  work by its own id (the work's name is its `work_id`), never a guess from the shape of a name. Any other run is
  *  named by its own name as written: an author's "Continue: …" is theirs. */
-export function continuedRunName(task, work = null) {
+export function continuedRunName(task, work = null, projected = null) {
     const stamped = task?.metadata?.continuation;
     const facts = stamped && typeof stamped === 'object' ? stamped : {};
     const continued = Boolean(facts.work_id) || Boolean(work?.work_id && work.episode?.task_id && work.episode.task_id !== work.work_id);
     const own = String(task?.suggested_name || task?.title || '').trim();
+    if (!continued && projected) {
+        const authored = String(task?.title || '').trim();
+        return projected.own_time_title === true && authored
+            ? authored : workTitle(projected.text, projected.own_time_title);
+    }
     if (!continued) return own;
     const shown = withoutContinue(work?.name || facts.work_name || own);
     const workId = String(work?.work_id || facts.work_id || '');
@@ -57,13 +73,20 @@ const cutTo80 = (text) => Array.from(text).slice(0, 80).join('');
  *  work's own record says as its `title`, all a reload knows of one (`project_naming.work_name_adopted`). The one title
  *  no author wrote is an admitted successor's: either the chain (`successor`) or the record's admission stamp
  *  (`admission`, the subject it proved) identifies the host title. There a plain announcement can name the episode;
- *  the subject stays beside that name, for the work's head. A prefix alone proves nothing. */
-export function namedFacts(previous, name, title, successor = false, modelCoined = false) {
+ *  the subject stays beside that name, for the work's head. A prefix alone proves nothing.
+ *  `frame` is the task_named frame or row that said this name, read for two facts. Its `own_time_title: true`
+ *  is the host's stamp that it selected this name: only a name it stamps is translated. A kept name keeps its own
+ *  stamp while it stays the same words; an adoption, a changed value or an unstamped announcement carries none,
+ *  whatever its words. `model_coined: true` says the namer saved these very words; it holds while they stay. */
+export function namedFacts(previous, name, title, successor = false, frame = {}) {
     const { name: held, title: recorded } = previous || {};
-    const adopted = name && title === name ? name : previous?.adopted;
+    const adopting = Boolean(name) && title === name;
+    const adopted = adopting ? name : previous?.adopted;
     const kept = adopted || (!successor && !previous?.admission && held === recorded && held);
-    const next = { ...previous, name: kept || name, ...(adopted && { adopted }) };
-    if (modelCoined === true && name === next.name) next.coinedName = name;
+    const { own_time_title: stamp, model_coined: coined } = frame || {};
+    const stamped = kept ? !adopting && kept === held && previous?.ownTimeTitle === true : stamp === true;
+    const next = { ...previous, name: kept || name, ownTimeTitle: stamped, ...(adopted && { adopted }) };
+    if (coined === true && name === next.name) next.coinedName = name;
     else if (next.coinedName !== next.name) delete next.coinedName;
     return next;
 }
@@ -78,14 +101,18 @@ export function noteEpisodeFacts(previous = {}, row = {}) {
     if (previous.attempt != null && (attempt == null || attempt < previous.attempt)) return previous;
     // Same task, new physical attempt: keep its work name, not the prior interval or outcome.
     const next = attempt == null || attempt === previous.attempt ? { ...previous }
-        : { name: previous.name, attempt, ...Object.fromEntries(['title', 'admission', 'adopted', 'coinedName']
-            .filter((key) => previous[key]).map((key) => [key, previous[key]])) };
+        : { name: previous.name, attempt, ...(previous.ownTimeTitle === true ? { ownTimeTitle: true } : {}),
+            ...Object.fromEntries(['title', 'admission', 'adopted', 'coinedName']
+                .filter((key) => previous[key]).map((key) => [key, previous[key]])) };
     const own = ofRecord(row);
     const name = String(row.suggested_name || row.task_name || (own && row.title) || '').trim();
     // An older row cannot take back the author's adoption, nor another row's copy (a Main mirror, a replayed answer) the
-    // name the work's own record titled: that record is the one word on its current name.
+    // name the work's own record titled: that record is the one word on its current name. The host's stamp travels
+    // only with the very name it selected (`own_time_title` beside `suggested_name`), never inferred from equal words.
     if (name && !next.adopted && (own || !next.title)) {
         next.name = name;
+        if (row.suggested_name && row.own_time_title === true) next.ownTimeTitle = true;
+        else delete next.ownTimeTitle;
         if (next.coinedName !== name) delete next.coinedName;
     }
     if (own && row.title) {
@@ -173,6 +200,7 @@ const standsIn = (episode, equal = true) => Boolean(episode.name) && !episode.ti
  *  80 characters: with no longer line its sentence is shown whole. */
 export function episodeHead(episode = {}, portal = false) {
     const name = episode.name || '';
+    if (name && episode.ownTimeTitle === true) return workTitle(name, true);  // the host's selected name, never a sentence
     if (!standsIn(episode, !portal)) return portal ? shownWords(name) : name;
     return portal ? shownWords(episode.line || episode.summary) : episode.line ? shownWords(episode.line) : name;
 }
@@ -323,7 +351,9 @@ export function createTaskEpisodes({ records, reanchor, activity, follow = () =>
         if (record.ownStartedAt === undefined && record.root.dataset.ts) record.ownStartedAt = Number(record.root.dataset.ts);
         record.episode ||= {};
         // Its own name only: once in a chain, suggestedName carries the work's borrowed one.
-        if (!record.episodeName) record.episode.name ||= record.suggestedName || '';
+        if (!record.episodeName && !record.episode.name && record.suggestedName) {
+            Object.assign(record.episode, { name: record.suggestedName, ownTimeTitle: record.ownTimeTitle });
+        }
         const successorId = [...predecessors].find(([, predecessor]) => predecessor === record.groupId)?.[0];
         if (successorId && records.get(successorId)) return sync(records.get(successorId));
         const chain = chainOf(record.groupId).map((id) => records.get(id)).filter(Boolean);
@@ -332,28 +362,36 @@ export function createTaskEpisodes({ records, reanchor, activity, follow = () =>
         if (!chain.length) {
             const { episode } = record;
             const portal = isPortal(record), shown = episodeHead(episode, portal);
-            if (!portal && shown === episode.name && !record.lineHead && episode.title !== episode.name) return false;
+            // The stamp is its own fact: in English the selected name and its translation read the same.
+            const stamped = episode.ownTimeTitle === true, restamped = Boolean(record.ownTimeTitle) !== stamped;
+            if (!portal && shown === episode.name && !record.lineHead && episode.title !== episode.name
+                && !restamped) return false;
             record.lineHead = shown !== episode.name;
-            return head(record, shown);
+            record.ownTimeTitle = stamped;
+            return head(record, shown) || restamped;
         }
         let changed = false;
         // The work keeps its first name (a successor's own "Continue: …" title is the mechanism's); a closing
         // sentence standing in for one gives way to the subject the host admitted its successor under.
         const first = chain[0].episode || {};
+        const earliest = chain[0];
         const sentence = [first.summary, first.line, first.cut?.name];  // a legacy Continue may only repeat it
         const subject = standsIn(first)
             ? [...chain.slice(1), record].map((r) => r.episode?.admission || continuedSubject(r.episode?.name))
                 .find(value => value && !sentence.includes(value)) : '';
         const portal = isPortal(record);
+        // The work's head carries the host's stamp only where its first name does; an admitted subject is authored.
+        const ownTimeTitle = !subject && (first.name ? first.ownTimeTitle === true
+            : Boolean(earliest.suggestedName) && earliest.ownTimeTitle === true);
         const name = (subject && (portal ? shownWords(subject) : subject)) || episodeHead(first, portal)
-            || chain[0].suggestedName || chain[0].titleEl?.textContent || '';
-        if (name && record.episodeName !== name) {
-            record.episodeName = name;
-            record.suggestedName = name;
+            || workTitle(earliest.suggestedName, earliest.ownTimeTitle) || earliest.titleEl?.textContent || '';
+        const restamped = Boolean(name) && Boolean(record.ownTimeTitle) !== ownTimeTitle;
+        if (name && (record.episodeName !== name || restamped)) {
+            Object.assign(record, { episodeName: name, suggestedName: name, ownTimeTitle });
             changed = true;
         }
-        if (name && record.titleEl.textContent !== name) {
-            record.titleEl.textContent = name;
+        if (name && (record.titleEl.textContent !== name || restamped)) {
+            if (record.titleEl.textContent !== name) record.titleEl.textContent = name;
             renamed(record);  // an unnamed successor's latest line stood in for its title; its owner restores the line
             changed = true;
         }
@@ -386,14 +424,16 @@ export function createTaskEpisodes({ records, reanchor, activity, follow = () =>
 
     return {
         /** Naming belongs with the chain: physical names and the work heading differ. */
-        rename(record, name, title, modelCoined) {
+        rename(record, name, title, frame = {}) {
             if (!record || record.isSubagent) return false;
-            record.episode = namedFacts(record.episode, name, title, predecessors.has(record.groupId), modelCoined);
+            record.episode = namedFacts(record.episode, name, title, predecessors.has(record.groupId), frame);
             if (record.episodeName) return sync(record);
             const shown = episodeHead(record.episode, isPortal(record));
             record.lineHead = shown !== record.episode.name;
+            const stamped = record.episode.ownTimeTitle === true;
             const titleChanged = Boolean(record.titleEl && record.titleEl.textContent !== shown);
-            let changed = record.suggestedName !== shown || titleChanged;
+            let changed = record.suggestedName !== shown || titleChanged || Boolean(record.ownTimeTitle) !== stamped;
+            record.ownTimeTitle = stamped;
             record.suggestedName = shown;
             if (titleChanged) record.titleEl.textContent = shown;
             changed = Boolean(renamed(record)) || changed;  // the owner restores a line deferred until the card had a name

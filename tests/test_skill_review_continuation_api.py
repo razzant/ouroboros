@@ -371,6 +371,7 @@ def test_a_repeated_continuation_of_earlier_files_joins_under_the_reviewed_bytes
     from ouroboros.skill_loader import find_skill
     from ouroboros.tools import skill_exec
     from ouroboros.tools.registry import ToolContext
+    from tests.test_review_skill import _at_once
     from tests.test_skill_review_runner import _reset_queue
 
     door = skill_door
@@ -421,8 +422,10 @@ def test_a_repeated_continuation_of_earlier_files_joins_under_the_reviewed_bytes
         busy, joined, answer = ask(**choice)
         assert not busy and joined == {"record_id": record_id, "content_hash": hash_a}, answer
         assert review_ledger.load_record(door.drive, record_id)["subject"]["tree_sha"] == joined["content_hash"]
-        if consumer == "tool":  # the printed reference reads the record at $0
-            assert ask(review_reference=joined)[2].startswith("Recorded skill review read at $0"), answer
+        if consumer == "tool":  # the printed reference reads the record at $0 while the continued reviewer works
+            read = _at_once(lambda: ask(review_reference=joined)[2])
+            assert read.startswith("Recorded skill review read at $0"), read
+            assert json.loads(read.split("\n", 1)[1])["state"] == "pending", read
         busy, ordinary, answer = ask()  # a new review of B
         assert busy and "record_id" not in ordinary, answer
         if consumer == "page":

@@ -451,6 +451,24 @@ class PageRooms:
             self._placed = frozenset(int(c) for c in place_room_chats(self.root))
         return self._placed
 
+    def with_saved_publication(self, endings, result: dict) -> dict:
+        """``result`` for a history read that lands between a publication's two saves (``terminal_projection._append_project``:
+        the chat row, then the marker). The saved root row only shows that this attempt's card is published; its sending is
+        proven again from the sender's receipt (``sent_room``: this attempt, the answer stored now, the room it has now),
+        never copied from that row. A view for this page alone: nothing is written, and a saved marker is never replaced."""
+        from ouroboros.terminal_time import same_attempt_witness, task_attempt_witness
+        from supervisor.terminal_delivery import terminal_answer_receipts
+
+        ready, attempt = result.get("canonical_terminal_projection_ready"), recorded_attempt(result)
+        if (not finished_unsigned(result) or publication_for_attempt(result) or not isinstance(ready, dict)
+                or not same_attempt_witness(task_attempt_witness(result), ready.get("attempt"))
+                or not any(row.get("historical_terminal") and row.get("summary_kind") == "terminal_root_projection"
+                           and matches_history_attempt(row, attempt) for row in endings)):
+            return result
+        sent = sent_room(self.root, result, terminal_answer_receipts(self.root, result["task_id"]), rooms=self)
+        return result if sent is None else {**result, "canonical_terminal_projection": {
+            "attempt": ready["attempt"], "task_attempt": attempt, "answer_sent_to": sent}}
+
     def binding_chat(self, task_id: str) -> int:
         return self._ensure_resolver().binding_chat(task_id)
 
@@ -481,7 +499,7 @@ def answer_room(root, row, *, strict: bool = False, rooms=None) -> int | None:
         return 0
 
 
-def sent_room(root, row, receipts, *, strict: bool = False) -> dict | None:
+def sent_room(root, row, receipts, *, strict: bool = False, rooms=None) -> dict | None:
     """The room and answer this attempt's stored model final reached beside its author's finish without sign-off, else
     ``{}`` (unconfirmed, never denied); ``None`` where the card states neither (no such finish, or no local final owed:
     ``answer_room``). Only the native sender's own receipt proves it (``terminal_outbox.model_answer_receipt_identity``:
@@ -489,16 +507,17 @@ def sent_room(root, row, receipts, *, strict: bool = False) -> dict | None:
     addressed source confirms it (``read_emitted_answer``). An adopted recovery binds its own way
     (``terminal_projection.bind_recovered_answer_delivery``); text, ids, times and host bytes prove nothing here.
     ``strict``: a reading that failed now (the room rule, the stored answer, a matching receipt's source) raises
-    ``OSError`` instead of ``{}``, so a durable receipt is kept for the next pass; a checked mismatch is ``{}``."""
+    ``OSError`` instead of ``{}``, so a durable receipt is kept for the next pass; a checked mismatch is ``{}``.
+    ``rooms``: a history page's one resolver, which also names the stored words its compact view omits."""
     from ouroboros.terminal_outbox import InvalidAnswerSource, model_answer_receipt_identity, read_emitted_answer
 
-    if not finished_unsigned(row) or (room := answer_room(root, row, strict=strict)) is None:
+    if not finished_unsigned(row) or (room := answer_room(root, row, strict=strict, rooms=rooms)) is None:
         return None
     attempt, delivered = recorded_attempt(row), (receipts or {}).get("delivered") or ()
     if not room or attempt is None or row.get("terminal_origin") != "model_final" or row.get("finalization_recovery"):
         return {}
     try:
-        answer_id, text = current_answer(root, row, attempt) if delivered else (None, None)
+        answer_id, text = current_answer(root, row, attempt, rooms=rooms) if delivered else (None, None)
     except Exception as exc:
         if strict:
             raise OSError("the stored answer is unreadable now") from exc
@@ -594,8 +613,8 @@ def same_attempt_ending(result: dict, current: dict, offer, *, final: bool, room
             ending[key] = dict(result[key])
     if isinstance(result.get("body_adoptions"), list):  # its settled adoptions, read beside its Reviews
         ending["body_adoptions"] = [dict(row) for row in result["body_adoptions"] if isinstance(row, dict)]
-    ending.update({key: str(result[key]) for key in ("wake_summary", "suggested_name", "title", "schedule_name", "terminal_origin")
-                   if result.get(key)})  # a name always beside its title: a title alone is never a row's name
+    ending.update(recorded_task_name(result))
+    ending.update({key: str(result[key]) for key in ("wake_summary", "schedule_name", "terminal_origin") if result.get(key)})
     if schedule_report_run(result):
         ending.pop("wake_summary", None)
         ending["schedule_report_only"] = True
@@ -622,18 +641,41 @@ def apply_current_ending(row: dict, facts: dict) -> None:
     """Backfill current metadata without replacing a same-attempt publication's notice."""
     if isinstance(notice := row.get("completion_notice"), dict) and facts.get("completion_notice"):
         facts = {**facts, "completion_notice": {**facts["completion_notice"], **notice}}
+    if facts.get("suggested_name") and not facts.get("own_time_title"):
+        row.pop("own_time_title", None)  # absence in the selected name supersedes an earlier stamp
     if row.get("msg_type"):  # a links, media or card row owns its own heading and is never a convertible task card
         facts = {key: value for key, value in facts.items()
                  if key not in {"title", "convertible_to_project", "main_message_sent"}}
     row.update(facts)
 
 
+def recorded_task_name(row: dict) -> dict:
+    """Project a name from one record. An authored title never inherits the clock's stamp."""
+    name, title = (str(row.get(key) or "").strip() for key in ("suggested_name", "title"))
+    return {**({"suggested_name": name} if name else {}), **({"title": title} if title else {}),
+            **({"own_time_title": True} if name and not title and row.get("own_time_title") is True else {})}
+
+
+def restate_copied_endings(endings, result: dict, truth: dict) -> dict:
+    """``truth``, after each root receipt among ``endings`` that copies its publication's ending details
+    (``remember_terminal``) for the stored result's own final attempt takes it as that attempt's summary does
+    (``apply_current_ending``). Its sending beside an author's finish and its Continue offer are read now: a copy frozen
+    at publication would outrank the carrier it duplicates and state neither. Unread or another attempt's: unchanged."""
+    if truth.get("outcome_final") is True:
+        attempt = recorded_attempt(result)
+        for row in endings:
+            if (row.get("historical_terminal") and row.get("summary_kind") == "terminal_root_projection"
+                    and "outcome_axes" in row and matches_history_attempt(row, attempt)):
+                apply_current_ending(row, truth)
+    return truth
+
+
 def recorded_ending_labels(row: dict) -> dict:
     """The names, place and quiet flags that survive on both a summary and its compact replay row."""
     report_only = row.get("schedule_report_only") is True or schedule_report_run(row)
-    labels = {key: str(row[key]) for key in ("wake_summary", "suggested_name", "title", "schedule_name",
-                                             "initiator", "continue_requester")
-              if row.get(key) and (key != "wake_summary" or not report_only)}
+    labels = recorded_task_name(row)
+    labels.update({key: str(row[key]) for key in ("wake_summary", "schedule_name", "initiator", "continue_requester")
+                   if row.get(key) and (key != "wake_summary" or not report_only)})
     if report_only:
         labels["schedule_report_only"] = True
     if isinstance(row.get("place_origin"), dict):

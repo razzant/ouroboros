@@ -518,7 +518,12 @@ def test_a_refused_plan_choice_keeps_the_unselected_participants_offer(plan_sess
     offers = _eventually(offered, lambda rows: len(rows) == 2, "both stopped plan seats offered")
     selected = next(row for row in offers if row["seat_id"] == "s2")
     unselected = next(row for row in offers if row["seat_id"] == "s3")
+    # Both offers can precede the last reply hook's completion claim (``completion_announced``) in this same record. A
+    # worker leaves custody only after its hook returned: with both gone, only this test's own calls can write it.
+    _eventually(_live_operations, {selected["operation_id"], unselected["operation_id"]}.isdisjoint,
+                "both stopped seats' workers finishing")
     before, posts = read(), list(h.engine.turns)
+    assert len(posts) == 2
     if missing == "expired":
         window = review_continuation._window_end
         monkeypatch.setattr(review_continuation, "_window_end", lambda custody, invocation: (

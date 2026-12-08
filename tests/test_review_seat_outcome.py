@@ -418,6 +418,182 @@ def test_the_real_producer_does_not_retry_its_failed_save_in_the_initial_wait(tm
         pending["operation_id"], "[]\nNO_FINDINGS", 2, ["paid-response"])
 
 
+@pytest.mark.parametrize("prompt_failures", [0, 1, 3], ids=["ordinary", "first-write-fails", "held-until-written"])
+def test_a_prompt_whose_write_failed_is_saved_from_its_sent_words_before_its_answer_settles(
+        tmp_path, monkeypatch, prompt_failures):
+    """A saved answer keeps its assignment after the writer ends: never sent or written again, never rebuilt."""
+    from ouroboros import review_substrate
+    from ouroboros.review_operation import collect_recorded_review_actor
+
+    sends, sent_messages, writes, real = [], [], [], review_substrate.persist_call
+    class Answer:
+        def chat(self, **kwargs):
+            sends.append("paid-response")
+            sent_messages.append(kwargs.get("messages"))
+            return {"content": "[]\nNO_FINDINGS"}, {"provider": "openai", "cost": 0.25}
+
+    def persist(*args, **kwargs):
+        call_id = str(kwargs.get("call_id", ""))
+        writes.append(call_id)
+        # Only the seat's own prompt fails; a pending row's synthetic failure record is another operation.
+        own_prompts = [c for c in writes if c.endswith("_prompt") and "_error" not in c]
+        if call_id in own_prompts and len(own_prompts) <= prompt_failures:
+            raise OSError("prompt store briefly unavailable")
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(review_substrate, "persist_call", persist)
+    monkeypatch.setattr("ouroboros.review_wave.SAVE_RETRY_FIRST_SEC", 3600.0)  # only a deliberate read nudges
+    request = ReviewRequest(surface="multi_model_review", task_id="prompt-held", retry_key="prompt-held", goal="g",
+                            policy={"parts": ["result"]})
+    slot = ReviewSlot("seat", "test/model", native_retrieval_override=False)
+    coordinator = ReviewCoordinator(llm=Answer(), drive_root=tmp_path, usage_ctx=SimpleNamespace(drive_root=tmp_path))
+    [first] = coordinator.run(request, [slot]).actors
+    def collect(ctx=None):
+        return collect_recorded_review_actor(tmp_path, task_id=request.task_id, surface=request.surface,
+                                            row=first, retry_key=request.retry_key, usage_ctx=ctx)
+
+    if prompt_failures > 2:  # the answer is saved and its prompt is not: held, never ready, never resent
+        assert first["outcome"]["status"] == "pending" and collect()["operation_state"] == "in_flight"
+        [entry] = review_custody._ACTIVE.values()
+        collect(coordinator.usage_ctx)
+        assert entry.event.wait(10)
+    else:
+        assert (first["status"], first["outcome"]["status"]) == ("ok", "responded")
+    operation = first["operation_id"]
+    def own(kind):
+        return writes.count(f"{operation}_{kind}")
+
+    assert not review_custody._ACTIVE and sends == ["paid-response"]
+    assert (own("prompt"), own("response")) == (prompt_failures + 1, 1)
+    landed = collect()  # the worker has ended: an address read, no model call
+    assert landed["operation_state"] != "custody_lost", landed.get("error")
+    assert (landed["operation_id"], landed["raw_text"]) == (operation, "[]\nNO_FINDINGS")
+    [replayed] = coordinator.run(request, [slot]).actors
+    assert (replayed["operation_id"], replayed["raw_text"]) == (operation, "[]\nNO_FINDINGS")
+    _manifest, prompt, _refs = read_call_payload(tmp_path, task_id=request.task_id, call_id=f"{operation}_prompt")
+    assert prompt["messages"] == sent_messages[0]  # the sent words, not a request/slot reconstruction
+    assert sends == ["paid-response"] and (own("prompt"), own("response")) == (prompt_failures + 1, 1)
+
+
+def test_a_reader_without_the_writers_registry_keeps_a_saved_answer_whose_prompt_is_still_held(tmp_path, monkeypatch):
+    """Answer saved, prompt held: another process's reader names a gap while the holder lives, a loss once it is
+    dead; after the prompt lands the same operation returns its words with no call, and a second read is the same."""
+    from ouroboros import review_operation, review_substrate
+    from ouroboros.review_operation import collect_recorded_review_actor
+
+    sends, writes, real = [], [], review_substrate.persist_call
+    class Answer:
+        def chat(self, **_kwargs):
+            sends.append("paid-response")
+            return {"content": "[]\nNO_FINDINGS"}, {"provider": "openai", "cost": 0.25}
+
+    def persist(*args, **kwargs):
+        call_id = str(kwargs.get("call_id", ""))
+        writes.append(call_id)
+        own_prompts = [c for c in writes if c.endswith("_prompt") and "_error" not in c]
+        if call_id in own_prompts and len(own_prompts) <= 3:
+            raise OSError("prompt store briefly unavailable")
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(review_substrate, "persist_call", persist)
+    monkeypatch.setattr("ouroboros.review_wave.SAVE_RETRY_FIRST_SEC", 3600.0)  # only a deliberate read nudges
+    request = ReviewRequest(surface="multi_model_review", task_id="prompt-held-elsewhere",
+                            retry_key="prompt-held-elsewhere", goal="g", policy={"parts": ["result"]})
+    slot = ReviewSlot("seat", "test/model", native_retrieval_override=False)
+    coordinator = ReviewCoordinator(llm=Answer(), drive_root=tmp_path, usage_ctx=SimpleNamespace(drive_root=tmp_path))
+    [first] = coordinator.run(request, [slot]).actors
+    operation, [entry] = first["operation_id"], review_custody._ACTIVE.values()
+    assert first["outcome"]["status"] == "pending" and writes.count(f"{operation}_response") == 1
+    with pytest.raises(FileNotFoundError):
+        read_call_payload(tmp_path, task_id=request.task_id, call_id=f"{operation}_prompt")
+
+    def elsewhere(holder, task_id=request.task_id):  # another process: no registry entry; its holder probes as given
+        with monkeypatch.context() as other:
+            other.setattr(review_custody, "_ACTIVE", {})
+            other.setattr(review_operation, "controller_state", lambda *_args, **_kwargs: holder)
+            return collect_recorded_review_actor(tmp_path, task_id=task_id, surface=request.surface,
+                                                row=first, retry_key=request.retry_key)
+
+    for holder in ("alive", "unknown"):
+        gap = elsewhere(holder)
+        assert (gap["operation_id"], gap["operation_state"], gap.get("raw_text") or "") == (operation, "in_flight", "")
+        assert elsewhere(holder, task_id="unrelated-task")["operation_state"] == "custody_lost"
+    assert elsewhere("dead")["operation_state"] == "custody_lost"  # the sent words ended with their only holder
+    collect_recorded_review_actor(tmp_path, task_id=request.task_id, surface=request.surface, row=first,
+                                  retry_key=request.retry_key, usage_ctx=coordinator.usage_ctx)  # the writer's nudge
+    assert entry.event.wait(10)
+    landed = elsewhere("dead")  # the prompt stands now: an address read, whoever held it
+    assert (landed["operation_id"], landed["status"], landed["raw_text"]) == (operation, "ok", "[]\nNO_FINDINGS")
+    assert elsewhere("dead") == landed and sends == ["paid-response"]
+    assert (writes.count(f"{operation}_prompt"), writes.count(f"{operation}_response")) == (4, 1)
+
+
+def test_an_early_reservation_whose_settlement_failed_keeps_a_held_answer_bound_by_its_attempt(tmp_path, monkeypatch):
+    """#5020: the wave's attempt row was never rewritten (``settle_attempt`` refused), so a reader holds only the
+    early reservation, without ``recovery_binding``. The attempt that reserved that operation on that seat binds it:
+    pending while its owner lives, no words before the saved prompt, the same answer after it with no second call."""
+    from ouroboros import review_operation, review_substrate
+    from ouroboros.review_operation import collect_recorded_review_actor
+    from ouroboros.tools.parallel_review import _reserved_actor_row
+
+    sends, writes, real = [], [], review_substrate.persist_call
+    class Answer:
+        def chat(self, **_kwargs):
+            sends.append("paid-response")
+            return {"content": "[]\nNO_FINDINGS"}, {"provider": "openai", "cost": 0.25}
+
+    def persist(*args, **kwargs):
+        call_id = str(kwargs.get("call_id", ""))
+        writes.append(call_id)
+        if call_id.endswith("_prompt") and "_error" not in call_id and writes.count(call_id) <= 3:
+            raise OSError("prompt store briefly unavailable")
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(review_substrate, "persist_call", persist)
+    monkeypatch.setattr("ouroboros.review_wave.SAVE_RETRY_FIRST_SEC", 3600.0)
+    request = ReviewRequest(surface="multi_model_review", task_id="early-row", retry_key="early-row", goal="g",
+                            policy={"parts": ["result"]})
+    slot = ReviewSlot("seat", "test/model", native_retrieval_override=False)
+    coordinator = ReviewCoordinator(llm=Answer(), drive_root=tmp_path, usage_ctx=SimpleNamespace(drive_root=tmp_path))
+    [first] = coordinator.run(request, [slot]).actors
+    operation, [entry] = first["operation_id"], review_custody._ACTIVE.values()
+    early = _reserved_actor_row(slot, operation)
+    assert first["outcome"]["status"] == "pending" and "recovery_binding" not in early
+
+    def attempt(*rows):
+        return SimpleNamespace(review_owner_pid=2 ** 22 + 7, review_owner_session_id="writer", paid=True,
+                               tool_name="review_change", task_id=request.task_id, review_retry_key=request.retry_key,
+                               triad_raw_results=list(rows), scope_raw_result=None)
+
+    def elsewhere(holder, owner, task_id=request.task_id):
+        with monkeypatch.context() as other:
+            other.setattr(review_custody, "_ACTIVE", {})
+            other.setattr(review_operation, "controller_state", lambda *_args, **_kwargs: holder)
+            return collect_recorded_review_actor(tmp_path, task_id=task_id, surface=request.surface, row=early,
+                                                retry_key=request.retry_key, attempt=owner)
+
+    own = attempt(early)
+    for holder in ("alive", "unknown"):
+        gap = elsewhere(holder, own)
+        assert (gap["operation_id"], gap["operation_state"], gap.get("raw_text") or "") == (operation, "in_flight", "")
+        # Another address holds no producer outcome of its own: that seat is proven unreached there
+        # (no loss) — ``_unreached_reservation``'s path, not this guard's, so the row stays owed.
+        foreign = elsewhere(holder, own, task_id="unrelated-task")
+        assert foreign["operation_state"] != "custody_lost"
+        assert not (foreign.get("raw_text") or "")
+        assert elsewhere(holder, None)["operation_state"] == "custody_lost"  # no attempt proves nothing
+        other_seat = {**early, "slot_id": "another-seat"}
+        assert elsewhere(holder, attempt(other_seat))["operation_state"] == "custody_lost"
+        assert elsewhere(holder, attempt())["operation_state"] == "custody_lost"  # an attempt that never reserved it
+    assert elsewhere("dead", own)["operation_state"] == "custody_lost"
+    collect_recorded_review_actor(tmp_path, task_id=request.task_id, surface=request.surface, row=first,
+                                  retry_key=request.retry_key, usage_ctx=coordinator.usage_ctx)  # the writer's nudge
+    assert entry.event.wait(10)
+    landed = elsewhere("dead", own)
+    assert (landed["operation_id"], landed["status"], landed["raw_text"]) == (operation, "ok", "[]\nNO_FINDINGS")
+    assert elsewhere("dead", own) == landed and sends == ["paid-response"]
+
+
 from tests.test_plan_task_tool import harness as plan_harness  # noqa: E402, F401 — shared fixture
 
 
