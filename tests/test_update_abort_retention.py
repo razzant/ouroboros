@@ -244,12 +244,15 @@ def test_unknown_old_process_is_not_recovered_by_the_retention_marker(tmp_path, 
 
 @pytest.mark.parametrize("source_failure", ["corrupt", "missing", "unreadable"])
 def test_failed_source_conversion_releases_lease_but_remains_explicitly_held(tmp_path, monkeypatch, source_failure):
-    from ouroboros.project_lease import running_project_ids
+    from ouroboros.project_lease import lane_holders
 
     system = _system(tmp_path, monkeypatch)
     system.saved()
-    system.workers.RUNNING["saved"]["task"]["project_id"] = "saved-project"
-    assert running_project_ids(system.workers.RUNNING.values()) == {"saved-project"}
+    (tmp_path / "saved-folder").mkdir()
+    folder = str(tmp_path / "saved-folder")
+    system.workers.RUNNING["saved"]["task"].update(project_id="saved-project", workspace_root=folder,
+                                                   workspace_mode="external")
+    assert lane_holders(system.workers.RUNNING.values(), [])[("folder", folder)] == {"saved"}
     assert system.control._quiesce_repo_writers("auto_merge") == []
     # Source bytes disappear after successful retention; no clean retry may
     # replace the interrupted thought, even though its OS process is dead.
@@ -273,7 +276,7 @@ def test_failed_source_conversion_releases_lease_but_remains_explicitly_held(tmp
     assert newer_continuation_basis(held, tmp_path)
     assert not resume_hold_requires_fence(held, tmp_path)
     assert budget_hold_fact(held)["reason"] == "saved_work_hold"  # admission still owns the failed source
-    assert not running_project_ids(system.workers.RUNNING.values())
+    assert not lane_holders(system.workers.RUNNING.values(), [])
     system.workers.assign_tasks()
     assert all(commands.empty() for commands in system.launches)
     before = json.dumps(held, sort_keys=True)
@@ -699,26 +702,28 @@ def test_boot_recovery_resumes_once_every_child_imported_or_unwinds_for_the_owne
     assert held["phase"] == "marker_cleanup_retry" and held["gate_blocked_reason"] == "rollback_restart_pending"
 
 
-def test_abort_preserves_an_existing_queue_hold_and_releases_the_project_lease(tmp_path, monkeypatch):
-    from ouroboros.project_lease import running_project_ids
+def test_abort_preserves_an_existing_queue_hold_and_releases_the_folder_lane(tmp_path, monkeypatch):
+    from ouroboros.project_lease import lane_holders
     from supervisor.events_budget import HOLD_OWNER_RESTART, hold_budget_row
 
     system = _system(tmp_path, monkeypatch)
     system.saved()
-    _scope_saved(system, tmp_path)
+    saved = _scope_saved(system, tmp_path)
+    saved["workspace_mode"] = "external"  # its recorded folder: the lane it holds while it runs
+    lane = ("folder", saved["workspace_root"])
     held = _queued("held", project_id="project")
     write_task_result(tmp_path, "held", "scheduled", chat_id=0)
     hold_budget_row(held, reason=HOLD_OWNER_RESTART, result_root=tmp_path)
     hold = dict(budget_hold_fact(held))
     system.workers.PENDING.append(held)
     assert system.control._quiesce_repo_writers("auto_merge") == []
-    assert running_project_ids(system.workers.RUNNING.values()) == {"project"}
+    assert lane_holders(system.workers.RUNNING.values(), [])[lane] == {"saved"}
     system.control._respawn_workers_after_failed_update()
-    assert not running_project_ids(system.workers.RUNNING.values())
+    assert not lane_holders(system.workers.RUNNING.values(), [])
     assert budget_hold_fact(held) == hold
     system.workers.assign_tasks()
     assert system.launches[0].get_nowait()["id"] == "saved"
-    assert running_project_ids(system.workers.RUNNING.values()) == {"project"}
+    assert lane_holders(system.workers.RUNNING.values(), [])[lane] == {"saved"}
     assert system.workers.PENDING == [held] and budget_hold_fact(held) == hold
 
 

@@ -45,12 +45,13 @@ def test_work_list_projects_the_current_resume_not_its_old_pause(published, monk
     root, _now = published
     monkeypatch.setattr(workers, "PENDING", queue.PENDING)
     monkeypatch.setattr(workers, "RUNNING", queue.RUNNING)
-    holder = {"id": "x", "root_task_id": "x", "type": "task", "project_id": "p", "title": "Holding work"}
+    shared = {"workspace_root": "/work/shared", "workspace_mode": "external"}  # the folder whose lane x holds
+    holder = {"id": "x", "root_task_id": "x", "type": "task", "project_id": "p", "title": "Holding work", **shared}
     queue.RUNNING["x"] = {"task": holder, "worker_id": 0, "started_at": 1.0}
     handoff = {"pause_id": "saved", "pause_generation": 2, "grant_id": "granted", "grant_generation": 3,
                "task_attempt": 2}
     task = {"id": "q", "root_task_id": "q", "type": "task", "project_id": "p", "_attempt": 2,
-            "_budget_pause_resume": handoff}
+            "_budget_pause_resume": handoff, **shared}
     pause = {"state": "resume_granted", "reason": "budget", "rail": "global", "scope": "task", "pause_id": "saved",
              "pause_generation": 2, "task_attempt": 2, "grant": {"grant_id": "granted", "generation": 3}}
     facts = {"budget_pause": pause}
@@ -85,7 +86,7 @@ def test_work_list_projects_the_current_resume_not_its_old_pause(published, monk
     assert load_task_result(root, "q")["budget_pause"] == stored_before
     assert current_stop({"id": "q", "_budget_pause": pause})["cause"] == "money"
     if case in {"granted", "question", "missing_attempt"}:
-        assert row["lane_wait"] == {"lane": "project", "task_id": "x", "project_id": "p"}
+        assert row["lane_wait"] == {"lane": "folder", "task_id": "x", "project_id": "p", "folder": "/work/shared"}
         assert not row.get("stop") and row.get("release") != "resume", row
         assert not any(fact["kind"] == "budget" for fact in row.get("waiting", []))
         if case == "question":
@@ -323,12 +324,14 @@ def test_a_pending_rows_lane_wait_is_published_beside_its_task_and_never_restore
     root, _now = published
     monkeypatch.setattr(workers, "PENDING", queue.PENDING)
     monkeypatch.setattr(workers, "RUNNING", queue.RUNNING)
-    behind = {"lane": "project", "task_id": "x", "project_id": "p"}
-    holder = {"id": "x", "type": "task", "project_id": "p", "root_task_id": "x", "title": "Add Ollama support"}
+    shared = {"workspace_root": "/work/shared", "workspace_mode": "external"}  # the folder whose lane x holds
+    behind = {"lane": "folder", "task_id": "x", "project_id": "p", "folder": "/work/shared"}
+    holder = {"id": "x", "type": "task", "project_id": "p", "root_task_id": "x", "title": "Add Ollama support",
+              **shared}
     queue.RUNNING["x"] = {"task": holder, "worker_id": 0, "started_at": 1.0}
     queue.PENDING.extend([{"id": "q", "type": "task", "project_id": "p", "root_task_id": "q", "title": "Check CI",
-                           "_folder_wait": {"task_id": "gone"}},
-                          {"id": "free", "type": "task", "title": "Other"}])
+                           "_folder_wait": {"task_id": "gone"}, **shared},
+                          {"id": "free", "type": "task", "project_id": "p", "title": "Other"}])
     assert queue.persist_queue_snapshot(reason="test")
     rows = {row["id"]: row for row in _read(root, "queue_snapshot.json")["pending"]}
     assert rows["q"]["lane_wait"] == behind and "lane_wait" not in rows["free"]

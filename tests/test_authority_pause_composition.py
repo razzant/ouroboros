@@ -135,8 +135,10 @@ def test_cold_queue_restore_rebinds_actual_body_and_returns_same_live_session(tm
         assert wake_ready_sleepers(env.q) == []
         assert env.q.resume_budget_paused_task("sleeper")["error"] == "external_runs_unsettled"
         holders = lane_holders(env.workers.RUNNING.values(), env.workers.PENDING)
-        assert holders == {"project": {"sleeper"}}
-        assert not candidate_is_leasable({"id": "foreign", "project_id": "project"}, set(), holders=holders)
+        folder = env.task["workspace_root"]  # the restored row keeps the folder its custody keeps the lane of
+        assert holders == {("folder", folder): {"sleeper"}}
+        assert not candidate_is_leasable({"id": "foreign", "project_id": "project", "workspace_root": folder,
+                                          "workspace_mode": "external"}, holders)
         env.runtime = body.start_body_runtime(tmp_path, gateway_factory=LiveGateway)
         assert env.runtime.runtime_id != first_runtime.runtime_id
         assert sc.reconcile(env.q) == {"sleeper"}

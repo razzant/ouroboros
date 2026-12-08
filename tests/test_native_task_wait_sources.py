@@ -332,7 +332,7 @@ def test_sleep_entry_uses_the_current_physical_roots_folder(tmp_path, actor, doo
     """A restored retry keeps its logical tree but only its physical root occupies the queue.
     The actual wait entries refuse self-blocking warm sleep; an unencumbered cold sleep releases it.
     Continue (same id), helpers and other-folder/same-tree selections retain their existing behavior."""
-    from ouroboros.project_lease import candidate_is_leasable, lane_holders, running_project_ids
+    from ouroboros.project_lease import candidate_is_leasable, lane_holders
     from ouroboros.task_results import write_task_result
     from ouroboros.tools.control_task_results import _await_messages, _wait_for_task, _wait_for_tasks
 
@@ -353,7 +353,7 @@ def test_sleep_entry_uses_the_current_physical_roots_folder(tmp_path, actor, doo
     _queue(tmp_path, neighbor, _queued_root("elsewhere", str(tmp_path / "other")),
            {"id": "own-kid", "root_task_id": "root", "delegation_role": "subagent", "project_id": "room-a"},
            running=[holder])
-    assert not candidate_is_leasable(neighbor, running_project_ids([holder]), holders=lane_holders([holder], []))
+    assert not candidate_is_leasable(neighbor, lane_holders([holder], []))
 
     def call(selected):
         ctx = _folder_sleeper(tmp_path, caller, shared, tree="root" if caller != "root" else "")
@@ -427,6 +427,27 @@ def test_a_helper_never_sleeps_on_another_rooms_work_queued_for_its_roots_folder
     free = _folder_sleeper(tmp_path, "kid", "", tree="root")
     assert model_sleep.request_sleep(free, model_sleep.selectors(free, tasks=["queued-b"]),
                                      model_sleep.MODE_WARM)["reason"] == "sleep_armed", "its root holds no folder"
+
+
+def test_a_sleepers_queued_selections_wait_for_their_trees_folder_and_the_in_place_body(tmp_path):
+    """#4538, as the chooser reads it (``tree_folder_waits``): another tree's queued helper waits for its tree's
+    folder, not for nothing, and a root admitted with an explicit ``system_repo`` intent waits for the serving
+    checkout where body work edits it in place, which this worker reads once, at its first lane read."""
+    from ouroboros import project_lease
+    from ouroboros.native_task_wait import tree_folder_waits
+
+    shared, body = str(tmp_path / "shared"), tmp_path / "wheel-body"  # no Git: body work edits this in place
+    body.mkdir()
+    _child(tmp_path, "f-kid", "scheduled", parent="f1")
+    _child(tmp_path, "b2", "scheduled", parent="")
+    _queue(tmp_path, {"id": "f-kid", "root_task_id": "f1", "parent_task_id": "f1", "delegation_role": "subagent",
+                      "workspace_root": shared, "workspace_mode": "external", "metadata": {}},
+           {"id": "b2", "root_task_id": "b2", "metadata": {"resource_intent": {"kind": "system_repo"}}})
+    ctx = _ctx(tmp_path, "sleeper")
+    ctx.repo_dir = body
+    assert tree_folder_waits(ctx, "sleeper", shared, ["f-kid", "b2"]) == (
+        shared, {"f-kid": shared, "b2": str(body.resolve())})
+    assert project_lease.serving_body() == str(body.resolve())
 
 
 @pytest.mark.parametrize("pinned", [False, True])
