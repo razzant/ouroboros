@@ -407,6 +407,48 @@ def test_the_local_sdk_follows_an_ordinary_redirect_stops_one_strict_send_and_re
     assert calls == [first, redirected, first, first, redirected]
 
 
+def test_the_router_gives_an_own_compatible_server_a_client_whose_sends_can_be_cut(monkeypatch):
+    """Review r6 (Fable Н3, mutation M10): the router's own SDK clients for a compatible connection to the person's own
+    server (llama.cpp, vLLM, LM Studio: ``LLMClient._get_remote_client`` and ``_get_async_remote_client`` through
+    ``llm_routing._remote_http_client``) record every connection they open (``net_transport.local_http_client``), so a
+    background send there can give the engine to a turn the owner awaits: at a loopback address always, and at a LAN
+    or tailnet address while no proxy is configured. The disclosed limit: with a proxy configured, a LAN server gets
+    the plain client, whose environment proxy mount reaches it, and its sends are not cut."""
+    import asyncio
+
+    from ouroboros import llm_routing
+
+    _clear_proxy_env(monkeypatch)
+    monkeypatch.setattr(net_transport, "extra_ca_bundle", lambda: None)
+
+    def transports(base_url):  # what the router's sync and async SDK clients for this server send it through
+        settings = {"OUROBOROS_MODEL": "openai-compatible::mock-model", "OPENAI_COMPATIBLE_BASE_URL": base_url,
+                    "OPENAI_COMPATIBLE_API_KEY": "test-only"}
+        route = llm_routing.resolve_target(settings["OUROBOROS_MODEL"], settings=settings)
+        router = LLMClient(api_key="fixture-key")
+        sync, asynchronous = router._get_remote_client(route), router._get_async_remote_client(route)
+        try:
+            return [sdk._client._transport_for_url(httpx.URL(base_url)) for sdk in (sync, asynchronous)]
+        finally:
+            sync.close()
+            asyncio.run(asynchronous.close())
+
+    def backends(base_url):
+        return [type(transport._pool._network_backend) for transport in transports(base_url)]
+
+    recording = [net_transport._RecordingBackend, net_transport._RecordingAsyncBackend]
+    loopback, lan, tailnet = "http://127.0.0.1:8080/v1", "http://192.168.1.50:8080/v1", "http://100.64.0.7:8080/v1"
+    for base_url in (loopback, lan, tailnet):
+        assert backends(base_url) == recording, base_url
+    monkeypatch.setenv("HTTP_PROXY", "http://proxy.invalid:9900")  # the proxy httpx mounts from the environment
+    monkeypatch.setattr("urllib.request.getproxies", lambda: {"http": "http://proxy.invalid:9900"})
+    assert backends(loopback) == recording
+    proxied = transports(lan)
+    assert [type(transport._pool).__name__ for transport in proxied] == ["HTTPProxy", "AsyncHTTPProxy"]
+    assert not any(isinstance(transport._pool._network_backend, net_transport._RecordingBackend)
+                   for transport in proxied)
+
+
 def test_cached_client_transports_carry_sdk_pool_limits(monkeypatch):
     """The cached-client transports forward SDK-equivalent pool limits — an
     explicit transport would otherwise silently downgrade openai's 1000/100
