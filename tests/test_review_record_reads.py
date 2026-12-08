@@ -144,17 +144,21 @@ def test_skill_review_reference_that_names_no_readable_review_is_refused_at_zero
 
 
 def test_a_successor_cannot_continue_its_predecessors_seats_and_review_change_reads_the_same_record(reviewed_b):
+    """Both doors refuse: ``skill_review`` before any lifecycle, the shared collector before any choice or send."""
     from ouroboros.skill_review import continue_skill_review
     from ouroboros.tools.review_change import _handle_review_change
+    from ouroboros.tools.review_collection import collect_change
 
     b, ctx = reviewed_b, reviewed_b.ctx
     ctx.task_id = "successor-task"
-    continued = continue_skill_review(ctx, "alpha", reference=b.reference,
-                                      continue_seats=[{"seat_id": "s1", "operation_id": "op-s1"}])
+    seats = [{"seat_id": "s1", "operation_id": "op-s1"}]
+    continued = continue_skill_review(ctx, "alpha", reference=b.reference, continue_seats=seats)
     assert continued.status == "pending" and continued.dispatch_refusal_code == "TOOL_ARG_ERROR"
-    assert "own review" in continued.error
-    read = json.loads(_handle_review_change(ctx, review_reference={
-        "record_id": b.outcome.record_id, "task_id": "author-task", "surface": "skill"}))
+    assert "does not name this author's review record" in continued.error and continued.total_usd == 0.0, continued.error
+    shared = {"record_id": b.outcome.record_id, "task_id": "author-task", "surface": "skill"}
+    with pytest.raises(ValueError, match="continues this task's own review"):
+        collect_change(ctx, shared, seats)
+    read = json.loads(_handle_review_change(ctx, review_reference=shared))
     assert read["record_id"] == b.outcome.record_id and read["continuable_seats"] == []
     assert len(b.sends) == b.paid
 
@@ -862,7 +866,8 @@ def test_a_merge_noted_on_a_reservation_names_its_own_revision_and_hides_no_late
     assert latest_review_revision(verdict, 0) == 2
 
 
-@pytest.mark.parametrize("surface,keep_attempt", [("change", True), ("change", False), ("result", False), ("skill", False)])
+@pytest.mark.parametrize("surface,keep_attempt", [("change", True), ("change", False), ("result", False),
+                                                 ("skill", True), ("skill", False)])
 def test_a_continue_chains_successor_collects_a_seat_saved_late_and_leaves_its_neighbour_unknown(
     surface, keep_attempt, tmp_path, monkeypatch,
 ):
@@ -928,6 +933,8 @@ def test_a_continue_chains_successor_collects_a_seat_saved_late_and_leaves_its_n
         return {seat["seat_id"]: review_ledger.seat_open(seat) for seat in record["rows"]}
 
     assert read() == {**{seat["seat_id"]: False for seat in settled["rows"]}, late: True, unknown: True}
+    gap = reads[-1].get("collection_gap") or ""
+    assert ("holds no attempt row" in gap) == (not keep_attempt), gap
     first = {row["seat_id"]: row for row in reads[-1]["rows"]}
     for sid in (late, unknown):
         _assert_no_response_source(first[sid])

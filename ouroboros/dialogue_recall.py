@@ -36,8 +36,10 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
 import pathlib
 import re
+import time
 from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 
 from ouroboros.dialogue_words import Field, WordQuery, excerpt, fields_of, match_fields, parse
@@ -137,12 +139,36 @@ def capture_coverage(memory: Any, *, upper: int, imported: Mapping[str, Any], ma
         if missing:
             gaps.append({"kind": "consolidation_cursor_generation_missing",
                          "detail": "The consolidation cursor names a generation that is no longer readable."})
-    durable_gaps, durable_gap_ids = memory._durable_dialogue_gaps()
+    durable_gaps, durable_gap_ids = _durable_gaps(memory)
     gaps.extend(durable_gaps)
     coverage["durable_gap_ids"] = durable_gap_ids
     return coverage
 
 
+# (path, file identity, gaps, ids) of the frozen ``memory/dialogue_blocks.json`` last derived; a process
+# serves one data root, so one slot.
+_DURABLE_GAPS: Optional[tuple] = None
+
+
+def _durable_gaps(memory: Any) -> Tuple[List[Dict[str, Any]], List[str]]:
+    """``memory._durable_dialogue_gaps()`` of the frozen blocks (nothing writes them), derived again only when
+    the file's identity moves; a file changed within the racy window of its read is not remembered
+    (``utils.json_snapshot``'s rule). Callers get copies."""
+    global _DURABLE_GAPS
+    from ouroboros import utils
+
+    started = time.time_ns()
+    try:
+        path = str((pathlib.Path(memory.drive_root) / "memory" / "dialogue_blocks.json").resolve())
+        info = os.stat(path)
+    except (OSError, RuntimeError):  # no file to identify (absent, a link to itself): the reader's own answer, unremembered
+        return memory._durable_dialogue_gaps()
+    held = _DURABLE_GAPS
+    if held is None or held[:2] != (path, utils.file_identity(info)):
+        held = (path, utils.file_identity(info), *memory._durable_dialogue_gaps())  # stat first, then read
+        racy = max(info.st_mtime_ns, info.st_ctime_ns) >= started - utils._RACY_NS
+        _DURABLE_GAPS = None if racy else held
+    return [dict(gap) for gap in held[2]], list(held[3])
 
 
 def time_key(row: Mapping[str, Any], seq: int) -> Tuple[int, float, int]:
