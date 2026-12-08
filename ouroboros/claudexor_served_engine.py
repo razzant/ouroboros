@@ -12,9 +12,10 @@ refused there, is a fact every process needs without asking the engine: the mind
 ``DATA_DIR/claudexor/`` backup and goes with Reset. Only an authenticated handshake of this installation's own engine
 in normal serving mode writes it (``claudexor_daemon``: the liveness probe, ``read_owned_gateway`` and
 ``ensure_owned_gateway``; never ``recovery_only``, never attach-only, never a foreign home), with validated fields, and
-only forward: when it is absent or invalid, for a newer release, or for the same release under another build. A
-process looks once per build (a memo spares disk I/O after that), writes as the ownership marker does (locked, atomic),
-and logs a failed write without breaking the gateway call it rides on.
+only forward: when it is absent or malformed, for a newer release, or for the same release under another build. A
+record that exists but cannot be read keeps its bytes and the next handshake tries again. A process remembers the last
+observation it merged into each home and takes the lock again only for another build or after a failed write; it
+writes under the ownership marker's lock sidecar, atomically, and logs a failure without breaking the gateway call.
 
 ``ouroboros-engine-refusal.json`` beside it (schema 1: ``schema_version``, ``episode``, ``pin_version``,
 ``pin_build``, ``classification``, ``started_at``, ``ended_at``, ``notice``) is the floor refusal's episode
@@ -41,7 +42,7 @@ REFUSAL_FILE = "ouroboros-engine-refusal.json"
 _FIELDS = frozenset({"schema_version", "version", "build_sha", "protocol_major", "recorded_at"})
 _REFUSAL_FIELDS = frozenset({"schema_version", "episode", "pin_version", "pin_build", "classification", "started_at",
                              "ended_at", "notice"})
-_LOOKED: set = set()  # (record path, version, build) this process has already recorded or found recorded
+_LOOKED: set = set()  # (record path, version, build): the observation this process last merged into each home's record
 
 
 def served_engine_path() -> pathlib.Path:
@@ -144,32 +145,29 @@ def record_served_engine(body: Any) -> None:
         from ouroboros.claudexor_runtime import release_below
         from ouroboros.config import CLAUDEXOR_PROTOCOL_MAJOR
         from ouroboros.review_run_isolation import attach_home
-        from ouroboros.utils import update_json_locked, utc_now_iso
+        from ouroboros.utils import utc_now_iso
 
         engine = body.get("engine") if isinstance(body, dict) else None
-        if not isinstance(engine, dict) or _handshake_serving_mode(body) == "recovery_only":
+        if not isinstance(engine, dict) or _handshake_serving_mode(body) == "recovery_only" or attach_home():
             return
-        path, version, build = served_engine_path(), str(engine.get("version") or ""), str(engine.get("sha") or "")
-        standing = standing_refusal() is not None
-        if ((str(path), version, build) in _LOOKED and not standing) or attach_home() is not None:
+        observed = _valid({"schema_version": 1, "version": str(engine.get("version") or ""),
+                           "build_sha": str(engine.get("sha") or ""), "protocol_major": body.get("protocolMajor"),
+                           "recorded_at": utc_now_iso()})
+        if observed is None or observed["protocol_major"] != CLAUDEXOR_PROTOCOL_MAJOR:
             return
-        _LOOKED.add((str(path), version, build))
-        observed = _valid({"schema_version": 1, "version": version, "build_sha": build,
-                           "protocol_major": body.get("protocolMajor"), "recorded_at": utc_now_iso()})
-        if observed is None or observed["protocol_major"] != CLAUDEXOR_PROTOCOL_MAJOR or verify_owned_home():
+        path = served_engine_path()
+        seen, standing = (str(path), observed["version"], observed["build_sha"]), standing_refusal() is not None
+        if (seen in _LOOKED and not standing) or verify_owned_home():
             return
         if standing:
             _rewrite(refusal_path(), _valid_refusal, lambda held: {**held, "ended_at": observed["recorded_at"]}
                      if held is not None and held["ended_at"] is None else None)
-
-        def forward(current: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-            held = _valid(current)
-            if held is None or release_below(held["version"], version) or (
-                    held["version"] == version and held["build_sha"] != build):
-                return observed
-            return None  # this build, or a newer release, is already recorded: never regressed
-
-        update_json_locked(path, forward)
+        if seen not in _LOOKED:
+            version, build = seen[1], seen[2]
+            _rewrite(path, _valid, lambda held: observed if held is None or release_below(held["version"], version) or (
+                held["version"] == version and held["build_sha"] != build) else None)  # never regressed
+            _LOOKED.difference_update([held for held in _LOOKED if held[0] == seen[0]])
+            _LOOKED.add(seen)  # merged: the same build is not looked at again in this process
     except Exception:
         log.warning("The record of the engine build that served this data was not written", exc_info=True)
 

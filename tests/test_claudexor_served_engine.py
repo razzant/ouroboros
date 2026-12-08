@@ -1,10 +1,12 @@
 """The durable records beside the engine's data (item 28, council r3 3.2). What served it: written only by an
-authenticated normal-mode handshake of this installation's own engine, only forward, once per build in a process;
-never in recovery-only or attach-only mode or for a foreign home; a failed write breaks no gateway call. The floor
-refusal's episode: opened by this pin's refusal, kept by its retries, ended by any process's normal handshake, never by
-journal traffic or descriptor churn; a refusal after that end is a new episode."""
+authenticated normal-mode handshake of this installation's own engine, only forward, again in a process only for
+another build or after a failed write; never in recovery-only or attach-only mode or for a foreign home; a record that
+cannot be read keeps its bytes; a failed write breaks no gateway call. The floor refusal's episode: opened by this
+pin's refusal, kept by its retries, ended by any process's normal handshake, never by journal traffic or descriptor
+churn; a refusal after that end is a new episode."""
 import json
 import logging
+import pathlib
 from types import SimpleNamespace
 
 import pytest
@@ -35,7 +37,7 @@ def _record(config_dir):
 
 
 def test_a_normal_handshake_records_what_served_once_per_build_in_a_process(home, monkeypatch):
-    """Through the real seam (``read_owned_gateway``): the validated fields, then no disk I/O for the same build."""
+    """Through the real seam (``read_owned_gateway``): the validated fields, then no lock for the same build."""
     endpoint, answers = SimpleNamespace(host="127.0.0.1", port=1), [_body()]
 
     class Gateway:
@@ -58,7 +60,7 @@ def test_a_normal_handshake_records_what_served_once_per_build_in_a_process(home
         "schema_version": 1, "version": "6.6.4", "build_sha": "d" * 40, "protocol_major": 3}
     assert record["recorded_at"] and served.read_served_engine() == record
     with monkeypatch.context() as patch:
-        patch.setattr("ouroboros.utils.update_json_locked", lambda *_a, **_k: pytest.fail("one look per build"))
+        patch.setattr("ouroboros.utils.json_update_lock", lambda *_a, **_k: pytest.fail("one merge per build"))
         owned.read_owned_gateway()
     answers.append(_body(version="6.6.5", sha="e" * 40))  # a newer build in the same process is looked at again
     owned.read_owned_gateway()
@@ -111,7 +113,7 @@ def test_recovery_attach_only_a_foreign_home_or_untyped_fields_record_nothing(ho
 
 
 def test_the_record_moves_only_forward(home):
-    """Absent or invalid, a newer release, or the same release under another build writes; an older release or the
+    """Absent or malformed, a newer release, or the same release under another build writes; an older release or the
     recorded build itself never regresses or rewrites it."""
     path = home / served.SERVED_ENGINE_FILE
     path.write_text("{not json", encoding="utf-8")
@@ -122,7 +124,7 @@ def test_the_record_moves_only_forward(home):
         served.record_served_engine(_body(version=version, sha=sha))
         return (_record(home)["version"], _record(home)["build_sha"])
 
-    assert observe("6.6.3", "a" * 40) == ("6.6.3", "a" * 40)  # invalid: replaced
+    assert observe("6.6.3", "a" * 40) == ("6.6.3", "a" * 40)  # malformed: repaired
     assert observe("6.6.4", "b" * 40) == ("6.6.4", "b" * 40)  # newer: advances
     assert observe("6.6.2", "c" * 40) == ("6.6.4", "b" * 40)  # older: never regresses
     assert observe("6.6.4", "d" * 40) == ("6.6.4", "d" * 40)  # the same release, another build
@@ -131,14 +133,53 @@ def test_the_record_moves_only_forward(home):
     assert (path.stat().st_mtime_ns, path.read_bytes()) == before, "the recorded build itself writes nothing"
 
 
-def test_a_failed_write_is_logged_and_never_breaks_the_gateway_call(home, monkeypatch, caplog):
-    def refused(*_a, **_k):
-        raise TimeoutError("lock held")
+def test_a_record_that_cannot_be_read_under_the_lock_keeps_its_bytes(home, monkeypatch):
+    """Astra B4: 6.6.4 recorded, then a 6.6.3 observation meets one read error inside the lock: nothing is written,
+    6.6.4 stays, and a later handshake retries (the record is not repaired as if it were absent or malformed)."""
+    served.record_served_engine(_body(version="6.6.4"))
+    path = home / served.SERVED_ENGINE_FILE
+    saved = path.read_bytes()
+    real, failed = pathlib.Path.read_text, []
 
-    monkeypatch.setattr("ouroboros.utils.update_json_locked", refused)
+    def unreadable_once(self, *args, **kwargs):
+        if self == path and not failed:
+            failed.append(1)
+            raise PermissionError("the record could not be read this time")
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(pathlib.Path, "read_text", unreadable_once)
+    served.record_served_engine(_body(version="6.6.3", sha="c" * 40))
+    assert failed and path.read_bytes() == saved and served.read_served_engine()["version"] == "6.6.4"
+    served.record_served_engine(_body(version="6.6.3", sha="c" * 40))  # read now: an older release, never regressed
+    assert path.read_bytes() == saved
+
+
+def test_the_memo_remembers_only_a_successful_merge(home, monkeypatch, caplog):
+    """Astra S2, Neon SHOULD-FIX 1: a failed write is logged, breaks no gateway call and is retried by the next
+    handshake of the same build; builds A, B, A of one release in one process are recorded as A, B, A."""
+    import ouroboros.utils as utils
+
+    real, attempts = utils.json_update_lock, []
+
+    def busy_once(*args, **kwargs):
+        attempts.append(1)
+        if len(attempts) == 1:
+            raise TimeoutError("lock held")
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(utils, "json_update_lock", busy_once)
     with caplog.at_level(logging.WARNING):
         served.record_served_engine(_body())
     assert _record(home) is None and "was not written" in caplog.text
+    served.record_served_engine(_body())
+    assert _record(home)["build_sha"] == "d" * 40 and len(attempts) == 2, "the recovered write"
+    served.record_served_engine(_body())
+    assert len(attempts) == 2, "merged: the same build takes no lock again"
+    recorded = []
+    for letter in "aba":
+        served.record_served_engine(_body(version="6.6.5", sha=letter * 40))
+        recorded.append(_record(home)["build_sha"][0])
+    assert recorded == ["a", "b", "a"]
 
 
 # ---- The floor refusal's episode (Astra B1, S1; Neon SHOULD-FIX 3) ---------------------------------------------------
