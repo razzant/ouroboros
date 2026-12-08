@@ -758,15 +758,41 @@ def test_flex_pool_uses_exclusive_prompt_threshold_and_free_discount_is_not_paid
     ({"model": "google/gemini-4-neon", "messages": [{"role": "tool", "content": [{"type": "tool_result", "content": [{"type": "image", "source": {}}]}]}]}, True),
     ({"model": "google/gemini-4-neon", "messages": [{"role": "tool", "content": [{"type": "tool_result", "content": [{"type": "text", "text": "ok"}]}]}]}, False),
 ])
-def test_send_time_pricing_fields_fail_closed_on_addons_and_nontext_modalities(payload, expected_unknown):
+def test_send_time_pricing_fields_fail_closed_on_addons_and_nontext_modalities(payload, expected_unknown, monkeypatch):
     from ouroboros.transport_custody import attempt_pricing_fields
 
-    target = {"provider": "openrouter", "base_url": "https://openrouter.ai/api/v1"}
+    # Seed a conditional media surcharge on the target model so non-text input fails closed.
+    media_row = PricingSchedule((1.5, None, None, 7.5), source={"conditional_charges": ["image", "audio"]})
+    monkeypatch.setattr("ouroboros.pricing.display_tariffs", lambda provider: ({"google/gemini-4-neon": media_row}, ""))
+    monkeypatch.setattr("ouroboros.pricing._read_endpoint_catalog", lambda *_a, **_k: {})
+    target = {"provider": "openrouter", "base_url": "https://openrouter.ai/api/v1", "usage_model": "google/gemini-4-neon"}
     fields = attempt_pricing_fields(target, {**payload, "service_tier": "flex"})
     if expected_unknown:
         assert fields == {"force_unknown_reservation": True, "unpriced_add_on": True}
     else:
         assert "force_unknown_reservation" not in fields and "unpriced_add_on" not in fields
+
+
+def test_send_time_pricing_fields_keep_token_reservation_for_token_billed_vision_models(monkeypatch):
+    """Models without conditional media meters bill images as prompt tokens and keep normal reservations."""
+    from ouroboros.transport_custody import attempt_pricing_fields
+
+    token_only = PricingSchedule((3.0, None, None, 15.0), source={"conditional_charges": ["web_search"]})
+    monkeypatch.setattr("ouroboros.pricing.display_tariffs", lambda provider: ({"anthropic/claude-test": token_only}, ""))
+    monkeypatch.setattr("ouroboros.pricing._read_endpoint_catalog", lambda *_a, **_k: {})
+    target = {"provider": "openrouter", "base_url": "https://openrouter.ai/api/v1", "usage_model": "anthropic/claude-test"}
+    image_payload = {
+        "model": "anthropic/claude-test", "service_tier": "default",
+        "messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "https://x/a.png"}}]}],
+    }
+    assert attempt_pricing_fields(target, image_payload) == {"provider_routing_pinned": False}
+    # Non-text output or web_search add-on still fails closed even without a conditional media meter.
+    assert attempt_pricing_fields(target, {**image_payload, "modalities": ["text", "image"]}) == {
+        "force_unknown_reservation": True, "unpriced_add_on": True,
+    }
+    assert attempt_pricing_fields(target, {**image_payload, "web_search_options": {}}) == {
+        "force_unknown_reservation": True, "unpriced_add_on": True,
+    }
 
 
 @pytest.mark.parametrize("pricing", [

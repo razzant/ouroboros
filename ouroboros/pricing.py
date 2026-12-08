@@ -239,6 +239,28 @@ def processing_pool(endpoints: Mapping[str, tuple], mode: str, *, prompt_tokens:
     return [row for row in rows if tier(row) in _POOL_TIERS[mode]] + unknown
 
 
+_OPENROUTER_MEDIA_METERS = frozenset({
+    "image", "image_token", "audio", "input_audio_cache", "image_output", "audio_output", "video",
+})
+
+
+def openrouter_has_conditional_media(model: str) -> bool:
+    """Whether any known OpenRouter tariff for ``model`` carries a non-zero conditional media meter
+    (``image``, ``audio``, ``video``, etc.) that text-token rates do not bound."""
+    raw = str(model or "").strip()
+    if not raw:
+        return False
+    rows = _read_endpoint_catalog(raw, allow_live_fetch=False)
+    endpoint_rows = rows.rows.values() if isinstance(rows, PartialEndpointCatalog) else rows.values()
+    if any(_OPENROUTER_MEDIA_METERS.intersection(getattr(row, "source", {}).get("conditional_charges") or ())
+           for row in endpoint_rows):
+        return True
+    catalog, _ = display_tariffs("openrouter")
+    row = catalog.get(normalize_model_identity(raw))
+    return bool(row and _OPENROUTER_MEDIA_METERS.intersection(
+        getattr(row, "source", {}).get("conditional_charges") or ()))
+
+
 def _endpoint_cost(row: tuple, prompt_tokens: int, completion_tokens: int,
                    cache_usage: Optional[Dict[str, Any]]) -> Optional[float]:
     """One endpoint's whole cost for this call, or None when its token rates cannot price it."""

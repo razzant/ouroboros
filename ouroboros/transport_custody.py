@@ -706,12 +706,8 @@ def _has_nontext_content(value: Any) -> bool:
     return False
 
 
-def carries_nontext_modality(payload: Mapping[str, Any]) -> bool:
-    """Whether this candidate carries non-text input blocks or requests non-text output modalities.
-
-    OpenRouter text-token tariffs never price image/audio/video inputs or outputs; unknown
-    non-text block shapes fail closed so reservations stay unknown rather than under-reserving.
-    """
+def carries_nontext_output(payload: Mapping[str, Any]) -> bool:
+    """Whether this candidate requests non-text output modalities (image/audio generation)."""
     extra = payload.get("extra_body") if isinstance(payload.get("extra_body"), Mapping) else {}
     for carrier in (payload, extra):
         if "modalities" in carrier and carrier["modalities"] is not None:
@@ -722,6 +718,13 @@ def carries_nontext_modality(payload: Mapping[str, Any]) -> bool:
         for key in ("audio", "image_config"):
             if key in carrier and carrier[key] is not None and carrier[key] is not False:
                 return True
+    return False
+
+
+def carries_nontext_input(payload: Mapping[str, Any]) -> bool:
+    """Whether this candidate carries non-text media input blocks (image/audio/video/file)."""
+    extra = payload.get("extra_body") if isinstance(payload.get("extra_body"), Mapping) else {}
+    for carrier in (payload, extra):
         for seq in (carrier.get("messages"), carrier.get("input")):
             if not isinstance(seq, list):
                 continue
@@ -735,6 +738,11 @@ def carries_nontext_modality(payload: Mapping[str, Any]) -> bool:
                                                    "item_reference", *_TEXT_CONTENT_TYPES):
                     return True
     return False
+
+
+def carries_nontext_modality(payload: Mapping[str, Any]) -> bool:
+    """Whether this candidate carries non-text input blocks or requests non-text output modalities."""
+    return carries_nontext_output(payload) or carries_nontext_input(payload)
 
 
 def carries_add_on_charge(payload: Mapping[str, Any]) -> bool:
@@ -765,8 +773,12 @@ def attempt_pricing_fields(target: dict, payload: dict) -> dict:
         return {"provider_reported_cost_only": True}
     if target.get("provider") != "openrouter":
         return {}
-    if carries_add_on_charge(payload) or carries_nontext_modality(payload):
+    if carries_add_on_charge(payload) or carries_nontext_output(payload):
         return {"force_unknown_reservation": True, "unpriced_add_on": True}
+    if carries_nontext_input(payload):
+        from ouroboros.pricing import openrouter_has_conditional_media
+        if openrouter_has_conditional_media(str(target.get("usage_model") or payload.get("model") or "")):
+            return {"force_unknown_reservation": True, "unpriced_add_on": True}
     extra = payload.get("extra_body")
     carrier = extra if isinstance(extra, dict) and "service_tier" in extra else payload
     if "service_tier" not in carrier:
