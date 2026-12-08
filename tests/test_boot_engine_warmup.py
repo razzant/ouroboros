@@ -1,10 +1,12 @@
 """The boot's speculative engine warm-up follows the boot verdict while a transition is pending (item 28, PR D).
 
-With nothing pending the owned engine is warmed at once, as before. With a managed update's marker or a pending body
-adoption, the warm-up waits for ``boot_managed_update`` and runs only on positive evidence that this boot was
-accepted (no marker, no pending adoption): a rollback that keeps its marker, an unreadable transition, an exception or
-an unconfirmed adoption warm nothing, so the host's own start never raises the engine's data floor for a version about
-to be rolled back. Only that speculative start waits: a foreground caller is never held back.
+With nothing pending the owned engine is warmed at once, as before. With a managed update's marker alone, the warm-up
+waits for ``boot_managed_update`` and runs only on positive evidence that this boot was accepted (nothing pending
+anymore): a rollback that keeps its marker, an unreadable transition or an exception warm nothing. A boot that
+inherited a body adoption never warms speculatively (its finalizer archives outcomes it did not accept before the
+verdict, so an empty handoff proves nothing): the first real caller starts the engine. So the host's own start never
+raises the engine's data floor for a version about to be rolled back. Only that speculative start waits: a foreground
+caller is never held back.
 """
 import json
 import threading
@@ -92,15 +94,19 @@ def test_a_corrupt_marker_or_an_unreadable_transition_warms_nothing(boot, monkey
     assert boot.warmed == []
 
 
-@pytest.mark.parametrize("settled,warmed", [("archived", [1]), ("unconfirmed", []), ("unreadable", [])])
-def test_a_pending_adoption_warms_only_once_it_is_settled(boot, settled, warmed):
-    """``settle_on_boot`` archives every settled adoption; an unconfirmed one keeps its handoff, and a handoff that
-    exists but cannot be read is doubt."""
+@pytest.mark.parametrize("settled", ["archived", "unconfirmed", "unreadable"])
+@pytest.mark.parametrize("marker", [False, True], ids=["adoption", "adoption and update"])
+def test_a_boot_that_inherited_an_adoption_leaves_the_warm_up_to_the_first_caller(boot, settled, marker):
+    """``settle_on_boot`` archives an adoption it accepted and those it did not alike, an unconfirmed one keeps its
+    handoff, and a handoff that cannot be read is doubt: whatever the verdict, nothing is warmed speculatively, with
+    an update's marker beside the adoption or without."""
     import shutil
 
     helper = _adoption(boot.root, "switched")
+    boot.marker = {"phase": "smoke_pending"} if marker else {}
 
     def verdict():
+        boot.marker = {}
         if settled == "archived":
             shutil.rmtree(helper)
         elif settled == "unreadable":
@@ -109,7 +115,32 @@ def test_a_pending_adoption_warms_only_once_it_is_settled(boot, settled, warmed)
     thread = _start(boot, verdict)
     assert boot.warmed == []
     _finish(boot, thread)
-    assert boot.warmed == warmed
+    assert boot.warmed == []
+
+
+@pytest.mark.parametrize("phase,outcome", [("switched", "superseded"), ("authorized", "not_applied")])
+def test_an_adoption_the_real_finalizer_did_not_accept_warms_nothing(boot, monkeypatch, phase, outcome):
+    """Astra rvd1 blocker 4, through the real finalizer: it archives an unarmed adoption (``not_applied``) and a
+    candidate whose checkout moved (``superseded``) before its supervisor-ready check, so no handoff remains though
+    nothing was accepted; the boot that inherited it warms nothing."""
+    from ouroboros import body_adoption
+
+    helper = body_adoption.helper_dir(boot.root)
+    helper.mkdir(parents=True)
+    repo = boot.root / "prior-repo"
+    (helper / "handoff.json").write_text(json.dumps({"schema": 1, "id": "fixture", "phase": phase, "cand": "a" * 40,
+                                                     "old": "c" * 40, "repo_dir": str(repo)}), encoding="utf-8")
+    monkeypatch.setattr(body_adoption, "_git", lambda *_args, **_kwargs: SimpleNamespace(stdout="b" * 40))
+    outcomes = []
+
+    def verdict():
+        outcomes.append(body_adoption.finalize_on_boot(boot.root, repo, supervisor_ready=False)["outcome"])
+
+    thread = _start(boot, verdict)
+    assert boot.warmed == []
+    _finish(boot, thread)
+    assert outcomes == [outcome] and not (helper / "handoff.json").exists()
+    assert boot.warmed == []
 
 
 def test_a_returned_or_settled_adoption_found_at_boot_is_no_pending_transition(boot):

@@ -83,9 +83,10 @@ def read(data_dir: Any) -> Dict[str, Any]:
 
 
 def transition_pending(data_dir: Any) -> bool:
-    """Whether an adoption transition is still open on this data root (its handoff in a pending phase), read by a
-    boot that holds its speculative engine warm-up until the transition settles; a handoff that exists but cannot be
-    read counts as open. ``settle_on_boot`` archives every settled outcome, so after it only an unconfirmed one is."""
+    """Whether an adoption transition is still open on this data root (its handoff in a pending phase); a handoff that
+    exists but cannot be read counts as open. A boot reads it before its finalization: ``settle_on_boot`` archives
+    outcomes it did not accept too, so a boot that inherited one leaves its speculative engine warm-up to the first
+    caller (``server_boot.pending_transition``)."""
     try:
         handoff = body_switch.read_handoff(str(helper_dir(data_dir)))
     except FileNotFoundError:
