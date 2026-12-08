@@ -329,18 +329,20 @@ def _live_trees(root: pathlib.Path, snapshot: Dict[str, Any], gaps: Optional[Lis
                 continue
             task_id = str(row.get("id") or task.get("id") or "")
             root_id = str(task.get("root_task_id") or "").strip()
+            # A row that states no root is its own tree's root (``task_results.resolve_task_lineage``).
+            own = root_id or str(task.get("original_task_id") or task_id)
             if task_id:
-                members.setdefault(root_id or str(task.get("original_task_id") or task_id), set()).add(task_id)
+                members.setdefault(own, set()).add(task_id)
             if root_id and root_id != task_id:
                 # A member parked warm under its root's Pause holds its worker, but its stack waits.
                 if status_key == "running" and not warm_paused_member(row):
                     tree(root_id)["running"].append(task_id)
                 else:
                     tree(root_id)["pending"] += 1
-            elif root_id:
+            elif own:
                 # The root's own row keeps no listing open -- its own row is the door -- but this read answers
                 # for that tree's start set too, so `_tree_tails` says what ONE snapshot saw (#3428).
-                tree(root_id)
+                tree(own)
     try:
         from ouroboros.delegate_custody_current import open_work_custody
         from ouroboros.gateway.work_projection import _open_runs  # D01->D11 is lazy-only

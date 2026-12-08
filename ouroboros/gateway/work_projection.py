@@ -744,6 +744,16 @@ def _project(drive_root: Any, owners: List[Mapping[str, Any]], raw: Dict[str, Ma
         entry["name"] = entry["name"] or name
     if member_runs:
         obs.member_run_activity = observe_member_runs(drive_root, member_runs)
+    for tree, starts in (unbound.items() if groups else ()):
+        # A listed work says the accepted starts of every tree it groups, an earlier episode's too. The start lists
+        # no work and adds no Stop target: its tree stands beside ``roots``, never in them. A tree whose record did
+        # not open may belong to any listed work: that unknown is a named gap (``_work_of`` marks it unverified).
+        if any(lookup_only for _, lookup_only in starts):
+            entry = groups.get(_work_of(tree, raw, obs, memo)[0])
+            if entry is not None:
+                entry.setdefault("start_trees", set()).add(tree)
+            elif tree in obs.unreadable:
+                obs.gaps.append({"reason": "episode_record_unavailable", "task_id": tree})
     works: List[Dict[str, Any]] = []
     moved: Dict[str, List[Dict[str, Any]]] = {}  # owner actions the measurement placed in a room not their work's
     project_chat_ids: frozenset[int] | None = frozenset()
@@ -787,13 +797,14 @@ def _project(drive_root: Any, owners: List[Mapping[str, Any]], raw: Dict[str, Ma
                 drive = facts.get("budget_drive_root") or drive_root
                 if fence_closed(obs.fence(root_id, drive)):
                     paused_roots[root_id] = drive
-        for tree in sorted(entry["roots"]):
-            # A work listed for another reason shows its tree's accepted starts (no run answers them, so its Stop
+        pending: set[str] = set()  # a start two trees of this work carry is said once
+        for tree in sorted(entry["roots"] | entry.get("start_trees", set())):
+            # A work listed for another reason shows its trees' accepted starts (no run answers them, so its Stop
             # cannot reach them); a tree with nothing else is not listed for them.
             starts = unbound.get(tree, ())
             if any(lookup_only for _, lookup_only in starts):
                 entry["unbound_start"] = True
-            pending = {invocation for invocation, lookup_only in starts if lookup_only or tree in paused_roots}
+            pending.update(invocation for invocation, lookup_only in starts if lookup_only or tree in paused_roots)
             drive = paused_roots.get(tree)
             if drive and _root_key(drive) != _root_key(drive_root):
                 other, gap = unbound_run_tails(drive, tree)
@@ -801,7 +812,7 @@ def _project(drive_root: Any, owners: List[Mapping[str, Any]], raw: Dict[str, Ma
                 if gap:
                     complete = False
                     obs.gaps.append({"reason": "delegated_custody_unavailable", "task_id": tree, "error": gap})
-            entry["runs"].extend(_typed_unbound(invocation) for invocation in sorted(pending))
+        entry["runs"].extend(_typed_unbound(invocation) for invocation in sorted(pending))
         current_row = current_state = None
         current_root = ""
         if live_roots:

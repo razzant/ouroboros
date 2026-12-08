@@ -250,6 +250,35 @@ def test_a_start_no_run_answers_opens_no_stop_and_lists_no_work(qenv, monkeypatc
     assert not live_works_present(drive).get("other_live_work"), "the roster holds no row for the ended tree"
 
 
+def test_a_start_only_tree_joins_no_other_work_and_its_unread_record_is_a_named_gap(qenv, monkeypatch):
+    """Another tree's work is listed for its open run. The ended tree whose only remainder is an accepted start
+    belongs to no listed work and is said on none; while its record cannot be read, whether it belongs to one is
+    unknown: a named gap and an incomplete projection, never a quiet attachment or a quiet silence."""
+    from ouroboros import task_results
+
+    drive = qenv.drive
+    _accepted_start(drive, monkeypatch)
+    write_task_result(drive, "other-root", "failed", result="the provider went away", root_task_id="other-root")
+    _started(drive, run_id="run-1", task_id="other-root", root_task_id="other-root")
+    snapshot = wp.works_snapshot(drive, [], {})
+    [work] = snapshot["works"]
+    assert (work["work_id"], work.get("unbound_start"), snapshot["works_complete"]) == ("other-root", None, True)
+    assert [tail["ids"] for tail in work["tails"]] == [["run-1"]]
+
+    wp._RESULTS.clear()  # the next projection reads the start's tree again
+    real = task_results.load_task_result
+
+    def refused(root, task_id, *args, **kwargs):
+        if str(task_id) == ROOT:
+            raise RuntimeError("store busy")
+        return real(root, task_id, *args, **kwargs)
+
+    monkeypatch.setattr(task_results, "load_task_result", refused)
+    unread = wp.works_snapshot(drive, [], {})
+    assert [item["work_id"] for item in unread["works"]] == ["other-root"] and unread["works_complete"] is False
+    assert {"reason": "episode_record_unavailable", "task_id": ROOT} in unread["works_gaps"], unread["works_gaps"]
+
+
 @pytest.mark.parametrize("remote", ["running", "lost_cancel_reply", "cancel_not_sent", "unreadable_run", "succeeded",
                                     "renewed_stop", "renewed_stop_wrong_store", "renewed_stop_without_read"])
 def test_a_start_bound_by_the_sweep_is_stopped_until_its_real_outcome(qenv, monkeypatch, remote):

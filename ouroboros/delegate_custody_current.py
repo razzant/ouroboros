@@ -248,8 +248,10 @@ def open_work_custody(root):
 
     Closed/refused history is not fetched. STARTED removes the request and inserts the run in one commit.
     An unbound request is not an observed run and supplies no Stop custody, lookup-only decision or not.
+    Starts are filed by their tree and, once accepted, by each saved successor whose Resume accepted them.
     """
     from ouroboros.delegate_registration_policy import review_owned_source
+    from ouroboros.delegate_resume import resume_holders
 
     with store.open_store(root, write=False) as txn:
         held = _capture_held(txn, root, _MAYBE_OPEN)
@@ -274,7 +276,10 @@ def open_work_custody(root):
             unreadable = True
             continue
         decisions = facts.get("resume_decisions")
-        starts.setdefault(tree, []).append((invocation, isinstance(decisions, dict) and bool(decisions)))
+        accepted = isinstance(decisions, dict) and bool(decisions)
+        # A Continue whose own Resume accepted its predecessor's start carries it too (``resume_holders``).
+        for holder in (tree, *(resume_holders(facts, tree) if accepted else ())):
+            starts.setdefault(holder, []).append((invocation, accepted))
     return _read_held(root, *held), starts, unreadable
 
 
