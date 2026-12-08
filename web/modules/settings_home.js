@@ -40,6 +40,7 @@ import { policyValueLabel } from './settings_policy.js';
 import { HAND_WRITTEN, HOME_ROWS, ROWS, SEARCH_DOORS } from './settings_rows.js';
 import { getSpeech } from './speech_providers.js';
 import { routeKeyProblem } from './route_editor_primitives.js';
+import { writeTextInPlace } from './selection_lifecycle.js';
 import { readStateSnapshot } from './state_snapshots.js';
 import { paintStatusMark, statusMarkHtml } from './status_mark.js';
 import { formatBytes } from './storage_format.js';
@@ -536,7 +537,7 @@ export function mountSettingsHome(root, { open, ctx = {}, store = claudexorStatu
             const answer = liveAnswer(to, answers[to]) || (to === 'page:skills' ? { text: '', owner: false } : null);
             const words = answer && row.querySelector('[data-settings-answer]');
             const said = words && (answer.say ? answer.say(words) : answer.text);
-            if (words && words.textContent !== said) words.textContent = said;
+            if (words) writeTextInPlace(words, said ?? '');  // in place: a selection keeps the words it held (dashboard.js paintAnswers)
             if (answer) paintStatusMark(row.querySelector('.settings-door-mark'), answer.owner ? { shape: 'dot', hue: 'owner' } : {});
             paintRowMark(row, glyphs);
             if (to === current) row.setAttribute('aria-current', 'page'); else row.removeAttribute('aria-current');

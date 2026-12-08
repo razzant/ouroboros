@@ -1456,6 +1456,44 @@ test('the row of a page Settings shows says what that page says, as its Dashboar
     assert.deepEqual([answer('costs'), rail()], [own, own], 'the page has left: the home\'s own answer again');
 });
 
+test('a row\'s answer is rewritten in place: a selection over the part that did not change keeps its node, its words and its direction', async (t) => {
+    // Costs open beside the list says its meter for its row; the reader selects the unchanged budget, backwards, and the
+    // spend moves (the page's next read). The Dashboard's row is written the same way (dashboard.js paintAnswers).
+    const { env, content, state } = world(t);
+    Object.assign(state, { activePage: 'settings', dashboardActiveSubtab: 'activity', settingsPath: 'costs' });
+    const { home } = listHome(t, content);
+    await home.refresh();
+    await settle();
+    const dashboard = initDashboard({ state });
+    const body = new Stub('div'); body.className = 'dashboard-body';
+    dashboard.page.querySelector('#dashboard-panel-costs').appendChild(body);
+    const unmount = mountLivePage('costs', { state, body });
+    hostLivePage('costs', new Stub('section'));
+    t.after(() => {  // with the globals they were mounted with, which the fixture has given back by then
+        const kept = { window: globalThis.window, document: globalThis.document };
+        Object.assign(globalThis, { window: env.window, document: env.document });
+        try { unmount(); dashboard.destroy(); } finally { Object.assign(globalThis, kept); }
+    });
+    settingsShows('costs', 'opened');
+    dashboard.setTabAnswer('costs', { text: '$4 of $10' });
+    const words = content.querySelector('[data-settings-open="costs"]').querySelector('[data-settings-answer]');
+    assert.equal(words.textContent, '$4 of $10');
+    const leaf = env.document.createTextNode(words.textContent);
+    words.textContent = ''; words.appendChild(leaf);  // the stub keeps ordinary words inline; make these one DOM Text, as a browser has them
+    const selection = { rangeCount: 1, anchorNode: leaf, focusNode: leaf, anchorOffset: 9, focusOffset: 3,
+        getRangeAt: () => ({ startContainer: leaf }),
+        setBaseAndExtent(anchorNode, anchorOffset, focusNode, focusOffset) { Object.assign(selection, { anchorNode, anchorOffset, focusNode, focusOffset }); } };
+    const kept = env.document.getSelection;
+    env.document.getSelection = () => selection;
+    t.after(() => { env.document.getSelection = kept; });
+    const selected = () => [leaf.data.slice(Math.min(selection.anchorOffset, selection.focusOffset), Math.max(selection.anchorOffset, selection.focusOffset)),
+        selection.anchorOffset > selection.focusOffset, selection.anchorNode === leaf && selection.focusNode === leaf];
+    assert.deepEqual(selected(), ['of $10', true, true], 'the budget, selected backwards');
+    dashboard.setTabAnswer('costs', { text: '$15 of $10' });
+    assert.deepEqual([words.textContent, words.firstChild === leaf, words.childNodes.length], ['$15 of $10', true, 1], 'the new answer, in the node the reader holds');
+    assert.deepEqual(selected(), ['of $10', true, true], 'the same words, the same node, the same direction');
+});
+
 test('the Updates row keeps the restart its page owes or asked for while Settings shows another page, as the Dashboard\'s closed row does; any other answer of a page that left gives way to the home\'s own', async (t) => {
     // The home reads an update on offer. The page hands its row what updates.js hands it (updateReadingForDashboard): a
     // restart of its own (`localRestart`: its Apply was answered "restart required", then Restart now was pressed) is no
