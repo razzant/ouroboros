@@ -1238,15 +1238,20 @@ def test_the_carrier_marks_its_request_when_the_client_disconnects_and_replays_t
                     "set_before": False}
 
 
-def test_a_request_whose_client_left_before_its_read_touches_no_memory_and_no_state(stand_in):
+@pytest.mark.parametrize("render", ["the plan's", "another one"])
+def test_a_request_whose_client_left_before_its_read_touches_no_memory_and_no_state(stand_in, render):
     """A request whose client left while it waited (behind another generation, for the server's lock) stops before the
-    memory is trimmed, a state is put back or dropped, or the model is reset: the next chat finds the memory and every
-    state as the last one left them, the one this request's prompt does not share included."""
+    memory is trimmed, a state is put back or dropped, or the model is reset, also when the vendor renders its prompt
+    apart from the plan's (review r6, Astra: a template that reads the clock): the next chat finds the memory and every
+    state as the last one left them, the one this request's prompt does not share included, and reads on from them."""
     import threading
 
     local_model_server.install_abandoned_request_stop(stand_in.Llama)
     model = stand_in.Llama()
     model.n_batch = 4
+    clocked = render == "another one"
+    if clocked:
+        stand_in.formatter.clock = itertools.repeat(1)  # one time read by every render: the vendor's is the plan's
     stand_in.chat(model, _conversation("first"))
     cache = getattr(model, checkpoints._CACHE_ATTRIBUTE)
 
@@ -1256,6 +1261,8 @@ def test_a_request_whose_client_left_before_its_read_touches_no_memory_and_no_st
 
     before = held()
     assert set(before[-1]) == {"H0", "G"}  # the reply opening's state is the first chat's own: another prompt drops it
+    if clocked:
+        stand_in.formatter.clock = itertools.count(2)  # the time moves between the plan's render and the vendor's
     gone = threading.Event()
     gone.set()
     token = checkpoints.CLIENT_GONE.set(gone)
@@ -1265,6 +1272,9 @@ def test_a_request_whose_client_left_before_its_read_touches_no_memory_and_no_st
     finally:
         checkpoints.CLIENT_GONE.reset(token)
     assert held() == before and cache.last["abandoned"] is True and cache.serving is None
+    if clocked:
+        stand_in.formatter.clock = itertools.repeat(1)
+    assert _cached(stand_in.chat(model, _conversation("the owner's next question"))) == before[-1]["H0"]
 
 
 def test_a_boundary_read_after_its_client_left_saves_no_state(stand_in):

@@ -374,6 +374,7 @@ def _generate_with_plan(vendor, llama, cache: PartialCheckpointCache, plan: Chec
             plan.restored, stats["reason"] = _prefill(llama, cache, plan, tokens)
             stats["prompt_n"] = len(tokens) - plan.restored
         else:  # the vendor's render differs (a template that reads the clock): how much it reads is its own matter
+            stop_if_client_gone()  # but a request whose client has gone touches no state, as in ``_prefill``
             cache.invalidate_all("render_mismatch")
             stats.update(reason="render_mismatch", prompt_n=None)
     except GenerationAbandoned:
