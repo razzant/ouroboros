@@ -36,7 +36,8 @@ it never replaces the pool or evicts a live holder. A passed deadline refuses, n
 On a local engine a background call that holds a slot gives it up when a call of a turn the owner
 awaits waits for one (``_Waiter.must_yield``): its connection is shut (``net_transport.SendCut``), the
 engine stops at its next batch, and the send raises ``YieldedToOwnerTurn``; its attempt is recorded
-settled and the same prepared request goes again behind that turn (``llm_attempt._execute_candidate``).
+settled and the same prepared request goes again behind that turn (``llm_attempt._execute_candidate``), read again
+as after a wait in line (``limit_physical_send``).
 The event is the owner's call arriving, never a clock or a count. One strict send
 (``transport_custody.single_physical_send``) is never cut, and a reply that arrived is never replaced.
 
@@ -442,20 +443,23 @@ class _YieldWatch:
 
 @contextlib.contextmanager
 def model_call_slot(model: str, use_local: bool = False, deadline_ts: float | None = None,
-                    *, route: dict | None = None, cancel_event=None, check: Callable | None = None, cut=None):
+                    *, route: dict | None = None, cancel_event=None, check: Callable | None = None, cut=None,
+                    waited: bool = False):
     """Hold capacity for ONE physical send; cancel/check is polled while waiting.
 
     ``route`` is the adapter's resolved target, never a requested model alias.
     The owning sender must exit this context, even if its caller stops waiting.
     ``cut`` (``net_transport.SendCut``): a background holder's send to a local engine is cut when a call of a turn the
-    owner awaits needs the slot (``_YieldWatch``).
+    owner awaits needs the slot (``_YieldWatch``). ``waited``: the request already waited behind a turn it gave its slot
+    to (``limit_physical_send``), so its send takes the checks of one that waited here even when its slot is free at
+    once (with no queue, ``check`` itself).
     """
     engine = not _managed(route) and _local_engine(use_local, route)
     if _managed(route) or not enabled(engine):
-        yield None
+        yield check if waited else None
         return
     waiter = _Waiter(model, use_local, deadline_ts, route, cancel_event, check, engine)
-    waited, watch = False, None
+    watch = None
     try:
         try:
             while not waiter.step():
@@ -482,14 +486,15 @@ def model_call_slot(model: str, use_local: bool = False, deadline_ts: float | No
 
 @contextlib.asynccontextmanager
 async def model_call_slot_async(model: str, use_local: bool = False, deadline_ts: float | None = None,
-                                *, route: dict | None = None, check: Callable | None = None, cut=None):
+                                *, route: dict | None = None, check: Callable | None = None, cut=None,
+                                waited: bool = False):
     """Same queue with cancellable async waits, with no orphan acquiring thread."""
     engine = not _managed(route) and _local_engine(use_local, route)
     if _managed(route) or not enabled(engine):
-        yield None
+        yield check if waited else None
         return
     waiter = _Waiter(model, use_local, deadline_ts, route, None, check, engine)
-    waited, watch = False, None
+    watch = None
     try:
         try:
             while not waiter.step():
@@ -544,7 +549,10 @@ def limit_physical_send(route: dict, send: Callable, *, after_wait: Callable | N
     (``net_transport.SendCut``) unless it is one strict send (``single_physical_send``): on a local engine a
     background one gives its slot up when a call of a turn the owner awaits needs it (``_YieldWatch``), and the
     error its shut connection raises becomes ``YieldedToOwnerTurn``; a reply that arrived is returned as it is, and
-    only an ``Exception`` is read (a cancellation or an exit stays its own)."""
+    only an ``Exception`` is read (a cancellation or an exit stays its own). The wrapper is the one the executor calls
+    again for the same prepared request after such a yield (``llm_attempt._execute_candidate``): that request predates
+    the turn it gave way to, so each later send of it passes what a send that waited in line passes, the sender's own
+    re-read (``after_wait``) and its caller's admission, before its cut, even when its slot is free at once."""
     from ouroboros.llm_attempt import require_physical_dispatch_window
     from ouroboros.net_transport import SendCut, send_cut_scope
     from ouroboros.physical_attempt_context import queue_wait_admission
@@ -552,10 +560,18 @@ def limit_physical_send(route: dict, send: Callable, *, after_wait: Callable | N
 
     model = str(route.get("usage_model") or route.get("resolved_model") or "")
     local = str(route.get("provider") or "") == "local"
+    gave_way = []  # an attempt of this prepared request gave its slot to a turn the owner awaits
+
+    def yielded_or_own(cut, error):
+        yielded = _yielded(cut, error)
+        if isinstance(yielded, YieldedToOwnerTurn):
+            gave_way.append(True)
+        return yielded
 
     def dispatch():
         cut = None if single_physical_send_active() else SendCut()
-        with model_call_slot(model, local, route=route, check=require_physical_dispatch_window, cut=cut) as check_queued_send:
+        with model_call_slot(model, local, route=route, check=require_physical_dispatch_window, cut=cut,
+                             waited=bool(gave_way)) as check_queued_send:
             if check_queued_send and (after_wait or queue_wait_admission()):
                 _after_queue(after_wait, queue_wait_admission())
                 check_queued_send()  # Pause may have arrived during the metadata read.
@@ -564,7 +580,7 @@ def limit_physical_send(route: dict, send: Callable, *, after_wait: Callable | N
                 try:
                     return send()
                 except Exception as error:
-                    yielded = _yielded(cut, error)
+                    yielded = yielded_or_own(cut, error)
                     if yielded is error:
                         raise
                     raise yielded from None
@@ -572,7 +588,7 @@ def limit_physical_send(route: dict, send: Callable, *, after_wait: Callable | N
     async def dispatch_async():
         cut = None if single_physical_send_active() else SendCut()
         async with model_call_slot_async(model, local, route=route, check=require_physical_dispatch_window,
-                                         cut=cut) as check_queued_send:
+                                         cut=cut, waited=bool(gave_way)) as check_queued_send:
             if check_queued_send and (after_wait or queue_wait_admission()):
                 from ouroboros._usage_wait import presend_read_off_loop
                 await presend_read_off_loop(lambda admission=queue_wait_admission(): _after_queue(after_wait, admission))
@@ -582,7 +598,7 @@ def limit_physical_send(route: dict, send: Callable, *, after_wait: Callable | N
                 try:
                     return await send()
                 except Exception as error:
-                    yielded = _yielded(cut, error)
+                    yielded = yielded_or_own(cut, error)
                     if yielded is error:
                         raise
                     raise yielded from None

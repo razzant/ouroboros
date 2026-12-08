@@ -292,6 +292,92 @@ def test_after_a_wait_a_cold_request_goes_only_under_the_load_its_own_attempt_ma
     assert len(server.posts) == (0 if unsent else 1)
 
 
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("case", ["a load it does not fit", "another manifest", "the owner's turn published a load"])
+def test_a_request_that_gave_way_is_read_again_even_when_its_slot_is_free_at_once(install_http, monkeypatch, scope,
+                                                                                case, asynchronous):
+    """Review r6 (Б1), through the real queue (``model_concurrency.limit_physical_send``), Auto, prepared cold: the
+    first attempt loads the model and gives way, and the owner's turn is over before it comes back, so its slot is free
+    at once. Its preparation still predates that turn, so it is read again as after a wait in line
+    (``llm_ollama._native_send``'s ``confirm``) before it goes: a load it does not fit and another manifest hold it as
+    changed while waiting; the load its own attempt made, which the owner's turn published meanwhile, carries it, and
+    the answer keeps that load's statement."""
+    from ouroboros import llm_ollama
+    from ouroboros.llm_ollama_policy import record_window
+    from ouroboros.llm_ollama_wire import OllamaRouteUnsettledError
+
+    monkeypatch.setenv("OUROBOROS_MODEL_MAX_CONCURRENCY", "")  # a local engine: one request at a time
+    server = install_http(_LocalOllama(window=64 if case == "a load it does not fit" else 80_000))
+    target, loads = dict(TARGET), []
+    send_load = llm_ollama._send_load_sequence
+    monkeypatch.setattr(llm_ollama, "_send_load_sequence", lambda target, requested, window, load: (
+        loads.append(load) or send_load(target, requested, window, load)))
+
+    def reply(_body):
+        if len(server.posts) == 1:  # the cut, once Ollama loaded the model for this request
+            if case == "another manifest":
+                server.manifest = "sha256:another"
+            elif case == "the owner's turn published a load":
+                record_window(dict(TARGET), 80_000, requested=0)
+            raise YieldedToOwnerTurn("gave way", cut_error="ReadError")
+        return completed()
+
+    server.reply = reply
+    with ua.usage_scope(scope):
+        assert llm_ollama.is_ollama(target, True, before_send=True)
+        if case == "the owner's turn published a load":
+            message, usage = chat(target=target, window=0, asynchronous=asynchronous)
+            assert message["content"] == "391" and len(server.posts) == 2 and loads == [0, 80_000]
+            assert usage["ollama_context"]["loaded"] == 80_000 and usage["ollama_load_statement"][1] is not None
+            return
+        with pytest.raises(OllamaRouteUnsettledError, match="changed while waiting"):
+            chat(target=target, window=0, asynchronous=asynchronous)
+    assert len(server.posts) == 1 and loads == [0]
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_a_compatible_send_that_gave_way_reads_its_route_again_before_its_cut(monkeypatch, scope, asynchronous):
+    """Review r6 (Б1) on the OpenAI-compatible route: the send after a yield, its slot free at once, reads its route
+    again (``llm_ollama.limit_compatible_send``'s ``after_wait``) before its cut is bound, as a send that waited in
+    line does: that read occupies no engine, and a cut reaching it would rewrite its own refusal as the yield."""
+    from ouroboros import llm_ollama
+
+    for name in ("execute_physical_attempt_async", "execute_physical_attempt"):
+        monkeypatch.setattr(llm_attempt, name, functools.partial(getattr(ua, name), extractor=_extract))
+    monkeypatch.setenv("OUROBOROS_MODEL_MAX_CONCURRENCY", "1")
+    reads, sent = [], []
+    monkeypatch.setattr(llm_ollama, "_read_verdict", lambda target, resolve: (
+        reads.append(net_transport._SEND_CUT.get()) or ("", "")))
+    target = {"provider": "openai-compatible", "base_url": "http://127.0.0.1:8080/v1",
+              "usage_model": "openai-compatible::m", "ollama_probe_no_proxy": True}
+    request = ua.AttemptRequest(model="m", provider="openai-compatible", reservation_usd=.2)
+
+    def send():
+        sent.append(net_transport._SEND_CUT.get())
+        if len(sent) == 1:  # its connection, shut by the owner's call arriving
+            near, far = socket.socketpair()
+            try:
+                sent[0].record(near)
+                sent[0].cut()
+                raise ConnectionError(f"connection shut ({near.recv(1)!r})")
+            finally:
+                near.close()
+                far.close()
+        return {"answer": "ok"}
+
+    async def send_async():
+        return send()
+
+    with ua.usage_scope(scope):
+        if asynchronous:
+            answer = asyncio.run(llm_attempt._execute_candidate_async(
+                request, llm_ollama.limit_compatible_send(target, send_async, None), None))
+        else:
+            answer = llm_attempt._execute_candidate(request, llm_ollama.limit_compatible_send(target, send, None), None)
+    assert answer == {"answer": "ok"} and len(sent) == len(reads) == 2
+    assert reads[1] is None, "the read after the yield ran inside the send's cut"
+
+
 def _native_ollama():
     """``_LocalOllama`` on a loopback socket: the first chat asking to hold loads its model and computes until its
     client leaves (recorded in ``held``); every other request is the fake's own answer."""
