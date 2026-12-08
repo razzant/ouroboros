@@ -99,10 +99,13 @@ def _measurements(txn, ids):
     """The measurement producers of the tree's tasks, by task id then first write, through the
     ``subagent_producers_by_task`` index, named (the planner would walk the whole set by its name). A body SQLite
     cannot read as JSON (NaN, Infinity) has no task key there: those few rows are decoded here and kept when
-    their task is in the tree, never dropped."""
-    from ouroboros.store_hot_facts import PRODUCER_TASK
+    their task is in the tree, never dropped. A store below the index's version is read without it: correct, slower,
+    and no schema change on a passive read."""
+    from ouroboros.store_hot_facts import PRODUCER_TASK, PRODUCER_TASK_VERSION
 
-    where = f"FROM obligations INDEXED BY subagent_producers_by_task WHERE set_name='{PRODUCERS}' AND {PRODUCER_TASK}"
+    indexed = int(txn.meta("schema_version") or 1) >= PRODUCER_TASK_VERSION
+    where = (f"FROM obligations {'INDEXED BY subagent_producers_by_task ' if indexed else ''}"
+             f"WHERE set_name='{PRODUCERS}' AND {PRODUCER_TASK}")
     rows = [*txn.conn.execute(f"SELECT rowid, facts {where} IN (SELECT value FROM json_each(?))", (json.dumps(ids),)),
             *txn.conn.execute(f"SELECT rowid, facts {where} IS NULL")]
     tree = set(ids)
