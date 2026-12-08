@@ -680,3 +680,161 @@ def test_selected_model_from_queued_through_done_reload_and_missed_terminal_deta
         Path(root).mkdir(parents=True, exist_ok=True)
         (Path(root) / f'selected-model-{engine}-{theme}.json').write_text(json.dumps(
             {'measured': measured, 'frames': frames, 'detail_reads': details}, ensure_ascii=False, indent=2), encoding='utf-8')
+
+
+def test_failed_child_retry_keeps_addressed_report(engine_ui):
+    from playwright.sync_api import expect
+
+    from tests.test_subscription_setup_browser import PROFILE_FRAME
+    from tests.ui_chat_viewport_smoke import (
+        _CAPTURE_TEST_SOCKET, _OBSERVE_STATE_READS, _wait_socket_open_quiescent,
+    )
+
+    ui, page = engine_ui, engine_ui['page']
+    origin = ui['url']
+    parent_id, child_id = 'failed-retry-root', 'failed-retry-child'
+    parent_row = dict(chat_id=1, task_id=parent_id, role='assistant', is_progress=True,
+                      narration=True, text='Check the notebook.', ts='2026-11-18T09:00:00Z',
+                      history_id='progress:1')
+    report_text = 'I catalogued one sample.'
+    cause = 'The provider reported a server timeout.'
+    diagnostic_text = 'The catalogue retained the first entry.'
+    report_ts, terminal_ts = '2026-11-18T09:00:01Z', '2026-11-18T09:00:02Z'
+    address = f'row:1@{report_ts}#012345abcdef'
+    child = dict(chat_id=1, task_id=child_id, subagent_task_id=child_id,
+                 parent_task_id=parent_id, root_task_id=parent_id,
+                 delegation_role='subagent', subagent_role='reader', task_attempt=0)
+    report = dict(child, type='chat', role='assistant', terminal_origin='model_final',
+                  content=report_text, markdown=True, ts=report_ts, row_address=address,
+                  delivery_id=f'final:{child_id}:partial')
+    ending = dict(status='failed', reason_code='provider_unavailable',
+                  completion_notice={'provider_incident': cause})
+    detail = dict(ending, task_id=child_id, task_attempt=0, ts=report_ts,
+                  updated_at=terminal_ts, result=report_text)
+    notice = dict(child, **ending, type='chat', role='system', is_progress=True,
+                  narration=False, system_type='subagent_terminal_notice', subagent_event='failed',
+                  ts='2026-11-18T09:00:03Z', content='Subagent failed.',
+                  result=report_text, trace_summary=diagnostic_text)
+    detail_url = f'{origin}/api/tasks/{child_id}'
+    recover = False
+    sockets, outbound, reads = [], [], []
+
+    def capture_outbound(message):
+        outbound.append(message)
+
+    def connect(socket):
+        sockets.append(socket)
+        socket.on_message(capture_outbound)
+        socket.send(PROFILE_FRAME)
+        socket.send(json.dumps({'type': 'heartbeat'}))
+
+    def task_detail(route):
+        assert route.request.method == 'GET'
+        reads.append('detail')
+        if recover:
+            route.fulfill(status=200, json=detail)
+        else:
+            route.fulfill(status=503, json={'error': 'service unavailable'})
+
+    page.route('**/*', lambda route: route.fallback() if route.request.url.startswith(origin + '/') else route.abort())
+    def history(route):
+        reads.append('history')
+        route.fulfill(json={
+            'profile_scope': PREVIEW_SCOPE, 'messages': [parent_row], 'progress': [],
+            'has_more': False, 'page_cursor': 'recent', 'window': {'complete': True, 'truncated_by': []},
+        })
+
+    page.route(f'{origin}/api/chat/history*', history)
+    page.route(detail_url, task_detail)
+    page.route_web_socket('**/*', lambda socket: socket.close())
+    page.route_web_socket(origin.replace('http://', 'ws://', 1) + '/ws', connect)
+    page.add_init_script(f'({_CAPTURE_TEST_SOCKET})(); ({_OBSERVE_STATE_READS})();')
+    page.goto(origin, wait_until='domcontentloaded')
+    _wait_socket_open_quiescent(page)
+    parent = page.locator(f'.chat-live-card[data-task-id="{parent_id}"]')
+    expect(parent).to_be_visible()
+    head = ':scope > [data-live-summary-button]'
+    if parent.get_attribute('data-expanded') != '1':
+        parent.locator(f'{head} [data-live-disclosure]').click()
+    socket = sockets[-1]
+    socket.send(json.dumps(report))
+    card = parent.locator(f'.chat-live-card[data-task-id="{child_id}"][data-parent-task-id="{parent_id}"]')
+    phase = card.locator(f'{head} [data-live-phase]')
+    activity = card.locator(f'{head} [data-live-activity]')
+    expect(phase).to_have_text('Done')
+    with page.expect_response(lambda r: r.url == detail_url and r.status == 503):
+        card.locator(f'{head} [data-live-disclosure]').click()
+    retry = card.locator('[data-review-hydrate-retry]')
+    expect(retry).to_be_visible()
+    expect(phase).to_have_text('Done')  # This is a failed read, not a failed task.
+
+    timeline = card.locator(':scope > [data-live-timeline]')
+    author = timeline.locator(':scope > .chat-live-line[data-work-reply-row="assistant"]'
+                              f'[data-row-address={json.dumps(address)}]')
+
+    def open_body(row):
+        expect(row).to_be_visible()
+        toggle = row.locator(':scope > [data-live-line-toggle][aria-expanded="false"]')
+        if toggle.count():
+            toggle.click()
+        body = row.locator(':scope > .chat-live-line-body')
+        expect(body).to_be_visible()
+        return body
+
+    def assert_failure():
+        expect(phase).to_have_text('Failed')
+        expect(activity).to_be_visible()
+        expect(activity).to_have_text(cause)
+
+    recover = True
+    with page.expect_response(lambda r: r.url == detail_url and r.status == 200):
+        retry.click()
+    expect(retry).to_have_count(0)
+    assert_failure()  # No terminal WS notice has been sent yet.
+    expect(open_body(author)).to_contain_text(report_text)
+
+    socket.send(json.dumps(notice))
+    diagnostic = timeline.locator(':scope > .chat-live-line.error:not([data-work-reply-row="assistant"])')
+    diagnostic = diagnostic.filter(has_text=cause)
+    expect(diagnostic.locator(':scope > [data-live-line-toggle]')).to_be_visible()
+    expect(open_body(diagnostic)).to_contain_text(diagnostic_text)
+    assert_failure()
+
+    socket.send(json.dumps(report))
+    # Observe a later frame on the same socket before checking the repeated report's effects.
+    marker = 'The next notebook is ready.'
+    socket.send(json.dumps(dict(type='chat', chat_id=1, role='user', source='web',
+                                content=marker, ts='2026-11-18T09:00:04Z')))
+    expect(page.locator('#chat-messages .chat-bubble.user').get_by_text(marker, exact=True)).to_be_visible()
+    assert_failure()
+    diagnostic_body = open_body(diagnostic)
+    expect(diagnostic_body).to_contain_text(cause)
+    expect(diagnostic_body).to_contain_text(diagnostic_text)
+    report_body = open_body(author)
+    expect(report_body).to_contain_text(report_text)
+    # Leave the same card and its addressed report open while a dictionary, then a newer one, arrives.
+    before = list(reads)
+    existing_report = author.element_handle()
+    for revision, translation in enumerate(('Délai du fournisseur dépassé.', 'Le fournisseur a dépassé le délai.'), 1):
+        page.evaluate("""async (payload) => {
+            const i18n = await import('/static/modules/i18n.js');
+            i18n.setMissTransport(() => Promise.resolve(null));
+            i18n.applyPayload(payload);
+        }""", dict(language='fr', english=False, revision=revision, entries={
+            cause: {'text': translation}, report_text: {'text': 'An incorrect translation of the report'},
+        }))
+        expect(activity).to_have_text(translation)
+        expect(phase).to_have_text('Failed')
+        expect(report_body).to_contain_text(report_text)
+        assert author.evaluate('(node, before) => node === before', existing_report)
+    assert reads == before, reads
+    report_body.click(button='right')
+    page.get_by_role('menu').locator('[data-row-action="reply"]').click()
+    quote = page.locator('#chat-input-reply')
+    expect(quote).to_be_visible()
+    expect(quote).to_contain_text(report_text)
+    ref = page.evaluate('key => JSON.parse(sessionStorage.getItem(key))', f'ouro_chat_reply:{PREVIEW_SCOPE}')
+    expected = dict(address=address, chat_id=1, task_id=child_id, role='assistant', kind='message')
+    assert ref and {key: ref.get(key) for key in expected} == expected, ref
+    assert not [packet for packet in map(json.loads, outbound) if packet.get('type') == 'chat'], outbound
+    assert not [path for path, _ in ui['posts'] if path.startswith('/api/chat/')], ui['posts']

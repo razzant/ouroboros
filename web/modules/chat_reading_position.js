@@ -4,6 +4,7 @@
  */
 import { DRAG } from './drawer_drag.js';  // a touch's axis is decided by the drawer's own rule
 import { batch } from './layout_batch.js';  // reads the write defers run after it, before the place is restored
+import { isCoarsePointer, isStackLayout } from './layout.js';
 
 // A width that moves again within MOVE_FRAMES frames keeps moving (a drag, a live window resize); one that then
 // holds WIDTH_HELD_FRAMES frames (about 200ms at 60Hz) has stopped: a drag paused that long is laid out once.
@@ -12,7 +13,7 @@ const MOVE_FRAMES = 3, WIDTH_HELD_FRAMES = 12;
 export function createChatReadingPosition({ visible, alive, ready, feed, anchors, changed, afterWrite, activity, updateButton,
     band = () => null }) {
     let generation = 0, scheduled = false;
-    let mutationDepth = 0;
+    let mutationDepth = 0, reply = null;
     // Where the feed is laid out in the page (its offsetTop up the offsetParent chain; a transform does not count): a
     // Project room's bar lies outside the feed's own offsetParent, so its offsetTop alone misses the bar entering the flow.
     const feedOrigin = () => {
@@ -21,6 +22,18 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
         return y;
     };
     let viewportAnchor = null, viewportTop = null, width = feed.clientWidth, anchorOrigin = feedOrigin();
+    let anchorWindow = null;
+    const desktopWindow = () => {
+        const doc = feed.ownerDocument, view = doc?.defaultView;
+        if (!view) return null;
+        const surface = { root: doc.documentElement, w: view };
+        if (isCoarsePointer(surface)) return null;
+        const { innerWidth: width, innerHeight: height, visualViewport: visual } = view;
+        // A narrow touch-capable window's keyboard can move both viewports together.
+        if (isStackLayout(surface) && !(view.navigator?.maxTouchPoints === 0
+                && visual?.scale === 1 && Math.ceil(visual.height) === height)) return null;
+        return { width, height };
+    };
     // Every room first opens following its newest message (owner decision 2026-10-05).
     let intent = null;
     // dragging: 'held'/'released' feed scrollbar, or 'owed' to a downward gesture's animation.
@@ -61,9 +74,7 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
     // The feed's box at a drag's release: the drag's own last scrolls arrive in it, a resize's clamp in another.
     let releasedBox = '';
     // The reader's place was last chosen by a released feed scrollbar drag (until a newer gesture or navigation).
-    // Rule: a place a scrollbar drag decided is not held by the feed's limit, so a taller window that clamps it and
-    // a later reply move nothing (History edges: new replies stay below without moving the passage); the limit's hold
-    // (heldByLimit) keeps every other place, such as the one read before the phone keyboard went away.
+    // A scrollbar drag's release settles where it left the feed; its limit doesn't keep the place it clamped from.
     let dragDecided = false;
     const feedBox = () => `${feed.clientWidth}x${feed.clientHeight}`;
     // The box the last reflow applied, or handed to a pending place. Until a changed box has had its reflow, a reader following the
@@ -137,20 +148,22 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
         }
         rowsWidth = now;
     };
-    // Only a mounted, ordinary row still at its saved offset can be kept without a fresh visible-row search.
+    // A live text row can precede history reconciliation; its mounted node suffices only for in-place reading.
+    const mountedOrdinaryRow = (anchor) => {
+        const node = anchor?.node;
+        return node?.isConnected && node.parentElement === feed && !anchor.cardChain?.length
+            && (anchor.historyId || node.matches?.('.chat-bubble:is(.user,.assistant):not(.progress):not([data-system-type]):not([data-window-words])'));
+    };
     // A nested/card bookmark, a missing row, or a clamp that moves it yields to the normal anchor owner.
     const rowStillPlaced = (anchor) => {
-        const node = anchor?.node;
-        if (!node?.isConnected || node.parentElement !== feed || !anchor.historyId || anchor.cardChain?.length) return false;
+        if (!mountedOrdinaryRow(anchor)) return false;
+        const node = anchor.node;
         const rect = node.getBoundingClientRect(), box = feed.getBoundingClientRect();
         const scale = box.height / feed.offsetHeight || 1;
         return rect.width > 0 && rect.height > 0 && rect.bottom > box.top && rect.top < box.bottom
             && Math.abs((rect.top - box.top) / scale - anchor.offset) <= 0.5;
     };
-    // The feed's end keeps a mounted row below its saved offset (a taller room, the keyboard gone). The reader's own
-    // scroll never leaves that: scrolling back leaves the end, and nothing scrolls past it. Such a place stays the place,
-    // and every placement (a reflow, a write) brings the row as near it as the feed reaches, until it is reached or the
-    // reader moves.
+    // A clamp doesn't choose a new reading place: a later reflow may reach the saved offset again.
     const heldByLimit = (anchor) => {
         const node = anchor?.node;
         return Boolean(node?.isConnected) && !anchor.nested && feed.contains(node)
@@ -221,6 +234,7 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
             if (box && !Number.isFinite(boxTop)) return;
             width = feed.clientWidth;
             anchorOrigin = feedOrigin();
+            anchorWindow = desktopWindow();
             // `offset`: the box's place while it is scrolled to `inner`, where the reader last moved it; `shift`: the lift
             // standing in for its clamp (keepPassage).
             viewportAnchor = box ? { node: box, offset: boxTop, nested: true, inner: box.scrollTop, shift: 0 } : anchors.capture();
@@ -297,6 +311,8 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
             updateButton();
         },
         nearBottom: (threshold = 48) => feed.scrollHeight - feed.scrollTop - feed.clientHeight <= threshold,
+        /** The chat calls this after drawing a new ordinary reply, never on a row update. */
+        replyArrived(node) { if (mutationDepth) reply = node; },
         /** `keep`: the node whose place the write keeps (what follows a box that changes above the read band), in place
          * of the line the write would find passing. */
         mutate(write, { forceFollow = false, remoteContent = false, excludeAnchorNode = null, keep = null } = {}) {
@@ -309,8 +325,14 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
                 return result;
             }
             const follow = forceFollow || (state.stick && (state.nearBottom() || feedBox() !== settledBox));
+            const held = !follow && !keep?.isConnected && !dragging && !excludeAnchorNode && heldByLimit(viewportAnchor);
             const anchor = follow ? null : keep?.isConnected ? { node: keep, offset: topIn(keep) }
-                : !dragging && !excludeAnchorNode && heldByLimit(viewportAnchor) ? viewportAnchor : anchors.capture(excludeAnchorNode);
+                : held ? viewportAnchor : anchors.capture(excludeAnchorNode);
+            // Capture before the write. Only a newly drawn reply chooses this alternative;
+            // the window, unlike the feed, does not grow when its content or scrollbar does.
+            const currentWindow = remoteContent && held && anchorWindow && mountedOrdinaryRow(anchor) && desktopWindow();
+            const shown = currentWindow && (currentWindow.width !== anchorWindow.width
+                || currentWindow.height > anchorWindow.height) ? anchors.capture() : null;
             const height = feed.scrollHeight, top = feed.scrollTop;
             const box = !follow && viewportAnchor?.nested ? viewportAnchor.node : null, stood = box ? topIn(box) : 0;
             mutationDepth++;
@@ -319,6 +341,8 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
             try { result = batch(write, afterWrite); afterWrite(); return result; }
             finally {
                 mutationDepth--;
+                const keepShown = shown && reply?.parentElement === feed;
+                reply = null;
                 if (visible()) {
                     if (follow) {
                         owedShift = 0;
@@ -330,7 +354,7 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
                             owedShift += shift;
                             if (!owedArmed) { owedArmed = true; owedEnd(1); }
                         }
-                    } else anchors.restore(anchor);
+                    } else anchors.restore(keepShown ? shown : anchor);
                     if (remoteContent && result && !follow) activity();
                     state.top = feed.scrollTop; state.stick = follow;
                     if (dragging === 'released' && state.top !== top) placed = state.top;
@@ -339,7 +363,8 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
                     // may not have applied); so does a row the limit still holds back.
                     const boxKept = !dragging && box?.isConnected && feed.contains(box);
                     if (boxKept) viewportAnchor.offset += topIn(box) - stood;
-                    if (boxKept || (!follow && !dragging && heldByLimit(viewportAnchor))) viewportTop = null;
+                    if (keepShown) state.remember(true);
+                    else if (boxKept || (!follow && !dragging && heldByLimit(viewportAnchor))) viewportTop = null;
                     else state.remember(relayout);
                     updateButton();
                     restAgain();
