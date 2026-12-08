@@ -611,8 +611,11 @@ def limit_physical_send(route: dict, send: Callable, *, after_wait: Callable | N
     only an ``Exception`` is read (a cancellation or an exit stays its own). The wrapper is the one the executor calls
     again for the same prepared request after such a yield (``llm_attempt._execute_candidate``): that request predates
     the turn it gave way to, so each later send of it passes what a send that waited in line passes, the sender's own
-    re-read (``after_wait``) and its caller's admission, before its cut, even when its slot is free at once. The cut
-    reaches a send only while its route, as that re-read leaves it, is still a local engine's."""
+    re-read (``after_wait``) and its caller's admission, before its cut, even when its slot is free at once; in a
+    worker thread whose caller stopped awaiting it (``_usage_wait.caller_left``) it ends in line, not sent
+    (``ModelSlotCancelled``). The cut reaches a send only while its route, as that re-read leaves it, is still a
+    local engine's."""
+    from ouroboros._usage_wait import _CANCEL
     from ouroboros.llm_attempt import require_physical_dispatch_window
     from ouroboros.net_transport import SendCut, send_cut_scope
     from ouroboros.physical_attempt_context import queue_wait_admission
@@ -633,9 +636,10 @@ def limit_physical_send(route: dict, send: Callable, *, after_wait: Callable | N
 
     def dispatch():
         cut = None if single_physical_send_active() else SendCut()
+        caller = _CANCEL.get() if gave_way else None  # a repeat's worker: set once its caller stopped awaiting
         with model_call_slot(model, local, route=route, check=require_physical_dispatch_window, cut=cut,
-                             waited=bool(gave_way)) as check_queued_send:
-            if check_queued_send and (after_wait or queue_wait_admission()):
+                             waited=bool(gave_way), cancel_event=caller) as check_queued_send:
+            if check_queued_send and (after_wait or queue_wait_admission() or caller):
                 _after_queue(after_wait, queue_wait_admission())
                 check_queued_send()  # Pause may have arrived during the metadata read.
             require_physical_dispatch_window()

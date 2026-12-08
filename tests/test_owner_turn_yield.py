@@ -270,6 +270,93 @@ def test_on_a_loopback_engine_the_owners_call_cuts_a_background_send_that_goes_a
         rows[0]["attempt_id"]]
 
 
+@pytest.mark.parametrize("cancelled", [False, True])
+def test_a_built_in_send_that_gave_way_is_not_sent_again_once_its_async_caller_left(tmp_path, monkeypatch, scope,
+                                                                                    cancelled):
+    """Review r6 (Astra), through the public ``LLMClient.chat_async(use_local=True)``, whose sync send runs in a worker
+    thread (``asyncio.to_thread``): a background call's first send is cut by its real ``SendCut`` for a call the owner
+    awaits (its socket shut, the attempt settled as a yield) and its repeat waits in line behind that call. Cancelled
+    there, the caller gets ``CancelledError`` and its worker sends nothing more: once the owner's call lets go there is
+    no second POST, and the repeat's row is released, never settled or left unresolved. Not cancelled, the repeat goes
+    and is answered."""
+    from ouroboros import local_model
+    from ouroboros.llm import LLMClient
+    from tests._ollama import MESSAGES, _chat_completion
+
+    monkeypatch.setenv("OUROBOROS_MODEL_MAX_CONCURRENCY", "")  # the built-in model: one request at a time
+    monkeypatch.setenv("NO_PROXY", "*")
+    monkeypatch.setenv("LOCAL_MODEL_PORT", "31337")
+    monkeypatch.setattr(local_model, "get_manager", lambda **_: SimpleNamespace(
+        serving_context_evidence=lambda **_: {}, measure_prepared_input=lambda *a, **k: None, serving_artifact=dict))
+    monkeypatch.setattr(local_model, "local_dispatch_port", lambda: 31337)
+    client, posts = LLMClient(api_key="test-only"), []
+    first_started, worker_ended, chat_local = threading.Event(), threading.Event(), client._chat_local
+
+    def worker(*args, **kwargs):  # the worker thread's whole call
+        try:
+            return chat_local(*args, **kwargs)
+        finally:
+            worker_ended.set()
+
+    def wire(_transport, request):
+        posts.append(request.url.path)
+        if len(posts) > 1:
+            return _chat_completion("served after the owner")
+        host, peer = socket.socketpair()  # the first send computes until its own connection is shut
+        try:
+            net_transport._SEND_CUT.get().record(host)
+            first_started.set()
+            peer.settimeout(20)
+            assert peer.recv(1) == b"", "the owner's call did not shut the background send"
+        finally:
+            host.close()
+            peer.close()
+        raise httpx.ReadError("the engine saw its client leave", request=request)
+
+    monkeypatch.setattr(client, "_chat_local", worker)
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", wire)
+    route = mc.built_in_route(31337)
+
+    async def until(predicate):
+        for _ in range(2000):
+            if predicate():
+                return
+            await asyncio.sleep(0.01)
+        raise AssertionError("timed out")
+
+    async def run():
+        work = asyncio.create_task(client.chat_async(MESSAGES, "local-model", max_tokens=32,
+                                                     reasoning_effort="high", use_local=True, no_proxy=True))
+        await until(lambda: first_started.is_set() or work.done())
+        with mc.owner_action_calls():
+            owner = mc._Waiter("local-model", True, None, route, None, None)
+        try:
+            assert not owner.step()  # the owner's call waits behind the background one, which is cut
+            await until(owner.step)
+            await until(lambda: any(owner.directory.glob("*.ticket")))  # the repeat waits in line behind it
+            if cancelled:
+                work.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await work
+        finally:
+            owner.close()
+        reply = None if cancelled else await work
+        await until(worker_ended.is_set)
+        return reply
+
+    with ua.usage_scope(scope):
+        reply = asyncio.run(run())
+    rows = attempt_rows_in_start_order(tmp_path)
+    assert (rows[0]["state"], rows[0]["settle_reason"]) == ("settled", "yielded_to_owner_turn")
+    if not cancelled:
+        assert reply[0]["content"] == "served after the owner" and len(posts) == 2
+        assert [row["state"] for row in rows] == ["settled", "settled"]
+        return
+    assert posts == ["/v1/chat/completions"], "the worker sent again after its caller left"
+    assert [(row["state"], row["reason"]) for row in rows[1:]] == [  # it ended in line, nothing sent
+        ("released", "before_dispatch_failed:ModelSlotCancelled")]
+
+
 
 class _LocalOllama(OllamaHTTP):
     """``tests._ollama.OllamaHTTP`` whose model is a file of its own (``model_info`` names its ``architecture``: a

@@ -959,9 +959,9 @@ def _execute_candidate(request: AttemptRequest, send: Any, before_dispatch: Any)
     """Keep existing two-argument injected executors usable. A send that gave a local engine to a turn the owner
     awaits (``YieldedToOwnerTurn``, settled with no answer) goes again: the same prepared request as a new physical
     attempt behind that turn in the model's queue, past the same controls and its admission after a wait, spending no
-    retry, backoff, cooldown or fallback. One strict send (``single_physical_send``) is never repeated, nor a yield
-    whose settlement the ledger did not record (``attempt_end_known``): that attempt stays open, unsettled."""
-    from ouroboros._usage_wait import retry_presend
+    retry, backoff, cooldown or fallback. Never a strict send (``single_physical_send``), a yield the ledger did not
+    settle (``attempt_end_known``: it stays open) or one whose worker's caller left (``caller_left``)."""
+    from ouroboros._usage_wait import caller_left, retry_presend
     sent, prepared = _deadline_checked_send(send, before_dispatch)
     while True:
         adopt_physical_attempt_capture(None)
@@ -972,7 +972,7 @@ def _execute_candidate(request: AttemptRequest, send: Any, before_dispatch: Any)
             return execute_physical_attempt(request, sent, before_dispatch=prepared)
         except YieldedToOwnerTurn as yielded:
             capture = vars(yielded).get("physical_attempt_capture")  # its own settlement, as the ledger recorded it
-            if single_physical_send_active() or not attempt_end_known(capture, yielded):
+            if single_physical_send_active() or not attempt_end_known(capture, yielded) or caller_left():
                 raise
 
 
