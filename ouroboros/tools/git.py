@@ -453,10 +453,13 @@ def _preflight_and_tests_gate(
     goal: str = "",
     scope: str = "",
     review_only: bool = False,
+    staged: Optional[tuple] = None,
 ) -> Optional[Dict[str, Any]]:
     """Ahead of the panel: the free deterministic checks, the tests preflight, then the author's
     preflight when one row was named (decision 3A). The checks and the tests block as before
-    (Cyber Pro continues with a warning); the preflight only informs. ``None`` = proceed."""
+    (Cyber Pro continues with a warning); the preflight only informs. ``staged``: the bound
+    candidate's (HEAD, tree), which the frozen exhibit relates this work's recorded runs to.
+    ``None`` = proceed."""
     from ouroboros.commit_admission import preflight_evidence_unavailable, run_tests_preflight_with_proof
     from ouroboros.tools.commit_gate import deterministic_preflight, run_commit_preflight
 
@@ -485,7 +488,7 @@ def _preflight_and_tests_gate(
         exhibit = {"status": "not_run", "reason": (
             f"tests not started: deterministic preflight refused ({reason}): {message}")}
     else:
-        exhibit = execution_exhibit(ctx, otherwise="tests preflight did not pass" if reason == (
+        exhibit = execution_exhibit(ctx, staged=staged, otherwise="tests preflight did not pass" if reason == (
             "tests_preflight_blocked") else "skipped by the author (skip_tests)" if skip_tests and not _managed_needs_proof else "")
     ctx._preflight_execution = with_author_request(exhibit, getattr(ctx, "_commit_test_request", None),
                                                    skip_tests=skip_tests)

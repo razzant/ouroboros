@@ -440,7 +440,7 @@ _FAILURES = {"failed": ("failed_tests", "failed_listed"), "worker_lost": ("worke
              "unclassified": ("unclassified_failed", "unclassified_listed")}
 
 
-def execution_exhibit(ctx: Any, *, otherwise: str = "") -> dict:
+def execution_exhibit(ctx: Any, *, otherwise: str = "", staged: Optional[tuple] = None) -> dict:
     """What the runner established for the candidate ``ctx.repo_dir`` holds NOW.
 
     ``passed`` only while the runner's process-held proof still covers the live
@@ -453,8 +453,9 @@ def execution_exhibit(ctx: Any, *, otherwise: str = "") -> dict:
     those it observed collecting none; an undisclosed outcome names no lane, since
     the recipe says which lanes were started, not which ran a test. A ``not_run``
     keeps the run it is about in ``observed``: the latest run of this process when it
-    minted no green proof, or the green run whose proof covers other bytes; then
-    this work's own ``scripts/safe_test.py`` runs (``_host_runs``).
+    minted no green proof, or the green run whose proof covers other bytes; then, when
+    the commit gate names its ``staged`` candidate (HEAD, tree), this work's own
+    ``scripts/safe_test.py`` runs related to it (``_host_runs``).
     """
     from ouroboros.commit_admission import PreflightTestProof, preflight_test_proof_matches
 
@@ -462,7 +463,7 @@ def execution_exhibit(ctx: Any, *, otherwise: str = "") -> dict:
     completed = getattr(ctx, "_preflight_tests_passed", None) is True
     if not completed or not isinstance(proof, PreflightTestProof):
         run = None if completed else _latest_run(ctx)
-        observed = ([run] if run else []) + _host_runs(ctx)
+        observed = ([run] if run else []) + _host_runs(ctx, staged)
         return {"status": "not_run", "reason": otherwise or (
             "the run completed but minted no proof of the tested subject" if completed
             else "no green hermetic run covers this candidate" if run
@@ -474,7 +475,7 @@ def execution_exhibit(ctx: Any, *, otherwise: str = "") -> dict:
         bound = False
     if not bound:
         return {"status": "not_run", "reason": "the green run's proof does not cover this candidate",
-                "observed": [_green_run(ctx, proof), *_host_runs(ctx)]}
+                "observed": [_green_run(ctx, proof), *_host_runs(ctx, staged)]}
     event = dict(getattr(ctx, "_preflight_test_disclosure", None) or {})
     if (event.get("head"), event.get("tree"), event.get("index_tree")) != (proof.head, proof.tree, proof.index_tree):
         event = {}
@@ -687,36 +688,38 @@ def _latest_run(ctx: Any) -> Optional[dict]:
     return run
 
 
-def _host_runs(ctx: Any) -> list:
-    """This work's own ``scripts/safe_test.py`` runs (``test_evidence.recorded_runs`` of the task's evidence),
-    each related to the staged candidate of ``ctx.repo_dir`` (``test_evidence.run_relation``): observations, never
-    proof. The command and diagnoses are credential-redacted with the run's locations as markers; the evidence is
-    addressed under the data root. A lookup that fails is one named gap, never "no runs"."""
-    from ouroboros import test_evidence
-    from ouroboros.preflight_runner import _run_git
+def _host_runs(ctx: Any, staged: Optional[tuple]) -> list:
+    """This work's own ``scripts/safe_test.py`` runs (``test_evidence.recorded_runs``), each related to the commit
+    gate's ``staged`` candidate, its HEAD and tree (``test_evidence.run_relation``): observations, never proof.
+    They are read from the test evidence of every task a run of this work records under: the task and, when it
+    differs, the bound copy's owner (``body_candidate``: its record's task, the root task); a run is shown once.
+    Without ``staged`` (no commit gate) nothing is read. The command and diagnoses are credential-redacted with the
+    run's locations as markers; the evidence is addressed under the data root. A lookup that fails is one named
+    gap, never "no runs"."""
+    from ouroboros import body_candidate, test_evidence
     from ouroboros.task_custody import canonical_owner_root
 
-    task, drive = str(getattr(ctx, "task_id", "") or ""), getattr(ctx, "drive_root", "") or ""
-    if not task or not drive:
+    drive = getattr(ctx, "drive_root", "") or ""
+    tasks = dict.fromkeys(filter(None, (str(getattr(ctx, "task_id", "") or ""),
+                                        str(body_candidate.descriptor(ctx).get("task_id") or ""),
+                                        body_candidate.owner_id(ctx))))
+    if not staged or not drive or not tasks:
         return []
+    runs: dict = {}
     try:
-        runs = test_evidence.recorded_runs(test_evidence.task_evidence_parent(drive, task))
+        for task in tasks:
+            for found in test_evidence.recorded_runs(test_evidence.task_evidence_parent(drive, task)):
+                runs.setdefault(found["run"].resolve(), found)
     except Exception as exc:
         return [{"source": "host_test_runs", "outcome": "unreadable", "why": type(exc).__name__}]
-    try:
-        head, tree = (_run_git(pathlib.Path(ctx.repo_dir), args) for args in (["rev-parse", "HEAD"], ["write-tree"]))
-        candidate = (head.stdout.strip(), tree.stdout.strip()) if not (head.returncode or tree.returncode) else None
-    except Exception:
-        candidate = None
     observed = []
-    for found in runs:
+    for found in runs.values():
         facts, source = dict(found), found.get("source") or {}
         mask, used = _masker([(found["run"], "<test evidence>"), (source.get("repository"), "<repository>"),
                               (found.get("scratch"), "<test scratch>")])
         facts.update({key: _redacted(mask(str(facts[key]))) for key in ("launch_error", "containment") if key in facts},
                      command=_redacted(mask(" ".join(map(str, found["command"])))))
-        relation = (test_evidence.run_relation(source, *candidate) if candidate else
-                    {"relation": "unverified", "why": "the reviewed candidate could not be bound"})
+        relation = test_evidence.run_relation(source, *staged)
         observed.append({**{key: value for key, value in facts.items() if key not in ("run", "scratch", "source")},
                          "source": "host_test_run", "runner": "scripts/safe_test.py", **relation,
                          "evidence": found["run"].relative_to(canonical_owner_root(drive)).as_posix(),

@@ -288,6 +288,22 @@ def test_process_consumers_use_full_isolated_body_environment(body, monkeypatch,
     assert not (serving / "environment.json").exists()
 
 
+def test_a_bound_shell_names_the_owner_tasks_test_evidence_and_nothing_else_of_the_data_root(body, tmp_path):
+    """A process in the bound candidate records its test runs where the commit gate reads them: the copy owner's
+    task evidence. No other path of the serving data root enters its environment; a cwd outside is not touched."""
+    from ouroboros.test_evidence import EVIDENCE_ENV, task_evidence_parent
+    serving, data = body
+    ctx = make_ctx(serving, data, "evidence-owner")
+    body_candidate.prepare(ctx)
+    env = body_candidate.process_environment(ctx, ctx.repo_dir)
+    assert pathlib.Path(env[EVIDENCE_ENV]) == task_evidence_parent(data, "evidence-owner")
+    spellings = {str(data), str(data.resolve())}
+    assert [key for key, value in env.items() if any(spelling in value for spelling in spellings)] == [EVIDENCE_ENV]
+    outside = tmp_path / "elsewhere"
+    outside.mkdir()
+    assert body_candidate.process_environment(ctx, outside) is None
+
+
 def test_gc_honours_nested_preflight_retention_marker(body):
     from ouroboros.task_results import write_task_result
     from ouroboros.test_environment import retain_tree

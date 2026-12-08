@@ -888,7 +888,13 @@ def test_a_failed_suite_blocks_every_commit_before_any_look(candidate, monkeypat
     assert "skip_tests" not in result["message"] and "OUROBOROS_PRE_PUSH_TESTS" not in result["message"]
 
 
-def _recorded_run(ctx, command, *, at, returncode=0, reports=(), without_worktree=False):
+def _staged(repo):
+    """The bound candidate the commit gate hands its tests exhibit: HEAD and the staged tree."""
+    return tuple(subprocess.run(["git", *args], cwd=repo, capture_output=True, text=True, check=True).stdout.strip()
+                 for args in (("rev-parse", "HEAD"), ("write-tree",)))
+
+
+def _recorded_run(ctx, command, *, at, returncode=0, reports=(), without_worktree=False, task=None):
     """One ``scripts/safe_test.py`` run of this task as its writers leave it: the Git recipe of the checkout as
     it is now (``test_evidence.source_evidence``), the owner and result records, a pytest session's export."""
     import pathlib
@@ -896,7 +902,7 @@ def _recorded_run(ctx, command, *, at, returncode=0, reports=(), without_worktre
 
     from ouroboros import test_evidence
 
-    parent = test_evidence.task_evidence_parent(ctx.drive_root, ctx.task_id)
+    parent = test_evidence.task_evidence_parent(ctx.drive_root, task or ctx.task_id)
     parent.mkdir(parents=True, exist_ok=True)
     run = pathlib.Path(tempfile.mkdtemp(prefix="run-", dir=parent))
     source = test_evidence.source_evidence(ctx.repo_dir, run / "source")
@@ -934,7 +940,7 @@ def test_a_skipped_gate_shows_this_works_runs_by_their_bytes_beside_the_authors_
     _recorded_run(candidate, command, at=3_000, without_worktree=True)
     candidate._commit_test_request = {"extra_tests": [], "full_tests": False, "test_reason": ""}
 
-    assert _gate(candidate, skip_tests=True) is None and calls == []
+    assert _gate(candidate, skip_tests=True, staged=_staged(repo)) is None and calls == []
 
     exhibit = candidate._preflight_execution
     assert (exhibit["status"], exhibit["reason"]) == ("not_run", "skipped by the author (skip_tests)")
@@ -968,10 +974,24 @@ def test_a_skipped_gate_shows_this_works_runs_by_their_bytes_beside_the_authors_
     parent = same["evidence"].rsplit("/", 1)[0]
     (candidate.drive_root / parent).rename(candidate.drive_root / (parent + "-aside"))
     (candidate.drive_root / parent).write_text("not a folder", encoding="utf-8")
-    assert _gate(candidate, skip_tests=True) is None
+    assert _gate(candidate, skip_tests=True, staged=_staged(repo)) is None
     [gap] = candidate._preflight_execution["observed"]
     assert (gap["source"], gap["outcome"]) == ("host_test_runs", "unreadable")
     assert "could not be read" in execution_section(candidate._preflight_execution)
+
+
+def test_the_gate_reads_every_task_this_work_records_under_and_a_standalone_exhibit_reads_none(candidate, monkeypatch):
+    """A run recorded under the bound copy's owner (the root task) is this work's too and is shown once; an exhibit
+    built without the gate's staged candidate (a standalone review) reads no recorded run."""
+    from ouroboros.preflight_receipts import execution_exhibit
+
+    _suite(monkeypatch, [])
+    candidate.task_metadata = {**(candidate.task_metadata or {}), "root_task_id": "root-task"}
+    _recorded_run(candidate, ["python", "-m", "pytest"], at=1_000, task="root-task")
+    assert _gate(candidate, skip_tests=True, staged=_staged(candidate.repo_dir)) is None
+    [run] = candidate._preflight_execution["observed"]
+    assert run["source"] == "host_test_run" and "/root-task/" in run["evidence"]
+    assert "observed" not in execution_exhibit(candidate, otherwise="a standalone review")
 
 
 @pytest.mark.parametrize("enabled, selector", [(True, "api-scout"), (False, "api-scout"), (None, "nobody")])

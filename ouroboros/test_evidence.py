@@ -48,7 +48,7 @@ def task_evidence_parent(data_root, task_id) -> Path:
     return task_artifact_dir_path(canonical_owner_root(data_root), task_id) / "source_handles" / "test-evidence"
 
 
-def _private_copy_evidence_parent(repo, data_root=None) -> Path | None:
+def private_copy_evidence_parent(repo, data_root=None) -> Path | None:
     """Return the registered copy owner's task evidence parent, if this is a private copy.
 
     The private-copy record is the existing ownership source of truth. This reader does not
@@ -93,7 +93,7 @@ def evidence_directory(repo, *, parent=None, ctx=None, owner_data_root=None) -> 
                 # already supplied the destination that outlives that scratch.
                 parent = os.environ.get(EVIDENCE_ENV)
     parent = (parent or os.environ.get(EVIDENCE_ENV)
-              or _private_copy_evidence_parent(repo, owner_data_root)
+              or private_copy_evidence_parent(repo, owner_data_root)
               or Path(repo).resolve().parent / ".test-evidence")
     parent = Path(parent).resolve()
     boundary = os.environ.get("OUROBOROS_TEST_TEMP_ROOT")
