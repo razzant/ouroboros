@@ -745,12 +745,13 @@ def test_the_schema_weight_shown_is_the_weight_loaded(registry):
 # Low/Max forms again from 91e2cca5: the inspect_route line names what the observer now carries ("cache-base
 # provenance (previous answer's upstream)", "accepted/failed/unresolved calls" for "upstream switches", "errors").
 # The five paired reads (read_archive, chat_history, journal_read, inspect_route, tree_read) then join the Low/Max
-# standing seed and leave the cold built-ins: the helper's three Low/Max forms are renewed with that change; Nano
-# forms do not move. Main's three Low/Max forms stay as recorded: the clean d655f1d23 already gives 0c4ecb00,
-# ce8b812b and 5a3f4c32 (a target red whose cause is not traced here), and this change moves them on to 9b329e88,
-# 950387f7 and f6e3beef. delegate_start's description, a cold built-in's line in Main's forms here (this world
-# configures no agent session), then drops "as NANNY" for the facts of a direct start: Main's three move on to
-# b9f50a3e, 9c63e3e5 and bf23a310; the helper's forms, names only, do not move.
+# standing seed and leave the cold built-ins: the helper's three Low/Max forms, which origin/ouroboros fff7b5429
+# still gives as recorded (b33acd3e, 6d65fb59, 48eb793f), are renewed with that change; Nano forms do not move.
+# Main's three Low/Max forms stay as recorded: the clean fff7b5429 already gives 0c4ecb00, ce8b812b and 5a3f4c32, a
+# target red whose cause is not traced here (#3492 lists this test among post-merge reds without a found culprit).
+# This change moves them on (the five reads leave Main's cold list, and delegate_start's description, a cold
+# built-in's line in Main's forms here where no agent session is configured, states a direct start's facts) to
+# 9249c757, 1bca647d and 1ce7afaa; the helper's forms, names only, do not move with that description.
 BASE_MAPS = {
     "main": ("22f64e1789b382c95e39e2329a0e91f3b1ab607a909b7a4b72796ee3d5402c5c",
              "2a3e44b492401a59a9c0c3ccfb73e2c1bcdbe1fab989ddd0cd52aea0fbe03948"),
