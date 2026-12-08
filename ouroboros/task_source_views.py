@@ -558,7 +558,7 @@ def _admitted_artifact_roots(search_root: pathlib.Path, *, deadline: Optional[fl
     sr = pathlib.Path(search_root)
     if sr.name == "artifacts" and sr.parent.name == "task_results":
         return [sr.parent.parent]
-    if sr.name == "task_results" and (sr / "artifacts").is_dir():
+    if sr.name == "task_results" and sr.joinpath("artifacts").is_dir():
         return [sr.parent]
     if (sr / "task_results" / "artifacts").is_dir():
         roots.append(sr)
