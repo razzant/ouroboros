@@ -172,11 +172,11 @@ def reconcile_task_runs(drive_root: Any, task_id: str, *,
     view. Cheap when the task delegated nothing. A release surface: the task's
     pending (START_REQUESTED-only) invocations are NOT replayed here — a re-POST
     starts work, and exit does not admit; they stay durable for the admitted
-    startup/periodic sweep (``reconcile_orphaned_runs``), which recovers them
-    under the same key once the owner is gone. A review panel's own pending
-    invocation, which that sweep leaves to its panel (#1006), is named here once
-    as retained, through no transport. ``gateway_factory`` defaults to
-    ``attach_only_gateway``; a kill boundary names it explicitly.
+    periodic sweep (``reconcile_orphaned_runs``; a boot runs none), which
+    recovers them under the same key once the owner is gone. A review panel's
+    own pending invocation, which that sweep leaves to its panel (#1006), is
+    named here once as retained, through no transport. ``gateway_factory``
+    defaults to ``attach_only_gateway``; a kill boundary names it explicitly.
 
     ``deliberate_terminal`` is the caller's verdict on the task's open runs: the
     terminal status a KILLING caller is about to write when that terminal is the
@@ -224,14 +224,13 @@ def reconcile_orphaned_runs(
     recoverable_handles: Optional[set] = None,
     replay_pending: Optional[Callable[[], bool]] = None,
     observe_pending: Optional[Callable[[], bool]] = None,
-    remote_engines: bool = True,
     attach_remote: bool | Callable[[], bool] = True,
 ) -> List[Dict[str, Any]]:
     """Settle or cancel every open run whose owning task is no longer running.
 
-    ``remote_engines=False`` (the boot pass) leaves every remote engine's work to the periodic sweep, off the loop,
-    whose first pass follows readiness: a boot never waits on SSH. A sent-unknown remote start is read at a bounded
-    pace (``remote_stops.lookup_due``) on its own store (``remote_stops.locate_started``), its owner's or an orphan's.
+    The admitted pass is the periodic sweep's, off the loop; a boot runs none (its generation's first follows
+    readiness), so a boot never waits on an engine or on SSH. A sent-unknown remote start is read at a bounded pace
+    (``remote_stops.lookup_due``) on its own store (``remote_stops.locate_started``), its owner's or an orphan's.
 
     The owner-is-gone predicate is the SAME one ``process_custody.reap_orphaned_processes``
     already uses (the supervisor's live task set), so a delegated run and a spawned
@@ -239,7 +238,7 @@ def reconcile_orphaned_runs(
     is that set, or a zero-arg callable producing it; None means UNKNOWN and reconciles
     nothing — never mass-cancel on missing info.
 
-    ``gateway_factory`` is named by every production caller: the admitted startup/periodic
+    ``gateway_factory`` is named by every production caller: the admitted periodic
     sweep ensures, a stop or the owner's Restart attaches; a caller that names none gets
     the attach-only transport (a bare sweep can only attach). ``replay_pending`` is the admission
     predicate for re-POSTing an orphaned pending invocation (``_recover_pending_invocation``);
@@ -287,8 +286,8 @@ def reconcile_orphaned_runs(
 
     def paced(record: Dict[str, Any]) -> bool:
         # A remote start read on its engine's store, an SSH attach when its tunnel is down, is asked at a bounded
-        # pace and never by the boot pass; an owed one is paced where it is resolved (``_reconcile_engine``).
-        return not is_remote_ref(recorded_ref(record)) or owed(record) or (remote_engines and lookup_due(record))
+        # pace; an owed one is paced where it is resolved (``_reconcile_engine``).
+        return not is_remote_ref(recorded_ref(record)) or owed(record) or lookup_due(record)
 
     # A review surface's pending invocation belongs to its panel, which rejoins it by
     # its exact key (#1006): this sweep would only re-report "retained" every pass.
@@ -309,8 +308,7 @@ def reconcile_orphaned_runs(
                if observe_pending is not None else [])
     return _reconcile_each(drive_root, orphans, gateway_factory or attach_only_gateway, pending=stray,
                            live_task_ids=live_or_reserved, recoverable_handles=protected, replay_pending=replay_pending,
-                           watched=watched, observe_pending=observe_pending, remote_engines=remote_engines,
-                           attach_remote=attach_remote)
+                           watched=watched, observe_pending=observe_pending, attach_remote=attach_remote)
 
 
 def observe_review_pending_starts(drive_root: Any) -> List[Dict[str, Any]]:
@@ -353,7 +351,7 @@ def _reconcile_each(drive_root: Any, runs: List[RunCustody],
                     replay_pending: Optional[Callable[[], bool]] = None,
                     watched: Optional[List[Dict[str, Any]]] = None,
                     observe_pending: Optional[Callable[[], bool]] = None, owner_stop=None,
-                    remote_engines: bool = True, attach_remote: bool | Callable[[], bool] = True) -> List[Dict[str, Any]]:
+                    attach_remote: bool | Callable[[], bool] = True) -> List[Dict[str, Any]]:
     """One settle-or-cancel pass, one transport per engine. Shared by every reconcile surface.
 
     ``gateway_factory`` has NO default: the caller names whether this pass may ensure
@@ -365,7 +363,7 @@ def _reconcile_each(drive_root: Any, runs: List[RunCustody],
     miss's replay; a row neither admits is retained. ``watched`` rows, whose owner holds
     them, are only read and bound. The registration pass at the end is
     the third duty: settlement no longer discharges project ownership, and the
-    startup/periodic sweep surface is where settled-but-owned registrations get
+    periodic sweep surface is where settled-but-owned registrations get
     their retry lane (the task-scoped surface can exit early with none open).
     Runs, pending invocations and registrations bound to a managed work engine pass
     through that engine alone, one pass per engine (``execution_domain.engine_groups``):
@@ -379,7 +377,7 @@ def _reconcile_each(drive_root: Any, runs: List[RunCustody],
     # a deferred one must not spin the daemon up.
     from ouroboros.delegate_continuation import still_continuable
     from ouroboros.delegate_custody_current import held_runs, owed_registrations
-    from ouroboros.execution_domain import engine_factory, engine_groups, is_remote_ref, registration_engine
+    from ouroboros.execution_domain import engine_factory, engine_groups, registration_engine
 
     # Owned registrations and unsettled runs are HELD rows: one indexed read. A registration is a
     # project id on one engine: the same id on another engine is another registration.
@@ -411,8 +409,6 @@ def _reconcile_each(drive_root: Any, runs: List[RunCustody],
     outcomes: List[Dict[str, Any]] = []
     for ref, (bound_runs, bound_pending, bound_registrations, bound_watched) in engine_groups(
             runs, pending or [], registrations, watched or []):
-        if not remote_engines and is_remote_ref(ref):
-            continue  # the periodic sweep reaches it, off the loop (``reconcile_orphaned_runs``)
         outcomes.extend(_reconcile_engine(
             drive_root, bound_runs, engine_factory(ref, gateway_factory, attach=attach_remote), bound_pending if pending is not None else None,
             bound_registrations, deliberate_terminal=deliberate_terminal, live_task_ids=live_task_ids,

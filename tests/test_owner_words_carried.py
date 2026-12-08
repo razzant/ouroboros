@@ -309,14 +309,15 @@ def test_a_root_hands_on_the_words_it_carries_beside_its_own(tmp_path):
     assert [row["text"] for row in governing_words_for_schedule(ctx)[FIELD]] == ["The original ask.", "A newer word."]
 
 
-def test_a_direct_reply_stands_in_the_words_a_helper_is_handed_as_context_that_went_to_its_work(tmp_path):
-    """A work's held rows by their standing: an ordinary delivery and a row the host carried to it address it. My human's
-    direct Reply to it is its own to answer; the host carries it to its tree as context (``member_carriage``), as it does a
-    row held for another work or already answered by the room. The words a helper is handed by value keep the Reply whole,
-    with its source, time, reference and files, under the standing its carried copy has (``went to <work>``): only the
-    rows addressed to the tree stay orders, and a helper's own helper inherits that standing as it is."""
+def test_a_direct_reply_stands_in_the_words_a_helper_is_handed_as_a_row_that_reached_its_work(tmp_path):
+    """A work's held rows by their standing: an ordinary delivery, a row the host carried to it and my human's direct
+    Reply to it (its own to answer) all reached the work, and the host carries each to its tree as such
+    (``member_carriage``). The words a helper is handed by value keep them as rows of the tree (``held``), the Reply
+    whole with its source, time, reference and files, given to the helper as any row's are, never marked as withheld.
+    A row held for another work, or one the room already answered, is no row of the tree; a helper's own helper
+    inherits the same standing."""
     from ouroboros.owner_mailbox import passive_carriage
-    from ouroboros.owner_relay import ROUTED_BY_HEAD, owner_row_address, owner_row_identity
+    from ouroboros.owner_relay import ROUTED_BY_HEAD, owner_row_address
     from ouroboros.owner_words import ABSENT_FIELD, ROOM_FIELD, work_words
 
     file = {"upload": "0" * 32 + "_regions.txt", "name": "regions.txt", "mime": "text/plain", "kind": "file", "size": 16,
@@ -325,47 +326,49 @@ def test_a_direct_reply_stands_in_the_words_a_helper_is_handed_as_context_that_w
                 "reply": {"went_to": "", "work_reply": True},
                 "elsewhere": {"went_to": "other-root", "context_only": True},
                 "answered": {"went_to": ROUTED_BY_HEAD, "handled_by_source_room": True}}
-    held, digests, addresses = {}, {}, {}
+    held, addresses = {}, {}
     for index, (name, fact) in enumerate(standing.items()):
         row = {"chat_id": 1, "direction": "in", "ts": f"2026-11-23T10:0{index}:00+00:00", "text": f"words {name}",
                "client_message_id": f"held-{name}", **({"carried": fact} if fact is not None else {}),
                **({"attachments": [dict(file)]} if name == "reply" else {})}
-        addresses[name], digests[name] = owner_row_address(row), owner_row_identity(row)["row_sha256"]
+        addresses[name] = owner_row_address(row)
         held[addresses[name]] = row
     ctx = _owner_root(tmp_path)
     ctx._owner_directives, ctx._held_owner_messages = [], held
     field = governing_words_for_schedule(ctx)[FIELD]
     assert [(row["text"], row["carrier"]) for row in field] == [
-        ("words ordinary", "held"), ("words carried", "held"), ("words reply", "went to root-1")]
-    assert passive_carriage(ctx) == {digests["reply"]: ("root-1", addresses["reply"])}, \
-        "only the Reply this work answers: not a row that went elsewhere, nor one the room already answered"
+        ("words ordinary", "held"), ("words carried", "held"), ("words reply", "held")], \
+        "the Reply is a row of the tree: not a row that went elsewhere, nor one the room already answered"
+    assert passive_carriage(ctx) == {}, "the Reply this work answers is no passive copy"
     assert passive_carriage(SimpleNamespace(task_id="t", _held_owner_messages={"x": "no row"})) == {}
     [own] = [row for row in work_words(ctx)[0] if row["text"] == "words reply"]
     reply = field[2]
-    assert own["carrier"] == "held", "the work it is addressed to still holds it as its own"
+    assert own["carrier"] == "held", "the work it is addressed to holds it as its own"
     kept = ("text", "source", "task_id", "ts", "ref", "row_sha256")
     assert {key: reply[key] for key in kept} == {key: own[key] for key in kept}, "the same words, source, time and identity"
     assert (reply["attachments"][0]["name"], reply["attachments"][0]["sha256"]) == ("regions.txt", "a" * 64)
-    assert reply["attachments"][0]["staged"].startswith("not given to this work: owner_source='row:1@")
+    assert "staged" not in reply["attachments"][0], "its file is the helper's to be given at birth, as any row's"
     assert "staged" not in held[addresses["reply"]]["attachments"][0], "the work's own held row is never marked"
     session = governing_words_for_schedule(ctx, session=True)  # an external session's work order is handed the same words
     assert session[FIELD] == field and ROOM_FIELD in session
     child = _owner_root(tmp_path, {FIELD: field})
     child.task_id, child.task_metadata["delegation_role"] = "child-1", "subagent"
-    assert governing_words_for_schedule(child)[FIELD] == field, "a helper's own helper: the same standing, never an order"
+    assert governing_words_for_schedule(child)[FIELD] == field, "a helper's own helper: the same standing"
     alone = _owner_root(tmp_path)
     alone._owner_directives, alone._held_owner_messages = [], {addresses["reply"]: held[addresses["reply"]]}
     facts = governing_words_for_schedule(alone)
-    assert [row["carrier"] for row in facts[FIELD]] == ["went to root-1"] and ABSENT_FIELD not in facts
+    assert [row["carrier"] for row in facts[FIELD]] == ["held"] and ABSENT_FIELD not in facts
 
 
 def test_a_helper_hands_on_only_the_replys_passive_copy_its_own_trees_root_carried_to_it(tmp_path):
-    """The passive copy of a Reply that a helper holds is handed to its own helper as it is (``went to <work>``) when the
-    host's stamp names the root of its tree: the teller (``from``), which a retry of that root keeps, or the work it went
-    to. Nothing else is: another root's observer copy, a stamped copy of another tree, a row that merely went to its root
-    without the passive fact, nor one the room already answered. A handed copy keeps the writer's kind the root's record
-    holds of my human's chat row (``owner_text``); a copy no attested chat row of my human's proves is never typed: a
-    corpus rebuild is handed without a kind, another author's note is not handed at all."""
+    """Copies written before a Reply reached its work's tree as any row (``passive_carriage`` keeps them for the trees an
+    update finds running): the passive copy of a Reply that a helper holds is handed to its own helper as it is (``went
+    to <work>``) when the host's stamp names the root of its tree: the teller (``from``), which a retry of that root
+    keeps, or the work it went to. Nothing else is: another root's observer copy, a stamped copy of another tree, a row
+    that merely went to its root without the passive fact, nor one the room already answered. A handed copy keeps the
+    writer's kind the root's record holds of my human's chat row (``owner_text``); a copy no attested chat row of my
+    human's proves is never typed: a corpus rebuild is handed without a kind, another author's note is not handed at
+    all."""
     from ouroboros.dialogue_provenance import recorded_author
     from ouroboros.owner_mailbox import passive_carriage
     from ouroboros.owner_relay import ROUTED_BY_HEAD, owner_row_address
@@ -403,6 +406,31 @@ def test_a_helper_hands_on_only_the_replys_passive_copy_its_own_trees_root_carri
     assert {row["text"] for row in governing_words_for_schedule(helper)[FIELD]} == {"words observer", "words other-tree"}
     bare = SimpleNamespace(task_id="", task_metadata={}, _held_owner_messages=held)
     assert passive_carriage(bare) == {}, "a work that names no root has no tree whose stamp could match an empty teller"
+
+
+def test_a_helper_hands_on_a_reply_copy_its_tree_carried_since_as_a_row_of_the_tree(tmp_path):
+    """The copy of my human's Reply a helper's tree carries to it now has no passive fact (``{"went_to": ""}``, its
+    tree's root the teller): it reached the helper's work, so the helper's own helper is handed it as a row of the
+    tree (``held``) under whichever root, never through ``passive_carriage``; the old passive copy beside it is still
+    handed as context, as it is held (the test above)."""
+    from ouroboros.owner_mailbox import passive_carriage
+    from ouroboros.owner_relay import owner_row_address
+
+    held = {}
+    for name, fact in (("now", {"from": "root-1", "went_to": ""}),
+                       ("before", {"from": "root-1", "went_to": "root-1", "context_only": True})):
+        row = {"chat_id": 1, "direction": "in", "ts": "2026-11-23T10:00:00+00:00", "text": f"words {name}",
+               "client_message_id": f"copy-{name}", "carried": {**fact, "at": "2026-11-23T11:00:00+00:00"}}
+        held[owner_row_address(row)] = row
+    helper = _owner_root(tmp_path, {"delegation_role": "subagent"})
+    helper.task_id, helper._owner_directives, helper._held_owner_messages = "child-1", [], held
+    assert [address for _went, address in passive_carriage(helper).values()] == [
+        owner_row_address(held_row) for held_row in held.values() if held_row["text"] == "words before"]
+    for root in ("root-1", "other-root"):
+        helper.task_metadata["root_task_id"] = root
+        handed = {row["text"]: row["carrier"] for row in governing_words_for_schedule(helper)[FIELD]}
+        assert handed["words now"] == "held", "a row that reached this work, whoever its root"
+        assert handed.get("words before") == ("went to root-1" if root == "root-1" else None)
 
 
 @pytest.mark.parametrize("standing", ["held", "went to root-1"])

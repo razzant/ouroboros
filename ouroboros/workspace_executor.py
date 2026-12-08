@@ -264,10 +264,6 @@ def _execute_local(
             [str(part) for part in cmd],
             operation_outcome="completed",
         )
-    except subprocess.TimeoutExpired:
-        kill_process_tree(proc)
-        proc.wait(timeout=5)
-        raise
     finally:
         _FOREGROUND.pop(proc, None)
         if proc.poll() is not None:
@@ -342,7 +338,7 @@ def _execute_docker(
         "container_name": executor.container_name, "backend_pidfile": pidfile, "backend_cwd": backend_cwd, "cmd": _redacted_cmd(cmd)})
     cleanup_confirmed = False
 
-    def stop_backend() -> bool:  # Stop now: the timeout's own pidfile stop, then the host CLI
+    def stop_backend() -> bool:  # the deadline and Stop now: the owned pidfile's group stop, then the host CLI
         nonlocal cleanup_confirmed
         cleanup_confirmed = _cleanup_docker_exec_timeout(executor.container_name, pidfile)
         kill_process_tree(proc)
@@ -351,14 +347,6 @@ def _execute_docker(
     try:
         stdout, stderr = communicate_or_stop(proc, timeout_sec, stop, stop_backend)
         cleanup_confirmed = _docker_exec_completed(executor.container_name, pidfile)
-    except subprocess.TimeoutExpired:
-        cleanup_confirmed = _cleanup_docker_exec_timeout(executor.container_name, pidfile)
-        kill_process_tree(proc)
-        try:
-            proc.wait(timeout=5)
-        except Exception:
-            pass
-        raise
     finally:
         _FOREGROUND.pop(proc, None)
         if cleanup_confirmed:

@@ -480,6 +480,11 @@ CURRENT_PRODUCER_CONTRACTS = {"WORLD_SIZE_NOTICE": (False, "ok"),  # the map's s
     # its golden `ident:SHELL_ERROR` answer, restated here and retained intact.
     "SHELL_ERROR": (True, "shell_error"),
     "native:SHELL_ERROR:SHELL_ERROR": (True, "shell_error"),
+    # A run_command/run_script that reaches its per-command timeout publishes the calling tool's native TOOL_TIMEOUT
+    # (shell_process.unfinished_command_result). Only the native producer is new; the bare text keeps its golden
+    # `ident:TOOL_TIMEOUT` answer, restated here and retained intact.
+    "TOOL_TIMEOUT": (True, "timeout"),
+    "native:TOOL_TIMEOUT:TOOL_TIMEOUT": (True, "timeout"),
     # Owner Batch4: a call the owner's Pause fenced before its launch handoff never
     # ran; it is the substrate's answer, homed with the other runtime refusals.
     "OWNER_PAUSE_NOT_STARTED": (True, "blocked"),
