@@ -327,13 +327,19 @@ def _brief_head(*, goal: str, scope: str, review_rebuttal: str, rubric: Optional
     return "\n".join([*parts, "## Your answer", "", REVIEW_JSON_ARRAY_CONTRACT])
 
 
+def _packet_head(head: str) -> str:
+    """The packet prompt's stable prefix, cached: the brief's head and the packet seat's means."""
+    return f"{head}\n\n{_PACKET_MEANS}"
+
+
 def _packet_prompt(head: str, subject_text: str) -> str:
-    return f"{head}\n\n{_PACKET_MEANS}\n\n---\n\n# THE SUBJECT\n\n{subject_text}"
+    return f"{_packet_head(head)}\n\n---\n\n# THE SUBJECT\n\n{subject_text}"
 
 
 def _retrieving_task(head: str, source: Any, subject_text: str, *, remote: bool = False) -> str:
-    """A retrieving seat's brief; ``remote``: the seat's session runs on an engine other than the owned one."""
-    where = _READ_SUBJECT.format(source=source) if source else ""
+    """A retrieving seat's brief; ``remote``: the seat's session runs on an engine other than the owned one, so it is
+    not sent to the subject's path on the host (the subject is inline below)."""
+    where = _READ_SUBJECT.format(source=source) if source and not remote else ""
     means = f"{_READ_IN_PLACE} {_REMOTE_COPIES}" if remote else _READ_IN_PLACE
     return f"{head}\n\n{where}{means}\n\n---\n\n# THE SUBJECT\n\n" + subject_text
 
@@ -379,7 +385,7 @@ def prepare_result_review(ctx: Any, subject: Any, *, goal: str = "", scope: str 
     packet = [str(row_plan["slot_ids"][index]) for index in range(count) if not row_plan_retrieves(row_plan, index)]
     prompt = _packet_prompt(head, subject.diff_text) if packet else ""
     return {
-        "prompt": prompt, "stable_prefix_len": len(head) if packet else 0,
+        "prompt": prompt, "stable_prefix_len": len(_packet_head(head)) if packet else 0,
         "models": row_plan["models"], "routes": routes, "row_plan": row_plan,
         "session_task": "", "target_repo": str(subject.spec.root),
         "task_evidence": {}, "preflight_execution": {}, "layer": RESULT_LAYER,

@@ -115,8 +115,10 @@ def test_the_pools_remote_seat_keeps_its_engine_through_the_vectors_to_its_gatew
 
 def test_a_result_brief_tells_only_a_remote_seat_that_the_exact_copies_stay_on_the_host(tmp_path, monkeypatch):
     """K14 A2: the exact copies a result subject names are on the host, and nothing a text merely mentions travels
-    (``remote_workspace``). A session seat on another engine is told that as a fact; a seat on the owned engine is
-    not; the sentence is a contract word, and the seat's own brief digest carries it."""
+    (``remote_workspace``). A session seat on another engine is told that as a fact and is not sent to the subject's
+    host path (the subject is inline in its brief); a seat on the owned engine is sent there and not told it runs
+    elsewhere; both briefs keep the copy-in-place words, both variants are contract words, and each seat's own brief
+    digest carries its own."""
     from ouroboros.tools import review_result as rr
     from ouroboros.tools.registry import ToolContext
 
@@ -131,7 +133,13 @@ def test_a_result_brief_tells_only_a_remote_seat_that_the_exact_copies_stay_on_t
     briefs = dict(zip(plan["slot_ids"], plan["session_tasks"]))
     assert plan["engines"] == ["vps", ""]
     assert rr._REMOTE_COPIES in briefs["remote-reviewer"] and rr._REMOTE_COPIES not in briefs["local-reviewer"]
-    assert len(set(plan["brief_shas"])) == 2 and any(rr._REMOTE_COPIES in text for text in rr.result_contract_words()[2])
+    host_path = rr._READ_SUBJECT.split("{source}")[0]
+    assert host_path in briefs["local-reviewer"] and host_path not in briefs["remote-reviewer"], briefs
+    assert all(rr._READ_IN_PLACE in brief and rr._SUBJECT_HEAD in brief for brief in briefs.values())
+    words = rr.result_contract_words()[2]
+    assert any(rr._REMOTE_COPIES in text and host_path not in text for text in words)
+    assert any(host_path in text and rr._REMOTE_COPIES not in text for text in words)
+    assert len(set(plan["brief_shas"])) == 2
 
 
 def test_a_remote_deep_review_row_is_asked_and_run_on_its_engine(tmp_path, monkeypatch):

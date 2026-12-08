@@ -208,9 +208,9 @@ def test_subject_paths_distinguish_literal_spelling_and_keep_authored_text(tmp_p
 
 
 def test_each_delivery_is_told_its_means_as_a_fact(tmp_path, monkeypatch):
-    """K14 W5: the packet seat is told, before the subject, that it holds only the text and what it was not shown; each
-    retrieving seat that a copy stands alone (a page's links do not resolve beside it); a seat on the owned engine is
-    not told it runs elsewhere."""
+    """K14 W5: the packet seat is told, before the subject, that it holds only the text and what it was not shown, a
+    constant inside the prompt's cached stable prefix while the subject stays after it; each retrieving seat that a copy
+    stands alone (a page's links do not resolve beside it); a seat on the owned engine is not told it runs elsewhere."""
     from ouroboros.tools import review_result as rr
 
     ctx, project = _foreign_project(tmp_path, monkeypatch)
@@ -220,6 +220,8 @@ def test_each_delivery_is_told_its_means_as_a_fact(tmp_path, monkeypatch):
     assert refusal is None, refusal
     prompt = prepared["prompt"]
     assert prompt.index(rr._PACKET_MEANS) < prompt.index("# THE SUBJECT") and "A copy stands alone" not in prompt
+    stable = prompt[:prepared["stable_prefix_len"]]
+    assert stable.endswith(rr._PACKET_MEANS) and "# THE SUBJECT" not in stable and rr._SUBJECT_HEAD not in stable
     briefs = dict(zip(prepared["row_plan"]["slot_ids"], prepared["row_plan"]["session_tasks"]))
     assert briefs["t1"] == "" and {"t2", "s1"} <= set(briefs)
     for seat in ("t2", "s1"):
