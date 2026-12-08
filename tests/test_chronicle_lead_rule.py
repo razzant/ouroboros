@@ -592,3 +592,41 @@ def test_a_reply_that_is_not_the_hosts_whole_recorded_rendering_proves_nothing(t
 ])
 def test_a_malformed_row_or_record_proves_nothing_and_never_raises_into_the_seal(rows):
     assert lead.delivered_lead_rule({"messages": []}, (), rows) is None
+
+
+def test_an_mcp_only_map_without_a_built_in_subsection_never_lets_a_namesake_prove(tmp_path, monkeypatch):
+    """A ceiling that grants only a namesake MCP tool (a legacy Presence ceiling, a restricted catalog) renders a
+    connections map with no built-in subsection at all: the MCP row says the rule under its server's heading, the
+    only heading there, and the sealed proof stays silent (the whole and clipped cases above keep a built-in one)."""
+    from ouroboros import mcp_client
+    from ouroboros.presence_authority import _digest
+    from ouroboros.tool_connections import builtin_entries, builtin_entry, connection_views
+
+    sha = "a" * 64
+    ceiling = {"schema_version": 1, "skill_name": "demo_place", "skill_content_hash": sha, "profile_fingerprint": sha,
+               "state_fingerprint": sha, "selection_fingerprint": sha,
+               "runtime": {"model_slot": "main", "inline_max_rounds": 2}, "resources": [],
+               "tools": [{"name": name, "bindings": []} for name in ("call_mcp_tool", "mcp_gitlab__chronicle_write")]}
+    ceiling["digest"] = _digest(ceiling)
+
+    shown = []
+
+    def mcp_only(registry):
+        registry._ctx.task_contract = {"capability_ceiling": ceiling}
+        shown.extend(connection_views(registry, helper=False))
+        return tuple(shown)
+
+    _mcp(tmp_path, monkeypatch, lead.LEAD_RULE)
+    try:
+        rows, witnesses, tools = _focus(tmp_path, views=mcp_only)
+        connections = shown[0]
+        assert connections in rows[0]["content"][-2]["text"]  # the map B carries, whose range the layout locates
+        headings = [line for line in connections.splitlines() if line.startswith("### ")]
+        assert len(headings) == 1 and headings[0].startswith("### mcp_"), headings
+        assert builtin_entry("chronicle_write", lead.LEAD_RULE) in connections.splitlines()
+        assert builtin_entries(connections) == []
+        assert "chronicle_write" not in {tool["function"]["name"] for tool in tools}
+        rule, layout = _seal(tmp_path, monkeypatch, rows, witnesses, tools=tools)
+        assert {block["status"] for block in layout} == {"located"} and rule is None
+    finally:
+        mcp_client.reset_manager_for_tests()
