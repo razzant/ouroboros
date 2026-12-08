@@ -287,7 +287,7 @@ def _model_record(shown, digest, version, model):
     ``digest``: the loaded runner's (``/api/ps``), what the record is fresh for; ``selected``: the manifest ``show``
     selected, the identity of its ``tools`` statement (``llm_ollama_policy.shown_manifest``); ``local_model``: a chat
     model that runs on this server, loaded or not (``llm_ollama_policy.local_chat_model``), the one statement that makes
-    the route a local engine (``model_concurrency.stated_local_engine``); a record kept before it reads as none."""
+    the route a local engine (``model_concurrency.stated_local_engine``); a record saved without it is not current."""
     from ouroboros.utils import utc_now_iso
     source = {"template_source": shown["template_source"]} if isinstance((shown or {}).get("template_source"), str) else {}
     return {"protocol": "ollama", "version": version, "source": "/api/version+/api/ps+/api/show",
@@ -424,7 +424,7 @@ def _load_window(target, requested, *, sizing_only=False, leave=False):
         return 0, loaded
     digest = load.get("digest")
     fresh = bool(record.get("shown_at") and _window_age(record["shown_at"]) < _CONFIRMED_TTL_SEC)
-    current = bool(same_version and digest and record.get("digest") == digest and fresh)
+    current = bool(same_version and digest and record.get("digest") == digest and fresh and "local_model" in record)
     # With the leave, a current record that says the model takes no tools, or one kept before tools were read, still
     # gets this tag's /api/show: a catalogue is withheld only by an answer of now (a tag pulled again selects another
     # manifest while /api/ps still names the old runner). That extra read is best effort: failed or unsaved, the

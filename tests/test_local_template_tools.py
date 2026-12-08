@@ -472,6 +472,32 @@ def test_a_tag_that_now_selects_a_cloud_model_is_no_local_engine_for_the_send_th
     assert engines == [False] and not stated_local_engine(dict(target))
 
 
+def test_a_record_kept_before_it_said_where_its_model_runs_is_read_again_by_the_next_send(
+        install_http, monkeypatch, data_root):  # noqa: F811
+    """Review r6 (Opus F2): a native record saved before ``local_model`` existed names no local engine
+    (``model_concurrency.stated_local_engine``). While its model stays loaded (the same runner and version, the record
+    younger than a day) no send would read ``/api/show`` again, so the route would keep neither its queue nor its
+    yield: such a record is not current, and the next send reads the tag once and the record learns it."""
+    from ouroboros import model_concurrency as mc
+
+    server = install_http(_Ollama(["completion"]))
+    target = _compatible_target(monkeypatch, OLLAMA)
+    _send()
+    root = ce.canonical_evidence_root()
+    with ce._store_transaction(root):
+        data = ce._load(root)
+        [identity] = data["native_protocols"]
+        data["native_protocols"][identity].pop("local_model")  # a record from before this change
+        ce._save(root, data)
+    assert not mc.stated_local_engine(dict(target))
+    reads = len(server.shows)
+    _send()
+    assert len(server.shows) == reads + 1 and ce._read(root)["native_protocols"][identity]["local_model"] is True
+    assert mc.stated_local_engine(dict(target))
+    _send()
+    assert len(server.shows) == reads + 1, "a current record is read as today"
+
+
 def test_a_sleep_keeps_no_start_on_a_server_whose_send_decides_its_catalogue(install_http, monkeypatch,
                                                                            data_root):  # noqa: F811
     """Review r7 (Astra): the work's model took tools and its answered request carried the catalogue. While the work
