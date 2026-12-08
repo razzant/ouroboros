@@ -717,7 +717,8 @@ def places_text(drive_root, views) -> str:
     groups: dict[str, list] = {}
     for view in views:
         groups.setdefault((view.get("circle") or {}).get("circle_id", ""), []).append(view)
-    repeats, seen = Counter((note["author"], note["text"]) for view in views for note in view.get("notes") or []), {}
+    repeats = Counter((note["author"], note["text"]) for view in views for note in view.get("notes") or [])
+    seen: dict = {}  # where each (author, exact words) first printed whole, for a later repeat to name
     lines = []
     for key in sorted(groups, key=lambda key: (not key, str((groups[key][0].get("circle") or {}).get("name", "")))):
         indent = "  " if key or len(groups) > 1 else ""
