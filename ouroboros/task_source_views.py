@@ -259,14 +259,12 @@ def store_checkpoint_if_absent(
     drive_root: Any, task_id: str, rel_path: str, data: Optional[bytes] = None,
     *, source_id: str, fence: Callable[[], Any], file_path: Optional[pathlib.Path] = None,
 ) -> None:
-    """Write checkpoint into ``sources.sqlite`` unless a loose file of this digest-bearing name already holds it.
+    """Write checkpoint into ``sources.sqlite``.
 
     A streamed file is hashed once here and read once more to chunk it; the write's own transaction reuses an
     identical active container row without reading it back (one container open per write).
     A container that refuses the write (a full volume, an I/O error) raises ``OSError``, as a loose file write does.
     """
-    from ouroboros import evidence_packs as packs
-    from ouroboros.artifacts import stream_artifact_file
     from ouroboros.source_retention import source_handle_digest
 
     if file_path is not None:
@@ -282,9 +280,6 @@ def store_checkpoint_if_absent(
     if (path_digest := source_handle_digest(rel_path)) and path_digest != in_sha:
         raise ValueError(f"checkpoint bytes sha256 {in_sha} does not match path digest {path_digest}")
 
-    loose = packs._handle_path(drive_root, task_id, rel_path)
-    if path_digest and loose.is_file() and stream_artifact_file(loose)["sha256"] == in_sha:
-        return  # a loose file of this digest-bearing name holds these bytes (a damaged one goes to the container)
     try:
         fence()
         if file_path is not None:

@@ -199,7 +199,7 @@ def test_two_processes_writing_one_container_while_a_third_reads_lose_nothing(tm
     assert len(tss.list_sources(data, tid)) == 21
 
 
-def test_a_checkpoint_write_opens_its_container_once_and_skips_a_present_loose_copy(tmp_path, monkeypatch):
+def test_a_checkpoint_write_opens_its_container_once_and_a_damaged_loose_copy_does_not_stop_it(tmp_path, monkeypatch):
     from ouroboros import store
 
     data, tid = tmp_path / "data", "task-one-open"
@@ -218,6 +218,16 @@ def test_a_checkpoint_write_opens_its_container_once_and_skips_a_present_loose_c
                                        extension="json")
     assert len(opens) == 1
 
+    damaged = b'{"turn":3,"text":"' + b"d," * 2000 + b'"}'
+    damaged_ref = artifacts.actor_source_reference(category="context_checkpoints", source_id="dm", data=damaged,
+                                                   extension="json")
+    damaged_path = artifacts.task_artifact_dir_path(data, tid, create=False) / damaged_ref["path"]
+    damaged_path.parent.mkdir(parents=True, exist_ok=True)
+    damaged_path.write_bytes(b"x" * len(damaged))  # the digest name, the same size, other bytes
+    artifacts.store_actor_source_bytes(data, tid, category="context_checkpoints", source_id="dm", data=damaged,
+                                       extension="json")
+    assert artifacts.read_actor_source_bytes(data, tid, damaged_ref) == damaged
+
     loose = b'{"loose":true}'
     loose_ref = artifacts.actor_source_reference(category="context_checkpoints", source_id="lo", data=loose,
                                                  extension="json")
@@ -227,7 +237,7 @@ def test_a_checkpoint_write_opens_its_container_once_and_skips_a_present_loose_c
     opens.clear()
     artifacts.store_actor_source_bytes(data, tid, category="context_checkpoints", source_id="lo", data=loose,
                                        extension="json")
-    assert opens == [] and tss.get_source_info(data, tid, loose_ref["path"]) is None
+    assert len(opens) == 1 and tss.get_source_bytes(data, tid, loose_ref["path"]) == loose
     assert artifacts.read_actor_source_bytes(data, tid, loose_ref) == loose
 
 
