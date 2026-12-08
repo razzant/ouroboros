@@ -618,21 +618,22 @@ def no_controls(monkeypatch):
     ({}, BUILTIN, 1),                                                  # no number chosen: the count takes the one slot
     ({KEY: "", "_model_cap_format": 1}, BUILTIN, 1),
     ({KEY: 3}, BUILTIN, 1),                                            # the 3 an earlier release saved by itself is no choice
-    ({KEY: 2, "_model_cap_format": 1}, BUILTIN, 0),                    # an owner's number keeps the count outside the queue
-    ({KEY: 1, "_model_cap_format": 1}, BUILTIN, 0),
+    ({KEY: 1, "_model_cap_format": 1}, BUILTIN, 1),                    # the owner's one: the same one request at a time
+    ({KEY: 2, "_model_cap_format": 1}, BUILTIN, 0),                    # another number keeps the count outside the queue
     ({KEY: 0, "_model_cap_format": 1}, BUILTIN, 0),                    # zero or less: no queue at all
     ({KEY: -1, "_model_cap_format": 1}, BUILTIN, 0),
     ({}, {"provider": "openai-compatible", "base_url": "http://127.0.0.1:11434/v1", "usage_model": "served"}, 0),  # Ollama
     ({}, {"provider": "openrouter", "base_url": "https://provider.invalid/v1", "usage_model": "model"}, 0),       # cloud API
     ({}, {"provider": "claudexor", "source": "managed", "usage_model": "model"}, 0),                              # the engine's
-], ids=["blank", "blank-marked", "shipped-3", "number-2", "number-1", "zero", "negative", "external-ollama", "cloud-api",
+], ids=["blank", "blank-marked", "shipped-3", "number-1", "number-2", "zero", "negative", "external-ollama", "cloud-api",
         "managed-engine"])
-def test_only_a_blank_limit_queues_the_built_in_servers_count(monkeypatch, isolated_queue, no_controls, document, route,
-                                                              held):
-    """The count (``/extras/measure_chat``) waits on the server's inference lock like a generation. With no number of
-    the owner's it takes the one slot the server computes with, in its waiting and its once-only form alike; an
-    owner's number (zero or less included) and every other route keep it outside the queue, and no slot or ticket
-    outlives it."""
+def test_one_request_at_a_time_queues_the_built_in_servers_count(monkeypatch, isolated_queue, no_controls, document,
+                                                                 route, held):
+    """The count (``/extras/measure_chat``) waits on the server's inference lock like a generation. While the server
+    computes one request at a time (no number of the owner's, or the owner's one) it takes that one slot, in its waiting
+    and its once-only form alike, so it never stands on the lock unseen behind a background generation; any other
+    number (zero or less included) and every other route keep it outside the queue, and no slot or ticket outlives
+    it."""
     from ouroboros.utils import atomic_write_json
 
     monkeypatch.delenv(KEY)

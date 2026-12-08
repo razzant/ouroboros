@@ -13,9 +13,10 @@ across all its models. Callers bind their deadline with
 ``model_call_scope``; adapters take ``model_call_slot(route=target)`` INSIDE the
 physical sender, so retries, tools, backoff and abandoned logical waits own no slot.
 The built-in server's own count of a request (``/extras/measure_chat``) waits on the same inference
-lock as a generation, so with no number chosen no count opens its connection outside this queue
-(``measurement_slot``), holding the slot for the count alone: the sender takes its own, and a count
-whose answer is only advice declines a busy slot instead of standing behind the generation that holds it.
+lock as a generation, so while it computes one request at a time (no number chosen, or the owner's one)
+no count opens its connection outside this queue (``measurement_slot``), holding the slot for the count
+alone: the sender takes its own, and a count whose answer is only advice declines a busy slot instead of
+standing behind the generation that holds it.
 A waiter has no clock of its own: it keeps its place until a slot frees, its caller's
 deadline passes, or Stop, Pause or the dispatch fence it already polls ends it. The work
 is never sent elsewhere for waiting (``loop_transport.fallback_chain_allowed``); while it
@@ -606,14 +607,15 @@ def measurement_slot(route: dict | None = None, *, wait: bool = True):
     """Hold the built-in server's slot while a request that only measures on it is open; yields whether this
     count may open its connection.
 
-    With no number chosen the server computes one request at a time (``MODEL_CAP_LOCAL``), and its count
+    With one request at a time (no number chosen, ``MODEL_CAP_LOCAL``, or the owner's one) the server's count
     waits on the inference lock a generation holds: a measurement that opened its connection before the
-    send had a slot spent its short HTTP timeout behind another call and lost the exact count. Here it waits
+    send had a slot spent its short HTTP timeout behind another call and lost the exact count, unseen by a
+    background generation that gives way to a waiting call of the owner's turn. Here it waits
     before the connection opens, under the caller's deadline and the Stop, Pause and dispatch checks of a
     send, and after a wait under its caller's queue-wait admission as the send's slot is. The slot ends with
     the count and is never held across accounting: the physical sender owns its own for the generation (it
-    outlives a caller that stops waiting), so nothing nests. An owner's number, zero or less included, and
-    every route but the built-in server's keep their request outside the queue.
+    outlives a caller that stops waiting), so nothing nests. Any other number of the owner's, zero or less
+    included, and every route but the built-in server's keep their request outside the queue.
 
     ``wait=True`` keeps its place in line and admits every count. ``wait=False`` is a count whose answer is
     advice — the budget lookahead's price, a route observation — and it tries once: while a generation holds
@@ -622,7 +624,7 @@ def measurement_slot(route: dict | None = None, *, wait: bool = True):
     from ouroboros.llm_attempt import require_physical_dispatch_window
 
     route = built_in_route() if route is None else route
-    if str(route.get("provider") or "") != "local" or _chosen_cap() is not None:
+    if str(route.get("provider") or "") != "local" or _cap(True) != 1:
         yield True
         return
     model = str(route.get("usage_model") or route.get("resolved_model") or "")
