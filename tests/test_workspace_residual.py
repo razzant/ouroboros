@@ -1212,7 +1212,7 @@ def test_submodule_gitlink_tamper_publish_race_and_keep_reuse(tmp_path, monkeypa
     tag_prefix = v_rm["capture"]["manifest"].rsplit("/", 1)[0]
     assert tss.get_source_bytes(data, "t-rm-cached", f"{tag_prefix}/staged.patch") is not None
 
-    # 4. Workspace modified during SQLite publication triggers post-publish fingerprint mismatch (fails closed).
+    # 4. A write into the copy during the container writes: the capture holds what it read, and the copy goes.
     wt_post = tmp_path / "wt_post_edit"
     _git(parent_repo, "worktree", "add", "-b", "post-edit-br", str(wt_post), base_sha)
     (wt_post / "tracked.txt").write_text("before publish\n", encoding="utf-8")
@@ -1232,7 +1232,9 @@ def test_submodule_gitlink_tamper_publish_race_and_keep_reuse(tmp_path, monkeypa
             {"path": str(wt_post), "branch": "post-edit-br", "base_sha": base_sha, "repo_dir": str(parent_repo), "git_dir": str(parent_repo), "task_id": "t-post-edit"},
             data, prepare=True,
         )
-    assert flipped == [True] and v_post["remove"] is False and v_post["reason"] == wr.CAPTURE_UNPROVEN
+    assert flipped == [True] and v_post["remove"] is True and v_post["reason"] == "auto_captured_residual"
+    post_manifest = json.loads(tss.get_source_bytes(data, "t-post-edit", v_post["capture"]["manifest"]).decode("utf-8"))
+    assert tss.get_source_bytes(data, "t-post-edit", post_manifest["files"]["tracked.txt"]["blob"]) == b"before publish\n"
 
     # 5. Intermediate symlink component during confined staging is refused (never reads outside workspace).
     if hasattr(_os, "symlink"):
@@ -1244,7 +1246,6 @@ def test_submodule_gitlink_tamper_publish_race_and_keep_reuse(tmp_path, monkeypa
         (wt_mid_sym / "sub").symlink_to(outside_dir)
         w_sym = wr.safe_checkout_work(wt_mid_sym)
         w_sym["untracked"] = ["sub/leak.txt"]
-        w_sym["_expected_untracked"] = ["sub/leak.txt"]
         with pytest.raises(wr.ResidualCaptureRefused) as exc_mid:
             wr.capture_workspace_to_container(data, "t-mid-sym", wt_mid_sym, w_sym, [], source_tag="s-mid")
         assert exc_mid.value.reason == wr.CAPTURE_UNPROVEN
@@ -1343,18 +1344,6 @@ def test_filename_sanitization_discard_offer_capture_id_and_work_domain(tmp_path
     finally:
         release_ev.set()
         holder.join(timeout=2.0)
-
-    # 4. Transient disappearance during staging fails closed.
-    wt_race = tmp_path / "wt_race"
-    _git(parent_repo, "worktree", "add", "-b", "race-br", str(wt_race), base_sha)
-    (wt_race / "flaky.txt").write_bytes(b"flaky-content")
-    w_race = wr.safe_checkout_work(wt_race)
-    with monkeypatch.context() as mp:
-        mp.setattr(wr, "inspect_and_stage_workspace_path", lambda *_a, **_k: {"type": "missing", "fp_token": b"M"})
-        with pytest.raises(ValueError, match="workspace modified during auto-capture"):
-            wr.capture_workspace_to_container(data, "t-race-mod", wt_race, w_race, [], source_tag="race-tag")
-    assert not tss.container_path_for_task(data, "t-race-mod").exists()
-
 
     # 5. Seat capture_id yields distinct source tags per generation; an invalid capture_id refuses.
     wt_seat = tmp_path / "wt_seat_cap"
@@ -1515,16 +1504,12 @@ def test_remote_ignored_post_receipt_tamper_work_domain_batch_and_posix_bytes(tm
     except OSError:
         # macOS APFS rejects invalid UTF-8 names on disk; exercise container + manifest serialization directly.
         raw_sha = hashlib.sha256(b"raw-byte-payload").hexdigest()
-        raw_tok = f"F:{0o644}:16:{raw_sha}".encode("ascii")
         stage_tmp = tmp_path / "posix_stage.bin"
         stage_tmp.write_bytes(b"raw-byte-payload")
-        w_raw["_expected_untracked"] = [raw_rel_str]
         with monkeypatch.context() as mp:
-            mp.setattr(wr, "safe_checkout_work", lambda *_a, **_k: dict(w_raw))
             mp.setattr(wr, "inspect_and_stage_workspace_path", lambda *_a, **_k: {
-                "type": "file", "mode": 0o644, "stage_file": stage_tmp, "sha256": raw_sha, "size": 16, "fp_token": raw_tok,
+                "type": "file", "mode": 0o644, "stage_file": stage_tmp, "sha256": raw_sha, "size": 16,
             })
-            mp.setattr(wr, "update_digest_for_workspace_path", lambda _p, r, d: (d.update(os.fsencode(r) + b"\0"), d.update(raw_tok)))
             cap_raw = wr.capture_workspace_to_container(data, "t-posix-bytes", wt_raw, w_raw, [], source_tag="pb-sym")
     manifest_bytes = tss.get_source_bytes(data, "t-posix-bytes", cap_raw["manifest"])
     assert manifest_bytes is not None and json.loads(manifest_bytes.decode("utf-8"))["files"][raw_rel_str]["sha256"] == hashlib.sha256(b"raw-byte-payload").hexdigest()

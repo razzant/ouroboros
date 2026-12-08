@@ -22,10 +22,8 @@ from ouroboros.workspace_residual_git import (
     safe_git_diffs,
     safe_index_path,
     safe_staged_diverging_paths,
-    safe_work_fingerprint_index,
     stamp_preflight_owner as stamp_preflight_owner,
     sweep_abandoned_preflight_trees as sweep_abandoned_preflight_trees,
-    update_digest_for_workspace_path,
 )
 
 log = logging.getLogger(__name__)
@@ -95,27 +93,6 @@ def _confined_workspace_path(root: pathlib.Path, rel: str) -> pathlib.Path:
     return candidate
 
 
-def _work_fingerprint(path: pathlib.Path, work: Dict[str, Any], *,
-                      git: Optional[Mapping[str, Any]] = None, index_bytes: Optional[bytes] = None) -> str:
-    digest = hashlib.sha256()
-    digest.update(safe_work_fingerprint_index(path, git=git) if index_bytes is None else index_bytes)
-    digest.update(str(work.get("tip") or "").encode("utf-8"))
-    all_paths = sorted(set(work.get("tracked") or []) | set(work.get("untracked") or []) | set(work.get("held_gitlinks") or []))
-    for rel in all_paths:
-        update_digest_for_workspace_path(path, rel, digest)
-    return digest.hexdigest()
-
-
-def _fingerprint_from_tokens(index_bytes: bytes, tip: Any, tokens: Mapping[str, bytes]) -> str:
-    digest = hashlib.sha256()
-    digest.update(index_bytes)
-    digest.update(str(tip or "").encode("utf-8"))
-    for rel in sorted(tokens):
-        digest.update(os.fsencode(rel) + b"\0")
-        digest.update(tokens[rel])
-    return digest.hexdigest()
-
-
 def _container_target(root: pathlib.Path, task_id: str, fallback_key: str) -> Tuple[str, Optional[pathlib.Path]]:
     tid = str(task_id or "").strip()
     if tid:
@@ -178,17 +155,10 @@ def capture_workspace_to_container(
     if path.is_symlink() or not path.is_dir() or ((path / ".git").is_symlink() and not (git and git.get("objects"))):
         raise ResidualCaptureRefused(CAPTURE_UNPROVEN, f"workspace missing or symlink: {path}")
     tid, c_path = _container_target(data_root, task_id, f"{path}:{source_tag}")
-    exp_untracked = work.get("_expected_untracked") if "_expected_untracked" in work else work.get("untracked")
-    fp_work = {**work, "untracked": exp_untracked or ()}
-    before_idx = safe_work_fingerprint_index(path, git=git)
-    before_all_fp = _work_fingerprint(path, fp_work, git=git, index_bytes=before_idx)
-    has_exp_override = "_expected_untracked" in work and set(exp_untracked or ()) != set(work.get("untracked") or ())
-    before_work_fp = _work_fingerprint(path, work, git=git, index_bytes=before_idx) if has_exp_override else before_all_fp
     all_paths = sorted(set(work.get("tracked") or []) | set(work.get("untracked") or []))
     if held_gitlinks := work.get("held_gitlinks"):
         raise ResidualCaptureRefused("nested_repository", f"changed or populated gitlink cannot be captured: {held_gitlinks[0]}")
     staged_files: List[Tuple[str, pathlib.Path, str]] = []
-    staged_tokens: Dict[str, bytes] = {}
     entries: Dict[str, Dict[str, Any]] = {}
 
     with tempfile.TemporaryDirectory(prefix="obo-residual-stage-") as stage_dir:
@@ -196,9 +166,6 @@ def capture_workspace_to_container(
         for idx, rel in enumerate(all_paths):
             stage_file = stage_root / f"blob-{idx}"
             info = inspect_and_stage_workspace_path(path, rel, stage_file)
-            tok = info.pop("fp_token", None)
-            if isinstance(tok, bytes):
-                staged_tokens[rel] = tok
             kind = info["type"]
             if kind == "file":
                 raw_leaf = pathlib.PurePosixPath(rel.replace("\\", "/")).name
@@ -222,17 +189,6 @@ def capture_workspace_to_container(
             r_bytes = _ignored_receipt_bytes(path, ignored)
             receipt_rel = f"{RESIDUAL_CATEGORY}/{source_tag}/residual_receipt.json"
 
-        # Verify workspace immutability (including what staging actually read) BEFORE publishing into sources.sqlite.
-        staged_fp = _fingerprint_from_tokens(before_idx, work.get("tip"), staged_tokens)
-        after_work = safe_checkout_work(path, git=git)
-        if (
-            staged_fp != before_work_fp
-            or (set(after_work["tracked"]), set(after_work["untracked"]), set(after_work["ignored"]), after_work["tip"])
-            != (set(work.get("tracked") or []), set(exp_untracked or []), set(work.get("ignored") or []), work.get("tip"))
-            or _work_fingerprint(path, after_work, git=git) != before_all_fp
-        ):
-            raise ValueError("workspace modified during auto-capture")
-
         totals = [0, 0, 0]
         for patch_name, raw_patch in (("tracked.patch", patch_bytes), ("staged.patch", staged_bytes),
                                       ("working.patch", working_bytes), ("commits.patch", commits_bytes), ("commits.bundle", bundle_bytes)):
@@ -245,15 +201,6 @@ def capture_workspace_to_container(
         _put_verified_bytes(data_root, tid, m_rel, m_bytes, source_id=f"{source_tag}-manifest", c_path=c_path, totals=totals)
         if r_bytes is not None:
             _put_verified_bytes(data_root, tid, receipt_rel, r_bytes, source_id=f"{source_tag}-receipt", c_path=c_path, totals=totals)
-
-        # Re-verify workspace immutability AFTER SQLite writes complete.
-        final_work = safe_checkout_work(path, git=git)
-        if (
-            (set(final_work["tracked"]), set(final_work["untracked"]), set(final_work["ignored"]), final_work["tip"])
-            != (set(work.get("tracked") or []), set(exp_untracked or []), set(work.get("ignored") or []), work.get("tip"))
-            or _work_fingerprint(path, final_work, git=git) != before_all_fp
-        ):
-            raise ValueError("workspace modified during auto-capture")
 
     if totals[2]:
         with contextlib.suppress(OSError, ValueError):

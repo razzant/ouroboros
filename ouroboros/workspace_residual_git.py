@@ -444,13 +444,6 @@ def safe_staged_diverging_paths(path: pathlib.Path, git: Optional[Mapping[str, A
     return _parse_staged_diverging(path, raw)
 
 
-def safe_work_fingerprint_index(path: pathlib.Path, git: Optional[Mapping[str, Any]] = None) -> bytes:
-    if _resolve_host_git_layout(path, git) is None:
-        return b""
-    with host_git_capture_env(path, git=git, preserve_index=True) as (op_env, _layout):
-        return _git_run(path, *_SAFE_GIT_FLAGS, "ls-files", "-s", "-z", env=op_env).stdout
-
-
 def safe_index_path(path: pathlib.Path, git: Optional[Mapping[str, Any]] = None) -> Optional[pathlib.Path]:
     layout = _resolve_host_git_layout(path, git)
     return (layout["admin_dir"] / "index") if layout and layout.get("admin_dir") else None
@@ -725,7 +718,7 @@ def inspect_and_stage_workspace_path(
                 raise ResidualCaptureRefused("nested_repository", f"nested repository or directory cannot be captured: {rel}")
             if stat.S_ISLNK(st.st_mode):
                 target_link = _readlink_confined_leaf(directory, root, parts)
-                return {"type": "symlink", "target": target_link, "fp_token": b"L" + os.fsencode(target_link)}
+                return {"type": "symlink", "target": target_link}
             if not stat.S_ISREG(st.st_mode):
                 raise ResidualCaptureRefused("capture_unproven", f"special file cannot be captured: {rel}")
             fh, opened_st = directory.open(parts[-1])
@@ -746,47 +739,16 @@ def inspect_and_stage_workspace_path(
                         stage_path.unlink()
                     raise
                 dst_open.close()
-                fp_token = f"F:{mode_bits}:{size}:{hasher.hexdigest()}".encode("ascii")
                 return {
                     "type": "file",
                     "mode": mode_bits,
                     "stage_file": stage_path,
                     "sha256": hasher.hexdigest(),
                     "size": size,
-                    "fp_token": fp_token,
                 }
     except FileNotFoundError:
-        return {"type": "missing", "fp_token": b"M"}
+        return {"type": "missing"}
     except ResidualCaptureRefused:
         raise
     except OSError as exc:
         raise ResidualCaptureRefused("capture_unproven", f"unsafe workspace path {rel}: {exc}") from exc
-
-
-def update_digest_for_workspace_path(root: pathlib.Path, rel: str, digest: Any) -> None:
-    """Fold confined descriptor-verified type/mode/size/hash of ``rel`` into ``digest``."""
-    from ouroboros import confined_files as cf
-
-    parts = _workspace_rel_parts(rel)
-    digest.update(rel.encode("utf-8", "surrogateescape") + b"\0")
-    try:
-        with cf.confined_directory(root, parts[:-1]) as directory:
-            st = _lstat_confined_leaf(directory, root, parts)
-            if stat.S_ISLNK(st.st_mode):
-                digest.update(b"L" + os.fsencode(_readlink_confined_leaf(directory, root, parts)))
-            elif stat.S_ISDIR(st.st_mode):
-                digest.update(b"D")
-            elif not stat.S_ISREG(st.st_mode):
-                digest.update(b"X")
-            else:
-                fh, opened_st = directory.open(parts[-1])
-                with fh:
-                    hasher, size = hashlib.sha256(), 0
-                    while block := fh.read(1 << 20):
-                        hasher.update(block)
-                        size += len(block)
-                    digest.update(f"F:{stat.S_IMODE(opened_st.st_mode)}:{size}:{hasher.hexdigest()}".encode("ascii"))
-    except FileNotFoundError:
-        digest.update(b"M")
-    except OSError as exc:
-        digest.update(f"E:{exc.errno}".encode("ascii", "replace"))
