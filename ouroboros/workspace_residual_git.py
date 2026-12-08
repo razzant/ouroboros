@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
-import contextlib, hashlib, json, os, pathlib, re, shutil, stat, subprocess, time
+import contextlib, hashlib, json, logging, os, pathlib, re, shutil, stat, subprocess, time
 from typing import Any, Dict, List, Mapping, Optional, Tuple
+
+
+log = logging.getLogger(__name__)
 
 
 class ResidualCaptureRefused(ValueError):
@@ -692,8 +695,34 @@ def _repo_worktrees_registry(repo: pathlib.Path) -> Optional[pathlib.Path]:
     return None
 
 
+# Test scratch retained for a reaped runner failure stays this long after its owner died, for diagnosis.
+_RETAINED_PREFLIGHT_MIN_AGE_SEC = 24 * 3600.0
+_REAPED_RUNNER_FAILURES = ("git worktree removal failed:", "scratch release failed:")
+
+
+def _reaped_runner_failure_text(markers: List[pathlib.Path]) -> str:
+    """The retention text when every line of every marker is a reaped runner failure, else ``""`` (held)."""
+    from ouroboros.test_environment import RETENTION_MARKER
+
+    texts: List[str] = []
+    for marker in markers:
+        if marker.name != RETENTION_MARKER or marker.is_symlink():
+            return ""  # a subtree that could not be walked
+        try:
+            text = marker.read_text(encoding="utf-8")
+        except (OSError, UnicodeError):
+            return ""
+        lines = [line for line in text.splitlines() if line.strip()]
+        if not lines or not all(line.startswith(_REAPED_RUNNER_FAILURES) for line in lines):
+            return ""
+        texts.append(text.strip())
+    return "\n".join(texts)
+
+
 def sweep_abandoned_preflight_trees(repo: pathlib.Path, *, min_age_sec: float = 3600.0) -> int:
-    """Remove abandoned ``obs-preflight-*`` temp dirs whose recorded owner process is proven gone."""
+    """Remove abandoned ``obs-preflight-*`` temp dirs whose recorded owner process is proven gone. A tree the runner
+    retained only for a reaped failure (worktree removal, scratch release) goes once it is a day old; any other
+    retention (an unproven teardown, an explicit keep or diagnostic destination, incomplete evidence) holds it."""
     from ouroboros import maintenance_jobs
     from ouroboros.test_environment import (
         PREFLIGHT_OWNER_MARKER, SCRATCH_CONTAINER_MARKER, SCRATCH_WORKSPACE,
@@ -713,8 +742,13 @@ def sweep_abandoned_preflight_trees(repo: pathlib.Path, *, min_age_sec: float = 
                 st = entry.lstat()
                 if (uid is not None and st.st_uid != uid) or (now - st.st_mtime < min_age_sec):
                     continue
-                if not (entry / SCRATCH_CONTAINER_MARKER).is_file() or retention_markers(entry):
+                if not (entry / SCRATCH_CONTAINER_MARKER).is_file():
                     continue
+                retained = ""
+                if markers := retention_markers(entry):
+                    retained = _reaped_runner_failure_text(markers)
+                    if not retained or now - st.st_mtime < _RETAINED_PREFLIGHT_MIN_AGE_SEC:
+                        continue
                 owner_file = entry / PREFLIGHT_OWNER_MARKER
                 if not owner_file.is_file() or owner_file.is_symlink():
                     continue
@@ -752,6 +786,8 @@ def sweep_abandoned_preflight_trees(repo: pathlib.Path, *, min_age_sec: float = 
                                                      cwd=str(repo), capture_output=True, text=True, timeout=15)
                         if res.returncode and not ("is not a working tree" in (res.stderr or "").lower() and not gd.exists()):
                             continue
+                if retained:
+                    log.info("Sweeping dead-owner preflight tree %s retained for: %s", entry, retained)
                 remove_scratch_tree(entry)
                 if not entry.exists():
                     removed += 1

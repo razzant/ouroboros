@@ -1625,3 +1625,50 @@ def test_sha256_repository_copy_is_released_clean_and_captured_dirty(tmp_path):
     assert dirty["remove"] is True and dirty["reason"] == "auto_captured_residual", dirty
     rows = [r["path"] for r in tss.list_sources(data, "t-dirty256", category="workspace_residual")]
     assert any(tss.get_source_bytes(data, "t-dirty256", r) == b"untracked work\n" for r in rows if "/blobs/" in r)
+
+
+def test_dead_owner_preflight_tree_retained_for_a_reaped_runner_failure_is_swept_after_a_day(tmp_path, monkeypatch):
+    from tests._shared import retire_synthetic_retention
+
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    temp_parent = tmp_path / "tmp_parent"
+    temp_parent.mkdir()
+    monkeypatch.setattr(test_environment, "default_temp_parent", lambda: temp_parent)
+    monkeypatch.setattr(test_environment, "session_scratch_parent", lambda: temp_parent)
+    monkeypatch.delenv("OUROBOROS_TEST_TEMP_ROOT", raising=False)
+
+    def tree(*reasons, owner=True, live=False):
+        w = test_environment.gate_root()
+        if owner and live:
+            wr.stamp_preflight_owner(w.parent)
+        elif owner:
+            (w.parent / test_environment.PREFLIGHT_OWNER_MARKER).write_text(
+                json.dumps({"pid": 99999996, "birth": "dead"}), encoding="utf-8")
+        for reason in reasons:
+            assert test_environment.retain_tree(w.parent, reason)
+        return w.parent
+
+    reaped = ("git worktree removal failed: fatal: cannot remove", "scratch release failed: busy")
+    swept = tree(*reaped)
+    young = tree(reaped[0])
+    kept = tree(reaped[0], "explicit preflight debug retention")
+    diagnostic = tree("explicit diagnostic destination inside scratch: KEY")
+    unproven = tree("hermetic preflight: the pass did not return, so its teardown is unconfirmed")
+    incomplete = tree("test evidence incomplete: x")
+    live = tree(reaped[0], live=True)
+    ownerless = tree(reaped[0], owner=False)
+    day_old, two_hours = time.time() - 25 * 3600.0, time.time() - 7200.0
+    for c in (swept, kept, diagnostic, unproven, incomplete, live, ownerless):
+        os.utime(c, (day_old, day_old))
+    os.utime(young, (two_hours, two_hours))
+
+    assert wr.sweep_abandoned_preflight_trees(repo, min_age_sec=3600.0) == 1
+    assert not swept.exists()
+    held = {young: reaped[:1], kept: (reaped[0], "explicit preflight debug retention"),
+            diagnostic: ("explicit diagnostic destination inside scratch: KEY",),
+            unproven: ("hermetic preflight: the pass did not return, so its teardown is unconfirmed",),
+            incomplete: ("test evidence incomplete: x",), live: reaped[:1], ownerless: reaped[:1]}
+    for container, reasons in held.items():
+        assert container.is_dir(), container
+        assert retire_synthetic_retention(container, *reasons)
