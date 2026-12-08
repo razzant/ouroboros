@@ -2329,6 +2329,162 @@ def row_count(receipt):
                or row.endswith(("[requested]", "[prepared]", "[observed]")))
 
 
+@pytest.mark.parametrize("ask,carries", [({}, True), ({"memory_view": {"knowledge": True}}, True),
+                                         ({"memory_view": {"story": True}}, False),
+                                         ({"memory_view": {"story": False}}, False),
+                                         ({"input_sources": "declared"}, False)],
+                         ids=["default", "another-field", "story-true", "story-false", "declared"])
+def test_a_default_api_child_carries_the_level_i_hold_my_story_at_and_nothing_else_does(tmp_path, monkeypatch, ask,
+                                                                                        carries):
+    """Owner, 6 Dec 2026: a default API child carries the level I hold my story at now, as places and ids (no text,
+    no revision), where every intent field rides: the schedule event and the task document. A memory_view that names
+    the story (true sends it whole, false none) and a declared child carry nothing; nor does a session row's nanny,
+    nor a parent that holds its story whole: that child's own start fits it, as before."""
+    import json
+
+    from ouroboros import memory_floor, memory_view
+    from ouroboros.subagents import subagent_intent_fields
+    from ouroboros.tools import control
+    from tests import _memory_view_synthetic as syn
+    from tests._store_shared import read_result
+
+    story = syn.placed_pages(30, 3_000)
+    parent = syn.snapshot(story=story)
+    level = memory_floor._elements(parent).level({("F5l", page["id"]) for page in story[:20]})
+    quiet = [("agent_session", level, False), ("api_model", memory_view.FULL_VIEW, False)]  # a nanny; a whole story
+    cases = [("api_model", level, carries)] + (quiet if not ask else [])
+    for n, (kind, held, expected) in enumerate(cases):
+        ctx, selected, _drive = _scheduler(tmp_path / str(n), monkeypatch, kind=kind)
+        ctx.context_fit_plan, ctx.active_context_mode = syn.held_plan(parent, held), "max"
+        control._schedule_task(ctx, subagent_id=selected, objective="Read", expected_output="Summary", **ask)
+        [event] = [row for row in ctx.pending_events if row["type"] == "schedule_subagent"]
+        saved = read_result(ctx.drive_root, event["task_id"])
+        if not expected:
+            assert "story_floor" not in event and "story_floor" not in saved, (kind, held, ask)
+            continue
+        carried = memory_floor.story_floor_of(ctx.context_fit_plan, "max")
+        assert carried and event["story_floor"] == saved["story_floor"] == carried
+        assert subagent_intent_fields(event)["story_floor"] == carried
+        assert "Page" not in json.dumps(carried) and "revision" not in json.dumps(carried)
+        assert [len(run) for run in carried["F5l"]] == [2]
+
+
+def test_the_schedule_receipt_names_the_story_a_child_starts_with_from_my_own_measure(tmp_path, monkeypatch):
+    """The receipt names the story a scheduled child starts with from the request, the level its intent carries and my
+    own view's measure, never a simulation of its start: a default child starts with my story at my level where its
+    intent carries it or I hold my story whole, with the tokens my view holds it at and how memory_view changes it; it
+    starts whole where no view of mine gives a level (none captured, or no chronicle sequence read: never "at my
+    level") and where my view holds no story; memory_view's story says whole or none, and a memory_view the view refuses
+    leaves the default; a declared child and a session row's nanny hold none."""
+    from ouroboros import memory_floor, memory_view
+    from ouroboros.tools import control
+    from tests import _memory_view_synthetic as syn
+
+    story = syn.placed_pages(30, 3_000)
+    parent = syn.snapshot(story=story)
+    level = memory_floor._elements(parent).level({("F5l", page["id"]) for page in story[:20]})
+    plan, whole = syn.held_plan(parent, level), syn.held_plan(parent, memory_view.FULL_VIEW)
+    held, tail = memory_floor.story_tokens_held(plan, "max"), "estimated from characters (story=true sends it whole, false none)"
+    storyless = syn.held_plan(syn.snapshot(role="nanny", story=story), memory_view.FULL_VIEW)
+    unplaced = "child default; my story whole, as its start fits it: no view of mine gives a level to start it from"
+    cases = [("api_model", plan, {}, f"child default; my story at my level, about {held:,} tokens as I hold it, {tail}"),
+             ("api_model", whole, {}, f"child default; my story at my level, about "
+                                      f"{memory_floor.story_tokens_held(whole, 'max'):,} tokens as I hold it, {tail}"),
+             ("api_model", None, {}, f"{unplaced} (story=false sends none)"),
+             ("api_model", syn.held_plan(parent, level, sequence=None), {}, f"{unplaced} (story=false sends none)"),
+             ("api_model", plan, {"memory_view": {"story": False, "marks": "everything"}},
+              f"child default; my story at my level, about {held:,} tokens as I hold it, {tail}"),
+             ("api_model", storyless, {}, "child default; my story whole, as its start fits it: I hold none to start "
+                                          "it from (story=false sends none)"),
+             ("api_model", plan, {"memory_view": {"story": True}},
+              "child default with story=True; my story whole, as its start fits it"),
+             ("api_model", plan, {"memory_view": {"story": False}}, "child default with story=False; no story"),
+             ("api_model", plan, {"input_sources": "declared"}, "child default; no story"),
+             ("agent_session", plan, {}, "nanny default; no story")]
+    assert held and memory_floor.story_tokens_held(storyless, "max") == 0
+    for n, (kind, view, ask, line) in enumerate(cases):
+        ctx, selected, _drive = _scheduler(tmp_path / str(n), monkeypatch, kind=kind)
+        ctx.context_fit_plan, ctx.active_context_mode = view, "max"
+        answer = control._schedule_task(ctx, subagent_id=selected, objective="Read", expected_output="Summary", **ask)
+        assert "memory view: " + line in answer, answer
+
+
+def test_under_a_start_kept_from_before_a_sleep_the_receipt_names_the_level_my_memory_fits_at_now(tmp_path,
+                                                                                                   monkeypatch):
+    """A work back from a cold sleep can hold its start from before it (``start_lease.KeptStart``) while the view this
+    process captured, from which a later redraw begins (``section_floor.own_view``), holds my story otherwise. A
+    default child carries that view's level and the receipt names it as such: the level my memory fits at now, the
+    start I hold kept from before my sleep. ``memory_view``, read before the call, names the same level. The same
+    plan without the kept start says my level."""
+    import dataclasses
+
+    from ouroboros import memory_floor, start_lease
+    from ouroboros.tools import control
+    from ouroboros.tools.control_subagent_spec import schedule_subagent_properties
+    from tests import _memory_view_synthetic as syn
+    from tests.test_section_floor import _core, _plan
+
+    pages = syn.placed_pages(4, 3_000)
+    snapshot = syn.snapshot(story=pages)
+    (tmp_path / "plan").mkdir()
+    fresh = _plan(dataclasses.replace(_core(tmp_path / "plan", snapshot=snapshot), memory_view_sequence=104), 1_000_000)
+    before = syn.held_plan(snapshot, memory_floor._elements(snapshot).level({("F5", pages[0]["id"])}))
+    shown = fresh.max_projection
+    kept = start_lease.KeptStart(**({field.name: getattr(shown, field.name) for field in dataclasses.fields(shown)}
+                                    | {"memory_facts": before.projection("max").memory_facts, "drawn_from": "before",
+                                       "own": shown, "own_marks_at": 104}))
+    held = memory_floor.story_tokens_held(fresh, "max")
+    assert held > before.projection("max").memory_facts["blocks"]["story_tokens"]  # the start in view holds less
+    level = "my story at the level my memory fits at now, "
+    assert level in schedule_subagent_properties()["memory_view"]["description"]
+    for n, (plan, line) in enumerate((
+            (dataclasses.replace(fresh, max_projection=kept),
+             f"{level}about {held:,} tokens estimated from characters; the "
+             "start I hold was kept from before my sleep (story=true sends it whole, false none)"),
+            (fresh, f"my story at my level, about {held:,} tokens as I hold it, estimated from characters"))):
+        assert memory_floor.story_tokens_held(plan, "max") == held and memory_floor.story_floor_of(plan, "max") == {}
+        ctx, selected, _drive = _scheduler(tmp_path / str(n), monkeypatch, kind="api_model")
+        ctx.context_fit_plan, ctx.active_context_mode = plan, "max"
+        answer = control._schedule_task(ctx, subagent_id=selected, objective="Read", expected_output="Summary")
+        assert "memory view: child default; " + line in answer, answer
+        [event] = [row for row in ctx.pending_events if row["type"] == "schedule_subagent"]
+        assert "story_floor" not in event  # the view this process captured holds my story whole: the child starts so
+
+
+@pytest.mark.parametrize("view,story,carried", [({"story": False, "marks": "everything"}, True, True),
+                                                ({"story": True, "marks": "everything"}, True, True),
+                                                ({"story": False}, False, False), ({"story": True}, True, False)],
+                         ids=["refused-false", "refused-true", "false", "true"])
+def test_a_memory_view_the_view_refuses_leaves_the_child_its_default_start_at_my_level(tmp_path, monkeypatch, view,
+                                                                                         story, carried):
+    """A memory_view the child's view refuses is refused whole and leaves the child its role default, the story
+    included (``memory_view.view_spec_for_task``): the schedule carries my level as for a default child, the child's
+    own capture holds it, and the receipt says my level. A story the view takes carries none: true starts it whole,
+    false leaves it out, and the capture shows what it names."""
+    from ouroboros import context, memory_floor
+    from ouroboros.tools import control
+    from tests import _memory_inventory_shared as shared
+    from tests import _memory_view_synthetic as syn
+
+    pages = syn.placed_pages(30, 3_000)
+    parent = syn.snapshot(story=pages)
+    plan = syn.held_plan(parent, memory_floor._elements(parent).level({("F5l", page["id"]) for page in pages[:20]}))
+    ctx, selected, _drive = _scheduler(tmp_path, monkeypatch, kind="api_model")
+    ctx.context_fit_plan, ctx.active_context_mode = plan, "max"
+    answer = control._schedule_task(ctx, subagent_id=selected, objective="Read", expected_output="Summary",
+                                    memory_view=view)
+    [event] = [row for row in ctx.pending_events if row["type"] == "schedule_subagent"]
+    assert event.get("story_floor", {}) == (memory_floor.story_floor_of(plan, "max") if carried else {})
+    shared.world(tmp_path / "world")
+    child = {"id": event["task_id"], "chat_id": 1,
+             **{key: event[key] for key in ("delegation_role", "memory_view", "story_floor") if key in event}}
+    spec, snapshot, _json = context._capture_memory_view(child, tmp_path / "world", None)
+    assert spec.role == "child" and spec.story is story
+    assert snapshot.story_floor == event.get("story_floor", {})
+    level = f"my story at my level, about {memory_floor.story_tokens_held(plan, 'max'):,} tokens as I hold it"
+    assert (level in answer) is carried, answer
+
+
 @pytest.mark.parametrize("view,named", [({"marks": "everything"}, True), ({"knowledge": True}, False)],
                          ids=["unknown-value", "known-value"])
 def test_a_memory_view_value_the_view_does_not_know_is_named_at_scheduling(tmp_path, monkeypatch, view, named):

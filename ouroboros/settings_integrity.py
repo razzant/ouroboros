@@ -14,7 +14,7 @@ import contextlib
 import contextvars
 import copy
 import threading
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import MappingProxyType
 from typing import Mapping
@@ -39,6 +39,10 @@ class TaskSettingsSnapshot:
     actor_scope: tuple[Path, Mapping] | None = None
     # Original task projection, before the first private cognition overlay.
     projected_environ: Mapping | None = None
+    # Answers a work reads once from these settings and keeps for its whole life, in every thread and copied context;
+    # the views ``replace`` derives from this one (its room, a restored cognition) share them
+    # (``tool_policy.agent_sessions_configured``).
+    answers: dict = field(default_factory=dict, compare=False)
 
 
 def _next_task_setting(key: str) -> bool:
