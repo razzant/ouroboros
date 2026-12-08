@@ -375,30 +375,6 @@
 "enable_tools",
 "call_tool"
 ],
-"2637cad73a5f": [
-"answer",
-"author_conclusion",
-"author_questions",
-"base",
-"continue_seats",
-"coupling_only",
-"goal",
-"head",
-"read",
-"reason",
-"review_rebuttal",
-"review_reference",
-"reviewer_effort",
-"reviewers",
-"root",
-"scope",
-"since_review",
-"subject",
-"surface",
-"treat_as_body",
-"wake_on",
-"workspace_root"
-],
 "28e2ce5535e2": [
 "browse_page",
 "browser_action",
@@ -1586,11 +1562,12 @@
 "raw_name": "lookup"
 }
 ],
-"64b5f0784725": [
+"5fd006a353ed": [
 "author_disposition",
 "commit_message",
 "continue_seats",
 "extra_tests",
+"frames_manifest",
 "full_tests",
 "goal",
 "paths",
@@ -3951,6 +3928,31 @@
 "presence_cancel_work",
 "vcs_commit_reviewed"
 ],
+"d054cb46ea02": [
+"answer",
+"author_conclusion",
+"author_questions",
+"base",
+"continue_seats",
+"coupling_only",
+"frames_manifest",
+"goal",
+"head",
+"read",
+"reason",
+"review_rebuttal",
+"review_reference",
+"reviewer_effort",
+"reviewers",
+"root",
+"scope",
+"since_review",
+"subject",
+"surface",
+"treat_as_body",
+"wake_on",
+"workspace_root"
+],
 "deafd27ace07": [
 "browse_page",
 "browser_action",
@@ -4879,7 +4881,7 @@
 "preflight"
 ]
 },
-"params": "@2637cad73a5f"
+"params": "@d054cb46ea02"
 },
 "vcs_read": {
 "enums": {
@@ -5788,7 +5790,7 @@
 "system_repo"
 ]
 },
-"params": "@64b5f0784725"
+"params": "@5fd006a353ed"
 }
 },
 "omissions": "@1ebd517d8fdd",

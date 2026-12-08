@@ -244,6 +244,31 @@ def test_known_spend_at_the_fence_declines_the_wave_at_zero_dollars(gate, tmp_pa
     assert "reservation upper bound would have been $5.000000" in ctx._last_review_structured["wave_refusal"]
 
 
+def test_the_disclosed_bound_says_it_leaves_out_the_images_of_the_authors_frames(gate, tmp_path, monkeypatch):
+    """A packet seat is also sent the author's frozen frames as images; the bound prices its text. The refusal and
+    its event say so, per packet seat, and say nothing of the kind for a wave without frames."""
+    from ouroboros.review_frames import freeze_frames_manifest
+    from tests.test_commit_review_task_evidence import _frames_manifest, _png
+
+    _seed_settled(gate, fence=4.0, cost=4.0)
+    plain_ctx, (plain_err, *_rest) = _run(gate, tmp_path, monkeypatch, LedgerLLM(), fence=4.0)
+    exhibit = freeze_frames_manifest(_frames_manifest(tmp_path / "shots", {"a.png": _png("red"), "b.png": _png("blue"),
+                                                                           "gone.png": None}),
+                                     data_root=gate, task_id=ROOT)
+    monkeypatch.setattr(review, "_prepare_unified_review", lambda *_a, **_k: (
+        {**_prepared(tmp_path), "authored_frames": exhibit}, None, False))
+    ctx, (review_err, *_rest) = _run(gate, tmp_path, monkeypatch, LedgerLLM(), fence=4.0)
+    said, plain = _returned(ctx, review_err), _returned(plain_ctx, plain_err)
+    assert "reservation upper bound would have been" in said and "are not counted in it" not in plain
+    assert ("That bound prices the packet's text: the images of the author's frames these seats would also be sent "
+            "are not counted in it (commit_review:slot_1: 2, commit_review:slot_2: 2).") in said
+    [event] = [e for e in ctx.pending_events if e.get("type") == "review_wave_budget_insufficient"]
+    assert event["uncounted_frame_images"] == {"commit_review:slot_1": 2, "commit_review:slot_2": 2}  # the frozen ones
+    [quiet] = [e for e in plain_ctx.pending_events if e.get("type") == "review_wave_budget_insufficient"]
+    assert "uncounted_frame_images" not in quiet and said.replace(said[said.index(" That bound prices"):said.index(
+        " No reviewer seat")], "") == plain
+
+
 def test_global_known_spend_at_the_limit_declines_the_wave_before_any_seat_reserves(gate, tmp_path, monkeypatch):
     """rc.14 audit point 2, on the known-spend rule: the root fence $10 has room, the
     global TOTAL_BUDGET $100 is fully spent under ANOTHER root. The wave is declined

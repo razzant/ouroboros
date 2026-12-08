@@ -804,8 +804,8 @@ def preflight_reviewer_error(selector: str) -> str:
     return ""
 
 
-def commit_preflight_choice_error(selector: str, *, skipped: bool, continuation: bool,
-                                 ctx: Any = None, goal: str = "", scope: str = "", review_rebuttal: str = "") -> str:
+def commit_preflight_choice_error(selector: str, *, skipped: bool, continuation: bool, ctx: Any = None,
+                                 goal: str = "", scope: str = "", review_rebuttal: str = "", frames: Any = None) -> str:
     """A commit's preflight is a named row, an explicit skip, or neither; an author
     continuation dispatches no critic, so it names no row either ("" = the choice stands)."""
     if not selector:
@@ -818,8 +818,8 @@ def commit_preflight_choice_error(selector: str, *, skipped: bool, continuation:
     if error and ctx is not None:
         from ouroboros.tools.review_change_custody import pending_preflight_for_call
 
-        if pending_preflight_for_call(ctx, goal=goal, scope=scope, review_rebuttal=review_rebuttal) is not None:
-            return ""  # collect its original seat; never admit a replacement
+        if pending_preflight_for_call(ctx, goal=goal, scope=scope, review_rebuttal=review_rebuttal, frames=frames) is not None:
+            return ""  # collect its original seat (the round of the look it was sent as, its ``frames`` included); never admit a replacement
     return error
 
 
@@ -916,6 +916,7 @@ def run_commit_preflight(ctx: ToolContext, reviewer: str, *, commit_message: str
                                       reviewers=[reviewer], goal=goal or commit_message, scope=scope,
                                       review_rebuttal=review_rebuttal,
                                       _preflight_execution=getattr(ctx, "_preflight_execution", None),
+                                      _frames=getattr(ctx, "_commit_review_frames", None) or {},
                                       _cycles_held=int(bool(getattr(ctx, "_commit_panel_buys_wave", False))))
     except (BudgetExceeded, BudgetPauseRequested):
         raise
@@ -1307,6 +1308,7 @@ def _review_ledger_facts(ctx: ToolContext, commit_message: str, *, goal: str, sc
                          combined_findings: Optional[list], dispatch_refusal: Optional[dict], pending: bool) -> Dict[str, Any]:
     """Everything the ledger record states about THIS attempt, read from the gate's own
     forensic fields (no second reading of any reviewer output)."""
+    from ouroboros.review_frames import frames_digest
     from ouroboros.review_records import RECORDED_REVIEW_AUTHORITY, ReviewRequest, resolve_review_wave
     from ouroboros.tools import git as git_mod
 
@@ -1332,6 +1334,7 @@ def _review_ledger_facts(ctx: ToolContext, commit_message: str, *, goal: str, sc
             retry_key=str(getattr(ctx, "_current_review_retry_key", "") or "")), {}, ""),
         "repo_dir": str(ctx.repo_dir), "goal": goal, "scope": scope, "commit_message": commit_message,
         "since_review": str(getattr(ctx, "_review_since", "") or ""),
+        "frames": frames_digest(getattr(ctx, "_commit_review_frames", None)),  # the author's frames, in the round's identity
         "binding": dict(pre_fingerprint.get("binding") or {}),
         "binding_fingerprint": str(pre_fingerprint.get("fingerprint") or ""),
         "review_contract_fingerprint": str(getattr(ctx, "_current_review_contract_fingerprint", "") or ""),

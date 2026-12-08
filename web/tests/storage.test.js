@@ -28,9 +28,12 @@ const place = (id, group, bytes, overrides = {}) => ({
     id, group, roots: [`/data/${id}`], present: true, same_volume: true, bytes, logical_bytes: bytes, files: 10,
     unreadable: 0, parts: [], rest: { count: 0, bytes: 0 }, ...overrides,
 });
-const volume = { free_bytes: 170 * GB, total_bytes: 4000 * GB, observed_at: '2026-10-17T15:40:12Z' };
+// The count's moments are local wall clocks (an ISO text without a zone is local time): its day and clock are the
+// ones the sentences say in every time zone, east or west of UTC, whole-hour or not.
+const local = (wall) => new Date(wall).toISOString();
+const volume = { free_bytes: 170 * GB, total_bytes: 4000 * GB, observed_at: local('2026-10-17T15:40:12') };
 const count = (overrides = {}) => ({
-    started_at: '2026-10-17T15:21:40Z', finished_at: '2026-10-17T15:40:12Z', duration_seconds: 1112, io_priority: 'utility',
+    started_at: local('2026-10-17T15:21:40'), finished_at: local('2026-10-17T15:40:12'), duration_seconds: 1112, io_priority: 'utility',
     basis: 'allocated', bytes: 400 * GB, logical_bytes: 390 * GB, files: 3_000_000, unreadable: 0, volume,
     places: [
         place('model_calls', 'records', 156 * GB, { growth_bytes: 20 * GB, parts: [{ name: 'blobs', bytes: 151 * GB, files: 9 }, { name: 'calls', bytes: 5 * GB, files: 1 }], rest: { count: 3, bytes: 2 * GB } }),
@@ -52,7 +55,7 @@ const counting = (overrides = {}) => ({
     started_at: '2026-10-17T16:05:10Z', place: 'engine', current: 'projects', places_done: 1, places_total: 12,
     bytes: 182 * GB, files: 1_200_000, done: [{ name: 'model_calls', bytes: 156 * GB, files: 9 }], ...overrides,
 });
-const NOW = new Date('2026-10-17T18:00:00Z');
+const NOW = new Date('2026-10-17T18:00:00');
 const AVOIDED = /At least|Excluded|System data|Junk|Clean\b|Prune|%/;
 
 test('storage sizes keep neighbouring rows distinguishable, up to the disk itself', () => {
@@ -74,6 +77,9 @@ test('dates and times keep one format inside the English sentence, never the bro
     assert.equal(whenLabel(then.toISOString(), NOW), '16 Oct at 18:10');
     const today = new Date(NOW.getFullYear(), NOW.getMonth(), NOW.getDate(), 9, 5);
     assert.equal(whenLabel(today.toISOString(), NOW), 'today at 09:05');
+    // Neighbours across local midnight: the day is the viewer's, whatever date the two moments have in UTC.
+    assert.equal(whenLabel(local('2026-10-16T23:30:00'), new Date('2026-10-17T00:30:00')), '16 Oct at 23:30');
+    assert.equal(whenLabel(local('2026-10-17T00:30:00'), new Date('2026-10-17T23:30:00')), 'today at 00:30');
     assert.equal(whenLabel('', NOW), '');
 });
 
@@ -113,7 +119,7 @@ test('the live region carries one sentence per phase, never the progress figures
     const later = announceSentence(response({ counting: counting({ current: 'profiles', bytes: 190 * GB, places_done: 2 }) }), { now: NOW });
     assert.equal(early, 'Measuring. You can leave this tab.');
     assert.equal(later, early, 'a second of progress changes nothing a screen reader hears');
-    assert.match(announceSentence(response({ count: count(), error: { at: 'x', message: 'Stopped before it finished.', stopped: true } }), { now: NOW }), /^Stopped before it finished\. Showing the count from today at \d\d:\d\d\.$/);
+    assert.match(announceSentence(response({ count: count(), error: { at: 'x', message: 'Stopped before it finished.', stopped: true } }), { now: NOW }), /^Stopped before it finished\. Showing the count from today at 15:40\.$/);
     assert.equal(announceSentence(response({ count: count(), free: { ...free, state: 'listing', total: 3 } }), { now: NOW, tray }), 'Ouroboros uses 400 GB. Checking for files to remove. Nothing is removed.');
     assert.equal(announceSentence(response({ count: count(), free: { ...free, state: 'running', total: 3, run: {} } }), { now: NOW, tray }), 'Ouroboros uses 400 GB. Removing. You can leave this tab.');
     const ready = { ...free, state: 'ready', plan: 'p', pool: { count: 9, bytes: 1, bytes_complete: true, kinds: {}, excluded: [] } };
@@ -147,7 +153,7 @@ test('the footprint leads, free disk is secondary, every folder opens independen
     const view = renderStorage(response({ count: count({ unreadable: 12, growth_flag: 'unreadable' }) }), { now: NOW });
     assert.match(view.summary, /Space used by Ouroboros[\s\S]*storage-total"[^>]*>400 GB</);
     // The count's age and its growth are the hero's own lines; how it was taken is said once, in its Details (U068).
-    assert.match(view.summary, /Counted today at \d\d:\d\d<\/p>[\s\S]*>\+52 GB since [^<]+<\/p>/);
+    assert.match(view.summary, /Counted today at 15:40<\/p>[\s\S]*>\+52 GB since [^<]+<\/p>/);
     assert.doesNotMatch(view.summary, /could not be read|[Tt]ook /, 'the caveat and how long it took leave the main view');
     assert.match(view.facts, /Took 19 min\.[\s\S]*12 items could not be read\./);
     assert.equal((view.facts.match(/could not be read/g) || []).length, 1, 'the caveat is said once');
@@ -169,8 +175,11 @@ test('the footprint leads, free disk is secondary, every folder opens independen
     assert.match(unknown.places, /Free space on this disk could not be read/);
     assert.match(renderStorage(response({ count: count({ growth_bytes: 0 }) }), { now: NOW }).summary, /No change since/);
     // An older count says how old it is; the earlier count's unreadable items alone still qualify the growth.
-    const older = renderStorage(response({ count: count({ unreadable: 0, growth_flag: 'unreadable' }) }), { now: new Date('2026-10-23T12:00:00Z') });
+    const older = renderStorage(response({ count: count({ unreadable: 0, growth_flag: 'unreadable' }) }), { now: new Date('2026-10-23T12:00:00') });
     assert.match(older.summary, />Counted 17 Oct — 6 days ago</);
+    // An hour before local midnight is yesterday's count, whatever date UTC gives the two moments.
+    const lastNight = count({ finished_at: local('2026-10-16T23:30:00') });
+    assert.match(renderStorage(response({ count: lastNight }), { now: new Date('2026-10-17T00:30:00') }).summary, />Counted 16 Oct — 1 day ago</);
     assert.match(older.facts, /Some items could not be read, so the growth is approximate\./);
     assert.equal(renderStorage(response({ count: count({ duration_seconds: undefined }) }), { now: NOW }).facts, '', 'nothing to say draws no Details');
     assert.match(renderStorage(response({ count: count({ growth_bytes: -3 * GB }) }), { now: NOW }).summary, /−3.0 GB since/);
@@ -225,7 +234,7 @@ test('a running count shows its progress sentence, Stop and the measure action b
 test('a stopped or failed count never replaces the saved one and says so; a first failure reads "Could not be counted"', () => {
     const stopped = renderStorage(response({ count: count(), error: { at: 'x', message: 'Stopped before it finished.', stopped: true } }), { now: NOW });
     assert.match(stopped.summary, /400 GB/);
-    assert.match(stopped.status, /data-tone="warn"[^>]*>Stopped before it finished\. Showing the count from today at \d\d:\d\d\./);
+    assert.match(stopped.status, /data-tone="warn"[^>]*>Stopped before it finished\. Showing the count from today at 15:40\./);
     assert.equal(stopped.measure.label, 'Refresh sizes');
     const failed = renderStorage(response({ count: count(), error: { at: 'x', message: 'The count failed: OSError.', stopped: false } }), { now: NOW });
     assert.match(failed.status, /This count stopped: The count failed: OSError\. Showing the count from today/);

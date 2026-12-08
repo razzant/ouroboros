@@ -347,6 +347,7 @@ ouroboros/ — agent core and shared runtime (§6)
   reviewer_window.py — sizing-only per-route windows (unknown keeps disclosed assumption) (§6 Prompt size, density and windows)
   triad_review.py — JSON-array extraction, quorum, `REVIEW_JSON_ARRAY_CONTRACT` (clean `[]`), `review_output_shape(surface)`
   review_evidence.py — same-execution evidence (visibility only), task/checkout review record
+  review_frames.py — the author's frames: frozen once with the subject, delivered by each seat's own road (§6 Commit review evidence)
   review_status_projection.py, review_overrides.py — status projection over `review_state` (via review_evidence.py); owner-visible trace of FAIL/no verdict (skills left on included) (§6 Own-body candidates)
   onboarding_wizard.py, subscription_install_presets.py — desktop/web onboarding; all-or-nothing sibling install compilers (§2)
   settings_setup_contract.py — setup SSOT, `resolve_total_budget_usd` (`TOTAL_BUDGET`; §2; §7)
