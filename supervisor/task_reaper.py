@@ -16,6 +16,7 @@ import uuid
 from typing import Any, Dict, Optional
 
 from ouroboros.outcomes import EXECUTION_INFRA_FAILED, terminal_outcome_axes
+from ouroboros.task_carrier import admitted_opening
 from ouroboros.utils import append_jsonl, utc_now_iso
 from supervisor.events_chat_delivery import HOST_NARRATION
 from supervisor.log_addressing import bound_project_chat_id as _bound_project_chat_id
@@ -410,22 +411,23 @@ def _stop_detail(ceiling_reached: bool, deadline_reached: bool) -> str:
 
 
 def _hold_wedged_worker(task_id: str, task_type: str, worker_id: int, terminal_reason: str,
-                        runtime_sec: float, notify_chat_id: Optional[int]) -> None:
+                        runtime_sec: float, notify_chat_id: Optional[int], task: Optional[dict] = None) -> None:
     """Strict fail-closed handling for a worker that would not confirm dead after repeated kills:
     persist a durable STATUS_RUNNING result so the task is reconcilable on the next generation (the
     custody reaper terminalizes the orphan after a worker_boot) instead of vanishing into limbo, then
     record a `task_reaper_wedged` event + an owner /restart hint. The caller leaves the slot
     reaping=True; this writes no terminal/retry/task_done and clears no flag, so it cannot race the
     still-live worker. The STATUS_RUNNING write is rank-2 (below the cancel-intent floor), so the
-    monotonic merge guard drops it if the worker self-finalized a terminal/cancel result first.
-    Never raises."""
+    monotonic merge guard drops it if the worker self-finalized a terminal/cancel result first. My human's
+    direct turn (``task``) whose worker recorded nothing yet keeps its opening ref (``admitted_opening``) there,
+    for the reap that settles it from that row alone. Never raises."""
     from supervisor import queue as _q
 
     try:
         from ouroboros.task_results import STATUS_RUNNING, write_task_result
 
         write_task_result(
-            _q.DRIVE_ROOT, task_id, STATUS_RUNNING,
+            _q.DRIVE_ROOT, task_id, STATUS_RUNNING, _field_projector=lambda *row: admitted_opening(task or {}, *row),
             reason_code="reaper_wedged_worker_alive",
             result=(f"Timed-out worker for task {task_id} did not confirm dead after kill/join; slot "
                     "held reaping, task left running pending custody reap on the next generation."),
@@ -742,7 +744,7 @@ def reap_timed_out_task(job: Dict[str, Any]) -> None:
         return
     if not confirmed:
         _hold_wedged_worker(task_id, task_type, worker_id, terminal_reason, runtime_sec,
-                            _incident_chat_id(task, owner_chat_id, _q))
+                            _incident_chat_id(task, owner_chat_id, _q), task)
         return
 
     workers_mod._reconcile_confirmed_dead_review_owner(int(getattr(proc, "pid", 0) or 0))
@@ -822,6 +824,7 @@ def reap_timed_out_task(job: Dict[str, Any]) -> None:
                 write_task_result(
                     _q.DRIVE_ROOT, task_id,
                     STATUS_FAILED,
+                    _field_projector=lambda current, incoming: admitted_opening(task, current, incoming),
                     reason_code=terminal_reason,
                     outcome_axes=terminal_outcome_axes(
                         lifecycle=STATUS_FAILED,

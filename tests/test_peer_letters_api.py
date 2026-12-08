@@ -211,9 +211,10 @@ def _refusal_cases(pair, client, monkeypatch):
     reply = letter(in_reply_to={"letter_id": accepted["letter_id"], "question_id": question["question_id"]})
     assert _post(client, pair, reply).status_code == 200
     yield "question_closed", _post(client, pair, {**reply, "letter_id": "again-" + reply["letter_id"]})
-    monkeypatch.setattr("supervisor.state.budget_remaining", lambda *args, **kwargs: 0.0)
+    monkeypatch.setenv("OUROBOROS_MODEL", "openai/gpt-5.2")  # new work opens on Main, a paid route
+    monkeypatch.setattr("ouroboros.usage_admission.global_limit_reached", lambda _root: True)
     yield "no_budget", _post(client, pair, letter())
-    monkeypatch.setattr("supervisor.state.budget_remaining", lambda *args, **kwargs: float("inf"))
+    monkeypatch.setattr("ouroboros.usage_admission.global_limit_reached", lambda _root: False)
     with acting_as(pair.root_b):
         edit_place(pair.root_b, pair.place_b, "set_peer", author=AUTHOR_OWNER, mine=True, may_start=False)
     yield "peer_may_not_start", _post(client, pair, letter())
@@ -240,6 +241,28 @@ def test_every_refusal_comes_before_any_work_and_leaves_an_audit_row(tmp_path, m
                     "question_closed", "no_budget", "peer_may_not_start", "link_paused"}
     for row in events(pair.root_b):
         assert pair.secret_a() not in str(row), "an audit row never carries a key"
+
+
+def test_a_spent_budget_refuses_only_a_work_letter_that_needs_paid_admission(tmp_path, monkeypatch):
+    """Owner 2A at the letter door: with the total budget spent, a work letter whose new work opens on a paid route is
+    409 ``no_budget`` before any work; on a subscription or local route it is accepted and queued as at room."""
+    import supervisor.queue as queue
+
+    monkeypatch.setattr("ouroboros.usage_admission.global_limit_reached", lambda _root: True)
+    pair = introduce(tmp_path, monkeypatch)
+    with receiver_client(pair, monkeypatch) as client:
+        for main, local, accepted in (("claudexor::codex=gpt-6-astra", "", True), ("local-model", "true", True),
+                                      ("openai/gpt-5.2", "", False)):
+            monkeypatch.setenv("OUROBOROS_MODEL", main)
+            monkeypatch.setenv("USE_LOCAL_MAIN", local)
+            body = letter()
+            response = _post(client, pair, body)
+            queued = pair.task_id(body["letter_id"]) in [row["id"] for row in queue.PENDING]
+            if accepted:
+                assert response.status_code == 200 and response.json()["state"] == "accepted_running", response.text
+            else:
+                assert response.status_code == 409 and response.json()["refusal_code"] == "no_budget", response.text
+            assert queued is accepted, main
 
 
 def test_a_repeated_letter_is_one_record(tmp_path, monkeypatch):

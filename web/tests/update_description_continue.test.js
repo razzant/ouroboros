@@ -6,7 +6,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { readFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
-import { bindUpdateRefreshEvents, checkFailure, lastObservedAttempt, retainUnreadLetter, updateLetterView, updateVerdict } from '../modules/updates.js';
+import { checkFailure, lastObservedAttempt, retainUnreadLetter, updateLetterView, updateVerdict } from '../modules/updates.js';
+import { bindUpdateRefreshEvents, heldStatusOutranks, statusReadFailed, updateReadTicket } from '../modules/update_status.js';
 
 const source = readFileSync(new URL('../modules/updates.js', import.meta.url), 'utf8');
 const start = source.indexOf('    let statusRefreshPromise = null;');
@@ -28,11 +29,12 @@ const tick = () => new Promise((resolve) => setImmediate(resolve));
 
 // Only the surrounding UI plumbing is substituted. The entire async loader below is
 // taken byte-for-byte from initUpdates (including coalescing), with the module's own
-// checkFailure it calls. `operation` is the panel's own: a press under way and its receipt.
+// checkFailure it calls and the readers' one order (heldStatusOutranks, statusReadFailed). `operation` is the panel's
+// own: a press under way and its receipt.
 function harness(apiClient, initialStatus, operation = {}) {
     return new Function('apiClient', 'initialStatus', 'checkFailure', 'retainUnreadLetter', 'lastObservedAttempt',
-        'updateLetterView', 'operation', `
-        let latestStatus = initialStatus;
+        'updateLetterView', 'operation', 'updateReadTicket', 'heldStatusOutranks', 'statusReadFailed', `
+        let latestStatus = initialStatus, latestTicket = 0;
         let phase = '';
         let restartNeeded = false;
         let letterRefreshError = null;
@@ -41,12 +43,14 @@ function harness(apiClient, initialStatus, operation = {}) {
         const versions = { renderReleases: () => {} };
         const render = () => {};
         const setPhase = (next) => { phase = next; };
+        const tookRead = () => {}; // the page's sharing of a read it took (its listener's), outside the loader
         ${loader}
         return { loadStatus, getStatus: () => latestStatus, getPhase: () => phase,
             getRefreshError: () => letterRefreshError, view: () => updateLetterView(latestStatus, phase,
                 { pending: operation.pending, taskId: unrefreshedReceipt?.taskId,
                     pressRevision: operation.pressRevision, replacesRevision: unrefreshedReceipt?.replacesRevision }) };
-    `)(apiClient, initialStatus, checkFailure, retainUnreadLetter, lastObservedAttempt, updateLetterView, operation);
+    `)(apiClient, initialStatus, checkFailure, retainUnreadLetter, lastObservedAttempt, updateLetterView, operation, updateReadTicket,
+        heldStatusOutranks, statusReadFailed);
 }
 
 function client(name) {

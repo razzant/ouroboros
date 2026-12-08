@@ -113,6 +113,46 @@ def test_the_whole_flow_keeps_one_name_a_fresh_line_and_the_old_sentence(env):
     assert load_task_result(env.root, "origin-1")["wake_summary"] == SENTENCE
 
 
+@pytest.mark.parametrize("author_name", [None, "Own time", "Evening notes"])
+def test_continue_authored_name_replaces_the_clocks_title_proof(env, monkeypatch, author_name):
+    from ouroboros.consciousness_wake import wake_task_metadata
+    from ouroboros.gateway.history import _annotate_terminal_task_truth
+    from ouroboros.project_completion_facts import recorded_attempt
+    from supervisor.worker_chat_lane import name_wake_on_admission
+    from tests.test_root_effort_ingress import _pool_ready
+
+    _pool_ready(monkeypatch, env.workers)
+    task_id, meta = "wake-1", wake_task_metadata("act", "heartbeat")
+    frames = []
+    name_wake_on_admission(env.root, {"id": task_id, "metadata": meta}, frames.append)
+    assert frames[0]["own_time_title"] is True
+    write_task_result(env.root, task_id, "running", chat_id=1, metadata=meta, _is_direct_chat=True)
+    write_task_result(env.root, task_id, "failed", reason_code="provider_unavailable", metadata=meta,
+                      result="The model provider was unavailable.")
+    assert load_task_result(env.root, task_id)["own_time_title"] is True
+
+    ctx = _ctx(env, _continue(env, task_id), bind=False)
+    receipt = _update_focus(ctx, "Reading what remains", RECENT, work_name=author_name or "")
+    assert receipt.startswith("OK:"), receipt
+    named = [frame for frame in _events(ctx) if frame["type"] == "task_named" and frame["task_id"] == task_id]
+    if author_name is not None:
+        assert f"Work name set: {author_name!r}" in receipt
+        assert named == [{"type": "task_named", "task_id": task_id, "suggested_name": author_name, "title": author_name}]
+    else:
+        assert named == []
+
+    origin = load_task_result(env.root, task_id)
+    assert (origin.get("own_time_title") is True) is (author_name is None)
+    progress = {"task_id": task_id, "ts": origin["ts"], "is_progress": True, "role": "assistant",
+                "text": "Read the clock.", "own_time_title": True}  # a prior row, before any replacement
+    if (attempt := recorded_attempt(origin)) is not None:
+        progress["task_attempt"] = attempt
+    _annotate_terminal_task_truth([progress], env.root, {task_id: origin})
+    assert progress["suggested_name"] == (author_name or "Own time")
+    assert progress.get("title") == author_name
+    assert (progress.get("own_time_title") is True) is (author_name is None)
+
+
 def test_a_gist_of_several_sentences_leaves_its_first_as_a_name_a_continue_replaces(env):
     """rev_fable REV2 F3: the closing write names a run by its gist's first sentence, but that name was proven the
     run's own sentence only by equality with the whole gist, so a gist of two sentences kept its first sentence as a
@@ -382,6 +422,45 @@ def test_a_late_turn_namer_still_names_a_turn_nobody_adopted(env, monkeypatch):
     assert load_task_result(env.root, "plain-1")["suggested_name"] == "A different delayed title"
     assert broadcasts == [{"type": "task_named", "task_id": "plain-1", "suggested_name": "A different delayed title",
                            "model_coined": True}]
+
+
+def test_continue_keeps_a_coined_name_that_spells_the_clock_default(env, monkeypatch):
+    from ouroboros.consciousness_wake import wake_task_metadata
+    from ouroboros.project_naming import work_name_open
+    from ouroboros.task_activity_facts import recorded_wake_title
+    from supervisor.worker_chat_lane import name_wake_on_admission
+    from tests.test_root_effort_ingress import _pool_ready
+
+    _pool_ready(monkeypatch, env.workers)
+    task_id, meta, words = "same-name-wake", wake_task_metadata("act", "heartbeat"), "Own time"
+    name_wake_on_admission(env.root, {"id": task_id, "metadata": meta}, lambda _frame: None)
+    write_task_result(env.root, task_id, "running", chat_id=1, task_attempt=1, metadata=meta, _is_direct_chat=True)
+    write_task_result(env.root, task_id, "failed", reason_code="provider_unavailable", metadata=meta,
+                      result="The model provider was unavailable.")
+    clock = load_task_result(env.root, task_id)
+    literal = {"text": words, "task_attempt": clock["task_attempt"]}
+    assert work_name_open(clock)
+    assert recorded_wake_title(clock, task_id) == {**literal, "own_time_title": True}
+    legacy = {k: v for k, v in clock.items() if k != "own_time_title"}
+    assert work_name_open(legacy) and recorded_wake_title(legacy, task_id) == literal
+
+    # Feed the model's identical answer through the real namer and task-result writer (no provider call).
+    [frame] = _late_namer(env, monkeypatch, task_id, lambda: None, words)
+    assert frame == {"type": "task_named", "task_id": task_id, "suggested_name": words, "model_coined": True}
+    coined = load_task_result(env.root, task_id)
+    assert coined["suggested_name"] == coined["model_coined_name"] == clock["suggested_name"] == words
+    assert not coined.get("title") and coined.get("own_time_title") is not True
+    assert recorded_wake_title(coined, task_id) == literal
+    assert recorded_wake_title({**coined, "own_time_title": True}, task_id) == literal  # a stale stamp loses
+    assert not work_name_open(coined)
+
+    task = _continue(env, task_id)
+    assert task["metadata"]["continuation"]["work_name"] == words
+    assert "also pass work_name" not in task["text"]
+    receipt = _update_focus(_ctx(env, task, bind=False), "Reading what remains", RECENT, work_name=SUBJECT)
+    assert receipt.startswith("OK:") and "already named" in receipt
+    kept = load_task_result(env.root, task_id)
+    assert kept["suggested_name"] == words and not kept.get("title")
 
 
 def test_a_turn_completed_before_naming_announces_its_coined_name_live(env, monkeypatch):

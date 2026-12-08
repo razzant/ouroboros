@@ -32,6 +32,7 @@ from ouroboros.openai_responses import (
 )
 from ouroboros.usage_accounting import UsageScope, usage_scope
 from ouroboros.opencode_go import go_chat_headers, is_go_chat_route
+from ouroboros.qwencloud import qwencloud_completion_tokens, qwencloud_effort
 from ouroboros.llm_capability_policy import (
     _EFFORT_CLAMP_CVAR,
     _OPTIONAL_DROPPABLE_PARAMS,
@@ -145,7 +146,7 @@ def local_endpoint(model: str, use_local: bool = False) -> str:
 
 
 def service_call_effort(model: str, use_local: bool = False) -> str:
-    """The reasoning a host service call asks (project naming, UI translation, semantic dedup, verdict extraction):
+    """The reasoning a host service call asks (project naming, UI translation, verdict extraction):
     ``none`` on the person's own model (``local_endpoint``), whose reasoning holds the slot their work waits on
     (council 28.11: a local 9B spent a name's whole 256 tokens reasoning and held the slot 6.2 s), ``low`` elsewhere.
     Safety and the memory draft keep ``low`` until their own comparison of verdicts and kept facts."""
@@ -338,7 +339,9 @@ class _OpenAICompatibleLaneMixin:
         # Official direct OpenAI Chat uses the current completion-token carrier:
         # provider-wide; model names are not capability authority across routes.
         direct_openai = provider == "openai"
-        token_limit_key = "max_completion_tokens" if direct_openai else "max_tokens"
+        # QwenCloud's thinking models cap the legacy field at 32768 and recommend this one (``ouroboros.qwencloud``).
+        modern = direct_openai or qwencloud_completion_tokens(target, resolved_model)
+        token_limit_key = "max_completion_tokens" if modern else "max_tokens"
         if not target.get("supports_openrouter_extensions"):
             prepared_tools = [
                 {k: v for k, v in tool.items() if k != "cache_control"}
@@ -429,7 +432,9 @@ class _OpenAICompatibleLaneMixin:
                 # field or a value is adapted by request-wire recovery on that
                 # exact route's own rejection, requested and sent kept apart.
                 # DeepSeek, MiniMax and Z.ai keep their sourced projections below.
-                kwargs["reasoning_effort"] = requested_effort
+                kwargs["reasoning_effort"] = qwencloud_effort(target, requested_effort)
+                if kwargs["reasoning_effort"] != requested_effort:  # QwenCloud's top tier, disclosed like DeepSeek's
+                    _stage_effort_clamp_disclosure(requested_effort, kwargs["reasoning_effort"], resolved_model)
                 if local_server_route(target):
                     from ouroboros.llm_local import carry_template_effort
 

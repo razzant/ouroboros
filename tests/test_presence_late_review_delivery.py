@@ -382,8 +382,8 @@ def test_a_saved_whole_receipt_ends_the_duty_whatever_then_ends_the_turn(owner_s
         publish = review_waiting.publish_delivery
         policy = "finalize_then_cancel" if ending == "wrap_up_final" else "immediate"
 
-        def publishing(ctx, text, record, rendered_rows=None):
-            returned = publish(ctx, text, record, rendered_rows)
+        def publishing(ctx, text, record, **rendered):
+            returned = publish(ctx, text, record, **rendered)
             stops.append(press(ctx.task_id, cascade=True, policy=policy))
             return returned
 
@@ -432,15 +432,16 @@ def test_a_receipt_short_of_whole_or_of_saved_keeps_the_duty_and_its_mark(contac
 
         monkeypatch.setattr(loop_tool_execution, "_deliver_tool_results", shortened)
     if gap == "lost_publication":
-        monkeypatch.setattr(review_waiting, "publish_delivery", lambda _ctx, text, _record, rendered_rows=None: text)
+        monkeypatch.setattr(review_waiting, "publish_delivery", lambda _ctx, text, _record, **_rendered: text)
     if gap == "failed_saves":
         monkeypatch.setenv("OUROBOROS_MAX_ROUNDS", "2")  # the forced final takes no tool batch, whose save would hold it
         steps = [re_review, forced_final]
         publish, write, published = review_waiting.publish_delivery, working_checkpoint._write, []
 
-        def publishing(ctx, text, record, rendered_rows=None):
+        def publishing(ctx, text, record, **rendered):
+            returned = publish(ctx, text, record, **rendered)
             published.append(record["record_id"])
-            return publish(ctx, text, record, rendered_rows)
+            return returned
 
         def failing(*args, **kwargs):
             if published:
@@ -464,6 +465,8 @@ def test_a_receipt_short_of_whole_or_of_saved_keeps_the_duty_and_its_mark(contac
     tid = h.agents[0].tools._ctx.task_id
     first = host_owed_record(r.root, tid)
     assert h.owed_at_call[2] == [first] and len(h.reviews) == 1
+    if gap == "failed_saves":
+        assert published == [first], "the whole receipt was published; the saves after it are what failed"
     assert load_task_result(r.root, tid)["status"] == ("failed" if gap == "failure_exit" else "completed")
     if gap == "partial_view":  # the review call's own row: the host's decision rows carry findings of their own
         assert not [word for word in WORDS if word in [str(row.get("content")) for row in h.inputs[2]

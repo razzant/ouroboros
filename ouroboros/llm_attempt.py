@@ -192,7 +192,8 @@ class ConnectionUnavailable(ProviderPolicyRefusal):
     """The route names an API connection that cannot serve it: ``missing`` (no such row,
     or one without its endpoint; one without its key: ``credential_refusal.CredentialMissing``),
     ``disabled``, ``kind_mismatch`` (the name belongs to another kind), ``invalid`` (a malformed
-    spelling) or ``invalid_api_surface`` (an OpenAI API choice outside its closed set). Raised
+    spelling), ``invalid_api_surface`` (an OpenAI API choice outside its closed set) or
+    ``not_a_qwencloud_endpoint`` (a QwenCloud key saved at another address, ``ouroboros.qwencloud``). Raised
     while the target is resolved, so nothing is dispatched ($0); never re-sent on another
     connection's key (``provider_connections.connection_values``)."""
 
@@ -1182,6 +1183,11 @@ class _PayloadCachePolicyMixin:
                     global_ttl not in _VALID_CACHE_TTLS and type(hour) is int and 0 <= hour < kept_joined):
                 for holder in breakpoints:
                     holder["cache_control"]["ttl"] = "1h"
+            from ouroboros.qwencloud import qwencloud_drops_cache_ttl
+
+            if qwencloud_drops_cache_ttl(target):
+                for holder in breakpoints:  # QwenCloud lists ``ttl`` for a few models; the rest get its bare 5-minute marker
+                    holder["cache_control"].pop("ttl", None)
         if not hasattr(self, "_cache_breakpoint_tls"):
             self._cache_breakpoint_tls = threading.local()
         self._cache_breakpoint_tls.pending = note

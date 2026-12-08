@@ -80,7 +80,15 @@ def test_replay_learns_subagent_lineage_before_merging_card_rows():
     reanchor = src[src.index("function reanchorTaskCard("):src.index("function blockVisible(")]
     assert "const parent = record.isSubagent && liveCardRecords.get(record.parentGroupId);" in reanchor
     assert "if (parent) return reanchorTaskCard(parent, rawTs, { suppressDomInsert }, seen);" in reanchor
-    assert "const record = getSubagentCardRecord(childId, parentId, role, rawTs);" in src
+    # The lifecycle writer (settled_card.js since #5073) mints the child through chat.js's own minting, so the
+    # parent order above still holds; its nesting under the real parent runs as behaviour in
+    # web/tests/child_report_label.test.js. Only the wiring is read here.
+    writer = _read("web/modules/settled_card.js")
+    writer = writer[writer.index("export function childLifecycleWriter("):]
+    writer = writer[:writer.index("\n}\n")]
+    assert "const record = getSubagentCardRecord(childId, parentId, role, rawTs);" in writer
+    wiring = src[src.index("const updateSubagentCardFromEvent = childLifecycleWriter({"):]
+    assert "getSubagentCardRecord," in wiring[:wiring.index("});")]
     assert "if (!record || record.isSubagent) return true;" in src
     # A child is locked terminal from EITHER a terminal subagent event OR a
     # genuinely-settled server task_terminal_status; interrupted stays retryable.

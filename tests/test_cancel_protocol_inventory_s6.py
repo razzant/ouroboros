@@ -150,6 +150,8 @@ TERMINAL_WRITERS = {
     # primitive's required placeholder.
     ('ouroboros/terminal_projection.py::_prepare', 'stored["status"]'): 'dynamic',
     ('ouroboros/terminal_projection.py::_append_project', 'stored["status"]'): 'dynamic',
+    # A late ordinary ACK joins the current card's marker (#3418): a CAS rewrite that keeps the stored status.
+    ('ouroboros/terminal_projection.py::_confirm_published', 'row["status"]'): 'dynamic',
     # Main publication retention, retry claims and durable-chat acknowledgement
     # update readiness/receipt fields under the result lock. Each projector
     # returns CURRENT status unchanged; none originates a lifecycle transition.
