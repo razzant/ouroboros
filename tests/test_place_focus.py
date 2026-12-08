@@ -597,6 +597,7 @@ def test_the_carrier_asks_the_total_budget_again_before_its_start(focus, monkeyp
     """The turn's own re-read before its RUNNING write, in whichever process carries it, asks the same question: heard
     at a spent budget for a paid focus (no agent, no task document), started for a free one, a retry when the ledger
     cannot be read."""
+    from ouroboros.gateway.host_service_places import _presence_exception
     from ouroboros.presence_runner import PresenceTurnError, PresenceTurnGate, run_presence_turn
     from ouroboros.task_results import load_task_result
     root, _place, admission, event = focus
@@ -625,6 +626,8 @@ def test_the_carrier_asks_the_total_budget_again_before_its_start(focus, monkeyp
             run()
         assert (refused.value.code, refused.value.disposition, refused.value.retry_after) == (expected, "retry", 60)
         assert not started
+        answer = _presence_exception(refused.value, 409)  # what /presence/turn answers: the door's own 503 retry
+        assert answer.status_code == 503 and json.loads(answer.body)["disposition"] == "retry"
 
 
 @pytest.mark.usefixtures("lone_host_world")  # its Host serves alone over the focus root

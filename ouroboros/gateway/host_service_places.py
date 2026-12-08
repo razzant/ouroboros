@@ -299,7 +299,7 @@ def presence_disposition(exc: Exception) -> str:
 def _presence_exception(exc: Exception, status: int) -> JSONResponse:
     code = str(getattr(exc, "code", "presence_admission_failed"))
     disposition = presence_disposition(exc)
-    if code == "places_unreadable":
+    if code in {"places_unreadable", "cost_accounting_unavailable"}:  # the door's own status for the same retry
         status = 503
     facts = {"field": getattr(exc, "field", "presence")}
     if getattr(exc, "turn_ref", ""):
