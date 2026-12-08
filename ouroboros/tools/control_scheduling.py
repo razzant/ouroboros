@@ -287,14 +287,19 @@ def _finalize_schedule_emission(ctx: ToolContext, emission: Dict[str, Any]) -> s
         if legacy_selection else ""
     )
     from ouroboros.helper_receipt import build, render
+    from ouroboros.memory_floor import story_tokens_held  # D07->D03 is lazy-only
+    from ouroboros.section_floor import kept_view
 
     from ouroboros.tools.control_route_options import child_serving_note
 
     ro_note = child_serving_note(configured)
+    plan = getattr(ctx, "context_fit_plan", None)
+    held = story_tokens_held(plan, getattr(ctx, "active_context_mode", None))
+    facts = _schedule_receipt_facts(emission, route_kind, selected_name, held=held, kept=kept_view(plan)[1] is not None)
     return (
         f"Subagent request queued {task_ids[0]}: {objective} "
         f"(subagent_id={selected_name}, route={route_kind}, {commitment})"
-        f"{worker_note}{pool_note}{legacy_note}\n{render(build(_schedule_receipt_facts(emission, route_kind, selected_name)))}"
+        f"{worker_note}{pool_note}{legacy_note}\n{render(build(facts))}"
         f"{_effort_request_note(configured, str(emission.get('requested_effort') or ''), getattr(ctx, 'task_metadata', None))}"
         f"{ro_note}"
         f"{emission.get('held_note') or ''}"
@@ -302,14 +307,18 @@ def _finalize_schedule_emission(ctx: ToolContext, emission: Dict[str, Any]) -> s
     )
 
 
-def _schedule_receipt_facts(emission: Dict[str, Any], route_kind: str, selected_name: str) -> Dict[str, Any]:
+def _schedule_receipt_facts(emission: Dict[str, Any], route_kind: str, selected_name: str, *,
+                            held: Optional[int] = None, kept: bool = False) -> Dict[str, Any]:
     """What a scheduled child will receive, as the request and the copies retained before queueing state it
     (``helper_receipt``). The tool profile is the child's predicted AUTHORITY (v6.57.0, 1.6: a prober child hit
     workspace_blocked because neither side knew shell was off); it carries no lane, which is not resolved yet.
     A session leaf's access, folder and reading are decided at its first start, so they are said as requested.
     The write root is a SCHEDULE-TIME fact (the caller's, the host-minted shared coop tree or the parent
     workspace; a self_worktree or genesis root is provisioned at admission): withholding it forced every wave to
-    rediscover its own tree (the submarine waves' 'user_files path blocked' loop)."""
+    rediscover its own tree (the submarine waves' 'user_files path blocked' loop). ``held``: my story's tokens as
+    the view I hold now draws it (0 none, None unknown; ``memory_floor.story_tokens_held``), which the memory view's
+    line names beside the story the child starts with, as the level its intent carries says (``story_floor``);
+    ``kept``: the start in my view was kept from before a sleep, so that level is my memory's fit now."""
     from ouroboros.helper_receipt import REQUESTED
     from ouroboros.tool_access import predicted_subagent_profile, summarize_subagent_profile
 
@@ -365,8 +374,10 @@ def _schedule_receipt_facts(emission: Dict[str, Any], route_kind: str, selected_
                                 + (". Selected input_files replace automatic folderless lineage copies" if selected and folderless else ""))
     if emission.get("knowledge_notes") is not None:
         facts["knowledge_notes"] = {"named": emission["knowledge_notes"], "session": session}
+    contract = (emission.get("owner_task") or {}).get("task_contract") or {}
     facts["memory_view"] = {"view": emission.get("memory_view"), "role": "nanny" if session else "child",
-                            "session_leaf": session}
+                            "session_leaf": session, "held": held, "floor": bool(emission.get("story_floor")), "kept": kept,
+                            "declared": contract.get("input_sources") == "declared"}
     asked = [str(emission.get(key) or "") for key in ("objective", "expected_output", "context", "constraints")]
     facts["assignment"] = (f"{sum(map(len, asked))} chars given (objective, output, context, constraints)", REQUESTED)
     return facts
@@ -902,6 +913,25 @@ def _apply_route_checks(ctx: ToolContext, fields: Dict[str, Any], configured_sub
     return route, configured_subagent, "", ""
 
 
+def _story_floor_intent(ctx: ToolContext, fields: Dict[str, Any], *, session: bool) -> Dict[str, Any]:
+    """``{"story_floor": …}``: the level I hold my story at now, the start of a default API child (owner, 6 Dec
+    2026; ``memory_floor.story_floor_of``), decided here alone: the schedule receipt reads what this carried. Nothing for
+    a session row's nanny (its view holds no story), a declared child (no story) or a ``memory_view`` the view takes
+    that names the story (true starts it whole, false leaves it out), nor where I hold my story whole: that child's own
+    start fits it, as before. A ``memory_view`` the view refuses leaves the child its role default (``view_spec_for_task``),
+    whose story starts at my level as a default child's does."""
+    from ouroboros.memory_view import _explicit_problem  # D07->D03 is lazy-only
+
+    view = fields.get("memory_view")
+    named = isinstance(view, dict) and "story" in view and not _explicit_problem(view)  # my own choice of its story
+    if session or named or fields.get("input_sources") == "declared":
+        return {}
+    from ouroboros.memory_floor import story_floor_of  # D07->D03 is lazy-only
+
+    floor = story_floor_of(getattr(ctx, "context_fit_plan", None), getattr(ctx, "active_context_mode", None))
+    return {"story_floor": floor} if floor else {}
+
+
 def _schedule_task(ctx: ToolContext, internal: Dict[str, Any] | None = None, /, **params: Any) -> str:
     allowed_params = schedule_subagent_param_names() | HIDDEN_LEGACY_SCHEDULE_PARAMS
     unsupported = sorted(str(key) for key in params if key not in allowed_params)
@@ -1093,6 +1123,7 @@ def _schedule_task(ctx: ToolContext, internal: Dict[str, Any] | None = None, /, 
         **{key: fields[key] for key in ("directory_strategy", "scope_paths", "delegated_mode", "workspace",
                                         "attachment_paths", "attachment_import", "document_import_intent",
                                         "prepared_input_files", "memory_view", "knowledge_notes") if key in fields},
+        **_story_floor_intent(ctx, fields, session=requested_executor == "harness"),
         **({ORIGINAL_INPUTS_FACT: True} if fields.get("prepared_input_files") else {}),
         "resource_intent": resource_intent,
     }
@@ -1179,8 +1210,8 @@ def _schedule_task(ctx: ToolContext, internal: Dict[str, Any] | None = None, /, 
         return _publish_scheduling_refusal(ctx, "error", "TOOL_ERROR", f"⚠️ SUBTASK_STATUS_ERROR: failed to persist requested status for {tid}; subagent was not scheduled.")
 
     return _finalize_schedule_emission(ctx, {
+        **intent_fields,  # as the child carries them, the level of my story among them: what the receipt reads
         "task_ids": [tid],
-        "requested_model_lane": requested_model_lane,
         "objective": objective,
         "role": role,
         "depth": new_depth,
@@ -1189,14 +1220,12 @@ def _schedule_task(ctx: ToolContext, internal: Dict[str, Any] | None = None, /, 
         "emitted_modes": [_emit_control_event(ctx, evt)],
         "write_surface": requested_surface,
         **{"workspace_root": workspace_root, "workspace_mode": workspace_mode,
-           "resource_intent": evt["resource_intent"], "place_bound": PRESENCE_BINDING_AUTHORITY_KEY in evt},
-        "configured_subagent": configured_subagent, "parent_cognitive_route": parent_cognitive_route,
+           "place_bound": PRESENCE_BINDING_AUTHORITY_KEY in evt},
         "legacy_selection": legacy_selection,
         "requested_access": params.get("access"),
-        "requested_effort": fields["requested_effort"], "input_files": fields.get("prepared_input_files"), "held_note": held_note,
-        "memory_view": fields.get("memory_view"), "owner_task": {**owner_origin, "task_contract": child_contract},
-        **{key: fields.get(key) for key in ("knowledge_notes", "knowledge_notes_feedback")},
-        "delegated_mode": fields.get("delegated_mode"),
+        "input_files": fields.get("prepared_input_files"), "held_note": held_note,
+        "owner_task": {**owner_origin, "task_contract": child_contract},
+        "knowledge_notes_feedback": fields.get("knowledge_notes_feedback"),
         **{"expected_output": expected_output, "context": context, "constraints": constraints},
         "write_root": (task_constraint.get("write_root") or "", "caller" if str(params.get("write_root") or "").strip()
                        else "host-minted coop tree" if str(effective_write_root or "").strip() else "parent workspace"),
