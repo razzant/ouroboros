@@ -712,3 +712,42 @@ def test_a_hidden_page_reads_no_state_and_a_page_shown_again_reads_it_once(direc
         finally:
             browser.close()
     assert reads == {"settings": [0, 1], "dashboard": [0, 1], "chat": [0, 1]}, reads
+
+
+def _done(chat_id, task_id, stamped):
+    return {"type": "log", "chat_id": chat_id, "project_thread": stamped,
+            "data": {"type": "task_done", "task_id": task_id, "status": "completed", "chat_id": chat_id}}
+
+
+@pytest.mark.parametrize("engine", ["chromium", "webkit"])
+def test_a_hidden_page_reads_its_state_once_for_a_frame_of_a_room_it_has_not_learned(direct_server_with_data, engine):
+    """A room can be registered without `projects_changed` (a direct turn into an absent room), and a hidden page reads no
+    state on its own: a Project-stamped frame of a room the page has not learned asks the page for one state read
+    (app.js `onUnknownRoom`), from which it learns the room. Machine traffic (chat 0, a negative id) and an unstamped
+    conversation ask nothing."""
+    from playwright.sync_api import sync_playwright
+
+    asked = {}
+    with sync_playwright() as pw:
+        browser = getattr(pw, engine).launch()
+        try:
+            page = browser.new_page(viewport={"width": 1187, "height": 734})
+            counts = _state_reads(page)
+            page.add_init_script(f"({_CAPTURE_TEST_SOCKET})()")
+            page.goto(direct_server_with_data["url"], wait_until="domcontentloaded")
+            page.wait_for_function("() => window.__testSockets?.some(s => s.readyState === 1)")
+            page.locator("#chat-messages[data-history-hydrated=true]").wait_for()
+            _settled(page, counts)
+            page.evaluate(_HIDE, True)
+            _settled(page, counts)
+            for name, frame in (("machine", _done(0, "t-hidden", True)), ("a2a", _done(-7, "t-a2a", True)),
+                                ("unstamped", _done(994321, "t-transport", False)),
+                                ("unknown-room", _done(77, "t-new-room", True))):
+                before = counts["sent"]
+                _emit_ws_frame(page, frame)
+                _settled(page, counts)
+                asked[name] = counts["sent"] - before
+            _record("unknown-room-reads", engine, asked, direct_server_with_data["data_dir"])
+        finally:
+            browser.close()
+    assert asked == {"machine": 0, "a2a": 0, "unstamped": 0, "unknown-room": 1}, asked
