@@ -325,10 +325,14 @@ def test_a_tail_only_work_on_an_unreadable_record_is_deferred_not_drawn(tmp_path
         "a confirmed work keeps its Stop while the unverified one is deferred"
 
 
-def test_a_live_episode_with_an_unreadable_record_keeps_its_row_and_stop(tmp_path, monkeypatch):
+@pytest.mark.parametrize("census", ["identity", "execution_only"])
+def test_a_live_episode_with_an_unreadable_record_keeps_its_row_and_stop(tmp_path, monkeypatch, census):
     """A census row vouches for the episode itself, so a failed read of its record cannot defer the live work:
     the row stays, says its addressed gap and reads unconfirmed -- the owner keeps Stop beside the fact that
-    the read failed (#3428). The accepted start its finished helper holds stays shown beside that live work."""
+    the read failed (#3428), whichever read asked for the record: the row's own (``identity``: the census names
+    the episode, as the state read builds it) or the identity walk's (``execution_only``: a census entry that only
+    says the episode runs). The accepted start its finished helper holds stays shown beside that live work. Once
+    the record reads again, the same work is confirmed and the projection complete."""
     from ouroboros.gateway import work_projection
     from ouroboros.gateway.state import _chat_activities_snapshot_safe
     from ouroboros import task_results
@@ -342,9 +346,10 @@ def test_a_live_episode_with_an_unreadable_record_keeps_its_row_and_stop(tmp_pat
     write_task_result(tmp_path, "root-1", "running", chat_id=41)
     raw, owners = {}, []
     _chat_activities_snapshot_safe(tmp_path, work_facts=raw, decision_owners=owners)
-    # A census entry that only says the episode runs carries no identity: the projection reads its record.
-    raw = {task: {key: value for key, value in facts.items() if key in work_projection._EXECUTION_FACTS}
-           for task, facts in raw.items()}
+    assert raw["root-1"].get("root_task_id") == "root-1", "the state read's census names the episode"
+    if census == "execution_only":
+        raw = {task: {key: value for key, value in facts.items() if key in work_projection._EXECUTION_FACTS}
+               for task, facts in raw.items()}
     work_projection._RESULTS.clear()
     real = task_results.load_task_result
 
@@ -363,6 +368,12 @@ def test_a_live_episode_with_an_unreadable_record_keeps_its_row_and_stop(tmp_pat
     assert "stop" in {control["action"] for control in work["controls"]}, "the owner keeps its Stop"
     assert [(tail["state"], tail["ids"]) for tail in work["tails"]] == [("unknown", ["lost"])]
     assert work["unbound_start"] is True, "the Stop confirmation reads this fact (task_control_menu.js)"
+
+    work_projection._RESULTS.clear()
+    monkeypatch.setattr("ouroboros.task_results.load_task_result", real)  # the read succeeds again
+    kept = work_projection.works_snapshot(tmp_path, owners, raw)
+    [read] = kept["works"]
+    assert (kept["works_complete"], read["confirmed"], read.get("gaps")) == (True, True, None), kept["works_gaps"]
 
 
 def test_an_unreadable_earlier_episode_propagates_the_unverified_address(tmp_path, monkeypatch):

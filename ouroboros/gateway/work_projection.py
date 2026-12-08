@@ -856,11 +856,17 @@ def _project(drive_root: Any, owners: List[Mapping[str, Any]], raw: Dict[str, Ma
         if verdicts is not None:  # the work keeps its home; where each of its owner actions stands is the measurement's
             for member in members:
                 ws.settle_actions(member, str(room_row.get("chat_id") or 0), verdicts, moved, unconfirmed)
+        current_id = str(episode["task_id"])
+        # The live episode's own record is read once, before its row is built: a read that failed is that row's
+        # gap and an incomplete projection, whatever asked for it (the identity walk or the controls below).
+        durable = obs.result(current_id) if current_row is not None else None
+        unread = entry["roots"] & obs.unverified
+        if current_row is not None and current_id in obs.unreadable:
+            unread, complete = unread | {current_id}, False
         work = ws.roll_up_work(work_id, members, episode=episode, name=name, room=room_row.get("chat_id"),
                                focus=(facts or {}).get("focus"), runs=entry["runs"], outcome=outcome,
                                gaps=[{"reason": "episode_record_unavailable", "task_id": root}
-                                     for root in sorted(entry["roots"] & obs.unverified)])
-        current_id = str(episode["task_id"])
+                                     for root in sorted(unread)])
         # The root owns a queue/direct row or an open run: the cascade Stop already reaches each
         # (queue_transitions.task_subtree_is_live). No unbound start adds a Stop target.
         # Every other root is the earlier attempt; a retry attempt's own original stands for the same episode. An
@@ -877,7 +883,6 @@ def _project(drive_root: Any, owners: List[Mapping[str, Any]], raw: Dict[str, Ma
                                    earlier_check=checkable)
         from ouroboros.owner_model import eligibility
 
-        durable = obs.result(current_id) if current_row is not None else None
         if (durable and current_state["activity"] in {"working", "queued", "waiting"}
                 and not eligibility(durable) and durable.get("status") not in _TRULY_TERMINAL_STATUSES):
             controls.append({"action": "model", "target": current_id})
