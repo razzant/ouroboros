@@ -22,8 +22,8 @@ the row. Every row carries the time the room accepted it, or ``received``, when 
 got it, or none: never an invented date. An answer travels with the card it answers, under
 the asking task's name; a press without words is their act (``OWNER_PRESS``), rendered as
 the host's record of it, never as their words. A room or a mark store that cannot be read is one gap line beside
-the rows that could. A Main tree has no room term: Main's rows reach a work by the mind's
-relay.
+the rows that could, and so is one mark whose target cannot be read. A Main tree has no room term: Main's rows
+reach a work by the mind's relay.
 
 ``task_owner_words`` resolves a task scheduled before the field existed, for readers
 that run after the task (the fallback page writer's input, the measurement rig), never
@@ -44,6 +44,7 @@ takes that account for them. Nothing here calls a model.
 """
 from __future__ import annotations
 
+import contextlib
 import logging
 import pathlib
 from typing import Any, Dict, List, Mapping, Optional, Tuple
@@ -547,10 +548,8 @@ def _opening_identity(ctx: Any, *, read: bool = False) -> Dict[str, str]:
                          or _ctx_metadata(ctx).get("held_owner_messages")) if origin else None
     if not known and read and origin.get("ts") and origin.get("text_sha256") and (root := _data_root(ctx)):
         from ouroboros.project_dialogue import resolve_owner_message_source
-        try:
+        with contextlib.suppress(OSError, StoreError):
             known = resolve_owner_message_source(root, dict(origin))
-        except (OSError, StoreError):
-            pass
     return {"msg_id": owner_row_address(known), "row_sha256": owner_row_identity(known)["row_sha256"], **stamp} if known else {}
 
 
@@ -979,9 +978,9 @@ def _live_words(drive_root: Any, room: int, accounts: Any, marks: Any = None, *,
     room's and the global marks; Main's for a tree outside every Project). ``marks``: every room's acting marks
     the caller's one capture already holds (a helper's birth inside ``memory_view.capture_memory_view``), cut here
     as the store cuts them for the room, so the chronicle is not entered once more; None (a review subject, a
-    session's scheduling read) reads them from the store. Each store that cannot be read is one typed gap line,
-    as is a room read that may lack rows (``room_appearances.read_gaps``); the rows that could be read stay, and
-    nothing else is withheld. ``addressed`` (``project_words``): a chat row's words carry its chat address too."""
+    session's scheduling read) reads them from the store. Each store or mark target that cannot be read is one typed
+    gap line, as is a room read that may lack rows (``room_appearances.read_gaps``); the rows that could be read stay,
+    and nothing else is withheld. ``addressed`` (``project_words``): a chat row's words carry its chat address too."""
     from ouroboros.chat_chain import format_address, resolve_row, room_rows, row_address
     from ouroboros.chronicle_store import ChronicleStore
     from ouroboros.contracts.chat_id_policy import WEB_UI_CHAT_ID
@@ -998,6 +997,10 @@ def _live_words(drive_root: Any, room: int, accounts: Any, marks: Any = None, *,
             found[0]["room_id"] = str(room)
         return found
 
+    def unread(exc: Exception, what: str, reader: str) -> None:  # what cannot be read: a named gap, never a withheld set
+        log.warning("owner words: %s unreadable at a handoff (%s: %s)", what, type(exc).__name__, exc)
+        gaps.append(f"[Host fact: {what} could not be read here ({type(exc).__name__}); {reader}.]")
+
     if room is None:  # an unknown room gives neither a Project's rows nor Main's marks
         return [], ["[Host fact: the room of this work could not be read here (its task bindings cannot be read now); chat_history reads a room.]"]
     rows: List[Dict[str, Any]] = []
@@ -1007,10 +1010,8 @@ def _live_words(drive_root: Any, room: int, accounts: Any, marks: Any = None, *,
         try:
             for entry in room_rows(drive_root, room, gaps=lacking):
                 rows += words(entry.row, "room", "room_message")
-        except Exception as exc:  # a room that cannot be read is a named gap, never a withheld set
-            log.warning("owner words: room %s unreadable at a handoff (%s: %s)", room, type(exc).__name__, exc)
-            gaps.append(f"[Host fact: my human's rows of room {room} could not be read here "
-                        f"({type(exc).__name__}); chat_history reads that room.]")
+        except Exception as exc:
+            unread(exc, f"my human's rows of room {room}", "chat_history reads that room")
         if lacking:
             gaps.append(f"[Host fact: my human's rows of room {room} read here may lack some "
                         f"({'; '.join(GAP_DETAILS.get(kind, kind) for kind in sorted(lacking))}); chat_history reads that room.]")
@@ -1026,9 +1027,7 @@ def _live_words(drive_root: Any, room: int, accounts: Any, marks: Any = None, *,
                 rows.extend(found)
             gaps.extend(f"[Host fact: {gap}]" for gap in sorted(origin_gaps))
         except Exception as exc:
-            log.warning("owner words: origin rows of room %s unreadable at a handoff (%s: %s)", room, type(exc).__name__, exc)
-            gaps.append(f"[Host fact: the origin rows the Project retained for room {room} could not be read here "
-                        f"({type(exc).__name__}); chat_history reads that room.]")
+            unread(exc, f"the origin rows the Project retained for room {room}", "chat_history reads that room")
     try:
         key = str(room or WEB_UI_CHAT_ID)
         if marks is None:
@@ -1037,13 +1036,14 @@ def _live_words(drive_root: Any, room: int, accounts: Any, marks: Any = None, *,
         else:  # the store's own cut of every room's acting marks: this room's and the global ones
             marks = [mark for mark in marks if str(mark.get("room_id", "")) == key or mark.get("scope", "room") == "global"]
         for mark in marks:
-            target = _mapping(mark.get("target_ref"))
-            if target.get("kind") == "chat_row" and target.get("row_sha256"):
-                rows += words(resolve_row(drive_root, dict(target))[0], "marked", "marked_message")
+            try:  # one mark whose target cannot be read costs only itself
+                target = _mapping(mark.get("target_ref"))
+                if target.get("kind") == "chat_row" and target.get("row_sha256"):
+                    rows += words(resolve_row(drive_root, dict(target))[0], "marked", "marked_message")
+            except Exception as exc:
+                unread(exc, f"the row that mark {mark.get('id')} targets", "memory_read reads that mark and its target")
     except Exception as exc:  # unreadable marks hide no row the tree or the room already gave
-        log.warning("owner words: marks unreadable at a handoff (%s: %s)", type(exc).__name__, exc)
-        gaps.append(f"[Host fact: the rows that marks in force target could not be read here "
-                    f"({type(exc).__name__}); memory_read reads a mark and its target.]")
+        unread(exc, "the rows that marks in force target", "memory_read reads a mark and its target")
     return rows, gaps
 
 
