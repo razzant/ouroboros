@@ -765,6 +765,24 @@ def test_every_walk_of_a_default_child_begins_at_its_parents_level_of_my_story(t
     assert shown == [memory_view._story_key(level), ()]
 
 
+def test_a_default_childs_start_prices_its_host_sections_beside_the_memory_it_starts_with(tmp_path):
+    """A start judges its host sections beside memory as it stands (``context_fit._view_projections``' held level): a
+    child's own, from its parent's level of my story. In a window that holds the child's start with its host section
+    whole, but not the whole story beside that section, the section stays whole; in a window that cannot hold even
+    that start with the section whole, the section is addressed, as for any start."""
+    story, level, carried = _held_floor([("F5", n) for n in range(30)])
+    child = dataclasses.replace(syn.snapshot(role="child", story=story), story_floor=carried)
+    core = dataclasses.replace(_core(tmp_path, [_service(size=6_000)], snapshot=child), delegated_focus=True)
+    shown = []
+    for window in (40_000, 60_000):  # this fixture's start holds the section whole from about 50,000 tokens
+        plan = _plan(core, window, "max")
+        snapshot = memory_view.snapshot_from_json(plan.core.memory_view_json)
+        facts = plan.projection(plan.initial_mode).memory_facts
+        shown.append((plan.initial_mode, [row["section_id"] for row in _host_facts(plan)],
+                      memory_view._story_key(memory_floor.kept_level(snapshot, facts)) == memory_view._story_key(level)))
+    assert shown == [("max", ["runtime"], True), ("max", [], True)]
+
+
 def test_the_body_maps_test_counts_only_what_a_childs_own_walk_took_below_a_telling():
     """Wave-4 C2: where the window holds my tellings but not with the work's room, the Map stays whole while this
     start's own walk takes nothing below a telling. The addresses a child starts with from its parent's level of my

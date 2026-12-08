@@ -445,6 +445,27 @@ def test_a_childs_inherited_story_keeps_records_sealed_since_whole_and_outlives_
     assert "A carried story floor of other forms is not read" in caplog.text
 
 
+def test_a_childs_inherited_story_leaves_out_exactly_the_owner_quotes_its_parent_held_by_address():
+    """My human's words carried on a page (F7 story quotes) are found again by their index on the page: a child starts
+    without exactly the quotes its parent's level held by their address, and every quote its parent kept stays in its
+    story whole (BIBLE P1: my human's words come last)."""
+    import dataclasses
+
+    story = syn.placed_pages(6, 2_000)
+    for page in story:  # two human quotes on every page
+        page["quotes"] = [{"speaker": "human", "address": f"row:{page['id']}:{n}",
+                           "text": f"OWNER QUOTE {page['id']} #{n}"} for n in range(2)]
+    parent = syn.snapshot(story=story)
+    dropped = {("F7", f"quote:{page['id']}:1") for page in story[:3]}  # the second quote of the first three pages
+    carried = mf.story_floor_of(syn.held_plan(parent, mf._elements(parent).level(dropped)), "max")
+    child = dataclasses.replace(syn.snapshot(role="child", story=story), story_floor=mf.carried_story_floor(carried))
+    assert len(carried["F7"]) == 3 and mf.inherited_pairs(child) == dropped
+    shown = mv.render_story(child, mf.inherited_level(child))
+    kept = [(page, 0) for page in story] + [(page, 1) for page in story[3:]]
+    assert all(f"OWNER QUOTE {page['id']} #{n}" in shown for page, n in kept)
+    assert not any(f"OWNER QUOTE {page['id']} #1" in shown for page in story[:3])
+
+
 def test_a_childs_inherited_forms_are_its_roles_slice_never_the_windows_cut():
     """The forms a child starts with from its parent's level of my story are the slice its role names (BIBLE P1): its
     shortest views hold them (``ordinary_level``, ``telling_level``, which the Max gate prices), the Body Map's test
