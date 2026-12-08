@@ -316,11 +316,15 @@ def persist_early_origin_stub(
     non-fatal: the owner's task outlives its start message, and the subsequent
     full RUNNING write will encounter the same storage fault. ``write_result``
     preserves the existing agent test seam while production uses the canonical
-    task-result writer.
+    task-result writer. My human's direct turn keeps here, as on a host-minted
+    id's earlier fan-out base, the admitting row's ref the wake reads
+    (``task_carrier.admitted_opening``): a terminal that finds only this stub (a
+    restore fence's miss lane) keeps it.
     """
     ref = task.get("origin_message_ref")
     if not (isinstance(ref, dict) and ref):
         return
+    from ouroboros.task_carrier import admitted_opening
     from ouroboros.task_results import STATUS_RUNNING, write_task_result
 
     writer = write_result or write_task_result
@@ -331,6 +335,7 @@ def persist_early_origin_stub(
                 drive_root, str(task.get("id") or ""), STATUS_RUNNING,
                 chat_id=task.get("chat_id"), origin_message_ref=dict(ref),
                 origin_message_text=task.get("origin_message_text"), result="Task is starting.",
+                _field_projector=lambda current, incoming: admitted_opening(task, current, incoming),
             )
             return
         except Exception:

@@ -977,7 +977,7 @@ def test_a_hub_install_reviews_in_the_background_and_settles_the_kept_update_aft
     record = review_ledger.load_record(harness.drive, state.record_id)
     assert record["brief"]["skill"]["source"] == "skills" and record["task_id"] == "marketplace_install"
     assert checkpoints[0]["record_id"] == state.record_id and checkpoints[0]["wave_id"] == record["review_wave_id"]
-    assert settled == [("weather", {"expected_digest": digest, "landing_failed": False}, "clean")]
+    assert settled == [("weather", {"expected_digest": digest, "landing_failed": False, "expected_update": {}}, "clean")]
 
 
 def test_install_from_hub_links_automatic_review_before_the_first_send(harness, tmp_path):
@@ -1504,7 +1504,7 @@ def test_left_wave_sends_one_completion_and_runs_setup_once(leaving, answer, sta
     state = _state(h)
     assert (state.status, state.record_id) == (status, reference["record_id"])
     assert [len(calls) for calls in L.tail.values()] == [1, 1, 1, 1], L.tail
-    assert L.tail["settle"] == [("weather", {"expected_digest": reference["content_hash"], "landing_failed": False})]
+    assert L.tail["settle"] == [("weather", {"expected_digest": reference["content_hash"], "landing_failed": False, "expected_update": {}})]
     assert _read_review_job(review_job_state_path(h.drive, "weather"))["job_id"] == reference["job_id"]
     assert [entry for entry in phases if entry[1] in {"completed", "failed", "cancelled"}] == [
         (reference["job_id"], "completed")]

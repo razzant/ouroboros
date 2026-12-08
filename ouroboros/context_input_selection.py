@@ -589,9 +589,10 @@ def project_start_input(ctx: Any, last: bool = False) -> bool:
 
 def _wake_forms(wake: Dict[str, Any], *, exact_start: Optional[str] = None) -> List[str]:
     """A wake's bound deliveries in rescue order (``consciousness_wake.bind_wake_observation``): the projection (my
-    human's card answers, any interrupted project work lines and the standing sections whole beside the exact
-    pointer), an older wake's middle step when it bound one, then the bare pointer when bound apart (those lines kept,
-    the sections counted). The choice among them is only ever their actual fit."""
+    human's card answers, every interruption line (``consciousness_observation_views.INTERRUPTION_KINDS``: moved
+    Project work and my human's Main turns) and the standing sections whole beside the exact pointer), an older wake's
+    middle step when it bound one, then the bare pointer when bound apart (those lines kept, the sections counted).
+    The choice among them is only ever their actual fit."""
     keys = ("projection_text", "owner_projection_text", "pointer_text")
     return [text for text in dict.fromkeys([*(wake.get(key) for key in keys), exact_start]) if text]
 
@@ -608,7 +609,7 @@ def wake_deliveries(wake: Dict[str, Any], full: Dict[str, Any], *, exact_start: 
 def wake_input_checkpoint(wake: Dict[str, Any], content: Any, *, round_idx: int, after_overflow: bool) -> Dict[str, Any]:
     """The record of the wake delivery a request carried (``content``; ``None``: the whole observation): its
     ``form`` is ``whole``, ``projection`` (my human's card answers or the standing sections inline) or ``pointer``
-    (the bare pointer: no card answer or standing row inline, only any interrupted project work lines)."""
+    (the bare pointer: no card answer or standing row inline, only any interruption lines)."""
     forms = _wake_forms(wake)
     if content is None:
         form = "whole"
@@ -649,32 +650,36 @@ def wake_projection_inputs(task: Dict[str, Any]) -> List[str]:
 
 
 def wake_interruption_notes(task: Dict[str, Any]) -> List[str]:
-    """What owner-Nano's exact input pointer adds for an own-clock wake whose observation names project work from
-    conversations that ended technically (its composition's count), larger first: those lines from the verified source,
-    then their count, read in the exact input that pointer names. ``[]`` for any other task."""
+    """What owner-Nano's exact input pointer adds for an own-clock wake whose observation names turns that ended
+    technically (``INTERRUPTION_KINDS``, its composition's counts), larger first: those lines from the verified source,
+    each kind under its heading, then their counts, read in the exact input that pointer names. ``[]`` for any other
+    task."""
     from ouroboros.artifacts import read_actor_source_bytes
     from ouroboros.consciousness_authority import is_own_clock_wake
-    from ouroboros.consciousness_observation_views import INTERRUPTED_PROJECT_TURN
+    from ouroboros.consciousness_observation_views import INTERRUPTION_KINDS
     from ouroboros.consciousness_wake import WAKE_OBSERVATION_KEY
 
     metadata = task.get("metadata") if isinstance(task.get("metadata"), dict) else {}
     wake = metadata.get(WAKE_OBSERVATION_KEY)
-    count = (wake.get("composition") or {}).get(INTERRUPTED_PROJECT_TURN) if isinstance(wake, dict) else None
-    if not is_own_clock_wake(metadata) or type(count) is not int or count <= 0:
+    composition = wake.get("composition") if isinstance(wake, dict) else None
+    named = [(kind, f"{heading}, named by this wake's observation", start, count)
+             for kind, heading, start in INTERRUPTION_KINDS
+             if isinstance(composition, dict) and type(count := composition.get(kind)) is int and count > 0]
+    if not is_own_clock_wake(metadata) or not named:
         return []
-    head = "Project work from conversations that ended technically, named by this wake's observation"
     notes = []
     try:
         source = wake["source"]
         data = read_actor_source_bytes(source["canonical_root"], str(source["task_id"]), source)
         # JSON lines: one record per LF (a value may hold any other line separator, e.g. U+2028).
         rows = [json.loads(line.decode("utf-8")) for line in data.split(b"\n") if line]
-        lines = [row["line"] for row in rows if row.get("kind") == INTERRUPTED_PROJECT_TURN]
-        if len(lines) == count:
-            notes.append(f"{head}:\n" + "\n".join(lines))
+        found = [(head, [row["line"] for row in rows if row.get("kind") == kind], count) for kind, head, _, count in named]
+        if all(len(lines) == count for _head, lines, count in found):
+            notes.append("\n\n".join(f"{head}:\n" + "\n".join(lines) for head, lines, _count in found))
     except (KeyError, TypeError, AttributeError, OSError, ValueError):
         pass
-    return [*notes, f"{head}: {count}, each a line starting \"- Interrupted project work \" in the exact input above."]
+    return [*notes, "\n".join(f"{head}: {count}, each a line starting \"{start}\" in the exact input above."
+                              for _kind, head, start, count in named)]
 
 
 def opening_owner_turn(env: Any, core: Any, task: Dict[str, Any]) -> bool:

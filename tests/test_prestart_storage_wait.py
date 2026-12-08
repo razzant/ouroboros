@@ -436,6 +436,69 @@ def test_a_control_ends_the_wait_and_the_unstarted_turn_concludes_without_a_hold
     assert "S" in lane.workers.RUNNING, "the row is the supervisor's to recover, not concluded over unread evidence"
 
 
+@pytest.mark.parametrize("control", ["absolute_ceiling", "deadline", "wrap_up", "teardown"])
+def test_a_finalization_selected_before_the_body_keeps_its_typed_cause(lane, control):
+    """Fourth panel (F2): while the unstarted turn waits on the held store, the host's grace control for its
+    ceiling or deadline (``queue_timeouts``) or my human's Wrap up (the door's intent and its control) is published.
+    Both end the wait as the same ``finalize_requested`` control with the same lifecycle; the host's bound keeps
+    its own typed cause in the execution axis (``model_wait.control_cause``), so it is no owner's end, the wake
+    names that cause and its final says which bound stopped it (``task_reaper._stop_detail``). My human's Wrap up
+    stays their decision, worded as before. A teardown's quiet stop control (``inline_carrier.arm_inline_stop``, C14
+    F2) names the host in its own frame: the probe that selects it keeps that origin (``model_wait.control_origin``),
+    so the terminal says a restart or shutdown stopped the turn and no decided end reads it as my human's."""
+    from ouroboros.consciousness_observation_views import _technical_cause
+    from ouroboros.llm_attempt import PhysicalDispatchInterrupted
+    from ouroboros.outcomes import REASON_OWNER_REQUESTED_FINALIZATION
+    from ouroboros.task_finalization import ended_by, owner_ended
+    from ouroboros.task_results import load_task_result, write_task_result
+    from supervisor.owner_stop import (HOST_STOP_PREFIX, REASON_OWNER_STOPPED_DIRECT_TURN as STOPPED,
+                                       owner_stop_control_id)
+    from supervisor.task_reaper import request_finalization_grace
+    from tests.test_owner_stop_terminal_command import _press as _press_button
+
+    write_task_result(lane.root, "S", "requested", billing_group=BINDING, chat_id=7)
+    store.close_connections_under(lane.root)
+    _hold(lane, store.store_path(lane.root))
+
+    def on_sleep(count):
+        if count == 1:
+            _release(lane)
+            if control == "wrap_up":
+                intent = _press_button(lane.root, "S", "wrap_up")
+                assert request_finalization_grace(lane.root, "S", REASON_OWNER_REQUESTED_FINALIZATION, chat_id=7,
+                                                  stamp=1, control_msg_id=owner_stop_control_id(intent), quiet=True)
+            elif control == "teardown":
+                assert request_finalization_grace(lane.root, "S", STOPPED, chat_id=7, stamp=1, quiet=True,
+                                                  control_text=f"{STOPPED}\n{HOST_STOP_PREFIX}server_shutdown")
+            else:
+                assert request_finalization_grace(lane.root, "S", control, chat_id=7, stamp=1)
+
+    lane.on_sleep = on_sleep
+    assert lane.run() is False and lane.body == [] and len(lane.errors) == 1
+    error, = lane.errors
+    assert isinstance(error, PhysicalDispatchInterrupted) and error.before_task_start is True
+    assert error.control_reason == "finalize_requested"
+    assert error.control_cause == {"wrap_up": REASON_OWNER_REQUESTED_FINALIZATION, "teardown": STOPPED}.get(control,
+                                                                                                         control)
+    stored = load_task_result(lane.root, "S")
+    assert (stored["status"], stored["reason_code"]) == ("cancelled", "finalize_requested")
+    assert stored["outcome_axes"]["execution"]["reason_code"] == (
+        "finalize_requested" if control in ("wrap_up", "teardown") else control)
+    final = [event["text"] for event in lane.events if event.get("type") == "send_message"][-1]  # past its toast
+    if control == "teardown":
+        assert error.control_origin == stored["cancel_origin"] == {"source": "server_shutdown",
+                                                                   "control_reason": STOPPED}
+        assert ended_by(stored) == "" and not owner_ended(stored) and _technical_cause(stored) == "server_shutdown"
+        assert final == "⏹ A restart or shutdown stopped this chat turn before it started; no work was done."
+    elif control == "wrap_up":
+        assert ended_by(stored) == "finalize_requested" and owner_ended(stored) and _technical_cause(stored) == ""
+        assert final == "⏹ The owner stopped this chat turn before it started; no work was done."
+    else:
+        assert ended_by(stored) == "" and not owner_ended(stored) and _technical_cause(stored) == control
+        assert final == {"absolute_ceiling": "Absolute ceiling reached; task stopped.",
+                         "deadline": "Absolute deadline reached; task stopped."}[control]
+
+
 @pytest.mark.parametrize("evidence", ["unreadable", "readable"])
 def test_after_the_body_an_unreadable_pause_record_holds_as_unknown_never_as_saved_on_stop(lane, evidence):
     """The body ran, possibly with effects, then raised. A readable record without a pause of this attempt
@@ -997,6 +1060,38 @@ def test_a_subscription_main_still_answers_at_the_reached_global_limit(lane, mon
     monkeypatch.setattr(state, "budget_remaining", lambda *_a, **_k: 0.0)
     assert lane.run() is True
     assert lane.body == [lane.task] and lane.errors == []
+
+
+@pytest.mark.parametrize("extra, gated", [
+    ({"_presence_turn": True}, False),  # its door and its carrier asked before the RUNNING write: no second gate
+    ({"_presence_turn": True, "_working_recovery": {"source_ref": "saved"}}, True),  # a moved turn's saved work
+    ({"_presence_turn": True, "budget_resumed_at": "2026-12-08T03:00:00+00:00"}, True),  # the owner's budget Resume
+    ({"_presence_turn": True, "metadata": {"execution_transport": {"kind": "live_conversation"}}}, True),  # a call
+    ({"_presence_turn": True, "_attempt": 2}, True),  # another attempt of a place turn
+    ({}, True),  # an ordinary direct turn, as before
+], ids=["fresh_place_turn", "resumed_place_turn", "budget_resumed_place_turn", "fresh_call_turn", "second_attempt",
+        "owner_turn"])
+def test_at_the_reached_global_limit_only_a_fresh_place_turn_skips_the_strict_gate(lane, monkeypatch, extra, gated):
+    """A fresh place turn asked the total budget at its door and again before its RUNNING write
+    (``place_intake.budget_asked_at_door``), so its preparation does not ask again: its first reservation is the
+    fence, which refuses a paid send at a spent limit. A call (asked no such question there), a turn the owner resumed
+    after a budget pause and every other paid direct turn still meet the strict gate."""
+    import os
+
+    from ouroboros.llm_attempt import PhysicalDispatchInterrupted
+    from supervisor import state
+
+    monkeypatch.setenv("OUROBOROS_MODEL", "openai/gpt-5.2")
+    monkeypatch.setenv("USE_LOCAL_MAIN", "")
+    monkeypatch.setattr(state, "budget_remaining", lambda *_a, **_k: 0.0)
+    task, start = {**lane.task, **extra}, task_settings_snapshot({}, os.environ)
+    if not gated:
+        _settings, scope = lane.host._prepare_task_start(task, start)
+        assert scope.task_id == "S"
+        return
+    with pytest.raises(PhysicalDispatchInterrupted) as refused:
+        lane.host._prepare_task_start(task, start)
+    assert refused.value.control_reason == "budget_exhausted"
 
 
 @pytest.mark.parametrize("rollback_confirmed", [False, True])

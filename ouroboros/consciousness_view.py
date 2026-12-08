@@ -1,5 +1,6 @@
 """Read-only consciousness facts from places, current roots, durable results and the ledger's period view."""
 
+from collections import Counter
 import contextlib
 from datetime import datetime, timezone
 import json
@@ -705,7 +706,7 @@ def place_views(drive_root, allowance=None) -> list[dict]:
 def places_text(drive_root, views) -> str:
     """The places as my own map: each circle once with its whole words and its places under it, then the places in
     no circle. A place I put in a circle says so: there my human's words still restrict, but consent needs their
-    placement."""
+    placement. One author's exact note words print whole once (numbered where repeated); a repeat names that note."""
     from ouroboros.places import PlaceError, place_owner_accounts
     if views is None:
         return "unknown (place index unavailable)"
@@ -716,6 +717,8 @@ def places_text(drive_root, views) -> str:
     groups: dict[str, list] = {}
     for view in views:
         groups.setdefault((view.get("circle") or {}).get("circle_id", ""), []).append(view)
+    repeats = Counter((note["author"], note["text"]) for view in views for note in view.get("notes") or [])
+    seen: dict = {}  # where each (author, exact words) first printed whole, for a later repeat to name
     lines = []
     for key in sorted(groups, key=lambda key: (not key, str((groups[key][0].get("circle") or {}).get("name", "")))):
         indent = "  " if key or len(groups) > 1 else ""
@@ -726,13 +729,13 @@ def places_text(drive_root, views) -> str:
         elif indent:
             lines.append("not in a circle:")
         for view in groups[key]:
-            lines.extend(indent + line for line in _place_lines(drive_root, view, counted))
+            lines.extend(indent + line for line in _place_lines(drive_root, view, counted, repeats, seen))
     if lines:
         lines.append("a place's rooms: configure_presence(action='inspect', place_id=<its id in brackets>)")
     return "\n  ".join(lines) if lines else "none"
 
 
-def _place_lines(drive_root, view, counted) -> list[str]:
+def _place_lines(drive_root, view, counted, repeats, seen) -> list[str]:
     from ouroboros.place_arrivals import recent_identity
     from ouroboros.places import OWNER_VOICE, OwnerAccount, owner_account_matches
     identity = recent_identity(drive_root, view["place_id"])
@@ -752,10 +755,16 @@ def _place_lines(drive_root, view, counted) -> list[str]:
     if circle.get("text") and circle["placed_by"] not in OWNER_VOICE:  # words I wrote there stay my own record
         placed = ("; you placed it in this circle: your human's words there still restrict it, but consent needs their "
                   "placement" if circle.get("text_author") in OWNER_VOICE else "; you placed it in this circle")
-    lines = [f'{view.get("label") or view["place_id"]} [{view["place_id"]}]: {view["state"]}; '
-             f'open turns: {count if count is not None else "unknown"}; {held}{voice}{placed}']
-    for note in view.get("notes") or []:
-        lines.extend(f'  note ({note["author"]}): {line}' for line in note["text"].splitlines())
+    here = f'{view.get("label") or view["place_id"]} [{view["place_id"]}]'
+    lines = [f'{here}: {view["state"]}; open turns: {count if count is not None else "unknown"}; {held}{voice}{placed}']
+    for number, note in enumerate(view.get("notes") or [], 1):
+        same = (note["author"], note["text"])  # one author's exact words: similar words are not copies (BIBLE P1)
+        if same in seen:  # printed whole above: one source, said once
+            lines.append(f'  note ({note["author"]}) repeats {seen[same]}')  # the host's words: no author's colon
+            continue
+        seen[same] = f"note {number} on {here}"  # where it printed whole, for a later repeat to name
+        tag = f" {number}" if repeats[same] > 1 else ""  # numbered on each line where another note repeats it
+        lines.extend(f'  note{tag} ({note["author"]}): {line}' for line in note["text"].splitlines())
     return lines
 
 

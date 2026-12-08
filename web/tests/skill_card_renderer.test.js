@@ -6,8 +6,8 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 
 import {
-    continuableReview, fillFindingsOnOpen, foldInstalledPurposes, installedSkillModel, installedWhoHtml, isMadeHere, renderInstalledSkillCard,
-    reviewSentence,
+    continuableReview, fillFindingsOnOpen, foldInstalledPurposes, installedSkillModel, installedWhoHtml, isMadeHere, paintPageModuleCases,
+    renderInstalledSkillCard, reviewSentence,
 } from '../modules/skill_card_renderer.js';
 import { blockingGrantItems, grantBlocks } from '../modules/utils.js';
 import { drawn, moreTriggerFaults } from './helpers/shared_parts.js';
@@ -162,6 +162,41 @@ test('page-module faults and holds are owner-visible and keep recovery discovera
     });
     assert.equal(chipOf(stale), null, 'stale faults do not add a chip to the normal enabled switch');
     assert.match(stale, /class="skills-toggle"[^>]*checked/);
+});
+
+// The card that starts Skills: one row per standing case, in the words Settings uses, with the same action, and none
+// at all without a case.
+test('the Skills card holds a row per page-module case with its own action, and stands only while one does', () => {
+    const card = { innerHTML: '', hidden: true };
+    const facts = {
+        faults: [{ key: 'demo:stt', revision: 'r3', skill: 'demo', skill_label: 'Demo', label: 'Dictation', reason: 'boom <b>', current: true }],
+        held: [{ key: 'demo:tts', revision: 'r3', skill: 'demo', skill_label: 'Demo', label: 'Reading', reason: 'start' }],
+    };
+    paintPageModuleCases(card, facts);
+    assert.equal(card.hidden, false);
+    const rows = card.innerHTML.split('<div class="ui-row" ').slice(1);
+    assert.equal(rows.length, 2, 'two modules of one skill are two rows');
+    assert.match(rows[0], /data-page-module-case="demo:stt@r3"/);
+    assert.match(rows[0], />Dictation \(Demo\) stopped working</);
+    assert.match(rows[0], /boom &lt;b&gt;/, 'an authored reason is text');
+    assert.match(rows[0], /<button[^>]*data-skills-reveal="demo"[^>]*>Open</);
+    assert.doesNotMatch(rows[0], /start_host_module/);
+    assert.match(rows[1], />Reading \(Demo\) did not start</);
+    assert.match(rows[1], /data-skill-action="start_host_module"[^>]*data-host-module-key="demo:tts" data-host-module-revision="r3"[^>]*>Start it</);
+    assert.match(card.innerHTML, /class="status-mark"[^>]*data-shape="dot" data-hue="owner"/, 'each row wears the owner\'s dot');
+    paintPageModuleCases(card, { ...facts, stopped: true });
+    assert.doesNotMatch(card.innerHTML, /start_host_module/, 'after Panic no Start it is offered');
+    assert.match(card.innerHTML, /Reload this page to restore it\./);
+    paintPageModuleCases(card, { faults: [], held: [] });
+    assert.deepEqual([card.hidden, card.innerHTML], [true, ''], 'no case: no card');
+    paintPageModuleCases(null, facts);  // a page without the card draws nothing
+});
+
+test('a skill\'s own Start it names the revision it was drawn for', () => {
+    const held = renderInstalledSkillCard(skill({ enabled: true }), new Set(), new Set(), {}, {
+        pageModules: { faults: [], held: [{ key: 'demo:voice', revision: 'r7', skill: 'demo', reason: 'start' }] },
+    });
+    assert.match(held, /data-host-module-key="demo:voice" data-host-module-revision="r7"/);
 });
 
 test('faults and held siblings of one skill both retain their page facts', () => {
