@@ -290,9 +290,9 @@ def present_first_run_onboarding(
 
         NOT a settings authority, and no longer even capable of being one. The
         page completes through ``POST /api/onboarding/complete`` exactly as a
-        browser owner does, and that endpoint authors the fresh-install
-        ``light`` safety coverage on its OWN server-side freshness proof — the
-        one reason a desktop-only save path ever existed. A bridge method that
+        browser owner does, and the server gives a fresh install its ``light``
+        safety coverage on its OWN proof that no settings file exists — what a
+        desktop-only save path once existed for. A bridge method that
         can write ``settings.json`` while nothing calls it is not dead code but
         a live authority nobody audits, so it is gone. External links use the
         same launcher-owned handoff as the main window, without settings writes.

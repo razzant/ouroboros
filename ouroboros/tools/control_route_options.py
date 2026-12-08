@@ -69,7 +69,7 @@ def _consciousness_autonomy_is_full(ctx: Any) -> bool:
 
 
 def _active_processing_mode(ctx: Any, target: Mapping[str, Any]) -> str:
-    """Resolve active processing tier from target, task metadata, or owner Settings (OUROBOROS_PROCESSING_PREFERENCE)."""
+    """Resolve active processing tier from target, task metadata, or role Settings (OUROBOROS_MODEL_PROCESSING_PREFERENCES)."""
     raw = str(target.get("processing_preference") or "").strip()
     if raw:
         return raw
