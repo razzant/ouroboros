@@ -1022,7 +1022,9 @@ def test_a_cut_send_raises_yielded_and_an_awaited_send_is_never_cut(monkeypatch,
 def test_the_cut_reaches_a_send_blocked_on_its_socket_and_one_that_has_not_connected():
     """``net_transport.cuttable_transport``: a request blocked waiting for its answer on a loopback server is cut at
     once and the server sees its client leave; a cut made before the connection opens stops it there; with no cut
-    bound the request answers. Sync and async alike."""
+    bound the request answers. Sync and async alike. The cut comes once the server holds the request: one made
+    between the connection opening and the request being written ends it before the server reads a request line, and
+    ``http.server`` closes such a connection without a handler (a loaded machine can pause the sender just there)."""
     import http.server
     import json as _json
     import socket as _socket
@@ -1031,13 +1033,15 @@ def test_the_cut_reaches_a_send_blocked_on_its_socket_and_one_that_has_not_conne
 
     from ouroboros import net_transport
 
-    seen = []
+    seen, holding = [], threading.Event()
 
     class Holding(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
         def do_POST(self):
             self.rfile.read(int(self.headers.get("content-length") or 0))
+            if self.path != "/quick":
+                holding.set()  # the request is in: its client waits for the answer
             started, gone = time.monotonic(), None
             self.connection.settimeout(0.05)
             while time.monotonic() - started < (0.0 if self.path == "/quick" else 10.0):
@@ -1076,7 +1080,8 @@ def test_the_cut_reaches_a_send_blocked_on_its_socket_and_one_that_has_not_conne
         cut, outcome = net_transport.SendCut(), []
         thread = threading.Thread(target=post, args=("/hold", cut, outcome))
         thread.start()
-        _until(lambda: len(cut._sockets) == 1)
+        assert holding.wait(30)
+        assert len(cut._sockets) == 1  # its one connection, recorded where it opened
         cut.cut()
         thread.join(10)
         assert isinstance(outcome[0], httpx.TransportError)
@@ -1097,13 +1102,18 @@ def test_the_cut_reaches_a_send_blocked_on_its_socket_and_one_that_has_not_conne
 
         async def cut_later(cut):
             task = asyncio.ensure_future(async_post(cut))
-            while not cut._sockets:
+            until = time.monotonic() + 30
+            while not holding.is_set() and time.monotonic() < until:
                 await asyncio.sleep(0.01)
+            assert holding.is_set() and len(cut._sockets) == 1
             cut.cut()
             with pytest.raises(httpx.TransportError):
                 await asyncio.wait_for(task, 10)
 
+        holding.clear()
         asyncio.run(cut_later(net_transport.SendCut()))
+        _until(lambda: any(path == "/async" for path, _ in seen))
+        assert [gone for path, gone in seen if path == "/async"][0] is not None
     finally:
         server.shutdown()
 
