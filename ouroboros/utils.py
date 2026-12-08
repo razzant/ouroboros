@@ -417,12 +417,12 @@ def json_dumps_utf8(value: Any, **kwargs: Any) -> str:
 
 
 def path_for_prose(path: str) -> str:
-    """Use an exact JSON string literal for POSIX byte names in UTF-8 prose.
+    """Use an exact JSON string literal for POSIX byte names and names with a C0 control character in UTF-8 prose.
 
-    Reserve the opening quote for that literal, so a real name cannot mimic it.
+    Reserve the opening quote for that literal, so a real name cannot mimic it; a tab, CR or LF stays one line.
     Ordinary paths keep their spelling; filesystem lookups use the original value.
     """
-    return json_dumps_utf8(path, ensure_ascii=False) if path.startswith('"') or _POSIX_SURROGATE_RE.search(path) else path
+    return json_dumps_utf8(path, ensure_ascii=False) if path.startswith('"') or _re.search(r"[\x00-\x1f\udc80-\udcff]", path) else path
 
 
 def machine_json(payload: Any) -> str:

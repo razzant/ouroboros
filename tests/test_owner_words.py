@@ -872,3 +872,39 @@ def test_a_damaged_binding_copy_makes_the_words_unknown_never_absent(tmp_path):
         txn.conn.execute("UPDATE binding_texts SET text=x'ff'")
     with pytest.raises(StoreError, match="missing or damaged"):
         ow.task_owner_words(tmp_path, "kiln", task=record)
+
+
+def test_one_unreadable_mark_costs_only_itself_and_an_unreadable_mark_store_one_line(tmp_path, monkeypatch):
+    """Marks in force [good, raising, good]: the rows both good marks target are in the words, and one gap line names
+    the mark whose target could not be read, by its id. The other side: the mark store itself unreadable is one gap
+    line, and the rows of the tree and the room stay."""
+    from ouroboros import chronicle_store, dialogue_store as ds
+    from ouroboros.chat_chain import resolve_row, row_address
+    from ouroboros.chronicle_store import ChronicleStore
+
+    room = _project(tmp_path)
+    _chat(tmp_path, _in_row("Room words", "cm-room", ts=_at(1), chat_id=room),
+          *(_in_row(f"Marked {n}", f"cm-{n}", ts=_at(n + 1)) for n in (1, 2, 3)))
+    targets = {n: row_address(dict(ds.accepted_row(tmp_path, 1, f"cm-{n}").row)) for n in (1, 2, 3)}
+    for n, target in targets.items():
+        assert ChronicleStore(tmp_path).mark(target, f"keep {n}", MIND, room_id=str(room), record_id=f"mark-{n}").ok
+    ctx = _ctx(tmp_path, metadata={"root_task_id": ROOT}, directives=[{"source": "initial_user", "content": "Fix it"}])
+
+    def resolve(root, target, *args, **kwargs):  # the second mark's target cannot be read here
+        if target.get("row_sha256") == targets[2]["row_sha256"]:
+            raise ValueError("torn target")
+        return resolve_row(root, target, *args, **kwargs)
+
+    with monkeypatch.context() as broken:
+        broken.setattr("ouroboros.chat_chain.resolve_row", resolve)
+        rows, _absent, gaps = ow.work_words(ctx)
+    assert [(row["carrier"], row["text"]) for row in rows] == [
+        ("ctx", "Fix it"), ("room", "Room words"), ("marked", "Marked 1"), ("marked", "Marked 3")]
+    assert gaps == ["[Host fact: the row that mark mark-2 targets could not be read here (ValueError); "
+                    "memory_read reads that mark and its target.]"]
+    with monkeypatch.context() as broken:
+        broken.setattr(chronicle_store.ChronicleStore, "active_marks", _raising(OSError("locked")))
+        rows, _absent, gaps = ow.work_words(ctx)
+    assert [(row["carrier"], row["text"]) for row in rows] == [("ctx", "Fix it"), ("room", "Room words")]
+    assert gaps == ["[Host fact: the rows that marks in force target could not be read here (OSError); "
+                    "memory_read reads a mark and its target.]"]
