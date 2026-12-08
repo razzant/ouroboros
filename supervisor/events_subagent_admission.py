@@ -459,9 +459,18 @@ def _copy_source_area(ctx: Any, source: str, parent_task_id: str) -> str:
     return _own_task_drive(ctx, parent_task_id) if inside else ""
 
 
+class WorkspaceRefusal(str):
+    """The folder validator's refusal sentence (``_validate_external_workspace``). Its ``reason_code`` is the word a
+    delegated child's unprepared folder carries, so the stored refusal of a scheduled writing child reads it there;
+    every other refusal of ``_resolve_subagent_constraint`` is a plain ``str`` and carries no code."""
+
+    reason_code = "subagent_workspace_unprepared"
+
+
 def _validate_external_workspace(ctx, path: str, *, own_task_drive: str = "", operation: str = "in_place") -> str:
     """Use the same ordinary-folder/Git geometry admission as project tasks. ``operation="copy"`` is a worktree child's
-    copy source, which may lie in ``own_task_drive`` (``validate_workspace_root``'s ``copy_source_area``)."""
+    copy source, which may lie in ``own_task_drive`` (``validate_workspace_root``'s ``copy_source_area``). A folder
+    it refuses comes back as a ``WorkspaceRefusal``."""
     from ouroboros.workspace_admission import WorkspaceRootError, child_source_hint, validate_workspace_root
     from ouroboros.tools.tool_resolution import system_repo_dir_for
 
@@ -474,7 +483,7 @@ def _validate_external_workspace(ctx, path: str, *, own_task_drive: str = "", op
             return "Subagent rejected: external_workspace path is required."
     except (WorkspaceRootError, OSError, ValueError) as exc:
         hint = child_source_hint(exc, operation=operation, own_task_drive=own_task_drive)
-        return f"Subagent rejected: invalid external workspace: {exc}{hint}"
+        return WorkspaceRefusal(f"Subagent rejected: invalid external workspace: {exc}{hint}")
     return ""
 
 
@@ -545,7 +554,9 @@ def _resolve_subagent_constraint(
     honored only when the master toggle allows it and the surface is valid;
     self_worktree is provisioned here so the child sees a ready write root.
     Returns (constraint, workspace_root, workspace_mode, reject_detail); a
-    non-empty reject_detail means the caller must reject the task.
+    non-empty reject_detail means the caller must reject the task. A folder the
+    validator refused, the one an in-place child writes or a copy's source, is
+    that ``WorkspaceRefusal`` itself, never wrapped, so its code rides along.
     ``handle_out`` (a dict) receives the exact identity of a surface this call
     provisioned, so its owner can later dispose of that copy and no other.
     """
@@ -599,7 +610,7 @@ def _resolve_subagent_constraint(
                     ctx, copy_source, operation="copy",
                     own_task_drive=_copy_source_area(ctx, copy_source, parent_task_id))
                 if detail:
-                    raise ValueError(detail)
+                    return readonly, workspace_root, workspace_mode, detail
             handle = subagent_worktrees.provision_worktree(
                 repo_dir=copy_source,
                 task_id=tid,

@@ -16,6 +16,7 @@ from datetime import datetime
 from typing import Any, Callable, Dict, Iterable, List, Optional
 
 from ouroboros.utils import (
+    path_for_prose,
     write_text_atomic,
     truncate_review_artifact as _truncate_review_artifact,
     truncate_review_artifact as _truncate_review_reason,
@@ -912,8 +913,8 @@ def _build_invalidation_reason(
     elif len(repo_keys) > 1:
         repo_hint = " repo=multiple"
     path_hint = ""
-    if changed_paths:
-        preview = ", ".join(changed_paths[:3])
+    if changed_paths:  # a POSIX byte name reads as its exact JSON literal: the strict UTF-8 save keeps the marker
+        preview = ", ".join(map(path_for_prose, changed_paths[:3]))
         if len(changed_paths) > 3:
             preview += f", +{len(changed_paths) - 3} more"
         path_hint = f" paths={preview}"
