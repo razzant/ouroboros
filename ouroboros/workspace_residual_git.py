@@ -423,7 +423,11 @@ def host_git_capture_env(
     try:
         ceiling = area.parent if (not is_work or work_domain.is_work(area.parent)) else None
         cap_env = safe_git_env(ceiling=ceiling)
-        res = _git_run(control, "init", "--template=", env=cap_env, check=False)
+        # The control repository borrows the source's objects, so it takes the source's object format (read as text).
+        head_sha = str(layout["head_sha"] or "")
+        sha256 = len(head_sha) == 64 or bool(re.search(
+            r"(?im)^\s*objectformat\s*=\s*sha256\s*$", _read_regular_text(layout["common_dir"] / "config") or ""))
+        res = _git_run(control, "init", "--template=", *(["--object-format=sha256"] if sha256 else []), env=cap_env, check=False)
         if res.returncode != 0:
             raise ResidualCaptureRefused("capture_unproven", f"could not initialize control git dir: {control}")
         alternates = control / ".git" / "objects" / "info" / "alternates"
@@ -446,7 +450,6 @@ def host_git_capture_env(
         _write_ctrl_bytes(info_dir / "attributes", b"* -text -eol -crlf -ident -filter -working-tree-encoding\n", is_work)
         if exc_text := _read_regular_text(layout["common_dir"] / "info" / "exclude", limit=1024 * 1024):
             _write_ctrl_bytes(info_dir / "exclude", exc_text.encode("utf-8"), is_work)
-        head_sha = str(layout["head_sha"] or "")
         if head_sha:
             kind = _git_run(area, *_SAFE_GIT_FLAGS, "cat-file", "-t", head_sha, env=op_env, check=False)
             if kind.returncode != 0 or kind.stdout.strip() != b"commit":

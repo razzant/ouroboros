@@ -1590,3 +1590,38 @@ def test_nested_repository_under_an_ignored_cache_dir_is_held_not_released_as_ca
     assert released["remove"] is True and released["reason"] == "auto_captured_residual"
     receipt = json.loads(tss.get_source_bytes(data, "t-cache-only", released["capture"]["receipt"]).decode("utf-8"))
     assert [item["path"] for item in receipt["released_caches"]] == [".cache/c.bin"]
+
+
+def test_sha256_repository_copy_is_released_clean_and_captured_dirty(tmp_path):
+    data, repo = tmp_path / "data", tmp_path / "repo256"
+    data.mkdir()
+    repo.mkdir()
+    probe = subprocess.run(["git", "init", "-q", "--object-format=sha256", str(repo)], capture_output=True, text=True)
+    if probe.returncode:
+        pytest.skip(f"git without SHA-256 object format: {probe.stderr.strip()}")
+    _git(repo, "config", "user.email", "t@example.com")
+    _git(repo, "config", "user.name", "Test")
+    (repo / "tracked.txt").write_text("base\n", encoding="utf-8")
+    _git(repo, "add", "tracked.txt")
+    _git(repo, "commit", "-q", "-m", "init")
+    base_sha = _git(repo, "rev-parse", "HEAD").strip()
+    assert len(base_sha) == 64
+
+    def copy(name):
+        wt = tmp_path / name
+        _git(repo, "worktree", "add", "-q", "-b", name, str(wt), base_sha)
+        seed_result(data, f"t-{name}", {"id": f"t-{name}", "task_id": f"t-{name}", "status": "completed"})
+        return wt, {"path": str(wt), "branch": name, "base_sha": base_sha, "repo_dir": str(repo), "git_dir": str(repo),
+                    "task_id": f"t-{name}"}
+
+    _clean, clean_row = copy("clean256")
+    clean = wr.plain_copy_verdict(clean_row, data, prepare=True)
+    assert clean["remove"] is True and clean["reason"] == "no_unique_work", clean
+
+    dirty_wt, dirty_row = copy("dirty256")
+    (dirty_wt / "tracked.txt").write_text("changed\n", encoding="utf-8")
+    (dirty_wt / "new.txt").write_text("untracked work\n", encoding="utf-8")
+    dirty = wr.plain_copy_verdict(dirty_row, data, prepare=True)
+    assert dirty["remove"] is True and dirty["reason"] == "auto_captured_residual", dirty
+    rows = [r["path"] for r in tss.list_sources(data, "t-dirty256", category="workspace_residual")]
+    assert any(tss.get_source_bytes(data, "t-dirty256", r) == b"untracked work\n" for r in rows if "/blobs/" in r)
