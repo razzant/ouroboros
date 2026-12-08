@@ -108,7 +108,9 @@ def test_availability_says_how_each_listed_object_can_go(copies):  # noqa: F811
 
 @pytest.mark.skipif(os.name == "nt" or getattr(os, "geteuid", lambda: 1)() == 0,
                     reason="a POSIX mode-000 file is unreadable only to a non-root user")
-def test_a_path_a_verified_file_result_holds_is_no_loss(copies):  # noqa: F811
+def test_the_loss_list_of_a_held_copy_names_its_whole_work_a_saved_file_result_included(copies):  # noqa: F811
+    """The owner's loss list is the copy's own inventory: a path the task's file result already holds is listed too
+    (an over-statement, never an under-statement)."""
     handle = _copy(copies)
     path = Path(handle.path)
     (path / "blob.bin").write_bytes(bytes(range(256)) * 8)
@@ -122,7 +124,7 @@ def test_a_path_a_verified_file_result_holds_is_no_loss(copies):  # noqa: F811
     finally:
         locked.chmod(0o600)
     assert row["reason"] == "capture_unproven"
-    assert [entry["path"] for entry in row["manual"]["not_proven_saved"]] == ["locked.bin", "scratch.txt"]
+    assert [entry["path"] for entry in row["manual"]["not_proven_saved"]] == ["blob.bin", "locked.bin", "scratch.txt"]
 
 
 @pytest.mark.skipif(os.name == "nt" or getattr(os, "geteuid", lambda: 1)() == 0,

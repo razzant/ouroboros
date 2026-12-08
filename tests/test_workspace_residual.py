@@ -338,7 +338,7 @@ def test_residual_safety_nested_repo_staged_index_detached_commit_and_fifo(tmp_p
     sub = Path(h_nested.path) / "sub_repo"
     _init_repo(sub)
     v_nested = wr.plain_copy_verdict(sw._record_at(h_nested.path, data), data, prepare=True)
-    assert v_nested["remove"] is False and v_nested["residual_class"] == "nested_repository"
+    assert v_nested["remove"] is False and v_nested["reason"] == wr.CAPTURE_UNPROVEN
 
     # A FIFO has no bytes: a copy holding only one, or one inside an ignored folder, is released.
     if hasattr(os, "mkfifo"):
@@ -455,7 +455,7 @@ def test_a_directory_git_cannot_list_holds_the_copy_until_it_can_be_captured(tmp
         row = sw._record_at(handle.path, data)
         assert wr.plain_copy_verdict(row, data, prepare=False)["remove"] is False
         held = wr.plain_copy_verdict(row, data, prepare=True)
-        assert held["remove"] is False and held["residual_class"] == "capture_unproven"
+        assert held["remove"] is False and held["reason"] == wr.CAPTURE_UNPROVEN
         assert sw.prune_orphans(data_dir=data, worktree_root=wtroot, retention_days=0, live=lambda _t: False)["removed"] == 0
     finally:
         inbox.chmod(0o700)
@@ -680,7 +680,7 @@ def test_backslash_branch_seat_retirement_and_custody_safety(tmp_path, monkeypat
     assert (sw_dir / "source_handles/context_checkpoints/cp.json").read_bytes() == b'{"c":1}'
     assert not (sw_dir / "workspace_residual/res.json").exists()
 
-    # 9. prune_orphans keeps branch on capture_holds (detached HEAD) AND captures staged B != worktree C.
+    # 9. A detached copy whose work the task's patch holds is captured, its branch kept; staged B != worktree C.
     _git(repo, "config", "user.email", "t@e.com")
     _git(repo, "config", "user.name", "t")
     h_hold = sw.provision_worktree(repo_dir=repo, task_id="t-hkb", worktree_root=wtroot, data_dir=data)
@@ -704,7 +704,7 @@ def test_backslash_branch_seat_retirement_and_custody_safety(tmp_path, monkeypat
     sw.prune_orphans(retention_days=0, live=lambda _tid: False, data_dir=data, worktree_root=wtroot)
     assert not ph.exists() and h_hold.branch in _git(repo, "branch", "--list", h_hold.branch)
 
-    # Staged B vs saved worktree C captures staged.patch containing B instead of capture_holds shortcut.
+    # Staged B vs saved worktree C captures staged.patch containing B.
     h_st = sw.provision_worktree(repo_dir=repo, task_id="t-staged", worktree_root=wtroot, data_dir=data)
     seed_result(data, "t-staged", {"id": "t-staged", "task_id": "t-staged", "status": "completed"})
     ps = Path(h_st.path)
@@ -1090,7 +1090,7 @@ def test_residual_staged_assume_unchanged_and_hostile_config(tmp_path: Path, mon
     bad_commondir_wt.mkdir()
     (bad_commondir_wt / ".git").mkdir()
     (bad_commondir_wt / ".git" / "commondir").write_text(str(repo / ".git"), encoding="utf-8")
-    assert wr.plain_copy_verdict({"path": str(bad_commondir_wt), "branch": "x", "base_sha": base_sha}, data, prepare=True)["residual_class"] == wr.CAPTURE_UNPROVEN
+    assert wr.plain_copy_verdict({"path": str(bad_commondir_wt), "branch": "x", "base_sha": base_sha}, data, prepare=True)["reason"] == wr.CAPTURE_UNPROVEN
 
     # 4. Populated 160000 submodule holds checkout as nested_repository without touching submodule config.
     sub_repo = tmp_path / "sub_repo"
@@ -1117,7 +1117,7 @@ def test_residual_staged_assume_unchanged_and_hostile_config(tmp_path: Path, mon
     (sp_wt / "vendor_sub" / "dirty.txt").write_text("sub dirty\n", encoding="utf-8")
     sp_row = {"path": str(sp_wt), "branch": "sp-br", "base_sha": sp_base, "repo_dir": str(sub_parent), "git_dir": str(sub_parent)}
     sp_verdict = wr.plain_copy_verdict(sp_row, data, prepare=True)
-    assert sp_verdict["remove"] is False and sp_verdict["residual_class"] == "nested_repository"
+    assert sp_verdict["remove"] is False and sp_verdict["reason"] == wr.CAPTURE_UNPROVEN
 
     # 5. Sticky-thread Keep activated during _materialize preserves Turn 1 area instead of deleting it.
     seed_result(data, "t-race", {"id": "t-race", "task_id": "t-race", "status": "completed"})
@@ -1183,8 +1183,8 @@ def test_submodule_gitlink_tamper_publish_race_and_keep_reuse(tmp_path, monkeypa
     (wt_file / "vendor_sub").write_text("replaced gitlink with regular file\n", encoding="utf-8")
     seed_result(data, "t-gl-file", {"id": "t-gl-file", "task_id": "t-gl-file", "status": "completed"})
     gl_file_row = {"path": str(wt_file), "branch": "gl-file", "base_sha": base_sha, "repo_dir": str(parent_repo), "git_dir": str(parent_repo), "task_id": "t-gl-file"}
-    assert wr.plain_copy_verdict(gl_file_row, data, prepare=False)["residual_class"] == "nested_repository"
-    assert wr.plain_copy_verdict(gl_file_row, data, prepare=True)["residual_class"] == "nested_repository"
+    assert wr.plain_copy_verdict(gl_file_row, data, prepare=False)["reason"] == wr.CAPTURE_UNPROVEN
+    assert wr.plain_copy_verdict(gl_file_row, data, prepare=True)["reason"] == wr.CAPTURE_UNPROVEN
     assert wr.discard_offer(gl_file_row, data, lambda *_a: False, tmp_path)["refusal"] == "nested_repository"
 
     if hasattr(_os, "symlink"):
@@ -1194,7 +1194,7 @@ def test_submodule_gitlink_tamper_publish_race_and_keep_reuse(tmp_path, monkeypa
             (wt_sym / "vendor_sub").rmdir()
         (wt_sym / "vendor_sub").symlink_to(tmp_path)
         gl_sym_row = {"path": str(wt_sym), "branch": "gl-sym", "base_sha": base_sha, "repo_dir": str(parent_repo), "git_dir": str(parent_repo), "task_id": "t-gl-file"}
-        assert wr.plain_copy_verdict(gl_sym_row, data, prepare=True)["residual_class"] == "nested_repository"
+        assert wr.plain_copy_verdict(gl_sym_row, data, prepare=True)["reason"] == wr.CAPTURE_UNPROVEN
         assert wr.discard_offer(gl_sym_row, data, lambda *_a: False, tmp_path)["refusal"] == "nested_repository"
 
     # 2. Staged deletion with live disk file (git rm --cached -> D ) is caught by safe_staged_diverging_paths & auto-captured.
@@ -1619,7 +1619,7 @@ def test_nested_repository_under_an_ignored_folder_is_held_and_the_rest_released
     clone = nested_wt / ".cache" / "clone"
     _init_repo(clone)
     held = wr.plain_copy_verdict(nested_row, data, prepare=True)
-    assert held["remove"] is False and held["residual_class"] == "nested_repository"
+    assert held["remove"] is False and held["reason"] == wr.CAPTURE_UNPROVEN
     assert clone.is_dir()
 
     plain_wt, plain_row = copy("cache-only")
