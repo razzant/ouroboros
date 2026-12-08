@@ -913,6 +913,12 @@ def request_sleep(ctx: Any, chosen: Dict[str, Any], mode: str) -> Dict[str, Any]
     if retains_lane:
         from ouroboros.owner_pause import _member_coordinates
         tree_id = _member_coordinates(ctx)[1]
+        # The tree holds its root's folder lane (``project_lease.lane_folder``), whatever room waits for it: a root's
+        # own, a helper's or a retry's root's as the queue lists it. A root that records none keeps no lane: nothing
+        # below is read, so a busy store cannot refuse its sleep.
+        own = _own_lane_folder(ctx) if tree_id == str(ctx.task_id) else None
+        retains_lane = own != ""
+    if retains_lane:
         from ouroboros.native_task_wait import lane_rows, tree_folder_waits
 
         # Who answers for each named task (a queued retry for its original) is the work that needs the lane: one
@@ -920,9 +926,6 @@ def request_sleep(ctx: Any, chosen: Dict[str, Any], mode: str) -> Dict[str, Any]
         selected_rows = lane_rows(ctx, named_tasks(chosen))
         queued = {selected: str(row.get("task_id") or selected) for selected, row in selected_rows.items()
                   if row.get("status") in {"requested", "scheduled"} and str(row.get("root_task_id") or selected) != tree_id}
-        # The tree holds its root's folder lane (``project_lease.lane_folder``), whatever room waits for it: a root's
-        # own, a helper's root's as the queue lists it.
-        own = _own_lane_folder(ctx) if tree_id == str(ctx.task_id) else None
         folder, waits = tree_folder_waits(ctx, tree_id, own, queued.values()) if queued else ("", {})
         if folder and any(folder in waits.get(answer, ()) for answer in queued.values()):  # each folder it waits for
             raise ValueError(f"this sleep keeps the lane of your folder {folder}, which the selected queued work waits "

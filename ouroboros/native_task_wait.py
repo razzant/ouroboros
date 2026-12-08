@@ -152,13 +152,18 @@ def observe(ctx: Any, task_ids: Any) -> Tuple[Dict[str, Dict[str, Any]], Dict[st
 def lane_rows(ctx: Any, task_ids: Any) -> Dict[str, Dict[str, Any]]:
     """The facts a folder lane check reads of each selected id's effective row: its status, who answers and its
     tree. A queued retry's or a queue-only child's tree can live only on its physical queue row; a store that
-    cannot say keeps the sleep from arming, and so does a queue (``tree_folder_waits``), never a permissive absence."""
+    cannot say keeps the sleep from arming (its contention as itself, a row ``observe`` cannot prove as unknown),
+    and so does a queue (``tree_folder_waits``), never a permissive absence."""
     from ouroboros.task_status import _load_queue_snapshot, _queue_task_status
     from ouroboros.tools.control_task_results import _status_root
 
-    rows, _unknown, contended = observe(ctx, task_ids)
+    rows, unknown, contended = observe(ctx, task_ids)
     if contended is not None:
         raise contended
+    if unknown:
+        task_id, why = next(iter(unknown.items()))
+        raise ValueError(f"whether selected task {task_id} waits for this tree's folder is unknown ({why}); wait in "
+                         "the slot or retry the sleep")
     facts: Dict[str, Dict[str, Any]] = {}
     for task_id, row in rows.items():
         fact = {key: row.get(key) for key in ("status", "root_task_id")}

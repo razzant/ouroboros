@@ -584,6 +584,10 @@ def test_a_root_never_sleeps_on_an_original_whose_queued_retry_waits_for_its_fol
 
 
 def test_a_store_state_during_the_lane_or_cold_check_never_passes_as_no_dependency(tmp_path, monkeypatch):
+    """The lane check of a sleep that keeps its folder reads who answers for each named task after readiness did:
+    store contention there raises as itself, and a row it cannot prove refuses the sleep as unknown (Astra r2 #5),
+    never a permissive absence. A root that records no folder keeps no lane, so it reads nothing there and a busy
+    store cannot refuse its sleep."""
     from ouroboros import model_sleep, native_task_wait
     from ouroboros.store import StoreBusy
     from ouroboros.tools.control_task_results import _wait_for_task
@@ -592,21 +596,66 @@ def test_a_store_state_during_the_lane_or_cold_check_never_passes_as_no_dependen
     _child(tmp_path, "kid-a")
     real, calls, busy = native_task_wait.observe, [], StoreBusy("store busy", reason="contention")
 
-    def contended_after_the_first_read(ctx, task_ids):
-        calls.append(task_ids)
-        if len(calls) == 1:
-            return real(ctx, task_ids)
+    def sleeper(folder, second):
+        """The root, holding ``folder``; readiness reads the store and its next read of it answers ``second``."""
+        def after_the_first_read(ctx, task_ids):
+            calls.append(task_ids)
+            return real(ctx, task_ids) if len(calls) == 1 else second(task_ids)
+
+        calls.clear()
+        monkeypatch.setattr(native_task_wait, "observe", after_the_first_read)
+        ctx = _ctx(tmp_path)
+        ctx.project_id, ctx.workspace_root, ctx.workspace_mode = "room", folder or None, "external" if folder else ""
+        return ctx
+
+    def contended(task_ids):
         return {str(task_id): {} for task_id in task_ids}, {}, busy
 
-    monkeypatch.setattr(native_task_wait, "observe", contended_after_the_first_read)
-    ctx = _ctx(tmp_path)
-    ctx.project_id = "room"
+    shared = str(tmp_path / "shared")
+    ctx = sleeper(shared, contended)
     with pytest.raises(StoreBusy):  # readiness read the store; the lane check that follows cannot
         _wait_for_task(ctx, "kid-a", sleep_mode="warm")
     assert not getattr(ctx, "_model_sleep", None) and not getattr(ctx, "_pending_task_wait", None)
+    ctx = sleeper(shared, lambda task_ids: ({str(task_id): {} for task_id in task_ids},
+                                            {str(task_id): "source_unreadable" for task_id in task_ids}, None))
+    text = _wait_for_task(ctx, "kid-a", sleep_mode="warm")
+    assert "kid-a waits for this tree's folder is unknown (source_unreadable)" in text, text
+    assert not getattr(ctx, "_model_sleep", None) and not getattr(ctx, "_pending_task_wait", None)
+    ctx = sleeper("", contended)
+    assert json.loads(_wait_for_task(ctx, "kid-a", sleep_mode="warm"))["reason"] == "sleep_armed"
+    assert len(calls) == 1, "a folderless root read only readiness"
     read = len(calls)  # a cold sleep fences no selected child, so its census never asks who answers for one
     assert model_sleep.cold_blockers(_ctx(tmp_path), chosen={"tasks": ["kid-a"], "task_wait": {"task_ids": ["kid-a"]}}) == []
     assert len(calls) == read
+
+
+def test_an_ordinary_sleeps_lane_check_refuses_when_its_own_read_of_the_named_row_fails(tmp_path, monkeypatch):
+    """Astra r2 #5 through the real readers and the ordinary door: a root holding its folder is refused a warm sleep
+    on a root queued for that folder; when the lane check's own read of that row then fails (not contention), the
+    sleep is refused as unknown, never armed on the empty row the failed read left."""
+    from ouroboros import model_sleep, task_status
+    from ouroboros.store import StoreBusy
+
+    folder = str(tmp_path / "shared")
+    _child(tmp_path, "neighbor", "scheduled", parent="")
+    _queue(tmp_path, _queued_root("neighbor", folder))
+    ctx = _folder_sleeper(tmp_path, "reader", folder)
+    selected = model_sleep.selectors(ctx, tasks=["neighbor"])
+    with pytest.raises(ValueError, match="keeps the lane of your folder"):
+        model_sleep.request_sleep(ctx, selected, model_sleep.MODE_WARM)
+    real, reads = task_status.load_effective_task_result, []
+
+    def unavailable_on_the_second_read(root, task_id, **kwargs):
+        if task_id == "neighbor":
+            reads.append(task_id)
+            if len(reads) == 2:  # the first is arming's own (``_named_rows``), the second the lane check's
+                raise StoreBusy("temporary descriptor limit", reason="uninspectable")
+        return real(root, task_id, **kwargs)
+
+    monkeypatch.setattr(task_status, "load_effective_task_result", unavailable_on_the_second_read)
+    with pytest.raises(ValueError, match=r"neighbor waits for this tree's folder is unknown \(source_unreadable\)"):
+        model_sleep.request_sleep(ctx, selected, model_sleep.MODE_WARM)
+    assert len(reads) == 2 and not getattr(ctx, "_model_sleep", None)
 
 
 def test_an_ordinary_sleep_reads_an_end_as_the_effective_result_without_a_native_source(tmp_path, monkeypatch):
