@@ -56,6 +56,16 @@ def _git(path, *args):
     return subprocess.run(["git", *args], cwd=str(path), check=True, capture_output=True, text=True).stdout
 
 
+def _released_ignored(env, task_id="finished"):
+    """The Git-ignored entries a released copy's receipt lists, by path with their sizes."""
+    from ouroboros import task_source_store as tss
+
+    sources = tss.list_sources(env[0], task_id, category="workspace_residual")
+    receipts = [json.loads(tss.get_source_bytes(env[0], task_id, s["path"]).decode("utf-8"))
+                for s in sources if s["path"].endswith("/residual_receipt.json")]
+    return {item["path"]: item["size"] for receipt in receipts for item in receipt["released_ignored"]}
+
+
 # A case sets up only what the checkout's filesystem can hold. Win32 holds no settable execute bit (``os.chmod`` there
 # toggles the read-only attribute alone), and its file names exclude ``"``, the control characters (newline, tab) and
 # ``\`` (the path separator). Linux and macOS run the cases marked here as real modes and names; the cases beside
@@ -72,8 +82,8 @@ def test_a_copy_with_nothing_unique_goes_without_any_capture(copies):
 
 
 @pytest.mark.parametrize("rel", [".venv/bin/python", ".cache/inputs/held.txt", "scratch.tmp"])
-def test_a_name_the_patch_rules_leave_out_proves_nothing_reproducible(copies, rel):
-    """Non-cache ignored files (or ``.venv`` without ``pyvenv.cfg``) stay held; verified ``.cache`` releases with disclosed residual."""
+def test_an_ignored_file_goes_with_the_copy_and_is_listed_in_its_receipt(copies, rel):
+    """No name list: whatever Git ignores goes with a finished copy, named with its size in the receipt."""
     handle = _copy(copies)
     path = Path(handle.path)
     (path / ".gitignore").write_text(".venv/\n.cache/\n*.tmp\n", encoding="utf-8")
@@ -81,20 +91,17 @@ def test_a_name_the_patch_rules_leave_out_proves_nothing_reproducible(copies, re
     target = path / rel
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_bytes(b"x")
-    if rel.startswith(".cache/"):
-        assert _prune(copies)["removed"] == 1 and not path.exists()
-        from ouroboros import task_source_store as tss
-        sources = tss.list_sources(copies[0], "finished", category="workspace_residual")
-        assert any(s["path"].endswith("/residual_receipt.json") for s in sources)
-    else:
-        assert _prune(copies)["removed"] == 0 and target.read_bytes() == b"x"
+    assert _prune(copies)["removed"] == 1 and not path.exists()
+    assert _released_ignored(copies) == {rel: 1}
 
 
-def test_a_late_write_after_the_first_look_keeps_the_copy(copies):
-    """The lock-time decision: an uncaptured ignored file written after first probe keeps the copy."""
+def test_a_late_write_after_the_first_look_is_captured_by_the_decision_at_the_boundary(copies):
+    """The lock-time decision: a file written after the first probe is captured byte-exact before the copy goes."""
+    from ouroboros import task_source_store as tss
+
     handle = _copy(copies)
     path = Path(handle.path)
-    (path / ".gitignore").write_text("late.txt\n", encoding="utf-8")
+    (path / "work.txt").write_text("saved\n", encoding="utf-8")
     assert _capture(copies, handle)["status"] == "ready_with_changes"
     late = path / "late.txt"
     calls = []
@@ -106,7 +113,9 @@ def test_a_late_write_after_the_first_look_keeps_the_copy(copies):
         return False
 
     report = sw.prune_orphans(data_dir=copies[0], worktree_root=copies[2], retention_days=0, live=live)
-    assert report["removed"] == 0 and late.read_text(encoding="utf-8") == "arrived during the pass\n"
+    assert report["removed"] == 1 and not path.exists()
+    sources = tss.list_sources(copies[0], "finished", category="workspace_residual")
+    assert any(tss.get_source_bytes(copies[0], "finished", s["path"]) == b"arrived during the pass\n" for s in sources if "/blobs/" in s["path"])
     assert len(calls) >= 2, "the task's end was asked again at the destructive boundary"
 
 
@@ -184,57 +193,23 @@ def test_a_file_changed_after_a_good_capture_stays(copies):
     assert any(tss.get_source_bytes(copies[0], "finished", s["path"]) == b"later\n" for s in sources if "/blobs/" in s["path"])
 
 
-def test_a_copy_kept_for_unheld_work_is_proven_again_only_when_that_path_or_its_result_changes(copies, monkeypatch):
-    """Non-cache ignored work keeps the copy cached in ``_KEPT_UNHELD`` until path or task result changes."""
-    from ouroboros import workspace_residual as proof, worktree_removal
+def test_an_owner_kept_copy_with_ignored_files_stays_and_each_pass_names_the_owners_keep(copies):
+    """The owner's Keep holds a copy whose ignored files would otherwise go; each pass names the Keep."""
+    from ouroboros import owner_keep
 
-    monkeypatch.setattr(proof, "_KEPT_UNHELD", {})
     handle = _copy(copies)
     path = Path(handle.path)
     (path / ".gitignore").write_text("late.txt\n", encoding="utf-8")
     (path / "work.txt").write_text("saved\n", encoding="utf-8")
     assert _capture(copies, handle)["status"] == "ready_with_changes"
-    late = path / "late.txt"
-    late.write_text("no capture holds this\n", encoding="utf-8")
-    proofs, real = [], proof.plain_copy_verdict
-    monkeypatch.setattr(proof, "plain_copy_verdict", lambda row, data_dir=None, **kw: proofs.append(row) or real(row, data_dir, **kw))
-    assert _prune(copies)["removed"] == 0 and len(proofs) == 1
-    assert _prune(copies)["removed"] == 0 and len(proofs) == 1, "nothing it was kept for changed: no new proof"
-    seed_result(copies[0], "finished", document("finished", "completed"))
-    assert _prune(copies)["removed"] == 0 and len(proofs) == 2, "a written result reopens the proof"
-    late.unlink()
-    assert _prune(copies)["removed"] == 1 and not path.exists() and len(proofs) == 3, "its unheld path went: it goes"
-    proof._KEPT_UNHELD[str(path)] = (os.getpid(), "finished", "late.txt", None, None)
-    worktree_removal.retired({"path": str(path)}, copies[0])
-    assert str(path) not in proof._KEPT_UNHELD, "a retired copy keeps no evidence"
-
-
-def test_an_owner_kept_copy_is_never_remembered_so_each_pass_names_the_owners_keep(copies, monkeypatch):
-    """Non-cache ignored keep is remembered, while owner_keep suppresses caching and stays named each pass."""
-    from ouroboros import owner_keep, workspace_residual as proof
-
-    monkeypatch.setattr(proof, "_KEPT_UNHELD", {})
-    handle = _copy(copies)
-    path = Path(handle.path)
-    (path / ".gitignore").write_text("late.txt\n", encoding="utf-8")
-    (path / "work.txt").write_text("saved\n", encoding="utf-8")
-    assert _capture(copies, handle)["status"] == "ready_with_changes"
-    (path / "late.txt").write_text("no capture holds this\n", encoding="utf-8")
-    record = sw._record_at(handle.path, copies[0])
-    assert proof.plain_copy_verdict(record, copies[0])["reason"] == proof.CAPTURE_UNPROVEN
-    assert str(path) in proof._KEPT_UNHELD, "an ordinary keep of unheld work is remembered"
-    with monkeypatch.context() as unreadable:
-        unreadable.setattr(proof, "_task_stamp", lambda _row, _data_dir: None)
-        assert not proof.kept_as_before(record, copies[0]) and str(path) in proof._KEPT_UNHELD
-    assert proof.kept_as_before(record, copies[0]), "a readable unchanged one keeps as before"
+    (path / "late.txt").write_text("ignored\n", encoding="utf-8")
     owner_keep.set_owner_keep(copies[0], "finished", keep=True, source={"basis": "test"})
-    assert proof.plain_copy_verdict(record, copies[0])["reason"] == proof.CAPTURE_UNPROVEN
-    assert str(path) not in proof._KEPT_UNHELD, "the owner's keep is not"
     for _ in range(2):
         reasons: dict = {}
         assert sw.prune_orphans(data_dir=copies[0], worktree_root=copies[2], retention_days=0, live=lambda _task: False,
                                 reasons=reasons)["removed"] == 0
         assert reasons == {handle.path: owner_keep.OWNER_KEEP}, "each pass names the owner's keep"
+    assert (path / "late.txt").read_text(encoding="utf-8") == "ignored\n"
 
 
 @_NO_EXEC_BIT
@@ -268,13 +243,14 @@ def test_a_saved_patch_whose_bytes_changed_proves_nothing(copies):
     assert any(tss.get_source_bytes(copies[0], "finished", s["path"]) == b"saved\n" for s in sources if "/blobs/" in s["path"])
 
 
-def test_ignored_and_oversized_files_the_patch_left_out_keep_the_copy(copies):
+def test_an_ignored_file_the_patch_left_out_goes_with_the_copy_and_is_listed(copies):
     handle = _copy(copies)
     path = Path(handle.path)
     (path / ".gitignore").write_text("secret.txt\n", encoding="utf-8")
     (path / "secret.txt").write_text("only here\n", encoding="utf-8")
     assert _capture(copies, handle)["status"] == "ready_with_changes"
-    assert _prune(copies)["removed"] == 0 and (path / "secret.txt").is_file()
+    assert _prune(copies)["removed"] == 1 and not path.exists()
+    assert _released_ignored(copies) == {"secret.txt": len("only here\n")}
 
 
 def test_a_good_capture_lets_text_links_modes_and_an_edited_binary_go(copies):
@@ -378,8 +354,8 @@ def test_a_file_result_whose_mode_changed_after_its_capture_keeps_the_copy(copie
     assert m["files"]["blob.bin"]["mode"] & 0o755 == 0o755
 
 
-def test_a_file_result_made_read_only_after_its_capture_keeps_the_copy(copies):
-    """Read-only mode changes are preserved in auto-captured manifest; non-cache ignored work still holds."""
+def test_a_file_result_made_read_only_after_its_capture_is_captured_and_released_with_an_ignored_file(copies):
+    """A read-only mode change is auto-captured; an ignored file beside it goes with the copy."""
     from ouroboros import workspace_residual as proof
 
     handle = _copy(copies)
@@ -394,8 +370,9 @@ def test_a_file_result_made_read_only_after_its_capture_keeps_the_copy(copies):
         assert proof.plain_copy_verdict(row, copies[0])["reason"] == "auto_capture_ready"
         (Path(handle.path) / ".gitignore").write_text("keep.env\n", encoding="utf-8")
         (Path(handle.path) / "keep.env").write_text("TOKEN=1\n", encoding="utf-8")
-        assert proof.plain_copy_verdict(row, copies[0])["reason"] == proof.CAPTURE_UNPROVEN
-        assert _prune(copies)["removed"] == 0 and blob.is_file()
+        assert proof.plain_copy_verdict(row, copies[0])["reason"] == "auto_capture_ready"
+        assert _prune(copies)["removed"] == 1 and not blob.exists()
+        assert _released_ignored(copies) == {"keep.env": len("TOKEN=1\n")}
     finally:
         if blob.exists():
             blob.chmod(saved)
@@ -444,8 +421,8 @@ def _artifact_identity(path):
 
 
 @pytest.mark.parametrize("rel", [".venv/bin/python", "ignored.log", "scratch.tmp"])
-def test_what_no_capture_holds_keeps_the_copy_beside_a_saved_file_result(copies, rel):
-    """Non-cache ignored files (and unverified ``.venv`` without ``pyvenv.cfg``) stay held for manual Free."""
+def test_ignored_files_beside_a_saved_file_result_go_with_the_copy_and_are_listed(copies, rel):
+    """Ignored files (a ``.venv`` without ``pyvenv.cfg`` too) go with the copy, listed with their sizes."""
     (copies[1] / ".gitignore").write_text(".venv/\n*.log\n*.tmp\n", encoding="utf-8")
     handle = _copy(copies)
     path = Path(handle.path)
@@ -454,7 +431,8 @@ def test_what_no_capture_holds_keeps_the_copy_beside_a_saved_file_result(copies,
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_bytes(b"only here")
     _capture(copies, handle)
-    assert _prune(copies)["removed"] == 0 and target.read_bytes() == b"only here"
+    assert _prune(copies)["removed"] == 1 and not path.exists()
+    assert _released_ignored(copies) == {rel: len(b"only here")}
 
 
 def _counted_hashing(monkeypatch):
@@ -525,10 +503,9 @@ def test_a_gone_checkout_with_nothing_on_its_branch_takes_the_branch_along(copie
     assert handle.branch not in _git(copies[1], "branch", "--list")
 
 
-def test_the_preview_keeps_an_unsaved_copy_out_of_the_free_groups_and_the_run_keeps_it(copies):
+def test_the_preview_keeps_a_copy_holding_a_nested_repository_out_of_the_free_groups_and_the_run_keeps_it(copies):
     handle, clean = _copy(copies), _copy(copies, "clean")
-    (Path(handle.path) / ".gitignore").write_text("work.txt\n", encoding="utf-8")
-    (Path(handle.path) / "work.txt").write_text("only here\n", encoding="utf-8")
+    _init_repo(Path(handle.path) / "nested")
     owner = _owner({"finished": False, "clean": False})
     view = _preview(owner, copies[0], copies[0].parent)
     group = _group(view, "working_copies")
@@ -632,21 +609,25 @@ def test_a_malformed_legacy_registry_is_archived_at_startup_and_its_folders_are_
 
 
 @pytest.mark.parametrize("rel", [".cache/inputs/held.txt", ".venv/owner_notes.txt", "scratch.tmp"])
-def test_a_body_candidate_keeps_what_only_a_name_called_disposable(candidate, rel):  # noqa: F811
-    """Fork 2A: verified ``.cache`` on finished candidate releases with disclosed receipt; non-cache excluded files stay held."""
+def test_a_body_candidate_saves_what_only_a_name_called_disposable_before_it_goes(candidate, rel, monkeypatch):  # noqa: F811
+    """A file Git does not ignore but the patch rules leave out (a cache or environment name included) is captured
+    byte-exact before the candidate goes; a failed capture keeps the candidate."""
+    from ouroboros import task_source_store as tss, workspace_residual
+
     ctx, data, scratch = candidate
     target = Path(ctx.repo_dir) / rel
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text("unique sentinel\n", encoding="utf-8")
-    if rel.startswith(".cache/"):
-        assert sw.prune_orphans(retention_days=0) == {"removed": 1, "kept": 0}
-        assert not Path(ctx.repo_dir).exists() and not scratch.exists()
-        return
-    assert sw.prune_orphans(retention_days=0) == {"removed": 0, "kept": 1}
+    with monkeypatch.context() as failing:
+        failing.setattr(workspace_residual, "capture_workspace_to_container",
+                        lambda *_a, **_k: (_ for _ in ()).throw(OSError("container unavailable")))
+        assert sw.prune_orphans(retention_days=0) == {"removed": 0, "kept": 1}
     assert target.read_text(encoding="utf-8") == "unique sentinel\n" and scratch.is_dir()
-    target.unlink()
-    assert sw.prune_orphans(retention_days=0) == {"removed": 1, "kept": 0}, "the allowed path, once nothing is left"
+    assert sw.prune_orphans(retention_days=0) == {"removed": 1, "kept": 0}
     assert not Path(ctx.repo_dir).exists() and not scratch.exists()
+    blobs = {tss.get_source_bytes(data, ctx.task_id, s["path"])
+             for s in tss.list_sources(data, ctx.task_id, category="workspace_residual") if "/blobs/" in s["path"]}
+    assert b"unique sentinel\n" in blobs
 
 
 def test_a_clean_body_candidate_and_its_declared_scratch_still_go(candidate):  # noqa: F811

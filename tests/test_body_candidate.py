@@ -693,13 +693,9 @@ def test_gc_removes_only_candidates_without_unique_work(body):
     _terminal(data, "gc-held")
     report = _expire_all()
 
-    # Verified rebuildable __pycache__ releases with clean; non-cache scratch.tmp stays held.
-    assert report["removed"] == 2
+    # Proven over and past retention, all three go: ignored bytecode is listed, scratch.tmp is captured first.
+    assert report["removed"] == 3
     assert not pathlib.Path(clean["path"]).exists() and not pathlib.Path(junk["path"]).exists()
-    assert pathlib.Path(held["path"]).is_dir() and env_root.is_dir()
-    (pathlib.Path(held["path"]) / "scratch.tmp").unlink()
-    assert _expire_all()["removed"] == 1
-
     assert not pathlib.Path(held["path"]).exists()
     assert not env_root.exists()
     assert git(serving, "branch", "--list", "candidate/*") == ""
@@ -750,11 +746,7 @@ def test_gc_preserves_dirty_untracked_ignored_binary_and_committed_work_before_d
     assert git(serving, "for-each-ref", body_candidate.PIN_PREFIX) == ""
     _terminal(data, "gc-unique")
 
-    # Fork 2A: non-cache ignored local-notes/ignored.md holds candidate rather than force-pinning into Git.
-    assert _expire_all() == {"removed": 0, "kept": 1}
-    assert (candidate / "local-notes/ignored.md").read_text() == "ignored but unique\n"
-    (candidate / "local-notes/ignored.md").unlink()
-
+    # The Git-ignored local-notes/ignored.md goes with the checkout, listed in its receipt, never pinned into Git.
     report = _expire_all()
 
     pin = body_candidate.PIN_PREFIX + bound["candidate_id"]
@@ -765,6 +757,13 @@ def test_gc_preserves_dirty_untracked_ignored_binary_and_committed_work_before_d
     shown = subprocess.run(["git", "show", f"{pin}:big.bin"], cwd=serving, capture_output=True, check=True).stdout
     assert shown == binary
     assert git(serving, "ls-tree", "-r", "--name-only", pin, "--", "ouroboros/gone.py") == ""
+    assert git(serving, "ls-tree", "-r", "--name-only", pin, "--", "local-notes") == ""
+    from ouroboros import task_source_store as tss
+
+    receipt = next(json.loads(tss.get_source_bytes(data, "gc-unique", row["path"]).decode("utf-8"))
+                   for row in tss.list_sources(data, "gc-unique", category="workspace_residual")
+                   if row["path"].endswith("/residual_receipt.json"))
+    assert receipt["released_ignored"] == [{"path": "local-notes/ignored.md", "size": len("ignored but unique\n")}]
     # The reviewed commits stay on their branch; nothing reached the serving tree.
     assert git(serving, "rev-parse", bound["branch"]) == tip
     assert git(serving, "status", "--porcelain") == ""

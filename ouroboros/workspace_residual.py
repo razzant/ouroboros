@@ -1,9 +1,10 @@
-"""Workspace residual inspection, auto-capture, and rebuildable-cache release (Fork 2A).
+"""Workspace residual inspection, auto-capture, and release of Git-ignored content (Fork 2A).
 
 Replaces the legacy copy-capture proof module. Preview inspections write zero persistent task
 bytes (running ephemeral host-controlled Git indexes; safe for ``storage_free`` previews).
 Finished checkouts, body candidates, and review seats past retention auto-capture diffs, modes,
-and untracked files into ``sources.sqlite`` (SHA-256 verified) and release verified caches.
+and non-ignored untracked files into ``sources.sqlite`` (SHA-256 verified); Git-ignored content goes with
+the folder and is listed with sizes in the residual receipt.
 """
 
 from __future__ import annotations
@@ -33,16 +34,8 @@ from ouroboros.workspace_residual_git import (
 log = logging.getLogger(__name__)
 
 CAPTURE_UNPROVEN = "capture_unproven"
-NON_CACHE_IGNORED_REASON = "non_cache_ignored_residual"
 RESIDUAL_CATEGORY = "workspace_residual"
 _REGULAR, _EXECUTABLE, _SYMLINK = "100644", "100755", "120000"
-
-STANDARD_CACHE_DIRS = frozenset({
-    ".cache", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache",
-    ".tox", ".nox", ".uv-cache", ".parcel-cache", ".turbo",
-})
-_NODE_LOCKFILES = ("package.json", "package-lock.json", "pnpm-lock.yaml", "yarn.lock", "bun.lockb", "bun.lock")
-_KEPT_UNHELD: Dict[str, tuple] = {}
 
 
 def _stat_of(path: pathlib.Path) -> Optional[List[int]]:
@@ -53,76 +46,52 @@ def _stat_of(path: pathlib.Path) -> Optional[List[int]]:
     return [seen.st_mode, seen.st_size, seen.st_dev, seen.st_ino, seen.st_mtime_ns, seen.st_ctime_ns]
 
 
-def _find_special_file(workspace_root: pathlib.Path, current: Optional[pathlib.Path] = None) -> Optional[str]:
-    """Return relative path of any FIFO/socket/device or unreadable dir outside verified caches."""
+def _find_special_file(workspace_root: pathlib.Path, work: Mapping[str, Any]) -> Optional[str]:
+    """Return the relative path of a FIFO/socket/device or unreadable entry outside Git-ignored content.
+
+    Git-ignored files, and directories that hold only Git-ignored files, go with the folder, so the walk skips them;
+    an entry Git could not list (an unreadable directory, a special file) elsewhere is reported.
+    """
     root = pathlib.Path(workspace_root)
-    cur = root if current is None else current
-    try:
-        with os.scandir(cur) as listing:
-            for entry in listing:
-                name = entry.name
-                if name == ".git":
-                    continue
-                ep = pathlib.Path(entry.path)
-                rel = ep.relative_to(root).as_posix()
-                try:
-                    st = ep.lstat()
-                except OSError:
-                    return rel
-                if stat.S_ISLNK(st.st_mode) or stat.S_ISREG(st.st_mode):
-                    continue
-                if stat.S_ISDIR(st.st_mode):
-                    if is_rebuildable_cache_path(root, rel):
+    ignored = {str(rel).rstrip("/") for rel in work.get("ignored") or ()}
+
+    def parents(paths: Any) -> set:
+        return {parent.as_posix() for rel in paths for parent in pathlib.PurePosixPath(str(rel)).parents if parent.as_posix() != "."}
+
+    captured = parents([*(work.get("tracked") or ()), *(work.get("untracked") or ())])
+    released = ignored | (parents(ignored) - captured)
+
+    def walk(cur: pathlib.Path) -> Optional[str]:
+        try:
+            with os.scandir(cur) as listing:
+                for entry in listing:
+                    if entry.name == ".git":
                         continue
-                    if nested := _find_special_file(root, ep):
-                        return nested
-                    continue
-                return rel
-    except OSError:
-        return "." if cur == root else cur.relative_to(root).as_posix()
-    return None
+                    ep = pathlib.Path(entry.path)
+                    rel = ep.relative_to(root).as_posix()
+                    if rel in released:
+                        continue
+                    try:
+                        st = ep.lstat()
+                    except OSError:
+                        return rel
+                    if stat.S_ISLNK(st.st_mode) or stat.S_ISREG(st.st_mode):
+                        continue
+                    if stat.S_ISDIR(st.st_mode):
+                        if nested := walk(ep):
+                            return nested
+                        continue
+                    return rel
+        except OSError:
+            return "." if cur == root else cur.relative_to(root).as_posix()
+        return None
+
+    return walk(root)
 
 
 def is_nested_repository_entry(workspace_root: pathlib.Path, rel_path: str) -> bool:
-    """An ignored directory entry holding a ``.git`` (Git lists a nested repository as one entry): never a cache."""
+    """An ignored directory entry holding a ``.git`` (Git lists a nested repository as one entry): held, never released."""
     return os.path.lexists(pathlib.Path(workspace_root) / str(rel_path).rstrip("/") / ".git")
-
-
-def is_rebuildable_cache_path(workspace_root: pathlib.Path, rel_path: str) -> bool:
-    """True only when ``rel_path`` sits inside a structurally verified rebuildable cache."""
-    parts = pathlib.PurePosixPath(str(rel_path).lstrip("/")).parts
-    if not parts or any(part in ("", ".", "..") for part in parts):
-        return False
-    root = pathlib.Path(workspace_root)
-    if root.is_symlink():
-        return False
-    leaf = root.joinpath(*parts)
-    if is_nested_repository_entry(root, rel_path):
-        return False
-    max_dir_idx = len(parts) if (not leaf.is_symlink() and leaf.is_dir()) else len(parts) - 1
-    for idx in range(max_dir_idx):
-        name = parts[idx]
-        candidate = root.joinpath(*parts[: idx + 1])
-        if candidate.is_symlink():
-            return False
-        if not candidate.is_dir():
-            continue
-        if name in STANDARD_CACHE_DIRS:
-            return True
-        cfg = candidate / "pyvenv.cfg"
-        if name in (".venv", "venv") and not cfg.is_symlink() and cfg.is_file():
-            return True
-        if name == "node_modules" and any(not (candidate.parent / lf).is_symlink() and (candidate.parent / lf).is_file() for lf in _NODE_LOCKFILES):
-            return True
-    return False
-
-
-def classify_ignored_paths(workspace_root: pathlib.Path, rel_paths: List[str]) -> Tuple[List[str], List[str]]:
-    """Split paths into ``(rebuildable_caches, non_cache_ignored)`` via structural markers."""
-    caches, non_cache, root = [], [], pathlib.Path(workspace_root)
-    for rel in sorted(set(rel_paths)):
-        (caches if is_rebuildable_cache_path(root, rel) else non_cache).append(rel)
-    return caches, non_cache
 
 
 def _branch_may_hold_commits(row: Dict[str, Any], base: str) -> bool:
@@ -153,18 +122,6 @@ def _keeps_commits(row: Dict[str, Any], tip: str, base: str) -> Optional[bool]:
     except Exception:
         return None
     return True if held else None
-
-
-def _task_stamp(row: Dict[str, Any], data_dir: Optional[Any]) -> Optional[Tuple[int, str]]:
-    if not row.get("task_id"):
-        return None
-    try:
-        from ouroboros.subagent_worktrees import _data_dir
-        from ouroboros.task_store import signature
-
-        return signature(_data_dir(data_dir), str(row["task_id"]))
-    except Exception:
-        return None
 
 
 def _manifest(path: pathlib.Path, row: Dict[str, Any], base: str, data_dir: Optional[Any]) -> Tuple[Optional[Dict[str, Any]], pathlib.Path]:
@@ -377,17 +334,17 @@ def _put_verified_file(data_root: pathlib.Path, tid: str, rel_path: str, file_pa
     return str(res["sha256"]), int(res["size"])
 
 
-def _cache_receipt_bytes(path: pathlib.Path, caches: List[str]) -> bytes:
-    receipt = {"schema": 1, "policy": "fork_2a_rebuildable_caches", "path": str(path),
-               "released_caches": [{"path": rel, "size": (path / rel).lstat().st_size if (path / rel).is_file() else 0} for rel in caches]}
+def _ignored_receipt_bytes(path: pathlib.Path, ignored: List[str]) -> bytes:
+    receipt = {"schema": 1, "policy": "git_ignored_released", "path": str(path),
+               "released_ignored": [{"path": rel, "size": (path / rel).lstat().st_size if (path / rel).is_file() else 0} for rel in ignored]}
     return (utils.json_dumps_utf8(receipt, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
 
 
 def capture_workspace_to_container(
-    data_root: pathlib.Path, task_id: str, path: pathlib.Path, work: Dict[str, Any], caches: List[str],
+    data_root: pathlib.Path, task_id: str, path: pathlib.Path, work: Dict[str, Any], ignored: List[str],
     *, source_tag: str, record_receipt: bool = True, commit_base: str = "", git: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """Persist diffs, staged/working deltas, files, commits, and cache receipt into ``sources.sqlite``."""
+    """Persist diffs, staged/working deltas, files, commits, and the receipt of released ignored entries into ``sources.sqlite``."""
     from ouroboros import task_source_store as tss
 
     if path.is_symlink() or not path.is_dir() or ((path / ".git").is_symlink() and not (git and git.get("objects"))):
@@ -400,7 +357,7 @@ def capture_workspace_to_container(
     has_exp_override = "_expected_untracked" in work and set(exp_untracked or ()) != set(work.get("untracked") or ())
     before_work_fp = _work_fingerprint(path, work, git=git, index_bytes=before_idx) if has_exp_override else before_all_fp
     all_paths = sorted(set(work.get("tracked") or []) | set(work.get("untracked") or []))
-    if special := _find_special_file(path):
+    if special := _find_special_file(path, work):
         raise ResidualCaptureRefused(CAPTURE_UNPROVEN, f"special file cannot be captured: {special}")
     if held_gitlinks := work.get("held_gitlinks"):
         raise ResidualCaptureRefused("nested_repository", f"changed or populated gitlink cannot be captured: {held_gitlinks[0]}")
@@ -435,8 +392,8 @@ def capture_workspace_to_container(
         m_bytes = (utils.json_dumps_utf8(m_doc, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
         r_bytes: Optional[bytes] = None
         receipt_rel = ""
-        if record_receipt and caches:
-            r_bytes = _cache_receipt_bytes(path, caches)
+        if record_receipt and ignored:
+            r_bytes = _ignored_receipt_bytes(path, ignored)
             receipt_rel = f"{RESIDUAL_CATEGORY}/{source_tag}/residual_receipt.json"
 
         # Verify workspace immutability (including what staging actually read) BEFORE publishing into sources.sqlite.
@@ -476,22 +433,19 @@ def capture_workspace_to_container(
         with contextlib.suppress(OSError, ValueError):
             tss.record_write_amp(data_root, logical_bytes=totals[0], stored_bytes=totals[1],
                                  category=RESIDUAL_CATEGORY, writes=totals[2])
-    return {"manifest": m_rel, "receipt": receipt_rel, "captured_count": len(entries), "released_caches": len(caches), **({"bundle": bundle_rel} if bundle_rel else {})}
+    return {"manifest": m_rel, "receipt": receipt_rel, "captured_count": len(entries), "released_ignored": len(ignored), **({"bundle": bundle_rel} if bundle_rel else {})}
 
 
 def plain_copy_verdict(row: Dict[str, Any], data_dir: Optional[Any] = None, *, prepare: bool = False) -> Dict[str, Any]:
     """Judge plain copy cleanup/auto-capture; ``prepare=False`` writes zero persistent task bytes (safe for previews)."""
-    from ouroboros.owner_keep import OWNER_KEEP
     from ouroboros.subagent_worktrees import _data_dir
     from ouroboros.task_results import load_task_result
 
     path, base = pathlib.Path(str(row.get("path") or "")), str(row.get("base_sha") or "")
-    _KEPT_UNHELD.pop(str(path), None)
     if not path.is_dir():
         return {"remove": True, "keep_branch": _branch_may_hold_commits(row, base), "reason": "checkout_missing"}
     keep = {"remove": False, "keep_branch": True, "reason": CAPTURE_UNPROVEN}
     try:
-        stamp = _task_stamp(row, data_dir)
         work = safe_checkout_work(path, readonly=not prepare)
         if not work.get("tip"):
             return keep
@@ -511,19 +465,14 @@ def plain_copy_verdict(row: Dict[str, Any], data_dir: Optional[Any] = None, *, p
                     return keep
         if any(is_nested_repository_entry(path, rel) for rel in work["ignored"]):
             return {**keep, "residual_class": "nested_repository"}
-        caches, non_cache = classify_ignored_paths(path, work["ignored"])
-        if non_cache:
-            if stamp is not None and (fact := _stat_of(path / non_cache[0])) is not None and not isinstance(result.get(OWNER_KEEP), dict):
-                _KEPT_UNHELD[str(path)] = (os.getpid(), str(row.get("task_id") or ""), non_cache[0], stamp, fact)
-            return {**keep, "residual_class": NON_CACHE_IGNORED_REASON, "non_cache_ignored": non_cache}
-
+        ignored = list(work["ignored"])
         has_commits = bool(not base or work["tip"] != base)
         unique_paths = [*work["tracked"], *work["untracked"]]
-        if _find_special_file(path):
+        if _find_special_file(path, work):
             return {**keep, "residual_class": CAPTURE_UNPROVEN}
         if work.get("held_gitlinks"):
             return {**keep, "residual_class": "nested_repository"}
-        if not unique_paths and not caches and not has_commits and not kb:
+        if not unique_paths and not ignored and not has_commits and not kb:
             return {"remove": True, "keep_branch": False, "reason": "no_unique_work"}
         for rel in unique_paths:
             try:
@@ -536,14 +485,14 @@ def plain_copy_verdict(row: Dict[str, Any], data_dir: Optional[Any] = None, *, p
                 return {**keep, "residual_class": CAPTURE_UNPROVEN}
         staged_div = safe_staged_diverging_paths(path, readonly=not prepare)
         if not prepare:
-            if not has_commits and unique_paths and not caches and base and not staged_div and _captured_readonly_holds(path, row, unique_paths, base, data_dir):
+            if not has_commits and unique_paths and not ignored and base and not staged_div and _captured_readonly_holds(path, row, unique_paths, base, data_dir):
                 return {"remove": True, "keep_branch": kb, "reason": "capture_holds"}
-            return {"remove": True, "keep_branch": kb, "reason": "auto_capture_ready" if unique_paths or caches else "commits_only", "residual_caches": caches}
-        if not has_commits and unique_paths and not caches and base and not staged_div and not _unsaved_paths(path, row, unique_paths, base, data_dir):
+            return {"remove": True, "keep_branch": kb, "reason": "auto_capture_ready" if unique_paths or ignored else "commits_only", "residual_ignored": ignored}
+        if not has_commits and unique_paths and not ignored and base and not staged_div and not _unsaved_paths(path, row, unique_paths, base, data_dir):
             return {"remove": True, "keep_branch": kb, "reason": "capture_holds"}
         tag = hashlib.sha256(f"{path}:{row.get('branch') or ''}".encode("utf-8", "replace")).hexdigest()[:12]
         c_base = "__root__" if (has_commits and not base) else (base if has_commits else "")
-        capture = capture_workspace_to_container(resolved_data, str(row.get("task_id") or ""), path, work, caches, source_tag=f"copy-{tag}", commit_base=c_base)
+        capture = capture_workspace_to_container(resolved_data, str(row.get("task_id") or ""), path, work, ignored, source_tag=f"copy-{tag}", commit_base=c_base)
         return {"remove": True, "keep_branch": kb, "reason": "auto_captured_residual", "capture": capture}
     except ResidualCaptureRefused as exc:
         return {**keep, "residual_class": exc.reason}
@@ -552,39 +501,39 @@ def plain_copy_verdict(row: Dict[str, Any], data_dir: Optional[Any] = None, *, p
         return keep
 
 
-def record_body_candidate_caches(data_dir: Any, row: Dict[str, Any], verdict: Dict[str, Any]) -> None:
-    """Best effort: name the rebuildable caches a removed body candidate takes with it (its pin holds its work)."""
-    caches = list(verdict.get("caches") or ())
-    if not caches:
+def _body_tag(row: Dict[str, Any]) -> str:
+    return f"body-{str(row.get('candidate_id') or 'cand')[:12]}"
+
+
+def capture_body_candidate_residual(data_dir: Any, row: Dict[str, Any]) -> bool:
+    """Capture a body candidate's changed tracked files and every non-ignored untracked file (those the patch rules
+    exclude included) byte-exact into its task's container, with the receipt of the Git-ignored entries it releases."""
+    path = pathlib.Path(str(row.get("path") or ""))
+    try:
+        work = safe_checkout_work(path)
+        if not work.get("tip"):
+            return False
+        capture_workspace_to_container(pathlib.Path(data_dir), str(row.get("task_id") or ""), path, work, list(work["ignored"]),
+                                       source_tag=_body_tag(row))
+        return True
+    except Exception:
+        log.warning("Body candidate %s residual not captured", row.get("path"), exc_info=True)
+        return False
+
+
+def record_body_candidate_ignored(data_dir: Any, row: Dict[str, Any], verdict: Dict[str, Any]) -> None:
+    """Best effort: list the Git-ignored entries a removed body candidate takes with it (its pin holds its work)."""
+    ignored = list(verdict.get("ignored") or ())
+    if not ignored:
         return
     try:
         path = pathlib.Path(str(row["path"]))
-        tag = f"body-{str(row.get('candidate_id') or 'cand')[:12]}"
+        tag = _body_tag(row)
         tid, c_path = _container_target(pathlib.Path(data_dir), str(row.get("task_id") or ""), f"{path}:{tag}")
-        _put_verified_bytes(pathlib.Path(data_dir), tid, f"{RESIDUAL_CATEGORY}/{tag}/residual_receipt.json", _cache_receipt_bytes(path, caches),
+        _put_verified_bytes(pathlib.Path(data_dir), tid, f"{RESIDUAL_CATEGORY}/{tag}/residual_receipt.json", _ignored_receipt_bytes(path, ignored),
                             source_id=f"{tag}-receipt", c_path=c_path, totals=[0, 0, 0])
     except Exception:
-        log.warning("Body candidate cache receipt not recorded for %s", row.get("path"), exc_info=True)
-
-
-def kept_as_before(row: Dict[str, Any], data_dir: Optional[Any] = None) -> bool:
-    """In-process cached hold verification for non-cache ignored paths."""
-    path = str(pathlib.Path(str(row.get("path") or "")))
-    seen = _KEPT_UNHELD.get(path)
-    stamp = _task_stamp(row, data_dir) if seen is not None else None
-    if stamp is None:
-        return False
-    try:
-        same = seen[:2] == (os.getpid(), str(row.get("task_id") or "")) and stamp == seen[3] and _stat_of(pathlib.Path(path) / seen[2]) == seen[4]
-    except OSError:
-        same = False
-    if not same:
-        _KEPT_UNHELD.pop(path, None)
-    return same
-
-
-def forget_kept(path: Any) -> None:
-    _KEPT_UNHELD.pop(str(pathlib.Path(str(path or ""))), None)
+        log.warning("Body candidate receipt of ignored entries not recorded for %s", row.get("path"), exc_info=True)
 
 
 def plain_copy_branch(row: Dict[str, Any], branch: str, *, root: pathlib.Path, data_dir: Optional[Any], live: Any) -> Optional[str]:
@@ -662,29 +611,21 @@ def _unsaved_paths_readonly(path: pathlib.Path, row: Dict[str, Any], unique: Lis
 
 def discard_offer(row: Dict[str, Any], data_dir: Optional[Any], live: Any, root: pathlib.Path) -> Dict[str, Any]:
     """Free-page discard offer for held copies (zero persistent task writes; matching ``storage_free_view`` keys)."""
-    from ouroboros import body_candidate, subagent_worktrees as sw
-
     path = pathlib.Path(str(row.get("path") or ""))
     if refusal := _discard_refusal(row, path, data_dir, live, root):
         return {"refusal": refusal}
     keep_branch, commits_alone = False, False
     try:
         work = safe_checkout_work(path, readonly=True)
-        if work.get("held_gitlinks"):
+        if work.get("held_gitlinks") or any(is_nested_repository_entry(path, rel) for rel in work["ignored"]):
             return {"refusal": "nested_repository"}
-        if row.get("kind") == sw._KIND_BODY_CANDIDATE:
-            unique = body_candidate.unique_work(row, raw=work)
-            _, unsaved = classify_ignored_paths(path, list(unique.get("excluded") or []))
-            keep_branch = body_candidate.has_unique_work(unique)
-        else:
-            base = str(row.get("base_sha") or "")
-            caches, _ = classify_ignored_paths(path, work["ignored"])
-            all_unsaved = _unsaved_paths_readonly(path, row, [*work["tracked"], *work["untracked"], *work["ignored"]], base, data_dir)
-            unsaved = sorted((set(all_unsaved) | set(safe_staged_diverging_paths(path, readonly=True))) - set(caches))
-            keep_branch = _keeps_commits(row, work["tip"], base)
-            if keep_branch is None:
-                return {"refusal": "commits_unprotected"}
-            commits_alone = bool(not base or work["tip"] != base)
+        base = str(row.get("base_sha") or "")
+        all_unsaved = _unsaved_paths_readonly(path, row, [*work["tracked"], *work["untracked"]], base, data_dir)
+        unsaved = sorted(set(all_unsaved) | set(safe_staged_diverging_paths(path, readonly=True)))
+        keep_branch = _keeps_commits(row, work["tip"], base)
+        if keep_branch is None:
+            return {"refusal": "commits_unprotected"}
+        commits_alone = bool(not base or work["tip"] != base)
         if not unsaved and not commits_alone:
             return {"refusal": "nothing_unsaved"}
         sizes: Dict[str, int] = {}
@@ -715,11 +656,10 @@ def discard_unsaved_copy(
     data_dir: Optional[Any] = None, live: Any, reasons: Optional[Dict[str, str]] = None,
 ) -> bool:
     """Explicit owner discard under the copy's record lock."""
-    from ouroboros import body_candidate, subagent_worktrees as sw
+    from ouroboros import subagent_worktrees as sw
 
     reasons = {} if reasons is None else reasons
     path, row, root = str(preview.get("path") or ""), dict(preview), sw._resolve_root(worktree_root)
-    is_body = preview.get("kind") == sw._KIND_BODY_CANDIDATE
     if sw._record_at(path, data_dir, op="discard_unsaved") != preview:
         reasons[path] = "changed"
         return False
@@ -730,22 +670,14 @@ def discard_unsaved_copy(
     if not idle:
         reasons[path] = "not_proven_over"
         return False
-    verdict: Dict[str, Any] = {}
-    if is_body:
-        verdict = body_candidate.retention_verdict(row, expired=True, data_dir=data_dir, discard_excluded=True)
-        if not verdict["remove"]:
-            reasons[path] = verdict["reason"]
-            return False
 
     def holds(match: Dict[str, Any], branch: str) -> Optional[str]:
         offer = discard_offer(match, data_dir, lambda _: False, root)
         refusal = offer["refusal"] or ("" if offer["signature"] == signature else "changed")
-        if not refusal and is_body and not body_candidate.verdict_holds(match, verdict, data_dir=data_dir):
-            refusal = "changed"
         if refusal:
             reasons[path] = refusal
             return None
-        return "" if (verdict.get("keep_branch") if is_body else offer["keep_branch"]) else branch
+        return "" if offer["keep_branch"] else branch
 
     return bool(sw._retire_worktree(row, root, data_dir, str(row.get("branch") or ""), holds=holds, reasons=reasons))
 

@@ -252,51 +252,54 @@ def test_locked_worktree_removal_and_real_gate_root_preflight_sweep(tmp_path, mo
     assert retire_synthetic_retention(retained_w, "keep w marker")
 
 
-def test_fork_2a_caches_vs_held_residuals_and_seat_release(tmp_path, monkeypatch):
+def _ignored_copy(data: Path, repo: Path, wtroot: Path, task_id: str) -> tuple:
+    handle = sw.provision_worktree(repo_dir=repo, task_id=task_id, worktree_root=wtroot, data_dir=data)
+    seed_result(data, task_id, {"id": task_id, "task_id": task_id, "status": "completed"})
+    path = Path(handle.path)
+    (path / ".gitignore").write_text("dist/\n.coverage\n.env\ndata/\n.venv/\n", encoding="utf-8")
+    (path / "a.txt").write_bytes(b"changed tracked\n")
+    (path / "new.txt").write_bytes(b"new work\n")
+    ignored = {"dist/app.js": b"bundle()", ".coverage": b"cov", ".env": b"API_KEY=x\n", "data/local.sqlite": b"sqlite-bytes",
+               ".venv/lib/site.py": b"venv"}
+    for rel, raw in ignored.items():
+        (path / rel).parent.mkdir(parents=True, exist_ok=True)
+        (path / rel).write_bytes(raw)
+    return handle, path, ignored
+
+
+def test_finished_copy_captures_its_work_releases_every_ignored_entry_listed_and_seat_release(tmp_path, monkeypatch):
+    from ouroboros import owner_keep
+
     data, repo, wtroot = tmp_path / "data", tmp_path / "repo", tmp_path / "wtroot"
     _init_repo(repo)
     data.mkdir()
     monkeypatch.setenv("OUROBOROS_DATA_DIR", str(data))
     monkeypatch.setenv("OUROBOROS_SUBAGENT_WORKTREE_ROOT", str(wtroot))
 
-    # 1. Verified rebuildable caches release with disclosed receipt; preview writes zero bytes.
-    h1 = sw.provision_worktree(repo_dir=repo, task_id="t-cache", worktree_root=wtroot, data_dir=data)
-    seed_result(data, "t-cache", {"id": "t-cache", "task_id": "t-cache", "status": "completed"})
-    p1 = Path(h1.path)
-    (p1 / ".gitignore").write_text(".venv/\nnode_modules/\n.cache/\n", encoding="utf-8")
-    (p1 / ".venv").mkdir()
-    (p1 / ".venv" / "pyvenv.cfg").write_text("home = /usr/bin\n", encoding="utf-8")
-    (p1 / "package.json").write_text('{"name":"x"}', encoding="utf-8")
-    (p1 / "node_modules" / "pkg").mkdir(parents=True)
-    (p1 / "node_modules" / "pkg" / "index.js").write_text("module.exports = 1;\n", encoding="utf-8")
-    (p1 / ".cache").mkdir()
-    (p1 / ".cache" / "c.bin").write_bytes(b"123")
-
+    # 1. Past retention and proven over: the tracked change and the new file are captured byte-exact, the copy goes
+    # with every Git-ignored entry, and its receipt names each one with its size; the preview writes zero bytes.
+    h1, p1, ignored = _ignored_copy(data, repo, wtroot, "t-ignored")
     verdict_preview = wr.plain_copy_verdict(sw._record_at(h1.path, data), data, prepare=False)
-    assert verdict_preview["remove"] is True and not tss.container_path_for_task(data, "t-cache").exists()
-
+    assert verdict_preview["remove"] is True and verdict_preview["reason"] == "auto_capture_ready"
+    assert not tss.container_path_for_task(data, "t-ignored").exists()
     assert sw.prune_orphans(data_dir=data, worktree_root=wtroot, retention_days=0, live=lambda _t: False)["removed"] == 1
     assert not p1.exists()
-    sources = tss.list_sources(data, "t-cache", category="workspace_residual")
-    receipt = next(json.loads(tss.get_source_bytes(data, "t-cache", s["path"]).decode("utf-8"))
+    sources = tss.list_sources(data, "t-ignored", category="workspace_residual")
+    receipt = next(json.loads(tss.get_source_bytes(data, "t-ignored", s["path"]).decode("utf-8"))
                    for s in sources if s["path"].endswith("/residual_receipt.json"))
-    released = {item["path"] for item in receipt["released_caches"]}
-    assert any(p.startswith(".venv/") for p in released)
-    assert any(p.startswith("node_modules/") for p in released)
+    assert {item["path"]: item["size"] for item in receipt["released_ignored"]} == {rel: len(raw) for rel, raw in ignored.items()}
+    blobs = {tss.get_source_bytes(data, "t-ignored", s["path"]) for s in sources if "/blobs/" in s["path"]}
+    assert {b"changed tracked\n", b"new work\n"} <= blobs
 
-    # 2. Fake .venv, ungrounded node_modules, and .gitignore'd .env stay held for manual Free.
-    h2 = sw.provision_worktree(repo_dir=repo, task_id="t-hold", worktree_root=wtroot, data_dir=data)
-    seed_result(data, "t-hold", {"id": "t-hold", "task_id": "t-hold", "status": "completed"})
-    p2 = Path(h2.path)
-    (p2 / ".gitignore").write_text(".venv/\nnode_modules/\n.env\n", encoding="utf-8")
-    (p2 / ".venv").mkdir()
-    (p2 / ".venv" / "secret.bin").write_bytes(b"no pyvenv.cfg")
-    (p2 / "node_modules").mkdir()
-    (p2 / "node_modules" / "data.bin").write_bytes(b"no lockfile")
-    (p2 / ".env").write_text("API_KEY=keepme\n", encoding="utf-8")
-    assert sw.prune_orphans(data_dir=data, worktree_root=wtroot, retention_days=0, live=lambda _t: False)["removed"] == 0
-    offer = wr.discard_offer(sw._record_at(h2.path, data), data, lambda _t: False, wtroot)
-    assert not offer["refusal"] and {p for p, _ in offer["unsaved"]} >= {".env", ".venv/secret.bin", "node_modules/data.bin"}
+    # 2. The same copy stays whole while its task runs, inside the retention window and under the owner's Keep.
+    h2, p2, _ = _ignored_copy(data, repo, wtroot, "t-held")
+    assert sw.prune_orphans(data_dir=data, worktree_root=wtroot, retention_days=0, live=lambda _t: True)["removed"] == 0
+    assert sw.prune_orphans(data_dir=data, worktree_root=wtroot, retention_days=30, live=lambda _t: False)["removed"] == 0
+    owner_keep.set_owner_keep(data, "t-held", keep=True, source={"basis": "test"})
+    reasons: dict = {}
+    assert sw.prune_orphans(data_dir=data, worktree_root=wtroot, retention_days=0, live=lambda _t: False, reasons=reasons)["removed"] == 0
+    assert reasons == {h2.path: owner_keep.OWNER_KEEP} and (p2 / "data" / "local.sqlite").read_bytes() == b"sqlite-bytes"
+    assert not tss.container_path_for_task(data, "t-held").exists()
 
     # 3. Review seat auto-capture captures uncommitted work + durable receipt clearing seat_capture_owed.
     seat_home = review_checking.seat_dir(data, "t-seat", "seat-1")
@@ -367,22 +370,36 @@ def test_residual_safety_nested_repo_staged_index_detached_commit_and_fifo(tmp_p
     assert v_det["remove"] is False and v_det["reason"] == "commits_unprotected"
 
 
-def test_body_candidate_holds_ordinary_ignored_file_and_review_seat_cutoff(tmp_path):
+def test_body_candidate_captures_files_the_patch_rules_exclude_and_releases_ignored_ones(tmp_path, monkeypatch):
     data, repo = tmp_path / "data", tmp_path / "repo"
     _init_repo(repo)
     data.mkdir()
 
-    # Body candidate holds .gitignore'd private-notes.txt via unproven_excluded_inputs (not force-pinned).
     cand = tmp_path / "body_cand"
     _git(repo, "worktree", "add", "-b", "cand-b", str(cand))
     (cand / ".gitignore").write_text("private-notes.txt\n", encoding="utf-8")
     _git(cand, "add", ".gitignore")
     _git(cand, "commit", "-m", "ignore private notes")
-    (cand / "private-notes.txt").write_text("do not delete\n", encoding="utf-8")
+    (cand / "private-notes.txt").write_text("ignored notes\n", encoding="utf-8")
+    (cand / "scratch.tmp").write_bytes(b"excluded but not ignored\n")
     seed_result(data, "t-body", {"id": "t-body", "task_id": "t-body", "status": "completed"})
     row = {"path": str(cand), "repo_dir": str(repo), "task_id": "t-body", "branch": "cand-b", "candidate_id": "c1"}
+
+    # A failed capture of the non-ignored excluded file keeps the candidate, and writes nothing.
+    with monkeypatch.context() as failing:
+        failing.setattr(wr, "capture_workspace_to_container", lambda *_a, **_k: (_ for _ in ()).throw(OSError("disk")))
+        held = body_candidate.retention_verdict(row, expired=True, data_dir=data)
+    assert held["remove"] is False and held["reason"] == "unproven_excluded_inputs"
+
+    # Captured: scratch.tmp reads back byte-exact from the task's container; the ignored file is listed, not captured.
     verdict = body_candidate.retention_verdict(row, expired=True, data_dir=data)
-    assert verdict["remove"] is False and verdict["reason"] == "unproven_excluded_inputs"
+    assert verdict["remove"] is True and verdict["reason"] == "preserved_on_pin" and "ignored" not in verdict
+    sources = tss.list_sources(data, "t-body", category="workspace_residual")
+    blobs = {tss.get_source_bytes(data, "t-body", s["path"]) for s in sources if "/blobs/" in s["path"]}
+    assert b"excluded but not ignored\n" in blobs and b"ignored notes\n" not in blobs
+    receipt = next(json.loads(tss.get_source_bytes(data, "t-body", s["path"]).decode("utf-8"))
+                   for s in sources if s["path"].endswith("/residual_receipt.json"))
+    assert receipt["released_ignored"] == [{"path": "private-notes.txt", "size": len(b"ignored notes\n")}]
 
 
 def test_large_stream_capture_bounded_memory_and_prepare_false_no_writes(tmp_path):
@@ -504,9 +521,6 @@ def test_backslash_branch_seat_retirement_and_custody_safety(tmp_path, monkeypat
     data, repo, wtroot = tmp_path / "data", tmp_path / "repo", tmp_path / "wtroot"
     _init_repo(repo)
     data.mkdir()
-
-    # 1. Literal POSIX backslash filename `.cache\notes.txt` is NOT a cache.
-    assert wr.is_rebuildable_cache_path(repo, r".cache\notes.txt") is False
 
     # 2. Detached HEAD at base with branch commit preserves keep_branch=True.
     h = sw.provision_worktree(repo_dir=repo, task_id="t-kb", worktree_root=wtroot, data_dir=data)
@@ -1219,35 +1233,6 @@ def test_filename_sanitization_discard_offer_capture_id_and_work_domain(tmp_path
     assert tss.get_source_bytes(data, "t-blob-trail", b_trail) == b"trailing-dot-bytes"
     assert tss.get_source_bytes(data, "t-blob-trail", b_dots) == b"all-dots-bytes"
 
-    # 2. discard_offer on body_candidate forwards raw=work to body_candidate.unique_work.
-    wt_bc = tmp_path / "wt_bc_raw"
-    _git(parent_repo, "worktree", "add", "-b", "bc-raw-br", str(wt_bc), base_sha)
-    (wt_bc / ".gitignore").write_text("*.ign\n", encoding="utf-8")
-    (wt_bc / "extra.txt").write_text("bc work\n", encoding="utf-8")
-    (wt_bc / "held.ign").write_text("ignored work\n", encoding="utf-8")
-    bc_row = {
-        "kind": sw._KIND_BODY_CANDIDATE,
-        "path": str(wt_bc),
-        "branch": "bc-raw-br",
-        "base_sha": base_sha,
-        "repo_dir": str(parent_repo),
-        "git_dir": str(parent_repo),
-        "task_id": "t-bc-raw",
-    }
-    seed_result(data, "t-bc-raw", {"id": "t-bc-raw", "task_id": "t-bc-raw", "status": "completed"})
-    seen_raw: list[dict] = []
-    real_unique_work = body_candidate.unique_work
-
-    def _spy_unique_work(row, *, raw=None):
-        seen_raw.append(raw)
-        return real_unique_work(row, raw=raw)
-
-    with monkeypatch.context() as mp:
-        mp.setattr(body_candidate, "unique_work", _spy_unique_work)
-        offer = wr.discard_offer(bc_row, data, lambda _tid: False, tmp_path)
-    assert offer["refusal"] == "" and len(seen_raw) == 1 and isinstance(seen_raw[0], dict) and "extra.txt" in (seen_raw[0].get("untracked") or [])
-    assert offer["keep_branch"] is True
-
     # 3. Keep-cleared receipted seat retry rebuilds the copy its receipt stands for, ignored outputs included;
     #    materializing=True remakes area even with Keep; a briefly held custody lock does not stop the retry.
     seed_result(data, "t-seat-keep-retry", {"id": "t-seat-keep-retry", "task_id": "t-seat-keep-retry", "status": "completed"})
@@ -1324,7 +1309,7 @@ def test_filename_sanitization_discard_offer_capture_id_and_work_domain(tmp_path
     (seat_h / "checking.json").write_text(json.dumps({"capture_id": "not-a-capture-id"}), encoding="utf-8")
     assert wrs.prepare_review_seat_release(data, "t-seat-capid", wt_seat, seat_h)["ok"] is False
 
-    # 6. Managed work_domain routes control ops through work_domain; symlinks never classify as caches.
+    # 6. Managed work_domain routes control ops through work_domain.
     ctrl_dir = tmp_path / "wd_control_parent"
     wd_events: list[str] = []
     with monkeypatch.context() as mp:
@@ -1360,20 +1345,6 @@ def test_filename_sanitization_discard_offer_capture_id_and_work_domain(tmp_path
     assert any(ev.startswith("write_file:HEAD") for ev in wd_events)
     assert any(ev.startswith("discard:") for ev in wd_events)
     assert any(ev.startswith("settle:") for ev in wd_events)
-
-    if hasattr(os, "symlink"):
-        wt_sym_c = tmp_path / "wt_sym_cache"
-        wt_sym_c.mkdir()
-        real_outside = tmp_path / "real_outside_venv"
-        (real_outside / "lib").mkdir(parents=True)
-        (real_outside / "pyvenv.cfg").write_text("home = /usr\n", encoding="utf-8")
-        (wt_sym_c / ".venv").symlink_to(real_outside)
-        assert wr.is_rebuildable_cache_path(wt_sym_c, ".venv/lib/foo.py") is False
-        real_venv = wt_sym_c / "venv"
-        (real_venv / "bin").mkdir(parents=True)
-        (real_venv / "pyvenv.cfg").write_text("home = /usr\n", encoding="utf-8")
-        (real_venv / "bin" / "python").symlink_to("/usr/bin/python3")
-        assert wr.is_rebuildable_cache_path(wt_sym_c, "venv/bin/python") is True
 
 
 def test_remote_ignored_post_receipt_tamper_work_domain_batch_and_posix_bytes(tmp_path: Path, monkeypatch):
@@ -1561,7 +1532,7 @@ def test_finished_copy_with_a_settings_value_is_captured_whole_and_released(tmp_
     assert tracked in blobs and untracked in blobs  # byte-exact, settings value and original text together
 
 
-def test_nested_repository_under_an_ignored_cache_dir_is_held_not_released_as_cache(tmp_path):
+def test_nested_repository_under_an_ignored_folder_is_held_and_the_rest_released(tmp_path):
     data, repo = tmp_path / "data", tmp_path / "repo"
     _init_repo(repo)
     (repo / ".gitignore").write_text(".cache/\n", encoding="utf-8")
@@ -1582,7 +1553,6 @@ def test_nested_repository_under_an_ignored_cache_dir_is_held_not_released_as_ca
     nested_wt, nested_row = copy("cache-clone")
     clone = nested_wt / ".cache" / "clone"
     _init_repo(clone)
-    assert wr.is_rebuildable_cache_path(nested_wt, ".cache/clone/") is False
     held = wr.plain_copy_verdict(nested_row, data, prepare=True)
     assert held["remove"] is False and held["residual_class"] == "nested_repository"
     assert clone.is_dir()
@@ -1591,7 +1561,7 @@ def test_nested_repository_under_an_ignored_cache_dir_is_held_not_released_as_ca
     released = wr.plain_copy_verdict(plain_row, data, prepare=True)
     assert released["remove"] is True and released["reason"] == "auto_captured_residual"
     receipt = json.loads(tss.get_source_bytes(data, "t-cache-only", released["capture"]["receipt"]).decode("utf-8"))
-    assert [item["path"] for item in receipt["released_caches"]] == [".cache/c.bin"]
+    assert [item["path"] for item in receipt["released_ignored"]] == [".cache/c.bin"]
 
 
 def test_sha256_repository_copy_is_released_clean_and_captured_dirty(tmp_path):

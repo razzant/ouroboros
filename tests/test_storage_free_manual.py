@@ -3,6 +3,7 @@ re-judged at the effect, and unreachable from the pool, the saved groups and eve
 
 from __future__ import annotations
 
+import os
 import subprocess
 from pathlib import Path
 from types import SimpleNamespace
@@ -16,12 +17,10 @@ from ouroboros import owner_keep, owner_pause, task_custody, test_environment as
 from ouroboros import subagent_worktrees as sw
 from ouroboros.gateway.storage import storage_routes
 from ouroboros.headless import task_artifacts_dir
-from ouroboros.storage_free import FreeSpace
 from ouroboros.task_results import load_task_result
 from tests._shared import retire_synthetic_retention
 from tests._store_shared import seed_result
 from tests._workspace_git import git_repository
-from tests.test_body_candidate_retention import candidate  # noqa: F401 -- the body fixture
 from tests.test_storage_free import _fake_sizer, _join, _owner, _preview, _run
 from tests.test_storage_free_safety import _capture, _copy, _git, _prune, copies  # noqa: F401 -- the plain copies fixture
 from tests.test_session_service_directories import _synthetic_temp_parent  # noqa: F401 -- keep scratch below the isolated root
@@ -31,13 +30,12 @@ KEEP = {"basis": "test"}
 REASON = "evidence a failed teardown kept"
 
 
-def _held(env, task_id="finished", rel=".venv/bin/python"):
-    """A finished copy whose saved capture holds note+.gitignore and no capture holds non-cache ignored ``rel``."""
+def _held(env, task_id="finished", rel="work.bin"):
+    """A finished copy whose task's own capture is recorded as failed, so no capture holds the file ``rel`` it made."""
     handle = _copy(env, task_id)
     path = Path(handle.path)
-    (path / ".gitignore").write_text(".venv/\n*.tmp\n.env\n", encoding="utf-8")
-    (path / "note.txt").write_text("saved\n", encoding="utf-8")
     _capture(env, handle, task_id)
+    seed_result(env[0], task_id, {**document(task_id, "completed"), "artifact_status": "failed"})
     target = path / rel
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_bytes(b"only here")
@@ -84,8 +82,8 @@ def test_an_unproven_copy_is_listed_with_its_exact_loss_and_counted_apart_from_t
     assert pool["excluded"] == [{"reason": "capture_unproven", "count": 1, "manual_count": 1}]
     [row] = _page(owner, copies)["items"]
     assert row["path"] == str(path) and row["reason"] == "capture_unproven"
-    assert row["manual"] == {"not_proven_saved_count": 1, "not_proven_saved_bytes": 9, "not_proven_saved": [{"path": ".venv/bin/python", "bytes": 9}],
-                             "omitted_count": 0, "keeps_commits": False}, "the saved note is no loss"
+    assert row["manual"] == {"not_proven_saved_count": 1, "not_proven_saved_bytes": 9, "not_proven_saved": [{"path": "work.bin", "bytes": 9}],
+                             "omitted_count": 0, "keeps_commits": False}
     [excluded] = _page(owner, copies, "excluded")["items"]
     assert excluded["availability"] == row["availability"] == "manual_discard" and "manual" not in excluded
 
@@ -108,15 +106,17 @@ def test_availability_says_how_each_listed_object_can_go(copies):  # noqa: F811
     assert {Path(row["path"]).name: row["reason"] for row in _page(owner, copies, "excluded")["items"]}["kept"] == "owner_keep"
 
 
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="a named pipe is the held special file")
 def test_a_path_a_verified_file_result_holds_is_no_loss(copies):  # noqa: F811
     handle = _copy(copies)
     path = Path(handle.path)
-    (path / ".gitignore").write_text("*.tmp\n", encoding="utf-8")
     (path / "blob.bin").write_bytes(bytes(range(256)) * 8)
     _capture(copies, handle)
-    (path / "scratch.tmp").write_bytes(b"x")
+    (path / "scratch.txt").write_bytes(b"x")
+    os.mkfifo(path / "pipe")  # a special file among the paths to capture holds the copy
     [row] = _page(_ready(copies), copies)["items"]
-    assert [entry["path"] for entry in row["manual"]["not_proven_saved"]] == ["scratch.tmp"]
+    assert row["reason"] == "capture_unproven"
+    assert [entry["path"] for entry in row["manual"]["not_proven_saved"]] == ["scratch.txt"]
 
 
 def test_only_the_largest_paths_are_named_and_the_count_stays_whole(copies):  # noqa: F811
@@ -280,14 +280,6 @@ def test_a_producer_retained_handoff_beside_a_result_pin_leaves_the_pin_offered(
         assert retire_synthetic_retention(scratch / "held" / "run.noindex", REASON)
 
 
-def test_the_background_verdict_is_unchanged_by_a_discard_answer(candidate):  # noqa: F811
-    ctx, data, _env_root = candidate
-    (Path(ctx.repo_dir) / "scratch.tmp").write_bytes(b"x")
-    row = next(row for row in sw.list_worktrees(data) if row.get("kind") == "body_candidate")
-    assert body.retention_verdict(row, expired=True, data_dir=data)["reason"] == "unproven_excluded_inputs"
-    assert sw.prune_orphans(retention_days=0, data_dir=data, live=lambda _t: False)["removed"] == 0
-
-
 @pytest.mark.parametrize("ids,accept,reason", [
     ([], True, "nothing_selected"), ([1], True, "unknown_item"), (["nope"], True, "unknown_item")])
 def test_a_refused_request_touches_nothing(copies, ids, accept, reason):  # noqa: F811
@@ -346,10 +338,10 @@ def test_the_discard_leaves_a_record_of_what_was_lost(copies, monkeypatch):  # n
 
 def test_commits_on_its_branch_stay_with_the_branch(copies):  # noqa: F811
     handle = _copy(copies)
+    seed_result(copies[0], "finished", {**document("finished", "completed"), "artifact_status": "failed"})
     path = Path(handle.path)
-    (path / ".gitignore").write_text("*.tmp\n", encoding="utf-8")
     (path / "work.txt").write_text("committed\n", encoding="utf-8")
-    _git(path, "add", ".gitignore", "work.txt")
+    _git(path, "add", "work.txt")
     _git(path, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "work")
     tip = _git(path, "rev-parse", "HEAD").strip()
     (path / "scratch.tmp").write_bytes(b"x")
@@ -400,6 +392,15 @@ def test_a_nested_repository_is_not_offered(copies):  # noqa: F811
     subprocess.run(["git", "add", "f"], cwd=nested, check=True)
     subprocess.run(["git", "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "own history"], cwd=nested, check=True)
     assert _page(_ready(copies), copies)["total"] == 0
+    under_ignored = Path(_copy(copies, "ignored-nested").path)
+    (under_ignored / ".gitignore").write_text("build/\n", encoding="utf-8")
+    inner = git_repository(under_ignored / "build" / "dep", unborn=True)
+    (inner / "f").write_text("x", encoding="utf-8")
+    subprocess.run(["git", "add", "f"], cwd=inner, check=True)
+    subprocess.run(["git", "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "own history"], cwd=inner, check=True)
+    owner = _ready(copies, {"ignored-nested": False})
+    assert _page(owner, copies)["total"] == 0 and any(
+        row["reason"] == "capture_unproven" and row["path"] == str(under_ignored) for row in _page(owner, copies, "excluded")["items"])
 
 
 def test_a_delegated_snapshot_is_never_offered(copies):  # noqa: F811
@@ -533,7 +534,7 @@ def test_a_task_running_again_or_with_a_live_process_stays(copies, monkeypatch):
 @pytest.mark.parametrize("state", ["requested", "paused"])
 def test_a_paused_tree_is_not_offered_and_a_pause_after_the_preview_holds(copies, monkeypatch, state):  # noqa: F811
     _handle, path, _target = _held(copies)
-    seed_result(copies[0], "finished", {**document("finished", "completed"), "root_task_id": "the-root"})
+    seed_result(copies[0], "finished", {**document("finished", "completed"), "root_task_id": "the-root", "artifact_status": "failed"})
     owner = _ready(copies)
     assert _page(owner, copies)["total"] == 1
     monkeypatch.setattr(owner_pause, "read_fence", lambda _root, task: {"state": state} if task == "the-root" else {})
@@ -610,97 +611,6 @@ def test_evidence_retained_after_the_preview_stays_with_its_reason(copies):  # n
     assert (held / environment.RETENTION_MARKER).is_file() and retire_synthetic_retention(held, REASON)
 
 
-# ---- an own-body candidate: its work goes on its pin first -------------------------------------------
-
-
-def _body_row(data):
-    return next(row for row in sw.list_worktrees(data) if row.get("kind") == "body_candidate")
-
-
-def test_a_candidates_work_is_pinned_and_only_the_named_files_are_lost(candidate, monkeypatch):  # noqa: F811
-    ctx, data, env_root = candidate
-    _fake_sizer(monkeypatch)
-    repo = Path(ctx.repo_dir)
-    (repo / "work.txt").write_text("unique\n", encoding="utf-8")
-    (repo / ".venv").mkdir()
-    (repo / ".venv" / "notes.txt").write_bytes(b"x")
-    (repo / "big.tmp").write_bytes(b"c" * 4096)  # non-cache excluded by name
-    row = _body_row(data)
-    env = (data, data.parent)
-    owner = FreeSpace(live=lambda _task: False, offered=("working_copies",))
-    _preview(owner, data, data.parent)
-    [entry] = _page(owner, env)["items"]
-    assert entry["reason"] == "unproven_excluded_inputs" and entry["manual"]["keeps_commits"] is True
-    assert [item["path"] for item in entry["manual"]["not_proven_saved"]] == ["big.tmp", ".venv/notes.txt"]
-    assert _discard(owner, env)["started"]
-    assert not repo.exists() and _outcome(owner, env) == ("removed", None)
-    serving = Path(row["repo_dir"])
-    pin = f"{body.PIN_PREFIX}{row['candidate_id']}"
-    assert _git(serving, "show", f"{pin}:work.txt") == "unique\n"
-    for lost in (".venv/notes.txt", "big.tmp"):  # the accepted loss goes; it is not moved into Git
-        assert subprocess.run(["git", "cat-file", "-e", f"{pin}:{lost}"], cwd=serving, capture_output=True).returncode != 0, lost
-    assert _git(serving, "rev-parse", "--verify", f"refs/heads/{row['branch']}"), "its branch stays, as the row said"
-
-
-def test_a_candidate_holding_only_excluded_files_says_its_branch_goes_and_it_does(candidate, monkeypatch):  # noqa: F811
-    ctx, data, env_root = candidate
-    _fake_sizer(monkeypatch)
-    repo = Path(ctx.repo_dir)
-    (repo / "big.tmp").write_bytes(b"c" * 4096)
-    row = _body_row(data)
-    env = (data, data.parent)
-    owner = FreeSpace(live=lambda _task: False, offered=("working_copies",))
-    _preview(owner, data, data.parent)
-    [entry] = _page(owner, env)["items"]
-    assert entry["manual"]["keeps_commits"] is False, "no other work: no pin, and its adopted branch goes"
-    assert _discard(owner, env)["started"] and not repo.exists()
-    serving = Path(row["repo_dir"])
-    assert subprocess.run(["git", "rev-parse", "--verify", "--quiet", f"refs/heads/{row['branch']}"], cwd=serving,
-                          capture_output=True).returncode != 0
-    assert subprocess.run(["git", "rev-parse", "--verify", "--quiet", f"{body.PIN_PREFIX}{row['candidate_id']}"], cwd=serving,
-                          capture_output=True).returncode != 0
-
-
-def test_a_discard_never_writes_the_excluded_cache_into_git_and_pins_every_tracked_and_staged_change(candidate, monkeypatch):  # noqa: F811
-    """The accepted loss never becomes a Git object, not even for a moment; a tracked edit, a deletion, a staged new
-    file, a staged version edited again and the loose work all reach the pin."""
-    import uuid
-
-    ctx, data, env_root = candidate
-    _fake_sizer(monkeypatch)
-    repo, row, env = Path(ctx.repo_dir), _body_row(data), (data, data.parent)
-    serving = Path(row["repo_dir"])
-    (repo / "ouroboros" / "mod_a.py").write_text("GEN = 'EDITED'\n", encoding="utf-8")
-    (repo / "ouroboros" / "gone.py").unlink()
-    (repo / "added.txt").write_text("staged new\n", encoding="utf-8")
-    (repo / "ouroboros" / "mod_b.py").write_text("GEN = 'STAGED'\n", encoding="utf-8")
-    _git(repo, "add", "added.txt", "ouroboros/mod_b.py")
-    (repo / "ouroboros" / "mod_b.py").write_text("GEN = 'ON_DISK'\n", encoding="utf-8")
-    (repo / "work.txt").write_text("unique\n", encoding="utf-8")
-    cache = repo / "unique.tmp"
-    cache.write_bytes(f"excluded and only here {uuid.uuid4()}\n".encode())
-    oid = subprocess.run(["git", "hash-object", "--stdin"], cwd=serving, input=cache.read_bytes(),  # no -w: computed only
-                         capture_output=True, check=True).stdout.decode().strip()
-
-    def written() -> bool:
-        return subprocess.run(["git", "cat-file", "-e", oid], cwd=serving, capture_output=True).returncode == 0
-
-    assert not written()
-    owner = FreeSpace(live=lambda _task: False, offered=("working_copies",))
-    _preview(owner, data, data.parent)
-    [entry] = _page(owner, env)["items"]
-    assert [item["path"] for item in entry["manual"]["not_proven_saved"]] == ["unique.tmp"]
-    assert _discard(owner, env)["started"] and not repo.exists() and _outcome(owner, env) == ("removed", None)
-    assert not written(), "the accepted loss was never written into the shared object store"
-    pin = f"{body.PIN_PREFIX}{row['candidate_id']}"
-    assert _git(serving, "show", f"{pin}:ouroboros/mod_a.py") == "GEN = 'EDITED'\n"
-    assert _git(serving, "show", f"{pin}:ouroboros/mod_b.py") == "GEN = 'ON_DISK'\n"
-    assert _git(serving, "show", f"{pin}^:ouroboros/mod_b.py") == "GEN = 'STAGED'\n", "the staged version is its own commit"
-    assert _git(serving, "show", f"{pin}:added.txt") == "staged new\n" and _git(serving, "show", f"{pin}:work.txt") == "unique\n"
-    tree = _git(serving, "ls-tree", "-r", "--name-only", pin).split()
-    assert "ouroboros/gone.py" not in tree and "unique.tmp" not in tree
-
-
 def test_the_plan_holds_only_the_listed_paths_with_the_whole_count_and_bytes(copies):  # noqa: F811
     from ouroboros.storage_free_view import UNSAVED_LISTED
 
@@ -716,27 +626,6 @@ def test_the_plan_holds_only_the_listed_paths_with_the_whole_count_and_bytes(cop
     assert [entry["bytes"] for entry in manual["not_proven_saved"]] == list(range(total, 10, -1))
     [held] = [item for group in owner._plan["groups"] for item in group["excluded"] if item.manual]
     assert len(held.manual["unsaved"]) == UNSAVED_LISTED, "the plan keeps no path it will never show"
-
-
-def test_a_candidate_edited_after_its_preview_stays_and_its_retained_evidence_is_not_offered(candidate, monkeypatch):  # noqa: F811
-    ctx, data, env_root = candidate
-    _fake_sizer(monkeypatch)
-    repo = Path(ctx.repo_dir)
-    pyc = repo / "scratch.tmp"
-    pyc.write_bytes(b"x")
-    env = (data, data.parent)
-    owner = FreeSpace(live=lambda _task: False, offered=("working_copies",))
-    _preview(owner, data, data.parent)
-    assert _page(owner, env)["total"] == 1
-    pyc.write_bytes(b"y")
-    assert _discard(owner, env)["started"] and repo.is_dir()
-    assert _outcome(owner, env) == ("kept", "changed") and pyc.read_bytes() == b"y"
-    (env_root / "tmp").mkdir(parents=True, exist_ok=True)
-    assert environment.retain_tree(env_root / "tmp", REASON)
-    owner = FreeSpace(live=lambda _task: False, offered=("working_copies",))
-    _preview(owner, data, data.parent)
-    assert _page(owner, env)["total"] == 0
-    assert retire_synthetic_retention(env_root / "tmp", REASON)
 
 
 # ---- the wire --------------------------------------------------------------------------------------

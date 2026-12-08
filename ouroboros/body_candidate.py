@@ -1171,8 +1171,8 @@ def _preserve(row: Dict[str, Any], work: Dict[str, Any]) -> str:
 
     A temporary index refreshes the tracked and staged paths, then adds every unique loose file by
     its exact name, ignored ones included. The ``excluded`` paths are never staged, nor written as
-    objects: they reach a capture only as the owner's accepted loss (``retention_verdict``'s
-    ``discard_excluded``), and would carry whole caches into Git. The capture counts only when each
+    objects: ``retention_verdict`` captures the non-ignored ones into the task's container first, and
+    Git-ignored ones would carry whole caches into Git. The capture counts only when each
     loose path became a blob entry and the whole staged tree still equals the files on disk;
     anything Git cannot hold (a nested repository, an unreadable file) leaves it
     incomplete, and the caller then keeps the original directory.
@@ -1229,9 +1229,8 @@ def _preserve(row: Dict[str, Any], work: Dict[str, Any]) -> str:
 
 
 def retention_verdict(row: Dict[str, Any], *, expired: bool, data_dir: Optional[Any] = None,
-                      discard_excluded: bool = False, owed: Optional[Any] = None) -> Dict[str, Any]:
-    """Whether the worktree GC may delete this candidate's checkout, and with what kept.
-    ``discard_excluded`` is explicit owner discard (``workspace_residual.discard_unsaved_copy``)."""
+                      owed: Optional[Any] = None) -> Dict[str, Any]:
+    """Whether the worktree GC may delete this candidate's checkout, and with what kept."""
     path = pathlib.Path(str(row.get("path") or ""))
     if not path.is_dir():
         # Nothing on disk to lose; the branch keeps any commits it carries.
@@ -1248,16 +1247,22 @@ def retention_verdict(row: Dict[str, Any], *, expired: bool, data_dir: Optional[
     if _retained_scratch(row, classify=True, data_dir=data_dir):
         return {"remove": False, "keep_branch": True, "reason": "retained_process_environment", "pin": ""}
     work = unique_work(row)
-    caches: List[str] = []
-    if work.get("excluded") and not discard_excluded:
-        from ouroboros.workspace_residual import classify_ignored_paths
+    ignored: List[str] = []
+    if work.get("excluded"):
+        # Git-ignored entries go with the checkout, listed in its receipt; the non-ignored files the patch rules
+        # exclude are captured byte-exact first, and only a failed capture keeps the candidate.
+        from ouroboros.workspace_residual import capture_body_candidate_residual, is_nested_repository_entry
 
-        caches, non_cache = classify_ignored_paths(path, list(work.get("excluded") or ()))
-        if non_cache:
+        ignored = list(work.get("ignored") or ())
+        if any(is_nested_repository_entry(path, rel) for rel in ignored):
             return {"remove": False, "keep_branch": True, "reason": "unproven_excluded_inputs", "pin": ""}
+        if set(work["excluded"]) - set(ignored):
+            if not capture_body_candidate_residual(_wt._data_dir(data_dir), row):
+                return {"remove": False, "keep_branch": True, "reason": "unproven_excluded_inputs", "pin": ""}
+            ignored = []  # the capture wrote the receipt of the ignored entries
     if not has_unique_work(work):
         return {"remove": True, "keep_branch": False, "reason": "no_unique_work", "pin": "", "work": work,
-                "owner": _owner_stamp(row), **({"caches": caches} if caches else {})}
+                "owner": _owner_stamp(row), **({"ignored": ignored} if ignored else {})}
     before = _work_signature(row, work) if work.get("readable") else ""
     pin = _preserve(row, work) if before else ""
     after = _work_signature(row, work) if pin else ""
@@ -1268,7 +1273,7 @@ def retention_verdict(row: Dict[str, Any], *, expired: bool, data_dir: Optional[
     _event(data_dir, "body_candidate_preserved", candidate_id=row.get("candidate_id"), pin=pin,
            branch=row.get("branch"), tip=work.get("tip"))
     return {"remove": True, "keep_branch": True, "reason": "preserved_on_pin", "pin": pin, "work": work,
-            "signature": after, "owner": _owner_stamp(row), **({"caches": caches} if caches else {})}
+            "signature": after, "owner": _owner_stamp(row), **({"ignored": ignored} if ignored else {})}
 
 
 def _capture_owed(row: Dict[str, Any], data_dir: Optional[Any], owed: Any = None) -> bool:
@@ -1309,9 +1314,9 @@ def verdict_holds(row: Dict[str, Any], verdict: Dict[str, Any], *, data_dir: Opt
     if verdict.get("reason") == "preserved_on_pin":
         if not verdict.get("signature") or _work_signature(row, now) != verdict["signature"]:
             return False
-    from ouroboros.workspace_residual import record_body_candidate_caches
+    from ouroboros.workspace_residual import record_body_candidate_ignored
 
-    record_body_candidate_caches(_wt._data_dir(data_dir), row, verdict)
+    record_body_candidate_ignored(_wt._data_dir(data_dir), row, verdict)
     return True
 
 

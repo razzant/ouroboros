@@ -30,7 +30,7 @@ export const FREE_GROUPS = {
     },
     working_copies: {
         label: 'Worktrees of finished work',
-        loss: 'Ready-to-use copies of code. Their results and commits are kept.',
+        loss: 'Ready-to-use copies of code. Their results, commits and changed files are saved first; what Git ignores in them (builds, caches, environments) is removed and listed.',
         unit: ['{n} copy', '{count} copies'],
     },
     review_evidence: {
@@ -84,7 +84,7 @@ export const KEPT_REASONS = {
     unreadable_record: 'their task record could not be read',
     restart: 'stopped by a restart',
     capture_unproven: 'unique work not verified saved',
-    unproven_excluded_inputs: 'files only a patch rule calls disposable',
+    unproven_excluded_inputs: 'a repository or files outside its patch could not be saved first',
     retained_evidence: 'marked as evidence, or could not be read through',
     undeclared_environment: 'no recorded owner',
     owner_keep: 'you asked to keep it',
