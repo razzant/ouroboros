@@ -245,7 +245,7 @@ _NOT_PASSED: Any = object()  # ``skills`` omitted: the section discovers them it
 
 @timed_section("installed_skills")
 def _build_installed_skills_section(env: Any, *, skills: Any = _NOT_PASSED, selected_skill: str = "",
-                                    first_view: Any = None) -> str:
+                                    first_view: Any = None, only_selected: bool = False) -> str:
     """Every enabled, admitted skill in both forms: the compact one keeps its status, description and
     trigger (owner 2.11.2026); schedules and model experience are the full form's, and which of an extension's
     tools this actor has, and where, is told by the actor's own map and tool list alone (``tool_connections``). A long field
@@ -273,7 +273,7 @@ def _build_installed_skills_section(env: Any, *, skills: Any = _NOT_PASSED, sele
         if not isinstance(skills, SkillDiscoveryFailure):
             note_enabled_skill_digests(first_view, skills)
     try:
-        return _installed_skills_section(env, skills, selected_skill)
+        return _installed_skills_section(env, skills, selected_skill, only_selected=only_selected)
     except Exception as exc:
         log.debug("Failed to build installed skills section", exc_info=True)
         from ouroboros.utils import truncate_within_limit
@@ -305,7 +305,8 @@ def _manifest(row: dict, card: bool = False) -> str:
         f"{bucket}, skill_name={str(row['name'])!r}, path={str(row['manifest_file'])!r}")
 
 
-def _installed_skills_section(env: Any, skills: Any, selected_skill: str = "") -> HostSection:
+def _installed_skills_section(env: Any, skills: Any, selected_skill: str = "", *,
+                              only_selected: bool = False) -> HostSection:
     # ``skills``: the context build's own discovery, so this catalog and its always-on block agree
     from ouroboros.skill_catalogue import (SkillDiscoveryFailure, always_in_context_skills, discover_context_skills,
                                            off_state, skill_status)
@@ -316,6 +317,8 @@ def _installed_skills_section(env: Any, skills: Any, selected_skill: str = "") -
     if skills is None:  # a discovery that answers None (an injected or older one): the same failure line
         raise OSError("skill discovery failed")
     summary = summarize_skills(pathlib.Path(env.drive_root), skills)
+    if only_selected:
+        summary = {"skills": [row for row in summary["skills"] if row["name"] == selected_skill]}
     always_on = {skill.name for skill in always_in_context_skills(skills)}
 
     def _field(value: object, limit: int = 220) -> str:

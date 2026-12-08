@@ -424,7 +424,10 @@ def _readers_of(ctx: Any, canonical_root: pathlib.Path, shown: Tuple[str, ...]) 
 def build_runtime_section(env: Any, task: Dict[str, Any], *, ctx: Any = None, scheduled_tasks_digest_out: Optional[Dict[str, Any]] = None,
                           captured_at: str = "", supplementary_messages_out: Optional[List[Dict[str, Any]]] = None,
                           canonical_readers: Tuple[str, ...] = (), owner_rows: Any = None) -> str:
+    from ouroboros.child_context import includes, selection
+
     declared = task_input_sources(task) == "declared"
+    composition = selection(task)
     canonical_root = pathlib.Path(task.get("budget_drive_root") or getattr(env, "budget_drive_root", None) or env.drive_root)
     try:
         git_branch, git_sha = get_git_info(env.repo_dir)
@@ -471,7 +474,7 @@ def build_runtime_section(env: Any, task: Dict[str, Any], *, ctx: Any = None, sc
             **task_execution_clock_fact(task, ctx),
             **task_schedule_fact(task),
             "allowed_resources": task.get("allowed_resources"),
-            "context": task.get("context"),
+            **({"context": task.get("context")} if composition is None else {}),
         },
         # Host shell/lifecycle, not the sender's per-message `owner_client`.
         # Launcher-exported presentation is absent on web/headless processes.
@@ -509,8 +512,9 @@ def build_runtime_section(env: Any, task: Dict[str, Any], *, ctx: Any = None, sc
                                                                      drive_root=canonical_root, actor=ctx)
         # The predecessor mind's notes are the first row after the assignment, then a late answer's
         # asker's, as information only (neither is a declared input).
-        notes = [] if declared else [row for row in (predecessor_notes_message(task, drive_root=canonical_root),
-                                                     late_answer_notes_message(task, drive_root=canonical_root)) if row]
+        notes = [] if declared or not includes(composition, "predecessor_notes") else [
+            row for row in (predecessor_notes_message(task, drive_root=canonical_root),
+                            late_answer_notes_message(task, drive_root=canonical_root)) if row]
         supplementary_messages_out.extend([*notes, *supplemental])
         from ouroboros.chat_uploads import attachment_reply_context
         from ouroboros.context_budget import REPLY_CITATION_KIND, bound_host_row
@@ -767,6 +771,7 @@ def _scratchpad_for_context(memory: "Memory", ctx: Any = None) -> Tuple[str, str
 
 
 def build_memory_sections(memory: Memory, partition: str = "all", *, include_scratchpad: bool = True,
+                          include_world: bool = True,
                           ctx: Any = None, runtime_reader: bool = False) -> List[str]:
     """Identity and WORLD (stable: the request puts WORLD in the changing block after its declared head), the
     scratchpad (volatile); my story and rooms are ``memory_view``'s. ``runtime_reader``: the request whose Runtime
@@ -794,7 +799,7 @@ def build_memory_sections(memory: Memory, partition: str = "all", *, include_scr
                                    "revision under it is update_identity's expected_revision)\n"
                                    f"Source reader: {reader}\n\n" + identity_raw + revision_line(
                                        "identity", identity_raw, sha256_text(identity_raw))))
-        world_file = memory.load_world_profile()
+        world_file = memory.load_world_profile() if include_world else ""
         if world_file.strip():
             # The map loads whole; oversize is the mind's to compact (detail to knowledge).
             _warn_if_over_budget("world", world_file)
@@ -1023,12 +1028,15 @@ def _capture_context_core(
         drive_path=lambda rel: (canonical_root / safe_relpath(rel)).resolve(),
     )
 
-    from ouroboros.context_sections import helper_navigation_sections  # this builder's own read, not a facade name
+    from ouroboros.child_context import includes, native_sections, selection
+    from ouroboros.context_sections import helper_navigation_sections
     from ouroboros.dialogue_provenance import admission_note
     from ouroboros.project_facts import resolve_project_id
 
     task_metadata = task.get("metadata") if isinstance(task.get("metadata"), dict) else {}
     is_child = declared or str(task.get("delegation_role") or task_metadata.get("delegation_role") or "") == "subagent"
+    composition = selection(task)
+    world_form = "whole" if composition is None else composition.get("world", "off")
     # My memory view: one spec by role, its facts read once from the canonical root
     # (the one chronicle activation happens here); rendered per mode by the fit plan.
     # A declared request draws the role's view without the story and the parent's room;
@@ -1046,8 +1054,11 @@ def _capture_context_core(
         from ouroboros.subagent_runtime import current_model_visible_subagent_catalog, subagent_catalog_section
 
         subagent_catalog = current_model_visible_subagent_catalog()
-        if subagent_catalog:
+        if subagent_catalog and includes(composition, "subagents"):
             semi_stable_parts.append(subagent_catalog_section(subagent_catalog))
+        elif rows := (subagent_catalog or {}).get("rows"):
+            actors = ", ".join(f"{row['subagent_id']} ({row['route_class']})" for row in rows)
+            semi_stable_parts.append(f"## Subagent addresses\n\n{actors}\nUse inspect_subagent with an ID for details.")
     except Exception:
         log.debug("Failed to build Available subagents catalog", exc_info=True)
     review_activity: List[str] = []  # each seat's price and last review: the changing part's, never B's
@@ -1057,8 +1068,8 @@ def _capture_context_core(
         semi_stable_parts.append(timed("review_facts", review_facts_block, activity_out=review_activity))
     except Exception:
         log.warning("Failed to build the Review block", exc_info=True)
-    stable_memory = [] if declared else build_memory_sections(context_memory, partition="stable", ctx=ctx,
-                                                              runtime_reader=True)
+    stable_memory = [] if declared else build_memory_sections(
+        context_memory, partition="stable", ctx=ctx, runtime_reader=True, include_world=world_form != "off")
     # WORLD's measured block is dated at every startup: the map, whole with its revision, rides the changing block
     # after its declared head (the dynamic sections, never the head the local lanes keep), so a restart on another
     # day leaves the shared block and the local system message byte for byte (#3231).
@@ -1083,10 +1094,13 @@ def _capture_context_core(
     helper = view_spec.role in DELEGATED_FOCUS_ROLES
     names = (carried_names(task) or ()) if helper else situation_names(task, view_spec.room_id)
     global_knowledge = {"bodies": {}, "names": names} if held_resume is None and not declared else {}
-    head_parts = (build_knowledge_sections(context_env, project_id=project_id, global_capture=global_knowledge,
-                                           held_capture=held_resume)
-                  if view_spec.knowledge else
-                  helper_navigation_sections(canonical_root, project_id, global_capture=global_knowledge))
+    if view_spec.knowledge:
+        head_parts = build_knowledge_sections(context_env, project_id=project_id, global_capture=global_knowledge,
+                                              held_capture=held_resume)
+    else:
+        navigation = (knowledge_navigation_sections if composition is not None and composition.get("knowledge") == "whole"
+                      else helper_navigation_sections)
+        head_parts = navigation(canonical_root, project_id, global_capture=global_knowledge)
     if design_nav:
         head_parts.append(design_nav)
     # The overview stays first (``held_notes.continuation_capture``); WORLD rides the dynamic part below, not this head.
@@ -1111,7 +1125,9 @@ def _capture_context_core(
 
     # A shelf that could not be listed names no omission (its outline names the gap); it is never listed twice.
     omitted = held_notes.claimed_topics(canonical_root, names, global_knowledge.get("inventory", ())) if declared else ()
-    dynamic_parts = [*world]  # WORLD rides the changing block after its declared head, never the local system message
+    # WORLD rides the changing block after its declared head, never the local system message.
+    dynamic_parts = ([HostSection("world", part.operative_view) for part in world]
+                     if world_form == "headings" else list(world))
     dynamic_parts += ([declared_receipt_section(task, omitted)] if declared else
                       [report_text(health_section, "health")] if health_section else [])
     dynamic_parts.extend(report_text(text, "review_activity") for text in review_activity)
@@ -1133,8 +1149,12 @@ def _capture_context_core(
     from ouroboros.contracts.task_constraint import normalize_task_constraint
 
     bound = normalize_task_constraint(task.get("task_constraint") or getattr(ctx, "task_constraint", None))
-    installed_skills = "" if declared else _build_installed_skills_section(
-        context_env, skills=skills, first_view=ctx, selected_skill=bound.skill_name if bound and bound.has_selected_skill else "")
+    selected_skill = bound.skill_name if bound and bound.has_selected_skill else ""
+    installed_skills = ""
+    if not declared and (includes(composition, "installed_skills") or selected_skill):
+        installed_skills = _build_installed_skills_section(
+            context_env, skills=skills, first_view=ctx, selected_skill=selected_skill,
+            only_selected=not includes(composition, "installed_skills"))
     if installed_skills:
         dynamic_parts.append(installed_skills)
     dynamic_parts.extend([
@@ -1156,32 +1176,17 @@ def _capture_context_core(
         dynamic_parts.append("## Improvement Backlog (authored; context only, not a work order)\n\n"
                              + authored_backlog_text(canonical_root))
 
-    review_section = ""
-    if review_context_builder is not None and not declared:
-        try:
-            review_section = review_context_builder() or ""
-            if not isinstance(review_section, HostSection):
-                review_section = str(review_section).strip()
-        except Exception:
-            log.debug("Failed to build review continuity section", exc_info=True)
-    if review_section:
+    if not declared and (review_section := _capture_review_context(
+            env, canonical_root, review_context_builder, include_history=includes(composition, "review_continuity"))):
         dynamic_parts.append(review_section)
-    elif not declared:  # shared review history is a declared request's named omission
-        try:
-            from ouroboros.context_sections import review_status_host_section
-            from ouroboros.review_state import load_state
-            advisory_section = review_status_host_section(load_state(canonical_root), pathlib.Path(env.repo_dir),
-                                                          canonical_root, execution_root=pathlib.Path(env.drive_root))
-            if advisory_section:
-                dynamic_parts.append(advisory_section)
-        except Exception:
-            log.debug("Failed to build advisory review status section", exc_info=True)
 
     if is_child:
         if not declared:  # the role line lists what this child's view loaded; a declared request has its receipt
             from ouroboros.memory_view import working_sources_line
 
-            dynamic_parts.append(working_sources_line(view_spec, view))
+            dynamic_parts.append(working_sources_line(view_spec, view, composition=composition))
+        if composition is not None:
+            dynamic_parts.extend(native_sections(task, ctx, composition, view_spec.room_id, held_resume))
         # A child keeps its own process memory too (owner decision 2026-09-22):
         # its execution drive holds exactly its worker rows, progress is canonical.
         own_drive = memory if context_memory is not memory else None
@@ -1223,7 +1228,8 @@ def _capture_context_core(
         word = heard_word(task, canonical_root)
         dynamic_parts.extend([*turn_sections(task, canonical_root, ctx, seen=seen, word=word),
                               *offer_section(task, view_spec, canonical_root, word)])
-    held = held_notes.turn_sections(canonical_root, task, view_spec, global_knowledge, ctx=ctx)
+    held = (held_notes.turn_sections(canonical_root, task, view_spec, global_knowledge, ctx=ctx)
+            if includes(composition, "held_notes") else [])
     dynamic_parts.extend([*held, held_notes.HELPER_NOTE] if held and helper else held)
 
     attachment_facts: dict = {}
@@ -1253,6 +1259,34 @@ def _capture_context_core(
         connections=connections,
         held_note_resume=held_resume,
     )
+
+
+def _capture_review_context(env: Any, canonical_root: pathlib.Path, review_context_builder: Any, *,
+                            include_history: bool) -> str:
+    """Keep operative review facts available when the parent omits the optional history."""
+    review_section = ""
+    if review_context_builder is not None:
+        try:
+            review_section = review_context_builder() or ""
+            if not isinstance(review_section, HostSection):
+                review_section = str(review_section).strip()
+        except Exception:
+            log.debug("Failed to build review continuity section", exc_info=True)
+    if review_section and include_history:
+        return review_section
+    if isinstance(review_section, HostSection) and review_section.operative_view:
+        return HostSection(review_section.section_id, review_section.operative_view, reader=review_section.reader)
+    try:
+        from ouroboros.context_sections import review_status_host_section
+        from ouroboros.review_state import load_state
+        advisory_section = review_status_host_section(load_state(canonical_root), pathlib.Path(env.repo_dir),
+                                                      canonical_root, execution_root=pathlib.Path(env.drive_root))
+        if advisory_section:
+            return (advisory_section if include_history else
+                    HostSection("review_continuity", advisory_section.operative_view))
+    except Exception:
+        log.debug("Failed to build advisory review status section", exc_info=True)
+    return ""
 
 
 def _deep_review_pointer(path: pathlib.Path, reader: Callable[[], str]) -> str:

@@ -329,6 +329,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/reference_books.py" = "D18"
 "ouroboros/context.py" = "D03"
 "ouroboros/context_input_selection.py" = "D03"
+"ouroboros/child_context.py" = "D03"  # the admitted starting view of a composed child or nanny
 "ouroboros/context_runtime_facts.py" = "D03"
 "ouroboros/context_first_hour.py" = "D03"  # the Runtime setup facts: how this install began, the first exchange
 "ouroboros/context_budget.py" = "D03"

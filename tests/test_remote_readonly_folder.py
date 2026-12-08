@@ -119,7 +119,7 @@ def test_a_starting_folders_result_comes_home_at_once_and_what_its_project_ignor
     root, folder = _repo(tmp_path)
     (root / ".gitignore").write_text("*.log\n")
     monkeypatch.setattr(subagent_work_order, "_own_body_source", lambda *_a: (None, False))
-    monkeypatch.setattr(skill_catalogue, "session_skill_reference_dirs", lambda _ctx: [])
+    monkeypatch.setattr(skill_catalogue, "session_skill_reference_dirs", lambda _ctx, **_selection: [])
     sources = subagent_work_order.session_host_sources(
         SimpleNamespace(), SimpleNamespace(stages_workspace=True), SimpleNamespace(scope_root="", sources=()),
         target_root=str(folder), source_root=str(folder),

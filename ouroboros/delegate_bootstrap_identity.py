@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any
 
 from ouroboros import delegate_custody as custody
+from ouroboros.store import StoreError
 from ouroboros.utils import atomic_write_json
 
 
@@ -79,3 +80,14 @@ def initial_receipt(ctx: Any, bootstrap: dict) -> dict:
                 "run_id": str(fate.get("run_id") or ""), "physical_start": "not_repeated",
                 **({"retry_of": identity} if fate.get("state") == "pending" else {}),
                 **(saved_facts(identity, runs.get(held), fate) if held else {})}
+
+
+def before_first_work_order_start(ctx: Any, bootstrap: dict) -> bool | None:
+    """Observe whether this work already claimed a leaf, preserving uncertainty on an unreadable receipt."""
+    if bootstrap.get("initial_invocation_id"):
+        return False
+    try:
+        # Observe custody, without changing the startup projection or claiming the automatic slot.
+        return not initial_receipt(ctx, dict(bootstrap))
+    except (OSError, ValueError, StoreError):
+        return None

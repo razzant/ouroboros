@@ -35,6 +35,9 @@ def schedule_subagent_properties() -> Dict[str, Any]:
     from ouroboros.remote_placement import computer_request_parameters
     from ouroboros.settings_scales import EFFORT_SCALE
     from ouroboros.subagent_work_order import knowledge_notes_parameter
+    from ouroboros.child_context import BLOCK_FORMS, enabled
+
+    composed = enabled()
 
     return {
         "mode": {"type": "string", "enum": ["ask", "plan", "agent"], "description":
@@ -65,13 +68,22 @@ def schedule_subagent_properties() -> Dict[str, Any]:
         "objective": {"type": "string", "description": "Focused OUTCOME and scope, not a step-by-step script. A harness-dispatched child forwards work to its delegated run; a scripted objective can read as orders to execute natively."},
         "expected_output": {"type": "string", "description": "Concrete handoff expected from the child."},
         "role": {"type": "string", "description": "Optional freeform lineage/UI role, e.g. architecture-reviewer; omission assigns no role."},
-        "context": {"type": "string", "description": "Optional reference context, not instructions: give the purpose, prior decisions and material paths. For a harness-dispatched child this goes in the work order. See input_sources for what the host adds; it does not attach the whole conversation. Put recipes and details here, not in objective."},
+        "context": {"type": "string", "description": (
+            "Required nonblank parent brief. Give the instructions, relevant decisions, and when to read the "
+            "selected sources. The nanny and the external leaf each receive the brief."
+            if composed else "Optional reference context, not instructions: give the purpose, prior decisions and "
+            "material paths. For a harness-dispatched child this goes in the work order. See input_sources for what "
+            "the host adds; it does not attach the whole conversation. Put recipes and details here, not in objective.")},
         "input_sources": {
             "type": "string", "enum": ["shared", "declared"],
             "description": (
                 "Every child starts with my human's words for the work verbatim and dated, the marks in force "
                 "and the knowledge outline, plus task authority (a native child or nanny also keeps full governance "
-                "SYSTEM/BIBLE and the body map). Omit or shared: "
+                "SYSTEM/BIBLE and the body map). "
+                + ("Omit or shared to allow the selected optional blocks. Declared withholds shared memory and "
+                   "allows explicit case material. An inherited declared input stays declared. Selection changes "
+                   "delivery only. Later reads and messages can broaden evidence."
+                   if composed else "Omit or shared: "
                 "the default for research, implementation and ordinary review; a native child or nanny adds "
                 "room-claiming and linked note heads, my identity, life's top-level account (nannies "
                 "excepted), its room page, full assignment and attachments. A session leaf gets its work order and those "
@@ -86,7 +98,7 @@ def schedule_subagent_properties() -> Dict[str, Any]:
                 "Under a declared parent, omission stays declared and shared is refused. "
                 "Selection lasts for the task; the assignment defines retention/collaboration, "
                 "and tool results/messages can broaden input. It prescribes no exchange sequence or "
-                "transport, provides no access isolation and makes no claim about provider context or priors."
+                "transport, provides no access isolation and makes no claim about provider context or priors.")
             ),
         },
         "constraints": {"type": "string", "description": (
@@ -96,6 +108,13 @@ def schedule_subagent_properties() -> Dict[str, Any]:
         "memory_view": {
             "type": "object",
             "description": (
+                "Required object. {} keeps required context and source navigation. Omitted optional blocks are off; "
+                "knowledge defaults to outline. " + "; ".join(
+                    f"{key}: {'|'.join(forms)}" for key, forms in BLOCK_FORMS.items())
+                + ". For the native mind, whole uses the ordinary renderer before window fitting. Held notes "
+                  "and their linked rows, optional skills, automatic attachment copies, inherited working notes "
+                  "and inherited review notes also control the bound session leaf's existing inputs."
+                if composed else
                 "Optional widening of the child's memory view by field, e.g. {\"knowledge\": true} starts it with the whole "
                 "knowledge base instead of the outline. Fields: story, room_page, room_lanes, origin_words, "
                 "other_conversations, marks (all|room_and_global), knowledge, owner_words. An API child starts with my "
@@ -151,9 +170,12 @@ def schedule_subagent_properties() -> Dict[str, Any]:
             "receipt. API children read each copy with read_file. The first session start verifies retained bytes "
             "unless it explicitly replaces the selection."),
         **knowledge_notes_parameter(
-            "Checked before queueing. The first session start uses these whole current notes unless it explicitly "
+            ("Checked before queueing. API children default to reference; the nanny and first leaf default "
+             "to whole. Later external starts select their own notes. Omit or pass [] to name none."
+             if composed else "Checked before queueing. The first session start uses these whole current notes unless it explicitly "
             "selects its own. Continuations and replacements do not inherit the selection. An API child receives "
             "only the addresses. Explicit selections work with declared input. Omit or pass [] to name none."),
+            allow_forms=composed),
         "protected_paths_grant": {"type": "boolean", "default": False, "description": "Allow the child to modify protected paths in its self_worktree, directly or by applying its own children's patches. Pro runtime mode needs it, Cyber Pro does not, lower modes refuse either way; you still re-check at integration."},
         "external_tool_grants": {"type": "array", "items": {"type": "string"}, "description": "Optional extension/MCP tool names to grant this mutative child. Denied by default."},
         "allowed_origins": {
@@ -276,9 +298,15 @@ def _shape_problems(params: Dict[str, Any], unsupported: Any) -> tuple[list[str]
     if effort_error:
         problems.append(effort_error.removeprefix(SCHEDULE_REFUSAL))
     view = params.get("memory_view")
+    from ouroboros.child_context import enabled
+
+    composed = enabled()
+    if composed and params.get("context") is not None and not isinstance(params["context"], str):
+        problems.append("Composed children require a nonblank context brief.")
     if isinstance(view, dict) and (view.get("owner_words") is False or view.get("marks") == "none"):
-        problems.append("memory_view only widens a child's view; it keeps my human's words and the marks in force.")
-    if isinstance(view, dict) and not set(view) <= set(MEMORY_VIEW_FIELDS):
+        problems.append("memory_view keeps my human's words and the marks in force." if composed else
+                        "memory_view only widens a child's view; it keeps my human's words and the marks in force.")
+    if not composed and isinstance(view, dict) and not set(view) <= set(MEMORY_VIEW_FIELDS):
         problems.append(f"memory_view fields are {', '.join(MEMORY_VIEW_FIELDS)} "
                         f"(got: {', '.join(sorted(map(str, set(view) - set(MEMORY_VIEW_FIELDS))))}).")
     if "directory_strategy" in params and params["directory_strategy"] not in ("direct", "copy"):
@@ -300,7 +328,7 @@ def _shape_problems(params: Dict[str, Any], unsupported: Any) -> tuple[list[str]
         from ouroboros.subagent_work_order import NamedNoteError, named_note_arguments
 
         try:
-            selections["named_note_selection"] = named_note_arguments(params["knowledge_notes"])
+            selections["named_note_selection"] = named_note_arguments(params["knowledge_notes"], allow_forms=composed)
         except NamedNoteError as exc:
             problems.append(f"{exc.code}: {exc.detail}")
     if "allowed_origins" in params:

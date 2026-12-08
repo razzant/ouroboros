@@ -1172,6 +1172,7 @@ def prepare_delegate_start_actor(
         "work_order_fingerprint": work_order_fingerprint,
         "authority_fingerprint": authority_fingerprint,
         "compiled_work_order": bool(selection.get("compiled_work_order")),
+        "session_composition": selection.get("session_composition"),
         # The row's pin ("" = Auto) and its own tier stay the receipt identity; the decided level and the run's
         # tier (a work's, inherited) are the facts.
         "row_effort": str(snapshot.get("effort") or ""),
@@ -1339,14 +1340,19 @@ def exact_start(ctx: Any, prompt: str, spec: Optional[dict[str, Any]] = None) ->
         initial = bool(options.pop("_initial_bootstrap", False))
         selected = options.pop(NAMED_NOTES, None)
         named_feedback, named_selection = [], ("", None)
+        from ouroboros.child_context import selection
+        from ouroboros.delegate_bootstrap_identity import before_first_work_order_start
+
+        bound_order = compiled_work_order and not selected_id and isinstance(bootstrap, dict)
+        metadata = getattr(ctx, "task_metadata", None) or {}
+        composition = selection(metadata) if bound_order else None
         try:  # invalid/denied selection must not reach startup; a retry has only the original envelope
             if not retry_token:
-                admitted = (selected is None and compiled_work_order and not selected_id
-                            and isinstance(bootstrap, dict) and not options.get("continue_from"))
+                admitted = selected is None and bound_order and not options.get("continue_from")
                 if admitted:
-                    selected = (getattr(ctx, "task_metadata", None) or {}).get(NAMED_NOTES)
+                    selected = metadata.get(NAMED_NOTES)
                     if selected is not None and not initial:
-                        first = _before_first_work_order_start(ctx, bootstrap)
+                        first = before_first_work_order_start(ctx, bootstrap)
                         if first is None and selected != []:
                             raise SubagentSelectionError(
                                 "initial_invocation_unknown",
@@ -1354,7 +1360,8 @@ def exact_start(ctx: Any, prompt: str, spec: Optional[dict[str, Any]] = None) ->
                                 "be applied or omitted reliably. Reconcile that custody; no new start was sent.")
                         if first is not True:
                             selected = None
-                named_selection, named_feedback = prepare_named_notes(ctx, selected, admitted=admitted)
+                named_selection, named_feedback = prepare_named_notes(
+                    ctx, selected, admitted=admitted, composed=admitted and composition is not None)
         except NamedNoteError as exc:
             status = "invalid" if exc.code == "knowledge_notes_invalid" else "unresolved"
             raise SubagentSelectionError(exc.code, exc.detail, {"knowledge_notes": status}) from exc
@@ -1372,7 +1379,7 @@ def exact_start(ctx: Any, prompt: str, spec: Optional[dict[str, Any]] = None) ->
 
     token = _EXACT_START_SELECTION.set({
         "snapshot": selected_snapshot, "computer_choice": options.pop("_computer_choice", None),
-        "compiled_work_order": compiled_work_order,
+        "compiled_work_order": compiled_work_order, "session_composition": composition,
         "effort_fact": effort_choice,
     })
     try:
@@ -1461,20 +1468,6 @@ def _leaf_effort_choice(ctx: Any, snapshot: Any, request: Any, choice: Any, retr
         binds=effort_range_binds(getattr(ctx, "task_metadata", None)), rng=live_effort_range(),
         primary=work_effort(ctx))  # an Auto helper starts at its work's level, clamped into the bounds (06-1)
     return effort_fact(requested, level, source)
-
-
-def _before_first_work_order_start(ctx: Any, bootstrap: dict) -> bool | None:
-    """Check this assignment's custody, including pending claims; unreadable custody is unknown."""
-    from ouroboros.delegate_bootstrap_identity import initial_receipt
-    from ouroboros.store import StoreError
-
-    if bootstrap.get("initial_invocation_id"):
-        return False
-    try:
-        # Observe custody, without changing the startup projection or claiming the automatic slot.
-        return not initial_receipt(ctx, dict(bootstrap))
-    except (OSError, ValueError, StoreError):
-        return None
 
 
 def _mark_actor_physical_start(ctx: Any, result: "ToolResult") -> None:

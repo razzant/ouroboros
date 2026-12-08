@@ -915,15 +915,22 @@ def _words_tail(ctx, fact, keys, frames, evidence, above):
 
 
 NAMED_NOTES = "knowledge_notes"  # the notes the delegating mind names for a helper, by knowledge_read's address
+NAMED_NOTE_FORMS = ("whole", "summary", "reference", "off")
 
 
-def knowledge_notes_parameter(text: str) -> dict[str, Any]:
+def knowledge_notes_parameter(text: str, *, allow_forms: bool = False) -> dict[str, Any]:
     """Shared address shape; each tool documents when its selection takes effect.
 
     Compact custom projection keeps the address shape without the parameter prose.
     """
     item = {"type": "object", "required": ["topic"], "additionalProperties": False,
             "properties": {"topic": {"type": "string"}, "scope": {"type": "string"}}}
+    if allow_forms:
+        item["properties"]["form"] = {
+            "type": "string", "enum": list(NAMED_NOTE_FORMS),
+            "description": "whole: exact note. summary: its authored summary, with a gap if absent. "
+                           "reference: address only (API children). off: omit this named delivery.",
+        }
     return {NAMED_NOTES: {"type": "array", "items": item,
                           "description": "Select knowledge notes by knowledge_read address ({topic, scope?}). " + text}}
 
@@ -999,7 +1006,8 @@ def _not_whole() -> PermissionError:
     return PermissionError("The bound knowledge_read does not select the whole current note.")
 
 
-def named_note_arguments(value: Any, *, admitted: bool = False) -> tuple[list[dict] | None, list[str]]:
+def named_note_arguments(value: Any, *, admitted: bool = False, allow_forms: bool = False,
+                         session: bool = False) -> tuple[list[dict] | None, list[str]]:
     """The shared shape pass for both launch commands. No reader or store is consulted."""
     from ouroboros.tools.arg_feedback import ignored_argument_note
 
@@ -1010,20 +1018,28 @@ def named_note_arguments(value: Any, *, admitted: bool = False) -> tuple[list[di
         raise NamedNoteError([f"{NAMED_NOTES}={value!r}: use an array of {{topic, scope?}} objects, as knowledge_read "
                               "takes them"], code=code)
     entries, problems, notes = [], [], []
+    fields = {"topic", "scope", "form"} if allow_forms else {"topic", "scope"}
     for index, item in enumerate(value, 1):
         name = f"{NAMED_NOTES} {index}"
         if isinstance(item, str):
             notes.append(f"{name}={item!r} read as {{'topic': {item!r}}}")
             item = {"topic": item}
-        if (not isinstance(item, dict) or set(item) - {"topic", "scope"} or not isinstance(item.get("topic"), str)
+        if (not isinstance(item, dict) or set(item) - fields or not isinstance(item.get("topic"), str)
                 or not item["topic"].strip() or not isinstance(item.get("scope", ""), str)):
             problems.append(f"{name}={item!r}: an object {{topic, scope?}} with a nonempty topic, as knowledge_read "
                             "takes it")
             continue
+        if "form" in item and item["form"] not in NAMED_NOTE_FORMS:
+            problems.append(f"{name}.form accepts {', '.join(NAMED_NOTE_FORMS)}")
+            continue
+        if session and item.get("form") == "reference":
+            raise NamedNoteError([f"{name}.form=reference requires an API child. Choose whole, summary or off "
+                                  "for a session leaf, which cannot call knowledge_read."],
+                                 code="knowledge_note_form_unsupported")
         if "scope" in item and not item["scope"]:
             notes.append(ignored_argument_note(f"{name}.scope", item["scope"],
                                                "this task's project shelf, else global"))
-        entries.append({"topic": item["topic"], "scope": item.get("scope", "")})
+        entries.append({**item, "scope": item.get("scope", "")})
     if problems:
         raise NamedNoteError(problems, code=code)
     return entries, notes
@@ -1078,8 +1094,10 @@ def _selected_notes(ctx, entries, notes, *, recipient=None, transfer=False, capt
     for index, entry in enumerate(entries, 1):
         name = f"{NAMED_NOTES} {index}"
         topic, scope = entry["topic"], entry["scope"]
+        form = entry.get("form")
+        transmits = form in ("whole", "summary") or (form is None and transfer)
         try:
-            address, limits = _note_readers(ctx, recipient, topic, scope, transfer=transfer, admitted=admitted)
+            address, limits = _note_readers(ctx, recipient, topic, scope, transfer=transmits, admitted=admitted)
         except (PermissionError, ValueError) as exc:
             problems.append(f"{name} {topic!r}: {exc}")
             continue
@@ -1087,9 +1105,15 @@ def _selected_notes(ctx, entries, notes, *, recipient=None, transfer=False, capt
             problems.append(f"{name} {topic!r}: the note address could not be checked ({type(exc).__name__})")
             continue
         identity = address.scope, address.topic
-        entry = {"topic": address.topic, "scope": address.scope}
+        entry = {**entry, "topic": address.topic, "scope": address.scope}
         if identity in found:
-            notes.append(f"{name} names {note_label(entry)} again; it is carried once")
+            if found[identity].entry.get("form") != form:
+                problems.append(f"{name} names {note_label(entry)} again with a different form")
+            else:
+                notes.append(f"{name} names {note_label(entry)} again; it is carried once")
+            continue
+        if form == "off":
+            found[identity] = _SelectedNote(entry)
             continue
         try:
             note = store.read_knowledge_note(address)
@@ -1099,7 +1123,7 @@ def _selected_notes(ctx, entries, notes, *, recipient=None, transfer=False, capt
             elif any(end or revision for end, revision in limits):
                 problems.append(f"{name} {topic!r}: {_not_whole()}")
             elif isinstance(exc, FileNotFoundError):
-                elsewhere = _global_note_hint(ctx, recipient, address, transfer=transfer)
+                elsewhere = _global_note_hint(ctx, recipient, address, transfer=transmits)
                 problems.append(f"{name}: no note {address.topic!r} on the {address.scope} shelf; "
                                 f"knowledge_list(scope={address.scope!r}) lists that shelf{elsewhere}")
             else:
@@ -1133,30 +1157,59 @@ def resolve_named_notes(ctx, selection, *, recipient=None, session=False):
     return None if rows is None else [row.entry for row in rows], feedback
 
 
-def prepare_named_notes(ctx, value, *, admitted=False):
+def prepare_named_notes(ctx, value, *, admitted=False, composed=False):
     """Prepare one start from one read of each admitted note; rendering never reopens it."""
-    rows, feedback = _selected_notes(ctx, *named_note_arguments(value, admitted=admitted),
+    rows, feedback = _selected_notes(ctx, *named_note_arguments(
+        value, admitted=admitted, allow_forms=composed, session=composed),
                                      transfer=True, capture=True, admitted=admitted)
     return named_notes_section(rows), feedback
 
 
-def named_notes_section(rows: list[_SelectedNote] | None) -> tuple[str, dict | None]:
+def native_named_notes(ctx: Any, entries: list[dict] | None) -> str:
+    """Capture the selected text under the native recipient's read and transfer policy."""
+    rows = []
+    for entry in entries or ():
+        if entry.get("form") not in ("whole", "summary"):
+            continue
+        try:
+            if ctx is None:
+                raise NamedNoteError(["child_reader_unavailable"])
+            captured, _feedback = _selected_notes(ctx, [entry], [], capture=True, admitted=True)
+        except NamedNoteError as exc:
+            captured = [_SelectedNote(entry, gap=exc.code)]
+        rows.extend(captured)
+    return named_notes_section(rows, native=True)[0]
+
+
+def named_notes_section(rows: list[_SelectedNote] | None, *, native: bool = False) -> tuple[str, dict | None]:
+    if rows:
+        rows = [row for row in rows if row.entry.get("form") != "off"]
     if not rows:
         return "", ({"sent": []} if rows == [] else None)
+    graded = any("form" in row.entry for row in rows)
     parts = ["## Named knowledge notes\nThe notes named for this work (knowledge_notes), each whole as it stood when "
-             "this start was prepared."]
+             "this start was prepared." if not graded else
+             "## Named knowledge notes\nThe notes named for this work (knowledge_notes), in the selected forms."]
     sent, gaps = [], []
     for entry, note, gap in rows:
+        form = entry.get("form")
+        if not gap and form == "summary" and not note.summary.strip():
+            gap = "no_authored_summary"
         if gap:
             gaps.append({**entry, "reason": gap})
-            parts.append(f"### {note_label(entry)}\n[Host: this named note could not be read at this start "
+            parts.append(f"### {note_label(entry)}\n[Host: summary unavailable ({gap}).]"
+                         if gap == "no_authored_summary" else
+                         f"### {note_label(entry)}\n[Host: this named note could not be read at this start "
                          f"({gap}); its text is not here.]")
             continue
         topic, scope = entry["topic"], entry["scope"]
-        text, revision = note.text, note.revision
+        text, revision = (note.summary if form == "summary" else note.text), note.revision
         state = "metadata unavailable" if note.parse_error else f"state {note.state}"
-        parts.append(f"### {note.title}\nNote: knowledge_read(topic={topic!r}, scope={scope!r})\n"
-                     f"Revision: {revision} ({state}, {len(text)} chars)\n\n{text}")
+        reader = (note_label(entry) if form and not native else
+                  f"knowledge_read(topic={topic!r}, scope={scope!r}" + (f", version={revision!r})" if native else ")"))
+        form_line = f"\nForm: {form}" if form else ""
+        parts.append(f"### {note.title}\nNote: {reader}\n"
+                     f"Revision: {revision} ({state}, {len(text)} chars){form_line}\n\n{text}")
         sent.append({**entry, "revision": revision, "chars": len(text)})
     return "\n\n".join(parts), {key: value for key, value in (("sent", sent), ("gaps", gaps)) if value}
 
@@ -1164,6 +1217,7 @@ def named_notes_section(rows: list[_SelectedNote] | None) -> tuple[str, dict | N
 def named_notes_block(entries: Any, *, session: bool) -> str:
     """A scheduled child's own reference to the notes its parent named, frozen into its first input: addresses only,
     as ``knowledge_read`` calls; "" without any, so a child scheduled without them keeps its first input."""
+    entries = [entry for entry in entries or () if entry.get("form", "reference") == "reference"]
     if not entries:
         return ""
     calls = "\n".join(f"- knowledge_read(topic={entry['topic']!r}, scope={entry['scope']!r})" for entry in entries)
@@ -1262,7 +1316,8 @@ def session_memory_references(ctx: Any, named: str = "", prompt_heads: list | No
 def session_host_references(ctx: Any, *, target_root: str, source_root: str,
                             private_copy: bool = False, payload_skill: str = "", service: Any = None,
                             start_owner_rows: dict | None = None, named_notes: str = "",
-                            prompt_heads: list | None = None, selection: Any = _CURRENT_SESSION) -> str:
+                            prompt_heads: list | None = None, selection: Any = _CURRENT_SESSION,
+                            composition: dict | None = None) -> str:
     """Host references pinned in a session's start request, computed once at first start.
 
     Own-body DESIGN (bible whole, the rest by headings) and BIBLE path, the owner's standing rules for every session
@@ -1280,11 +1335,17 @@ def session_host_references(ctx: Any, *, target_root: str, source_root: str,
     the sources its held notes link ride the prompt of every start, from the same ``selection`` as the heads."""
     from ouroboros.safety_config import owner_rules_section
     from ouroboros.skill_catalogue import session_skill_index, skill_contract_references  # lazy skill reads
+    from ouroboros.child_context import LEAF_BLOCKS, includes
 
     text = (session_design_navigation(ctx, target_root=target_root, source_root=source_root)
             + session_constitution_pointer(ctx, target_root=target_root, source_root=source_root)
             + owner_rules_section(session=True) + session_memory_references(ctx, named_notes, prompt_heads, selection=selection)
-            + session_skill_index(ctx))
+            + session_skill_index(ctx, include_catalog=includes(composition, "installed_skills"),
+                                  selected_skill=payload_skill))
+    omitted = [block for block in LEAF_BLOCKS if not includes(composition, block)]
+    if omitted:
+        text += ("\n\nOptional inputs omitted by the parent: " + ", ".join(omitted)
+                 + ". Ask the launching task if you need these sources.")
     tail = start_words_tail(ctx, start_owner_rows) if start_owner_rows is not None else ""  # a fresh start's own
     tail = f"\n\n{tail}" if tail else ""
     if payload_skill:
@@ -1372,7 +1433,7 @@ def check_ordinary_ask_input(request: dict) -> None:
 
 
 def session_host_sources(ctx: Any, gateway: Any, inputs: Any, *, target_root: str, source_root: str,
-                         payload_skill: str = "", snapshot: Any = None) -> dict:
+                         payload_skill: str = "", snapshot: Any = None, composition: dict | None = None) -> dict:
     """For an engine that cannot read this computer (``gateway.stages_workspace``; ``{}`` for any other, so a local
     start's request stays as it was), the typed manifest of host files a start's text names for its work, beside
     that text: host-only (``remote_workspace`` sends each, and every engine POST drops the key):
@@ -1381,6 +1442,7 @@ def session_host_sources(ctx: Any, gateway: Any, inputs: Any, *, target_root: st
     instruction skills, a payload builder's skill contract). The same owners select both; no text is parsed."""
     from pathlib import Path
 
+    from ouroboros.child_context import includes
     from ouroboros.skill_catalogue import session_skill_reference_dirs
 
     if not getattr(gateway, "stages_workspace", False):
@@ -1390,7 +1452,8 @@ def session_host_sources(ctx: Any, gateway: Any, inputs: Any, *, target_root: st
             for p in getattr(inputs, "sources", ()) or ()]
     source, _prepared = _own_body_source(ctx, target_root, source_root)
     references = [(str(source / name), "file", str(source)) for name in ("docs/DESIGN.md", "BIBLE.md")] if source else []
-    references += [(str(p), "dir", "") for p in session_skill_reference_dirs(ctx)]
+    references += [(str(p), "dir", "") for p in session_skill_reference_dirs(
+        ctx, include_catalog=includes(composition, "installed_skills"), selected_skill=payload_skill)]
     if payload_skill:
         from ouroboros.body_candidate import serving_repo_dir_for
         from ouroboros.tools.governance_context import (CREATING_SKILLS_PATH, SKILL_PLUGIN_API_PATH,

@@ -199,6 +199,40 @@ _SCHEDULE_SUBAGENT_DESCRIPTION = (
     "Continue: delegate_start(subagent_id=id, continue_from=run_id, prompt=''); work may repeat."
 )
 
+_COMPOSED_SUBAGENT_DESCRIPTION = (
+    "Schedule an API child or nanny. Required context: a short parent brief. Required memory_view: {} keeps "
+    "core and navigation. Send what the child needs to understand the task and make the right decision. Leave "
+    "sources whose relevance may emerge later for retrieval; extra reads and rework also cost time and tokens. "
+    "Omitted optional blocks are off. knowledge=whole|outline; room_page=whole|reference|off; "
+    "world=whole|headings|off. whole|off: story, room_lanes, origin_words, other_conversations, held_notes, "
+    "installed_skills, subagents, review_continuity, inherited_attachments, predecessor_notes. "
+    "knowledge_notes: whole for exact text, summary for saved authored summaries, reference for API readers, "
+    "off to omit named delivery. Held notes and linked rows, skills, attachments and predecessor/review notes "
+    "also apply to the bound session leaf. Declared restrictions and explicit inputs still apply. "
+    "Native read-only by default. Acting write_surface: self_worktree isolates, external_workspace shares, "
+    "genesis creates. Integrate native and session copies with their patch tools. Only the owner picks computer. "
+    "Same-round starts run concurrently. Read the task_id handoff."
+)
+
+
+def _schedule_subagent_entry() -> ToolEntry:
+    from ouroboros.child_context import enabled
+
+    composed = enabled()
+    required = ["subagent_id", "objective", "expected_output"]
+    if composed:
+        required.extend(("context", "memory_view"))
+    return ToolEntry("schedule_subagent", {
+        "name": "schedule_subagent",
+        "description": _COMPOSED_SUBAGENT_DESCRIPTION if composed else _SCHEDULE_SUBAGENT_DESCRIPTION,
+        "parameters": {
+            "type": "object",
+            # One property mapping owns the schema and the handler's accepted keys.
+            "properties": schedule_subagent_properties(),
+            "required": required, "additionalProperties": False,
+        },
+    }, _schedule_task)
+
 
 def _project_tool_entries() -> List[ToolEntry]:
     """Reversible project decisions and their paginated reader, beside work placement."""
@@ -450,16 +484,7 @@ def get_tools() -> List[ToolEntry]:
                                            "Not with quote; note stays your own, separately."},
             }, "required": ["task_id"]},
         }, _tell_task),
-        ToolEntry("schedule_subagent", {
-            "name": "schedule_subagent",
-            "description": _SCHEDULE_SUBAGENT_DESCRIPTION,
-            "parameters": {
-                "type": "object",
-                # DERIVED: schedule_subagent_properties() is the one source this schema and the handler's keys read.
-                "properties": schedule_subagent_properties(),
-                "required": ["subagent_id", "objective", "expected_output"], "additionalProperties": False,
-            },
-        }, _schedule_task),
+        _schedule_subagent_entry(),
         # cancel_task + peek_task + discard_child_result are registered by ouroboros/tools/join_ledger.py.
         ToolEntry("request_deep_self_review", {
             "name": "request_deep_self_review",

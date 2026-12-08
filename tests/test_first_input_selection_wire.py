@@ -89,7 +89,7 @@ class WireModel(ScriptedStubModel):
         return super()._next_step(body)
 
 
-def _episode(tmp_path, monkeypatch, model, selection):
+def _episode(tmp_path, monkeypatch, model, selection, *, schedule_args=None):
     from ouroboros import config, context, context_fit, context_health, usage_accounting as ua
     from ouroboros.contracts.task_contract import build_task_contract
     from ouroboros.memory import Memory
@@ -157,11 +157,18 @@ def _episode(tmp_path, monkeypatch, model, selection):
     result = parent.execute_result("schedule_subagent", {"subagent_id": "scout",
         "objective": "DECLARED_QUESTION", "context": "DECLARED_FACTS", "constraints": "AUTHORITY_CONSTRAINT",
         "expected_output": "Retain complete first position then cooperate through ordinary mail.",
-        "input_sources": selection})
+        "input_sources": selection, **(schedule_args(parent._ctx) if schedule_args else {})})
     assert result.status == "ok", result.text
     event = parent._ctx.pending_events[-1]
     task = build_scheduled_task_payload({**event, "tid": event["task_id"], "parent_id": "parent",
                                        "task_context": event["context"], "desc": event["objective"]})
+    if task.get("native_child_context_composed"):
+        from supervisor.events_subagent_admission import _compose_subagent_text
+
+        task["text"] = _compose_subagent_text(
+            task["objective"], role=task["role"], constraints=task["constraints"], context=task["context"],
+            expected_output=task["expected_output"], task_constraint=task["task_constraint"],
+            named_notes=task.get("knowledge_notes"), composed=True)
     task.update(model=MOCK_SLUG, budget_drive_root=str(drive), project_id="case",
                 workspace_root=str(workspace), workspace_mode="external")
     _write(drive / "projects/case/knowledge/index-full.md", "INHERITED_PROJECT_KNOWLEDGE")

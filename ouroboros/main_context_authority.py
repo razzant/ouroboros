@@ -224,8 +224,11 @@ def project_main_task_authority(task: Mapping[str, Any], *, owner_rows: Any = No
             projected_contract["objective"] = _assignment_reference(objective, task)
         context = projected_contract.get("context")
         if isinstance(context, str) and context and context == task.get("context"):
-            projected_contract["context"] = _shown_elsewhere(context, "task_context", (
-                "The caller's context is the `context` field of the task block above; it is not repeated here."))
+            composed = task.get("native_child_context_composed") is True
+            projected_contract["context"] = _shown_elsewhere(
+                context, "parent_brief" if composed else "task_context",
+                "The parent's brief is in the first user turn." if composed else
+                "The caller's context is the `context` field of the task block above; it is not repeated here.")
         projection["task_contract"] = projected_contract
     origin_ref = task.get("origin_message_ref")
     origin_text = task.get("origin_message_text")

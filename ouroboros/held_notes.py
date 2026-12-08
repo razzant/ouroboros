@@ -170,8 +170,11 @@ def continuation_capture(plan: Any, mode: str | None) -> dict:
     low_facts = getattr(getattr(plan, "low_projection", None), "memory_facts", None) or {}
     book_maps = [row for row in low_facts.get("host_sections_addressed", ())
                  if row.get("section_id") in BOOK_MAPS and not row.get("predicted")]
+    named = next((part.full_text for part in getattr(core, "dynamic_sections", ())
+                  if part.section_id == "native_named_notes"), "")
+    named_capture = {"native_named_notes": {"task_id": core.section_task_id, "text": named}} if named else {}
     if not entries:
-        return {CAPTURE_KEY: {"entries": [], "book_maps": book_maps}} if book_maps else {}
+        return {CAPTURE_KEY: {"entries": [], "book_maps": book_maps, **named_capture}} if book_maps or named else {}
     mode = mode if mode in {"max", "low", "nano"} else plan.initial_mode
     companions = {}
     if any(part.topic == knowledge.OVERVIEW_TOPIC for part in entries):
@@ -183,6 +186,7 @@ def continuation_capture(plan: Any, mode: str | None) -> dict:
     request_tokens = facts.get("held_note_request_tokens")
     carried = {part.section_id: list(part.carried_by) for part in entries if part.carried_by}
     return {CAPTURE_KEY: {
+        **named_capture,
         "entries": [{key: value for key, value in asdict(part).items() if key != "carried_by"} for part in entries],
         **({"carried": carried} if carried else {}), **({"book_maps": book_maps} if book_maps else {}),
         "companions": companions,
@@ -208,7 +212,7 @@ def claimed_topics(root: Path, names: tuple[str, ...], inventory: tuple | None =
     return sorted({address.topic for name in names for address in (claims or {}).get(name, ())})
 
 
-def carried_situation(ctx: Any, root: Path, *, declared: bool) -> tuple[dict, str]:
+def carried_situation(ctx: Any, root: Path, *, declared: bool, omit_heads: bool = False) -> tuple[dict, str]:
     """``({CARRIED_NAMES: names}, the parent's line)`` for a helper this work schedules, ``({}, "")`` when this work
     has no names to pass. The names travel whether or not a claim names them yet: a claim or a link written while the
     helper waits or runs reaches it by them, and its view reads my room. Names that hold a place carry the place
@@ -241,6 +245,8 @@ def carried_situation(ctx: Any, root: Path, *, declared: bool) -> tuple[dict, st
         carried[CARRIED_NAMES_ONLY] = True
     if claims == {}:
         return carried, ""
+    if omit_heads and not declared:
+        return carried, "\nheld notes: the parent selected no claim-matched or linked heads."
     holds = ("its input is declared, so it holds no head and hears no linked source" if declared else
              "it holds the heads of the notes that claim them and of the notes their heads link, read at its start; "
              "run here, it then hears their head changes and the new rows of the sources they link to its exact "

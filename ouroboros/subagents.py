@@ -666,8 +666,9 @@ SUBAGENT_INTENT_FIELDS: tuple[str, ...] = (
     # the receipt its first input names and its first session start verifies. [] records an explicit none.
     "prepared_input_files",
     ORIGINAL_INPUTS_FACT,
-    # A parent's widening of its child's memory view by field (``schedule_subagent(memory_view=…)``); the child's start checks it.
+    # A parent's memory selection. The host fact distinguishes a composition from legacy ViewSpec fields.
     "memory_view",
+    "native_child_context_composed",
     # The story level a default API child's parent sent when scheduling it (``memory_floor.story_floor_of``, owner,
     # 6 Dec 2026): places and ids only, read at the child's start (``memory_floor.inherited_pairs``).
     "story_floor",

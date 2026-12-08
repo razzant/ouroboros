@@ -75,11 +75,11 @@ def inputs_text(rows: List[Mapping[str, Any]]) -> str:
     return ", ".join(parts) or "none selected ([])"
 
 
-def memory_view_differences(view: Any, role: str, *, session_leaf: bool) -> List[str]:
+def memory_view_differences(view: Any, role: str, *, session_leaf: bool, composed: bool = False) -> List[str]:
     """A ``memory_view`` the view does not know, named with the role default that is used instead
     (``memory_view.view_spec_for_task``); a session leaf never receives one: its start composes its own selection
     (``subagent_work_order.session_memory_references``)."""
-    if view is None:
+    if view is None or composed:
         return []
     from ouroboros.memory_view import _explicit_problem
 
@@ -159,6 +159,9 @@ def _notes_text(named: Mapping[str, Any]) -> tuple:
             for row in named.get("sent") or ()) or "none")
     if not named.get("named"):
         return REQUESTED, "knowledge notes: none selected ([])"
+    if any("form" in row for row in named["named"]):
+        forms = ", ".join(f"{row['topic']} ({row['scope']})={row['form']}" for row in named["named"])
+        return REQUESTED, f"knowledge notes: {forms}"
     labels = ", ".join(f"{row['topic']} ({row['scope']})" for row in named.get("named") or ())
     if named.get("session"):
         return REQUESTED, f"knowledge notes: {labels} (default for the initial session start only)"
@@ -192,7 +195,7 @@ def build(facts: Mapping[str, Any]) -> Receipt:
     differences += note_gaps(named)
     if view:
         differences += memory_view_differences(view.get("view"), view["role"],
-                                               session_leaf=bool(view.get("session_leaf")))
+                                               session_leaf=bool(view.get("session_leaf")), composed=bool(view.get("composed")))
     summary = [(REQUESTED, "folder: " + facts["folder"])] if facts.get("folder") else []
     if facts.get("write_root"):
         summary.append((REQUESTED, "write root: " + facts["write_root"]))
@@ -210,7 +213,10 @@ def build(facts: Mapping[str, Any]) -> Receipt:
     if lineage := facts.get("lineage"):
         counted = NO_RECORD if isinstance(lineage, str) else f"{_plural(lineage[0], 'file')}, {lineage[1]} bytes"
         summary.append((PREPARED, "inputs: automatic lineage, " + counted))
-    if view:
+    if view.get("composed"):
+        selected = ", ".join(f"{key}={value}" for key, value in sorted(view["view"].items()))
+        summary.append((REQUESTED, f"memory view: parent composition ({selected or 'core and navigation'})"))
+    elif view:
         summary.append((REQUESTED, "memory view: " + _memory_text(view.get("view"), view["role"])
                         + (f"; {story_text(view)}" if "held" in view else "")))
     if "owner_words" in facts:
@@ -266,7 +272,7 @@ def task_result_line(data: Mapping[str, Any]) -> str:
     configured = data.get("configured_subagent") if isinstance(data.get("configured_subagent"), Mapping) else {}
     session = str((configured.get("route") or {}).get("kind") or "") == "agent_session"
     differences = memory_view_differences(data.get("memory_view"), "nanny" if session else "child",
-                                          session_leaf=session)
+                                          session_leaf=session, composed=data.get("native_child_context_composed") is True)
     asked = data.get("requested_access")
     if not session and configured and asked is not None:
         differences.append(f"access={asked!r} ignored (api_model); write_surface controls read/write authority "

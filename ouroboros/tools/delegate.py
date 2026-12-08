@@ -29,6 +29,7 @@ from ouroboros import delegate_custody as custody
 from ouroboros import delegate_progress as progress
 from ouroboros.delegate_custody import RunCustody as _RunCustody
 from ouroboros.configured_subagents import SESSION_ACCESS_PROFILES, SESSION_ACCESS_LOWERING
+from ouroboros.held_note_sources import session_selection
 from ouroboros.tool_capabilities import tool_result_limit
 from ouroboros.tools.registry import ToolContext, ToolEntry
 from ouroboros.tools.tool_result import ToolResult, _replace_tool_result
@@ -103,7 +104,7 @@ from ouroboros.delegate_registration_policy import confirm_registration, minted_
 from ouroboros.delegate_start_claims import PENDING_START_RETRY as _RETRY_HINT, claim_refusal_fields, use_delegate_computer
 from ouroboros.delegate_workspace_hold import start_workspace
 from ouroboros.delegate_documents import NO_DOCUMENTS, attach_selected_documents, attachment_parameters
-from ouroboros.delegate_readonly_inputs import NO_INPUTS, input_files_parameter, replayed_lineage, start_inputs
+from ouroboros.delegate_readonly_inputs import NO_INPUTS, input_files_parameter, start_inputs, start_lineage as _start_lineage
 from ouroboros.helper_receipt import build as build_receipt, render as render_receipt, start_facts
 from ouroboros.delegate_shared import (  # noqa: F401
     _emit,
@@ -486,9 +487,8 @@ def _delegate_start(ctx: ToolContext, prompt: str, max_seconds: Optional[int] = 
             return refusal
         snapshot = None
         if not recovering:
-            if payload_auth is not None:
-                record_auth = payload_auth
-            else:
+            record_auth = payload_auth
+            if record_auth is None:
                 record_auth, root_error = _mutation_authority(ctx, ceiling_authority if authority.mode == "plan" else authority)
                 if root_error:
                     return root_error
@@ -506,7 +506,10 @@ def _delegate_start(ctx: ToolContext, prompt: str, max_seconds: Optional[int] = 
             assignment, start_rows = start_assignment(ctx, text, actor, actor_facts, continuation.owner_rows)
             instructions = _host_instructions(
                 authority, assignment, payload_skill=payload_skill, coordination_context="" if continuation_token else _coordination_context)
-            inputs, refusal = start_inputs(ctx, authority, invocation_id, input_files, _prepared_inputs, continuation.folder, configured_order=bool(actor.get("compiled_work_order")))
+            composition = actor.get("session_composition")
+            inputs, refusal = start_inputs(
+                ctx, authority, invocation_id, input_files, _prepared_inputs, continuation.folder,
+                configured_order=bool(actor.get("compiled_work_order")), composition=composition)
             if refusal:
                 return refusal
             readonly_root, root, instructions = inputs.scope_root, inputs.scope_root or root, instructions + inputs.instruction
@@ -572,24 +575,24 @@ def _delegate_start(ctx: ToolContext, prompt: str, max_seconds: Optional[int] = 
             if authority.access == "full":
                 gateway.ensure_full_access(scope_root)
             documents = attach_selected_documents(ctx, gateway, route.route_id, attachment_paths, _document_intent, _document_first_start)
-            from ouroboros.held_note_sources import session_selection
-
-            memory = session_selection(ctx)  # one final read after preparation, never on retry_of
+            memory = session_selection(ctx, composition=composition)  # one final read after preparation, never on retry_of
             instructions += session_host_references(ctx, target_root=record_auth["target_root"], source_root=root, private_copy=snapshot is not None, payload_skill=payload_skill, service=service,
-                                                    start_owner_rows=None if continuation_token else start_rows, named_notes="" if continuation_token else _named_notes[0], prompt_heads=continuation.heads, selection=memory)
+                                                    start_owner_rows=None if continuation_token else start_rows, named_notes="" if continuation_token else _named_notes[0],
+                                                    prompt_heads=continuation.heads, selection=memory, composition=composition)
             held = getattr(ctx, "_session_held_heads", None)  # a continuation's prompt prints them, after its instructions are whole
             if continuation.facts:
                 # One-shot continueFrom may add packet framing outside the catalog's ordinary ASK budget, and
                 # a carrier preference is not proof of retained rows. Plan continuations aren't ASK turns.
                 continuation = bind_continuation_memory(ctx, drive, continuation, authority, run_binding,
                     execution_root or scope_root, inputs.selection_note, _named_notes[0], memory, linked_sources)
-                prompt = continuation.prompt
-            else:
-                prompt = text
+            prompt = continuation.prompt if continuation.facts else text
             request_body = _start_request(ctx, route, authority, scope_root, prompt,
                                           seconds, instructions, execution_root, continuation=continuation.request, ephemeral=ephemeral, service_roots=service.roots,
                                           **({"directory_options": directory_options} if directory_options else {}))
-            request_body, processing_info = _processing_start_request({**request_body, **documents.request, **session_host_sources(ctx, gateway, inputs, target_root=record_auth["target_root"], source_root=root, payload_skill=payload_skill, snapshot=snapshot)}, actor, gateway, route)
+            host_sources = session_host_sources(
+                ctx, gateway, inputs, target_root=record_auth["target_root"], source_root=root,
+                payload_skill=payload_skill, snapshot=snapshot, composition=composition)
+            request_body, processing_info = _processing_start_request({**request_body, **documents.request, **host_sources}, actor, gateway, route)
             if not continuation.facts:
                 prepare_start_prompt(ctx, request_body, gateway, selection=memory, bindings=linked_sources)
             if sticky:  # typed checks under the project lock, released before the thread creation below
@@ -691,13 +694,6 @@ def _delegate_start(ctx: ToolContext, prompt: str, max_seconds: Optional[int] = 
                             snapshot_facts=_snapshot_facts(snapshot), documents=documents.facts, input_files=inputs.selected,
                             effort_fact=({} if recovering else actor.get("effort_fact")), receipt=start_facts(request_body, _start_lineage(request_body, invocation_id, authority, inputs, recovering), named),
                             held=adopted, keyed=not getattr(gateway, "stages_workspace", False))
-
-
-def _start_lineage(request: Any, invocation_id: str, authority: "DelegatedRunShape", inputs: Any, recovering: bool) -> Any:
-    """The automatic lineage fact this start may state: its copies' count, else, for a replay, ``NO_RECORD`` only
-    where its own recorded request was prepared for copies (``replayed_lineage``)."""
-    return inputs.lineage or (replayed_lineage(request, invocation_id, authority.investigation, inputs.selected)
-                              if recovering else None)
 
 
 def _started_payload(handle: Dict[str, Any], run_id: str, route: Any, access: str,

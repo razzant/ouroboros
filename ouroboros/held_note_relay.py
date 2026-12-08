@@ -894,12 +894,15 @@ def _situation(ctx: Any, read: Optional[Dict[str, Any]] = None
                ) -> Optional[Tuple[Any, Any, Dict[str, Any], Dict[str, Any], Tuple[str, ...], list]]:
     """``(core, root, read, state, names, selection)`` of a work that hears held notes: its plan's core, its data root,
     what this process read, what its rows proved, its situation names and the heads they hold on the shelf now.
-    ``None`` for a work without a view or one started on declared input alone."""
+    ``None`` where a work has no view or its input omits automatic held notes."""
+    from ouroboros.child_context import includes, selection as child_selection
     from ouroboros.contracts.task_contract import task_input_sources
     from ouroboros.tool_access import canonical_data_root
 
     core = getattr(getattr(ctx, "context_fit_plan", None), "core", None)
-    if core is None or task_input_sources(_task(ctx)) == "declared":
+    task = _task(ctx)
+    if (core is None or task_input_sources(task) == "declared"
+            or not includes(child_selection(task["metadata"]), "held_notes")):
         return None
     root = canonical_data_root(ctx)
     if read is None:

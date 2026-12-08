@@ -578,7 +578,8 @@ def _retain_selection(ctx, entries, folder, receiving=None):
 
 
 def start_inputs(ctx: Any, authority: Any, invocation_id: str, input_files: Any, prepared: Any,
-                 thread_folder: Optional[str] = None, *, configured_order: bool = False):
+                 thread_folder: Optional[str] = None, *, configured_order: bool = False,
+                 composition: dict | None = None):
     """``(inputs, refusal)`` for one new start: the explicit selection, else the default lineage staging.
 
     Only a read-only run (readonly access or an evidence-only investigation) stages inputs; a
@@ -586,6 +587,7 @@ def start_inputs(ctx: Any, authority: Any, invocation_id: str, input_files: Any,
     ``thread_folder``: a plan-thread turn's, the folder its engine thread keeps (``prepare_readonly_inputs``).
     Every refusal follows engine discovery and precedes the request row, and says whose it is: the folder its run
     works in (``workspace_unprepared``, ``_folder_step``), else this start's inputs (``inputs_unprepared``)."""
+    from ouroboros.child_context import includes
     from ouroboros.delegate_evidence import record_start_blocked
     from ouroboros.delegate_shared import _fail
 
@@ -602,7 +604,9 @@ def start_inputs(ctx: Any, authority: Any, invocation_id: str, input_files: Any,
                 return refuse("input_files_readonly_only", "input_files prepares inputs for a read-only run; "
                               "this start can write. Omit input_files, or start it read-only.")
             return NO_INPUTS._replace(selected=[] if asked else None), None
-        inputs = prepare_readonly_inputs(ctx, invocation_id, entries, prepared, thread_folder=thread_folder)
+        inputs = prepare_readonly_inputs(ctx, invocation_id, entries, prepared, thread_folder=thread_folder,
+                                         **({} if includes(composition, "inherited_attachments")
+                                            else {"inherit_attachments": False}))
         bootstrap = getattr(ctx, "_configured_actor_bootstrap", None) or {}
         if configured_order and entries is not None and bootstrap.get("prepared_input_files"):
             note = ("\nThis start's explicit input_files replaces the original schedule-time selection. "
@@ -631,9 +635,16 @@ def replayed_lineage(request: Any, invocation_id: str, investigation: bool, sele
     return NO_RECORD if possible else None
 
 
+def start_lineage(request: Any, invocation_id: str, authority: Any, inputs: ReadonlyInputs, recovering: bool) -> Any:
+    """The automatic lineage fact this start may state: its copies' count, else, for a replay, ``NO_RECORD`` only
+    where its own recorded request was prepared for copies (``replayed_lineage``)."""
+    return inputs.lineage or (replayed_lineage(request, invocation_id, authority.investigation, inputs.selected)
+                              if recovering else None)
+
+
 def prepare_readonly_inputs(ctx: Any, invocation_id: str, entries: Optional[List[Dict[str, Any]]] = None,
                             prepared: Optional[List[Dict[str, Any]]] = None, *,
-                            thread_folder: Optional[str] = None) -> ReadonlyInputs:
+                            thread_folder: Optional[str] = None, inherit_attachments: bool = True) -> ReadonlyInputs:
     """This invocation's inputs: the explicit selection, which replaces folderless lineage copies, else those copies.
 
     ``entries`` are this call's ``input_files``; ``prepared`` a scheduled child's
@@ -676,7 +687,8 @@ def prepare_readonly_inputs(ctx: Any, invocation_id: str, entries: Optional[List
         return ReadonlyInputs(thread_folder, "\n" + note if note else "", outside, note, named)
     root = container / invocation_id
     _folder_step(root.mkdir, parents=True, exist_ok=False)
-    lineage = [] if rows else _lineage_copies(ctx, root)  # a nonempty selection is the whole set
+    lineage = [] if rows else _lineage_copies(
+        ctx, root, **({} if inherit_attachments else {"inherit_attachments": False}))
     receipt = [{**row, "carrier": "scope"} for row in copy_selection(rows, root)]
     _write_manifest(root, lineage, receipt)
     if (delivered := _work_delivery(ctx, invocation_id, root, receipt, root)) is not None:  # the scope the engine reads
@@ -836,7 +848,7 @@ def _owned_container(base: pathlib.Path) -> pathlib.Path:
     return container
 
 
-def _lineage_copies(ctx: Any, root: pathlib.Path) -> List[Dict[str, Any]]:
+def _lineage_copies(ctx: Any, root: pathlib.Path, *, inherit_attachments: bool = True) -> List[Dict[str, Any]]:
     """Every permitted lineage file's exact bytes under ROOT, each its own inode (``artifacts.copy_artifact_file``):
     a clone where the volume makes one, captured whole at one instant, else a bounded stream that refuses a source
     changing while read. Bytes only: a copy gets ROOT's new-file mode, never the source's mode or times. A file a
@@ -870,7 +882,9 @@ def _lineage_copies(ctx: Any, root: pathlib.Path) -> List[Dict[str, Any]]:
                     raise OSError(f"lineage input container is not a directory: {base}")
             except FileNotFoundError:
                 continue
-            for source in _input_files(base):
+            omit = label == "artifact_store" and not inherit_attachments
+            files = _input_files(base, omit_attachments=True) if omit else _input_files(base)
+            for source in files:
                 relative = source.relative_to(base)
                 if source.is_symlink():
                     continue
@@ -889,11 +903,12 @@ def _lineage_copies(ctx: Any, root: pathlib.Path) -> List[Dict[str, Any]]:
     return manifest
 
 
-def _input_files(base):
+def _input_files(base, *, omit_attachments: bool = False):
     def failed(exc):
         raise exc
     for folder, dirs, files in os.walk(base, followlinks=False, onerror=failed):
         dirs[:] = sorted(name for name in dirs if name != CONTAINER
+                         and not (omit_attachments and pathlib.Path(folder) == base and name == "attachments")
                          and not (pathlib.Path(folder) / name).is_symlink())
         for name in sorted(files):
             yield pathlib.Path(folder) / name

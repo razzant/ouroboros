@@ -45,6 +45,7 @@ from types import MappingProxyType, SimpleNamespace
 from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 
 from ouroboros import chat_chain, memory_inventory, memory_view_events
+from ouroboros.child_context import knowledge_labels, selection, view_flags
 from ouroboros.chronicle_import import LEGACY_ROOM_ID, LEGACY_ROOM_LABEL, legacy_frontier, row_lineage
 from ouroboros.chronicle_store import (CHILD_DRAFT_RIGHT, DELEGATED_FOCUS_ROLES, ChronicleStore, capture, draft_signer,
                                        source_time_span)
@@ -230,7 +231,8 @@ def view_spec_for_task(task: Mapping[str, Any], drive_root: Any, *, ctx: Any = N
     """
     role = view_role(task)
     spec = dataclasses.replace(ROLE_DEFAULTS[role], work_room_levels=start_room(task, role))
-    explicit = task.get("memory_view")
+    composition = selection(task)
+    explicit = task.get("memory_view") if composition is None else view_flags(composition)
     if explicit is not None:
         problem = _explicit_problem(explicit)
         if problem:
@@ -1553,7 +1555,8 @@ def _room_parts(snapshot: MemoryViewSnapshot, gone: Mapping[str, Tuple[str, ...]
 
 # --- the role line ----------------------------------------------------------------------------------
 
-def working_sources_line(spec: ViewSpec, snapshot: Optional[MemoryViewSnapshot] = None) -> str:
+def working_sources_line(spec: ViewSpec, snapshot: Optional[MemoryViewSnapshot] = None, *,
+                         composition: dict | None = None) -> str:
     """A helper's ``## Working sources`` section, listed from the same spec that drew its view.
 
     The list cannot disagree with the view: every loaded item is a field of ``spec``,
@@ -1585,10 +1588,9 @@ def working_sources_line(spec: ViewSpec, snapshot: Optional[MemoryViewSnapshot] 
         missing.append(f"{', '.join(memory)} (my memory is not activated yet: {snapshot.store_status.get('reason')})")
     else:
         loaded += memory
-    loaded.append("knowledge (overview, index, project journal and workpad)" if spec.knowledge
-                  else "the knowledge outline (every note by address and title)")  # context.helper_navigation_sections
-    if not spec.knowledge:  # the whole index rides the first accepted delegation's result (delegation_knowledge_index)
-        missing.append("the overview, the whole knowledge index (it arrives with your first delegation), the project journal and workpad")
+    shown, unshown = knowledge_labels(spec.knowledge, composition)
+    loaded.append(shown)
+    missing.extend(unshown)
     if spec.owner_words and (snapshot is None or snapshot.owner_words):  # named only when the block was drawn
         loaded.append("my human's words for this work; my human's later words reach you at your next round")
     missing += ["the global scratchpad", "earlier task reports"]

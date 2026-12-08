@@ -734,7 +734,7 @@ class SessionSelection(NamedTuple):
     unread: Tuple[Tuple[str, str, str], ...] = ()
 
 
-def session_selection(ctx: Any) -> Optional[SessionSelection]:
+def session_selection(ctx: Any, *, composition: dict | None = None) -> Optional[SessionSelection]:
     """This start's ``SessionSelection``; ``None`` where a start holds none by design (no context, a declared input).
     The heads are those a helper carrying these names reads at its start (``helper_names``, ``held_selection``), read
     strictly as a running work's tail reads them, never passed off as nothing held and never raised: one note read in
@@ -743,6 +743,7 @@ def session_selection(ctx: Any) -> Optional[SessionSelection]:
     from types import SimpleNamespace
 
     from ouroboros import held_notes, knowledge
+    from ouroboros.child_context import includes
     from ouroboros.contracts.task_contract import task_input_sources
     from ouroboros.memory_view_events import helper_names
     from ouroboros.tool_access import canonical_data_root
@@ -750,7 +751,7 @@ def session_selection(ctx: Any) -> Optional[SessionSelection]:
     meta = getattr(ctx, "task_metadata", None)
     task = {"metadata": dict(meta) if isinstance(meta, Mapping) else {},
             "task_contract": getattr(ctx, "task_contract", None)}
-    if ctx is None or task_input_sources(task) == "declared":
+    if ctx is None or task_input_sources(task) == "declared" or not includes(composition, "held_notes"):
         return None
     root: Any = getattr(ctx, "drive_root", None)
     names: Tuple[str, ...] = ()

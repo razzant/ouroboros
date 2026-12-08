@@ -73,7 +73,12 @@ def always_in_context_section(skills: Any) -> str:
     return "\n\n".join(parts)
 
 
-def session_skill_index(ctx: Any) -> str:
+def _session_skills(found: Any, include_catalog: bool, selected_skill: str) -> list:
+    return [skill for skill in _reviewed_instructions(found)
+            if include_catalog or skill.manifest.always_in_context or skill.name == selected_skill]
+
+
+def session_skill_index(ctx: Any, *, include_catalog: bool = True, selected_skill: str = "") -> str:
     """Instruction discovery for session leaves; frozen in the start request, not the work order.
 
     Skills are read from the canonical data root, never a forked task drive. Paths name installed files,
@@ -97,7 +102,7 @@ def session_skill_index(ctx: Any) -> str:
     try:
         rows, always = [], []
         found = discover_skills(canonical_data_root(ctx))  # a forked drive has none
-        for skill in _reviewed_instructions(found):
+        for skill in _session_skills(found, include_catalog, selected_skill):
             path = (skill.skill_dir / skill.manifest_file).resolve()
             rows.append(f"- {field(skill.name, 80)} — {field(skill.manifest.description, 260)}"
                         f" — Trigger: {field(skill.manifest.when_to_use, 260)} — read: {path}")
@@ -157,7 +162,7 @@ def _serving_identities(root: Any, contents: dict) -> dict:
             for path, blob in blobs.items()}
 
 
-def session_skill_reference_dirs(ctx: Any) -> List[str]:
+def session_skill_reference_dirs(ctx: Any, *, include_catalog: bool = True, selected_skill: str = "") -> List[str]:
     """The folders ``session_skill_index`` names for ``ctx`` (each listed skill's directory, whose files a
     session may read), the same selection and order; [] where that index names none."""
     from ouroboros.contracts.task_contract import task_input_sources
@@ -168,7 +173,8 @@ def session_skill_reference_dirs(ctx: Any) -> List[str]:
     if task_input_sources(task) == "declared":
         return []
     try:
-        return [str(skill.skill_dir.resolve()) for skill in _reviewed_instructions(discover_skills(canonical_data_root(ctx)))]
+        return [str(skill.skill_dir.resolve()) for skill in _session_skills(
+            discover_skills(canonical_data_root(ctx)), include_catalog, selected_skill)]
     except Exception:
         logging.getLogger(__name__).warning("Session skill reference folders unavailable", exc_info=True)
         return []

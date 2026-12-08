@@ -72,6 +72,10 @@ def with_knowledge_index(ctx: Any, results: List[Dict[str, Any]]) -> List[Dict[s
     """``results`` with the index on the batch's first accepted delegation, once per task."""
     if ctx is None or getattr(ctx, _DELIVERED_ATTR, False):
         return results
+    from ouroboros.child_context import selection
+
+    if selection(getattr(ctx, "task_metadata", None) or {}) is not None:
+        return results
     try:
         first = next((index for index, row in enumerate(results) if _accepted_delegation(ctx, row)), None)
         if first is None:

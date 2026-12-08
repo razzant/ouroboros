@@ -377,7 +377,8 @@ def _schedule_receipt_facts(emission: Dict[str, Any], route_kind: str, selected_
     contract = (emission.get("owner_task") or {}).get("task_contract") or {}
     facts["memory_view"] = {"view": emission.get("memory_view"), "role": "nanny" if session else "child",
                             "session_leaf": session, "held": held, "floor": bool(emission.get("story_floor")), "kept": kept,
-                            "declared": contract.get("input_sources") == "declared"}
+                            "declared": contract.get("input_sources") == "declared",
+                            "composed": emission.get("native_child_context_composed") is True}
     asked = [str(emission.get(key) or "") for key in ("objective", "expected_output", "context", "constraints")]
     facts["assignment"] = (f"{sum(map(len, asked))} chars given (objective, output, context, constraints)", REQUESTED)
     return facts
@@ -661,7 +662,14 @@ def _build_child_subagent_contract(spec: Dict[str, Any]) -> Dict[str, Any]:
             key: value for key, value in (parent_contract or {}).items()
             if key not in {"notes", "review_notes"}
         }
+    if input_source_fields.get("input_sources") == "declared" or spec.get("composition") is not None:
         input_source_fields["context"] = str(spec.get("context") or "")
+    from ouroboros.child_context import includes
+
+    omitted_notes = {field for field, block in (("notes", "predecessor_notes"), ("review_notes", "review_continuity"))
+                     if not includes(spec.get("composition"), block)}
+    if omitted_notes:
+        parent_contract = {key: value for key, value in (parent_contract or {}).items() if key not in omitted_notes}
     objective = spec.get("objective", "")
     expected_output = spec.get("expected_output", "")
     constraints = spec.get("constraints", "")
@@ -899,11 +907,18 @@ def _route_refusal(fields: Dict[str, Any], route: Dict[str, Any]) -> tuple[str, 
 
 
 def _apply_route_checks(ctx: ToolContext, fields: Dict[str, Any], configured_subagent: Dict[str, Any]):
-    """Check route compatibility and optional ``route_options``; returns ``(route, configured, refusal, reason)``."""
+    """Check route compatibility, compose child intent and bind optional route options."""
     route = configured_subagent.get("route") if isinstance(configured_subagent.get("route"), dict) else {}
     route_refusal, route_reason = _route_refusal(fields, route)
     if route_refusal:
         return route, configured_subagent, route_refusal, route_reason
+    from ouroboros.subagent_work_order import NamedNoteError
+
+    try:
+        fields.update(_bind_child_composition(fields, fields.get("context"), session=route.get("kind") == "agent_session"))
+    except ValueError as exc:
+        reason = exc.code if isinstance(exc, NamedNoteError) else "memory_view_form_invalid"
+        return route, configured_subagent, one_refusal([f"{reason}: {exc}"]), reason
     if "route_options" in fields:
         from ouroboros.tools.control_route_options import attach_subagent_route_options
 
@@ -930,6 +945,21 @@ def _story_floor_intent(ctx: ToolContext, fields: Dict[str, Any], *, session: bo
 
     floor = story_floor_of(getattr(ctx, "context_fit_plan", None), getattr(ctx, "active_context_mode", None))
     return {"story_floor": floor} if floor else {}
+
+
+def _bind_child_composition(fields: Dict[str, Any], brief: Any, *, session: bool) -> dict:
+    from ouroboros.child_context import COMPOSED, enabled, validate
+    from ouroboros.subagent_work_order import named_note_arguments
+
+    if not enabled():
+        return {}
+    validate(fields.get("memory_view"), brief, declared=fields.get("input_sources") == "declared")
+    entries, feedback = fields.get("named_note_selection", (None, []))
+    if entries is not None:
+        named_note_arguments(entries, allow_forms=True, session=session)
+        default = "whole" if session else "reference"
+        fields["named_note_selection"] = ([{"form": default, **entry} for entry in entries], feedback)
+    return {COMPOSED: True}
 
 
 def _schedule_task(ctx: ToolContext, internal: Dict[str, Any] | None = None, /, **params: Any) -> str:
@@ -983,6 +1013,9 @@ def _schedule_task(ctx: ToolContext, internal: Dict[str, Any] | None = None, /, 
         return _publish_scheduling_refusal(ctx, "error", "TOOL_ARG_ERROR", route_refusal, reason=route_reason)
     requested_model_lane = "auto"  # bounded historical projection only
     requested_executor = "harness" if route.get("kind") == "agent_session" else "native"
+    from ouroboros.child_context import COMPOSED, includes, selection
+
+    view = selection(fields)
     current_depth, depth_error = _context_task_depth(ctx)
     if depth_error:
         return f"⚠️ TOOL_ERROR (schedule_subagent): invalid_task_depth: {depth_error}"
@@ -1067,17 +1100,10 @@ def _schedule_task(ctx: ToolContext, internal: Dict[str, Any] | None = None, /, 
         tid, status_drive_root, memory_mode, parent_project_id)
     if _drive_err:
         return _publish_scheduling_refusal(ctx, "error", "TOOL_ERROR", _drive_err)
-    child_attachment_authority, attachment_error = ({"attachment_manifest": []}, "")
-    input_error = _prepare_child_input_files(ctx, fields, tid, workspace_root, child_drive, resource_intent,
-                                            parent_project_id)
-    if not input_error and (fields.get("input_sources") != "declared" or fields.get("attachment_paths")):  # selected documents are declared material
-        child_attachment_authority, attachment_error = _materialize_child_attachment_manifest(
-            parent_contract, child_drive or status_drive_root, tid, owner_drive=Path(ctx.drive_root),
-            owner_task_id=parent_task_id, custody_drive=canonical_data_root(ctx), selected=fields.get("attachment_paths"),
-            declared=fields.get("input_sources") == "declared")
-    if attachment_error or input_error:
-        shutil.rmtree(task_state_dir(status_drive_root, tid), ignore_errors=True)
-        return f"⚠️ SUBTASK_ATTACHMENT_ERROR: {attachment_error}" if attachment_error else input_error
+    child_attachment_authority, input_error = _prepare_child_inputs(
+        ctx, fields, (tid, status_drive_root, resource_intent), workspace_root, child_drive, parent_project_id, parent_task_id)
+    if input_error:
+        return input_error
 
     # C3.1: propagate and narrow the parent's typed delegation intent.
     child_delegation_budget = child_budget_for_schedule(
@@ -1096,6 +1122,7 @@ def _schedule_task(ctx: ToolContext, internal: Dict[str, Any] | None = None, /, 
         "child_delegation_budget": child_delegation_budget, "deadline_at": str(fields["deadline_at"] or ""),
         "acceptance_claims": fields["acceptance_claims"], "resource_policy": fields["resource_policy"],
         "context": context,
+        "composition": view,
         **({"input_sources": fields["input_sources"]} if "input_sources" in fields else {}),
         **child_attachment_authority,
     })
@@ -1122,8 +1149,8 @@ def _schedule_task(ctx: ToolContext, internal: Dict[str, Any] | None = None, /, 
         "parent_cognitive_route": parent_cognitive_route,
         **{key: fields[key] for key in ("directory_strategy", "scope_paths", "delegated_mode", "workspace",
                                         "attachment_paths", "attachment_import", "document_import_intent",
-                                        "prepared_input_files", "memory_view", "knowledge_notes") if key in fields},
-        **_story_floor_intent(ctx, fields, session=requested_executor == "harness"),
+                                        "prepared_input_files", "memory_view", COMPOSED, "knowledge_notes") if key in fields},
+        **(_story_floor_intent(ctx, fields, session=requested_executor == "harness") if view is None else {}),
         **({ORIGINAL_INPUTS_FACT: True} if fields.get("prepared_input_files") else {}),
         "resource_intent": resource_intent,
     }
@@ -1132,7 +1159,9 @@ def _schedule_task(ctx: ToolContext, internal: Dict[str, Any] | None = None, /, 
                     WORK_ORDER_PROJECTION: True}
     from ouroboros.held_notes import carried_situation  # my situation names, by value, where the install records claims
 
-    held_origin, held_note = carried_situation(ctx, canonical_data_root(ctx), declared=bool(declared_words_fact(child_contract)))
+    held_origin, held_note = carried_situation(
+        ctx, canonical_data_root(ctx), declared=bool(declared_words_fact(child_contract)),
+        omit_heads=not includes(view, "held_notes"))
     child_facts = {
         **({"execution_timeout_sec": execution_left} if execution_left is not None else {}),
         "objective": objective,
@@ -1340,6 +1369,26 @@ def _prepare_child_named_notes(ctx, fields, child, geometry, *, session):
         text = one_refusal([f"{exc.code}: {exc.detail}. The child was not queued"])
         return _publish_scheduling_refusal(ctx, "error", "TOOL_ARG_ERROR", text, reason=exc.code)
     return ""
+
+
+def _prepare_child_inputs(ctx, fields, child, workspace_root, child_drive, project_id, parent_task_id):
+    """Prepare explicit files and the permitted attachment manifest before publishing either."""
+    from ouroboros.child_context import includes, selection
+
+    tid, status_drive_root, resource_intent = child
+    authority = {"attachment_manifest": []}
+    error = _prepare_child_input_files(ctx, fields, tid, workspace_root, child_drive, resource_intent, project_id)
+    inherit = fields.get("input_sources") != "declared" and includes(selection(fields), "inherited_attachments")
+    if not error and (inherit or fields.get("attachment_paths")):
+        authority, detail = _materialize_child_attachment_manifest(
+            fields["parent_contract"], child_drive or status_drive_root, tid, owner_drive=Path(ctx.drive_root),
+            owner_task_id=parent_task_id, custody_drive=canonical_data_root(ctx), selected=fields.get("attachment_paths"),
+            declared=not inherit)
+        if detail:
+            error = f"⚠️ SUBTASK_ATTACHMENT_ERROR: {detail}"
+    if error:
+        shutil.rmtree(task_state_dir(status_drive_root, tid), ignore_errors=True)
+    return authority, error
 
 
 def _prepare_child_input_files(ctx: ToolContext, fields: Dict[str, Any], child_task_id: str,
