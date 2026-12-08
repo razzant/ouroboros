@@ -1239,7 +1239,7 @@ def _strict_context_shrink_predicate(failed: Any, *, same_round: bool = True, mo
                  and request.physical_context.round_id == failed.physical_context.round_id)
             and request.candidate_raw_sha256 != failed.candidate_raw_sha256
             and request.candidate_context_size_bytes is not None
-            and (retry_smaller(failed, request, exact=moved or exact)  # size recovery (``context_anchor.retry_smaller``)
+            and (retry_smaller(failed, request, exact=moved or exact, one_notice=same_round)  # ``context_anchor``
                  or same_round and reserve_retry_smaller(failed, request))  # may carry the host's report of the refusal
         )
 

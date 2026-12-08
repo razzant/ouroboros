@@ -395,21 +395,33 @@ def test_a_refused_paged_copy_is_retried_as_its_one_notice_first():
     from types import SimpleNamespace
 
     from ouroboros.local_request_pages import ONE_NOTICE_STEP, note_paged, paged_capture
+    from ouroboros.loop_model_call import _strict_context_shrink_predicate
 
     from ouroboros.context_anchor import retry_smaller
 
     note_paged("a" * 64)
     assert paged_capture(SimpleNamespace(candidate_raw_sha256="a" * 64)) and ONE_NOTICE_STEP == "one_notice"
     assert not paged_capture(SimpleNamespace(candidate_raw_sha256="b" * 64)) and not paged_capture(SimpleNamespace())
-    # Its one notice may be the larger in bytes (the host rows leave the turn's message): still its smaller copy, once
-    # size recovery found that paged copy refused; any other comparison (an exhausted reply's) goes by bytes.
+    # Its one notice may be the larger in bytes (the host rows leave the turn's message): still its smaller copy in
+    # size recovery's own comparison; any other (an exhausted reply's, on any server) goes by bytes (Astra pc2-r4).
     note_paged("c" * 64)
     failed = SimpleNamespace(candidate_raw_sha256="c" * 64, candidate_context_size_bytes=190_114)
     single = SimpleNamespace(candidate_context_size_bytes=190_169, sealed_layout={"local_notice": {"message": 1}})
     paged = SimpleNamespace(candidate_context_size_bytes=190_169, sealed_layout={"local_notice": {"pieces": []}})
+    assert retry_smaller(failed, single, one_notice=True) and not retry_smaller(failed, paged, one_notice=True)
     assert not retry_smaller(failed, single)
-    assert paged_capture(failed) and retry_smaller(failed, single) and not retry_smaller(failed, paged)
-    assert not retry_smaller(SimpleNamespace(candidate_raw_sha256="b" * 64, candidate_context_size_bytes=190_114), single)
+    unpaged = SimpleNamespace(candidate_raw_sha256="b" * 64, candidate_context_size_bytes=190_114)
+    assert not retry_smaller(unpaged, single, one_notice=True)
+    # Whatever step comes first: a refused reply barely above the reserve resent at it (#4392) is that same view's one
+    # notice, its host rows growing it more bytes than the reply shrank in tokens; output recovery still goes by bytes.
+    sent = dict(candidate_measurement_kind="canonical_json_v1", provider="local", model="m",
+                physical_context=SimpleNamespace(round_id="x:round:1"))
+    refused = SimpleNamespace(**sent, max_completion_tokens=65_537, candidate_raw_sha256="c" * 64,
+                              candidate_context_size_bytes=1_053)
+    retry = SimpleNamespace(**sent, max_completion_tokens=65_512, candidate_raw_sha256="d" * 64,
+                            candidate_context_size_bytes=1_108, sealed_layout={"local_notice": {"message": 1}})
+    assert _strict_context_shrink_predicate(refused)(retry)
+    assert not _strict_context_shrink_predicate(refused, same_round=False)(retry)
 
 
 def test_a_paged_copys_other_form_is_its_one_notices_alternating_copy():
@@ -557,3 +569,44 @@ def test_the_built_in_models_pages_are_checked_against_the_reply_its_route_would
         limit = response_limits.ResponseLimit(max_output_tokens=4_096, status="confirmed", source="route_refusal")
         monkeypatch.setattr(response_limits, "response_limit_for_target", lambda _target: limit)
         assert pages_fit({"provider": "local"}, payload, whole=True)
+
+
+def test_a_max_asked_back_takes_its_one_notice_where_the_frames_would_keep_it_out():
+    """Astra pc2-r4: a Max I asked back is checked at its send seam with the whole reply and the work's room beside it
+    (``loop_routes.max_unfit``). Its paged copy goes only where the frames leave that room too, by the estimate on a
+    server that counts nothing and by the built-in model's exact count, so they never keep out a Max its one notice
+    would bring back (80 000 window, 4 096 reply, 10 000 work: the frames' 935 tokens left 531 too few); any other
+    send, and a Max whose work the frames leave room for, keeps its pages."""
+    from ouroboros import usage_accounting as ua
+    from ouroboros.context_budget import LocalContextTooLargeError
+    from ouroboros.context_fit import bounded_prompt_tokens_for_payload
+    from ouroboros.llm_attempt import bound_reply_allowance, pages_fit
+
+    def asked(work):
+        def predicate(_request):
+            return True
+        predicate.start_room = lambda: work
+        return predicate
+
+    room, pages = _room()
+    canonical = [_system(room, pages), {"role": "user", "content": SAID}, MANIFEST, HANDLES, FACTS]
+    rows, _moved, notice = project_local_system_prefix(copy.deepcopy(canonical), layered=True)
+    payload = {"model": "m", "messages": project_wire_messages(rows), "max_tokens": 4_096}
+    measured = {"supported": True, "input_is_exact": True, "input_tokens": 66_435, "context_window": 80_000,
+                "native_input_sha256": local_model_server.input_fingerprint(payload)}
+    built_in = {"provider": "local", "wire_layout": {"notice": notice}, "local_input_measurement": measured}
+    max_ = replace(_nano(80_000), rendered_mode="max", response_reserve_tokens=4_096)
+    for predicate, kept in ((None, True), (asked(1_000), True), (asked(10_000), False)):
+        with ua.bind_physical_attempt_context(max_, candidate_predicate=predicate):
+            if kept:
+                assert bound_reply_allowance(built_in, dict(payload))["max_tokens"] == 4_096
+            else:
+                with pytest.raises(LocalContextTooLargeError):
+                    bound_reply_allowance(built_in, dict(payload))
+    words = {"messages": [{"role": "user", "content": "word " * 50_000}], "max_tokens": 4_096}  # ~62k tokens
+    spare = 80_000 - 4_096 - bounded_prompt_tokens_for_payload(words, 0)  # what its estimate leaves beside the reply
+    for work, fits in ((spare, True), (spare + 1, False)):
+        with ua.bind_physical_attempt_context(max_, candidate_predicate=asked(work)):
+            assert pages_fit({"provider": "openai-compatible"}, words) is fits
+        with ua.bind_physical_attempt_context(replace(max_, rendered_mode="low"), candidate_predicate=asked(work)):
+            assert pages_fit({"provider": "openai-compatible"}, words)  # a Low send keeps its own check
