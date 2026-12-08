@@ -469,8 +469,9 @@ class Work(WorkLeadFields):
     place_turn: NotRequired[bool]  # a correspondent's Presence turn: Telegram's owner list leaves it out
     convertible_to_project: NotRequired[bool]  # server truth for Main's 1-click Turn into project & row menu
     unbound_start: NotRequired[bool]  # a work listed for another reason also holds an accepted delegate start no
-    # engine run answers yet: its Stop does not reach that start. A run the sweep later binds to it is cancelled if its
-    # starter was cancelled, else holds again what accepted it or is listed with Stop (#3428). Said only when true.
+    # engine run answers yet: its Stop does not reach that start. The sweep asks the engine to cancel a run it later
+    # binds to it when its starter was cancelled, else that run holds again what accepted it or is listed with Stop
+    # (#3428). Said only when true.
 
 
 class RoomStatus(TypedDict):
