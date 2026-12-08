@@ -800,10 +800,10 @@ def review_wave_admission(
     has no API estimate but still checks the root and original-group limits; an empty wave checks nothing.
     Review API seats use the default LLMClient's resolver. A caller using a different client
     supplies its bound resolver. Preflight reads only cached tariffs; the older
-    ``allow_live_fetch`` argument remains accepted for existing callers. ``fetch_tariffs``: a binding door
-    on its own thread (the assisted update, the commit gate) whose wave the reached global limit refuses on
-    an unknown seat price reads each such seat's tariff once, as that seat's reservation would, and decides
-    again (#5062); a funded wave reads none.
+    ``allow_live_fetch`` argument remains accepted for existing callers. ``fetch_tariffs``: the commit gate's binding
+    wave, on its own thread, prices fresh rows only (a catalog past its TTL is unknown, never its old price; a passive
+    caller keeps the cached estimate) and, refused by the reached global limit on an unknown seat price, reads each
+    such seat's tariff once, as that seat's reservation would, and decides again (#5062); a funded wave reads none.
     """
     from ouroboros import usage_accounting as ua
 
@@ -859,7 +859,7 @@ def review_wave_admission(
             with ua.usage_scope(seat_scope):
                 request = projected_pricing_request(
                     str(model or ""), str(seat_processing[index] or ""), resolve_target_for_model or resolve_target,
-                    review=True, use_local=seat_local[index],
+                    review=True, use_local=seat_local[index], require_fresh_pricing=fetch_tariffs,
                     prompt_tokens_estimate=max(0, int(chars[index] or 0)) // 4,
                     max_completion_tokens=max(0, int(outputs[index] or 0)), task_id=str(task_id or ""),
                 )

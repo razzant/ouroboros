@@ -999,6 +999,43 @@ def test_the_commit_gates_wave_reads_an_unknown_seats_tariff_once_before_refusin
     assert [(read[0], read[1]) for read in tariffs.reads] == [(model, threading.current_thread().name)] * reads
 
 
+@pytest.mark.parametrize("budget, previous, current, expired, admitted, reads", [
+    ("1", True, False, True, True, 1),  # reached, an expired catalog whose seat is now free: read once, admitted
+    ("1", False, True, True, False, 1),  # ... whose seat is now paid: read once, refused
+    ("1", True, True, False, False, 0),  # reached, a fresh positive price: refused, nothing read
+    ("1", False, False, False, True, 0),  # reached, a fresh zero: admitted, nothing read
+    ("100", False, True, True, True, 0),  # funded, an expired catalog: admitted, nothing read
+], ids=["reached-expired-now-free", "reached-expired-now-paid", "reached-fresh-paid", "reached-fresh-zero",
+        "funded-expired"])
+def test_the_commit_gates_binding_wave_never_prices_by_an_expired_catalog(data_root, monkeypatch, budget, previous,
+                                                                          current, expired, admitted, reads):
+    """A (#5062): the commit gate's binding wave prices its packets by fresh rows only. A provider-wide catalog past
+    its TTL is unknown there, so at the reached limit its second look reads it once on this thread and the current
+    price decides; a funded wave reads nothing, and a passive estimate keeps the cached price, stale or not."""
+    from ouroboros import pricing
+    from ouroboros.tools import review_admission, review_helpers
+
+    monkeypatch.setenv("TOTAL_BUDGET", budget)
+    _reach_global_limit(data_root)  # $1 known
+    monkeypatch.setattr(review_helpers, "emit_review_event", lambda _ctx, _event: None)
+    billable = [previous]
+    catalog_reads = _cloudru_reviewer(monkeypatch, billable)
+    assert pricing.get_pricing(provider="cloudru")["cloudru/reviewer"][0] == float(previous) and catalog_reads
+    if expired:
+        pricing._pricing_fetched_at["cloudru"] -= pricing._pricing_ttl_sec() + 1
+    billable[0] = current
+    passive = ua.review_wave_admission(data_root, models=["cloudru::reviewer"], root_task_id="display",
+                                       prompt_chars=400, max_completion_tokens=100, use_local=False)
+    stale = passive["slot_bounds"][0]
+    assert stale is not None and (stale > 0) is previous  # the cached price, stale or not, and nothing read
+    seat = {"surface": "commit_review", "slot_id": "critic", "model": "cloudru::reviewer", "prompt_chars": 400,
+            "max_completion_tokens": 100, "use_local": False, "processing_preference": ""}
+    with ua.usage_scope(ua.UsageScope(drive_root=data_root, task_id="resolver", root_task_id="resolver")):
+        refusal = review_admission.admit_commit_gate_wave(SimpleNamespace(task_id="resolver"), [seat])
+    assert (refusal is None) is admitted, refusal
+    assert catalog_reads == [previous] + [current] * reads
+
+
 @pytest.mark.parametrize("member_routes, refused", [
     ((), False),  # review-only late work: the answered root runs nothing again, its unsent review is never sent
     ((SUBSCRIPTION, "small-model (local)"), False),  # every member it lets start is free

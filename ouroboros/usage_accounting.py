@@ -272,6 +272,7 @@ class AttemptRequest:
     alternate_clock_free_sha256: Optional[str] = None
     effort: Optional[Dict[str, Any]] = None
     allow_live_fetch: bool = True
+    require_fresh_pricing: bool = False  # a binding decision's quote: no catalog past its TTL prices it (unknown)
     provider_receipt_binding: Optional[Dict[str, str]] = None
     # The local serving tokenizer's observation of this candidate, never a density forecast.
     prompt_tokens_exact: Optional[int] = None
@@ -602,6 +603,7 @@ def _reservation_cost(request: AttemptRequest, *, allow_ordinary_lookup: bool = 
         provider=request.provider, has_nontext_input=request.has_nontext_input,
         **({"processing_mode": pricing_mode} if pricing_mode else {}),
         **({"routing_pinned": request.provider_routing_pinned} if request.provider_routing_pinned is not None else {}),
+        **({"require_fresh": True} if request.require_fresh_pricing else {}),
     )
 
 

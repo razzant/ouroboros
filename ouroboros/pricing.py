@@ -494,7 +494,8 @@ def estimate_cost_optional(model: str, prompt_tokens: Optional[int], completion_
                            provider: Optional[str] = None,
                            processing_mode: str = "",
                            routing_pinned: Optional[bool] = None,
-                           has_nontext_input: bool = False) -> Optional[float]:
+                           has_nontext_input: bool = False,
+                           require_fresh: bool = False) -> Optional[float]:
     """Estimate cost from exact provider/model data, preserving unknown as None.
 
     A received reply passes a text count it did not report as None (``_usage_response.text_token_counts``):
@@ -526,12 +527,13 @@ def estimate_cost_optional(model: str, prompt_tokens: Optional[int], completion_
     Empty mode keeps the legacy model-catalog estimate: a reference figure, no bound on the endpoint that serves the
     call, and it adds no per-model read. Provider-reported cost remains the settlement authority.
     ``routing_pinned`` is the priced candidate's own routing fact (``llm_routing.routing_admits_any_endpoint``);
-    None, for a figure with no candidate, reads the settings (``_routing_pinned``).
+    None, for a figure with no candidate, reads the settings (``_routing_pinned``). ``require_fresh`` (a binding
+    decision's quote) prices by no catalog past its TTL, as ``zero_tariff`` reads them: such a price is unknown.
     """
     route = _route(model, provider)
     if route == "local":
         return 0.0
-    billed = _billed_rows(model, route, processing_mode, allow_live_fetch, routing_pinned,
+    billed = _billed_rows(model, route, processing_mode, allow_live_fetch, routing_pinned, require_fresh=require_fresh,
                           has_nontext_input=has_nontext_input)
     if billed is None:
         return None
