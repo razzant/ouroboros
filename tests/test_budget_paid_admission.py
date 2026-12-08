@@ -417,8 +417,9 @@ def test_a_route_whose_receipts_carried_cash_is_refused_and_its_neighbour_runs(d
 
 
 def test_a_known_zero_tariff_that_settled_cash_is_refused_from_its_next_call(data_root, tariffs):
-    """R3 at the reservation: a cached zero admits at the reached limit until the route's own receipt shows a
-    charge; then its next call is refused, so a tariff that turns paid overshoots by one call, never by a TTL."""
+    """R3 at the reservation and at a review wave's $0 seat (amendment 2): a cached zero admits at the reached limit
+    until the route's own receipt shows a charge; then its next call is refused, so a tariff that turns paid overshoots
+    by one call, never by a TTL."""
     from ouroboros.pricing import tariff_read_pending
 
     assert tariff_read_pending("vendor/free-model", provider="openrouter", processing_mode="ordinary", warm=True)
@@ -426,10 +427,15 @@ def test_a_known_zero_tariff_that_settled_cash_is_refused_from_its_next_call(dat
     _reach_global_limit(data_root)
     request = _paid(data_root, model="vendor/free-model", provider="openrouter", reservation_usd=None,
                     estimate_ordinary_pool=True, allow_live_fetch=False)
+    wave = dict(models=["vendor/free-model"], root_task_id="review", prompt_chars=40, use_local=False,
+                global_limit_usd=1.0)
+    assert ua.review_wave_admission(data_root, **wave)["fits"] is True  # a known $0 seat, its model never charged
     first = ua.reserve_attempt(request)
     assert _row(data_root, first)["reservation_upper_bound_usd"] == 0.0
     ua.mark_dispatched(first)
     ua.settle_attempt(first, {}, cost_usd=0.5, cost_final=True)
+    refused_wave = ua.review_wave_admission(data_root, **wave)
+    assert (refused_wave["fits"], refused_wave["binding_axis"], refused_wave["slot_bounds"]) == (False, "global", [0.0])
     with pytest.raises(ua.BudgetExceeded) as refused:
         ua.reserve_attempt(request)
     assert refused.value.limit_scope == "global" and len(tariffs.reads) == 1
@@ -660,11 +666,14 @@ def test_the_queue_decides_off_its_lock_and_waits_while_a_tariff_is_read(tmp_pat
 
 
 def test_a_status_display_reads_no_tariff_and_starts_no_read(tmp_path, monkeypatch, tariffs):
+    """The evolution status asks the one question at a reached limit as a display: Main's cold tariff stays unread,
+    neither on the GET's thread nor in the background."""
     from ouroboros import pricing
 
     monkeypatch.setenv("OUROBOROS_MODEL", "vendor/free-model")
     queue, _state, _workers, _sent = _install_queue(tmp_path, monkeypatch)
-    queue.get_evolution_status_snapshot()
+    monkeypatch.setattr(queue, "budget_remaining", lambda _st, **_kwargs: 0.0)  # the display's own binding: reached
+    assert queue.get_evolution_status_snapshot()["budget_remaining_usd"] == 0.0  # so it asks
     assert tariffs.reads == [] and pricing._pricing_fetch_in_progress == set()
 
 
