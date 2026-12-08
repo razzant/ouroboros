@@ -7,6 +7,10 @@
   "content_hash": "5fdd6d664940f7112a3c9c4a063fd065cf7524e2252d9098c8593edcebf55ab2",
   "version": "1.0.0"
  },
+ "consilium": {
+  "content_hash": "5cc326b67a521e33689b52797a54dd7ed7d961a11d4cdd3248c47af3691b440b",
+  "version": "1.0.0"
+ },
  "device_voice": {
   "content_hash": "23820cbd92b42f0e1b8f67d5a3f645c140b9f0e19ab58447b5037363618b788c",
   "version": "1.0.0"
