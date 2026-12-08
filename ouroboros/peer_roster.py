@@ -311,7 +311,7 @@ def _live_trees(root: pathlib.Path, snapshot: Dict[str, Any], gaps: Optional[Lis
     ``members`` for executor-observation matching (without opening a separate tree), the open delegated runs
     (``work_projection._open_runs``) and ``starts`` -- every open (invocation, lookup_only) pair this same read
     saw, recorded on each tree the read knows. Listing and display are separate questions (#3428): a tree is
-    LISTED only while a helper row, an open run or an accepted lookup-only decision reaches it; a root's own row
+    LISTED only while a helper row or an open run reaches it, never for a start alone; a root's own row
     answers its start set without opening any door. A read that could not decode every row flags each tree
     ``starts_partial``: possibly short, never a complete list. Never raises; unreadable custody is named in ``gaps``."""
     from supervisor.owner_pause_control import warm_paused_member
@@ -329,18 +329,20 @@ def _live_trees(root: pathlib.Path, snapshot: Dict[str, Any], gaps: Optional[Lis
                 continue
             task_id = str(row.get("id") or task.get("id") or "")
             root_id = str(task.get("root_task_id") or "").strip()
+            # A row that states no root is its own tree's root (``task_results.resolve_task_lineage``).
+            own = root_id or str(task.get("original_task_id") or task_id)
             if task_id:
-                members.setdefault(root_id or str(task.get("original_task_id") or task_id), set()).add(task_id)
+                members.setdefault(own, set()).add(task_id)
             if root_id and root_id != task_id:
                 # A member parked warm under its root's Pause holds its worker, but its stack waits.
                 if status_key == "running" and not warm_paused_member(row):
                     tree(root_id)["running"].append(task_id)
                 else:
                     tree(root_id)["pending"] += 1
-            elif root_id:
+            elif own:
                 # The root's own row keeps no listing open -- its own row is the door -- but this read answers
                 # for that tree's start set too, so `_tree_tails` says what ONE snapshot saw (#3428).
-                tree(root_id)
+                tree(own)
     try:
         from ouroboros.delegate_custody_current import open_work_custody
         from ouroboros.gateway.work_projection import _open_runs  # D01->D11 is lazy-only
@@ -350,14 +352,12 @@ def _live_trees(root: pathlib.Path, snapshot: Dict[str, Any], gaps: Optional[Lis
             entry = tree(root_id)
             entry["runs"].extend(runs)
             entry["members"] = members.get(root_id, ())
-        # An accepted lookup-only start keeps its ended tree listed until the request binds or closes (#3428):
-        # Inclusion stays the accepted decision's: an unaccepted ordinary start opens no door and draws no row.
-        # What is DISPLAYED beside an entry this read made is every open (invocation, lookup_only) pair it saw
+        # A start, accepted or not, is a fact on its task and lists no tree: it attaches only to a tree this read
+        # already holds. What is DISPLAYED beside such an entry is every open (invocation, lookup_only) pair it saw
         # -- a request that binds between the roster's reads keeps its unconfirmed form instead of falling out
         # of both, and a tree the read answered needs no second read to say so.
         for root_id, invocations in starts.items():
-            entry = (tree(root_id) if any(lookup_only for _invocation, lookup_only in invocations)
-                     else trees.get(root_id))
+            entry = trees.get(root_id)
             if entry is not None:
                 entry["starts"] = list(invocations)
         for entry in trees.values():
@@ -447,7 +447,7 @@ def _tree_tails(root: Any, tree: Optional[Dict[str, Any]], fence: Any, root_task
             # after the snapshot still names the run nobody can confirm rather than nothing (#3428).
             runs.extend(_typed_unbound(invocation) for invocation, _lookup_only in entries)
     elif entries:
-        # An ended tree's accepted lookup-only starts (#3428), named by the custody read: runs nobody can
+        # A listed tree's accepted lookup-only starts (#3428), named by the custody read: runs nobody can
         # confirm until the request binds, exactly as the work projection says them.
         runs.extend(_typed_unbound(invocation) for invocation, lookup_only in entries if lookup_only)
     if entries is not None and tree.get("starts_partial") and unavailable is not None:
@@ -664,10 +664,9 @@ def unlisted_live_work(drive_root: pathlib.Path, listed: set) -> List[Dict[str, 
     for root_id, tree in sorted(live.items()):
         if root_id in listed:
             continue
-        if not (tree["running"] or tree["pending"] or tree["runs"]
-                or any(lookup_only for _invocation, lookup_only in tree.get("starts") or ())):
-            # An entry this read made only to ANSWER the tree's start set (the root's own row, or a tree whose
-            # only starts are unaccepted) keeps no work of its own running: no phantom row (#3428).
+        if not (tree["running"] or tree["pending"] or tree["runs"]):
+            # An entry this read made only to ANSWER the tree's start set (the root's own row) keeps no work of
+            # its own running: no phantom row (#3428).
             continue
         unavailable = {}
         try:

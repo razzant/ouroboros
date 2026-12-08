@@ -1,7 +1,7 @@
 // The one list of models (docs/DESIGN.md "Composer owner controls"): a field and its suggestions, the body of the Model
 // sheet in a composer (composer_model.js) and on a work's card (card_model.js), model_sheet.js around both. Without a
-// query it shows Main where its scope can follow it (`mainRow`: a work's card, a room's composer; never the Main
-// chat's), a composer's one line (`lead`), the pinned models, the recent ones, then the sources that can lead a work
+// query it shows Main where its scope can follow it (`mainRow`: a work's card, a room's or Main chat's
+// composer), a composer's one line (`lead`), the pinned models, the recent ones, then the sources that can lead a work
 // (one source: its models at once; more: folded under `All sources`); typed words search every source; any id can be
 // used as typed. The catalog suggests and never admits (chat_model_routes.js).
 //
@@ -60,8 +60,8 @@ export function modelSearchField(doc, listId) {
 /**
  * The list painted into `el` (the grid) and driven by `input`. `main()`, `current()` and `recents()` are the caller's
  * routes (Main's now, the chosen one, the recent ones to offer); `follows()` says whether the scope follows Main now.
- * `mainRow`: `follow` puts Main first as the way to follow it (its facts `mainFacts()`), false none (the Main chat's
- * composer). `lead()` gives the one line a composer says above its model rows, '' for none. `tierOf(route, { main,
+ * `mainRow`: `follow` puts Main first as the way to follow it (its facts `mainFacts()`, used in both Project rooms
+ * and the Main chat), false none. `lead()` gives the one line a composer says above its model rows, '' for none. `tierOf(route, { main,
  * current })` is the processing tier a pick would run on here, and for the row `current` now the tier its scope's work
  * runs on: a catalog price is said only where that tier pays it. `onRoute(route)` takes a pick (null: follow Main),
  * `onPin(route, pinned)` a Pin, `onSettings()` the way to Settings › Accounts and keys where nothing but Main can lead,

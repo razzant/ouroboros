@@ -116,6 +116,8 @@ def _guard_safety_configuration(settings: dict, *, owner_write: bool = False) ->
         return
     previous = normalize_consciousness_safety(
         cfg._settings_integrity.read_settings_json_verified(cfg.SETTINGS_PATH) or {})
+    from ouroboros.model_slots import migrate_retired_processing_preference
+    migrate_retired_processing_preference(previous)
     if safety_configuration_requires_owner(previous, settings):
         raise SupervisorOwnerRefusal("The resolved Safety Supervisor is owner-controlled; use /api/owner/safety-model, safety-mode or safety-rules.")
 

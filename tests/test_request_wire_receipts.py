@@ -978,6 +978,84 @@ def test_processing_rebind_keeps_the_bound_projection_after_catalog_changes():
     assert send_target == _target()
 
 
+def test_openrouter_processing_rebind_and_reroute_reseal_session_id():
+    from ouroboros.llm import LLMClient
+    from ouroboros.openrouter_attribution import openrouter_session_key
+    from ouroboros.request_wire_receipts import physical_candidate_sha256, rebind_processing_candidate
+    from ouroboros.request_wire_recovery import _processing_retry, _safe_target, request_wire_call_scope
+    from ouroboros.transport_custody import ProcessingNotStarted
+    from ouroboros.usage_accounting import PhysicalAttemptCapture
+
+    base = "ouroboros-session-0123456789abcdef0123456789abcdef"
+    target = {
+        "provider": "openrouter",
+        "resolved_model": "google/gemini-4-neon",
+        "usage_model": "openrouter@personal-neon::google/gemini-4-neon",
+        "base_url": "https://openrouter.ai/api/v1",
+        "supports_openrouter_extensions": True,
+        "processing_preference": "economy",
+        "processing_native_origin": "preference",
+        "openrouter_session_base": base,
+    }
+    assert _safe_target(target)["openrouter_session_base"] == base
+    flex_sid = openrouter_session_key(base, connection="personal-neon", service_tier="flex")
+    std_sid = openrouter_session_key(base, connection="personal-neon", service_tier="default")
+    source = {
+        "model": "google/gemini-4-neon",
+        "messages": [{"role": "user", "content": "hi"}],
+        "service_tier": "flex",
+        "extra_body": {"reasoning": {"effort": "high"}, "session_id": flex_sid},
+    }
+    # 1) Registered rebind_processing_candidate reseals both source and physical session_id to default.
+    with request_wire_call_scope():
+        candidate = bind_wire_candidate(
+            target=target, api_surface="chat.completions", source_payload=source,
+            candidate_spec=WireCandidateSpec("none", "high", "requested_wire_form"),
+            requested_effort="high", ladder_ordinal=1,
+        )
+        rebuilt, new_source, _ = rebind_processing_candidate(
+            candidate, target=target, source_payload=source, field_name="service_tier", standard_value="default",
+        )
+    assert new_source["extra_body"]["session_id"] == std_sid
+    assert rebuilt.physical_payload()["extra_body"]["session_id"] == std_sid
+
+    # 2) Unregistered _processing_retry branch also reseals session_id to default.
+    err = ProcessingNotStarted(RuntimeError("flex capacity"), reason="tier_unavailable")
+    err.physical_attempt_capture = PhysicalAttemptCapture(
+        attempt_id="a1", model=target["usage_model"], provider="openrouter",
+        candidate_measurement_kind="chat_completions",
+        state="settled", candidate_raw_sha256=physical_candidate_sha256(source),
+    )
+    with request_wire_call_scope():
+        unreg = _processing_retry(source, err, target)
+    assert unreg is not None and unreg["service_tier"] == "default"
+    assert unreg["extra_body"]["session_id"] == std_sid
+
+    # 3) Deliberate reroute rotates openrouter_session_base so a later processing rebind never reverts to base.
+    reroute_target = dict(target)
+    reroute_payload = copy.deepcopy(source)
+    LLMClient._rotate_openrouter_session_affinity(reroute_payload, reroute_target)
+    rotated_base = reroute_target["openrouter_session_base"]
+    assert rotated_base != base
+    assert reroute_payload["extra_body"]["session_id"] == openrouter_session_key(
+        rotated_base, connection="personal-neon", service_tier="flex",
+    )
+    with request_wire_call_scope():
+        cand2 = bind_wire_candidate(
+            target=reroute_target, api_surface="chat.completions", source_payload=reroute_payload,
+            candidate_spec=WireCandidateSpec("none", "high", "requested_wire_form"),
+            requested_effort="high", ladder_ordinal=1,
+        )
+        rebuilt2, new_src2, _ = rebind_processing_candidate(
+            cand2, target=reroute_target, source_payload=reroute_payload,
+            field_name="service_tier", standard_value="default",
+        )
+    expected_rot_std = openrouter_session_key(rotated_base, connection="personal-neon", service_tier="default")
+    assert new_src2["extra_body"]["session_id"] == expected_rot_std
+    assert rebuilt2.physical_payload()["extra_body"]["session_id"] == expected_rot_std
+    assert expected_rot_std != std_sid
+
+
 @pytest.mark.parametrize("initially_visible", [False, True])
 def test_field_retry_uses_the_bound_projection_not_current_visibility(initially_visible):
     from ouroboros.request_wire_recovery import (

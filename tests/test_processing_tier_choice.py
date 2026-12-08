@@ -47,7 +47,6 @@ OWNER = {
     MODEL_ACCOUNTS_KEY: json.dumps({"main": "acc-main", "fallback": ["acc-fallback"]}),
     MODEL_CONTEXT_WINDOWS_KEY: json.dumps({"main": 123456, "fallback": [654321]}),
     ROLES: json.dumps({"light": "economy", "fallback": ["fast"]}),
-    GLOBAL: "economy",
 }
 CHOSEN = {"kind": "model", "model": ASTRA, "use_local": False}
 FIRST_LEAD = {"source": "room", "model": SOL, "use_local": False, "copied": True}  # a room made while Main is SOL
@@ -327,12 +326,12 @@ def test_the_main_chats_tier_is_its_own_and_moves_no_role_option(room):
     saved = _saved()
     assert saved[MAIN_CHAT_TIER] == "fast"
     # Main the role's tier, model, locality, account pin and context window stay exactly as they were.
-    for key in (ROLES, "OUROBOROS_MODEL", MODEL_ACCOUNTS_KEY, MODEL_CONTEXT_WINDOWS_KEY, GLOBAL, "OUROBOROS_MODEL_FALLBACKS"):
+    for key in (ROLES, "OUROBOROS_MODEL", MODEL_ACCOUNTS_KEY, MODEL_CONTEXT_WINDOWS_KEY, "OUROBOROS_MODEL_FALLBACKS"):
         assert saved[key] == raw[key], key
     assert _without(_effective(), MAIN_CHAT_TIER) == _without(before, MAIN_CHAT_TIER)
     assert _registry(root) == registry, "the Main chat's tier is not a room's"
     state = _state(client)
-    assert state["processing_tiers"] == {"main": "", "default": "economy"}
+    assert state["processing_tiers"] == {"main": "", "default": ""}
     assert state["main_chat"] == {"model_choice": {"kind": "main"}, "processing_choice": "fast"}
     # The owner's work in Main carries it from admission, on the route it follows; nothing names a model for it.
     turn = {"id": "turn"}
@@ -361,16 +360,16 @@ def test_mains_role_tier_moves_only_its_role_option(room):
     assert _main_tier(client, "fast").status_code == 200
     saved = _saved()
     assert json.loads(saved[ROLES]) == {"main": "fast", "light": "economy", "fallback": ["fast"]}
-    for key in ("OUROBOROS_MODEL", MODEL_ACCOUNTS_KEY, MODEL_CONTEXT_WINDOWS_KEY, GLOBAL, "OUROBOROS_MODEL_FALLBACKS"):
+    for key in ("OUROBOROS_MODEL", MODEL_ACCOUNTS_KEY, MODEL_CONTEXT_WINDOWS_KEY, "OUROBOROS_MODEL_FALLBACKS"):
         assert saved[key] == raw[key], key
     assert _registry(root) == registry and saved.get(MAIN_CHAT_TIER, "") == ""
-    assert _state(client)["processing_tiers"] == {"main": "fast", "default": "economy"}
+    assert _state(client)["processing_tiers"] == {"main": "fast", "default": ""}
     assert task_processing_preference({"metadata": {"lead": {"source": "main"}}}) == "fast"
-    # Default removes Main's own: Main's work pays the default tier again.
+    # Default removes Main's own: Main's work lets the route decide again.
     assert _main_tier(client, "").status_code == 200
     assert json.loads(_saved()[ROLES]) == {"light": "economy", "fallback": ["fast"]}
-    assert task_processing_preference({"metadata": {"lead": {"source": "main"}}}) == "economy"
-    assert _state(client)["processing_tiers"] == {"main": "", "default": "economy"}
+    assert task_processing_preference({"metadata": {"lead": {"source": "main"}}}) == ""
+    assert _state(client)["processing_tiers"] == {"main": "", "default": ""}
 
 
 def test_a_rooms_tier_is_its_own_and_both_axes_survive_each_others_writes(room):
@@ -397,7 +396,7 @@ def test_a_rooms_tier_is_its_own_and_both_axes_survive_each_others_writes(room):
     rooms = {row["id"]: row for row in payload["projects"]}
     assert (rooms["alpha"]["processing_choice"], rooms["beta"]["processing_choice"]) == ("fast", "")
     assert rooms["alpha"]["model_choice"] == {"kind": "main"}
-    assert payload["processing_tiers"] == {"main": "", "default": "economy"}
+    assert payload["processing_tiers"] == {"main": "", "default": ""}
     # Default removes the room's own tier and moves nothing else.
     assert client.post(CHAT_MODEL, json={**CHOSEN, "project_id": "alpha"}).status_code == 200
     reply = client.post(CHAT_PROCESSING, json={"processing": "", "project_id": "alpha"})
@@ -453,7 +452,7 @@ def test_the_main_chats_ultrafast_is_saved_with_the_route_it_was_asked_for_witho
     assert _saved()[MAIN_CHAT_TIER] == "ultrafast@" + chat_consent_word([SOL, False, "acc-main"])
     assert _saved()[ROLES] == roles
     assert _state(client)["main_chat"] == {"model_choice": {"kind": "main"}, "processing_choice": "ultrafast"}
-    assert _state(client)["processing_tiers"] == {"main": "", "default": "economy"}
+    assert _state(client)["processing_tiers"] == {"main": "", "default": ""}
 
 
 @pytest.mark.parametrize("asked", [
@@ -535,8 +534,8 @@ def test_a_changed_api_connection_under_the_same_model_does_not_inherit_the_main
     # for new work, and for the calls of the work admitted before it, which now go through the changed connection.
     save_owner({**_saved(), **changed})
     assert _saved()[MAIN_CHAT_TIER] == "" and _state(client)["main_chat"] == {"model_choice": own, "processing_choice": ""}
-    assert send_processing_preference(work, model, False, "lead") == "economy"
-    assert processing_fields({"metadata": work}, on_route)["processing"] == {"choice": "", "withheld": "ultrafast", "resolved": "economy"}
+    assert send_processing_preference(work, model, False, "lead") == ""
+    assert processing_fields({"metadata": work}, on_route)["processing"] == {"choice": "", "withheld": "ultrafast", "resolved": ""}
     assert _main_work(root, "on-the-changed-connection") == {
         "lead": {"source": "room", "model": model, "use_local": False}, "processing": {"source": "default"}}
     assert "processing_choice" not in projects.create_project(root, "after-the-connection-changed", origin="owner_ui")
@@ -550,19 +549,19 @@ def test_a_changed_api_connection_under_the_same_model_does_not_inherit_the_main
     assert _saved()[MAIN_CHAT_TIER] != kept and _state(client)["main_chat"]["processing_choice"] == "ultrafast"
     new_work = _main_work(root, "reconfirmed")
     assert new_work["processing"]["connection"] != old_connection
-    assert send_processing_preference(work, model, False, "lead") == "economy"
+    assert send_processing_preference(work, model, False, "lead") == ""
     assert send_processing_preference(new_work, model, False, "lead") == "ultrafast"
     # A setting of another connection or the chip moves nothing of this one's accepted work.
     save_owner({**_saved(), "OPENROUTER_API_KEY": "sk-fictional-unrelated"})
     assert _state(client)["main_chat"]["processing_choice"] == "ultrafast"
     assert client.post(CHAT_MODEL, json={**CHOSEN, **MAIN_CHAT}).status_code == 200
-    assert send_processing_preference(work, model, False, "lead") == "economy"
+    assert send_processing_preference(work, model, False, "lead") == ""
     assert send_processing_preference(new_work, model, False, "lead") == "ultrafast"
     # A rollback to the old payer's fields is a new revision, not authority to revive the old work's tier.
     save_owner({**_saved(), **first})
     assert live_connection_account(model) not in (old_connection, new_work["processing"]["connection"])
-    assert send_processing_preference(work, model, False, "lead") == "economy"
-    assert send_processing_preference(new_work, model, False, "lead") == "economy"
+    assert send_processing_preference(work, model, False, "lead") == ""
+    assert send_processing_preference(new_work, model, False, "lead") == ""
 
 
 def test_legacy_api_carriers_cannot_assert_the_current_payer(room):
@@ -571,7 +570,7 @@ def test_legacy_api_carriers_cannot_assert_the_current_payer(room):
                 "OUROBOROS_MAIN_CHAT_MODEL": OPUS,
                 MAIN_CHAT_TIER: "ultrafast@" + chat_consent_word([OPUS, False, ""])})
     assert _main_work(root, "old-setting")["processing"] == DEFAULT
-    assert send_processing_preference({"processing": _confirmed(OPUS, "")}, OPUS, False, "lead") == "economy"
+    assert send_processing_preference({"processing": _confirmed(OPUS, "")}, OPUS, False, "lead") == ""
 
 
 def _confirmed(model: str = SOL, account: str = "acc-main", local: bool = False) -> dict:
@@ -601,7 +600,7 @@ def test_a_changed_system_route_does_not_inherit_the_main_chats_ultrafast(room):
     assert _state(client)["main_route"] == {"model": ASTRA, "use_local": False}
     assert _state(client)["main_chat"] == {"model_choice": {"kind": "main"}, "processing_choice": ""}
     assert _main_work(root, "on-the-new-route") == {"lead": {"source": "main"}, "processing": {"source": "default"}}
-    assert task_processing_preference({"task_metadata": _main_work(root, "again")}, model_role="main") == "economy"
+    assert task_processing_preference({"task_metadata": _main_work(root, "again")}, model_role="main") == ""
     # Ultrafast on the new route is a new question: the old answer names another route.
     assert _chat_ultrafast(client).status_code == 409
     asked = _chat_ultrafast(client, _asked(ASTRA))
@@ -713,7 +712,7 @@ def test_a_saved_ultrafast_is_in_force_only_while_new_work_runs_on_the_route_it_
     assert _state(client)["main_chat"] == in_force
     assert _main_work(root, "the-same-route-again")["processing"] == _confirmed()
     # An unrelated settings save keeps the saved consent as it is: nothing moved under it.
-    save_owner({**_saved(), GLOBAL: "fast"})
+    save_owner({**_saved(), "OUROBOROS_BG_WAKEUP_MIN": 750})
     assert _saved()[MAIN_CHAT_TIER] == saved[MAIN_CHAT_TIER] and _state(client)["main_chat"] == in_force
 
 
@@ -767,16 +766,16 @@ def test_a_tier_confirmed_for_one_destination_is_asked_of_that_destination_alone
     assert asked(bound, "main", (SOL, False, "acc-main")) == "ultrafast"
     assert asked(bound, "main", lambda: [SOL, False, "acc-main"]) == "ultrafast"  # read only for such a carrier
     for elsewhere in ((ASTRA, False, "acc-main"), (SOL, False, "acc-other"), (SOL, False, ""), (SOL, True, "acc-main"), None):
-        assert asked(bound, "main", elsewhere) == "economy", elsewhere  # the default resolution: what this work takes there
+        assert asked(bound, "main", elsewhere) == "", elsewhere  # the default resolution: what this work takes there
     # A fallback row is another destination: its authored tier, else the work's primary role's; never the confirmed one.
     assert asked(bound, "fallback:0", (LUNA, False, "acc-fallback")) == "fast"
-    assert asked(bound, "fallback:1", (OPUS, False, "")) == "economy"
+    assert asked(bound, "fallback:1", (OPUS, False, "")) == ""
     # The same model and profile reached as a fallback row are the destination that was confirmed.
     assert asked(bound, "fallback:1", (SOL, False, "acc-main")) == "ultrafast"
     # No send named: a helper inheriting the work's tier, a nanny's frozen route, any older reader.
     assert route_choice.task_processing(bound) == ""
     assert route_choice.task_processing(bound, (SOL, False, "acc-main")) == "ultrafast"
-    assert task_processing_preference({"task_metadata": bound}) == task_processing_preference({"metadata": bound}) == "economy"
+    assert task_processing_preference({"task_metadata": bound}) == task_processing_preference({"metadata": bound}) == ""
     # A room's own Ultrafast and the owner's card act name no destination: they answer on every route, as before,
     # whatever the Main chat confirmed.
     for source in ("room", "owner"):
@@ -789,7 +788,7 @@ def test_a_tier_confirmed_for_one_destination_is_asked_of_that_destination_alone
     assert route_choice.processing_snapshot({**_confirmed(), "extra": 1}) == _confirmed()
     for broken in ([SOL, False], [SOL, "no", "acc-main"], ["", False, ""], [SOL, False, None], "route", None):
         assert route_choice.processing_snapshot({"source": "room", "tier": "ultrafast", "route": broken}) is None, broken
-        assert asked({"processing": {"source": "room", "tier": "ultrafast", "route": broken}}, "main", (SOL, False, "acc-main")) == "economy"
+        assert asked({"processing": {"source": "room", "tier": "ultrafast", "route": broken}}, "main", (SOL, False, "acc-main")) == ""
     # New work's carriers keep the destination its acceptance assigned; a broken one starts on Default.
     assigned = {"model_choice": {"kind": "main"}, "processing_choice": "ultrafast", "processing_route": [SOL, False, "acc-main"]}
     assert route_choice.new_work_carriers(assigned) == {"lead": {"source": "main"}, "processing": _confirmed()}
@@ -802,7 +801,7 @@ def test_a_tier_confirmed_for_one_destination_is_asked_of_that_destination_alone
     assert _chat_ultrafast(client, _asked(ASTRA, "")).status_code == 200
     own = {"lead": {"source": "room", "model": ASTRA, "use_local": False}, "processing": _confirmed(ASTRA, "")}
     assert asked(own, "lead", (ASTRA, False, "")) == "ultrafast"
-    assert asked(own, "lead", (ASTRA, False, "acc-main")) == asked(own, "lead", (LUNA, False, "")) == "economy"
+    assert asked(own, "lead", (ASTRA, False, "acc-main")) == asked(own, "lead", (LUNA, False, "")) == ""
     assert asked(bound, "main", (SOL, False, "acc-main")) == "ultrafast"
     # Later tier picks apply only to new work even on the Auto pool.
     assert client.post(CHAT_PROCESSING, json={"processing": "fast", **MAIN_CHAT}).status_code == 200
@@ -823,13 +822,13 @@ def test_each_send_names_its_own_destination_and_a_moved_wait_asks_again(room):
         return send_processing_preference(bound, model, local, role, **more)
 
     assert sent(SOL) == "ultrafast"
-    assert sent(ASTRA) == "economy"  # Main's model moved since admission
-    assert sent(SOL, local=True) == "economy"
+    assert sent(ASTRA) == ""  # Main's model moved since admission
+    assert sent(SOL, local=True) == ""
     assert sent(LUNA, "fallback:0") == "fast"
     # A wait card's choice for this work replaces the route exactly as its send applies it: another model, another
     # profile and Auto are not the profile that was confirmed.
     for chosen in ({"model": ASTRA, "use_local": False}, {"model_account_override": "acc-other"}, {"model_account_override": ""}):
-        assert sent(SOL, overrides={"main": chosen}) == "economy", chosen
+        assert sent(SOL, overrides={"main": chosen}) == "", chosen
     assert sent(SOL, overrides={"main": {"model_account_override": "acc-main"}}) == "ultrafast"
 
     # A waiting send keeps the tier it captured; only a tier confirmed for one destination is asked again when the
@@ -837,9 +836,9 @@ def test_each_send_names_its_own_destination_and_a_moved_wait_asks_again(room):
     def waiting(metadata, tier, model, **more):
         return moved_send_processing_options(metadata, tier, model, False, "main", **more)["processing_preference"]
 
-    assert waiting(bound, "ultrafast", ASTRA) == "economy"
+    assert waiting(bound, "ultrafast", ASTRA) == ""
     assert waiting(bound, "ultrafast", SOL) == "ultrafast"
-    assert waiting(bound, "ultrafast", SOL, overrides={"main": {"model_account_override": "acc-other"}}) == "economy"
+    assert waiting(bound, "ultrafast", SOL, overrides={"main": {"model_account_override": "acc-other"}}) == ""
     free = {"lead": {"source": "main"}, "processing": {"source": "owner", "tier": "ultrafast"}}
     assert waiting(free, "ultrafast", ASTRA) == "ultrafast" and waiting({}, "fast", ASTRA) == "fast"
     assert waiting(None, "fast", ASTRA) == "fast"
@@ -858,7 +857,7 @@ def test_the_card_says_a_confirmed_tier_only_where_its_calls_go_to_that_destinat
     row = {"metadata": {"lead": {"source": "main"}, "processing": _confirmed()}}
     on_main = {"model": SOL, "use_local": False, "basis": "main"}
     own = {"processing": {"choice": "ultrafast", "source": "room", "bound": True, "resolved": "ultrafast"}}
-    held = {"processing": {"choice": "", "withheld": "ultrafast", "resolved": "economy"}}
+    held = {"processing": {"choice": "", "withheld": "ultrafast", "resolved": ""}}
     assert processing_fields(row, on_main) == own
     fallback = {"model": LUNA, "use_local": False, "basis": "fallback", "role": "fallback:0", "primary": on_main}
     assert processing_fields(row, fallback) == {"processing": {"choice": "", "withheld": "ultrafast", "resolved": "fast"}}
@@ -910,11 +909,11 @@ def test_work_admitted_on_the_main_chats_ultrafast_asks_it_from_its_first_call_w
 
     assert sent() == "ultrafast"  # the first call: the turn's own carrier is all it needs
     assert sent(LUNA, "fallback:0") == "fast"  # a fallback row: its own authored tier
-    assert sent(ASTRA) == "economy"  # another model given to the work
-    assert sent(overrides={"main": {"model_account_override": "acc-other"}}) == "economy"  # another profile, by a wait card
+    assert sent(ASTRA) == ""  # another model given to the work
+    assert sent(overrides={"main": {"model_account_override": "acc-other"}}) == ""  # another profile, by a wait card
     # Main's pinned profile moves under the running work: its calls go to another profile, at its usual tier.
     save_owner({**_saved(), MODEL_ACCOUNTS_KEY: json.dumps({"main": "acc-other", "fallback": ["acc-fallback"]})})
-    assert sent() == "economy"
+    assert sent() == ""
     # Back on the profile it was admitted on, by the same name: its tier again. That save ended the chat's own
     # saved Ultrafast, which is new work's question; the admitted work reads its carrier.
     save_owner({**_saved(), MODEL_ACCOUNTS_KEY: OWNER[MODEL_ACCOUNTS_KEY]})
@@ -922,11 +921,11 @@ def test_work_admitted_on_the_main_chats_ultrafast_asks_it_from_its_first_call_w
     later = worker_chat_lane._seed_task(1, "And a third draft", None, None, {})
     worker_chat_lane._stamp_admitted_choice(later, root)
     assert later["metadata"] == {"lead": {"source": "main"}, "processing": {"source": "default"}}
-    assert sent(metadata=later["metadata"]) == "economy"
+    assert sent(metadata=later["metadata"]) == ""
     # The chat chooses again: Ultrafast, another tier, Default. None of it re-prices work already admitted: the one
     # admitted on Default stays there, the one admitted on Ultrafast keeps it.
     assert _chat_ultrafast(client).status_code == 200
-    assert sent(metadata=later["metadata"]) == "economy"
+    assert sent(metadata=later["metadata"]) == ""
     for tier in ("fast", ""):
         assert client.post(CHAT_PROCESSING, json={"processing": tier, **MAIN_CHAT}).status_code == 200
         assert sent() == "ultrafast"
@@ -944,7 +943,7 @@ def test_work_admitted_on_the_main_chats_ultrafast_asks_it_from_its_first_call_w
     new_work = json.loads(json.dumps(route_choice.new_work_carriers(assigned)))
     assert new_work == {"lead": {"source": "room", "model": ASTRA, "use_local": False}, "processing": _confirmed(ASTRA, "")}
     assert sent(ASTRA, "lead", new_work) == "ultrafast"
-    assert sent(ASTRA, "lead", new_work, overrides={"lead": {"model_account_override": "acc-main"}}) == "economy"
+    assert sent(ASTRA, "lead", new_work, overrides={"lead": {"model_account_override": "acc-main"}}) == ""
     assert sent(LUNA, "fallback:0", new_work) == "fast"
     assert sent() == "ultrafast"  # the earlier work, still on Main's route and its own tier
     assert _state(client)["main_chat"] == {"model_choice": CHOSEN, "processing_choice": "ultrafast"}, "no destination is published"
@@ -952,7 +951,7 @@ def test_work_admitted_on_the_main_chats_ultrafast_asks_it_from_its_first_call_w
     assert client.post(CHAT_PROCESSING, json={"processing": "", **MAIN_CHAT}).status_code == 200
     assert sent(ASTRA, "lead", new_work) == sent() == "ultrafast"
     after = _main_work(root, "after-default")
-    assert sent(ASTRA, "lead", after) == "economy"
+    assert sent(ASTRA, "lead", after) == ""
     assert client.post(CHAT_MODEL, json={"kind": "main", **MAIN_CHAT}).status_code == 200
     assert sent(ASTRA, "lead", new_work) == sent() == "ultrafast"
 
@@ -1096,11 +1095,11 @@ def test_main_ultrafast_conditions_survive_an_unrelated_settings_save(room):
     _, client = room
     before = _saved()
     tokens = _binding()
-    _booted({**before, GLOBAL: "fast"})
+    _booted({**before, "OUROBOROS_BG_WAKEUP_MIN": 750})
     reply = _main_tier(client, "ultrafast", tokens)
     assert reply.status_code == 200, reply.text
     saved = _saved()
-    assert saved[GLOBAL] == "fast" and json.loads(saved[ROLES]) == {**json.loads(before[ROLES]), "main": "ultrafast"}
+    assert saved["OUROBOROS_BG_WAKEUP_MIN"] == 750 and json.loads(saved[ROLES]) == {**json.loads(before[ROLES]), "main": "ultrafast"}
 
 
 @pytest.mark.parametrize("new_identity", [("fixture-store", "replacement"), ("replacement-store", "fixture-account"), None])
@@ -1322,11 +1321,11 @@ def test_main_ultrafast_round_trips_until_the_owner_resets_it_for_rollback(room,
     loaded = config.load_settings(strict=True)
     assert json.loads(_saved()[ROLES]) == json.loads(loaded[ROLES]) == roles
     assert build_initial_setup_state(loaded)["modelProcessingPreferences"] == roles
-    assert _state(client)["processing_tiers"] == {"main": "ultrafast", "default": "economy"}
+    assert _state(client)["processing_tiers"] == {"main": "ultrafast", "default": ""}
     work = {"metadata": {"lead": {"source": "main"}, "processing": DEFAULT}}
     assert task_processing_preference(work) == "ultrafast"
     own_model = {"source": "room", "model": ASTRA, "use_local": False}
-    assert task_processing_preference({"metadata": {"lead": own_model}}) == "economy"
+    assert task_processing_preference({"metadata": {"lead": own_model}}) == ""
     assert task_processing_preference(work, model_role="fallback:0") == "fast"
     assert task_processing_preference(work, model_role="fallback:1") == "ultrafast"
 
@@ -1339,7 +1338,7 @@ def test_main_ultrafast_round_trips_until_the_owner_resets_it_for_rollback(room,
     if reset:
         compatible["main"] = reset
     assert json.loads(_saved()[ROLES]) == compatible
-    assert task_processing_preference(work) == (reset or "economy")
+    assert task_processing_preference(work) == reset
     assert _saved()["OUROBOROS_BG_WAKEUP_MIN"] == 750
 
 
@@ -1354,8 +1353,8 @@ def test_a_settings_write_of_ultrafast_outside_main_is_refused_atomically(room, 
     with pytest.raises(ValueError):
         save_owner(values)
     assert config.SETTINGS_PATH.read_bytes() == before
-    assert processing_tiers(config.load_settings()) == {"main": "", "default": "economy"}
-    assert task_processing_preference({"metadata": {"lead": {"source": "main"}}}) == "economy"
+    assert processing_tiers(config.load_settings()) == {"main": "", "default": ""}
+    assert task_processing_preference({"metadata": {"lead": {"source": "main"}}}) == ""
 
 
 def test_a_non_object_body_is_refused(room):
@@ -1368,11 +1367,11 @@ def test_a_non_object_body_is_refused(room):
 
 @pytest.mark.parametrize("settings,expected", [
     ({}, {"main": "", "default": ""}),
-    ({ROLES: '{"main":"standard"}', GLOBAL: "fast"}, {"main": "standard", "default": "fast"}),
+    ({ROLES: '{"main":"standard"}', GLOBAL: "fast"}, {"main": "standard", "default": ""}),
     ({ROLES: {"main": "economy"}}, {"main": "economy", "default": ""}),
     ({ROLES: '{"main":"turbo"}', GLOBAL: "turbo"}, {"main": "", "default": ""}),  # unreadable is none, never a tier
     ({ROLES: "not json", GLOBAL: 3}, {"main": "", "default": ""}),
-    ({ROLES: '{"nobody":"fast"}', GLOBAL: " Fast "}, {"main": "", "default": "fast"}),
+    ({ROLES: '{"nobody":"fast"}', GLOBAL: " Fast "}, {"main": "", "default": ""}),
 ])
 def test_processing_tiers_read_tolerantly(settings, expected):
     assert processing_tiers(settings) == expected
