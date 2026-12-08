@@ -99,10 +99,10 @@ def schedule_subagent_properties() -> Dict[str, Any]:
                 "Optional widening of the child's memory view by field, e.g. {\"knowledge\": true} starts it with the whole "
                 "knowledge base instead of the outline. Fields: story, room_page, room_lanes, origin_words, "
                 "other_conversations, marks (all|room_and_global), knowledge, owner_words. An API child starts with my "
-                "story at the level I hold it now, each shortened record by its address: story true starts it whole, "
-                "false leaves it out. Otherwise it only widens: my human's words and the marks in force can be "
-                "turned on, never off (owner_words false and marks none are refused), and any other field is "
-                "refused here. Omitted: the role's default view. A value the view does not know is refused "
+                "story at the level I hold it now, whole where I hold none, each shortened record by its address: story "
+                "true starts it whole, false leaves it out. Otherwise it only widens: my human's words and the marks "
+                "in force can be turned on, never off (owner_words false and marks none are refused), and any other "
+                "field is refused here. Omitted: the role's default view. A value the view does not know is refused "
                 "at the child's start with the role default and one event."),
         },
         "memory_mode": {
