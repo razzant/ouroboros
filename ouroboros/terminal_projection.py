@@ -667,6 +667,8 @@ def _project_row(tid: str, row: dict, event: dict, ready: dict, *, delivery: dic
         dialogue._completion_verdict(row, event),
         dialogue.terminal_delivery_clause(delivery),
     ])
+    from ouroboros.project_completion_facts import recorded_task_name
+
     notice = completion_notice({**event, **row, "terminal_delivery": delivery})
     excerpt = dialogue._completion_excerpt(row, chat_id=chat_id, salvage_only=True)
     text = dialogue.QUIET_RUN_HEADLINE if quiet else text + "".join(f" {part}" for part in (verdict, excerpt) if part)
@@ -690,7 +692,8 @@ def _project_row(tid: str, row: dict, event: dict, ready: dict, *, delivery: dic
         "delegation_role": str(row.get("delegation_role") or ""), "role": role,
         "status": row["status"], "outcome": outcome, "outcome_phase": phase, "outcome_final": True,
         "wake_silent": row.get("wake_silent") is True, "quiet_effective": quiet,
-        **{key: row[key] for key in ("suggested_name", "title", "wake_summary", "fold_read", "read_spans", "schedule_name")
+        **recorded_task_name(row),
+        **{key: row[key] for key in ("wake_summary", "fold_read", "read_spans", "schedule_name")
            if row.get(key) and not (report and key == "wake_summary")},
         **({} if report else summary_name_word(row)),  # from the whole result, which this row does not keep
         "outcome_authority": "canonical_task_result_after_finalization",

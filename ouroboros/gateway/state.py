@@ -482,11 +482,11 @@ def _task_activity_facts(drive_root: Any, task_id: str) -> dict:
     live nowhere else: ``status`` as written, ``reason_code``, ``timeout_retry_from``, ``original_task_id``,
     ``delegated_runs_unreconciled``, ``model_waits`` (its handoff rows), ``outcome_axes``/``cancel_origin``, an
     answered root's ``late_work`` title and answer time, the card's ``detached``, the routing row (``chat_id``,
-    ``_is_direct_chat``, ``queued_at``), the waited quiz (its id, resume reason, display fields) and the latest
-    Resume attempt. ``{}`` is an absent document; a read that could not answer is ``{"unavailable": True}``."""
+    ``_is_direct_chat``, ``queued_at``), the wake's own title, the waited quiz and the latest Resume attempt.
+    ``{}`` is an absent document; a read that could not answer is ``{"unavailable": True}``."""
     from ouroboros.task_store import read_document
     from ouroboros.store_hot_facts import read
-    from ouroboros.task_activity_facts import card_facts
+    from ouroboros.task_activity_facts import card_facts, recorded_wake_title
 
     memo_id = (str(pathlib.Path(drive_root).resolve()), task_id)
     try:
@@ -539,6 +539,7 @@ def _task_activity_facts(drive_root: Any, task_id: str) -> dict:
         answered = terminal_time_fact(data)
         display["late_work"] = {"title": task_presentation_name(data), "answered_at": (answered["occurred_at"] if answered["source"] == "executor_terminal" else None) or ""}
     facts = {"card": card_facts(data), "display": display, "resume_attempt": data.get("resume_attempt"),
+             "recorded_wake_title": recorded_wake_title(data, task_id),
              # An answered root's census row carries only its own routing identity.
              "row": {key: data[key] for key in ("chat_id", "project_id", "_is_direct_chat", "queued_at")
                      if key in data},
@@ -1199,34 +1200,15 @@ def _chat_activities_snapshot(drive_root, task_bindings, direct_rows, pending_ro
         for activity in activities:
             activity["required_question_unavailable"] = True
         projects = {}  # Known wait state survives missing optional Project detail.
+    queue_actors = {str(row.get("id") or ""): (row, row.get("_attempt")) for row in pending_rows}
+    queue_actors.update({tid: (row, row.get("_queue_attempt")) for tid, row, _ in running_rows})
     for activity in activities:
         try:
-            from ouroboros.task_activity_facts import enrich_activity
+            from ouroboros.task_activity_facts import enrich_activity, merge_activity_display
             facts = _task_activity_facts(drive_root, str(activity.get("activity_id") or ""))
             if question_details:
                 enrich_activity(activity, facts, projects)
-            display = dict(facts.get("display") or {})
-            recorded_waits = display.pop("model_waits", {})
-            attempt = int(activity.get("task_attempt") or 1)
-            # Live post-task/direct owners and canonical result facts may land
-            # at different times. Merge identities at their current attempt,
-            # choosing the newest revision; an old result must not erase a
-            # current review wait or restore an already settled one.
-            waits = {}
-            for source in (recorded_waits, activity.get("model_waits") or {}):
-                for wait_id, wait in source.items():
-                    if not isinstance(wait, dict) or wait.get("task_attempt") != attempt:
-                        continue
-                    revision = wait.get("revision")
-                    previous = (waits.get(wait_id) or {}).get("revision")
-                    # An unreadable live revision cannot authorize the older
-                    # result's controls; retain its gap for the Main projector.
-                    if (type(revision) is not int or type(previous) is not int
-                            or revision >= previous):
-                        waits[wait_id] = wait
-            activity.update(display)
-            if waits:
-                activity["model_waits"] = waits
+            merge_activity_display(activity, facts, queue_actors.get(activity.get("activity_id")))
             if not question_details:
                 continue
             wait = facts.get("owner_wait", {})

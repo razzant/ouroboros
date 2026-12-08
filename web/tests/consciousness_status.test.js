@@ -10,6 +10,7 @@ import { turnConsciousness } from '../modules/consciousness_switch.js';
 import { installDom, restoreDom } from './chat_dom_fixture.js';
 import { createRoomHeader } from '../modules/chat_header.js';
 import { createStateSnapshotSequencer } from '../modules/state_snapshots.js';
+import { applyPayload, createTranslator, flushMisses, setMissTransport } from '../modules/i18n.js';
 
 test('Activity shows saved On and startup detail without confirming that position', () => {
     const bg = { saved_enabled: true, enabled: null, status: 'starting',
@@ -227,6 +228,114 @@ test('the chip opens its Shade and switches nothing; the Shade reads the wakes o
         assert.equal(bar.children.includes(status.chip), false, 'its nodes go with it');
     } finally {
         restoreDom(env.prior);
+    }
+});
+
+test('the chip and open Shade relocalize owned words without rereading wakes or offering composed labels', async () => {
+    const { prior, mount } = installDom();
+    const seen = [];
+    setMissTransport((batch) => { seen.push(batch); return Promise.resolve(null); });
+    const listeners = new Map();
+    window.addEventListener = (type, fn) => { listeners.set(type, fn); };
+    const language = () => listeners.get('ouro:language-changed')?.();
+    let status, reads = 0;
+    try {
+        const bar = document.createElement('div');
+        mount.append(bar);
+        const reason = 'E_DEMO "paper" & <literal>', time = '14:27';
+        status = createConsciousnessStatus({ bar, read: async () => {
+            reads += 1;
+            return normalizeConsciousness({ recent_wakes: [{ cause: 'own', summary: 'Own time' }],
+                recent_wakes_coverage: 'Read 37 wakes.', recent_wakes_coverage_notice: {
+                    code: 'demo_coverage', template: 'Read {count} wakes.', values: { count: '37' },
+                } });
+        } });
+        status.update(answer({ status: 'wake_failed', detail: `Wake failed (${reason}); retry ${time}.`, detail_notice: {
+            code: 'wake_failed', template: 'Wake failed ({reason}); retry {time}.', values: { reason, time },
+        } }, { evolution_enabled: true }));
+        status.chip.click();
+        await new Promise((r) => setTimeout(r, 0));
+        const note = status.shade.querySelector('.cx-wakes-coverage');
+        const own = status.shade.querySelector('.cx-wake-text');
+        assert.equal(note.textContent, 'Read 37 wakes.');
+        assert.equal(own.textContent, 'Own time');
+        // Model only the installed skip-root selector omitted from ElementStub.closest; evaluate it from the actual mark.
+        const closest = status.chip.closest.bind(status.chip);
+        status.chip.closest = (selector) => selector.split(',').includes('[data-i18n-authored]')
+            && status.chip.hasAttribute('data-i18n-authored') ? status.chip : closest(selector);
+        applyPayload({ language: 'ru', english: false, entries: {
+            Evolving: { text: 'Развитие' }, 'Consciousness: {state}': { text: 'Сознание: {state}' },
+            'Wake failed ({reason}); retry {time}.': { text: 'Сбой ({reason}); снова в {time}.' },
+            'Read {count} wakes.': { text: 'Прочитано: {count}.' },
+            'code:task.title.own_time': { text: 'Своё время' },
+        } });
+        language();  // installDom does not dispatch window events
+        assert.equal(status.chip.querySelector('.cx-chip-word').textContent, 'Развитие');
+        assert.ok(status.chip.getAttribute('aria-label').includes(`Сознание: Сбой (${reason}); снова в ${time}.`));
+        assert.equal(status.chip.getAttribute('title'), status.chip.getAttribute('aria-label'));
+        assert.equal(note.textContent, 'Прочитано: 37.');
+        assert.ok(status.shade.querySelector('.cx-wake-text') === own, 'an open row was not replaced');
+        assert.equal(own.textContent, 'Own time', 'a wake’s own sentence is not its program label');
+        assert.equal(reads, 1);
+        createTranslator().applyTo(status.chip);
+        await flushMisses();
+        assert.doesNotMatch(JSON.stringify(seen), /E_DEMO|14:27|<literal>|Read 37 wakes/);
+    } finally {
+        status?.destroy();
+        applyPayload({ language: '', english: true, entries: {} });
+        restoreDom(prior);
+    }
+});
+
+test('the open Shade keeps a selected literal reason through the same answer and through its sentence in another language', async () => {
+    const { prior, mount } = installDom();
+    setMissTransport(() => Promise.resolve(null));
+    const listeners = new Map();
+    window.addEventListener = (type, fn) => { listeners.set(type, fn); };
+    const quietly = (payload) => { // the overlay's traversal is not under test; the Shade's own repaint is
+        const kept = globalThis.document;
+        globalThis.document = undefined;
+        try { applyPayload(payload); } finally { globalThis.document = kept; }
+    };
+    let status;
+    try {
+        const bar = document.createElement('div');
+        mount.append(bar);
+        const reason = 'E_DEMO "paper" & <literal>', time = '14:27';
+        const failed = answer({ status: 'wake_failed', detail: `Wake failed (${reason}); retry ${time}.`, detail_notice: {
+            code: 'wake_failed', template: 'Wake failed ({reason}); retry {time}.', values: { reason, time },
+        } });
+        status = createConsciousnessStatus({ bar, read: async () => normalizeConsciousness({ recent_wakes: [] }) });
+        status.update(failed);
+        status.chip.click();
+        await new Promise((r) => setTimeout(r, 0));
+        const line = status.shade.querySelector('.cx-state');
+        // The fixture keeps an element's words inline: give the line one Text, as a browser does, and count its writes.
+        let data = line.textContent, writes = 0;
+        const leaf = document.createTextNode('');
+        Object.defineProperty(leaf, 'data', { get: () => data, set: (value) => { writes += 1; data = value; } });
+        line.textContent = ''; line.appendChild(leaf);
+        const selection = { rangeCount: 1, anchorNode: leaf, focusNode: leaf, anchorOffset: data.indexOf(reason),
+            focusOffset: data.indexOf(reason) + reason.length, sets: 0,
+            setBaseAndExtent(anchorNode, anchorOffset, focusNode, focusOffset) {
+                Object.assign(selection, { anchorNode, anchorOffset, focusNode, focusOffset });
+                selection.sets += 1;
+            } };
+        document.getSelection = () => selection;
+        const selected = () => data.slice(selection.anchorOffset, selection.focusOffset);
+        status.update(structuredClone(failed));
+        assert.deepEqual([writes, selection.sets, selected(), line.firstChild === leaf], [0, 0, reason, true],
+            'the same answer again writes nothing and leaves the selection');
+        quietly({ language: 'ru', english: false, entries: {
+            'Wake failed ({reason}); retry {time}.': { text: 'Сбой ({reason}); снова в {time}.' },
+        } });
+        listeners.get('ouro:language-changed')();  // installDom does not dispatch window events
+        assert.deepEqual([data, writes, selected(), line.firstChild === leaf, line.hasAttribute('data-i18n-skip')],
+            [`Сбой (${reason}); снова в ${time}.`, 1, reason, true, true], 'the reason keeps its selection inside its new sentence');
+    } finally {
+        status?.destroy();
+        quietly({ language: '', english: true, entries: {} });
+        restoreDom(prior);
     }
 });
 
@@ -514,7 +623,7 @@ test('Shade keeps three own wakes and three place wakes, with independent empty 
         await new Promise((resolve) => setTimeout(resolve, 0));
         const fallback = status.shade.querySelector('.cx-wakes-coverage');
         assert.equal(fallback.textContent, 'Recent wakes could not be read.');
-        assert.equal(fallback.hasAttribute('data-i18n-authored'), false);  // the client's own sentence is translated
+        assert.equal(fallback.hasAttribute('data-i18n-authored'), true);  // every coverage state is said by its producer
         coverage = 'wakes that reached a model call in the last 48 h';
         for (const cause of ['focus', 'own', 'none']) {
             status.chip.click();
@@ -844,6 +953,104 @@ test('after Close settles, a Stop its reconciling read still offers is pressable
             'Stop now is not left disabled by the lease Close held while it settled');
         status.destroy();
     } finally {
+        restoreDom(env.prior);
+    }
+});
+
+test('one mechanism says the Shade\'s coverage line: a real reading or failure and a place\'s notice are said again from what was kept, a place\'s reason is never a key; rows keep their nodes and focus', async () => {
+    const env = installDom();
+    const listeners = new Map();
+    window.addEventListener = (type, fn) => { listeners.set(type, fn); };
+    const language = () => listeners.get('ouro:language-changed')?.();
+    const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
+    const seen = [];
+    setMissTransport((payload) => { seen.push(...payload.items); return Promise.resolve(null); });
+    const wakes = normalizeConsciousness({ recent_wakes: [
+        { cause: 'own', task_id: 'own-1', chat_id: 5, started_at: at(14, 0), phase: 'done', ended_at: at(14, 1) },
+        { cause: 'own', summary: 'Own time', started_at: at(13, 0), phase: 'done', ended_at: at(13, 1) },
+        { cause: 'focus', place_id: 'p1', started_at: at(12, 0), phase: 'done', ended_at: at(12, 1) }] });
+    let status, reads = 0, pending = null, placesFail = false, placeReads = 0;
+    try {
+        const bar = document.createElement('div');
+        status = createConsciousnessStatus({ bar,
+            read: () => { reads += 1; return pending || Promise.resolve(wakes); },
+            readPlacesFn: async () => { placeReads += 1; if (placesFail) throw new Error('offline'); return { places: [] }; } });
+        const note = () => status.shade.querySelector('.cx-wakes-coverage');
+        status.update(answer({}, { project_chat_ids: [] }));
+        let fail;
+        pending = new Promise((_, reject) => { fail = reject; });
+        status.chip.click();
+        assert.equal(note().textContent, 'Reading recent wakes…');
+        applyPayload({ language: 'ru', english: false, entries: { 'Reading recent wakes…': { text: 'Читаю пробуждения…' },
+            'Recent wakes could not be read.': { text: 'Пробуждения не прочитаны.' } } });
+        language();
+        assert.equal(note().textContent, 'Читаю пробуждения…', 'a real reading is said again');
+        fail(new Error('down'));
+        await tick();
+        assert.equal(note().textContent, 'Пробуждения не прочитаны.');
+        applyPayload({ language: 'en', english: true, entries: {} });
+        language();
+        assert.equal(note().textContent, 'Recent wakes could not be read.', 'and back, from the kept failure');
+        status.chip.click();
+        pending = null;
+        status.chip.click();
+        await tick();
+        const texts = () => status.shade.querySelectorAll('.cx-wake-text').map((node) => node.textContent);
+        const nodes = status.shade.querySelectorAll('.cx-wake-text');
+        const own = status.shade.querySelector('.cx-wake-door');
+        own.focus();
+        status.update(answer({}, { project_chat_ids: [5] }));  // a newer answer files chat 5 under a Project
+        applyPayload({ language: 'ru', english: false, entries: {
+            'code:task.title.own_time': { text: 'Своё время' }, 'code:consciousness.wake.place': { text: 'Место' },
+            'code:consciousness.own_wakes': { text: 'Свои пробуждения' },
+            'Open in Main: {facts}': { text: 'Открыть в Main: {facts}' } } });
+        language();
+        assert.deepEqual(texts(), ['Своё время', 'Own time', 'Место'], 'the host\'s own line keeps its words');
+        assert.equal(own.getAttribute('aria-label'), 'Открыть в Main: 14:00 · Своё время · Done');
+        assert.equal(status.shade.querySelector('.cx-wakes-title').textContent, 'Свои пробуждения');
+        assert.ok(status.shade.querySelectorAll('.cx-wake-text').every((node, i) => node === nodes[i]));
+        assert.ok(status.shade.querySelector('.cx-wake-door') === own);
+        assert.ok(document.activeElement === own);
+        placesFail = true;
+        status.shade.querySelectorAll('.cx-wake-door')[1].click();
+        await tick();
+        assert.equal(note().textContent, 'Places could not be read: offline');
+        createTranslator().applyTo(status.shade);
+        await flushMisses();
+        assert.ok(seen.some((item) => item.key === 'Places could not be read: {reason}'), 'its words are asked by their template');
+        assert.doesNotMatch(JSON.stringify(seen), /offline/, 'the reason is never a key');
+        applyPayload({ language: 'de', english: false, entries: { 'Places could not be read: {reason}': { text: 'Orte nicht gelesen: {reason}' } } });
+        language();
+        assert.equal(note().textContent, 'Orte nicht gelesen: offline', 'said again from the kept words and value, never Reading…');
+        assert.deepEqual([reads, placeReads], [2, 1], 'a language change requests neither source');
+        placesFail = false;
+        const transfer = [];
+        const focus = note().focus.bind(note());
+        note().focus = (...args) => { transfer.push([note().hidden, note().textContent]); focus(...args); };
+        const placeDoor = status.shade.querySelectorAll('.cx-wake-door')[1];
+        placeDoor.focus();
+        placeDoor.click();
+        await tick();
+        applyPayload({ language: 'ru', english: false, entries: { 'code:places.disconnected': { text: 'Место отключено.' } } });
+        language();
+        assert.equal(note().textContent, 'Место отключено.');
+        assert.ok(document.activeElement === note());
+        assert.deepEqual(transfer, [[false, 'This place is disconnected.']], 'render and unhide before focus');
+        assert.ok(placeDoor.disabled);
+        assert.deepEqual([reads, placeReads], [2, 2]);
+        let release;
+        pending = new Promise(resolve => { release = resolve; });
+        status.chip.click();
+        status.chip.click();
+        assert.equal(note().textContent, 'Reading recent wakes…', 'the old place notice ends when a new read starts');
+        release(wakes);
+        await tick();
+        assert.equal(note().hidden, true, 'a new portion of real coverage takes the line back');
+        assert.equal(reads, 3);
+    } finally {
+        setMissTransport(() => Promise.resolve(null));
+        status?.destroy();
+        applyPayload({ language: '', english: true, entries: {} });
         restoreDom(env.prior);
     }
 });

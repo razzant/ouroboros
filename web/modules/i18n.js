@@ -353,12 +353,17 @@ export function tr(code, english = '', missing = english) {
  * A sentence the host composed in English from its own closed tables and this client merely
  * shows (a routing refusal, a Continue cause): translated when the memory knows the exact
  * sentence, otherwise shown as it is and reported, so the next one of its kind reads translated.
+ * A differently worded label of a shared catalogue code may read that code's pin (even an
+ * empty one) or its translation of this exact English. The stronger exact pin wins; a miss
+ * is for the sentence, never the code shared with the other labels.
  * Never for model prose or owner-supplied names.
  */
-export function tx(text) {
+export function tx(text, sharedCode = '') {
     const source = keyText(text);
     if (!source || state.english) return source;
-    const found = entryText(state.entries[source]);
+    let code = sharedCode ? state.entries[CODE_PREFIX + sharedCode] : undefined;
+    if (code && !PINNED[code.provenance] && keyText(code.source) !== source) code = undefined;
+    const found = textForKeys(code, state.entries[source]);
     if (typeof found === 'string') return found;
     noteMiss(source, { role: 'host-text' });
     return source;

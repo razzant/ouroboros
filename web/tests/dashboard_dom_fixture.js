@@ -41,6 +41,13 @@ export class NodeStub {
         if (key === 'disabled' || key === 'hidden') this[key] = true;
     }
     getAttribute(key) { return this.attrs[key] ?? null; }
+    getAttributeNames() { return Object.keys(this.attrs); }
+    // As the engine's: the same tag, attributes and words, and children equal one by one.
+    isEqualNode(other) {
+        const attrs = (node) => JSON.stringify(Object.entries(node.attrs).sort());
+        return other instanceof NodeStub && other.tagName === this.tagName && attrs(other) === attrs(this) && other._text === this._text
+            && other.children.length === this.children.length && this.children.every((child, at) => child.isEqualNode?.(other.children[at]));
+    }
     hasAttribute(key) { return key in this.attrs; }
     toggleAttribute(key, force) {
         const on = force ?? !this.hasAttribute(key);
@@ -98,6 +105,7 @@ export class NodeStub {
         this.append(...nodes);
     }
     after(node) { this.parentElement.insertBefore(node, this.nextElementSibling); }
+    before(node) { this.parentElement.insertBefore(node, this); }
     remove() {
         if (this.parentElement) this.parentElement.children.splice(this.parentElement.children.indexOf(this), 1);
         this.parentElement = null;

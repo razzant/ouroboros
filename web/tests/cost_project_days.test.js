@@ -254,6 +254,60 @@ test('the group of projects is named in the interface’s language, a project’
     }
 });
 
+test('an equal answer keeps every day, the total and the note as they stand; a changed day alone is drawn again', async (t) => {
+    let spent = 3;
+    const { host, card } = stand(t, { days: async () => view([row('2026-11-21', { settled_usd: 5, confirmed_usd: 5 }),
+        row('2026-11-22', { settled_usd: spent, confirmed_usd: spent })]) });
+    await card.reload();
+    const parts = () => [host.querySelector('.costs-rooms-total').firstChild, host.querySelector('.costs-rooms-note').firstChild,
+        ...host.querySelector('.costs-rooms-days').children];
+    const amounts = () => host.querySelectorAll('.costs-room-amount');
+    const first = parts();
+    const firstAmounts = amounts();
+    assert.equal(first.length, 9);
+    await card.reload();
+    assert.ok(parts().every((node, at) => node === first[at]));
+    spent = 4;
+    await card.reload();
+    // A day is its row: every day keeps its own, and only the changed day's words are drawn again.
+    assert.ok(parts().slice(2).every((node, at) => node === first[at + 2]));
+    assert.ok(amounts().every((node, at) => node === firstAmounts[at]), 'the amount is its own keyed part');
+    assert.deepEqual(amounts().map((node) => node.textContent), ['$4.00', '$5.00']);
+    // A later day outgrows it: the earlier day's bar is drawn to the new scale, its amount (a reader's selection) stays.
+    const earlier = () => host.querySelector('[data-row-key="day:2026-11-21"]');
+    const [amount, bar] = [earlier().querySelector('.costs-room-amount'), earlier().querySelector('[data-part="confirmed"]')];
+    spent = 20;
+    await card.reload();
+    const scaled = earlier().querySelector('[data-part="confirmed"]');
+    assert.deepEqual([earlier().querySelector('.costs-room-amount') === amount, amount.textContent, scaled === bar, scaled.getAttribute('style')],
+        [true, '$5.00', false, '--share:25.00%']);
+});
+
+test('a quiet day keeps its date Text when the first cost arrives and when its counting badge disappears', async (t) => {
+    const day = '2026-11-23';
+    let billed = false, until = `${day}T12:00:00Z`;
+    const rows = () => [row('2026-11-22'), ...(billed ? [row(day, { settled_usd: 1, confirmed_usd: 1 })] : [])];
+    const { host, card } = stand(t, { days: async () => view(rows(), { until }) });
+    await card.reload();
+    const current = () => host.querySelector(`[data-row-key="day:${day}"]`);
+    const date = current().querySelector('.costs-room-date'), label = date.firstElementChild, leaf = label.firstChild;
+    const badge = current().querySelector('.costs-room-sofar');
+    const words = label.textContent;
+    assert.deepEqual([current().children.length, current().hasAttribute('data-quiet'), date.textContent], [2, true, `${words} so far`]);
+    billed = true;
+    await card.reload();
+    assert.ok(current().querySelector('.costs-room-date') === date && date.firstElementChild === label && label.firstChild === leaf);
+    assert.ok(current().querySelector('.costs-room-sofar') === badge);
+    assert.deepEqual([current().children.length, current().hasAttribute('data-quiet'), current().querySelector('.costs-room-amount').textContent],
+        [3, false, '$1.00']);
+    until = '2026-11-24T01:00:00Z';
+    await card.reload();
+    assert.ok(current().querySelector('.costs-room-date') === date && date.firstElementChild === label && label.firstChild === leaf);
+    assert.equal(current().hasAttribute('data-counting'), false);
+    assert.equal(Boolean(current().querySelector('.costs-room-sofar')), false);
+    assert.equal(date.textContent, words);
+});
+
 test('a later room’s answer wins: the earlier one, arriving late, paints nothing', async (t) => {
     const waiting = new Map();
     const { host, card, pick } = stand(t, { days: (selector) => new Promise((resolve) => waiting.set(selector, resolve)) });

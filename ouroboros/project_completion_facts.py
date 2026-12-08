@@ -594,8 +594,8 @@ def same_attempt_ending(result: dict, current: dict, offer, *, final: bool, room
             ending[key] = dict(result[key])
     if isinstance(result.get("body_adoptions"), list):  # its settled adoptions, read beside its Reviews
         ending["body_adoptions"] = [dict(row) for row in result["body_adoptions"] if isinstance(row, dict)]
-    ending.update({key: str(result[key]) for key in ("wake_summary", "suggested_name", "title", "schedule_name", "terminal_origin")
-                   if result.get(key)})  # a name always beside its title: a title alone is never a row's name
+    ending.update(recorded_task_name(result))
+    ending.update({key: str(result[key]) for key in ("wake_summary", "schedule_name", "terminal_origin") if result.get(key)})
     if schedule_report_run(result):
         ending.pop("wake_summary", None)
         ending["schedule_report_only"] = True
@@ -622,18 +622,27 @@ def apply_current_ending(row: dict, facts: dict) -> None:
     """Backfill current metadata without replacing a same-attempt publication's notice."""
     if isinstance(notice := row.get("completion_notice"), dict) and facts.get("completion_notice"):
         facts = {**facts, "completion_notice": {**facts["completion_notice"], **notice}}
+    if facts.get("suggested_name") and not facts.get("own_time_title"):
+        row.pop("own_time_title", None)  # absence in the selected name supersedes an earlier stamp
     if row.get("msg_type"):  # a links, media or card row owns its own heading and is never a convertible task card
         facts = {key: value for key, value in facts.items()
                  if key not in {"title", "convertible_to_project", "main_message_sent"}}
     row.update(facts)
 
 
+def recorded_task_name(row: dict) -> dict:
+    """Project a name from one record. An authored title never inherits the clock's stamp."""
+    name, title = (str(row.get(key) or "").strip() for key in ("suggested_name", "title"))
+    return {**({"suggested_name": name} if name else {}), **({"title": title} if title else {}),
+            **({"own_time_title": True} if name and not title and row.get("own_time_title") is True else {})}
+
+
 def recorded_ending_labels(row: dict) -> dict:
     """The names, place and quiet flags that survive on both a summary and its compact replay row."""
     report_only = row.get("schedule_report_only") is True or schedule_report_run(row)
-    labels = {key: str(row[key]) for key in ("wake_summary", "suggested_name", "title", "schedule_name",
-                                             "initiator", "continue_requester")
-              if row.get(key) and (key != "wake_summary" or not report_only)}
+    labels = recorded_task_name(row)
+    labels.update({key: str(row[key]) for key in ("wake_summary", "schedule_name", "initiator", "continue_requester")
+                   if row.get(key) and (key != "wake_summary" or not report_only)})
     if report_only:
         labels["schedule_report_only"] = True
     if isinstance(row.get("place_origin"), dict):
