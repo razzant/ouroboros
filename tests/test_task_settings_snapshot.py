@@ -31,7 +31,7 @@ def document(label, *, safety="full", enforcement="blocking"):
         "OPENROUTER_API_KEY": f"test-router-{label}",
         "OUROBOROS_MODEL_ACCOUNTS": json.dumps({"main": f"account-{label}", "light": ""}),
         "OUROBOROS_MODEL_CONTEXT_WINDOWS": json.dumps({"main": 200000 if label == "old" else 400000}),
-        "OUROBOROS_PROCESSING_PREFERENCE": "fast" if label == "old" else "economy",
+        "OUROBOROS_MODEL_PROCESSING_PREFERENCES": json.dumps({"main": "fast" if label == "old" else "economy"}),
         "OUROBOROS_EFFORT_TASK": "high" if label == "old" else "low",
         "OUROBOROS_SUBAGENTS": json.dumps({"enabled": True, "items": [row]}),
         "OUROBOROS_SAFETY_MODE": safety,
@@ -51,7 +51,9 @@ def document(label, *, safety="full", enforcement="blocking"):
 def observe():
     from ouroboros.context_fit import _context_route
     from ouroboros.llm import LLMClient
-    from ouroboros.model_slots import MODEL_ACCOUNTS_KEY, MODEL_CONTEXT_WINDOWS_KEY, model_role_option
+    from ouroboros.model_slots import (
+        MODEL_ACCOUNTS_KEY, MODEL_CONTEXT_WINDOWS_KEY, MODEL_PROCESSING_PREFERENCES_KEY, model_role_option,
+    )
     from ouroboros.reviewer_slot_config import review_pool_rows
     from ouroboros.review_cycles import review_max_cycles
     from ouroboros.usage_accounting import current_usage_scope
@@ -68,7 +70,7 @@ def observe():
         "window": model_role_option(MODEL_CONTEXT_WINDOWS_KEY, "main"),
         "effort": config.resolve_effort("task"),
         "critic": (row.target_id, row.effort),
-        "processing": row.processing_preference,
+        "processing": model_role_option(MODEL_PROCESSING_PREFERENCES_KEY, "main"),
         "fit_model": route["model"], "fit_key": settings["OPENAI_API_KEY"],
         "context": config.get_context_mode(), "owner_context": config.get_owner_context_mode(),
         "return_reasoning": config.runtime_setting("OUROBOROS_RETURN_REASONING", "missing"),
@@ -333,6 +335,26 @@ def test_failed_reload_discloses_then_binds_previous_env_and_resets():
     assert "previously applied" in events[0][1]["message"]
     assert "document-only values" in events[0][1]["message"]
     assert "test-key" not in json.dumps(events)
+
+
+def test_a_task_keeps_the_coverage_it_started_with_whatever_the_file_does_meanwhile():
+    """A level the task's environment does not carry comes from the settings its admission captured, never from the
+    live file: a new install's task keeps ``light`` after a first save of ``full``, and a task begun on a file that
+    omits the level keeps ``full`` once that file is gone. Outside a task each reads the document as it is now."""
+    from ouroboros.safety_config import get_safety_mode
+
+    fresh = subagent_runtime.apply_task_start_settings()  # no settings file yet
+    assert "OUROBOROS_SAFETY_MODE" not in fresh.environ
+    save_owner({"OUROBOROS_SAFETY_MODE": "full"})  # saved, not projected into this process
+    with config.task_settings_scope(fresh):
+        assert (get_safety_mode(), get_safety_mode("consciousness")) == ("light", "full")
+    assert get_safety_mode() == "full"
+    config.SETTINGS_PATH.write_text("{}", encoding="utf-8")
+    keyless = subagent_runtime.apply_task_start_settings()
+    config.SETTINGS_PATH.unlink()
+    with config.task_settings_scope(keyless):
+        assert get_safety_mode() == "full"
+    assert get_safety_mode() == "light"
 
 
 def test_carried_presence_turn_decides_on_saved_settings_not_its_birth_environment(monkeypatch):

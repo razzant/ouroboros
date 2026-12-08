@@ -1052,16 +1052,20 @@ def test_direct_chat_loop_budget_exhaustion_never_suggests_new_run(data_root, mo
 
 def test_known_zero_bound_is_admitted_after_finite_limit_is_reached(data_root):
     """Owner 2A (04.11, BIBLE P8): a reached global limit refuses paid admission only; a known
-    $0 bound is not paid, a known positive one is (tests/test_budget_paid_admission.py)."""
+    $0 bound is not paid, a known positive one is (tests/test_budget_paid_admission.py). A known $0 on
+    the model whose own receipts carried the cash pays (#5062, R3): refused from its next call."""
     first = ua.reserve_attempt(_request(data_root, reservation_usd=1.0, global_limit_usd=1.0))
     ua.mark_dispatched(first)
     ua.settle_attempt(first, {}, cost_usd=1.0, cost_final=True)
 
     free = ua.reserve_attempt(_request(
-        data_root, task_id="next", reservation_usd=None,
+        data_root, task_id="next", model="vendor/free-model", reservation_usd=None,
         max_budget_usd=0.0, global_limit_usd=1.0,
     ))
     ua.mark_dispatched(free)
+    with pytest.raises(ua.BudgetExceeded):
+        ua.reserve_attempt(_request(data_root, task_id="charged", reservation_usd=None,
+                                    max_budget_usd=0.0, global_limit_usd=1.0))
     with pytest.raises(ua.BudgetExceeded):
         ua.reserve_attempt(_request(data_root, task_id="paid", reservation_usd=None,
                                     max_budget_usd=0.01, global_limit_usd=1.0))

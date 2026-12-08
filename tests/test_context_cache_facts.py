@@ -171,6 +171,51 @@ def test_the_round_facts_keep_a_recorded_ttl_without_inventing_response_age(tmp_
     assert "last response" not in line and "expire" not in line
 
 
+def _answered_round(tmp_path, usage, round_idx, wire=None):
+    """One answered round through the real loop call; its own usage carries ``wire`` as ``request_wire``."""
+    class Provider:
+        def chat(self, **_kwargs):
+            return {"content": "usable"}, {"prompt_tokens": 1000, "cached_tokens": 900, "cache_write_tokens": 100,
+                                           "completion_tokens": 2, "cost": 0, "provider": "openrouter",
+                                           "resolved_model": "m", **({"request_wire": wire} if wire else {})}
+
+    reply, _ = call_llm_with_retry(Provider(), [{"role": "user", "content": "task"}], "m", None, "high", 1,
+                                   tmp_path / "logs", "effort-facts", round_idx, None, usage, "task", False)
+    assert reply == {"content": "usable"}
+
+
+@pytest.mark.parametrize("wire, clause", [
+    ({"requested_effort": "high", "applied_effort": "medium"}, "; effort asked high, sent medium |"),
+    # What the attempt was first asked at: the pair can differ on the first attempt too, where the route's provider
+    # scale maps xhigh to high, and a later candidate of it may request lower still.
+    ({"original_requested_effort": "xhigh", "requested_effort": "high", "applied_effort": "medium"},
+     "; effort asked xhigh, sent medium |"),
+    ({"original_requested_effort": "xhigh", "requested_effort": "high", "applied_effort": "high"},
+     "; effort asked xhigh, sent high |"),
+    ({"requested_effort": "high", "applied_effort": "provider_default"}, "; effort asked high, sent without the field |"),
+    ({"requested_effort": "high", "applied_effort": "high"}, None),
+    (None, None),
+])
+def test_the_previous_call_names_the_effort_it_was_asked_and_sent_at(tmp_path, wire, clause):
+    """Only the two values and only when they differ: a learned rule, a raised floor and a dialect repair
+    all reach here, so no cause is named; equal efforts or no record say nothing."""
+    usage = {}
+    _answered_round(tmp_path, usage, 1, wire)
+    line = _facts_line(tmp_path, json.loads(json.dumps(usage)))
+    assert "[round 1, openrouter, m]" in line
+    assert (clause in line) if clause else ("effort asked" not in line)
+
+
+def test_an_earlier_calls_wire_record_never_speaks_for_the_next_call(tmp_path):
+    usage = {}
+    _answered_round(tmp_path, usage, 1, {"requested_effort": "high", "applied_effort": "medium"})
+    assert "; effort asked high, sent medium |" in _facts_line(tmp_path, json.loads(json.dumps(usage)))
+    _answered_round(tmp_path, usage, 2)  # its own usage has no wire record
+    assert usage["request_wire"]["applied_effort"] == "medium"  # while the aggregate still holds round 1's
+    line = _facts_line(tmp_path, json.loads(json.dumps(usage)))
+    assert "[round 2, openrouter, m]" in line and "effort asked" not in line
+
+
 @pytest.mark.parametrize(("input_sources", "kind", "target"), [
     ("shared", "api_model", "openai/gpt-fixture"),
     ("declared", "agent_session", "codex=gpt-fixture"),

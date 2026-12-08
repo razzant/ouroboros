@@ -779,11 +779,18 @@ def root_views(roots, places) -> list[dict]:
              "cause_label": cause_label(root["consciousness_cause"], places or ())} for root in roots]
 
 
+def known_spend_text(usd: float, unmetered_calls: int) -> str:
+    """Known dollars beside the calls recorded without a price (the ledger's ``unknown_unmetered``): what those cost
+    is unknown, so while any stands behind them the dollars are a floor, "at least" (BIBLE P8). The one wording of
+    the own wake's spend by cause and of a place focus's allowance line (``presence_context._allowance_line``)."""
+    return f'{"at least " if unmetered_calls else ""}${usd:.2f} ({unmetered_calls} unmetered calls)'
+
+
 def spend_text(rows) -> str:
     if rows is None:
         return "unknown"
-    return "; ".join(f'{row["label"]}: {"at least " if row["unmetered_calls"] else ""}'
-                     f'${row["usd"]:.2f} ({row["unmetered_calls"]} unmetered calls)' for row in rows) or "none"
+    return "; ".join(f'{row["label"]}: {known_spend_text(row["usd"], row["unmetered_calls"])}'
+                     for row in rows) or "none"
 
 
 def cache_writes_text(drive_root, now: float = 0.0) -> str:

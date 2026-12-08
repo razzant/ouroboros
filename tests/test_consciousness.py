@@ -939,6 +939,18 @@ def test_rejected_wake_is_typed_and_retried_on_its_schedule(clock):
     assert clock.clock.next_wake_at == now + DEFAULT * 4
 
 
+def test_a_wake_whose_tariff_is_being_read_is_due_again_at_the_next_tick(clock):
+    """#5062: at a reached limit the own wake's tariff may still be read off the loop (``tariff_reading``): no
+    back-off, no rejection record, the outcome unchanged; the next tick asks again and launches once it is known."""
+    now = T0 + FLOOR + 1
+    clock.receipt.update({"admitted": False, "task_id": "", "reason": "tariff_reading"})
+    assert clock.clock.tick(now) == "rejected:tariff_reading"
+    assert clock.clock.next_wake_at <= now and clock.clock.status_snapshot()["last_wake_outcome"] != "rejected:tariff_reading"
+    assert not [row for row in _events(clock.root) if row["type"] == "consciousness_wake_rejected"]
+    clock.receipt.update({"admitted": True, "task_id": "wake0001", "reason": ""})
+    assert clock.clock.tick(now + 0.5) == "launched"
+
+
 # --- finish -----------------------------------------------------------------------
 
 

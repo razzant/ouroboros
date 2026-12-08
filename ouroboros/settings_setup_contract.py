@@ -19,7 +19,7 @@ from ouroboros.secret_masking import (
 )
 from ouroboros.model_slots import (
     MODEL_ACCOUNTS_KEY, MODEL_CONTEXT_WINDOWS_KEY, MODEL_PROCESSING_PREFERENCES_KEY,
-    PROCESSING_PREFERENCE_KEY, normalize_model_role_options, normalize_processing_preference,
+    normalize_model_role_options,
 )
 from ouroboros.provider_models import compatible_endpoint_configured, parse_claudexor_model, provider_for_model
 from ouroboros.provider_connections import canonical_builtin_consent, configured_connections, connection_rows, normalize_connections
@@ -232,10 +232,12 @@ _BUDGET_NOTE = (
     "known $0 local calls are priced at $0 and do not use the limit. Unpriced calls stay without a price "
     "and are not counted as $0: they add nothing to known spend, so unpriced spending alone never triggers a limit. "
     "Open reservations and unresolved charges are not counted as spending. The Total Budget covers all work: once "
-    "known spend reaches it, new paid calls are refused, API calls with an unknown price included, while known $0 "
-    "calls and subscription or local calls on a route that has charged nothing continue. The Per-task Cost Cap "
-    "covers one task's whole tree, subagents included: once that tree's known spend reaches it, every new model call "
-    "of the tree is refused, known $0 and unpriced calls included. A resumable task pauses with its work saved; "
+    "known spend reaches it, new paid calls are refused, API calls with an unknown price included (a call that "
+    "sends an image or other media to a model whose tariff charges media separately among them), while known $0 "
+    "calls and subscription or local calls on a route that has charged nothing continue; a route whose receipt "
+    "shows a charge is refused from its next call, so a tariff that turns paid overshoots by one call. The Per-task "
+    "Cost Cap covers one task's whole tree, subagents included: once that tree's known spend reaches it, every new "
+    "model call of the tree is refused, known $0 and unpriced calls included. A resumable task pauses with its work saved; "
     "without a continuation it ends budget-exhausted. Calls already in flight settle normally and can overshoot the "
     "limit. Raising the cap does not resume a paused task; it must be resumed explicitly."
 )
@@ -546,7 +548,6 @@ def build_initial_setup_state(settings: dict, host_mode: str = "desktop", docume
     state.update(budget_state)
     state["modelAccounts"] = normalize_model_role_options(MODEL_ACCOUNTS_KEY, settings.get(MODEL_ACCOUNTS_KEY))[0]
     state["modelContextWindows"] = normalize_model_role_options(MODEL_CONTEXT_WINDOWS_KEY, settings.get(MODEL_CONTEXT_WINDOWS_KEY))[0]
-    state["processingPreference"] = normalize_processing_preference(settings.get(PROCESSING_PREFERENCE_KEY))
     state["modelProcessingPreferences"] = normalize_model_role_options(MODEL_PROCESSING_PREFERENCES_KEY, settings.get(MODEL_PROCESSING_PREFERENCES_KEY))[0]
     # A loaded settings document carries every slot (defaults-merged), so a blank one
     # is a saved "inherit Main" and shows as saved; only a slot the document lacks
@@ -615,23 +616,6 @@ def build_setup_bootstrap(settings: dict, host_mode: str = "desktop", *, fresh_i
         "consciousnessOffer": offer,
         "deployment": policy_state(),
     }
-
-
-def wizard_authors_safety_light() -> bool:
-    """Whether a DESKTOP first-run wizard save may author the ``light`` safety
-    default. True only for a genuinely FRESH install — no settings file on disk yet.
-
-    Key absence alone is deliberately NOT the test: an older install re-entering the
-    wizard (or one whose file is unreadable) would then be silently moved off the
-    fail-closed ``full``. This predicate is HOST-AGNOSTIC by design and its one
-    caller is the onboarding gateway (`gateway/onboarding.py`) — the shared
-    validator must not author it, because web/Docker onboarding posts the same
-    payload through generic `/api/settings`, which is a non-owner path. The persist
-    seam re-proves freshness under the settings lock, so this is the caller-side
-    eligibility check, not the authority."""
-    from ouroboros.config import SETTINGS_PATH
-
-    return not SETTINGS_PATH.exists()
 
 
 def draft_access(data: dict, current_settings: dict) -> Tuple[Any, Dict[str, str], set, str | None]:
@@ -804,11 +788,6 @@ def validate_setup_payload(data: dict, current_settings: dict) -> Tuple[dict, st
                 prepared[key] = normalize_model_role_options(key, data[key])[1]
             except ValueError as exc:
                 return {}, str(exc)
-    if PROCESSING_PREFERENCE_KEY in data:
-        try:
-            prepared[PROCESSING_PREFERENCE_KEY] = normalize_processing_preference(data[PROCESSING_PREFERENCE_KEY])
-        except ValueError as exc:
-            return {}, str(exc)
     prepared.update(models)
     prepared.update(keys)
     if _COMPATIBLE_CONSENT in data:

@@ -4,7 +4,7 @@ import { APP_SETTINGS_ORIGIN, fetchJson, jsonPost } from './api_client.js';
 import { claudexorStatus } from './claudexor_status_store.js';
 import { startLogin } from './harness_accounts.js';
 import { createModelRolesEditor, MODEL_ACCOUNTS_KEY, modelRolesHost, parseModelSource } from './model_roles.js';
-import { API_PROVIDER_CREDENTIAL_KEYS, apiProviderLabel, PROCESSING_PREFERENCE_KEY } from './route_editor_primitives.js';
+import { API_PROVIDER_CREDENTIAL_KEYS, apiProviderLabel, MODEL_PROCESSING_PREFERENCES_KEY } from './route_editor_primitives.js';
 import { adoptConnectionLabels, connectionLabel, routeConnectionId } from './connection_labels.js';
 import { desiredLiveCardPhase, setLiveCardPhase } from './task_phase_chip.js';
 import { taskDoneIsTerminal } from './log_events.js';
@@ -22,7 +22,7 @@ function providerCredentials(settings = {}) {
  *  only tells the editor whether a catalog price is the one paid: with showContext:false it never saves a tier. */
 export function pickerDocument(settings = {}, row = {}) {
     return { ...providerCredentials(settings), model: row.model, [MODEL_ACCOUNTS_KEY]: { main: row.credential_profile_id || '' },
-        [PROCESSING_PREFERENCE_KEY]: String(row.processing_preference ?? settings?.[PROCESSING_PREFERENCE_KEY] ?? '') };
+        [MODEL_PROCESSING_PREFERENCES_KEY]: { main: String(row.processing_preference || '') } };
 }
 
 export function modelWaitRoleLabel(role = '') {

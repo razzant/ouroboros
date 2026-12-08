@@ -101,6 +101,8 @@ def wait_child_status(pid: int, *, nohang: bool) -> tuple[int, int]:
     LP64 siginfo_t is 104 bytes: six int32s, three pointer/long words,
     seven reserved words (SDK sys/signal.h). Return waitpid-shaped status
     without consuming the child. Errors, including ECHILD, stay errors.
+    An exited child's ``si_status`` keeps 24 bits of its exit value (``exit(-22)``
+    reads 0xFFFFEA): only the exit byte goes into the status, as waitpid reports it.
     """
     import ctypes
     import os
@@ -121,4 +123,4 @@ def wait_child_status(pid: int, *, nohang: bool) -> tuple[int, int]:
         if code == 4:  # EINTR: match os.waitpid's interrupted-wait retry
             continue
         raise OSError(code, os.strerror(code))
-    return info.pid, (info.status << 8 if info.code == 1 else info.status)
+    return info.pid, ((info.status & 0xFF) << 8 if info.code == 1 else info.status)

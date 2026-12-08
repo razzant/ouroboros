@@ -313,6 +313,8 @@ def test_a_later_money_stop_in_the_same_words_takes_no_refusal_of_the_one_before
     queue, state, workers = _install_queue(tmp_path, monkeypatch)
     money = {"left": 0.0}
     monkeypatch.setattr(state, "budget_remaining", lambda _st, **_k: money["left"])
+    monkeypatch.setattr("ouroboros.usage_admission.global_limit_refusals",  # the tick's answer: its route pays
+                        lambda works, **_k: dict.fromkeys(works, True))
     row = {"id": "m1", "type": "task", "chat_id": 7, "root_task_id": "m1", "_attempt": 1, "admitted_dispatch": "none"}
     workers.PENDING.append(row)
     write_task_result(tmp_path, "m1", STATUS_SCHEDULED, root_task_id="m1", chat_id=7)
@@ -359,6 +361,7 @@ def test_an_exact_pause_keeps_its_own_refusal_by_its_pause_id(tmp_path, monkeypa
 
     _queue, state, _workers = _install_queue(tmp_path, monkeypatch)
     monkeypatch.setattr(state, "budget_remaining", lambda _st, **_k: 0.0)
+    monkeypatch.setattr("ouroboros.usage_admission.global_limit_refusals", lambda works, **_k: dict.fromkeys(works, True))  # its route pays
     _task, row = _parked(tmp_path, monkeypatch, task_id="exact-1")
     status, refusal = _http(api_task_resume, "exact-1")
     assert status == 409 and refusal["error"] == "budget_still_exhausted", refusal

@@ -5,7 +5,8 @@ verdict for that run, so custody spared it. The run is a live member of the root
 Stop door reaches it (``task_subtree_is_live`` counts the tree's open runs): the cascade cancels it behind
 the owner's verdict, attach-only, and answers 200 once custody records the run settled, else 202 while the
 cancel is unconfirmed, which the intent watchdog finishes. Ouroboros's own ``cancel_task`` reaches the same
-run. A tree with nothing open still answers 404 and its work offers no Stop.
+run. A tree with nothing open still answers 404 and its work offers no Stop. An accepted start no engine run
+answers is a fact on its task, not Stop custody: it admits no Stop and lists no work until the sweep binds it.
 """
 from __future__ import annotations
 
@@ -26,7 +27,8 @@ from ouroboros.gateway import work_projection as wp
 from ouroboros.gateway.tasks import api_task_cancel
 from ouroboros.task_results import load_task_result, write_task_result
 from ouroboros.utils import utc_now_iso
-from tests._cancel_intents_shared import qenv as _qenv
+from tests._cancel_intents_shared import _LiveProc, qenv as _qenv
+from tests._cancel_intents_shared import _reap_spawned_live_procs  # noqa: F401  (autouse: reaps the live root)
 from tests._shared import write_queue_document
 
 # Requested by name as a test parameter: re-bound through a module attribute (F811 otherwise).
@@ -185,21 +187,147 @@ def test_ouroboros_own_stop_reaches_the_same_run(qenv, monkeypatch):
     assert ci.active_intent(qenv.drive, ROOT) is None
 
 
+def _accepted_start(drive, monkeypatch, root_status="completed", chat_id=None):
+    """A finished helper's start the owner accepted with its outcome unknown: no engine run answers it yet. The
+    helper's record carries what its end froze of that start (the custody audit, the cost not final)."""
+    from ouroboros import usage_accounting
+    from ouroboros.delegate_terminal import terminal_custody_disclosure
+    from tests._owner_pause_ended_helpers import _decide, _pending
+
+    monkeypatch.setattr(custody, "_CUSTODY", {})
+    room = {} if chat_id is None else {"chat_id": chat_id}
+    write_task_result(drive, ROOT, root_status, root_task_id=ROOT, **room)
+    write_task_result(drive, HELPER, "completed", root_task_id=ROOT, parent_task_id=ROOT, **room)
+    start = _pending(drive, HELPER, "lost", tree=ROOT)
+    cost = usage_accounting.usage_breakdown(drive, task_id=HELPER, include_custody=True)
+    write_task_result(drive, HELPER, "completed", cost_final=cost["cost_final"],
+                      delegate_terminal_reconciliation=terminal_custody_disclosure(drive, HELPER))
+    assert _decide(drive, start)
+
+
+def _log_rows(drive, name):
+    path = drive / "logs" / name
+    return path.read_text(encoding="utf-8").splitlines() if path.exists() else []
+
+
+def _disclosed(drive):
+    """What the helper's public record (``GET /api/tasks/<id>``) says of the start no run answers: its own end, the
+    pending invocation, the cost not final and the host notice naming it."""
+    from ouroboros.gateway.tasks import _task_get_response
+
+    response = _task_get_response(SimpleNamespace(
+        path_params={"task_id": HELPER}, app=SimpleNamespace(state=SimpleNamespace(drive_root=drive))))
+    assert response.status_code == 200, response.body
+    detail = json.loads(response.body)
+    return (detail["status"], detail["delegate_terminal_reconciliation"]["pending_invocation_ids"],
+            detail["cost_final"], "lost" in detail["terminal_host_notice"])
+
+
+def _summaries(drive, host=None):
+    """The summaries owed for the tree: the chat deliveries queued for it, and a chat-less tree's typed handoffs."""
+    sends = []
+    if host is not None:
+        with host.EVENT_Q.mutex:
+            sends = [event.get("delivery_id") for event in host.EVENT_Q.queue if event.get("type") == "send_message"]
+    return sends, len([row for row in map(json.loads, _log_rows(drive, "supervisor.jsonl"))
+                       if row.get("type") == "terminal_delivery_handoff" and row.get("task_id") == ROOT])
+
+
+@pytest.mark.parametrize("chat_id", [None, 42], ids=["no_chat", "chat"])
+def test_an_open_stop_over_a_start_no_run_answers_settles_in_one_pass(qenv, monkeypatch, chat_id):
+    """The cascade intent an older build admitted over a finished tree whose only remainder is an accepted start:
+    one watchdog pass settles it and owes the tree's one summary (the chat delivery this Stop's request names, or
+    a chat-less tree's one typed handoff); the start stays a fact on its task's public record, and a later pass
+    writes nothing."""
+    from tests._cancel_intents_shared import local_answer_host
+    from tests._delegated_transport_shared import Engine
+
+    drive = qenv.drive
+    _accepted_start(drive, monkeypatch, chat_id=chat_id)
+    host = local_answer_host(drive, monkeypatch)[0] if chat_id else None
+    engine = Engine(drive)  # nothing is held under the start's key: a lookup answers not_found
+    monkeypatch.setattr(reconcile, "attach_only_gateway", engine.gateway)
+    said = _disclosed(drive)
+    assert said == ("completed", ["lost"], False, True), "the task says its start: pending, cost not final, noticed"
+    intent = ci.request_cancel(drive, ROOT, reason="stop the tree", source="owner", scope=ci.SCOPE_CASCADE,
+                               allow_settled_target=True)
+    assert ci.active_intent(drive, ROOT)["scope"] == ci.SCOPE_CASCADE
+    qenv.tl.sweep_cancel_intents(now=time.time() + 3600)
+    assert ci.active_intent(drive, ROOT) is None, "one pass settles the Stop"
+    owed = ([f"cascade:{ROOT}:{intent['request_id']}"], 0) if chat_id else ([], 1)
+    assert _summaries(drive, host) == owed, "exactly one summary is owed for the tree"
+    assert _disclosed(drive) == said, "the accepted start stays a fact on its task"
+    before = (len(_log_rows(drive, "supervisor.jsonl")), len(_log_rows(drive, "events.jsonl")),
+              len(custody.custody_rows(drive)))
+    qenv.tl.sweep_cancel_intents(now=time.time() + 7200)
+    assert (len(_log_rows(drive, "supervisor.jsonl")), len(_log_rows(drive, "events.jsonl")),
+            len(custody.custody_rows(drive))) == before, "a settled Stop is not replayed"
+    assert _summaries(drive, host) == owed and not engine.creates and not engine.cancels
+
+
+def test_a_start_no_run_answers_opens_no_stop_and_lists_no_work(qenv, monkeypatch):
+    """No door treats an accepted start as Stop custody or as a reason to list an ended tree."""
+    from ouroboros.live_works import live_works_present
+    from ouroboros.tools.join_ledger import _cancel_task
+
+    drive = qenv.drive
+    _accepted_start(drive, monkeypatch)
+    assert _stop(drive).status_code == 404 and ci.active_intent(drive, ROOT) is None
+    write_queue_document(drive / "state" / "queue_snapshot.json", {"ts": utc_now_iso(), "running": [], "pending": []})
+    caller = SimpleNamespace(task_id="mind-task", drive_root=drive, pending_events=[], event_queue=std_queue.Queue(),
+                             task_metadata={"root_task_id": "mind-task", "delegation_role": "root"})
+    reply = _cancel_task(caller, ROOT, reason="nobody needs this start any more")
+    assert reply.startswith(f"Nothing to cancel: {ROOT}"), reply
+    assert ci.active_intent(drive, ROOT) is None
+    snapshot, roster = wp.works_snapshot(drive, [], {}), live_works_present(drive)
+    # A failed projection is empty too: the empty lists are read with their completeness.
+    assert (snapshot["works"], snapshot["works_complete"], snapshot["works_gaps"]) == ([], True, [])
+    assert (roster.get("other_live_work"), roster["incomplete"]) == (None, False), "no roster row for the ended tree"
+
+
+def test_a_start_only_tree_joins_no_other_work_and_its_unread_record_is_a_named_gap(qenv, monkeypatch):
+    """Another tree's work is listed for its open run. The ended tree whose only remainder is an accepted start
+    belongs to no listed work and is said on none; while its record cannot be read, whether it belongs to one is
+    unknown: a named gap and an incomplete projection, never a quiet attachment or a quiet silence."""
+    from ouroboros import task_results
+
+    drive = qenv.drive
+    _accepted_start(drive, monkeypatch)
+    write_task_result(drive, "other-root", "failed", result="the provider went away", root_task_id="other-root")
+    _started(drive, run_id="run-1", task_id="other-root", root_task_id="other-root")
+    snapshot = wp.works_snapshot(drive, [], {})
+    [work] = snapshot["works"]
+    assert (work["work_id"], work.get("unbound_start"), snapshot["works_complete"]) == ("other-root", None, True)
+    assert [tail["ids"] for tail in work["tails"]] == [["run-1"]]
+
+    wp._RESULTS.clear()  # the next projection reads the start's tree again
+    real = task_results.load_task_result
+
+    def refused(root, task_id, *args, **kwargs):
+        if str(task_id) == ROOT:
+            raise RuntimeError("store busy")
+        return real(root, task_id, *args, **kwargs)
+
+    monkeypatch.setattr(task_results, "load_task_result", refused)
+    unread = wp.works_snapshot(drive, [], {})
+    assert [item["work_id"] for item in unread["works"]] == ["other-root"] and unread["works_complete"] is False
+    assert {"reason": "episode_record_unavailable", "task_id": ROOT} in unread["works_gaps"], unread["works_gaps"]
+
+
 @pytest.mark.parametrize("remote", ["running", "lost_cancel_reply", "cancel_not_sent", "unreadable_run", "succeeded",
                                     "renewed_stop", "renewed_stop_wrong_store", "renewed_stop_without_read"])
-def test_cascade_keeps_the_accepted_start_until_its_real_outcome(qenv, monkeypatch, remote):
+def test_a_start_bound_by_the_sweep_is_stopped_until_its_real_outcome(qenv, monkeypatch, remote):
+    """The periodic sweep binds the accepted start to the run the engine finally names; the Stop pressed then is
+    admitted for that run, cancels it once, stays pending until the engine confirms and then settles."""
     import httpx
 
     from ouroboros.delegate_custody_current import run
     from ouroboros.gateways.claudexor import ClaudexorUnavailable
     from tests._delegated_transport_shared import Engine, _sweep
-    from tests._owner_pause_ended_helpers import REQUEST, _decide, _pending
+    from tests._owner_pause_ended_helpers import REQUEST
 
     drive = qenv.drive
-    monkeypatch.setattr(custody, "_CUSTODY", {})
-    write_task_result(drive, ROOT, "completed", root_task_id=ROOT)
-    write_task_result(drive, HELPER, "completed", root_task_id=ROOT, parent_task_id=ROOT)
-    assert _decide(drive, _pending(drive, HELPER, "lost", tree=ROOT))
+    _accepted_start(drive, monkeypatch)
     lost = remote == "lost_cancel_reply" or remote.startswith("renewed_stop")
 
     class ControlEngine(Engine):
@@ -225,49 +353,95 @@ def test_cascade_keeps_the_accepted_start_until_its_real_outcome(qenv, monkeypat
             gateway.cancel_run = lose_reply
         return gateway
     monkeypatch.setattr(reconcile, "attach_only_gateway", attach)
-    assert _stop(drive, cascade=False).status_code == 404
-    assert ci.active_intent(drive, ROOT) is None
-    reply = _stop(drive, stop_action_id="first-press")
-    assert reply.status_code == 202 and reply.json()["cancel_state"] == "pending"
-    intent = ci.active_intent(drive, ROOT)
-    assert intent["scope"] == ci.SCOPE_CASCADE
-    _sweep(drive, engine)
-    qenv.tl.sweep_cancel_intents(now=time.time() + 3600)
-    assert ci.active_intent(drive, ROOT)["request_id"] == intent["request_id"]
-    assert engine.lookups and not engine.creates and not engine.cancels and not _noop_incidents(drive, ROOT)
-
     job = engine.accept("lost", REQUEST, state="succeeded" if remote == "succeeded" else "running")
     _sweep(drive, engine, live={HELPER})
-    engine.unreadable = remote == "unreadable_run"
     rid = engine.commands[job]["run"]
+    assert engine.lookups and not engine.creates
+    if remote == "succeeded":
+        assert _stop(drive).status_code == 200, "the Stop reads the run's own end and cancels nothing"
+        assert ci.active_intent(drive, ROOT) is None and not reconcile.open_runs(drive) and not engine.cancels
+        return
+    engine.unreadable = remote == "unreadable_run"
+    reply = _stop(drive, stop_action_id="first-press")
+    assert reply.status_code == 202 and reply.json()["cancel_state"] == "pending", reply.json()
+    intent = ci.active_intent(drive, ROOT)
+    assert intent["scope"] == ci.SCOPE_CASCADE
+    if remote == "cancel_not_sent":
+        assert not engine.cancels and run(drive, rid)._recovered_cancel == "not_issued"
     qenv.tl.sweep_cancel_intents(now=time.time() + 3600)
-    if remote != "succeeded":
-        assert ci.active_intent(drive, ROOT)["request_id"] == intent["request_id"]
-        if remote == "cancel_not_sent":
-            assert not engine.cancels and run(drive, rid)._recovered_cancel == "not_issued"
-        qenv.tl.sweep_cancel_intents(now=time.time() + 3600)
+    assert engine.cancels == [rid]
+    expected = custody.CANCEL_CONTAINMENT_FAULT if lost else custody.CANCEL_REQUESTED
+    assert run(drive, rid)._recovered_cancel == expected
+    assert ci.active_intent(drive, ROOT)["request_id"] == intent["request_id"]
+    engine.unreadable = False
+    if remote.startswith("renewed_stop") or remote == "running":
+        assert _stop(drive, stop_action_id="first-press").status_code == 202
         assert engine.cancels == [rid]
-        expected = custody.CANCEL_CONTAINMENT_FAULT if lost else custody.CANCEL_REQUESTED
-        assert run(drive, rid)._recovered_cancel == expected
-        assert ci.active_intent(drive, ROOT)["request_id"] == intent["request_id"]
-        engine.unreadable = False
-        if remote.startswith("renewed_stop") or remote == "running":
-            assert _stop(drive, stop_action_id="first-press").status_code == 202
-            assert engine.cancels == [rid]
-            original_store = engine.store
-            if remote == "renewed_stop_wrong_store":
-                engine.store = "not-the-starts-store"
-            engine.unreadable = remote == "renewed_stop_without_read"
-            assert _stop(drive, stop_action_id="second-press").status_code == 202
-            assert _stop(drive, stop_action_id="first-press").status_code == 202
-            qenv.tl.sweep_cancel_intents(now=time.time() + 3600)
-            assert engine.cancels == [rid] * (2 if remote == "renewed_stop" else 1)
-            engine.store, engine.unreadable = original_store, False
-        engine.bind_run(job, "cancelled")
+        original_store = engine.store
+        if remote == "renewed_stop_wrong_store":
+            engine.store = "not-the-starts-store"
+        engine.unreadable = remote == "renewed_stop_without_read"
+        assert _stop(drive, stop_action_id="second-press").status_code == 202
+        assert _stop(drive, stop_action_id="first-press").status_code == 202
         qenv.tl.sweep_cancel_intents(now=time.time() + 3600)
+        assert engine.cancels == [rid] * (2 if remote == "renewed_stop" else 1)
+        engine.store, engine.unreadable = original_store, False
+    engine.bind_run(job, "cancelled")
+    qenv.tl.sweep_cancel_intents(now=time.time() + 3600)
     assert ci.active_intent(drive, ROOT) is None and not reconcile.open_runs(drive)
-    assert len(engine.cancels) == int(remote != "succeeded") + int(remote == "renewed_stop") and not engine.creates
+    assert len(engine.cancels) == 1 + int(remote == "renewed_stop") and not engine.creates
     assert load_task_result(drive, HELPER)["status"] == "completed"
+
+
+def test_a_start_that_binds_after_its_tree_ended_is_listed_with_a_working_stop(qenv, monkeypatch):
+    """No Stop is open when the engine finally names the run: the run stays open, its work is listed with that run
+    and a Stop, and the Stop pressed then cancels it and settles."""
+    from tests._delegated_transport_shared import Engine, _sweep
+    from tests._owner_pause_ended_helpers import REQUEST
+
+    drive = qenv.drive
+    _accepted_start(drive, monkeypatch)
+    engine = Engine(drive)
+    monkeypatch.setattr(reconcile, "attach_only_gateway", engine.gateway)
+    job = engine.accept("lost", REQUEST)
+    _sweep(drive, engine)
+    rid = engine.commands[job]["run"]
+    assert [r.run_id for r in reconcile.open_runs(drive)] == [rid]
+    [work] = wp.works_snapshot(drive, [], {})["works"]
+    assert [tail["ids"] for tail in work["tails"]] == [[rid]] and "unbound_start" not in work, work
+    assert ("stop", ROOT) in [(control["action"], control["target"]) for control in work["controls"]]
+    reply = _stop(drive)
+    assert reply.status_code == 202 and reply.json()["cancel_state"] == "pending", reply.json()
+    assert engine.cancels == [rid]
+    engine.bind_run(job, "cancelled")
+    qenv.tl.sweep_cancel_intents(now=time.time() + 3600)
+    assert ci.active_intent(drive, ROOT) is None and not reconcile.open_runs(drive) and _controls(drive) == []
+    assert not engine.creates
+
+
+def test_a_running_trees_stop_settles_beside_a_start_no_run_answers(qenv, monkeypatch):
+    """A running root whose finished helper holds an accepted start: its listed work says the start, and the cascade
+    Stop tears the live root down and settles, owing the tree's one summary."""
+    from ouroboros.gateway.state import _chat_activities_snapshot_safe
+
+    drive = qenv.drive
+    _accepted_start(drive, monkeypatch, root_status="running")
+    proc = _LiveProc()
+    qenv.workers.WORKERS[0] = SimpleNamespace(wid=0, proc=proc, busy_task_id=ROOT, reaping=False)
+    qenv.q.RUNNING[ROOT] = {"task": {"id": ROOT, "type": "task", "root_task_id": ROOT}, "worker_id": 0}
+    monkeypatch.setattr(qenv.q, "_emit_cancel_task_done", lambda *_a, **_kw: None)
+    raw, owners = {}, []
+    _chat_activities_snapshot_safe(drive, work_facts=raw, decision_owners=owners)
+    [work] = wp.works_snapshot(drive, owners, raw)["works"]
+    assert work["unbound_start"] is True and work["live"] is True, work
+    said = _disclosed(drive)
+    assert said == ("completed", ["lost"], False, True)
+    response = _stop(drive)
+    assert response.status_code == 200, response.json()
+    assert load_task_result(drive, ROOT)["status"] == "cancelled" and ROOT not in qenv.q.RUNNING
+    assert ci.active_intent(drive, ROOT) is None, "the Stop settled"
+    assert _summaries(drive) == ([], 1), "exactly one summary is owed for the chat-less tree"
+    assert _disclosed(drive) == said, "the helper keeps its end and its start"
 
 
 @pytest.mark.parametrize("verdict", ["single", "historical_cascade"])
@@ -317,6 +491,12 @@ def test_stop_of_an_ended_branch_reaches_only_its_descendants(qenv, monkeypatch,
     job = engine.accept("starter", REQUEST) if bound_at_stop else None
     _sweep(drive, engine, live={"starter", "sibling"})
     assert _stop(drive, HELPER, cascade=False).status_code == 404
+    if job is None:
+        # The starter's start no run answers is no Stop custody: nothing is admitted until the sweep binds it.
+        assert _stop(drive, HELPER).status_code == 404 and ci.active_intent(drive, HELPER) is None
+        assert not engine.cancels
+        job = engine.accept("starter", REQUEST)
+        _sweep(drive, engine, live={"starter", "sibling"})
     response = _stop(drive, HELPER)
     assert response.status_code == 202 and response.json()["cancel_state"] == "pending"
     intent = ci.active_intent(drive, HELPER)["request_id"]
@@ -324,11 +504,6 @@ def test_stop_of_an_ended_branch_reaches_only_its_descendants(qenv, monkeypatch,
     def sweep_stop():
         qenv.tl.sweep_cancel_intents(now=time.time() + 3600)
 
-    if job is None:
-        sweep_stop()
-        assert not engine.cancels and ci.active_intent(drive, HELPER)["request_id"] == intent
-        job = engine.accept("starter", REQUEST)
-        _sweep(drive, engine, live={"starter", "sibling"})
     rid = engine.commands[job]["run"]
     assert [r.run_id for r in reconcile.tree_open_runs(drive, HELPER)] == [rid]
     sweep_stop()

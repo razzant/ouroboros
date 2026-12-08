@@ -118,7 +118,7 @@ _REVIEW_SUBSTRATE_PATHS = frozenset({
     "ouroboros/tools/scope_window.py", "ouroboros/claudexor_daemon.py", "ouroboros/delegate_custody.py",
     "ouroboros/delegate_custody_usage.py", "ouroboros/delegate_output.py", "ouroboros/gateways/claudexor.py",
     "ouroboros/gateways/claudexor_identity.py",
-    "ouroboros/review_evidence.py", "ouroboros/review_evidence_sections.py", "ouroboros/subagents.py",
+    "ouroboros/review_evidence.py", "ouroboros/review_evidence_sections.py", "ouroboros/review_frames.py", "ouroboros/subagents.py",
     "ouroboros/review_model_routes.py", "ouroboros/review_run_isolation.py", "ouroboros/settings_integrity.py",
     "ouroboros/settings_setup_contract.py", "ouroboros/usage_admission.py",
 })
@@ -1092,7 +1092,12 @@ def _parse_args():
     parser.add_argument("--no-isolated-checkout", action="store_true", help=(
         "Operator lane only: run the gate cycle in this worktree instead of a frozen "
         "isolated checkout of the staged patch (edits during the run then reach the reviewers)."))
+    parser.add_argument("--frames-manifest", default="", help=(
+        "Both lanes: a JSON manifest of frames you rendered of this change (ouroboros/review_frames.py); "
+        "its images are frozen at the start and reach every reviewer by its own road. Nothing is rendered."))
     args = parser.parse_args()
+    # Resolved here, against the caller's folder, before any temporary checkout or drive is entered.
+    args.frames_manifest = str(pathlib.Path(args.frames_manifest).expanduser().resolve()) if args.frames_manifest else ""
 
     if not args.contributor and (args.base_ref or args.head_ref):
         parser.error("--base-ref/--head-ref require --contributor")
@@ -1292,6 +1297,15 @@ def main() -> int:
     (review_drive_root / "logs").mkdir(parents=True, exist_ok=True)
 
     host_ctx = ToolContext(repo_dir=REPO, drive_root=review_drive_root)
+    from ouroboros.review_frames import freeze_frames_manifest
+    from ouroboros.tools.review_multi_model import review_request_task_id
+
+    try:  # the operator's own files, frozen once into this review's drive before either lane starts
+        args.frames = freeze_frames_manifest(getattr(args, "frames_manifest", ""), data_root=review_drive_root,
+                                             task_id=review_request_task_id(host_ctx))
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
     commit_message, goal, scope = _build_review_request(args=args, version=version, contributor_snapshot=proposal)
     if proposal is not None:  # the review runs the panel it froze (``_freeze_contributor_slots``)
         with task_settings_scope(_review_view(catalog=_frozen_pool_catalog(resolved_config))):
@@ -1322,7 +1336,8 @@ def _contributor_lane(args, host_ctx, proposal: dict, *, resolved_config: dict, 
         result, refusal = _call_review_change(
             host_ctx, root="system_repo", surface="change", goal=goal, scope=scope,
             subject="base..head", base=proposal["base_sha"], head=proposal["head_sha"],
-            _preflight_execution=tests_evidence.get("preflight_execution"))
+            _preflight_execution=tests_evidence.get("preflight_execution"),
+            **({"_frames": args.frames} if getattr(args, "frames", None) else {}))
     record, problem = _review_record(host_ctx, result) if not refusal else (None, refusal["message"])
     expected_subject = {"base": proposal["base_sha"], "head": proposal["head_sha"],
                         "tree_sha": proposal["head_tree_sha"]}
@@ -1458,7 +1473,8 @@ def _operator_lane(args, host_ctx, commit_message: str, *, goal: str, scope: str
         # The shared cycle owns preparation, admission and the named preflight.
         try:
             outcome = _run_non_committing_review_cycle(
-                ctx, commit_message, goal=goal, scope=scope, preflight_reviewer=args.preflight_reviewer)
+                ctx, commit_message, goal=goal, scope=scope, preflight_reviewer=args.preflight_reviewer,
+                **({"frames": args.frames} if getattr(args, "frames", None) else {}))
             preflight_shown = _write_preflight_record(output_dir, ctx, review_drive_root)
             if checkout is not None and not _pending_checkout_custody(ctx):
                 _reviewed_tree_drift(checkout, staged, output_dir)

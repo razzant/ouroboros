@@ -79,6 +79,10 @@ def test_evolution_status_names_no_count_stop_or_reserve(monkeypatch, enabled, f
         },
     )
     monkeypatch.setattr(queue_module, "budget_remaining", lambda st, **_kwargs: remaining)
+    from tests._usage_store_testing import fresh_tariff_reads
+
+    fresh_tariff_reads(monkeypatch)  # no cached tariff answers Main's: unknown pays
+    monkeypatch.setattr("ouroboros.settings_setup_contract.resolve_total_budget_usd", lambda: 0.0)  # the live limit too
 
     snapshot = queue_module.get_evolution_status_snapshot()
 
@@ -170,6 +174,7 @@ def test_a_subscription_main_is_not_budget_blocked_at_the_reached_limit(monkeypa
     monkeypatch.setattr(queue_module, "load_state", lambda: {
         "evolution_mode_enabled": True, "owner_chat_id": 7, "evolution_cycle": 6})
     monkeypatch.setattr(queue_module, "budget_remaining", lambda st, **_kwargs: 0.0)
+    monkeypatch.setattr("ouroboros.settings_setup_contract.resolve_total_budget_usd", lambda: 0.0)  # the live limit too
     assert queue_module.get_evolution_status_snapshot()["status"] == "idle_ready"
 
 
@@ -191,8 +196,11 @@ def test_the_state_endpoint_reports_what_the_tick_then_admits(tmp_path, monkeypa
     from supervisor import queue, state
     from tests.test_evolution_redesign import _owner_campaign, _settle
 
+    from tests._usage_store_testing import fresh_tariff_reads
+
     pending, notices, _ctx = _owner_campaign(tmp_path, monkeypatch)
-    monkeypatch.setenv("TOTAL_BUDGET", "5")
+    monkeypatch.setenv("TOTAL_BUDGET", "5")  # the live limit the one question reads
+    tariffs = fresh_tariff_reads(monkeypatch)  # no catalog answers Main's tariff
     _settle(tmp_path, "earlier-work", settled)
     if case == "disabled":
         state.update_state(lambda live: live.update(evolution_mode_enabled=False))
@@ -209,6 +217,7 @@ def test_the_state_endpoint_reports_what_the_tick_then_admits(tmp_path, monkeypa
 
     assert [row["type"] for row in pending] == (["evolution"] if admitted else [])
     assert (evolution["status"], evolution["budget_remaining_usd"]) == (status, shown)
+    assert tariffs.settled() and all(thread == "pricing-warm" for _model, thread, _q in tariffs.reads)  # never the GET
     assert notices == []
     events_path = tmp_path / "logs" / "events.jsonl"
     events = events_path.read_text(encoding="utf-8") if events_path.exists() else ""

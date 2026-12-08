@@ -37,7 +37,12 @@ from tests._native_model_testing import (
 @pytest.mark.parametrize("wire", ["http-503", "sse-504", "responses-failed", "content-filter"])
 def test_unpriced_http_or_stream_fault_and_unsent_fallback(main_call, monkeypatch, tmp_path, wire):  # noqa: F811
     ctx, gateway, owner, events, _decide, _observations = main_call
-    tools = _capacity_main(monkeypatch, ctx, owner, fallback_window=150_000)
+    # The fallback admits the shown Max view at the switch, where the required handbook may still yield, and holds
+    # neither its trial nor the books pass's Low view beside that handbook. Those two edges stand one handbook
+    # (82,000 tokens) apart, and the switch prices the standing tool schemas too: the window sits about half a
+    # handbook above the view without it, so a residency change moves neither edge across it, and the modes asserted
+    # below name the path. (At 150,000 tokens the switch's line stood within the five paired reads' weight.)
+    tools = _capacity_main(monkeypatch, ctx, owner, fallback_window=191_000)
     primary = "openai::primary-test"
     monkeypatch.setenv("OUROBOROS_MODEL", primary)
     monkeypatch.setenv("OPENAI_API_KEY", "synthetic")
@@ -87,6 +92,7 @@ def test_unpriced_http_or_stream_fault_and_unsent_fallback(main_call, monkeypatc
                                             else ["unresolved"]) * count + ["released"] * 2
     assert all(row["model"] == rows[-1]["model"] != rows[0]["model"]
                and row["reason"] == "before_dispatch_failed:PhysicalAttemptPreconditionFailed" for row in rows[count:])
+    assert [row["physical_context"]["rendered_mode"] for row in rows[count:]] == ["max", "low"]
     assert all(row.get("amount") is None for row in rows[:count])
     assert usage[SIZE_REFUSAL_KEY]["basis"] == "known_window_prediction"
     assert outcome["reason_code"] == "provider_unavailable"

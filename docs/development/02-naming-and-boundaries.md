@@ -97,7 +97,7 @@ Inputs, capacity, prices, IDs and availability change independently. Use exact-r
 
 Keep a wire exception's source, date if known, exact scope, evidence kind (live or docs-only), recheck and risks of stale support and stale absence at the code that enforces it. Read that record before editing. Distinguish requested, sent and provider-reported values. Provenance grants no runtime authority.
 
-Remember a cache-hint refusal only after the repaired call succeeds, for that route profile until expiry (`request_wire_recovery.py`). Direct Z.ai sends requested `medium` as `high` (`reasoning_effort_clamped`); success tests `high`, not `medium`. Omitting the tier on GLM-5.3 can bill at max.
+Remember a cache-hint refusal only after the repaired call succeeds, for that route profile until expiry (`request_wire_recovery.py`). Direct Z.ai sends requested `medium` as `high` (`reasoning_effort_clamped`); success tests `high`, not `medium`. Omitting the tier on GLM-5.3 can bill at max. Public OpenRouter validates `reasoning.effort` against a fixed gateway enum without `ultra`, so public OpenRouter sends requested `ultra` as `max` (`reasoning_effort_clamped`, preserving custom/private proxies; evidence at `OPENROUTER_REASONING_EFFORT_ALIASES` in `provider_models.py`).
 
 Guards: `tests/test_image_capability_contract.py` keeps images for unseen models; `tests/test_model_name_invariance.py` checks name-independent payloads absent evidence; `tests/test_tristate_truthiness_guard.py` bans implicit truth tests on tri-state facts; withhold input only on confirmed absence (`is False`).
 

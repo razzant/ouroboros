@@ -567,14 +567,16 @@ def test_an_unread_evolution_receipt_counts_its_cycle_once_it_reads_accepted(ref
     assert evo._read_evolution_campaign()["active_transaction"]["task_id"] == row["id"]
 
 
-@pytest.mark.parametrize("control", ["stop", "budget", "paused"])
+@pytest.mark.parametrize("control", ["stop", "budget", "tariff_reading", "paused"])
 def test_refused_evolution_respects_current_controls(refused_evolution, monkeypatch, control):
     from supervisor import evolution_lifecycle as evo, queue
 
     if control == "stop":
         assert evo.record_evolution_stop_intent("owner")
-    elif control == "budget":
+    elif control in {"budget", "tariff_reading"}:  # refused by the one question, or its tariff still being read
         monkeypatch.setattr(queue, "budget_remaining", lambda *a, **k: 0)
+        monkeypatch.setattr("ouroboros.usage_admission.global_limit_refuses",
+                            lambda *_a, **_k: True if control == "budget" else None)
     else:
         evo.pause_evolution_campaign("owner pause")
     refused_evolution.heal()
@@ -594,9 +596,33 @@ def test_evolution_starts_on_a_subscription_main_at_the_reached_global_limit(ref
 
     monkeypatch.setenv("OUROBOROS_MODEL", "claudexor::codex=gpt-6-astra")
     monkeypatch.setattr(queue, "budget_remaining", lambda *a, **k: 0)
+    monkeypatch.setattr("ouroboros.settings_setup_contract.resolve_total_budget_usd", lambda: 0.0)  # the live limit too
     refused_evolution.heal()
     queue.enqueue_evolution_task_if_needed()
     assert len(queue.PENDING) == 1
+
+
+def test_evolution_waits_a_tick_while_a_cold_tariff_is_read_off_the_loop(refused_evolution, monkeypatch):
+    """The scheduler is a supervisor-loop door: at the reached limit a cold tariff is read on a short-lived thread,
+    nothing is scheduled while it is read, and a $0 tariff then schedules the cycle."""
+    import threading
+    from supervisor import queue
+    from tests._usage_store_testing import FREE_TARIFFS, fresh_tariff_reads
+
+    tariffs = fresh_tariff_reads(monkeypatch, FREE_TARIFFS)
+    monkeypatch.setenv("OUROBOROS_MODEL", "vendor/free-model")
+    monkeypatch.setattr(queue, "budget_remaining", lambda *a, **k: 0)
+    monkeypatch.setattr("ouroboros.settings_setup_contract.resolve_total_budget_usd", lambda: 0.0)
+    refused_evolution.heal()
+    tariffs.gate.clear()
+    queue.enqueue_evolution_task_if_needed()
+    assert not queue.PENDING
+    tariffs.gate.set()
+    assert tariffs.settled()
+    queue.enqueue_evolution_task_if_needed()
+    assert len(queue.PENDING) == 1
+    assert [(model, thread) for model, thread, _q in tariffs.reads] == [("vendor/free-model", "pricing-warm")]
+    assert threading.current_thread().name != "pricing-warm"
 
 
 @pytest.mark.parametrize("field,value", [("objective", "Different objective"), ("source", "owner_chat")])

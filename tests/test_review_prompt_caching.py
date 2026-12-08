@@ -1337,7 +1337,7 @@ def test_review_wave_admission_decides_on_known_spend_not_the_wave_estimate(tmp_
     from ouroboros import usage_accounting as ua
 
     # Deterministic catalog: no live pricing fetch in the default test lane. A seat that names no tier is priced on
-    # its model's endpoint list (``pricing._ordinary_bound``), so the one endpoint states the tier it serves and the
+    # its model's endpoint list (``pricing._ordinary_pool``), so the one endpoint states the tier it serves and the
     # catalog's hourly write rate it bills.
     model = "anthropic/claude-fable-5"
     source = {"provider": "openrouter", "model": model, "endpoint_tag": "fixture", "service_tier": None,

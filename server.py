@@ -809,7 +809,7 @@ def _run_supervisor(settings: dict) -> None:
 
     offset = 0
     crash_count = 0
-    _last_custody_reap = [0.0]  # recovered checking copies become eligible off-loop after readiness
+    _last_custody_reap = [0.0]  # due on the first tick, off-loop: the generation's first delegated reconcile, recovered checking copies
     _last_review_job_reconcile = [time.time()]
     # The watchdog was started before startup recovery; never start another here.
     tick_publisher_started()  # queue marks publish on this loop's tick while it lives (queue_publication)

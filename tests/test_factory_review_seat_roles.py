@@ -65,14 +65,15 @@ def test_light_seats_without_a_light_binding_keep_the_panels_plain_seat(install,
     assert delegate == (model, False, "")
 
 
-@pytest.mark.parametrize("main_tier,row_tier", [("fast", "fast"), ("ultrafast", "economy")])
+@pytest.mark.parametrize("main_tier,row_tier", [("fast", "fast"), ("ultrafast", "")])
 def test_a_panel_without_light_seats_copies_only_a_tier_its_rows_can_store(install, main_tier, row_tier):
     main = ANTHROPIC_DIRECT_DEFAULTS["main"]
     _write(install, {"OPENROUTER_API_KEY": "sk-or-present-key", "ANTHROPIC_API_KEY": "sk-ant-present-key",
                      "OUROBOROS_MODEL": main, "OUROBOROS_MODEL_LIGHT": main, "USE_LOCAL_LIGHT": True,
                      **LOCAL_SOURCE, "OUROBOROS_PROCESSING_PREFERENCE": "economy",
                      "OUROBOROS_MODEL_PROCESSING_PREFERENCES": {"main": main_tier, "light": "economy"}})
-    # The generated row uses the global tier when Main has its Main-only preference.
+    # Global OUROBOROS_PROCESSING_PREFERENCE is retired (1A): when Main has its Main-only Ultrafast tier,
+    # the generated row stays blank (route default / work's tier) rather than borrowing a retired global.
     seats, delegate = _seats_and_delegate(_task_start(), "review-1")
     assert seats == [(main, row_tier, False, "high")]
     assert delegate == (main, False, row_tier)

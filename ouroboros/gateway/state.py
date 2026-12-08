@@ -637,7 +637,7 @@ def _ended_tail(drive_root: Any, root_id: str) -> tuple:
     """``(live, stoppable)`` of what an ended root's tree left, by the work's own run typing (``work_status.run_tail``
     over its open runs, with ``work_projection.unconfirmed_stops``, as the work's tails are typed): ``live`` only when a
     run is typed live, never for a run nobody can confirm, an unbound start or unreadable custody; ``stoppable`` while
-    custody holds an open run or an accepted lookup-only start of this tree. One tree-scoped read."""
+    custody holds an open run of this tree (an unbound start, accepted or not, is no Stop target). One tree-scoped read."""
     from ouroboros.delegate_custody import TERMINAL_STATES
     from ouroboros.delegate_custody_current import tree_closure
     from ouroboros.gateway import work_status as ws
@@ -662,7 +662,7 @@ def _ended_tail(drive_root: Any, root_id: str) -> tuple:
         if ws.run_tail(run.source, owner, stop_unknown=stops is None or str(run.run_id) in stops,
                        start_state=start_state) == ("run", "live"):
             return True, True
-    return False, bool(runs) or any(row.get("resume_decisions") for row in closure["pending"])
+    return False, bool(runs)
 
 
 def _answered_root_phase(drive_root: Any, root_id: str, facts: dict, reviews: Any, members: bool, *, synthesis=None) -> tuple:

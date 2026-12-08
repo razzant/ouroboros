@@ -973,19 +973,18 @@ def _unwind_stashed_update(tx: dict, context: str) -> str:
 
 def _assisted_update_pays() -> bool:
     """Whether an assisted update needs paid admission, all a reached global limit refuses: its resolver
-    (a root task, opening on Main) or a seat of the commit-review wave it asks for. The API rows of the
-    review pool are answered at the global axis by ``review_wave_admission`` (the reservation's own rule);
-    session rows ride subscriptions. An unknown answer pays; every send still meets its reservation."""
+    (a root task, opening on Main: the one question, ``usage_admission.needs_paid_admission``) or a seat of
+    the commit-review wave it asks for (``review_wave_admission``, the reservation's own rule), each tariff read
+    on this request's thread; session rows ride subscriptions. An unknown answer pays; every send meets its reservation."""
     from ouroboros.tools.review_admission import managed_update_wave_inputs
-    from ouroboros.usage_admission import review_wave_admission
+    from ouroboros.usage_admission import needs_paid_admission, review_wave_admission
     from supervisor import state
-    from supervisor.worker_assignment import needs_paid_admission
 
-    if needs_paid_admission({"metadata": {}}):
+    if needs_paid_admission({"metadata": {}}, root=state.DRIVE_ROOT):
         return True
     wave = managed_update_wave_inputs()
-    # No ``global_limit_usd``: the admission reads the live limit itself (None: no limit; a number, 0.0 too, binds).
-    return bool(wave["models"]) and review_wave_admission(**wave, drive_root=state.DRIVE_ROOT).get("fits") is not True
+    return bool(wave["models"]) and review_wave_admission(
+        **wave, drive_root=state.DRIVE_ROOT, fetch_tariffs=True).get("fits") is not True
 
 
 def _start_assisted_merge_fenced(plan: dict, tx: dict) -> JSONResponse:

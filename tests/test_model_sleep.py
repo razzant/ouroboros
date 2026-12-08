@@ -329,6 +329,34 @@ def test_a_cold_sleep_parks_exactly_and_only_its_own_readiness_wakes_it(tmp_path
     assert budget_pause_row(tmp_path, "sleeper")["sleep_ready"]["reason"] == "mail:peer-a"
 
 
+def test_a_ready_sleeper_at_a_reached_limit_asks_its_tariff_off_the_loop_before_its_grant(tmp_path, monkeypatch):
+    """The sleep-wake Resume is a supervisor-loop door (#5062): at the reached limit a cold tariff of the route its
+    continuation opens on is read on a short-lived thread and nothing is granted while it is read; a $0 tariff then
+    wakes it."""
+    from supervisor.sleep_wake import wake_ready_sleepers
+    from tests._usage_store_testing import FREE_TARIFFS, fresh_tariff_reads
+
+    queue, state, workers = _install_queue(tmp_path, monkeypatch)
+    monkeypatch.setattr(state, "budget_remaining", lambda _st, **_k: 0.0)
+    monkeypatch.setattr("ouroboros.settings_setup_contract.resolve_total_budget_usd", lambda: 0.0)
+    monkeypatch.setenv("OUROBOROS_MODEL", "vendor/free-model")
+    tariffs = fresh_tariff_reads(monkeypatch, FREE_TARIFFS)
+    _result(tmp_path, "peer-a")
+    row = _cold_park(tmp_path, monkeypatch, workers, senders=["peer-a"])
+    parked = workers.PENDING[0]
+    _mail(tmp_path, "sleeper", "done", sender="peer-a")
+    parked["_park_confirmation"] = {"source": "worker_event", "grant_id": "", "ts": row["paused_at"]}
+    tariffs.gate.clear()
+    outcome = wake_ready_sleepers(queue, only="sleeper")
+    assert outcome[0]["ok"] is False and outcome[0]["error"] == "tariff_reading"
+    assert "_budget_pause_resume" not in workers.PENDING[0]
+    tariffs.gate.set()
+    assert tariffs.settled()
+    assert wake_ready_sleepers(queue, only="sleeper")[0]["ok"] is True
+    assert workers.PENDING[0]["_budget_pause_resume"]["selected_by"] == "sleep_wake"
+    assert [(model, thread) for model, thread, _q in tariffs.reads] == [("vendor/free-model", "pricing-warm")]
+
+
 def test_a_ready_cold_sleep_wakes_with_unrecorded_park_activity(tmp_path, monkeypatch):
     from ouroboros.queue_observation import load_queue_document
     from ouroboros.task_results import load_task_result

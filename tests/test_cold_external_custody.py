@@ -163,6 +163,10 @@ def test_exact_cold_transfer_park_wake_and_same_author_restore(tmp_path, monkeyp
 
 @pytest.mark.parametrize("case", ["warm_with_writer", "warm_independent_only", "money"])
 def test_explicit_resume_of_saved_sleep_observes_while_money_still_requests_stops(tmp_path, monkeypatch, case):
+    from tests._usage_store_testing import fresh_tariff_reads
+
+    fresh_tariff_reads(monkeypatch)  # #5062: a door at the spent limit reads this test's own empty catalog
+
     from ouroboros import budget_pause as bp, delegate_custody as custody, model_sleep, owner_wait
     from ouroboros.delegate_custody_current import run
     from supervisor.restart_retention import park_saved_pause

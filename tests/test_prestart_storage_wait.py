@@ -1009,11 +1009,14 @@ def test_outer_chat_entry_waits_on_global_money_and_runs_the_original_input_once
 
 
 @pytest.mark.parametrize("remaining", [0.0, 2.0])
-def test_global_money_is_rechecked_after_prestart_contention(lane, remaining):
+def test_global_money_is_rechecked_after_prestart_contention(lane, monkeypatch, remaining):
     """The strict gate rereads settled usage after contention, before the waiting turn's body."""
     from ouroboros import usage_accounting as ua
     from supervisor import state
+    from tests._usage_store_testing import fresh_tariff_reads
 
+    fresh_tariff_reads(monkeypatch)  # no catalog answers Main's tariff: unknown, so paid
+    monkeypatch.setattr("ouroboros.settings_setup_contract.resolve_total_budget_usd", lambda: 10.0)  # the live $10
     usage_store.migrate_from_journal(lane.root)
     reservation = ua.reserve_attempt(ua.AttemptRequest(
         model="m", provider="openai", reservation_usd=10.0, global_limit_usd=10.0,
@@ -1056,6 +1059,7 @@ def test_a_subscription_main_still_answers_at_the_reached_global_limit(lane, mon
 
     monkeypatch.setenv("OUROBOROS_MODEL", "claudexor::codex=gpt-6-astra")
     monkeypatch.setattr(state, "budget_remaining", lambda *_a, **_k: 0.0)
+    monkeypatch.setattr("ouroboros.settings_setup_contract.resolve_total_budget_usd", lambda: 0.0)  # the live limit too
     assert lane.run() is True
     assert lane.body == [lane.task] and lane.errors == []
 
@@ -1079,9 +1083,13 @@ def test_at_the_reached_global_limit_only_a_fresh_place_turn_skips_the_strict_ga
     from ouroboros.llm_attempt import PhysicalDispatchInterrupted
     from supervisor import state
 
+    from tests._usage_store_testing import fresh_tariff_reads
+
     monkeypatch.setenv("OUROBOROS_MODEL", "openai/gpt-5.2")
     monkeypatch.setenv("USE_LOCAL_MAIN", "")
     monkeypatch.setattr(state, "budget_remaining", lambda *_a, **_k: 0.0)
+    monkeypatch.setattr("ouroboros.settings_setup_contract.resolve_total_budget_usd", lambda: 0.0)  # the live limit too
+    fresh_tariff_reads(monkeypatch)  # no catalog answers its tariff: unknown, so paid
     task, start = {**lane.task, **extra}, task_settings_snapshot({}, os.environ)
     if not gated:
         _settings, scope = lane.host._prepare_task_start(task, start)

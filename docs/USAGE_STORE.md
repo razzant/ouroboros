@@ -104,8 +104,9 @@ network-bound runs inside it.
   dispatch does not widen an older row's ambiguous recorded root maximum.
   A reached global limit refuses only paid
   admission (`usage_accounting.paid_admission`): the evidence that a
-  subscription route bills is its own `model` summary's settled cash, read in
-  that transaction only when it could decide.
+  subscription route or a known $0 tariff bills is its own `model` summary's
+  settled cash, read in that transaction only when it could decide (a door
+  reads the same evidence, ARCHITECTURE §6.2).
 - Recovery that raced a settlement passes `expected_revision`; the UPDATE
   matches it in its WHERE, and zero rows updated leaves the settlement
   authoritative.

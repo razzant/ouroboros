@@ -216,47 +216,48 @@ def passive_mail(entry: dict) -> bool:
     return isinstance(carried, dict) and bool(passive_facts(carried))
 
 
-def member_carriage(fact: dict, holder: str) -> Optional[tuple]:
+def member_carriage(fact: dict) -> Optional[tuple]:
     """How a row its holder keeps under carriage ``fact`` reaches the holder's tree: ``(went_to, passive fact)``, or
     None when it stays with the holder. Another work's context (``context_only``) stays. A row its source room
-    answered (``handled_by_source_room``) and my human's direct Reply the holder answers (``work_reply``, at the
-    holder's address) go down as passive context: they wake no one and owe nothing. Any other row keeps its standing."""
+    answered (``handled_by_source_room``) goes down as passive context: it wakes no one and owes nothing. Any other
+    row keeps its standing, my human's direct Reply the holder answers (``work_reply``) among them: it went to this
+    work, so its tree hears it as any row that reached the work, while only the holder owes the answer."""
     if fact.get("context_only") is True:
         return None
     if fact.get("handled_by_source_room") is True:
         return str(fact.get("went_to") or ""), {"handled_by_source_room": True}
-    if fact.get("work_reply") is True:
-        return holder, {"context_only": True}
     return str(fact.get("went_to") or ""), {}
 
 
 def passive_carriage(ctx: Any) -> dict:
-    """``{row_sha256: (went_to, address)}`` for each owner row ``ctx`` holds as context only that a helper it schedules is
-    born holding by value, as one running holds it from the host: my human's direct Reply to this work
-    (``member_carriage``) and the passive copy of one that the root of this work's own tree carried to it
-    (``context_only``, the host's ``from`` or its ``went_to`` naming the ``root_task_id`` its metadata holds). A row that
-    merely went to a work, or another root's observer copy, is neither."""
+    """``{row_sha256: (went_to, address)}`` for each passive copy of my human's Reply that the root of this work's own
+    tree carried to it as context only (``context_only``, the host's ``from`` or its ``went_to`` naming the
+    ``root_task_id`` its metadata holds): a helper it schedules is born holding that row by value as this work holds
+    it. Only copies written before a Reply reached its work's tree as any row (``member_carriage``) are such: a copy
+    written since carries no passive fact and stands among the tree's rows, so this keeps, for the trees an update
+    finds running, what their helpers already hold. A row that merely went to a work, or another root's observer
+    copy, is neither."""
     from ouroboros.owner_relay import owner_row_identity
 
-    held, holder, found = getattr(ctx, "_held_owner_messages", None), str(getattr(ctx, "task_id", "") or ""), {}
-    root = str((getattr(ctx, "task_metadata", None) or {}).get("root_task_id") or holder)
+    held, found = getattr(ctx, "_held_owner_messages", None), {}
+    root = str((getattr(ctx, "task_metadata", None) or {}).get("root_task_id") or getattr(ctx, "task_id", "") or "")
     for address, row in held.items() if isinstance(held, dict) else ():
         fact = row.get("carried") if isinstance(row, dict) else None
         fact = fact if isinstance(fact, dict) else {}
-        mine = member_carriage(fact, holder)
         tree = fact.get("context_only") is True and root and root in (fact.get("from"), fact.get("went_to"))
-        went = str(fact.get("went_to") or "") if tree else mine[0] if mine and mine[1].get("context_only") else ""
+        went = str(fact.get("went_to") or "") if tree else ""
         if went:
             found[owner_row_identity(row)["row_sha256"]] = (went, str(address))
     return found
 
 
 def in_context_row(row: dict, went: str, address: str, held: Any = None, root: Any = None) -> dict:
-    """``row`` as the host carries it to a work's members when only the work answering it owns it: its words, source,
-    time, citation and reply target as they are, carrier ``went to <task>`` as its carried copy says, files named, never
-    copied (``owner_relay.mark_context_files``); ``owner_words.safety_sources`` reads it as context, never as a
-    permission. Its writer's kind is its own (the addressed work's record of it), else what the chat row ``held`` at
-    ``address`` proves (``safety_evidence.held_mail_kind``): the passive copy is handed as a late-born helper's is."""
+    """``row`` as a helper is handed it from a passive own-tree copy of my human's Reply written before such a Reply
+    reached its work's tree as any row (``passive_carriage``): its words, source, time, citation and reply target as
+    they are, carrier ``went to <task>`` as its carried copy says, files named, never copied
+    (``owner_relay.mark_context_files``); ``owner_words.safety_sources`` reads it as context, never as a permission.
+    Its writer's kind is its own (the addressed work's record of it), else what the chat row ``held`` at ``address``
+    proves (``safety_evidence.held_mail_kind``): the old passive copy is handed as the helper holds it."""
     from ouroboros.owner_relay import mark_context_files
     from ouroboros.safety_evidence import held_mail_kind
 

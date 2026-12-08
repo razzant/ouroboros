@@ -353,6 +353,8 @@ def test_an_evolution_row_parked_at_exactly_zero_stays_parked(data_root, monkeyp
     from ouroboros.task_results import load_task_result
 
     workers, pending, reasons = _assignment_with_an_evolution_row(data_root, monkeypatch, settle_at=5.0)
+    monkeypatch.setattr("ouroboros.usage_admission.global_limit_refusals",  # the tick's answer at $0: Main pays
+                        lambda works, **_k: dict.fromkeys(works, True))
     pending[0]["admitted_dispatch"] = "none"  # never dispatched: the pause block parks it replay-safe
     if not free_worker:
         workers.WORKERS[0].busy_task_id = "other"

@@ -229,6 +229,12 @@ def test_the_ratchet_previous_value_is_read_from_disk_only(isolated_settings, mo
     # A key the file does not carry answers the fail-closed default, never the env.
     monkeypatch.setenv("OUROBOROS_SAFETY_MODE", "off")
     assert cfg._settings_file_value("OUROBOROS_SAFETY_MODE", "full") == "full"
+    # So does a file that cannot be read (bytes that are not UTF-8, text that is not JSON): no error escapes.
+    isolated_settings.write_text(json.dumps({"OUROBOROS_SAFETY_MODE": "light"}), encoding="utf-8")
+    assert cfg._settings_file_value("OUROBOROS_SAFETY_MODE", "full") == "light"
+    for raw in (b'{"OUROBOROS_SAFETY_MODE": "light"\xff}', b'{"OUROBOROS_SAFETY_MODE": "light"'):
+        isolated_settings.write_bytes(raw)
+        assert cfg._settings_file_value("OUROBOROS_SAFETY_MODE", "full") == "full"
 
 
 def test_the_exemption_sets_are_exactly_the_declared_ones():

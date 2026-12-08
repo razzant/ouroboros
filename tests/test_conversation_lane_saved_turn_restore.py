@@ -1312,7 +1312,6 @@ def test_a_seed_reads_the_real_usage_ledger_of_its_own_task(tmp_path, monkeypatc
 
 def test_a_returned_seed_at_an_exhausted_budget_is_paused_before_dispatch_not_failed(tmp_path, monkeypatch):
     """Its given-back attempt never put: a spent budget pauses it before dispatch, and one Resume launches it."""
-    from supervisor import worker_assignment
     from supervisor.restart_retention import prepare_restart_returns
     from tests.test_restart_saved_work import _ack
 
@@ -1324,7 +1323,7 @@ def test_a_returned_seed_at_an_exhausted_budget_is_paused_before_dispatch_not_fa
     _boot_after_stop(system, monkeypatch, tmp_path)
     with monkeypatch.context() as spent:
         spent.setattr(system.state, "budget_remaining", lambda *_a, **_k: 0.0)
-        spent.setattr(worker_assignment, "needs_paid_admission", lambda _task: True)
+        spent.setattr("ouroboros.usage_admission.global_limit_refusals", lambda works, **_k: dict.fromkeys(works, True))
         system.workers.assign_tasks()
     [row] = [row for row in system.workers.PENDING if row["id"] == turn.id]
     assert row["_budget_pause"]["replay_safe"] is True and load_task_result(tmp_path, turn.id)["status"] != "failed"
@@ -2082,7 +2081,6 @@ def test_a_turn_given_back_before_its_first_save_restarts_from_its_input_on_its_
 def test_a_returned_owner_turn_still_meets_the_money_gate_before_its_lane(tmp_path, monkeypatch):
     """The lane's carrier buys no exception from money: at a reached limit the returned turn is held before dispatch
     with its saved work, the budget's return alone sends nothing, my human's Resume sends it to its lane."""
-    from supervisor import worker_assignment
     from supervisor.restart_retention import prepare_restart_returns
     from tests.test_restart_saved_work import _ack
 
@@ -2094,7 +2092,7 @@ def test_a_returned_owner_turn_still_meets_the_money_gate_before_its_lane(tmp_pa
     _boot_after_stop(system, monkeypatch, tmp_path)
     with monkeypatch.context() as spent:
         spent.setattr(system.state, "budget_remaining", lambda *_a, **_k: 0.0)
-        spent.setattr(worker_assignment, "needs_paid_admission", lambda _task: True)
+        spent.setattr("ouroboros.usage_admission.global_limit_refusals", lambda works, **_k: dict.fromkeys(works, True))
         system.workers.assign_tasks()
     [row] = system.workers.PENDING
     assert row["_budget_pause"]["continuation"] == "working" and not _carried(system) and not _launched(system)
