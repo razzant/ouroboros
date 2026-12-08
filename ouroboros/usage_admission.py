@@ -953,12 +953,13 @@ def global_limit_reached(drive_root: pathlib.Path | str | None = None) -> bool:
     from ouroboros import usage_accounting as ua
 
     root = ua._drive_root(drive_root)
-    return _limit_may_be_reached(root) and _deciding_read(root, lambda _txn, reached: reached)
+    return _limit_may_be_reached(root) is not False and _deciding_read(root, lambda _txn, reached: reached)
 
 
-def _limit_may_be_reached(root: pathlib.Path) -> bool:
+def _limit_may_be_reached(root: pathlib.Path) -> Optional[bool]:
     """The quick display read of the live GLOBAL limit. It may only admit: False is known spend below the limit, or no
-    limit; a reached limit, or no answer within the display wait, is left to the deciding read."""
+    limit; True a reached limit, left to the deciding read; None no answer within the display wait, which is no reached
+    limit: the caller decides the money with the exact read (``_deciding_read``) before it reads any tariff."""
     from ouroboros import usage_store
     from ouroboros.settings_setup_contract import resolve_total_budget_usd
 
@@ -969,7 +970,7 @@ def _limit_may_be_reached(root: pathlib.Path) -> bool:
         with usage_store.read(root, allow_stale=True) as txn:
             return txn.exceeds_limit(max(0.0, configured))
     except UsageLockUnavailable:
-        return True
+        return None
 
 
 def _deciding_read(root: pathlib.Path, decide: Callable[[Any, bool], Any]) -> Any:
@@ -1082,8 +1083,9 @@ def global_limit_refusals(works: Mapping[Any, Any], *, root: Any = None, read: s
     when it runs (room left, or the call is free by the reservation's own evidence), None when its tariff is still
     being read (``read="warm"``: a supervisor-loop door skips that work this tick).
 
-    One deciding view: a quick display read first (room: no tariff is read at all); then the tariffs, outside the
-    ledger; then one exact read (``_deciding_read``) decides the limit and each route's settled model cash together.
+    One deciding view, the money first: a quick display read, or the exact read when the quick one cannot answer within
+    its wait (room either way: no tariff is read at all); only a reached limit goes on to the tariffs, outside the
+    ledger, then one exact read (``_deciding_read``) decides the limit and each route's settled model cash together.
     ``read`` is what the caller may do for a tariff this process does not hold fresh: ``fetch`` reads it on this
     thread (joining a read in flight), ``warm`` starts one background read, ``cache`` (a display) reads nothing and
     decides on one display read. An unreadable ledger raises; each door keeps its own typed outcome for it."""
@@ -1092,8 +1094,12 @@ def global_limit_refusals(works: Mapping[Any, Any], *, root: Any = None, read: s
     if read not in READS:
         raise ValueError(f"unknown tariff read: {read!r}")
     root = ua._drive_root(root)
-    if read != "cache" and not _limit_may_be_reached(root):
-        return dict.fromkeys(works, False)
+    if read != "cache":
+        reached = _limit_may_be_reached(root)
+        if reached is None:  # the quick read could not answer: the exact read decides the money before any tariff
+            reached = _deciding_read(root, lambda _txn, exact: exact)
+        if not reached:
+            return dict.fromkeys(works, False)
     evidence: Dict[Any, Any] = {}
     routes: Dict[tuple, tuple] = {}  # each distinct route is priced once
     for key, work in works.items():

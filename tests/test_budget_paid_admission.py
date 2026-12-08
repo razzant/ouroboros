@@ -493,6 +493,34 @@ def test_with_room_or_no_limit_no_door_reads_a_tariff(data_root, monkeypatch, ta
     assert tariffs.reads == []
 
 
+@pytest.mark.parametrize("budget, model, refused, reads", [
+    ("100", "vendor/paid-model", False, 0),  # room: the exact read admits, and no tariff is read
+    ("1", "vendor/free-model", False, 1),  # reached: the tariff is read once, after the money, and decides
+    ("1", "vendor/paid-model", True, 1),
+], ids=["funded", "reached-free", "reached-paid"])
+def test_a_quick_read_that_cannot_answer_decides_the_money_before_any_tariff(data_root, monkeypatch, tariffs, budget,
+                                                                             model, refused, reads):
+    """F2 (#5062): a quick display read held off by a real SQLite commit lock is no reached limit. The door decides the
+    money with the exact read first, so a funded door admits with no tariff read; only a reached limit goes on to the
+    tariff and the deciding read."""
+    import threading
+    from ouroboros.usage_admission import global_limit_refuses
+    from tests.test_usage_projection_contention import _held_exclusive
+
+    monkeypatch.setenv("TOTAL_BUDGET", budget)
+    monkeypatch.setenv("OUROBOROS_MODEL", model)
+    _reach_global_limit(data_root)  # $1 known
+    answer = []
+    door = threading.Thread(target=lambda: answer.append(global_limit_refuses({"metadata": {}}, root=data_root,
+                                                                              read="fetch")), daemon=True)
+    with _held_exclusive(data_root):
+        door.start()
+        door.join(1.5)  # past the quick read's display wait: the door waits for its exact read
+        assert door.is_alive() and answer == [] and tariffs.reads == []
+    door.join(30)
+    assert answer == [refused] and len(tariffs.reads) == reads
+
+
 def test_a_door_that_may_read_joins_a_read_in_flight_and_a_loop_door_skips_it(data_root, monkeypatch, tariffs):
     """While a background read of a cold tariff is in flight, a loop door answers None (skip this tick, never a
     refusal) and a door that may read waits for that read and decides on its rows: no ``{}`` verdict, one read."""
