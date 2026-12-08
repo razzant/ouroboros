@@ -17,7 +17,7 @@ import re
 
 import pytest
 
-from ouroboros import chat_chain, memory_floor as mf, memory_view as mv
+from ouroboros import chat_chain, memory_counterfactual as mc, memory_floor as mf, memory_view as mv
 from ouroboros.chronicle_store import ChronicleStore, body_sha256
 from ouroboros.memory_fold_receipt import CLOSE
 from ouroboros.memory_reader import read_memory
@@ -716,12 +716,30 @@ def test_the_proposal_fits_the_next_start_now_and_with_it_in_this_tasks_frame_an
         low, high = (low, middle) if room(middle)[0] >= story - 1_500 else (middle, high)
     found = high
     plan = scale.build(tmp_path, monkeypatch, window=found, snap=captured)
+    fits, starts = [], mc.counterfactual_starts
+    monkeypatch.setattr(mc, "counterfactual_starts", lambda *a, **kw: (fits.append(starts(*a, **kw)), fits[-1])[1])
     _pages, read = _proposal_with(tmp_path, plan, target_id=g, replaces=[long])
+    monkeypatch.setattr(mc, "counterfactual_starts", starts)
     assert [re.search(rf"- {name}: starts ([^;]+);", read)[1] for name in ("now", "with this selection")] == [
         "Low, temporarily, for the window", "Max"]
     assert "- now: starts Low, temporarily, for the window; Max room lost, cause memory: window " in read
     assert plan.initial_mode == "low"  # the production start of the captured view is the "now" arm: chapter maps
     assert "This task started in Low, temporarily, for the window (its start projection, a separate fact" in read
+    # The account's own line first, then the next start: what differs in the floor note's words before each arm's mode.
+    differ = read.index("reduced forms and what holds the room where they differ, now -> with this selection")
+    assert read.index("the account itself enters my story") < read.index("## The next start") < differ < read.index(
+        "- now: starts ") and "floor steps" not in read
+    # What holds the room is each start's own fact across the mode switch and its reverse: a kind the selection changes
+    # prints both real values (a kind an arm lacks holds 0 there), a kind it leaves alone prints no row.
+    now, then = (fits[0]["arms"][name]["holding"] for name in ("now", "with this selection"))
+    for text, was, will in ((read, now, then), ("\n".join(mc.counterfactual_lines(
+            {**fits[0], "arms": dict(reversed(fits[0]["arms"].items()))})), then, now)):
+        rows = [line for line in text.splitlines() if line.startswith("- Holding the room (tokens), ")]
+        assert (f"- Holding the room (tokens), pages without part: {was['pages without part']:,} -> "
+                f"{will['pages without part']:,}") in rows and not any("none" in row for row in rows)
+        same = [kind for kind in now if now[kind] == then.get(kind)]
+        assert same and not any(row.startswith(f"- Holding the room (tokens), {kind}:") for row in rows for kind in same)
+    assert then["pages without part"] < now["pages without part"]
     files, views, capture = tree(tmp_path), [], mv.capture_memory_view
     monkeypatch.setattr(artifacts, "store_actor_source_bytes", lambda *a, **kw: pytest.fail("the read wrote"))
     monkeypatch.setattr(mv, "capture_memory_view", lambda *a, **kw: (views.append(a[2]), capture(*a, **kw))[1])

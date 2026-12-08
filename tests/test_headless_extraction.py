@@ -32,7 +32,6 @@ _MOVED_OWNERS = {
     "_git_empty_tree_oid": workspace_patch_capture,
     "_git_path_list": workspace_patch_capture,
     "_git_stdout": workspace_patch_capture,
-    "_head_reflog_exists": workspace_patch_capture,
     "_looks_like_git_oid": workspace_patch_capture,
     "_preflight_head_from_task": workspace_patch_capture,
     "_preflight_head_present": workspace_patch_capture,
