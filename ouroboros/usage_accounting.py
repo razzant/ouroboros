@@ -490,7 +490,7 @@ def _merge_scope(request: AttemptRequest) -> Tuple[AttemptRequest, UsageScope]:
         request = replace(request, task_id=scope.task_id, root_task_id=scope.root_task_id)
     return request, scope
 from ouroboros._usage_cache_splits import (  # noqa: F401,E402  (re-exported seam)
-    invalidate_task_cache_splits, last_task_cache_split, reservation_cache_ttl,
+    invalidate_task_cache_splits, last_task_cache_split, reservation_cache_ttl, reservation_cache_usage,
     reset_task_cache_splits as _reset_task_cache_splits, stash_task_cache_split)
 
 
@@ -590,23 +590,12 @@ def _reservation_cost(request: AttemptRequest, *, allow_ordinary_lookup: bool = 
     normalized_model = normalize_model_identity(str(request.model or "").lstrip("~"))
     if provider in {"openai", "openrouter"} and normalized_model.startswith("openai/"):
         prompt_tokens = (prompt_tokens * 11 + 9) // 10
-    cache_write_tokens = prompt_tokens if normalized_model.startswith("anthropic/") else 0
-    cached_tokens = 0
-    if cache_write_tokens:
-        # Price the task's OWN last observed split, not a full write every round;
-        # a missing, stale or other-model split keeps today's full-write reservation.
-        cached_tokens = min(prompt_tokens, last_task_cache_split(
-            request.task_id, request.model, provider=request.provider,
-            processing_mode=request.submitted_processing_mode) or 0)
-        cache_write_tokens = prompt_tokens - cached_tokens
     pricing_mode = "ordinary" if request.estimate_ordinary_pool else request.submitted_processing_mode
     return estimate_cost_optional(
         request.model,
         prompt_tokens,
         max(0, int(request.max_completion_tokens or 0)),
-        cache_usage={"cache_write_tokens": cache_write_tokens,
-                     "cached_tokens": cached_tokens,
-                     "prompt_cache_ttl": reservation_cache_ttl(request) if cache_write_tokens else None},
+        cache_usage=reservation_cache_usage(request, prompt_tokens),
         allow_live_fetch=request.allow_live_fetch and (not request.estimate_ordinary_pool or allow_ordinary_lookup),
         provider=request.provider,
         **({"processing_mode": pricing_mode} if pricing_mode else {}),

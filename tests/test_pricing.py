@@ -638,7 +638,10 @@ def test_incomplete_endpoint_pool_retries_after_the_existing_short_cooldown(endp
     assert request.call_count == 2
 
 
-def test_concurrent_endpoint_readers_share_one_inflight_fetch(monkeypatch):
+def test_a_reader_that_may_fetch_joins_the_read_in_flight_and_one_that_may_not_answers_at_once(monkeypatch):
+    """#5062: a caller allowed to read that meets a read of the same key in flight waits for it and prices from its
+    rows (never an unknown it could have joined); a caller that may not read keeps its immediate answer."""
+    import time
     from concurrent.futures import ThreadPoolExecutor
     from threading import Event
     from ouroboros import llm_pricing
@@ -649,18 +652,196 @@ def test_concurrent_endpoint_readers_share_one_inflight_fetch(monkeypatch):
     def fetch(model, **kwargs):
         calls.append(model)
         entered.set()
-        assert release.wait(2)
+        assert release.wait(5)
         return {"vendor": schedule}
     monkeypatch.setattr(llm_pricing, "fetch_openrouter_endpoint_pricing", fetch)
-    with ThreadPoolExecutor(max_workers=1) as pool:
+    with ThreadPoolExecutor(max_workers=2) as pool:
         first = pool.submit(estimate_cost_optional, "vendor/tier-model", 1000, 500, processing_mode="default")
         try:
             assert entered.wait(2)
-            assert estimate_cost_optional("vendor/tier-model", 1000, 500, processing_mode="default") is None
+            joined = pool.submit(estimate_cost_optional, "vendor/tier-model", 1000, 500, processing_mode="default")
+            assert estimate_cost_optional("vendor/tier-model", 1000, 500, processing_mode="default",
+                                          allow_live_fetch=False) is None
+            time.sleep(0.2)
+            assert not joined.done()  # waiting for the read in flight, not answering unknown
         finally:
             release.set()
-        assert first.result() == pytest.approx(0.006)
+        assert first.result() == pytest.approx(0.006) and joined.result() == pytest.approx(0.006)
     assert calls == ["vendor/tier-model"]
+
+
+def test_a_failed_read_wakes_its_waiters_and_releases_its_claim(monkeypatch):
+    """The read's owner releases its claim and wakes every waiter whatever happened: a raising fetcher too."""
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    import ouroboros.pricing as pricing
+    from ouroboros import llm_pricing
+
+    entered, release = Event(), Event()
+    def fetch(model, **kwargs):
+        entered.set()
+        assert release.wait(5)
+        raise RuntimeError("the catalog went away")
+    monkeypatch.setattr(llm_pricing, "fetch_openrouter_endpoint_pricing", fetch)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(estimate_cost_optional, "vendor/tier-model", 1000, 500, processing_mode="default")
+        assert entered.wait(2)
+        joined = pool.submit(estimate_cost_optional, "vendor/tier-model", 1000, 500, processing_mode="default")
+        release.set()
+        assert first.result() is None and joined.result() is None
+    assert pricing._pricing_fetch_in_progress == set()
+
+
+def _hold_endpoints(model, rows):
+    """This process holds ``model``'s endpoint list fresh (``rows``: tag -> schedule), as a completed read leaves it."""
+    import time
+    import ouroboros.pricing as pricing
+    from ouroboros.llm_pricing import openrouter_endpoint_slug
+
+    key = ("openrouter", openrouter_endpoint_slug(model))
+    pricing._cached_pricing[key] = rows
+    pricing._pricing_fetched_at[key] = time.time()
+
+
+def _tariff(rates, tier="standard", *, tiers=(), hour=None, **source):
+    return PricingSchedule(rates, tiers, cache_write_1h=hour,
+                           source={"endpoint_tag": "vendor", "service_tier": None, "processing": tier, **source})
+
+
+_FREE = (0.0, None, None, 0.0)  # a real ``:free`` row: no cache meter it never bills
+
+
+@pytest.mark.parametrize("rows,mode,expected", [
+    pytest.param({"a": _tariff(_FREE), "b": _tariff(_FREE, "economy")}, "ordinary", True, id="all-zero-pool"),
+    pytest.param({"a": _tariff(_FREE), "b": _tariff((0.0, None, None, 0.000001))}, "ordinary", False,
+                 id="one-positive-endpoint"),
+    pytest.param({"a": _tariff(_FREE, tiers=((128_000, (1.0, None, None, 2.0)),))}, "ordinary", False,
+                 id="short-free-long-paid"),
+    pytest.param({"a": _tariff(_FREE), "b": _tariff(_FREE, unpriced="per-request fee")}, "ordinary", None,
+                 id="unpriced-endpoint"),
+    pytest.param({"a": _tariff((0.0, None, None, None))}, "ordinary", None, id="unknown-output-rate"),
+    pytest.param({"a": _tariff(_FREE), "b": _tariff((3.0, None, None, 9.0), "fast")}, "default", True,
+                 id="a-paid-tier-outside-the-pool"),
+    pytest.param({"a": _tariff(_FREE), "b": _tariff((3.0, None, None, 9.0), "fast")}, "ordinary", False,
+                 id="ordinary-bounds-every-tier"),
+])
+def test_zero_tariff_reads_every_row_the_estimate_may_bill(rows, mode, expected):
+    """#5062: True only when every row the request may be billed by bills $0 at every prompt length; any positive
+    rate is False; an unpriced row or an unknown rate the request bills is None."""
+    from ouroboros.pricing import zero_tariff
+
+    _hold_endpoints("vendor/free-model", rows)
+    assert zero_tariff("vendor/free-model", provider="openrouter", processing_mode=mode,
+                       routing_pinned=False) is expected
+
+
+def test_zero_tariff_counts_the_flex_pools_inclusive_boundary():
+    """Astra's boundary: Flex always $0; a Standard endpoint paid at base, $0 from a 64-token band, paid again from a
+    65-token band. At 64 tokens the inclusive pool selector admits Standard while the exclusive charge still bills its
+    paid base, so the request is not free, and the estimate agrees."""
+    from ouroboros.pricing import zero_tariff
+
+    standard = _tariff((1.0, None, None, 1.0), tiers=((64, (0.0, 0.0, 0.0, 0.0)), (65, (1.0, None, None, 1.0))))
+    _hold_endpoints("vendor/boundary", {"flex": _tariff((0.0, 0.0, 0.0, 0.0), "economy"), "standard": standard})
+    assert zero_tariff("vendor/boundary", provider="openrouter", processing_mode="flex", routing_pinned=False) is False
+    assert estimate_cost_optional("vendor/boundary", 64, 10, processing_mode="flex", routing_pinned=False,
+                                  allow_live_fetch=False) > 0
+    assert estimate_cost_optional("vendor/boundary", 10, 10, processing_mode="flex", routing_pinned=False,
+                                  allow_live_fetch=False) == 0.0
+
+
+def test_zero_tariff_without_a_complete_fresh_catalog_is_unknown(monkeypatch):
+    """A partial endpoint list, a missing one and a provider catalog past its TTL prove nothing (None); a display
+    still reads the stale provider catalog it holds."""
+    import time
+    import ouroboros.pricing as pricing
+    from ouroboros.pricing import PartialEndpointCatalog, zero_tariff
+
+    key = ("openrouter", "vendor/partial")
+    pricing._cached_pricing[key] = PartialEndpointCatalog({"a": _tariff(_FREE)})
+    pricing._pricing_retry_after[key] = time.time() + 30
+    assert zero_tariff("vendor/partial", provider="openrouter", processing_mode="ordinary") is None
+    assert zero_tariff("vendor/never-read", provider="openrouter", processing_mode="ordinary") is None
+    pricing._cached_pricing["cloudru"] = {"cloudru/free": (0.0, 0.0, 0.0, 0.0)}
+    pricing._pricing_fetched_at["cloudru"] = time.time()
+    assert zero_tariff("cloudru::free", provider="cloudru") is True
+    pricing._pricing_fetched_at["cloudru"] = time.time() - pricing._pricing_ttl_sec() - 1
+    assert zero_tariff("cloudru::free", provider="cloudru") is None
+    assert get_pricing(provider="cloudru", allow_live_fetch=False) == {"cloudru/free": (0.0, 0.0, 0.0, 0.0)}
+    assert zero_tariff("some-model", provider="local") is True
+
+
+@pytest.mark.parametrize("cache_ttl", ["5m", "1h"])
+def test_a_zero_tariff_is_a_zero_reservation_at_every_band_floor(monkeypatch, cache_ttl):
+    """Equivalence: where ``zero_tariff`` says True, the reservation's own bound is $0.00 at every band floor and both
+    cache lifetimes (an ``anthropic/`` prompt is reserved as cache reads and writes, ``reservation_cache_usage``)."""
+    from ouroboros import usage_accounting as ua
+    from ouroboros._usage_cache_splits import reservation_cache_write
+    from ouroboros.pricing import zero_tariff
+
+    zero = (0.0, 0.0, 0.0, 0.0)
+    band = PricingSchedule(zero, cache_write_1h=0.0, source={"endpoint_tag": "vendor", "processing": "standard"})
+    rows = {"a": _tariff(zero, hour=0.0, tiers=((1000, band), (32_000, band))),
+            "b": _tariff(zero, "economy", hour=0.0)}
+    _hold_endpoints("anthropic/claude-free", rows)
+    for prompt in (0, 1, 1000, 1001, 32_000, 32_001, 200_000):
+        for fields in ({"estimate_ordinary_pool": True},
+                       {"submitted_processing_mode": "default", "provider_routing_pinned": False}):
+            request = ua.AttemptRequest(model="anthropic/claude-free", provider="openrouter", task_id="t",
+                                        prompt_tokens_estimate=prompt, max_completion_tokens=4096,
+                                        prompt_cache_ttl=cache_ttl, allow_live_fetch=False, **fields)
+            mode = "ordinary" if request.estimate_ordinary_pool else request.submitted_processing_mode
+            assert zero_tariff(request.model, provider="openrouter", processing_mode=mode, routing_pinned=False,
+                               cache_ttl=reservation_cache_write(request)) is True
+            assert ua._reservation_cost(request) == 0.0, (prompt, fields)
+    hourly_unknown = {"a": _tariff(zero, hour=None)}  # the hour's write is a class this request bills
+    _hold_endpoints("anthropic/claude-free", hourly_unknown)
+    assert zero_tariff("anthropic/claude-free", provider="openrouter", processing_mode="ordinary",
+                       cache_ttl="1h") is None
+    assert zero_tariff("anthropic/claude-free", provider="openrouter", processing_mode="ordinary",
+                       cache_ttl="5m") is True
+
+
+def test_a_loop_door_warms_a_cold_tariff_off_its_thread_and_reads_nothing_itself(monkeypatch):
+    """The asking thread claims a cold key at once (pending this tick) and one short-lived thread reads it; a second
+    ask starts no second read; a completed read with no rows leaves the price unknown and is not read again inside
+    its retry cooldown; a fresh tariff is not pending."""
+    import threading
+    import time
+    from threading import Event
+    import ouroboros.pricing as pricing
+    from ouroboros import llm_pricing
+    from ouroboros.pricing import tariff_read_pending, zero_tariff
+
+    release, readers = Event(), []
+    answers = [{"vendor": _tariff(_FREE)}, {}]
+    def fetch(model, **kwargs):
+        readers.append(threading.current_thread().name)
+        assert release.wait(5)
+        return answers.pop(0)
+    monkeypatch.setattr(llm_pricing, "fetch_openrouter_endpoint_pricing", fetch)
+    shape = {"provider": "openrouter", "processing_mode": "ordinary"}
+
+    def settled():
+        for _ in range(500):
+            if not pricing._pricing_fetch_in_progress:
+                return True
+            time.sleep(0.01)
+        return False
+
+    assert zero_tariff("vendor/free-model", **shape) is None  # cache only
+    assert tariff_read_pending("vendor/free-model", **shape) is False  # nothing in flight, nothing started
+    assert tariff_read_pending("vendor/free-model", warm=True, **shape) is True
+    assert tariff_read_pending("vendor/free-model", warm=True, **shape) is True  # the same read
+    release.set()
+    assert settled() and readers == ["pricing-warm"]
+    assert zero_tariff("vendor/free-model", **shape) is True
+    assert tariff_read_pending("vendor/free-model", warm=True, **shape) is False  # fresh: nothing to read
+    assert tariff_read_pending("vendor/other-model", warm=True, **shape) is True
+    assert settled() and readers == ["pricing-warm", "pricing-warm"]
+    assert zero_tariff("vendor/other-model", **shape) is None  # read, no rows: unknown
+    assert tariff_read_pending("vendor/other-model", warm=True, **shape) is False  # its retry cooldown holds
+    assert len(readers) == 2
 
 
 def test_empty_mode_uses_the_published_price_for_each_cache_tier():
