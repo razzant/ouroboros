@@ -678,6 +678,7 @@ def test_a_page_both_lists_show_opens_under_settings_where_its_row_was_pressed(u
         page.locator(f'#page-settings [data-settings-page="{tab}"] > .dashboard-body').wait_for(state="visible")
         return row, top
 
+    read_down = []  # the pages Page Down moved
     for tab, leave in zip(TABS, ("Escape", "Back", "system Back", "Escape", "Back")):
         row, top = press(tab)
         assert page.evaluate(WHERE, tab) == {"count": 1, "place": "page-settings", "drawn": 1, "active": "page-settings", "jump": False}, tab
@@ -687,7 +688,17 @@ def test_a_page_both_lists_show_opens_under_settings_where_its_row_was_pressed(u
             assert row.get_attribute("aria-current") == "page" and page.locator(HOME).is_visible()
             assert page.evaluate("(s) => document.querySelector(s).scrollTop", HOME) == top, tab
             assert back.count() == 0, tab
-            assert page.evaluate("() => document.activeElement?.dataset.settingsPage") == tab, "the keyboard is in the page at once"
+            # The keyboard is in the page at once, in its scroller: Page Down reads down a page longer than its box.
+            assert page.evaluate("(tab) => document.querySelector(`#page-settings [data-settings-page=\"${tab}\"]`).contains(document.activeElement)", tab), \
+                f"the keyboard is in {tab} at once"
+            body = f'#page-settings [data-settings-page="{tab}"] > .dashboard-body'
+            if tab == "costs":  # its cards always outgrow this window; any other page is read down when its facts make it long
+                page.wait_for_function("(s) => { const el = document.querySelector(s); return el.scrollHeight > el.clientHeight + 100; }", arg=body)
+            if page.evaluate("(s) => { const el = document.querySelector(s); return el.scrollHeight > el.clientHeight + 100; }", body):
+                assert page.evaluate("(s) => document.querySelector(s).scrollTop", body) == 0
+                page.keyboard.press("PageDown")
+                page.wait_for_function("(s) => document.querySelector(s).scrollTop > 0", arg=body)
+                read_down.append(tab)
             continue
         # One column: the page is a level over the list, with the ordinary Back to it.
         assert not page.locator(HOME).is_visible()
@@ -703,6 +714,7 @@ def test_a_page_both_lists_show_opens_under_settings_where_its_row_was_pressed(u
         assert page.evaluate("(s) => document.querySelector(s).scrollTop", HOME) == top, f"{leave} from {tab} returns where the list was"
         assert page.evaluate("() => document.activeElement?.dataset.settingsOpen") == tab, f"{leave} from {tab} returns to its row"
         assert page.evaluate(WHERE, tab)["drawn"] == 0 and back.count() == 0
+    assert not two or "costs" in read_down, "Page Down moved a page that is longer than its box"
     # The last page is this device's: Settings comes back on it.
     assert page.evaluate("() => localStorage.getItem('ouroboros.settings.last-page')") == TABS[-1]
     # Search finds a row of such a page and opens the page here, on that row.

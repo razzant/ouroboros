@@ -11,7 +11,7 @@ import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
 
 import { EXTENSIONS_PAGES } from '../modules/extensions.js';
-import { LIVE_PAGES, isLivePage } from '../modules/live_pages.js';
+import { LIVE_PAGES, isLivePage, mountLivePage } from '../modules/live_pages.js';
 import { initSettings } from '../modules/settings.js';
 import { isDoorId } from '../modules/settings_home.js';
 import { extensionsPageOf, registerSettingsPage, settingsPageFor, settingsPagePrefixes } from '../modules/settings_pages.js';
@@ -662,6 +662,59 @@ test('Settings chosen from the sidebar lands its page with the focus, as a place
     await settle();
     assert.equal(state.settingsPath, 'models');
     assert.equal(env.document.activeElement.dataset.settingsPage, 'models', 'a keyboard reaches the landed page at once');
+});
+
+test('a page both lists show takes the keyboard into its body, the page\'s scroller: at once where the body stands in the level, on its arrival otherwise, and never from a focus made meanwhile', async (t) => {
+    const { env, content, state, showPage, layers } = world(t);
+    registerSettingsPage('test-beside', { title: 'Beside', mount() {} });
+    const controls = initSettings({ state, layers, ws: { on() {} }, showPage, openDashboardTab() {}, setBeforePageLeave() {} });
+    layout(t, controls, content, { on: true });
+    // Costs' one body in its Dashboard panel; while `stop` is held something of the page must end before it may move.
+    const panel = new Stub('div'), body = new Stub('div');
+    panel.append(body);
+    content.append(panel);
+    let stop = null;
+    const hold = () => { let release; const promise = new Promise((resolve) => { release = resolve; }); stop = { promise, release: () => { stop = null; release(); } }; };
+    const unmount = mountLivePage('costs', { state, body, settle: () => (stop ? stop.promise : null) });
+    t.after(() => {  // with the globals it was mounted with, which the fixture has given back by then
+        const kept = { window: globalThis.window, document: globalThis.document };
+        Object.assign(globalThis, { window: env.window, document: env.document });
+        try { unmount(); } finally { Object.assign(globalThis, kept); }
+    });
+    const place = (page) => { state.activePage = page; env.window.dispatchEvent(new CustomEvent('ouro:page-shown', { detail: { page } })); };
+    const home = content.querySelector('[data-settings-home]');
+    const row = home.querySelector('[data-settings-open="costs"]');
+    const press = () => { row.focus(); home.fire('click', { target: row }); };
+    const inLevel = () => body.parentElement?.dataset.settingsPage === 'costs';  // Settings' level for the page holds the body
+    await controls.open('test-beside');
+    await settle();
+    // The body moves into the level in the press: the focus is in the scroller at once.
+    press();
+    assert.deepEqual([inLevel(), env.document.activeElement === body, body.tabIndex], [true, true, -1],
+        'the body, focusable from the page alone, holds the focus');
+    // The Dashboard takes the page back and something of it must end before it moves again: the level is opened empty.
+    await controls.open('test-beside');
+    Object.assign(state, { dashboardActiveSubtab: 'costs' });
+    place('dashboard');
+    assert.equal(body.parentElement, panel);
+    hold();
+    place('settings');
+    press();
+    assert.deepEqual([body.parentElement, env.document.activeElement.dataset.settingsPage], [panel, 'costs'], 'on its way: the level holds the focus meanwhile');
+    stop.release();
+    await settle();
+    assert.deepEqual([inLevel(), env.document.activeElement === body], [true, true], 'arrived: the focus goes on into the scroller');
+    // The same again, and the person focuses something else before the body arrives: that focus stays.
+    await controls.open('test-beside');
+    place('dashboard');
+    hold();
+    place('settings');
+    press();
+    const search = content.querySelector('#settings-search');
+    search.focus();
+    stop.release();
+    await settle();
+    assert.deepEqual([inLevel(), env.document.activeElement], [true, search], 'the body arrived and took no focus from where the person put it');
 });
 
 test('two panes land on the first-level page last opened on this device, or on Models when it is gone', async (t) => {

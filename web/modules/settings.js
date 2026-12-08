@@ -315,6 +315,16 @@ export function initSettings(ctx = {}) {
                 if (!landLivePages(level.el, () => revealRow(level, row))) revealRow(level, row);
             } else if (opened) {  // beside the home too: a keyboard reaches the page at once, and Back returns to the row
                 opened.el.focus({ preventScroll: true });
+                // A page both lists show scrolls in its body, not in its level: the keyboard goes on into the body, so
+                // Page Down reads the page down. A body still on its way takes the focus when it has arrived, and only
+                // from the level: a focus the person made meanwhile stays.
+                const body = () => {
+                    const scroller = opened.el.firstElementChild;
+                    if (!scroller || document.activeElement !== opened.el) return;
+                    scroller.tabIndex = -1;
+                    scroller.focus({ preventScroll: true });
+                };
+                if (opened.own && !landLivePages(opened.el, body)) body();
             } else if (returned) {
                 const to = visible(returned.opener) ? returned.opener
                     : level ? level.el

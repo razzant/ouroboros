@@ -28,7 +28,7 @@ html[data-layout="stack"] .settings-page { padding-inline: 12px; }
    Dashboard panel, the scroller with its own inset (style.css "The Dashboard tab body"). */
 .settings-levels > .settings-live-page { grid-area: 1 / 1; display: flex; flex-direction: column; min-width: 0; min-height: 0; overflow: hidden; }
 .settings-live-page[hidden] { display: none; }
-.settings-live-page:focus { outline: none; }
+.settings-live-page:focus, .settings-live-page > .dashboard-body:focus { outline: none; }
 .settings-column {
     display: flex;
     flex-direction: column;
