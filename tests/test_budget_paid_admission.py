@@ -665,6 +665,37 @@ def test_the_queue_decides_off_its_lock_and_waits_while_a_tariff_is_read(tmp_pat
     assert all(thread == "pricing-warm" != loop and not under_q for _model, thread, under_q in tariffs.reads)
 
 
+@pytest.mark.parametrize("model, dispatched", [("vendor/free-model", True), ("vendor/unlisted-model", False)],
+                         ids=["free-rows", "failed-read"])
+def test_a_read_that_completes_between_the_ticks_two_looks_decides_this_tick(tmp_path, monkeypatch, tariffs, model,
+                                                                             dispatched):
+    """F1 (#5062): the tick looks at the cached tariff, then asks whether a read is pending. A read in flight (another
+    door's, or the last tick's) that completes between the two left its rows settled: the tick answers from them, so a
+    free row dispatches instead of being paused as unknown; a read that completed with no price still pays."""
+    from ouroboros import pricing
+
+    monkeypatch.setenv("OUROBOROS_MODEL", model)
+    monkeypatch.setenv("USE_LOCAL_MAIN", "")
+    _queue, _state, workers, sent = _install_queue(tmp_path, monkeypatch)
+    tariffs.gate.clear()
+    assert pricing.tariff_read_pending(model, provider="openrouter", processing_mode="ordinary", warm=True)
+    pending = pricing.tariff_read_pending
+
+    def completed_first(*args, **kwargs):  # the read in flight completes after the tick's first look at the cache
+        tariffs.gate.set()
+        assert tariffs.settled()
+        return pending(*args, **kwargs)
+
+    monkeypatch.setattr(pricing, "tariff_read_pending", completed_first)
+    workers.PENDING.append({"id": "root", "admitted_dispatch": "none", "type": "task", "chat_id": 0, "priority": 1})
+    workers.assign_tasks()
+    if dispatched:
+        assert [task["id"] for task in sent] == ["root"] and workers.PENDING == []
+    else:
+        assert sent == [] and workers.PENDING[0]["_budget_pause"]["status"] == "paused_before_dispatch"
+    assert [read[0] for read in tariffs.reads] == [model]  # the one read, completed before the tick decided
+
+
 def test_a_status_display_reads_no_tariff_and_starts_no_read(tmp_path, monkeypatch, tariffs):
     """The evolution status asks the one question at a reached limit as a display: Main's cold tariff stays unread,
     neither on the GET's thread nor in the background."""

@@ -42,6 +42,7 @@ from ouroboros.usage_ledger import (
     UsageLedgerCorrupt, UsageLockUnavailable,
 )
 
+import functools
 import logging
 import math
 import pathlib
@@ -1046,10 +1047,11 @@ def _route_evidence(route: Tuple[str, bool, str, bool], read: str) -> tuple:
     """``(request, bound)`` of the route's projected first call on its resolved connection: the bound is the
     reservation's for every size at once (``pricing.zero_tariff`` over its own rows and the request's own non-text
     fact), 0.0 for a zero tariff, ``inf`` for a known paid one, None unknown, ``_READING`` while a ``warm`` read is in
-    flight. The projection carries no message content: a task row holds its opening input's images as a field or
-    file references that become pixels or captions only when its context is built and projected for the route, so a
-    door prices the call's text tariff and a call that then carries non-text input meets its reservation's media gate.
-    A route that does not bind its connection raises: it pays, never passing as an unbilled subscription."""
+    flight (a read that completes between its two looks at the cache leaves rows that answer). The projection carries
+    no message content: a task row holds its opening input's images as a field or file references that become pixels
+    or captions only when its context is built and projected for the route, so a door prices the call's text tariff
+    and a call that then carries non-text input meets its reservation's media gate. A route that does not bind its
+    connection raises: it pays, never passing as an unbilled subscription."""
     from ouroboros import pricing
     from ouroboros._usage_cache_splits import reservation_cache_write
     from ouroboros.llm_routing import resolve_target
@@ -1063,11 +1065,14 @@ def _route_evidence(route: Tuple[str, bool, str, bool], read: str) -> tuple:
         return request, None
     shape = {"provider": request.provider,
              "processing_mode": "ordinary" if request.estimate_ordinary_pool else request.submitted_processing_mode}
-    zero = pricing.zero_tariff(request.model, routing_pinned=request.provider_routing_pinned, allow_live_fetch=read == "fetch",
-                               cache_ttl=reservation_cache_write(request), has_nontext_input=request.has_nontext_input,
-                               **shape)
-    if zero is None and read == "warm" and pricing.tariff_read_pending(request.model, warm=True, **shape):
-        return request, _READING
+    price = functools.partial(pricing.zero_tariff, request.model, routing_pinned=request.provider_routing_pinned,
+                              cache_ttl=reservation_cache_write(request), has_nontext_input=request.has_nontext_input,
+                              **shape)
+    zero = price(allow_live_fetch=read == "fetch")
+    if zero is None and read == "warm":
+        if pricing.tariff_read_pending(request.model, warm=True, **shape):
+            return request, _READING
+        zero = price()  # no read pending: one that completed after the first look left its rows settled (no fetch)
     return request, None if zero is None else 0.0 if zero else math.inf
 
 
