@@ -153,11 +153,11 @@ const STOP_CONFIRMS = Object.freeze({
         danger: true, body: 'What still runs of the earlier attempt stops at once; the Continue itself keeps going.' },
 });
 
-// A Stop over an accepted start whose outcome is unknown (#3428; the work projection's `unbound_start` on the
-// Activity trigger): the press records the request at once, but no engine run answers the start yet — the
-// confirmation says that truth instead of the bound run's immediate end.
-const UNBOUND_STOP_BODY = 'Stop is requested at once. A subagent whose start was never confirmed may keep '
-    + 'working until it is identified and its stop is confirmed.';
+// A Stop of a work that also holds an accepted start whose outcome is unknown (#3428; the work projection's
+// `unbound_start` on the Activity trigger): the Stop cannot reach a start no engine run answers; once the sweep finds
+// that subagent running, its run is listed with its own Stop — the confirmation says that truth.
+const UNBOUND_STOP_BODY = 'Stop is requested at once. It cannot reach a subagent whose start was never confirmed: '
+    + 'if that subagent is found running later, it appears here with its own Stop.';
 
 function stopConfirm(action, anchor) {
     return action === ACTION_STOP_NOW && anchor?.dataset?.unboundStart === '1'
