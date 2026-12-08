@@ -395,7 +395,8 @@ const CONTRACT_CAUSES = ['child_result_unadopted', 'adoption_deferred', 'child_r
     'changed', 'nothing_unsaved', 'nested_repository', 'commits_unprotected', 'unproven_excluded_inputs', 'owner_keep',
     'generation_closed', 'in_use', 'run_open', 'seat_open', 'seat_busy', 'custody_unreadable', 'capture_failed', 'removal_failed',
     'younger_than_retention', 'source_recovery_pending', 'closed_set_unrecorded', 'prior_workers_unconfirmed',
-    'closed_set_changed'];
+    'closed_set_changed', 'child_container_changed', 'child_artifact_store_unsafe', 'child_artifact_store_unreadable',
+    'artifact_registration_unreadable'];
 
 test('every exact cause reads its own words from the one map, the same in the Free tray and on the Storage line', () => {
     const escape = (said) => said.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
