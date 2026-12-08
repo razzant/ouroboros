@@ -35,7 +35,7 @@ def _setup(tmp_path, monkeypatch, *, direct=False, access="workspace_write"):
     ctx.task_metadata = {"root_task_id": "sleeper", "project_id": "project"}
     limit.messages = [{"role": "user", "content": "original intent"}]
     folder = tmp_path / "project-folder"  # the folder its runs write in: the lane its custody keeps
-    folder.mkdir(exist_ok=True)
+    folder.mkdir(parents=True, exist_ok=True)  # callers may pass a store folder not made yet
     ctx.workspace_root, ctx.workspace_mode = str(folder), "external"  # as its row records it (#4538: the lane)
     task = {"id": "sleeper", "type": "task", "chat_id": 0, "root_task_id": "sleeper", "_attempt": 1,
             "project_id": "project", "workspace_root": str(folder), "workspace_mode": "external",
