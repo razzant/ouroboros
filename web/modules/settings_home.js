@@ -597,6 +597,18 @@ export function mountSettingsHome(root, { open, ctx = {}, store = claudexorStatu
             return snapshots?.latest?.();
         },
     };
+    // Answers that land together paint once: a source's read and the shared tool status ask for the next frame's paint,
+    // one for all that land before it. What the owner does, the socket, the page's state body and a page module paint
+    // at once, and `refresh()` paints what its reads left as they settle, so whoever waits for it sees them; put away,
+    // the list paints nothing it was asked for before.
+    let frame = null;  // the paint asked for the next frame, while one is
+    const paintSoon = () => {
+        if (frame) return;
+        const mine = frame = {};
+        const run = () => { if (frame === mine) { frame = null; paint(); } };
+        if (globalThis.requestAnimationFrame) requestAnimationFrame(run); else queueMicrotask(run);
+    };
+    const flushPaint = () => { if (frame) { frame = null; paint(); } };
     // One read of a source at a time: asked again while it runs, it runs once more after it. Its answer is painted
     // unless its own request was dropped (the list left the screen, or is gone).
     function read(name) {
@@ -613,7 +625,7 @@ export function mountSettingsHome(root, { open, ctx = {}, store = claudexorStatu
             if (mine.controller.signal.aborted) return;
             facts[name] = fact;
             if (name === 'roster') readAccounts();
-            paint();
+            paintSoon();
             if (mine.again) await read(name);
         })();
         return mine.done;
@@ -630,11 +642,12 @@ export function mountSettingsHome(root, { open, ctx = {}, store = claudexorStatu
         facts.modelSources = heldModelSources();
         readAccounts();
         paint();
-        return Promise.all(names.map(read));
+        return Promise.all(names.map(read)).finally(flushPaint);
     }
     // Off screen: home-owned reads release their connections; the shared MCP read can still serve the other section.
     function hide() {
         hidden = true;
+        frame = null;
         flights.forEach((flight) => flight.controller.abort());
         flights.clear();
     }
@@ -719,7 +732,7 @@ export function mountSettingsHome(root, { open, ctx = {}, store = claudexorStatu
     const onTools = (event) => {
         if (hidden || !root.getClientRects?.().length) return;
         facts.tools = event.detail;
-        paint();
+        paintSoon();
     };
     // A choice of this device made on a page beside the list (the theme's strip, a notification switch) is the list's
     // answer at once. Their own modules store it from the document's handlers (theme.js, notifications.js); the window

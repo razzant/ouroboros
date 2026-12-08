@@ -76,3 +76,46 @@ def test_unreadable_room_authority_can_recover_within_same_epoch(tmp_path):
                          input=json.dumps({'detail': known, 'unknown': unknown, 'project': ''}), text=True,
                          capture_output=True, timeout=15, cwd=Path(__file__).resolve().parents[1])
     assert run.returncode == 0, run.stdout + run.stderr
+
+
+def test_the_detail_names_each_current_questions_own_card_once_its_room_is_known(tmp_path):
+    """A question opened through its detail (a counter, a copy that names no row yet, a Project opened at it) quotes
+    its own card: the one row in the chat its proven publication fixed, whatever room shows it now; for a current
+    question published before cards were named, the asker's rows. Two different rows, a card only in another room, an
+    unproven publication or a settled legacy question name none; the address never decides the room."""
+    from ouroboros import dialogue_store as ds
+    from ouroboros.chat_chain import format_address, row_address
+    from ouroboros.owner_quiz import _mutate_projection, record_answered
+
+    project = create_project(tmp_path, 'survey', name='Survey notes')
+    room = project['chat_id']
+    write_task_result(tmp_path, 'asker', 'running', chat_id=1)
+    bind_task_to_project(tmp_path, 'asker', project['id'], origin={'absent': 'system'})  # moved from Main after asking
+
+    def card(quiz_id, chat_id, at, named=True):
+        row = ds.append(tmp_path, 'chat', {'chat_id': chat_id, 'ts': f'2026-11-30T09:00:0{at}+00:00', 'direction': 'out',
+                                           'type': 'quiz', 'task_id': 'asker', 'text': 'Which source?',
+                                           'quiz': {'quiz_id': quiz_id, 'state': 'open'},
+                                           **({'client_message_id': f'quiz_publication:asker:{quiz_id}'} if named else {})})
+        return format_address(row_address(row.row))
+
+    for quiz_id, chat_id in (('named', 1), ('legacy', room), ('twice', room), ('elsewhere', room), ('unproven', 1),
+                             ('settled', room)):
+        record_asked(tmp_path, 'asker', quiz_id=quiz_id, question='Which source?', options=['Notes', 'Replication'])
+        if quiz_id != 'unproven':
+            record_publication(tmp_path, 'asker', quiz_id, chat_id, evidence='pre_exposure' if quiz_id == 'named' else 'history')
+    named, legacy = card('named', 1, 0), card('legacy', room, 1, named=False)
+    card('twice', room, 2, named=False), card('twice', room, 3, named=False)
+    card('elsewhere', 1, 4), card('unproven', 1, 5), card('settled', room, 6, named=False)
+    record_answered(tmp_path, 'asker', quiz_id='settled', option_index=0, request_id='r1')
+
+    def discharged(quizzes):  # the answer delivered: the question no longer current
+        quizzes['settled']['delivery'] = {'kind': 'answer', 'state': 'delivered'}
+        return True
+    _mutate_projection(tmp_path, 'asker', discharged)
+    from ouroboros.owner_quiz import quiz_needs_retention, quiz_states
+    assert not quiz_needs_retention(quiz_states(tmp_path, 'asker')['settled'])
+    rooms = detail_client(tmp_path).get('/api/tasks/asker').json()['question_rooms']
+    assert {quiz: entry.get('row_address') for quiz, entry in rooms.items()} == {
+        'named': named, 'legacy': legacy, 'twice': None, 'elsewhere': None, 'unproven': None, 'settled': None}
+    assert all(entry['state'] == 'known' and entry['chat_id'] == room for entry in rooms.values())

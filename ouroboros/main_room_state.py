@@ -436,7 +436,7 @@ def _main_questions(
     from ouroboros.contracts.chat_id_policy import WEB_UI_CHAT_ID
     from ouroboros.gateway.main_decisions import _native_question, question_display_rooms, question_waits
     from ouroboros.obligations import members
-    from ouroboros.owner_quiz import quiz_needs_retention
+    from ouroboros.owner_quiz import proven_publication, quiz_needs_retention
     from ouroboros.project_dialogue import project_question_pointer
     from ouroboros.task_results import load_task_result
 
@@ -461,8 +461,7 @@ def _main_questions(
                 continue
             proof = question_display_rooms(root, task_id, retained, rooms=resolver, project_ids=project_ids)
             for quiz_id, block in retained.items():
-                pub = block.get("publication_chat_id")
-                if not isinstance(pub, int) or isinstance(pub, bool) or block.get("publication_evidence") not in {"pre_exposure", "history"}:
+                if proven_publication(block) is None:
                     return "unknown", "unknown", "unknown"
                 room = proof.get(quiz_id) or {}
                 if room.get("state") != "known":

@@ -291,6 +291,9 @@ def test_docker_executor_timeout_cleans_backend_process(tmp_path, monkeypatch):
             self.returncode = -9
             return self.returncode
 
+        def poll(self):
+            return self.returncode
+
     stopped = []
     fake_docker_cli(monkeypatch, fake_run, docker_popen=FakePopen, on_docker_stop=stopped.append)
     with pytest.raises(subprocess.TimeoutExpired):

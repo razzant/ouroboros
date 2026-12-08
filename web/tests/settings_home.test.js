@@ -1005,10 +1005,10 @@ const reply = (data, status = 200) => ({ ok: status < 400, status, json: async (
 const deferred = () => { let resolve; const promise = new Promise((done) => { resolve = done; }); return { promise, resolve }; };
 const LIST = ['/api/mcp/status', '/api/extensions', '/api/places', '/api/update/status', '/api/storage', '/api/desktop/autostart',
     '/api/claudexor/status?view=quota'];
-function listHome(t, content, ctx = {}) {
+function listHome(t, content, ctx = {}, options = {}) {
     const store = createClaudexorStatusStore({ fetchImpl: async () => ({ ok: false, status: 503, json: async () => ({}) }) });
     t.after(() => store.dispose());
-    const home = mountSettingsHome(content, { open() {}, store, ctx: { readSettings, ws: { isConnected: () => true }, stateSnapshots: { latest: () => ({}) }, ...ctx } });
+    const home = mountSettingsHome(content, { open() {}, store, ...options, ctx: { readSettings, ws: { isConnected: () => true }, stateSnapshots: { latest: () => ({}) }, ...ctx } });
     t.after(() => home.dispose());
     return { home, answer: (to) => content.querySelector(`[data-settings-open="${to}"]`).querySelector('[data-settings-answer]').textContent };
 }
@@ -1250,6 +1250,46 @@ test('one read of a source at a time: asked again in flight it starts no second 
     gates[2].resolve(reply({ places: [] }));
     await settle();
     assert.equal(answer('page:circles'), '2 places');
+});
+
+test('answers that land together paint the list once, at the next frame; refresh paints what its reads left as it settles; put away, nothing', async (t) => {
+    const { env, content } = world(t);
+    const frames = [];
+    globalThis.requestAnimationFrame = (fn) => frames.push(fn);  // the world's frame runs at once, this one waits (the world restores it)
+    const gates = Object.fromEntries(['/api/places', '/api/storage', '/api/desktop/autostart'].map((url) => [url, deferred()]));
+    for (const [url, gate] of Object.entries(gates)) env.routes.set(url, () => gate.promise);
+    let paints = 0;  // the card reads the page's newest state body once at each paint
+    // No page-module runtime: its first facts, told once per process, would be a paint of their own (they paint at once).
+    const { home, answer } = listHome(t, content, { stateSnapshots: { latest: () => { paints += 1; return {}; } } }, { modules: {} });
+    const shown = home.refresh(['places', 'storage', 'autostart']);
+    const before = paints;
+    gates['/api/places'].resolve(reply({ places: [{}, {}] }));
+    await settle();
+    // The shared MCP status lands between them (mcp_settings.js publishes it to both sections).
+    env.window.dispatchEvent(new CustomEvent('ouro:mcp-status-updated', { detail: { enabled: true, servers: [{ id: 'docs', enabled: true, tool_count: 3 }] } }));
+    gates['/api/storage'].resolve(reply({ count: null }));
+    await settle();
+    assert.deepEqual([paints - before, frames.length, answer('page:circles')], [0, 1, ''], 'two answers and the tool status wait for one frame');
+    frames.shift()();
+    assert.deepEqual([paints - before, answer('page:circles')], [1, '2 places'], 'the frame paints them, once');
+    assert.match(answer('page:skills'), /1 of 1 MCP server on/, 'the frame says the newest tool status');
+    gates['/api/desktop/autostart'].resolve(reply({ state: 'off' }));
+    await shown;
+    assert.equal(paints - before, 2, 'the last answer is painted as refresh settles, not a frame later');
+    frames.splice(0).forEach((run) => run());
+    assert.equal(paints - before, 2, 'and its frame paints nothing again');
+    // Put away while an answer waits for its frame: the frame paints nothing.
+    const late = deferred();
+    env.routes.set('/api/places', () => reply({ places: [{}] }));
+    env.routes.set('/api/storage', () => late.promise);
+    void home.refresh(['places', 'storage']);
+    await settle();
+    const away = paints;
+    assert.equal(frames.length, 1, 'the answer asks for a frame');
+    home.hide();
+    frames.splice(0).forEach((run) => run());
+    await settle();
+    assert.deepEqual([paints, answer('page:circles')], [away, '2 places'], 'put away, the list paints nothing it was asked for before');
 });
 
 test('the passive roster read ends at the status reads\' lifetime: one that never answers frees the read asked after it; off screen it is dropped', async (t) => {

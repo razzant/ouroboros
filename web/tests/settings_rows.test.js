@@ -263,13 +263,15 @@ test('the model concurrency row refuses a fraction and accepts zero, negative an
         assert.deepEqual(server.posts.at(-1), { [row.id]: value });
         assert.match(view.line(row), /^Saved/);
     }
-    // Not set is a value of this row (no limit for API models, 1 for the built-in server): a blank is sent, never refused,
+    // Not set is a value of this row (1 for a local engine, no limit for API models): a blank is sent, never refused,
     // and the field says so where it is empty. Money beside it still refuses a blank.
     await view.type(row, '');
     assert.deepEqual(server.posts.at(-1), { [row.id]: '' });
     assert.match(view.line(row), /^Saved.*was 7/);
     assert.equal(view.field(row).getAttribute('placeholder'), 'Not set');
-    assert.match(view.meta(row), /Not set: no limit for API models, 1 for the built-in local model\. 0 or less: no limit for either\./);
+    assert.match(view.meta(row), /Not set: 1 for the built-in model and for your own server once it has said it is a local engine \(llama\.cpp, vLLM, LM Studio, Ollama\) and the app reaches it directly, no limit for API models\. 0 or less: no limit for any\./);
+    // A background request gives the model up only when every slot is taken (model_concurrency.must_yield).
+    assert.match(row.more, /On a local engine the app reaches directly, your own turn goes first: when every slot is taken \(always, with Not set\), a background request already running gives the model up and runs again after it\./);
     // Room for its own word goes to this row alone: a row with a "No limit" button keeps its fixed width.
     assert.match(settingsRow(row, {}), / size="8"/);
     assert.doesNotMatch(settingsRow(rowById('OUROBOROS_MAX_WORKERS'), {}), / size="/);

@@ -392,7 +392,7 @@ ouroboros/ — agent core and shared runtime (§6)
   skill_payload_binding.py — `.seed-origin` targeting (read/list/search only for read profiles)
   utils.py — atomic/locked JSON, hashes, sanitization, subprocess, `truncate_review_artifact`
   jsonl_tail.py — `JsonlChainSnapshot` (swarm rollup), rotated log tails
-  markdown_source.py — byte-preserving Markdown/YAML (SHA ranges; `MarkdownSourceError` keeps grammar/YAML errors visible)
+  markdown_source.py — byte-preserving Markdown/YAML (SHA ranges; `markdown_words` drawn words; `MarkdownSourceError` keeps grammar/YAML errors visible)
   world_profiler.py — startup `WORLD.md` block refresh (rest is mind's map, `update_world`) (§6)
   obligations.py — atomic current sets (incl. `owner_questions`; published before work, retired after discharge; §10.10)
   startup_migrations.py, startup_task_files.py — inherited-state import/repair, addressed file recovery (§2)
