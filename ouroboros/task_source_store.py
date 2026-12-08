@@ -137,21 +137,15 @@ def _infer_drive_root(target: pathlib.Path) -> Optional[pathlib.Path]:
     return pathlib.Path(*abs_t.parts[:idx]) if idx is not None else None
 
 
-def _mkdir_and_sync_ancestors(target: pathlib.Path, *, anchor: Any = None) -> None:
-    """Create ``target`` with any missing parents and fsync its parent; links on the way are followed.
-
-    ``anchor`` is accepted for existing callers and not used.
-    """
+def _mkdir_and_sync_ancestors(target: pathlib.Path) -> None:
+    """Create ``target`` with any missing parents and fsync its parent; links on the way are followed."""
     pathlib.Path(target).mkdir(parents=True, exist_ok=True)
     fsync_folder(pathlib.Path(target).parent)
 
 
 @contextlib.contextmanager
-def _container_lock(db_path: pathlib.Path, *, create_parent: bool = False, timeout_sec: float = 30.0, anchor: Any = None) -> Iterator[bool]:
-    """Serialize container lifecycle across threads AND processes without leaking lazy directories.
-
-    ``anchor`` is accepted for existing callers and not used.
-    """
+def _container_lock(db_path: pathlib.Path, *, create_parent: bool = False, timeout_sec: float = 30.0) -> Iterator[bool]:
+    """Serialize container lifecycle across threads AND processes without leaking lazy directories."""
     from ouroboros.platform_layer import acquire_exclusive_file_lock, release_exclusive_file_lock
     from ouroboros.task_custody import holds_task_custody_lock, task_custody_lock
 
@@ -589,13 +583,10 @@ def _store_chunk_iter(
 def _put_with_chunks(
     drive_root: Any, task_id: str, norm_rel: str, chunks_factory: Any, *,
     digest: str, size: int, category: str, source_id: str,
-    container_path: Any = None, record_amp: bool = True, verify_existing: bool = False,
+    container_path: Any = None, record_amp: bool = True,
     preserve_retired: bool = False, conflict_on_diff: bool = False,
 ) -> Dict[str, Any]:
-    """Write one source under the container lock; an identical active row is reused without reading it back.
-
-    ``verify_existing`` is accepted for existing callers and changes nothing: reads verify every piece.
-    """
+    """Write one source under the container lock; an identical active row is reused without reading it back."""
     from ouroboros.task_custody import fence_publication
     db_path = _resolve_db_path(drive_root, task_id, container_path)
     now = _utc_now_iso()
@@ -635,12 +626,11 @@ def _put_with_chunks(
 
 def put_source(
     drive_root: Any, task_id: str, rel_path: Any, data: bytes, *, category: str,
-    source_id: str, container_path: Any = None, record_amp: bool = True, verify_existing: bool = False,
+    source_id: str, container_path: Any = None, record_amp: bool = True,
 ) -> Dict[str, Any]:
     """Store ``data`` inside ``sources.sqlite`` with chunk-level deduplication.
 
-    An existing identical row is reused without reading it back; ``verify_existing`` is accepted for existing
-    callers and changes nothing.
+    An existing identical row is reused without reading it back.
     """
     norm_rel, raw_bytes = _normalize_rel_path(rel_path), bytes(data)
     return _put_with_chunks(drive_root, task_id, norm_rel, lambda: _chunk_bytes(raw_bytes),
@@ -650,14 +640,13 @@ def put_source(
 
 def put_source_file(
     drive_root: Any, task_id: str, rel_path: Any, file_path: pathlib.Path, *, category: str,
-    source_id: str, container_path: Any = None, record_amp: bool = True, verify_existing: bool = False,
+    source_id: str, container_path: Any = None, record_amp: bool = True,
     digest: Optional[str] = None, size: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Stream ``file_path`` into ``sources.sqlite`` in bounded memory.
 
     A caller that already hashed the file passes ``digest`` and ``size`` and the file is read once more, to chunk
-    it (the chunking pass still checks those bytes); otherwise it is hashed here first. ``verify_existing`` is
-    accepted for existing callers and changes nothing.
+    it (the chunking pass still checks those bytes); otherwise it is hashed here first.
     """
     norm_rel, src = _normalize_rel_path(rel_path), pathlib.Path(file_path)
     if digest is None or size is None:

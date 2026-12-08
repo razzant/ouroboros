@@ -389,12 +389,11 @@ def _ledger(root: pathlib.Path, task_id: str) -> pathlib.Path:
     return root / "task_results" / "artifacts" / task_id / "source_handles" / RETIRED_COPIES
 
 
-def retired_lines(root: pathlib.Path, task_id: str, *, strict: bool = False) -> list:
+def retired_lines(root: pathlib.Path, task_id: str) -> list:
     """The task's record lines, oldest first; none when there is no readable file.
 
     A torn (non-UTF-8) line, a line that is not JSON, and a JSON value that is not an object with a ``name``
     are skipped with a log line: a malformed line never fails the reader and never counts as a retirement.
-    ``strict`` is accepted for an existing caller and changes nothing.
     """
     lines = []
     ledger = _ledger(pathlib.Path(root), task_id)

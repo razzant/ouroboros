@@ -1254,7 +1254,7 @@ def test_forward_handoff_wal_only_and_git_command_timeouts(target_repo, tmp_path
             fwd_db.parent.chmod(0o755)
             fwd_db.chmod(0o644)
 
-    with monkeypatch.context() as mp, tss._container_lock(fwd_db, anchor=root) as held:
+    with monkeypatch.context() as mp, tss._container_lock(fwd_db) as held:
         assert held
         mp.setattr(store_switch.task_source_export, "seal_all_containers",
                    lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("a forward handoff sealed a container")))

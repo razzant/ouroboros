@@ -167,7 +167,7 @@ def _write_confined_stream(
     tmp_name = atomic_temp_path(base.joinpath(*parts)).name
     try:
         if not os.path.lexists(base):
-            tss._mkdir_and_sync_ancestors(base, anchor=base)
+            tss._mkdir_and_sync_ancestors(base)
         with contextlib.ExitStack() as stack:
             directory = stack.enter_context(cf.ConfinedDirectory(base))
             dirs = [directory]
@@ -257,7 +257,7 @@ def _materialize_container_rows(
     from ouroboros.evidence_packs import EvidenceCorrupt
 
     tid = validate_task_id(task_id)
-    with tss._container_lock(db_path, create_parent=False, anchor=root) as locked:
+    with tss._container_lock(db_path, create_parent=False) as locked:
         if not locked:
             return
         tss._seal_container_unlocked(db_path, strict=True)
@@ -446,7 +446,7 @@ def _merge_residual_conflict_group(
             canonical, task_id, target_rel,
             lambda r=rel: tss.iter_source_chunks(drive, task_id, r, container_path=child_db),
             digest=sha, size=size, category=cat, source_id=row["source_id"],
-            record_amp=False, verify_existing=True, preserve_retired=True, conflict_on_diff=True,
+            record_amp=False, preserve_retired=True, conflict_on_diff=True,
         )
         if res.get("preserved_retired"):
             continue
@@ -466,7 +466,7 @@ def _merge_residual_conflict_group(
             continue
         res = tss.put_source(
             canonical, task_id, target_rel, rewritten, category=cat, source_id=row["source_id"],
-            record_amp=False, verify_existing=True,
+            record_amp=False,
         )
         if not tss.verify_source_sha256(canonical, task_id, target_rel, m_sha, m_size):
             raise ValueError(f"canonical container readback verification failed: {target_rel}")
@@ -487,7 +487,7 @@ def _merge_single_row(
         canonical, task_id, dst_rel,
         lambda r=src_rel: tss.iter_source_chunks(drive, task_id, r, container_path=child_db),
         digest=sha, size=size, category=cat, source_id=row["source_id"],
-        record_amp=False, verify_existing=True, preserve_retired=True, conflict_on_diff=True,
+        record_amp=False, preserve_retired=True, conflict_on_diff=True,
     )
     if res.get("preserved_retired"):
         return 0

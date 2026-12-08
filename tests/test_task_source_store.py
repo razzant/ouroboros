@@ -1568,7 +1568,7 @@ def test_container_hardening_locks_races_bounds_and_linkless_export(tmp_path, mo
         mp.setattr(tse, "_stream_verified_chunks", _fail_write)
         with pytest.raises(OSError, match="simulated"):
             _export_task(lock_root, "t-leak")
-        with tss._container_lock(db_ll, create_parent=False, timeout_sec=0.5, anchor=lock_root):
+        with tss._container_lock(db_ll, create_parent=False, timeout_sec=0.5):
             assert tss._lock_box(db_ll).depth == 1
 
     # 5. _connect(create=False) never creates a 0-byte DB when missing/unlinked; busy classes translate to busy.
@@ -1588,7 +1588,7 @@ def test_container_hardening_locks_races_bounds_and_linkless_export(tmp_path, mo
     entered, release = threading.Event(), threading.Event()
 
     def _hold_lock():
-        with tss._container_lock(s_db, create_parent=False, anchor=s_root):
+        with tss._container_lock(s_db, create_parent=False):
             entered.set()
             release.wait(timeout=5.0)
 
