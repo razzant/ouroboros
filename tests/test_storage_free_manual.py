@@ -119,6 +119,28 @@ def test_a_path_a_verified_file_result_holds_is_no_loss(copies):  # noqa: F811
     assert [entry["path"] for entry in row["manual"]["not_proven_saved"]] == ["scratch.txt"]
 
 
+@pytest.mark.skipif(os.name == "nt" or getattr(os, "geteuid", lambda: 1)() == 0,
+                    reason="a POSIX mode-000 file is unreadable only to a non-root user")
+def test_an_unreadable_regular_file_is_offered_by_name_and_goes_at_the_owners_discard(copies):  # noqa: F811
+    handle = _copy(copies)
+    path = Path(handle.path)
+    locked = path / "unreadable.bin"
+    locked.write_bytes(b"secret")
+    locked.chmod(0)
+    try:
+        assert _prune(copies)["removed"] == 0 and locked.exists()
+        owner = _ready(copies)
+        assert owner.projection(copies[0])["pool"]["count"] == 0
+        [row] = _page(owner, copies)["items"]
+        assert row["path"] == str(path) and row["reason"] == "capture_unproven"
+        assert row["manual"]["not_proven_saved"] == [{"path": "unreadable.bin", "bytes": len(b"secret")}]
+        assert _discard(owner, copies) == {"started": True, "reason": ""}
+        assert not path.exists()
+    finally:
+        if locked.exists():
+            locked.chmod(0o600)
+
+
 def test_only_the_largest_paths_are_named_and_the_count_stays_whole(copies):  # noqa: F811
     _handle, path, _target = _held(copies)
     for number in range(60):

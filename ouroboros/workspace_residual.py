@@ -487,6 +487,8 @@ def plain_copy_verdict(row: Dict[str, Any], data_dir: Optional[Any] = None, *, p
                 return {**keep, "residual_class": "nested_repository"}
             if not (stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode)):
                 return {**keep, "residual_class": CAPTURE_UNPROVEN}
+            if stat.S_ISREG(st.st_mode) and not os.access(path / rel, os.R_OK):
+                return {**keep, "residual_class": CAPTURE_UNPROVEN}  # the capture cannot read it: the owner's discard names it
         staged_div = safe_staged_diverging_paths(path, readonly=not prepare)
         if not prepare:
             if not has_commits and unique_paths and not ignored and base and not staged_div and _captured_readonly_holds(path, row, unique_paths, base, data_dir):
