@@ -221,9 +221,12 @@ export function sayLivePage(name, answer) {
 }
 
 /** What the row of a page says under the list that shows it: the page's own answer while the page is on screen, whose
- *  move it is taken from the list's own fact where the page says none; `fallback`, the list's own answer, otherwise. */
+ *  move it is taken from the list's own fact where the page says none; `fallback`, the list's own answer, otherwise. A
+ *  restart the page itself owes or asked for (`localRestart`) is no reading a list could have made: the row says it
+ *  while the page is away too, as its Dashboard row does (dashboard.js paintAnswers). */
 export function liveAnswer(name, fallback = null) {
-    const answer = livePageShown(name) && known(name).answer;
+    const held = known(name)?.answer;
+    const answer = (livePageShown(name) || held?.localRestart) && held;
     return answer ? { owner: fallback?.owner, ...answer } : fallback;
 }
 

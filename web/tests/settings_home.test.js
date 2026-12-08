@@ -27,6 +27,7 @@ import { registerSettingsPage, settingsPageFor } from '../modules/settings_pages
 import { rowById } from '../modules/settings_rows.js';
 import { createStateSnapshotSequencer, readStateSnapshot } from '../modules/state_snapshots.js';
 import { shareStatusRead, updateReadTicket } from '../modules/update_status.js';
+import { updateReadingForDashboard, updateVerdict } from '../modules/updates.js';
 import { ANSWERS, STARTS, Stub, settle, world } from './helpers/settings_dom.js';
 // The MCP servers page registers its family when it is imported (in the app, extensions.js imports it):
 // the home's Extensions door and its status writer are tested here without the section itself.
@@ -1453,4 +1454,53 @@ test('the row of a page Settings shows says what that page says, as its Dashboar
     assert.equal(answer('costs'), '$5 of $10', 'said again as the page says something new');
     level('models');
     assert.deepEqual([answer('costs'), rail()], [own, own], 'the page has left: the home\'s own answer again');
+});
+
+test('the Updates row keeps the restart its page owes or asked for while Settings shows another page, as the Dashboard\'s closed row does; any other answer of a page that left gives way to the home\'s own', async (t) => {
+    // The home reads an update on offer. The page hands its row what updates.js hands it (updateReadingForDashboard): a
+    // restart of its own (`localRestart`: its Apply was answered "restart required", then Restart now was pressed) is no
+    // status read, so no list could say it from its own facts; a check under way is an ordinary answer.
+    const { env, content, state } = world(t);
+    Object.assign(state, { activePage: 'settings', dashboardActiveSubtab: 'activity', settingsPath: '' });
+    const found = { managed: true, update_channel: 'qa', current_version: '7.13.3', latest_version: '7.14.0', available: true, safe_to_apply: true,
+        check_ok: true, checked_at: '2026-12-06T12:50:00Z', warnings: [], update_tx: { active: false }, update_progress: {} };
+    env.routes.set('/api/update/status', reply(found));
+    const { home, answer } = listHome(t, content);
+    await home.refresh();
+    await settle();
+    const dashboard = initDashboard({ state });
+    const body = new Stub('div'); body.className = 'dashboard-body';
+    dashboard.page.querySelector('#dashboard-panel-updates').appendChild(body);
+    const unmount = mountLivePage('updates', { state, body });
+    hostLivePage('updates', new Stub('section'));
+    t.after(() => {  // with the globals they were mounted with, which the fixture has given back by then
+        const kept = { window: globalThis.window, document: globalThis.document };
+        Object.assign(globalThis, { window: env.window, document: env.document });
+        try { unmount(); dashboard.destroy(); } finally { Object.assign(globalThis, kept); }
+    });
+    const rail = () => dashboard.page.querySelector('[data-dashboard-tab="updates"]').querySelector('[data-dashboard-answer]').textContent;
+    // What Settings says when its top level changes, and again at each of its repaints: the seam first, then the page announced.
+    const level = (path) => {
+        state.settingsPath = path;
+        settingsShows(path, 'opened');
+        env.window.dispatchEvent(new CustomEvent('ouro:settings-page-shown', { detail: { path, place: 'settings' } }));
+    };
+    const pageSays = (phase) => dashboard.setTabAnswer('updates', updateReadingForDashboard(found, updateVerdict(found, phase), phase));
+    const OFFER = '7.13.3 → 7.14.0', OWED = 'The update needs a restart that could not be requested automatically';
+    assert.equal(answer('updates'), OFFER, 'the home\'s own answer: the status it read');
+    level('updates');
+    pageSays('restart_required');
+    assert.equal(answer('updates'), OWED, 'on screen under Settings: the page\'s words');
+    level('models');
+    assert.deepEqual([answer('updates'), rail()], [OWED, OWED], 'another page of Settings: both closed rows keep the restart that is owed');
+    pageSays('restarting');
+    level('models');
+    assert.deepEqual([answer('updates'), rail()], ['Restarting the server…', 'Restarting the server…'], 'and the one asked for, said while the page is away');
+    // An ordinary answer of the page is said on screen and gives way when the page leaves: the restart alone is kept.
+    pageSays('checking');
+    assert.equal(answer('updates'), OFFER, 'the restart is over and the page is away: the home\'s own answer again');
+    level('updates');
+    assert.equal(answer('updates'), 'Checking the official channel…', 'on screen it says the page\'s words');
+    level('models');
+    assert.equal(answer('updates'), OFFER, 'left: an ordinary answer is not kept');
 });
