@@ -291,7 +291,10 @@ class _LocalLaneMixin:
         (``llm_messages.alternating_turns``); None asks the route's record (``local_role_order``)."""
         normalized = self._normalize_system_message_placement(messages)
         messages, moved, notice = project_local_system_prefix(normalized)  # before the count
-        spans = system_spans(messages[0] if messages else None, _PART_JOIN)  # before the copy strips the roles
+        # Ranges before the copy strips the roles, only for the shape the join below takes whole: every block typed text.
+        head = messages[0].get("content") if messages and isinstance(messages[0], dict) else None
+        whole = isinstance(head, list) and all(isinstance(b, dict) and b.get("type") == "text" for b in head)
+        spans = system_spans(messages[0], _PART_JOIN) if whole else []
         clean_messages = normalize_replayed_tool_call_arguments(
             self._strip_openrouter_roundtrip_metadata(
                 self._copy_messages_with_cache_policy(

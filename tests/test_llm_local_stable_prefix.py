@@ -506,7 +506,8 @@ def test_each_block_s_range_is_where_its_senders_fold_puts_it(separator):
     the fold takes whole, or the message is not a system message's list of blocks."""
     from ouroboros.llm_messages import system_spans
 
-    blocks = [{"type": "text", "text": "governance", BLOCK_ROLE_KEY: "A"}, {"text": "story", BLOCK_ROLE_KEY: "B"},
+    blocks = [{"type": "text", "text": "governance", BLOCK_ROLE_KEY: "A"},
+              {"type": "text", "text": "story", BLOCK_ROLE_KEY: "B"},
               {"type": "text", "text": ""}, {"type": "text", "text": "room", BLOCK_ROLE_KEY: "C"}]
     spans = system_spans({"role": "system", "content": blocks}, separator)
     joined = separator.join(block["text"] for block in blocks)
@@ -516,6 +517,24 @@ def test_each_block_s_range_is_where_its_senders_fold_puts_it(separator):
                   {"role": "system", "content": [*blocks, "loose text"]}, {"role": "system", "content": "one"},
                   {"role": "system", "content": []}, {"role": "user", "content": blocks}, None):
         assert system_spans(other, separator) == []
+
+
+def test_the_built_in_model_records_no_ranges_for_a_system_part_its_join_drops(monkeypatch):
+    """The built-in model's join takes only parts typed text: a system message with a typeless part records no ranges
+    (they would count text the join leaves out), and its request is the one sent with the recorder silent."""
+    from ouroboros import llm_local
+
+    rows = [{"role": "system", "content": [{"type": "text", "text": "governance", BLOCK_ROLE_KEY: "A"},
+                                           {"text": "story", BLOCK_ROLE_KEY: "B"}]}, {"role": "user", "content": "Hi"}]
+    build = LLMClient.__new__(LLMClient)._build_local_candidate
+    target, payload = build(copy.deepcopy(rows), None, 512, "auto")
+    assert "system_spans" not in (target.get("wire_layout") or {}) and payload["messages"][0]["content"] == "governance"
+    monkeypatch.setattr(llm_local, "system_spans", lambda *_args: [])
+    assert build(copy.deepcopy(rows), None, 512, "auto")[1] == payload
+    typed = copy.deepcopy(rows)
+    typed[0]["content"][1]["type"] = "text"
+    monkeypatch.undo()
+    assert build(typed, None, 512, "auto")[0]["wire_layout"]["system_spans"] == [[0, 10, "A"], [12, 17, "B"]]
 
 
 @pytest.mark.parametrize("provider,base_url,local", [
