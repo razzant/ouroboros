@@ -390,7 +390,7 @@ def _held_story(count, chars, shortened):
 
 
 def test_a_default_child_starts_at_its_parents_level_of_my_story_each_shortened_record_by_its_address():
-    """Owner 6.12.2026, 1A: a default child's start holds my story no finer than its parent held it when it scheduled
+    """Owner, 6 Dec 2026: a default child's start holds my story no finer than its parent held it when it scheduled
     the child. The parent carries places and ids alone (no text, no revision), two places a run; the child's story is
     the parent's byte for byte, names every shortened record's reader and keeps the rest whole, and a roomy start
     walks from there and takes nothing back. A story held whole carries nothing; an integrating view, a nanny and an

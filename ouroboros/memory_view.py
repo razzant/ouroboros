@@ -266,7 +266,7 @@ class MemoryViewSnapshot:
     owner_words: str = ""  # the rendered block of the owner's words that caused a helper's work
     owner_words_sources: Dict[str, Any] = dataclasses.field(default_factory=dict)  # captured beside that block, never rendered
     waiting: Dict[str, Any] = dataclasses.field(default_factory=dict)
-    # A default child's start at its parent's level of my story (``memory_floor.story_floor_of``, owner 6.12.2026, 1A),
+    # A default child's start at its parent's level of my story (``memory_floor.story_floor_of``, owner, 6 Dec 2026),
     # read by every start walk (``memory_floor.inherited_pairs``); empty in every other view.
     story_floor: Dict[str, Any] = dataclasses.field(default_factory=dict)
     # The newest chronicle record this capture read (its marks among them); later mark changes reach a running

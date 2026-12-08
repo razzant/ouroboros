@@ -689,7 +689,7 @@ def kept_level(snapshot: mv.MemoryViewSnapshot, facts: Mapping[str, Any]) -> mv.
     return mv.FloorLevel(by_budget=budget)
 
 
-# A default child starts with my story no finer than I hold it when I schedule it (owner 6.12.2026, 1A): the story
+# A default child starts with my story no finer than I hold it when I schedule it (owner, 6 Dec 2026): the story
 # forms of my view as ranges of their places (``story_floor_of``), carried as the child's ``story_floor`` intent and
 # held on its captured view (``MemoryViewSnapshot.story_floor``), where every start walk reads them
 # (``inherited_pairs``). A default, never a ceiling: ``memory_view`` story true sends the story whole, false none.
@@ -793,7 +793,7 @@ def story_tokens_held(plan: Any, mode: Optional[str]) -> Optional[int]:
     """My story's tokens as the view I hold now in ``mode`` draws it (that projection's receipt, ``view_receipt``): 0
     where my view holds no story, None where no captured view of mine gives a level (none says, or its capture read no
     chronicle sequence: ``story_floor_of`` carries none). What a schedule receipt names beside a default child's story
-    (owner 6.12.2026, 1A), never an estimate of the child's own start."""
+    (owner, 6 Dec 2026), never an estimate of the child's own start."""
     core = getattr(plan, "core", None)
     if core is None or str(mode or "") not in MODES:
         return None

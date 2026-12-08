@@ -2196,7 +2196,7 @@ def row_count(receipt):
                          ids=["default", "another-field", "story-true", "story-false", "declared"])
 def test_a_default_api_child_carries_the_level_i_hold_my_story_at_and_nothing_else_does(tmp_path, monkeypatch, ask,
                                                                                         carries):
-    """Owner 6.12.2026, 1A: a default API child carries the level I hold my story at now, as places and ids (no text,
+    """Owner, 6 Dec 2026: a default API child carries the level I hold my story at now, as places and ids (no text,
     no revision), where every intent field rides: the schedule event and the task document. A memory_view that names
     the story (true sends it whole, false none) and a declared child carry nothing; nor does a session row's nanny,
     nor a parent that holds its story whole: that child's own start fits it, as before."""
@@ -2244,16 +2244,16 @@ def test_the_schedule_receipt_names_the_story_a_child_starts_with_from_my_own_me
     parent = syn.snapshot(story=story)
     level = memory_floor._elements(parent).level({("F5l", page["id"]) for page in story[:20]})
     plan, whole = syn.held_plan(parent, level), syn.held_plan(parent, memory_view.FULL_VIEW)
-    held, tail = memory_floor.story_tokens_held(plan, "max"), "(story=true sends it whole, false none)"
+    held, tail = memory_floor.story_tokens_held(plan, "max"), "estimated from characters (story=true sends it whole, false none)"
     storyless = syn.held_plan(syn.snapshot(role="nanny", story=story), memory_view.FULL_VIEW)
     unplaced = "child default; my story whole, as its start fits it: no view of mine gives a level to start it from"
-    cases = [("api_model", plan, {}, f"child default; my story at my level, {held:,} tokens as I hold it {tail}"),
-             ("api_model", whole, {}, f"child default; my story at my level, "
-                                      f"{memory_floor.story_tokens_held(whole, 'max'):,} tokens as I hold it {tail}"),
+    cases = [("api_model", plan, {}, f"child default; my story at my level, about {held:,} tokens as I hold it, {tail}"),
+             ("api_model", whole, {}, f"child default; my story at my level, about "
+                                      f"{memory_floor.story_tokens_held(whole, 'max'):,} tokens as I hold it, {tail}"),
              ("api_model", None, {}, f"{unplaced} (story=false sends none)"),
              ("api_model", syn.held_plan(parent, level, sequence=None), {}, f"{unplaced} (story=false sends none)"),
              ("api_model", plan, {"memory_view": {"story": False, "marks": "everything"}},
-              f"child default; my story at my level, {held:,} tokens as I hold it {tail}"),
+              f"child default; my story at my level, about {held:,} tokens as I hold it, {tail}"),
              ("api_model", storyless, {}, "child default; my story whole, as its start fits it: I hold none to start "
                                           "it from (story=false sends none)"),
              ("api_model", plan, {"memory_view": {"story": True}},
@@ -2299,7 +2299,7 @@ def test_a_memory_view_the_view_refuses_leaves_the_child_its_default_start_at_my
     spec, snapshot, _json = context._capture_memory_view(child, tmp_path / "world", None)
     assert spec.role == "child" and spec.story is story
     assert snapshot.story_floor == event.get("story_floor", {})
-    level = f"my story at my level, {memory_floor.story_tokens_held(plan, 'max'):,} tokens as I hold it"
+    level = f"my story at my level, about {memory_floor.story_tokens_held(plan, 'max'):,} tokens as I hold it"
     assert (level in answer) is carried, answer
 
 

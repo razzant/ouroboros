@@ -911,8 +911,8 @@ def _apply_route_checks(ctx: ToolContext, fields: Dict[str, Any], configured_sub
 
 
 def _story_floor_intent(ctx: ToolContext, fields: Dict[str, Any], *, session: bool) -> Dict[str, Any]:
-    """``{"story_floor": …}``: the level I hold my story at now, the start of a default API child (owner 6.12.2026,
-    1A; ``memory_floor.story_floor_of``), decided here alone: the schedule receipt reads what this carried. Nothing for
+    """``{"story_floor": …}``: the level I hold my story at now, the start of a default API child (owner, 6 Dec
+    2026; ``memory_floor.story_floor_of``), decided here alone: the schedule receipt reads what this carried. Nothing for
     a session row's nanny (its view holds no story), a declared child (no story) or a ``memory_view`` the view takes
     that names the story (true starts it whole, false leaves it out), nor where I hold my story whole: that child's own
     start fits it, as before. A ``memory_view`` the view refuses leaves the child its role default (``view_spec_for_task``),
