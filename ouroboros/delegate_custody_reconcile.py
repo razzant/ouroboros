@@ -172,11 +172,11 @@ def reconcile_task_runs(drive_root: Any, task_id: str, *,
     view. Cheap when the task delegated nothing. A release surface: the task's
     pending (START_REQUESTED-only) invocations are NOT replayed here — a re-POST
     starts work, and exit does not admit; they stay durable for the admitted
-    startup/periodic sweep (``reconcile_orphaned_runs``), which recovers them
-    under the same key once the owner is gone. A review panel's own pending
-    invocation, which that sweep leaves to its panel (#1006), is named here once
-    as retained, through no transport. ``gateway_factory`` defaults to
-    ``attach_only_gateway``; a kill boundary names it explicitly.
+    periodic sweep (``reconcile_orphaned_runs``; a boot runs none), which
+    recovers them under the same key once the owner is gone. A review panel's
+    own pending invocation, which that sweep leaves to its panel (#1006), is
+    named here once as retained, through no transport. ``gateway_factory``
+    defaults to ``attach_only_gateway``; a kill boundary names it explicitly.
 
     ``deliberate_terminal`` is the caller's verdict on the task's open runs: the
     terminal status a KILLING caller is about to write when that terminal is the
@@ -363,7 +363,7 @@ def _reconcile_each(drive_root: Any, runs: List[RunCustody],
     miss's replay; a row neither admits is retained. ``watched`` rows, whose owner holds
     them, are only read and bound. The registration pass at the end is
     the third duty: settlement no longer discharges project ownership, and the
-    startup/periodic sweep surface is where settled-but-owned registrations get
+    periodic sweep surface is where settled-but-owned registrations get
     their retry lane (the task-scoped surface can exit early with none open).
     Runs, pending invocations and registrations bound to a managed work engine pass
     through that engine alone, one pass per engine (``execution_domain.engine_groups``):

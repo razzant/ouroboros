@@ -992,7 +992,8 @@ def _cursor_refresh_settled_terminals(live_task_ids: Any = None) -> None:
 
 
 def _startup_custody_sweep() -> None:
-    """Both custody surfaces, swept once per generation at supervisor startup.
+    """Local custody repair, once per generation at supervisor startup, never waiting on an engine or SSH; delegated
+    runs wait for the generation's first periodic pass, due on the first tick after readiness.
 
     Live owners can survive an in-process supervisor revival. The shared
     installation daemon and those owners keep their existing custody.
