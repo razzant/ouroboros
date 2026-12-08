@@ -383,10 +383,10 @@ def test_a_wait_that_changes_without_a_transition_reaches_both_publications_at_t
     external = {"workspace_root": str(shared), "workspace_mode": "external"}
     holder = {"id": "x", "type": "task", "project_id": "p", "root_task_id": "x", "title": "Add Ollama support"}
     queued = {"id": "q", "type": "task", "project_id": "p", "root_task_id": "q", "title": "CI", "metadata": {}}
-    if change.startswith("claim"):
-        queue.PENDING.extend([{**holder, **({"_launch_claim": {"token": "t", "wid": 0}} if change == "claim_released"
-                                            else {})}, queued])
-        expected = {"lane": "project", "task_id": "x", "project_id": "p"}
+    if change.startswith("claim"):  # #4538: the claimed holder and the queued root share one folder
+        queue.PENDING.extend([{**holder, **external, **({"_launch_claim": {"token": "t", "wid": 0}}
+                                                        if change == "claim_released" else {})}, {**queued, **external}])
+        expected = {"lane": "folder", "task_id": "x", "project_id": "p", "folder": str(shared)}
     else:
         queue.RUNNING["x"] = {"task": {**holder, "project_id": "other", **external}, "worker_id": 0}
         intent = {"kind": "room_default", "project_id": "dest"} if change == "room_folder_refreshed" else None
@@ -444,10 +444,14 @@ def test_a_claim_between_two_ticks_never_leaves_a_card_body_built_from_waits_the
     monkeypatch.setattr(queue, "INITIALIZED", True, raising=False)
     monkeypatch.setattr("supervisor.message_bus.get_bridge", lambda: SimpleNamespace(broadcast=lambda frame: None))
     claim = {"token": "t", "wid": 0}
-    holder = {"id": "x", "type": "task", "project_id": "p", "root_task_id": "x", "title": "Add Ollama support"}
+    shared = root.parent / f"shared-{order}"  # #4538: the holder and the queued root share one folder
+    shared.mkdir()
+    external = {"workspace_root": str(shared), "workspace_mode": "external"}
+    holder = {"id": "x", "type": "task", "project_id": "p", "root_task_id": "x", "title": "Add Ollama support",
+              **external}
     queue.PENDING.extend([{**holder, **({"_launch_claim": claim} if order == "released_then_taken" else {})},
                           {"id": "q", "type": "task", "project_id": "p", "root_task_id": "q", "title": "CI",
-                           "metadata": {}}])
+                           "metadata": {}, **external}])
     queue_publication.publish_queue_changes()
     publisher = Publisher(str(root))
 
@@ -502,8 +506,9 @@ def test_the_ticks_wait_mark_keeps_a_pending_reason_and_a_barrier_records_the_wa
     def reason():
         return _read(root, "queue_snapshot.json")["reason"]
 
-    holder = {"task": {"id": "x", "type": "task", "project_id": "p", "root_task_id": "x"}, "worker_id": 0}
-    queue.PENDING.append({"id": "q", "type": "task", "project_id": "p", "root_task_id": "q"})
+    external = {"workspace_root": str(root.parent / "shared"), "workspace_mode": "external"}  # #4538: one folder
+    holder = {"task": {"id": "x", "type": "task", "project_id": "p", "root_task_id": "x", **external}, "worker_id": 0}
+    queue.PENDING.append({"id": "q", "type": "task", "project_id": "p", "root_task_id": "q", **external})
     with queue._queue_lock:
         queue.RUNNING["x"] = holder
         queue_publication.mark_dirty_locked("pre_restart_exit")
