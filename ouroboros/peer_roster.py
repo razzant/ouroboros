@@ -18,7 +18,7 @@ and wake sources, the owner's Pause with the author it declared, a monetary
 pause; an unrecognized reason stays ``unknown`` with that reason) -- for a root
 that waits, its ``tails`` (what of its tree still runs, typed and worded as the
 owner's card says it, ``gateway/work_status.py``) -- for a queued root another
-tree keeps out of its Project's or its folder's lane, that holder, the lane and its Project as its
+tree keeps out of its folder's lane, that holder, the lane, the folder and its Project as its
 published queue row says (``lane_wait``, ``dispatch_choice.lane_waits``) -- and the dated authored
 focus of any root that has not settled.  The task result is read per row; the
 open delegated runs are one custody read per roster.  A source a row's read could not

@@ -314,7 +314,8 @@ class WorkReason(TypedDict):
 
 class QueuedBehind(TypedDict):
     """The work a ``queued`` reason stands behind (``work_status.queued_reason``): its tree's id, the ``lane``
-    (``project`` or ``folder``, the latter with its ``folder`` path) and that work's ``name`` as the list shows it."""
+    (``folder``, with its ``folder`` path; an older wait may carry none) and that work's ``name`` as the list shows
+    it."""
 
     task_id: str
     lane: str
@@ -332,12 +333,12 @@ class PauseAuthor(TypedDict):
 
 
 class SleepWake(TypedDict):
-    """One clause of what a ``sleeping`` reason waits for (``work_status.sleep_wake``): a ``kind`` of its own selection,
+    """One clause of what a ``sleeping`` reason waits for (``model_sleep.sleep_wake``): a ``kind`` of its own selection,
     with a task's census ``name``, a ``count`` or the chosen instant ``at`` (said in the viewer's clock). A reason's
     clauses are joined by "or", its time last."""
 
-    kind: str  # task | task_or_writes | tasks | all_tasks | runs | service | reviewer | sender | mail | time
-    name: NotRequired[str]  # a chosen task's or sender's work name, as the census holds it.
+    kind: str  # task_or_writes | tasks_or_writes | task | tasks | all_tasks | runs | service | reviewer | mail | time
+    name: NotRequired[str]  # a named task's work name, as the census holds it.
     count: NotRequired[int]
     at: NotRequired[str]
 
