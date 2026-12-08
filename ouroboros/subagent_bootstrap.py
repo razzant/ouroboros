@@ -895,7 +895,7 @@ def append_startup_receipt(
     elif receipt_status == "configured_session_started":
         # A fresh start, an accepted start read queued, running or with no state, or an adopted run: the acceptance
         # and its id are established here, never that a run is going.
-        # Facts, no wait plan: the leaf reads for itself, the nanny chooses when to wait (owner 2026-12-08, 2=A).
+        # Facts, no wait plan: the leaf reads for itself, the nanny chooses when to wait (owner 2026-12-08).
         guidance = (
             "The engine accepted this start of the exact configured leaf; the receipt carries the id to supervise "
             "it by, and delegate_wait reads its state. The leaf has its assignment and its workspace to read for "

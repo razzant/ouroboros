@@ -42,7 +42,7 @@ NANO_RESIDENT_SCHEMA_TOKENS = 8_600
 # with delegate_start where the work can start an external coding session (41,920 tokens on Main's registry; the
 # seed alone 38,786), with the earlier headroom of about 1%. Standing more is a reviewed decision that raises it.
 STANDARD_STANDING_SCHEMA_TOKENS = 42_500
-# Stands in Low and Max where the work can start an external coding session itself (owner 6 Dec 2026, "2a. A");
+# Stands in Low and Max where the work can start an external coding session itself (owner 6 Dec 2026);
 # everywhere else it stays on demand: mapped in Block B, callable through call_tool, its schema shown by enable_tools.
 SESSION_STANDING_TOOL = "delegate_start"
 
