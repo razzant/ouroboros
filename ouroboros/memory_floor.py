@@ -982,37 +982,40 @@ def floor_note(level: mv.FloorLevel, *, window_tokens: Optional[int], mode: str,
     or not (``### Memory check``). The receipt is priced with every candidate and preserves a held view's frame.
     ``preference``: the steps the window and the mode budget took before a first send's preference asked for more
     (``render_view_for_mode``'s ``start_saving``), None when no such ask took a step; the window is named only for its own.
-    A child that started at its parent's level of my story names that level (``PARENT_LEVEL``) for those forms.
+    A child that started at its parent's level of my story names that level (``PARENT_LEVEL``) and its forms apart: the
+    bins, the window and the sources holding the room count only what its own walk took, as ``untold_forms`` does.
     """
     names = None if tool_names is None else tuple(tool_names)
     counts = dict(level.steps)
     asked = set(counts) - set(_COLLAPSING)
-    forms = form_counts(snapshot, level) if snapshot else {}
-    holding = snapshot and (telling_emergency(snapshot, level) or lowered_from and crowded_by_memory(max_room))
+    held, parent = {(step, ident) for step, ids in level.addressed for ident in ids}, inherited_pairs(snapshot)
+    own = _elements(snapshot).level(held - parent) if held & parent else level  # my walk's cuts, never my parent's level
+    forms = form_counts(snapshot, own) if snapshot else {}
+    holding = snapshot and (telling_emergency(snapshot, own) or lowered_from and crowded_by_memory(max_room))
     path = memory_read_path(names) if mode == "nano" else ""
     if not asked and not lowered_from and not holding:
         return f"### Memory check\nAddresses this view shows read with memory_read.\n{path}" if path else ""
     lines, name = ["### Physical floor"], mode.capitalize()  # a Low the window took from Max is Low (21.11)
     if asked:
-        parent = inherited_pairs(snapshot)  # a child's start at its parent's level of my story: never the window's cut
-        held = {(step, ident) for step, ids in level.addressed for ident in ids}
-        own = (asked & {step for step, _ident in held - parent} if preference is None
-               else set(preference) - set(_COLLAPSING))
+        took = dict(own.steps) if preference is None else {  # a preference counts my parent's forms too: not the window's
+            step: count - sum(kind == step for kind, _ident in parent) for step, count in preference.items()}
         bounds = ([PARENT_LEVEL] if held & parent else []) + ([f"the window ({window_tokens} tokens)"]
-                  if window_tokens is not None and own else []) + (
+                  if window_tokens is not None and {s for s, n in took.items() if n > 0} - set(_COLLAPSING) else []) + (
             [f"the {(budget_mode or mode).capitalize()} mode budget ({target_tokens} tokens)"] if level.by_budget else []) + (
             ["this first send's smaller view, preferred after a comparable request was refused"]
             if preference is not None else [])
         subject = " and ".join(bounds)
-        def describe(kind):
-            return ", ".join(f"{label}: {fact['lines']} lines/{fact['sources']} sources" for label, fact in forms.get(kind, {}).items()) or "none"
-        shown = (f"my telling: {describe('retold')}; host facts: {describe('host')}; "
-                 f"emergency without my telling: {describe('emergency')}" if forms else addressed_text(counts))
+        def describe(kind, counted=forms):
+            return ", ".join(f"{label}: {fact['lines']} lines/{fact['sources']} sources" for label, fact in counted.get(kind, {}).items()) or "none"
+        inherited = form_counts(snapshot, _elements(snapshot).level(held & parent)) if held & parent else {}
+        kept = ", ".join(describe(kind, inherited) for kind in ("retold", "host", "emergency") if inherited.get(kind))
+        shown = ((f"my parent's level: {kept}; " if kept else "") + f"my telling: {describe('retold')}; host facts: "
+                 f"{describe('host')}; emergency without my telling: {describe('emergency')}" if forms else addressed_text(counts))
         lines.append(f"{name} cuts{' for ' + subject if subject else ''}. Reduced forms — {shown}. Read sources with memory_read.")
         if forms.get("window"):
             lines.append(f"Window emergency over unread words: {describe('window')}; not a failure of my telling.")
     if holding:
-        lines.extend(holding_lines(holding_room(snapshot, level), short=physical_floor(snapshot, level, mode)))
+        lines.extend(holding_lines(holding_room(snapshot, level), short=physical_floor(snapshot, own, mode)))
     if lowered_from:
         lines.append(lowered_line(mode, lowered_from, max_room))
     return "\n".join(lines + [path] if path else lines)
