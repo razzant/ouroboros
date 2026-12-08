@@ -1019,6 +1019,58 @@ def test_a_receipt_that_came_after_the_card_reaches_a_reload(tmp_path_factory, m
     assert _reloaded(root, tid) == ["answer_sent"]
 
 
+@pytest.mark.parametrize("meanwhile", ["same_answer", "other_words", "other_room", "next_attempt"])
+def test_a_history_read_between_the_card_row_and_its_marker_states_only_this_answers_sending(
+        tmp_path_factory, monkeypatch, meanwhile):
+    """``_append_project`` saves the card's row, then its marker. ``/api/chat/history`` read exactly between them keeps
+    the sending its receipt proves, on Main's copy of the hidden summary too; an answer, a room or an attempt that
+    changed after the row was saved borrows nothing from it."""
+    from ouroboros import project_dialogue
+    from ouroboros.projects_registry import bind_task_to_project, create_project
+    from ouroboros.task_store import patch_document
+
+    answer, axes = _decided(tmp_path_factory, "revised")
+    root, tid = tmp_path_factory.mktemp("main-finish"), f"finish-between-{meanwhile}"
+    event = _stored(root, tid, answer, axes, chat_id=1)
+    project = create_project(root, "launch", name="Launch")
+    room = project["chat_id"] if meanwhile == "other_room" else 1
+    changes = {"other_words": {"result": answer + " Revised."}, "next_attempt": {"task_attempt": ATTEMPT + 1}}
+    append, between = project_dialogue.append_canonical_task_summary, []
+
+    def read_between(drive_root, row, **kwargs):
+        appended = append(drive_root, row, **kwargs)
+        if appended and not between and row.get("summary_kind") == "terminal_root_projection":
+            marker = load_task_result(root, tid).get("canonical_terminal_projection")
+            if meanwhile in changes:
+                patch_document(root, tid, lambda stored: {**stored, **changes[meanwhile]})
+            elif meanwhile == "other_room":
+                bind_task_to_project(root, tid, project["id"], room, origin={"absent": "system"})
+            between.append((row, marker, _history_rows(root, room, tid)))
+        return appended
+
+    assert td.register_pending_delivery(root, event)
+    assert settle_terminal_projection(root, tid) == SETTLEMENT_DEFERRED
+    with monkeypatch.context() as window:
+        window.setattr(project_dialogue, "append_canonical_task_summary", read_between)
+        assert _send(root, event, register=False) == [1], "one sending, never repeated by a read"
+    ((card, marker, rows),) = between
+    assert marker is None and _stated(card["outcome_axes"]) == ["answer_sent"], "the row is saved, its marker is not"
+    shown = [row for row in rows if isinstance(row.get("outcome_axes"), dict)]
+    if meanwhile == "same_answer":
+        assert [row for row in shown if row.get("summary_kind") == "terminal_root_projection"], rows
+        assert all(_stated(row["outcome_axes"]) == ["answer_sent"] for row in shown), shown
+        assert load_task_result(root, tid)["canonical_terminal_projection"]["answer_sent_to"] == {
+            "chat_id": 1, "delivery_id": event["delivery_id"]}
+        after = [row for row in _history_rows(root, 1, tid) if isinstance(row.get("outcome_axes"), dict)]
+        assert after and all(_stated(row["outcome_axes"]) == ["answer_sent"] for row in after), after
+        return
+    # The earlier attempt's own receipt keeps its record; the attempt that is current now takes none of it.
+    endings = [row["outcome_axes"] for row in shown if meanwhile != "next_attempt" or row.get("task_attempt") != ATTEMPT]
+    endings += [row["current_outcome"]["outcome_axes"] for row in rows
+                if isinstance(row.get("current_outcome"), dict) and row["current_outcome"].get("outcome_axes")]
+    assert endings and all("answer_sent" not in _stated(ending) for ending in endings), rows
+
+
 def _summary_reads(root, tid, chat=7):
     """What a history read shows of the task's card: each summary row's own ending and its current outcome."""
     from ouroboros.gateway.history import _assemble_history_response

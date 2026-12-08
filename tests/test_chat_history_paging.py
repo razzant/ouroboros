@@ -718,6 +718,40 @@ def test_retry_on_an_older_page_shows_the_current_answers_outbox_disposition(tmp
         assert outcomes()["outcome_phase"] == "done"
 
 
+@pytest.mark.parametrize(("chat", "attempt", "fork_attempt", "unidentified"), [
+    pytest.param(1, 2, 2, True, id="own-room-other-words"),
+    pytest.param(4, 2, 2, False, id="other-room"),
+    pytest.param(1, 1, 2, False, id="other-attempt"),
+    pytest.param(1, 2, 1, False, id="fork-lends-no-words"),
+])
+def test_a_forks_page_claims_only_a_debt_whose_answer_is_unproven(tmp_path, chat, attempt, fork_attempt, unidentified):
+    """The page shows a fork's words and one other answer of the task ran out of delivery attempts. In this room and
+    attempt it may be either revision's, so the task's card says so without naming an answer or its copy. Addressed to
+    another room or attempt it is a known different debt. A fork of an earlier attempt lends no words: the page names
+    the canonical answer, so a debt for other words belongs to a known different answer."""
+    from ouroboros.terminal_outbox import _registry_document, _registry_path
+    from supervisor.terminal_delivery import delivery_id_for
+
+    tid, words, replica = "forked-debt", "First answer", tmp_path / "child-drive"
+    write(tmp_path / "logs/chat.jsonl", [row(1, direction="system", type="task_summary", task_id=tid, task_outcome={
+        "status": "failed", "task_attempt": 1, "reason_code": "tool_error"})])
+    current = {"chat_id": 1, "task_attempt": 2, "status": "completed", "reason_code": "final_message",
+               "result": "Second answer", "drive_root": str(replica)}
+    seed_result(replica, tid, {**current, "task_attempt": fork_attempt, "result": "Answer from the replica"})
+    seed_result(tmp_path, tid, current)
+    _registry_path(tmp_path).write_text(json.dumps(_registry_document({}, [], {}, exhausted={delivery_id_for(tid, words): {
+        "task_id": tid, "chat_id": chat, "text": words, "preserved_path": "saved/first.txt",
+        "progress_meta": {"task_attempt": attempt}, "exhausted_at": "2026-11-10T12:00:00Z"}})), encoding="utf-8")
+    code, payload = request(tmp_path)
+    assert code == 200
+    [summary] = [r for r in payload["messages"] if r.get("task_id") == tid]
+    outcome = summary["current_outcome"]
+    assert outcome["task_attempt"] == 2
+    assert outcome.get("terminal_delivery") == ({"state": "exhausted", "scope": "task"} if unidentified else None)
+    assert outcome["outcome_phase"] == ("warn" if unidentified else "done")
+    assert "saved/first.txt" not in json.dumps(summary)
+
+
 @pytest.mark.parametrize("current", ["delivered", "saved", "overwritten"])
 def test_source_delivery_across_project_main_late_card_and_history(tmp_path, monkeypatch, current):
     from collections import deque

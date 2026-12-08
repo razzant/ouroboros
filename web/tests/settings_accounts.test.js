@@ -1219,17 +1219,70 @@ test('Default and named keys, fresh or saved, start without a consent and say no
     }
 });
 
-test('Remove on the built-in compatible key clears its address, key and consent; a consent the organization\'s checker reads stays', async (t) => {
-    const saved = { OPENAI_COMPATIBLE_BASE_URL: 'http://lab.lan/v1', OPENAI_COMPATIBLE_API_KEY: 'sk-lab', OPENAI_COMPATIBLE_CONTINUE_UNCONFIRMED: 'http://lab.lan/v1' };
-    for (const [checker, cleared] of [[null, Object.keys(saved)], [{ fields: ['OPENAI_COMPATIBLE_CONTINUE_UNCONFIRMED'] }, Object.keys(saved).slice(0, 2)]]) {
+/** The document of `world` with its built-in compatible key saved, its server's `facts`, and what a managed deployment's checker reads. */
+function builtinCompatible(world, { facts, checker } = {}) {
+    const read = world.state.document;
+    world.state.document = () => {
+        const document = read();
+        Object.assign(document._meta.connections.find((row) => row.id === 'openai-compatible'), { configured: true, source: 'settings', ...(facts ? { unidentified: facts } : {}) });
+        if (checker) document._meta.policy_state = { deployment: { checker } };
+        return document;
+    };
+}
+
+test('how long Ollama keeps the model loaded is asked only of a key whose server is Ollama; the choice is tested as shown, saved and read back', async (t) => {
+    const OLLAMA = { type: 'ollama', version: '0.40.16', observed_at: '2026-11-19T10:00:00Z' };
+    const keep = (world) => world.find('[data-connection-field="ollama_keep_alive"]');
+    const offered = (world) => !keep(world).closest('.form-field').hidden;
+    // The key's own last check found Ollama, or none named a program and Ollama was seen at its address: its requests go
+    // to Ollama's own API or nowhere. Another program's, an unnamed and a public server's go elsewhere.
+    for (const [facts, shown] of [[{ checked: OLLAMA }, true], [{ ollama: OLLAMA }, true], [{ ollama: OLLAMA, checked: { type: 'unknown' } }, true],
+        [{ ollama: OLLAMA, checked: { type: 'llama.cpp' } }, false], [{ checked: { type: 'LM Studio' } }, false], [{ checked: { type: 'unknown' } }, false], [{}, false], [null, false]]) {
+        assert.equal(offered((await compatiblePage(t, { unidentified: facts })).world), shown, JSON.stringify(facts));
+    }
+
+    const { world, press, type } = await compatiblePage(t, { unidentified: { checked: OLLAMA } });
+    const stored = () => world.state.values.OUROBOROS_CONNECTIONS[0].ollama_keep_alive;
+    assert.deepEqual(keep(world).querySelectorAll('option').map((option) => option.getAttribute('value')), ['', '15m', '30m']);
+    assert.equal(keep(world).value, '', 'nothing is chosen for the owner');
+    await type('ollama_keep_alive', '30m');
+    await press('[data-connection-test]');
+    assert.deepEqual(world.state.askedTests.at(-1), { provider_id: 'openai-compatible', connection: 'lab', overrides: { ollama_keep_alive: '30m' } });
+    assert.equal(stored(), undefined, 'a Test saves nothing of the form');
+    await press('[data-editor-save]');
+    assert.deepEqual([stored(), keep(world).value, offered(world)], ['30m', '30m', true]);
+    await type('ollama_keep_alive', '');
+    await press('[data-editor-save]');
+    assert.deepEqual([stored(), keep(world).value], [undefined, ''], 'given back to the server, and the row keeps no word of it');
+    await type('base_url', 'http://other.lan/v1');
+    assert.equal(offered(world), false, 'what was read at the saved address says nothing of another');
+
+    // A stored word that is none of the options shows as nothing chosen, which is how the send reads it.
+    const other = await compatiblePage(t, { unidentified: { checked: OLLAMA },
+        row: { kind: 'openai-compatible', name: 'lab', label: 'Lab', base_url: 'http://lab.lan/v1', api_key: 'sk-lab', ollama_keep_alive: '45m' } });
+    assert.equal(keep(other.world).value, '');
+
+    // The built-in key writes its flat setting; one the organization's checker sends through shows it and changes nothing.
+    for (const checker of [null, { connections: ['openai-compatible'], fields: ['OPENAI_COMPATIBLE_OLLAMA_KEEP_ALIVE'] }]) {
+        const builtin = server(t, { values: { OPENAI_COMPATIBLE_BASE_URL: 'http://lab.lan/v1', OPENAI_COMPATIBLE_API_KEY: 'sk-lab', OPENAI_COMPATIBLE_OLLAMA_KEEP_ALIVE: '15m' } });
+        builtinCompatible(builtin, { facts: { checked: OLLAMA }, checker });
+        await builtin.mount(keyPath('openai-compatible'));
+        assert.deepEqual([offered(builtin), keep(builtin).value, Boolean(keep(builtin).disabled)], [true, '15m', Boolean(checker)]);
+        if (checker) continue;
+        keep(builtin).value = '30m';
+        await builtin.container.fire('input', { target: keep(builtin) });
+        await builtin.container.fire('click', { target: builtin.find('[data-editor-save]') });
+        await settle();
+        assert.deepEqual(builtin.posts(), [{ OPENAI_COMPATIBLE_OLLAMA_KEEP_ALIVE: '30m' }]);
+    }
+});
+
+test('Remove on the built-in compatible key clears its address, key, loaded time and consent; a consent the organization\'s checker reads stays', async (t) => {
+    const saved = { OPENAI_COMPATIBLE_BASE_URL: 'http://lab.lan/v1', OPENAI_COMPATIBLE_API_KEY: 'sk-lab', OPENAI_COMPATIBLE_OLLAMA_KEEP_ALIVE: '30m',
+        OPENAI_COMPATIBLE_CONTINUE_UNCONFIRMED: 'http://lab.lan/v1' };
+    for (const [checker, cleared] of [[null, Object.keys(saved)], [{ fields: ['OPENAI_COMPATIBLE_CONTINUE_UNCONFIRMED'] }, Object.keys(saved).slice(0, 3)]]) {
         const world = server(t, { values: { ...saved } });
-        const read = world.state.document;
-        world.state.document = () => {  // the built-in key is saved; a managed deployment names what its checker reads
-            const document = read();
-            Object.assign(document._meta.connections.find((row) => row.id === 'openai-compatible'), { configured: true, source: 'settings' });
-            if (checker) document._meta.policy_state = { deployment: { checker } };
-            return document;
-        };
+        builtinCompatible(world, { checker });
         const page = await world.mount(keyPath('openai-compatible'));
         await world.container.fire('click', { target: world.find('[data-editor-remove]') });
         await settle();
