@@ -1,0 +1,282 @@
+# PR #4916 native qualification (Windows 3.10.11 cp1252, Ubuntu 3.12.15). Commit this file ALONE as
+# .github/workflows/qual-4916-folder-copy.yml in a one-parent child of the reviewed product merge commit, and push that
+# child to qual/4916-folder-copy. Wholly synthetic fixtures; no secrets; read-only token.
+# Public artifact = the repository's own safe projections only (tests/ci_evidence.py results.json/events.jsonl via
+# .github/actions/test-evidence, docs/development/14-build-and-ci.md "Reading CI failure evidence"): no raw JUnit,
+# no raw console or safe_test stream is uploaded.
+name: qual-4916-folder-copy
+'on':
+  push:
+    branches: [qual/4916-folder-copy]
+  workflow_dispatch: {}
+permissions:
+  contents: read
+concurrency:
+  group: qual-4916-${{ github.ref }}
+  cancel-in-progress: false
+env:
+  # ---- PINS: the only lines to replace after a final product delta ----------------------------------------------
+  QUAL_BASE: 1c9409c4cef17a4bca07c58bfc2072270f1c8870     # product commit's first parent (ouroboros at merge time)
+  QUAL_SOURCE: 4502312d718020404b5285d0f3b49fbca7931b14   # product commit's second parent (PR #4916 head)
+  QUAL_TREE: c542b089334ae17f124b202440470361912b121d     # product commit's tree
+  QUAL_WORKFLOW_PATH: .github/workflows/qual-4916-folder-copy.yml
+  # Required pytest nodes, "<all|windows|linux> <function-level node id>". Every parametrization of a listed function
+  # must pass setup, call and teardown; no skip, no xfail/xpass, no unmatched id. Nodes for the other OS are not
+  # requested there (named in the proof as not_applicable), never skipped.
+  QUAL_REQUIRED: |
+    all tests/test_returned_file_release.py::test_an_equal_copy_registered_at_a_returned_files_name_leaves_it_the_helpers
+    all tests/test_returned_file_release.py::test_an_equal_copy_registered_before_the_helpers_file_came_stays_the_runs_own_beside_it
+    all tests/test_returned_file_release.py::test_a_draft_comes_home_beside_a_returned_report_the_owner_freed_first
+    all tests/test_remote_folder_copy.py::test_the_prepared_folder_travels_as_plain_files_and_the_engine_copies_it
+    all tests/test_remote_folder_copy.py::test_text_and_binary_results_open_from_the_task_files_after_every_copy_is_gone
+    all tests/test_remote_folder_copy.py::test_continuing_the_released_run_carries_the_results_it_selects
+    all tests/test_remote_folder_copy.py::test_a_scoped_folder_copy_sends_only_what_its_scope_selects
+    all tests/test_remote_folder_copy.py::test_a_scope_narrower_than_the_copy_still_carries_its_explicit_selection
+    all tests/test_remote_folder_copy.py::test_a_user_file_and_a_result_of_the_same_name_both_stay_whichever_is_placed_first
+    all tests/test_remote_folder_copy.py::test_a_result_differing_from_a_registered_name_only_by_case_reads_under_that_spelling
+    all tests/test_remote_folder_copy.py::test_a_forked_runs_readers_find_the_returned_files_at_their_one_home_and_its_own_file_stays_its_own
+    all tests/test_remote_folder_copy.py::test_no_task_file_write_changes_or_removes_a_returned_file_and_a_draft_beside_it_is_written_as_ever
+    all tests/test_remote_folder_copy.py::test_a_copy_back_takes_a_name_beside_a_file_only_while_it_is_free_or_holds_these_bytes
+    all tests/test_remote_folder_copy.py::test_a_forked_runs_copy_back_never_writes_over_a_returned_file
+    all tests/test_remote_folder_copy.py::test_a_publication_stopped_between_placing_and_registering_is_completed_by_the_next_pass
+    all tests/test_remote_folder_copy.py::test_a_publication_stopped_before_its_registration_leaves_its_names_to_the_next_pass_which_registers_them
+    all tests/test_remote_folder_copy.py::test_each_result_takes_a_name_bound_to_its_bytes_once_and_never_writes_over_another
+    all tests/test_remote_folder_copy.py::test_names_a_windows_volume_refuses_are_never_offered
+    all tests/test_remote_folder_copy.py::test_a_windows_volume_without_links_renames_and_a_bad_name_stays_its_own_error
+    all tests/test_remote_folder_copy.py::test_a_volume_without_links_or_exclusive_renames_places_no_name_and_answers_why
+    all tests/test_remote_folder_copy.py::test_a_link_refused_for_a_permission_is_no_volume_without_links
+    all tests/test_remote_folder_copy.py::test_a_mac_short_of_room_keeps_the_whole_capture_owed_and_reuses_what_it_verified
+    all tests/test_remote_folder_copy.py::test_a_listing_that_cannot_come_home_is_named_by_its_answer
+    all tests/test_remote_folder_copy.py::test_a_listing_that_comes_home_on_a_later_try_settles_the_unlisted_rest_it_owed
+    all tests/test_remote_folder_copy.py::test_the_remote_sessions_card_reads_a_folder_copys_return_and_what_still_waits
+    all tests/test_remote_folder_copy.py::test_a_capture_copy_freed_before_its_publication_is_left_out_and_the_rest_is_published
+    all tests/test_remote_folder_copy.py::test_a_capture_copy_freed_while_its_bytes_come_home_again_is_never_placed_at_its_address
+    all tests/test_remote_folder_copy.py::test_a_later_wait_reads_the_task_file_names_a_background_publication_gave
+    all tests/test_remote_folder_copy.py::test_an_immutable_copy_never_replaces_an_entry_a_writer_places_first_at_its_name
+    all tests/test_remote_folder_copy.py::test_a_returned_report_the_owner_freed_is_a_named_gap_that_no_file_of_the_run_fills
+    all tests/test_remote_folder_copy.py::test_returned_files_whose_registrations_cannot_be_read_are_a_named_gap_never_none
+    all tests/test_remote_folder_copy.py::test_a_file_the_owner_let_go_after_an_earlier_try_is_neither_read_nor_placed_and_the_rest_comes_home
+    all tests/test_remote_folder_copy.py::test_a_scope_narrower_than_the_copy_promises_no_automatic_input_copies_it_leaves_out
+    all tests/test_remote_returns.py::test_scan_reads_members_one_at_a_time_and_types_each
+    all tests/test_remote_returns.py::test_frames_read_into_the_records_a_tar_gives_without_any_tarfile
+    all tests/test_remote_returns.py::test_below_the_tar_floor_an_ordinary_ignored_output_comes_back_framed_with_its_bytes
+    all tests/test_remote_returns.py::test_names_this_computer_would_not_keep_apart_are_found_by_their_names_alone
+    all tests/test_remote_returns.py::test_a_host_name_outside_a_plain_path_of_the_copy_is_never_written
+    all tests/test_delegate_input_files.py::test_repository_start_keeps_its_root_and_names_verified_copies_outside_it
+    all tests/test_child_drive_settlement.py::test_a_copy_back_held_short_names_the_childs_own_file_and_its_retry_settles_that_row
+    all tests/test_child_drive_settlement.py::test_a_file_its_copy_back_holds_pending_shows_the_failure_its_canonical_row_notes
+    all tests/test_scheduled_origin_read.py::test_a_folderless_start_refuses_while_the_origin_receipt_is_unreadable
+    all tests/test_remote_engines.py::test_a_start_in_a_declared_remote_workspace_is_promised_no_folder_beside_it
+    all tests/test_remote_readonly_folder.py::test_a_readonly_helper_stages_only_the_subfolder_it_selected
+    all tests/test_session_service_directories.py::test_a_remote_engines_facts_name_its_own_host_folders_and_never_a_shared_cache
+    all tests/test_gateway_client_contract.py::test_published_remote_return_receipt_names_an_unlisted_ending_beside_the_earlier_form
+    windows tests/test_delegate_input_files.py::test_windows_refuses_a_range_holding_a_posix_name_with_a_trailing_space_and_keeps_ordinary_ones
+    linux tests/test_remote_folder_copy.py::test_the_host_stages_a_folder_copy_whole_or_leaves_nothing_there
+    linux tests/test_remote_folder_copy.py::test_a_volume_with_neither_links_nor_exclusive_renames_keeps_results_readable_in_the_capture_after_the_discard
+    linux tests/test_remote_returns.py::test_this_computers_own_shell_as_the_host_brings_a_0600_report_and_its_evidence_in_either_envelope
+    linux tests/test_remote_engines.py::test_a_staged_copys_host_scratch_is_made_mapped_and_never_posted
+    linux tests/test_delegate_input_files.py::test_an_inert_empty_selector_keeps_a_padded_historic_name_literal
+  # A parametrization that may skip ONLY when the proof's own interpreter shows the stated condition.
+  # Format "<os> <full node id> <python boolean over errno/os/sys>"; anything else skipped fails the proof.
+  QUAL_CONDITIONAL_SKIPS: |
+    windows tests/test_remote_folder_copy.py::test_a_mac_short_of_room_keeps_the_whole_capture_owed_and_reuses_what_it_verified[EDQUOT] not hasattr(errno, "EDQUOT")
+  # Node tests (web/tests/computers.test.js, run whole); these titles must each report ok.
+  QUAL_NODE_FILE: tests/computers.test.js
+  QUAL_NODE_REQUIRED: |
+    a copy whose list of changed files never came back says how its return ended, never a count or a time
+    a copy whose list never came back settles once its files are let go: its last receipt is said and its run no longer asked
+  # ---------------------------------------------------------------------------------------------------------------
+jobs:
+  qualify:
+    if: github.ref == 'refs/heads/qual/4916-folder-copy'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: windows-latest, os_set: windows, python: '3.10.11', tar_filter: '0'}
+          - {os: ubuntu-24.04, os_set: linux, python: '3.12.15', tar_filter: '1'}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    env:
+      EXPECTED_PYTHON: ${{ matrix.python }}
+      EXPECTED_TAR_FILTER: ${{ matrix.tar_filter }}
+      OS_SET: ${{ matrix.os_set }}
+      UV_PYTHON_DOWNLOADS: never
+    steps:
+      - name: Keep Git for Windows from converting line endings at checkout
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.eol lf
+          git --version
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with: {fetch-depth: 3, persist-credentials: false}
+      # Every later step that executes repository code (tests, Node, the local action) requires this step's success:
+      # a wrong parent, tree or checkout runs nothing from it. A red pytest still leaves Node, proof and evidence to run.
+      - name: Bind workflow commit, product commit, both parents and the exact product tree
+        id: subject
+        run: |
+          set -euo pipefail
+          S="$RUNNER_TEMP/ci-evidence/subject"; mkdir -p "$S"
+          workflow=$(git rev-parse HEAD)
+          test "$workflow" = "$GITHUB_SHA"
+          test "$(git rev-list --parents -n 1 "$workflow" | wc -w | tr -d ' ')" = 2   # exactly one parent
+          product=$(git rev-parse "$workflow^1")
+          test "$(git rev-list --parents -n 1 "$product" | wc -w | tr -d ' ')" = 3    # exactly two parents
+          first=$(git rev-parse "$product^1"); second=$(git rev-parse "$product^2"); tree=$(git rev-parse "$product^{tree}")
+          test "$first" = "$QUAL_BASE"; test "$second" = "$QUAL_SOURCE"; test "$tree" = "$QUAL_TREE"
+          test "$(git cat-file -t "$second")" = commit
+          test "$(git diff --no-renames --name-status "$product" "$workflow")" = "$(printf 'A\t%s' "$QUAL_WORKFLOW_PATH")"
+          git -c core.autocrlf=false -c advice.detachedHead=false checkout --detach "$product"
+          test "$(git rev-parse HEAD^{tree})" = "$QUAL_TREE"
+          test ! -e "$QUAL_WORKFLOW_PATH"
+          git update-index -q --really-refresh
+          git diff-index --quiet HEAD --
+          test -z "$(git status --porcelain=v1 --untracked-files=all)"
+          # Line endings on disk: only paths whose attributes demand CRLF may hold it (.gitattributes: *.cmd).
+          git ls-files --eol > "$RUNNER_TEMP/eol.txt"
+          # Columns: "<i/..> <w/..> <attr/..>\t<path>"; CRLF on disk is expected only where the attribute asks for it
+          # or the index itself already holds those bytes (-text fixtures); diff-index above already proved content.
+          crlf=$(awk -F'\t' '{split($1,a," ")} a[2] ~ /^w\/(crlf|mixed)$/' "$RUNNER_TEMP/eol.txt" | wc -l | tr -d ' ')
+          unexpected=$(awk -F'\t' '{split($1,a," ")} a[2] ~ /^w\/(crlf|mixed)$/ && $1 !~ /eol=crlf/ && a[1] != "i/" substr(a[2],3)' "$RUNNER_TEMP/eol.txt" | wc -l | tr -d ' ')
+          test "$unexpected" = 0
+          printf 'workflow_sha=%s\nproduct_sha=%s\nproduct_tree=%s\nfirst_parent=%s\nsecond_parent=%s\nautocrlf=%s\ncrlf_on_disk_by_attribute=%s\ncrlf_unexpected=%s\ntracked=%s\n' \
+            "$workflow" "$product" "$tree" "$first" "$second" "$(git config --get core.autocrlf || echo unset)" \
+            "$crlf" "$unexpected" "$(wc -l < "$RUNNER_TEMP/eol.txt" | tr -d ' ')" | tee "$S/subject.txt"
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with: {python-version: '${{ matrix.python }}'}
+      - uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        with: {version: '0.12.1'}
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with: {node-version: '22'}
+      - name: Sync locked test dependencies onto the selected Python, then prove the checkout is still the product tree
+        id: sync
+        run: |
+          set -euo pipefail
+          uv sync --locked --extra browser --group dev --no-install-project --python "$(python -c 'import sys; print(sys.executable)')"
+          git update-index -q --really-refresh
+          git diff-index --quiet HEAD --
+          test -z "$(git status --porcelain=v1 --untracked-files=all)"
+      - name: Run the required pytest nodes in one bounded process
+        id: pytest
+        run: |
+          set -uo pipefail
+          unset GIT_INDEX_FILE GIT_DIR GIT_WORK_TREE PYTHONIOENCODING
+          E="$RUNNER_TEMP/ci-evidence/pytest"; raw="$RUNNER_TEMP/qual4916-private"
+          mkdir -p "$E" "$raw"
+          py=./.venv/bin/python; flags=()
+          if [[ "$RUNNER_OS" == Windows ]]; then py=./.venv/Scripts/python.exe; export PYTHONUTF8=0; flags=(-X utf8=0); fi
+          printf '%s\n' "$QUAL_REQUIRED" | awk -v os="$OS_SET" 'NF==2 && ($1=="all" || $1==os) {print $2}' > "$raw/listed.txt"
+          files=($(cut -d: -f1 "$raw/listed.txt" | sort -u))
+          test -s "$raw/listed.txt"
+          probe='import json,locale,os,platform,sys,tarfile; p=platform.python_version(); t=int(hasattr(tarfile,"data_filter")); enc=locale.getpreferredencoding(False); print(json.dumps(dict(python=p,platform=sys.platform,encoding=enc,utf8_mode=sys.flags.utf8_mode,fs_encoding=sys.getfilesystemencoding(),tar_filter=t))); assert p==sys.argv[1] and t==int(sys.argv[2]); assert os.name!="nt" or (sys.flags.utf8_mode==0 and enc.lower()=="cp1252"); import pytest; raise SystemExit(pytest.main(sys.argv[3:]))'
+          "$py" -I -B -S scripts/safe_test.py --evidence-dir "$raw/safe-test" --timeout 900 -- \
+            "$py" "${flags[@]}" -u -c "$probe" "$EXPECTED_PYTHON" "$EXPECTED_TAR_FILTER" \
+            -o addopts= -p no:cacheprovider -p no:randomly --color=no --tb=short -v -rsxX \
+            --ci-evidence-dir "$E" --ci-listed "$raw/listed.txt" "${files[@]}"
+      - name: Run the remote sessions Node tests
+        id: node
+        if: ${{ !cancelled() && steps.subject.outcome == 'success' && steps.sync.outcome == 'success' }}
+        working-directory: web
+        run: |
+          set -uo pipefail
+          N="$RUNNER_TEMP/ci-evidence/node"; raw="$RUNNER_TEMP/qual4916-private"; mkdir -p "$N" "$raw"
+          node --version | tee "$N/node-version.txt"
+          code=0   # GitHub's bash runs with -e: keep a red run's counts and exit code for the proof
+          node --test --test-reporter=tap --test-timeout=300000 "$QUAL_NODE_FILE" > "$raw/node.tap" 2>&1 || code=$?
+          printf '%s\n' "$code" > "$N/exit.txt"
+          grep -E '^# (tests|suites|pass|fail|cancelled|skipped|todo) ' "$raw/node.tap" | tee "$N/counts.txt" || true
+          grep -E '^ *(not )?ok [0-9]+ - ' "$raw/node.tap" | sed -E 's/^ *//' > "$N/results.txt" || true
+          exit "$code"
+      - name: Prove every required node and Node title actually ran and passed
+        id: proof
+        if: ${{ !cancelled() && steps.subject.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          py=./.venv/bin/python; [[ "$RUNNER_OS" == Windows ]] && py=./.venv/Scripts/python.exe
+          "$py" -I - "$RUNNER_TEMP/ci-evidence" <<'PY'
+          import errno, json, os, pathlib, re, sys
+          root = pathlib.Path(sys.argv[1]); out = root / "proof"; out.mkdir(parents=True, exist_ok=True)
+          os_set = os.environ["OS_SET"]; problems = []
+          rows = [line.split(None, 1) for line in os.environ["QUAL_REQUIRED"].splitlines() if line.strip()]
+          required = [node for scope, node in rows if scope in ("all", os_set)]
+          not_applicable = [node for scope, node in rows if scope not in ("all", os_set)]
+          conditional = {}
+          for line in os.environ.get("QUAL_CONDITIONAL_SKIPS", "").splitlines():
+              if line.strip():
+                  scope, node, cond = line.split(None, 2)
+                  if scope in ("all", os_set):
+                      conditional[node] = (cond, bool(eval(cond, {"errno": errno, "os": os, "sys": sys})))
+          try:
+              facts = json.loads((root / "pytest" / "results.json").read_text(encoding="utf-8"))
+          except (OSError, ValueError) as error:
+              facts = {}; problems.append(f"pytest results.json unreadable: {type(error).__name__}")
+          env = facts.get("environment", {})
+          if env.get("python") != os.environ["EXPECTED_PYTHON"]:
+              problems.append(f"python {env.get('python')!r} != {os.environ['EXPECTED_PYTHON']!r}")
+          if facts.get("session_exit_code") != 0: problems.append(f"session_exit_code {facts.get('session_exit_code')!r}")
+          if facts.get("collection_failures"): problems.append(f"collection_failures {facts['collection_failures']}")
+          if facts.get("collection_skips"): problems.append(f"collection_skips {facts['collection_skips']}")
+          unmatched = (facts.get("listed") or {}).get("unmatched")
+          if unmatched is None: problems.append("listed.unmatched missing: --ci-listed did not apply")
+          elif unmatched: problems.append(f"unmatched ids {unmatched}")
+          selected = facts.get("selected_nodeids") or []
+          reports = facts.get("reports") or []
+          by_node = {}
+          for row in reports: by_node.setdefault(row.get("nodeid"), []).append(row)
+          proven, allowed = {}, []
+          for base in required:
+              nodes = [n for n in selected if n == base or n.startswith(base + "[")]
+              if not nodes: problems.append(f"{base}: collected nothing"); continue
+              proven[base] = []
+              for node in nodes:
+                  own = [r for r in by_node.get(node, []) if not r.get("is_subtest")]
+                  subs = [r for r in by_node.get(node, []) if r.get("is_subtest")]
+                  phases = {r.get("phase"): r for r in own}
+                  skipped = [r for r in own + subs if r.get("outcome") == "skipped" or "wasxfail" in r]
+                  if skipped and node in conditional and conditional[node][1] and all(r.get("wasxfail") is None for r in skipped):
+                      allowed.append({"node": node, "condition": conditional[node][0]}); continue
+                  if skipped: problems.append(f"{node}: skipped or xfail/xpass {[(r.get('phase'), r.get('outcome'), r.get('wasxfail')) for r in skipped]}"); continue
+                  bad = [p for p in ("setup", "call", "teardown") if phases.get(p, {}).get("outcome") != "passed"]
+                  if bad or len(own) != 3: problems.append(f"{node}: phases {[(r.get('phase'), r.get('outcome')) for r in own]}"); continue
+                  if any(r.get("outcome") != "passed" for r in subs): problems.append(f"{node}: subtest not passed"); continue
+                  proven[base].append({"node": node, "call_seconds": phases["call"].get("duration_seconds"), "subtests": len(subs)})
+          extra = [n for n in selected if not any(n == b or n.startswith(b + "[") for b in required)]
+          if extra: problems.append(f"selected beyond the required list: {extra}")
+          for node, (cond, holds) in conditional.items():
+              if holds and not any(a["node"] == node for a in allowed) and node not in {p["node"] for v in proven.values() for p in v}:
+                  problems.append(f"{node}: conditional node neither passed nor skipped")
+          # Node: a real run of the file, every required title ok, nothing failed, skipped, todo or cancelled.
+          n = root / "node"
+          code = (n / "exit.txt").read_text().strip() if (n / "exit.txt").is_file() else "absent"
+          counts = {}
+          if (n / "counts.txt").is_file():
+              for line in (n / "counts.txt").read_text(encoding="utf-8").splitlines():
+                  key, value = line[2:].split(" ", 1); counts[key] = int(value)
+          results = (n / "results.txt").read_text(encoding="utf-8").splitlines() if (n / "results.txt").is_file() else []
+          if code != "0": problems.append(f"node exit {code}")
+          if counts.get("pass", 0) < 1 or any(counts.get(k, -1) != 0 for k in ("fail", "cancelled", "skipped", "todo")):
+              problems.append(f"node counts {counts}")
+          titles = [t for t in os.environ["QUAL_NODE_REQUIRED"].splitlines() if t.strip()]
+          node_ok = {t.strip(): any(re.fullmatch(r"ok \d+ - " + re.escape(t.strip()) + r"( # .*)?", r) for r in results) for t in titles}
+          for title, ok in node_ok.items():
+              if not ok: problems.append(f"node title not ok: {title}")
+          if any(" # SKIP" in r or " # TODO" in r for r in results): problems.append("node SKIP/TODO directive present")
+          proof = {"os_set": os_set, "python": env.get("python"), "pytest": env.get("pytest"),
+                   "required_functions": len(required), "proven_functions": sum(1 for v in proven.values() if v),
+                   "proven_cases": sum(len(v) for v in proven.values()), "proven": proven,
+                   "allowed_conditional_skips": allowed, "not_applicable_here": not_applicable,
+                   "node": {"exit": code, "counts": counts, "required_titles": node_ok},
+                   "problems": problems, "verdict": "PASS" if not problems else "FAIL"}
+          (out / "proof.json").write_text(json.dumps(proof, indent=2) + "\n", encoding="utf-8")
+          print(json.dumps({k: proof[k] for k in ("verdict", "required_functions", "proven_functions", "proven_cases", "allowed_conditional_skips", "node", "problems")}, indent=2))
+          sys.exit(0 if not problems else 1)
+          PY
+      - name: Publish safe test evidence
+        if: ${{ !cancelled() && steps.subject.outcome == 'success' }}
+        uses: ./.github/actions/test-evidence
+        with:
+          name: qual-4916-${{ matrix.os_set }}
+          passes: pytest=${{ steps.pytest.outcome }}
