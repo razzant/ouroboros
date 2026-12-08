@@ -559,49 +559,47 @@ def _retry_latched_daemon_start() -> None:
 
 def _reconcile_delegated_runs(running_task_ids: Any, *, stop_event: Any = None) -> None:
     """Settle or cancel delegated runs whose owning task is gone: the periodic sweep's step, off the loop. A boot
-    runs none; its generation's first pass, due on the first tick, follows readiness."""
-    try:
-        from ouroboros.claudexor_daemon import ensure_owned_gateway, read_owned_gateway
-        from ouroboros.delegate_custody import reconcile_orphaned_runs
-        from ouroboros.delegate_recovery import recoverable_handles, continuation_handles
-        from ouroboros.owner_wait import restore_owner_wait_allowed
-        from supervisor.queue import PENDING, _queue_lock
+    runs none; its generation's first pass, due on the first tick, follows readiness. A failure of the pass reaches
+    that step's guard (a named row and its streak); one task's terminal-result refresh stays best effort."""
+    from ouroboros.claudexor_daemon import ensure_owned_gateway, read_owned_gateway
+    from ouroboros.delegate_custody import reconcile_orphaned_runs
+    from ouroboros.delegate_recovery import recoverable_handles, continuation_handles
+    from ouroboros.owner_wait import restore_owner_wait_allowed
+    from supervisor.queue import PENDING, _queue_lock
 
-        with _queue_lock:
-            pending_waits = [dict(task) for task in PENDING if task.get("_owner_wait_resume")]
-        continued = {str(task["id"]) for task in pending_waits
-                     if restore_owner_wait_allowed(DATA_DIR, task)}
+    with _queue_lock:
+        pending_waits = [dict(task) for task in PENDING if task.get("_owner_wait_resume")]
+    continued = {str(task["id"]) for task in pending_waits
+                 if restore_owner_wait_allowed(DATA_DIR, task)}
 
-        # Zero admission wait: a daemon in its recovery-only window waits for the next sweep. Once a
-        # stop, restart or panic is in flight the factory is ATTACH-ONLY and nothing is replayed or read
-        # (one predicate, re-asked before each re-POST and each accepted-start read); the one ensure left
-        # here is the latch retry (ARCHITECTURE §9). This admitted sweep is the ONLY surface replaying an
-        # ended task's start; it reads every other owner's accepted start, a paused owner's included.
-        running = lambda: not _stop_requested(stop_event)  # noqa: E731
-        outcomes = reconcile_orphaned_runs(
-            DATA_DIR, running_task_ids=running_task_ids,
-            gateway_factory=lambda: (read_owned_gateway() if _stop_requested(stop_event)
-                                     else ensure_owned_gateway(admission_wait_sec=0)),
-            recoverable_handles=recoverable_handles(DATA_DIR) | continuation_handles(DATA_DIR, continued),
-            replay_pending=running, observe_pending=running, attach_remote=running,
-        )
-        if outcomes:
-            log.info("Delegated-run reconciliation handled %d orphan(s): %s", len(outcomes), outcomes)
-            # A run settled here may belong to a task whose stored terminal result
-            # carries an unreconciled disclosure that would lie forever (nanny-leaf
-            # S1). Audit-only refresh; never cancels.
-            from ouroboros.delegate_terminal import refresh_terminal_reconciliation
+    # Zero admission wait: a daemon in its recovery-only window waits for the next sweep. Once a
+    # stop, restart or panic is in flight the factory is ATTACH-ONLY and nothing is replayed or read
+    # (one predicate, re-asked before each re-POST and each accepted-start read); the one ensure left
+    # here is the latch retry (ARCHITECTURE §9). This admitted sweep is the ONLY surface replaying an
+    # ended task's start; it reads every other owner's accepted start, a paused owner's included.
+    running = lambda: not _stop_requested(stop_event)  # noqa: E731
+    outcomes = reconcile_orphaned_runs(
+        DATA_DIR, running_task_ids=running_task_ids,
+        gateway_factory=lambda: (read_owned_gateway() if _stop_requested(stop_event)
+                                 else ensure_owned_gateway(admission_wait_sec=0)),
+        recoverable_handles=recoverable_handles(DATA_DIR) | continuation_handles(DATA_DIR, continued),
+        replay_pending=running, observe_pending=running, attach_remote=running,
+    )
+    if outcomes:
+        log.info("Delegated-run reconciliation handled %d orphan(s): %s", len(outcomes), outcomes)
+        # A run settled here may belong to a task whose stored terminal result
+        # carries an unreconciled disclosure that would lie forever (nanny-leaf
+        # S1). Audit-only refresh; never cancels.
+        from ouroboros.delegate_terminal import refresh_terminal_reconciliation
 
-            for tid in {str(o.get("task_id") or "") for o in outcomes
-                        if o.get("task_id") and (o.get("settled") or str(
-                            o.get("action") or "") in (
-                                "absent", "cancelled", "invocation_retired"))}:
-                try:
-                    refresh_terminal_reconciliation(DATA_DIR, tid)
-                except Exception:
-                    log.debug("Sweep terminal-result refresh failed for %s", tid, exc_info=True)
-    except Exception:
-        log.debug("Delegated-run reconciliation failed", exc_info=True)
+        for tid in {str(o.get("task_id") or "") for o in outcomes
+                    if o.get("task_id") and (o.get("settled") or str(
+                        o.get("action") or "") in (
+                            "absent", "cancelled", "invocation_retired"))}:
+            try:
+                refresh_terminal_reconciliation(DATA_DIR, tid)
+            except Exception:
+                log.debug("Sweep terminal-result refresh failed for %s", tid, exc_info=True)
 
 
 def _startup_retired_settings_notice(settings: dict) -> None:
@@ -984,15 +982,13 @@ def _cursor_refresh_settled_terminals(live_task_ids: Any = None) -> None:
     settlements, earlier generations) never reappear in the orphan sweep, so their stored evidence
     would stay stale forever. Bounded to newly appended custody rows per tick; reads the same
     live-owner source as both custody surfaces (a still-billing owner defers the heal). At BOOT it
-    runs AFTER the D1a backfill (``_startup_custody_sweep``), keeping its ``boot_backfill`` attribution."""
-    try:
-        from ouroboros.delegate_terminal import refresh_recently_settled_terminals
+    runs AFTER the D1a backfill (``_startup_custody_sweep``), keeping its ``boot_backfill`` attribution.
+    A failure reaches the periodic step's guard (a named row and its streak)."""
+    from ouroboros.delegate_terminal import refresh_recently_settled_terminals
 
-        refreshed = refresh_recently_settled_terminals(DATA_DIR, live_task_ids=live_task_ids)
-        if refreshed:
-            log.info("Cursor refresh healed %d stale terminal result(s)", refreshed)
-    except Exception:
-        log.debug("Cursor terminal-refresh pass failed", exc_info=True)
+    refreshed = refresh_recently_settled_terminals(DATA_DIR, live_task_ids=live_task_ids)
+    if refreshed:
+        log.info("Cursor refresh healed %d stale terminal result(s)", refreshed)
 
 
 def _startup_custody_sweep() -> None:

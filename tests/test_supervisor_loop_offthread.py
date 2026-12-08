@@ -329,6 +329,51 @@ def test_a_raising_reap_still_reaches_the_delegated_reconcile_and_a_clean_pass_r
     assert done == ["reap", "reconcile", "cursor"] and "reap_orphaned_processes" not in sm._STEP_FAILURES
 
 
+def test_a_failing_read_below_the_real_reconcile_and_cursor_steps_is_named_failed_then_recovered(
+        quiet_tick, monkeypatch, caplog):
+    """The real reconcile and cursor helpers let a failed pass reach the step guard: a custody read that raises
+    below either is named failed in its own row, and the next pass whose read answers names it recovered."""
+    import logging
+
+    from ouroboros import delegate_custody, delegate_recovery, delegate_terminal, process_custody as pc
+
+    sm = quiet_tick
+    answers = {"reconcile": [OSError("fixture: the custody store cannot be read"), []],
+               "cursor": [OSError("fixture: the settled rows cannot be read"), 0]}
+
+    def lower_read(name):
+        def read(*args, **kwargs):
+            answer = answers[name].pop(0)
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+        return read
+
+    monkeypatch.setattr(sm, "_STEP_FAILURES", {})
+    monkeypatch.setattr(pc, "reap_orphaned_processes", lambda root, **kw: [])
+    monkeypatch.setattr(delegate_custody, "reconcile_orphaned_runs", lower_read("reconcile"))
+    monkeypatch.setattr(delegate_terminal, "refresh_recently_settled_terminals", lower_read("cursor"))
+    for name in ("recoverable_handles", "continuation_handles"):
+        monkeypatch.setattr(delegate_recovery, name, lambda *a: set())
+    for name in ("_prune_worktrees", "_prune_delegated_snapshots", "_prune_engine_runtimes"):
+        monkeypatch.setattr(sm, name, lambda: None)
+    monkeypatch.setattr(sm, "_prune_review_checkouts", lambda stop_event=None: None)
+    steps = ("reconcile_delegated_runs", "cursor_refresh_settled_terminals")
+
+    with caplog.at_level(logging.INFO, logger=sm.log.name):
+        assert sm._CUSTODY_SWEEP_LOCK.acquire(blocking=False)
+        sm._run_periodic_custody_sweep(threading.Event())
+        assert {step: sm._STEP_FAILURES.get(step) for step in steps} == dict.fromkeys(steps, 1)
+        for step in steps:
+            assert any(f"Periodic custody step {step} failed (failure 1 in a row)" in record.getMessage()
+                       for record in caplog.records if record.levelno == logging.WARNING), step
+        assert sm._CUSTODY_SWEEP_LOCK.acquire(blocking=False)
+        sm._run_periodic_custody_sweep(threading.Event())
+    assert not set(steps) & set(sm._STEP_FAILURES) and answers == {"reconcile": [], "cursor": []}
+    for step in steps:
+        assert any(f"{step} recovered after 1 failure(s)" in record.getMessage() for record in caplog.records), step
+
+
 def test_a_stop_in_flight_makes_the_sweep_gateway_attach_only(tmp_path, monkeypatch):
     """ARCHITECTURE §9 / Process Custody Rule: an `ensure` between a stop request
     and the daemon stop starts the engine the teardown is about to end. A healthy

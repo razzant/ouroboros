@@ -77,8 +77,8 @@ def test_the_boot_reconciles_no_delegated_run_and_the_periodic_step_reads_the_em
 
     seen = {}
     monkeypatch.setattr(pc, "reap_orphaned_processes", lambda root, **kw: [])
-    monkeypatch.setattr(dc, "reconcile_orphaned_runs",
-                        lambda root, **kw: seen.update(kw) or seen.setdefault("live", kw.get("running_task_ids")) or [])
+    monkeypatch.setattr(dc, "reconcile_orphaned_runs",  # no outcomes: a list, as the real one answers
+                        lambda root, **kw: seen.update(kw, live=kw.get("running_task_ids")) or [])
     monkeypatch.setattr(sm, "_installed_skill_names", lambda: None)
     sm._startup_custody_sweep()
     assert not seen, "a boot never waits on an engine or on SSH: the periodic sweep reconciles, off the loop"
