@@ -749,3 +749,95 @@ def test_tools_web_search_routes_through_net_transport_seam(monkeypatch):
     assert recorded["base_url"] == "https://api.test/v1"
     assert isinstance(recorded["timeout"], float)
     assert "seam sentinel" in result
+
+
+def test_mandatory_proxy_reaches_sync_async_and_recovery_probe(monkeypatch):
+    """An unroutable origin is reachable only through this test's local HTTP proxy."""
+    import asyncio
+    import json
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from types import SimpleNamespace
+
+    from ouroboros.llm_ollama import is_ollama
+    from ouroboros.llm_probe import upstream_transport_reachable
+
+    requests = []
+
+    class Proxy(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            pass
+
+        def do_HEAD(self):
+            requests.append(("HEAD", self.path))
+            self.send_response(204)
+            self.end_headers()
+
+        def do_GET(self):
+            requests.append(("GET", self.path))
+            self.send_response(404)
+            self.end_headers()
+
+        def do_POST(self):
+            requests.append(("POST", self.path))
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            reply = json.dumps({
+                "id": "fixture", "object": "chat.completion", "created": 0, "model": body["model"],
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "OK"},
+                             "finish_reason": "stop"}],
+            }).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(reply)))
+            self.end_headers()
+            self.wfile.write(reply)
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Proxy) as proxy:
+        thread = threading.Thread(target=proxy.serve_forever, daemon=True)
+        thread.start()
+        try:
+            proxy_url = f"http://127.0.0.1:{proxy.server_port}"
+            _clear_proxy_env(monkeypatch)
+            monkeypatch.setenv("http_proxy", proxy_url)
+            monkeypatch.setenv("no_proxy", "127.0.0.1,localhost")
+            monkeypatch.setenv(net_transport.MODEL_PROXY_REQUIRED_ENV, "1")
+            target = _target() | {
+                "base_url": "http://model.invalid/v1", "provider": "openai-compatible",
+            }
+            message = {"role": "user", "content": "fixture"}
+
+            sdk, http = net_transport.make_no_proxy_client(target, timeout=2)
+            with http:
+                reply = sdk.chat.completions.create(model="fixture", messages=[message])
+                assert reply.choices[0].message.content == "OK"
+
+            async def ask():
+                sdk, http = net_transport.make_no_proxy_async_client(target, timeout=2)
+                async with http:
+                    reply = await sdk.chat.completions.create(model="fixture", messages=[message])
+                    assert reply.choices[0].message.content == "OK"
+
+            asyncio.run(ask())
+            llm = SimpleNamespace(
+                _resolve_remote_target=lambda _model: target, _no_proxy_timeout=LLMClient._no_proxy_timeout,
+            )
+            evidence = upstream_transport_reachable(llm, "openai-compatible::fixture", timeout=2)
+            assert evidence["kind"] == "upstream_http"
+            assert evidence["status_code"] == 204
+            assert evidence["observed_at"]
+            assert is_ollama(
+                {**target, "base_url": "http://model.internal/v1",
+                 "continue_unconfirmed": "http://model.internal/v1", "settings_test": True},
+                no_proxy=True, before_send=True,
+            ) is False
+            assert requests == [
+                ("POST", "http://model.invalid/v1/chat/completions"),
+                ("POST", "http://model.invalid/v1/chat/completions"),
+                ("HEAD", "http://model.invalid/v1"),
+                ("GET", "http://model.internal/api/version"),
+                ("GET", "http://model.internal/props"),
+                ("GET", "http://model.internal/api/v0/models"),
+            ]
+        finally:
+            proxy.shutdown()
+            thread.join()

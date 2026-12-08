@@ -12,6 +12,8 @@ Enforcement: CI's `size_ratchet` lane (ARCHITECTURE §8) checks a post-merge win
 
 ### Paying down a size cap
 
+Unchanged upstream Python under `devtools/**/vendor/` is outside the module inventory; first-party devtools and runtime `vendor/` paths remain counted. Keep upstream revision and license beside these sources rather than splitting them to fit our size limits.
+
 When a change hits a band, hard cap, function gate, byte debt, the size rule of `BIBLE.md`, the prompts or the Body Map, or a chapter's one-read band, pay where the change lives by removing what readers no longer need. In code, leave fewer concepts, branches and state: simplify control/data flow, delete dead code and unused re-exports (a presence-only test is not a consumer), reuse an existing SSOT. In books, `BIBLE.md` or prompts, remove stale descriptions, history, facts owned elsewhere or mechanism detail moved to module docstrings/tests; a chapter past one read splits by subject with its reasons kept. Judge rewording by clarity with every fact, reason and qualifier preserved, never by saved bytes, and never cut what a chapter's H1 introduction tells of its part (the Body Map shows it to every mind) to pay. Extraction is the last resort, valid only for a natural boundary that stays correct far below the cap (own reason to change, explicit contract, real caller, no back-import). Tighter formatting, cap-driven buckets, one-caller passthroughs, or bytes bought by dropping contract-bearing comments, docstrings, messages, tests, reasons or qualifiers are defects (BIBLE P7). When nothing honest fits, record a band reason or request `book-growth`; hard caps, function gates and byte debt admit no new entries. Enforcement: CHECKLISTS item 27 `size_cap_paydown`.
 
 ### Pragmatic SOLID

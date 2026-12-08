@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import contextlib
 import contextvars
+import os
 import socket
 import sys
 import threading
@@ -787,21 +788,41 @@ def _keyless_client_class(base, async_client: bool):
     return client
 
 
+MODEL_PROXY_REQUIRED_ENV = "OUROBOROS_MODEL_PROXY_REQUIRED"
+
+
+def model_proxy_required() -> bool:
+    """Whether the launcher requires model clients to honor the environment proxy."""
+    return os.environ.get(MODEL_PROXY_REQUIRED_ENV) == "1"
+
+
+def _one_shot_model_transport(target: Mapping[str, Any], *, async_client: bool = False) -> dict[str, Any]:
+    if model_proxy_required():
+        # Explicit transports disable httpx's environment proxy mounts.
+        return {"trust_env": True, **verify_kwargs()}
+    from ouroboros.llm_openai_compatible import local_server_route
+
+    return {
+        "trust_env": False,
+        "mounts": {},
+        "transport": (cuttable_transport if local_server_route(target) else remote_httpx_transport)(
+            async_client, trust_env=False),
+    }
+
+
 def make_no_proxy_client(target: Dict[str, Any], timeout: Any) -> Tuple[Any, Any]:
-    """Per-call OpenAI client fully isolated from proxy/SSL environment; a route to the person's own model sends on a
-    ``cuttable_transport`` (a forked macOS worker's sends take this client: ``utils.transport_no_proxy``).
+    """Per-call OpenAI client isolated from the proxy/SSL environment unless the launcher requires a proxy
+    (``model_proxy_required``); a route to the person's own model sends on a ``cuttable_transport`` (a forked macOS
+    worker's sends take this client: ``utils.transport_no_proxy``).
 
     ``timeout`` is the caller's explicit per-call bound (an ``httpx.Timeout``
     or a float); no default is applied here.
     """
     import httpx
-    from ouroboros.llm_openai_compatible import local_server_route
 
     http_client = httpx.Client(
-        trust_env=False,
-        mounts={},
         timeout=timeout,
-        transport=(cuttable_transport if local_server_route(target) else remote_httpx_transport)(trust_env=False),
+        **_one_shot_model_transport(target),
     )
     oa_client = new_openai_client(
         target,
@@ -820,13 +841,10 @@ def make_no_proxy_async_client(target: Dict[str, Any], timeout: Any) -> Tuple[An
     ``timeout`` is the caller's explicit per-call bound, as above.
     """
     import httpx
-    from ouroboros.llm_openai_compatible import local_server_route
 
     http_client = httpx.AsyncClient(
-        trust_env=False,
-        mounts={},
         timeout=timeout,
-        transport=(cuttable_transport if local_server_route(target) else remote_httpx_transport)(True, trust_env=False),
+        **_one_shot_model_transport(target, async_client=True),
     )
     oa_client = new_openai_client(
         target, async_client=True,

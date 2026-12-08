@@ -120,6 +120,13 @@ def test_module_scope_includes_devtools_and_leaves_test_modules_out(tmp_path: Pa
     assert collect_size_ratchet_inventory(tmp_path).giant_paths == frozenset({"devtools/helper.py"})
 
 
+def test_upstream_devtools_vendor_exemption_keeps_runtime_modules_counted(tmp_path: Path) -> None:
+    paths = ["devtools/benchmarks/example/vendor/upstream.py", "ouroboros/vendor/local.py", "vendor/local.py"]
+    for path in paths:
+        _write_lines(tmp_path / path, MAX_MODULE_LINES + 1)
+    assert collect_size_ratchet_inventory(tmp_path).giant_paths == frozenset(paths[1:])
+
+
 def test_default_inventory_sees_untracked_but_injected_inventory_does_not(tmp_path: Path) -> None:
     _write_lines(tmp_path / "tracked.py", 1)
     _write_lines(tmp_path / "new.py", 1)
@@ -1557,6 +1564,7 @@ def test_generator_writes_a_validated_candidate(tmp_path: Path, monkeypatch: pyt
 def test_health_metrics_use_the_same_inventory(tmp_path: Path) -> None:
     (tmp_path / "runtime.py").write_text("def f():\n    return 1\nvalue = f()\n", encoding="utf-8")
     _write_lines(tmp_path / "devtools" / "large.py", 4)
+    _write_lines(tmp_path / "devtools" / "vendor" / "upstream.py", 1530)
     _write_lines(tmp_path / "web" / "modules" / "view.js", 5)
 
     inventory = collect_size_ratchet_inventory(tmp_path)

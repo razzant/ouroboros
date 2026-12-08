@@ -49,14 +49,15 @@ def _client_options(target, no_proxy, timeout, *, async_client=False):
     server directly (``net_transport.reaches_directly``: ``no_proxy``, the one the send's check recorded on the target
     as ``ollama_probe_no_proxy``, which the queue reads too)."""
     from ouroboros.credential_refusal import require_key
-    from ouroboros.net_transport import cuttable_transport, reaches_directly, verify_kwargs
+    from ouroboros.net_transport import cuttable_transport, model_proxy_required, reaches_directly, verify_kwargs
     require_key(target)
     headers = dict(target.get("default_headers") or {})
     if str(target.get("api_key") or "").strip():
         headers["Authorization"] = "Bearer " + target["api_key"]
+    trust_env = model_proxy_required() or not no_proxy
     direct = reaches_directly(target, no_proxy)
-    return dict(headers=headers, trust_env=not no_proxy, follow_redirects=False, timeout=llm_transport_timeout_sec(timeout),
-                **({"transport": cuttable_transport(async_client, trust_env=not no_proxy)} if direct else verify_kwargs()))
+    return dict(headers=headers, trust_env=trust_env, follow_redirects=False, timeout=llm_transport_timeout_sec(timeout),
+                **({"transport": cuttable_transport(async_client, trust_env=trust_env)} if direct else verify_kwargs()))
 
 
 _rejected = OrderedDict()  # identity -> monotonic expiry of a "not Ollama" verdict
