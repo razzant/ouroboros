@@ -1168,7 +1168,7 @@ test('the open spending Details say the host\'s causes again in place; a place k
 });
 
 test('a language change says an open focus wake\'s head again around its place and sender: the same nodes, whichever side the name stands', async (t) => {
-    const focus = { ...wake('w-focus-bot'), chatId: 1099511627777, phase: 'running' };
+    const focus = { ...wake('w-focus-bot'), chatId: 1099511627777, phase: 'working' };
     const { mount, document, speak, keys } = await languageTab(t, { read: async () => ({ ...full(), recentWakes: [focus] }) });
     const row = mount.querySelector('[data-wake="w-focus-bot"]'), head = row.querySelector('.consciousness-wake-head');
     const more = row.querySelector('.consciousness-wake-more');
