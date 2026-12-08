@@ -102,8 +102,8 @@ def repair_call_available(ctx: Any, tool: str) -> bool:
     where a consciousness schema still shows it), in a subagent profile's set, and granted by a Presence ceiling with
     no host-bound arguments (a bound call is not the call the text would name). For a caller outside those profiles it
     answers True for any tool that is not withheld; one outside the core tools (``tool_capabilities.CORE_TOOL_NAMES``)
-    is loaded on demand, so a reply naming it says that ``enable_tools`` loads it where that call is the caller's too
-    (``not_text_refusal``)."""
+    is loaded on demand, so a reply naming it says that ``enable_tools`` gives its call schema where that call is the
+    caller's too (``not_text_refusal``)."""
     from ouroboros.contracts.task_contract import canonical_tool_name
     from ouroboros.presence_authority import presence_ceiling_from_context
     from ouroboros.tool_access_roots import active_tool_profile
@@ -126,7 +126,9 @@ def not_text_refusal(ctx: Any, shown: str, root: str, path: str, target: Any, ex
     """read_file's published refusal of a file that is not UTF-8 text (``shown``, as read_file names it): what its first
     bytes say it is (``archive_reader.byte_kind``) and, only where this caller may call it, the reader that opens that
     kind; the ZIP call keeps the read's ``root``, ``path`` and a skill payload's ``selectors``. A reader outside the
-    core tools also says that ``enable_tools`` loads it, only where that is the caller's too."""
+    core tools also says that ``enable_tools`` gives its call schema (true of a staged load and of the text gateway,
+    whose tools stay fixed), only where that is the caller's too. A container whose header does not tell its tracks is
+    sent to the frame cutter as a try."""
     from ouroboros import work_domain
     from ouroboros.archive_reader import byte_kind
     from ouroboros.tool_capabilities import CORE_TOOL_NAMES
@@ -140,10 +142,11 @@ def not_text_refusal(ctx: Any, shown: str, root: str, path: str, target: Any, ex
                                                  f"{selectors}) lists it and reads one member's text"),
                "a PDF": ("extract_pdf_text", f"extract_pdf_text(path={where}) reads its text layer"),
                "image": ("view_image", f"view_image(path={where}) shows it"),
-               "video": ("extract_video_frames", f"extract_video_frames(path={where}) cuts still frames from it")}
+               "video": ("extract_video_frames", f"extract_video_frames(path={where}) can try to cut still frames "
+                                                   "from it if it carries pictures")}
     tool, call = readers.get(kind) or readers.get(media) or ("", "")
     if tool and tool not in CORE_TOOL_NAMES and repair_call_available(ctx, "enable_tools"):
-        call += f' (enable_tools(tools="{tool}") loads it)'  # an on-demand reader
+        call += f' (enable_tools(tools="{tool}") gives its call schema)'  # an on-demand reader
     named = f"; {call}" if tool and repair_call_available(ctx, tool) else ""
     return _publish_tool_result(ctx, ToolResult(status="error", code="LEGACY_TOOL_ERROR", text=(
         f"⚠️ READ_FILE_ERROR: {shown} is not UTF-8 text"

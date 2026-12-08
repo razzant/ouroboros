@@ -440,12 +440,13 @@ def test_read_file_names_the_archive_reader_and_read_archive_keeps_read_file_adm
 def test_read_files_pointer_names_a_reader_only_where_its_caller_holds_it(world):
     """K14: the kind comes from the first bytes (``archive_reader.byte_kind``), never the name, and a reader is named
     only where the caller may call it (``arg_feedback.repair_call_available``). The ordinary author keeps its calls,
-    and each reader outside the core tools carries the enable_tools clause (view_image, a core tool, none); a read-only
-    actor whose task withholds enable_tools (a native reviewer's shape) gets read_archive with its root and no clause;
-    one whose task withholds the readers gets each kind and no call. WebP, a BMP with its bitmap header and TIFF point
-    at view_image; an MP4, WebM or Ogg file, whose header does not tell its tracks, is named as that container and
-    pointed at extract_video_frames; a sound file is only named; an unknown kind keeps the decoder's own words, and a
-    Latin-1 table that merely begins "BM25" is such an unknown, never a BMP."""
+    and each reader outside the core tools carries the enable_tools clause in words true on every route (it gives the
+    call schema; a text gateway keeps its tools fixed), view_image, a core tool, none; a read-only actor whose task
+    withholds enable_tools (a native reviewer's shape) gets read_archive with its root and no clause; one whose task
+    withholds the readers gets each kind and no call. WebP, a BMP with its bitmap header and TIFF point at view_image;
+    an MP4, WebM or Ogg file, whose header does not tell its tracks, is named as that container and pointed at
+    extract_video_frames as a try (it may hold no picture); a sound file is only named; an unknown kind keeps the
+    decoder's own words, and a Latin-1 table that merely begins "BM25" is such an unknown, never a BMP."""
     from ouroboros.contracts.task_constraint import TaskConstraint
     from ouroboros.tool_capabilities import CORE_TOOL_NAMES
 
@@ -476,13 +477,15 @@ def test_read_files_pointer_names_a_reader_only_where_its_caller_holds_it(world)
             head = f"⚠️ READ_FILE_ERROR: active_workspace:{name} is not UTF-8 text (it is {kind})"
             if reader and label != "readers":
                 assert said.startswith(f"{head}; {reader}(path="), (label, said)
-                loads = f'(enable_tools(tools="{reader}") loads it).'
+                loads = f'(enable_tools(tools="{reader}") gives its call schema).'
                 assert said.endswith(loads) == (label == "author" and reader not in CORE_TOOL_NAMES), (label, said)
+                tried = "can try to cut still frames from it if it carries pictures" in said
+                assert "loads it" not in said and tried == (reader == "extract_video_frames"), (label, said)
             else:
                 assert said == head + ".", (label, said)
         zipped = registry.execute("read_file", {"path": "bundle.dat"})
         assert ('read_archive(root="active_workspace", path="bundle.dat") lists it' in zipped) == (label != "readers")
-        assert ('enable_tools(tools="read_archive") loads it' in zipped) == (label == "author"), (label, zipped)
+        assert ('enable_tools(tools="read_archive") gives its call schema' in zipped) == (label == "author"), zipped
         assert "(UnicodeDecodeError: 'utf-8' codec can't decode byte 0xff" in registry.execute(
             "read_file", {"path": "blob.dat"})
         table = registry.execute("read_file", {"path": "bm25.csv"})

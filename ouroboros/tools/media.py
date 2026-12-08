@@ -582,8 +582,9 @@ def get_tools() -> List[ToolEntry]:
                 "description": (
                     "Extract still frames from a local video file using ffmpeg when available. "
                     "Each call writes its frames into a new directory under artifact_store/video_frames (a review "
-                    "episode's: its own scratch; earlier extractions are kept) and returns their paths for view_image. "
-                    "PREFER this + view_image for any question about a video's VISUAL content (what is shown, "
+                    "episode's: its own scratch; earlier extractions are kept) and returns their paths: one JPEG per "
+                    "requested timestamp, the picture the video shows at that moment. "
+                    "PREFER these frames for any question about a video's VISUAL content (what is shown, "
                     "colors, counts, text on screen) — a clean extracted frame beats a browser screenshot of a "
                     "compressed player, and transcripts carry no visuals at all. "
                     "Returns a typed EXTRACT_VIDEO_FRAMES_UNAVAILABLE notice when ffmpeg or the file is unavailable."

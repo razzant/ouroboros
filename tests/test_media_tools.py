@@ -315,10 +315,13 @@ def test_extract_video_frames_unavailable_hints_cv2_workaround(monkeypatch):
 
 def test_no_ffmpeg_names_the_run_script_workaround_only_to_a_caller_that_holds_run_script(tmp_path, monkeypatch):
     """K14: a read-only child holds extract_video_frames and no run_script, so its notice names no door; a caller
-    that holds run_script but not view_image is given the workaround without the viewer."""
+    that holds run_script but not view_image is given the workaround without the viewer. The description every
+    caller receives names no viewer either (Astra r2): it says what the returned paths are."""
     from ouroboros.contracts.task_constraint import TaskConstraint
     from ouroboros.tools.registry import ToolContext
 
+    described = next(entry.schema["description"] for entry in media.get_tools() if entry.name == "extract_video_frames")
+    assert "view_image" not in described and "one JPEG per requested timestamp" in described, described
     monkeypatch.setattr(media, "_resolve_ffmpeg", lambda: None)
     author = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id="author")
     blind = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id="blind",
