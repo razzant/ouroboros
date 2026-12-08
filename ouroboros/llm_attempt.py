@@ -37,7 +37,7 @@ from ouroboros.transport_custody import (  # noqa: F401 -- shared with the catal
 from ouroboros.request_wire_contract import physical_candidate_bytes as _canonical_candidate_bytes
 from ouroboros.request_wire_recovery import prepare_wire_payload_for_send
 from ouroboros.transport_custody import (  # noqa: F401 -- consumers import these two scopes through this module
-    ProcessingNotStarted, ProviderNotDispatched, YieldedToOwnerTurn, is_loopback_base_url,
+    ProcessingNotStarted, ProviderNotDispatched, YieldedToOwnerTurn, attempt_end_known, is_loopback_base_url,
     is_processing_refusal, physical_attempt_tracker, single_physical_send,
     single_physical_send_active, track_physical_attempts)
 from ouroboros.tool_result_record import TOOL_RESULT_RECORD_KEY
@@ -959,7 +959,8 @@ def _execute_candidate(request: AttemptRequest, send: Any, before_dispatch: Any)
     """Keep existing two-argument injected executors usable. A send that gave a local engine to a turn the owner
     awaits (``YieldedToOwnerTurn``, settled with no answer) goes again: the same prepared request as a new physical
     attempt behind that turn in the model's queue, past the same controls and its admission after a wait, spending no
-    retry, backoff, cooldown or fallback. One strict send (``single_physical_send``) is never repeated."""
+    retry, backoff, cooldown or fallback. One strict send (``single_physical_send``) is never repeated, nor a yield
+    whose settlement the ledger did not record (``attempt_end_known``): that attempt stays open, unsettled."""
     from ouroboros._usage_wait import retry_presend
     sent, prepared = _deadline_checked_send(send, before_dispatch)
     while True:
@@ -969,8 +970,9 @@ def _execute_candidate(request: AttemptRequest, send: Any, before_dispatch: Any)
             if "before_dispatch" not in inspect.signature(execute_physical_attempt).parameters:
                 return execute_physical_attempt(request, sent)
             return execute_physical_attempt(request, sent, before_dispatch=prepared)
-        except YieldedToOwnerTurn:
-            if single_physical_send_active():
+        except YieldedToOwnerTurn as yielded:
+            capture = vars(yielded).get("physical_attempt_capture")  # its own settlement, as the ledger recorded it
+            if single_physical_send_active() or not attempt_end_known(capture, yielded):
                 raise
 
 
@@ -985,8 +987,9 @@ async def _execute_candidate_async(request: AttemptRequest, send: Any, before_di
             if "before_dispatch" not in inspect.signature(execute_physical_attempt_async).parameters:
                 return await execute_physical_attempt_async(request, sent)
             return await execute_physical_attempt_async(request, sent, before_dispatch=prepared)
-        except YieldedToOwnerTurn:
-            if single_physical_send_active():
+        except YieldedToOwnerTurn as yielded:
+            capture = vars(yielded).get("physical_attempt_capture")  # its own settlement, as the ledger recorded it
+            if single_physical_send_active() or not attempt_end_known(capture, yielded):
                 raise
 
 

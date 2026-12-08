@@ -100,6 +100,36 @@ def test_the_same_prepared_request_goes_again_after_each_yield_but_never_under_o
     assert len(sent) == 1
 
 
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_a_yield_whose_settlement_was_not_recorded_is_not_sent_again(tmp_path, monkeypatch, scope, asynchronous):
+    """Review r6 (Astra): the same request goes again only once its yielded attempt is recorded settled. When that
+    ledger write fails, the attempt stays dispatched, the yield goes on as an unsettled outcome (the existing
+    unknown-outcome path), and nothing is sent a second time over an attempt left open."""
+    name = "execute_physical_attempt_async" if asynchronous else "execute_physical_attempt"
+    monkeypatch.setattr(llm_attempt, name, functools.partial(getattr(ua, name), extractor=_extract))
+    transition = ua._transition
+
+    def failing(reservation, state, **fields):
+        if state == "settled" and fields.get("settle_reason") == YieldedToOwnerTurn.code:
+            raise OSError("the ledger write of this settlement failed")
+        return transition(reservation, state, **fields)
+
+    monkeypatch.setattr(ua, "_transition", failing)
+    send, sent = _yields(1)
+    request = ua.AttemptRequest(model="m", provider="local", reservation_usd=.2)
+
+    async def sender():
+        return send()
+
+    with ua.usage_scope(scope), pytest.raises(YieldedToOwnerTurn) as raised:
+        if asynchronous:
+            asyncio.run(llm_attempt._execute_candidate_async(request, sender, None))
+        else:
+            llm_attempt._execute_candidate(request, send, None)
+    assert len(sent) == 1 and [row["state"] for row in attempt_rows_in_start_order(tmp_path)] == ["dispatched"]
+    assert outcome_unknown_on_chain(raised.value) is True
+
+
 def test_route_counts_leave_a_yielded_attempt_out(tmp_path, monkeypatch, scope):
     """``route_inspection``: a send cut for the owner's turn and sent again is neither an accepted, a failed nor an
     unresolved call of its route; its answered repeat is the call."""
