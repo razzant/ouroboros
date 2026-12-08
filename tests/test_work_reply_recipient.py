@@ -12,10 +12,15 @@ import types
 
 import pytest
 
+from ouroboros import dialogue_store as ds
 from ouroboros import owner_relay, work_reply
+from ouroboros.chat_chain import format_address, row_address
+from ouroboros.chat_references import ingress_reply
 from ouroboros.conversation_lease import follow_loop_admission, open_author_intake, root_intake
 from ouroboros.owner_mailbox import _mailbox_path
+from ouroboros.owner_quiz import quiz_states, record_asked, record_publication
 from ouroboros.owner_relay import ROUTED_BY_HEAD
+from ouroboros.projects_registry import create_project
 from ouroboros.server_routing_context import RootSnapshot
 from ouroboros.task_results import write_task_result
 
@@ -1214,3 +1219,53 @@ def test_consciousness_off_preserves_owner_work_stops_closed_and_passive_observe
     work_reply.carry_reply_context(world.ctx, roots, 1, delivery)
     assert [r["host_carried"] for r in _mail(world, "obs-owner")] == [{"went_to": "target", "context_only": True}]
     assert not _mail(world, "obs-auto")
+
+
+def _row(root, chat_id, text, ts, **extra):
+    row = ds.append(root, "chat", {"chat_id": chat_id, "ts": ts, "text": text, **extra}, feed=True).row
+    return format_address(row_address(row))
+
+
+def _ask(root, asker, chat_id, quiz_id="route"):
+    """``asker``'s question published as ``message_bus.send_quiz`` stores it: its card's row address."""
+    record_asked(root, asker, quiz_id=quiz_id, question="Which route?", options=["River", "Weir"],
+                 wait_for_answer=True, chat_id=chat_id)
+    record_publication(root, asker, quiz_id, chat_id)
+    return _row(root, chat_id, "Which route?", "2026-11-30T09:00:00+00:00", direction="out", type="quiz",
+                task_id=asker, client_message_id=f"quiz_publication:{asker}:{quiz_id}",
+                quiz={"quiz_id": quiz_id, "options": [{"label": "River"}, {"label": "Weir"}], "state": "open"})
+
+
+def test_a_reply_to_a_question_reaches_its_asking_work_as_the_works_card_and_rows_do(world):
+    """A whole-row Reply to a question card resolves, like the work's card and its other rows, to the work that asked
+    it, whose mailbox takes the words; a Reply answers nothing: the question stays open."""
+    room = create_project(world.root, "survey", name="Survey notes", origin="owner_ui")["chat_id"]
+    _running(world, {"id": "asker", "chat_id": room, "delegation_role": "root", "root_task_id": "asker"})
+    assert open_author_intake(world.root, "asker", "work:asker", attempt=1)
+    question = _ask(world.root, "asker", room)
+    note = _row(world.root, room, "Counting herons at the weir first.", "2026-11-30T08:55:00+00:00",
+                direction="out", task_id="asker", type="proactive_message")
+    plain = _row(world.root, room, "The bank closes at noon.", "2026-11-30T08:50:00+00:00", direction="in")
+    verdicts = {name: ingress_reply(world.root, {"reply_to": address}, route_work=True)
+                for name, address in (("question", question), ("note", note), ("card", "task:asker"), ("plain", plain))}
+    assert (verdicts["question"]["address"], verdicts["question"]["kind"]) == (question, "question")
+    assert {name: (v.get("work_task_id"), v.get("ordinary")) for name, v in verdicts.items()} == {
+        "question": ("asker", None), "note": ("asker", None), "card": ("asker", None), "plain": (None, True)}
+    outcomes = [work_reply.route_work_reply(world.ctx, verdicts[name], {"chat_id": room, "row_sha256": sha * 64}, None)
+                for name, sha in (("question", "a"), ("note", "b"), ("card", "c"))]
+    assert [delivery.outcome for delivery in outcomes] == ["delivered"] * 3
+    assert [row.get("work_reply") for row in _mail(world, "asker")] == [True] * 3
+    block = quiz_states(world.root, "asker")["route"]
+    assert block["state"] == "open" and "answered_index" not in block and not block.get("comment")
+
+
+def test_a_direct_main_turns_question_takes_its_reply_as_an_ordinary_turn_like_its_other_rows(world):
+    write_task_result(world.root, "turn", "running", chat_id=1, title="turn", _is_direct_chat=True)
+    question = _ask(world.root, "turn", 1, quiz_id="digest")
+    answer = _row(world.root, 1, "Here is the tally so far.", "2026-11-30T08:58:00+00:00", direction="out", task_id="turn")
+    verdicts = {name: ingress_reply(world.root, {"reply_to": address}, route_work=True)
+                for name, address in (("question", question), ("answer", answer))}
+    assert verdicts["question"]["kind"] == "question"
+    assert {name: (v.get("work_task_id"), v.get("ordinary")) for name, v in verdicts.items()} == {
+        "question": (None, True), "answer": (None, True)}
+    assert quiz_states(world.root, "turn")["digest"]["state"] == "open"

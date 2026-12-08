@@ -12751,6 +12751,11 @@ html[data-layout="stack"] .project-panel {
     margin-inline-end: calc((var(--space-5) + var(--chat-message-actions-gap)) * (2 + var(--chat-message-extra-actions, 0))
         - var(--chat-message-actions-gap));
 }
+/* A question card's row has no Copy (its words are a form): Reply and the registered actions alone. */
+.chat-bubble.has-reply:not(.has-copy) > .chat-quiz-card ~ .msg-time {
+    margin-inline-end: calc((var(--space-5) + var(--chat-message-actions-gap)) * (1 + var(--chat-message-extra-actions, 0))
+        - var(--chat-message-actions-gap));
+}
 
 /* The message a quote points at: a calm ring for a moment, a keyboard ring while it holds focus. */
 @keyframes chat-quote-target {

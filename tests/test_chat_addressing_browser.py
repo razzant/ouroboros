@@ -706,3 +706,114 @@ def test_ordinary_addressing_card_tracks_real_work_through_metrics_and_reload(
         finally:
             server.stop()
             assert server.proc.poll() is not None
+
+
+def test_a_reply_to_a_question_the_census_shows_first_asks_its_work_and_answers_nothing(ui_candidate_checkout, tmp_path):
+    """A question restored before history is a message to its work, not an answer to the form."""
+    from playwright.sync_api import expect, sync_playwright
+    from tests.candidate_checkout import case_checkout
+    from tests.ui_console_errors import PageErrors
+
+    question = "Which survey route should the counters walk tomorrow?"
+    half_answer = "Weir, if the bank opens"
+
+    nonce = uuid.uuid4().hex[:8]
+    work, words, answer = f"SURVEY_{nonce}", f"Does the weir route cross the closed bank? {nonce}", f"It does not. {nonce}"
+    rounds, others = [], []
+
+    def response(body):
+        if not _belongs(body, work):
+            others.append(_user_rows(body))
+            return {"final": "Unexpected reader"}
+        rounds.append(body)
+        if len(rounds) == 1:
+            return {"tool": "escalate", "arguments": {"question": question, "wait_for_answer": True,
+                                                      "options": [{"label": "River"}, {"label": "Weir"}]}}
+        if len(rounds) == 2:
+            return {"tool": "send_user_message", "arguments": {"text": answer, "reply_to_relay": _offered_work_reply(body)}}
+        return {"tool": "finish_task", "arguments": {"action": "finish", "answer": "Survey planned."}}
+
+    evidence = producer_evidence_dir(tmp_path / "evidence", "quiz-reply")
+    with case_checkout(Path(__file__).resolve().parents[1], ui_candidate_checkout) as candidate, \
+            ToolCallOnlyModel([response] * 8) as stub:
+        server = start_server(candidate, tmp_path / "instance", keyless_settings(stub, OUROBOROS_MAX_WORKERS=1),
+                              ready_timeout=115)
+        oracle = ArtifactOracle(server.data_root)
+        try:
+            with sync_playwright() as pw:
+                browser = pw.chromium.launch(timeout=15_000)
+                page = browser.new_page(viewport={"width": 1100, "height": 750}, reduced_motion="reduce")
+                errors = PageErrors(page, "chromium")
+                try:
+                    page.goto(server.base_url, wait_until="domcontentloaded", timeout=20_000)
+                    project = _new_project(page, server, "Survey notes")
+                    started = page.request.post(f"{server.base_url}/api/tasks", data={
+                        "description": work, "title": "Survey", "project_id": project["id"]})
+                    assert started.ok, started.text()
+                    tid = started.json()["task_id"]
+                    wait = wait_until(lambda: (w if (w := oracle.task_result(tid).get("owner_wait") or {}).get("state")
+                                               == "waiting" else None), 120)
+                    assert wait, oracle.task_result(tid)
+                    [row] = [row for row in _history(page, server, project["chat_id"]) if row.get("msg_type") == "quiz"]
+                    bubble = page.locator(f'#chat-messages .chat-bubble:has(> .chat-quiz-card[data-task-id="{tid}"])')
+                    card = bubble.locator(":scope > .chat-quiz-card")
+                    field, composer = card.locator(".chat-quiz-comment"), page.locator("#chat-input")
+                    strip = page.locator("#page-chat .chat-quote--composer")
+
+                    held, released = [], []
+                    for url in ("**/api/chat/history*", f"**/api/tasks/{tid}"):
+                        page.route(url, lambda route: route.continue_() if released else held.append(route))
+                    page.reload(wait_until="domcontentloaded", timeout=20_000)
+                    # The census alone shows the card: no history row has reached this page.
+                    expect(card).to_be_visible(timeout=20_000)
+                    expect(page.locator("#chat-messages[data-history-hydrated=true]")).to_have_count(0)
+                    expect(bubble).to_have_attribute("data-row-address", row["row_address"])
+                    field.fill(half_answer)
+
+                    def asks_from_the_composer():
+                        expect(strip.get_by_role("button", name=re.compile("Replying to.*" + re.escape(question)))).to_be_visible()
+                        expect(composer).to_be_focused()
+                        expect(field).to_have_value(half_answer)
+
+                    bubble.locator(":scope > .chat-message-actions > .chat-message-reply").click()
+                    asks_from_the_composer()
+                    page.screenshot(path=str(evidence / "census-first-reply.png"), animations="disabled")
+
+                    released.append(True)
+                    for route in held:
+                        route.continue_()
+                    expect(page.locator("#chat-messages[data-history-hydrated=true]")).to_have_count(1, timeout=20_000)
+                    expect(card).to_have_count(1)
+                    expect(bubble).to_have_attribute("data-row-address", row["row_address"])
+                    asks_from_the_composer()
+
+                    _send_main(page, words)
+                    sent = wait_until(lambda: _saved_message(page, server, words), 25)
+                    assert sent and (sent["reply_to"]["address"], sent["reply_to"]["kind"]) == (
+                        row["row_address"], "question"), sent
+                    _expect_delivery(oracle, sent, tid)
+                    shared = wait_until(lambda: _saved_message(page, server, words, chat_id=project["chat_id"]), 25)
+                    assert shared and shared["row_address"] == sent["row_address"], "one row, shown in the work's room too"
+                    said = wait_until(lambda: _saved_message(page, server, answer, "assistant"), 45)
+                    assert said and (said["task_id"], said["reply_to"]["address"]) == (tid, sent["row_address"]), said
+                    assert wait_durable_result(oracle, tid, timeout=60)["status"] == "completed"
+                    quiz = oracle.task_result(tid)["owner_quiz"][wait["quiz_id"]]
+                    assert quiz["state"] != "answered" and quiz.get("answered_index") is None and not quiz.get("comment"), quiz
+                    # A stored relay alone is not the return the person sees. Reopen Main and find the two rows there.
+                    page.reload(wait_until="domcontentloaded", timeout=20_000)
+                    feed = page.locator("#chat-messages")
+                    ask, reply = _bubble(page, feed, "user", words), _bubble(page, feed, "assistant", answer)
+                    expect(ask).to_have_attribute("data-row-address", sent["row_address"], timeout=25_000)
+                    expect(reply).to_have_attribute("data-row-address", said["row_address"], timeout=25_000)
+                    expect(reply).to_be_visible()
+                    assert ask.evaluate("(node, response) => !!(node.compareDocumentPosition(response) & Node.DOCUMENT_POSITION_FOLLOWING)", reply.element_handle())
+                    page.screenshot(path=str(evidence / "clarification-returned-in-main.png"), animations="disabled")
+                    assert not others, others
+                    assert not errors.unexpected(), errors
+                except Exception:
+                    page.screenshot(path=str(evidence / "failure.png"), animations="disabled")
+                    raise
+                finally:
+                    browser.close()
+        finally:
+            server.stop()

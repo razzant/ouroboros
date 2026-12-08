@@ -31,6 +31,13 @@ test('a reply reads as its words: code announced and skipped, links by their wor
     assert.equal(readableText(reply), 'Use npm test first.\nCode.\nSee the guide.\nDone.\nCode.');
 });
 
+test('a formula is read once, as its TeX source', () => {
+    const glyphs = node('span', { class: 'katex-html', 'aria-hidden': 'true' }, text('x2'));
+    const formula = node('span', { class: 'katex' }, node('math', {}, text('x2'), node('annotation', {}, text('x^2'))), glyphs);
+    formula.querySelector = () => ({ textContent: 'x^2' });
+    assert.equal(readableText(node('div', {}, node('p', {}, text('Is '), formula, text(' even?')))), 'Is x^2 even?');
+});
+
 test('speech pieces break at sentence ends and never exceed the bound', () => {
     assert.deepEqual(speechChunks('One. Two!\nThree?', 8), ['One.', 'Two!', 'Three?']);
     assert.deepEqual(speechChunks('One. Two!\nThree?', 9), ['One. Two!', 'Three?'], 'sentences share a piece that fits');
