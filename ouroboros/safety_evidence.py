@@ -352,8 +352,10 @@ def held_mail_kind(row: Any, root: Any, *, source: Any) -> str:
 
 
 def held_owner_source(key, row, source_root, origin, *, carried, cited):
-    """A retained row in the ordinary Safety corpus; an exact checked citation can supply its physical input kind."""
+    """A retained row in the ordinary Safety corpus; an exact checked citation can supply its physical input kind. Its
+    ``reply_to`` is the card or message the row answers: a work card as the Reply's acceptance captured it."""
     from ouroboros.answer_facts import card_input, card_reference_view, carried_form_reading, row_source
+    from ouroboros.chat_references import accepted_work_card
     from ouroboros.owner_relay import owner_row_identity, owner_text, quotable_owner_row
     from ouroboros.owner_words import _item_time, _mapping, answered_card_reply, answered_card_source, reply_target
     from ouroboros.project_dialogue import entry_matches_source_ref
@@ -363,7 +365,8 @@ def held_owner_source(key, row, source_root, origin, *, carried, cited):
                      or _mapping(_mapping(row.get("corpus_answer")).get("reply_to")))
     replied = (item.get("reply_to") or card_reference_view(carried_reply)
                or answered_card_reply(*answered_card_source(row, source_root))
-               or row.get("_owner_reply_target") or reply_target(source_root, row.get("reply_to")))
+               or row.get("_owner_reply_target") or reply_target(source_root, row.get("reply_to"))
+               or accepted_work_card(row.get("reply_to")))
     source = item.get("source") or row_source(row, "owner_mailbox", source_root)
     kind = (verified_chat_mail_kind(row, source, item, opening=entry_matches_source_ref(row, [origin]))
             if cited and quotable_owner_row(row, source_root) else "")

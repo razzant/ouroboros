@@ -22,9 +22,9 @@ from ouroboros.llm_attempt import (
     openai_family_route, supports_message_cache_control,
 )
 from ouroboros.llm_messages import (
-    ALTERNATING_TURNS_KEY, BLOCK_ROLE_KEY, STABLE_PREFIX_BLOCKS_KEY, alternating_turns,
+    ALTERNATING_TURNS_KEY, STABLE_PREFIX_BLOCKS_KEY, STRING_ROLE_JOIN, alternating_turns,
     normalize_replayed_tool_call_arguments, project_declared_system_prefix, project_local_system_prefix,
-    strip_empty_sdk_fields,
+    strip_empty_sdk_fields, system_spans,
 )
 from ouroboros.reasoning_artifacts import redundant_reasoning_text
 from ouroboros.openai_responses import (
@@ -146,7 +146,7 @@ def local_endpoint(model: str, use_local: bool = False) -> str:
 
 
 def service_call_effort(model: str, use_local: bool = False) -> str:
-    """The reasoning a host service call asks (project naming, UI translation, semantic dedup, verdict extraction):
+    """The reasoning a host service call asks (project naming, UI translation, verdict extraction):
     ``none`` on the person's own model (``local_endpoint``), whose reasoning holds the slot their work waits on
     (council 28.11: a local 9B spent a name's whole 256 tokens reasoning and held the slot 6.2 s), ``low`` elsewhere.
     Safety and the memory draft keep ``low`` until their own comparison of verdicts and kept facts."""
@@ -210,12 +210,14 @@ def _tool_cache_marks(messages: List[Dict[str, Any]], sent: List[Dict[str, Any]]
             and (logical_tool_result_text(message.get("content")) or "").strip()]
 
 
+_SYSTEM_JOIN = "\n\n"  # the blank line the person's own server's blocks were composed with (``_one_system_string``)
+
+
 def _one_system_string(messages: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], List[list], List[Dict]]:
     """``messages`` with a leading system message of text blocks as one string, each block's ``[start, end]`` in it
-    (then the role its assembler gave the block, ``BLOCK_ROLE_KEY``, where it gave one, so a reader locates a block
-    only in its own role), and the cache marks those blocks carried on non-empty text, in order (the marks the
-    compatible lane's send copy kept, ``_copy_messages_with_cache_policy``); any other shape comes back as it is,
-    with no spans and no marks.
+    and its role (``system_spans``, so a reader locates a block only in its own role), and the cache marks those
+    blocks carried on non-empty text, in order (the marks the compatible lane's send copy kept,
+    ``_copy_messages_with_cache_policy``); any other shape comes back as it is, with no spans and no marks.
 
     llama.cpp hands a list of parts as it is to a template that iterates them, and a template that also takes a
     string may print only the first part (Mistral Small 3.2, Magistral, Devstral, Gemma 3: 18 of 110 templates
@@ -225,19 +227,13 @@ def _one_system_string(messages: List[Dict[str, Any]]) -> Tuple[List[Dict[str, A
     hints go with the list (a local server reads none), but the finalizer still counts them in their slots, with the
     hour one of them asked for (``LLMClient._normalize_payload_cache_ttl``): a server that refuses a schema mark is
     sent none where the blocks left it no room, and the marks that stay keep the hour they had beside the list."""
-    leading = messages[0] if messages and isinstance(messages[0], dict) else {}
-    blocks = leading.get("content")
-    if leading.get("role") != "system" or not isinstance(blocks, list) or not blocks or not all(
-            isinstance(block, dict) and str(block.get("type") or "text") == "text"
-            and isinstance(block.get("text"), str) for block in blocks):
+    leading = messages[0] if messages else None
+    if not (spans := system_spans(leading, _SYSTEM_JOIN)):
         return messages, [], []
-    spans, start = [], 0
-    for block in blocks:
-        spans.append([start, start + len(block["text"]), *([block[BLOCK_ROLE_KEY]] if BLOCK_ROLE_KEY in block else [])])
-        start = spans[-1][1] + 2  # the blank line before the next block
+    blocks = leading["content"]
     marks = [block["cache_control"] for block in blocks
              if isinstance(block.get("cache_control"), dict) and block["text"].strip()]
-    return [{**leading, "content": "\n\n".join(block["text"] for block in blocks)}, *messages[1:]], spans, marks
+    return [{**leading, "content": _SYSTEM_JOIN.join(block["text"] for block in blocks)}, *messages[1:]], spans, marks
 
 
 def _joined_blocks_read_back(target: Dict[str, Any], messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -335,6 +331,8 @@ class _OpenAICompatibleLaneMixin:
             # marks those rows' text carried keep their slots and hours where the send-time
             # finalizer decides a schema's mark, the cap and the hour, as their list form did.
             compatible, local = provider == "openai-compatible", local_server_route(target)
+            if provider == "deepseek" and (spans := system_spans(messages[0] if messages else None, STRING_ROLE_JOIN)):
+                target.setdefault("wire_layout", {})["system_spans"] = spans  # where its fold below puts each block
             clean_messages = self._strip_openrouter_roundtrip_metadata(
                 self._copy_messages_with_cache_policy(
                     messages,

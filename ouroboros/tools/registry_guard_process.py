@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import pathlib
 from ouroboros import work_domain
+from ouroboros.utils import path_for_prose
 
 from ouroboros.runtime_mode_policy import (
     mode_has_unrestricted_agency,
@@ -44,13 +45,16 @@ def _registry():
 
 
 def _light_repo_snapshot(repo_dir: pathlib.Path) -> Optional[Dict[str, Any]]:
-    """Worktree tripwire for light-mode shell writes, not rollback machinery."""
+    """Worktree tripwire for light-mode shell writes, not rollback machinery. Git's NUL-delimited status records name
+    each path as the file is named, both sides of a rename included; the raw status bytes, both diffs and each listed
+    file's size and mtime form the digest, so a rewrite of an already-dirty file changes it too."""
     from ouroboros.git_observation import host_git_env
+    from ouroboros.tools.review_file_pack import parse_changed_paths_from_porcelain_z
     try:
         repo = work_domain.settle(repo_dir)
         status = work_domain.run(
-            ["git", "status", "--porcelain=v1", "--untracked-files=all"],
-            cwd=str(repo), capture_output=True, text=True, timeout=5, env=host_git_env(),
+            ["git", "status", "--porcelain=v1", "-z", "--untracked-files=all"],
+            cwd=str(repo), capture_output=True, timeout=5, env=host_git_env(),
         )
         if status.returncode != 0:
             return None
@@ -62,18 +66,18 @@ def _light_repo_snapshot(repo_dir: pathlib.Path) -> Optional[Dict[str, Any]]:
             ["git", "diff", "--cached", "--binary", "--no-ext-diff"],
             cwd=str(repo), capture_output=True, text=True, timeout=10, env=host_git_env(),
         )
-        paths = _registry().parse_porcelain_paths(status.stdout)
+        paths = sorted(set(parse_changed_paths_from_porcelain_z(status.stdout, include_sources_for_renames=True)))
         digest = hashlib.sha256()
-        digest.update((status.stdout or "").encode("utf-8", errors="replace"))
+        digest.update(status.stdout or b"")
         digest.update((unstaged.stdout if unstaged.returncode == 0 else "").encode("utf-8", errors="replace"))
         digest.update((staged.stdout if staged.returncode == 0 else "").encode("utf-8", errors="replace"))
         for rel in paths:
             try:
-                target = work_domain.settle(repo / _registry().safe_relpath(rel))
+                target = work_domain.settle(repo / rel)
                 target.relative_to(repo)
-                if work_domain.is_file(target) and rel in (status.stdout or ""):
+                if work_domain.is_file(target):
                     stat = work_domain.lstat(target)
-                    digest.update(f"{rel}\0{stat.st_size}\0{stat.st_mtime_ns}".encode("utf-8"))
+                    digest.update(f"{rel}\0{stat.st_size}\0{stat.st_mtime_ns}".encode("utf-8", errors="surrogateescape"))
             except Exception:
                 continue
         return {"digest": digest.hexdigest(), "paths": paths}
@@ -86,7 +90,7 @@ def _format_light_repo_write_note(before: Dict[str, Any], after: Dict[str, Any],
     before_paths = set(before.get("paths") or [])
     after_paths = set(after.get("paths") or [])
     touched = sorted(after_paths | before_paths)
-    listed = ", ".join(touched[:30]) if touched else "(status changed; no paths parsed)"
+    listed = ", ".join(map(path_for_prose, touched[:30])) if touched else "(status changed; no paths parsed)"
     if len(touched) > 30:
         listed += f", ... (+{len(touched) - 30} more)"
     return (
