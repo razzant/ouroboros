@@ -914,10 +914,16 @@ def test_the_authors_request_reaches_the_seats_whole_even_when_a_module_is_not_r
         "skip_tests": False, "extra_tests": [], "full_tests": False, "test_reason": ""}
 
 
-def _staged(repo):
-    """The bound candidate the commit gate hands its tests exhibit: HEAD and the staged tree."""
+def _head_tree(repo):
+    """The bound candidate: HEAD and the staged tree."""
     return tuple(subprocess.run(["git", *args], cwd=repo, capture_output=True, text=True, check=True).stdout.strip()
                  for args in (("rev-parse", "HEAD"), ("write-tree",)))
+
+
+def _staged(repo):
+    """The fingerprint the commit gate hands its tests exhibit: the binding of that HEAD and tree."""
+    head, tree = _head_tree(repo)
+    return {"binding": {"parents": [head], "tree_sha": tree}}
 
 
 def _recorded_run(ctx, command, *, at, returncode=0, without_worktree=False, task=None, result=None):
@@ -968,7 +974,7 @@ def test_a_skipped_gate_shows_this_works_runs_on_its_bytes_and_counts_the_rest(c
     same, others = exhibit["observed"]
     assert (same["relation"], same["exit"], same["containment"], same["seconds"]) == ("same_bytes", 0, "clean", 2.5)
     assert "cases" not in same
-    assert same["tested"]["tree"] == _staged(repo)[1]
+    assert same["tested"]["tree"] == _head_tree(repo)[1]
     assert same["evidence"].startswith("task_results/artifacts/inline-task/source_handles/test-evidence/run-")
     assert others == {"source": "host_test_runs", "outcome": "counted", "runs": 2, "nonzero_exit": 1, "unrelated": 1,
                       "unreadable": 0}
@@ -1013,12 +1019,12 @@ def test_a_run_before_a_new_file_was_staged_is_on_the_candidates_bytes_and_an_ed
     (repo / "test_new.py").write_text("def test_new():\n    pass\n", encoding="utf-8")
     before = test_evidence.source_evidence(repo, candidate.drive_root / "probe" / "before")
     subprocess.run(["git", "add", "test_new.py"], cwd=repo, check=True)
-    assert before["untracked"] and test_evidence.run_relation(before, *_staged(repo))["relation"] == "same_bytes"
+    assert before["untracked"] and test_evidence.run_relation(before, *_head_tree(repo))["relation"] == "same_bytes"
     (repo / "test_new.py").write_text("def test_new():\n    assert False\n", encoding="utf-8")
     edited = test_evidence.source_evidence(repo, candidate.drive_root / "probe" / "edited")
-    assert test_evidence.run_relation(edited, *_staged(repo))["differs"] == ["working tree"]
+    assert test_evidence.run_relation(edited, *_head_tree(repo))["differs"] == ["working tree"]
     failed = {**before, "worktree": {"tree": None, "error": "OSError: denied"}}
-    assert test_evidence.run_relation(failed, *_staged(repo)) == {
+    assert test_evidence.run_relation(failed, *_head_tree(repo)) == {
         "relation": "unverified", "why": "the working tree could not be recorded (OSError: denied)"}
 
 

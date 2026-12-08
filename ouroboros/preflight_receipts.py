@@ -441,7 +441,7 @@ _FAILURES = {"failed": ("failed_tests", "failed_listed"), "worker_lost": ("worke
              "unclassified": ("unclassified_failed", "unclassified_listed")}
 
 
-def execution_exhibit(ctx: Any, *, otherwise: str = "", staged: Optional[tuple] = None) -> dict:
+def execution_exhibit(ctx: Any, *, otherwise: str = "", staged: Optional[dict] = None) -> dict:
     """What the runner established for the candidate ``ctx.repo_dir`` holds NOW.
 
     ``passed`` only while the runner's process-held proof still covers the live
@@ -455,11 +455,14 @@ def execution_exhibit(ctx: Any, *, otherwise: str = "", staged: Optional[tuple] 
     the recipe says which lanes were started, not which ran a test. A ``not_run``
     keeps the run it is about in ``observed``: the latest run of this process when it
     minted no green proof, or the green run whose proof covers other bytes; then, when
-    the commit gate names its ``staged`` candidate (HEAD, tree), this work's own
-    ``scripts/safe_test.py`` runs related to it (``_host_runs``).
+    the commit gate hands its ``staged`` fingerprint, this work's own ``scripts/safe_test.py``
+    runs related to the HEAD and tree it binds (``_host_runs``); an unbound one relates none.
     """
     from ouroboros.commit_admission import PreflightTestProof, preflight_test_proof_matches
 
+    binding = staged.get("binding") if isinstance(staged, dict) else None
+    staged = ((str(binding["parents"][0]), str(binding["tree_sha"]))
+              if isinstance(binding, dict) and binding.get("tree_sha") and binding.get("parents") else None)
     proof = getattr(ctx, "_preflight_test_proof", None)
     completed = getattr(ctx, "_preflight_tests_passed", None) is True
     if not completed or not isinstance(proof, PreflightTestProof):

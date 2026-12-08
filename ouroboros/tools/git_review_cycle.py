@@ -155,14 +155,6 @@ def _fingerprint_staged_diff(repo_dir: pathlib.Path) -> Dict[str, Any]:
     }
 
 
-def _staged_candidate(fingerprint: Dict[str, Any]) -> Optional[tuple]:
-    """The bound candidate's (HEAD, tree) the frozen tests exhibit relates recorded runs to; ``None`` unbound."""
-    binding = fingerprint.get("binding") if isinstance(fingerprint, dict) else None
-    if not isinstance(binding, dict) or not binding.get("tree_sha") or not binding.get("parents"):
-        return None
-    return str(binding["parents"][0]), str(binding["tree_sha"])
-
-
 def _review_binding_precondition_error(
     fingerprint: Dict[str, Any], *, require_release_tag: bool = True
 ) -> str:
@@ -753,7 +745,7 @@ def _reviewed_stage_cycle(
             skip_tests=skip_tests,
             review_rebuttal=review_rebuttal,
             goal=goal, scope=scope, review_only=review_only,
-            staged=_staged_candidate(pre_fingerprint),
+            staged=pre_fingerprint,  # the exhibit relates recorded runs to its bound HEAD and tree
         )
     if preflight_gate_outcome is not None:
         ctx._review_reconcile_only = False  # refused before collecting: leak no no-dispatch flag (as above)
