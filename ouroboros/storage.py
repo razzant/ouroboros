@@ -16,7 +16,9 @@ The same count sizes the folders deleted Projects left behind (``storage_deleted
 place as the place's walk passes through it, one outside every place afterwards, each saved as it
 ends, so Stop keeps the finished places and what it did not reach reads ``not_measured``.
 
-The walk reads directory entries and ``lstat`` sizes only, never file contents. Depth-first, it
+The walk reads directory entries and ``lstat`` sizes, and no file contents except each task container's
+(``source_handles/sources.sqlite``) source table, one read-only open per container: the count's write
+amplification, the bytes the kept sources amount to against the bytes the container files take. Depth-first, it
 keeps open only the folders on its current path; a link or junction is never counted and never
 followed (directory-relative no-follow opens where the platform has them, a by-path recheck just
 before each listing elsewhere); a vanished entry is empty; an unreadable entry adds one to
@@ -45,12 +47,14 @@ import logging
 import os
 import pathlib
 import shutil
+import sqlite3
 import stat
 import sys
 import threading
 import time
 from typing import Any, Callable, Dict, List, Literal, Optional, Set, Tuple
 
+from ouroboros.task_source_store import SOURCE_CONTAINER_NAME, list_sources
 from ouroboros.utils import atomic_write_json, read_json_dict, utc_now_iso
 
 try:  # Python 3.11+
@@ -160,6 +164,7 @@ class StorageCount(TypedDict):
     growth_since: NotRequired[str]
     growth_flag: NotRequired[Literal["unreadable"]]
     deleted_projects: NotRequired["StorageDeletedProjects"]  # absent on a count saved before it existed: not counted, never none
+    write_amplification: NotRequired[Optional["StorageWriteAmplification"]]  # None: no container was measured
 
 
 class StorageCounting(TypedDict):
@@ -177,13 +182,14 @@ class StorageCounting(TypedDict):
 
 
 class StorageWriteAmplification(TypedDict):
-    """What context checkpoint writes cost on disk since ``state/storage_write_amp.json`` began
-    (``task_source_store.record_write_amp``): logical bytes written, bytes newly stored, their ratio."""
+    """A stock the count measured, not a running total of writes: the bytes the kept (not retired) sources of the
+    task containers it read amount to, the bytes those container files take on disk, their ratio, and how many
+    containers were read. A container the count could not read is left out and counted as unreadable."""
 
     logical_bytes: int
     stored_bytes: int
     ratio: float  # stored / logical
-    writes: int
+    containers: int
 
 
 class StorageError(TypedDict):
@@ -204,7 +210,7 @@ class StorageResponse(TypedDict):
     retention_days: int
     free: "StorageFree"
     removers: Dict[str, List["StorageRemover"]]  # place id -> its removers, read on every answer (``storage_removers``)
-    write_amplification: NotRequired[Optional[StorageWriteAmplification]]  # None: nothing recorded or unreadable
+    write_amplification: NotRequired[Optional[StorageWriteAmplification]]  # None: no count measured it
     started: NotRequired[bool]
     reason: NotRequired[str]  # why a free run did not start: preview_outdated | busy | unknown_group | unknown_item | not_offered | nothing_selected | selection_conflict | loss_not_accepted.
 
@@ -290,15 +296,17 @@ def _open_root(base: str, parts: Tuple[str, ...]) -> Tuple[str, Optional[int]]:
 class _Walk:
     """What one count shares across its places: linked-file identities, the pacing counter and
     the progress clock. ``skip`` maps the identities of folders other places own to those places;
-    ``marks`` holds the registered folders to attribute bytes to, and ``place`` is whose walk this is."""
+    ``marks`` holds the registered folders to attribute bytes to, and ``place`` is whose walk this is;
+    ``sources``, when given, sums the task containers the walk passes (``_count_container``)."""
 
     def __init__(self, skip: Optional[Dict[Tuple[int, int], str]] = None, *, seen: Optional[Set[Tuple[int, int]]] = None,
                  marks: Optional[Dict[Tuple[int, int], FolderMark]] = None, place: Optional[str] = None,
-                 progress: Optional[Callable[[str, int, int], None]] = None,
+                 progress: Optional[Callable[[str, int, int], None]] = None, sources: Optional[List[int]] = None,
                  clock: Callable[[], float] = time.monotonic, sleep: Callable[[float], None] = time.sleep) -> None:
         self.skip = skip or {}
         self.marks = marks or {}
         self.place = place
+        self.sources = sources
         self.seen: Set[Tuple[int, int]] = set() if seen is None else seen
         self.stats = 0
         self._progress = progress
@@ -432,6 +440,9 @@ def _walk_roots(roots: List[Tuple[str, Tuple[str, ...]]], walk: _Walk, named: Tu
                     account(part if level else (f"{root_name}/(files)" if root_name else "(files)"), size)
                     for mark, mark_part in marks:
                         mark.add(mark_part or "(files)", size)
+                    if (walk.sources is not None and entry.name == SOURCE_CONTAINER_NAME
+                            and os.path.basename(directory) == "source_handles"):
+                        _count_container(walk.sources, child, info.st_size)
                 except FileNotFoundError:
                     continue  # removed while counting: it holds nothing now
                 except OSError:
@@ -539,9 +550,11 @@ def measure(data_root: Any, *, places: Optional[List[Dict[str, Any]]] = None, io
 
     results: List[StoragePlace] = []
     seen: Set[Tuple[int, int]] = set()  # linked files count once across the whole count
+    sources = [0, 0, 0]  # the task containers the places hold: kept source bytes, container file bytes, containers
     for row, roots, own in resolved:
         walk = _Walk({identity: place for identity, place in claimed.items() if identity not in own},
-                     seen=seen, marks=marks, place=row["id"], progress=report(row["id"], totals), clock=clock, sleep=sleep)
+                     seen=seen, marks=marks, place=row["id"], progress=report(row["id"], totals), sources=sources,
+                     clock=clock, sleep=sleep)
         counted = _walk_roots(roots, walk, _NAMED_PARTS.get(row["id"], ()))
         same_volume = all(_same_device(os.path.join(base, *parts), volume_device) for base, parts in roots)
         place: StoragePlace = {"id": row["id"], "group": row["group"],
@@ -569,6 +582,9 @@ def measure(data_root: Any, *, places: Optional[List[Dict[str, Any]]] = None, io
             "volume": _volume(root),
             "places": results,
             "deleted_projects": saved_folders(deleted_state, no_folder, folders),
+            "write_amplification": ({"logical_bytes": sources[0], "stored_bytes": sources[1],
+                                     "ratio": round(sources[1] / sources[0], 4), "containers": sources[2]}
+                                    if sources[0] > 0 else None),
         }
 
     # Walk order only (``outside_order``); it cannot spare the count a disk that hangs on `stat`: read_folders stats every
@@ -695,20 +711,30 @@ def with_growth(latest: Dict[str, Any], previous: Optional[Dict[str, Any]]) -> S
 
 # ---- the server half ------------------------------------------------------------------------
 
-def _write_amplification(data_root: Any) -> Optional[StorageWriteAmplification]:
-    """The recorded checkpoint write amplification, one small file read and no walk; ``None`` when nothing
-    was recorded or the record cannot be read as numbers (an unknown is never reported as zero)."""
-    from ouroboros.task_source_store import read_write_amp
-
+def write_amplification(count: Optional[Dict[str, Any]]) -> Optional[StorageWriteAmplification]:
+    """The write amplification a saved COUNT measured, no walk and no container read; ``None`` when there is no
+    count, it measured no container, or its figure cannot be read as numbers (an unknown is never zero)."""
     try:
-        recorded = read_write_amp(data_root)
-        if recorded is None or recorded["logical_bytes"] <= 0:
+        measured = (count or {}).get("write_amplification")
+        if not isinstance(measured, dict) or int(measured["logical_bytes"]) <= 0:
             return None
-        logical, stored = int(recorded["logical_bytes"]), int(recorded["stored_bytes"])
+        logical, stored = int(measured["logical_bytes"]), int(measured["stored_bytes"])
         return {"logical_bytes": logical, "stored_bytes": stored, "ratio": round(stored / logical, 4),
-                "writes": int(recorded["writes"])}
-    except (OSError, TypeError, ValueError, KeyError):
+                "containers": int(measured["containers"])}
+    except (TypeError, ValueError, KeyError):
         return None
+
+
+def _count_container(sources: List[int], path: str, stored: int) -> None:
+    """Add the task container at PATH (STORED bytes on disk) to the count's SOURCES: the sizes of its kept sources,
+    read in one read-only open. A container that cannot be read raises ``OSError``: the walk counts it unreadable."""
+    try:
+        rows = list_sources(None, os.path.basename(os.path.dirname(os.path.dirname(path))), container_path=path)
+    except (sqlite3.Error, ValueError) as exc:
+        raise OSError(f"task container unreadable: {exc}") from exc
+    sources[0] += sum(int(row["size"]) for row in rows)
+    sources[1] += stored
+    sources[2] += 1
 
 
 class StorageCounter:
@@ -755,7 +781,7 @@ class StorageCounter:
             "counting": counting, "error": error, "volume": _volume(data_root),
             "retention_days": _retention_days(), "free": (free or storage_free.free).projection(data_root),
             "removers": storage_removers.place_removers(data_root, recent=True),  # 1 s polls share one engine read
-            "write_amplification": _write_amplification(data_root),
+            "write_amplification": write_amplification(saved["latest"] if saved else None),
         }
         if not (latest and count_token and count_token == latest["finished_at"]):
             response["count"] = latest

@@ -1,4 +1,4 @@
-"""Tests for per-task chunked SQLite container (``sources.sqlite``), CDC dedup, streaming search, and write-amp telemetry."""
+"""Tests for per-task chunked SQLite container (``sources.sqlite``), CDC dedup and streaming search."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from ouroboros import artifacts, context_runtime_facts, evidence_packs, saved_state_retirement as ssr
+from ouroboros import artifacts, evidence_packs, saved_state_retirement as ssr
 from ouroboros import task_source_store as tss
 from ouroboros.tools import compact_context, core
 from ouroboros.tools.registry import ToolContext
@@ -57,7 +57,7 @@ def test_lazy_creation_and_roundtrip_integrity(tmp_path):
         tss.get_source_bytes(data, tid, "source_handles/context_checkpoints/large.bin")
 
 
-def test_linear_growth_write_amplification_invariant(tmp_path):
+def test_growing_checkpoints_store_about_the_new_bytes_each_time(tmp_path):
     """P2 invariant: 10 growing checkpoint writes stay linearly bounded via Anchor-CDC dedup."""
     data = tmp_path / "data"
     tid = "task-cdc"
@@ -362,18 +362,7 @@ def test_retirement_vacuum_unlink_and_rollback_export(tmp_path):
     assert not Path(f"{db_path}-wal").exists()
 
 
-def test_compact_ordinary_memory_and_write_amp_runtime_fact(tmp_path):
-    data = tmp_path / "data"
-    artifacts.store_actor_source_bytes(
-        data, "task-wa", category="context_checkpoints", source_id="ordinary-memory",
-        data=(json.dumps({"a": [1, 2, 3]}, separators=(",", ":")) + "\n").encode("utf-8"),
-        extension="json",
-    )
-    fact = context_runtime_facts.storage_fact(data)
-    assert fact is not None and "write_amplification" in fact
-    assert fact["write_amplification"]["writes"] >= 1
-    assert (tss.read_write_amp(data) or {})["logical_bytes"] > 0
-
+def test_compact_context_writes_ordinary_memory_as_compact_json():
     # Verify compact_context uses compact JSON separators (no indent spaces around ordinary-memory output).
     src_line = Path(compact_context.__file__).read_text(encoding="utf-8")
     assert 'separators=(",", ":")' in src_line
@@ -519,16 +508,6 @@ def test_anchored_read_reads_the_container_in_place(tmp_path, monkeypatch):
         finally:
             sh_dir.chmod(0o755)
         assert len(snapshots) == 1
-
-
-def test_read_write_amp_returns_none_for_a_malformed_record(tmp_path):
-    root = tmp_path / "data"
-    tss.record_write_amp(root, logical_bytes=10, stored_bytes=4, category="context_checkpoints")
-    assert tss.read_write_amp(root)["writes"] == 1
-    path = root / tss.WRITE_AMP_RELPATH
-    for bad in ({"writes": 1, "logical_bytes": "many"}, {"writes": "x"}, {"writes": 2, "ratio": [1]}):
-        path.write_text(json.dumps(bad), encoding="utf-8")
-        assert tss.read_write_amp(root) is None
 
 
 def test_corrupt_shared_chunk_repair_and_streaming_memory(tmp_path):
@@ -754,13 +733,11 @@ def test_fences_locks_repairs_piece_classification_and_vacuum_followup(tmp_path,
 
     data = tmp_path / "data"
 
-    # 1. Fence closing after lock wait or after row 1 of merge raises PublicationClosed and logs 0 write_amp.
+    # 1. Fence closing after lock wait or after row 1 of merge raises PublicationClosed and stores nothing.
     child = data / "task_drives" / "child-fence"
     tid_f = "task-fence"
     r1 = artifacts.store_actor_source_bytes(child, tid_f, category="context_checkpoints", source_id="f1", data=b"one", extension="txt")
     r2 = artifacts.store_actor_source_bytes(child, tid_f, category="context_checkpoints", source_id="f2", data=b"two", extension="txt")
-    amp_path = data / tss.WRITE_AMP_RELPATH
-    amp_before = amp_path.read_text(encoding="utf-8") if amp_path.exists() else ""
     wait_closed = [False]
     real_cl = tss._container_lock
 
@@ -775,14 +752,12 @@ def test_fences_locks_repairs_piece_classification_and_vacuum_followup(tmp_path,
         with pytest.raises(task_custody.PublicationClosed):
             tss.put_source(data, "task-wait-fence", "source_handles/context_checkpoints/w.txt", b"w", category="context_checkpoints", source_id="w")
     assert tss.get_source_bytes(data, "task-wait-fence", "source_handles/context_checkpoints/w.txt") is None
-    assert (amp_path.read_text(encoding="utf-8") if amp_path.exists() else "") == amp_before
 
     with task_custody.publication_fence(lambda: tss.get_source_bytes(data, tid_f, r1["path"]) is not None):
         with pytest.raises(task_custody.PublicationClosed):
             tse.merge_child_container(data, child, tid_f)
     assert tss.get_source_bytes(data, tid_f, r1["path"]) == b"one"
     assert tss.get_source_bytes(data, tid_f, r2["path"]) is None
-    assert (amp_path.read_text(encoding="utf-8") if amp_path.exists() else "") == amp_before
 
     # 2. Child writer vs settlement holding task_custody_lock never deadlocks on lock order.
     child_l = data / "task_drives" / "child-lock"

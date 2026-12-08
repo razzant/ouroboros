@@ -15,7 +15,6 @@ unchanged; ``round_clock_fact`` is the per-round time segment of the facts line
 
 from __future__ import annotations
 
-import contextlib
 import logging
 import pathlib
 from typing import Any, Dict, Optional, Tuple
@@ -501,7 +500,8 @@ def storage_fact(data_root: Any, *, observed_at: Optional[str] = None) -> Option
     server's five retirer passes and the custody sweep's engine record keep; never an engine call while a
     turn is prepared) and what the last pass of each released; the last finished storage count when there
     is one (when it was counted, what Ouroboros owns and how many items it could not read, the growth since
-    the count before, flagged when either count had unreadable items); and one ``removers`` line only
+    the count before, flagged when either count had unreadable items, and the task containers' write amplification
+    it measured); and one ``removers`` line only
     while a remover's last outcome is not clean (``storage_removers.not_ok``). None only when free space
     cannot be read, nothing holds, nothing was counted and every remover is clean (never a fake zero). No
     threshold, tier or warning stands in for judgment here: the mind reads the numbers and acts through
@@ -540,13 +540,10 @@ def storage_fact(data_root: Any, *, observed_at: Optional[str] = None) -> Option
             fact["previous_free"] = {"free_bytes": volume["free_bytes"], "observed_at": volume["observed_at"]}
         if count.get("growth_flag"):
             fact["growth_flag"] = count["growth_flag"]  # either count had unreadable items: the growth is qualified
+        if write_amp := storage.write_amplification(count):
+            fact["write_amplification"] = write_amp  # the stock the count measured, not a running total of writes
     if removers:
         fact["removers"] = removers
-    with contextlib.suppress(Exception):
-        from ouroboros.task_source_store import read_write_amp
-
-        if write_amp := read_write_amp(data_root):
-            fact["write_amplification"] = write_amp
     return fact or None
 
 

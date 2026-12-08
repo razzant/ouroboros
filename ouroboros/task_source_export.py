@@ -374,11 +374,6 @@ def merge_child_container(
         raise
 
 
-def _record_amp(amp_totals: Dict[str, Tuple[int, int, int]], cat: str, size: int, delta: int) -> None:
-    logical, stored, cnt = amp_totals.get(cat, (0, 0, 0))
-    amp_totals[cat] = (logical + int(size), stored + int(delta), cnt + 1)
-
-
 def _rewrite_conflict_manifest(
     raw_bytes: bytes, old_prefix: str, new_prefix: str,
     canonical: pathlib.Path, task_id: str, remapped: Dict[str, Tuple[str, str, int]],
@@ -422,7 +417,7 @@ def _rewrite_conflict_manifest(
 
 def _merge_residual_conflict_group(
     canonical: pathlib.Path, drive: pathlib.Path, task_id: str, child_db: pathlib.Path,
-    group_rows: List[Tuple[Dict[str, Any], List[str]]], amp_totals: Dict[str, Tuple[int, int, int]],
+    group_rows: List[Tuple[Dict[str, Any], List[str]]],
 ) -> int:
     from ouroboros.task_custody import fence_publication
 
@@ -450,13 +445,12 @@ def _merge_residual_conflict_group(
             canonical, task_id, target_rel,
             lambda r=rel: tss.iter_source_chunks(drive, task_id, r, container_path=child_db),
             digest=sha, size=size, category=cat, source_id=row["source_id"],
-            record_amp=False, preserve_retired=True, conflict_on_diff=True,
+            preserve_retired=True, conflict_on_diff=True,
         )
         if res.get("preserved_retired"):
             continue
         if not tss.verify_source_sha256(canonical, task_id, target_rel, sha, size):
             raise ValueError(f"canonical container readback verification failed: {target_rel}")
-        _record_amp(amp_totals, cat, size, res["stored_delta"])
         merged += 1
     for row, _parts in manifest_items:
         fence_publication()
@@ -468,20 +462,18 @@ def _merge_residual_conflict_group(
         target_rel = f"{new_prefix}manifest.json"
         if tss.verify_source_sha256(canonical, task_id, target_rel, m_sha, m_size):
             continue
-        res = tss.put_source(
+        tss.put_source(
             canonical, task_id, target_rel, rewritten, category=cat, source_id=row["source_id"],
-            record_amp=False,
         )
         if not tss.verify_source_sha256(canonical, task_id, target_rel, m_sha, m_size):
             raise ValueError(f"canonical container readback verification failed: {target_rel}")
-        _record_amp(amp_totals, cat, m_size, res["stored_delta"])
         merged += 1
     return merged
 
 
 def _merge_single_row(
     canonical: pathlib.Path, drive: pathlib.Path, task_id: str, child_db: pathlib.Path,
-    row: Dict[str, Any], amp_totals: Dict[str, Tuple[int, int, int]], *, target_rel: Optional[str] = None,
+    row: Dict[str, Any], *, target_rel: Optional[str] = None,
 ) -> int:
     src_rel, sha, size, cat = row["path"], row["sha256"], int(row["size"]), row["category"]
     dst_rel = target_rel or src_rel
@@ -491,13 +483,12 @@ def _merge_single_row(
         canonical, task_id, dst_rel,
         lambda r=src_rel: tss.iter_source_chunks(drive, task_id, r, container_path=child_db),
         digest=sha, size=size, category=cat, source_id=row["source_id"],
-        record_amp=False, preserve_retired=True, conflict_on_diff=True,
+        preserve_retired=True, conflict_on_diff=True,
     )
     if res.get("preserved_retired"):
         return 0
     if not tss.verify_source_sha256(canonical, task_id, dst_rel, sha, size):
         raise ValueError(f"canonical container readback verification failed: {dst_rel}")
-    _record_amp(amp_totals, cat, size, res["stored_delta"])
     return 1
 
 
@@ -524,7 +515,6 @@ def _merge_child_container_inner(
         tss._seal_container_unlocked(child_db, strict=True)
         rows = tss.list_sources(drive, task_id, include_retired=False, container_path=child_db)
         merged = 0
-        amp_totals: Dict[str, Tuple[int, int, int]] = {}
         residual_groups: Dict[Tuple[str, ...], List[Tuple[Dict[str, Any], List[str]]]] = {}
         from ouroboros.source_retention import source_handle_digest
         for row in rows:
@@ -539,11 +529,11 @@ def _merge_child_container_inner(
             if tsv.row_retired(retired_ledger, row["path"], row["sha256"]):
                 continue
             try:
-                merged += _merge_single_row(canonical, drive, task_id, child_db, row, amp_totals)
+                merged += _merge_single_row(canonical, drive, task_id, child_db, row)
             except tss.SourcePathConflict:
                 tag = hashlib.sha256(f"{row['path']}\0{row['sha256']}\0{int(row['size'])}".encode("utf-8")).hexdigest()[:16]
                 target_rel = f"source_handles/context_checkpoints/conflicts/{tag}/{'/'.join(parts[2:])}"
-                merged += _merge_single_row(canonical, drive, task_id, child_db, row, amp_totals, target_rel=target_rel)
+                merged += _merge_single_row(canonical, drive, task_id, child_db, row, target_rel=target_rel)
         for group_rows in residual_groups.values():
             fence_publication()
             has_conflict = False
@@ -556,15 +546,12 @@ def _merge_child_container_inner(
                 try:
                     for r, _parts in group_rows:
                         fence_publication()
-                        merged += _merge_single_row(canonical, drive, task_id, child_db, r, amp_totals)
+                        merged += _merge_single_row(canonical, drive, task_id, child_db, r)
                     continue
                 except tss.SourcePathConflict:
                     pass
-            merged += _merge_residual_conflict_group(canonical, drive, task_id, child_db, group_rows, amp_totals)
+            merged += _merge_residual_conflict_group(canonical, drive, task_id, child_db, group_rows)
         if stamp_out is not None:
             stamp_out[:] = [_container_disk_stamp(child_db)]
     fence_publication()
-    for cat, (logical, stored, cnt) in amp_totals.items():
-        with contextlib.suppress(OSError, ValueError):
-            tss.record_write_amp(canonical, logical_bytes=logical, stored_bytes=stored, category=cat, writes=cnt)
     return merged

@@ -7,14 +7,13 @@ from datetime import datetime, timezone
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple
 
 from ouroboros.task_results import validate_task_id
-from ouroboros.utils import assert_test_data_path, fsync_folder, read_json_dict, update_json_locked
+from ouroboros.utils import assert_test_data_path, fsync_folder
 
 SOURCE_CONTAINER_NAME = "sources.sqlite"
 SOURCE_CONTAINER_FILES = frozenset({
     SOURCE_CONTAINER_NAME, f"{SOURCE_CONTAINER_NAME}-wal", f"{SOURCE_CONTAINER_NAME}-shm",
     f"{SOURCE_CONTAINER_NAME}-journal", f"{SOURCE_CONTAINER_NAME}.lock",
 })
-WRITE_AMP_RELPATH = pathlib.PurePosixPath("state/storage_write_amp.json")
 SCHEMA_VERSION = 1
 _CONTAINER_APP_ID = 0x4F555453  # 'OUTS'
 CHECKPOINT_CATEGORY = "context_checkpoints"
@@ -507,43 +506,6 @@ def _delete_orphan_pieces(conn: sqlite3.Connection) -> int:
     return int(conn.execute("DELETE FROM piece WHERE NOT EXISTS (SELECT 1 FROM span WHERE span.piece_sha = piece.sha256)").rowcount or 0)
 
 
-def record_write_amp(
-    drive_root: Any, *, logical_bytes: int, stored_bytes: int, category: str, writes: int = 1,
-) -> Dict[str, Any]:
-    """Record logical vs newly stored compressed piece payload bytes in ``state/storage_write_amp.json``."""
-    path = pathlib.Path(drive_root) / WRITE_AMP_RELPATH
-    assert_test_data_path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    inc = max(1, int(writes))
-
-    def _update(current: Any) -> Dict[str, Any]:
-        doc = dict(current) if isinstance(current, dict) else {}
-        logical = int(doc.get("logical_bytes") or 0) + max(0, int(logical_bytes))
-        stored = int(doc.get("stored_bytes") or 0) + max(0, int(stored_bytes))
-        cats = dict(doc.get("by_category") or {}) if isinstance(doc.get("by_category"), dict) else {}
-        ce = cats.get(category) if isinstance(cats.get(category), dict) else {}
-        increments = (("logical_bytes", max(0, int(logical_bytes))), ("stored_bytes", max(0, int(stored_bytes))), ("writes", inc))
-        cats[str(category)] = {k: int(ce.get(k) or 0) + v for k, v in increments}
-        return {"schema": 1, "logical_bytes": logical, "stored_bytes": stored, "ratio": round(stored / logical, 4) if logical > 0 else 0.0,
-                "writes": int(doc.get("writes") or 0) + inc, "by_category": cats, "updated_at": _utc_now_iso()}
-
-    return update_json_locked(path, _update)
-
-
-def read_write_amp(drive_root: Any) -> Optional[Dict[str, Any]]:
-    """Read persisted write-amplification summary without creating state files; ``None`` when absent or malformed."""
-    path = pathlib.Path(drive_root) / WRITE_AMP_RELPATH if drive_root else None
-    data = read_json_dict(path) if (path and path.is_file()) else None
-    if not isinstance(data, dict) or not data.get("writes"):
-        return None
-    try:
-        return {"logical_bytes": int(data.get("logical_bytes") or 0), "stored_bytes": int(data.get("stored_bytes") or 0),
-                "ratio": float(data.get("ratio") or 0.0), "writes": int(data.get("writes") or 0),
-                "updated_at": str(data.get("updated_at") or "")}
-    except (TypeError, ValueError, OverflowError):
-        return None
-
-
 def _store_chunk_iter(
     conn: sqlite3.Connection, norm_rel: str, chunks: Iterable[bytes], *,
     digest: str, size: int, category: str, source_id: str, now: str,
@@ -583,7 +545,7 @@ def _store_chunk_iter(
 def _put_with_chunks(
     drive_root: Any, task_id: str, norm_rel: str, chunks_factory: Any, *,
     digest: str, size: int, category: str, source_id: str,
-    container_path: Any = None, record_amp: bool = True,
+    container_path: Any = None,
     preserve_retired: bool = False, conflict_on_diff: bool = False,
 ) -> Dict[str, Any]:
     """Write one source under the container lock; an identical active row is reused without reading it back."""
@@ -616,17 +578,13 @@ def _put_with_chunks(
                     if existing:
                         _delete_orphan_pieces(conn)
                     fence_publication()
-        if record_amp and drive_root is not None:
-            fence_publication()
-            with contextlib.suppress(OSError, ValueError):
-                record_write_amp(drive_root, logical_bytes=size, stored_bytes=stored_delta, category=category)
     return {"path": norm_rel, "category": str(category), "source_id": str(source_id), "sha256": digest, "size": size,
             "stored_delta": stored_delta, "container": str(db_path)}
 
 
 def put_source(
     drive_root: Any, task_id: str, rel_path: Any, data: bytes, *, category: str,
-    source_id: str, container_path: Any = None, record_amp: bool = True,
+    source_id: str, container_path: Any = None,
 ) -> Dict[str, Any]:
     """Store ``data`` inside ``sources.sqlite`` with chunk-level deduplication.
 
@@ -635,12 +593,12 @@ def put_source(
     norm_rel, raw_bytes = _normalize_rel_path(rel_path), bytes(data)
     return _put_with_chunks(drive_root, task_id, norm_rel, lambda: _chunk_bytes(raw_bytes),
                             digest=hashlib.sha256(raw_bytes).hexdigest(), size=len(raw_bytes),
-                            category=category, source_id=source_id, container_path=container_path, record_amp=record_amp)
+                            category=category, source_id=source_id, container_path=container_path)
 
 
 def put_source_file(
     drive_root: Any, task_id: str, rel_path: Any, file_path: pathlib.Path, *, category: str,
-    source_id: str, container_path: Any = None, record_amp: bool = True,
+    source_id: str, container_path: Any = None,
     digest: Optional[str] = None, size: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Stream ``file_path`` into ``sources.sqlite`` in bounded memory.
@@ -657,7 +615,7 @@ def put_source_file(
                 size += len(block)
         digest = hasher.hexdigest()
     return _put_with_chunks(drive_root, task_id, norm_rel, lambda: _iter_file_chunks(src), digest=digest, size=int(size),
-                            category=category, source_id=source_id, container_path=container_path, record_amp=record_amp)
+                            category=category, source_id=source_id, container_path=container_path)
 
 
 def _row_to_info(row: sqlite3.Row, db_path: pathlib.Path) -> Dict[str, Any]:
