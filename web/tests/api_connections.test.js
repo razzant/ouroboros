@@ -16,6 +16,7 @@ import { adoptConnectionLabels, connectionLabel, routeConnectionId } from '../mo
 import { PROVIDER_CARDS, PROVIDER_SECRET_KEYS, connectionRowHtml, providerSettingsCard } from '../modules/settings_provider_cards.js';
 import { otherKeyRows } from '../modules/settings_accounts.js';
 import { rowById } from '../modules/settings_rows.js';
+import { isQwenCloudRow } from '../modules/qwencloud_preset.js';
 
 // Setup retains the shared provider cards, each with its keys and forms.
 const renderSettingsPage = () => PROVIDER_CARDS.map(providerSettingsCard).join('');
@@ -336,6 +337,43 @@ test('the setup profile follows the keys the draft holds', () => {
     assert.equal(setupProviderProfile({}), 'openrouter');
 });
 
+// A QwenCloud key counts as the server's provider_models.exclusive_direct_kind counts it: beside a direct key it leaves
+// that key's profile (and so its recommended Main), alone it is a compatible endpoint as any compatible key alone is.
+test('a QwenCloud key keeps the direct profile beside it and is a compatible profile alone', () => {
+    const qwen = { kind: 'openai-compatible', name: 'qwencloud', base_url: 'https://ap-southeast-1.maas.qwencloudapi.com/compatible-mode/v1',
+        profile: 'qwencloud', api_key: '***set***' };
+    const manual = { kind: 'openai-compatible', name: 'manual', base_url: qwen.base_url, api_key: 'k' };
+    const deepseek = { kind: 'deepseek', name: 'k0', api_key: 'k' }, anthropic = { kind: 'anthropic', name: 'k1', api_key: 'k' };
+    const profile = (rows, flat = {}) => setupProviderProfile({ ...flat, OUROBOROS_CONNECTIONS: rows });
+    assert.equal(profile([deepseek, qwen]), 'deepseek');
+    assert.equal(profile([qwen], { DEEPSEEK_API_KEY: '***set***' }), 'deepseek', 'the flat built-in key too');
+    assert.equal(profile([anthropic, qwen]), 'anthropic');
+    assert.equal(profile([deepseek, anthropic, qwen]), 'direct-multi');
+    assert.equal(profile(JSON.stringify([deepseek, qwen])), 'deepseek', 'the rows as JSON text');
+    assert.equal(profile([qwen]), 'openai-compatible', 'a sole QwenCloud key still proposes on itself');
+    assert.equal(profile([deepseek, manual]), 'openai-compatible', 'a key without the profile counts as before');
+    assert.equal(profile([deepseek, { ...qwen, base_url: 'https://llm.example.com/v1' }]), 'deepseek');
+    const { defaults } = connectionDefaults({ deepseek: { main: 'deepseek::deepseek-pro' }, 'openai-compatible': { main: '' } },
+        profile([deepseek, qwen]), { OUROBOROS_CONNECTIONS: [deepseek, qwen] });
+    assert.equal(defaults.main, 'deepseek@k0::deepseek-pro', 'the recommended Main stays the direct one');
+    assert.equal(isQwenCloudRow({ ...qwen, kind: ' openai-compatible ' }), true, 'the kind is read as the server reads it');
+    // An operator's variable may pad kind or name: the draft reads the key's id as the server's metadata names it.
+    const meta = (...ids) => ({ connections: ids.map((id) => ({ id, kind: id.split('@')[0], name: id.split('@')[1] || '', configured: true })) });
+    const both = (rows, ids) => [{ OUROBOROS_CONNECTIONS: rows }, { OUROBOROS_CONNECTIONS: rows, _meta: meta(...ids) }];
+    const roles = { deepseek: { main: 'deepseek::deepseek-pro' }, 'openai-compatible': { main: '' } };
+    for (const padded of [{ ...qwen, name: 'qwencloud ' }, { ...qwen, kind: ' openai-compatible ', name: ' qwencloud' }]) {
+        for (const doc of both([deepseek, padded], ['deepseek@k0', 'openai-compatible@qwencloud'])) {
+            assert.equal(setupProviderProfile(doc), 'deepseek');
+            assert.equal(connectionDefaults(roles, setupProviderProfile(doc), doc).defaults.main, 'deepseek@k0::deepseek-pro');
+        }
+        for (const doc of both([padded], ['openai-compatible@qwencloud'])) {
+            assert.equal(setupProviderProfile(doc), 'openai-compatible', 'a sole padded QwenCloud key is still found');
+            assert.deepEqual(configuredApiProviders(doc).map(({ id }) => id).filter((id) => id.includes('@')), ['openai-compatible@qwencloud']);
+        }
+    }
+    assert.equal(profile([deepseek, { ...manual, kind: ' openai-compatible ' }]), 'deepseek', 'an old generic draft row reads as before');
+});
+
 // A subscription Main, this computer's or a named engine's, proposes no paid service role (server_runtime.
 // subscription_slot_defaults): Light keeps only a Light on Main's own source, Fallback the local lane's one label.
 test('a subscription Main leaves Light and Fallback off any key', () => {
@@ -393,4 +431,16 @@ test('every direct provider the wizard knows proposes on the key a draft has', (
         assert.equal(connectionDefaults(modelDefaults, kind, two, contract.providerProfiles, `${kind}@home::x`).defaults.main,
             modelDefaults[kind].main.replace(`${kind}::`, `${kind}@home::`));
     }
+});
+
+test('a QwenCloud key without its key is no source to send to; the same address without the profile is as before', () => {
+    const qwen = 'https://eu-central-1.maas.qwencloudapi.com/compatible-mode/v1';
+    const ids = (settings) => configuredApiProviders(settings, {}).map(({ id }) => id).filter((id) => id.startsWith('openai-compatible'));
+    const rows = (key) => [{ kind: 'openai-compatible', name: 'qwencloud', base_url: qwen, profile: 'qwencloud', ...(key ? { api_key: key } : {}) },
+        { kind: 'openai-compatible', name: 'manual', base_url: qwen }, { kind: 'openai-compatible', name: 'lab', base_url: 'http://127.0.0.1:8080/v1' }];
+    assert.deepEqual(ids({ OUROBOROS_CONNECTIONS: rows('') }), ['openai-compatible@manual', 'openai-compatible@lab'], 'keyless keys without the profile serve as before');
+    assert.deepEqual(ids({ OUROBOROS_CONNECTIONS: rows('sk-qwen-synthetic') }), ['openai-compatible@qwencloud', 'openai-compatible@manual', 'openai-compatible@lab']);
+    const elsewhere = [{ kind: 'openai-compatible', name: 'qwencloud', base_url: 'https://llm.example.com/v1', profile: 'qwencloud', api_key: 'sk-qwen-synthetic' }];
+    assert.deepEqual(ids({ OUROBOROS_CONNECTIONS: elsewhere }), [], 'a QwenCloud key saved at another address is no source either (the server refuses its send)');
+    assert.deepEqual(ids({ OPENAI_COMPATIBLE_BASE_URL: qwen }), ['openai-compatible'], 'the built-in pair has no profile');
 });

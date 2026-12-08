@@ -63,7 +63,7 @@ def _mk_ctx(tmp_path, sent, pushed, deliver=None):
     return Ctx()
 
 
-def _seed(tmp_path, task_id, chat_id, delegation_role="subagent", **extra):
+def _seed(tmp_path, task_id, chat_id, delegation_role="subagent", *, status="completed", **extra):
     (tmp_path / "logs").mkdir(parents=True, exist_ok=True)
     from ouroboros.task_results import write_task_result
     fields = dict(
@@ -83,7 +83,7 @@ def _seed(tmp_path, task_id, chat_id, delegation_role="subagent", **extra):
             "actual_substrate": "harness_used",
         },
     )
-    write_task_result(tmp_path, task_id, "completed", **{**fields, **extra})
+    write_task_result(tmp_path, task_id, status, **{**fields, **extra})
 
 
 def _run(tmp_path, task_id, chat_id, delegation_role="subagent", *, deliver=None, running=None, stored=None):
@@ -187,6 +187,87 @@ def test_a_child_terminal_notice_names_the_physical_attempt_it_ends(tmp_path):
     sent, _, _ = _run(tmp_path, "child-other", 1, stored={"execution_owner": {"task_id": "someone-else", "task_attempt": 3}})
     [notice] = [meta for _c, _t, meta in sent if meta.get("subagent_event")]
     assert "task_attempt" not in notice
+
+
+@pytest.mark.parametrize(("cause", "result", "incident"), [
+    ("server_timeout", "", "The provider reported a server timeout."),
+    ("content_filter", "Partial findings", "The provider's content filter stopped this request."),
+    ("", "", ""),
+])
+def test_failed_child_projects_its_usable_incident_live_and_on_reopen(tmp_path, monkeypatch, cause, result, incident):
+    from ouroboros.gateway.history import make_chat_history_endpoint
+    from supervisor import message_bus
+
+    live = []
+    bridge = message_bus.LocalChatBridge()
+    bridge._broadcast_fn = live.append
+    monkeypatch.setattr(message_bus, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(message_bus, "load_state", lambda: {"owner_id": 1})
+    monkeypatch.setattr(message_bus, "_BRIDGE", bridge)
+    monkeypatch.setattr(message_bus, "publish_event", lambda *_: None)
+    diagnostic = "Synthetic provider diagnostic, not a public cause."
+    provider_notice = f"⚠️ {incident}\n{diagnostic}" if cause == "server_timeout" else diagnostic
+    _, pushed, _ = _run(tmp_path, "failed-child", 1, deliver=message_bus.send_with_budget, stored={
+        "status": "failed", "result": result, "reason_code": "provider_unavailable",
+        "terminal_provider_cause": cause, "terminal_provider_notice": provider_notice,
+    })
+    [live_notice] = [row for row in live if row.get("system_type") == "subagent_terminal_notice"]
+    [live_done] = [row for row in pushed if row.get("type") == "task_done"]
+    response = asyncio.run(make_chat_history_endpoint(tmp_path)(SimpleNamespace(query_params={"limit": "20"})))
+    rows = json.loads(response.body)["messages"]
+    [history_notice] = [row for row in rows if row.get("system_type") == "subagent_terminal_notice"]
+    for row in (live_done, live_notice, history_notice):
+        assert (row.get("completion_notice", {}).get("provider_incident") or "") == incident
+        assert diagnostic not in json.dumps(row)
+    for row in (live_notice, history_notice):
+        assert row["subagent_event"] == "failed" and row["result"] == result
+
+
+@pytest.mark.parametrize("later_attempt", [None, 2], ids=["missing-result", "later-success"])
+def test_replay_keeps_the_terminal_notice_own_incident(tmp_path, later_attempt):
+    from ouroboros.dialogue_store import append
+    from ouroboros.gateway.history import make_chat_history_endpoint
+    from ouroboros.task_reads import TaskReads
+
+    child = "failed-child"
+    incident = "The provider reported a server timeout."
+    append(tmp_path, "progress", {
+        "type": "send_message", "direction": "out", "role": "system", "is_progress": True,
+        "chat_id": 1, "ts": "2026-11-20T09:00:00Z", "content": "Subagent failed.",
+        "task_id": child, "task_attempt": 1, "subagent_event": "failed", "subagent_task_id": child,
+        "parent_task_id": "root-9", "root_task_id": "root-9", "delegation_role": "subagent",
+        "system_type": "subagent_terminal_notice", "status": "failed",
+        "completion_notice": {"provider_incident": incident, "detail": "Private test detail."},
+    })
+    if later_attempt is None:
+        assert TaskReads(tmp_path).absent(child)
+    else:
+        _seed(tmp_path, child, 1, task_attempt=later_attempt)
+        assert TaskReads(tmp_path).effective(child)["task_attempt"] == later_attempt
+
+    response = asyncio.run(make_chat_history_endpoint(tmp_path)(SimpleNamespace(query_params={"limit": "20"})))
+    [notice] = [row for row in json.loads(response.body)["messages"]
+                if row.get("system_type") == "subagent_terminal_notice"]
+    assert notice["task_attempt"] == 1
+    assert notice["completion_notice"] == {"provider_incident": incident}
+    if later_attempt is not None:
+        assert notice["current_outcome"]["status"] == "completed"
+
+
+@pytest.mark.parametrize(("kind", "saved_notice"), [
+    ("subagent_terminal_notice", {"provider_incident": {"detail": "Private test detail."}}),
+    ("subagent_terminal_notice", {"provider_incident": "  "}),
+    ("subagent_terminal_notice", "The provider reported a server timeout."),
+    ("", {"provider_incident": "The provider reported a server timeout."}),
+], ids=["structured-incident", "blank-incident", "non-object-notice", "ordinary-progress"])
+def test_progress_replay_does_not_invent_or_import_an_incident(tmp_path, kind, saved_notice):
+    from ouroboros.gateway.history import _collect_progress_rows
+
+    rows, _ = _collect_progress_rows(tmp_path / "logs" / "progress.jsonl", tmp_path, 20, lambda *_: True,
+                                     selected_entries=[{"content": "Progress.", "system_type": kind,
+                                                        "completion_notice": saved_notice}])
+    [row] = rows
+    assert "completion_notice" not in row
 
 
 def test_a_child_refused_at_dispatch_names_the_session_route_its_row_named(tmp_path):

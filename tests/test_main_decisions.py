@@ -845,8 +845,10 @@ def test_resume_attention_follows_the_parked_rows_release_rule(tmp_path, cause, 
     re-classifies a pause by its display cause. A held saved sleep needs Resume;
     own Pause and a sleep that wakes itself stay quiet without an incompleteness gap."""
     project = project_task(tmp_path)
+    run_title = {"text": "Own time", "task_attempt": 1, "own_time_title": True}
     activity = {"activity_id": "task", "project_id": project["id"], "phase": "budget_paused",
-                "pause_cause": cause, "can_resume": can_resume, "cancelable": True}
+                "pause_cause": cause, "can_resume": can_resume, "cancelable": True,
+                "task_attempt": 1, "run_title": run_title}
     snapshot = main_decisions_snapshot(tmp_path, [activity], {})
     rows = snapshot["main_attention"]
     assert snapshot["main_attention_complete"] is True and snapshot["main_attention_gaps"] == []
@@ -854,6 +856,7 @@ def test_resume_attention_follows_the_parked_rows_release_rule(tmp_path, cause, 
     if rows:
         assert rows[0]["can_resume"] is True and rows[0]["cancelable"] is True
         assert rows[0]["attention_reason"] == reason
+        assert rows[0]["run_title"] == run_title
     # Pausing is not yet parked: no Resume is offered before the boundary.
     activity.update(phase="budget_pausing", live=True)
     assert main_decisions_snapshot(tmp_path, [activity], {})["main_attention"] == []

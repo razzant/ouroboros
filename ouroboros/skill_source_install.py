@@ -743,8 +743,10 @@ def run_in_lane(drive_root: pathlib.Path, kind: str, target: str, runner: Callab
     )
 
 
-def _await_install_review_slot(drive_root: pathlib.Path, name: str, digest: str, queued: str) -> bool:
-    """Wait outside the lane. Return True if a matching job takes responsibility for setup."""
+def _await_install_review_slot(drive_root: pathlib.Path, name: str, digest: str, queued: str,
+                               expected_update: Optional[dict] = None) -> bool:
+    """Wait outside the lane. Return True if a matching job takes responsibility for setup and for settling
+    ``expected_update`` (the job's recorded kept update); a job that settles another update is waited out."""
     from ouroboros.skill_lifecycle_queue import lifecycle_job_reserved
     from ouroboros.skill_review_runner import _running_job_interrupt_reason, read_review_job
 
@@ -752,7 +754,8 @@ def _await_install_review_slot(drive_root: pathlib.Path, name: str, digest: str,
         time.sleep(1)
         job = read_review_job(drive_root, name)
         live = job.get("status") == "running" and not _running_job_interrupt_reason(job)
-        if digest and job.get("content_hash") == digest and (live or (queued and job.get("job_id") == queued)):
+        if digest and job.get("content_hash") == digest and (live or (queued and job.get("job_id") == queued)) and (
+                expected_update is None or (job.get("pending_update") or {}) == expected_update):
             return True
         if not live and not (queued and lifecycle_job_reserved(queued)):
             return False
@@ -760,12 +763,14 @@ def _await_install_review_slot(drive_root: pathlib.Path, name: str, digest: str,
 
 def start_review(drive_root: pathlib.Path, name: str, *, repo_dir: Optional[pathlib.Path] = None,
                  reviewers: Optional[List[str]] = None, reason: str = "", chosen_by: str = "owner", panel: Any = None,
-                 ctx: Any = None, digest: str = "") -> threading.Thread:
+                 ctx: Any = None, digest: str = "", expected_update: Optional[dict] = None) -> threading.Thread:
     """Start the ordinary review job of an install in the background.
 
     The review lends the lifecycle lane out while its panel reads the frozen payload; when it leaves no
     blockers it grants, installs dependencies and turns the skill on as its record asks
     (``skill_review_runner``). An interrupted review stays an honest interrupted job, never an acceptance.
+    ``expected_update`` is the landing's own ``_review_handoff`` token: the lane is free by now, so a later landing
+    may already hold the record.
     """
     from ouroboros.reviewer_slot_config import compose_review_panel
     from ouroboros.marketplace.install import _MarketplaceReviewCtx
@@ -803,7 +808,7 @@ def start_review(drive_root: pathlib.Path, name: str, *, repo_dir: Optional[path
         review_ctx.model_wait_context = review_wait
     source = "tool" if ctx is not None else "skills"
     install = read_install_record(drive_root, name) or {}
-    pending_update = install.get("pending_update")
+    pending_update = (install.get("pending_update") or {}) if expected_update is None else expected_update
     digest = digest or str((install.get("release") or {}).get("digest") or "")
 
     def _run() -> None:
@@ -816,10 +821,10 @@ def start_review(drive_root: pathlib.Path, name: str, *, repo_dir: Optional[path
                 while True:
                     result = run_skill_review_lifecycle_blocking(
                         review_ctx, name, source=source, repo_path=get_skills_repo_path(),
-                        expected_update_digest=digest, _panel=panel)
+                        expected_update_digest=digest, expected_update=pending_update, _panel=panel)
                     if result.get("busy_content_hash") or result.get("awaiting_checkpoint"):
                         queued = result.get("job_id", "") if result.get("awaiting_checkpoint") else ""
-                        if _await_install_review_slot(drive_root, name, digest, queued):
+                        if _await_install_review_slot(drive_root, name, digest, queued, pending_update):
                             return
                         continue
                     if result.get("superseded"):
@@ -833,7 +838,8 @@ def start_review(drive_root: pathlib.Path, name: str, *, repo_dir: Optional[path
                 log.warning("Review after install failed for %s", name, exc_info=True)
             if update_backup_path(drive_root, name).exists():
                 run_in_lane(drive_root, "update_settle", name, lambda: settle_pending_update(
-                    drive_root, name, expected_digest=digest, replaced_update=replaced_update))
+                    drive_root, name, expected_digest=digest, replaced_update=replaced_update,
+                    expected_update=pending_update))
 
     return start_review_delivery(f"skill-install-review-{name}", _run)
 
@@ -873,6 +879,12 @@ def settle_before_replacement(drive_root: pathlib.Path, name: str) -> None:
 
 # --- the operations ----------------------------------------------------------------------------------
 
+def _review_handoff(drive_root: pathlib.Path, name: str) -> Dict[str, Any]:
+    """What a landing hands its review before the lane is free: the update it kept, {} for none."""
+    return {"needs_review": True,
+            "pending_update": (read_install_record(pathlib.Path(drive_root), name) or {}).get("pending_update") or {}}
+
+
 def install_item(drive_root: pathlib.Path, item_id: str, *, replace: bool = False, actor: str = "owner",
                  reason: str = "", task_id: str = "", turn_on_when_ready: bool = True,
                  rows: Optional[List[Dict[str, Any]]] = None, repo_dir: Optional[pathlib.Path] = None,
@@ -880,7 +892,8 @@ def install_item(drive_root: pathlib.Path, item_id: str, *, replace: bool = Fals
                  check: str = "review", check_notes: str = "",
                  expected_source_key: str = "", expected_digest: str = "",
                  version: str = "", starter_reset_id: str = "", starter_adopt: bool = False) -> Dict[str, Any]:
-    """Install one catalog item (inside the lane). A ``review`` result carries ``needs_review``.
+    """Install one catalog item (inside the lane). A ``review`` result carries ``needs_review``
+    and its landing's own update (``_review_handoff``).
 
     ``expected_source_key``/``expected_digest`` re-check the card's selectors here, on actual selection,
     after the same check before queueing. ``version`` pins a registry offer's disclosed release (registry
@@ -912,8 +925,11 @@ def install_item(drive_root: pathlib.Path, item_id: str, *, replace: bool = Fals
     if managed := install_refusal(drive_root, plan["name"]):  # before settling, landing or replacing anything
         raise SkillInstallError("managed_by_deployment", managed, 403)
     _select_check(plan, check=check, check_notes=check_notes, task_id=task_id)
-    if plan.get("occupant") and not plan.get("retained"):
-        settle_before_replacement(drive_root, plan["name"])
+    lands_here = row["kind"] != "registry" and not starter_reset_id and all(
+        plan.get(key) is None for key in ("registry_landing", "own_landing", "journal_landing"))
+    if not plan.get("retained") and (plan.get("occupant") or lands_here and plan["name"]
+                                     and update_backup_path(drive_root, plan["name"]).exists()):
+        settle_before_replacement(drive_root, plan["name"])  # also a kept update discovery no longer reads
     if plan.get("registry_landing") is not None:  # this choice's own folder, published before a stop
         record = _finish_registry_publication(drive_root, plan["name"], plan["registry_landing"])
     elif plan.get("own_landing") is not None:
@@ -946,7 +962,7 @@ def install_item(drive_root: pathlib.Path, item_id: str, *, replace: bool = Fals
     else:
         from ouroboros.skill_review_runner import review_job_recorded
 
-        result["needs_review"] = True
+        result.update(_review_handoff(drive_root, result["name"]))
         if ((plan.get("resumed") or any(plan.get(key) is not None
                                         for key in ("own_landing", "registry_landing", "journal_landing")))
                 and review_job_recorded(drive_root, result["name"], result["digest"])):
@@ -1106,7 +1122,7 @@ def update_installed(drive_root: pathlib.Path, name: str, *, mode: str, digest: 
     if basis in {"trusted", "self_check", "owner_skip"}:
         result["acceptance"] = accept_and_turn_on(drive_root, name, repo_dir=repo_dir)
     else:
-        result["needs_review"] = True
+        result.update(_review_handoff(drive_root, name))
     return result
 
 
@@ -1133,7 +1149,7 @@ def _update_registry(drive_root: pathlib.Path, name: str, *, mode: str, digest: 
     out = {"ok": True, "name": name, "mode": "replace", "basis": record.get("basis"),
            "digest": (record.get("release") or {}).get("digest", ""),
             **({"acceptance": accept_and_turn_on(drive_root, name, repo_dir=repo_dir)} if trusted
-               else {"needs_review": True})}
+               else _review_handoff(drive_root, name))}
     if record.get("basis") == "trusted" and (acceptance_options.get("check") != "review"
                                              or acceptance_options.get("check_notes")):
         out["check_ignored"] = "This source is trusted; no additional check is needed."
