@@ -460,12 +460,13 @@ def test_a_wizard_form_with_blank_managed_fields_completes_a_fresh_install(insta
 
 
 @pytest.mark.parametrize("floor", ["full", "light"])
-@pytest.mark.parametrize("writer", ["owner_field", "save_settings", "own_life_choice"])
+@pytest.mark.parametrize("writer", ["owner_field", "save_settings", "own_life_choice", "own_work_choice"])
 def test_a_coverage_floor_decides_a_new_install_and_its_first_save(install, monkeypatch, floor, writer):
     """A ``full`` floor reads ``full`` on a new install, on its Settings page and in its tasks, and the write that
     creates the file saves no ``light``. A ``light`` floor leaves the new install its ``light``, which that write
     saves, so no first save moves it to an existing file's ``full`` (a partial owner save included). Own life stays
-    ``full`` through the next locked read, also where that write is the owner's own "+ Commands" for it."""
+    ``full`` through the next locked read, also where that write is the owner's own "+ Commands" for it. The owner's
+    "+ Commands" for their work, which a ``light`` floor takes back as the level shown, leaves the key out: ``full``."""
     from ouroboros import config
     from ouroboros.gateway.owner_settings import _owner_update_settings, fields_on_saved_document
     from ouroboros.safety_config import supervisor_levels
@@ -482,11 +483,15 @@ def test_a_coverage_floor_decides_a_new_install_and_its_first_save(install, monk
     elif writer == "own_life_choice":  # the owner's own "+ Commands" for own life (/api/owner/safety-mode)
         _owner_update_settings(lambda current: {**current, "OUROBOROS_CONSCIOUSNESS_SAFETY_MODE": "full"},
                                authored_keys=("OUROBOROS_CONSCIOUSNESS_SAFETY_MODE",), allow_safety_lowering=True)
+    elif writer == "own_work_choice":  # the owner's own "+ Commands" for the work they give it
+        _owner_update_settings(lambda current: {**current, "OUROBOROS_SAFETY_MODE": "full"},
+                               authored_keys=("OUROBOROS_SAFETY_MODE",), allow_safety_lowering=True)
+        levels = ("full", "full")
     else:
         config.save_settings({**config.load_settings(), "TOTAL_BUDGET": 25.0})
     saved = stored(install)
     assert (saved.get("OUROBOROS_SAFETY_MODE"), saved["OUROBOROS_CONSCIOUSNESS_SAFETY_MODE"]) == (
-        "light" if floor == "light" else None, "full")
+        "light" if levels[0] == "light" else None, "full")
     assert (config.get_safety_mode(), config.get_safety_mode("consciousness")) == levels
     with task_settings_scope(apply_task_start_settings()):  # a task's admission: the next locked read
         assert (config.get_safety_mode(), config.get_safety_mode("consciousness")) == levels
