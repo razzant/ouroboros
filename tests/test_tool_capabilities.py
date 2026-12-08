@@ -885,7 +885,7 @@ def test_enable_tools_loads_a_whole_skill_by_its_name(tmp_path, monkeypatch):
 
 def test_every_catalog_that_names_extract_pdf_text_names_read_archive():
     """The two local file readers share every class; the one deliberate difference is the round-one core set,
-    which read_archive leaves for on-demand loading (read_file's binary refusal names it)."""
+    where read_archive stands in Low and Max (read_file's binary refusal names it) and extract_pdf_text does not."""
     import ouroboros.tool_capabilities as caps
     import ouroboros.consciousness_authority as authority
     import ouroboros.safety as safety
@@ -898,4 +898,5 @@ def test_every_catalog_that_names_extract_pdf_text_names_read_archive():
             "ouroboros.tool_capabilities.LOCAL_READONLY_SUBAGENT_TOOL_NAMES"} <= set(catalogs)
     missing = [name for name, value in catalogs.items() if "read_archive" not in value]
     assert not missing, missing
-    assert "read_archive" not in caps.CORE_TOOL_NAMES and "extract_pdf_text" not in caps.CORE_TOOL_NAMES
+    assert "read_archive" in caps.CORE_TOOL_NAMES and "extract_pdf_text" not in caps.CORE_TOOL_NAMES
+    assert "read_archive" not in caps.NANO_STANDING_SEED

@@ -925,8 +925,12 @@ export const apiClient = {
     },
     /** @returns {Promise<Object>} — Python contract: `ouroboros/gateway/update_contracts.py::UpdatePreflightResponse`. */
     updatePreflight: () => jsonPost('/api/update/preflight', {}),
-    /** What a version change does to sessions on connected computers: `{supported, lines}`; no `target` = the update's. */
-    updateRemoteImpact: (target = '') => fetchJson(`/api/update/remote-impact${target ? `?${new URLSearchParams({ target })}` : ''}`, { cache: 'no-store' }),
+    /** What a version change does to sessions on connected computers: `{supported, lines}`; no `target` = the update's.
+     *  `engine` (Restore only) adds this computer's own engine: one attach-only handshake Update and Replace never pay. */
+    updateRemoteImpact: (target = '', { engine = false } = {}) => {
+        const query = new URLSearchParams({ ...(target ? { target } : {}), ...(engine ? { engine: '1' } : {}) }).toString();
+        return fetchJson(`/api/update/remote-impact${query ? `?${query}` : ''}`, { cache: 'no-store' });
+    },
     /**
      * The owner's Write/Rewrite: one ordinary Main task describes this exact range.
      * An answer that arrives unreadable is an unknown outcome (no HTTP status), never a reply: the server may

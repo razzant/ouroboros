@@ -53,7 +53,8 @@ test('a call typed as failed loses the host\'s warning mark before its error; an
     for (const evt of [{}, { is_error: false }, { is_error: 'true' }]) assert.equal(toolErrorDisplayText(evt, error), error);
     assert.equal(toolErrorDisplayText({ is_error: true }, 'exit 1 ⚠️ later'), 'exit 1 ⚠️ later', 'only a leading mark');
     assert.equal(toolErrorDisplayText({ is_error: true }, undefined), undefined);
-    const producer = readFileSync(new URL('../../ouroboros/loop_tool_execution.py', import.meta.url), 'utf8');
+    const producer = ['loop_tool_execution.py', 'tool_call_log.py']  // a batch member's text: ``batch_member_text``
+        .map((name) => readFileSync(new URL(`../../ouroboros/${name}`, import.meta.url), 'utf8')).join('\n');
     assert.ok(producer.includes('f"⚠️ TOOL_ERROR ({label})') && producer.includes('f"⚠️ TOOL_TIMEOUT ({call_label(fn_name)})'), 'the mark the host writes');
 });
 

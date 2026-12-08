@@ -221,7 +221,7 @@ def test_a_ceiling_routes_tool_fit_stays_only_where_its_notice_stays(data_root, 
     from ouroboros import provider_models
 
     monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", "openai::fb-direct,fb/two")
-    # A ceiling under the acting list: since #4818 Low/Max start with the 46-tool standing seed, below the old 100.
+    # A ceiling under the acting list: since #4818 Low/Max start with the standing seed (51 tools), below the old 100.
     ceiling_limit = 30
     monkeypatch.setitem(provider_models.PROVIDER_TOOL_SCHEMA_LIMITS, "openai", ceiling_limit)
     llm = _RouteLLM(data_root, **{primary: [_death], "openai::fb-direct": [] if ceiling_route_answers else [_death]})

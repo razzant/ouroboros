@@ -28,7 +28,7 @@ from ouroboros import memory_view_conversations as conversations
 from ouroboros import memory_view_legacy as legacy
 from ouroboros.memory_forms import (LADDER, list_elements as _list_elements, ordinary_pairs, normalized, swallowed,
                                     form_counts, holding_room, NormalizedLevels, Selection, supersedes, WorkPrices, restore,
-                                    ORDINARY_STAGES, TELLING_STAGES, ROOM_STEPS)
+                                    ORDINARY_STAGES, STAGES, TELLING_STAGES, ROOM_STEPS)
 from ouroboros.memory_form_facts import forms_text, holding_lines, telling_emergency, physical_floor
 from ouroboros.memory_view_work import PROGRAM_HISTORY_HEAD, has_program_history, model_room as model_room
 from ouroboros.chat_chain import parse_address
@@ -638,11 +638,13 @@ def fit_memory_view(snapshot: mv.MemoryViewSnapshot, allowances: Mapping[str, Op
 
 def ordinary_level(snapshot, stages_of=ORDINARY_STAGES):
     """All ordinary replacements, retaining every source that has no in-view telling; with ``TELLING_STAGES``
-    (``telling_level``) every form down to my telling or a conversation's line, nothing below it."""
+    (``telling_level``) every form down to my telling or a conversation's line, nothing below it. A child that starts
+    at its parent's level of my story holds those forms beside them (``inherited_pairs``)."""
     table, key = _elements(snapshot), "_ordinary_level" if stages_of is ORDINARY_STAGES else "_telling_level"
     previous, level = snapshot.__dict__.get(key, (None, None))
     if previous is not table:
-        level = table.level(normalized(ordinary_pairs(snapshot, table.listed, stages_of), table.replacements[0]))
+        level = table.level(normalized(ordinary_pairs(snapshot, table.listed, stages_of) | inherited_pairs(snapshot),
+                                       table.replacements[0]))
         object.__setattr__(snapshot, key, (table, level))
     return level
 
@@ -685,6 +687,134 @@ def kept_level(snapshot: mv.MemoryViewSnapshot, facts: Mapping[str, Any]) -> mv.
     if forms and "addressed" in floor:
         return mv.FloorLevel(tuple((step, tuple(ids)) for step, ids in floor["addressed"]), by_budget=budget)
     return mv.FloorLevel(by_budget=budget)
+
+
+# A default child starts with my story no finer than I hold it when I schedule it (owner, 6 Dec 2026): the story
+# forms of my view as ranges of their places (``story_floor_of``), carried as the child's ``story_floor`` intent and
+# held on its captured view (``MemoryViewSnapshot.story_floor``), where every start walk reads them
+# (``inherited_pairs``). A default, never a ceiling: ``memory_view`` story true sends the story whole, false none.
+PLACED_STEPS = ("F5l", "F5", "F7")  # found again by their records' places; a retold room (F3) by id, F5a as a flag
+PARENT_LEVEL = "the level my parent sent my story at"  # what a child's floor note names for those forms
+
+
+def _story_places(snapshot: mv.MemoryViewSnapshot) -> Dict[Tuple[str, str], List[int]]:
+    """Each story form's place in its step's order (``memory_forms.list_elements``), from what its record keeps in every
+    capture of the same chronicle: its stage, its ``floor_order`` (covered-period start, then sequence) and, for a
+    carried human quote (F7), its index on the page. A form whose record keeps no order has no place."""
+    table = _elements(snapshot)
+    previous, places = snapshot.__dict__.get("_story_places", (None, None))
+    if previous is not table:
+        orders = {str(entry["id"]): entry["floor_order"] for entry in snapshot.story
+                  if isinstance(entry.get("floor_order"), list)}
+        places = {}
+        for step in PLACED_STEPS:
+            for ident in table.ids.get(step, ()):
+                record, _sep, index = ident.removeprefix("quote:").rpartition(":") if step == "F7" else (ident, "", "")
+                if (step != "F7" or ident.startswith("quote:")) and record in orders:
+                    places[step, ident] = [STAGES.index(table.stages[step, ident]), *orders[record],
+                                           *([int(index)] if step == "F7" else [])]
+        object.__setattr__(snapshot, "_story_places", (table, places))
+    return places
+
+
+def story_floor_of(plan: Any, mode: Optional[str]) -> Dict[str, Any]:
+    """My story's forms in my own view (``own_view``) in ``mode``, as each placed step's runs of its order named by their
+    first and last places (``_story_places``), each retold room shown as one line by its id and the story list as a
+    flag, with ``sequence``, the newest chronicle record my capture read: the level a default child starts from
+    (``inherited_pairs``). Places and ids only, no text or revision. ``{}`` where I hold my story whole, hold none,
+    or no captured view of mine says how I hold it (that child then starts whole, as before)."""
+    core = getattr(plan, "core", None)
+    if core is None or not core.memory_view_json or str(mode or "") not in MODES:
+        return {}
+    plan = own_view(plan)
+    sequence, snapshot = plan.core.memory_view_sequence, mv.snapshot_from_json(plan.core.memory_view_json)
+    if type(sequence) is not int:
+        return {}
+    table, places, chosen = _elements(snapshot), _story_places(snapshot), {}
+    for step, ids in kept_level(snapshot, plan.projection(mode).memory_facts).addressed:
+        chosen.setdefault(step, set()).update(ids)
+    floor: Dict[str, Any] = {"F3": sorted(chosen.get("F3", ()))}
+    for step in PLACED_STEPS:
+        runs: List[List[List[int]]] = []
+        last = None  # the position of the run's last form in this step's order; a run never spans two stages
+        for n, ident in enumerate(table.ids.get(step, ())):
+            if ident in chosen.get(step, ()) and (step, ident) in places:
+                if last == n - 1 and places[step, ident][0] == runs[-1][1][0]:
+                    runs[-1][1] = places[step, ident]
+                else:
+                    runs.append([places[step, ident], places[step, ident]])
+                last = n
+        floor[step] = runs
+    floor["F5a"] = bool(floor["F5"] and chosen.get("F5a"))
+    floor = {step: value for step, value in floor.items() if value}
+    return {"forms": FORMS_VERSION, "sequence": sequence, **floor} if floor else {}
+
+
+def carried_story_floor(value: Any) -> Dict[str, Any]:
+    """A carried ``story_floor`` (``story_floor_of``, its only writer) that names these forms (``FORMS_VERSION``), else
+    ``{}``, named once in the log: a floor carried across an update that changed the forms is not read, and that child's
+    story starts whole, as its own start fits it."""
+    if isinstance(value, Mapping) and value.get("forms") == FORMS_VERSION and type(value.get("sequence")) is int:
+        return dict(value)
+    if value:
+        log.warning("A carried story floor of other forms is not read; the story starts whole: %.300r", value)
+    return {}
+
+
+def inherited_pairs(snapshot: Optional[mv.MemoryViewSnapshot]) -> frozenset:
+    """The story forms my parent sent when it scheduled me (``MemoryViewSnapshot.story_floor``), found again in this
+    capture: each form whose place lies in a carried range and whose record my parent's capture had read (its
+    ``sequence``), each retold room it sent as one line (by id: a transfer published there since joins its line), and
+    the story list with them. A page or part sealed since and every form no range names stay whole, so nothing is finer
+    than my parent sent. Empty for any other view. These forms are the slice my role names (BIBLE P1), never the
+    window's cut: every start walk begins from them."""
+    floor = getattr(snapshot, "story_floor", None)
+    if not floor:
+        return frozenset()
+    table = _elements(snapshot)
+    previous, pairs, _level = snapshot.__dict__.get("_inherited", (None, None, None))
+    if previous is not table:
+        pairs = {("F3", ident) for ident in floor.get("F3", ()) if ident in table.positions.get("F3", {})}
+        pairs |= {pair for pair, place in _story_places(snapshot).items() if place[2] <= floor["sequence"]
+                  and any(first <= place <= last for first, last in floor.get(pair[0], ()))}
+        if floor.get("F5a") and any(step == "F5" for step, _ident in pairs):
+            pairs.add(("F5a", "story"))
+        pairs = frozenset(normalized(pairs, table.replacements[0]))
+        object.__setattr__(snapshot, "_inherited", (table, pairs, table.level(pairs) if pairs else mv.FULL_VIEW))
+    return pairs
+
+
+def inherited_level(snapshot: Optional[mv.MemoryViewSnapshot]) -> mv.FloorLevel:
+    """The level a start walks from: my parent's story forms (``inherited_pairs``) for a child that starts at them,
+    the whole view (``mv.FULL_VIEW``) for every other capture."""
+    return snapshot.__dict__["_inherited"][2] if inherited_pairs(snapshot) else mv.FULL_VIEW
+
+
+def floor_forms(snapshot: mv.MemoryViewSnapshot, level: mv.FloorLevel) -> Tuple[mv.FloorLevel, Dict[str, Any]]:
+    """The forms of ``level`` my own walk took and its reduced forms as my floor note counts them, which the next-start
+    read compares: the forms a child's parent sent (``inherited_pairs``) in one bin of their own (``sent``), never
+    among the ``form_counts`` of its own cuts; a level holding none of them is my walk's alone."""
+    held, parent = {(step, ident) for step, ids in level.addressed for ident in ids}, inherited_pairs(snapshot)
+    if not held & parent:
+        return level, form_counts(snapshot, level)
+    own, sent = _elements(snapshot).level(held - parent), form_counts(snapshot, _elements(snapshot).level(held & parent))
+    return own, {"sent": {label: fact for kind in ("retold", "host", "emergency") for label, fact in sent[kind].items()},
+                 **form_counts(snapshot, own)}
+
+
+def story_tokens_held(plan: Any, mode: Optional[str]) -> Optional[int]:
+    """My story's tokens as my own view (``own_view``) in ``mode`` draws it (that projection's receipt, ``view_receipt``): 0
+    where my view holds no story, None where no captured view of mine gives a level (none says, or its capture read no
+    chronicle sequence: ``story_floor_of`` carries none). What a schedule receipt names beside a default child's story
+    (owner, 6 Dec 2026), never an estimate of the child's own start."""
+    core = getattr(plan, "core", None)
+    if core is None or str(mode or "") not in MODES:
+        return None
+    if not core.memory_view_json:
+        return 0
+    plan = own_view(plan)
+    tokens = ((plan.projection(mode).memory_facts or {}).get("blocks") or {}).get("story_tokens")
+    return tokens if type(tokens) is int and (not tokens or type(plan.core.memory_view_sequence) is int) else None
 
 
 def level_with(snapshot: mv.MemoryViewSnapshot, kept: mv.FloorLevel, addresses: Iterable[str], *,
@@ -865,20 +995,23 @@ def floor_note(level: mv.FloorLevel, *, window_tokens: Optional[int], mode: str,
     or not (``### Memory check``). The receipt is priced with every candidate and preserves a held view's frame.
     ``preference``: the steps the window and the mode budget took before a first send's preference asked for more
     (``render_view_for_mode``'s ``start_saving``), None when no such ask took a step; the window is named only for its own.
+    A child that started at its parent's level of my story names that level (``PARENT_LEVEL``) and its forms apart: the
+    bins, the window and the sources holding the room count only what its own walk took, as ``untold_forms`` does.
     """
     names = None if tool_names is None else tuple(tool_names)
     counts = dict(level.steps)
     asked = set(counts) - set(_COLLAPSING)
-    forms = form_counts(snapshot, level) if snapshot else {}
-    holding = snapshot and (telling_emergency(snapshot, level) or lowered_from and crowded_by_memory(max_room))
+    own, forms = floor_forms(snapshot, level) if snapshot else (level, {})  # my walk's cuts, never my parent's level
+    holding = snapshot and (telling_emergency(snapshot, own) or lowered_from and crowded_by_memory(max_room))
     path = memory_read_path(names) if mode == "nano" else ""
     if not asked and not lowered_from and not holding:
         return f"### Memory check\nAddresses this view shows read with memory_read.\n{path}" if path else ""
     lines, name = ["### Physical floor"], mode.capitalize()  # a Low the window took from Max is Low (21.11)
     if asked:
-        own = asked if preference is None else set(preference) - set(_COLLAPSING)
-        bounds = ([f"the window ({window_tokens} tokens)"]
-                  if window_tokens is not None and own else []) + (
+        took = dict(own.steps) if preference is None else {  # a preference counts my parent's forms too: not the window's
+            step: count - sum(kind == step for kind, _ident in inherited_pairs(snapshot)) for step, count in preference.items()}
+        bounds = ([PARENT_LEVEL] if "sent" in forms else []) + ([f"the window ({window_tokens} tokens)"]
+                  if window_tokens is not None and {s for s, n in took.items() if n > 0} - set(_COLLAPSING) else []) + (
             [f"the {(budget_mode or mode).capitalize()} mode budget ({target_tokens} tokens)"] if level.by_budget else []) + (
             ["this first send's smaller view, preferred after a comparable request was refused"]
             if preference is not None else [])
@@ -888,7 +1021,7 @@ def floor_note(level: mv.FloorLevel, *, window_tokens: Optional[int], mode: str,
         if forms.get("window"):
             lines.append(f"{forms_text(forms, ('window',))}; not a failure of my telling.")
     if holding:
-        lines.extend(holding_lines(holding_room(snapshot, level), short=physical_floor(snapshot, level, mode)))
+        lines.extend(holding_lines(holding_room(snapshot, level), short=physical_floor(snapshot, own, mode)))
     if lowered_from:
         lines.append(lowered_line(mode, lowered_from, max_room))
     return "\n".join(lines + [path] if path else lines)
@@ -902,7 +1035,7 @@ def view_facts(snapshot: mv.MemoryViewSnapshot, level: mv.FloorLevel, *, window_
     ``runs`` are each step's addressed elements as index runs in its element order, which ``element_order``
     fingerprints, of the forms ``forms_version`` names (``kept_level``); ``newest_addressed_row`` is the newest row of
     this room that F1, F2 or F7 shows only by address; ``pointer_records`` the records F4 and F5 show by a pointer.
-    No list of rows.
+    ``forms`` counts the visible lines and sources; a child's ``note_forms`` is ``floor_forms``. No list of rows.
     """
     gone = {step: set(ids) for step, ids in level.addressed}
     room = snapshot.room or {}
@@ -912,7 +1045,7 @@ def view_facts(snapshot: mv.MemoryViewSnapshot, level: mv.FloorLevel, *, window_
     from ouroboros.memory_view_work import folded_work_rows
     addressed |= folded_work_rows(room, gone)[0]
     rows += [(item["pos"], item["address"]) for item in room.get("lane1") or () if item["address"] in addressed]
-    status = snapshot.legacy_blocks or {}
+    status, noted = snapshot.legacy_blocks or {}, floor_forms(snapshot, level)[1]
     return {"role": snapshot.spec.role, "room_id": snapshot.spec.room_id,
             "floor": {"steps": dict(level.steps), "runs": _elements(snapshot).runs(level), "forms_version": FORMS_VERSION,
                       "element_order": _elements(snapshot).order, "window_tokens": window_tokens, "mode": mode,
@@ -920,6 +1053,7 @@ def view_facts(snapshot: mv.MemoryViewSnapshot, level: mv.FloorLevel, *, window_
                       "target_tokens": target_tokens, "budget_allowance_tokens": allowances.get("budget"),
                       "by_budget": level.by_budget, "mode_switch": {"from": lowered_from, "to": mode} if lowered_from else None,
                       "forms": form_counts(snapshot, level), "holding": holding_room(snapshot, level),
+                      **({"note_forms": noted} if "sent" in noted else {}),  # a child's, as its floor note counts
                       "newest_addressed_row": parse_address(max(rows)[1]) if rows else None,
                       "folded_rooms": conversations.folded_rooms(snapshot.conversations, gone),
                       "pointer_records": [ident for step, ids in level.addressed if step in ("F4", "F5l", "F5") for ident in ids]},
@@ -945,7 +1079,8 @@ def render_view_for_mode(snapshot: mv.MemoryViewSnapshot, *, mode: str, owner_mo
     none. The reply reserve is the mode's (Nano keeps its own headroom). ``tool_names`` are
     the schemas this mode's request sends, which the floor note reads (``memory_read_path``).
     ``kept`` narrows a view already shown: from its level, against the window minus the reply
-    reserve alone -- no working margin, no target -- so nothing it addressed comes back.
+    reserve alone -- no working margin, no target -- so nothing it addressed comes back. A start
+    walks from the whole view, a child's from its parent's level of my story (``inherited_level``).
     What ``kept.by_budget`` counts the owner's mode target took (only it carries one), so the note
     and the fact name that budget in whatever mode the view is narrowed, hop after hop.
     ``shortest``: where this walk ends when only uncovered owner rows are left to address, with its
@@ -1024,7 +1159,7 @@ def render_view_for_mode(snapshot: mv.MemoryViewSnapshot, *, mode: str, owner_mo
         return measure_text(mv.story_chars(snapshot, level), mv.room_chars(snapshot, level, floor_note=receipt(level)))
     select = (lambda level: choose_level(snapshot, level)) if choose_level is not None else (lambda level: level)
     priced = (lambda level: measure(select(level))) if choose_level is not None else measure  # every cut with my forms
-    walk = dict(kept=select(kept or mv.FULL_VIEW), measure=priced,
+    walk = dict(kept=select(kept or inherited_level(snapshot)), measure=priced,
                 floor=floor, keeps=keeps, floor_bound=allowances["window"] if binds else None)
     if telling_only:  # TELLING_STAGES also prices openings and conversation forms that omit untold words.
         level = fit_memory_view(snapshot, {}, kept=level or walk['kept'], measure=priced, floor=ORDINARY_STAGES, saving=math.inf)
@@ -1099,9 +1234,12 @@ def untold_forms(snapshot, level, told=ORDINARY_STAGES):
     """The forms of a walk's ``level`` outside the ordinary stages, each of which keeps my telling in view: they cut what
     I have not told (the end of a reply of mine F2, a page to its opening F5). Only Nano's number, which governs all my
     memory, takes them without the window. With ``TELLING_STAGES``: the forms below my shortest telling of the whole
-    horizon, the level the Max gate prices (an opening, an address, a range or a count)."""
-    stages = _elements(snapshot).stages
-    return frozenset((step, ident) for step, ids in level.addressed for ident in ids if stages[step, ident] not in told)
+    horizon, the level the Max gate prices (an opening, an address, a range or a count). A child's forms from its
+    parent's level of my story (``inherited_pairs``) are not among them: they are the slice its role names (BIBLE P1),
+    so only what a walk takes itself is judged here (the Body Map's test, ``map_test``)."""
+    stages, parent = _elements(snapshot).stages, inherited_pairs(snapshot)
+    return frozenset((step, ident) for step, ids in level.addressed for ident in ids
+                     if stages[step, ident] not in told and (step, ident) not in parent)
 
 
 def map_test(told, mode, budget, *, start, walk):

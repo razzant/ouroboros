@@ -41,10 +41,11 @@ export function processingIntentLabel(value, inherited = '', { helper = false } 
 }
 
 /** `choices`: the tiers to offer as `{ value, label }` (a role's own route decides them, processing_choice.js `tierChoices`). */
-export function processingSelectHtml(attrs, selected, { global = false, helper = false,
+export function processingSelectHtml(attrs, selected, { global = false, helper = false, inheritedLabel = '',
     choices = PROCESSING_CHOICES.map((value) => ({ value, label: processingLabel(value) })) } = {}) {
+    const emptyLabel = inheritedLabel || (global ? 'Keep route defaults' : helper ? 'The work\'s tier, else route default' : 'Route default');
     return selectHtml(attrs, [{ options: [
-        { value: '', label: global ? 'Keep route defaults' : helper ? 'The work\'s tier, else the global setting' : 'Use global setting' },
+        { value: '', label: emptyLabel },
         ...choices,
     ] }], selected || '');
 }
@@ -54,7 +55,7 @@ export function processingDetailsHtml(attrs, selected, inherited = '', { helper 
     return `<details class="model-role-details ui-disclosure" data-processing-details><summary><span>Processing · <span data-processing-summary>${escapeHtml(processingIntentLabel(selected, inherited, { helper }))}</span></span></summary>
         <label class="ui-field">Processing ${processingSelectHtml(attrs, selected, { helper })}</label>
         <div class="ui-field-help">Uses the same model and reasoning effort. An explicit native service choice takes precedence.${helper
-            ? ' Without one of its own, a new subagent takes the tier of the work that starts it; a review seat takes the global setting.' : ''}</div></details>`;
+            ? ' Without one of its own, a new subagent takes the tier of the work that starts it; a review seat takes the route default.' : ''}</div></details>`;
 }
 
 /** Display only an existing execution receipt, keeping requested and observed separate. */
@@ -530,12 +531,21 @@ export function modelPriceWords(item, options = {}) {
     return priceWords(item?.price, options) || (condition ? tx(condition) : '');
 }
 
+const MEDIA_CONDITIONAL_METERS = new Set([
+    'image', 'image_token', 'image_output', 'audio', 'audio_output', 'input_audio_cache', 'video',
+]);
+
+export function hasMediaConditionalCharge(row) {
+    return Array.isArray(row?.conditional_charges) && row.conditional_charges.some((k) => MEDIA_CONDITIONAL_METERS.has(k));
+}
+
 /** A catalog item as a route that does not pay its stated price sees it: on a Fast or Flex tier (`tiered`) neither
  *  its figures nor its condition; for a role whose every call carries an image (`media`: Vision), no text-only
- *  condition. Any other item is returned as it is. */
+ *  condition and no text-only tariff that carries an extra media charge. Any other item is returned as it is. */
 export function withoutPrice(item, { tiered = false, media = false } = {}) {
-    if (!item || !(tiered || (media && item.price_condition))) return item;
-    return { ...item, ...(tiered ? { price: null } : {}), price_condition: '' };
+    const mediaUnpriced = media && hasMediaConditionalCharge(item);
+    if (!item || !(tiered || mediaUnpriced || (media && item.price_condition))) return item;
+    return { ...item, ...((tiered || mediaUnpriced) ? { price: null } : {}), price_condition: '' };
 }
 
 // A dollar figure as the catalog states it, to four decimals and in cents at least: $4, $2.50, $0.075.
