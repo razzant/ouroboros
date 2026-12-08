@@ -913,6 +913,7 @@ def _isolate_restart_generation(monkeypatch):
     monkeypatch.setattr(server_control, "_restart_stop_requested", False)
     inputs = {}
     monkeypatch.setattr(server_control, "_PANIC_INPUTS", inputs)  # a Panic input publication is one generation's
+    monkeypatch.setattr(server_control, "_PANIC_ROOTS", {})  # so are the data folders it resolved for it
     monkeypatch.setattr(installation_stop, "_HELD", {})  # so is the input its boot restore held work by
     monkeypatch.setattr(peer_ssh, "_MODULE_PANIC_REQUESTED", False)
     monkeypatch.setattr(launcher_bootstrap, "source_handoff", launcher_bootstrap._SourceHandoff())

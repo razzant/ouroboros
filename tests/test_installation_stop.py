@@ -149,9 +149,13 @@ def test_emptying_never_writes_through_a_link(tmp_path):
     assert target.read_text(encoding="utf-8") == "panic" and flag.is_symlink()
 
 
-@pytest.mark.parametrize("met", ["after_restore", "already_pending", "failed_restore", "own_panic"])
+@pytest.mark.parametrize("met", ["after_restore", "already_pending", "failed_restore", "own_panic",
+                                 "corrupt_snapshot", "unreadable_snapshot"])
 def test_only_the_input_a_restore_held_work_by_is_received(tmp_path, monkeypatch, met):
-    """Receipt pairs with the one boot look that held work by the input; any other waits for the next start."""
+    """Receipt pairs with the one boot look that held work by the input; any other waits for the next start. A
+    snapshot the restore could not read holds no work by it (#5015 R4): its input stays for a later start."""
+    import pathlib
+
     from ouroboros import server_control
     from ouroboros.installation_stop import write_panic_input
     from supervisor import queue_snapshot, worker_chat_lane
@@ -163,6 +167,7 @@ def test_only_the_input_a_restore_held_work_by_is_received(tmp_path, monkeypatch
     monkeypatch.setattr(state, "budget_remaining", lambda *a, **kw: 5.0)
     _cold_park(tmp_path, monkeypatch, workers, wake_after_sec=3600)
     assert q.persist_queue_snapshot(reason="before_panic")
+    saved = q.QUEUE_SNAPSHOT_PATH.read_bytes()
     flag = tmp_path / "state/panic_stop.flag"
     late = met in {"after_restore", "own_panic"}
     if not late:
@@ -174,7 +179,18 @@ def test_only_the_input_a_restore_held_work_by_is_received(tmp_path, monkeypatch
     with monkeypatch.context() as m:
         if met == "failed_restore":
             m.setattr(queue_snapshot, "_retain_snapshot_pending", lambda *a, **kw: 1 / 0)
-        q.restore_pending_from_snapshot()
+        if met == "corrupt_snapshot":
+            q.QUEUE_SNAPSHOT_PATH.write_bytes(b"{")  # no reader parses it: its rows are gone for every start
+        if met == "unreadable_snapshot":  # a transient read error at the restore alone
+            real_read = pathlib.Path.read_text
+
+            def unreadable(path, *args, **kwargs):
+                if path == q.QUEUE_SNAPSHOT_PATH:
+                    raise PermissionError("a transient read error")
+                return real_read(path, *args, **kwargs)
+
+            m.setattr(pathlib.Path, "read_text", unreadable)
+        assert q.restore_pending_from_snapshot() == 0 or met not in {"corrupt_snapshot", "unreadable_snapshot"}
     if late:  # written once the restore looked: by another process, or by this one's own Panic
         write_panic_input(tmp_path)
     identity = panic_input(tmp_path)
@@ -185,11 +201,14 @@ def test_only_the_input_a_restore_held_work_by_is_received(tmp_path, monkeypatch
     assert PANIC_RECEIPT not in after and flag.read_bytes() == b"panic" and installation_panic(tmp_path)
     # Any unreceived input still turns the controls Off; an own Panic's stop saves them, a failed
     # restore's kept queue stops the holds barrier first.
-    assert after["bg_consciousness_enabled"] is (met in {"own_panic", "failed_restore"})
+    assert after["bg_consciousness_enabled"] is (met in {"own_panic", "failed_restore", "unreadable_snapshot"})
+    if met == "unreadable_snapshot":  # the saved queue a later publication can read and that names work is kept
+        assert q.QUEUE_SNAPSHOT_PATH.read_bytes() == saved
     assert q.persist_queue_snapshot(reason="next_start") is not False
     workers.PENDING.clear()
-    assert q.restore_pending_from_snapshot() == 1
-    assert current_stop(workers.PENDING[0])["release"] == "owner"
+    assert q.restore_pending_from_snapshot() == (0 if met == "corrupt_snapshot" else 1)
+    if met != "corrupt_snapshot":
+        assert current_stop(workers.PENDING[0])["release"] == "owner"
     worker_chat_lane.auto_resume_after_restart()
     assert state.load_state()[PANIC_RECEIPT] == identity and flag.read_bytes() == b""
     assert not installation_panic(tmp_path) and state.load_state()["bg_consciousness_enabled"] is False
@@ -430,7 +449,7 @@ def test_restart_flag_names_exist_only_in_the_boot_compatibility_reader():
                 # Owner Reset keeps Panic's flag by name: its ``state/`` clearing skips ``_STATE_KEPT``, the one tuple
                 # that holds the literal, once, and nothing else in the module names it.
                 assert _kept_once(source, "_STATE_KEPT", "panic_stop.flag"), path
-            elif path.name not in {"installation_stop.py", "server_control.py"}:
+            elif path.name != "installation_stop.py":  # its one owner; server_control writes through it
                 assert '"panic_stop.flag"' not in source, path
     assert "owner_restart_no_resume" not in (root / "server.py").read_text(encoding="utf-8")
 
@@ -463,15 +482,44 @@ def test_captured_switch_uses_the_same_panic_receipt(tmp_path):
     assert not body_switch.installation_panic(tmp_path)
 
 
-def test_unreadable_panic_content_retains_the_existing_installation_veto(tmp_path, monkeypatch):
+@pytest.mark.parametrize("content", [b"panic", b" panic\r\n", b"\xff", b"\xef\xbb\xbfpanic", b"panic\x00", b""])
+def test_one_byte_rule_and_only_a_read_error_keeps_the_installation_veto(tmp_path, monkeypatch, content):
+    """Every reader: Panic exactly when the stripped bytes are ``panic``; bytes no text decoding accepts are no
+    Panic and raise nothing. A read error other than absence keeps the gates' veto (#5015 R10)."""
     from supervisor import evolution_lifecycle, queue
 
     monkeypatch.setattr(queue, "DRIVE_ROOT", tmp_path)
     monkeypatch.setattr(evolution_lifecycle, "_STOP_LATCH", {"stopped": False})
-    (tmp_path / "state").mkdir()
-    (tmp_path / "state/panic_stop.flag").write_bytes(b"\xff")
+    flag = tmp_path / "state/panic_stop.flag"
+    flag.parent.mkdir()
+    flag.write_bytes(content)
+    panic = content.strip() == b"panic"
+    assert bool(panic_input(tmp_path)) is panic and installation_panic(tmp_path) is panic
+    assert evolution_lifecycle.evolution_stop_reason({}) == ("panic_flag" if panic else "")
+    flag.unlink()
+    flag.mkdir()  # present, and no read gives its bytes
+    with pytest.raises(OSError):
+        panic_input(tmp_path)
     assert installation_panic(tmp_path)
     assert evolution_lifecycle.evolution_stop_reason({}) == "panic_flag_unknown"
+
+
+def test_boot_neither_receives_nor_empties_an_input_it_cannot_read(tmp_path, monkeypatch):
+    """#5015 R10: boot's look at an input it cannot read ends its automatic resume there, with no receipt and no
+    emptying: the input keeps holding the installation until it is read or removed."""
+    from supervisor import worker_chat_lane
+    from tests.test_state_authority import _prior
+
+    _q, state, _workers = _install_queue(tmp_path, monkeypatch)
+    state.save_state(_prior())
+    flag = tmp_path / "state/panic_stop.flag"
+    flag.write_bytes(b"panic")
+    flag.chmod(0)
+    try:
+        worker_chat_lane.auto_resume_after_restart()
+    finally:
+        flag.chmod(0o644)
+    assert PANIC_RECEIPT not in state.load_state() and flag.read_bytes() == b"panic"
 
 
 def test_boot_panic_keeps_sleep_and_saved_work_owner_only(tmp_path, monkeypatch):

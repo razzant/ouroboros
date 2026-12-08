@@ -18,6 +18,11 @@ final class RuntimeClient {
 
     static String baseUrl() { return "http://localhost:" + port; }
 
+    /** The core took a command but did not confirm it: a Panic still stops, and it must not be resent. */
+    static final class Unconfirmed extends java.io.IOException {
+        Unconfirmed(String message, Throwable cause) { super(message, cause); }
+    }
+
     static JSONObject request(String path, String method) throws Exception {
         return request(path, method, new JSONObject());
     }
@@ -35,9 +40,17 @@ final class RuntimeClient {
                     stream.write(payload.toString().getBytes(StandardCharsets.UTF_8));
                 }
             }
-            int status = connection.getResponseCode();
+            int status;
+            try { status = connection.getResponseCode(); }
+            catch (java.io.IOException dropped) {
+                // A command whose reply never came: the core may have exited after taking it.
+                if (method.equals("GET") || dropped instanceof java.net.ConnectException) throw dropped;
+                throw new Unconfirmed("Sent; no reply arrived", dropped);
+            }
             String body = read(connection.getErrorStream() != null
                     ? connection.getErrorStream() : connection.getInputStream());
+            if (status == 503 && body.contains("\"panic_unconfirmed\""))
+                throw new Unconfirmed("HTTP 503: " + body, null);
             if (status < 200 || status >= 300) throw new java.io.IOException("HTTP " + status + ": " + body);
             return new JSONObject(body);
         } finally { connection.disconnect(); }

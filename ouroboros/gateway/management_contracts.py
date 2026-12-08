@@ -1355,7 +1355,8 @@ class AgentNoteResponse(TypedDict):
 
 
 class CommandResponse(TypedDict, total=False):
-    """``{status: "ok"}``: queued, except Panic acknowledges its latch. ``{ok, deduped, task_id}`` for a deduped repeat."""
+    """``{status: "ok"}``: queued, except Panic: latched and saved for the next start.
+    ``{ok, deduped, task_id}`` for a deduped repeat."""
 
     status: str
     ok: bool

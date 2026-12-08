@@ -201,7 +201,7 @@ def hand_over(native_guard, tmp_path, monkeypatch):
     monkeypatch.setattr(bootstrap_module, "source_launcher_importable", lambda *a, **kw: True)
 
     def run(argv, *, windows, frozen=False, acquired=True, spawn_error=None, console_clients=0,
-            cancelled=lambda: False, macos=False, windowed=None, on_release=lambda: None):
+            cancelled=lambda: False, macos=False, windowed=None, on_release=lambda: None, carried=None):
         def popen(args, **kwargs):
             if spawn_error:
                 note("refused")
@@ -236,7 +236,8 @@ def hand_over(native_guard, tmp_path, monkeypatch):
             acquire_lock=lambda: note("acquire", acquired),
             before_release=lambda: note("remove icon"), on_failure=lambda: note("restore shell"),
             desktop="--no-ui" not in argv, macos=macos, cancelled=cancelled,
-            **({"windowed": windowed} if windowed is not None else {}))
+            **({"windowed": windowed} if windowed is not None else {}),
+            **({"carried": carried} if carried is not None else {}))
         return ctx
 
     run.calls, run.threads, run.tmp_path = calls, threads, tmp_path
@@ -328,6 +329,23 @@ def test_posix_replaces_the_process_image_with_the_marked_environment(hand_over)
     assert release == "release" and kind == "exec" and executable == args[0]
     assert args[2:] == ["--no-ui", "--seed-bundle", "/opt/ouroboros/seed"], "a seed copy's argv, unchanged"
     assert env[MARK] == "1"
+
+
+@pytest.mark.parametrize("carried", [None, {}, {"dev": 1, "inode": 2, "mtime_ns": 3, "ctime_ns": 4, "size": 5}])
+def test_the_successor_is_handed_the_lifecycles_panic_mark_once(hand_over, monkeypatch, carried):
+    """#5015 R1: a source handoff hands its lifecycle's carried Panic mark to the successor, which reads it once (none
+    passes to its own children); a mark it cannot parse carries nothing, so any unreceived input stops it."""
+    name = bootstrap_module.PANIC_CARRIED_ENV
+    monkeypatch.delenv(name, raising=False)
+    with pytest.raises(Handover):
+        hand_over(["--no-ui"], windows=False, carried=carried)
+    env = hand_over.calls[-1][3]
+    assert (name in env) is (carried is not None)
+    if carried is not None:
+        monkeypatch.setenv(name, env[name])
+    assert bootstrap_module.handed_panic_input() == carried and name not in os.environ
+    monkeypatch.setenv(name, "{not json")
+    assert bootstrap_module.handed_panic_input() == {}
 
 
 class MainThread:

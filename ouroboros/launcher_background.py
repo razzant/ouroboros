@@ -436,6 +436,13 @@ class Background:
         self._closer_lock = threading.Lock()
         self._setup_notice = None  # exact two-404 window and its readiness-bound close request
         self._terminal = threading.Lock()  # orders the ordinary exit against an accepted Panic; held for no I/O
+        try:  # the data folder's real path, resolved now: never on Panic's path (#5015)
+            from ouroboros.config import DATA_DIR
+            from ouroboros.server_control import panic_root
+
+            panic_root(DATA_DIR)
+        except Exception:
+            log.debug("Panic data folder unresolved at start", exc_info=True)
         self.read_port = read_port
         self.panic_child = panic_child  # snapshot of this launcher's Popen and optional Job, not a PID scan
         self.shutdown = shutdown_event
@@ -692,11 +699,13 @@ class Background:
         self.exit_launcher()
 
     def request_panic(self, ingress="launcher_tray") -> None:
-        """Latch this launcher closed, request captured stops, then persist and exit.
+        """Latch this launcher closed, start saving the stop for the next start, request captured stops, then
+        persist and exit.
 
         No callback registration, server port, HTTP request or reconnect is needed.
         The upstream emergency coordinator owns installation custody and hard exit.
         Accepted under the terminal lock: an ordinary exit either already committed or never will.
+        The saved input starts right at the latch, ahead of any process walk, log or other slow step (#5015).
         """
         from ouroboros.launcher_bootstrap import source_handoff
 
@@ -707,6 +716,13 @@ class Background:
             self.panic.set()
         self.shutdown.set()
         self.quit.set()
+        try:  # on its own thread; nothing here waits for it, a second press waits for this one (#5015)
+            from ouroboros.config import DATA_DIR
+            from ouroboros.server_control import publish_panic_input
+
+            publish_panic_input(DATA_DIR)
+        except Exception:
+            log.exception("Panic input publication unavailable; installation Panic continues.")
         request_tray_cleanup()
         try:
             proc, job = self.panic_child()
@@ -720,13 +736,6 @@ class Background:
                     kill_process_tree(proc)
         except Exception:
             log.exception("Captured server stop request failed; installation Panic continues.")
-        try:  # the saved input starts now on its own thread; nothing here waits for it (#5015)
-            from ouroboros.config import DATA_DIR
-            from ouroboros.server_control import publish_panic_input
-
-            publish_panic_input(DATA_DIR)
-        except Exception:
-            log.exception("Panic input publication unavailable; installation Panic continues.")
         try:
             from ouroboros.launcher_bootstrap import stop_bootstrap_commands
 
@@ -911,13 +920,16 @@ class DesktopApi:
     _shell_facts = {}  # installed seed and loaded source, supplied by launcher.MainApi
 
     def panic_stop(self) -> dict:
-        """Independent desktop emergency door; no server or reconnect dependency. ``stopping`` once the stop is
-        saved for the next start, else ``unconfirmed``: the stop runs either way (#5015)."""
+        """Independent desktop emergency door; no server or reconnect dependency. ``stopping`` with ``persisted``
+        once the stop is saved for the next start, else ``unconfirmed``: the stop runs either way. A page treats a
+        ``stopping`` without ``persisted`` (an older launcher's) as unconfirmed (#5015)."""
         self._background.request_panic("desktop_bridge")
         from ouroboros.config import DATA_DIR
         from ouroboros.server_control import PANIC_ACK_BOUND_SEC, panic_input_written
 
-        return {"status": "stopping" if panic_input_written(PANIC_ACK_BOUND_SEC, DATA_DIR) else "unconfirmed"}
+        if panic_input_written(PANIC_ACK_BOUND_SEC, DATA_DIR):
+            return {"status": "stopping", "persisted": True}
+        return {"status": "unconfirmed"}
 
     def request_attention(self, sound: bool = True, title: str = "", body: str = "", cue_when_visible: bool = True) -> dict:
         return self._background.attention(bool(sound), str(title or ""), str(body or ""), bool(cue_when_visible))

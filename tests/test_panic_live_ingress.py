@@ -376,13 +376,14 @@ def test_a_free_slot_follows_the_ordinary_writer_and_reset_closes_it(free_door):
 @pytest.mark.parametrize("early", ["slow", "stuck", "failed", "failed_flush_held"])
 def test_the_hard_exit_looks_at_the_name_within_the_old_bound(tmp_path, monkeypatch, early):
     """The exit waits for the name to hold Panic's input, never for its flush, within the old final write's
-    bound from its own start; an early write that failed is published again there, one still running is not."""
+    bound from its own start. While the name does not hold it, the exit writes it again at once: beside an early
+    write still running (slow, stuck) or in place of one that failed, so no early write holds it (#5015 R7)."""
     import os
     import threading
     import time
     from ouroboros import installation_stop, server_control
 
-    release, calls = threading.Event(), []
+    release, second, calls = threading.Event(), threading.Event(), []
     real = installation_stop.write_panic_input
 
     class _Os:  # the flush held until the release below
@@ -399,7 +400,10 @@ def test_the_hard_exit_looks_at_the_name_within_the_old_bound(tmp_path, monkeypa
         if len(calls) == 1:
             if early.startswith("failed"):
                 raise OSError("fixture: the early write fails")
-            release.wait(0.2 if early == "slow" else 5)
+            # Still running when the exit looks: it ends beside the exit's write (slow) or after the release (stuck).
+            (second if early == "slow" else release).wait(5)
+        else:
+            second.set()
         real(root, placed)
 
     monkeypatch.setattr(server_control, "PANIC_INPUT_BOUND_SEC", 1.0)
@@ -414,11 +418,13 @@ def test_the_hard_exit_looks_at_the_name_within_the_old_bound(tmp_path, monkeypa
         held = server_control.panic_input_written(0.1, tmp_path)  # read while the release below is still owed
     finally:
         release.set()
-    assert saved is (early != "stuck") and elapsed < (0.9 if early.startswith("failed") else 1.5)
-    assert not held or early in ("slow", "failed")  # a held write or flush is never reported written
-    assert len(calls) == (2 if early.startswith("failed") else 1)
+    assert saved and elapsed < 0.9  # the exit's own write placed it: never the bound, never an early write's end
+    assert not held or early != "failed_flush_held"  # a held flush is never reported written
+    assert len(calls) == 2
     assert server_control.panic_input_written(5, tmp_path)  # what a later acknowledgement reads, flushed
     assert installation_stop.installation_panic(tmp_path)
+    for thread in [thread for thread in threading.enumerate() if thread.name == "panic-input"]:
+        thread.join(5)  # the early write the exit wrote beside ends here too
 
 
 def test_an_acknowledgement_waits_for_the_flush_the_exit_does_not(tmp_path, monkeypatch):
@@ -460,7 +466,9 @@ def test_a_panic_killed_at_its_barrier_leaves_what_it_acknowledged(tmp_path, mon
     """A real authenticated POST /api/command in this test's own child, killed by its handle at a barrier; then
     the next start's restore and resume in this process. An acknowledged Panic survives; one killed after its write
     but before any answer does too; one killed before its write was never acknowledged (#5015). ``flush_held``: nothing
-    kills it; its flush held for good, its own hard exit ends it with 99, never acknowledged, the input in place."""
+    kills it; its flush held for good, its own hard exit ends it with 99, never acknowledged, the input in place.
+    A killed child's stop is held at its start, so nothing its exit writes races the barrier; an answer before a
+    barrier that must precede it ends the wait at once (a door that acknowledged before saving fails here, fast)."""
     import threading
     from ouroboros.control_actor import mind_control
     from ouroboros.installation_stop import PANIC_RECEIPT, installation_panic, panic_input
@@ -488,14 +496,15 @@ def test_a_panic_killed_at_its_barrier_leaves_what_it_acknowledged(tmp_path, mon
     def read():
         for line in child.stdout:
             lines.append(line.strip())
-            if line.strip() == _BARRIERS[barrier]:
-                reached.set()
+            if line.strip() == _BARRIERS[barrier] or line.startswith("ANSWER 200") and barrier != "after_ack":
+                reached.set()  # its barrier, or an acknowledgement that came first: the parent looks now
+        reached.set()  # the child ended without either
 
     reader = threading.Thread(target=read, name="fixture-child-output", daemon=True)
     reader.start()
     try:
         if _BARRIERS[barrier]:
-            assert reached.wait(60), "\n".join(lines)
+            assert reached.wait(60) and (_BARRIERS[barrier] in lines or "ANSWER 200" in lines), "\n".join(lines)
         else:
             assert child.wait(60) == 99, "\n".join(lines)  # its own Panic exit, the flush still held
     finally:
@@ -561,6 +570,12 @@ def _durable(barrier):
             return getattr(os, name)
 
         @staticmethod
+        def open(path, flags, mode=0o777, **kwargs):  # the input's own new file, before any byte of it
+            if barrier == "before_write" and pathlib.Path(path).name.startswith(".panic_stop.flag.tmp"):
+                held("BEFORE_WRITE")
+            return os.open(path, flags, mode, **kwargs)
+
+        @staticmethod
         def fsync(fd):
             if barrier == "after_write":
                 held("AFTER_WRITE")
@@ -569,7 +584,8 @@ def _durable(barrier):
             os.fsync(fd)
 
     from ouroboros.startup_historical_audit import audit
-    mp.setattr(audit, "stop", lambda: None)
+    # A child its parent kills keeps its stop at the start, so the exit's own writes never race the barrier.
+    mp.setattr(audit, "stop", (lambda: None) if barrier == "flush_held" else forever.wait)
     mp.setattr("ouroboros.local_model.get_manager", lambda **_kw: None)
     mp.setattr("ouroboros.claudexor_daemon.get_owned_daemon", lambda **_kw: None)
     mp.setattr("ouroboros.tools.shell.kill_all_tracked_subprocesses", lambda **_kw: [])

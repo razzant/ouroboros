@@ -182,9 +182,20 @@ def test_only_the_launchers_observed_panic_exit_requests_installation_completion
     kwargs = next(kw.value for kw in calls[0].keywords if kw.arg == "kwargs")
     assert any(isinstance(k, ast.Constant) and k.value == "installation"
                and isinstance(v, ast.Constant) and v.value is True for k, v in zip(kwargs.keys, kwargs.values))
-    panic_branch = next(node for node in ast.walk(launcher) if isinstance(node, ast.If)
-                        and ast.unparse(node.test) == "exit_code == PANIC_EXIT_CODE")
-    assert calls[0] in list(ast.walk(panic_branch))
+    # Only the launcher's whole Panic exit asks for it, and only when it sweeps: an observed exit 99, or a saved
+    # input this launcher neither carried in nor saw received; an input it cannot read sweeps nothing (#5015).
+    panic_exit = next(node for node in ast.walk(launcher)
+                      if isinstance(node, ast.FunctionDef) and node.name == "_panic_exit")
+    sweep_branch = next(node for node in ast.walk(panic_exit) if isinstance(node, ast.If)
+                        and ast.unparse(node.test) == "sweep")
+    assert calls[0] in list(ast.walk(sweep_branch))
+    exits = [node for node in ast.walk(launcher) if isinstance(node, ast.Call)
+             and isinstance(node.func, ast.Name) and node.func.id == "_panic_exit"]
+    assert exits and all(not node.keywords and [ast.unparse(arg) for arg in node.args] == ["standing == 'panic'"]
+                         for node in exits), [ast.unparse(node) for node in exits]
+    assert any(ast.unparse(node) == "standing = 'panic' if exit_code == PANIC_EXIT_CODE "
+               "else standing_panic(DATA_DIR, carried, log)"
+               for node in ast.walk(launcher) if isinstance(node, ast.Assign))
     for path in (REPO / "server.py", REPO / "ouroboros" / "process_scope.py"):
         for node in ast.walk(ast.parse(path.read_text())):
             if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "complete_pending_panic_sweep":

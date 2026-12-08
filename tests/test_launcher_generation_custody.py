@@ -279,6 +279,134 @@ def test_a_retry_after_a_generation_killed_with_panic_takes_the_whole_panic_exit
     assert launcher._shutdown_event.is_set() and (data / "state/panic_stop.flag").read_bytes() == b"panic"
 
 
+class _Generation:
+    """A server generation that ends with ``code``; ``before_exit`` runs as it dies (it saves Panic's input, say)."""
+    pid = 4242
+
+    def __init__(self, code, before_exit=lambda: None):
+        self.returncode, self._code, self._before_exit = None, code, before_exit
+
+    def wait(self, timeout=None):
+        self._before_exit()
+        self.returncode = self._code
+        return self._code
+
+    def poll(self):
+        return self.returncode
+
+
+def _lifecycle(launcher, monkeypatch, generations, events, *, intent="owner"):
+    """``agent_lifecycle_loop`` with every effect it takes recorded in ``events``; ``os._exit`` raises SystemExit."""
+    monkeypatch.setattr(launcher, "_shutdown_event", threading.Event())
+    monkeypatch.setattr(launcher, "_agent_exit_before_ready", threading.Event())
+    monkeypatch.setattr(launcher, "_agent_restart_requested", threading.Event())
+    monkeypatch.setattr(launcher, "_launch_intent", intent)
+    monkeypatch.setattr(launcher, "_pre_generation_cleanup", lambda: events.append("cleanup") or [])
+    monkeypatch.setattr(launcher, "_clear_port_file", lambda: True)
+    monkeypatch.setattr(launcher, "update_external_host", lambda *a: None)
+    monkeypatch.setattr(launcher, "start_agent", lambda port: events.append("start") or generations.pop(0))
+    monkeypatch.setattr(launcher, "_await_generation_endpoint", lambda *a, **kw: None)
+    monkeypatch.setattr(launcher, "_retire_agent", lambda proc, reason, *panic: events.append(("retire", *panic)))
+    monkeypatch.setattr(launcher.time, "sleep", lambda seconds: events.append(("sleep", seconds)))
+    monkeypatch.setattr("ouroboros.process_scope.complete_pending_panic_sweep", lambda *a, **kw: events.append("scope"))
+    monkeypatch.setattr(launcher, "request_tray_cleanup", lambda: events.append("tray"))
+    monkeypatch.setattr(launcher, "_kill_orphaned_children", lambda **kw: events.append(("orphans", kw["reason"])))
+    monkeypatch.setattr(launcher, "_cleanup_recorded_server_process", lambda reason: events.append(("own", reason)))
+    monkeypatch.setattr(launcher, "stop_tray_before_exit", lambda release, **kw: events.append("lock"))
+    monkeypatch.setattr(launcher.os, "_exit", lambda code: (_ for _ in ()).throw(SystemExit(code)))
+
+
+_PANIC_EXIT = ["tray", "scope", ("orphans", "panic_stop"), "lock"]
+
+
+def test_panic_saved_by_a_generation_that_died_before_99_is_classified_before_any_restart(launcher_root, monkeypatch):
+    """#5015 R1(b): right after the wait, before a crash count, sleep, retirement or the next start's cleanup, the
+    input of a Panic the server accepted takes the whole Panic exit, as its exit code 99 would."""
+    from ouroboros.installation_stop import write_panic_input
+
+    launcher, data = launcher_root
+    events = []
+    _lifecycle(launcher, monkeypatch, [_Generation(-9, lambda: write_panic_input(data))], events)
+    with pytest.raises(SystemExit) as exited:
+        launcher.agent_lifecycle_loop(1)
+    assert exited.value.code == 0
+    assert events == ["cleanup", "start", ("retire", True), *_PANIC_EXIT]
+
+
+def test_an_unreadable_input_closes_the_launcher_without_an_installation_sweep(launcher_root, monkeypatch):
+    """#5015 R1(c), O5: an input no re-read can read is fail closed (no restart), but it is no evidence of a Panic:
+    the launcher closes acting on its own record only, no installation sweep or orphan discovery."""
+    launcher, data = launcher_root
+    events = []
+    flag = data / "state/panic_stop.flag"
+    _lifecycle(launcher, monkeypatch, [_Generation(1, flag.mkdir)], events)  # present, and no read gives its bytes
+    with pytest.raises(SystemExit) as exited:
+        launcher.agent_lifecycle_loop(1)
+    assert exited.value.code == 0 and flag.is_dir()
+    assert events == ["cleanup", "start", ("sleep", 0.25), ("retire", False), "tray",
+                      ("own", "panic_input_unreadable"), "lock"]
+
+
+def test_a_passing_read_error_is_read_again_and_the_crash_restart_proceeds(launcher_root, monkeypatch):
+    """#5015 O5: one short re-read before an error counts; one that passes (a scan, a share) is no Panic."""
+    from ouroboros import installation_stop
+
+    launcher, _data = launcher_root
+    events, failing = [], []
+    real = installation_stop.panic_input
+
+    def flaky(root):
+        if failing:
+            failing.pop()
+            raise PermissionError("held by a scan")
+        return real(root)
+
+    monkeypatch.setattr(installation_stop, "panic_input", flaky)
+    _lifecycle(launcher, monkeypatch, [_Generation(1, lambda: failing.append(1)),
+                                       _Generation(0, lambda: launcher._shutdown_event.set())], events)
+    launcher.agent_lifecycle_loop(1)
+    assert events == ["cleanup", "start", ("sleep", 0.25), ("retire",), ("sleep", 2), ("sleep", 3),
+                      "cleanup", "start", ("retire",)]
+
+
+@pytest.mark.parametrize("panic_during_install", [False, True])
+def test_a_source_handoff_rechecks_panic_and_hands_on_the_owners_mark(launcher_root, monkeypatch,
+                                                                      panic_during_install):
+    """#5015 R1: the exit-42 source handoff rereads the input just before its exec (a Panic accepted meanwhile takes
+    the Panic exit, never a successor) and hands the successor the owner's carried mark, so neither the owner's own
+    input stops it nor a newer one passes it."""
+    from ouroboros.installation_stop import panic_input, write_panic_input
+
+    launcher, data = launcher_root
+    write_panic_input(data)  # the owner started over a Panic: its first generation carries that input
+    owners = panic_input(data)
+    events = []
+    _lifecycle(launcher, monkeypatch, [_Generation(42)], events)
+
+    def install(_context):
+        events.append("install")
+        if panic_during_install:
+            write_panic_input(data)  # a new input: a new file at the name
+        return True
+
+    def handed(windowed=None, carried=None):
+        events.append(("exec", carried))
+        raise SystemExit("replaced")
+
+    monkeypatch.delenv("OUROBOROS_DEPLOYMENT_POLICY", raising=False)
+    monkeypatch.setattr(launcher, "_bootstrap_context", lambda: None)
+    monkeypatch.setattr(launcher, "sync_existing_repo_from_bundle", lambda _context: None)
+    monkeypatch.setattr(launcher, "install_deps", install)
+    monkeypatch.setattr(launcher, "launcher_sources_changed", lambda *a, **kw: True)
+    monkeypatch.setattr(launcher, "_exec_source_launcher", handed)
+    monkeypatch.setattr("ouroboros.delegate_recovery.acknowledge_observed_restart_exit", lambda *a, **kw: False)
+    with pytest.raises(SystemExit) as exited:
+        launcher.agent_lifecycle_loop(1)
+    done = _PANIC_EXIT if panic_during_install else [("exec", owners)]
+    assert events == ["cleanup", "start", ("retire",), ("sleep", 2), "install", *done]
+    assert exited.value.code == (0 if panic_during_install else "replaced")
+
+
 def _historical_parser():
     show = subprocess.run(["git", "show", "v7.6.0:ouroboros/launcher_bootstrap.py"], cwd=str(REPO),
                           capture_output=True, text=True)

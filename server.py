@@ -620,7 +620,7 @@ def _open_dialogue(settings: dict, *, stop_requested=None):
 
         bridge = LocalChatBridge(settings)
         bridge.startup_owner_command = _startup_owner_command
-        bridge.panic = PanicIngress(_startup_owner_command("/panic"))
+        bridge.panic = PanicIngress(_startup_owner_command("/panic"), DATA_DIR)
         bridge.panic.observe_owner(load_state())
         bridge._broadcast_fn = broadcast_ws_sync
 

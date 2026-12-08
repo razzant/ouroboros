@@ -1551,6 +1551,9 @@ def test_a_launcher_panic_owes_remote_stops_at_restore_and_its_receipt_waits_for
     monkeypatch.undo()
     q, state, workers = _install_queue(tmp_path, monkeypatch)
     host.set_rows(host.rows)  # the undo above also took the connection rows away
+    from ouroboros import installation_stop
+    monkeypatch.setattr(installation_stop, "_HELD", {})  # and the input this boot's restore held its work by
+    installation_stop.hold_input(tmp_path, installation_stop.panic_input(tmp_path))
     worker_chat_lane.auto_resume_after_restart()
     assert state.load_state().get(PANIC_RECEIPT) and stops.owed(current.run(tmp_path, "run-launcher"))
 

@@ -170,8 +170,9 @@ def import_legacy_restart(root: Any) -> None:
     old_flag = state / _LEGACY_RESTART_FLAG
     compat = state / "panic_stop.flag"
     try:
-        with compat.open("r", encoding="utf-8") as stream:
-            old_byte = _identity(os.fstat(stream.fileno())) if stream.read().strip() == _LEGACY_RESTART_BYTE else {}
+        with compat.open("rb") as stream:  # bytes, as every reader of that file (``installation_stop.panic_input``)
+            legacy = stream.read().strip() == _LEGACY_RESTART_BYTE.encode()
+            old_byte = _identity(os.fstat(stream.fileno())) if legacy else {}
     except FileNotFoundError:
         old_byte = {}
     if old_flag.exists() or old_byte:

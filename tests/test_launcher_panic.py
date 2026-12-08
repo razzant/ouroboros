@@ -171,16 +171,22 @@ def test_local_early_panic_requests_the_captured_child_stop_before_persistence(
     monkeypatch.setattr(platform_layer, "request_process_tree_kill",
                         lambda value, **kw: events.append(("native request", value, kw["job_handle"])))
     expected = ("native request" if windows else "captured tree", proc, job)
-    write_flag = server_control._write_panic_flag
+    published = server_control.publish_panic_input
 
-    def persist(root):
-        assert events[0] == expected
-        write_flag(root)
+    def publish(root, **kw):
+        events.append("input")
+        return published(root, **kw)
 
-    monkeypatch.setattr(server_control, "_write_panic_flag", persist)
+    def persist(root):  # the coordinator's persistence follows the captured stop request
+        assert events[:2] == ["input", expected]
+
+    monkeypatch.setattr(server_control, "publish_panic_input", publish)
+    monkeypatch.setattr(server_control, "_persist_panic_controls", persist)
     bg.request_panic()
     assert exited.wait(5)
-    assert events[0] == expected
+    # The saved input starts at the latch, before the captured walk (#5015); the walk still precedes the
+    # coordinator, whose census could otherwise end the server before its descendants are captured.
+    assert events[:2] == ["input", expected]
 
 
 def test_windows_job_error_still_requests_the_captured_process(stopped_world, monkeypatch):
@@ -253,7 +259,7 @@ def test_window_close_after_panic_keeps_the_local_owner_until_flag(settings, mon
     monkeypatch.setattr(background.urllib.request, "urlopen", lambda *a, **kw: pytest.fail("no HTTP Panic"))
     api = background.DesktopApi()
     api._background = bg
-    assert api.panic_stop() == {"status": "stopping"}
+    assert api.panic_stop() == {"status": "stopping", "persisted": True}
     try:
         assert waiting.wait(2)
         assert flag.read_text() == "panic", "saved when the bridge accepted Panic, before its owner finishes (#5015)"
@@ -294,7 +300,7 @@ def test_delayed_owner_never_reads_a_successor_binding_or_stops_its_child(stoppe
         else:
             api = background.DesktopApi()
             api._background = bg
-            assert api.panic_stop() == {"status": "stopping"}
+            assert api.panic_stop() == {"status": "stopping", "persisted": True}
     assert bg.shutdown.is_set() and bg.panic.is_set() and bg.quit.is_set()
     assert stops == [first] and len(pending) == 1  # native stop precedes worker admission
     bg.panic_child = lambda: (successor, None)
@@ -304,6 +310,34 @@ def test_delayed_owner_never_reads_a_successor_binding_or_stops_its_child(stoppe
     pending[0]["target"]()  # arbitrary scheduling delay, with the caller's mutable child replaced
     assert exited.wait(2) and stops == [first]
     assert "ordinary exit" not in events
+
+
+def test_a_second_press_waits_for_the_first_presses_saved_stop(stopped_world, monkeypatch, tmp_path):
+    """#5015 R3: the saved input starts at the latch, ahead of the captured stop's process walk. A second press of the
+    bridge while the first is still walking waits for that same publication and reports it saved."""
+    from ouroboros import platform_layer
+    bg, _events, exited = stopped_world
+    walking, release, answers = threading.Event(), threading.Event(), []
+
+    def walk(proc, **_kw):
+        walking.set()
+        assert release.wait(5)  # a slow process walk (``ps`` takes up to 3 s on a loaded machine)
+
+    bg.panic_child = lambda: (SimpleNamespace(pid=41, poll=lambda: None), None)
+    monkeypatch.setattr(platform_layer, "kill_process_tree", walk)
+    monkeypatch.setattr(platform_layer, "request_process_tree_kill", walk)
+    first, second = background.DesktopApi(), background.DesktopApi()
+    first._background = second._background = bg
+    presser = threading.Thread(target=lambda: answers.append(first.panic_stop()), name="fixture-first-press")
+    presser.start()
+    try:
+        assert walking.wait(5)
+        assert second.panic_stop() == {"status": "stopping", "persisted": True}
+        assert (tmp_path / "state/panic_stop.flag").read_bytes() == b"panic"
+    finally:
+        release.set()
+        presser.join(5)
+    assert answers == [{"status": "stopping", "persisted": True}] and exited.wait(3)
 
 
 @pytest.mark.parametrize("fault", ["thread", "source", "child", "bootstrap"])

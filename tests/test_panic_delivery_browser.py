@@ -120,7 +120,8 @@ def test_real_controls_bridge_first_offline_failure_and_no_successor_replay(pani
     # The production caller feature-detects the independent bridge at each press.
     page.evaluate('''() => {
         window.__bridgeCalls = 0;
-        window.pywebview = {api: {panic_stop: async () => { window.__bridgeCalls++; return {status:'stopping'}; }}};
+        window.pywebview = {api: {panic_stop: async () => {
+            window.__bridgeCalls++; return {status:'stopping', persisted:true}; }}};
     }''')
     button.click()
     _typed(page)
@@ -153,7 +154,8 @@ def test_real_controls_bridge_first_offline_failure_and_no_successor_replay(pani
 
     # With no veil, the room's own Panic reaches the independent desktop bridge while the server is unavailable.
     page.evaluate('''() => {
-        window.pywebview = {api: {panic_stop: async () => { window.__bridgeCalls++; return {status:'stopping'}; }}};
+        window.pywebview = {api: {panic_stop: async () => {
+            window.__bridgeCalls++; return {status:'stopping', persisted:true}; }}};
         window.dispatchEvent(new Event('pywebviewready'));
     }''')
     button.click()

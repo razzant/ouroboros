@@ -1489,7 +1489,7 @@ from ouroboros.gateway.client_contracts import (  # noqa: E402,F401
 
 WS_MESSAGE_TYPES: tuple[str, ...] = (
     "conversation_finished", "connection_profile", "chat", "command",
-    "panic_accepted",  # immediate acceptance only, not proof of process exit
+    "panic_accepted",  # latched and saved for the next start (#5015), not proof of process exit
     "photo", "video", "document", "links",
     "quiz", "quiz_state",
     "card", "card_state",  # gateway/card_contracts.py frames

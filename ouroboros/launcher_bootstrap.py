@@ -892,12 +892,13 @@ def shell_runtime_facts(repo_dir: pathlib.Path, seed: pathlib.Path | None, shell
 
 # Consumed by launcher.py's stdlib prologue before any package import.
 LAUNCHER_HANDOFF_ENV = "OUROBOROS_LAUNCHER_HANDOFF"
+PANIC_CARRIED_ENV = "OUROBOROS_PANIC_CARRIED"  # a lifecycle's carried Panic mark, handed to its successor (#5015)
 
 
 def exec_source_launcher(context: BootstrapContext, argv: list[str], *, release_lock: Callable[[], None],
                          acquire_lock: Callable[[], bool], before_release: Callable[[], None],
                          on_failure: Callable[[], None], desktop: bool, macos: bool, cancelled=lambda: False,
-                         windowed: Callable[..., bool] | None = None) -> None:
+                         windowed: Callable[..., bool] | None = None, carried: dict | None = None) -> None:
     """Hand off to compatible managed source; keep the shell on probe or spawn refusal.
 
     macOS selects its signed entry and probes imports/protocol with plain Python before
@@ -908,6 +909,8 @@ def exec_source_launcher(context: BootstrapContext, argv: list[str], *, release_
     Windows spawns a quoted argv, preserving an attached CLI console and hiding only when there is none. Remove the old icon while holding the lock; a definite
     refusal reacquires it before restoring the shell, or exits if another launcher took it.
     A successor that starts and then fails is not a spawn refusal; no retry state is kept.
+    ``carried``: a running lifecycle's Panic mark (``carried_panic_input``), handed on so the successor's starts
+    stay automatic: its owner's own input is not a new Panic, and no other is bypassed (``handed_panic_input``).
     """
     from ouroboros.platform_layer import IS_WINDOWS, inherited_console_kwargs
 
@@ -929,7 +932,8 @@ def exec_source_launcher(context: BootstrapContext, argv: list[str], *, release_
     context.log.info("Loading managed source launcher through %s", command[0])
     # The source shell needs the dependencies bootstrap installed in the userbase,
     # too. Do not export PYTHONHOME or change any child's process/bundle identity.
-    env = embedded_python_env(context.data_dir, {**os.environ, LAUNCHER_HANDOFF_ENV: "1"})
+    env = embedded_python_env(context.data_dir, {**os.environ, LAUNCHER_HANDOFF_ENV: "1", **(
+        {} if carried is None else {PANIC_CARRIED_ENV: json.dumps(carried)})})
     if cancelled():
         return
 
@@ -1035,25 +1039,38 @@ def source_handoff_argv(argv, *, keep_runtime_venv: bool = False) -> list[str]:
 
 
 def automatic_launch_allowed(intent: str, data_dir: pathlib.Path, log: Any, carried=None) -> bool:
-    """An owner's start goes ahead; an automatic one stops at an unreceived Panic input, unless it is
-    ``carried``: the input the owner's own start already took to its first generation (#5015)."""
-    if intent == "automatic":
-        from ouroboros.installation_stop import installation_panic, panic_input
-
-        try:
-            stopped = installation_panic(data_dir) and not (carried and panic_input(data_dir) == carried)
-        except (OSError, UnicodeError):
-            stopped = True
-        if stopped:
-            log.info("Automatic start skipped: Ouroboros was stopped with Panic.")
-            print("Ouroboros is stopped. Use Start to resume.", flush=True)
-            return False
+    """An owner's start goes ahead; an automatic one stops at a standing Panic (``standing_panic``): an
+    unreceived input other than ``carried``, the one the owner's own start already took to its first generation,
+    or an input it cannot read (#5015)."""
+    if intent == "automatic" and standing_panic(data_dir, carried or {}, log):
+        log.info("Automatic start skipped: Ouroboros was stopped with Panic.")
+        print("Ouroboros is stopped. Use Start to resume.", flush=True)
+        return False
     return True
+
+
+def standing_panic(data_dir: pathlib.Path, carried: dict, log: Any) -> str:
+    """What stops a lifecycle's automatic start: ``"panic"`` for an unreceived Panic input other than ``carried``
+    (an accepted Panic whose server died before its exit code 99 included); ``"unreadable"`` for an input that one
+    short re-read cannot read either: fail closed, as for Panic, though no installation sweep follows it; else
+    ``""`` (none, received or carried). One rule for every gate: ``installation_stop.panic_input`` (#5015)."""
+    from ouroboros.installation_stop import panic_input, panic_received
+
+    for retry in (False, True):
+        try:
+            identity = panic_input(data_dir)
+            break
+        except (OSError, UnicodeError):
+            if retry:
+                log.error("Panic input unreadable after a re-read: no automatic start (fail closed).", exc_info=True)
+                return "unreadable"
+            time.sleep(0.25)  # a passing error (an antivirus scan, a network share) is not a Panic
+    return "panic" if identity and identity != carried and not panic_received(data_dir, identity) else ""
 
 
 def carried_panic_input(intent: str, data_dir: pathlib.Path) -> dict:
     """The Panic input an owner's start takes to its first generation ({} for an automatic start or none):
-    the lifecycle's later starts are automatic and stop at any other (``automatic_launch_allowed``)."""
+    the lifecycle's later starts are automatic and stop at any other (``standing_panic``)."""
     if intent == "automatic":
         return {}
     from ouroboros.installation_stop import panic_input
@@ -1062,6 +1079,19 @@ def carried_panic_input(intent: str, data_dir: pathlib.Path) -> dict:
         return panic_input(data_dir)
     except (OSError, UnicodeError):
         return {}
+
+
+def handed_panic_input() -> dict | None:
+    """The carried Panic mark a source handoff's predecessor handed on (``exec_source_launcher``), its every start
+    then automatic; ``None`` when none was handed: the first start takes its own (``carried_panic_input``)."""
+    text = os.environ.pop(PANIC_CARRIED_ENV, None)
+    if text is None:
+        return None
+    try:
+        carried = json.loads(text)
+    except ValueError:
+        return {}
+    return carried if isinstance(carried, dict) else {}
 
 
 def launch_settings(data_dir: pathlib.Path, document: pathlib.Path, load: Callable[[], dict],

@@ -1121,6 +1121,10 @@ def _restore_pending(key: str, max_age_sec: int, terminalized: Optional[list]) -
         from ouroboros.delegate_recovery import boot_door
         from ouroboros.installation_stop import hold_input
         door = boot_door(_queue().DRIVE_ROOT, seen=(seen := []))  # one look: its door and Panic input (#5015)
+        held = seen[0] if seen else None  # the input this restore holds work by; an unreadable snapshot holds none
+        if snap.get("_snapshot_invalid") and held:
+            log.warning("Queue snapshot unreadable at restore: the Panic input %s is kept for a later start.", held)
+            held = None  # no receipt: a later restore that reads the snapshot holds its work by that input (#5015)
         try:
             envelopes = _saved_envelope_rows(snapshot_pending, running_rows)
         except Exception:
@@ -1131,7 +1135,7 @@ def _restore_pending(key: str, max_age_sec: int, terminalized: Optional[list]) -
         running_rows = running_rows + envelopes
         direct_caught = _absent_direct_ids(direct_roots.get("task_ids") or [], snapshot_pending, running_rows)
         if unread and not direct_caught and not envelopes:
-            hold_input(_queue().DRIVE_ROOT, seen[0] if seen else None)
+            hold_input(_queue().DRIVE_ROOT, held)
             return 0
         snapshot_pending, unseen_pauses, consumed_rows, prior_roots = _retain_snapshot_pending(  # #1183 handoffs
             snapshot_pending, running_rows, stale=stale, certified=ts_unix is not None, direct_caught=direct_caught,
@@ -1167,7 +1171,7 @@ def _restore_pending(key: str, max_age_sec: int, terminalized: Optional[list]) -
             _RESTORED.add(key)
         if changed or normalized or activity_restored:
             _publish_restored()
-        hold_input(_queue().DRIVE_ROOT, seen[0] if seen else None)
+        hold_input(_queue().DRIVE_ROOT, held)
         return restored
     except Exception:
         _RESTORE_FAILED.add(key)

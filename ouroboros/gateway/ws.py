@@ -642,15 +642,17 @@ async def ws_endpoint(websocket: WebSocket) -> None:
 
                     bridge = try_get_bridge()
                     if str(payload).strip().lower().startswith("/panic"):
+                        from ouroboros.gateway._helpers import request_drive_root
                         from ouroboros.panic_source import source_evidence
                         from ouroboros.server_control import panic_input_confirmed, request_panic
                         evidence = source_evidence(websocket, "chat_command" if msg_type == "chat" else "web_ui_ws",
                                                    client_surface=msg.get("client_surface"))
-                        if request_panic(bridge, payload, evidence=evidence,
+                        root = request_drive_root(websocket)  # the folder this door's publication is saved in
+                        if request_panic(bridge, payload, evidence=evidence, data_dir=root,
                                          startup_owner_command=getattr(websocket.app.state, "startup_owner_command", None)):
                             # Acknowledged once the stop is saved for the next start; unconfirmed, no frame:
                             # the page's own wait reports it, and nothing resends (#5015).
-                            if await panic_input_confirmed():
+                            if await panic_input_confirmed(data_dir=root):
                                 await websocket.send_text(json.dumps({"type": "panic_accepted"}))
                         else:
                             await websocket.send_text(json.dumps({"type": "log", "data": {

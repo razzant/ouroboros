@@ -101,7 +101,7 @@ def _exercise(mode, surface="tray"):
     else:
         api = background.DesktopApi()
         api._background = bg
-        assert api.panic_stop() == {'status': 'stopping'}
+        assert api.panic_stop() == {'status': 'stopping', 'persisted': True}
     assert bg.shutdown.is_set() and bg.quit.is_set()
     # The real non-daemon emergency owner must persist and hard-exit this interpreter.
     threading.Event().wait(20)

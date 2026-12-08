@@ -217,8 +217,9 @@ def test_a_failing_census_is_disclosed_and_the_other_requests_still_run(tmp_path
 def test_launcher_completion_and_known_only_startup_keep_their_admission_and_exit_order():
     launcher = (REPO / "launcher.py").read_text(encoding="utf-8")
     loop = launcher[launcher.index("def agent_lifecycle_loop("):]
-    assert "_panic_exit()" in loop[loop.index("if exit_code == PANIC_EXIT_CODE:"):][:300], "exit 99 takes the whole exit"
-    panic_branch = launcher[launcher.index("def _panic_exit() -> None:"):]  # its one body (#5015)
+    observed = loop[loop.index('standing = "panic" if exit_code == PANIC_EXIT_CODE else'):][:600]
+    assert '_panic_exit(standing == "panic")' in observed, "exit 99 takes the whole exit"
+    panic_branch = launcher[launcher.index("def _panic_exit(sweep: bool = True) -> None:"):]  # its one body (#5015)
     completion = panic_branch.index('name="panic-scope-completion"')
     assert completion < panic_branch.index('_kill_orphaned_children(reason="panic_stop")')
     assert "join(timeout=" in panic_branch[completion:completion + 400], "bounded: the app's exit never waits on a stalled census"

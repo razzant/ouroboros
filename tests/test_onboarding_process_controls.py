@@ -400,5 +400,10 @@ def test_panic_ignores_an_ordinary_command_boot_precondition(startup_controls, m
 
     calls = []
     monkeypatch.setattr(server_control, 'request_panic', lambda *a, **kw: calls.append('panic') or True)
+
+    async def saved(**_kw):  # the stubbed request saves nothing; its answer is tested elsewhere (#5015)
+        return True
+
+    monkeypatch.setattr(server_control, 'panic_input_confirmed', saved)
     response = startup_controls.client.post('/api/command', json={'cmd': '/panic', 'if_boot': []})
     assert response.status_code == 200 and calls == ['panic']

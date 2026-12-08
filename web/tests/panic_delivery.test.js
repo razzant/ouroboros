@@ -18,7 +18,9 @@ function liveSocket() {
 
 test('desktop button and typed Panic stop at the launcher even with an OPEN hung socket', async (t) => {
     let stopped = 0;
-    globalThis.pywebview = { api: { panic_stop: async () => { stopped++; return { status: 'stopping' }; } } };
+    globalThis.pywebview = {
+        api: { panic_stop: async () => { stopped++; return { status: 'stopping', persisted: true }; } },
+    };
     globalThis.fetch = () => assert.fail('desktop Panic cannot depend on HTTP');
     t.after(() => { delete globalThis.pywebview; delete globalThis.fetch; });
     for (const frame of [{ type: 'command', cmd: '/panic' }, { type: 'chat', content: ' /PANIC' }]) {
@@ -69,20 +71,45 @@ test('legacy queued Panic is discarded at reconnect while ordinary chat survives
     } finally { delete globalThis.WebSocket; }
 });
 
-test('a failed or unconfirmed desktop bridge is reported once and never resent on the socket', async (t) => {
+test('a desktop bridge call that throws never reached the launcher: one attempt on the captured socket', async (t) => {
     const env = installDomDouble();
     t.after(env.restore);
     t.after(() => delete globalThis.pywebview);
-    for (const panic_stop of [async () => { throw Error('bridge unavailable'); }, () => { throw Error('sync'); },
-                              async () => ({ status: 'unconfirmed' })]) {
+    for (const panic_stop of [async () => { throw Error('bridge unavailable'); }, () => { throw Error('sync'); }]) {
         globalThis.pywebview = { api: { panic_stop } };
         const socket = liveSocket();
         let accepted = 0;
         await panicWithoutSocket({}, socket, () => { accepted++; });
-        assert.equal(accepted, 0);
-        assert.equal(socket.sent.length, 0);
+        assert.equal(accepted, 1, 'the server acknowledged the one socket attempt');
+        assert.deepEqual(socket.sent, [{ type: 'command', cmd: '/panic', client_surface: {} }]);
+        await panicWithoutSocket({}, null, () => { accepted++; });  // no live socket: reported, nothing else tried
+        assert.equal(accepted, 1);
+    }
+    assert.equal(env.doc.body.querySelectorAll('.toast').length, 2);
+});
+
+test('only a saved stop is acceptance: unconfirmed and an older launcher\'s bare stopping are final', async (t) => {
+    const env = installDomDouble();
+    t.after(env.restore);
+    t.after(() => delete globalThis.pywebview);
+    const replies = [{ status: 'unconfirmed' }, { status: 'stopping' }, { status: 'stopping', persisted: 'true' }];
+    for (const reply of replies) {
+        globalThis.pywebview = { api: { panic_stop: async () => reply } };
+        const socket = liveSocket();
+        let accepted = 0;
+        await panicWithoutSocket({}, socket, () => { accepted++; });
+        assert.equal(accepted, 0, JSON.stringify(reply));
+        assert.equal(socket.sent.length, 0, 'the launcher has it: nothing is resent');
     }
     assert.equal(env.doc.body.querySelectorAll('.toast').length, 3);
+    assert.match(env.doc.body.textContent, /Panic was not confirmed\. Use Panic in the tray or menu bar\./);
+    globalThis.pywebview = { api: { panic_stop: async () => ({ status: 'stopping', persisted: true }) } };
+    const socket = liveSocket();
+    let accepted = 0;
+    await panicWithoutSocket({}, socket, () => { accepted++; });
+    assert.equal(accepted, 1);
+    assert.equal(socket.sent.length, 0);
+    assert.equal(env.doc.body.querySelectorAll('.toast').length, 3, 'a saved stop shows no failure');
 });
 
 test('acceptance, close and send failure dispose the captured socket listeners and timer', async (t) => {

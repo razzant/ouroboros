@@ -1330,7 +1330,11 @@ def auto_resume_after_restart() -> None:
             with restart_schedule_transaction(root):
                 record_restart(root)
                 consume_owner_restart(root, restart)
-        identity = panic_input(root)
+        try:
+            identity = panic_input(root)
+        except OSError:  # never a receipt, an emptying or an automatic resume over an input it cannot read (#5015)
+            log.error("Panic input unreadable at this start; it is kept and nothing resumes.", exc_info=True)
+            return
         if identity:
             if panic_received(root, identity):
                 extinguish_input(root, identity)
@@ -1358,11 +1362,13 @@ def auto_resume_after_restart() -> None:
                 except Exception:
                     log.error("Panic's owed remote stops are not durable; its input is kept.", exc_info=True)
                     return
-            if held_input(root) != identity:
+            if (held := held_input(root)) != identity:
                 # The receipt names only the input this start's queue restore held work by. One written after
-                # that restore, or met by none that held work (it failed, or work was already pending), waits for
-                # the next start's restore (#5015).
-                log.warning("Panic input was not held by this start's restore; the next start receives it.")
+                # that restore, or met by none that held work (it failed, its snapshot was unreadable, or work was
+                # already pending), waits for the next start's restore (#5015). Both identities: a network or FUSE
+                # mount that changes a file's times shows here.
+                log.warning("Panic input %s was not held by this start's restore (held: %s); the next start "
+                            "receives it.", identity, held)
                 return
             update_state(lambda state: state.update({PANIC_RECEIPT: identity}), confirm=(PANIC_RECEIPT,))
             if remote:

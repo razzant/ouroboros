@@ -213,9 +213,9 @@ async def api_command(request: Request) -> JSONResponse:
                 bridge = None
             if str(cmd).strip().lower().startswith("/panic"):
                 from ouroboros.server_control import PANIC_UNCONFIRMED, panic_input_confirmed, request_panic
-                if request_panic(bridge, cmd, evidence=panic_evidence,
+                if request_panic(bridge, cmd, evidence=panic_evidence, data_dir=(root := request_drive_root(request)),
                                  startup_owner_command=getattr(request.app.state, "startup_owner_command", None)):
-                    return (JSONResponse({"status": "ok"}) if await panic_input_confirmed()  # its stop saved (#5015)
+                    return (JSONResponse({"status": "ok"}) if await panic_input_confirmed(data_dir=root)  # (#5015)
                             else json_error(PANIC_UNCONFIRMED, 503, code="panic_unconfirmed"))  # it runs either way
                 return json_error("Panic emergency owner is unavailable.", 503)
             if (refused := boot_precondition(body)) is not None:

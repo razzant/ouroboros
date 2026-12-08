@@ -77,7 +77,8 @@ STUBS = {
         void close() {} }""",
     "ai/ouroboros/android/RuntimeClient.java": """package ai.ouroboros.android; class RuntimeClient {
         static final java.util.List<String> calls=new java.util.ArrayList<>();
-        static boolean stopped=true, healthFailure=false, controlFailure=false;
+        static final class Unconfirmed extends java.io.IOException { Unconfirmed(String m) { super(m); } }
+        static boolean stopped=true, healthFailure=false, controlFailure=false, panicUnconfirmed=false;
         static Runnable onHealth;
         static String startResult="running";
         static String dnsConfiguration(java.util.List<java.net.InetAddress> values) { return ""; }
@@ -96,6 +97,7 @@ STUBS = {
         static org.json.JSONObject request(String path,String method,org.json.JSONObject body) throws Exception {
             calls.add(path);
             if (path.equals("/api/command")) stopped=true;
+            if (path.equals("/api/command") && panicUnconfirmed) throw new Unconfirmed("HTTP 503: panic_unconfirmed");
             if (path.equals("/api/health") && onHealth!=null) { Runnable hook=onHealth; onHealth=null; hook.run(); }
             if (path.equals("/api/health") && healthFailure) throw new java.io.IOException("health-failure");
             return new org.json.JSONObject();
@@ -142,6 +144,14 @@ public class LifecycleTest {
                 require(RuntimeClient.stopped && RuntimeClient.calls.contains("/api/command"),"in-flight Panic lost");
                 require(service.notifications.messages.stream().noneMatch(m->m.startsWith(PENDING)
                     || m.startsWith("Action failed")),"stale start outcome overwrote Panic");
+            } else if (scenario.equals("panic_unconfirmed")) {
+                RuntimeClient.panicUnconfirmed=true;
+                send(service,"panic",1); urgent.drain();
+                require(RuntimeClient.calls.contains("/api/command"),"Panic not sent");
+                require(service.notifications.messages.stream().noneMatch(m->m.startsWith("Action failed")),
+                    "an accepted but unconfirmed Panic was reported as a failed action");
+                require(service.notifications.messages.stream().anyMatch(m->m.startsWith("Stop requested.")),
+                    "the unconfirmed Panic was not reported");
             } else if (scenario.equals("starting_pending")) {
                 RuntimeClient.startResult="starting"; RuntimeClient.healthFailure=true;
                 send(service,"start",1); work.drain();
@@ -224,7 +234,7 @@ def test_service_orders_owner_and_automatic_intents(lifecycle_java, scenario):
 
 
 @pytest.mark.parametrize("scenario", ["starting_pending", "health_failure", "control_failure",
-                                    "panic_during_start_observation"])
+                                    "panic_during_start_observation", "panic_unconfirmed"])
 def test_start_observation_is_distinct_from_action_failure(lifecycle_java, scenario):
     lifecycle_java(scenario)
 
