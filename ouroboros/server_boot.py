@@ -184,18 +184,26 @@ def start_background_services(settings: dict, *, local_model: bool, boot_managed
     loading fails typed and is rewritten by the next check). The owned daemon is warmed, and an
     OpenRouter install's model catalogue observed unless a process recorded a current one with prices, for
     provisioned homes only (``warm_daemon``): background work off the startup path, so a request
-    reads the catalogue and never waits for it. A managed execution domain's dedicated containers
-    are measured for Panic, also off the startup path (``execution_domain``). A sign-in entry naming
-    a copy of the app that is gone is re-pointed at this one (``desktop_autostart.follow_moved_app``, fail-soft)."""
+    reads the catalogue and never waits for it. The warm-up starts at once unless this boot inherited a
+    pending update or body adoption (``transition_pending``); then it follows the boot's verdict, only on
+    positive evidence that this boot was accepted (``_finish_boot_update``), so the host's own speculative
+    start never raises the engine's data floor for a version about to be rolled back. That holds back this
+    start only: a task that needs the engine before the verdict still starts it. A managed execution domain's
+    dedicated containers are measured for Panic, also off the startup path (``execution_domain``). A sign-in
+    entry naming a copy of the app that is gone is re-pointed at this one (``desktop_autostart.follow_moved_app``,
+    fail-soft)."""
     if local_model and settings.get("LOCAL_MODEL_SOURCE"):
         from ouroboros.local_model_autostart import auto_start_local_model
 
         threading.Thread(target=auto_start_local_model, args=(settings,), daemon=True, name="local-model-autostart").start()
-    threading.Thread(target=boot_managed_update, daemon=True, name="boot-managed-update").start()
+    held = warm_daemon and transition_pending()
+    threading.Thread(target=_finish_boot_update, args=(boot_managed_update, held), daemon=True,
+                     name="boot-managed-update").start()
     if warm_daemon:
         from ouroboros.claudexor_daemon import warm_owned_daemon
 
-        warm_owned_daemon()
+        if not held:
+            warm_owned_daemon()
     from ouroboros.execution_domain import measure_generation_identity
 
     measure_generation_identity()  # a managed domain's dedicated containers, for this generation's Panic
@@ -208,6 +216,38 @@ def start_background_services(settings: dict, *, local_model: bool, boot_managed
     from ouroboros.desktop_autostart import follow_moved_app
 
     follow_moved_app()
+
+
+def transition_pending() -> bool:
+    """Whether this data root holds a pending transition: a managed update's transaction marker (valid, corrupt or
+    future: ``supervisor.update_merge.active_update_tx``) or a body adoption in a pending phase
+    (``body_adoption.transition_pending``). A read that fails counts as pending."""
+    try:
+        from ouroboros import body_adoption
+        from ouroboros.config import DATA_DIR
+        from supervisor.update_merge import active_update_tx
+
+        return bool(active_update_tx()) or body_adoption.transition_pending(DATA_DIR)
+    except Exception:
+        log.warning("Whether an update or adoption is pending could not be read; the engine warm-up waits",
+                    exc_info=True)
+        return True
+
+
+def _finish_boot_update(boot_managed_update: Callable[[], Any], warm_after: bool) -> None:
+    """The boot's managed-update finalization, then, when the owned engine's warm-up waited for it, that warm-up only
+    on positive evidence that this boot was accepted: no update marker and no pending adoption remain. A marker still
+    present (a rollback that restarts, a corrupt or future marker, a deferred Colab boot, an unfinished smoke), an
+    exception or any doubt starts nothing: the first real caller starts the engine."""
+    try:
+        boot_managed_update()
+        if warm_after and not transition_pending():
+            from ouroboros.claudexor_daemon import warm_owned_daemon
+
+            warm_owned_daemon()
+    except Exception:
+        log.warning("The boot's update finalization raised; the engine warm-up is left to the first caller",
+                    exc_info=True)
 
 
 async def serve_host_service(root: pathlib.Path, boot: Any) -> None:

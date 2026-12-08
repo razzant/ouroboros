@@ -82,6 +82,19 @@ def read(data_dir: Any) -> Dict[str, Any]:
         return {}
 
 
+def transition_pending(data_dir: Any) -> bool:
+    """Whether an adoption transition is still open on this data root (its handoff in a pending phase), read by a
+    boot that holds its speculative engine warm-up until the transition settles; a handoff that exists but cannot be
+    read counts as open. ``settle_on_boot`` archives every settled outcome, so after it only an unconfirmed one is."""
+    try:
+        handoff = body_switch.read_handoff(str(helper_dir(data_dir)))
+    except FileNotFoundError:
+        return False
+    except (OSError, ValueError):
+        return True
+    return not isinstance(handoff, dict) or handoff.get("phase") in _PENDING
+
+
 def _git(repo: Any, *args: str, check: bool = True) -> subprocess.CompletedProcess:
     from supervisor.git_ops import _run_git_process_bounded, host_git_env
     from ouroboros.update_channels import get_rescue_git_timeout_sec
