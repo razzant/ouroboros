@@ -29,7 +29,7 @@ from ouroboros import memory_view_legacy as legacy
 from ouroboros.memory_forms import (LADDER, list_elements as _list_elements, ordinary_pairs, normalized, swallowed,
                                     form_counts, holding_room, NormalizedLevels, Selection, supersedes, WorkPrices, restore,
                                     ORDINARY_STAGES, STAGES, TELLING_STAGES, ROOM_STEPS)
-from ouroboros.memory_form_facts import holding_lines, telling_emergency, physical_floor
+from ouroboros.memory_form_facts import form_fact, forms_text, holding_lines, telling_emergency, physical_floor
 from ouroboros.memory_view_work import PROGRAM_HISTORY_HEAD, has_program_history, model_room as model_room
 from ouroboros.chat_chain import parse_address
 from ouroboros.context_layout import WHOLE_OR_OUTLINE_STEPS
@@ -1006,15 +1006,13 @@ def floor_note(level: mv.FloorLevel, *, window_tokens: Optional[int], mode: str,
             ["this first send's smaller view, preferred after a comparable request was refused"]
             if preference is not None else [])
         subject = " and ".join(bounds)
-        def describe(kind, counted=forms):
-            return ", ".join(f"{label}: {fact['lines']} lines/{fact['sources']} sources" for label, fact in counted.get(kind, {}).items()) or "none"
         inherited = form_counts(snapshot, _elements(snapshot).level(held & parent)) if held & parent else {}
-        kept = ", ".join(describe(kind, inherited) for kind in ("retold", "host", "emergency") if inherited.get(kind))
-        shown = ((f"my parent's level: {kept}; " if kept else "") + f"my telling: {describe('retold')}; host facts: "
-                 f"{describe('host')}; emergency without my telling: {describe('emergency')}" if forms else addressed_text(counts))
+        kept = ", ".join(f"{label}: {form_fact(fact)}" for kind in ("retold", "host", "emergency")
+                         for label, fact in inherited.get(kind, {}).items())
+        shown = ((f"my parent's level: {kept}; " if kept else "") + forms_text(forms)) if forms else addressed_text(counts)
         lines.append(f"{name} cuts{' for ' + subject if subject else ''}. Reduced forms — {shown}. Read sources with memory_read.")
         if forms.get("window"):
-            lines.append(f"Window emergency over unread words: {describe('window')}; not a failure of my telling.")
+            lines.append(f"{forms_text(forms, ('window',))}; not a failure of my telling.")
     if holding:
         lines.extend(holding_lines(holding_room(snapshot, level), short=physical_floor(snapshot, own, mode)))
     if lowered_from:

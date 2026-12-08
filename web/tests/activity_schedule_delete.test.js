@@ -5,7 +5,7 @@ import test from 'node:test';
 globalThis.document = globalThis.document || { createElement: () => ({}) };
 const { initActivity, isRetainedSchedule, scheduleOutcomeToast, scheduleRowHtml, scheduleStatus } = await import('../modules/activity.js');
 const { applyPayload, flushMisses, setMissTransport } = await import('../modules/i18n.js');
-const { setup } = await import('./dashboard_dom_fixture.js');
+const { NodeStub, setup } = await import('./dashboard_dom_fixture.js');
 
 const consumedPending = {
     id: 'fu-1', name: 'Check the results', status: 'delete_pending', delete_pending: true,
@@ -122,7 +122,14 @@ test('a row shows its stored error: a consumed note whose chat write was not con
         completed_at: '2027-01-15T09:00:05Z', notification: { text: 'Call mother' },
     };
     const failed = scheduleRowHtml({ ...note, last_error: 'delivery <not> confirmed' });
-    assert.match(failed, /<span class="activity-sub">last error: delivery &lt;not&gt; confirmed<\/span>/);
+    const rendered = new NodeStub();
+    rendered.innerHTML = failed;
+    const diagnostic = 'last error: delivery &lt;not&gt; confirmed';
+    const line = rendered.querySelectorAll('.activity-sub').find((node) => node.textContent === diagnostic);
+    assert.ok(line, 'the row says the escaped diagnostic');
+    assert.ok([line, ...line.querySelectorAll('[data-i18n-skip]')].some((node) =>
+        node.hasAttribute('data-i18n-skip') && node.textContent === diagnostic), 'the diagnostic stays out of the overlay');
+    assert.doesNotMatch(failed, /delivery <not> confirmed/, 'diagnostic text is escaped before entering markup');
     assert.equal(failed.split('delivery &lt;not&gt; confirmed').length, 2, 'said once');
     assert.doesNotMatch(failed, /activity-tag">last error/, 'never a second, italic copy in the meta line');
     // The run's own line already says it: the stored error is not printed again.

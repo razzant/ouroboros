@@ -37,6 +37,7 @@ from ouroboros.tool_policy import (
     format_capability_omissions as _format_omissions,
     initial_tool_schemas,
     miss_label,
+    omission_rows_in_view,
     route_omitted_names,
     route_tool_omission_details,
     route_tool_omission_purposes,
@@ -469,8 +470,9 @@ def enable_tools(
         if already := [name for name in wanted if name in present]:
             parts.append("Already loaded: " + _named(already, servers))
         if left_out:
-            details = route_tool_omission_details(left_out, selectors=usable_selectors(registry, resident),
-                                                  schemas=prefit, purposes=purposes)
+            details = route_tool_omission_details(
+                left_out, selectors=usable_selectors(registry, resident), schemas=prefit, purposes=purposes,
+                in_view=omission_rows_in_view(left_out, purposes, getattr(ctx, "messages", None) or []))
             parts.append(f"⚠️ This route carries at most {limit} tool schemas per request, so the next request "
                          f"leaves out:\n{details}")
     if partial:

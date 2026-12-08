@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import datetime
 import hashlib
 import json
@@ -434,3 +435,24 @@ def owner_door_intent(project_id: object = "") -> dict:
     else Main's system repo. A chat address never selects a room."""
     pid = str(project_id or "").strip()
     return {"kind": "room_default", "project_id": pid} if pid else {"kind": "system_repo"}
+
+
+RESOURCE_INTENT_KINDS = frozenset({"system_repo", "explicit_none", "explicit_resource", "room_default"})
+
+
+def recorded_resource_intent(record) -> dict | None:
+    """The resource a task's own positive facts record: a stamped intent of a known kind, else its folder (a
+    ``workspace_root``, its metadata's, or an external contract root), else the system repo its contract names;
+    ``None`` when they name none. A chat address or a missing workspace never establishes one. Read for a stored
+    record (a follow-up's origin, ``schedule_occurrence``) and for a living author (``followup``) alike."""
+    metadata = record.get("metadata") if isinstance(record.get("metadata"), dict) else {}
+    intent = record.get("resource_intent") or metadata.get("resource_intent")
+    if isinstance(intent, dict) and intent.get("kind") in RESOURCE_INTENT_KINDS:
+        return copy.deepcopy(intent)
+    contract = record.get("task_contract") if isinstance(record.get("task_contract"), dict) else {}
+    workspace = contract.get("workspace") if isinstance(contract.get("workspace"), dict) else {}
+    root = str(record.get("workspace_root") or metadata.get("workspace_root")
+               or (workspace.get("root") if workspace.get("mode") == "external" else "") or "")
+    if root:
+        return {"kind": "explicit_resource", "root": root}
+    return {"kind": "system_repo"} if workspace.get("mode") == "system_repo" else None

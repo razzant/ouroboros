@@ -569,11 +569,12 @@ export function createComposerOwnerControls({ row, byId, apiFetch, saveEffortRan
     const capsules = [];
     // Measure the settled, closed row synchronously: keep names while it fits, else rings and
     // values. If long translated values still wrap, cap the widest with an ellipsis; accessible
-    // names and open strips keep full words. The closed names never flicker between fits. Contributed chips take
-    // only the room the capsules leave (composer_chips.js), so their slot is never part of the fit.
-    const shownKids = () => Array.from(row.children || [])
-        .filter((kid) => widthOf(kid) > 0 && !kid.hasAttribute?.('data-composer-chips')
-            && !kid.classList?.contains?.('chat-scroll-bottom-btn'));  // absolute; its room is already in the row's padding
+    // names and open strips keep full words. The closed names never flicker between fits. Contributed chips
+    // (composer_chips.js) take only the room the capsules leave, and the floating scroll-to-latest button sits
+    // in the row's reserved end pad, so neither enters the capsule measure or flex gap.
+    const isRowSlot = (kid) => !kid.hasAttribute?.('data-composer-chips')
+        && !kid.classList?.contains?.('chat-scroll-bottom-btn');
+    const shownKids = () => Array.from(row.children || []).filter((kid) => widthOf(kid) > 0 && isRowSlot(kid));
     // A phone's ☰ leads the line and never wraps, so it is not what the line is read by: while the row folds it goes
     // down beside the field (composer_fold.js) and the line it left still holds the capsules.
     function wraps() {
@@ -624,9 +625,9 @@ export function createComposerOwnerControls({ row, byId, apiFetch, saveEffortRan
         // A capsule wider than the line is held to it (max-width): its own content's width is what must give way.
         const natural = (kid) => Math.max(widthOf(kid), Number(kid.scrollWidth) || 0);
         // A gap stands between every child the row lays out, an empty one included; the chips' slot, empty or not, gives
-        // the row its gap back (style.css: its negative start margin), so the chips take only the room the capsules leave.
+        // the row its gap back (style.css: its negative start margin), and the absolute scroll button takes no flex gap.
         const laidOut = () => Array.from(row.children || []).filter((kid) => (kid.getClientRects?.().length ?? 1) > 0
-            && !kid.hasAttribute?.('data-composer-chips')).length;
+            && isRowSlot(kid)).length;
         const over = () => shownKids().reduce((sum, kid) => sum + natural(kid), 0)
             + px(rowStyle?.columnGap) * Math.max(0, laidOut() - 1) - room + 1;  // 1 px of slack
         const valueWidth = (capsule) => widthOf(capsule.el.querySelector('.chat-capsule-value'));

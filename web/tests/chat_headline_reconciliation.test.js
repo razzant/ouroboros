@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createChatInstance } from '../modules/chat.js';
+import { applyPayload, currentPayload, setMissTransport } from '../modules/i18n.js';
 import { installDom, PREVIEW_SCOPE, restoreDom, walkCard } from './chat_dom_fixture.js';
 
 const taskId = 'headline-reconciliation';
@@ -19,11 +20,15 @@ const warned = { task_id: taskId, chat_id: 2, role: 'system', is_progress: false
 const history = (messages, next = null) => ({ profile_scope: PREVIEW_SCOPE, messages, page_cursor: 'recent', next_cursor: next,
     has_more: Boolean(next), window: { complete: !next, truncated_by: next ? ['quota'] : [] } });
 
-function fixture(t) {
+function fixture(t, language = false) {
     let response = history([]), revision = 0;
     const handlers = new Map();
     const { prior, mount } = installDom(async url => ({ ok: true, json: async () =>
         String(url).startsWith('/api/chat/history') ? response : { active_direct_turns: [] } }));
+    if (language) {
+        const events = new EventTarget();
+        for (const method of ['addEventListener', 'removeEventListener', 'dispatchEvent']) window[method] = events[method].bind(events);
+    }
     const instance = createChatInstance({ chatId: 2, mountEl: mount, asPanel: true,
         state: { activePage: 'chat', projectChatIds: new Set(), unreadCount: 0 },
         ws: { on(type, handler) { handlers.set(type, handler); return () => handlers.delete(type); },
@@ -35,7 +40,7 @@ function fixture(t) {
     const messages = document.byId.get('chat-messages');
     const log = data => handlers.get('log')({ chat_id: 2, data: { chat_id: 2, task_id: taskId, ...data } });
     return {
-        card: () => walkCard(messages, taskId),
+        card: (id = taskId) => walkCard(messages, id),
         title: () => walkCard(messages, taskId)?.querySelector('[data-live-title]').textContent,
         activity: () => walkCard(messages, taskId)?.querySelector('[data-live-activity]').textContent,
         emit: row => handlers.get('chat')({ ...row, content: row.text, history_id: undefined }),
@@ -165,6 +170,55 @@ for (const order of ['saved ending first', 'live narration first']) test(`a held
     assert.equal(f.card().querySelector('[data-live-phase]').dataset.phase, 'warn');
     assert.equal(f.title(), older.text);
     assert.equal(f.activity(), cause, 'the collapsed line is the held cause in both arrival orders');
+});
+
+test('a late dictionary repaints the finished neutral heading, never the same authored words', t => {
+    const prior = currentPayload();
+    setMissTransport(() => Promise.resolve(null));
+    t.after(() => applyPayload(prior));
+    const f = fixture(t, true);
+    f.tool();
+    f.emit(warned);
+    assert.equal(f.title(), 'Task activity');
+    const original = f.card();
+    applyPayload({ language: 'ru', english: false, entries: { 'code:task.title.task_activity': { text: 'Ход задачи' } } });
+    assert.equal(f.title(), 'Ход задачи');
+    assert.equal(f.card(), original);
+    f.name('Task activity', { model_coined: true });
+    applyPayload({ language: 'ru', english: false, entries: { 'code:task.title.task_activity': { text: 'Действия задачи' } } });
+    assert.equal(f.title(), 'Task activity');
+    assert.equal(f.card(), original);
+});
+
+test('a late dictionary repaints the roleless child heading but keeps a literal Subagent twin', t => {
+    const prior = currentPayload();
+    setMissTransport(() => Promise.resolve(null));
+    t.after(() => applyPayload(prior));
+    const f = fixture(t, true);
+    applyPayload({ language: 'ru', english: false, revision: 1, entries: {} });
+    f.tool();
+    const ids = ['missing-role', 'literal-role'];
+    for (const id of ids) f.emit({
+        role: 'system', system_type: 'subagent_started', is_progress: true,
+        text: `Subagent ${id} running.`, chat_id: 2, ts: at(31), task_id: id, subagent_task_id: id,
+        subagent_event: 'running', parent_task_id: taskId, root_task_id: taskId, delegation_role: 'subagent',
+        ...(id === 'literal-role' ? { subagent_role: 'Subagent' } : {}),
+    });
+    const cards = ids.map(id => f.card(id));
+    const title = (card) => card.querySelector('[data-live-title]');
+    const titles = cards.map(title);
+    const expected = (fallback) => [`${fallback} (missing-)`, 'Subagent (literal-)'];
+    assert.deepEqual(titles.map(el => el.textContent), expected('Subagent'));
+
+    applyPayload({ language: 'ru', english: false, revision: 2, entries: {
+        'code:task.title.subagent': { text: 'Помощник' },
+    } });
+    assert.deepEqual(titles.map(el => el.textContent), expected('Помощник'));
+    for (const [index, id] of ids.entries()) {
+        assert.ok(f.card(id) === cards[index] && title(cards[index]) === titles[index], 'the mounted title stays in place');
+    }
+    applyPayload({ language: 'en', english: true });
+    assert.deepEqual(titles.map(el => el.textContent), expected('Subagent'));
 });
 
 test('a server incident on a collapsed Project card needs no task title or narration on reload', async t => {
