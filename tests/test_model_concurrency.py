@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import multiprocessing
 import os
 import queue
+import socket
 import threading
 import time
 
@@ -964,67 +966,227 @@ def test_only_a_holder_that_can_give_way_is_asked_to(monkeypatch, isolated_queue
         assert not gone.exists()
 
 
-def _cut_background(monkeypatch, after_cut, route=ENGINE):
-    """A background send on ``route`` blocked on its own connection's read, and a send of a turn the owner awaits on
-    the same queue: the holder's connection is shut and ``after_cut`` (the woken read's return) ends its send.
-    Returns both outcomes (an error as itself)."""
-    import socket
+@pytest.fixture(params=["native", "windows"])
+def cut_path(request, monkeypatch):
+    """Both ways a cut wakes a send's read: ``native`` as this platform does it (on macOS and Linux the shutdown wakes
+    the read), ``windows`` as Windows does it, taken on any platform (``net_transport._WINDOWS_CUT``: a sync read
+    checks its cut between slices, an async connection is closed on its loop) with a shutdown that sends its FIN but
+    wakes no read, as there (``SHUT_WR``). On Windows both are its own path; only Windows CI shows its sockets and its
+    Proactor loop behave so."""
+    from ouroboros import net_transport
+
+    if request.param == "windows":
+        monkeypatch.setattr(net_transport, "_WINDOWS_CUT", True)
+        monkeypatch.setattr(net_transport, "_SHUT_HOW", socket.SHUT_WR)
+    return request.param
+
+
+@contextlib.contextmanager
+def _deaf_server(tls=None):
+    """A loopback server that takes each request (answering one whose path starts ``/answer``, after a pause longer
+    than a read slice, ``net_transport._READ_SLICE_SEC``) and then holds its connection without reading it again until
+    released: its client leaving (a FIN, a close) changes nothing here, so a send it holds ends only by a wake-up on the
+    client's own side, never by the server closing. Yields its base URL and a queue of the paths it holds; on exit it
+    lets them go and stops."""
+    import http.server
+
+    held, release = queue.Queue(), threading.Event()
+
+    class Deaf(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_POST(self):
+            self.rfile.read(int(self.headers.get("content-length") or 0))
+            if self.path.startswith("/answer"):
+                time.sleep(0.2)  # a model's pause before its first token: a slice that times out never ends the read
+                self.send_response(200)
+                self.send_header("content-length", "11")
+                self.end_headers()
+                self.wfile.write(b'{"ok":true}')
+            held.put(self.path)
+            release.wait(60)
+            self.close_connection = True
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Deaf)
+    if tls is not None:
+        server.socket = tls.wrap_socket(server.socket, server_side=True)
+    thread = threading.Thread(target=server.serve_forever, name="deaf-server", daemon=True)
+    thread.start()
+    try:
+        yield f"{'https' if tls else 'http'}://127.0.0.1:{server.server_address[1]}", held
+    finally:
+        release.set()
+        server.shutdown()
+        server.server_close()  # joins every handler
+        thread.join(30)
+
+
+async def _held(held, bound=30):
+    """The next path ``_deaf_server`` holds, awaited without blocking the loop."""
+    until = time.monotonic() + bound
+    while held.empty():
+        assert time.monotonic() < until, "the server never held the request"
+        await asyncio.sleep(0.01)
+    return held.get_nowait()
+
+
+async def _no_task_left(bound=10):
+    """Every other task of this loop has ended, a cut's close on it among them (``net_transport._LOOP_CLOSES``)."""
+    from ouroboros import net_transport
+
+    until = time.monotonic() + bound
+    while asyncio.all_tasks() - {asyncio.current_task()} or net_transport._LOOP_CLOSES:
+        assert time.monotonic() < until, "a task outlived its send"
+        await asyncio.sleep(0.01)
+
+
+def _the_cut_woke(error, cut_path):
+    """``error`` is that of a read its cut woke on this side, a connection closed, never the client's own 30 s
+    timeout a read the cut did not wake would end in; as Windows does it, the cut's own ``httpcore.ReadError``
+    (``net_transport._RecordedStream.read``, or the connection closed on its loop)."""
+    import httpx
+
+    if cut_path == "windows":
+        return type(error) is httpx.ReadError
+    return isinstance(error, (httpx.ReadError, httpx.RemoteProtocolError))
+
+
+def _cut_background(monkeypatch, after_cut, cut_path, route=ENGINE):
+    """A background send on ``route`` blocked waiting for its answer from a loopback server that never notices its
+    client leave (``_deaf_server``), and a send of a turn the owner awaits on the same queue: the holder's cut wakes
+    its read on this side (``net_transport.cuttable_transport``), and ``after_cut`` takes the error that read raised
+    and ends the send. Returns both outcomes (an error as itself) and that error (``woken``)."""
+    import httpx
 
     from ouroboros import llm_attempt, net_transport
 
     monkeypatch.setenv("OUROBOROS_MODEL_MAX_CONCURRENCY", "1")
     monkeypatch.setattr(llm_attempt, "require_physical_dispatch_window", lambda: None)
     monkeypatch.setattr(mc, "_owner_awaits", lambda: threading.current_thread().name.startswith("owner"))
-    holding, results = threading.Event(), {}
+    results = {}
+    with _deaf_server() as (base, held):
+        def blocked_send():
+            with httpx.Client(transport=net_transport.cuttable_transport(), timeout=30) as client:
+                try:
+                    return client.post(base + "/background", json={})
+                except httpx.TransportError as error:  # the read the cut woke
+                    results["woken"] = error
+                    return after_cut(error)
 
-    def blocked_send():
-        near, far = socket.socketpair()
+        def run(name, send):
+            try:
+                results[name] = mc.limit_physical_send(route, send)()
+            except BaseException as error:
+                results[name] = error
+
+        threads = [threading.Thread(target=run, args=("background", blocked_send), name="background")]
+        threads[0].start()
         try:
-            net_transport._SEND_CUT.get().record(near)  # as ``cuttable_transport`` records a connection it opens
-            holding.set()
-            near.settimeout(30)
-            return after_cut(near.recv(1))  # the read the cut wakes: a shut socket reads b""
+            assert held.get(timeout=30) == "/background"
+            threads.append(threading.Thread(target=run, args=("owner", lambda: "answer"), name="owner"))
+            threads[1].start()
         finally:
-            near.close()
-            far.close()
-
-    def run(name, send):
-        try:
-            results[name] = mc.limit_physical_send(route, send)()
-        except BaseException as error:
-            results[name] = error
-
-    background = threading.Thread(target=run, args=("background", blocked_send), name="background")
-    background.start()
-    assert holding.wait(30)
-    owner = threading.Thread(target=run, args=("owner", lambda: "answer"), name="owner")
-    owner.start()
-    for thread in (background, owner):
-        thread.join(30)
+            for thread in threads:
+                thread.join(60)
+    assert _the_cut_woke(results.get("woken"), cut_path), results
     return results
 
 
-def _connection_closed(read):
-    raise ConnectionError(f"connection closed by this side ({read!r})")
+def _as_it_is(error):
+    raise error
 
 
-def test_a_cut_send_raises_yielded_and_an_awaited_send_is_never_cut(monkeypatch, isolated_queue):
+def test_a_cut_send_raises_yielded_and_an_awaited_send_is_never_cut(monkeypatch, isolated_queue, cut_path):
     """Through the physical sender: a background send to the built-in model carries a cut; cut, its error is the typed
     yield, raised without a cause and naming the connection's error; a send of a turn the owner awaits answers."""
     from ouroboros.transport_custody import YieldedToOwnerTurn
 
-    results = _cut_background(monkeypatch, _connection_closed)
+    results = _cut_background(monkeypatch, _as_it_is, cut_path)
     assert results["owner"] == "answer"
     assert isinstance(results["background"], YieldedToOwnerTurn)
-    assert results["background"].__cause__ is None and results["background"].cut_error == "ConnectionError"
+    assert results["background"].__cause__ is None
+    assert results["background"].cut_error == type(results["woken"]).__name__
 
 
-def test_the_cut_reaches_a_send_blocked_on_its_socket_and_one_that_has_not_connected():
+def _cut_where_the_server_ignores_it(base, held, cut_path):
+    """Against ``_deaf_server`` at ``base``, sync and async: a send blocked on its answer ends by its cut with its own
+    error (``_the_cut_woke``: never the client's own 30 s timeout, the server never closing), no task left behind; a
+    send whose cut came before its connection opened ends there, the server holding no request of it (as Windows does
+    it, an async one closed before its request is written: ``httpx.ConnectError``); an answer the server gave and its
+    client read whole stays the answer, and a cut after it severs nothing (its client closed the connection)."""
+    import httpx
+
+    from ouroboros import net_transport
+
+    def post(cut, path, outcome):
+        with net_transport.send_cut_scope(cut):
+            try:
+                with httpx.Client(transport=net_transport.cuttable_transport(), timeout=30) as client:
+                    outcome.append(client.post(base + path, json={}))
+            except httpx.TransportError as error:
+                outcome.append(error)
+
+    cut, outcome = net_transport.SendCut(), []
+    thread = threading.Thread(target=post, args=(cut, "/deaf", outcome), name="deaf-send")
+    thread.start()
+    try:
+        assert held.get(timeout=30) == "/deaf"
+        cut.cut()
+    finally:
+        thread.join(60)
+    assert _the_cut_woke(outcome[0], cut_path) and cut.severed, outcome
+    early, outcome = net_transport.SendCut(), []
+    early.cut()
+    post(early, "/early", outcome)
+    assert isinstance(outcome[0], httpx.TransportError) and early.severed, outcome
+    answered, outcome = net_transport.SendCut(), []
+    post(answered, "/answer", outcome)
+    assert held.get(timeout=30) == "/answer"
+    answered.cut()
+    assert outcome[0].json() == {"ok": True} and not answered.severed, outcome
+
+    async def post_async(cut, path):
+        with net_transport.send_cut_scope(cut):
+            async with httpx.AsyncClient(transport=net_transport.cuttable_transport(True), timeout=30) as client:
+                return await client.post(base + path, json={})
+
+    async def cut_async():
+        cut = net_transport.SendCut()
+        task = asyncio.ensure_future(post_async(cut, "/deaf-async"))
+        assert await _held(held) == "/deaf-async"
+        cut.cut()
+        with pytest.raises(httpx.TransportError) as woken:
+            await asyncio.wait_for(task, 60)
+        early = net_transport.SendCut()
+        early.cut()
+        with pytest.raises(httpx.TransportError) as stopped:
+            await post_async(early, "/early-async")
+        answered = net_transport.SendCut()
+        reply = await post_async(answered, "/answer-async")
+        assert await _held(held) == "/answer-async"
+        answered.cut()
+        await asyncio.sleep(0)  # a close the cut asked of this loop has run
+        await _no_task_left()
+        return cut, woken.value, early, stopped.value, answered, reply
+
+    cut, woken, early, stopped, answered, reply = asyncio.run(cut_async())
+    assert _the_cut_woke(woken, cut_path) and cut.severed, woken
+    assert early.severed and held.empty(), stopped
+    assert cut_path != "windows" or type(stopped) is httpx.ConnectError, stopped
+    assert reply.json() == {"ok": True} and not answered.severed
+
+
+def test_the_cut_reaches_a_send_blocked_on_its_socket_and_one_that_has_not_connected(cut_path):
     """``net_transport.cuttable_transport``: a request blocked waiting for its answer on a loopback server is cut at
     once and the server sees its client leave; a cut made before the connection opens stops it there; with no cut
     bound the request answers. Sync and async alike. The cut comes once the server holds the request: one made
     between the connection opening and the request being written ends it before the server reads a request line, and
-    ``http.server`` closes such a connection without a handler (a loaded machine can pause the sender just there)."""
+    ``http.server`` closes such a connection without a handler (a loaded machine can pause the sender just there).
+    A server that never notices its client leave changes nothing: the cut wakes the read on this side
+    (``_cut_where_the_server_ignores_it``), both as this platform cuts and as Windows does (``cut_path``)."""
     import http.server
     import json as _json
     import socket as _socket
@@ -1116,13 +1278,16 @@ def test_the_cut_reaches_a_send_blocked_on_its_socket_and_one_that_has_not_conne
         assert [gone for path, gone in seen if path == "/async"][0] is not None
     finally:
         server.shutdown()
+    with _deaf_server() as (deaf, held):
+        _cut_where_the_server_ignores_it(deaf, held, cut_path)
 
 
-def test_the_cut_reaches_a_send_over_tls(monkeypatch, tmp_path):
+def test_the_cut_reaches_a_send_over_tls(monkeypatch, tmp_path, cut_path):
     """An own server on HTTPS: TLS moves the connection's descriptor into a new socket object, so the socket recorded
     where the connection opened shuts nothing; the one the TLS stream reads is recorded too (``net_transport.
     _RecordedStream``), and a request blocked on its answer is cut at once, the server seeing its client leave. Sync and
-    async alike, on a throwaway certificate the client trusts for this test only."""
+    async alike, on a throwaway certificate the client trusts for this test only; against a server that never notices
+    its client leave too (``_cut_where_the_server_ignores_it``), as this platform cuts and as Windows does."""
     import http.server
     import socket as _socket
     import ssl
@@ -1202,23 +1367,25 @@ def test_the_cut_reaches_a_send_over_tls(monkeypatch, tmp_path):
     finally:
         server.shutdown()
         server.server_close()
+    with _deaf_server(context) as (deaf, held):
+        _cut_where_the_server_ignores_it(deaf, held, cut_path)
 
 
-def test_a_reply_that_arrived_stays_and_only_an_exception_becomes_the_yield(monkeypatch, isolated_queue):
+def test_a_reply_that_arrived_stays_and_only_an_exception_becomes_the_yield(monkeypatch, isolated_queue, cut_path):
     """A send whose reply came back while its connection was shut returns that reply, never a yield; a cut send
     ending with a cancellation or an exit (no ``Exception``) keeps it: those have their own paths."""
     from ouroboros.transport_custody import YieldedToOwnerTurn
 
-    assert _cut_background(monkeypatch, lambda _read: "late answer")["background"] == "late answer"
+    assert _cut_background(monkeypatch, lambda _error: "late answer", cut_path)["background"] == "late answer"
     for ending in (KeyboardInterrupt, SystemExit, asyncio.CancelledError):
-        def end(_read, ending=ending):
+        def end(_error, ending=ending):
             raise ending()
 
-        outcome = _cut_background(monkeypatch, end)["background"]
+        outcome = _cut_background(monkeypatch, end, cut_path)["background"]
         assert type(outcome) is ending and not isinstance(outcome, YieldedToOwnerTurn)
 
 
-def test_a_stream_cut_after_its_first_token_yields_a_known_end(monkeypatch, isolated_queue):
+def test_a_stream_cut_after_its_first_token_yields_a_known_end(monkeypatch, isolated_queue, cut_path):
     """Main and consciousness stream from the person's own server too: a stream cut after its first token raises the
     stream's own unknown-outcome error. The yield carries none of it (no cause), so the chain reads no unknown
     outcome and a settled capture's end is known: the request may go again and its record is settled."""
@@ -1228,12 +1395,12 @@ def test_a_stream_cut_after_its_first_token_yields_a_known_end(monkeypatch, isol
     from ouroboros.transport_custody import (
         YieldedToOwnerTurn, attempt_end_known, outcome_unknown_on_chain, stream_incomplete_on_chain)
 
-    def cut_stream(_read):
+    def cut_stream(_error):
         error = IncompleteProviderStream("the stream ended after its first token")
         error.stream_receipt = {"model_output_received": True}
         raise error
 
-    yielded = _cut_background(monkeypatch, cut_stream)["background"]
+    yielded = _cut_background(monkeypatch, cut_stream, cut_path)["background"]
     assert isinstance(yielded, YieldedToOwnerTurn) and yielded.cut_error == "IncompleteProviderStream"
     assert yielded.__cause__ is None and not stream_incomplete_on_chain(yielded)
     assert outcome_unknown_on_chain(yielded) is False
@@ -1319,10 +1486,96 @@ def test_a_cut_after_the_connection_closed_severs_nothing_and_an_answer_stays_it
         far.close()
 
 
-def test_an_async_background_send_yields_and_an_outside_cancellation_stays_one(monkeypatch, isolated_queue):
-    """``dispatch_async``: the same cut wakes an event-loop read on the shut connection and the send raises the yield;
-    a task cancelled from outside while it holds the slot ends cancelled, never as a yield."""
-    import socket
+def test_a_windows_read_returns_what_arrives_and_only_a_slice_after_the_cut_ends_it(monkeypatch):
+    """``net_transport._RecordedStream.read`` as Windows reads (``_WINDOWS_CUT``), in slices: what arrives returns as
+    it is, after the cut too; slices that timed out before the cut never end the read, one after it ends it as the
+    cut's ``ReadError``, and the caller's own timeout as ``ReadTimeout``; a read that does not wait, and every read
+    elsewhere, is the stream's own. The async wrapper reads with its stream's own ``read`` (a sliced sync one would
+    hand back a coroutine with one slice for its timeout)."""
+    import httpcore
+
+    from ouroboros import net_transport
+
+    class Inner:
+        def __init__(self, timeouts):
+            self.timeouts, self.calls = timeouts, []
+
+        def read(self, max_bytes, timeout=None):
+            self.calls.append(timeout)
+            if len(self.calls) > self.timeouts:
+                return b"answer"
+            time.sleep(timeout)
+            raise httpcore.ReadTimeout("timed out")
+
+    def read(inner, cut, timeout=30):
+        return net_transport._RecordedStream(inner, cut).read(10, timeout=timeout)
+
+    severed, (near, far) = net_transport.SendCut(), socket.socketpair()
+    try:
+        severed.record(near)
+        severed.cut()
+        assert severed.severed
+        monkeypatch.setattr(net_transport, "_WINDOWS_CUT", True)
+        waiting = Inner(3)
+        assert read(waiting, net_transport.SendCut()) == b"answer" and len(waiting.calls) == 4
+        assert max(waiting.calls) <= net_transport._READ_SLICE_SEC
+        assert read(Inner(0), severed) == b"answer"
+        with pytest.raises(httpcore.ReadError, match="connection cut"):
+            read(Inner(10**6), severed)
+        with pytest.raises(httpcore.ReadTimeout):
+            read(Inner(10**6), net_transport.SendCut(), timeout=0.12)
+        for timeout, windows in ((0, True), (30, False)):
+            monkeypatch.setattr(net_transport, "_WINDOWS_CUT", windows)
+            whole = Inner(0)
+            assert read(whole, severed, timeout) == b"answer" and whole.calls == [timeout]
+    finally:
+        near.close()
+        far.close()
+    inner = Inner(0)
+    assert net_transport._RecordedAsyncStream(inner, severed).read == inner.read
+
+
+def test_a_cut_keeps_a_tls_record_that_arrived_readable(tmp_path, monkeypatch):
+    """``net_transport._shut`` shuts an ``ssl.SSLSocket`` through ``socket.socket``: the shutdown ``SSLSocket`` adds
+    drops its SSL object, after which its read takes the raw socket and returns TLS records as plain bytes. Shut as on
+    Windows (its FIN only, ``SHUT_WR``, so what arrived stays in the socket), a reply that arrived before the cut still
+    reads as the reply."""
+    import select
+    import ssl
+
+    from ouroboros import net_transport
+    from tests._throwaway_ca import throwaway_ca
+
+    ca_pem, cert_pem, key_pem = throwaway_ca(tmp_path)
+    serving = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    serving.load_cert_chain(str(cert_pem), str(key_pem))
+    monkeypatch.setattr(net_transport, "_SHUT_HOW", socket.SHUT_WR)
+    with socket.create_server(("127.0.0.1", 0)) as listener:
+        accepted = []
+        server = threading.Thread(target=lambda: accepted.append(
+            serving.wrap_socket(listener.accept()[0], server_side=True)), name="tls-accept")
+        server.start()
+        client = ssl.create_default_context(cafile=str(ca_pem)).wrap_socket(
+            socket.create_connection(listener.getsockname(), timeout=30), server_hostname="127.0.0.1")
+        server.join(30)
+        try:
+            accepted[0].sendall(b"reply")
+            assert select.select([client], [], [], 30)[0]
+            cut = net_transport.SendCut()
+            cut.record(client)
+            cut.cut()
+            assert cut.severed and client.recv(5) == b"reply"
+        finally:
+            client.close()
+            for sock in accepted:
+                sock.close()
+
+
+def test_an_async_background_send_yields_and_an_outside_cancellation_stays_one(monkeypatch, isolated_queue, cut_path):
+    """``dispatch_async``: the same cut, made from the holder's watch thread, wakes the event-loop read of a request a
+    loopback server holds without ever noticing its client leave (``_deaf_server``), and the send raises the yield with
+    no task left behind; a task cancelled from outside while it holds the slot ends cancelled, never as a yield."""
+    import httpx
 
     from ouroboros import llm_attempt, net_transport
     from ouroboros.transport_custody import YieldedToOwnerTurn
@@ -1330,46 +1583,50 @@ def test_an_async_background_send_yields_and_an_outside_cancellation_stays_one(m
     monkeypatch.setenv("OUROBOROS_MODEL_MAX_CONCURRENCY", "1")
     monkeypatch.setattr(llm_attempt, "require_physical_dispatch_window", lambda: None)
     monkeypatch.setattr(mc, "_owner_awaits", lambda: threading.current_thread().name.startswith("owner"))
-    holding, results = threading.Event(), {}
+    results = {}
+    with _deaf_server() as (base, held):
+        async def blocked_send():
+            async with httpx.AsyncClient(transport=net_transport.cuttable_transport(True), timeout=30) as client:
+                try:
+                    return await client.post(base + "/background", json={})
+                except httpx.TransportError as error:  # the read the cut woke
+                    results["woken"] = error
+                    raise
 
-    async def blocked_send():
-        near, far = socket.socketpair()
-        near.setblocking(False)
+        async def background_send():
+            try:
+                return await mc.limit_physical_send(ENGINE, blocked_send)()
+            finally:
+                await _no_task_left()
+
+        def background():
+            try:
+                results["background"] = asyncio.run(background_send())
+            except BaseException as error:
+                results["background"] = error
+
+        threads = [threading.Thread(target=background, name="background")]
+        threads[0].start()
         try:
-            net_transport._SEND_CUT.get().record(near)
-            holding.set()
-            read = await asyncio.get_running_loop().sock_recv(near, 1)
-            raise ConnectionError(f"connection closed by this side ({read!r})")
+            assert held.get(timeout=30) == "/background"
+            threads.append(threading.Thread(
+                target=lambda: results.setdefault("owner", mc.limit_physical_send(ENGINE, lambda: "answer")()),
+                name="owner"))
+            threads[1].start()
         finally:
-            near.close()
-            far.close()
+            for thread in threads:
+                thread.join(60)
+        assert results["owner"] == "answer" and isinstance(results["background"], YieldedToOwnerTurn), results
+        assert _the_cut_woke(results["woken"], cut_path), results
 
-    def background():
-        try:
-            results["background"] = asyncio.run(mc.limit_physical_send(ENGINE, blocked_send)())
-        except BaseException as error:
-            results["background"] = error
+        async def cancelled():
+            task = asyncio.ensure_future(mc.limit_physical_send(ENGINE, blocked_send)())
+            assert await _held(held) == "/background"
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
 
-    thread = threading.Thread(target=background, name="background")
-    thread.start()
-    assert holding.wait(30)
-    owner = threading.Thread(target=lambda: results.setdefault("owner", mc.limit_physical_send(ENGINE, lambda: "answer")()),
-                             name="owner")
-    owner.start()
-    for each in (thread, owner):
-        each.join(30)
-    assert results["owner"] == "answer" and isinstance(results["background"], YieldedToOwnerTurn)
-    holding.clear()
-
-    async def cancelled():
-        task = asyncio.ensure_future(mc.limit_physical_send(ENGINE, blocked_send)())
-        while not holding.is_set():
-            await asyncio.sleep(0.01)
-        task.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await task
-
-    asyncio.run(cancelled())
+        asyncio.run(cancelled())
     assert not _records(isolated_queue, "slot") + _records(isolated_queue, "ticket")
 
 

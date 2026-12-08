@@ -26,14 +26,17 @@ binds a direct OpenAI client to the organization and project its target resolved
 
 And the cut of a send to the person's own model (``SendCut``, ``cuttable_transport``): the sockets a
 send opened, shut from another thread when that send must stop (``model_concurrency``: a background
-call gives a local engine to the owner's turn). Every client of a route to such a server records them
-(``local_http_client``, the no-proxy clients, ``llm_ollama``), whether or not its server stated itself yet.
+call gives a local engine to the owner's turn; on Windows, where a shutdown wakes no read, a sync read
+checks its cut between slices and an async connection is closed on its own loop). Every client of a
+route to such a server records them (``local_http_client``, the no-proxy clients, ``llm_ollama``),
+whether or not its server stated itself yet.
 """
 from __future__ import annotations
 
 import contextlib
 import contextvars
 import socket
+import sys
 import threading
 import time
 from collections.abc import Mapping
@@ -276,20 +279,32 @@ def _sdk_pool_limits():
 
 _SEND_CUT: contextvars.ContextVar = contextvars.ContextVar("ouroboros_send_cut", default=None)
 
+# A shutdown wakes a read blocked on its socket on macOS and Linux. On Windows it wakes neither a pending ``select`` (a
+# socket with a timeout) nor the Proactor loop's overlapped ``WSARecv``: there a cut send's sync read checks its cut
+# between slices (``_RecordedStream.read``) and its async connection is closed on its own loop (``_LoopClose``). Tests
+# take that path on any platform: ``_WINDOWS_CUT`` set, and a shutdown that sends its FIN but wakes no read, as there
+# (``_SHUT_HOW = socket.SHUT_WR``).
+_WINDOWS_CUT = sys.platform == "win32"
+_SHUT_HOW = socket.SHUT_RDWR
+_READ_SLICE_SEC = 0.05  # a transport poll, the step the queue itself polls at (``model_concurrency._POLL_SEC``)
+_LOOP_CLOSES: set = set()  # the close tasks a cut started on connections' own loops, each held until done
+
 
 class SendCut:
-    """The sockets one physical send opened, shut from another thread when that send must stop.
+    """The connections one physical send opened, shut from another thread when that send must stop.
 
     A model on this computer (the built-in server, llama.cpp, Ollama) computes for the connection that asked and
     stops at its next batch when that connection closes (llama.cpp and Ollama by themselves, the built-in server
     through ``local_model_server.install_abandoned_request_stop``). A send blocked in its client cannot be stopped through
     that client from another thread, and closing the client does not reliably reach a request already in flight;
-    a socket shut down (``SHUT_RDWR``) wakes the read blocked on it on every platform. ``cut`` shuts every socket
-    recorded so far and every one recorded after it: a cut that comes before the connection opens stops it there."""
+    a socket shut down (``SHUT_RDWR``) wakes the read blocked on it on macOS and Linux, and on Windows the shut send's
+    sync read sees the cut within a slice and its async connection is closed on its loop (``_WINDOWS_CUT``). ``cut``
+    shuts every connection recorded so far and every one recorded after it: a cut that comes before the connection
+    opens stops it there."""
 
     def __init__(self):
         self._lock = threading.Lock()
-        self._sockets: list = []
+        self._sockets: list = []  # each connection's socket; on Windows an async one's ``_LoopClose``
         self.cut_at: Optional[float] = None  # ``time.monotonic()`` of the cut; None while the send may run
         self._severed = False
 
@@ -309,22 +324,76 @@ class SendCut:
             else:
                 self._severed = _shut(sock) or self._severed
 
+    def record_loop_close(self, loop_close: "_LoopClose") -> bool:
+        """Windows: record an async connection the cut closes on its loop; True when the cut came first, so its opener
+        closes it before its request is written."""
+        with self._lock:
+            if self.cut_at is None:
+                self._sockets.append(loop_close)
+                return False
+            self._severed = True
+            return True
+
     def cut(self) -> None:
         with self._lock:
             if self.cut_at is None:
                 self.cut_at = time.monotonic()
             sockets, self._sockets = self._sockets, []
             for sock in sockets:
-                self._severed = _shut(sock) or self._severed
+                if isinstance(sock, _LoopClose):
+                    sock.close()  # severed on its loop, if still open there
+                else:
+                    self._severed = _shut(sock) or self._severed
 
 
 def _shut(sock: Any) -> bool:
-    """Shut ``sock`` both ways; whether that ran (a socket its client already closed refuses it)."""
+    """Shut ``sock`` both ways; whether that ran (a socket its client already closed refuses it). A ``socket.socket``
+    is shut through its own class, on every platform: the shutdown ``ssl.SSLSocket`` adds also drops the SSL object the
+    read in another thread uses, whose next read would then take the raw socket (TLS records as plain bytes, what had
+    already arrived lost) or fail outside httpcore's error types."""
     try:
-        sock.shutdown(socket.SHUT_RDWR)
+        if isinstance(sock, socket.socket):
+            socket.socket.shutdown(sock, _SHUT_HOW)
+        else:
+            sock.shutdown(_SHUT_HOW)
     except (OSError, AttributeError):
         return False
     return True
+
+
+class _LoopClose:
+    """Windows: an async connection the cut closes on its own loop. Its stream's ``aclose`` aborts the transport, which
+    cancels the overlapped read pending on it (a shutdown from another thread does not) and wakes that read as closed
+    (``anyio.ClosedResourceError``, so ``httpcore.ReadError``). Over TLS it stays the plain stream under it, so no TLS
+    close runs. ``closed``: the connection's own client closed it first."""
+
+    __slots__ = ("cut", "stream", "sock", "loop", "closed")
+
+    def __init__(self, cut: SendCut, stream: Any, loop: Any):
+        self.cut, self.stream, self.loop, self.closed = cut, stream, loop, False
+        self.sock = stream.get_extra_info("socket")
+
+    def close(self) -> None:
+        """From any thread: have the connection's own loop close it."""
+        with contextlib.suppress(RuntimeError):  # its loop has closed, and its connections with it
+            self.loop.call_soon_threadsafe(self._close)
+
+    def _close(self) -> None:
+        """On the connection's loop: one still open there is the cut's (``SendCut.severed``) and its ``aclose`` runs as
+        a task held until done (``_LOOP_CLOSES``); one that ended first keeps its own end."""
+        if self.closed or (self.sock is not None and self.sock.fileno() == -1):
+            return
+        with self.cut._lock:
+            self.cut._severed = True
+        task = self.loop.create_task(_quiet_close(self.stream))
+        _LOOP_CLOSES.add(task)
+        task.add_done_callback(_LOOP_CLOSES.discard)
+
+
+async def _quiet_close(stream: Any) -> None:
+    """A close that fails leaves the send to its own end, an answer or its own timeout."""
+    with contextlib.suppress(Exception):
+        await stream.aclose()
 
 
 @contextlib.contextmanager
@@ -346,27 +415,64 @@ def _record_stream(stream: Any, recorded: type) -> Any:
     sock = stream.get_extra_info("socket")
     if sock is not None:
         cut.record(sock)
-    return recorded(stream)
+    return recorded(stream, cut)
 
 
-class _RecordedStream:
-    """A connection's stream whose TLS upgrade (``start_tls``) records the socket the upgraded stream reads: TLS moves
-    the descriptor into a new socket object (``ssl.SSLContext.wrap_socket``), so the one recorded where the
-    connection opened no longer shuts it. Everything else is the stream's own."""
+class _Recorded:
+    """A connection's stream and the cut bound where it opened (on Windows an async one's ``_LoopClose`` too); all but
+    what a subclass names is the stream's own."""
 
-    def __init__(self, inner: Any):
-        self._inner = inner
-
-    def start_tls(self, *args: Any, **kwargs: Any) -> Any:
-        return _record_stream(self._inner.start_tls(*args, **kwargs), type(self))
+    def __init__(self, inner: Any, cut: SendCut, loop_close: Optional[_LoopClose] = None):
+        self._inner, self._cut, self._loop_close = inner, cut, loop_close
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._inner, name)
 
 
-class _RecordedAsyncStream(_RecordedStream):
+class _RecordedStream(_Recorded):
+    """A connection's stream whose TLS upgrade (``start_tls``) records the socket the upgraded stream reads: TLS moves
+    the descriptor into a new socket object (``ssl.SSLContext.wrap_socket``), so the one recorded where the
+    connection opened no longer shuts it."""
+
+    def start_tls(self, *args: Any, **kwargs: Any) -> Any:
+        return _record_stream(self._inner.start_tls(*args, **kwargs), _RecordedStream)
+
+    def read(self, max_bytes: int, timeout: Optional[float] = None) -> bytes:
+        """On Windows, where a shutdown wakes no read (``_WINDOWS_CUT``), the read goes in slices of at most
+        ``_READ_SLICE_SEC``: what arrives returns as it is, a slice that timed out once the cut severed the connection
+        ends the read as the cut's ``httpcore.ReadError``, and one that timed out before never ends it; its own timeout
+        still ends it at its deadline. Elsewhere, and for a read that does not wait (``timeout <= 0``), it is the
+        stream's own."""
+        if not _WINDOWS_CUT or (timeout is not None and timeout <= 0):
+            return self._inner.read(max_bytes, timeout=timeout)
+        import httpcore
+
+        deadline = None if timeout is None else time.monotonic() + timeout
+        while True:
+            left = _READ_SLICE_SEC if deadline is None else min(deadline - time.monotonic(), _READ_SLICE_SEC)
+            if left <= 0:
+                raise httpcore.ReadTimeout("timed out")
+            try:
+                return self._inner.read(max_bytes, timeout=left)
+            except httpcore.ReadTimeout:
+                if self._cut.severed:
+                    raise httpcore.ReadError("connection cut") from None
+
+
+class _RecordedAsyncStream(_Recorded):
+    """As ``_RecordedStream``, on an event loop. On Windows the connection's ``_LoopClose`` stays its own through TLS,
+    and its own close marks it closed first."""
+
     async def start_tls(self, *args: Any, **kwargs: Any) -> Any:
-        return _record_stream(await self._inner.start_tls(*args, **kwargs), type(self))
+        upgraded = await self._inner.start_tls(*args, **kwargs)
+        if self._loop_close is None:
+            return _record_stream(upgraded, _RecordedAsyncStream)
+        return _RecordedAsyncStream(upgraded, self._cut, self._loop_close)
+
+    async def aclose(self) -> None:
+        if self._loop_close is not None:
+            self._loop_close.closed = True
+        await self._inner.aclose()
 
 
 class _RecordingBackend:
@@ -384,14 +490,28 @@ class _RecordingBackend:
 
 class _RecordingAsyncBackend(_RecordingBackend):
     async def connect_tcp(self, *args: Any, **kwargs: Any) -> Any:
-        return _record_stream(await self._inner.connect_tcp(*args, **kwargs), _RecordedAsyncStream)
+        stream, cut = await self._inner.connect_tcp(*args, **kwargs), _SEND_CUT.get()
+        if cut is None or not _WINDOWS_CUT:
+            return _record_stream(stream, _RecordedAsyncStream)
+        import asyncio
+
+        import httpcore
+
+        try:
+            loop_close = _LoopClose(cut, stream, asyncio.get_running_loop())
+        except RuntimeError:  # no asyncio loop (trio): recorded as elsewhere
+            return _record_stream(stream, _RecordedAsyncStream)
+        if cut.record_loop_close(loop_close):  # the cut came first: closed before its request is written
+            await stream.aclose()
+            raise httpcore.ConnectError("connection cut")
+        return _RecordedAsyncStream(stream, cut, loop_close)
 
 
 def cuttable_transport(async_client: bool = False, *, trust_env: bool = True, extra_ca: bool = True):
     """The (Async)HTTPTransport of a client that talks to a model on this computer: every request on a fresh
     connection (a pooled one would carry no record; a loopback handshake costs nothing beside a model call), each
     connection's socket recorded in the ``SendCut`` bound where it opens (``send_cut_scope``) and again where TLS
-    upgrades it (``_RecordedStream``). The backend sits on
+    upgrades it (``_RecordedStream``; on Windows an async connection's ``_LoopClose``, once). The backend sits on
     httpx's private pool (httpx 0.28, httpcore 1.0: ``_pool._network_backend``); a transport without it is the
     plain one and its sends cannot be cut, which ``tests/test_model_concurrency.py`` pins."""
     import httpx
