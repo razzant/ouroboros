@@ -52,7 +52,8 @@ gradient behind content or on an object, and no glows, textures, outlines or neu
    reader and file dialogs keep their near-opaque modal sheet over a scrim. The toast, a file's preview, the drop card,
    the restart card, the file dialog, the document reader and the Project panel rest on the one float shadow, and a
    staged file on the rest shadow; the veils behind the setup wizard, a files drop and an open Project soften with one
-   faint filter (`--scrim-filter`), so the room behind them still reads.
+   faint filter (`--scrim-filter`), so the room behind them still reads. During a file drag the window softens around
+   the receiving room's field.
 3. **Colour says who and what.** Each voice colours its own objects: the owner blue,
    Ouroboros rose (its answers, its work cards and its card in the sidebar alike), System amber (gold on dark), a
    Project fuchsia. A role keeps its hue family in both themes and the theme gives it its
@@ -737,8 +738,10 @@ at all (owner 03.11).
 
 **"+" holds the composer's actions.** Where the paperclip stood, "+" (More actions, a
 finger-sized target that keeps the row's height) opens a menu sheet above itself: Attach
-file first, then the sections later controls add, each under its label; drag and paste
-still attach, and a pointer that opens it from the field leaves the focus in the field.
+file first, then the sections later controls add, each under its label, and a pointer
+that opens it from the field leaves the focus in the field. Pasted images and dropped
+files stage in the room. During a file drag only the receiving field lights and names
+its room; a dialog takes no attachment.
 The dictation mic has a slot between the field and Send that takes no room until an
 engine is chosen. Contributed chips have a slot at the end of the capsule row that takes
 only the room the capsules leave (never a second line: the chips that do not fit fold
@@ -2404,7 +2407,10 @@ capsule, lists what folds; with no room even for it (a phone's row, which Ourobo
 leads), each chip is listed in "+" under its skill's name. A skill's trusted page module works
 only through its small context (its provider, a notice, words into the draft)
 and never draws into the composer or the feed. A module that fails is off for
-this page with one notice naming it; the rest of the page keeps working.
+this page and the rest of the page keeps working. One ordinary notice names it
+once and leaves by itself; the module stands as a case: a row on the card that
+starts Extensions › Skills and an entry on Ouroboros's card in Settings, each
+with Open to its skill, counted on Settings' Extensions row (`1 needs you`).
 The owner hides or shows each placed control (chip, "+" item, reply action) in the skill's Details or its card's ⋯ menu, one saved choice for all windows; skill and card stay, and Stop / Start is separate.
 
 **A start the page did not outlive is not repeated by itself.** A page
@@ -2416,8 +2422,9 @@ pressed. The host writes each start to a ledger on this device before the code
 runs and clears it once the page outlived the start; whatever the next open finds
 there is not started by itself. A held card rests as its words with Open, a held
 widget as its facade with Start, both with the one line `Held back: the page
-stopped while this was starting last time.`; held page modules are named in one
-notice with Start it. The owner's press starts it (an app without the state it
+stopped while this was starting last time.`; held page modules are named once in
+one ordinary notice with Start it, and each stands as a case in the same places,
+with Start it while the page runs and Open after its Panic. The owner's press starts it (an app without the state it
 saved, which may be the cause), and a new revision of the code starts as usual.
 Code that stops the page later than a second after its start is not held; Close,
 Stop or the skill's switch stops it. The way out of a page that froze is the

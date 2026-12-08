@@ -250,13 +250,20 @@ def test_a_legacy_row_without_a_base_still_recovers_its_journal_fanout(lane, mon
     assert reads["repairs"] == 1
 
 
+OWNER_REF = {"chat_id": 7, "client_message_id": "m-1", "ts": "2027-01-15T11:55:00+00:00", "text_sha256": "a" * 64}
+
+
 @pytest.mark.parametrize("extra,seeded", [
     ({"_fresh_identity": True}, True),
+    ({"_fresh_identity": True, "origin_message_ref": OWNER_REF,
+      "metadata": {"client_message_id": "m-1", "work_kind": "owner", "origin_message_ref": OWNER_REF}}, True),
     ({}, False),
     ({"_fresh_identity": True, "_attempt": 2}, False),
     ({"_fresh_identity": True, "timeout_retry_from": "R"}, False),
-], ids=["minted", "unmarked", "second_attempt", "reissue"])
+], ids=["minted", "minted_owner_turn", "unmarked", "second_attempt", "reissue"])
 def test_only_a_minted_first_attempt_gets_the_base_and_the_money_binding_is_unchanged(lane, extra, seeded):
+    """The base is a minted turn's first row, before its origin stub: my human's owner turn keeps there the admitting
+    row's ref (``task_carrier.admitted_opening``, review round 3), as every early writer does, and nothing else."""
     rows = []
     lane.task.update(extra)
     host = _host(lane.root, lambda task: rows.append(load_task_result(lane.root, "S")) or [])
@@ -264,6 +271,7 @@ def test_only_a_minted_first_attempt_gets_the_base_and_the_money_binding_is_unch
     (row,) = rows  # read inside the body: the preparation has finished, the body has not written yet
     assert row["status"] == "requested"
     assert row.get("swarm_fanout_rollup") == (INITIAL if seeded else None)
+    assert row.get("admitted_opening_ref") == (OWNER_REF if seeded and "metadata" in extra else None)
     assert row["billing_group"]["billing_group_id"] == "S"
     assert row["billing_group"]["billing_group_limit_source"] == "initial_task_admission"
 

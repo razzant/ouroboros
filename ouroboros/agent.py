@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from ouroboros.task_carrier import conversation_origin, execution_kind, inline_execution
+from ouroboros.task_carrier import admitted_opening, conversation_origin, execution_kind, inline_execution
 
 from ouroboros.config import runtime_setting
 
@@ -141,8 +141,8 @@ def _task_exception_terminal(env: Any, task: Dict[str, Any], exc: Exception, dri
         loop_outcome = derive_loop_outcome(text, usage, llm_trace)
         write_task_result(
             env.drive_root, str(task.get("id") or ""), STATUS_FAILED,
-            _field_projector=(lambda current, incoming: None if current.get("status") in _TRULY_TERMINAL_STATUSES
-                              else incoming) if keep_terminal else None,
+            _field_projector=lambda row, new: (None if keep_terminal and row.get("status") in _TRULY_TERMINAL_STATUSES
+                                               else admitted_opening(task, row, new)),
             _terminal_observed=True, result=text, reason_code="task_exception", loop_outcome={k: v for k, v in loop_outcome.items() if k != "trace_refs"},
             # A start that failed before its own record (``_persist_running_record``) left no row naming this attempt, and
             # copy-back refuses a replica naming none beside a canonical row that does (``replica_attempt_matches``).
@@ -987,9 +987,8 @@ class OuroborosAgent:
             self._bind_turn(task)  # a turn that waits for storage stays the live target of its own controls
             try:
                 settings_snapshot, scope = self._prepare_task_start(task, start_settings)
-                # A read can wait inside SQLite and then succeed without unwinding
-                # through retry_presend. Observe controls accepted during that read
-                # before starting the body; only this bounded probe may repeat.
+                # A read can wait inside SQLite and succeed without unwinding through retry_presend: observe
+                # controls accepted during that read before starting the body; only this bounded probe may repeat.
                 from ouroboros._usage_wait import retry_presend
                 from ouroboros.model_wait import dispatch_control_reason
                 from ouroboros.llm_attempt import PhysicalDispatchInterrupted
@@ -1000,6 +999,8 @@ class OuroborosAgent:
                     raise PhysicalDispatchInterrupted(reason)
             except Exception as exc:
                 exc.before_task_start = True  # this attempt's body never ran; a continuation it resumes still governs
+                exc.control_cause = getattr(waiter, "control_cause", "")  # a selected finalization's typed cause
+                exc.control_origin = getattr(waiter, "control_origin", {})  # a selected immediate Stop's own origin
                 from ouroboros.budget_pause import prestart_pause_event
                 if event := prestart_pause_event(task, exc, waiter):
                     if not task.get("_is_direct_chat"):
@@ -1052,7 +1053,8 @@ class OuroborosAgent:
                 # finalization reads no unrelated history; an absent row alone proves nothing (#1528).
                 from ouroboros.task_results import STATUS_REQUESTED, write_task_result
                 try:
-                    retry_presend(lambda: write_task_result(budget_root, task_id, STATUS_REQUESTED, create_only=True),
+                    retry_presend(lambda: write_task_result(budget_root, task_id, STATUS_REQUESTED, create_only=True,
+                                                            _field_projector=lambda *row: admitted_opening(task, *row)),
                                   check=False, before_task_start=True)
                 except ValueError:  # a quarantined identity: the pin below refuses it as before
                     log.warning("Fresh fan-out base not written for %s", task_id, exc_info=True)

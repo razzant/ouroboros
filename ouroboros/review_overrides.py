@@ -36,7 +36,9 @@ WORK_KEY = "review_overrides"  # on the root task's document; it lives and retir
 COUNTER_REL = pathlib.Path("state") / "advisory_overrides.json"
 LANDED_KEPT = 64
 QUOTED = 80  # the head of an author's reason a card line or a notice quotes (``QUOTED`` in review_gate_card.js)
-_FAIL_REASONS = frozenset({"critical_findings", "parse_failure"})  # the panel's critical answers, unparseable ones too
+# The panel's critical answers. ``parse_failure`` is read only on rows older bodies stored: they wrote it
+# for a wave whose critical findings all quoted "Could not parse", so it too named real critical answers.
+_FAIL_REASONS = frozenset({"critical_findings", "parse_failure"})
 _CHECK_REASONS = frozenset({"preflight", "tests_preflight_blocked"})  # the free checks ahead of the panel
 _OPEN = "review_late_result_pending"  # a wave still open: no outcome yet (``review_ledger.reduce_verdict``)
 _SPACE = " \t\n\r\f\v"  # the cut drops only these, as ``headOf`` does in the app

@@ -997,15 +997,15 @@
   },
   {
     "id": "test_chat_drag_drop_stages_attachments",
-    "path": "web/modules/chat_media.js",
+    "path": "web/modules/window_file_drop.js",
     "kind": "contains",
-    "value": "page.addEventListener('drop'"
+    "value": "room?.stage(event.dataTransfer?.files || [])"
   },
   {
     "id": "test_chat_drag_drop_stages_attachments",
     "path": "web/style.css",
     "kind": "contains",
-    "value": "#chat-input-area.drag-active .chat-input-wrap"
+    "value": ":is(#chat-input-area, .chat-input-area).drag-active .chat-field"
   },
   {
     "id": "test_chat_input_no_long_pill_padding",

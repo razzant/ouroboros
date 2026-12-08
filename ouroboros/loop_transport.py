@@ -604,7 +604,8 @@ def transport_repeat_stop_requested(ctx: Any) -> bool:
     try:
         from ouroboros.owner_mailbox import KIND_FINALIZE_NOW, drain_owner_entries
         from ouroboros.outcomes import REASON_OWNER_REQUESTED_FINALIZATION
-        from supervisor.owner_stop import REASON_OWNER_STOPPED_DIRECT_TURN, _owner_stop_control_is_current
+        from supervisor.owner_stop import (REASON_OWNER_STOPPED_DIRECT_TURN, _owner_stop_control_is_current,
+                                           host_stop_source)
 
         root, seen, attempt = pathlib.Path(ctx.drive_root), set(getattr(ctx, "_loop_mailbox_seen_ids", ()) or ()), getattr(ctx, "task_attempt", None) or 1
         entries = drain_owner_entries(root, ctx.task_id, seen, attempt)
@@ -617,6 +618,7 @@ def transport_repeat_stop_requested(ctx: Any) -> bool:
             ):
                 if first_line.strip() == REASON_OWNER_STOPPED_DIRECT_TURN:
                     ctx._skip_post_task_synthesis = True
+                ctx._host_stop_source = host_stop_source(entry.get("text"))  # this accepted frame's, "" if none
                 ctx._transport_repeat_control_reason = first_line.strip()
                 return True
         return False
@@ -924,14 +926,19 @@ def _provider_terminal_text(
 
     saved_unknown_round = legacy_transport_round(accumulated_usage) is not None
     if control_reason in {REASON_OWNER_REQUESTED_FINALIZATION, REASON_OWNER_STOPPED_DIRECT_TURN}:
+        from ouroboros.owner_continue import TECHNICAL_CANCEL_SOURCES
+
         action = "Stop" if control_reason == REASON_OWNER_STOPPED_DIRECT_TURN else "Wrap up"
+        origin = accumulated_usage.get("cancel_origin")  # a host teardown's (``owner_stop.host_stop_origin``)
+        actor = ("A restart or shutdown stopped this turn" if isinstance(origin, dict)
+                 and origin.get("source") in TECHNICAL_CANCEL_SOURCES else f"The owner requested {action}")
         waited = f" The wait ended after {waited_sec / 60.0:.1f} min;" if waited_sec else ""
         subject = ("the primary provider was refusing requests" if wait_cause in PRIMARY_REFUSAL_KINDS
                    else "the local Claudexor engine was not answering" if engine_unanswered(accumulated_usage)
                    else "sending to its server engine was not confirmed or could not be checked" if consent_unconfirmed(accumulated_usage)
                    else "requests were not reaching the provider" if wait_cause == "transport_unavailable"
                    else "the provider had not returned a usable answer")
-        return (f"⚠️ The owner requested {action} while {subject}."
+        return (f"⚠️ {actor} while {subject}."
                 f"{waited} No new summary request was sent. Any files written so far are preserved."
                 + (provider_recovery_hint(accumulated_usage, kind="provider_outcome_unknown") if unknown else ""))
     if wait_cause in PRIMARY_REFUSAL_KINDS and not unknown and not _unsent_call(failure):
