@@ -35,7 +35,8 @@ Lifecycle belongs to the installation, not the process that first needed it:
   killed). A runtime pin is never hot-swapped: the live engine keeps serving
   until a restart onto another pin, not a lower release, ends it
   (``server_restart._stop_owned_daemon_for_new_pin``), Quit, Panic or the owner's
-  Restart Claudexor stops it, or it exits; the next start selects the pin (PERSISTENCE.md).
+  Restart Claudexor stops it, or it exits; the next start selects the pin, or the kept
+  build of a newer release that served this data (``claudexor_served_runtime``, PERSISTENCE.md).
 
 Zero auth logic lives here or anywhere in Ouroboros: login jobs, device-code
 custody, verification and rotation are the daemon's own product surface,
@@ -67,7 +68,7 @@ from ouroboros.claudexor_startup_failure import (
     start_failure_label,
     start_failure_row,
 )
-from ouroboros.claudexor_served_runtime import record_served
+from ouroboros.claudexor_served_runtime import fallback_start_row, kept_cli_command, record_served, select_daemon_runtime
 from ouroboros.review_run_isolation import attach_home, run_cap_from_env
 from ouroboros.config import (
     CLAUDEXOR_STARTUP_WAIT_SEC as _SPAWN_WAIT_SEC,
@@ -674,6 +675,7 @@ class OwnedClaudexorDaemon:
                 pin_version=str(attempt.get("version") or "unknown"),
                 pin_build=str(attempt.get("build_sha") or "unknown"), exit_status=exit_status,
                 log_path=str(owned_config_dir() / "daemon.log"), at=utc_now_iso(),
+                source=str(attempt.get("source") or "unknown"),
             )
             if exit_status.failed_without_control:
                 self._last_start_failure = pending
@@ -729,7 +731,7 @@ class OwnedClaudexorDaemon:
         snapshot; a later explicit ensure may start again after Stop completes.
         A live authenticated old engine stays serving while a new pin is staged.
         """
-        from ouroboros.claudexor_runtime import ClaudexorRuntimeError, get_runtime_manager
+        from ouroboros.claudexor_runtime import ClaudexorRuntimeError, get_runtime_manager, release_below
         from ouroboros.gateways.claudexor import SHORT_POLL_TIMEOUT_SEC, ClaudexorUnavailable
 
         if attach_home() is not None or run_cap_from_env() is not None:  # attached, or an isolated review
@@ -745,9 +747,9 @@ class OwnedClaudexorDaemon:
         runtime_manager = get_runtime_manager()
         if endpoint is not None:
             pin = getattr(runtime_manager, "pin", None)
-            if (pin is not None and self._engine_version == getattr(pin, "version", None)
-                    and self._engine_build_sha == getattr(pin, "build_sha", None)):
-                return self._accept_endpoint(endpoint, generation)
+            serving = (self._engine_version, self._engine_build_sha)
+            if pin is not None and (serving == (pin.version, pin.build_sha) or release_below(pin.version, serving[0])):
+                return self._accept_endpoint(endpoint, generation)  # the pin's build, or a newer one: no lower pin
         elif self._startup_pids():
             return self._wait_for_start(generation, startup_wait_sec)
         else:
@@ -755,7 +757,7 @@ class OwnedClaudexorDaemon:
         if state == "foreign_daemon" and detail:
             log.warning("owned-daemon startup leaves the foreign responder untouched: %s", detail)
         try:
-            command = runtime_manager.ensure()
+            selected = select_daemon_runtime(runtime_manager)
         except ClaudexorRuntimeError as exc:
             self._check_start_generation(generation)
             if endpoint is not None:
@@ -777,23 +779,22 @@ class OwnedClaudexorDaemon:
             return self._accept_endpoint(endpoint, generation)
         if not self._startup_pids():
             self._refuse_latched_spawn()  # a peer's failure may have latched during preparation
-            self._spawn(command, runtime_manager, generation)
+            self._spawn(selected, generation)
         return self._wait_for_start(generation, startup_wait_sec)
 
-    def _spawn(self, command: list[str], runtime_manager: Any, generation: int) -> None:
-        """Publish our own startup through the existing marker and process custody."""
+    def _spawn(self, selected: Any, generation: int) -> None:
+        """Publish our own startup of the selected runtime through the existing marker and process custody."""
         config_dir = owned_config_dir()
         config_dir.mkdir(parents=True, exist_ok=True)
         # Inheritance is not a lifetime transfer: keep the installation marker, shed the spawning
         # worker's task/run markers, and strip serving OUROBOROS_* roots/authority from the engine.
-        env = _daemon_env(config_dir, command=command, shed_run_scopes=True)
-        runtime = runtime_manager.status()
+        env = _daemon_env(config_dir, command=selected.command, shed_run_scopes=True)
         log_path = config_dir / "daemon.log"
         from ouroboros.config import DATA_DIR
         from ouroboros.process_custody import spawn_supervised
         from ouroboros.platform_layer import subprocess_new_group_kwargs
 
-        log.info("Spawning owned claudexord under %s from %s on %s", config_dir, runtime.get("source") or "external", command[0])
+        log.info("Spawning owned claudexord under %s from %s on %s", config_dir, selected.source, selected.command[0])
         _write_ownership_marker()
         with self._lock:
             self._check_start_generation(generation)
@@ -804,12 +805,13 @@ class OwnedClaudexorDaemon:
                 attempt = {
                     "log_start": sink.tell(), "log_identity": (os.fstat(sink.fileno()).st_dev,
                                                               os.fstat(sink.fileno()).st_ino),
-                    "version": runtime.get("version") or "unknown",
-                    "build_sha": runtime.get("build_sha") or "unknown",
+                    "version": selected.version or "unknown",
+                    "build_sha": selected.build_sha or "unknown",
+                    "source": selected.source,
                     "descriptor": _descriptor_identity(),
                 }
                 self._proc = spawn_supervised(
-                    command,
+                    selected.command,
                     drive_root=pathlib.Path(DATA_DIR),
                     purpose=CUSTODY_PURPOSE,
                     scope="daemon",
@@ -821,6 +823,8 @@ class OwnedClaudexorDaemon:
                     **subprocess_new_group_kwargs(breakaway_from_job=True),
                 )
                 self._startup_attempt = {**attempt, "pid": self._proc.pid}
+        if selected.source == "preserved":  # a child was spawned (a join returned above): said once, rowed once
+            self._supervisor_row(fallback_start_row(selected))
 
     def _publish_child(self, proc) -> None:
         """Expose the owned handle before custody I/O; retire a raced Panic spawn."""
@@ -1056,12 +1060,14 @@ class OwnedClaudexorDaemon:
         return self.stop_outcome() == "stopped"
 
     def _request_operator_stop(self) -> bool:
-        """Use the installed same-home CLI, never provisioning or waking a daemon."""
+        """Use the installed same-home CLI, never provisioning or waking a daemon: the serving build's own kept CLI
+        when it is not the pin's (``kept_cli_command``, from files alone), else the pin's."""
         from ouroboros.claudexor_runtime import get_runtime_manager
         from ouroboros.platform_layer import subprocess_hidden_kwargs
 
         try:
-            command = get_runtime_manager().resolve_cli_command(require_npm=False)
+            command = (kept_cli_command(self._engine_version, self._engine_build_sha)
+                       or get_runtime_manager().resolve_cli_command(require_npm=False))
             if not command:
                 return False
             env = _daemon_env(owned_config_dir(), shed_run_scopes=False)

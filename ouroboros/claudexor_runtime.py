@@ -11,8 +11,8 @@ stages the immutable directory without hot-swapping the process; the next
 daemon start selects it, and a planned restart whose landed checkout changed the
 pin ends the old daemon so that start follows (``server_restart``), except that
 a lower release pin keeps a newer serving engine (status ``newer_serving``).
-Rolling Ouroboros back selects the older executable, not older engine data; a
-migrated home may refuse it. Forward-only recovery is documented in docs/PERSISTENCE.md.
+Engine data is never downgraded (docs/PERSISTENCE.md): under a pin below the release
+that served it, a cold start runs that release's verified kept tree (``claudexor_served_runtime``).
 """
 
 from __future__ import annotations
@@ -604,13 +604,13 @@ class ClaudexorRuntimeManager:
                             self._install(self._pin)
                         else:
                             self._last_error = ""
-                            return self._daemon_command(command)
+                            return self._daemon_command(command, self._launch_probe)
                     else:
                         self._install(self._pin)
                     command = self._managed_command(probe=True)
                     if command:
                         self._last_error = ""
-                        return self._daemon_command(command)
+                        return self._daemon_command(command, self._launch_probe)
                     raise ClaudexorRuntimeError(
                         "runtime_install_failed",
                         "the exact managed runtime was not selectable after installation",
@@ -1299,15 +1299,15 @@ class ClaudexorRuntimeManager:
             self._probe(command, pin)
         return command
 
-    def _daemon_command(self, command: list[str]) -> list[str]:
-        """Apply the engine's heap recommendation only to the actual spawn.
+    def _daemon_command(self, command: list[str], probe: dict[str, Any]) -> list[str]:
+        """Apply the heap recommendation of ``probe``, the probe of exactly this build, only to the actual spawn.
 
         The daemon inherits NODE_OPTIONS unchanged from this same environment;
         an operator's heap option wins. Explicit/external commands bypass this.
         """
-        if "launch" not in self._launch_probe:
+        if "launch" not in probe:
             return command
-        launch = self._launch_probe["launch"]
+        launch = probe["launch"]
         args = launch.get("nodeArgs") if isinstance(launch, dict) else None
         if not isinstance(args, list) or not all(
             isinstance(arg, str) and re.fullmatch(r"--max-old-space-size=\d{3,6}", arg, flags=re.ASCII)

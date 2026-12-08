@@ -17,6 +17,15 @@ replaced; a lower observed release never. The unchanged case costs one ``stat`` 
 also the only memo: another process's write, a restored backup or a deleted file is seen by the next handshake);
 anything else reads the bytes under the JSON lock, where a file that cannot be read, or carries a newer stamp, keeps
 its bytes. A failed write is logged and never fails the gateway call; the next handshake tries again.
+
+``select_daemon_runtime`` is the cold start (``OwnedClaudexorDaemon.ensure_running``): ``OUROBOROS_CLAUDEXOR_BIN``,
+set at all, is the override; no pin, the external binary; a pin strictly below the recorded release of the same
+protocol major starts that build's kept tree ``state/cx/<version>-<sha12>`` when it verifies now (a plain directory,
+its metadata, its preserved Node, its own ``--probe`` and that probe's heap arguments), with no ``ensure`` and no
+download; anything else is the pin. The record never refuses a spawn: it only adds a candidate, and the engine stays
+the judge (a restored backup or a hand-repaired home can leave the record above the real floor). ``kept_cli_command``
+is the same tree's CLI, found from files alone, for that build's graceful stop, and ``prepare_pin_beside`` keeps the
+owner's explicit wake preparing the pinned runtime (its CLI installs remote engines) while a newer engine serves.
 """
 
 from __future__ import annotations
@@ -24,7 +33,9 @@ from __future__ import annotations
 import json
 import logging
 import pathlib
-from typing import Any, Dict, Optional
+import stat
+from dataclasses import dataclass
+from typing import Any, Dict, List, Optional, Tuple
 
 log = logging.getLogger(__name__)
 
@@ -129,4 +140,153 @@ def _merge(path: pathlib.Path, observed: Dict[str, Any]) -> None:
         atomic_write_json(path, observed, fsync=True)
 
 
-__all__ = ["SERVED_ENGINE_FILE", "read_served", "record_served", "served_path"]
+@dataclass(frozen=True)
+class SelectedRuntime:
+    """What a cold start spawns: ``command`` and its ``source`` (``managed``: the pin; ``preserved``: the recorded
+    build's kept tree; ``override``: ``OUROBOROS_CLAUDEXOR_BIN``; ``external``: no pin), with the release and build it
+    names (empty for an override or external binary, whose identity only its own handshake proves)."""
+
+    command: List[str]
+    source: str
+    version: str = ""
+    build_sha: str = ""
+
+
+def select_daemon_runtime(runtime_manager: Any) -> SelectedRuntime:
+    """The next spawn's runtime (module docstring). ``runtime_manager.ensure()`` keeps preparing every source but the
+    kept build, and its typed refusal propagates as before; a kept build that does not verify is logged once and the
+    pin starts."""
+    from ouroboros.claudexor_runtime import ClaudexorRuntimeError, _explicit_binary, release_below
+
+    if any(_explicit_binary()):  # set, valid or not: the override runs or its own refusal stands
+        return SelectedRuntime(runtime_manager.ensure(), "override")
+    pin = getattr(runtime_manager, "pin", None)
+    if pin is None:  # unpublished or unreadable: the external binary, or the pin's own error
+        return SelectedRuntime(runtime_manager.ensure(), "external")
+    record = read_served()
+    if (record is not None and release_below(pin.version, record["version"])
+            and record["protocol_major"] == getattr(pin, "protocol_major", None)):
+        try:
+            return SelectedRuntime(_kept_daemon_command(runtime_manager, record), "preserved",
+                                   record["version"], record["build_sha"])
+        except (ClaudexorRuntimeError, OSError) as exc:
+            log.warning("Claudexor %s (%s), recorded as having served this data above the pinned %s, cannot start "
+                        "from its kept copy (%s: %s); the pin starts and the engine judges it", record["version"],
+                        record["build_sha"][:12], pin.version, getattr(exc, "code", type(exc).__name__), exc)
+    return SelectedRuntime(runtime_manager.ensure(), "managed", pin.version, pin.build_sha)
+
+
+def _kept_tree(version: str, build_sha: str, protocol_major: int) -> Tuple[pathlib.Path, Dict[str, Any]]:
+    """The exact kept tree ``state/cx/<version>-<sha12>`` and its metadata when both name that build: a plain directory
+    (never a link or a Windows reparse point), its ``managed-runtime.json`` naming the release, the full build and the
+    protocol major, its entry (and CLI, when named) present; ``(tree, {})`` otherwise. Files only, no scan."""
+    from ouroboros.claudexor_runtime import ClaudexorRuntimeManager, managed_runtime_root
+
+    tree = managed_runtime_root() / f"{version}-{build_sha[:12]}"
+    try:
+        info = tree.lstat()
+    except OSError:
+        return tree, {}
+    if not stat.S_ISDIR(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        return tree, {}
+    meta = ClaudexorRuntimeManager._read_metadata(tree)
+    named = (meta.get("version"), meta.get("build_sha"), meta.get("protocol_major"))
+    return (tree, meta) if named == (version, build_sha, protocol_major) else (tree, {})
+
+
+def _kept_daemon_command(runtime_manager: Any, record: Dict[str, Any]) -> List[str]:
+    """The recorded build's kept tree as the daemon command, verified now (the spawn path only): the tree and its
+    metadata (``_kept_tree``), its preserved Node, the build's own ``--probe`` reporting exactly that release and
+    build, and that probe's heap arguments by the managed rule (``_daemon_command``: an explicit ``NODE_OPTIONS`` heap
+    option wins). Raises the ``ClaudexorRuntimeError`` (or ``OSError``) of the first check that fails."""
+    from ouroboros.claudexor_runtime import ClaudexorRuntimeError
+
+    version, build = record["version"], record["build_sha"]
+    tree, meta = _kept_tree(version, build, record["protocol_major"])
+    if not meta:
+        raise ClaudexorRuntimeError("runtime_kept_tree_unavailable", f"{tree} is not a verified copy of {version}")
+    node = runtime_manager._resolve_preserved_node(meta["node_version"])
+    if not node:
+        raise ClaudexorRuntimeError("runtime_serving_node_unavailable", f"Node {meta['node_version']} is not kept here")
+    command = [node, str(tree / pathlib.PurePosixPath(meta["entrypoint"]))]
+    probe, _node_version = runtime_manager._probe_payload(command, expected_node_version=meta["node_version"])
+    if (str(probe.get("version") or ""), str(probe.get("buildSha") or "")) != (version, build):
+        raise ClaudexorRuntimeError("runtime_probe_identity_mismatch", f"the kept copy's probe does not name {version}")
+    return runtime_manager._daemon_command(command, probe)
+
+
+def _kept_node(node_version: str) -> str:
+    """A managed Node generation of ``node_version`` for this platform, by its record and executable file alone (no
+    probe): the copy ``_resolve_preserved_node`` prefers, unchecked; ``""`` when none."""
+    from ouroboros.claudexor_node_seed import node_record
+    from ouroboros.claudexor_runtime import _NODE_META_FILENAME, _NODE_META_SCHEMA_VERSION, ClaudexorRuntimeManager
+    from ouroboros.platform_layer import embedded_node_candidates, node_distribution_platform
+
+    platform_key = node_distribution_platform()
+    for root in ClaudexorRuntimeManager._node_roots(node_version, platform_key) if platform_key else []:
+        record = node_record(root / _NODE_META_FILENAME, (1, _NODE_META_SCHEMA_VERSION))
+        candidate = embedded_node_candidates(root)[0]
+        try:
+            if record.get("version") == node_version and record.get("platform") == platform_key and candidate.is_file():
+                return str(candidate)
+        except OSError:
+            continue
+    return ""
+
+
+def kept_cli_command(version: str, build_sha: str) -> List[str]:
+    """The CLI of the serving build ``version``/``build_sha`` when it is not the pin's: its kept tree's
+    ``cli_entrypoint`` run by its kept Node, found from files alone (no probe, no download, nothing written), for that
+    build's own graceful stop; ``[]`` for the pin's build, an identity the handshake did not type, or a copy not here."""
+    from ouroboros.claudexor_runtime import _GIT_SHA, _SEMVER, get_runtime_manager
+    from ouroboros.config import CLAUDEXOR_PROTOCOL_MAJOR
+
+    if not (isinstance(version, str) and version.isascii() and _SEMVER.fullmatch(version)
+            and isinstance(build_sha, str) and _GIT_SHA.fullmatch(build_sha)):
+        return []
+    try:
+        pin = getattr(get_runtime_manager(), "pin", None)
+        if pin is not None and (version, build_sha) == (pin.version, pin.build_sha):
+            return []
+        tree, meta = _kept_tree(version, build_sha, CLAUDEXOR_PROTOCOL_MAJOR)
+        node = _kept_node(meta["node_version"]) if meta.get("cli_entrypoint") else ""
+        return [node, str(tree / pathlib.PurePosixPath(meta["cli_entrypoint"]))] if node else []
+    except (OSError, ValueError):
+        log.warning("The kept CLI of Claudexor %s could not be looked up", version, exc_info=True)
+        return []
+
+
+def fallback_start_row(selected: SelectedRuntime) -> Dict[str, Any]:
+    """The one WARNING and the typed supervisor row of a spawn that started a kept build below which the pin lies."""
+    from ouroboros.claudexor_runtime import get_runtime_manager
+    from ouroboros.utils import utc_now_iso
+
+    pin = get_runtime_manager().pin
+    pinned = (getattr(pin, "version", "") or "unknown", getattr(pin, "build_sha", "") or "unknown")
+    log.warning("Starting the kept Claudexor %s (%s): this version pins the older %s, which cannot open the data %s "
+                "already served; the pairing runs off its pin", selected.version, selected.build_sha[:12], pinned[0],
+                selected.version)
+    return {"ts": utc_now_iso(), "type": "claudexor_daemon_fallback_start", "pin_version": pinned[0],
+            "pin_build": pinned[1], "selected_version": selected.version, "selected_build_sha": selected.build_sha,
+            "reason": "below_served_engine"}
+
+
+def prepare_pin_beside(serving_version: str) -> None:
+    """The owner's explicit wake (``/api/claudexor/wake``, 'Check accounts') keeps preparing this version's pinned
+    runtime, exactly as an attach used to, when the serving engine is above that pin: the pin's CLI installs remote
+    engines (``gateway.engine_connections``), and the automatic attach no longer prepares a lower pin. A failure is
+    logged; the live engine stays."""
+    from ouroboros.claudexor_runtime import ClaudexorRuntimeError, get_runtime_manager, release_below
+
+    manager = get_runtime_manager()
+    pin = manager.pin
+    if pin is None or not release_below(pin.version, str(serving_version or "")):
+        return
+    try:
+        manager.ensure()
+    except ClaudexorRuntimeError as exc:
+        log.warning("managed runtime ensure failed while the owned daemon remains live: %s", exc)
+
+
+__all__ = ["SERVED_ENGINE_FILE", "SelectedRuntime", "fallback_start_row", "kept_cli_command", "prepare_pin_beside",
+           "read_served", "record_served", "select_daemon_runtime", "served_path"]

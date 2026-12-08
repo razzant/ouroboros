@@ -6,6 +6,9 @@ runtime pin. Only fake-hang/fake-implement run, on disposable git fixtures. This
 proves host admission, settlement, continuation and retirement, not a vendor
 session or a harness child's containment. No login or operator daemon is used.
 The fake owner results are fixture inputs; all delegated custody is production.
+Last, with no second archive, a pin moved below the build that served the data
+starts that kept build, stops it through its own CLI, and starts nothing without
+the record (``kept_build_witness``).
 """
 from __future__ import annotations
 
@@ -269,6 +272,103 @@ def check_finished_registration(drive, gateway, finished, continued, fixture_roo
     raise SmokeFailure('retired_predecessor_admitted', 'An archived predecessor was continued.')
 
 
+def lower_release(version):
+    """A plain release strictly below ``version`` (``x.y.z``), for a pin that goes back below what served."""
+    major, minor, patch = (int(part) for part in version.split('.'))
+    lower = (major, minor, patch - 1) if patch else (major, minor - 1, 999) if minor else (major - 1, 999, 999)
+    require(min(lower) >= 0, 'no_lower_release', version=version)
+    return '.'.join(str(part) for part in lower)
+
+
+def _fallback_rows(drive):
+    path = Path(drive) / 'logs' / 'supervisor.jsonl'
+    rows = [json.loads(line) for line in path.read_text(encoding='utf-8').splitlines() if line.strip()]
+    return [row for row in rows if row.get('type') == 'claudexor_daemon_fallback_start']
+
+
+def kept_build_witness(manager, children, served, store):
+    """Item 28, PR D on the real binary: ``served`` (version, build) answered here in normal mode, so the record names
+    it. This process's pin then goes back below it (a lower release of the same protocol major, another build and
+    archive name, no tree or archive here; both fetchers refuse): a cold start runs that exact tree on the same store,
+    a warm attach and retention leave no lower tree and keep the kept one, its own CLI stops it with a confirmed
+    receipt, and without the record the start follows the pin into its download refusal. The pin and the fetchers are
+    restored."""
+    import dataclasses
+
+    from ouroboros import claudexor_runtime as runtime
+    from ouroboros.claudexor_daemon import ensure_owned_gateway
+    from ouroboros.claudexor_runtime_retention import prune_unpinned_runtimes
+    from ouroboros.claudexor_served_runtime import kept_cli_command, read_served, served_path
+    from ouroboros.config import CLAUDEXOR_PROTOCOL_MAJOR, DATA_DIR
+    from ouroboros.gateways.claudexor import ClaudexorUnavailable
+
+    record = read_served()
+    require(record is not None and (record['version'], record['build_sha'], record['protocol_major'])
+            == (*served, CLAUDEXOR_PROTOCOL_MAJOR), 'served_record_mismatch', record=record, served=served)
+    child = manager._proc
+    require(manager.stop_outcome() == 'stopped', 'engine_not_stopped_before_going_back')
+    if child is not None:
+        child.wait(timeout=20)
+    runtime_manager = runtime.get_runtime_manager()
+    saved = (runtime_manager._pin, runtime.fetch_runtime_archive, runtime.fetch_node_archive)
+    real = saved[0]
+    lower = dataclasses.replace(real, version=lower_release(record['version']),
+                                build_sha=('0' if record['build_sha'][0] != '0' else '1') * 40,
+                                archive_url=real.archive_url.rsplit('/', 1)[0] + '/claudexor-going-back.tar.gz')
+    root = runtime.managed_runtime_root()
+    require(not (root / lower.install_name).exists() and not (root / 'cache' / lower.archive_name).exists(),
+            'lower_pin_already_here', pin=lower.install_name)
+
+    def refuse(*_args, **_kwargs):
+        raise runtime.ClaudexorRuntimeError('runtime_download_failed', 'the smoke downloads no lower release')
+
+    runtime_manager._pin, runtime.fetch_runtime_archive, runtime.fetch_node_archive = lower, refuse, refuse
+    try:
+        gateway = ensure_owned_gateway()
+        try:
+            started = manager._proc
+            require(started is not None and started not in children, 'kept_build_not_spawned')
+            children.append(started)
+            require((gateway.engine_version, gateway.engine_build_sha) == served
+                    and absent_run_store(gateway) == store, 'kept_build_identity_changed',
+                    observed=[gateway.engine_version, gateway.engine_build_sha])
+        finally:
+            gateway.close()
+        attempt = manager._startup_attempt
+        require((attempt.get('version'), attempt.get('build_sha'), attempt.get('source')) == (*served, 'preserved'),
+                'kept_build_attempt_misnamed', attempt=attempt)
+        rows = _fallback_rows(DATA_DIR)
+        require(len(rows) == 1 and (rows[0]['selected_version'], rows[0]['selected_build_sha']) == served
+                and rows[0]['pin_version'] == lower.version, 'kept_build_row_missing', rows=rows)
+        ensure_owned_gateway().close()  # a warm attach above the pin prepares no lower tree either
+        pruned = prune_unpinned_runtimes()
+        require(not (root / lower.install_name).exists() and (root / real.install_name).is_dir(),
+                'kept_tree_not_kept', report=pruned)
+        require(kept_cli_command(*served), 'kept_cli_missing')
+        receipts, original = [], manager._request_operator_stop
+        manager._request_operator_stop = lambda: receipts.append(original()) or receipts[-1]
+        try:
+            require(manager.stop_outcome() == 'stopped' and receipts == [True], 'kept_cli_stop_unconfirmed',
+                    receipts=receipts)
+        finally:
+            del manager._request_operator_stop
+        started.wait(timeout=20)
+        served_path().unlink()
+        try:
+            ensure_owned_gateway().close()
+        except ClaudexorUnavailable as exc:
+            require(exc.code == 'runtime_download_failed', 'record_removed_wrong_refusal', code=exc.code)
+            refusal = exc.code
+        else:
+            raise SmokeFailure('record_removed_still_started', 'Without the record a kept build still started.')
+        require(manager._proc is None, 'record_removed_spawned')
+        return {'served_record': [record['version'], record['build_sha'], record['protocol_major']],
+                'kept_build_start': {'pid': started.pid, 'pin_version': lower.version, 'store': store},
+                'kept_cli_stop': receipts, 'record_removed_refusal': refusal}
+    finally:
+        runtime_manager._pin, runtime.fetch_runtime_archive, runtime.fetch_node_archive = saved
+
+
 def lifecycle(seconds):
     from ouroboros import delegate_custody as custody
     from ouroboros.claudexor_daemon import ensure_owned_gateway, get_owned_daemon, owned_config_dir
@@ -345,6 +445,10 @@ def lifecycle(seconds):
         facts.update(cancel_run=a.run_id, continued_cancel=a2.run_id, killed_pid=victim.pid,
                      crash_run=b.run_id, continued_crash=b2.run_id, owned_pids=[p.pid for p in children],
                      technical_root_project_kept=True)
+        served = (gateway.engine_version, gateway.engine_build_sha)
+        gateway.close()
+        gateway = None
+        facts.update(kept_build_witness(manager, children, served, facts['absent_run_store']))
         return facts
     finally:
         if gateway is not None:

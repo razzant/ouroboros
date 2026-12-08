@@ -240,3 +240,27 @@ def test_every_runtime_name_the_witness_imports_inside_a_step_exists():
 
     missing = [f'{module}.{name}' for module, name in late if not found(module, name)]
     assert late and missing == []
+
+
+@pytest.mark.parametrize('version,lower', [('6.6.4', '6.6.3'), ('6.7.0', '6.6.999'), ('7.0.0', '6.999.999')])
+def test_the_going_back_pin_is_a_strictly_lower_plain_release(version, lower):
+    from ouroboros.claudexor_runtime import release_below
+
+    assert smoke.lower_release(version) == lower and release_below(lower, version)
+    with pytest.raises(smoke.SmokeFailure):
+        smoke.lower_release('0.0.0')
+
+
+def test_the_kept_build_witness_runs_last_and_watches_its_module():
+    """The cold-start fallback's real-binary step closes the lifecycle on all three runners, and the gate runs when the
+    module or its wording changes."""
+    import inspect
+
+    source = inspect.getsource(smoke.lifecycle)
+    assert source.index("check_finished_registration(") < source.index("kept_build_witness(")
+    workflow = yaml.safe_load((Path(__file__).resolve().parents[1] / ".github" / "workflows"
+                               / "claudexor-platform-gate.yml").read_text(encoding="utf-8"))
+    triggers = workflow.get("on") or workflow.get(True)
+    for event in ("push", "pull_request"):
+        for path in ("ouroboros/claudexor_served_runtime.py", "ouroboros/engine_pin_policy.py"):
+            assert path in triggers[event]["paths"], (event, path)

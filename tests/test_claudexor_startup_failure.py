@@ -756,7 +756,7 @@ def test_a_real_child_killed_by_a_signal_carries_the_raw_return_code(monkeypatch
     )
     monkeypatch.setattr(runtime, "get_runtime_manager", lambda: SimpleNamespace(
         ensure=lambda: [sys.executable, "-c", child_src],
-        status=lambda: {"source": "fixture", "version": "9.9.9", "build_sha": "c" * 40},
+        pin=SimpleNamespace(version="9.9.9", build_sha="c" * 40),  # the attempt names the selected managed pin
     ))
     procs = []
 

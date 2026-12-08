@@ -282,3 +282,313 @@ def test_an_unchanged_record_costs_no_lock(home, monkeypatch):
         served.record_served(_body())
         served.record_served(_body(version="6.6.3", sha="c" * 40))  # a lower release: also no lock
     assert _held(home) == ("6.6.4", "d")
+
+
+# ---- The cold start, the warm attach and the stop (selection, attribution, the kept CLI) -----------------------------
+
+NODE = "24.16.0"
+PIN_VERSION, KEPT_VERSION, KEPT_BUILD = "6.6.3", "6.6.4", "d" * 40
+
+
+class _Child:
+    """A spawned engine double that keeps running until it is told otherwise (``code``)."""
+
+    def __init__(self, pid):
+        self.pid, self.code = pid, None
+
+    def poll(self):
+        return self.code
+
+    def wait(self, timeout=None):
+        return self.code
+
+    def terminate(self):
+        self.code = -15
+
+
+def _kept_tree(root, version=KEPT_VERSION, build=KEPT_BUILD, **meta):
+    tree = root / f"{version}-{build[:12]}"
+    for rel in ("dist/claudexord.js", "dist/claudexor.js"):
+        (tree / rel).parent.mkdir(parents=True, exist_ok=True)
+        (tree / rel).write_text("fixture\n", encoding="utf-8")
+    (tree / "managed-runtime.json").write_text(json.dumps({
+        "schema_version": 1, "version": version, "build_sha": build, "protocol_major": 3, "archive_sha256": "a" * 64,
+        "archive_size": 1, "node_version": NODE, "entrypoint": "dist/claudexord.js",
+        "cli_entrypoint": "dist/claudexor.js", "archive_source": "download", **meta}), encoding="utf-8")
+    return tree
+
+
+def _write_record(config_dir, version=KEPT_VERSION, build=KEPT_BUILD, major=3):
+    (config_dir / served.SERVED_ENGINE_FILE).write_text(json.dumps({
+        "_schema_version": 1, "version": version, "build_sha": build, "protocol_major": major,
+        "recorded_at": "2026-12-08T10:00:00+00:00"}), encoding="utf-8")
+
+
+@pytest.fixture
+def world(tmp_path, monkeypatch):
+    """A rolled-back install: the pin 6.6.3 has no tree or archive here, Claudexor 6.6.4 served this data and its tree
+    is kept, both fetchers raise, the engine is stopped. Probes answer from ``world.probes`` by entry; spawns are
+    recorded; the next probe after a spawn answers."""
+    import ouroboros.platform_layer as platform
+    import ouroboros.process_custody as custody
+    from ouroboros import claudexor_runtime as runtime
+    from ouroboros.gateways.claudexor import DaemonEndpoint
+    from tests.test_claudexor_runtime_delivery import _archive, _pin
+
+    data = tmp_path / "data"
+    config_dir = data / "claudexor"
+    config_dir.mkdir(parents=True)
+    monkeypatch.setattr(config, "DATA_DIR", data)
+    monkeypatch.setattr(owned, "owned_config_dir", lambda: config_dir)
+    monkeypatch.setattr(owned, "owned_descriptor_path", lambda: config_dir / "daemon" / "control-api.json")
+    monkeypatch.setattr(owned, "verify_owned_home", lambda **_kw: "")
+    for name in ("OUROBOROS_CLAUDEXOR_ATTACH_HOME", "OUROBOROS_REVIEW_RUN_CAP_USD", "OUROBOROS_CLAUDEXOR_BIN",
+                 "NODE_OPTIONS"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(platform, "bundled_resource_bases", lambda: [])
+    monkeypatch.setattr(platform, "node_distribution_platform", lambda: "linux-x64")
+    monkeypatch.setattr(platform, "embedded_node_candidates", lambda base: [pathlib.Path(base) / "node-standalone/bin/node"])
+    monkeypatch.setattr(platform, "probe_node_version", lambda path: NODE if pathlib.Path(path).is_file() else "")
+    cx = runtime.managed_runtime_root()
+    node_root = cx / "node" / f"{NODE}-linux-x64"
+    node = node_root / "node-standalone" / "bin" / "node"
+    node.parent.mkdir(parents=True)
+    node.write_bytes(b"node")
+    (node_root / "managed-node.json").write_text(json.dumps({
+        "schema_version": 1, "source": "bundle_seed", "version": NODE, "platform": "linux-x64",
+        "binary_sha256": "0" * 64}), encoding="utf-8")
+    pin = _pin(_archive(tmp_path / "claudexor-6.6.3.tar.gz", cli_entrypoint="dist/claudexor.js"), version=PIN_VERSION,
+               cli_entrypoint="dist/claudexor.js")
+    manager = runtime.ClaudexorRuntimeManager(pin)
+    monkeypatch.setattr(runtime, "get_runtime_manager", lambda: manager)
+    tree = _kept_tree(cx)
+    state = SimpleNamespace(data=data, config_dir=config_dir, cx=cx, node=node, pin=pin, runtime=manager, tree=tree,
+                            entry=str(tree / "dist" / "claudexord.js"), fetched=[], spawned=[], ensures=[], probes={},
+                            endpoint=DaemonEndpoint(host="127.0.0.1", port=45700, token="fixture"))
+    state.probes[state.entry] = {"version": KEPT_VERSION, "buildSha": KEPT_BUILD,
+                                 "launch": {"nodeArgs": ["--max-old-space-size=8192"]}}
+
+    def fetch(what):
+        def refuse(artifact, destination, **_kw):
+            state.fetched.append(pathlib.Path(destination).name)
+            raise runtime.ClaudexorRuntimeError(f"{what}_download_failed", "fixture: nothing is downloaded")
+        return refuse
+
+    monkeypatch.setattr(runtime, "fetch_runtime_archive", fetch("runtime"))
+    monkeypatch.setattr(runtime, "fetch_node_archive", fetch("runtime_node"))
+
+    real_run = subprocess.run
+
+    def probe(argv, **kwargs):
+        if argv[-1] != "--probe":
+            return real_run(argv, **kwargs)
+        answer = state.probes.get(argv[1])
+        assert answer is not None, argv
+        return subprocess.CompletedProcess(argv, 0, json.dumps(answer), "")
+
+    monkeypatch.setattr(runtime.subprocess, "run", probe)
+    real_ensure = manager.ensure
+    monkeypatch.setattr(manager, "ensure", lambda: state.ensures.append(1) or real_ensure())
+
+    def spawn(command, **_kw):
+        state.spawned.append(list(command))
+        return _Child(424300 + len(state.spawned))
+
+    monkeypatch.setattr(custody, "spawn_supervised", spawn)
+    state.daemon = owned.OwnedClaudexorDaemon()
+    monkeypatch.setattr(state.daemon, "_classify_liveness", lambda **_kw: (None, "not_provisioned", ""))
+    monkeypatch.setattr(state.daemon, "_alive_endpoint", lambda **_kw: state.endpoint if state.spawned else None)
+    _write_record(config_dir)
+    return state
+
+
+def _supervisor_rows(data, kind):
+    path = data / "logs" / "supervisor.jsonl"
+    rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()] if path.exists() else []
+    return [row for row in rows if row.get("type") == kind]
+
+
+@pytest.mark.parametrize("node_options,heap", [("", ["--max-old-space-size=8192"]),
+                                               ("--max-old-space-size=4096", [])])
+def test_a_pin_below_the_record_starts_the_verified_kept_build_without_ensure_or_download(world, node_options, heap,
+                                                                                         monkeypatch):
+    monkeypatch.setenv("NODE_OPTIONS", node_options)
+    assert world.daemon.ensure_running() is world.endpoint
+    assert world.spawned == [[str(world.node.resolve()), *heap, world.entry]], "that probe's heap, unless NODE_OPTIONS"
+    assert world.ensures == [] and world.fetched == [] and not (world.cx / world.pin.install_name).exists()
+    attempt = world.daemon._startup_attempt
+    assert (attempt["version"], attempt["build_sha"], attempt["source"]) == (KEPT_VERSION, KEPT_BUILD, "preserved")
+    [row] = _supervisor_rows(world.data, "claudexor_daemon_fallback_start")
+    assert {key: row[key] for key in ("pin_version", "pin_build", "selected_version", "selected_build_sha",
+                                      "reason")} == {
+        "pin_version": PIN_VERSION, "pin_build": world.pin.build_sha, "selected_version": KEPT_VERSION,
+        "selected_build_sha": KEPT_BUILD, "reason": "below_served_engine"}
+
+
+def _symlinked(world):
+    import shutil
+
+    moved = world.tree.parent / "elsewhere"
+    shutil.move(str(world.tree), str(moved))
+    try:
+        world.tree.symlink_to(moved, target_is_directory=True)
+    except (OSError, NotImplementedError):
+        pytest.skip("this filesystem refuses directory links")
+
+
+@pytest.mark.parametrize("case,warned", [
+    ("pin_at_record", False), ("pin_above_record", False), ("another_major", False), ("no_record", False),
+    ("symlinked_tree", True), ("bad_metadata", True), ("same_prefix_other_build", True), ("missing_node", True),
+    ("corrupt_node_record", True), ("probe_identity_mismatch", True),
+])
+def test_anything_else_falls_through_to_the_pin_and_downloads_nothing_unpinned(world, case, warned, caplog):
+    """The record only adds a candidate: without a verified kept build the pin's own preparation runs (here its fetcher
+    refuses, the typed delivery error), nothing of another release is fetched, and a failed verification is said
+    once."""
+    node_record = world.node.parents[2] / "managed-node.json"
+    assert node_record.is_file()
+    {"pin_at_record": lambda: _write_record(world.config_dir, version=PIN_VERSION),
+     "pin_above_record": lambda: _write_record(world.config_dir, version="6.6.2"),
+     "another_major": lambda: _write_record(world.config_dir, major=2),
+     "no_record": lambda: (world.config_dir / served.SERVED_ENGINE_FILE).unlink(),
+     "symlinked_tree": lambda: _symlinked(world),
+     "bad_metadata": lambda: (world.tree / "managed-runtime.json").write_text("{", encoding="utf-8"),
+     "same_prefix_other_build": lambda: _write_record(world.config_dir, build="d" * 12 + "e" * 28),
+     "missing_node": world.node.unlink,
+     "corrupt_node_record": lambda: node_record.write_text("{", encoding="utf-8"),
+     "probe_identity_mismatch": lambda: world.probes[world.entry].update(buildSha="e" * 40)}[case]()
+    from ouroboros.gateways.claudexor import ClaudexorUnavailable
+
+    with caplog.at_level(logging.WARNING, logger=served.__name__), pytest.raises(ClaudexorUnavailable) as refused:
+        world.daemon.ensure_running()
+    assert refused.value.code in ("runtime_download_failed", "runtime_node_download_failed"), refused.value
+    assert world.ensures == [1] and world.spawned == []
+    assert world.fetched in (["claudexor-6.6.3.tar.gz"], [world.pin.node_artifacts["linux-x64"].archive_name])
+    said = [record for record in caplog.records if "cannot start from its kept copy" in record.getMessage()]
+    assert len(said) == (1 if warned else 0), caplog.text
+
+
+def test_an_override_runs_and_its_failure_names_no_managed_build(world, monkeypatch, tmp_path):
+    """``OUROBOROS_CLAUDEXOR_BIN`` set: that binary starts (no kept build, no record consulted), and its failed start is
+    rowed as the override's, so after unsetting it no surface says the pin or the kept build was refused."""
+    from ouroboros.claudexor_startup_failure import start_failure_detail
+    from ouroboros.gateways.claudexor import ClaudexorUnavailable
+
+    binary = tmp_path / "claudexord"
+    binary.write_text("#!/bin/sh\n", encoding="utf-8")
+    monkeypatch.setenv("OUROBOROS_CLAUDEXOR_BIN", str(binary))
+    monkeypatch.setattr(owned, "_SPAWN_WAIT_SEC", 0.0)
+    monkeypatch.setattr(world.daemon, "_alive_endpoint", lambda **_kw: None)
+    with pytest.raises(ClaudexorUnavailable):
+        world.daemon.ensure_running()
+    assert world.spawned == [[str(binary)]] and world.daemon._startup_attempt["source"] == "override"
+    world.daemon._proc.code = 1  # it exits without a control descriptor
+    monkeypatch.delenv("OUROBOROS_CLAUDEXOR_BIN")
+    with pytest.raises(ClaudexorUnavailable):
+        world.daemon.ensure_running()
+    [row] = _supervisor_rows(world.data, "claudexor_daemon_start_failed")
+    assert (row["source"], row["pin_version"], row["pin_build"]) == ("override", "unknown", "unknown")
+    detail = start_failure_detail(world.daemon._last_start_failure)
+    assert PIN_VERSION not in detail and KEPT_VERSION not in detail and "selected_version=unknown" in detail
+
+
+def test_the_latch_and_a_panic_stop_a_kept_build_start_exactly_as_a_pin_start(world):
+    from ouroboros.gateways.claudexor import ClaudexorUnavailable
+
+    world.daemon._last_start_failure = {"pin_version": KEPT_VERSION, "pin_build": KEPT_BUILD, "source": "preserved",
+                                        "classification": "engine_floor", "exit_code": 1, "exit_signal": None,
+                                        "descriptor_written": False, "log_path": "daemon.log", "log_interval": [],
+                                        "at": "2026-12-08T10:00:00+00:00"}
+    with pytest.raises(ClaudexorUnavailable) as latched:
+        world.daemon.ensure_running()
+    assert latched.value.code == "daemon_spawn_failed" and world.spawned == []
+    world.daemon._last_start_failure = None
+    world.daemon._panic_requested = True
+    with pytest.raises(ClaudexorUnavailable) as stopped:
+        world.daemon.ensure_running()
+    assert stopped.value.code == "daemon_start_cancelled" and world.spawned == [] and world.ensures == []
+
+
+def test_a_record_removed_or_reverted_with_the_folder_starts_the_pin(world):
+    """A backup that replaces ``claudexor/`` brings back an older record (or none): the pin is what starts."""
+    from ouroboros.gateways.claudexor import ClaudexorUnavailable
+
+    for revert in (lambda: _write_record(world.config_dir, version="6.6.2"),
+                   (world.config_dir / served.SERVED_ENGINE_FILE).unlink):
+        revert()
+        with pytest.raises(ClaudexorUnavailable):
+            world.daemon.ensure_running()
+    assert world.spawned == [] and len(world.ensures) == 2 and set(world.fetched) == {"claudexor-6.6.3.tar.gz"}
+
+
+def _serving(world, monkeypatch, version, build):
+    def classify(**_kw):
+        world.daemon._engine_version, world.daemon._engine_build_sha = version, build
+        return world.endpoint, "running", ""
+
+    monkeypatch.setattr(world.daemon, "_classify_liveness", classify)
+    monkeypatch.setattr(world.daemon, "_remember_stop_targets", lambda _endpoint: None)
+
+
+def test_a_live_engine_above_the_pin_is_attached_without_preparing_the_lower_pin(world, monkeypatch):
+    _serving(world, monkeypatch, KEPT_VERSION, KEPT_BUILD)
+    assert world.daemon.ensure_running() is world.endpoint
+    assert world.ensures == [] and world.fetched == [] and world.spawned == []
+
+
+def test_a_live_engine_below_a_forward_pin_still_stages_it(world, monkeypatch):
+    (world.config_dir / served.SERVED_ENGINE_FILE).unlink()
+    _serving(world, monkeypatch, "6.6.2", "c" * 40)
+    assert world.daemon.ensure_running() is world.endpoint  # its preparation failed: the live engine stays
+    assert world.ensures == [1] and world.fetched == ["claudexor-6.6.3.tar.gz"]
+
+
+def test_the_owners_wake_still_prepares_the_pruned_lower_pin_while_a_newer_engine_serves(world, monkeypatch):
+    """'Check accounts' (``/api/claudexor/wake``) prepares this version's pinned runtime as before: its CLI installs
+    remote engines. The automatic attach above does not; only this explicit press does."""
+    import asyncio
+
+    from ouroboros.gateway import claudexor_accounts as accounts
+
+    gateway = SimpleNamespace(engine_version=KEPT_VERSION, close=lambda: None)
+    monkeypatch.setattr(owned, "ensure_owned_gateway", lambda **_kw: gateway)
+    monkeypatch.setattr(owned, "get_owned_daemon", lambda **_kw: world.daemon)
+    monkeypatch.setattr(accounts, "_status_payload", lambda **_kw: {"daemon": {"state": "running"}})
+    asyncio.run(accounts.api_claudexor_wake(object()))
+    assert world.ensures == [1] and world.fetched == ["claudexor-6.6.3.tar.gz"], "the press asks for the pin"
+    gateway.engine_version = PIN_VERSION
+    asyncio.run(accounts.api_claudexor_wake(object()))
+    assert world.ensures == [1], "the pin's own engine serving: nothing to prepare beside it"
+
+
+def _stopping(world, monkeypatch, version, build):
+    answers = iter([(world.endpoint, "running", ""), (None, "stale", "")])
+
+    def classify(**_kw):
+        world.daemon._engine_version, world.daemon._engine_build_sha = version, build
+        return next(answers)
+
+    monkeypatch.setattr(world.daemon, "_classify_liveness", classify)
+    ran = []
+
+    def cli(argv, **_kw):
+        ran.append(list(argv))
+        receipt = {"ok": True, "stopped": True, "outcome": "exited"}
+        return subprocess.CompletedProcess(argv, 0, json.dumps(receipt), "")
+
+    monkeypatch.setattr(owned.subprocess, "run", cli)
+    return ran
+
+
+def test_a_stop_of_the_kept_build_runs_its_own_cli_with_the_pin_absent(world, monkeypatch):
+    ran = _stopping(world, monkeypatch, KEPT_VERSION, KEPT_BUILD)
+    assert world.daemon.stop_outcome() == "stopped"
+    assert ran == [[str(world.node), str(world.tree / "dist" / "claudexor.js"), "daemon", "stop", "--json"]]
+    assert not (world.cx / world.pin.install_name).exists()
+
+
+def test_a_stop_of_the_pins_own_build_keeps_the_pins_cli(world, monkeypatch):
+    ran = _stopping(world, monkeypatch, PIN_VERSION, world.pin.build_sha)
+    monkeypatch.setattr(world.runtime, "resolve_cli_command", lambda **_kw: ["/fixture/node", "/fixture/pin-cli.js"])
+    assert world.daemon.stop_outcome() == "stopped"
+    assert ran == [["/fixture/node", "/fixture/pin-cli.js", "daemon", "stop", "--json"]]
