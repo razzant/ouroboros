@@ -31,22 +31,25 @@ _SAFE_GIT_FLAGS = (
     "-c", "core.eol=lf",
     "-c", "core.safecrlf=false",
     "-c", "safe.directory=*",
+    # A repository-local core.filemode=false must not hide a mode-only change (Win32 holds no execute bit).
+    *(("-c", "core.filemode=true") if os.name != "nt" else ()),
 )
 
 
 def _capture_env(area: pathlib.Path, git: Optional[Mapping[str, Any]] = None) -> Dict[str, str]:
     """Plain Git over a finished copy: no system or global config, no prompt, no optional lock, nothing fetched over
-    the network (a partial clone's missing object holds the copy), no replace object; a copy whose ``.git`` is gone
-    never reads an enclosing repository. A review seat whose marker records its Git directory reads that one (its
-    reviewer may have replaced ``.git``)."""
+    the network (a partial clone's missing object holds the copy), no replace object. The repository is named
+    explicitly (``GIT_DIR`` = the copy's ``.git``, a folder or a linked worktree's gitfile), so Git discovers nothing:
+    another owner's copy is not refused and a copy whose ``.git`` is gone never reads an enclosing repository. A
+    review seat whose marker records its Git directory reads that one (its reviewer may have replaced ``.git``)."""
     from ouroboros import subagent_worktrees as sw, work_domain
 
     env = {**sw.isolated_git_env(), "GIT_OPTIONAL_LOCKS": "0", "GIT_NO_LAZY_FETCH": "1", "GIT_NO_REPLACE_OBJECTS": "1",
            "LC_ALL": "C"}
     if not work_domain.is_work(area) or work_domain.is_work(area.parent):
         env["GIT_CEILING_DIRECTORIES"] = str(area.parent)
-    if git and git.get("git_dir"):
-        env.update(GIT_DIR=str(git["git_dir"]), GIT_WORK_TREE=str(area))
+    git_dir = str(git["git_dir"]) if git and git.get("git_dir") else str(area / ".git")
+    env.update(GIT_DIR=git_dir, GIT_WORK_TREE=str(area))
     return env
 
 

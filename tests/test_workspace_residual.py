@@ -1581,6 +1581,61 @@ def test_sha256_repository_copy_is_released_clean_and_captured_dirty(tmp_path):
     assert any(tss.get_source_bytes(data, "t-dirty256", r) == b"untracked work\n" for r in rows if "/blobs/" in r)
 
 
+@pytest.mark.parametrize("layout", ["plain_clone", "linked_worktree", "sha256_clone"])
+def test_the_inventory_diffs_and_commits_of_every_repository_layout_are_captured(tmp_path, layout):
+    """A copy that is a whole clone (``.git`` a folder), a linked worktree (``.git`` a gitfile) or a SHA-256
+    repository is read as itself: its inventory, its diffs and its own commits reach the container."""
+    data, origin, copy = tmp_path / "data", tmp_path / "origin", tmp_path / "copy"
+    data.mkdir()
+    origin.mkdir()
+    fmt = ["--object-format=sha256"] if layout == "sha256_clone" else []
+    probe = subprocess.run(["git", "init", "-q", *fmt, str(origin)], capture_output=True, text=True)
+    if probe.returncode:
+        pytest.skip(f"git without this object format: {probe.stderr.strip()}")
+    for key, value in (("user.email", "t@example.com"), ("user.name", "Test")):
+        _git(origin, "config", key, value)
+    (origin / "tracked.txt").write_text("base\n", encoding="utf-8")
+    _git(origin, "add", "tracked.txt")
+    _git(origin, "commit", "-q", "-m", "init")
+    base_sha = _git(origin, "rev-parse", "HEAD").strip()
+    if layout == "linked_worktree":
+        _git(origin, "worktree", "add", "-q", "-b", "copy", str(copy), base_sha)
+        assert (copy / ".git").is_file()
+    else:
+        _git(tmp_path, "clone", "-q", str(origin), str(copy))
+        assert (copy / ".git").is_dir()
+    (copy / "committed.txt").write_text("own commit\n", encoding="utf-8")
+    _git(copy, "add", "committed.txt")
+    _git(copy, "-c", "user.email=t@example.com", "-c", "user.name=Test", "commit", "-q", "-m", "own commit")
+    (copy / "tracked.txt").write_text("edited\n", encoding="utf-8")
+    (copy / "new.txt").write_text("untracked work\n", encoding="utf-8")
+
+    work = wr.safe_checkout_work(copy)
+    assert work["tracked"] == ["tracked.txt"] and work["untracked"] == ["new.txt"]
+    assert work["tip"] == _git(copy, "rev-parse", "HEAD").strip()
+    cap = wr.capture_workspace_to_container(data, f"t-{layout}", copy, work, [], source_tag=layout, commit_base=base_sha)
+    prefix = cap["manifest"].rsplit("/", 1)[0]
+    assert b"+edited" in (tss.get_source_bytes(data, f"t-{layout}", f"{prefix}/tracked.patch") or b"")
+    assert b"own commit" in (tss.get_source_bytes(data, f"t-{layout}", f"{prefix}/commits.patch") or b"")
+    blobs = [tss.get_source_bytes(data, f"t-{layout}", s["path"])
+             for s in tss.list_sources(data, f"t-{layout}", category="workspace_residual") if "/blobs/" in s["path"]]
+    assert b"untracked work\n" in blobs
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Win32 holds no execute bit")
+def test_an_execute_bit_change_is_in_the_inventory_though_the_repository_ignores_file_modes(tmp_path):
+    """A repository-local ``core.filemode=false`` does not hide a mode-only change from the capture."""
+    repo, copy = tmp_path / "repo", tmp_path / "copy"
+    _init_repo(repo)
+    (repo / "tool.sh").write_text("#!/bin/sh\n", encoding="utf-8")
+    _git(repo, "add", "tool.sh")
+    _git(repo, "-c", "user.email=t@example.com", "-c", "user.name=Test", "commit", "-q", "-m", "tool")
+    _git(repo, "config", "core.filemode", "false")
+    _git(repo, "worktree", "add", "-q", "--detach", str(copy))
+    (copy / "tool.sh").chmod(0o755)
+    assert "tool.sh" in wr.safe_checkout_work(copy)["tracked"]
+
+
 def test_a_copy_owned_by_another_user_is_captured_and_a_copy_without_git_never_reads_an_enclosing_one(tmp_path, monkeypatch):
     """A Docker volume or a managed copy can belong to another uid: Git's ownership check must not refuse the
     capture. A copy whose ``.git`` is gone is not read as the repository around it."""
