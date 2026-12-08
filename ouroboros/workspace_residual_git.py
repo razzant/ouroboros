@@ -121,7 +121,9 @@ def find_changed_gitlinks(path: pathlib.Path, op_env: Dict[str, str]) -> List[st
 
 
 def safe_checkout_work(path: pathlib.Path, git: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
-    """Checkout inspection matching ``body_candidate.checkout_work`` without host or copy hooks, fsmonitor or prompt."""
+    """The one inventory of a finished copy (plain copy, body candidate, review seat): changed tracked paths,
+    untracked and ignored files, its tip and the gitlinks holding content, read without host or copy hooks,
+    fsmonitor or prompt. A directory Git could not list raises."""
     env = _capture_env(path, git)
     head = _git(path, "rev-parse", "--verify", "-q", "HEAD^{commit}", env=env, check=False)
     with _private_index(path, env) as op_env:

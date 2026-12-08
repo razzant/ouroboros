@@ -488,7 +488,7 @@ def test_large_stream_capture_bounded_memory_and_prepare_false_no_writes(tmp_pat
     assert wr.plain_copy_verdict(sw._record_at(h.path, data), data, prepare=False)["remove"] is True
     assert not tss.container_path_for_task(data, "t-big").exists()
 
-    work = body_candidate.checkout_work(p)
+    work = wr.safe_checkout_work(p)
     tracemalloc.start()
     wr.capture_workspace_to_container(data, "t-big", p, work, [], source_tag="big-1")
     _, peak = tracemalloc.get_traced_memory()
@@ -834,7 +834,7 @@ def test_sweep_refuses_foreign_locked_worktree_captures_detached_merge_bundle_an
 def test_settings_value_capture_hostile_git_seat_commits_and_thread_turn_release(tmp_path, monkeypatch):
     """Settings values captured as is, hostile git config immunity, seat commit capture, and thread-turn release."""
     import hashlib
-    from ouroboros import body_candidate, review_checking, secret_masking, task_source_store as tss, workspace_residual as wr, workspace_residual_seat as wrs
+    from ouroboros import review_checking, secret_masking, task_source_store as tss, workspace_residual as wr, workspace_residual_seat as wrs
 
     data, repo = tmp_path / "data", tmp_path / "repo"
     _init_repo(repo)
@@ -851,7 +851,7 @@ def test_settings_value_capture_hostile_git_seat_commits_and_thread_turn_release
     (wt_sec / "good.txt").write_text("clean content\n", encoding="utf-8")
     (wt_sec / "tracked_secret.txt").write_text(f"OPENAI_API_KEY={fake_secret}\n", encoding="utf-8")
     (wt_sec / "leak.json").write_text(f'{{"OPENAI_API_KEY": "{fake_secret}"}}\n', encoding="utf-8")
-    work_sec = body_candidate.checkout_work(wt_sec)
+    work_sec = wr.safe_checkout_work(wt_sec)
     cap = wr.capture_workspace_to_container(data, "t-sec", wt_sec, work_sec, [], source_tag="sec1")
     manifest = json.loads(tss.get_source_bytes(data, "t-sec", cap["manifest"]).decode("utf-8"))
     assert {manifest["files"][rel]["type"] for rel in ("leak.json", "tracked_secret.txt", "good.txt")} == {"file"}
