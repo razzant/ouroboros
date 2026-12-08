@@ -347,12 +347,14 @@ BAR_SURFACE = """(band) => { const bar = document.querySelector('#project-panel 
     return null; }"""
 
 
-def test_in_the_mac_window_a_double_press_at_a_leaving_projects_close_never_reaches_the_title_bar(shell_ui):
+@pytest.mark.parametrize("width", [844, 600], ids=["docked", "stack"])
+def test_in_the_mac_window_a_double_press_at_a_leaving_projects_close_never_reaches_the_title_bar(shell_ui, width):
     """In the Mac window a room's bar is the window's title bar too: the launcher's script hands the window an unclaimed
     plain press in that band, a second one as the title bar's double-click (zoom or minimize). A double press at a
-    Project's × closes it with the first press; the second lands on the leaving bar or its scrim, which keep it, so
-    nothing reaches the window. An open Project's bar is still the title bar: a press on its own surface drags."""
-    page = shell_ui["new_page"](viewport={"width": 844, "height": 722}, has_touch=False)
+    Project's × closes it with the first press; the second, and any press while the Project leaves (on its scrim, or
+    on the top of ×'s place the card has moved off in a narrow window, as an enlarged interface makes it), is kept by
+    the page, so nothing reaches the window. An open Project's bar is still the title bar: a press on its surface drags."""
+    page = shell_ui["new_page"](viewport={"width": width, "height": 722}, has_touch=False)
     page.add_init_script(PORT + "\n" + DOCUMENT_SCRIPT)
     Transport(page, projects=[PROJECT, OTHER_PROJECT], history={1: _addressed(1, "Main"), 42: _addressed(42, "Project")})
     facts = {"engine": shell_ui["engine"]}
@@ -372,19 +374,26 @@ def test_in_the_mac_window_a_double_press_at_a_leaving_projects_close_never_reac
         page.mouse.dblclick(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2, delay=33)
         facts["after"] = page.evaluate(PANEL)
         facts["leaving"] = page.evaluate(TITLE_BAR)[len(facts["open"]):]
-        point = [box["x"] + box["width"] / 2, box["y"] + box["height"] / 2]
-        page.wait_for_function("([x, y]) => document.elementFromPoint(x, y)?.id === 'project-panel-backdrop'",
-                               arg=point, polling="raf", timeout=EXIT_MS)
+        if width >= 720:  # docked: the old ×'s point becomes the scrim's
+            point = [box["x"] + box["width"] / 2, box["y"] + box["height"] / 2]
+            page.wait_for_function("([x, y]) => document.elementFromPoint(x, y)?.id === 'project-panel-backdrop'",
+                                   arg=point, polling="raf", timeout=EXIT_MS)
+        else:  # stack: the card moves down, and the top of ×'s place is the page's own background
+            point = [box["x"] + box["width"] / 2, box["y"] + 2]
+            page.wait_for_function("([x, y]) => !document.elementFromPoint(x, y)?.closest('#project-panel')",
+                                   arg=point, polling="raf", timeout=EXIT_MS)
+        facts["second_place"] = page.evaluate("([x, y]) => document.elementFromPoint(x, y)?.id || document.elementFromPoint(x, y)?.className",
+                                              point)
         page.mouse.click(*point)
         facts["scrim"] = {**page.evaluate(PANEL), "posted": page.evaluate(TITLE_BAR)[len(facts["open"]):]}
     finally:
-        record(f"project-exit-mac-title-bar-{shell_ui['engine']}", facts)
+        record(f"project-exit-mac-title-bar-{width}-{shell_ui['engine']}", facts)
         page.close()
     assert facts["surface"] and facts["open"] == ["drag"], ("an open Project's bar is the window's title bar", facts)
     assert facts["after"]["hidden"] is False and facts["after"]["open"] is False, ("the case: the Project is leaving", facts)
     assert facts["leaving"] == [], ("the second press stays the page's: the window neither zooms nor minimizes", facts)
-    assert facts["scrim"]["hidden"] is False, ("the case: a press on the scrim inside the exit", facts)
-    assert facts["scrim"]["posted"] == [], ("the leaving scrim is no title bar either", facts)
+    assert facts["scrim"]["hidden"] is False, ("the case: a later press inside the exit", facts)
+    assert facts["scrim"]["posted"] == [], ("no press while the Project leaves is the title bar's", facts)
 
 
 def test_a_sync_after_the_fade_has_ended_releases_main_when_the_move_ends(shell_ui):

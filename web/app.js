@@ -1095,10 +1095,10 @@ async function acknowledgeProjectAfterPaint(project, instance = null, { forcePai
 // Close and the scrim dismiss the Project's own layer and nothing else: pressed again while it leaves, they do nothing.
 document.getElementById('project-panel-close')?.addEventListener('click', () => layers.back('control', 'project'));
 projectPanelBackdrop?.addEventListener('click', () => layers.back('scrim', 'project'));
-// A leaving Project's place is no title bar either: in the Mac window an unclaimed plain press there would reach the
-// window's own band (launcher_window_chrome.py), and its second press would zoom or minimize the window.
-for (const place of [projectPanel, projectPanelBackdrop]) place?.addEventListener('mousedown', (event) => {
-    if (!navState.activeProjectId) event.preventDefault();
+// While a closed Project leaves, no press is the Mac window's title bar either: an unclaimed plain press in its band
+// (launcher_window_chrome.py) would drag the window, and a second one zoom or minimize it.
+document.addEventListener('mousedown', (event) => {
+    if (!navState.activeProjectId && projectPanel && !projectPanel.hidden) event.preventDefault();
 });
 // While a closed Project leaves, a file released where no room takes it (its scrim, or under a phone's card the Main
 // that waits for the exit) is refused, and the browser never opens it. Otherwise the browser keeps its own drop.
