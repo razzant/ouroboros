@@ -14,11 +14,16 @@ import threading
 import time
 from typing import Any, Dict
 
+# The engine-pin teardown's modules, bound while this generation's checkout is on disk: a restore lands an older tree
+# before the restart, and a first import then would read it (``_stop_owned_daemon_for_new_pin``).
+from ouroboros import (body_adoption, claudexor_daemon, claudexor_runtime, config, engine_pin_policy, remote_engines,
+                       store_switch)
 from ouroboros.server_process import (
     DATA_DIR, _owner_restart_requested, _request_restart_exit, _restart_requested, end_task_runs, log,
     restart_gate_line,
 )
 from ouroboros.store_switch import capture_history_handoff, restart_preflight
+from ouroboros.utils import append_jsonl, utc_now_iso
 
 _RESTARTABLE_UPDATE_PHASES = frozenset({"pending_boot_smoke", "applying_replace"})
 _LAST_RETURNING: set = set()  # this process's Restart: the ids its transaction returns
@@ -444,17 +449,14 @@ def _stop_owned_daemon(label: str) -> None:
     raising stop gets the same row here, as Panic records it. Either way the
     restart proceeds and the next generation attaches to a still-live daemon.
     """
-    from ouroboros.claudexor_daemon import CUSTODY_PURPOSE, get_owned_daemon
-    from ouroboros.utils import append_jsonl, utc_now_iso
-
     try:
-        outcome = get_owned_daemon().stop_outcome()
+        outcome = claudexor_daemon.get_owned_daemon().stop_outcome()
     except Exception as exc:
         log.critical("%s: owned Claudexor stop raised %s; custody is unconfirmed", label, type(exc).__name__)
         try:
             append_jsonl(pathlib.Path(DATA_DIR) / "logs" / "supervisor.jsonl", {
                 "ts": utc_now_iso(), "type": "process_stop_unconfirmed",
-                "purpose": CUSTODY_PURPOSE, "reason": f"stop raised {type(exc).__name__}",
+                "purpose": claudexor_daemon.CUSTODY_PURPOSE, "reason": f"stop raised {type(exc).__name__}",
             })
         except Exception:
             log.critical("%s: failed to record unconfirmed daemon stop", label)
@@ -479,29 +481,28 @@ def _stop_owned_daemon_for_new_pin() -> None:
     message (the mind's runtime facts and Accounts carry it: 07-managed-update-rule). Other version or build changes
     make the attested stop (``_stop_owned_daemon``), so the next generation spawns the pinned engine; the delegated runs
     that daemon served end with it, and the next generation's startup sweep and resumed parents close them as absent
-    (no invented spend).
+    (no invented spend). Its modules are bound at this module's import, and its words never decide: a failure while
+    wording the log skips neither the connected-computer check nor a stop the transition owes.
     """
-    from ouroboros.claudexor_daemon import owned_daemon_provisioned, read_owned_gateway
-    from ouroboros.claudexor_runtime import get_runtime_manager
-    from ouroboros.engine_pin_policy import engine_pin_lines, engine_pin_transition
-
-    from ouroboros.remote_engines import check_next_generation
-    check_next_generation()  # connected computers first, before any engine or tunnel stops, even with no local engine
-    if not owned_daemon_provisioned():
+    remote_engines.check_next_generation()  # connected computers first, before any engine or tunnel stops
+    if not claudexor_daemon.owned_daemon_provisioned():
         return
     pin = serving = None
     try:
         pin = _next_generation_pin()
         if pin is not None:
-            with read_owned_gateway() as gateway:
+            with claudexor_daemon.read_owned_gateway() as gateway:
                 serving = (gateway.engine_version, gateway.engine_build_sha)
     except Exception as exc:
         log.info("Planned restart keeps the owned Claudexor daemon: the engine pin comparison is "
                  "unavailable (%s)", exc)
-    transition = engine_pin_transition(pin, serving)
-    if said := engine_pin_lines(transition, current_pin=get_runtime_manager().pin if pin and not serving else None,
-                                subject="The next generation"):
-        log.warning("Planned restart: %s", " ".join(said))
+    transition = engine_pin_policy.engine_pin_transition(pin, serving)
+    try:
+        current = claudexor_runtime.get_runtime_manager().pin if pin and not serving else None
+        if said := engine_pin_policy.engine_pin_lines(transition, current_pin=current, subject="The next generation"):
+            log.warning("Planned restart: %s", " ".join(said))
+    except Exception:
+        log.warning("Planned restart could not word the engine pin; its decision stands", exc_info=True)
     if transition["action"] != "replace":
         return
     log.warning("Planned restart stops the owned Claudexor daemon: engine %s (%s) is serving while the "
@@ -521,14 +522,11 @@ def _next_generation_pin():
     generation boots the candidate commit: its pin is read from that commit
     (``body_adoption.bound_candidate_file``), through the same validating parser.
     """
-    from ouroboros import body_adoption, config, store_switch
-    from ouroboros.claudexor_runtime import _PIN_FILENAME, load_runtime_pin
-
     intent = store_switch.read_switch_intent(DATA_DIR)
     if intent is not None:
         return store_switch.next_engine_pin(config.REPO_DIR, intent["target_sha"])
-    raw = body_adoption.bound_candidate_file(DATA_DIR, "ouroboros/" + _PIN_FILENAME)
-    return load_runtime_pin() if raw is None else load_runtime_pin(data=raw)
+    raw = body_adoption.bound_candidate_file(DATA_DIR, "ouroboros/" + claudexor_runtime._PIN_FILENAME)
+    return claudexor_runtime.load_runtime_pin() if raw is None else claudexor_runtime.load_runtime_pin(data=raw)
 
 
 def _live_running_task_ids(ctx: Any) -> list:

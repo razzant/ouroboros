@@ -154,6 +154,39 @@ def test_an_engine_that_cannot_be_asked_is_said_from_the_pins_alone(planned, mon
     assert ("Planned restart: " in caplog.text) is said
 
 
+def test_an_older_policy_module_on_disk_skips_neither_the_remote_check_nor_the_stop(planned, monkeypatch, caplog):
+    """A restore lands an older checkout before its restart, so a first import inside this teardown would read that
+    tree's ``engine_pin_policy``, which has no ``engine_pin_lines`` (real 6.6.3 target dacd9ebe8). The teardown binds
+    its modules at ``server_restart``'s import, so the connected-computer check and the forward stop still run; and a
+    failure while wording the log decides nothing either."""
+    import sys
+    import types
+
+    from ouroboros import engine_pin_policy, remote_engines
+
+    older = types.ModuleType("ouroboros.engine_pin_policy")
+    older.engine_pin_transition = engine_pin_policy.engine_pin_transition  # the older tree holds only the rule
+    monkeypatch.setitem(sys.modules, "ouroboros.engine_pin_policy", older)
+    checked = []
+    monkeypatch.setattr(remote_engines, "check_next_generation", lambda: checked.append("remote"))
+    monkeypatch.setattr(planned.manager, "stop_outcome", lambda: planned.calls.append("daemon_stop") or "stopped")
+    planned.serving("3.9.8", "b" * 40)  # a forward pin: the stop is owed
+    server_restart._stop_owned_daemon_for_new_pin()
+    assert checked == ["remote"] and planned.calls == ["daemon_stop"]
+
+    def unworded(*_a, **_k):
+        raise RuntimeError("fixture: the wording failed")
+
+    monkeypatch.setattr(engine_pin_policy, "engine_pin_lines", unworded)
+    with caplog.at_level(logging.WARNING):
+        server_restart._stop_owned_daemon_for_new_pin()
+    assert checked == ["remote", "remote"] and planned.calls == ["daemon_stop", "daemon_stop"]
+    assert "could not word the engine pin; its decision stands" in caplog.text
+    planned.serving("4.3.0", "b" * 40)  # a lower pin under a failing wording: still kept, never stopped
+    server_restart._stop_owned_daemon_for_new_pin()
+    assert planned.calls == ["daemon_stop", "daemon_stop"]
+
+
 def test_a_kept_newer_engine_is_logged_and_never_messaged_to_the_owner(planned, monkeypatch, caplog):
     """docs/development/07-managed-update-rule.md: after-update facts reach panel and mind; the host never messages
     the owner. The kept engine is the log's line here; Accounts and the mind's runtime facts carry it."""
