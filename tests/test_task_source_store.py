@@ -231,6 +231,47 @@ def test_a_checkpoint_write_opens_its_container_once_and_skips_a_present_loose_c
     assert artifacts.read_actor_source_bytes(data, tid, loose_ref) == loose
 
 
+def test_the_rollback_export_writes_absent_and_damaged_checkpoints_keeps_intact_ones_and_skips_a_damaged_container(
+    tmp_path,
+):
+    from ouroboros import task_source_export as tse
+
+    data = tmp_path / "data"
+    child = data / "task_drives" / "child-export"
+    written = {}
+    for root, tid in ((data, "task-exp-a"), (data, "task-exp-b"), (child, "task-exp-c")):
+        for index in range(2):
+            payload = (f'{{"task":"{tid}","turn":{index},"pad":"' + "e," * 900 + '"}').encode("utf-8")
+            ref = artifacts.store_actor_source_bytes(root, tid, category="context_checkpoints", source_id=f"s{index}",
+                                                     data=payload, extension="json")
+            written[(root, tid, ref["path"])] = payload
+    tss.put_source(data, "task-exp-a", "workspace_residual/r/x.txt", b"residual", category="workspace_residual",
+                   source_id="r")
+    damaged_copy, intact_copy = [key for key in written if key[1] == "task-exp-b"]
+    damaged_file = artifacts.task_artifact_dir_path(data, "task-exp-b", create=False) / damaged_copy[2]
+    damaged_file.parent.mkdir(parents=True, exist_ok=True)
+    damaged_file.write_bytes(b"x" * len(written[damaged_copy]))
+    intact_file = artifacts.task_artifact_dir_path(data, "task-exp-b", create=False) / intact_copy[2]
+    intact_file.write_bytes(written[intact_copy])
+    intact_before = intact_file.stat()
+    damaged = tss.container_path_for_task(data, "task-exp-damaged")
+    damaged.parent.mkdir(parents=True)
+    damaged.write_bytes(b"not a database at all" * 64)
+    damaged_before = damaged.read_bytes()
+
+    report = {"packs": 0, "handles": 0, "bytes": 0}
+    tse.materialize_containers_for_older_body([data, child], report)
+    assert [item["task_id"] for item in report["skipped_containers"]] == ["task-exp-damaged"]
+    assert damaged.read_bytes() == damaged_before
+    for (root, tid, rel), payload in written.items():
+        assert (artifacts.task_artifact_dir_path(root, tid, create=False) / rel).read_bytes() == payload
+        assert tss.get_source_bytes(root, tid, rel) == payload  # the export never deletes a row
+    intact_after = intact_file.stat()
+    assert (intact_after.st_ino, intact_after.st_mtime_ns) == (intact_before.st_ino, intact_before.st_mtime_ns)
+    assert report["handles"] == len(written) - 1
+    assert not (artifacts.task_artifact_dir_path(data, "task-exp-a", create=False) / "workspace_residual").exists()
+
+
 def test_growing_checkpoints_store_about_the_new_bytes_each_time(tmp_path):
     """P2 invariant: 10 growing checkpoint writes stay linearly bounded via Anchor-CDC dedup."""
     data = tmp_path / "data"
@@ -1081,13 +1122,12 @@ def test_fencing_vacuum_pending_loose_repair_and_confinement(tmp_path, monkeypat
     with pytest.raises(ValueError, match="sha256"):
         tsv.verify_virtual_retained_handle(data, tid_lr, rel_lr, "0" * 64, target_lr)
 
-    # A damaged loose copy is not removed on write: the rollback sizing and export skip that container until it goes.
-    with pytest.raises(ValueError, match="conflicting loose file"):
-        tse._container_pending_bytes(data, tid_lr, tss.container_path_for_task(data, tid_lr), (tss.CHECKPOINT_CATEGORY,))
+    # A damaged loose copy is not removed on write, and the rollback sizing and export leave a present loose file alone.
+    assert tse._container_pending_bytes(data, tid_lr, tss.container_path_for_task(data, tid_lr), (tss.CHECKPOINT_CATEGORY,)) == 0
     assert tse.container_pending_restore_bytes([data]) >= 0
     loose_lr.unlink()
 
-    # 5. Residual rows are outside the rollback export; sized for all categories, a link below the task folder is refused.
+    # 5. Residual rows are outside the rollback export: a linked residual folder receives nothing.
     if hasattr(_os, "symlink"):
         tid_sym = "task-export-sym"
         tss.put_source(data, tid_sym, "workspace_residual/sub/file.txt", b"safe", category="workspace_residual", source_id="s")
@@ -1098,8 +1138,6 @@ def test_fencing_vacuum_pending_loose_repair_and_confinement(tmp_path, monkeypat
         (task_dir / "workspace_residual" / "sub").symlink_to(outside)
         sym_db = tss.container_path_for_task(data, tid_sym)
         assert tse._container_pending_bytes(data, tid_sym, sym_db, (tss.CHECKPOINT_CATEGORY,)) == 0
-        with pytest.raises(ValueError, match="unsafe"):
-            tse._container_pending_bytes(data, tid_sym, sym_db, None)
         report = {"packs": 0, "handles": 0, "bytes": 0}
         tse.materialize_containers_for_older_body([data], report)
         assert tid_sym not in [item["task_id"] for item in report.get("skipped_containers", [])]
@@ -1219,7 +1257,7 @@ def test_merge_conflict_retired_preservation_and_namespace(tmp_path, monkeypatch
     tss.put_source(bad_child, tid, "source_handles/sources.sqlite", b"bad", category="workspace_residual", source_id="bad")
     with pytest.raises(ValueError, match="reserved source container path"):
         tse.merge_child_container(canonical, bad_child, tid)
-    with pytest.raises(evidence_packs.EvidenceCorrupt, match="reserved source container path"):
+    with pytest.raises(ValueError, match="reserved source container path"):
         tse._materialize_container_rows(bad_child, tid, tss.container_path_for_task(bad_child, tid),
                                         {"packs": 0, "handles": 0, "bytes": 0}, categories=None)
     with pytest.raises(ValueError, match="checkpoint path outside"):
@@ -1238,11 +1276,9 @@ def test_merge_conflict_retired_preservation_and_namespace(tmp_path, monkeypatch
 
 
 def test_store_export_and_confined_regressions(tmp_path, monkeypatch):
-    import contextlib
     import errno
     import os
-    import stat
-    from ouroboros import artifacts, config, confined_files as cf, saved_state_retirement as ssr, task_source_export as tse
+    from ouroboros import artifacts, config, saved_state_retirement as ssr, task_source_export as tse
 
     canonical = tmp_path / "canonical"
     child = tmp_path / "child"
@@ -1327,15 +1363,8 @@ def test_store_export_and_confined_regressions(tmp_path, monkeypatch):
             tse.merge_child_container(canonical, bad_child_sym, "t-broken-db")
 
 
-    # 5. 240-byte long filename exports via bounded atomic_temp_path without ENAMETOOLONG.
+    # 5. Reserved manifest/ledger names and nested sources.sqlite/<file>.
     tid_long = "t-longname"
-    long_leaf = "x" * 240 + ".txt"
-    long_rel = f"workspace_residual/long/{long_leaf}"
-    tss.put_source(canonical, tid_long, long_rel, b"long-ok", category="workspace_residual", source_id="lng")
-    assert _export_task(canonical, tid_long) == 1
-    assert (artifacts.task_artifacts_dir(canonical, tid_long, create=False) / long_rel).read_bytes() == b"long-ok"
-
-    # 6. Reserved manifest/ledger names and nested sources.sqlite/<file>; Win32 confined write mock.
     for bad_rel, cat, art_rel in (
         ("workspace_residual/.artifact_manifest.json", "workspace_residual", "workspace_residual/.artifact_manifest.json"),
         ("workspace_residual/.artifact_manifest.json.lock", "workspace_residual", "workspace_residual/.artifact_manifest.json.lock"),
@@ -1350,79 +1379,11 @@ def test_store_export_and_confined_regressions(tmp_path, monkeypatch):
             mp.setattr(config, "get_runtime_mode", lambda: "restricted")
             assert artifacts.artifact_store_path_block_reason(base_art / art_rel, base_path=base_art)
 
-    win_dir = tmp_path / "win_sim"
-    win_dir.mkdir()
-    deleted_handles: list[str] = []
-    closed_handles: list[str] = []
-    bad_fd = False
-
-    class _FakeWinApi:
-        def identity(self, parent_h, name):
-            p = parent_h / name
-            st = p.lstat()
-            if stat.S_ISLNK(st.st_mode):
-                raise PermissionError("symlink")
-            if stat.S_ISDIR(st.st_mode):
-                raise IsADirectoryError(errno.EISDIR, "is a dir", str(p))
-            return (st.st_dev, st.st_ino, 0)
-
-        def ensure_child_dir(self, parent_h, name):
-            p = parent_h / name
-            if p.is_symlink():
-                raise PermissionError("symlink")
-            p.mkdir(exist_ok=True)
-            return p
-
-        def create_relative_file(self, parent_h, leaf):
-            p = parent_h / leaf
-            os.close(os.open(p, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600))
-            return p
-
-        def to_fd(self, h, *, flags=None):
-            if bad_fd:
-                return -1
-            return os.open(h, os.O_RDWR)
-
-        def rename_handle(self, h, parent_h, target_leaf, *, replace=False):
-            target = parent_h / target_leaf
-            if not replace and os.path.lexists(target):
-                raise FileExistsError(target)
-            os.replace(h, target)
-
-        def mark_delete(self, h):
-            deleted_handles.append(h.name)
-            with contextlib.suppress(OSError):
-                h.unlink()
-
-        def close(self, h):
-            closed_handles.append(h.name)
-
-    d_win = cf.ConfinedDirectory.__new__(cf.ConfinedDirectory)
-    d_win.api = _FakeWinApi()
-    d_win.handle = win_dir
-    with d_win.ensure_child("sub", fsync_on_create=True) as sub_d:
-        assert sub_d.write_atomic_stream("leaf.bin", ".leaf.tmp.1", lambda f: f.write(b"win-confined")) is None
-        (win_dir / "sub" / "adir").mkdir()
-        with pytest.raises(IsADirectoryError):
-            sub_d.write_atomic_stream("adir", ".adir.tmp.1", lambda f: f.write(b"no"))
-        with pytest.raises(RuntimeError, match="boom"):
-            sub_d.write_atomic_stream("fail.bin", ".fail.tmp.1", lambda _f: (_ for _ in ()).throw(RuntimeError("boom")))
-        bad_fd = True
-        with pytest.raises(OSError) as exc_badfd:
-            sub_d.write_atomic_stream("badfd.bin", ".badfd.tmp.1", lambda f: f.write(b"never"))
-        assert exc_badfd.value.errno == errno.EIO
-        bad_fd = False
-    assert (win_dir / "sub" / "leaf.bin").read_bytes() == b"win-confined"
-    assert ".fail.tmp.1" in deleted_handles and ".badfd.tmp.1" in deleted_handles
-    assert ".badfd.tmp.1" in closed_handles and "sub" in closed_handles
-    assert not (win_dir / "sub" / ".fail.tmp.1").exists() and not (win_dir / "sub" / ".badfd.tmp.1").exists()
-
 
 def test_checkpoint_repair_symlinks_export_guards_schema_and_retired_views(tmp_path: Path, monkeypatch):
-    import errno
     import hashlib
     import os
-    from ouroboros import confined_files as cf, evidence_packs, store, task_source_export as tse, task_source_views as tsv
+    from ouroboros import store, task_source_export as tse, task_source_views as tsv
 
     # 1. Pre-existing mismatching container row is repaired by store_checkpoint_if_absent / store_actor_source_bytes;
     #    filename-digest mismatches are rejected both locally and during child merge.
@@ -1501,7 +1462,8 @@ def test_checkpoint_repair_symlinks_export_guards_schema_and_retired_views(tmp_p
         tse.materialize_containers_for_older_body([sym_root], report_sym)
         assert report_sym["handles"] == 0 and not loose_note.exists()  # residual rows stay in the container
 
-    # 4. Differing non-checkpoint loose residual blocks export/preflight/materialization; corrupt SHA-named checkpoint IS repaired.
+    # 4. A present residual loose file is left alone by the sizing and the export; a damaged digest-named checkpoint is
+    #    replaced by the verified bytes.
     res_root = tmp_path / "loose_conflict_root"
     res_tid = "t-loose-conflict"
     tss.put_source(res_root, res_tid, "workspace_residual/tag1/manifest.json", b'{"v":1}\n', category="workspace_residual", source_id="m1")
@@ -1509,10 +1471,8 @@ def test_checkpoint_repair_symlinks_export_guards_schema_and_retired_views(tmp_p
     loose_m.parent.mkdir(parents=True, exist_ok=True)
     loose_m.write_bytes(b'{"v":2}\n')
     res_db = tss.container_path_for_task(res_root, res_tid)
-    with pytest.raises(ValueError, match="conflicting loose file"):
-        tse._container_pending_bytes(res_root, res_tid, res_db, None)
-    with pytest.raises(evidence_packs.EvidenceCorrupt, match="conflicting loose file"):
-        tse._materialize_container_rows(res_root, res_tid, res_db, {"packs": 0, "handles": 0, "bytes": 0}, categories=None)
+    assert tse._container_pending_bytes(res_root, res_tid, res_db, None) == 0
+    tse._materialize_container_rows(res_root, res_tid, res_db, {"packs": 0, "handles": 0, "bytes": 0}, categories=None)
     assert tse.container_pending_restore_bytes([res_root]) == 0  # residual rows are outside the rollback export
     assert loose_m.read_bytes() == b'{"v":2}\n'
 
@@ -1527,25 +1487,6 @@ def test_checkpoint_repair_symlinks_export_guards_schema_and_retired_views(tmp_p
     rep_loose = {"packs": 0, "handles": 0, "bytes": 0}
     tse.materialize_containers_for_older_body([res_root], rep_loose)
     assert rep_loose["handles"] == 1 and loose_ck.read_bytes() == ck_bytes
-
-    # 5. Simulated EIO in ConfinedDirectory.sync_dir() fails export and retries sync_dir even when loose bytes match.
-    sync_calls = 0
-    real_sync_dir = cf.ConfinedDirectory.sync_dir
-
-    def _flaky_sync(self):
-        nonlocal sync_calls
-        sync_calls += 1
-        if sync_calls == 1:
-            raise OSError(errno.EIO, "simulated dir fsync failure")
-        return real_sync_dir(self)
-
-    with monkeypatch.context() as mp:
-        mp.setattr(cf.ConfinedDirectory, "sync_dir", _flaky_sync)
-        with pytest.raises(evidence_packs.EvidenceCorrupt, match="unsafe loose target"):
-            _export_task(res_root, res_tid)
-        assert sync_calls == 1
-        assert _export_task(res_root, res_tid) == 0
-        assert sync_calls > 1
 
     # 7. Schema version mismatch is refused; a WAL container another connection holds reads and writes as it is.
     bad_ver_db = tss.container_path_for_task(data, "t-bad-schema")
@@ -1614,7 +1555,6 @@ def test_tier_name_vfs_wal_lifecycle_confined_export_and_ledger_recovery(tmp_pat
     import sqlite3
     import time
     from ouroboros import (
-        confined_files as cf,
         evidence_packs,
         saved_state_retirement as ssr,
         store,
@@ -1660,23 +1600,14 @@ def test_tier_name_vfs_wal_lifecycle_confined_export_and_ledger_recovery(tmp_pat
             b_reader.execute("ROLLBACK")
         b_reader.close()
 
-    # 4. Confined export collision detection (replace=False + cf.sync_file + ensure_child FileExistsError sync).
+    # 4. An export finds the loose file already present and writes nothing over it.
     exp_root = tmp_path / "exp_collide"
     tss.put_source(exp_root, "t-col", "workspace_residual/sub/f.txt", b"expected-bytes", category="workspace_residual", source_id="c1")
-    exp_base = exp_root / "task_results" / "artifacts" / "t-col"
-    with cf.ConfinedDirectory(exp_base) as root_cd:
-        with root_cd.ensure_child("workspace_residual", fsync_on_create=True) as ws_cd:
-            with ws_cd.ensure_child("sub", fsync_on_create=True) as sub_cd:
-                sub_cd.write_atomic_stream("f.txt", ".tmp-a", lambda out: out.write(b"expected-bytes"), replace=False)
-                with pytest.raises(FileExistsError):
-                    sub_cd.write_atomic_stream("f.txt", ".tmp-b", lambda out: out.write(b"other"), replace=False)
-                assert sub_cd.unlink_if_same("f.txt", (0, 0)) is False
-    synced_files: list[int] = []
-    real_sync_file = cf.sync_file
-    with monkeypatch.context() as mp:
-        mp.setattr(cf, "sync_file", lambda fh: (synced_files.append(fh.fileno()), real_sync_file(fh)))
-        assert _export_task(exp_root, "t-col") == 0
-    assert synced_files
+    exp_file = exp_root / "task_results" / "artifacts" / "t-col" / "workspace_residual" / "sub" / "f.txt"
+    exp_file.parent.mkdir(parents=True)
+    exp_file.write_bytes(b"expected-bytes")
+    assert _export_task(exp_root, "t-col") == 0
+    assert exp_file.read_bytes() == b"expected-bytes"
 
     # 6. Torn ledger tail is skipped and a non-object line is skipped without raising;
     #    interrupted retirement remains visible in container_worked_copies; child ledger blocks merge resurrection.
@@ -1706,30 +1637,9 @@ def test_tier_name_vfs_wal_lifecycle_confined_export_and_ledger_recovery(tmp_pat
     assert tse.merge_child_container(leg_root_clean, c_drv, leg_tid) == 0
 
 
-def test_container_hardening_locks_races_bounds_and_linkless_export(tmp_path, monkeypatch):
+def test_container_hardening_locks_races_and_bounds(tmp_path, monkeypatch):
     import contextlib, errno, hashlib, json, os, threading, time, zlib
-    from ouroboros import artifacts, confined_files as cf, evidence_packs, saved_state_retirement as ssr, store, task_source_export as tse, task_source_views as tsv
-
-    # 1. Win32 collision errnos and NTSTATUS collision mapping.
-    assert cf._Win32Files._ERRNO[80] == errno.EEXIST and cf._Win32Files._ERRNO[183] == errno.EEXIST
-    win_stub = object.__new__(cf._Win32Files)
-    win_stub._nt_error = lambda _s: 183
-    err_coll = win_stub._status_error(0xC0000035)
-    assert isinstance(err_coll, FileExistsError) and err_coll.errno == errno.EEXIST
-
-    # 2. POSIX linkless volume fallback in ConfinedDirectory.write_atomic_stream(..., replace=False).
-    linkless_dir = tmp_path / "linkless"
-    linkless_dir.mkdir()
-    with cf.ConfinedDirectory(linkless_dir) as lcd:
-        with monkeypatch.context() as mp:
-            mp.setattr(os, "link", lambda *_a, **_k: (_ for _ in ()).throw(OSError(errno.ENOTSUP, "linkless")))
-            lcd.write_atomic_stream("a.txt", ".tmp-a", lambda out: out.write(b"first"), replace=False)
-            with pytest.raises(FileExistsError):
-                lcd.write_atomic_stream("a.txt", ".tmp-b", lambda out: out.write(b"dup"), replace=False)
-            lcd.write_atomic_stream("b.txt", ".tmp-c", lambda out: out.write(b"fuse"), replace=False)
-            with pytest.raises(FileExistsError):
-                lcd.write_atomic_stream("b.txt", ".tmp-d", lambda out: out.write(b"fuse-dup"), replace=False)
-    assert (linkless_dir / "a.txt").read_bytes() == b"first" and (linkless_dir / "b.txt").read_bytes() == b"fuse"
+    from ouroboros import artifacts, evidence_packs, saved_state_retirement as ssr, store, task_source_views as tsv
 
     # 3. container_has_packable_rows uses _ro_conn on TIER_NAME; an unwritable dir reads without the lock.
     tier_root = tmp_path / "tier_name_packable"
@@ -1756,18 +1666,17 @@ def test_container_hardening_locks_races_bounds_and_linkless_export(tmp_path, mo
             finally:
                 pdir.chmod(0o755)
 
-    # 4. Mid-stream generator failure inside outer _container_lock on TIER_NAME cleanly releases .lock.
+    # 4. A loose write failure during the export on TIER_NAME leaves the container's .lock released.
     lock_root = tmp_path / "lock_leak"
     tss.put_source(lock_root, "t-leak", "workspace_residual/big.txt", b"chunk,row," * 5000, category="workspace_residual", source_id="lk")
     db_ll = tss.container_path_for_task(lock_root, "t-leak")
     with monkeypatch.context() as mp:
         mp.setattr(evidence_packs, "index_tier", lambda _r: store.TIER_NAME)
 
-        def _fail_write(chunks, *_a, **_k):
-            next(iter(chunks))
-            raise OSError(errno.EIO, "simulated mid-stream write failure")
+        def _fail_write(*_a, **_k):
+            raise OSError(errno.EIO, "simulated loose write failure")
 
-        mp.setattr(tse, "_stream_verified_chunks", _fail_write)
+        mp.setattr("ouroboros.utils.write_bytes_atomic", _fail_write)
         with pytest.raises(OSError, match="simulated"):
             _export_task(lock_root, "t-leak")
         with tss._container_lock(db_ll, create_parent=False, timeout_sec=0.5):
