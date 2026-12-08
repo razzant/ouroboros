@@ -15,6 +15,7 @@ from ouroboros.workspace_residual import (
     CAPTURE_UNPROVEN,
     capture_workspace_to_container,
     classify_ignored_paths,
+    is_nested_repository_entry,
 )
 from ouroboros.workspace_residual_git import (
     _SAFE_GIT_FLAGS,
@@ -101,6 +102,8 @@ def prepare_review_seat_release(
         commit_base = _seat_commit_base(area, work, marker)
         if commit_base is None:
             return {"ok": False, "reason": "commits_unprotected"}
+        if any(is_nested_repository_entry(area, rel) for rel in work["ignored"]):
+            return {"ok": False, "reason": "nested_repository"}
         caches, non_cache = classify_ignored_paths(area, work["ignored"])
         if non_cache:
             return {"ok": False, "reason": CAPTURE_UNPROVEN, "non_cache_ignored": non_cache}

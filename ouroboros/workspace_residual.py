@@ -83,6 +83,11 @@ def _find_special_file(workspace_root: pathlib.Path, current: Optional[pathlib.P
     return None
 
 
+def is_nested_repository_entry(workspace_root: pathlib.Path, rel_path: str) -> bool:
+    """An ignored directory entry holding a ``.git`` (Git lists a nested repository as one entry): never a cache."""
+    return os.path.lexists(pathlib.Path(workspace_root) / str(rel_path).rstrip("/") / ".git")
+
+
 def is_rebuildable_cache_path(workspace_root: pathlib.Path, rel_path: str) -> bool:
     """True only when ``rel_path`` sits inside a structurally verified rebuildable cache."""
     parts = pathlib.PurePosixPath(str(rel_path).lstrip("/")).parts
@@ -92,6 +97,8 @@ def is_rebuildable_cache_path(workspace_root: pathlib.Path, rel_path: str) -> bo
     if root.is_symlink():
         return False
     leaf = root.joinpath(*parts)
+    if is_nested_repository_entry(root, rel_path):
+        return False
     max_dir_idx = len(parts) if (not leaf.is_symlink() and leaf.is_dir()) else len(parts) - 1
     for idx in range(max_dir_idx):
         name = parts[idx]
@@ -502,6 +509,8 @@ def plain_copy_verdict(row: Dict[str, Any], data_dir: Optional[Any] = None, *, p
                 mp = artifacts / "workspace_patch.json"
                 if mp.is_file() and str(json.loads(mp.read_text(encoding="utf-8")).get("status") or "").lower() == "failed":
                     return keep
+        if any(is_nested_repository_entry(path, rel) for rel in work["ignored"]):
+            return {**keep, "residual_class": "nested_repository"}
         caches, non_cache = classify_ignored_paths(path, work["ignored"])
         if non_cache:
             if stamp is not None and (fact := _stat_of(path / non_cache[0])) is not None and not isinstance(result.get(OWNER_KEEP), dict):

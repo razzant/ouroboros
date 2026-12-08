@@ -1557,3 +1557,36 @@ def test_finished_copy_with_a_settings_value_is_captured_whole_and_released(tmp_
     blobs = [tss.get_source_bytes(data, "t-mixed", s["path"])
              for s in tss.list_sources(data, "t-mixed", category="workspace_residual") if "/blobs/" in s["path"]]
     assert tracked in blobs and untracked in blobs  # byte-exact, settings value and original text together
+
+
+def test_nested_repository_under_an_ignored_cache_dir_is_held_not_released_as_cache(tmp_path):
+    data, repo = tmp_path / "data", tmp_path / "repo"
+    _init_repo(repo)
+    (repo / ".gitignore").write_text(".cache/\n", encoding="utf-8")
+    _git(repo, "add", ".gitignore")
+    _git(repo, "commit", "-q", "-m", "ignore cache")
+    base_sha = _git(repo, "rev-parse", "HEAD").strip()
+    data.mkdir()
+
+    def copy(name):
+        wt = tmp_path / name
+        _git(repo, "worktree", "add", "-q", "-b", name, str(wt), base_sha)
+        (wt / ".cache").mkdir()
+        (wt / ".cache" / "c.bin").write_bytes(b"rebuildable")
+        seed_result(data, f"t-{name}", {"id": f"t-{name}", "task_id": f"t-{name}", "status": "completed"})
+        return wt, {"path": str(wt), "branch": name, "base_sha": base_sha, "repo_dir": str(repo), "git_dir": str(repo),
+                    "task_id": f"t-{name}"}
+
+    nested_wt, nested_row = copy("cache-clone")
+    clone = nested_wt / ".cache" / "clone"
+    _init_repo(clone)
+    assert wr.is_rebuildable_cache_path(nested_wt, ".cache/clone/") is False
+    held = wr.plain_copy_verdict(nested_row, data, prepare=True)
+    assert held["remove"] is False and held["residual_class"] == "nested_repository"
+    assert clone.is_dir()
+
+    plain_wt, plain_row = copy("cache-only")
+    released = wr.plain_copy_verdict(plain_row, data, prepare=True)
+    assert released["remove"] is True and released["reason"] == "auto_captured_residual"
+    receipt = json.loads(tss.get_source_bytes(data, "t-cache-only", released["capture"]["receipt"]).decode("utf-8"))
+    assert [item["path"] for item in receipt["released_caches"]] == [".cache/c.bin"]
