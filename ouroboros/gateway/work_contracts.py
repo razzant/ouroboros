@@ -266,6 +266,8 @@ class OwnerChatModelResponse(TypedDict):
     model_choice: ChatModelChoice
     previous_model_choice: ChatModelChoice
     choice_token: str  # the saved choice as one word: ``ChatInbound.new_work`` names it
+    processing_choice: NotRequired[ProcessingTier]
+    processing_choice_copied: NotRequired[bool]
 
 
 class ConfirmedChatUltrafast(TypedDict):
@@ -469,9 +471,10 @@ class Work(WorkLeadFields):
     client_message_id: NotRequired[str]
     place_turn: NotRequired[bool]  # a correspondent's Presence turn: Telegram's owner list leaves it out
     convertible_to_project: NotRequired[bool]  # server truth for Main's 1-click Turn into project & row menu
-    unbound_start: NotRequired[bool]  # an accepted delegate start no engine run answers yet: its Stop is a request
-    # taken against the recorded request and the tree, never against a remote run handle; the remote start's true
-    # fate stays unknown until a stop is confirmed (#3428; ``task_control_menu.js``). Said only when true.
+    unbound_start: NotRequired[bool]  # a work listed for another reason also holds an accepted delegate start no
+    # engine run answers yet: its Stop does not reach that start. The sweep asks the engine to cancel a run it later
+    # binds to it when its starter was cancelled, else that run holds again what accepted it or is listed with Stop
+    # (#3428). Said only when true.
 
 
 class RoomStatus(TypedDict):

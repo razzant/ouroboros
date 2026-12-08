@@ -676,8 +676,8 @@ def _project_row(tid: str, row: dict, event: dict, ready: dict, *, delivery: dic
     from ouroboros.project_completion_facts import recorded_task_name
 
     notice = completion_notice({**event, **row, "terminal_delivery": delivery})
-    excerpt = dialogue._completion_excerpt(row, chat_id=chat_id, salvage_only=True)
-    text = dialogue.QUIET_RUN_HEADLINE if quiet else text + "".join(f" {part}" for part in (verdict, excerpt) if part)
+    excerpt = "" if quiet else dialogue._completion_excerpt(row, chat_id=chat_id, salvage_only=True)
+    text = dialogue.QUIET_RUN_HEADLINE if quiet and phase == "done" else " ".join(filter(None, (text, verdict, excerpt)))
     from ouroboros.dialogue_provenance import presence_provenance_fields
     from ouroboros.project_placement import had_main_delivery
     from ouroboros.subagent_messages import initiator_meta

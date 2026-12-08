@@ -198,13 +198,13 @@ def pending_round_attempt_prefix(ctx: Any, *, root: pathlib.Path, retry_key_pref
     return rows[-1] if rows else None
 
 
-def pending_preflight_for_call(ctx: Any, *, goal: str, scope: str, review_rebuttal: str) -> Optional[Any]:
-    """Probe the same public preflight identity before a commit's fresh-row check.
+def pending_preflight_for_call(ctx: Any, *, goal: str, scope: str, review_rebuttal: str, frames: Any = None) -> Optional[Any]:
+    """Probe the same public preflight identity before a commit's fresh-row check (``frames``: the exhibit the caller's look carries).
 
     No checkout or operation is created. A missing/unreadable exact match keeps
     the ordinary invalid-catalog refusal before staging.
     """
-    from ouroboros.tools.review_change import _round_sha, _system_repo, parse_request
+    from ouroboros.tools.review_change import _round_sha, _system_repo, parse_request, review_frames
     from ouroboros.tools.review_subject import ReviewSubjectSpec, freeze_subject, review_retry_key
 
     try:
@@ -214,7 +214,7 @@ def pending_preflight_for_call(ctx: Any, *, goal: str, scope: str, review_rebutt
         frozen = freeze_subject(ctx, ReviewSubjectSpec(root_kind="system_repo", root=str(root),
                                                        kind="worktree", surface="preflight"))
         return pending_round_attempt(ctx, root=root, retry_key=review_retry_key(
-            frozen, round_sha=_round_sha(request, frozen)))
+            frozen, round_sha=_round_sha(request, frozen, review_frames.frames_digest(frames))))
     except (OSError, ValueError, RuntimeError):
         return None
 

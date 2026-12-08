@@ -266,6 +266,9 @@ class MemoryViewSnapshot:
     owner_words: str = ""  # the rendered block of the owner's words that caused a helper's work
     owner_words_sources: Dict[str, Any] = dataclasses.field(default_factory=dict)  # captured beside that block, never rendered
     waiting: Dict[str, Any] = dataclasses.field(default_factory=dict)
+    # A default child's start at its parent's level of my story (``memory_floor.story_floor_of``, owner, 6 Dec 2026),
+    # read by every start walk (``memory_floor.inherited_pairs``); empty in every other view.
+    story_floor: Dict[str, Any] = dataclasses.field(default_factory=dict)
     # The newest chronicle record this capture read (its marks among them); later mark changes reach a running
     # focus's tail (``mark_anchors.append_mark_changes``). None: the view read no chronicle. It rides beside the view
     # (``context_fit.ContextCore.memory_view_sequence``), never in ``snapshot_json``: a record no section shows moves
@@ -309,10 +312,11 @@ def snapshot_json(snapshot: MemoryViewSnapshot) -> str:
     """Canonical JSON of captured plain data, excluding render caches and the capture's journal boundary."""
     def fields(value: Any) -> Dict[str, Any]:
         if dataclasses.is_dataclass(value) and not isinstance(value, type):
-            # Empty governing coordinates add no fact: such a view keeps its earlier canonical bytes and hash.
+            # Empty governing coordinates or an empty story floor add no fact: such a view keeps its earlier canonical
+            # bytes and hash.
             return {field.name: getattr(value, field.name) for field in dataclasses.fields(value)
                     if not (isinstance(value, MemoryViewSnapshot) and (field.name == "chronicle_sequence" or
-                            field.name == "owner_words_sources" and not value.owner_words_sources))}
+                            field.name in ("owner_words_sources", "story_floor") and not getattr(value, field.name)))}
         raise TypeError(f"Object of type {type(value).__name__} is not JSON serializable")
 
     return json.dumps(snapshot, default=fields, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
@@ -804,8 +808,8 @@ def _capture_room(store: ChronicleStore, root: pathlib.Path, spec: ViewSpec, lab
                   gaps: Optional[Mapping[str, set]] = None, *, summaries: Mapping[str, Any]) -> Dict[str, Any]:
     """The current room: head, standing facts, page (retold records, pages under parts, notes), origins, lanes. A record
     whole in my story is not retold; a selected account carries its records, a part its members, at their source readers
-    (``told`` counts them, ``told_here`` names them, folded records too). With a story, a standing part (the mind's, or a
-    helper's draft not pending as a candidate) stands for its members as there, keeping period and address (``standing``)."""
+    (``told`` counts them, ``told_here`` names them, folded records too). A standing part (the mind's, or a helper's
+    draft not pending as a candidate) stands for its members as in my story, keeping period and address (``standing``)."""
     room = str(spec.room_id)
     records = store.room_records(room)
     whole = {e["id"] for e in story if e.get("kind") == "legacy" and e.get("text") and not e.get("told_by")}
@@ -848,7 +852,7 @@ def _capture_room(store: ChronicleStore, root: pathlib.Path, spec: ViewSpec, lab
         facts["under_parts"] = [own.get(record["id"]) or {"id": record["id"], "kind": record["kind"], "part": record["folded_into"],
                                  "period": _period((p := memory_inventory.record_period(store, record, units)).span, p.note()),
                                  "text": str(record.get("current_text") or ""), "revision": record["revision"],
-                                 **({"standing": True} if spec.story and record["folded_into"] in standing else {})}
+                                 **({"standing": True} if record["folded_into"] in standing else {})}  # every view, a storyless nanny's too (owner, 6 Dec 2026)
                                 for record in (records if spec.story else store.pages_of_room(room)) if record["kind"] in ("page", "part") and record["id"] not in told and (record.get("folded_into") or record["id"] in own)]
         facts["notes"] = list(notes.get(room, ()))
         main = room == MAIN_ROOM and spec.role != "nanny"  # Main's page carries the room-less retellings too
@@ -1164,7 +1168,7 @@ def _rows_line(room: Mapping[str, Any], items: List[Dict[str, Any]]) -> str:
 
 def _story_line(items: List[Dict[str, Any]]) -> str:
     return (f"{len(items)} older pages and parts by address, {items[0]['period']} → {items[-1]['period']}; "
-            "memory_read(story=true, start=0) lists every id and its exact reader.")
+            "memory_read(story=true, start=0) lists every current id and its exact reader.")
 
 
 def _facts_line(room: Mapping[str, Any], items: List[Dict[str, Any]]) -> str:

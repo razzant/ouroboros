@@ -625,7 +625,7 @@ export function taskPresentation(phase = 'working', quietEffective = false) {
                     : 'working';
     const english = { done: 'Done', warn: 'Done with warnings', cancelled: 'Stopped', error: 'Failed', working: 'Working' }[word];
     // The English twin of project_dialogue.OUTCOME_PHASE_HEADLINE; an install language reads it by code.
-    return { phase: normalizedPhase, headline: quietEffective === true
+    return { phase: normalizedPhase, headline: quietEffective === true && word === 'done'
         ? tr('task.headline.quiet', 'Done · no message') : tr(`task.headline.${word}`, english) };
 }
 
@@ -1050,7 +1050,7 @@ export function taskTerminalSummary(evt = {}) {
     const record = normalizeTaskTerminalRecord(evt);
     const knownStatus = String(record?.status || record?.outcome_axes?.lifecycle?.status || '').toLowerCase();
     const observedOutcome = OBSERVED_OUTCOME_STATUSES.has(knownStatus) ? outcome : '';
-    const quiet = terminal && evt.quiet_effective === true;
+    const quiet = terminal && evt.quiet_effective === true && outcome === 'done';  // a quiet run that ended otherwise keeps its cause
     const presentation = taskPresentation(terminal ? outcome : 'working', quiet);
     const body = quiet ? '' : [taskStoppedWithSummary(evt) ? OWNER_STOP_DETAIL_MARKER : '', taskReasonDetail(evt),
         reasonCodesNote(taskReasonCodes(evt)), heldCallsLine(record?.outcome_axes?.execution),  // here alone (owner 11.11, A)

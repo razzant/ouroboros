@@ -1501,7 +1501,7 @@ def process_tool_results(
             "tool_call_id": exec_result["tool_call_id"],
             "content": shown_result,
             TOOL_RESULT_RECORD_KEY: make_tool_result_record(
-                exec_result, shown_result, facts=typed_result_facts(exec_result),
+                exec_result, shown_result, facts=typed_result_facts(exec_result, whole=not result_partial),
                 source_ref=result_source_ref),
         })
         note_contribution(ctx, messages[-1], 'result_selection', form=(

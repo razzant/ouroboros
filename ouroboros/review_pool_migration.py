@@ -226,10 +226,9 @@ def _validate_concrete_session_target(route: RouteSpec, where: str) -> None:
 
 
 def _row_processing(document: Mapping[str, Any], raw: Any = None, *, role: str = "") -> str:
-    """Authored row / role / global precedence resolved on the DOCUMENT plane."""
+    """Authored row / role / retired-global precedence on the DOCUMENT plane."""
     return resolve_processing_preference(
-        role, override=normalize_processing_preference(raw) or None, settings=dict(document),
-    )
+        role, override=normalize_processing_preference(raw) or None, settings=dict(document), strict_retired=False)
 
 
 def _resolve_actor_slot(
@@ -736,8 +735,7 @@ def _row_engine(document: Mapping[str, Any], row: Mapping[str, Any]) -> tuple:
     """A catalog row's execution identity plus delivery, compared against ``Seat.engine()``."""
     route = _row_route(row)
     effort = str(row.get("effort") or "").strip().lower() or compound_session_effort(route)
-    processing = resolve_processing_preference(
-        override=normalize_processing_preference(row.get("processing_preference")) or None, settings=dict(document))
+    processing = _row_processing(document, row.get("processing_preference"))
     if route.is_session:
         delivery, access = DELIVERY_SESSION, str(row.get("access") or "full")
     else:
@@ -957,7 +955,7 @@ class _Pool:
         if source_row is not None:
             processing = str(source_row.get("processing_preference") or "")
         else:
-            inherited = resolve_processing_preference("", settings=dict(self.document))
+            inherited = _row_processing(self.document)
             processing = seat.processing_preference if seat.processing_preference != inherited else ""
         row_id = self.next_id()
         payload: Dict[str, Any] = {
