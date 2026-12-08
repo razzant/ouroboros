@@ -27,6 +27,7 @@ from ouroboros.llm_messages import (
     strip_empty_sdk_fields, system_spans,
 )
 from ouroboros.reasoning_artifacts import redundant_reasoning_text
+from ouroboros.local_request_pages import paged_route_system
 from ouroboros.openai_responses import (
     REPLY_FACT_KEYS, attach_reply_facts, completion_view, responses_payload, responses_route,
 )
@@ -182,7 +183,7 @@ def project_route_system(target: Dict[str, Any], messages: List[Dict[str, Any]],
     that asked for an hour as ``system_cache_first_1h``) for the send-time finalizer; the built-in model's sender
     folds its own copy (``llm_local``). The turn order a strict template accepts is joined later, on the send copy's
     rows (``_build_remote_kwargs``), where its first repair joins it too (``local_role_order``). ``layered``: the
-    local server's paged form (``paged_route_system``); every count and fit prices the one notice."""
+    local server's paged form (``local_request_pages.paged_route_system``); every count and fit prices the one notice."""
     target.pop("wire_layout", None)  # a reused target keeps no earlier build's shape, whichever route it now takes
     if not local_server_route(target):
         return _project_openai_family_system(target, messages)
@@ -201,24 +202,6 @@ def project_route_system(target: Dict[str, Any], messages: List[Dict[str, Any]],
     if layout:
         target["wire_layout"] = layout
     return projected
-
-
-def paged_route_system(target: Dict[str, Any], messages: List[Dict[str, Any]], tools: Any,
-                       max_tokens: int) -> List[Dict[str, Any]]:
-    """``project_route_system`` for a send: a local server's paged form (``local_request_pages``) where the send may
-    take it (``pages_allowed``: no strict template, no size recovery's retry) and the admission's own
-    check passes it (``llm_attempt.pages_fit``), else the one notice."""
-    from ouroboros.llm_attempt import pages_fit
-    from ouroboros.local_request_pages import pages_allowed
-    from ouroboros.local_role_order import alternating_route
-
-    if not local_server_route(target) or not pages_allowed(alternating_route(target, "/v1")):
-        return project_route_system(target, messages)
-    paged = project_route_system(target, messages, layered=True)
-    if "pieces" in ((target.get("wire_layout") or {}).get("notice") or {}) and not pages_fit(
-            target, {"messages": paged, "tools": tools or [], "max_tokens": max_tokens}):
-        return project_route_system(target, messages)
-    return paged
 
 
 def _tool_cache_marks(messages: List[Dict[str, Any]], sent: List[Dict[str, Any]]) -> List[list]:

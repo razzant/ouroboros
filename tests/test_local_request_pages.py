@@ -306,7 +306,7 @@ def test_the_turns_words_and_its_glued_rows_are_found_in_its_message():
 
 def test_a_strict_route_and_a_go_template_take_the_one_notice_decided_before_the_copy(monkeypatch):
     from ouroboros import llm_ollama_wire, local_role_order
-    from ouroboros.llm_openai_compatible import paged_route_system
+    from ouroboros.local_request_pages import paged_route_system
 
     room, pages = _room()
     canonical = [_system(room, pages), {"role": "user", "content": SAID}, MANIFEST]

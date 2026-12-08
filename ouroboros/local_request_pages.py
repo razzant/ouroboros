@@ -55,6 +55,24 @@ def pages_allowed(strict: bool) -> bool:
     return not (strict or getattr(current_physical_attempt_context(), "automatic_pass_used", False))
 
 
+def paged_route_system(target: Dict[str, Any], messages: List[Dict[str, Any]], tools: Any,
+                       max_tokens: int) -> List[Dict[str, Any]]:
+    """``llm_openai_compatible.project_route_system`` for a send: a local server's paged form where the send may take
+    it (``pages_allowed``: no strict template, no size recovery's retry) and the admission's own check passes it
+    (``llm_attempt.pages_fit``), else the one notice."""
+    from ouroboros.llm_attempt import pages_fit
+    from ouroboros.llm_openai_compatible import local_server_route, project_route_system
+    from ouroboros.local_role_order import alternating_route
+
+    if not local_server_route(target) or not pages_allowed(alternating_route(target, "/v1")):
+        return project_route_system(target, messages)
+    paged = project_route_system(target, messages, layered=True)
+    if "pieces" in ((target.get("wire_layout") or {}).get("notice") or {}) and not pages_fit(
+            target, {"messages": paged, "tools": tools or [], "max_tokens": max_tokens}):
+        return project_route_system(target, messages)
+    return paged
+
+
 def one_notice_of(failed: Any, request: Any) -> bool:
     """Whether ``request`` takes the one notice where ``failed`` was a paged copy (``paged_capture``): the same view
     without its frames, the smaller copy of size recovery's own comparison in the refusal's round (whatever its first
