@@ -10,7 +10,8 @@ puts back the deepest state that is still a prefix of the live sequence and of t
 saves the states it passes. The prompt is the vendor's own. The reply equals a cold read in the same segments;
 against the vendor's one long read its numbers differ slightly, as between two batch sizes. A state that does not
 go back, a read of this layer that raises, a prompt the vendor rendered differently and a generation that is not a
-chat drop the states, and the vendor serves the call as it does without them.
+chat drop the states, and the vendor serves the call as it does without them. A generation whose client has gone stops
+between two batches and keeps them (``GenerationAbandoned``).
 
 Memory: one buffer a state, written in place, and the tokens it stands behind, at most
 ``OUROBOROS_LOCAL_CACHE_MAX_MIB`` together at every moment in the process (160 by default, 0 turns the reuse off). The
@@ -20,6 +21,7 @@ before it held. Short of memory the states shrink ``H0+G -> G -> none`` for the 
 written to disk, and all of it ends with the server process."""
 
 import contextlib
+import contextvars
 import ctypes
 import json
 import os
@@ -38,6 +40,23 @@ _PROBES = ("\u2060__ob_probe__", "\u2061__ob_probe_alt__")  # two first characte
 _CACHE_ATTRIBUTE = "_ouroboros_checkpoints"
 _NO_STATS = {"id": None, "cache_n": 0, "prompt_n": 0, "prompt_ms": 0.0, "save_ms": 0.0, "restore_ms": 0.0,
              "tokenize_ms": 0.0, "reason": "inactive", "slots": {}, "bytes": 0}
+# The request being served: an event ``local_model_server.TemplateArgumentsCarrier`` sets when its client closes the
+# connection; ``None`` outside a request. Here, below the server, so this layer reads it without importing the server.
+CLIENT_GONE: contextvars.ContextVar = contextvars.ContextVar("ouroboros_client_gone", default=None)
+
+
+class GenerationAbandoned(Exception):
+    """The client of the request being served has gone, so its generation stopped before a batch of ``Llama.eval``
+    (``local_model_server.install_abandoned_request_stop``). The live sequence ends at a complete batch, the states
+    behind it stay valid, and nothing is read again for it: this layer lets it pass instead of reading the whole
+    prompt as it does after a failed read."""
+
+
+def stop_if_client_gone() -> None:
+    """Raise ``GenerationAbandoned`` when the client of the request being served has gone (``CLIENT_GONE``)."""
+    gone = CLIENT_GONE.get()
+    if gone is not None and gone.is_set():
+        raise GenerationAbandoned("the client closed its connection")
 
 
 def cache_max_mib(environ: Mapping[str, str]) -> int:
@@ -316,7 +335,9 @@ def _finish(cache: PartialCheckpointCache, plan: CheckpointPlan, reply: Any = No
 def _prefill(llama: Any, cache: PartialCheckpointCache, plan: CheckpointPlan, tokens) -> tuple[int, str]:
     """Bring the live sequence to the deepest point of ``tokens`` (the plan's prompt) that needs no reading, save
     the states of the boundaries behind it, and say how many tokens are kept and why. Token ids are compared as
-    buffers (the library's ``input_ids``, ``array("i")``), never as Python lists of them."""
+    buffers (the library's ``input_ids``, ``array("i")``), never as Python lists of them. A request whose client has
+    gone touches nothing: it stops before the memory is trimmed, put back or emptied, and before a state is saved."""
+    stop_if_client_gone()
     prompt, stats = memoryview(plan.prompt), plan.stats
     live = common_prefix(memoryview(llama.input_ids)[:llama.n_tokens], prompt)
     cache.prune_stale(prompt)
@@ -338,6 +359,7 @@ def _prefill(llama: Any, cache: PartialCheckpointCache, plan: CheckpointPlan, to
     saving = 0.0
     for boundary, role in sorted((at, role) for role, at in plan.bps.items() if llama.n_tokens < at < len(prompt)):
         llama.eval(tokens[llama.n_tokens:boundary])
+        stop_if_client_gone()
         clock = time.perf_counter()
         cache.save_role(llama, role, boundary, plan.prompt)
         saving += time.perf_counter() - clock
@@ -354,6 +376,8 @@ def _generate_with_plan(vendor, llama, cache: PartialCheckpointCache, plan: Chec
         else:  # the vendor's render differs (a template that reads the clock): how much it reads is its own matter
             cache.invalidate_all("render_mismatch")
             stats.update(reason="render_mismatch", prompt_n=None)
+    except GenerationAbandoned:
+        raise  # its client is gone: the memory ends at a complete batch, the states stay, nothing more is read
     except Exception as error:  # the vendor reads the whole prompt
         cache.invalidate_all("prefill_failed")
         llama.reset()
@@ -410,6 +434,9 @@ def _stream(chunks, cache: PartialCheckpointCache, plan: CheckpointPlan):
     try:
         for last in chunks:
             yield last
+    except GenerationAbandoned:
+        plan.stats["abandoned"] = True
+        raise
     finally:
         with contextlib.suppress(Exception):
             chunks.close()
@@ -436,7 +463,9 @@ def serve_chat(call, chat_formatter, template_arguments: Mapping, *, llama, mess
     cache.pending = cache.serving = plan
     try:
         reply = call()
-    except BaseException:
+    except BaseException as error:
+        if isinstance(error, GenerationAbandoned):
+            plan.stats["abandoned"] = True
         _finish(cache, plan)
         raise
     if stream and not isinstance(reply, Mapping):

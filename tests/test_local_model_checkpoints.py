@@ -1105,3 +1105,221 @@ def test_a_plan_no_one_read_serves_only_a_generation_of_the_very_same_tokens(sta
     assert text == stand_in.Llama().create_completion(foreign, max_tokens=3)["choices"][0]["text"]
     assert cache.pending is None and cache.valid_slots() == {} and model.ctx.restores == 1
     assert cache.last["reason"] == "render_mismatch"
+
+
+# 5. A request whose client has gone stops before its next batch (``local_model_server.install_abandoned_request_stop``).
+
+
+def _leaves_after(model, decoded: int, gone):
+    """The client leaves once the memory holds ``decoded`` more tokens than now: the event the carrier would set."""
+    target, vendor = model.ctx.decoded + decoded, model.ctx.decode
+
+    def decode(tokens, n_past):
+        vendor(tokens, n_past)
+        if model.ctx.decoded >= target:
+            gone.set()
+
+    model.ctx.decode = decode
+
+
+def test_a_request_whose_client_left_stops_at_a_batch_keeps_its_states_and_the_next_reads_on(stand_in):
+    """Two batches into the read of the second chat its client leaves: the read stops before the third, the live
+    sequence ends at a whole batch with the memory beside it, the state of the shared system part stays, nothing is
+    reset or read for it, and its numbers say it was abandoned. The same chat again reads on from there and answers
+    as a cold model does."""
+    import threading
+
+    local_model_server.install_abandoned_request_stop(stand_in.Llama)
+    model = stand_in.Llama()
+    model.n_batch = 4
+    stand_in.chat(model, _conversation("first"))
+    cache = getattr(model, checkpoints._CACHE_ATTRIBUTE)
+    boundary, resets, saves = cache.slots["H0"].n_tokens, model.resets, model.ctx.saves
+    second = _conversation("And the second question, a longer one?")
+    gone = threading.Event()
+    _leaves_after(model, 2 * model.n_batch, gone)
+    token = checkpoints.CLIENT_GONE.set(gone)
+    try:
+        with pytest.raises(checkpoints.GenerationAbandoned):
+            stand_in.chat(model, second)
+    finally:
+        checkpoints.CLIENT_GONE.reset(token)
+    assert model.n_tokens == boundary + 2 * model.n_batch and len(model.ctx.cells) == model.n_tokens
+    assert model.resets == resets and model.ctx.saves == saves  # no state of a half-read boundary
+    assert cache.valid_slots() == {"H0": boundary} and cache.last["abandoned"] is True
+    assert cache.last["reason"] == "not_generated" and cache.serving is None and cache.pending is None
+    read = model.n_tokens
+    again = stand_in.chat(model, second)
+    assert _text(again) == _text(stand_in.chat(stand_in.Llama(), second))
+    assert _cached(again) == read and cache.last["reason"] == "continuation" and model.resets == resets
+
+
+def test_a_reply_whose_client_left_stops_at_its_next_token(stand_in):
+    """Generated tokens pass ``eval`` one at a time: a client gone after the first token ends the reply there."""
+    import threading
+
+    local_model_server.install_abandoned_request_stop(stand_in.Llama)
+    model = stand_in.Llama()
+    model.n_batch = 4
+    messages = _conversation("first")
+    gone = threading.Event()
+    vendor_sample = model.ctx.sample
+
+    def sample():
+        gone.set()  # the client leaves while its first token is sampled
+        return vendor_sample()
+
+    model.ctx.sample = sample
+    token = checkpoints.CLIENT_GONE.set(gone)
+    try:
+        with pytest.raises(checkpoints.GenerationAbandoned):
+            stand_in.chat(model, messages, max_tokens=6)
+    finally:
+        checkpoints.CLIENT_GONE.reset(token)
+    assert model.n_tokens == len(model.prompts[-1])  # the sampled token was never read: the reply ended before it
+    assert getattr(model, checkpoints._CACHE_ATTRIBUTE).last["abandoned"] is True
+
+
+def test_outside_a_served_request_the_read_is_the_vendors_own(stand_in):
+    """A call no carrier bound (a direct vendor launch, a test) reads as the vendor does: one call, every token."""
+    local_model_server.install_abandoned_request_stop(stand_in.Llama)
+    installed = stand_in.Llama.eval
+    local_model_server.install_abandoned_request_stop(stand_in.Llama)  # once
+    assert stand_in.Llama.eval is installed and installed.__wrapped__ is FakeLlama.eval
+    model, reads = stand_in.Llama(), []
+    model.n_batch, vendor = 4, model.ctx.decode
+    model.ctx.decode = lambda tokens, n_past: reads.append(len(tokens)) or vendor(tokens, n_past)
+    reply = stand_in.chat(model, _conversation("first"))
+    assert _text(reply) == _text(stand_in.chat(stand_in.Llama(), _conversation("first")))
+    assert max(reads) > model.n_batch  # never cut into batches
+
+
+def test_the_carrier_marks_its_request_when_the_client_disconnects_and_replays_the_body_first():
+    """The ASGI carrier reads the body, replays it to the app, and keeps the server's next message for itself: the
+    client's ``http.disconnect`` sets the request's event and reaches the app through ``receive`` as before. A request
+    whose client stays leaves the event unset and the watch ends with the request."""
+    import asyncio
+
+    seen = {}
+
+    async def app(scope, receive, send):
+        seen["body"] = await receive()
+        gone = checkpoints.CLIENT_GONE.get()
+        seen["set_before"] = gone.is_set()
+        if scope["path"] == "/stays":
+            return
+        seen["next"] = await receive()
+        seen["set_after"] = gone.is_set()
+
+    async def serve(path, leaves):
+        messages = [{"type": "http.request", "body": b'{"messages": []}', "more_body": False}]
+        left = asyncio.Event()
+
+        async def receive():
+            if messages:
+                return messages.pop(0)
+            if leaves:
+                await asyncio.sleep(0.05)
+                left.set()
+                return {"type": "http.disconnect"}
+            await asyncio.Event().wait()  # a client that stays: the server's receive never returns
+
+        carrier = local_model_server.TemplateArgumentsCarrier(app)
+        await asyncio.wait_for(carrier({"type": "http", "method": "POST", "path": path}, receive, None), 5)
+        assert checkpoints.CLIENT_GONE.get() is None
+        return left.is_set()
+
+    assert asyncio.run(serve("/leaves", True)) is True
+    assert seen == {"body": {"type": "http.request", "body": b'{"messages": []}', "more_body": False},
+                    "set_before": False, "next": {"type": "http.disconnect"}, "set_after": True}
+    seen.clear()
+    assert asyncio.run(serve("/stays", False)) is False
+    assert seen == {"body": {"type": "http.request", "body": b'{"messages": []}', "more_body": False},
+                    "set_before": False}
+
+
+def test_a_request_whose_client_left_before_its_read_touches_no_memory_and_no_state(stand_in):
+    """A request whose client left while it waited (behind another generation, for the server's lock) stops before the
+    memory is trimmed, a state is put back or dropped, or the model is reset: the next chat finds the memory and every
+    state as the last one left them, the one this request's prompt does not share included."""
+    import threading
+
+    local_model_server.install_abandoned_request_stop(stand_in.Llama)
+    model = stand_in.Llama()
+    model.n_batch = 4
+    stand_in.chat(model, _conversation("first"))
+    cache = getattr(model, checkpoints._CACHE_ATTRIBUTE)
+
+    def held():
+        return (model.n_tokens, list(model.ctx.cells), model.resets, model.ctx.restores, model.ctx.saves,
+                cache.valid_slots())
+
+    before = held()
+    assert set(before[-1]) == {"H0", "G"}  # the reply opening's state is the first chat's own: another prompt drops it
+    gone = threading.Event()
+    gone.set()
+    token = checkpoints.CLIENT_GONE.set(gone)
+    try:
+        with pytest.raises(checkpoints.GenerationAbandoned):
+            stand_in.chat(model, _conversation("another question entirely"))
+    finally:
+        checkpoints.CLIENT_GONE.reset(token)
+    assert held() == before and cache.last["abandoned"] is True and cache.serving is None
+
+
+def test_a_boundary_read_after_its_client_left_saves_no_state(stand_in):
+    """The read up to a boundary ends just as the client leaves: no state is saved for a request no one waits for
+    (saving copies the state while the model is held), and the live sequence keeps what was read."""
+    import threading
+
+    messages = _conversation("first")
+    reference = stand_in.Llama()
+    stand_in.chat(reference, messages)
+    boundary = getattr(reference, checkpoints._CACHE_ATTRIBUTE).slots["H0"].n_tokens
+    local_model_server.install_abandoned_request_stop(stand_in.Llama)
+    model = stand_in.Llama()
+    model.n_batch = 4
+    gone = threading.Event()
+    _leaves_after(model, boundary, gone)  # during the read's last batch: no batch is left to check before
+    token = checkpoints.CLIENT_GONE.set(gone)
+    try:
+        with pytest.raises(checkpoints.GenerationAbandoned):
+            stand_in.chat(model, messages)
+    finally:
+        checkpoints.CLIENT_GONE.reset(token)
+    cache = getattr(model, checkpoints._CACHE_ATTRIBUTE)
+    assert model.ctx.saves == 0 and cache.valid_slots() == {} and model.n_tokens == boundary
+
+
+def test_a_stream_whose_client_left_ends_quietly_after_the_chunks_it_gave(stand_in):
+    """The served chat ends a stream where its client left (``local_model_server._until_abandoned``): llama-cpp-python
+    0.3.38 generates a stream inside its event publisher, where the error would print a trace for no one. Its numbers
+    still say it was abandoned; a request that is not a stream keeps the error, which its route answers 499."""
+    import threading
+
+    local_model_server.install_abandoned_request_stop(stand_in.Llama)
+    model = stand_in.Llama()
+    model.n_batch = 4
+    gone = threading.Event()
+    token = checkpoints.CLIENT_GONE.set(gone)
+    try:
+        stream = stand_in.chat(model, _conversation("first"), stream=True, max_tokens=6)
+        first = next(stream)
+        gone.set()  # the client leaves after its first chunk
+        rest = list(stream)
+        with pytest.raises(checkpoints.GenerationAbandoned):
+            stand_in.chat(model, _conversation("first"), max_tokens=6)
+    finally:
+        checkpoints.CLIENT_GONE.reset(token)
+    assert first["choices"][0]["delta"]["content"] and rest == []
+    assert getattr(model, checkpoints._CACHE_ATTRIBUTE).last["abandoned"] is True
+
+
+def test_the_vendor_still_generates_a_stream_inside_its_event_publisher():
+    """The reason for ``_until_abandoned``, on llama-cpp-python 0.3.38's own server: the stream is iterated inside the
+    publisher, whose only quiet end is a cancellation, so any other error there is the ASGI application's. Skips where
+    the vendor package is absent; recheck on a vendor upgrade."""
+    app = pytest.importorskip("llama_cpp.server.app")
+    source = inspect.getsource(app.get_event_publisher)
+    assert "iterate_in_threadpool(iterator)" in source and "except anyio.get_cancelled_exc_class()" in source
+    assert "except Exception" not in source

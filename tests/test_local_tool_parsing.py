@@ -2337,6 +2337,38 @@ def test_a_request_the_servers_model_refuses_is_answered_422_without_its_input(m
     install_validation_refusal()  # a vendor without this wrapper starts as it is, its answers its own
 
 
+def test_a_generation_whose_client_left_is_answered_499_before_the_vendors_wrapper(monkeypatch):
+    """A generation stopped because its client closed the connection (``install_abandoned_request_stop``) is answered
+    499 by the server's own wrapper: the vendor's would print a trace and make it a 500 for no one."""
+    from ouroboros.local_model_checkpoints import GenerationAbandoned
+    from ouroboros.local_model_server import install_validation_refusal
+
+    _RequestValidationError, RouteErrorHandler = _vendor_error_modules(monkeypatch)
+    install_validation_refusal()
+    for body in (None, object()):  # before the vendor's own patterns too
+        status, answer = RouteErrorHandler().error_message_wrapper(
+            error=GenerationAbandoned("the client closed its connection"), body=body)
+        assert (status, answer["type"], answer["message"]) == (
+            499, "client_closed_request", "the client closed its connection")
+
+
+def test_on_the_vendors_own_server_code_an_abandoned_generation_prints_no_trace(monkeypatch, capsys):
+    """The same answer on llama-cpp-python 0.3.38's own ``RouteErrorHandler``, whose wrapper prints a trace for every
+    error it does not recognize. Skips where the vendor package is absent."""
+    errors = pytest.importorskip("llama_cpp.server.errors")
+    pytest.importorskip("fastapi.exceptions")
+    from ouroboros.local_model_checkpoints import GenerationAbandoned
+    from ouroboros.local_model_server import install_validation_refusal
+
+    monkeypatch.setattr(errors.RouteErrorHandler, "error_message_wrapper",
+                        errors.RouteErrorHandler.error_message_wrapper)  # put back after the test
+    install_validation_refusal()
+    status, answer = errors.RouteErrorHandler.error_message_wrapper(
+        SimpleNamespace(pattern_and_formatters={}), error=GenerationAbandoned("the client closed its connection"),
+        body=None)
+    assert status == 499 and answer["type"] == "client_closed_request" and capsys.readouterr().err == ""
+
+
 def test_the_422_is_a_bad_request_the_loop_does_not_repeat_and_reads_no_size_from(monkeypatch):
     """Through the SDK's own errors: the 422 is a bad request, sent once (the loop's 422 rule), and its words read as no
     size refusal even at any status (the built-in lane's reading); the same refusal quoting its input would read as one.
