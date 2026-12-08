@@ -1307,7 +1307,8 @@ def owned_engine_version() -> str:
 
 def read_owned_gateway(*, timeout_sec: Optional[float] = None) -> Any:
     """Connect to the owned engine for metadata, without starting or repairing it (owned-only
-    discovery; callers own close(); an attach-only selection records no stop target)."""
+    discovery; callers own close(); an attach-only selection records no stop target). The
+    gateway's ``serving_mode`` is the handshake's: ``recovery_only`` answers, admitting no work yet."""
     from ouroboros.gateways.claudexor import ClaudexorGateway, discover_daemon_at
 
     home = attach_home()
@@ -1315,7 +1316,8 @@ def read_owned_gateway(*, timeout_sec: Optional[float] = None) -> Any:
     gateway = ClaudexorGateway(endpoint)
     try:
         body = gateway.handshake(**({"timeout_sec": timeout_sec} if timeout_sec is not None else {}))
-        if _handshake_serving_mode(body) != "recovery_only":
+        gateway.serving_mode = _handshake_serving_mode(body)
+        if gateway.serving_mode != "recovery_only":
             from ouroboros.harness_program_facts import engine_ready
             engine_ready(gateway)
         if home is None:

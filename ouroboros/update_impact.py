@@ -90,11 +90,11 @@ def engine_impact(repo_dir, sha: str, *, unresolved: str = "") -> dict:
     confirmed (never a refusal): the pin rule's transition for the target's pin against one attach-only handshake
     (never a start; bounded like the Restart Claudexor preview's, so a dialog never waits on a wedged engine; none
     without a target pin to compare), and the lines it says (``engine_pin_lines``: none for a fresh home or an
-    unchanged or forward pin). This process's pin answers for an engine that did not answer; the Main chat's route says
-    whether Main goes silent with it. A read that leaves the effect unknown (a home whose descriptor cannot be
-    examined, a target that could not be resolved, ``unresolved`` being why, or whose pin could not be read, this
-    process's pin behind a silent engine) is said as such (``unchecked_lines``). Never raises: what could not be read
-    is ``error``."""
+    unchanged or forward pin). This process's pin answers for an engine that did not answer or answered in journal
+    recovery (``recovery_only``: never said to be serving); the Main chat's route says whether Main goes silent with
+    it. A read that leaves the effect unknown (a home whose descriptor cannot be examined, a target that could not be
+    resolved, ``unresolved`` being why, or whose pin could not be read, this process's pin behind a silent engine) is
+    said as such (``unchecked_lines``). Never raises: what could not be read is ``error``."""
     from ouroboros.claudexor_daemon import owned_daemon_provisioned, read_owned_gateway
     from ouroboros.claudexor_runtime import get_runtime_manager
     from ouroboros.gateways.claudexor import SHORT_POLL_TIMEOUT_SEC
@@ -115,8 +115,10 @@ def engine_impact(repo_dir, sha: str, *, unresolved: str = "") -> dict:
     if provisioned and pin is not None:
         try:
             with read_owned_gateway(timeout_sec=SHORT_POLL_TIMEOUT_SEC) as gateway:
+                if getattr(gateway, "serving_mode", "") == "recovery_only":  # it answers, but is not serving yet
+                    raise RuntimeError("the owned engine is in recovery_only mode")
                 serving = (gateway.engine_version, gateway.engine_build_sha)
-        except Exception as exc:  # the engine did not answer: this process's pin says what the pins show
+        except Exception as exc:  # not answering, or not serving: this process's pin says what the pins show
             errors.append(str(exc))
             try:
                 current = get_runtime_manager().pin

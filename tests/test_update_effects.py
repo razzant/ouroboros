@@ -283,6 +283,48 @@ def test_restore_reads_the_target_pin_against_one_attach_only_handshake(scene, m
     assert stops == []
 
 
+@pytest.mark.parametrize("mode", ["recovery_only", "normal"])
+def test_an_engine_in_journal_recovery_is_never_said_to_be_serving(scene, monkeypatch, mode):
+    """Astra rv6 R2: a handshake in ``recovery_only`` mode proves a reachable engine that admits no work yet; the real
+    read seam (``read_owned_gateway``) keeps that mode on the gateway, and the preview says what the pins show, never
+    "is serving now". A normal handshake is the serving engine's."""
+    from types import SimpleNamespace
+
+    from ouroboros import claudexor_runtime
+    from ouroboros.gateways import claudexor as wire
+
+    repo, plan, _stops = scene  # the target pins 4.6.0
+
+    class Answering(Gateway):  # the wire client, answering one handshake in ``mode``
+        def __init__(self, _endpoint):
+            super().__init__(("4.7.0", "b" * 40))
+
+        def handshake(self, **_kw):
+            return {"compatible": True, "protocolMajor": 3, "servingMode": mode,
+                    "engine": {"version": "4.7.0", "sha": "b" * 40}}
+
+        def close(self):
+            self.closed = True
+
+    monkeypatch.setattr(claudexor_daemon, "attach_home", lambda: None)
+    monkeypatch.setattr(wire, "discover_daemon_at", lambda _home: SimpleNamespace(host="127.0.0.1", port=9))
+    monkeypatch.setattr(wire, "ClaudexorGateway", Answering)
+    monkeypatch.setattr("ouroboros.harness_program_facts.engine_ready", lambda _gateway: None)
+    monkeypatch.setattr(claudexor_daemon, "get_owned_daemon",
+                        lambda: SimpleNamespace(_remember_stop_targets=lambda _endpoint: None))
+    monkeypatch.setattr(claudexor_runtime, "get_runtime_manager", lambda: SimpleNamespace(pin=_pin("4.7.0")))
+    monkeypatch.setattr(update_impact, "main_on_owned_engine", lambda: None)
+    impact = update_impact.engine_impact(repo, plan["target_sha"])
+    assert ("is serving now" in " ".join(impact["lines"])) is (mode == "normal")
+    if mode == "normal":
+        assert impact["serving"] == {"version": "4.7.0", "build_sha": "b" * 40} and impact["error"] == ""
+    else:
+        assert impact["serving"] is None and "recovery_only" in impact["error"]
+        assert impact["lines"] == ["Current code pins 4.7.0. The selected version pins 4.6.0. The engine's data "
+                                   "minimum could not be checked. If 4.7.0 has opened this data, 4.6.0 cannot start "
+                                   "with it."]
+
+
 @pytest.mark.parametrize("remote_lines", [[], ["build-box: running sessions stop at the restart"]],
                          ids=["computers kept", "computers affected"])
 def test_remote_impact_carries_the_engine_apart_from_connected_computers(scene, monkeypatch, remote_lines):
