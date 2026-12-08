@@ -265,6 +265,27 @@ def test_every_hold_that_offers_resume_closes_with_the_ended_work(env, hold):
     assert _closed(env)["pause_at_close"]["_budget_pause_hold"]["reason"] == hold
 
 
+def test_a_helper_parked_for_a_resume_that_slept_earlier_closes_on_the_first_pass(env):
+    """#4537 keeps #3047: only a closure minted over a stranded sleep is withdrawn by that sleep's recorded wake. A
+    helper parked for a Resume whose stored pause is an earlier sleep it woke from closes at once; it is never captured
+    and given back on every pass (Neon F1)."""
+    _work_root(env.root)
+    earlier = {"pause_id": "slept-1", "state": "resumed", "reason": "sleep", "task_attempt": 1,
+               "sleep": {"mode": "cold", "tasks": [], "runs": [], "wake_at": "2026-12-08T00:00:00+00:00",
+                         "any_mail": True},
+               "sleep_ready": {"reason": "timeout", "observed_at": 100.0},
+               "grant": {"authority": "sleep_readiness", "grant_id": "g1", "consumed_at": 101.0}}
+    write_task_result(env.root, CHILD, "scheduled", root_task_id=ROOT, parent_task_id=ROOT, delegation_role="subagent",
+                      budget_pause=earlier)
+    env.workers.PENDING.append({
+        "id": CHILD, "type": "task", "chat_id": 7, "root_task_id": ROOT, "parent_task_id": ROOT, "_attempt": 2,
+        "delegation_role": "subagent",
+        "_budget_pause_hold": stop_record("saved_work_hold", held_at="2026-12-08T00:00:00+00:00")})
+    assert _sweep(env) == ([CHILD], {CHILD: "cancelled"})
+    _closed(env)
+    assert close_abandoned_helpers() == [], "closed once"
+
+
 def test_a_root_without_task_done_is_read_from_its_durable_end(env):
     """A Presence turn settles its own row; no queue row or ``task_done`` of it ever reaches this pass."""
     _work_root(env.root, _presence_turn={"turn_id": "turn-1"})
@@ -417,6 +438,31 @@ def test_a_ready_sleeper_stays_for_the_wake_pass_and_a_stranded_one_and_a_paused
     assert sorted(minted) == [CHILD, "work-sleeper-2"] and outcomes == {CHILD: "cancelled", "work-sleeper-2": "cancelled"}
     _closed(env)
     _closed(env, "work-sleeper-2")
+
+
+def test_a_torn_or_unreadable_mailbox_keeps_a_stranded_sleeper_and_a_whole_empty_one_closes_it(env, monkeypatch):
+    """Nothing proves a sleeper stranded while its mailbox cannot be read whole: a torn append or a failed read is an
+    unknown, so it stays (a letter may wait there); once the read is whole and finds nothing, it closes."""
+    from ouroboros import owner_mailbox
+
+    _work_root(env.root)
+    _cold_sleeper(env)
+    mailbox = owner_mailbox._mailbox_path(env.root, SLEEPER)
+    mailbox.parent.mkdir(parents=True, exist_ok=True)
+    mailbox.write_text('{"msg_id": "m1", "kind": "task_message", "text": "do not clo', encoding="utf-8")
+    assert _sweep(env) == ([], {}), "a torn mailbox"
+    _retained(env, SLEEPER)
+    mailbox.write_text("", encoding="utf-8")
+
+    def unreadable(path):
+        raise OSError("mailbox unreadable")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(owner_mailbox, "_mail_text", unreadable)
+        assert _sweep(env) == ([], {}), "an unreadable mailbox"
+        _retained(env, SLEEPER)
+    assert _sweep(env) == ([SLEEPER], {SLEEPER: "cancelled"}), "a whole, empty mailbox"
+    _closed(env, SLEEPER)
 
 
 @pytest.mark.parametrize("moment", ["before_write", "inside_write"])

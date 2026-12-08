@@ -185,8 +185,9 @@ def _own_sleep(row: Dict[str, Any]) -> bool:
 def _stranded_sleeper(row: Dict[str, Any], fences: Dict[str, Any], work: List[tuple]) -> bool:
     """A queued child asleep in its own cold sleep that nothing left can wake: its saved selection (the pause row's)
     names no task, run, service or reviewer and no wake time; no readiness is recorded and the wake pass's own read
-    finds none (``sleep_wake._readiness``); it owns no open delegated run or start of unknown outcome (``work``); and
-    only the sleep holds it (no hold, refusal, owner Pause or accepted grant). Every unknown answers False."""
+    finds none (``sleep_wake._readiness``) over a whole mailbox (a torn or failed read proves no emptiness); it owns no
+    open delegated run or start of unknown outcome (``work``); and only the sleep holds it (no hold, refusal, owner
+    Pause or accepted grant). Every unknown answers False."""
     from ouroboros.budget_pause import STATE_PAUSED, budget_pause_row
     from ouroboros.parked_deadline import accepted_handoff
     from ouroboros.work_stop import queue_control
@@ -200,10 +201,12 @@ def _stranded_sleeper(row: Dict[str, Any], fences: Dict[str, Any], work: List[tu
         view = control["view"]
         pause = budget_pause_row(pathlib.Path(row.get("budget_drive_root") or q.DRIVE_ROOT), task_id)
         sleep = pause.get("sleep") if isinstance(pause.get("sleep"), dict) else None
+        mailbox: Dict[str, bool] = {}
         return bool(control["phase"] == "budget_paused" and not control["owner_resumed"] and not view.get("refusal")
                     and view.get("pause_cause") == "sleep" and pause.get("reason") == "sleep" and sleep is not None
                     and pause.get("state") == STATE_PAUSED and not pause.get("sleep_ready")
-                    and not any(sleep.get(key) for key in _SLEEP_SOURCES) and not _readiness(q, row, pause))
+                    and not any(sleep.get(key) for key in _SLEEP_SOURCES)
+                    and not _readiness(q, row, pause, mailbox_read=mailbox) and mailbox.get("complete") is True)
     except Exception:
         log.debug("The sleep of %s was not read; it stays", task_id, exc_info=True)
         return False
@@ -527,12 +530,14 @@ def prepare_closure(q: Any, task_id: str, task: Dict[str, Any], intent: Optional
         log.debug("The retry leaf of %s was not established; %s stays", root_id, task_id, exc_info=True)
         return withdraw()
     refused: Dict[str, bool] = {}
+    sleeping = _own_sleep(task)  # minted for a stranded sleeper; a helper parked for a Resume may have slept before
 
     def still_ended(txn: Any, current: Dict[str, Any], document: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         """Under the write lock: every Pause, grant, retry or recorded wake of a sleeper either committed before this read
-        or comes after the closure."""
+        or comes after the closure. Only the sleep the closure was minted over can wake: an earlier, finished sleep of a
+        helper parked for a Resume is no wake of it."""
         pause = current.get("budget_pause") if isinstance(current.get("budget_pause"), dict) else {}
-        woke = pause.get("reason") == "sleep" and (pause.get("sleep_ready") or pause.get("state") != STATE_PAUSED)
+        woke = sleeping and pause.get("reason") == "sleep" and (pause.get("sleep_ready") or pause.get("state") != STATE_PAUSED)
         if (pause.get("state") != STATE_RESUME_GRANTED and not woke
                 and _records_say_ended(txn.load(root_id) or {}, leaf_id, txn.load(leaf_id) or {})):
             return document

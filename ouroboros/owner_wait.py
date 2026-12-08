@@ -104,13 +104,13 @@ def classify_wake(entries: list[dict], quiz_id: str, *, peer_question_id: str = 
     return "mail:unknown" if entries else "unknown"
 
 
-def _wait_entries(ctx: Any) -> list[dict]:
-    """Observe on a private seen-set; only the loop may ACK or deliver."""
+def _wait_entries(ctx: Any, read_status: dict | None = None) -> list[dict]:
+    """Observe on a private seen-set; only the loop may ACK or deliver; ``read_status`` learns if the read was whole."""
     from ouroboros.owner_mailbox import drain_owner_entries
 
     return drain_owner_entries(
         pathlib.Path(ctx.drive_root), ctx.task_id,
-        set(getattr(ctx, "_loop_mailbox_seen_ids", None) or ()), ctx.task_attempt or 1,
+        set(getattr(ctx, "_loop_mailbox_seen_ids", None) or ()), ctx.task_attempt or 1, _read_status=read_status,
     )
 
 

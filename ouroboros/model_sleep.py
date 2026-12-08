@@ -586,8 +586,9 @@ def terminal_readiness(ctx: Any, chosen: Dict[str, Any], seen: Any = (), *, ordi
 
 
 def wake_reason(ctx: Any, chosen: Dict[str, Any], *, seen: Any = (), review_entries: Any = (),
-                wake_fact: Dict[str, Any] | None = None) -> str:
-    """Why the sleep is ready now (``""`` = not yet). Owner input is never filtered."""
+                wake_fact: Dict[str, Any] | None = None, mailbox_read: Dict[str, bool] | None = None) -> str:
+    """Why the sleep is ready now (``""`` = not yet). Owner input is never filtered. ``mailbox_read``, when given,
+    receives ``complete``: whether the mailbox read was whole (``owner_mailbox.drain_owner_entries``)."""
     from ouroboros.deadline_utils import parse_deadline_ts, utc_now
     from ouroboros.owner_mailbox import (KIND_CARD_INPUT, KIND_OWNER_TEXT, KIND_QUIZ_ANSWER, KIND_QUIZ_CLOSED,
                                          KIND_TASK_MESSAGE, passive_mail, place_arrival_wake, tier_only)
@@ -608,7 +609,7 @@ def wake_reason(ctx: Any, chosen: Dict[str, Any], *, seen: Any = (), review_entr
                 log.debug("Sleep readiness source unreadable for %s", ctx.task_id, exc_info=True)
             return None
 
-    entries, named = read_source(_wait_entries, ctx) or (), named_tasks(chosen)
+    entries, named = read_source(_wait_entries, ctx, mailbox_read) or (), named_tasks(chosen)
     # A later control/owner input outranks an earlier ordinary message.
     owner_kinds = {KIND_OWNER_TEXT, KIND_QUIZ_ANSWER, KIND_QUIZ_CLOSED, KIND_CARD_INPUT}
     for entry in sorted(entries, key=lambda row: 2 if row.get("kind") == KIND_TASK_MESSAGE
