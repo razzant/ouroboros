@@ -22,6 +22,7 @@ from ouroboros.outcome_receipt_store import is_verification_receipts_path
 from ouroboros.task_custody import PublicationClosed, fence_publication
 from ouroboros.task_results import validate_task_id
 from ouroboros.task_source_store import SOURCE_CONTAINER_FILES
+from ouroboros.task_source_views import store_checkpoint_if_absent
 
 log = logging.getLogger(__name__)
 
@@ -782,7 +783,6 @@ def stream_actor_source(drive_root: Union[pathlib.Path, str], task_id: str, *, c
         if admit_target is not None:
             admit_target(target)
         if category == "context_checkpoints":
-            from ouroboros.task_source_views import store_checkpoint_if_absent
             store_checkpoint_if_absent(drive_root, task_id, "/".join(parts), source_id=source_id,
                                        fence=fence_publication, file_path=temporary)
             return ref
@@ -817,7 +817,6 @@ def store_actor_source_bytes(
     from ouroboros.payload_release_state import check_source_release
     check_source_release(drive_root, task_id, relative.parts)
     if category == "context_checkpoints" and not loose:
-        from ouroboros.task_source_views import store_checkpoint_if_absent
         store_checkpoint_if_absent(drive_root, task_id, relative.as_posix(), bytes(data), source_id=source_id, fence=fence_publication)
         return ref
     target = task_artifact_dir_path(drive_root, task_id, create=True).joinpath(*relative.parts)
