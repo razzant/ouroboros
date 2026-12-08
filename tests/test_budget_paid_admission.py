@@ -417,8 +417,9 @@ def test_a_route_whose_receipts_carried_cash_is_refused_and_its_neighbour_runs(d
 
 
 def test_a_known_zero_tariff_that_settled_cash_is_refused_from_its_next_call(data_root, tariffs):
-    """R3 at the reservation: a cached zero admits at the reached limit until the route's own receipt shows a
-    charge; then its next call is refused, so a tariff that turns paid overshoots by one call, never by a TTL."""
+    """R3 at the reservation and at a review wave's $0 seat (amendment 2): a cached zero admits at the reached limit
+    until the route's own receipt shows a charge; then its next call is refused, so a tariff that turns paid overshoots
+    by one call, never by a TTL."""
     from ouroboros.pricing import tariff_read_pending
 
     assert tariff_read_pending("vendor/free-model", provider="openrouter", processing_mode="ordinary", warm=True)
@@ -426,10 +427,15 @@ def test_a_known_zero_tariff_that_settled_cash_is_refused_from_its_next_call(dat
     _reach_global_limit(data_root)
     request = _paid(data_root, model="vendor/free-model", provider="openrouter", reservation_usd=None,
                     estimate_ordinary_pool=True, allow_live_fetch=False)
+    wave = dict(models=["vendor/free-model"], root_task_id="review", prompt_chars=40, use_local=False,
+                global_limit_usd=1.0)
+    assert ua.review_wave_admission(data_root, **wave)["fits"] is True  # a known $0 seat, its model never charged
     first = ua.reserve_attempt(request)
     assert _row(data_root, first)["reservation_upper_bound_usd"] == 0.0
     ua.mark_dispatched(first)
     ua.settle_attempt(first, {}, cost_usd=0.5, cost_final=True)
+    refused_wave = ua.review_wave_admission(data_root, **wave)
+    assert (refused_wave["fits"], refused_wave["binding_axis"], refused_wave["slot_bounds"]) == (False, "global", [0.0])
     with pytest.raises(ua.BudgetExceeded) as refused:
         ua.reserve_attempt(request)
     assert refused.value.limit_scope == "global" and len(tariffs.reads) == 1
@@ -485,6 +491,34 @@ def test_with_room_or_no_limit_no_door_reads_a_tariff(data_root, monkeypatch, ta
     for read in ("fetch", "warm", "cache"):
         assert global_limit_refuses({"metadata": {}}, root=data_root, read=read) is False
     assert tariffs.reads == []
+
+
+@pytest.mark.parametrize("budget, model, refused, reads", [
+    ("100", "vendor/paid-model", False, 0),  # room: the exact read admits, and no tariff is read
+    ("1", "vendor/free-model", False, 1),  # reached: the tariff is read once, after the money, and decides
+    ("1", "vendor/paid-model", True, 1),
+], ids=["funded", "reached-free", "reached-paid"])
+def test_a_quick_read_that_cannot_answer_decides_the_money_before_any_tariff(data_root, monkeypatch, tariffs, budget,
+                                                                             model, refused, reads):
+    """F2 (#5062): a quick display read held off by a real SQLite commit lock is no reached limit. The door decides the
+    money with the exact read first, so a funded door admits with no tariff read; only a reached limit goes on to the
+    tariff and the deciding read."""
+    import threading
+    from ouroboros.usage_admission import global_limit_refuses
+    from tests.test_usage_projection_contention import _held_exclusive
+
+    monkeypatch.setenv("TOTAL_BUDGET", budget)
+    monkeypatch.setenv("OUROBOROS_MODEL", model)
+    _reach_global_limit(data_root)  # $1 known
+    answer = []
+    door = threading.Thread(target=lambda: answer.append(global_limit_refuses({"metadata": {}}, root=data_root,
+                                                                              read="fetch")), daemon=True)
+    with _held_exclusive(data_root):
+        door.start()
+        door.join(1.5)  # past the quick read's display wait: the door waits for its exact read
+        assert door.is_alive() and answer == [] and tariffs.reads == []
+    door.join(30)
+    assert answer == [refused] and len(tariffs.reads) == reads
 
 
 def test_a_door_that_may_read_joins_a_read_in_flight_and_a_loop_door_skips_it(data_root, monkeypatch, tariffs):
@@ -571,6 +605,49 @@ def test_at_the_limit_a_row_its_admission_holds_is_neither_paused_nor_given_a_ca
     assert sent == [] and rows["root"]["_budget_pause"]["status"] == "paused_before_dispatch"
     assert "_budget_pause" not in rows["held"] and rows["held"][ADMISSION_RECEIPT_HOLD] == "an-admission"
     assert load_task_result(tmp_path, "held") is None
+
+
+@pytest.mark.parametrize("hold", ["receipt", "hold", "refusal"])
+def test_at_the_limit_the_pre_pass_asks_nothing_about_a_row_another_hold_keeps(tmp_path, monkeypatch, hold):
+    """L1 (#5062): the pause sweep and the chooser skip a row another hold keeps before they read the tick's answer, so
+    the pre-pass resolves no route for it (an unresolvable one would log every tick); an ordinary row beside it is
+    asked and, its route unresolvable at the reached limit, paused."""
+    from ouroboros import usage_admission
+    from supervisor.task_admission import ADMISSION_RECEIPT_HOLD
+
+    held = {"receipt": {ADMISSION_RECEIPT_HOLD: "an-admission"},  # an admission whose receipt is unknown
+            "hold": {"_budget_pause_hold": {"reason": "saved_work_hold", "door": "panic"}},  # an explicit hold
+            "refusal": {"_owner_hold": True}}[hold]  # a continuation refusal
+    monkeypatch.setenv("OUROBOROS_MODEL", "claudexor@gone::codex=gpt-6-astra")  # an engine that does not resolve
+    monkeypatch.setenv("USE_LOCAL_MAIN", "")
+    _queue, _state, workers, sent = _install_queue(tmp_path, monkeypatch)
+    asked, route = [], usage_admission.task_route
+    monkeypatch.setattr(usage_admission, "task_route", lambda task: asked.append(task.get("id")) or route(task))
+    row = {"admitted_dispatch": "none", "type": "task", "chat_id": 0, "priority": 1}
+    workers.PENDING.extend([{"id": "held", **row, **held}, {"id": "ordinary", **row}])
+    workers.assign_tasks()
+    assert asked == ["ordinary"] and sent == []
+    rows = {task["id"]: task for task in workers.PENDING}
+    assert "_budget_pause" not in rows["held"]
+    assert rows["ordinary"]["_budget_pause"]["status"] == "paused_before_dispatch"
+
+
+def test_an_unresolvable_route_logs_its_traceback_once_per_work_and_error(data_root, monkeypatch, caplog):
+    """L1 (#5062): a loop door asks about an unresolvable route on every pass while the limit stays reached; its
+    traceback is logged once per work and error in this process, its repeats at debug."""
+    import logging
+    from ouroboros import usage_admission
+
+    monkeypatch.setattr(usage_admission, "_UNRESOLVED_LOGGED", set())
+    monkeypatch.setenv("TOTAL_BUDGET", "1")
+    monkeypatch.setenv("OUROBOROS_MODEL", "claudexor@gone::codex=gpt-6-astra")
+    _reach_global_limit(data_root)
+    with caplog.at_level(logging.DEBUG, logger=usage_admission.__name__):
+        for _ in range(2):
+            assert usage_admission.global_limit_refusals({"queued": {"id": "queued", "metadata": {}}}, root=data_root,
+                                                         read="warm") == {"queued": True}
+    said = [(record.levelno, bool(record.exc_info)) for record in caplog.records if "unresolved" in record.getMessage()]
+    assert said == [(logging.WARNING, True), (logging.DEBUG, False)]
 
 
 def _scheduled_child(kind, target, parent_route, tid="child", root="root"):
@@ -660,12 +737,46 @@ def test_the_queue_decides_off_its_lock_and_waits_while_a_tariff_is_read(tmp_pat
     assert all(thread == "pricing-warm" != loop and not under_q for _model, thread, under_q in tariffs.reads)
 
 
+@pytest.mark.parametrize("model, dispatched", [("vendor/free-model", True), ("vendor/unlisted-model", False)],
+                         ids=["free-rows", "failed-read"])
+def test_a_read_that_completes_between_the_ticks_two_looks_decides_this_tick(tmp_path, monkeypatch, tariffs, model,
+                                                                             dispatched):
+    """F1 (#5062): the tick looks at the cached tariff, then asks whether a read is pending. A read in flight (another
+    door's, or the last tick's) that completes between the two left its rows settled: the tick answers from them, so a
+    free row dispatches instead of being paused as unknown; a read that completed with no price still pays."""
+    from ouroboros import pricing
+
+    monkeypatch.setenv("OUROBOROS_MODEL", model)
+    monkeypatch.setenv("USE_LOCAL_MAIN", "")
+    _queue, _state, workers, sent = _install_queue(tmp_path, monkeypatch)
+    tariffs.gate.clear()
+    assert pricing.tariff_read_pending(model, provider="openrouter", processing_mode="ordinary", warm=True)
+    pending = pricing.tariff_read_pending
+
+    def completed_first(*args, **kwargs):  # the read in flight completes after the tick's first look at the cache
+        tariffs.gate.set()
+        assert tariffs.settled()
+        return pending(*args, **kwargs)
+
+    monkeypatch.setattr(pricing, "tariff_read_pending", completed_first)
+    workers.PENDING.append({"id": "root", "admitted_dispatch": "none", "type": "task", "chat_id": 0, "priority": 1})
+    workers.assign_tasks()
+    if dispatched:
+        assert [task["id"] for task in sent] == ["root"] and workers.PENDING == []
+    else:
+        assert sent == [] and workers.PENDING[0]["_budget_pause"]["status"] == "paused_before_dispatch"
+    assert [read[0] for read in tariffs.reads] == [model]  # the one read, completed before the tick decided
+
+
 def test_a_status_display_reads_no_tariff_and_starts_no_read(tmp_path, monkeypatch, tariffs):
+    """The evolution status asks the one question at a reached limit as a display: Main's cold tariff stays unread,
+    neither on the GET's thread nor in the background."""
     from ouroboros import pricing
 
     monkeypatch.setenv("OUROBOROS_MODEL", "vendor/free-model")
     queue, _state, _workers, _sent = _install_queue(tmp_path, monkeypatch)
-    queue.get_evolution_status_snapshot()
+    monkeypatch.setattr(queue, "budget_remaining", lambda _st, **_kwargs: 0.0)  # the display's own binding: reached
+    assert queue.get_evolution_status_snapshot()["budget_remaining_usd"] == 0.0  # so it asks
     assert tariffs.reads == [] and pricing._pricing_fetch_in_progress == set()
 
 
@@ -726,12 +837,14 @@ _SESSION_ROW = {"kind": "agent_session", "target_id": "codex=gpt-6-astra"}
     (SUBSCRIPTION, ({"kind": "api_model", "target_id": SUBSCRIPTION}, _SESSION_ROW), True),  # every actor is free
     (SUBSCRIPTION, ({"kind": "api_model", "target_id": "openai/gpt-test"}, _SESSION_ROW), False),  # a paid seat
     ("openai/gpt-test", (_SESSION_ROW,), False),  # its resolver opens on a paid Main
+    (SUBSCRIPTION, (_SESSION_ROW,), None),  # F4: Main's one question cannot read the ledger
 ])
 def test_at_the_limit_an_assisted_update_starts_only_when_every_actor_is_free(data_root, monkeypatch, main, pool,
                                                                               admitted):
     """The update's resolver and every seat of its commit-review wave are the actors it starts: all free, it goes
     on at the reached limit (the wave answered by the reservation's own ``review_wave_admission``); a paid one keeps
-    the refusal before anything is changed."""
+    the refusal before anything is changed; a ledger the one question cannot read (``admitted`` None) is the door's
+    own answer that the budget authority is unavailable, never a spent budget."""
     import json
     import ouroboros.pricing as pricing
     import supervisor.git_ops as git_ops
@@ -759,6 +872,12 @@ def test_at_the_limit_an_assisted_update_starts_only_when_every_actor_is_free(da
     (data_root / "logs").mkdir(exist_ok=True)
     monkeypatch.setattr(control, "_respawn_workers_after_failed_update", lambda: None)
     monkeypatch.setattr(git_ops, "_create_rescue_snapshot", lambda *_a, **_k: (_ for _ in ()).throw(Admitted()))
+    if admitted is None:
+        from ouroboros import usage_admission
+
+        def unreadable(_root, _decide):  # the deciding read's own typed answer at its deadline
+            raise ua.UsageLockUnavailable("usage store busy", reason="contention")
+        monkeypatch.setattr(usage_admission, "_deciding_read", unreadable)
     plan = {"base_sha": "a" * 40, "target_sha": "b" * 40, "local_snapshot": "a" * 40, "code_conflict_paths": ["x.py"]}
     tx = {"phase": "stashing_local_work", "stash_sha": "", "local_work_carrier": "none"}
     if admitted:
@@ -766,7 +885,33 @@ def test_at_the_limit_an_assisted_update_starts_only_when_every_actor_is_free(da
             control._start_assisted_merge_fenced(plan, tx)
     else:
         response = control._start_assisted_merge_fenced(plan, tx)
-        assert response.status_code == 409 and "needs model budget" in json.loads(response.body)["error"]
+        said = "budget authority is unavailable" if admitted is None else "needs model budget"
+        assert response.status_code == 409 and said in json.loads(response.body)["error"]
+
+
+@pytest.mark.parametrize("budget, model, admitted, reads", [
+    ("1", "vendor/free-model", True, 1),  # reached, a free seat this worker never priced: read once, admitted
+    ("1", "vendor/paid-model", False, 1),  # reached, a paid seat: read once, refused
+    ("100", "vendor/paid-model", True, 0),  # funded: cached tariffs only, nothing read
+], ids=["reached-free", "reached-paid", "funded"])
+def test_the_commit_gates_wave_reads_an_unknown_seats_tariff_once_before_refusing(data_root, monkeypatch, tariffs,
+                                                                                  budget, model, admitted, reads):
+    """F5 (#5062): a worker's tariff cache is its own, so the commit review of an update the server admitted on a free
+    seat's tariff starts cold there. At the reached limit the binding commit-gate wave reads each unknown seat's tariff
+    once, on its own thread, before refusing; a funded wave reads none."""
+    import threading
+    from types import SimpleNamespace
+    from ouroboros.tools import review_admission, review_helpers
+
+    monkeypatch.setenv("TOTAL_BUDGET", budget)
+    _reach_global_limit(data_root)  # $1 known
+    monkeypatch.setattr(review_helpers, "emit_review_event", lambda _ctx, _event: None)
+    seat = {"surface": "commit_review", "slot_id": "critic", "model": model, "prompt_chars": 400,
+            "max_completion_tokens": 100, "use_local": False, "processing_preference": ""}
+    with ua.usage_scope(ua.UsageScope(drive_root=data_root, task_id="resolver", root_task_id="resolver")):
+        refusal = review_admission.admit_commit_gate_wave(SimpleNamespace(task_id="resolver"), [seat])
+    assert (refusal is None) is admitted, refusal
+    assert [(read[0], read[1]) for read in tariffs.reads] == [(model, threading.current_thread().name)] * reads
 
 
 @pytest.mark.parametrize("member_routes, refused", [

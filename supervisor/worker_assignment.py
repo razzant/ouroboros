@@ -650,19 +650,19 @@ _PAID_AT_LIMIT: Dict[str, Optional[bool]] = {}  # this tick's off-Q answers by t
 
 
 def _price_queue_at_limit(remaining: float) -> bool:
-    """Off Q, once a tick and only at a reached limit: each queued row's answer to owner 2A's one question
-    (``usage_admission.global_limit_refusals``: tariffs from this process's cache, a cold one read in the background,
-    then ONE ledger read for the limit and every route's settled cash). Under Q the chooser and the pause sweep read
-    only this map; a row it does not name, or whose tariff is still being read, waits this tick. False: the money
-    read failed, and the tick stops as for an unavailable money authority."""
+    """Off Q, once a tick and only at a reached limit: owner 2A's one question for every queued row no other hold keeps
+    (the pause sweep and the chooser skip those), in one ``usage_admission.global_limit_refusals`` (``read="warm"``: no
+    tariff is read on this thread). Under Q they read only this map: a row it does not name, or whose tariff is being
+    read, waits this tick. False: the money read failed, and the tick stops as for an unavailable money authority."""
     from ouroboros.usage_admission import global_limit_refusals
 
     _PAID_AT_LIMIT.clear()
     if remaining > 0:
         return True
     with _queue_lock:
-        rows = {str(row.get("id") or ""): dict(row) for row in _pool().PENDING
-                if not isinstance(row.get("_budget_pause"), dict) and not row.get("_owner_wait_resume")}
+        rows = {str(row.get("id") or ""): dict(row) for row in _pool().PENDING if not (
+            isinstance(row.get("_budget_pause"), dict) or row.get("_owner_wait_resume")
+            or budget_hold_fact(row) is not None or continuation_refusal(row) or row.get(ADMISSION_RECEIPT_HOLD))}
     if not rows:
         return True  # nothing to answer: no read
     try:

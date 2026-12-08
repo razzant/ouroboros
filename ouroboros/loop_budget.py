@@ -13,7 +13,7 @@ import pathlib
 import queue
 
 from dataclasses import dataclass
-from typing import Any, Dict, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Dict, Optional, Tuple
 from ouroboros import budget_pause
 from ouroboros import task_pacing
 from ouroboros.context_timing import measured_sections, section_spans, timed
@@ -24,13 +24,8 @@ from ouroboros.context_fit import messages_carry_native_images
 from ouroboros.usage_accounting import BillingAuthorityUnavailable, BudgetExceeded, ControlAuthorityUnavailable
 from ouroboros.utils import json_dumps_utf8
 
-
-from typing import TYPE_CHECKING
-
 if TYPE_CHECKING:  # annotation-only names; lazy under future annotations, never imported at runtime
     from ouroboros.loop_delivery import DeliveryCandidate
-
-if TYPE_CHECKING:  # annotation-only names; lazy under future annotations, never imported at runtime
     from ouroboros.loop_round_limits import _RoundLimitContext
 
 
@@ -61,15 +56,21 @@ def _server_web_allowed_by_task(ctx: Any) -> bool:
 def _next_round_pays(ctx: Any) -> bool:
     """Whether the reached global limit stops this loop: owner 2A's one question (``usage_admission``) for the next
     round's own route, tier and server search against the LIVE limit on the task's payer root, so a limit raised
-    mid-task lets it go on, read on the worker's thread; its every send still meets its reservation."""
-    from ouroboros import task_pacing
+    mid-task lets it go on, read on the worker's thread; its every send still meets its reservation. A ledger it
+    cannot read is no spent budget: the round goes on and that reservation decides."""
     from ouroboros.usage_admission import needs_paid_admission
+    from ouroboros.usage_ledger import UsageAccountingError
 
     tool_ctx = getattr(getattr(ctx, "tools", None), "_ctx", None)
-    return needs_paid_admission((str(ctx.active_model or ""), bool(ctx.active_use_local),
-                                 str(task_pacing.wrapup_model_options(ctx).get("processing_preference") or ""),
-                                 bool(getattr(ctx, "tool_schemas", None)) and _server_web_allowed_by_task(tool_ctx)),
-                                root=getattr(tool_ctx, "budget_drive_root", None) or getattr(ctx, "drive_root", None))
+    route = (str(ctx.active_model or ""), bool(ctx.active_use_local),
+             str(task_pacing.wrapup_model_options(ctx).get("processing_preference") or ""),
+             bool(getattr(ctx, "tool_schemas", None)) and _server_web_allowed_by_task(tool_ctx))
+    root = getattr(tool_ctx, "budget_drive_root", None) or getattr(ctx, "drive_root", None)
+    try:
+        return needs_paid_admission(route, root=root)
+    except UsageAccountingError:
+        log.warning("The total budget could not be read; the next round meets its reservation", exc_info=True)
+        return False
 
 
 def _strict_tree_settled_usd(tree_info: Any, ctx: Any, tool_ctx: Any) -> float:

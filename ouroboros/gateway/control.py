@@ -972,10 +972,10 @@ def _unwind_stashed_update(tx: dict, context: str) -> str:
 
 
 def _assisted_update_pays() -> bool:
-    """Whether an assisted update needs paid admission, all a reached global limit refuses: its resolver
-    (a root task, opening on Main: the one question, ``usage_admission.needs_paid_admission``) or a seat of
-    the commit-review wave it asks for (``review_wave_admission``, the reservation's own rule), each tariff read
-    on this request's thread; session rows ride subscriptions. An unknown answer pays; every send meets its reservation."""
+    """Whether an assisted update needs paid admission, all a reached global limit refuses: its resolver (a root task,
+    opening on Main: the one question, ``usage_admission.needs_paid_admission``) or a seat of the commit-review wave it
+    asks for (``review_wave_admission``, the reservation's own rule), each tariff read on this request's thread; session
+    rows ride subscriptions. An unknown price pays, an unreadable ledger raises; every send meets its reservation."""
     from ouroboros.tools.review_admission import managed_update_wave_inputs
     from ouroboros.usage_admission import needs_paid_admission, review_wave_admission
     from supervisor import state
@@ -1021,8 +1021,9 @@ def _start_assisted_merge_fenced(plan: dict, tx: dict) -> JSONResponse:
              **({"stash_note": note} if note else {})},
             status_code=409,
         )
-    try:
+    try:  # a money read that fails, here or in the one question at a reached limit, is the authority's answer
         remaining = budget_remaining(load_state() or {}, strict=True)
+        pays = remaining <= 0 and _assisted_update_pays()
     except Exception:
         note = _unwind_stashed_update(tx, "assisted_admission_failed")
         _respawn_workers_after_failed_update()
@@ -1031,7 +1032,7 @@ def _start_assisted_merge_fenced(plan: dict, tx: dict) -> JSONResponse:
              **({"stash_note": note} if note else {})},
             status_code=409,
         )
-    if remaining <= 0 and _assisted_update_pays():
+    if pays:
         note = _unwind_stashed_update(tx, "assisted_admission_failed")
         _respawn_workers_after_failed_update()
         return JSONResponse(

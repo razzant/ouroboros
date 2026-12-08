@@ -682,24 +682,34 @@ def test_a_reader_that_may_fetch_joins_the_read_in_flight_and_one_that_may_not_a
 
 
 def test_a_failed_read_wakes_its_waiters_and_releases_its_claim(monkeypatch):
-    """The read's owner releases its claim and wakes every waiter whatever happened: a raising fetcher too."""
+    """The read's owner releases its claim and wakes every waiter whatever happened: a raising fetcher too. The second
+    caller is waiting for the read when it fails and answers at once, not at the end of its own 5 s wait."""
     from concurrent.futures import ThreadPoolExecutor
-    from threading import Event
+    from threading import Condition, Event
     import ouroboros.pricing as pricing
     from ouroboros import llm_pricing
 
-    entered, release = Event(), Event()
+    entered, release, waiting = Event(), Event(), Event()
+
+    class Watched(Condition):
+        def wait(self, timeout=None):
+            waiting.set()  # set under the lock: the read's owner can wake this caller only once it waits
+            return super().wait(timeout)
+
     def fetch(model, **kwargs):
         entered.set()
         assert release.wait(5)
         raise RuntimeError("the catalog went away")
     monkeypatch.setattr(llm_pricing, "fetch_openrouter_endpoint_pricing", fetch)
+    monkeypatch.setattr(pricing, "_pricing_lock", Watched())
     with ThreadPoolExecutor(max_workers=2) as pool:
         first = pool.submit(estimate_cost_optional, "vendor/tier-model", 1000, 500, processing_mode="default")
         assert entered.wait(2)
         joined = pool.submit(estimate_cost_optional, "vendor/tier-model", 1000, 500, processing_mode="default")
+        assert waiting.wait(2) and not joined.done()  # it joined the read in flight
         release.set()
-        assert first.result() is None and joined.result() is None
+        assert first.result(timeout=2) is None
+        assert joined.result(timeout=1) is None  # woken by the failed read, well inside its 5 s wait
     assert pricing._pricing_fetch_in_progress == set()
 
 

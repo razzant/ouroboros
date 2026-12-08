@@ -1064,6 +1064,42 @@ def test_a_subscription_main_still_answers_at_the_reached_global_limit(lane, mon
     assert lane.body == [lane.task] and lane.errors == []
 
 
+@pytest.mark.parametrize("model, starts", [("claudexor::codex=gpt-6-astra", True), ("openai/gpt-5.2", False)],
+                         ids=["subscription", "paid"])
+def test_a_transient_money_hold_in_the_one_question_waits_inside_the_before_start_owner(lane, monkeypatch, model,
+                                                                                      starts):
+    """F4 (#5062): at the reached limit the inline gate asks the one question inside the turn's before-start retry
+    owner. A real SQLite hold on the money store makes the question's exact read raise the store's own contention error,
+    which reaches that owner unchanged: the unstarted turn waits as the rest of its preparation does, and once the hold
+    clears a subscription turn starts once with no budget notice while a paid route still ends ``budget_exhausted``."""
+    from ouroboros import usage_admission
+    from supervisor import state
+    from tests._usage_store_testing import fresh_tariff_reads
+
+    monkeypatch.setenv("OUROBOROS_MODEL", model)
+    monkeypatch.setenv("USE_LOCAL_MAIN", "")
+    monkeypatch.setattr(state, "budget_remaining", lambda *_a, **_k: 0.0)
+    monkeypatch.setattr("ouroboros.settings_setup_contract.resolve_total_budget_usd", lambda: 0.0)  # the live limit too
+    monkeypatch.setattr(usage_admission, "USAGE_LOCK_TIMEOUT_SEC", SHORT_WAIT_SEC)  # its exact read's own deadline
+    fresh_tariff_reads(monkeypatch)  # no catalog answers a tariff
+    usage_store.migrate_from_journal(lane.root)
+    _hold(lane, lane.root / usage_store.STORE_REL)
+
+    def on_sleep(count):
+        assert count == 1 and lane.body == []  # the owner's wait, before any body
+        _release(lane)
+
+    lane.on_sleep = on_sleep
+    assert lane.run() is starts
+    assert len(lane.sleeps) == 1  # one wait inside the before-start owner, then one decision
+    assert lane.body == ([lane.task] if starts else []) and lane.replies == []
+    if starts:
+        assert lane.errors == []
+    else:
+        [error] = lane.errors
+        assert error.before_task_start is True and error.control_reason == "budget_exhausted"
+
+
 @pytest.mark.parametrize("extra, gated", [
     ({"_presence_turn": True}, False),  # its door and its carrier asked before the RUNNING write: no second gate
     ({"_presence_turn": True, "budget_resumed_at": "2026-12-08T03:00:00+00:00"}, True),  # the owner's budget Resume
