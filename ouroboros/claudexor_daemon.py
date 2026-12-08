@@ -68,7 +68,7 @@ from ouroboros.claudexor_startup_failure import (
     start_failure_label,
     start_failure_row,
 )
-from ouroboros.claudexor_served_runtime import fallback_start_row, kept_cli_command, record_served, select_daemon_runtime
+from ouroboros import claudexor_served_runtime as served_runtime
 from ouroboros.review_run_isolation import attach_home, run_cap_from_env
 from ouroboros.config import (
     CLAUDEXOR_STARTUP_WAIT_SEC as _SPAWN_WAIT_SEC,
@@ -502,7 +502,7 @@ class OwnedClaudexorDaemon:
             self._proven_engine_version = str(gateway.engine_version or "")
             engine = handshake.get("engine") if isinstance(handshake.get("engine"), dict) else {}
             self._engine_build_sha = str(engine.get("sha") or "")
-            record_served(handshake)  # the build that served this data, for every process (normal mode only)
+            served_runtime.record_served(handshake)  # what served this data, for every process (normal mode only)
             # Reachable-recovering is still "running" (the handshake proves identity and
             # liveness); admission is the attaching caller's later question on this same gateway.
             if sink is not None:
@@ -578,11 +578,11 @@ class OwnedClaudexorDaemon:
         from ouroboros.claudexor_runtime import get_runtime_manager
 
         runtime_manager = get_runtime_manager()
-        runtime = runtime_manager.status(
+        runtime, standing = served_runtime.accounts_view(runtime_manager.status(  # read through the standing
             running=state == "running",
             engine_version=self._engine_version,
             engine_build_sha=self._engine_build_sha,
-        )
+        ), running=state == "running")
         return {
             "state": "stale" if state == _TRANSPORT_UNREACHABLE else state,
             "config_dir": str(owned_config_dir()),
@@ -594,6 +594,7 @@ class OwnedClaudexorDaemon:
             # Typed foreign-home disclosure ('' = ours): a marker naming another
             # data plane means we display, and manage, NOTHING here.
             "ownership_problem": ownership_problem or None,
+            **standing,  # ``engine_standing``: one server sentence, absent when there is none
             **engine_status_facts(endpoint if state == "running" and not ownership_problem else None, self._engine_version, self._engine_build_sha),
         }
 
@@ -757,7 +758,7 @@ class OwnedClaudexorDaemon:
         if state == "foreign_daemon" and detail:
             log.warning("owned-daemon startup leaves the foreign responder untouched: %s", detail)
         try:
-            selected = select_daemon_runtime(runtime_manager)
+            selected = served_runtime.select_daemon_runtime(runtime_manager)
         except ClaudexorRuntimeError as exc:
             self._check_start_generation(generation)
             if endpoint is not None:
@@ -824,7 +825,7 @@ class OwnedClaudexorDaemon:
                 )
                 self._startup_attempt = {**attempt, "pid": self._proc.pid}
         if selected.source == "preserved":  # a child was spawned (a join returned above): said once, rowed once
-            self._supervisor_row(fallback_start_row(selected))
+            self._supervisor_row(served_runtime.fallback_start_row(selected))
 
     def _publish_child(self, proc) -> None:
         """Expose the owned handle before custody I/O; retire a raced Panic spawn."""
@@ -1066,7 +1067,7 @@ class OwnedClaudexorDaemon:
         from ouroboros.platform_layer import subprocess_hidden_kwargs
 
         try:
-            command = (kept_cli_command(self._engine_version, self._engine_build_sha)
+            command = (served_runtime.kept_cli_command(self._engine_version, self._engine_build_sha)
                        or get_runtime_manager().resolve_cli_command(require_npm=False))
             if not command:
                 return False
@@ -1330,7 +1331,7 @@ def read_owned_gateway(*, timeout_sec: Optional[float] = None) -> Any:
             engine_ready(gateway)
         if home is None:
             get_owned_daemon()._remember_stop_targets(endpoint)
-            record_served(body)
+            served_runtime.record_served(body)
     except Exception:
         gateway.close()
         raise
@@ -1467,7 +1468,7 @@ def ensure_owned_gateway(*, admission_wait_sec: Optional[float] = None,
     if home is not None:  # the proven version feeds request-shape floors; host engine settings stay untouched
         daemon._proven_engine_version = str(gateway.engine_version or "")
         return gateway
-    record_served(body)  # admitted: the build that served this data, past any recovery-only wait
+    served_runtime.record_served(body)  # admitted: the build that served this data, past any recovery-only wait
     daemon.reconcile_rotation(gateway)
     return gateway
 

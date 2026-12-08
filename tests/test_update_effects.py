@@ -198,8 +198,10 @@ def test_a_lower_pin_beside_a_newer_engine_says_both_versions_what_stops_it_and_
     lines = engine_pin_lines(engine_pin_transition(_pin("6.6.3"), ("6.6.4", "d" * 40)), main=main)
     assert lines[0] == "Claudexor 6.6.4 is serving now. The selected version pins the older 6.6.3, so 6.6.4 keeps serving."
     assert lines[1] == ("Once it stops (Quit, Restart Claudexor, Panic, or an engine exit such as a computer or container "
-                        "restart; an Ouroboros crash does not stop it), 6.6.3 cannot start with the data 6.6.4 used, and "
-                        "nothing runs on this engine until an update to a version that pins 6.6.4 or newer.")
+                        "restart; an Ouroboros crash does not stop it), 6.6.3 cannot start with the data 6.6.4 used; what "
+                        "starts then is up to the selected version's own code: one that keeps a copy of 6.6.4 starts "
+                        "that copy again, off its pin; an older one runs nothing on this engine until an update to a "
+                        "version that pins 6.6.4 or newer.")
     assert lines[2:] == ([clause] if clause else [])
 
 
@@ -222,7 +224,7 @@ def test_an_explicit_engine_binary_qualifies_the_cold_start(monkeypatch, tmp_pat
     monkeypatch.delenv("OUROBOROS_CLAUDEXOR_BIN")
     assert not any("OUROBOROS_CLAUDEXOR_BIN" in line for line in engine_pin_lines(kept))
     assert engine_pin_lines(kept)[1].endswith(
-        ", and nothing runs on this engine until an update to a version that pins 6.6.4 or newer.")
+        "; an older one runs nothing on this engine until an update to a version that pins 6.6.4 or newer.")
 
 
 @pytest.mark.parametrize("serving", [("6.6.3", "c" * 40), ("6.6.2", "d" * 40), ("6.6.3", "d" * 40), ("v6.6.4", "d" * 40)],
@@ -496,3 +498,77 @@ def test_the_main_chat_depends_on_this_engine_through_the_route_its_work_runs_on
             if chat and name == "following_route":
                 continue  # a chat with its own model never asks the role
             assert engine_pin_policy.main_on_owned_engine() is None, f"unreadable {name}: unknown, never a guess"
+
+
+def test_the_before_the_move_sentence_leaves_what_starts_after_a_stop_to_the_targets_own_code():
+    """Item 28, PR D: the outgoing code cannot know whether the target keeps the newer build's copy, so the one clause
+    says both outcomes and inspects nothing; a forward pin says nothing at all. With the record standing in for a
+    silent engine, the newer side is what served this data, never what serves now."""
+    from ouroboros.engine_pin_policy import engine_pin_lines, engine_pin_transition
+
+    backward = engine_pin_transition(_pin("6.6.3"), ("6.6.4", "d" * 40))
+    clause = "what starts then is up to the selected version's own code: one that keeps a copy of 6.6.4 starts that copy"
+    assert clause in engine_pin_lines(backward)[1] and "6.6.3 cannot start with the data 6.6.4 used" in engine_pin_lines(
+        backward)[1]
+    assert engine_pin_lines(engine_pin_transition(_pin("6.6.5"), ("6.6.4", "d" * 40)), main=True) == []
+    recorded = engine_pin_lines(backward, served_at="2026-12-08T10:00:00+00:00", subject="This version")
+    assert recorded[0] == ("Claudexor 6.6.4 served this computer's engine data (recorded 2026-12-08T10:00:00+00:00). "
+                           "This version pins the older 6.6.3.")
+    assert "is serving now" not in " ".join(recorded) and "this version's own code" in recorded[1]
+
+
+def _served_record(root, version="4.7.0", build="b" * 40):
+    home = root / "claudexor"
+    home.mkdir(parents=True, exist_ok=True)
+    (home / "ouroboros-served-engine.json").write_text(json.dumps({
+        "_schema_version": 1, "version": version, "build_sha": build, "protocol_major": 3,
+        "recorded_at": "2026-12-08T10:00:00+00:00"}), encoding="utf-8")
+    return home / "ouroboros-served-engine.json"
+
+
+@pytest.mark.parametrize("provisioned", [True, False], ids=["silent engine", "no descriptor"])
+def test_a_silent_engine_with_a_record_is_said_from_the_record_never_as_a_fresh_home(scene, monkeypatch, tmp_path,
+                                                                                    provisioned):
+    """Restore's preview when the engine does not answer: the record of the release that served this data stands in
+    (said as having served it, never as serving now, and ``serving`` stays the handshake's); without a descriptor the
+    home is fresh only when no record names a release either."""
+    from ouroboros import config
+
+    repo, plan, _stops = scene  # the target pins 4.6.0
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path / "data")
+    monkeypatch.setattr(claudexor_daemon, "owned_daemon_provisioned", lambda **_kw: provisioned)
+    monkeypatch.setattr(claudexor_daemon, "read_owned_gateway",
+                        lambda **_kw: (_ for _ in ()).throw(RuntimeError("engine unreachable")))
+    monkeypatch.setattr(update_impact, "main_on_owned_engine", lambda: None)
+    _served_record(tmp_path / "data")
+    impact = update_impact.engine_impact(repo, plan["target_sha"])
+    assert impact["serving"] is None and impact["direction"] == "unknown"
+    assert impact["lines"][0] == ("Claudexor 4.7.0 served this computer's engine data (recorded "
+                                  "2026-12-08T10:00:00+00:00). The selected version pins the older 4.6.0.")
+    assert "4.6.0 cannot start with the data 4.7.0 used" in impact["lines"][1]
+    _served_record(tmp_path / "data", version="4.6.0", build="a" * 40)
+    assert update_impact.engine_impact(repo, plan["target_sha"])["lines"] == [], "the target pins what served: no alarm"
+
+
+def test_an_unreadable_record_behind_a_silent_engine_is_unchecked_and_a_resolution_failure_stays_said(
+        scene, monkeypatch, tmp_path):
+    from ouroboros import config
+
+    repo, plan, _stops = scene
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path / "data")
+    monkeypatch.setattr(claudexor_daemon, "owned_daemon_provisioned", lambda **_kw: False)
+    monkeypatch.setattr(update_impact, "main_on_owned_engine", lambda: None)
+    record = _served_record(tmp_path / "data")
+    record.unlink()
+    record.mkdir()  # a record that exists but cannot be read: unknown, never a fresh home
+    impact = update_impact.engine_impact(repo, plan["target_sha"])
+    assert impact["lines"] == [
+        "The engine effect of this change could not be checked: the record of the engine that served this data could "
+        "not be read. Engine data cannot be downgraded: if the selected version pins an older Claudexor than the one "
+        "that used this data, its engine cannot start here."]
+    record.rmdir()
+    _served_record(tmp_path / "data")
+    unresolved = update_impact.engine_impact(repo, "", unresolved="no commit named v9")
+    assert unresolved["lines"][0].startswith("The engine effect of this change could not be checked: the selected "
+                                             "version could not be resolved.")
+    assert "no commit named v9" in unresolved["error"]

@@ -118,7 +118,8 @@ def restart_preview() -> Dict[str, Any]:
     """What Restart Claudexor would end and start, read now; changes nothing, starts nothing."""
     from ouroboros.claudexor_daemon import owned_daemon_provisioned, read_owned_gateway
     from ouroboros.claudexor_exit_facts import runtime_facts
-    from ouroboros.engine_pin_policy import engine_pin_transition
+    from ouroboros.claudexor_served_runtime import engine_standing
+    from ouroboros.engine_pin_policy import engine_pin_transition, standing_lines
     from ouroboros.gateways.claudexor import SHORT_POLL_TIMEOUT_SEC
     from ouroboros.gateways.claudexor_live_runs import read_live_runs
 
@@ -172,12 +173,14 @@ def restart_preview() -> Dict[str, Any]:
     transition = engine_pin_transition(pin, serving)
     warnings = []
     if transition["direction"] == "backward":
-        warnings.append({
-            "code": PIN_BELOW_SERVING, "pin_version": pin.version, "serving_version": serving[0],
-            "message": (f"This Ouroboros version pins Claudexor {pin.version}, older than the serving {serving[0]}. "
-                        f"Engine data only moves forward: after the restart {pin.version} may refuse the data "
-                        f"{serving[0]} wrote, and then Claudexor does not start."),
-        })
+        # What the restart's start runs, from the engine's own files (the kept copy of the release that served this
+        # data, or nothing until an update); without that record, the pin alone, which that data refuses.
+        said = standing_lines(engine_standing()) or [
+            f"This Ouroboros version pins Claudexor {pin.version}, older than the serving {serving[0]}. Engine data only "
+            f"moves forward: after the restart {pin.version} cannot start with the data {serving[0]} used, and nothing "
+            f"runs on this engine until an update to a version that pins {serving[0]} or newer."]
+        warnings.append({"code": PIN_BELOW_SERVING, "pin_version": pin.version, "serving_version": serving[0],
+                         "message": " ".join(said)})
     engine = {"state": state, "serving": transition["serving"], "pin": transition["target"],
               "direction": transition["direction"]}
     active, queued = ((calls.get(key) or {}).get("model") for key in ("active", "queued")) if calls else (None, None)

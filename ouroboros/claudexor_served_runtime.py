@@ -26,6 +26,11 @@ download; anything else is the pin. The record never refuses a spawn: it only ad
 the judge (a restored backup or a hand-repaired home can leave the record above the real floor). ``kept_cli_command``
 is the same tree's CLI, found from files alone, for that build's graceful stop, and ``prepare_pin_beside`` keeps the
 owner's explicit wake preparing the pinned runtime (its CLI installs remote engines) while a newer engine serves.
+
+``engine_standing`` is the passive answer the surfaces read after the pin went back (Accounts through
+``accounts_view``, the mind's runtime facts, the Restart Claudexor preview, the remote installer's refusal): the
+record, the pin's relation to it and what the next cold start runs, from files alone (no subprocess, probe, engine
+call or scan by time). A copy found there is checked only when it starts; the words are ``engine_pin_policy``'s.
 """
 
 from __future__ import annotations
@@ -107,7 +112,9 @@ def record_served(body: Any) -> None:
             return  # this build or a higher release is already recorded: one stat, no lock
         if attach_home() is not None or run_cap_from_env() is not None or verify_owned_home():
             return
-        _merge(served_path(), observed)
+        path = served_path()
+        if path.parent.is_dir():  # the engine home holds the record; a record never creates it
+            _merge(path, observed)
     except Exception:
         log.warning("The record of the engine build that served this data was not written", exc_info=True)
 
@@ -288,5 +295,52 @@ def prepare_pin_beside(serving_version: str) -> None:
         log.warning("managed runtime ensure failed while the owned daemon remains live: %s", exc)
 
 
-__all__ = ["SERVED_ENGINE_FILE", "SelectedRuntime", "fallback_start_row", "kept_cli_command", "prepare_pin_beside",
-           "read_served", "record_served", "select_daemon_runtime", "served_path"]
+def engine_standing() -> Dict[str, Any]:
+    """Where this computer's engine stands against this checkout's pin, from files alone: ``record`` (the served record
+    or None), ``pin`` (its release, ``""`` without one), ``relation`` of the pin to the record (``at_or_above``;
+    ``below``; ``major_differs``: below it under another protocol major; ``unknown``: no record or no pin), ``copy``
+    (the record's exact kept tree and a Node generation for it are here; checked only when it starts) and
+    ``next_start``, what the next cold start runs: ``override`` (``OUROBOROS_CLAUDEXOR_BIN``), ``preserved`` (that copy)
+    or ``pin``."""
+    from ouroboros.claudexor_runtime import _explicit_binary, get_runtime_manager, release_below
+
+    pin = getattr(get_runtime_manager(), "pin", None)
+    record = read_served()
+    relation, copy = "unknown", False
+    if pin is not None and record is not None:
+        if not release_below(pin.version, record["version"]):
+            relation = "at_or_above"
+        elif record["protocol_major"] != pin.protocol_major:
+            relation = "major_differs"
+        else:
+            relation = "below"
+            _tree, meta = _kept_tree(record["version"], record["build_sha"], record["protocol_major"])
+            copy = bool(meta) and bool(_kept_node(meta["node_version"]))
+    next_start = "override" if any(_explicit_binary()) else "preserved" if copy else "pin"
+    return {"record": record, "pin": pin.version if pin is not None else "", "relation": relation, "copy": copy,
+            "next_start": next_start}
+
+
+def accounts_view(runtime: Dict[str, Any], *, running: bool) -> Tuple[Dict[str, Any], Dict[str, str]]:
+    """Accounts' runtime projection read through the standing, and its one server sentence (``engine_standing`` in
+    ``engine_pin_policy.standing_lines``' words; absent when there is none). A stopped engine under a pin below the
+    record: with the kept copy here, ``ready`` naming that build (``version``) beside the pin (``target_version``), since
+    Connect starts that copy; without it, never ``update_available``, which would install the lower pin (``missing``).
+    A running engine keeps its own projection (``newer_serving`` above the pin)."""
+    from ouroboros.engine_pin_policy import standing_lines
+
+    standing = engine_standing()
+    said = " ".join(standing_lines(standing))
+    note = {"engine_standing": said} if said else {}
+    if running or standing["relation"] not in ("below", "major_differs"):
+        return runtime, note
+    if standing["next_start"] == "preserved":
+        record = standing["record"]
+        return {**runtime, "state": "ready", "version": record["version"], "build_sha": record["build_sha"],
+                "target_version": standing["pin"], "staged_version": ""}, note
+    return ({**runtime, "state": "missing"} if runtime.get("state") == "update_available" else runtime), note
+
+
+__all__ = ["SERVED_ENGINE_FILE", "SelectedRuntime", "accounts_view", "engine_standing", "fallback_start_row",
+           "kept_cli_command", "prepare_pin_beside", "read_served", "record_served", "select_daemon_runtime",
+           "served_path"]

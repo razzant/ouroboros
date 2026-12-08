@@ -141,6 +141,19 @@ def test_each_guard_writes_nothing_and_the_same_home_without_it_records(home, mo
     assert _held(home) == ("6.6.4", "d")
 
 
+def test_a_record_never_creates_the_engine_home(home):
+    """The record lives in this installation's engine home and is written only into one that exists: a handshake
+    that reached no home on disk (a test double, a removed folder) leaves nothing behind."""
+    import shutil
+
+    shutil.rmtree(home)
+    served.record_served(_body())
+    assert not home.exists()
+    home.mkdir()
+    served.record_served(_body())
+    assert _held(home) == ("6.6.4", "d")
+
+
 def test_the_record_moves_only_forward_by_release(home):
     """Absent or malformed, a higher release, or the same release under another build writes; a lower release never
     does, and the recorded build itself rewrites nothing. A damaged record (a JSON ``true`` stamp, an empty time) is
@@ -592,3 +605,163 @@ def test_a_stop_of_the_pins_own_build_keeps_the_pins_cli(world, monkeypatch):
     monkeypatch.setattr(world.runtime, "resolve_cli_command", lambda **_kw: ["/fixture/node", "/fixture/pin-cli.js"])
     assert world.daemon.stop_outcome() == "stopped"
     assert ran == [["/fixture/node", "/fixture/pin-cli.js", "daemon", "stop", "--json"]]
+
+
+# ---- Where the engine stands after going back (the standing, Accounts, the mind, the remote installer) ---------------
+
+def _passive(monkeypatch):
+    """No subprocess, probe or engine call may serve a status read or the mind's facts."""
+    import ouroboros.platform_layer as platform
+
+    def refuse(*_a, **_k):
+        raise AssertionError("a passive read ran a process, a probe or an engine call")
+
+    monkeypatch.setattr(subprocess, "run", refuse)
+    monkeypatch.setattr(subprocess, "Popen", refuse)
+    monkeypatch.setattr(platform, "probe_node_version", refuse)
+    monkeypatch.setattr(owned, "ensure_owned_gateway", refuse)
+    monkeypatch.setattr(owned, "read_owned_gateway", refuse)
+    monkeypatch.setattr(gateway_mod, "ClaudexorGateway", refuse)
+
+
+def _standing_case(world, monkeypatch, case):
+    import shutil
+
+    if case == "no_copy":
+        shutil.rmtree(world.tree)
+    elif case == "other_major":
+        _write_record(world.config_dir, major=2)
+    elif case == "override":
+        binary = world.data / "claudexord"
+        binary.write_text("#!/bin/sh\n", encoding="utf-8")
+        monkeypatch.setenv("OUROBOROS_CLAUDEXOR_BIN", str(binary))
+    elif case == "at_or_above":
+        _write_record(world.config_dir, version=PIN_VERSION)
+    elif case == "no_record":
+        (world.config_dir / served.SERVED_ENGINE_FILE).unlink()
+    elif case == "unreadable":
+        (world.config_dir / served.SERVED_ENGINE_FILE).unlink()
+        (world.config_dir / served.SERVED_ENGINE_FILE).mkdir()  # exists, cannot be read: no record, nothing said
+
+
+@pytest.mark.parametrize("case,relation,copy,next_start,said", [
+    ("copy", "below", True, "preserved", "; a stopped engine starts again on the kept copy of 6.6.4, a pairing not "
+                                         "tested in CI. An update to a version that pins 6.6.4 or newer returns to the "
+                                         "tested one."),
+    ("no_copy", "below", False, "pin", ". Once the engine stops, 6.6.3 cannot start with the data 6.6.4 used and no "
+                                       "copy of 6.6.4 is on this computer: nothing runs on this engine until an update "
+                                       "to a version that pins 6.6.4 or newer."),
+    ("other_major", "major_differs", False, "pin", " and cannot talk to 6.6.4, which uses another protocol."),
+    ("override", "below", True, "override", ". A cold start here runs the binary OUROBOROS_CLAUDEXOR_BIN names "
+                                            "instead, which starts only if it is 6.6.4 or newer."),
+    ("at_or_above", "at_or_above", False, "pin", None),
+    ("no_record", "unknown", False, "pin", None),
+    ("unreadable", "unknown", False, "pin", None),
+])
+def test_the_standing_is_read_from_files_alone_and_said_in_owner_words(world, monkeypatch, case, relation, copy,
+                                                                        next_start, said):
+    from ouroboros import engine_pin_policy
+
+    _standing_case(world, monkeypatch, case)
+    _passive(monkeypatch)
+    monkeypatch.setattr(engine_pin_policy, "main_on_owned_engine", lambda: True)
+    standing = served.engine_standing()
+    assert (standing["relation"], standing["copy"], standing["next_start"]) == (relation, copy, next_start)
+    lines = engine_pin_policy.standing_lines(standing)
+    if said is None:
+        assert lines == []
+        return
+    first = "Claudexor 6.6.4 served this computer's engine data (recorded 2026-12-08T10:00:00+00:00). This version " \
+            "pins the older 6.6.3"
+    assert lines[0].startswith(first + said) and "is serving" not in " ".join(lines)
+    main = "Main runs on this engine, so Main does not answer while it cannot start."
+    assert (main in lines) is (next_start == "pin"), "Main's dependence is said only where nothing can start"
+
+
+@pytest.mark.parametrize("case", ["copy", "no_copy"])
+def test_accounts_reads_a_stopped_engine_through_the_standing(world, monkeypatch, case):
+    """Stopped under a pin below the record: with the kept copy here the projection is ``ready`` naming that build
+    (Connect starts it); without it, never ``update_available``, which would install the lower pin. Either way one
+    server sentence rides beside it, and the read stays passive."""
+    from ouroboros import engine_pin_policy
+
+    other = _kept_tree(world.cx, version="6.6.1", build="b" * 40)  # an unrelated older tree the status would offer
+    assert other.is_dir()
+    _standing_case(world, monkeypatch, case)
+    monkeypatch.setattr(engine_pin_policy, "main_on_owned_engine", lambda: None)
+    _passive(monkeypatch)
+    status = world.daemon.status_dict()
+    runtime = status["runtime"]
+    assert runtime["state"] != "update_available" and status["engine_standing"]
+    if case == "copy":
+        assert (runtime["state"], runtime["version"], runtime["build_sha"], runtime["target_version"]) == (
+            "ready", KEPT_VERSION, KEPT_BUILD, PIN_VERSION)
+    else:
+        assert runtime["state"] == "missing" and "no copy of 6.6.4" in status["engine_standing"]
+    (world.config_dir / served.SERVED_ENGINE_FILE).unlink()
+    plain = world.daemon.status_dict()
+    assert plain["runtime"]["state"] == "update_available" and "engine_standing" not in plain, "today's projection"
+
+
+_MIND = """
+import json, pathlib, subprocess, sys
+from ouroboros import config
+config.DATA_DIR = pathlib.Path(sys.argv[1])
+from ouroboros import claudexor_daemon, claudexor_runtime, context_runtime_facts, platform_layer
+from ouroboros.gateways import claudexor as wire
+
+def refuse(*_args, **_kwargs):
+    raise AssertionError("the mind's facts called the engine or a process")
+
+claudexor_daemon.ensure_owned_gateway = claudexor_daemon.read_owned_gateway = wire.ClaudexorGateway = refuse
+subprocess.run = subprocess.Popen = platform_layer.probe_node_version = refuse
+platform_layer.node_distribution_platform = lambda: "linux-x64"
+platform_layer.embedded_node_candidates = lambda base: [pathlib.Path(base) / "node-standalone/bin/node"]
+claudexor_runtime._MANAGER = claudexor_runtime.ClaudexorRuntimeManager(claudexor_runtime.load_runtime_pin(sys.argv[2]))
+fact = context_runtime_facts.vitals_fact(config.DATA_DIR, observed_at="2026-12-08")
+print(json.dumps({"engine_pin": (fact or {}).get("engine_pin"), "line": context_runtime_facts.vitals_line(fact)}))
+"""
+
+
+def test_the_minds_engine_pin_fact_comes_from_files_in_a_process_that_never_handshook(world):
+    """A fresh process (no handshake, no proven version) with the engine, ``subprocess`` and ``Popen`` failing the
+    test: the key is there while this pin is below the recorded release, and absent once it is not."""
+    import dataclasses
+
+    pin_file = world.data / "pin.json"
+    release = {field.name: getattr(world.pin, field.name) for field in dataclasses.fields(world.pin)}
+    release["node_artifacts"] = {key: dataclasses.asdict(value) for key, value in world.pin.node_artifacts.items()}
+    pin_file.write_text(json.dumps({"schema_version": 1, "release": release}), encoding="utf-8")
+
+    def mind():
+        done = subprocess.run([sys.executable, "-c", _MIND, str(world.data), str(pin_file)], cwd=REPO,
+                              capture_output=True, text=True, encoding="utf-8", timeout=120)
+        assert done.returncode == 0, done.stderr[-2000:]
+        return json.loads(done.stdout.strip().splitlines()[-1])
+
+    below = mind()
+    assert below["engine_pin"].startswith("Claudexor 6.6.4 served this computer's engine data (recorded ")
+    assert "kept copy of 6.6.4" in below["engine_pin"] and "engine pin Claudexor 6.6.4" in below["line"]
+    _write_record(world.config_dir, version=PIN_VERSION)
+    assert mind()["engine_pin"] is None
+
+
+def test_the_remote_installers_refusal_names_the_true_cause_below_the_record(world, monkeypatch):
+    import json as _json
+
+    from ouroboros import claudexor_runtime, remote_engines
+    from ouroboros.gateway import engine_connections as ec
+
+    monkeypatch.setenv(remote_engines.ENGINE_CONNECTIONS_KEY, _json.dumps([{"name": "vps", "ssh_host": "build.invalid"}]))
+    monkeypatch.setattr(claudexor_runtime.ClaudexorRuntimeManager, "resolve_cli_command", lambda self, **kw: [])
+    monkeypatch.setattr(ec, "_SHOWN", {})
+    monkeypatch.setattr(ec, "_UNKNOWN_INSTALLS", {})
+    monkeypatch.setattr(remote_engines, "run_tracked", lambda *a, **kw: pytest.fail("an unavailable command runs nothing"))
+    below = ec.preflight("vps")
+    assert below["ok"] is False and below["code"] == "engine_install_unavailable"
+    assert below["message"].startswith("The Claudexor installer of this version (6.6.3) is not prepared on this "
+                                       "computer: Claudexor 6.6.4, newer, served this computer's engine data")
+    assert "Check accounts (starts the agent daemon)" in below["message"] and "pins 6.6.4 or newer" in below["message"]
+    (world.config_dir / served.SERVED_ENGINE_FILE).unlink()
+    today = ec.preflight("vps")["message"]
+    assert today.startswith("The Claudexor installer is not ready on this computer.") and "6.6.4" not in today

@@ -379,6 +379,30 @@ _UNKNOWN_INSTALLS: Dict[str, Dict[str, Any]] = {}
 _INSTALLING: set = set()  # names whose install is running now: a second press is refused, not queued
 
 
+def _installer_unready() -> str:
+    """Why this version's Claudexor installer (its pinned CLI) is not on this computer, and what prepares it. Below the
+    release that served this computer's engine data (``claudexor_served_runtime.engine_standing``) nothing prepares the
+    older pin on its own: the owner's wake does ('Check accounts', offered while the agent daemon is not running), as an
+    update or a separate install on the server does."""
+    from ouroboros.claudexor_served_runtime import engine_standing
+
+    try:
+        standing = engine_standing()
+    except Exception:  # unreadable: today's words, which hold whenever the engine is not newer than the pin
+        log.debug("The engine standing is unreadable for the installer's words", exc_info=True)
+        standing = {}
+    if standing.get("relation") == "below" and standing.get("next_start") != "override":
+        served, pin = standing["record"]["version"], standing["pin"]
+        return (f"The Claudexor installer of this version ({pin}) is not prepared on this computer: Claudexor {served}, "
+                f"newer, served this computer's engine data, and nothing prepares the older {pin} on its own while it "
+                "does. While the agent daemon is not running, ‘Check accounts (starts the agent daemon)’ in Settings → "
+                "Accounts and keys → Codex prepares it; no sign-in is needed. You can also install Claudexor separately "
+                f"on the server, or update Ouroboros to a version that pins {served} or newer.")
+    return ("The Claudexor installer is not ready on this computer. Open Settings → Accounts and keys → Codex and press "
+            "‘Check accounts (starts the agent daemon)’. No sign-in is needed for this step. Return here and press "
+            "Check again. You can also install Claudexor separately on the server.")
+
+
 def _cli(name: str, args: List[str], wait_sec: float, *, effect: bool = False) -> Dict[str, Any]:
     """One run of this Mac's Claudexor CLI (``claudexor remote …``, its pinned managed command, no shell, a tracked
     child) answering JSON. A missing CLI or a read that is not its JSON is a typed refusal, never a success. With
@@ -392,10 +416,7 @@ def _cli(name: str, args: List[str], wait_sec: float, *, effect: bool = False) -
 
     command = ClaudexorRuntimeManager().resolve_cli_command(require_npm=False)
     if not command:
-        return {"ok": False, "code": "engine_install_unavailable", "message": (
-            "The Claudexor installer is not ready on this computer. Open Settings → Accounts and keys → Codex and press "
-            "‘Check accounts (starts the agent daemon)’. No sign-in is needed for this step. Return here and press "
-            "Check again. You can also install Claudexor separately on the server.")}
+        return {"ok": False, "code": "engine_install_unavailable", "message": _installer_unready()}
     try:
         answer = remote_engines.run_tracked([*command, "remote", *args, "--json"], timeout_sec=wait_sec,
                                             what=f"Claudexor's {args[0]} for {name}", check=False)

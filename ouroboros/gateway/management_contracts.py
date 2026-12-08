@@ -583,7 +583,8 @@ class ClaudexorRestartRuns(TypedDict):
 
 class ClaudexorRestartWarning(TypedDict):
     """``engine_pin_below_serving``: this checkout pins an older engine than the one serving. Engine
-    data only moves forward, so the pinned engine may refuse it and not start after the restart."""
+    data only moves forward, so the pinned engine cannot open it; ``message`` says what the restart's
+    start runs instead: the kept copy of the release that served this data, or nothing until an update."""
 
     code: str
     message: str

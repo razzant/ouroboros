@@ -287,13 +287,6 @@ export function runtimeActionLabel(payload) {
     return 'Connect';
 }
 
-// The facets the status contract declares, restated here for this module's
-// own iteration order. The AUTHORITY is the store's `STATUS_FACETS` — that is
-// the literal tests/test_gateway_parity.py greps and compares with
-// `ClaudexorStatusReads` — and a node pin welds this spelling to the store's,
-// so the two cannot drift and this list inherits the contract transitively.
-export const READ_FACETS = ['catalog', 'accounts', 'quota'];
-
 export function unreadFacets(payload) {
     // Which facets did NOT answer, in contract order. Empty means everything
     // this payload promises was actually read. Derived through the STORE's one
@@ -482,12 +475,13 @@ function daemonBaseStatusLine(payload, { checking = false, reads = null } = {}) 
         const gap = gapNames ? `${capitalize(gapNames)} were not read` : 'The status answer did not complete';
         return { tone: 'warn', text: `${gap}${daemon.last_error ? `: ${daemon.last_error}` : ''}. Claudexor ${target} is staged and activates after the daemon next restarts.` };
     }
-    // A LOWER pin never activates: planned restarts keep the newer engine, and
-    // after it stops the older one may refuse data the newer one served. The
-    // same facet gate decides whether the line may say what is serving.
+    // A LOWER pin never activates: planned restarts keep the newer engine, and after it stops the older one may refuse
+    // the data the newer one served; the server's sentence (`engine_standing`) says what a stop starts then. The same
+    // facet gate decides whether the line may say what is serving.
     if (runtimeState === 'newer_serving') {
         const pinned = runtime.target_version || '?';
-        const refusal = `After Quit, Restart Claudexor, Panic or an engine exit, ${pinned} may refuse data a newer engine served.`;
+        const refusal = daemon.engine_standing
+            || `After Quit, Restart Claudexor, Panic or an engine exit, ${pinned} may refuse data a newer engine served.`;
         if (!unread.length) {
             return { tone: 'warn', text: `Engine ${daemon.engine_version || '?'} keeps serving; this Ouroboros version pins older Claudexor ${pinned}. ${refusal}` };
         }
@@ -524,7 +518,9 @@ function daemonBaseStatusLine(payload, { checking = false, reads = null } = {}) 
         // An idle owned home and an observed crash share this liveness state.
         // daemonStatusLine appends any saved exit fact without changing tone;
         // the next explicit wake or delegated run still owns restart policy.
-        return { tone: 'muted', explainsUnread: true, text: `Claudexor${version} is installed; the agent daemon is not running. It starts automatically on the next login or delegated run.` };
+        // Below the release that served this data, the server's sentence says what the next start runs instead.
+        const next = daemon.engine_standing || 'It starts automatically on the next login or delegated run.';
+        return { tone: 'muted', explainsUnread: true, text: `Claudexor${version} is installed; the agent daemon is not running. ${next}` };
     }
     if (status === 'foreign_daemon') {
         return { tone: 'warn', text: 'Another daemon answered on the stale port (not ours — left untouched). The next login restarts our own daemon on a fresh port.' };

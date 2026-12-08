@@ -4,14 +4,12 @@ import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 
 import {
-    STATUS_FACETS,
     accountLoginConfirmed,
     accountRows,
     createClaudexorStatusStore,
     statusUnavailableNote,
 } from '../modules/claudexor_status_store.js';
 import {
-    READ_FACETS,
     accountRowFacts,
     bareRowStatusText,
     daemonAnswered,
@@ -1729,16 +1727,6 @@ test('Settings explicit Connect recreates a cached controller disposed by recove
 // generation bookkeeping the old panel needed is now structural.
 // ---------------------------------------------------------------------------
 
-test('READ_FACETS mirrors the store facet list, so the parity literal cannot drift', () => {
-    // The store's STATUS_FACETS is the literal the backend parity test greps
-    // (tests/test_gateway_parity.py ↔ ClaudexorStatusReads); READ_FACETS is
-    // this module's restatement, welded here so it inherits that transitively;
-    // the store's STATUS_FACETS is the one runtime reader. This pin welds the
-    // two spellings together.
-    assert.deepEqual(READ_FACETS, ['catalog', 'accounts', 'quota']);
-    assert.deepEqual(READ_FACETS, [...STATUS_FACETS]);
-});
-
 test('a daemon that answered some reads is not called dead by the aggregate', () => {
     // The partial refusal this whole surface exists for: quota times out while
     // the catalog and the account store both land, and the backend still
@@ -1843,6 +1831,32 @@ test('a lower pin under a newer engine is never promised to activate', () => {
     assert.equal(recovering.tone, 'warn');
     assert.match(recovering.text, /Recovery only; product work is not admitted/);
     assert.equal(runtimeActionLabel(read), 'Connect');
+});
+
+test('the server says where the engine stands after going back, in place of the local guesses', () => {
+    // Item 28 (PR D): `daemon.engine_standing` is the server's one sentence (ouroboros/engine_pin_policy.py
+    // standing_lines). It replaces the local "may refuse" guess beside a newer engine and the automatic-start promise
+    // of a stopped one; a payload without it keeps today's words.
+    const said = "Claudexor 4.3.1 served this computer's engine data (recorded 2026-12-08T10:00:00+00:00). This version "
+        + 'pins the older 4.3.0; a stopped engine starts again on the kept copy of 4.3.1, a pairing not tested in CI. An '
+        + 'update to a version that pins 4.3.1 or newer returns to the tested one.';
+    const reads = { catalog: 'ok', accounts: 'ok', quota: 'ok' };
+    const serving = { daemon: { state: 'running', engine_version: '4.3.1', engine_standing: said,
+        runtime: { state: 'newer_serving', target_version: '4.3.0' } }, reads };
+    const line = daemonStatusLine(serving, {});
+    assert.match(line.text, /^Engine 4\.3\.1 keeps serving; this Ouroboros version pins older Claudexor 4\.3\.0\./);
+    assert.ok(line.text.includes(said) && !/may refuse data/.test(line.text), line.text);
+    // Stopped with the kept copy here, the server projects `ready` naming that build: Connect starts it.
+    const stopped = { daemon: { state: 'stale', engine_standing: said,
+        runtime: { state: 'ready', version: '4.3.1', target_version: '4.3.0' } } };
+    const stoppedLine = daemonStatusLine(stopped, {});
+    assert.ok(stoppedLine.text.startsWith('Claudexor 4.3.1 is installed; the agent daemon is not running. ')
+        && stoppedLine.text.includes(said), stoppedLine.text);
+    assert.doesNotMatch(stoppedLine.text, /starts automatically on the next login/);
+    assert.equal(runtimeActionLabel(stopped), 'Connect');
+    const plain = { daemon: { state: 'stale', runtime: { state: 'ready', version: '4.3.0' } } };
+    assert.match(daemonStatusLine(plain, {}).text, /It starts automatically on the next login or delegated run\.$/);
+    assert.equal(runtimeActionLabel({ daemon: { runtime: { state: 'update_available' } } }), 'Update & connect');
 });
 
 test('the displayed lower-pin banner keeps the warning beside failed facets', async () => {

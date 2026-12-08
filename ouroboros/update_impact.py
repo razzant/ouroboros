@@ -90,21 +90,31 @@ def engine_impact(repo_dir, sha: str, *, unresolved: str = "") -> dict:
     confirmed (never a refusal): the pin rule's transition for the target's pin against one attach-only handshake
     (never a start; bounded like the Restart Claudexor preview's, so a dialog never waits on a wedged engine; none
     without a target pin to compare), and the lines it says (``engine_pin_lines``: none for a fresh home or an
-    unchanged or forward pin). This process's pin answers for an engine that did not answer or answered in journal
-    recovery (``recovery_only``: never said to be serving); the Main chat's route says whether Main goes silent with
-    it. A read that leaves the effect unknown (a home whose descriptor cannot be examined, a target that could not be
-    resolved, ``unresolved`` being why, or whose pin could not be read, this process's pin behind a silent engine) is
-    said as such (``unchecked_lines``). Never raises: what could not be read is ``error``."""
+    unchanged or forward pin). An engine that did not answer or answered in journal recovery (``recovery_only``: never
+    said to be serving) is stood in for by the record of the release that served this data
+    (``claudexor_served_runtime``), said as having served it, never as serving now (``serving`` stays the handshake's);
+    without a record, this process's pin answers. A home is fresh only with neither a descriptor nor a record. A read
+    that leaves the effect unknown (a home whose descriptor cannot be examined, a silent engine whose record cannot be
+    read, a target that could not be resolved, ``unresolved`` being why, or whose pin could not be read, this
+    process's pin behind a silent engine) is said as such (``unchecked_lines``); the Main chat's route says whether Main
+    goes silent with it. Never raises: what could not be read is ``error``."""
     from ouroboros.claudexor_daemon import owned_daemon_provisioned, read_owned_gateway
     from ouroboros.claudexor_runtime import get_runtime_manager
+    from ouroboros.claudexor_served_runtime import read_served
     from ouroboros.gateways.claudexor import SHORT_POLL_TIMEOUT_SEC
 
-    pin = serving = current = None
+    pin = serving = current = record = None
     errors, unknown = ([unresolved], "the selected version could not be resolved") if unresolved else ([], "")
     try:
         provisioned = owned_daemon_provisioned(strict=True)
     except Exception as exc:  # a descriptor that cannot be examined: unknown, never taken for a fresh home
         provisioned, unknown = None, unknown or "this computer's engine could not be read"
+        errors.append(str(exc))
+    unread = ""
+    try:
+        record = read_served(strict=True)
+    except Exception as exc:  # unreadable, not absent: which release served this data is unknown
+        unread = "the record of the engine that served this data could not be read"
         errors.append(str(exc))
     try:
         pin = _pin_at(repo_dir, sha)
@@ -118,17 +128,22 @@ def engine_impact(repo_dir, sha: str, *, unresolved: str = "") -> dict:
                 if getattr(gateway, "serving_mode", "") == "recovery_only":  # it answers, but is not serving yet
                     raise RuntimeError("the owned engine is in recovery_only mode")
                 serving = (gateway.engine_version, gateway.engine_build_sha)
-        except Exception as exc:  # not answering, or not serving: this process's pin says what the pins show
+        except Exception as exc:  # not answering, or not serving: the record, else this process's pin
             errors.append(str(exc))
-            try:
-                current = get_runtime_manager().pin
-            except Exception as pin_exc:
-                errors.append(str(pin_exc))
-            if current is None:
-                unknown = "the engine did not answer and this version's own Claudexor pin could not be read"
+            if record is None:
+                try:
+                    current = get_runtime_manager().pin
+                except Exception as pin_exc:
+                    errors.append(str(pin_exc))
+                if current is None:
+                    unknown = "the engine did not answer and this version's own Claudexor pin could not be read"
+    if serving is None and unread:
+        unknown = unknown or unread
     transition = {**engine_pin_transition(pin, serving), "source_sha": sha, "error": "; ".join(errors)}
-    if provisioned is False:
+    if provisioned is False and record is None and not unread:
         return {**transition, "lines": []}  # a fresh home: no engine data here to be refused
+    served = serving is None and record is not None  # the record stands in for a silent engine
+    said = engine_pin_transition(pin, (record["version"], record["build_sha"])) if served else transition
     main = main_on_owned_engine()
-    lines = engine_pin_lines(transition, current_pin=current, main=main)
+    lines = engine_pin_lines(said, current_pin=current, main=main, served_at=record["recorded_at"] if served else "")
     return {**transition, "lines": lines or (unchecked_lines(unknown, main=main) if unknown else [])}

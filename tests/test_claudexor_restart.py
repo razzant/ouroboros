@@ -173,7 +173,44 @@ def test_the_preview_warns_only_when_the_pin_is_below_the_serving_engine(world, 
     if warns:
         warning = preview["warnings"][0]
         assert (warning["pin_version"], warning["serving_version"]) == (pin, serving)
-        assert pin in warning["message"] and serving in warning["message"] and "does not start" in warning["message"]
+        assert pin in warning["message"] and serving in warning["message"] and "cannot start" in warning["message"]
+
+
+@pytest.mark.parametrize("copy", [True, False], ids=["kept copy", "no copy"])
+def test_the_lower_pin_warning_says_what_the_restarts_start_runs_from_the_engines_files(world, monkeypatch, copy):
+    """Item 28 (PR D): the warning keeps its code and words what the start after the stop runs, read from this
+    installation's engine files with no subprocess or probe: the kept copy of the release that served this data, off
+    its pin, or nothing until an update."""
+    import pathlib
+    import subprocess
+
+    import ouroboros.platform_layer as platform
+    from ouroboros import engine_pin_policy
+    from tests.test_claudexor_served_runtime import NODE, _kept_tree, _write_record
+
+    world.pin = SimpleNamespace(version="4.9.0", build_sha="c" * 40, protocol_major=3)
+    (world.root / "claudexor").mkdir()
+    _write_record(world.root / "claudexor", version="5.0.1", build="b" * 40)
+    _kept_tree(world.root / "state" / "cx", version="5.0.1", build="b" * 40)
+    node_root = world.root / "state" / "cx" / "node" / f"{NODE}-linux-x64"
+    (node_root / "node-standalone" / "bin").mkdir(parents=True)
+    if copy:
+        (node_root / "node-standalone" / "bin" / "node").write_bytes(b"node")
+    (node_root / "managed-node.json").write_text(json.dumps({
+        "schema_version": 1, "source": "bundle_seed", "version": NODE, "platform": "linux-x64",
+        "binary_sha256": "0" * 64}), encoding="utf-8")
+    monkeypatch.setattr(platform, "node_distribution_platform", lambda: "linux-x64")
+    monkeypatch.setattr(platform, "embedded_node_candidates", lambda base: [pathlib.Path(base) / "node-standalone/bin/node"])
+    monkeypatch.setattr(engine_pin_policy, "main_on_owned_engine", lambda: None)
+    for name in ("run", "Popen"):
+        monkeypatch.setattr(subprocess, name, lambda *_a, **_k: pytest.fail("the preview runs no process"))
+    monkeypatch.setattr(platform, "probe_node_version", lambda *_a: pytest.fail("the preview runs no probe"))
+    [warning] = restart.restart_preview()["warnings"]
+    assert (warning["code"], warning["pin_version"], warning["serving_version"]) == (
+        "engine_pin_below_serving", "4.9.0", "5.0.1")
+    assert warning["message"].startswith("Claudexor 5.0.1 served this computer's engine data (recorded ")
+    said = "a stopped engine starts again on the kept copy of 5.0.1" if copy else "no copy of 5.0.1 is on this computer"
+    assert said in warning["message"]
 
 
 def test_an_engine_binary_override_starts_no_pinned_release_so_it_cannot_warn(world, monkeypatch):

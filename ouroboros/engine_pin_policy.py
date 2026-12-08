@@ -1,5 +1,5 @@
-"""The pure engine-pin rule and its sentence, shared by Apply disclosure, the Restart Claudexor preview, every restart
-teardown, Restore's dialog and ``vcs_rollback``.
+"""The pure engine-pin rule and its sentences, shared by Apply disclosure, the Restart Claudexor preview, every restart
+teardown, Restore's dialog, ``vcs_rollback``, Accounts and the mind's runtime facts.
 
 One rule for every restart door, the owner's Restart included (owner 3A, 2026-11-06): a forward
 pin replaces the serving engine, a lower pin keeps the newer live one, an unknown comparison
@@ -8,10 +8,13 @@ engine's own restart is the Accounts action (``claudexor_restart``).
 
 Keeping the newer engine does not make its forward-only data readable by the lower pin on a later cold start
 (docs/PERSISTENCE.md). Going back to such a pin stays the owner's choice, said loudly and concretely and never
-refused (owner, 07.12.2026, item 28 option A): ``engine_pin_lines`` says it before the move (a live handshake) and in
-the restart's log, ``unchecked_lines`` when the effect could not be checked. Two readers of live facts sit beside them:
-``main_on_owned_engine`` (whether new work in the Main chat runs on this computer's engine) and ``_explicit_binary``
-(``OUROBOROS_CLAUDEXOR_BIN`` names the binary a cold start runs instead of the pin).
+refused (owner, 07.12.2026, item 28 option A): ``engine_pin_lines`` says it before the move (a live handshake, or the
+record of what served when the engine is silent) and in the restart's log, leaving what starts after a stop to the
+target's own code; ``standing_lines`` says where the engine stands after the move, from that record
+(``claudexor_served_runtime.engine_standing``); ``unchecked_lines`` says when the effect could not be checked. Two
+readers of live facts sit beside them: ``main_on_owned_engine`` (whether new work in the Main chat runs on this
+computer's engine) and ``_explicit_binary`` (``OUROBOROS_CLAUDEXOR_BIN`` names the binary a cold start runs instead
+of the pin).
 """
 
 import logging
@@ -59,27 +62,39 @@ def _explicit_binary() -> bool:
     return bool(named()[0])
 
 
+def _override_sentence(served: str) -> str:
+    """What a cold start runs while ``OUROBOROS_CLAUDEXOR_BIN`` names the engine binary instead of the pin."""
+    return (f"A cold start here runs the binary OUROBOROS_CLAUDEXOR_BIN names instead, which starts only if it is "
+            f"{served} or newer.")
+
+
 def engine_pin_lines(transition: dict, *, current_pin=None, main: bool | None = None,
-                     subject: str = "The selected version") -> list:
+                     subject: str = "The selected version", served_at: str = "") -> list:
     """What moving to ``transition``'s target pin does to this computer's engine, in owner words; never a refusal.
 
     A lower pin beside the serving newer engine: both versions, that the newer one keeps serving, what stops it,
-    what the lower pin cannot do then, and the way out. An engine that did not answer: only what the pins show
-    against ``current_pin`` (this process's), never a version that was not read and never "stopped" from a failed
-    probe. ``main`` is whether the Main chat runs on this engine (``None``: unknown, unsaid); ``subject`` names the
-    pinned side (the selected version before a move, the next generation in a restart's log). While
-    ``OUROBOROS_CLAUDEXOR_BIN`` names the binary, "nothing runs until an update" is said of the pin only and that
-    binary gets its own conditional sentence. Nothing for an unchanged, forward, unordered or unknown pin."""
+    what the lower pin cannot do then, and the way out. What starts after a stop is the target's own code (one that
+    keeps the newer build's copy starts it, an older one cannot start its engine): said as such, the target never
+    inspected. ``served_at``: the newer side is the record of what served this data (``claudexor_served_runtime``),
+    recorded then and said as having served it, never as serving now. An engine that did not answer and no record:
+    only what the pins show against ``current_pin`` (this process's), never a version that was not read and never
+    "stopped" from a failed probe. ``main`` is whether the Main chat runs on this engine (``None``: unknown, unsaid);
+    ``subject`` names the pinned side (the selected version before a move, the next generation in a restart's log).
+    While ``OUROBOROS_CLAUDEXOR_BIN`` names the binary, "nothing runs until an update" is said of the pin only and
+    that binary gets its own conditional sentence. Nothing for an unchanged, forward, unordered or unknown pin."""
     target = (transition.get("target") or {}).get("version")
     serving = (transition.get("serving") or {}).get("version")
     explicit = _explicit_binary()
     if transition.get("action") == "keep" and transition.get("direction") == "backward":
-        first = f"Claudexor {serving} is serving now. {subject} pins the older {target}, so {serving} keeps serving."
+        first = (f"Claudexor {serving} served this computer's engine data (recorded {served_at}). {subject} pins the "
+                 f"older {target}." if served_at else
+                 f"Claudexor {serving} is serving now. {subject} pins the older {target}, so {serving} keeps serving.")
         stops = f"Once it stops ({_STOPS}), {target} cannot start with the data {serving} used"
         until = f"until an update to a version that pins {serving} or newer"
-        cold = (f"{stops}: on the pin alone, nothing runs on this engine {until}. A cold start here runs the binary "
-                f"OUROBOROS_CLAUDEXOR_BIN names instead, which starts only if it is {serving} or newer."
-                if explicit else f"{stops}, and nothing runs on this engine {until}.")
+        cold = (f"{stops}: on the pin alone, nothing runs on this engine {until}. {_override_sentence(serving)}"
+                if explicit else f"{stops}; what starts then is up to {subject[:1].lower()}{subject[1:]}'s own code: "
+                f"one that keeps a copy of {serving} starts that copy again, off its pin; an older one runs nothing on "
+                f"this engine {until}.")
         return [first, cold, *_main_clause(main)]
     current = str(getattr(current_pin, "version", "") or "")
     if serving is None and target and current and release_below(target, current):
@@ -88,6 +103,31 @@ def engine_pin_lines(transition: dict, *, current_pin=None, main: bool | None = 
                     " OUROBOROS_CLAUDEXOR_BIN overrides the pin here: a cold start runs the binary it names."
                     if explicit else ""), *_main_clause(main)]
     return []
+
+
+def standing_lines(standing: dict) -> list:
+    """Where this computer's engine stands after this version's pin went back below the release recorded as having
+    served its data (``claudexor_served_runtime.engine_standing``), in the words above, never "is serving" from the
+    record alone: with the kept copy here, a stopped engine starts it again, untested; without it, or across a protocol
+    major, nothing runs until an update, and Main's dependence is said; an explicit binary gets its own sentence.
+    Nothing at or above the record, without one or without a pin."""
+    record, pin = standing.get("record"), standing.get("pin")
+    if not record or not pin or standing.get("relation") not in ("below", "major_differs"):
+        return []
+    served = record["version"]
+    first = (f"Claudexor {served} served this computer's engine data (recorded {record['recorded_at']}). This version "
+             f"pins the older {pin}")
+    until = f"until an update to a version that pins {served} or newer"
+    if standing.get("next_start") == "override":
+        return [f"{first}. {_override_sentence(served)}"]
+    if standing.get("next_start") == "preserved":
+        return [f"{first}; a stopped engine starts again on the kept copy of {served}, a pairing not tested in CI. An "
+                f"update to a version that pins {served} or newer returns to the tested one."]
+    lost = (f" and cannot talk to {served}, which uses another protocol. Once the engine stops, {pin} cannot start "
+            f"with the data {served} used" if standing.get("relation") == "major_differs" else
+            f". Once the engine stops, {pin} cannot start with the data {served} used and no copy of {served} is on "
+            "this computer")
+    return [f"{first}{lost}: nothing runs on this engine {until}.", *_main_clause(main_on_owned_engine())]
 
 
 def unchecked_lines(reason: str, *, main: bool | None = None) -> list:

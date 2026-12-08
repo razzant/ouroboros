@@ -289,10 +289,10 @@ def _fallback_rows(drive):
 def kept_build_witness(manager, children, served, store):
     """Item 28, PR D on the real binary: ``served`` (version, build) answered here in normal mode, so the record names
     it. This process's pin then goes back below it (a lower release of the same protocol major, another build and
-    archive name, no tree or archive here; both fetchers refuse): a cold start runs that exact tree on the same store,
-    a warm attach and retention leave no lower tree and keep the kept one, its own CLI stops it with a confirmed
-    receipt, and without the record the start follows the pin into its download refusal. The pin and the fetchers are
-    restored."""
+    archive name, no tree or archive here; both fetchers refuse): the stopped status says the kept build is ready, a
+    cold start runs that exact tree on the same store, a warm attach and retention leave no lower tree and keep the
+    kept one, its own CLI stops it with a confirmed receipt, and without the record the start follows the pin into its
+    download refusal. The pin and the fetchers are restored."""
     import dataclasses
 
     from ouroboros import claudexor_runtime as runtime
@@ -324,6 +324,10 @@ def kept_build_witness(manager, children, served, store):
 
     runtime_manager._pin, runtime.fetch_runtime_archive, runtime.fetch_node_archive = lower, refuse, refuse
     try:
+        stopped = manager.status_dict()
+        require(stopped['runtime'].get('state') == 'ready' and (stopped['runtime'].get('version'),
+                stopped['runtime'].get('build_sha')) == served and stopped.get('engine_standing'),
+                'kept_build_not_ready_while_stopped', runtime=stopped['runtime'])
         gateway = ensure_owned_gateway()
         try:
             started = manager._proc
@@ -363,6 +367,7 @@ def kept_build_witness(manager, children, served, store):
             raise SmokeFailure('record_removed_still_started', 'Without the record a kept build still started.')
         require(manager._proc is None, 'record_removed_spawned')
         return {'served_record': [record['version'], record['build_sha'], record['protocol_major']],
+                'stopped_status': {'state': stopped['runtime']['state'], 'note': stopped['engine_standing']},
                 'kept_build_start': {'pid': started.pid, 'pin_version': lower.version, 'store': store},
                 'kept_cli_stop': receipts, 'record_removed_refusal': refusal}
     finally:
