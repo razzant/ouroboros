@@ -91,10 +91,10 @@ MAIN_SEAT = "main"
 # any other block keeps a verdict recomputed over the assigned seats from PASS.
 _ROW_STATED_BLOCKS = frozenset({"", "critical_findings", "review_quorum", "coupling_not_performed", "change_unanswered"})
 # Block reasons whose cause the record states without the wave's own words: its seats' answers (findings,
-# unparseable answers, quorum, an unanswered question or open custody, ``NOT_PERFORMED_PHRASES``) or its
+# quorum, an unanswered question or open custody, ``NOT_PERFORMED_PHRASES``) or its
 # dispatch refusal. Any other block — the host's own (``infra_failure``, ``fixed_overflow``, ``preflight``)
 # or one not named here — keeps its producer's words as the record's wave failure note (#2516).
-_RECORD_STATED_BLOCKS = frozenset({"critical_findings", "parse_failure", "review_quorum", "review_wave_budget_insufficient",
+_RECORD_STATED_BLOCKS = frozenset({"critical_findings", "review_quorum", "review_wave_budget_insufficient",
                                    "review_wave_billing_authority_unavailable", "no_counted_reviewers", *NOT_PERFORMED_PHRASES})
 _GIT_PROBE_TIMEOUT_SEC = 30
 

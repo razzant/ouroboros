@@ -24,6 +24,7 @@ from ouroboros.post_task_checkpoint import post_task_synthesis_is_open
 from ouroboros.project_completion_facts import recorded_task_name
 from ouroboros.project_naming import summary_name_word
 from ouroboros.subagent_messages import requested_executor_route, subagent_message_meta
+from ouroboros.task_carrier import admitted_opening
 from ouroboros.task_finalization import quiet_finish, schedule_report_fields, send_provider_death_notice, work_label
 from ouroboros.task_results import (
     STATUS_CANCELLED,
@@ -684,6 +685,8 @@ def _finish_task_done_dispatch(
                 str(task_id or ""),
                 STATUS_FAILED,
                 reason_code="missing_task_result",
+                # A direct owner turn whose row never landed keeps its opening ref (``task_carrier.admitted_opening``).
+                _field_projector=lambda *row: admitted_opening(task or {}, *row),
                 outcome_axes=infra_failed_axes(
                     "missing_task_result", review_trigger="supervisor_fallback"
                 ),
@@ -802,11 +805,11 @@ def _resolve_lifecycle_fault(
                 **axes["execution"], "status": EXECUTION_INFRA_FAILED,
                 "reason_code": "task_done_lifecycle_fault",
             }
-            return {
+            return admitted_opening(task_row, current, {
                 "status": status, "reason_code": "task_done_lifecycle_fault", "outcome_axes": axes,
                 **({"result": detail} if not current.get("result") else {}),
                 **{key: value for key, value in known.items() if value and not current.get(key)},
-            }
+            })
 
         write_task_result(
             ctx.DRIVE_ROOT, task_id, STATUS_FAILED,

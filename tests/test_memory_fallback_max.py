@@ -40,7 +40,8 @@ def test_a_start_memory_crowded_folds_one_rooms_oldest_pages_mine_included(tmp_p
     assert part["kind"] == "part" and part["covers"]["member_ids"] == pages and part["room_id"] == "1"
     assert part["author"]["writer"] == "fallback_part" and part["author"]["attribution"] == "helper draft, not lived"
     assert run.effect.startswith("a helper draft folded 2 records by room: 1 (2)\nthe part's own words: ")
-    assert "; its 2 members' own words: " in run.effect and run.effect.endswith(" tokens\n" + UNMARKED + "\n" + CLOSE)
+    assert "; its 2 members' own words: " in run.effect and run.effect.endswith(
+        " tokens; 2 of 2 carry no lead mark\n" + UNMARKED + "\n" + CLOSE)  # the members' lead facts, then the part's own
     assert not [r for r in ChronicleStore(tmp_path).records(kinds=("account",))]  # never an account across rooms
 
 
