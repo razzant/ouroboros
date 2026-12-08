@@ -58,7 +58,7 @@ export function nonTextFacts(row) {
 
 /** A heard arrival's words, one per reason a heard settlement records (`place_intake.HEARD_REASONS`). */
 export const HEARD_WORDS = { paused: 'Heard while Paused', off: 'Heard while consciousness was off',
-    no_wake_match: 'Heard; no wake matched', reaction_context_only: 'Heard as context', current_author: 'Passed to the current author', disconnected: 'Heard after disconnection',
+    budget_exhausted: 'Heard; the total budget was spent', no_wake_match: 'Heard; no wake matched', reaction_context_only: 'Heard as context', current_author: 'Passed to the current author', disconnected: 'Heard after disconnection',
     own_account: 'Heard; written by the account it sends as', change_actor_unknown: 'Heard as background; who made this change is unknown',
     conversation_work: 'Passed to work in this conversation', silent: 'Heard while Silent; no call opened',
     advises: 'Heard while consciousness advises; no call opened', heard: 'Heard' };
