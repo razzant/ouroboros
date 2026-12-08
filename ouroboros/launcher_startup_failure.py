@@ -109,13 +109,13 @@ class StartOutput:
             text = data.decode(_child_stream_encoding(os.environ), errors="replace")
             if not text.strip():
                 return ""
+            from ouroboros.config import load_settings
             from ouroboros.redaction import redact_call_projection
-            from ouroboros.secret_masking import _configured_secret_pairs
 
+            # The mask hides no Settings value when their document cannot be read (its inventory then answers none):
+            # the strict read of a present document that cannot be read as one object raises first: no excerpt.
+            load_settings(strict=True)
             lines = str(redact_call_projection(text).value).rstrip().splitlines()
-            # The mask hides no Settings value when their inventory cannot be read (``configured_secret_values`` then
-            # answers none). That read, made again after the mask's own, raises instead: no excerpt is shown.
-            _configured_secret_pairs(strict=False)
             if len(data) >= OUTPUT_TAIL_BYTES and len(lines) > 1:  # the kept tail was cut: its first line is a part
                 lines = lines[1:]  # of one, unless that line is all it holds (one line longer than the tail)
             return "\n".join(line.rstrip() for line in lines[-EXCERPT_LINES:]).strip("\n")

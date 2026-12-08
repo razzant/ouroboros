@@ -196,8 +196,9 @@ def test_a_failing_mask_shows_no_output_and_keeps_the_exit_code_and_paths(tmp_pa
 
 def test_settings_the_mask_could_not_read_withhold_the_output_and_an_empty_read_shows_it(tmp_path, monkeypatch):
     """The mask hides the values saved in Settings, so it must have read them. A readable document holding none shows
-    the ordinary error. A read that fails (the settings-integrity refusal of a pinned document that changed) leaves
-    the mask its conventional rules alone, so no excerpt is shown, and the exit code and both log paths stay."""
+    the ordinary error, and so does an install with no document at all. A read that fails (the settings-integrity
+    refusal of a pinned document that changed, or a present document that cannot be read as one object) leaves the
+    mask its conventional rules alone, so no excerpt is shown, and the exit code and both log paths stay."""
     from ouroboros import config
 
     settings = tmp_path / "settings.json"
@@ -215,6 +216,12 @@ def test_settings_the_mask_could_not_read_withhold_the_output_and_an_empty_read_
     assert "exited with code 1 before it became ready" in failure.details
     assert f"Launcher log: {tmp_path / 'launcher.log'}" in failure.details
     assert f"Server output log: {tmp_path / 'agent_stdout.log'}" in failure.details
+    monkeypatch.delenv(config.SETTINGS_INTEGRITY_ENV, raising=False)
+    settings.unlink()  # no document is no saved secret: the error shows
+    assert StartupFailure.of(_start(tmp_path / "absent", output), True, "1.2.3", tmp_path).output == (
+        "OSError: port 8765 in use")
+    settings.mkdir()  # a present document that cannot be opened as a file: an I/O failure, unpinned
+    assert StartupFailure.of(_start(tmp_path / "unreadable", output), True, "1.2.3", tmp_path).output == ""
 
 
 @pytest.mark.parametrize(("returncode", "exited", "said"), [
