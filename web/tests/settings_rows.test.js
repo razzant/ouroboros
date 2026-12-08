@@ -285,8 +285,22 @@ test('"No limit" is its own choice beside the number', async (t) => {
     await view.press(none);
     assert.deepEqual(server.posts, [{ OUROBOROS_MAX_ROUNDS: 'unlimited' }]);
     assert.equal(none.getAttribute('aria-pressed'), 'true');
-    assert.equal(view.field(ROUNDS).value, '', 'the field is empty under its "No limit" placeholder');
+    assert.equal(view.field(ROUNDS).value, '', 'the field clears when No limit is active');
+    assert.equal(view.field(ROUNDS).hasAttribute('placeholder'), false, 'noLimit input carries no duplicate placeholder beside the No limit button');
     assert.equal(view.line(ROUNDS), 'Saved · applies to new tasks · was 40 · Undo');
+    for (const [id, title] of [['OUROBOROS_MAX_WORKERS', 'Tasks at once'], ['OUROBOROS_MAX_ACTIVE_SUBAGENTS_PER_ROOT', 'At once, for one task']]) {
+        const setting = rowById(id);
+        const sub = await start(t, [setting], { values: { [id]: 4 } });
+        const field = sub.view.field(setting);
+        const btn = sub.view.container.querySelector('[data-setting-no-limit]');
+        assert.equal(sub.view.container.querySelector(`label[for="${field.id}"]`).textContent, title);
+        assert.equal(field.hasAttribute('placeholder'), false);
+        assert.equal(btn.getAttribute('aria-pressed'), 'false');
+        await sub.view.press(btn);
+        assert.deepEqual(sub.server.posts, [{ [id]: 'unlimited' }]);
+        assert.equal(btn.getAttribute('aria-pressed'), 'true');
+        assert.equal(field.value, '');
+    }
 });
 
 test('an unknown outcome says "Not confirmed yet", reads again before anything else is sent, then says what happened', async (t) => {

@@ -919,10 +919,10 @@ test('the letter rides the existing render path and never writes the verdict sur
     for (const forbidden of ['letter', 'Letter', "'replace'", "'stash'"]) {
         assert.ok(!applyFn.includes(forbidden), `applyUpdate must not contain ${forbidden}`);
     }
-    // Every unread observation (a press's answer, a restart, a notice, a failed read) is the last readable view with
-    // this window's receipt, never the phase-bound panel view a restart or a press under way empties.
+    // Every unread observation (a press's answer, a restart, a notice, a failed read, another surface's read taken) is
+    // the last readable view with this window's receipt, never the phase-bound panel view a restart or a press under way empties.
     const kept = [...SOURCE.matchAll(/retainUnreadLetter\(([^;]+?)\);/gs)].map((call) => call[1].split(/,\s*/).at(-1));
-    assert.deepEqual(kept, Array(4).fill('unrefreshedReceipt'));
+    assert.deepEqual(kept, Array(5).fill('unrefreshedReceipt'));
 });
 
 

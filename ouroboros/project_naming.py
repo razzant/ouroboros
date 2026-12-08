@@ -741,6 +741,12 @@ def without_continue(name: Any) -> str:
     return name.strip()
 
 
+def has_model_coined_name(record: Dict[str, Any]) -> bool:
+    """Only the namer's proof for this exact suggestion, not for one it replaced."""
+    coined = record.get("model_coined_name")
+    return isinstance(coined, str) and bool(coined.strip()) and coined == record.get("suggested_name")
+
+
 def summary_stands_as_name(record: Dict[str, Any]) -> bool:
     """A run's display name is its own closing sentence and no author titled it: the equality the closing write
     leaves, its gist's first sentence (``task_finalization``), or the whole gist a one-sentence summary wrote before.
@@ -749,9 +755,8 @@ def summary_stands_as_name(record: Dict[str, Any]) -> bool:
     from ouroboros.text_sentences import first_sentence
 
     name, gist = str(record.get("suggested_name") or "").strip(), str(record.get("wake_summary") or "").strip()
-    coined = record.get("model_coined_name")
     return (bool(name) and name in (gist, first_sentence(gist)) and not str(record.get("title") or "").strip()
-            and not (isinstance(coined, str) and coined.strip() and coined == record.get("suggested_name")))
+            and not has_model_coined_name(record))
 
 
 def summary_name_word(record: Dict[str, Any]) -> Dict[str, bool]:
@@ -782,7 +787,7 @@ def work_shown_name(record: Optional[Dict[str, Any]]) -> str:
 def work_name_open(record: Dict[str, Any]) -> bool:
     """No author titled this work and its display name is empty or provably the host's own stand-in. A name the
     record cannot prove host-derived may be someone's choice, and stays."""
-    if str(record.get("title") or "").strip():
+    if str(record.get("title") or "").strip() or has_model_coined_name(record):
         return False
     shown = str(record.get("suggested_name") or "").strip()
     return not shown or summary_stands_as_name(record) or shown == _host_subject(record)
@@ -826,7 +831,9 @@ def adopt_continued_work_name(txn: Any, work_id: str, name: str) -> tuple:
         return name, ""
     if not work_name_open(current):
         return "", f"the work is already named {work_shown_name(current)!r}"
-    updated = stamp_task_result_schema({**current, "title": name, "suggested_name": name, "updated_at": utc_now_iso()})
+    updated = {**current, "title": name, "suggested_name": name, "updated_at": utc_now_iso()}
+    updated.pop("own_time_title", None)  # the author's replacement is not the clock's default, even with the same words
+    updated = stamp_task_result_schema(updated)
     txn.store_task(updated, pending_drive=pending_drive_rule(txn, current, updated), current=current)
     return name, ""
 
