@@ -79,8 +79,9 @@ _READ_IN_PLACE = ("Every produced file the subject names has the exact copy name
 # was staged for it there (``remote_workspace``: nothing a text merely mentions travels).
 _PACKET_MEANS = ("You have no tools and cannot open any file: you have only the text below. A produced file marked \"no "
                  "excerpt\", and the part of a text file past its excerpt, were not shown to you.")
-_REMOTE_COPIES = ("This session runs on another computer: the exact copies the subject names are on the host, and only what "
-                  "lies inside the folder staged for you travelled there; a file you could not open is a gap you name.")
+_REMOTE_COPIES = ("This session runs on another computer: the exact copies the subject names are on the Ouroboros "
+                  "host, and only what lies inside the folder staged for you travelled there; a file you could not "
+                  "open is a gap you name.")
 
 
 def result_contract_fingerprint() -> str:
