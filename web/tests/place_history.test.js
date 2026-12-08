@@ -545,15 +545,20 @@ test('a changed view met by Retry this range replaces the chain too; closing ign
     assert.equal(f.q('.place-convo'), null);
 });
 
+// An instant on the viewer's clock, worded as the device's locale words it (`Mar 1, 2024, 10:00 AM` in English).
+const timeWords = (iso, year = {}) => new Date(iso).toLocaleString([],
+    { ...year, month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+const withYear = { year: 'numeric' };
+
 test('a time outside the current year names its year, in rows and in the room list', async (t) => {
     const year = new Date().getFullYear();
     const f = fixture(t);
     f.reply(() => page([{ ...row('then', 'two years ago'), ts: `${year - 2}-06-15T12:00:00Z` }, { ...row('now', 'this year'), ts: `${year}-06-15T12:00:00Z` }]));
     const reader = mount(f); await tick();
     const times = [...f.doc.body.querySelectorAll('time')].map((node) => node.textContent);
-    assert.match(times[0], new RegExp(String(year - 2)));
-    assert.doesNotMatch(times[1], new RegExp(String(year)));
-    assert.match(placeRoomsHtml({ rooms: [{ ...room, last_at: `${year - 1}-03-01T08:00:00Z` }], coverage }), new RegExp(String(year - 1)));
+    assert.deepEqual(times, [timeWords(`${year - 2}-06-15T12:00:00Z`, withYear), timeWords(`${year}-06-15T12:00:00Z`)]);
+    const lastAt = `${year - 1}-03-01T08:00:00Z`;
+    assert.ok(placeRoomsHtml({ rooms: [{ ...room, last_at: lastAt }], coverage }).includes(`>${timeWords(lastAt, withYear)}</time>`));
     reader.close();
 });
 
@@ -587,10 +592,14 @@ test('a row shows the send time its arrival recorded; the title keeps when it wa
     assert.deepEqual(shownTime(imported), { at: imported.ts, title: 'Sent 2024-03-01T10:00:00+00:00 · saved 2026-10-26T09:00:00+00:00' });
     assert.deepEqual(shownTime(late), { at: '2026-10-26T08:00:00+00:00', title: 'Sent 2026-10-26T08:00:00+00:00 · saved 2026-10-26T09:05:00+00:00' });
     assert.deepEqual(shownTime(receipt), { at: receipt.ts, title: receipt.ts }, 'no send time is invented');
+    // Read in 2026 whatever year the run is in, so the 2026 rows carry no year (a year shown is the test above).
+    t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-12-08T12:00:00Z') });
     const f = fixture(t); f.reply(() => page([imported, late, receipt])); const reader = mount(f); await tick();
     const times = [...f.doc.body.querySelectorAll('time')];
     assert.deepEqual(times.map((node) => node.getAttribute('datetime')), [imported.ts, '2026-10-26T08:00:00+00:00', receipt.ts]);
-    assert.match(times[0].textContent, /2024/); reader.close();
+    // The late row says when it was sent (08:00 UTC), not when it was saved (09:05 UTC).
+    assert.deepEqual(times.map((node) => node.textContent),
+        [timeWords(imported.ts, withYear), timeWords('2026-10-26T08:00:00+00:00'), timeWords(receipt.ts)]); reader.close();
 });
 
 test('a current refused read takes the saved conversation text; a failed one, or one the closed sheet left, does not', async (t) => {

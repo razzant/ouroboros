@@ -839,7 +839,6 @@ def iter_jsonl_objects(
     except FileNotFoundError:
         if _handle is not None:
             raise
-        return
 
 
 class JsonlChainUnreadable(OSError):
@@ -873,11 +872,9 @@ def jsonl_archive_segments(
     an absent one is still positively empty on both paths.
     """
     path = pathlib.Path(path)
-    archive_dir = path.parent.parent / "archive"
-    stem = path.name[:-len(".jsonl")] if path.name.endswith(".jsonl") else path.stem
-    prefix = f"{stem}_"
+    prefix = f"{path.stem}_"
     try:
-        with os.scandir(archive_dir) as entries:
+        with os.scandir(path.parent.parent / "archive") as entries:
             found = [
                 pathlib.Path(entry.path)
                 for entry in entries
@@ -903,30 +900,36 @@ def _closed_segments(path: pathlib.Path, live_stat: Any, *, strict: bool,
                      listing: Optional[Callable] = None, stat: Optional[Callable] = None,
                      directory_revision: Optional[tuple] = None) -> List[Tuple[pathlib.Path, Any]]:
     """A chain's rotated segments with their stats, oldest first, without the live file's alias; a complete
-    listing is reused while the live inode and ``archive/``'s mtime hold, the newest archive re-stat'ed.
-    Confined readers supply the held directory's revision and IO seams; their cache key cannot reuse
-    an ordinary path-based capture. Both use this existing per-chain metadata cache, never a body cache."""
+    listing is reused while the live inode and ``archive/``'s mtime hold, the newest archive re-stat'ed; once either
+    moves, names are listed again and only that newest, the names not captured before and a kept stat naming the live
+    inode are stat'ed. A reused stat is the one taken when its name was first listed: its size is exact (a closed
+    segment's bytes never change; compression keeps them), its identity may predate a re-identification in place (macOS
+    compression: ``ditto`` + ``os.replace``), so a consumer that compares physical identity verifies with ``fstat``.
+    Confined readers supply the held directory's revision and IO seams; their cache key cannot reuse an ordinary
+    path-based capture. Both use this existing per-chain metadata cache, never a body cache."""
     inspect = stat or pathlib.Path.stat
     cache_name = str(path) if directory_revision is None else (str(path), "confined")
     try:  # the live identity first: without a live file the archive is not stat'ed (the boot's cost contract)
         live = (live_stat.st_dev, live_stat.st_ino)
-        revision = (os.stat(path.parent.parent / "archive").st_mtime_ns if directory_revision is None
-                    else ("confined", *directory_revision))
-        key = (*live, revision)
+        key = (*live, os.stat(path.parent.parent / "archive").st_mtime_ns if directory_revision is None
+               else ("confined", *directory_revision))
     except (AttributeError, OSError):
         key = None
-    if key is not None and (cached := _CLOSED_SEGMENTS.get(cache_name)) is not None and cached[0] == key:
+    if (cached := key and _CLOSED_SEGMENTS.get(cache_name)) and cached[0] == key:
         with contextlib.suppress(OSError):
             return [*cached[1][:-1], *((segment, inspect(segment)) for segment, _stat in cached[1][-1:])]
-    try:  # a listing that skipped anything is never reused
-        segments, complete, closed = (listing or jsonl_archive_segments)(path, strict=True), True, []
+    try:  # a listing that failed or skipped anything is never reused
+        segments = (listing or jsonl_archive_segments)(path, strict=True)
     except JsonlChainUnreadable:
         if strict:
             raise
-        segments, complete, closed = [], False, []
+        return []
+    # kept stats, never the last newest; one naming the live inode may be this reader's own renamed file: re-stat'ed
+    known = {name: seen for name, seen in cached[1][:-1] if (seen.st_dev, seen.st_ino) != key[:2]} if cached else {}
+    complete, closed = True, []
     for segment in segments:
         try:
-            observed = inspect(segment)
+            observed = known.get(segment) or inspect(segment)
         except OSError as exc:
             if strict and not isinstance(exc, FileNotFoundError):
                 raise JsonlChainUnreadable(f"cannot stat {segment}: {exc}") from exc
@@ -1011,9 +1014,8 @@ def jsonl_chain_handles(
                     raise JsonlChainUnreadable(f"cannot open or stat {path}: {exc}") from exc
                 live_stat = None
             entries, ends, total = [], [], 0
-            for segment, stat in [*segments(path, live_stat, strict=strict), (path, live_stat)]:
-                if stat is None:
-                    continue
+            live_pair = [(path, live_stat)] if live_stat is not None else []  # no live file: the archives alone
+            for segment, stat in [*segments(path, live_stat, strict=strict), *live_pair]:
                 total += stat.st_size
                 entries.append([segment, stat, segment == path])
                 ends.append(total)
@@ -1065,8 +1067,7 @@ def jsonl_chain_handles(
         def one_at_a_time() -> Iterator[Tuple[pathlib.Path, Any]]:
             for index in range(first, stop):
                 with contextlib.ExitStack() as owner:
-                    pair = opened(index, owner)
-                    if pair:
+                    if pair := opened(index, owner):
                         yield pair
 
         if sequential:
@@ -1392,7 +1393,6 @@ def sanitize_task_for_event(
                 sanitized["text_full_path"] = f"tasks/{filename}"
             except Exception:
                 log.debug("Failed to persist full task text to Drive during sanitization", exc_info=True)
-                pass
         else:
             sanitized["text_truncated"] = False
 

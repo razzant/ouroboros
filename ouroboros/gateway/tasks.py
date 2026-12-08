@@ -914,8 +914,8 @@ def _task_get_response(request: Request) -> JSONResponse:
     if "review_projection" in payload:  # a record the ledger settled after the task saved its card reads current
         from ouroboros.review_projection import current_ledger_panels
         payload["review_projection"] = current_ledger_panels(payload["review_projection"], drive_root, task_id)
-    from ouroboros.gateway.main_decisions import question_display_rooms
-    payload["question_rooms"] = question_display_rooms(drive_root, task_id, payload.get("owner_quiz"))
+    from ouroboros.gateway.main_decisions import addressed_question_rooms
+    payload["question_rooms"] = addressed_question_rooms(drive_root, task_id, payload.get("owner_quiz"))
     from ouroboros.owner_continue import continuation_offer  # Batch4: a Continue, or its accepted successor
     payload["continuation_offer"] = continuation_offer(data, task_id)
     from ouroboros.subagent_messages import place_origin, requested_executor_route
@@ -1067,7 +1067,7 @@ def _record_cascade_incident(task_id: str, kind: str, detail: str = "") -> None:
 def _cascade_waits_only_on_runs(task_id: str) -> bool:
     """Whether the cascade awaits delegated work in its tree or a witnessed inline Presence runner.
 
-    A lookup-only start awaits binding. A known run's cancel is in flight (an engine confirms a cancel asynchronously), refused (a containment fault,
+    A known run's cancel is in flight (an engine confirms a cancel asynchronously), refused (a containment fault,
     critical until a verified terminal) or not sent (the engine is unreachable: pending until it answers).
     A witnessed live inline Presence root waits the same way: its runner observes the open intent at its
     next stop check and writes the terminal itself (#2012). The Stop stays pending and the cancel-intent

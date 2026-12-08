@@ -5,11 +5,12 @@ boundaries (llama.cpp: where a user message starts). Main's leading system messa
 changing block (room, clock, task id, counters), so every turn re-read the whole request (S18: 51-56 thousand
 tokens, 43-56 s on a 9B). On a local route the send copy (``llm_messages.split_local_system_prefix``) is ONE
 system message of the declared stable blocks and the changing block's head (``STABLE_HEAD_KEY``), then the
-task's own user message, opened by a ``[SYSTEM NOTICE]`` with the rest, verbatim, up to the end line it names (one
-no text holds): no second system message and no second user turn, which strict chat templates refuse. Cloud routes
-keep their bytes. The
-real starts of two turns are built by ``context.build_context_fit_plan`` and sent through each local lane's own
-sender.
+rest, verbatim, in a ``[SYSTEM NOTICE]`` up to the end line it names (one no text holds), the task's own words after
+it: no second system message, which strict chat templates refuse. A room with a closed page goes paged
+(``local_request_pages``): each closed page a user message of its own, the turn's changing rest, the end line and
+the task last, so the next turn reads from the cache everything before that last message; a strict template's
+route takes the one notice. Cloud routes keep their bytes. The real starts of two turns are built by
+``context.build_context_fit_plan`` and sent through each local lane's own sender.
 """
 from __future__ import annotations
 
@@ -22,6 +23,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from ouroboros import local_request_pages
 from ouroboros.llm import LLMClient
 from ouroboros.llm_messages import (
     BLOCK_ROLE_KEY, HOST_CONTEXT_NOTICE_LOCAL, LOCAL_NOTICE_END, STABLE_HEAD_KEY, STABLE_PREFIX_BLOCKS_KEY,
@@ -138,10 +140,27 @@ def _text(content):
 
 
 def _assert_local_layout(canonical, wire, said):
-    """One system message, ending with C's head, then ONE user message: the notice with everything else the canonical
-    system said, in order and verbatim but for the blank line that joined C's head to its rest, its end line, and the
-    task after it, the person's words included."""
+    """One system message, ending with C's head, then the notice: everything else the canonical system said, in order
+    and verbatim but for the blank line that joined C's head to its rest, its one end line, and the task after it, the
+    person's words included. Paged (``local_request_pages``): the notice's header opens the first user message, each
+    later closed page a user message of its own, the turn's message last; C comes back from the pieces its insertion
+    fact names, the frames being the only text added. Returns that fact."""
+    from ouroboros.llm import LLMClient
+    from ouroboros.llm_messages import project_local_system_prefix
+    from ouroboros.local_request_pages import notice_pieces
+
     roles = [row["role"] for row in wire]
+    normalized = LLMClient._normalize_system_message_placement(copy.deepcopy(canonical))
+    paged = project_local_system_prefix(normalized, layered=True)[2]
+    if (found := notice_pieces(wire, paged) if "pieces" in paged else None) is not None:
+        changing = canonical[0]["content"][-1]
+        head = changing["text"][:changing[STABLE_HEAD_KEY]["chars"]]
+        assert roles[:paged["message"] + 1] == ["system"] + ["user"] * paged["message"], roles
+        assert _text(wire[0]["content"]).endswith(head)
+        assert head + "\n\n" + "\n".join(_text(wire[i]["content"])[a:b] for i, a, b in found["pieces"]) == changing["text"]
+        last = _text(wire[paged["message"]]["content"])
+        assert last.count("\n" + paged["end"] + "\n\n") == 1 and said in last[last.index("\n" + paged["end"]):]
+        return paged
     assert roles == ["system", "user"], roles
     stable = [block["text"] for block in canonical[0]["content"][:canonical[0][STABLE_PREFIX_BLOCKS_KEY]]]
     changing = canonical[0]["content"][-1]
@@ -155,7 +174,7 @@ def _assert_local_layout(canonical, wire, said):
     notice = NOTICE + changing["text"][len(head) + 2:] + CLOSING + "\n\n"
     assert opened.startswith(notice) and notice[len(NOTICE):].startswith("## This room (")
     assert said in opened[len(notice):]
-    return len(notice) - 2  # the notice, without the blank line before the task
+    return {"message": 1, "part": "lead", "chars": len(notice) - 2, "end": LOCAL_NOTICE_END}  # without the blank line
 
 
 def test_two_turns_keep_the_leading_system_byte_identical_on_every_local_lane(tmp_path, monkeypatch, install_http,
@@ -171,8 +190,10 @@ def test_two_turns_keep_the_leading_system_byte_identical_on_every_local_lane(tm
         first, second = (json.dumps(wire[0], ensure_ascii=False, sort_keys=True) for wire, _usage in pairs)
         assert first == second, f"{lane}: messages[0] changed between turns"
     for lane, pairs in sent.items():
+        notices = []
         for rows, (wire, usage), said in zip(turns, pairs, SAID):
-            notice = {"message": 1, "part": "lead", "chars": _assert_local_layout(rows, wire, said), "end": LOCAL_NOTICE_END}
+            notice = dict(_assert_local_layout(rows, wire, said))
+            notices.append(notice)
             layout = {"local_stable_prefix": True, "moved_blocks": 1, "notice": notice}
             # one system string on every lane, where each block lies in it (and on /v1 the marks they carried)
             blocks = split_local_system_prefix(rows)[0][0]["content"]
@@ -188,7 +209,13 @@ def test_two_turns_keep_the_leading_system_byte_identical_on_every_local_lane(tm
             assert [role for *_edges, role in spans] == [block[BLOCK_ROLE_KEY] for block in blocks], lane
             assert spans[-1][2] == "C", lane  # the head kept in the string is still C's
             assert usage["wire_layout"] == layout, lane
-        assert pairs[0][0][1] != pairs[1][0][1], lane  # the room and facts moved, they did not vanish
+        assert pairs[0][0][-1] != pairs[1][0][-1], lane  # the turn's message moved, it did not vanish
+        if lane != "built-in":  # a window that keeps the reply's floor beside the frames: both turns go paged
+            assert all("pieces" in notice for notice in notices), lane
+        if "pieces" in notices[0]:  # the next turn repeats this one up to its last message, which the server keeps
+            last = notices[0]["message"]
+            assert [_text(row["content"]) for row in pairs[1][0][:last]] == [
+                _text(row["content"]) for row in pairs[0][0][:last]], lane
 
 
 def test_nano_on_an_80k_window_keeps_messages_0_through_a_book_map_step(tmp_path, monkeypatch, install_http, data_root):
@@ -326,6 +353,9 @@ def test_a_strict_template_takes_every_lanes_first_turn_second_turn_and_tool_rou
     after each; the start up to the first user turn's notice opening stays the same, a round extends its turn, and
     each lane's tool result shows as its text. The previous layout, its notice a user turn of its own before the
     task, is refused."""
+    # A strict template refuses a paged copy (its first send is repaired: ``test_llm_local_role_order``); the copy a
+    # route known strict sends is the one notice's, as here.
+    monkeypatch.setattr(local_request_pages, "pages_allowed", lambda _strict: False)
     jinja2, render = _template(STRICT)
     turns = _turns(tmp_path, monkeypatch)
     opening = "[INST]" + NOTICE
@@ -350,6 +380,9 @@ def test_a_template_that_prints_one_system_part_reads_every_lanes_whole_system_m
     Devstral 2507's and Gemma 3's do (18 of 110 templates surveyed, 01.12.2026): the person's own server on /v1 was
     shown 257 of Main's ~7,000 system characters, silently. Every local lane sends that message as one string, and
     the template prints it whole in both turns: its blocks a blank line apart, one newline on native Ollama."""
+    # A strict template refuses a paged copy (its first send is repaired: ``test_llm_local_role_order``); the copy a
+    # route known strict sends is the one notice's, as here.
+    monkeypatch.setattr(local_request_pages, "pages_allowed", lambda _strict: False)
     _jinja2, render = _template(STRICT)
     turns = _turns(tmp_path, monkeypatch)
     for lane, pairs in _send(monkeypatch, install_http, data_root, turns).items():
@@ -367,6 +400,9 @@ def test_a_strict_template_shows_a_v1_tool_result_as_its_text(tmp_path, monkeypa
     around the result's text (#4691). A local server reads no cache hints, so its tool results stay strings, as
     native Ollama and the built-in model send them; the user turn keeps its sealed parts. Qwen 3.5's template renders
     a tool result's parts and its string alike: the accepting template reads the same bytes as before."""
+    # A strict template refuses a paged copy (its first send is repaired: ``test_llm_local_role_order``); the copy a
+    # route known strict sends is the one notice's, as here.
+    monkeypatch.setattr(local_request_pages, "pages_allowed", lambda _strict: False)
     _jinja2, render = _template(STRICT)
     _jinja2, qwen = _template(TEMPLATE)
     [(wire, _usage)] = _send(monkeypatch, install_http, data_root, _rounds(_turns(tmp_path, monkeypatch))[:1])[
@@ -447,8 +483,10 @@ def test_the_built_in_model_counts_the_copy_it_sends(tmp_path, monkeypatch, data
         lane["client"]._chat_local(copy.deepcopy(rows), None, max_tokens=4096, tool_choice="auto")
     [measured], [sent] = lane["measured"], lane["sent"]
     assert measured["messages"] == sent["messages"]
-    _assert_local_layout(rows, sent["messages"][:-1], SAID[0])
-    assert sent["messages"][-1] == {"role": "user", "content": clock.notes[0]}
+    if "pieces" in _assert_local_layout(rows, sent["messages"], SAID[0]):  # the line ends the turn's message
+        assert sent["messages"][-1]["content"].endswith("\n\n---\n\n" + clock.notes[0])
+    else:
+        assert sent["messages"][-1] == {"role": "user", "content": clock.notes[0]}
 
 
 @pytest.mark.parametrize("target,local", [
@@ -860,7 +898,7 @@ def test_a_quoted_notice_before_an_image_keeps_its_own_native_row(install_http):
 
 def test_the_tool_aware_projection_prices_the_plans_own_route_unless_told_another(tmp_path, monkeypatch):
     """``projected_tokens_with_tools`` without a provider prices this plan's own route at its own address: on a
-    person's own server, the send that carries the notice, as the start and the forecast price it."""
+    person's own server, the send that carries the notice, as the start prices it."""
     from ouroboros.context_fit import estimate_context_prompt_tokens
 
     local = "http://127.0.0.1:8080/v1"
@@ -872,11 +910,10 @@ def test_the_tool_aware_projection_prices_the_plans_own_route_unless_told_anothe
         "max", TOOLS, provider=plan.provider) == sent != int(estimate_context_prompt_tokens(rows, TOOLS) * ratio)
 
 
-def test_the_forecast_and_the_plan_price_a_local_servers_notice_at_the_window_edge(tmp_path, monkeypatch):
+def test_the_plan_prices_a_local_servers_notice_at_the_window_edge(tmp_path, monkeypatch):
     """At the smallest window where a public compatible gateway starts in Max, the person's own server starts lower: its
-    send carries the notice. The chronicle's next-start forecast (``memory_counterfactual.counterfactual_starts``) and the plan's
-    tool-aware projection price that send, at the plan's own address, so neither promises a Max the start refuses."""
-    from ouroboros import memory_counterfactual as mc, memory_view as mv
+    send carries the notice. The plan's tool-aware projection prices that send at the plan's own address, so it
+    promises no Max the start refuses."""
     from ouroboros.context_fit import estimate_context_prompt_tokens
 
     public, local = "https://compat.invalid/v1", "http://127.0.0.1:8080/v1"
@@ -886,8 +923,6 @@ def test_the_forecast_and_the_plan_price_a_local_servers_notice_at_the_window_ed
         low, high = (low, middle) if _start(tmp_path, monkeypatch, middle, public).initial_mode == "max" else (middle + 1, high)
     plan = _start(tmp_path, monkeypatch, high, local)
     assert _start(tmp_path, monkeypatch, high - 1, public).initial_mode != "max" and plan.initial_mode != "max"
-    forecast = mc.counterfactual_starts(plan, {"as captured": mv.snapshot_from_json(plan.core.memory_view_json)})
-    assert forecast["arms"]["as captured"]["mode"] == plan.initial_mode
     rows, ratio = plan.messages_for("max"), plan.projection("max").calibration_ratio
     sent = int(estimate_context_prompt_tokens(rows, TOOLS, provider="openai-compatible", base_url=local) * ratio)
     assert plan.projected_tokens_with_tools("max", TOOLS, provider="openai-compatible") == sent > int(
@@ -959,3 +994,59 @@ def test_the_notice_opens_the_task_in_its_own_shape():
     for rest in ([answer], []):
         assert split_local_system_prefix([copy.deepcopy(system), *rest])[0] == [
             {"role": "system", "content": [stable]}, {"role": "user", "content": notice}, *rest]
+
+
+def test_the_first_rounds_clock_line_ends_the_turns_message_as_the_next_round_puts_its_kept_row(
+        tmp_path, monkeypatch, install_http, data_root):
+    """Paged (``local_request_pages``): on every local lane the first round's clock line ends the turn's message, after
+    each lane's own conversions (a sealed copy's text block, the built-in model's strings, native Ollama's rows), and
+    the next round's projection glues the kept row there: that round repeats the first one's messages up to the turn's
+    message byte for byte, its own clock line a row of its own at the end."""
+    from ouroboros import send_clock as sc, usage_accounting as ua
+    from ouroboros.context_budget import bound_host_row
+    from ouroboros.llm_messages import TURN_SEPARATOR
+
+    rows = _turns(tmp_path, monkeypatch)[0]
+    call = {"role": "assistant", "content": "", "tool_calls": [copy.deepcopy(CALL)]}
+    result = {"role": "tool", "tool_call_id": CALL["id"], "name": "get_value", "content": "42"}
+    llama, client, ollama, bodies = LlamaCppHTTP(), LLMClient(), OllamaHTTP(), []
+
+    def server(request):
+        if request.method == "POST" and request.url.path == "/v1/chat/completions":
+            bodies.append(json.loads(request.content))
+        return llama(request)
+
+    def rounds(send, posts):
+        """The first round and the next, each sent under its own clock line."""
+        with sc.MainSendClock(sc.SendClockPolicy("UTC")).bound():
+            first = send(copy.deepcopy(rows))
+        wire = posts[-1]["messages"]
+        note = _text(wire[-1]["content"]).rsplit(TURN_SEPARATOR, 1)[-1]
+        assert note.startswith(sc.CLOCK_NOTE_PREFIX), _text(wire[-1]["content"])[-200:]
+        later = [*copy.deepcopy(rows), bound_host_row(sc.CLOCK_ROW_NAME, note), call, result]
+        with sc.MainSendClock(sc.SendClockPolicy("UTC")).bound():
+            send(later)
+        return first, wire, posts[-1]["messages"]
+
+    for lane, handler, base_url, posts in (("llama.cpp /v1", server, "http://127.0.0.1:18080/v1", bodies),
+                                           ("Ollama /api/chat", ollama, "http://127.0.0.1:11434/v1", ollama.posts)):
+        install_http(handler)
+        _compatible_target(monkeypatch, base_url)
+        usage, one, two = rounds(lambda request: client.chat(request, "openai-compatible::mock-model", tools=TOOLS,
+                                                              reasoning_effort="high", max_tokens=64,
+                                                              no_proxy=True)[1], posts)
+        last = usage["wire_layout"]["notice"]["message"]
+        assert [_text(row["content"]) for row in two[:last + 1]] == [_text(row["content"]) for row in one], lane
+        assert _text(two[-1]["content"]).startswith(sc.CLOCK_NOTE_PREFIX) and two[-1]["role"] == "user", lane
+    local = _local_lane(data_root, monkeypatch)
+    local["window"] = 262_144  # a window that holds the frames beside the reply's floor
+
+    def built_in(request):
+        with ua.usage_scope(_scope(data_root)), ua.bind_physical_attempt_context(_nano(262_144)):
+            return local["client"]._chat_local(request, None, max_tokens=4096, tool_choice="auto")[1]
+
+    usage, one, two = rounds(built_in, local["sent"])
+    last = usage["wire_layout"]["notice"]["message"]
+    assert [row["content"] for row in two[:last + 1]] == [row["content"] for row in one], "built-in"
+    assert local["sent"][-2]["extra_body"]["ouroboros_turn_start"] == last == local["sent"][-1]["extra_body"][
+        "ouroboros_turn_start"]

@@ -10,9 +10,11 @@ from __future__ import annotations
 import bisect
 import hashlib
 import html
+import re
 import string
+import unicodedata
 from dataclasses import dataclass
-from typing import Any, Mapping, Sequence
+from typing import Any, Iterator, Mapping, Sequence
 
 import yaml
 
@@ -144,6 +146,20 @@ def _markdown_value(value: str) -> str:
     return html.unescape("".join(out))
 
 
+def _link_label(value: bytes) -> str:
+    """A reference's and its definition's label, as the two are matched."""
+    return " ".join(_markdown_value(value.decode("utf-8", "replace").strip("[]")).split()).casefold()
+
+
+def _nodes(root: Any) -> Iterator[Any]:
+    """``root`` and every named node under it, in document order."""
+    pending = [root]
+    while pending:
+        node = pending.pop()
+        yield node
+        pending.extend(reversed(node.named_children))
+
+
 def _destination(node: Any) -> str:
     value = node.text.decode("utf-8")
     if value.startswith("<") and value.endswith(">"):
@@ -209,22 +225,11 @@ def _parse_markdown_source(raw: bytes, source_path: str) -> MarkdownSource:
     frontmatter, body_start = _frontmatter(raw)
     block_parser = _markdown_parser("markdown", source_path)
     inline_parser = _markdown_parser("markdown_inline", source_path)
-    root = block_parser.parse(raw[body_start:]).root_node
-    nodes: list[Any] = []
-
-    def walk(node: Any) -> None:
-        nodes.append(node)
-        for child in node.named_children:
-            walk(child)
-
-    walk(root)
+    nodes = list(_nodes(block_parser.parse(raw[body_start:]).root_node))
     newlines = _newlines(raw)
 
     def span(node: Any) -> SourceRange:
         return _range(newlines, body_start + node.start_byte, body_start + node.end_byte)
-
-    def label(value: bytes) -> str:
-        return " ".join(_markdown_value(value.decode("utf-8").strip("[]")).split()).casefold()
 
     definitions: dict[str, str] = {}
     for node in nodes:
@@ -232,7 +237,7 @@ def _parse_markdown_source(raw: bytes, source_path: str) -> MarkdownSource:
             continue
         children = {child.type: child for child in node.named_children}
         if "link_label" in children and "link_destination" in children:
-            definitions.setdefault(label(children["link_label"].text),
+            definitions.setdefault(_link_label(children["link_label"].text),
                                    _destination(children["link_destination"]))
 
     headings: list[MarkdownHeading] = []
@@ -258,7 +263,7 @@ def _parse_markdown_source(raw: bytes, source_path: str) -> MarkdownSource:
                 label_node = children.get("link_label") or text_node
                 destination = children.get("link_destination")
                 target = (_destination(destination) if destination else
-                          definitions.get(label(label_node.text), "") if label_node else "")
+                          definitions.get(_link_label(label_node.text), "") if label_node else "")
                 if target:
                     links.append(MarkdownLink(
                         text_node.text.decode("utf-8") if text_node else "",
@@ -277,3 +282,125 @@ def _parse_markdown_source(raw: bytes, source_path: str) -> MarkdownSource:
         tuple(span(n) for n in nodes if n.type == "list_item"), tuple(links),
         tuple(span(n) for n in nodes if n.type == "code_fence_content"),
     )
+
+
+# What the grammars call a mark: its own characters are not drawn, what it marks is.
+_MARK = re.compile("marker|delimiter|underline|continuation|definition|info_string|thematic_break")
+_LINKS = ("inline_link", "image", "full_reference_link", "collapsed_reference_link", "shortcut_link")
+_FORMULAS = {b"$$": b"$$", b"\\(": b"\\)", b"\\[": b"\\]"}
+_ENTITY = re.compile(rb"&#?\w+;")
+_PAIRS = ("emphasis", "strong_emphasis", "strikethrough")
+
+
+def _punctuated(text: bytes) -> bytes:
+    """``text`` with each non-ASCII punctuation or symbol character as dots of its own byte length: the card's parser
+    reads it as punctuation, so ``«**x**»`` pairs, and every byte offset stays."""
+    if text.isascii():
+        return text
+    chars = text.decode("utf-8", "surrogatepass")
+    return b"".join(
+        b"." * len(char.encode("utf-8", "surrogatepass")) if ord(char) > 127 and unicodedata.category(char)[0] in "PS"
+        else char.encode("utf-8", "surrogatepass") for char in chars)
+
+
+def _unflanked(pair: Any, text: bytes) -> list[Any]:
+    """The marks of an emphasis or strikethrough pair the card draws as written, because its opening or closing run
+    could not open or close one: a run of ``*`` needs CommonMark's flanking (Unicode punctuation and symbols count as
+    punctuation, so ``*.py, *.js`` and ``a**«b»**c`` stay), ``~`` only a word beside it (``~2 h, risk ~10%``)."""
+    marks = [child for child in pair.children if "delimiter" in child.type]
+    half = len(marks) // 2
+    if not marks or len(marks) % 2:
+        return []
+    opening, closing = marks[:half], marks[half:]
+
+    def kind(char: str) -> tuple[bool, bool]:  # (is whitespace or an edge, is punctuation)
+        return (not char or char.isspace(), bool(char) and unicodedata.category(char)[0] in "PS")
+
+    def drawn(first: Any, last: Any, opens: bool) -> bool:
+        # Read one adjacent character (up to four UTF-8 bytes), not the paragraph for every mark.
+        start, end = first.start_byte, last.end_byte
+        blank_before, punct_before = kind(text[max(0, start - 4):start].decode("utf-8", "ignore")[-1:])
+        blank_after, punct_after = kind(text[end:end + 4].decode("utf-8", "ignore")[:1])
+        mark = text[first.start_byte:first.start_byte + 1]
+        if mark == b"~":
+            return not (blank_after if opens else blank_before)
+        left = not blank_after and (not punct_after or blank_before or punct_before)
+        right = not blank_before and (not punct_before or blank_after or punct_after)
+        if mark == b"_":
+            left, right = left and (not right or punct_before), right and (not left or punct_after)
+        return left if opens else right
+
+    if drawn(opening[0], opening[-1], True) and drawn(closing[0], closing[-1], False):
+        return []
+    return marks
+
+
+def markdown_words(text: str) -> str:
+    """The words Markdown ``text`` draws: the text itself without the ranges the grammars name as marks. A link or an
+    image keeps its label alone (a reference only when the text defines it), an entity reads as its character in prose
+    and in a formula, whose TeX otherwise stays as written; code always does. Raises ``MarkdownSourceError`` while the
+    grammars cannot be loaded."""
+    raw = str(text or "").encode("utf-8", "surrogatepass")
+    block, inline = (_markdown_parser(grammar, "markdown words") for grammar in ("markdown", "markdown_inline"))
+    nodes = list(_nodes(block.parse(raw).root_node))
+    defined = {_link_label(child.text) for node in nodes if node.type == "link_reference_definition"
+               for child in node.named_children if child.type == "link_label"}
+    cuts = [(node.start_byte, node.end_byte) for node in nodes if _MARK.search(node.type)]
+    for node in nodes:
+        if node.type in ("inline", "pipe_table_cell"):
+            cuts += [(node.start_byte + start, node.start_byte + end, *drawn)
+                     for start, end, *drawn in _inline_marks(node.text, inline, defined)]
+    words, at = [], 0
+    for start, end, *drawn in sorted(cuts):
+        if start >= at:  # else inside a range already cut, as an entity of a link's address
+            words += [raw[at:start], *drawn]
+        at = max(at, end)
+    return b"".join([*words, raw[at:]]).decode("utf-8", "surrogatepass")
+
+
+def _character(entity: bytes) -> bytes:
+    return html.unescape(entity.decode("utf-8")).encode("utf-8")
+
+
+def _inline_marks(text: bytes, parser: Any, defined: set[str]) -> list[tuple]:
+    """The ranges of one paragraph that are not drawn, an entity's with the character drawn instead. The inline
+    grammar takes a lone ``$`` for a formula's mark and, knowing no definitions, every ``[x]`` for a reference, which
+    breaks a link whose label holds one. The card does neither, so the grammar reads a copy of the same length with dots
+    in their place; its ranges cut ``text`` itself."""
+    def undefined(part: Any) -> bool:
+        parts = {child.type: child for child in part.children}
+        name = parts.get("link_label") or parts.get("link_text") or parts.get("image_description")
+        return part.type in _LINKS and "(" not in parts and not (
+            name and _link_label(text[name.start_byte:name.end_byte]) in defined)
+
+    copy = bytearray(_punctuated(re.sub(rb"(?<!\$)\$(?!\$)", b".", text)))
+    parts = list(_nodes(parser.parse(bytes(copy)).root_node))
+    brackets = [child for part in parts if undefined(part) for child in part.children
+                if child.type in ("[", "]", "link_label")]
+    if brackets:  # read once more without them: the card's parser, too, takes brackets in a label one level deep
+        for child in brackets:
+            copy[child.start_byte:child.end_byte] = child.text.translate(bytes.maketrans(b"[]", b".."))
+        parts = list(_nodes(parser.parse(bytes(copy)).root_node))
+    unpaired = {mark.start_byte for part in parts if part.type in _PAIRS
+                for mark in _unflanked(part, text)}
+    cuts, written = [], 0  # up to ``written`` a formula's TeX stands as it is
+    for part in parts:
+        start, end = part.start_byte, part.end_byte
+        if start < written or undefined(part) or start in unpaired:
+            continue
+        close = _FORMULAS.get(text[start:start + 2]) if part.type in ("latex_block", "backslash_escape") else None
+        if close and (at := text.find(close, start + 2)) >= 0:
+            cuts += [(start, start + 2), (at, at + 2)]
+            cuts += [(*entity.span(), _character(entity[0])) for entity in _ENTITY.finditer(text, start, at)]
+            written = at + 2
+        elif part.type in ("entity_reference", "numeric_character_reference"):
+            cuts.append((start, end, _character(part.text)))
+        # A dot substituted for Unicode punctuation is not an escapable ASCII character in the source.
+        elif part.type == "hard_line_break" or (part.type == "backslash_escape" and text[start + 1] < 128):
+            cuts.append((start, start + 1))
+        elif part.type in _LINKS:
+            label = next((child for child in part.children if child.type in ("link_text", "image_description")), None)
+            cuts += [(start, label.start_byte), (label.end_byte, end)] if label else [(start, end)]
+        elif _MARK.search(part.type):
+            cuts.append((start, end))
+    return cuts

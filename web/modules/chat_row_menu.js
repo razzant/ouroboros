@@ -11,7 +11,9 @@
 // so selected text stays copyable. On touch the row answers the press (owner 19.10, 4A): it sinks a little while the
 // finger holds, and when the menu opens it lifts over the dimmed feed, with a haptic (haptics.js), until the menu
 // closes (style.css: an addressed line inside a card takes a colour step instead, since the card clips a lift);
-// and a row that offers Reply can be swiped left to reply (chat_row_swipe.js), with the same Reply.
+// and a row that offers Reply can be swiped left to reply (chat_row_swipe.js), with the same Reply. A question card
+// shown before its row was known (`addressRow`) opens its menu at once with its other doors and a Reply held inactive
+// in its place; when the read settles, the same menu shows the named row's actions or drops Reply (open).
 import { SHELL_ICONS } from './page_icons.js';
 import { createRowSwipe } from './chat_row_swipe.js';
 import { createGestureTail } from './gesture_tail.js';
@@ -39,10 +41,11 @@ const shown = (node) => Boolean(node?.isConnected && !node.hidden && !node.disab
  * `feed` is the chat's transcript, `replies` its reply controller (chat_reply.js), `cardOf(taskId)` its root card
  * record, `readControls(record)` its current offer (the same facts as its Stop… menu and Resume button),
  * `afterAction()` the re-read once an action settled, `actions` the message-action registry (the page's own when
- * omitted). Returns `{ open, destroy }`.
+ * omitted), `addressRow(row)` the read that may name a row its address (chat_decision.addressRow: a promise of
+ * whether the row still holds what was read, or null when there is nothing to read). Returns `{ open, destroy }`.
  */
 export function createChatRowMenu({ feed, replies, cardOf, readControls, afterAction = () => {},
-    actions = getMessageActions() }) {
+    actions = getMessageActions(), addressRow = () => null }) {
     const doc = feed.ownerDocument;
     let current = null;  // { menu, binding, row }
     let press = null;  // a touch that may become (or became) a long press
@@ -152,12 +155,20 @@ export function createChatRowMenu({ feed, replies, cardOf, readControls, afterAc
 
     /** Open the menu of the pressed `target`, at a pointer `point` or under the focused `anchor`. False when it offers
      * nothing. `lift`: a long press opened it, so what the menu is about lifts while it is open (the card, for a line
-     * with no address of its own). */
+     * with no address of its own). A bubble that offers no quote yet, no address or no question text (`addressRow` returns its read) opens at once
+     * with its other doors and an inactive Reply in the place Reply takes; the one read then enables that Reply, or
+     * removes it when the read named no row, failed or found the bubble holding another question, never a guessed
+     * row. A menu already closed stays closed, focus stays where the person left it, and a menu left with no item
+     * closes. */
     function open(target, { point, anchor = target, lift = false } = {}) {
         close();
         const row = subjectOf(target);
-        const items = itemsFor(target, point, lift || doc.documentElement?.dataset.pointer === 'coarse');
-        if (!items.length) return false;
+        const touch = lift || doc.documentElement?.dataset.pointer === 'coarse';
+        const items = itemsFor(target, point, touch);
+        const reading = row === target && row.matches('.chat-bubble') && !replyRef(row) ? addressRow(row) : null;
+        if (!items.length && !reading) return false;
+        // A question still without its text is redrawn by that read: keyboard focus then returns to its bubble.
+        if (reading && anchor !== target && row.querySelector('[data-text-unread]')?.contains(anchor)) anchor = row;
         // Focus returns to the row: a bubble or card that is not itself focusable takes focus like a quote's target.
         if (anchor === target && target.tabIndex < 0 && !target.hasAttribute('tabindex')) target.tabIndex = -1;
         const menu = doc.createElement('div');
@@ -165,12 +176,13 @@ export function createChatRowMenu({ feed, replies, cardOf, readControls, afterAc
         menu.setAttribute('role', 'menu');
         menu.setAttribute('aria-label', row.matches('.chat-live-card') ? tr('chat.row.work_actions', 'Work actions')
             : tr('chat.row.message_actions', 'Message actions'));
-        for (const [kind, label, run, keepFocus, canRun] of items) {
+        const makeItem = ([kind, label, run, keepFocus, canRun], pending = false) => {
             const item = doc.createElement('button');
             item.type = 'button';
             item.setAttribute('role', 'menuitem');
             item.dataset.rowAction = kind;
             item.textContent = label;
+            if (pending) { item.disabled = true; item.setAttribute('aria-busy', 'true'); }
             item.addEventListener('click', (event) => {
                 event.stopPropagation();
                 // An item that moves focus on its own (Reply to the composer, Stop… into its menu) is not given it back.
@@ -182,8 +194,11 @@ export function createChatRowMenu({ feed, replies, cardOf, readControls, afterAc
                     row.focus({ preventScroll: true });
                 }
             });
-            menu.append(item);
-        }
+            return item;
+        };
+        const held = reading ? makeItem(['reply', tr('chat.reply.reply', 'Reply'), () => replies.start(replyRef(row))], true) : null;
+        if (held) menu.append(held);
+        for (const item of items) menu.append(makeItem(item));
         doc.body.append(menu);
         // A new finger on an item is a deliberate press, even just after the long press lifted.
         menu.addEventListener('pointerdown', () => tail.disarm());
@@ -196,6 +211,30 @@ export function createChatRowMenu({ feed, replies, cardOf, readControls, afterAc
             if (current?.menu === menu) current = null;
         } });
         current = { menu, binding, row: target };
+        if (reading) {
+            // If there is no usable item yet, Escape and Tab must still reach this menu. A later read may move
+            // focus from the menu itself to Reply, never back from a field the person has since moved to.
+            if (!items.length) { menu.tabIndex = -1; menu.focus({ preventScroll: true }); }
+            Promise.resolve(reading).then((same) => same !== false && feed.contains(row) && Boolean(replyRef(row)),
+                () => false).then((named) => {
+                if (current?.menu !== menu) return;
+                if (named) {
+                    held.disabled = false;
+                    held.removeAttribute('aria-busy');
+                    // Use the same order and callbacks as a fresh menu; leave its original, possibly focused buttons in place.
+                    const body = held.parentElement;
+                    const drawn = new Set(Array.from(body.children, (item) => item.dataset.rowAction));
+                    for (const [index, item] of itemsFor(target, point, touch).entries()) {
+                        if (!drawn.has(item[0])) body.insertBefore(makeItem(item), body.children[index] || null);
+                    }
+                    binding.reposition();
+                    if (doc.activeElement === menu) held.focus();
+                } else if (items.length) {
+                    held.remove();
+                    binding.reposition();
+                } else binding.close({ restoreFocus: true, reason: 'unavailable' });
+            });
+        }
         return true;
     }
 
@@ -212,7 +251,8 @@ export function createChatRowMenu({ feed, replies, cardOf, readControls, afterAc
         // Android may fire it before the long press's time: it answers that touch and lifts the row as the press
         // would, so the touch's timer opens nothing more and the lifting finger's click is swallowed (onPointerEnd).
         const touch = press && !press.fired && press.row === row ? press : null;
-        if (!open(row, { point: { x: event.clientX, y: event.clientY }, lift: Boolean(touch) })) return;
+        const point = { x: event.clientX, y: event.clientY };
+        if (!open(row, { point, lift: Boolean(touch) })) return;
         event.preventDefault();
         if (touch) { clearTimeout(touch.timer); clearTimeout(touch.holdTimer); touch.fired = true; }
         if (selectedIn(row)) doc.getSelection().removeAllRanges();

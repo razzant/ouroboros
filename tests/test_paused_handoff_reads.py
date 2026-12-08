@@ -4,7 +4,8 @@
 narrowed to dispatched and unresolved rows: the only states ``tree_census.model_handoffs`` names. Admission's
 ``tree_model_requests`` keeps the whole open set, whose reserved rows tie damaged members to their tree
 (``tests/test_tree_census_damage.py``). Attempts are written by the store's own writer, cloned from rows the real
-accounting API produced; the display's consumer (``work_status.model_tails``) is read beside each answer.
+accounting API produced; the display's consumer (``work_status.model_tails``) is read beside each answer. The mind's
+roster (``peer_roster``) draws the same tails from the same one read, made only when a tree asks.
 """
 from __future__ import annotations
 
@@ -180,3 +181,100 @@ def test_the_display_read_is_flat_against_history_and_unsent_rows(tmp_path):
 
     small, large = measured("small", 2), measured("large", 200)
     assert small == large, (small, large)
+
+
+def chains_states():
+    return {"dispatched", "unresolved", "reserved", "abandoned"}
+
+
+def _attempt_reads(monkeypatch):
+    from ouroboros import usage_store
+
+    reads, real = [], usage_store.capture
+    monkeypatch.setattr(usage_store, "capture", lambda conn, sql, *a, **k: (
+        reads.append(sql) if "FROM attempts" in sql else None) or real(conn, sql, *a, **k))
+    return reads
+
+
+@pytest.mark.parametrize("state", ["dispatched", "unresolved", "reserved", "abandoned", "unreadable", "shared_read_fails"])
+def test_a_roster_reads_its_trees_unanswered_sends_once_and_says_what_each_tree_alone_says(tmp_path, monkeypatch, state):
+    """Three listed roots that wait and two ended roots whose helpers still run: the roster makes ONE attempt read
+    for its listed roots and one for its unlisted live work (each tree's own read, which walks the tree's whole
+    attempt history, made three and two), and every row says exactly what the tree's own read says, an unreadable
+    store included. When only the shared read fails, every tree reads its own and no tail is lost."""
+    from ouroboros import owner_pause, peer_roster, usage_store
+    from ouroboros.task_results import write_task_result
+    from ouroboros.utils import utc_now_iso
+    from supervisor import tree_census
+    from tests._shared import write_queue_document
+
+    _trees(tmp_path)
+    ended = ("ended-a", "ended-b")
+    for rid in ended:
+        write_task_result(tmp_path, rid, "failed", title=rid)
+        write_task_result(tmp_path, f"{rid}-c0", "completed", parent_task_id=rid, root_task_id=rid,
+                          delegation_role="subagent", result="member")
+    seeded = state if state in chains_states() else "dispatched"
+    _seed(tmp_path, _templates(tmp_path), [(seeded, 2, rid, f"{rid}-c0") for rid in (*ROOTS[:2], ended[0])])
+    write_queue_document(tmp_path / "state" / "queue_snapshot.json", {
+        "ts": utc_now_iso(),
+        "running": [{"id": f"{rid}-h", "task": {"id": f"{rid}-h", "parent_task_id": rid, "root_task_id": rid}}
+                    for rid in ended],
+        "pending": [{"id": rid, "attempt": 1, "task": {"id": rid, "title": rid, "_attempt": 1,
+                                                       "_budget_pause": {"exact_continuation": True}}}
+                    for rid in ROOTS]})
+    if state == "unreadable":
+        def unreadable(*_args, **_kwargs):
+            raise usage_store.UsageAccountingError("usage store unreadable")
+
+        monkeypatch.setattr(usage_store, "read", unreadable)
+    asked, shared = [], owner_pause.trees_model_requests
+
+    def recording(drive, named):
+        asked.append(sorted(named))
+        if state == "shared_read_fails":
+            raise usage_store.UsageAccountingError("the shared read alone fails")
+        return shared(drive, named)
+
+    monkeypatch.setattr(owner_pause, "trees_model_requests", recording)
+    reads = _attempt_reads(monkeypatch)
+
+    def drawn():
+        tree_census._MEMO.clear()
+        del reads[:]
+        roots = peer_roster.independent_roots(tmp_path)["roots"]
+        listed = len(reads)
+        other = peer_roster.unlisted_live_work(tmp_path, {row["task_id"] for row in roots})
+        return roots, other, (listed, len(reads) - listed)
+
+    roots, other, together = drawn()
+    assert sorted(row["task_id"] for row in roots if row.get("waiting")) == sorted(ROOTS)
+    assert [row["work_id"] for row in other] == list(ended)
+    assert asked == [sorted(ROOTS), sorted(ended)]  # each list's shared read names the trees that list draws, no other
+    monkeypatch.setattr(peer_roster, "_handoff_reader", lambda root, named: None)  # every tree reads its own
+    alone_roots, alone_other, alone = drawn()
+    assert (roots, other) == (alone_roots, alone_other)
+    if state != "unreadable":
+        assert (together, alone) == (((3, 2) if state == "shared_read_fails" else (1, 1)), (3, 2))
+    # The read is not idle: a tree with an unanswered send names it, a tree without one does not.
+    sent = state in {"dispatched", "unresolved", "shared_read_fails"}
+    tails = {row["task_id"]: row.get("tails") or [] for row in roots}
+    assert bool(tails["paused-a"]) is sent and bool(tails["paused-b"]) is sent and not tails["paused-c"]
+    assert (len(other[0]["tails"]) > len(other[1]["tails"])) is sent
+
+
+def test_a_roster_whose_trees_draw_no_tails_reads_no_attempts(tmp_path, monkeypatch):
+    """The one read is made when the first tree asks: running roots that wait for nothing draw no tails, and the
+    roster reads no attempt at all, whatever is open in the store."""
+    from ouroboros import peer_roster
+    from ouroboros.utils import utc_now_iso
+    from tests._shared import write_queue_document
+
+    _trees(tmp_path)
+    _seed(tmp_path, _templates(tmp_path), [("dispatched", 1, rid, f"{rid}-c0") for rid in ROOTS])
+    write_queue_document(tmp_path / "state" / "queue_snapshot.json", {"ts": utc_now_iso(), "pending": [], "running": [
+        {"id": rid, "attempt": 1, "task": {"id": rid, "chat_id": 1}} for rid in ROOTS]})
+    reads = _attempt_reads(monkeypatch)
+    roots = peer_roster.independent_roots(tmp_path)["roots"]
+    assert len(roots) == len(ROOTS) and not any(row.get("waiting") or row.get("tails") for row in roots)
+    assert reads == []

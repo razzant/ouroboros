@@ -265,6 +265,27 @@ def test_every_hold_that_offers_resume_closes_with_the_ended_work(env, hold):
     assert _closed(env)["pause_at_close"]["_budget_pause_hold"]["reason"] == hold
 
 
+def test_a_helper_parked_for_a_resume_that_slept_earlier_closes_on_the_first_pass(env):
+    """#4537 keeps #3047: only a closure minted over a stranded sleep is withdrawn by that sleep's recorded wake. A
+    helper parked for a Resume whose stored pause is an earlier sleep it woke from closes at once; it is never captured
+    and given back on every pass (Neon F1)."""
+    _work_root(env.root)
+    earlier = {"pause_id": "slept-1", "state": "resumed", "reason": "sleep", "task_attempt": 1,
+               "sleep": {"mode": "cold", "tasks": [], "runs": [], "wake_at": "2026-12-08T00:00:00+00:00",
+                         "any_mail": True},
+               "sleep_ready": {"reason": "timeout", "observed_at": 100.0},
+               "grant": {"authority": "sleep_readiness", "grant_id": "g1", "consumed_at": 101.0}}
+    write_task_result(env.root, CHILD, "scheduled", root_task_id=ROOT, parent_task_id=ROOT, delegation_role="subagent",
+                      budget_pause=earlier)
+    env.workers.PENDING.append({
+        "id": CHILD, "type": "task", "chat_id": 7, "root_task_id": ROOT, "parent_task_id": ROOT, "_attempt": 2,
+        "delegation_role": "subagent",
+        "_budget_pause_hold": stop_record("saved_work_hold", held_at="2026-12-08T00:00:00+00:00")})
+    assert _sweep(env) == ([CHILD], {CHILD: "cancelled"})
+    _closed(env)
+    assert close_abandoned_helpers() == [], "closed once"
+
+
 def test_a_root_without_task_done_is_read_from_its_durable_end(env):
     """A Presence turn settles its own row; no queue row or ``task_done`` of it ever reaches this pass."""
     _work_root(env.root, _presence_turn={"turn_id": "turn-1"})
@@ -340,6 +361,224 @@ def test_a_cold_sleep_keeps_the_tree_live_until_the_sleeper_ends(env, sleeper):
     write_task_result(env.root, sleeper, "completed", result="waiting work finished")
     assert _sweep(env)[0] == [CHILD]
     _closed(env)
+
+
+# #4537 (the owner's Q2 = A, 8 Dec 2026): a helper asleep with nothing left to wake it closes with its ended work.
+SLEEPER = "work-sleeper"
+
+
+def _cold_sleeper(env, task_id=SLEEPER, *, root=ROOT, **selected):
+    """A member of the work asleep in its own cold sleep: real arming, exact parking and queue install, as the
+    tree-liveness test above does. Returns its arming answer."""
+    from ouroboros import budget_pause as bp, model_sleep
+    from supervisor.events_budget import install_exact_budget_pause
+    from tests._budget_pause_exact_helpers import _fast_hold, _loop_ctx, _quiet_external
+
+    lineage = {} if task_id == root else {"parent_task_id": root, "delegation_role": "subagent"}
+    write_task_result(env.root, task_id, "running", root_task_id=root, chat_id=7, **lineage)
+    env.workers.RUNNING[task_id] = {"task": {"id": task_id, "type": "task", "chat_id": 7, "root_task_id": root,
+                                             "_attempt": 1, **lineage}, "worker_id": None, "attempt": 1}
+    ctx, limit = _loop_ctx(env.root, task_id)
+    ctx.root_task_id, ctx.task_metadata = root, {"root_task_id": root, **lineage}
+    _fast_hold(env.monkeypatch, bp)
+    _quiet_external(env.monkeypatch, bp)
+    armed = model_sleep.request_sleep(ctx, model_sleep.selectors(ctx, **selected), "cold")
+    assert armed["reason"] == "sleep_armed", armed
+    try:
+        with pytest.raises(bp.BudgetPauseRequested) as raised:
+            bp.enter_cold_sleep(limit)
+    finally:
+        bp.end_dispatch_fence(task_id)
+    install_exact_budget_pause(_supervisor_ctx(env.root, env.workers, env.q, [], []), task_id,
+                               bp.exact_pause_marker(raised.value.pause)["checkpoint"])
+    assert task_id not in env.workers.RUNNING and _pending(env, task_id)["_budget_pause"]["reason"] == "sleep"
+    return armed
+
+
+@pytest.mark.parametrize("selected", [{}, {"wake_after_sec": 3600}, {"tasks": ["elsewhere"]}],
+                         ids=["nothing", "clock", "live_task"])
+def test_a_helper_asleep_on_nothing_closes_with_its_ended_work_and_one_that_can_still_wake_keeps_it(env, selected):
+    """Named nothing, no clock, no run of its own, nothing ready: nothing can wake it, so it closes with the work like a
+    paused helper, its saved state kept. A clock or a named task that still lives keeps it, and the work with it."""
+    _work_root(env.root)
+    write_task_result(env.root, "elsewhere", "running", root_task_id="elsewhere", delegation_role="root")
+    armed = _cold_sleeper(env, **selected)
+    told = "If your work ends while you sleep, you are closed with it and your saved words and files are kept"
+    assert (told in armed.get("gives_up", "")) is (not selected), armed
+    if selected:
+        assert _sweep(env) == ([], {})
+        _retained(env, SLEEPER)
+        return
+    assert _sweep(env) == ([SLEEPER], {SLEEPER: "cancelled"})
+    row = _closed(env, SLEEPER)
+    assert row["pause_at_close"]["_budget_pause"]["reason"] == "sleep" and row["result"].startswith("Closed: the work")
+    assert budget_pause_row(env.root, SLEEPER)["source_ref"]  # its exact saved state stays addressable
+
+
+def test_a_ready_sleeper_stays_for_the_wake_pass_and_a_stranded_one_and_a_paused_one_close_together(env):
+    from ouroboros.owner_mailbox import write_task_message
+    from supervisor import state
+    from supervisor.sleep_wake import wake_ready_sleepers
+
+    env.monkeypatch.setattr(state, "budget_remaining", lambda *_a, **_k: 5.0)
+    _work_root(env.root)
+    _cold_sleeper(env)
+    assert write_task_message(env.root, "one more thing", SLEEPER, source_task_id=ROOT, provenance="ancestor_task")
+    assert _sweep(env) == ([], {})  # a letter already waits: ready, so it wakes rather than closes
+    _retained(env, SLEEPER)
+    (woke,) = wake_ready_sleepers(env.q, only=SLEEPER)
+    assert woke["ok"] is True and woke["ready"]["reason"] == f"mail:{ROOT}", woke
+    assert _sweep(env) == ([], {}), "granted, its queued row keeps the work live until it runs"
+    env.workers.PENDING.remove(_pending(env, SLEEPER))  # it ran, read the letter and finished by itself
+    write_task_result(env.root, SLEEPER, "completed", result="read the letter")
+    # Nothing ready: a stranded sleeper and a paused helper of one ended work close in one pass.
+    _cold_sleeper(env, task_id="work-sleeper-2")
+    _paused_helper(env.root, env.monkeypatch)
+    minted, outcomes = _sweep(env)
+    assert sorted(minted) == [CHILD, "work-sleeper-2"] and outcomes == {CHILD: "cancelled", "work-sleeper-2": "cancelled"}
+    _closed(env)
+    _closed(env, "work-sleeper-2")
+
+
+def test_a_torn_or_unreadable_mailbox_keeps_a_stranded_sleeper_and_a_whole_empty_one_closes_it(env, monkeypatch):
+    """Nothing proves a sleeper stranded while its mailbox cannot be read whole: a torn append or a failed read is an
+    unknown, so it stays (a letter may wait there); once the read is whole and finds nothing, it closes."""
+    from ouroboros import owner_mailbox
+
+    _work_root(env.root)
+    _cold_sleeper(env)
+    mailbox = owner_mailbox._mailbox_path(env.root, SLEEPER)
+    mailbox.parent.mkdir(parents=True, exist_ok=True)
+    mailbox.write_text('{"msg_id": "m1", "kind": "task_message", "text": "do not clo', encoding="utf-8")
+    assert _sweep(env) == ([], {}), "a torn mailbox"
+    _retained(env, SLEEPER)
+    mailbox.write_text("", encoding="utf-8")
+
+    def unreadable(path):
+        raise OSError("mailbox unreadable")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(owner_mailbox, "_mail_text", unreadable)
+        assert _sweep(env) == ([], {}), "an unreadable mailbox"
+        _retained(env, SLEEPER)
+    assert _sweep(env) == ([SLEEPER], {SLEEPER: "cancelled"}), "a whole, empty mailbox"
+    _closed(env, SLEEPER)
+
+
+@pytest.mark.parametrize("moment", ["before_write", "inside_write"])
+def test_a_wake_recorded_at_the_last_moment_withdraws_the_closure(env, monkeypatch, moment):
+    from ouroboros import budget_pause
+
+    _work_root(env.root)
+    _cold_sleeper(env)
+    assert close_abandoned_helpers() == [SLEEPER]
+
+    def ready():  # the wake pass records the sleep's readiness, as it does before any grant
+        row = budget_pause.budget_pause_row(env.root, SLEEPER)
+        budget_pause.set_budget_pause(env.root, SLEEPER, {**row, "sleep_ready": {"reason": "mail:x", "observed_at": 1.0}},
+                                      expected_pause_id=str(row["pause_id"]), expected_state=str(row["state"]))
+
+    fired = _fire_before_write(env, monkeypatch, moment, ready)
+    assert sweep_cancel_intents(now=time.time() + 3600) == {SLEEPER: "not_found"}
+    assert fired
+    _withdrawn(env, SLEEPER)
+
+
+def test_a_wake_granted_and_dispatched_after_the_intent_keeps_its_worker(env, monkeypatch):
+    """Discovery read the sleep stranded; a letter, the wake pass's grant and the dispatch landed before the intent row."""
+    import supervisor.worker_pool_lifecycle as lifecycle
+    from ouroboros.owner_mailbox import write_task_message
+    from supervisor import state
+    from supervisor.sleep_wake import wake_ready_sleepers
+
+    monkeypatch.setattr(state, "budget_remaining", lambda *_a, **_k: 5.0)
+    _work_root(env.root)
+    _cold_sleeper(env)
+    real_request, woke, killed = ci.request_cancel, [], []
+
+    def dispatch_first(*args, **kwargs):
+        assert write_task_message(env.root, "wake up", SLEEPER, source_task_id=ROOT, provenance="ancestor_task")
+        woke.extend(wake_ready_sleepers(env.q, only=SLEEPER))
+        with env.q._queue_lock:
+            task = _pending(env, SLEEPER)
+            env.q.PENDING.remove(task)
+            env.q.RUNNING[SLEEPER] = {"task": task, "worker_id": 0, "attempt": 1}
+            env.workers.WORKERS[0] = SimpleNamespace(busy_task_id=SLEEPER, reaping=False, proc=SimpleNamespace(
+                is_alive=lambda: True, pid=123456789, join=lambda **kw: None))
+        return real_request(*args, **kwargs)
+
+    monkeypatch.setattr(ci, "request_cancel", dispatch_first)
+    monkeypatch.setattr(lifecycle, "kill_worker_tree", lambda pid, **kw: killed.append(pid))
+    assert close_abandoned_helpers() == [SLEEPER] and woke and woke[0]["ok"] is True, woke
+    assert sweep_cancel_intents(now=time.time() + 3600) == {SLEEPER: "not_found"}
+    assert killed == [] and env.workers.WORKERS[0].reaping is False and SLEEPER in env.q.RUNNING
+    assert load_task_result(env.root, SLEEPER)["status"] != "cancelled"
+    assert SLEEPER not in ci.active_intents(env.root, strict=True)
+
+
+def test_an_owner_pause_a_restart_hold_panic_or_its_own_open_run_keeps_a_stranded_sleeper(env, monkeypatch):
+    """The paused helper's own guards hold a sleeper as well, and a run of its own can still end or ask; each is the one
+    that held it: with none left, it closes."""
+    import supervisor.restart_retention as retention
+    from ouroboros import delegate_custody as custody
+    from ouroboros.delegate_custody_current import run as current_run
+
+    _work_root(env.root)
+    _cold_sleeper(env)
+    write_task_result(env.root, ROOT, "completed", owner_pause={"state": "paused", "fence_id": "fence-1"})
+    assert _sweep(env) == ([], {})
+    _retained(env, SLEEPER)
+    write_task_result(env.root, ROOT, "completed", owner_pause={"state": "released", "fence_id": "fence-1"})
+    row = _pending(env, SLEEPER)
+    row["_budget_pause_hold"] = stop_record("owner_restart_hold", held_at="2026-12-08T00:00:00+00:00")
+    assert _sweep(env) == ([], {})
+    _retained(env, SLEEPER)
+    row.pop("_budget_pause_hold")
+    with monkeypatch.context() as panic:
+        panic.setattr(retention, "panic_recorded", lambda _root: True)
+        assert close_abandoned_helpers() == []
+    run_id = _run_in_work(env, SLEEPER)
+    assert _sweep(env) == ([], {})
+    _retained(env, SLEEPER)
+    assert not current_run(env.root, run_id).settled, "its run is untouched"
+    assert custody.emit(env.root, custody.SETTLED, {"run_id": run_id, "task_id": SLEEPER, "state": "succeeded"})
+    assert _sweep(env)[0] == [SLEEPER]
+    _closed(env, SLEEPER)
+
+
+def test_a_root_asleep_on_nothing_is_never_closed_and_keeps_its_helpers(env):
+    _work_root(env.root, status="running")
+    _paused_helper(env.root, env.monkeypatch)
+    _cold_sleeper(env, task_id=ROOT)
+    assert _sweep(env) == ([], {})
+    _retained(env)
+    _retained(env, ROOT)
+
+
+def test_a_live_works_sleeping_helpers_cost_no_read(env, monkeypatch):
+    """The idle-tick rule: a sleeper's pause is read only once its work has otherwise ended."""
+    import supervisor.ended_work_helpers as helpers
+
+    def sleeping(index):  # a helper's queue row in its own cold sleep, as the exact pause installs it
+        env.workers.PENDING.append({"id": f"sleeping-{index}", "type": "task", "chat_id": 7, "root_task_id": ROOT,
+                                    "parent_task_id": ROOT, "delegation_role": "subagent", "_attempt": 1,
+                                    "_budget_pause": {"reason": "sleep", "state": "paused", "exact_continuation": True}})
+
+    _work_root(env.root, status="running")
+    env.workers.RUNNING[ROOT] = {"task": {"id": ROOT, "root_task_id": ROOT}, "worker_id": 0}
+    sleeping(0)
+    monkeypatch.setattr(helpers, "_stranded_sleeper", lambda *a: pytest.fail("a sleeper's pause was read"))
+    few = _opens_of_one_pass(monkeypatch)
+    for index in range(1, 6):
+        sleeping(index)
+    assert _opens_of_one_pass(monkeypatch) == few
+    # An ended work whose helper sleeps on a clock, as its queue row's copy says: it can never strand, so no read.
+    env.workers.RUNNING.clear()
+    write_task_result(env.root, ROOT, "completed")
+    env.workers.PENDING[:] = [{**row, "_budget_pause": {**row["_budget_pause"], "sleep": {"wake_at": "2099-01-01T00:00:00+00:00"}}}
+                              for row in env.workers.PENDING]
+    monkeypatch.setattr(helpers, "_work_ended", lambda *a: pytest.fail("the verdict was read"))
+    assert close_abandoned_helpers() == []
 
 
 def _technical(env, task_id=ROOT):

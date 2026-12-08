@@ -878,6 +878,150 @@ def test_a_released_read_only_checkout_is_materialized_again_from_its_record_bef
     assert marker["task_id"] == a.ctx.task_id, "the checkout pass retires it as any checkout of this task"
 
 
+def _framed_released_wave(a, monkeypatch, tmp_path, *, recorded=False):
+    """``_released_range_wave`` whose session seat's brief names one frozen frame of the author's as a project file
+    of the wave's isolated checkout: ``(first, original, exhibit, the frame's project path)``. ``recorded``: the
+    wave carries the exhibit as an in-process caller hands it (``_frames``), so its record names the frames."""
+    import hashlib
+
+    from ouroboros.review_frames import freeze_frames_manifest, materialize_frames_session_view
+    from ouroboros.tools import review, review_change
+    from tests.test_commit_review_task_evidence import _frames_manifest, _png
+
+    raw = _png("red")
+    exhibit = freeze_frames_manifest(_frames_manifest(tmp_path / "shots", {"after.png": raw}), data_root=a.data,
+                                     task_id=a.ctx.task_id)
+    (a.repo / ".gitignore").write_text("/.review-drive/\n", encoding="utf-8")  # the reviewed tree ignores the view
+    _git(a.repo, "add", ".gitignore")
+    inner = review._prepare_unified_review
+
+    def framed(ctx, *args, **kwargs):  # the real preparation's step for a session seat (tools/review.py)
+        prepared, early, exited = inner(ctx, *args, **kwargs)
+        ctx._commit_review_frames = prepared["authored_frames"] = materialize_frames_session_view(
+            exhibit, prepared["target_repo"])
+        return prepared, early, exited
+    monkeypatch.setattr(review, "_prepare_unified_review", framed)
+    if recorded:
+        run = review_change.run_review_change
+        monkeypatch.setattr(review_change, "run_review_change", lambda ctx, **kwargs: run(ctx, **kwargs, _frames=exhibit))
+    first, original = _released_range_wave(a, monkeypatch)
+    return first, original, exhibit, f".review-drive/{a.ctx.task_id}/frames/{hashlib.sha256(raw).hexdigest()}.png"
+
+
+def _frame_at_start(a, relative):
+    """Wrap the scripted engine: at each START, the digest of the frame at its project path, or that it is absent."""
+    import hashlib
+    import pathlib
+
+    seen, real = [], a.engine.start
+
+    def start(gateway, request, key):
+        here = pathlib.Path(request["scope"]["root"]) / relative
+        seen.append(hashlib.sha256(here.read_bytes()).hexdigest() if here.is_file() else "the frame is not there")
+        return real(gateway, request, key)
+    a.engine.start = start
+    return seen
+
+
+def test_a_continued_read_only_seat_gets_the_authors_frames_back_with_its_sources(stopped_wave, monkeypatch, tmp_path):
+    """The seat's original request names the author's frames as project files of its released checkout. Its
+    continuation puts each back at that path from the frozen store copy, byte for byte, before the successor START
+    is POSTed, though the author's own files are gone by then."""
+    import pathlib
+    import shutil
+
+    a = stopped_wave
+    first, original, exhibit, relative = _framed_released_wave(a, monkeypatch, tmp_path)
+    assert not pathlib.Path(original["scope"]["root"]).exists() and first["continuable_seats"], first
+    shutil.rmtree(tmp_path / "shots")
+    seen = _frame_at_start(a, relative)
+    out = _call(a, review_reference=first["review_reference"], continue_seats=[
+        {"seat_id": "second", "operation_id": first["continuable_seats"][0]["operation_id"]}])
+    assert out.get("status") not in {"refused", "decided_unsent"}, out
+    assert seen == [exhibit["frames"][0]["sha256"]], "the continued seat reads the frame its original brief names"
+    assert SESSION_ANSWER in json.dumps(_seat(a, first["record_id"]))
+
+
+@pytest.mark.parametrize("gone", ["before_the_choice", "at_the_restoration"])
+def test_a_continued_read_only_seat_whose_frozen_frame_is_gone_continues_without_it(
+        stopped_wave, monkeypatch, tmp_path, gone):
+    """A frame is optional for a continuation. Only its frozen copy is gone, every text source and Git object is
+    intact: the checkout is put back without the picture and the successor starts and answers. Both places that read
+    the copy: the lookup before the choice is recorded, and the restoration before the POST of a start whose mapping
+    still names the frame. (A missing text source stays the refusal of the test below.)"""
+    from ouroboros.artifacts import task_artifact_dir_path
+    from ouroboros.tools import review_subject
+
+    a = stopped_wave
+    first, _original, exhibit, relative = _framed_released_wave(a, monkeypatch, tmp_path)
+    frozen = task_artifact_dir_path(a.data, a.ctx.task_id) / exhibit["frames"][0]["ref"]["path"]
+    mapped, real = [], review_subject.restore_released_subject
+    if gone == "before_the_choice":
+        frozen.unlink()
+    else:
+        def restore(data_root, mapping):  # held when the choice mapped it, unreadable when the checkout is put back
+            mapped.append(relative in [view["relative"] for view in mapping["sources"]])
+            frozen.unlink(missing_ok=True)
+            return real(data_root, mapping)
+        monkeypatch.setattr(review_subject, "restore_released_subject", restore)
+    seen = _frame_at_start(a, relative)
+    out = _call(a, review_reference=first["review_reference"], continue_seats=[
+        {"seat_id": "second", "operation_id": first["continuable_seats"][0]["operation_id"]}])
+    assert out.get("status") not in {"refused", "decided_unsent"}, out
+    assert seen == ["the frame is not there"] and all(mapped) and bool(mapped) is (gone == "at_the_restoration")
+    assert SESSION_ANSWER in json.dumps(_seat(a, first["record_id"]))
+
+
+def test_an_older_collection_of_the_settled_wave_leaves_a_continued_seats_restored_frame(stopped_wave, monkeypatch, tmp_path):
+    """Two calls on one reference. One collects the settled wave and reaches its release of the frames' copies; the
+    other continues the stopped seat, which puts the frame back in the restored checkout and STARTs. The first then
+    finishes its release: the frame it would take was let go at the wave's settlement, its holder mark with it, so
+    the copy the successor reads is not that collection's to take. Ordered by events at the release and at the
+    scripted engine's START."""
+    import pathlib
+    import threading
+
+    from ouroboros import review_frames
+
+    a = stopped_wave
+    first, original, _exhibit, relative = _framed_released_wave(a, monkeypatch, tmp_path, recorded=True)
+    reference, frame = first["review_reference"], pathlib.Path(original["scope"]["root"]) / relative
+    assert first["continuable_seats"] and not frame.exists()
+    release, begin = review_frames.release_recorded_frames, a.engine.start
+    waiting, started, released = (threading.Event() for _ in range(3))
+    at_start = []
+
+    def held_release(*args):  # the first collection stops at its release until the successor has started
+        if waiting.is_set():
+            return release(*args)
+        waiting.set()
+        started.wait(60)
+        try:
+            return release(*args)
+        finally:
+            released.set()
+    monkeypatch.setattr(review_frames, "release_recorded_frames", held_release)
+
+    def start(gateway, request, key):
+        before, response = frame.is_file(), begin(gateway, request, key)
+        started.set()
+        at_start.append((before, released.wait(60), frame.is_file()))
+        return response
+    a.engine.start = start
+    other = copy.copy(a)
+    other.ctx = copy.copy(a.ctx)
+    older = _produce(a, lambda: _call(other, review_reference=reference))
+    try:
+        assert waiting.wait(60), "the settled wave's collection reaches its release of the frames"
+        _call(a, review_reference=reference, continue_seats=[
+            {"seat_id": "second", "operation_id": first["continuable_seats"][0]["operation_id"]}])
+    finally:
+        started.set()
+        _join(older)
+    assert at_start == [(True, True, True)], "the frame at the successor's START: before it, released, after the release"
+    assert SESSION_ANSWER in json.dumps(_seat(a, first["record_id"]))
+
+
 def test_a_released_checkout_whose_sources_are_gone_is_refused_before_any_choice(stopped_wave, monkeypatch):
     """The negative control: a retained source the original request names is no longer held, so the subject cannot be
     restored; the choice is refused typed at $0 before it is recorded, and nothing is POSTed."""

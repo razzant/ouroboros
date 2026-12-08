@@ -676,7 +676,7 @@ def test_a_shown_hold_lets_the_sleep_wait_for_its_external_release_and_a_newer_p
     _deliver(root, _published(root))
     armed = json.loads(_await_messages(root, mode="warm", tasks=["child-run"], senders=["child-run"]))
     assert armed["reason"] == "sleep_armed", "the deliberate wait for an outside release is the mind's to keep"
-    chosen = {key: root._model_sleep[key] for key in ("tasks", "senders", "runs", "wake_at", "any_mail")}
+    chosen = {key: root._model_sleep[key] for key in ("tasks", "runs", "wake_at", "any_mail")}  # one list: no senders
     assert wake_reason(root, chosen) == "", "a held dependency is no wake; only what releases it is"
 
     # A newer Pause of the tree, then the root alone resumed again: the same child is new information.

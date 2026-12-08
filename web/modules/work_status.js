@@ -253,12 +253,14 @@ const SHARED_HOLD_LABELS = {
 // so a title in another script or direction never breaks the sentence around it (gateway/work_status.py isolated).
 const isolated = (name) => `\u2068${name}\u2069`;
 
-// What a sleep waits for, one clause per kind the server named (gateway/work_status.py SLEEP_CLAUSES; the web fixture
+// What a sleep waits for, one clause per kind the server named (ouroboros/model_sleep.py SLEEP_CLAUSES; the web fixture
 // pins both), joined by "or" in its order, its time last: a name stays as written inside its quotes, a count stays a
-// parameter and a chosen time reads in the viewer's clock.
+// parameter and a chosen time reads in the viewer's clock. A sleep's named task writes or finishes; a task wait's finishes.
 const SLEEP_CLAUSES = {
+    task_or_writes: ({ name }) => fmt('“{name}” writes or finishes', { name: isolated(name) }),
+    tasks_or_writes: ({ count: n }) => (n === 1 ? tr('work.sleep.tasks_or_writes', 'the task it chose writes or finishes')
+        : fmt('one of {count} tasks writes or finishes', { count: n, n })),
     task: ({ name }) => fmt('“{name}” finishes', { name: isolated(name) }),
-    task_or_writes: ({ name }) => fmt('“{name}” finishes or writes', { name: isolated(name) }),
     tasks: ({ count: n }) => (n === 1 ? tr('work.sleep.task', 'the task it chose finishes')
         : fmt('one of {count} tasks finishes', { count: n, n })),
     all_tasks: ({ count: n }) => fmt('all {count} tasks it chose finish', { count: n, n }),
@@ -266,7 +268,6 @@ const SLEEP_CLAUSES = {
         : fmt('one of {count} external runs finishes', { count: n, n })),
     service: () => tr('work.sleep.service', 'a service it started stops'),
     reviewer: () => tr('work.sleep.reviewer', 'a reviewer answers'),
-    sender: ({ name }) => fmt('“{name}” writes', { name: isolated(name) }),
     mail: () => tr('work.sleep.mail', 'a message arrives'),
     time: ({ at }) => clock(at),
 };
@@ -319,14 +320,12 @@ export function reasonText(reason) {
     return tr(`work.because.${code}`, text);
 }
 
-/** For a queued work's details: the id of the work it stands behind and the lane the scheduler recorded, its Project
- *  or a folder by its path; '' for any other work or one without a recorded holder. */
+/** For a queued work's details: the id of the work it stands behind and the folder the scheduler recorded, by its
+ *  path (#4538: a lane is a shared folder); '' for any other work or one without a recorded holder. */
 export function behindWords(work = {}) {
     const behind = work?.activity === 'queued' ? list(work.because)[0]?.behind : null;
-    if (!behind?.task_id) return '';
-    const lane = behind.lane === 'folder' && behind.folder ? fmt('the folder {path}', { path: String(behind.folder) })
-        : tr('work.behind.project', 'its Project');
-    return fmt('{id} keeps {lane}', { id: String(behind.task_id), lane });
+    if (!behind?.task_id || !behind.folder) return '';
+    return fmt('{id} keeps {lane}', { id: String(behind.task_id), lane: fmt('the folder {path}', { path: String(behind.folder) }) });
 }
 
 /** A moment in the viewer's clock (epoch seconds or an ISO instant): its time today, its date as well on another day,

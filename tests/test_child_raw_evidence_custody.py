@@ -882,10 +882,13 @@ def test_other_reserved_families_keep_their_own_owners_and_a_typed_packed_source
         "surface": "task_acceptance", "task_id": CHILD, "subject": "exact original"}}).encode("utf-8")
     ref = store_actor_source_bytes(world.drive, CHILD, category="context_checkpoints", source_id="acceptance",
                                    data=raw, extension="json")
+    from ouroboros import evidence_packs
+    from tests._source_store_helpers import retained_source_exists
+
     _complete(world, review_projection={"panels": [{"surface": "task_acceptance", "authority": "host_root",
                                                     "applied_source_ref": ref}]})
     typed = world.canonical / ref["path"]
-    assert not typed.exists(), "completion leaves typed history to its deferred owner"
+    assert not typed.exists() and not retained_source_exists(world.data, CHILD, ref), "completion leaves typed history to its deferred owner"
     reader = _reader(world, forked=False)
     selector = {"task_id": CHILD, "review_source_sha256": ref["sha256"]}
     before = json.loads(_execute(reader, "get_task_result", **selector).text)["review_source"]
@@ -894,11 +897,12 @@ def test_other_reserved_families_keep_their_own_owners_and_a_typed_packed_source
     assert _retry_and_settle(world)["status"] == "removed"
     for rel in others:
         assert not (world.canonical / rel).exists(), f"{rel} keeps its own owner"
-    assert typed.is_file(), "the ordinary typed reference was carried by its walk"
+    assert not typed.exists() and retained_source_exists(world.data, CHILD, ref), "the ordinary typed reference was carried into canonical container custody"
     raw_evidence = world.canonical / run.relative_to(world.store) / "result.json"
     assert raw_evidence.is_file()
 
     evidence_packer.run_pass(world.data)
-    assert not typed.exists(), "the typed source now lives in a pack"
+    assert not typed.exists() and not retained_source_exists(world.data, CHILD, ref), "the typed source now lives in a pack"
+    assert evidence_packs.has_packed_handle(world.data, CHILD, ref["path"])
     assert json.loads(_execute(reader, "get_task_result", **selector).text)["review_source"] == before
     assert raw_evidence.is_file(), "raw evidence stays a loose file at its address"

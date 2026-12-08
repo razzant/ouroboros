@@ -886,7 +886,8 @@ def resume_from_working(tools: Any, state: Dict[str, Any], messages: list, trace
     restore_continuation_state(tools, state if same_id else {
         **state, "usage": {}, "delivery": {key: value for key, value in state.get("delivery", {}).items()
             if key in {"_delivery_candidate_revision", "_delivery_evidence_revision", "_delivery_evidence_fingerprint",
-                       "_delivery_effective_criteria", "_delivery_material_tool_indices"}},
+                       "_delivery_effective_criteria", "_delivery_material_tool_indices", "_delivery_repair",
+                       "_display_checked"}},  # the kept version already checked: its selection checks nothing again
         "acceptance": {}}, messages, trace, usage, seen, context_source_task_id=source_task)
     # A new ID inherits an armed Resume fence, never a grant. A timeout repeat keeps its remaining allowance, caption memo and failure owners, not old spend.
     saved = state.get("usage") or {}

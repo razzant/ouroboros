@@ -12,7 +12,7 @@ import pytest
 
 from ouroboros import context, context_compaction as cc, working_checkpoint as wc
 from ouroboros.agent import Env, OuroborosAgent
-from ouroboros.artifacts import read_actor_source_bytes, store_actor_source_bytes, task_artifact_dir_path
+from ouroboros.artifacts import read_actor_source_bytes, store_actor_source_bytes
 from ouroboros.context_source_view import emergency_address_view
 from ouroboros.task_results import load_task_result, write_task_result
 from tests._budget_pause_exact_helpers import _install_queue, _loop_ctx
@@ -102,8 +102,10 @@ def test_a_restarted_helper_s_first_request_carries_its_held_owner_row_once(tmp_
         wc.checkpoint_path(root, task_id, 1).unlink()  # the worker died with no saved working state
     assert wc.attach_recovery(root, retry, source_task_id=task_id, from_attempt=1, cause="worker_crash") is (saved != "missing")
     if saved == "unreadable":  # the selected frozen source is damaged after selection; its locator stays as selected
-        frozen = task_artifact_dir_path(root, task_id, create=False) / retry["_working_recovery"]["source_ref"]["path"]
-        frozen.write_bytes(b"{}")
+        from ouroboros import task_source_store as tss
+        rel = str(retry["_working_recovery"]["source_ref"]["path"])
+        tss.delete_source(root, task_id, rel)
+        tss.put_source(root, task_id, rel, b"{}", category="context_checkpoints", source_id="torn")
     agent, ctx, composed = boot(retry)
     assert visible(composed).count(words) == int(place == "room")  # the composer reads a room's row, never a Main row
     sent = []
@@ -186,13 +188,11 @@ def test_real_new_id_startup_reads_advertised_and_materialized_old_sources_and_o
     ref = f.receipt.checkpoint_ref
     expected = read_actor_source_bytes(f.root, f.old, ref)
     if request.node.callspec.params["restored"] == "retained_source":
+        from ouroboros import task_source_store as tss
         child = f.root / "task_drives" / f.old
         child.mkdir(parents=True)
-        old_path = task_artifact_dir_path(f.root, f.old, create=False) / ref["path"]
-        target = task_artifact_dir_path(child, f.old, create=True) / ref["path"]
-        target.parent.mkdir(parents=True)
-        target.write_bytes(old_path.read_bytes())
-        old_path.unlink()
+        tss.put_source(child, f.old, ref["path"], expected, category="context_checkpoints", source_id="retained")
+        tss.delete_source(f.root, f.old, ref["path"])
     assert read_actor_source_bytes(f.ctx.drive_root, f.ctx.task_id, ref) == expected
     advertised = f.tools.execute("read_file", ref["read"]["arguments"])
     assert "Exact previous result" in advertised and "NOT_FOUND" not in advertised
@@ -210,22 +210,24 @@ def test_real_new_id_startup_reads_advertised_and_materialized_old_sources_and_o
 
 
 def test_own_source_wins_and_wrong_or_corrupt_predecessor_is_not_replaced(restored):
+    from ouroboros import task_source_store as tss
     f = restored
     ref = f.receipt.checkpoint_ref
-    old_path = task_artifact_dir_path(f.root, f.old, create=False) / ref["path"]
-    expected = old_path.read_bytes()
+    expected = tss.get_source_bytes(f.root, f.old, ref["path"])
+    assert isinstance(expected, bytes)
     with pytest.raises(ValueError, match="sha256"):
         read_actor_source_bytes(f.root, f.ctx.task_id, {**ref, "sha256": "0" * 64})
-    old_path.write_bytes(b"Corrupt previous source")
+    tss.delete_source(f.root, f.old, ref["path"])
+    tss.put_source(f.root, f.old, ref["path"], b"Corrupt previous source", category="context_checkpoints", source_id="bad")
     with pytest.raises(ValueError):
         read_actor_source_bytes(f.root, f.ctx.task_id, ref)
     assert "READ_FILE_ERROR" in f.tools.execute("read_file", ref["read"]["arguments"])
-    old_path.write_bytes(expected)
-    own_path = task_artifact_dir_path(f.root, f.ctx.task_id, create=True) / ref["path"]
-    own_path.parent.mkdir(parents=True, exist_ok=True)
-    assert not own_path.exists()  # the source this test introduces is not already there
-    own_path.write_bytes(expected)
-    old_path.write_bytes(b"The current source must win over this corrupt predecessor")
+    tss.delete_source(f.root, f.old, ref["path"])
+    tss.put_source(f.root, f.old, ref["path"], expected, category="context_checkpoints", source_id="restored")
+    assert tss.get_source_bytes(f.root, f.ctx.task_id, ref["path"]) is None  # the source this test introduces is not already there
+    tss.put_source(f.root, f.ctx.task_id, ref["path"], expected, category="context_checkpoints", source_id="own")
+    tss.delete_source(f.root, f.old, ref["path"])
+    tss.put_source(f.root, f.old, ref["path"], b"The current source must win over this corrupt predecessor", category="context_checkpoints", source_id="bad2")
     assert read_actor_source_bytes(f.root, f.ctx.task_id, ref) == expected
     assert "Exact previous result" in f.tools.execute("read_file", ref["read"]["arguments"])
 

@@ -3,10 +3,12 @@
 A hybrid or recurrent model (Qwen3.5: attention layers beside recurrent ones) cannot trim its memory back to an
 arbitrary position: llama-cpp-python 0.3.38 then clears it and reads the whole prompt again (``Llama.generate``).
 Its recurrent part can be saved and put back alone (``llama_state_seq_*_ext`` with ``PARTIAL_ONLY``) while the
-attention cells of the same positions are still live. This module keeps at most two such states of the one loaded
+attention cells of the same positions are still live. This module keeps at most three such states of the one loaded
 model, each at a boundary of the chat prompt: ``H0`` where the first user message's text starts (behind the system
-message and the tools) and ``G`` where the reply's opening starts. ``Llama.generate`` (``install_hybrid_checkpoints``)
-puts back the deepest state that is still a prefix of the live sequence and of the prompt, reads on from there and
+message and the tools), ``G`` where the reply's opening starts and, in a paged request (``local_request_pages``),
+``T`` where the last user message its sender names starts (``local_model_server.TURN_START_FIELD``): the start the
+model's next turn shares, so it reads only the new page and the turn's changing rest. ``Llama.generate``
+(``install_hybrid_checkpoints``) puts back the deepest state that is still a prefix of the live sequence and of the prompt, reads on from there and
 saves the states it passes. The prompt is the vendor's own. The reply equals a cold read in the same segments;
 against the vendor's one long read its numbers differ slightly, as between two batch sizes. A state that does not
 go back, a read of this layer that raises, a prompt the vendor rendered differently and a generation that is not a
@@ -17,12 +19,15 @@ Memory: one buffer a state, written in place, and the tokens it stands behind, a
 ``OUROBOROS_LOCAL_CACHE_MAX_MIB`` together at every moment in the process (160 by default, 0 turns the reuse off). The
 request being served holds its own prompt's tokens beside them, a few bytes each, as the library does.
 What a state replaces is freed before the new one is allocated, and a model that saves frees what the model served
-before it held. Short of memory the states shrink ``H0+G -> G -> none`` for the life of the process. Nothing is
+before it held. Short of memory the number of states shrinks ``3 -> 2 -> 1 -> 0`` for the life of the process (three
+states of a 9B, 50.25 MiB each, fit in 160 MiB), and each request keeps its most useful boundaries within it: ``T``
+where its sender names one, then ``G``, then ``H0``; a request without ``T`` takes the place ``T`` held. Nothing is
 written to disk, and all of it ends with the server process."""
 
 import contextlib
 import contextvars
 import ctypes
+import hashlib
 import json
 import os
 import sys
@@ -35,7 +40,7 @@ from typing import Any
 
 CACHE_MAX_MIB_ENV = "OUROBOROS_LOCAL_CACHE_MAX_MIB"
 DEFAULT_CACHE_MAX_MIB = 160
-ROLES = ("H0", "G")  # the order they are given up in when memory is short
+ROLES = ("H0", "G", "T")  # a request's boundaries, in the order it gives them up when memory is short
 _PROBES = ("\u2060__ob_probe__", "\u2061__ob_probe_alt__")  # two first characters: a content starts with one at most
 _CACHE_ATTRIBUTE = "_ouroboros_checkpoints"
 _NO_STATS = {"id": None, "cache_n": 0, "prompt_n": 0, "prompt_ms": 0.0, "save_ms": 0.0, "restore_ms": 0.0,
@@ -102,6 +107,7 @@ class CheckpointSlot:
     ids: array = field(default_factory=lambda: array("i"))
     buf: bytearray = field(default_factory=bytearray)
     valid: bool = False
+    key: str = ""  # what stands before it, for a boundary that moves with the conversation (``T``)
 
 
 @dataclass
@@ -111,6 +117,7 @@ class CheckpointPlan:
     bps: dict
     restored: int | None = None  # tokens not read again; unknown until this request's own generation ran
     stats: dict = field(default_factory=dict)
+    keys: dict = field(default_factory=dict)  # a moving boundary's ``key`` (``CheckpointSlot``), by role
 
 
 _HOLDERS = weakref.WeakSet()  # the cache whose states the process holds: one at most
@@ -122,7 +129,7 @@ class PartialCheckpointCache:
 
     def __init__(self, max_mib: int = DEFAULT_CACHE_MAX_MIB):
         self.max_bytes = max(0, int(max_mib)) * 1024 * 1024
-        self.roles = list(ROLES)
+        self.capacity = len(ROLES)  # the states memory still holds (``save_role`` lowers it, never raises it)
         self.slots: dict[str, CheckpointSlot] = {}
         self.last: dict = {}
         # ``serving``: the plan of the chat request being served; only its end writes. ``pending``: that plan until
@@ -139,7 +146,7 @@ class PartialCheckpointCache:
         token count standing over an empty memory), the partial-state functions in the installed library (0.3.19
         has none), the patched ``generate`` and a limit above zero."""
         return bool(
-            self.max_bytes > 0 and self.roles
+            self.max_bytes > 0 and self.capacity
             and (getattr(llama, "_is_hybrid", False) or getattr(llama, "_is_recurrent", False))
             and getattr(llama, "cache", None) is None
             and getattr(getattr(llama, "context_params", None), "embeddings", False) is False
@@ -188,6 +195,12 @@ class PartialCheckpointCache:
         llama.n_tokens, llama._requires_eval = slot.n_tokens, True
         return True
 
+    def kept(self, planned) -> list:
+        """The roles of ``planned`` a request saves within ``capacity``: its most useful ones (``ROLES`` gives the
+        order they go in), the first of them given up first."""
+        order = [role for role in ROLES if role in planned]
+        return order[max(0, len(order) - self.capacity):]
+
     def free(self, *roles: str) -> None:
         """What these roles hold (every role's, when none is named) is freed now, also a state a request was just
         put back from (``_prefill`` still names it)."""
@@ -196,13 +209,17 @@ class PartialCheckpointCache:
             if slot is not None:
                 slot.valid, slot.buf, slot.ids = False, bytearray(), array("i")
 
-    def save_role(self, llama: Any, role: str, n_tokens: int, tokens: array) -> bool:
-        """Save the live partial state as ``role``, behind the first ``n_tokens`` of ``tokens``. One model serves at
+    def save_role(self, llama: Any, role: str, n_tokens: int, tokens: array, key: str = "",
+                  keep: list | None = None) -> bool:
+        """Save the live partial state as ``role``, behind the first ``n_tokens`` of ``tokens``, while it is one of
+        the request's ``keep`` (``kept``, one list for all of its saves; every role within ``capacity`` when none is
+        named). One model serves at
         a time and the limit is the process's: what the model before this one held is freed first, at once and not
         when Python collects the closed model. What the role held is freed first too (a buffer of the same size is
         written in place), so the limit holds while it is replaced; over the limit or out of memory, for the buffer
-        or for the ids, the next role is given up and the save is tried again while ``role`` is still kept. The
-        state counts only once the library wrote all of it (it answers 0 on an error)."""
+        or for the ids, a state the request does not keep is freed, else one state fewer is held from now on and the
+        request's least useful one goes, and the save is tried again while ``role`` is still kept. The state counts
+        only once the library wrote all of it (it answers 0 on an error)."""
         native = _native()
         flags = native.LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY
         size = int(native.llama_state_seq_get_size_ext(llama.ctx, 0, flags))
@@ -210,7 +227,8 @@ class PartialCheckpointCache:
             while _HOLDERS:
                 _HOLDERS.pop().free()
             _HOLDERS.add(self)
-        while role in self.roles:
+        keep = list(ROLES[len(ROLES) - self.capacity:]) if keep is None else keep
+        while role in keep:
             slot = self.slots.setdefault(role, CheckpointSlot(role))
             slot.valid, slot.ids = False, array("i")
             if size <= 0:
@@ -224,12 +242,15 @@ class PartialCheckpointCache:
                     slot.buf = _allocate(size)
                 ids = tokens[:n_tokens]  # an array of exactly these ids, no list of the prompt
             except MemoryError:
-                self.free(self.roles.pop(0))
+                spare = next((name for name in self.slots if name not in keep), None)  # another request's boundary
+                if spare is None:
+                    self.capacity, spare = self.capacity - 1, keep.pop(0)
+                self.free(spare)
                 continue
             target = (ctypes.c_uint8 * size).from_buffer(slot.buf)
             if native.llama_state_seq_get_data_ext(llama.ctx, target, size, 0, flags) != size:
                 return False
-            slot.ids, slot.n_tokens, slot.valid = ids, n_tokens, True
+            slot.ids, slot.n_tokens, slot.valid, slot.key = ids, n_tokens, True, key
             return True
         return False
 
@@ -276,10 +297,11 @@ def probe_mutated_msg(render, messages: list, idx: int, full_prompt: str) -> int
 
 
 def plan_boundaries(llama: Any, chat_formatter: Any, messages: list, template_arguments: Mapping | None = None,
-                    cache: PartialCheckpointCache | None = None, **request) -> CheckpointPlan:
+                    cache: PartialCheckpointCache | None = None, turn_start: Any = None, **request) -> CheckpointPlan:
     """The prompt ``chat_formatter`` renders for this request, tokenized as the vendor's handler tokenizes it, and
     the boundaries in it. Every render is of the whole conversation; a boundary whose render the template refuses
-    is left out, alone. ``request`` is what the handler hands its formatter beside the messages."""
+    is left out, alone. ``request`` is what the handler hands its formatter beside the messages. ``turn_start``: the
+    sender's last user message of a paged request, where ``T`` stands; with none named there is no ``T``."""
     started = time.perf_counter()
     full = chat_formatter(messages=messages, **request)
 
@@ -306,11 +328,24 @@ def plan_boundaries(llama: Any, chat_formatter: Any, messages: list, template_ar
             with contextlib.suppress(Exception):
                 mark("H0", probe_mutated_msg(lambda changed: chat_formatter(messages=changed, **request),
                                              messages, 1, full.prompt))
+    if (type(turn_start) is int and 2 <= turn_start < len(messages) and isinstance(messages[turn_start], Mapping)
+            and messages[turn_start].get("role") == "user" and (cache is None or cache.capacity)):
+        plan.keys["T"] = key = hashlib.sha256(json.dumps(messages[:turn_start], sort_keys=True, default=str)
+                                              .encode("utf-8")).hexdigest()
+        kept = cache.slots.get("T") if cache is not None else None
+        if kept is not None and kept.valid and kept.key == key and memoryview(kept.ids) == prompt[:kept.n_tokens]:
+            plan.bps["T"] = kept.n_tokens  # the same messages before it: a later round of the same turn
+        else:
+            with contextlib.suppress(Exception):
+                mark("T", probe_mutated_msg(lambda changed: chat_formatter(messages=changed, **request),
+                                            messages, turn_start, full.prompt))
     pair = no_generation_formatter(chat_formatter)
     if pair is not None:
         with contextlib.suppress(Exception):
             before = pair(messages=messages, **{**request, **dict(template_arguments or {})})
             mark("G", common_prefix(full.prompt, before.prompt))
+    if "T" in plan.bps and plan.bps["T"] in (plan.bps.get("H0"), plan.bps.get("G")):
+        plan.bps.pop("T")  # a boundary another one already stands at is no second state
     plan.stats["tokenize_ms"] = round((time.perf_counter() - started) * 1000, 3)
     return plan
 
@@ -323,7 +358,7 @@ def _finish(cache: PartialCheckpointCache, plan: CheckpointPlan, reply: Any = No
     if cache.serving is not plan:
         return
     cache.serving, cache.pending = None, None if cache.pending is plan else cache.pending
-    if not cache.roles:  # every state was given up: from now on a model without the layer, and no numbers of one
+    if not cache.capacity:  # every state was given up: from now on a model without the layer, and no numbers of one
         cache.last = {}
         return
     cache.last = {**_NO_STATS, "reason": "not_generated", **plan.stats, "cache_n": plan.restored or 0,
@@ -356,12 +391,12 @@ def _prefill(llama: Any, cache: PartialCheckpointCache, plan: CheckpointPlan, to
             cache.invalidate_all(reason)
             llama.reset()
         stats["restore_ms"] = round((time.perf_counter() - clock) * 1000, 3)
-    saving = 0.0
+    saving, keep = 0.0, cache.kept(plan.bps)
     for boundary, role in sorted((at, role) for role, at in plan.bps.items() if llama.n_tokens < at < len(prompt)):
         llama.eval(tokens[llama.n_tokens:boundary])
         stop_if_client_gone()
         clock = time.perf_counter()
-        cache.save_role(llama, role, boundary, plan.prompt)
+        cache.save_role(llama, role, boundary, plan.prompt, plan.keys.get(role, ""), keep)
         saving += time.perf_counter() - clock
     stats["save_ms"] = round(saving * 1000, 3)
     return kept, reason
@@ -412,7 +447,7 @@ def install_hybrid_checkpoints(llama_class: Any = None) -> None:
 
     def generate(self, tokens, *args, **kwargs):  # a generator: each branch yields the vendor's tokens, then returns
         cache = getattr(self, _CACHE_ATTRIBUTE, None)
-        if not isinstance(cache, PartialCheckpointCache) or not cache.roles:  # no states, or all of them given up
+        if not isinstance(cache, PartialCheckpointCache) or not cache.capacity:  # no states, or all of them given up
             yield from vendor(self, tokens, *args, **kwargs)
             return
         plan, cache.pending = cache.pending, None
@@ -445,10 +480,10 @@ def _stream(chunks, cache: PartialCheckpointCache, plan: CheckpointPlan):
 
 
 def serve_chat(call, chat_formatter, template_arguments: Mapping, *, llama, messages, request: Mapping,
-               stream: bool = False):
+               stream: bool = False, turn_start: Any = None):
     """One chat request of ``llama`` served by ``call`` (the vendor's own chat completion, its handler untouched),
     through this model's states where it has them. ``chat_formatter`` is the handler's formatter and ``request``
-    what the handler hands it beside the messages.
+    what the handler hands it beside the messages; ``turn_start`` the sender's last user message of a paged request.
 
     The reply says how many prompt tokens were not read again in the standard
     ``usage.prompt_tokens_details.cached_tokens``, when this request's generation established it; a stream is the
@@ -458,7 +493,7 @@ def serve_chat(call, chat_formatter, template_arguments: Mapping, *, llama, mess
     if cache is None:
         return call()
     try:
-        plan = plan_boundaries(llama, chat_formatter, messages, template_arguments, cache, **request)
+        plan = plan_boundaries(llama, chat_formatter, messages, template_arguments, cache, turn_start, **request)
     except Exception:
         return call()  # the vendor's own render answers
     cache.pending = cache.serving = plan

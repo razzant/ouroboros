@@ -508,6 +508,7 @@ def record_main_response(
         call_ids={
             **call_ids,
             "physical_attempt_id": attempt_id,
+            "ledger_attempt_ids": list(usage.get("ledger_attempt_ids") or ()),  # its measurement reads them here
             **({
                 "physical_model": physical.model,
                 "physical_provider": physical.provider,

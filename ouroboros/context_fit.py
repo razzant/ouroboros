@@ -136,7 +136,7 @@ class ContextFitPlan:
     start_tool_price: Optional[StartToolPrice] = None
     start_nano_base: Optional[Tuple[str, ...]] = None  # a live call's own Nano tools, priced by its start
     cold_sample: Optional[Tuple[str, str, int, float, str]] = None  # this start's own count (``cold_start_witness``)
-    start_reasoning_effort: str = ""  # effort paired with this frame's provider for next-start pricing; ``start`` keeps history
+    start_reasoning_effort: str = ""  # effort this frame was priced with (rebinds, ``start_view``); ``start`` keeps history
     # The start fit's own mode and cause (physical, or a first-contact preference): every reprojection and
     # route rebind keeps it while ``initial_mode`` follows the current selection. ("", ""): not a built start;
     # ``UNKNOWN_START``: a restored task whose continuation did not carry its start (``restored_start``).
@@ -929,7 +929,7 @@ def _view_projections(core: ContextCore, governance: Mapping[str, Tuple[Any, ...
     ``sized`` reuses (rows, schemas, characters) for the same provider/effort; ``unsent_start`` yields for a required book."""
     from ouroboros import memory_floor as floor
     from ouroboros.held_notes import HeldNoteSection, can_replay_frame, frame_key, head_steps
-    from ouroboros.memory_view import FULL_VIEW, room_chars, snapshot_from_json, story_chars
+    from ouroboros.memory_view import room_chars, snapshot_from_json, story_chars
 
     shown_mode = start or preferred
     mode = select or shown_mode
@@ -959,8 +959,8 @@ def _view_projections(core: ContextCore, governance: Mapping[str, Tuple[Any, ...
     previous = tuple((kept_sections or {}).get(shown_mode, ()))
     room_fact = None  # the start's Max room, named by a view lowered from Max
 
-    held = (kept or {}).get(shown_mode) or FULL_VIEW
-    whole_memory = (story_chars(snapshot), room_chars(snapshot)) if snapshot and held_heads else (0, 0)
+    held = (kept or {}).get(shown_mode) or floor.inherited_level(snapshot)  # a start's: whole, or a child's parent's
+    whole_memory = (story_chars(snapshot, floor.inherited_level(snapshot)), room_chars(snapshot)) if snapshot and held_heads else (0, 0)
     before = choose_level(snapshot, held) if snapshot and choose_level is not None else held
     story_before, room_before = (story_chars(snapshot, before), room_chars(snapshot, before)) if snapshot else (0, 0)
 
@@ -1211,12 +1211,12 @@ def _view_projections(core: ContextCore, governance: Mapping[str, Tuple[Any, ...
 def _whole_request(core, governance, mode, current_messages=None, texts=None):
     """Uncut selected request for a route's comparable density witness, before any floor step: the request with
     one-letter memory texts (``texts``: the story and room to stand there instead) and the characters the whole
-    story and room add beyond those letters."""
+    story (a child's at its parent's level, where its start begins) and room add beyond those letters."""
     from ouroboros.memory_view import room_chars, snapshot_from_json, story_chars
-    from ouroboros.memory_floor import program_history_head
+    from ouroboros.memory_floor import inherited_level, program_history_head
 
     snapshot = snapshot_from_json(core.memory_view_json) if core.memory_view_json else None
-    story, room = (story_chars(snapshot), room_chars(snapshot)) if snapshot else (0, 0)
+    story, room = (story_chars(snapshot, inherited_level(snapshot)), room_chars(snapshot)) if snapshot else (0, 0)
     form = "low" if mode == "nano" else mode  # the governance a frame carries: the Body Map steps only below Max
     blocks = governance[form] if governance is not None else _governance_blocks(None, core, mode=form)
     messages = _request_rows(_system_blocks(core, blocks, *(texts or ("s" if story else "", "r" if room else "")), mode),

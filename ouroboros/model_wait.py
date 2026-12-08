@@ -1432,8 +1432,8 @@ def model_waitable(function: Callable | None = None, *, client_parameter: str = 
 
             # Capture before the logical retry loop, including callers without
             # a task owner. Re-entering after a quota wait never rereads settings.
-            values["processing_preference"] = resolve_processing_preference(
-                str(values.get("model_role") or ""), override=values.get("processing_preference"))
+            values["processing_preference"] = resolve_processing_preference(str(values.get("model_role") or ""),
+                override=values.get("processing_preference"), model=str(values.get("model") or "") or None, use_local=values.get("use_local", values.get("use_local_model")))
         return receiver, values
 
     def prepare(context, values):

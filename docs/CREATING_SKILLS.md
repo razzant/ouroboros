@@ -349,9 +349,12 @@ holds them, so keep the label and the text short. A press does the chip's
 
 A `message.action` appears on Ouroboros's saved replies, never on the owner's
 own rows or on work cards: an icon control between the reply's Reply and Copy
-(its accessible name is `label`, its tooltip `title`) and an item in the row's
-menu, in words. Its `skill.request` with `with: message` POSTs JSON
-`{text, row_id}`: the reply's plain words and its row address. With
+(beside Reply alone on a question card, which has no Copy; its accessible name
+is `label`, its tooltip `title`) and an item in the row's menu, in words. Its
+`skill.request` with `with: message` POSTs JSON `{text, row_id}`: the words the
+reader sees (a question card's question alone, never its answers or field; a
+formula once, as its TeX; a code block's lines without its label or Copy; a link
+as its label) and its row address. With
 `with: draft` it POSTs `{text}`, the visible room's draft; with `none`, `{}`.
 A 2xx answer may carry `{notice}`, shown as one line (otherwise "<label>:
 done."). A failure shows one line naming the label and keeps the draft;
@@ -3157,6 +3160,9 @@ bundling is uninstalled on update when its copy is unchanged (its grants survive
 and stays as the owner's copy when edited or when another folder uses its name;
 `design_demo` was merged into `ui_design` this way. An owner's edited `ui_design`
 keeps its own text, which may still name `design_demo`.
+`consilium` is a bundled instruction too: one page on leading a council of independent
+minds from first views to a checked result, with no references and no tools; recommended and
+on by default like `ui_design`.
 `unix_computer_use`, `windows_computer_use` and `ui_look` are bundled extensions; `ui_look` adds one
 read-only tool that runs `ui_design`'s live stand, so `ui_design` stays an instruction that delegated
 sessions keep in their index.

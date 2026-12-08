@@ -22,7 +22,7 @@ from ouroboros.contracts.task_constraint import normalize_task_constraint, resol
 from ouroboros.project_facts import filter_out_project_store as _filter_out_project_store
 from ouroboros.project_facts import project_store_access_block as _project_store_access_block
 from ouroboros.protected_artifacts import block_reason_for_path
-from ouroboros import store, work_domain
+from ouroboros import work_domain
 from ouroboros.tool_access import (
     ResolvedResourceBinding,
     UserFilesPathBlockedError,
@@ -34,7 +34,7 @@ from ouroboros.tool_access import (
     user_files_path_block_reason,
 )
 from ouroboros.tools.registry import ToolContext, active_repo_dir_for
-from ouroboros.tools.arg_feedback import ABSENT, read_end_spelling, with_argument_notes
+from ouroboros.tools.arg_feedback import ABSENT, not_text_refusal, read_end_spelling, with_argument_notes
 from ouroboros.tools.tool_result import ToolResult, _publish_tool_result, completed_local_read
 from ouroboros.utils import safe_relpath
 
@@ -87,11 +87,11 @@ def _runtime_data_read_block(ctx: ToolContext, target: pathlib.Path, *, listing:
 
 
 def _direct_resource_binding(ctx: ToolContext, supplied: Any, *, root: str, operation: str, path: str,
-                             bucket: str = "", skill_name: str = "") -> ResolvedResourceBinding:
+                             bucket: str = "", skill_name: str = "", allow_virtual: bool = False) -> ResolvedResourceBinding:
     if supplied is not None:
         return supplied
-    return build_resolved_resource_binding(ctx, root=root, operation=operation,  # type: ignore[arg-type]
-                                           path=path or ".", bucket=bucket, skill_name=skill_name)
+    return build_resolved_resource_binding(ctx, root=root, operation=operation, path=path or ".",  # type: ignore[arg-type]
+                                           bucket=bucket, skill_name=skill_name, allow_virtual=allow_virtual)
 
 
 def _render_line_slice(path: str, content: str, max_lines: int = 2000, start_line: int = 1,
@@ -281,8 +281,9 @@ def delivered_source_prefix(view: Dict[str, Any], rendered: str, shown: int) -> 
     return "".join(delivered[begin:stop] for begin, stop, _ in segments)
 
 
-def _read_source_text(target: pathlib.Path, extent: Optional[Dict[str, Any]]) -> str:
-    """Bind the reader's text projection to the bytes from the same open.
+def _read_source_text(target: pathlib.Path, extent: Optional[Dict[str, Any]], virtual: Optional[pathlib.Path] = None) -> str:
+    """Bind the reader's text projection to the bytes from the same open (``virtual``: where the saved sources are
+    looked up when no file is there, default ``target``).
 
     Keep the existing universal-newline text ABI. Character ranges address that
     text; source_revision names the actual file bytes, including CRLF. Reopening
@@ -291,10 +292,14 @@ def _read_source_text(target: pathlib.Path, extent: Optional[Dict[str, Any]]) ->
     try:  # a work file: the confined intake (a link on its path: the work domain's own read)
         raw = work_domain.read_bytes(target)
     except FileNotFoundError:
-        from ouroboros.evidence_packs import materialize_path
-        if work_domain.is_work(target) or materialize_path(target, explain=True) is None:  # a packed handle is written back first
+        from ouroboros.evidence_packs import _explain_retired
+        from ouroboros.task_source_views import read_virtual_handle_bytes
+        if work_domain.is_work(target):
             raise
-        raw = store.read_file_bytes(target)
+        raw = read_virtual_handle_bytes(virtual or target)
+        if raw is None:
+            _explain_retired(virtual or target)
+            raise
     content = raw.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
     if extent is not None:
         extent.update(source_revision=hashlib.sha256(raw).hexdigest(), source_bytes=len(raw))
@@ -349,7 +354,7 @@ class _ListingMiss(_ListingFailure):
     marked refusal to list, never an error string inside an ok-shaped listing."""
 
 
-def _list_dir(root: pathlib.Path, rel: str, max_entries: int = 500) -> List[str]:
+def _list_dir(root: pathlib.Path, rel: str, max_entries: int = 500, logical_root: Optional[pathlib.Path] = None) -> List[str]:
     work = work_domain.is_work(root)  # a work folder by its spelling: listed from held descriptors, never followed
     target = work_domain.settle(root / safe_relpath(rel))
     # CONFINE to the root before any iterdir: a resolved target that escapes (e.g. an
@@ -359,23 +364,44 @@ def _list_dir(root: pathlib.Path, rel: str, max_entries: int = 500) -> List[str]
         target.relative_to(work_domain.settle(root))
     except ValueError:
         raise _ListingFailure(f"Path escapes root: {rel}") from None
-    if not work_domain.is_dir(target):  # one check, worded by whether anything is there (as _tree_list)
+    from ouroboros.task_source_views import virtual_entries_at
+    # The saved sources are looked up at the address the root was given (``logical_root``), the entries listed here.
+    v_target = target if logical_root is None else logical_root.joinpath(*target.relative_to(work_domain.settle(root)).parts)
+    if not work_domain.is_dir(target):  # allow listing virtual sources.sqlite / packed checkpoint handles
+        try:
+            virtual = () if work or work_domain.exists(target) else virtual_entries_at(v_target)
+        except (OSError, ValueError) as exc:  # the source container could not be enumerated: say so, never "not found"
+            raise _ListingFailure(f"Source container entries unavailable for {rel}: {exc}") from exc
+        if virtual:
+            prefix = safe_relpath(rel).strip("/")
+            head = "" if prefix in ("", ".") else f"{prefix}/"
+            items = [f"{head}{name}{'/' if is_dir else ''}" for name, is_dir in virtual[:max_entries]]
+            if len(virtual) > max_entries:
+                items.append(f"...(truncated at {max_entries})")
+            return items
         raise _ListingMiss(f"{'Not a directory' if work_domain.exists(target) else 'Directory not found'}: {rel}")
     items = []
+    kinds = dict(work_domain.entries(target)) if work else {}  # a work folder has no packed handles to read
     # A hard iterdir/permission/race failure PROPAGATES: _list_files renders it
     # as a first-class "⚠️ LIST_FILES_ERROR" tool error, never an ok-shaped JSON
     # listing carrying an error string inside (v6.54.3, review round 3).
-    from ouroboros.evidence_packs import packed_handle_names_at
-    kinds = dict(work_domain.entries(target)) if work else {}  # a work folder has no packed handles to read
-    entries = [target / name for name in kinds] if work else list(target.iterdir())  # packed handles beside loose
+    entries = [target / name for name in kinds] if work else list(target.iterdir())  # packed/container handles beside loose
     present = {entry.name for entry in entries}
-    entries += [target / name for name in ([] if work else packed_handle_names_at(target)) if name not in present]
+    v_gap = ""
+    try:
+        v_entries = () if work else virtual_entries_at(v_target)
+    except (OSError, ValueError) as exc:  # loose entries still list; the unread container is a named gap
+        v_entries, v_gap = (), f"...(source container entries unavailable: {exc})"
+    v_dirs = {name for name, is_dir in v_entries if is_dir and name not in present}
+    entries += [target / name for name, _is_dir in v_entries if name not in present]
     for entry in sorted(entries):
         if len(items) >= max_entries:
             items.append(f"...(truncated at {max_entries})")
             break
-        suffix = "/" if (kinds.get(entry.name) == "dir" if work else entry.is_dir()) else ""
-        items.append(entry.relative_to(root).as_posix() + suffix)
+        is_d = kinds.get(entry.name) == "dir" if work else (entry.name in v_dirs or entry.is_dir())
+        items.append(entry.relative_to(root).as_posix() + ("/" if is_d else ""))
+    if v_gap:
+        items.append(v_gap)
     return items
 
 
@@ -437,9 +463,14 @@ def _tree_list(ctx: ToolContext, binding: ResolvedResourceBinding, depth: int, i
     def shown(entry: pathlib.Path) -> str:  # an external user_files workspace has no home-relative form
         return entry.relative_to(base).as_posix() if entry.is_relative_to(base) else str(entry)
 
+    from ouroboros.task_source_views import logical_virtual_path, merge_virtual_tree_entries, tree_virtual_dir_entries
+
+    def logical(folder: pathlib.Path) -> pathlib.Path:  # where the folder's saved sources are looked up
+        return logical_virtual_path(ctx, binding, folder)
+
     if not user_files and not work_domain.settle(target).is_relative_to(work_domain.settle(base)):
         raise _ListingFailure(f"Path escapes root: {shown(target)}")
-    if not work_domain.is_dir(target):
+    if not work_domain.is_dir(target) and not (not work and tree_virtual_dir_entries(logical(target))):
         raise _ListingMiss(f"{'Not a directory' if work_domain.exists(target) else 'Directory not found'}: {shown(target)}")
     hidden_by_policy = _runtime_data_read_check(ctx, listing=True, root=binding.root)
     gaps: Dict[str, List[str]] = {kind: [] for kind in _TREE_GAP_HINTS}
@@ -464,11 +495,30 @@ def _tree_list(ctx: ToolContext, binding: ResolvedResourceBinding, depth: int, i
                         break
                     batch.append(folder / item[0] if work else pathlib.Path(item.path))
                     kinds[batch[-1]] = item[1] if work else ""
+        except FileNotFoundError:
+            if not work:
+                try:
+                    cut = merge_virtual_tree_entries(folder, kinds, batch, scanned, max_scan, logical=logical(folder))
+                except (OSError, ValueError) as exc:  # neither loose entries nor a readable container
+                    if folder == target:
+                        raise
+                    gaps["unreadable"].append(f"{shown(folder)}/ ({type(exc).__name__})")
+                    continue
+            if not batch:
+                if folder == target:
+                    raise
+                continue
         except OSError as exc:
             if folder == target:
                 raise  # the requested directory itself: the first-class LIST_FILES_ERROR
             gaps["unreadable"].append(f"{shown(folder)}/ ({type(exc).__name__})")
             continue
+        else:
+            if not work and not cut:
+                try:
+                    cut = merge_virtual_tree_entries(folder, kinds, batch, scanned, max_scan, logical=logical(folder))
+                except (OSError, ValueError) as exc:  # loose entries still list; the unread container is a named gap
+                    gaps["unreadable"].append(f"{shown(folder)}/ ({type(exc).__name__})")
         checkpoint = _checkpoint_path(folder)
         if checkpoint and len(checkpoint[2]) == 2:
             gaps["packed_index_not_scanned"].append(shown(folder))
@@ -478,7 +528,7 @@ def _tree_list(ctx: ToolContext, binding: ResolvedResourceBinding, depth: int, i
                 hidden += 1
                 continue
             rel, link = shown(child), (kinds[child] == "link") if work else child.is_symlink()
-            is_dir = not link and ((kinds[child] == "dir") if work else child.is_dir())
+            is_dir = not link and (kinds.get(child) == "dir" if work or kinds.get(child) in ("dir", "file") else child.is_dir())
             gap = ("symlink_not_followed" if link else "" if not is_dir else "depth_limit" if level >= depth
                    else "generated_not_descended" if binding.root in {"active_workspace", "system_repo", "skill_payload"} and child.name in SKIP_DIRS
                    else "protected_not_descended" if block_reason_for_path(ctx, child, "static_introspection", binding) else "")
@@ -738,8 +788,8 @@ def _access_or_block(ctx: ToolContext, root: str, operation: str) -> tuple[str, 
 
 
 def read_admission(ctx: ToolContext, root: str, path: str, *, bucket: str = "", skill_name: str = "",
-                   resolved_binding: Any = None,
-                   prospective_copy: Optional[pathlib.Path] = None) -> tuple[str, Optional[ResolvedResourceBinding], Any]:
+                   resolved_binding: Any = None, prospective_copy: Optional[pathlib.Path] = None,
+                   allow_virtual: bool = False) -> tuple[str, Optional[ResolvedResourceBinding], Any]:
     """Unpublished admission. For a measured copy about to be handed off, require its exact address
     instead of hashing a copy not yet published; the actual read still verifies the copy's identity.
     Shared profile, binding, Presence, runtime-data, protected-path and custody checks for file reads.
@@ -750,7 +800,8 @@ def read_admission(ctx: ToolContext, root: str, path: str, *, bucket: str = "", 
     normalized, refusal = _access_refusal(ctx, root, "read")
     try:
         binding = None if refusal else _direct_resource_binding(
-            ctx, resolved_binding, root=normalized, operation="read", path=path, bucket=bucket, skill_name=skill_name)
+            ctx, resolved_binding, root=normalized, operation="read", path=path, bucket=bucket,
+            skill_name=skill_name, allow_virtual=allow_virtual)
     except UserFilesPathBlockedError as exc:
         refusal = ToolResult(status="blocked", code="USER_FILES_PATH_BLOCKED", text=f"⚠️ USER_FILES_PATH_BLOCKED: {exc}")
     except Exception as exc:
@@ -775,25 +826,6 @@ def read_admission(ctx: ToolContext, root: str, path: str, *, bucket: str = "", 
 
 def _root_display_path(root: str, path: str) -> str:
     return f"{root}:{safe_relpath(str(path or '.')).removeprefix('./') or '.'}"
-
-
-def _not_text_error(root: str, path: str, target: Any, exc: UnicodeDecodeError, selectors: str = "") -> ToolResult:
-    """A file that is not UTF-8 text stays a read error, naming what its first bytes say it is and the
-    reader that opens that kind (``read_archive`` loads on demand; ``selectors``: a skill payload's own)."""
-    from ouroboros.archive_reader import file_kind
-
-    try:  # a work file through the confined intake, as its text read was (``work_domain.read_bytes``)
-        kind = file_kind(work_domain.read_bytes(target, limit=8))
-    except OSError:
-        kind = ""
-    where = json.dumps(str(target))
-    reader = {"a ZIP archive": f"read_archive(root={json.dumps(root)}, path={json.dumps(path)}{selectors}) lists it "
-                               "and reads one member's text (enable_tools(tools=\"read_archive\") loads it)",
-              "a PDF": f"extract_pdf_text(path={where}) reads its text layer",
-              **dict.fromkeys(("a PNG image", "a JPEG image", "a GIF image"), f"view_image(path={where}) shows it")}
-    return ToolResult(status="error", code="LEGACY_TOOL_ERROR", text=(
-        f"⚠️ READ_FILE_ERROR: {_root_display_path(root, path)} is not UTF-8 text"
-        + (f" (it is {kind}); {reader[kind]}." if kind in reader else f" ({type(exc).__name__}: {exc}).")))
 
 
 def _stamp_read_view(ctx: ToolContext, target: Any, opened: str, opened_root: str,
@@ -876,7 +908,7 @@ def _read_file(
 
         root = _root_containing_absolute_path(ctx, "read_file", path) or "active_workspace"
     normalized, binding, refusal = read_admission(ctx, root, path, bucket=bucket, skill_name=skill_name,
-                                                  resolved_binding=_resolved_binding)
+                                                  resolved_binding=_resolved_binding, allow_virtual=True)
     if refusal is not None:
         return _publish_tool_result(ctx, refusal) if isinstance(refusal, ToolResult) else refusal
     target = binding.target_path
@@ -901,10 +933,12 @@ def _read_file(
             rendered = reader(ctx, path, max_lines=max_lines, start_line=start_line, start_char=start_char,
                               display_path=display_path, _resolved_binding=binding, extent=extent, max_chars=max_chars)
         except UnicodeDecodeError as exc:
-            return _publish_tool_result(ctx, _not_text_error(normalized, path, target, exc, selectors))
+            return not_text_refusal(ctx, _root_display_path(normalized, path), normalized, path, target, exc, selectors)
         return _stamp_read_view(ctx, target, opened, opened_root, extent, rendered)
     try:
-        content = _read_source_text(target, extent)
+        from ouroboros.task_source_views import logical_virtual_path
+
+        content = _read_source_text(target, extent, logical_virtual_path(ctx, binding, target))
         rendered = _render_line_slice(_root_display_path(normalized, path), content,
                                       max_lines=max_lines, start_line=start_line,
                                       start_char=start_char, extent=extent, max_chars=max_chars)
@@ -913,7 +947,7 @@ def _read_file(
         return _publish_tool_result(ctx, ToolResult(status="ok", code="LEGACY_WARNING", text=f"⚠️ NOT_FOUND: "
                                     f"{_root_display_path(normalized, path)} (resolved: {target}){f'; {exc}' if getattr(exc, 'retired', False) else ''}"))
     except UnicodeDecodeError as exc:
-        return _publish_tool_result(ctx, _not_text_error(normalized, path, target, exc, selectors))
+        return not_text_refusal(ctx, _root_display_path(normalized, path), normalized, path, target, exc, selectors)
     except UserFilesPathBlockedError as exc:
         # The typed policy-denial prefix keeps this runtime refusal from degrading the task to tool_failure.
         return _publish_tool_result(ctx, ToolResult(
@@ -951,7 +985,7 @@ def _list_files(
     try:
         binding = _direct_resource_binding(
             ctx, _resolved_binding, root=normalized, operation="list", path=path,
-            bucket=bucket, skill_name=skill_name,
+            bucket=bucket, skill_name=skill_name, allow_virtual=True,
         )
     except UserFilesPathBlockedError as exc:
         return _publish_tool_result(ctx, ToolResult(
@@ -974,8 +1008,10 @@ def _list_files(
         if normalized == "user_files":
             items = _list_user_files_dir(ctx, binding.base_path, binding.target_path, max_entries)
             return json.dumps(items, ensure_ascii=False, indent=2)
+        from ouroboros.task_source_views import logical_virtual_path
+
         rel = binding.target_path.relative_to(binding.base_path).as_posix() or "."
-        items = _list_dir(binding.base_path, rel, max_entries)
+        items = _list_dir(binding.base_path, rel, max_entries, logical_virtual_path(ctx, binding, binding.base_path))
         return json.dumps(items, ensure_ascii=False, indent=2)
     except _ListingMiss as exc:
         # A miss is discovery, not a failed tool: the same warning severity the

@@ -371,13 +371,6 @@ export const ROWS = [
         control: { kind: 'custom', label: 'Read again' },
         aliases: ['Refresh model catalog', 'Model catalogue'],
         writer: '', codec: '', confirm: '', hiddenWhen: '' },
-    { id: 'OUROBOROS_PROCESSING_PREFERENCE', keys: ['OUROBOROS_PROCESSING_PREFERENCE'], page: 'models', fold: true,
-        name: 'Processing', meta: 'Fast costs more where a provider offers it. The model and its effort stay.',
-        more: 'Fast permits accelerated paid service within existing limits. Flex may fall back to the ordinary rate. Route defaults keeps what each route already chose; a role’s own choice comes first, and the mode asked for is not proof of the mode served.',
-        control: { kind: 'select', options: [{ value: '', label: 'Route defaults' }, { value: 'standard', label: 'Standard' },
-            { value: 'fast', label: 'Fast' }, { value: 'economy', label: 'Flex' }] },
-        aliases: ['Global processing', 'Fast', 'Flex', 'Economy', 'Priority'],
-        writer: 'generic', codec: '', confirm: '', hiddenWhen: '' },
     { id: 'OUROBOROS_PROMPT_CACHE_TTL', keys: ['OUROBOROS_PROMPT_CACHE_TTL'], page: 'models', fold: true,
         name: 'Prompt cache kept for', meta: 'On Anthropic routes, between calls.',
         more: 'One hour keeps the large stable part of a request cached across long waits and review cycles; a cache write then bills at twice the base input price, not 1.25 times. Default sends no lifetime of its own. Codex and other OpenAI routes keep their own cache lifetime, which this does not reach.',
@@ -540,7 +533,7 @@ export const HAND_WRITTEN = [
     { id: 'models:websearch', keys: ['OUROBOROS_WEBSEARCH_BACKEND', 'OUROBOROS_WEBSEARCH_MODEL'], page: 'models', name: 'Web search',
         meta: 'Where the built-in web search runs. Auto picks a source you have a key for; DeepSeek runs only when you choose it.', aliases: ['Search source', 'Search model'], writer: 'generic' },
     { id: 'models:role-choices', keys: ['OUROBOROS_MODEL_ACCOUNTS', 'OUROBOROS_MODEL_CONTEXT_WINDOWS', 'OUROBOROS_MODEL_PROCESSING_PREFERENCES'],
-        page: 'models', name: 'A role’s account, context window and processing', aliases: ['Context window', 'Maximum response', 'Max output tokens', 'Pinned account', 'A role’s account, window and processing'], writer: 'checker' },
+        page: 'models', name: 'A role’s account, context window and processing', aliases: ['Context window', 'Maximum response', 'Max output tokens', 'Pinned account', 'A role’s account, window and processing', 'Processing', 'Fast', 'Flex', 'Economy', 'Priority'], writer: 'checker' },
 ];
 
 // The home of Settings (settings_home.js): its six groups in this order, each row a door to a Settings page or out of

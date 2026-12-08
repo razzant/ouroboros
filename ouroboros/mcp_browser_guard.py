@@ -28,13 +28,13 @@ asks) sends one UTF-8 JSON line per TCP connection and gets one line back:
   own optional selectors (``bucket``/``skill_name`` of a ``skill_payload`` file, ``""`` when absent);
   each must open no-follow as a regular file through the store's raw reader as ``read_file`` reads
   (``ConfinedDirectory.open_for_read`` of a folder held for search alone: a WAL index refused unopened, no
-  descriptor closed under this process's SQLite locks; an absent packed checkpoint written back first, as
-  ``read_file`` does), a managed work path through ``read_file``'s own ``work_domain.read_bytes`` (never a
-  service open of its spelling). Intake does not invoke the ``read_file`` tool or inherit its
-  availability; the calling MCP tool retains its own dispatch checks. At most ``FILE_INTAKE_FILES``
-  files and ``FILE_INTAKE_BYTES`` (20 MiB) together are selected, a growing file only to that bound.
-  Restoring a packed source happens first and may read and write the whole member, even when the
-  selection then exceeds the bound. Selected bytes are retained by ``store_actor_source_bytes``
+  descriptor closed under this process's SQLite locks; an absent checkpoint handle read from its task's
+  ``sources.sqlite`` or ``.xz`` pack without writing it back), a managed work path through ``read_file``'s
+  own ``work_domain.read_bytes`` (never a service open of its spelling). Intake does not invoke the
+  ``read_file`` tool or inherit its availability; the calling MCP tool retains its own dispatch checks. At
+  most ``FILE_INTAKE_FILES`` files and ``FILE_INTAKE_BYTES`` (20 MiB) together are selected, a growing file
+  only to that bound; a packed or container source larger than what is left of the bound is refused without
+  a full read or a disk write. Selected bytes are retained by ``store_actor_source_bytes``
   and answered by absolute ``path``, original basename ``name`` (the selected spelling's),
   ``size`` and ``sha256``, never inline. Any refusal, or the session closing meanwhile,
   answers no file at all; bytes already retained stay, unanswered, under their digest name.
@@ -313,7 +313,7 @@ class BrowserGuard:
         try:
             root = entry.get("root") or _root_containing_absolute_path(self._ctx, "read_file", path) or "active_workspace"
             _root, binding, refusal = read_admission(self._ctx, root, path, bucket=entry.get("bucket", ""),
-                                                     skill_name=entry.get("skill_name", ""))
+                                                     skill_name=entry.get("skill_name", ""), allow_virtual=True)
         except Exception as exc:
             log.warning("MCP browser guard could not admit a selected upload file", exc_info=True)
             return f"could not be admitted ({type(exc).__name__})", "", b""
@@ -330,15 +330,18 @@ class BrowserGuard:
             try:
                 data = self._plain_read(target, left)
             except FileNotFoundError:
-                from ouroboros.evidence_packs import materialize_path
-                try:  # a packed checkpoint handle is written back beside its name first, as read_file does
-                    restored = materialize_path(target)
-                except Exception as exc:  # noqa: BLE001 - a damaged pack restores nothing; the file stays absent
+                from ouroboros.task_source_store import SourceSizeExceeded
+                from ouroboros.task_source_views import read_virtual_handle_bytes
+                try:
+                    data = read_virtual_handle_bytes(target, max_bytes=left)
+                except SourceSizeExceeded:
+                    data = None
+                except Exception as exc:  # noqa: BLE001 - a damaged container/pack restores nothing; the file stays absent
                     log.warning("MCP browser guard could not restore a packed upload file", exc_info=True)
                     return f"could not be restored from its evidence pack ({type(exc).__name__})", "", b""
-                if restored is None:
-                    raise
-                data = self._plain_read(target, left)
+                else:
+                    if data is None:
+                        raise
         except FileNotFoundError:
             return "does not exist", "", b""
         except WalIndexRefused:

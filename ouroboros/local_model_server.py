@@ -32,6 +32,10 @@ TEMPLATE_REFUSED = "formatter_measurement_failed:raise_exception"  # ``measure_c
 
 # The template arguments of the request being served (``TemplateArgumentsCarrier``); never mutated, only read.
 _TEMPLATE_ARGUMENTS: contextvars.ContextVar = contextvars.ContextVar("ouroboros_template_arguments", default={})
+# The sender's last user message of a paged request (``llm_local``, ``local_request_pages``): the message whose start
+# the model's next turn shares, where a saved state stands (``local_model_checkpoints``'s ``T``); read only.
+TURN_START_FIELD = "ouroboros_turn_start"
+_TURN_START: contextvars.ContextVar = contextvars.ContextVar("ouroboros_turn_start", default=None)
 
 
 def template_arguments(payload: Any) -> dict:
@@ -108,12 +112,22 @@ def object_tool_arguments(messages: Any, *, read_as_gemma4: bool = False, every:
 
 
 @contextlib.contextmanager
-def _bound_template_arguments(arguments: dict):
-    token = _TEMPLATE_ARGUMENTS.set(arguments)
+def _bound_template_arguments(arguments: dict, turn_start: Any = None):
+    tokens = _TEMPLATE_ARGUMENTS.set(arguments), _TURN_START.set(turn_start)
     try:
         yield
     finally:
-        _TEMPLATE_ARGUMENTS.reset(token)
+        _TURN_START.reset(tokens[1])
+        _TEMPLATE_ARGUMENTS.reset(tokens[0])
+
+
+def turn_start(payload: Any) -> Any:
+    """The paged request's last user message its sender names (``TURN_START_FIELD``): a whole number of 2 or more, at
+    the top of the body the server receives or in ``extra_body`` while the host's candidate holds it; else None."""
+    extra = payload.get("extra_body") if isinstance(payload, Mapping) else None
+    value = (extra if isinstance(extra, Mapping) and TURN_START_FIELD in extra else payload if isinstance(
+        payload, Mapping) else {}).get(TURN_START_FIELD)
+    return value if type(value) is int and value >= 2 else None
 
 
 def formatter_with_request_arguments(chat_formatter):
@@ -190,8 +204,8 @@ def served_formatter_call(render):
 
 
 class TemplateArgumentsCarrier:
-    """ASGI middleware binding each POST's ``chat_template_kwargs`` (``template_arguments``) while it is served, and
-    whether its client is still there.
+    """ASGI middleware binding each POST's ``chat_template_kwargs`` (``template_arguments``) and its sender's last
+    user message of a paged request (``turn_start``) while it is served, and whether its client is still there.
 
     llama-cpp-python 0.3.38 hands a template none of a request's own fields: its request model
     (``server/types.py`` ``CreateChatCompletionRequest``) ignores fields it does not declare, and
@@ -218,9 +232,9 @@ class TemplateArgumentsCarrier:
                 break
         body = b"".join(message.get("body", b"") for message in received)
         try:
-            arguments = template_arguments(json.loads(body)) if b"chat_template_kwargs" in body else {}
+            payload = json.loads(body) if b"chat_template_kwargs" in body or TURN_START_FIELD.encode() in body else {}
         except ValueError:
-            arguments = {}  # the vendor answers a malformed body itself
+            payload = {}  # the vendor answers a malformed body itself
 
         # The one reader of ``receive`` from here on: the server's next message after the body is the client's
         # ``http.disconnect``. It sets the request's event, which ``Llama.eval`` checks before every batch
@@ -242,7 +256,7 @@ class TemplateArgumentsCarrier:
 
         token = local_model_checkpoints.CLIENT_GONE.set(gone)
         try:
-            with _bound_template_arguments(arguments):
+            with _bound_template_arguments(template_arguments(payload), turn_start(payload)):
                 await self.app(scope, replay, send)
         finally:
             local_model_checkpoints.CLIENT_GONE.reset(token)
@@ -438,7 +452,7 @@ def install_checkpointed_chat(llama_class: Any = None) -> None:
         else:
             reply = local_model_checkpoints.serve_chat(
                 lambda: vendor(self, **kwargs), formatter, _TEMPLATE_ARGUMENTS.get(), llama=self,
-                messages=kwargs.get("messages"), stream=bool(kwargs.get("stream")),
+                messages=kwargs.get("messages"), stream=bool(kwargs.get("stream")), turn_start=_TURN_START.get(),
                 request={name: kwargs.get(name) for name in ("functions", "function_call", "tools", "tool_choice")})
         return _until_abandoned(reply) if kwargs.get("stream") and not isinstance(reply, Mapping) else reply
 

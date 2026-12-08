@@ -10,20 +10,27 @@ is published as-is. ``ServedUI.apply`` pins the choice once per server generatio
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import importlib.util
+import json
 import logging
+import mimetypes
 import os
 import pathlib
+import re
 import secrets
+import stat
+import threading
 import zlib
 from collections.abc import Mapping
 from typing import Any, NamedTuple
+from urllib.parse import parse_qsl, quote
 
 import anyio.to_thread
 from starlette.datastructures import Headers, MutableHeaders
 from starlette.middleware import Middleware
-from starlette.responses import FileResponse, HTMLResponse, PlainTextResponse
+from starlette.responses import FileResponse, HTMLResponse, PlainTextResponse, Response
 from starlette.routing import Mount
 from starlette.staticfiles import StaticFiles
 
@@ -40,8 +47,14 @@ APPEARANCE_SCOPE_META = "ouroboros-appearance-scope"
 # another profile after an owner Reset, and its rooms must open on their canonical history.
 CHAT_PREVIEW_SCOPE_META = "ouroboros-chat-preview-scope"
 TELEGRAM_MINIAPP_HEADER = "X-Ouroboros-Telegram-MiniApp"
+# The Telegram bridge's word that it keeps BUILTIN_VERSIONED_CACHE (skills/telegram/scripts/sidecar.py): a Mini App
+# index names its files by version only with it, since a bridge that turns that value into no-store would make
+# every opening download every file.
+TELEGRAM_STATIC_VERSIONS_HEADER = "X-Ouroboros-Telegram-Static-Versions"
 _NO_STORE = {"Cache-Control": "no-store"}
 BUILTIN_STATIC_CACHE = b"private, no-cache, must-revalidate"
+# A builtin /static GET whose ``v`` is the file's current version: the address names the bytes, so they are kept.
+BUILTIN_VERSIONED_CACHE = b"private, max-age=31536000, immutable"
 _GZIP_TYPES = frozenset({"application/json", "text/javascript", "application/javascript", "text/css", "text/plain",
                          "image/svg+xml"})
 _GZIP_MIN_BYTES = 1024
@@ -86,28 +99,162 @@ def read_author_kit_assets(repo_dir: pathlib.Path) -> dict[str, str]:
     }
 
 
+_STATIC_REF = re.compile(r'\b(src|href)="/static/([^"?#]+)"')  # the index's own tags naming a /static file
+_VERSION = re.compile(r"[0-9a-f]{12}")
+
+
+def _signature(found: os.stat_result) -> tuple[int, int, int, int]:
+    return found.st_mtime_ns, found.st_size, found.st_ctime_ns, found.st_ino
+
+
+class ProgramVersions:
+    """The builtin program files named by their content: the first 12 hex of SHA-256 over a file's bytes.
+
+    The builtin index maps every ``.js`` of the tree (``tests/`` and ``node_modules`` aside) and stamps the
+    files its own tags name. A ``/static`` GET whose ``v`` names the file's bytes gets exactly those bytes, read
+    once and proven by their own digest, kept without asking again: a file written while it is asked for is
+    never kept under a version it no longer has. For the index a digest is remembered per relative path while
+    the file's stat signature holds (modification and change times, size, inode: a same-size write that
+    restores the modification time still moves the change time, except on Windows, where that time is the
+    creation time). The memory never outgrows the tree: each index pass keeps only the files it named. Reads
+    and digests run off the event loop; index requests made while a pass runs share it."""
+
+    def __init__(self, root: pathlib.Path):
+        self._tree = root
+        self._lock = threading.Lock()
+        self._known: dict[str, tuple[tuple[int, int, int, int], str]] = {}
+        self._pass: asyncio.Task | None = None
+
+    @property
+    def _root(self) -> str:
+        """The tree where it points now: one reached through a link that moves follows it, as a /static GET does.
+        Each index pass and each kept answer resolve it once."""
+        return os.path.realpath(self._tree)
+
+    def version(self, rel: str, root: str) -> str:
+        """``rel``'s version under ``root`` (the tree as its pass resolved it), ``""`` unless it is a regular file
+        inside the tree that held still while it was read. Blocking: call it off the event loop."""
+        try:
+            path = os.path.realpath(os.path.join(root, rel))
+            if os.path.commonpath([path, root]) != root:
+                return ""
+            found = os.stat(path)
+            if not stat.S_ISREG(found.st_mode):
+                return ""
+            with self._lock:
+                known = self._known.get(rel)
+            if known and known[0] == _signature(found):
+                return known[1]
+            with open(path, "rb") as file:
+                digest = hashlib.sha256(file.read()).hexdigest()[:12]
+            if _signature(os.stat(path)) != _signature(found):
+                return ""  # written while read: no version until it holds still
+        except (OSError, ValueError):
+            return ""
+        with self._lock:
+            self._known[rel] = (_signature(found), digest)
+        return digest
+
+    def _pass_versions(self, named: frozenset[str]) -> dict[str, str]:
+        root, rels = self._root, set(named)
+        for folder, dirs, files in os.walk(root):
+            here = pathlib.PurePath(os.path.relpath(folder, root))
+            dirs[:] = [name for name in dirs if name != "node_modules" and (here.parts or name != "tests")]
+            rels.update((here / name).as_posix() for name in files if name.endswith(".js"))
+        versions = {}
+        for rel in sorted(rels):
+            if version := self.version(rel, root):
+                versions[rel] = version
+        with self._lock:  # what this pass did not name leaves the memory
+            self._known = {rel: entry for rel, entry in self._known.items() if rel in versions}
+        return versions
+
+    async def index(self, html: str) -> str:
+        """``html`` naming each program file by its version: ``?v=`` on its own ``/static`` tags and one import
+        map with the exact address of every program ``.js``, never a prefix (a prefix key maps an address it
+        already mapped again, and that module runs twice). Without ``</head>`` the page stays as it is."""
+        if "</head>" not in html:
+            return html
+        loop = asyncio.get_running_loop()
+        shared = self._pass
+        if shared is None or shared.done() or shared.get_loop() is not loop:
+            named = frozenset(rel for _attribute, rel in _STATIC_REF.findall(html))
+            shared = self._pass = loop.create_task(anyio.to_thread.run_sync(self._pass_versions, named))
+        versions = await asyncio.shield(shared)
+
+        def stamp(match: re.Match) -> str:
+            version = versions.get(match[2])
+            return f'{match[1]}="/static/{match[2]}?v={version}"' if version else match[0]
+
+        imports = {f"/static/{quote(rel)}": f"/static/{quote(rel)}?v={version}"
+                   for rel, version in versions.items() if rel.endswith(".js")}
+        mapping = json.dumps({"imports": imports}, separators=(",", ":")).replace("<", "\\u003c")
+        return _STATIC_REF.sub(stamp, html).replace("</head>", f'<script type="importmap">{mapping}</script></head>', 1)
+
+    def kept(self, rel: str, wanted: str) -> bytes | None:
+        """``rel``'s bytes when they are version ``wanted``, else ``None``: one read, proven by its own digest,
+        never by a remembered fact. Blocking: call it off the event loop."""
+        try:
+            root = self._root
+            path = os.path.realpath(os.path.join(root, rel))
+            if os.path.commonpath([path, root]) != root or not os.path.isfile(path):
+                return None
+            with open(path, "rb") as file:
+                data = file.read()
+        except (OSError, ValueError):
+            return None
+        return data if hashlib.sha256(data).hexdigest()[:12] == wanted else None
+
+    async def answer(self, scope, static: StaticFiles) -> Response | None:
+        """A GET whose ``v`` names the bytes of the file ``static`` serves for it: those bytes (a 304 when the
+        browser already holds them), kept without asking again. ``None`` for any other request."""
+        if scope.get("method") != "GET":
+            return None
+        wanted = dict(parse_qsl(scope.get("query_string", b"").decode("latin-1"))).get("v", "")
+        if not _VERSION.fullmatch(wanted):
+            return None
+        rel = pathlib.PurePath(static.get_path(scope)).as_posix()
+        data = await anyio.to_thread.run_sync(self.kept, rel, wanted)
+        if data is None:
+            return None
+        headers = {"Cache-Control": BUILTIN_VERSIONED_CACHE.decode("ascii"), "ETag": f'"{wanted}"'}
+        asked = Headers(scope=scope).get("if-none-match", "")
+        if headers["ETag"] in (tag.strip().removeprefix("W/") for tag in asked.split(",")):
+            return Response(status_code=304, headers=headers)
+        return Response(data, media_type=mimetypes.guess_type(rel)[0] or "text/plain", headers=headers)
+
+
 class NoCacheStaticFiles:
     """Wrap StaticFiles so every answer is revalidated (ETag, 304) before reuse.
 
     The builtin tree says ``private`` too: the Telegram proxy keeps exactly that answer and turns
-    any other into ``no-store``, so a selected directory's files are never kept on the phone."""
+    any other into ``no-store``, so a selected directory's files are never kept on the phone. With
+    ``versions`` (the builtin ``/static`` mount only), a GET whose ``v`` names the file's bytes is answered
+    by ``ProgramVersions.answer`` with ``BUILTIN_VERSIONED_CACHE`` instead."""
 
-    def __init__(self, *, cache_control: bytes = b"no-cache, must-revalidate", **kwargs):
+    def __init__(self, *, cache_control: bytes = b"no-cache, must-revalidate",
+                 versions: ProgramVersions | None = None, **kwargs):
         self._app = StaticFiles(**kwargs)
         self._cache_control = cache_control
+        self._versions = versions
 
     async def __call__(self, scope, receive, send):
-        if scope["type"] == "http":
-            async def send_with_no_cache(message):
-                if message["type"] == "http.response.start":
-                    headers = [(k, v) for k, v in message.get("headers", []) if k.lower() != b"cache-control"]
-                    headers.append((b"cache-control", self._cache_control))
-                    message = {**message, "headers": headers}
-                await send(message)
-
-            await self._app(scope, receive, send_with_no_cache)
-        else:
+        if scope["type"] != "http":
             await self._app(scope, receive, send)
+            return
+        kept = await self._versions.answer(scope, self._app) if self._versions is not None else None
+        if kept is not None:
+            await kept(scope, receive, send)
+            return
+
+        async def send_with_no_cache(message):
+            if message["type"] == "http.response.start":
+                headers = [(k, v) for k, v in message.get("headers", []) if k.lower() != b"cache-control"]
+                headers.append((b"cache-control", self._cache_control))
+                message = {**message, "headers": headers}
+            await send(message)
+
+        await self._app(scope, receive, send_with_no_cache)
 
 
 def _accepts_gzip(headers: Headers) -> bool:
@@ -125,13 +272,23 @@ def _accepts_gzip(headers: Headers) -> bool:
     return False
 
 
+_GZIP_PAGE = "ouroboros_gzip_page"  # the ASGI scope key of ``gzip_page``
+
+
+def gzip_page(request) -> None:
+    """Let ``GzipText`` compress this request's ``text/html`` answer. Only the builtin index opts in: it reflects
+    no request input, while the sign-in page reflects ``next``, so HTML is never compressed for its type alone."""
+    request.scope[_GZIP_PAGE] = True
+
+
 class GzipText:
     """gzip a GET's 200 text answer of 1 KiB or more for a client that accepts it, as nginx does: the
     compressed variant's ETag turns weak (a 304 answering that weak form repeats it) and its ``Accept-Ranges``
     goes, and every 200 of such a type and every 304 says ``Vary: Accept-Encoding``. HEAD, sockets, event streams and other types, downloads
     (``Content-Disposition``), encoded bodies and stored files outside the interface's own trees (an answer
-    offering ``Accept-Ranges``) pass untouched. A declared length decides the threshold, else the first
-    chunk; a streamed body is flushed per chunk, so compression never holds back what was sent."""
+    offering ``Accept-Ranges``) pass untouched; HTML only from a page that opted in (``gzip_page``). A declared
+    length decides the threshold, else the first chunk; a streamed body is flushed per chunk, so compression
+    never holds back what was sent."""
 
     def __init__(self, app):
         self.app = app
@@ -157,10 +314,11 @@ class GzipText:
             kind = message["type"]
             if kind == "http.response.start":
                 headers = Headers(raw=message["headers"])
+                media = headers.get("content-type", "").partition(";")[0].strip().lower()
                 eligible = (message["status"] == 200 and "content-encoding" not in headers
                             and "content-disposition" not in headers
                             and (interface_file or "accept-ranges" not in headers)
-                            and headers.get("content-type", "").partition(";")[0].strip().lower() in _GZIP_TYPES)
+                            and (media in _GZIP_TYPES or (media == "text/html" and scope.get(_GZIP_PAGE) is True)))
                 if eligible or message["status"] == 304:
                     # Edited as a copy, never the response object's own header list.
                     edit = MutableHeaders(raw=list(message["headers"]))
@@ -273,18 +431,29 @@ def _core_owned(html: str, facts: str = "") -> str:
     return UI_OWNER_MARKER + facts + html
 
 
-def make_index_page(web_dir: pathlib.Path, head=None):
+def make_index_page(web_dir: pathlib.Path, head=None, versions: ProgramVersions | None = None):
     """The builtin index: core-owned, so marked and never cached across a selection change.
-    ``head(request)`` names the response's further leading metas (the appearance and saved-preview scopes)."""
+    ``head(request)`` names the response's further leading metas (the appearance and saved-preview scopes).
+    ``versions`` names its program files by their content, and the page is then compressed; a Telegram Mini
+    App's bridge must say it keeps versioned files (an older or locally edited copy would store none)."""
     async def index_page(_request) -> HTMLResponse:
         index = web_dir / "index.html"
         if index.exists():
             html = index.read_bytes().decode("utf-8")  # the checkout's exact bytes, line endings included
-            if _request.headers.get(TELEGRAM_MINIAPP_HEADER) == "1":
+            telegram = _request.headers.get(TELEGRAM_MINIAPP_HEADER) == "1"
+            if telegram:
                 # The authenticated sidecar proxy already stamps this presentation
                 # hint. Bootstrap navigates to this document, so it needs its own SDK.
                 html = html.replace("<html", '<html data-ouroboros-host="telegram"', 1)
                 html = html.replace("<head>", '<head><script async src="https://telegram.org/js/telegram-web-app.js"></script>', 1)
+            if versions is not None:
+                gzip_page(_request)  # every bridge relays compressed bodies raw
+                if not telegram or _request.headers.get(TELEGRAM_STATIC_VERSIONS_HEADER) == "1":
+                    try:
+                        html = await versions.index(html)
+                    except Exception:  # an optional response fact never takes the interface down
+                        log.warning("the builtin index's program versions could not be read; it is served without them",
+                                    exc_info=True)
             return HTMLResponse(_core_owned(html, head(_request) if head else ""), headers=_NO_STORE)
         return HTMLResponse("<html><body><h1>Ouroboros — web/ not found</h1></body></html>", status_code=404)
 
@@ -372,10 +541,13 @@ class ServedUI:
         self.builtin_dir = resolve_web_dir(self.repo_dir)
         self.builtin_dir.mkdir(parents=True, exist_ok=True)
         self._builtin_static = NoCacheStaticFiles(directory=str(self.builtin_dir), cache_control=BUILTIN_STATIC_CACHE)
+        versions = ProgramVersions(self.builtin_dir)  # /static and the index; /onboarding/static revalidates
+        self._builtin_main = NoCacheStaticFiles(directory=str(self.builtin_dir), cache_control=BUILTIN_STATIC_CACHE,
+                                                versions=versions)
         self._builtin_page = make_index_page(
             self.builtin_dir,
-            head=lambda request: self.appearance_meta(request.headers) + self.chat_preview_meta())
-        self._current = _Generation(UiSelection("builtin", self.builtin_dir), self._builtin_static)
+            head=lambda request: self.appearance_meta(request.headers) + self.chat_preview_meta(), versions=versions)
+        self._current = _Generation(UiSelection("builtin", self.builtin_dir), self._builtin_main)
 
     @property
     def selection(self) -> UiSelection:
@@ -438,14 +610,14 @@ class ServedUI:
             static = None
             auth_static = None
             if selection.source == "builtin":
-                static = self._builtin_static
+                static = self._builtin_main
             elif selection.source == "directory":
                 static = NoCacheStaticFiles(directory=str(selection.root))
                 auth_static = NoCacheStaticFiles(directory=str(selection.root / "auth"), check_dir=False)
         except Exception as exc:  # the core, its API and its controls start whatever the selection
             selection = UiSelection("builtin", self.builtin_dir,
                                     f"{UI_DIR_SETTING} {requested!r} was not applied: {type(exc).__name__}: {exc}")
-            static = self._builtin_static
+            static = self._builtin_main
             auth_static = None
         self._current = _Generation(selection, static, auth_static, drive_root, profile_scope)
         app.state.served_ui = self

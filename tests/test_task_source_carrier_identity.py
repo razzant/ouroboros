@@ -298,10 +298,11 @@ def test_a_restored_address_whose_bytes_are_gone_stays_addressed_with_a_fact(tmp
     parent, task_id = tmp_path / "canonical", "legacy-missing"
     parent.mkdir()
     child = headless.prepare_task_drive(parent, task_id, "empty")
+    from ouroboros import task_source_store as tss
     _spec, plan = _record_plan(child, task_id)
     original = plan["waves"][-1]
     damaged, facts = _legacy_damage(plan, task_id)
-    (artifacts.task_artifact_dir_path(child, task_id) / original["spec_source_ref"]["path"]).unlink()
+    tss.delete_source(child, task_id, original["spec_source_ref"]["path"])
     body = {"plan_review_state": damaged, "child_ref_promotion": _promotion("incomplete", facts, [])}
 
     copied, state = observability.promote_child_task_refs(parent, child, task_id, body, retry_only=True)

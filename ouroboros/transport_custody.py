@@ -688,37 +688,116 @@ def sealed_provider_routing(payload: Mapping[str, Any]) -> Any:
     return extra["provider"] if isinstance(extra, dict) and "provider" in extra else payload.get("provider")
 
 
+_TEXT_CONTENT_TYPES = frozenset({"text", "input_text", "output_text"})
+_NESTED_TOOL_RESULT_TYPES = frozenset({"tool_result", "function_call_output"})
+_NONTEXT_CONTENT_KEYS = frozenset({"image_url", "image", "input_audio", "audio", "video_url", "video", "file", "source"})
+
+
+def _has_nontext_content(value: Any) -> bool:
+    """Fail-closed check for any non-text media block inside message or tool-result content."""
+    if not isinstance(value, list):
+        return False
+    for item in value:
+        if isinstance(item, list):
+            if _has_nontext_content(item):
+                return True
+            continue
+        if not isinstance(item, Mapping):
+            continue
+        part_type = item.get("type")
+        if part_type is not None:
+            norm = str(part_type).strip().lower()
+            if norm not in _TEXT_CONTENT_TYPES:
+                if norm in _NESTED_TOOL_RESULT_TYPES and "content" in item:
+                    if _has_nontext_content(item.get("content")):
+                        return True
+                    continue
+                return True
+        elif any(key in item for key in _NONTEXT_CONTENT_KEYS):
+            return True
+        if _has_nontext_content(item.get("content")):
+            return True
+    return False
+
+
+def carries_nontext_output(payload: Mapping[str, Any]) -> bool:
+    """Whether this candidate requests non-text output modalities (image/audio generation)."""
+    extra = payload.get("extra_body") if isinstance(payload.get("extra_body"), Mapping) else {}
+    for carrier in (payload, extra):
+        if "modalities" in carrier and carrier["modalities"] is not None:
+            modalities = carrier["modalities"]
+            if not isinstance(modalities, (list, tuple)) or any(
+                    not isinstance(mode, str) or mode.strip().lower() != "text" for mode in modalities):
+                return True
+        for key in ("audio", "image_config"):
+            if key in carrier and carrier[key] is not None and carrier[key] is not False:
+                return True
+    return False
+
+
+def carries_nontext_input(payload: Mapping[str, Any]) -> bool:
+    """Whether this candidate carries non-text media input blocks (image/audio/video/file)."""
+    extra = payload.get("extra_body") if isinstance(payload.get("extra_body"), Mapping) else {}
+    for carrier in (payload, extra):
+        for seq in (carrier.get("messages"), carrier.get("input")):
+            if not isinstance(seq, list):
+                continue
+            for item in seq:
+                if not isinstance(item, Mapping):
+                    continue
+                if _has_nontext_content(item.get("content")) or _has_nontext_content(item.get("output")):
+                    return True
+                item_type = str(item.get("type") or "").strip().lower()
+                if item_type and item_type not in ("message", "function_call", "function_call_output", "reasoning",
+                                                   "item_reference", *_TEXT_CONTENT_TYPES):
+                    return True
+    return False
+
+
+def carries_nontext_modality(payload: Mapping[str, Any]) -> bool:
+    """Whether this candidate carries non-text input blocks or requests non-text output modalities."""
+    return carries_nontext_output(payload) or carries_nontext_input(payload)
+
+
 def carries_add_on_charge(payload: Mapping[str, Any]) -> bool:
     """Whether this candidate asks an OpenRouter server-side add-on billed per use beside its tokens: a server tool
-    (``openrouter:web_search``), a plugin, ``web_search_options`` or the ``:online`` model shortcut. No token tariff
-    bounds that charge; reading one more carrier as an add-on only leaves a price unknown, never narrows a request."""
-    extra = payload.get("extra_body") if isinstance(payload.get("extra_body"), dict) else {}
-    tools = payload.get("tools")
-    return (any(value and value != list(CONTEXT_COMPRESSION_OFF) for carrier in (payload, extra)
-                for value in (carrier.get("plugins"), carrier.get("web_search_options")))
-            or str(payload.get("model") or "").endswith(":online")
-            or any(isinstance(tool, dict) and str(tool.get("type") or "").startswith("openrouter:")
-                   for tool in (tools if isinstance(tools, list) else ())))
+    (``openrouter:web_search``), a plugin, ``web_search_options`` (even ``{}``) or the ``:online`` model shortcut.
+    No token tariff bounds that charge; reading one more carrier as an add-on only leaves a price unknown,
+    never narrows a request."""
+    extra = payload.get("extra_body") if isinstance(payload.get("extra_body"), Mapping) else {}
+    for carrier in (payload, extra):
+        plugins = carrier.get("plugins")
+        if plugins and plugins != list(CONTEXT_COMPRESSION_OFF):
+            return True
+        if ("web_search_options" in carrier and carrier["web_search_options"] is not None
+                and carrier["web_search_options"] is not False):
+            return True
+        tools = carrier.get("tools")
+        if isinstance(tools, list) and any(
+                isinstance(tool, Mapping) and str(tool.get("type") or "").startswith("openrouter:") for tool in tools):
+            return True
+    return str(payload.get("model") or "").endswith(":online")
 
 
 def attempt_pricing_fields(target: dict, payload: dict) -> dict:
     """Price the final carrier as sent. Only a genuine omission on public OpenRouter selects the whole pool; a tier
     pool admits what this payload's own routing admits (a recovery rung's ``only`` included), never a later setting;
-    an add-on charge (``carries_add_on_charge``) leaves the price unknown."""
+    an add-on charge or non-text modality leaves the price unknown."""
     if provider_reported_cost_only(target):
         return {"provider_reported_cost_only": True}
     if target.get("provider") != "openrouter":
         return {}
-    if carries_add_on_charge(payload):
+    if carries_add_on_charge(payload) or carries_nontext_output(payload):
         return {"force_unknown_reservation": True, "unpriced_add_on": True}
+    nontext = {"has_nontext_input": True} if carries_nontext_input(payload) else {}
     extra = payload.get("extra_body")
     carrier = extra if isinstance(extra, dict) and "service_tier" in extra else payload
     if "service_tier" not in carrier:
-        return {"estimate_ordinary_pool": True}
+        return {**nontext, "estimate_ordinary_pool": True}
     if carrier["service_tier"] not in ("default", "flex", "priority", "ultrafast"):
-        return {"force_unknown_reservation": True}
-    return {"provider_routing_pinned": routing_admits_any_endpoint(sealed_provider_routing(payload),
-                                                                   flex=carrier["service_tier"] == "flex")}
+        return {**nontext, "force_unknown_reservation": True}
+    return {**nontext, "provider_routing_pinned": routing_admits_any_endpoint(
+        sealed_provider_routing(payload), flex=carrier["service_tier"] == "flex")}
 
 
 def submitted_processing_mode(target: Dict[str, Any], payload: Dict[str, Any]) -> str:

@@ -7,6 +7,10 @@
   "content_hash": "5fdd6d664940f7112a3c9c4a063fd065cf7524e2252d9098c8593edcebf55ab2",
   "version": "1.0.0"
  },
+ "consilium": {
+  "content_hash": "fa1f377c45464beb4053f06f3b6ccc0bf2e9b85072465185fc9e917c7dc4e60d",
+  "version": "1.0.0"
+ },
  "device_voice": {
   "content_hash": "23820cbd92b42f0e1b8f67d5a3f645c140b9f0e19ab58447b5037363618b788c",
   "version": "1.0.0"
@@ -28,8 +32,8 @@
   "version": "0.1.20"
  },
  "telegram": {
-  "content_hash": "23fc264e782464be09f16460a1997fd65364c6667412cbb8d279f252183ea8fc",
-  "version": "1.6.6"
+  "content_hash": "b08a30c7dc23cc59d29dabce4242a45d7bcd223b03e4ba104aec9946cc170699",
+  "version": "1.6.7"
  },
  "templates": {
   "content_hash": "618fdf09134e2700d1a7fd2aefe51dde4d23e0c1ec30db7824852bbcb2016f62",

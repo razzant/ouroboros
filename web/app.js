@@ -205,7 +205,9 @@ document.addEventListener('focusin', (event) => {
 });
 // The place the last navigation sync showed: the room a handover leaves (shell_motion.js).
 let lastScene = { page: 'chat', project: null };
-let panelExits = 0;  // the latest close of the Project panel; a reopen voids an older one's put-away
+// The running exit of a closed Project's panel: every sync during it waits for this one motion; an open, or a new layout
+// (its own motion), voids it, and a voided exit puts nothing away.
+let panelExit = null;
 let releaseMobileKeyboardForDrawer = () => {};
 
 // The room on screen when the chat page shows: the open Project's, else Main.
@@ -434,24 +436,31 @@ function syncNavigationState() {
     document.querySelectorAll('[data-project-id]').forEach((button) => choose(button, button.dataset.projectId === activeProjectId));
     let exit = Promise.resolve();
     let arrived = Promise.resolve();
+    let leaving = false;  // a closed Project is still on its way out: in every sync until its panel is hidden
     if (projectPanel) {
         if (activeProjectId) {
-            panelExits += 1;
+            panelExit = null;
             projectPanel.hidden = false;
             if (projectPanelBackdrop) projectPanelBackdrop.hidden = false;
-            requestAnimationFrame(() => projectPanelBackdrop?.classList.add('open'));
+            // A frame later the scrim shows, if the Project is still the one open (a close in between keeps it clear).
+            requestAnimationFrame(() => navState.activeProjectId === activeProjectId && projectPanelBackdrop?.classList.add('open'));
             arrived = arrivePanel(activeProjectId, performance.now());
         } else if (!projectPanel.hidden) {
             // The panel leaves with its room in it and is hidden once its own motion has run (motion.js): docked it
-            // slides home, on a phone or with reduced motion it fades.
-            const closing = ++panelExits;
-            projectPanel.classList.remove('open');
-            projectPanelBackdrop?.classList.remove('open');
-            exit = Promise.all(['transform', 'opacity'].map((property) => afterMotion(projectPanel, { property }).done)).then(() => {
-                if (closing !== panelExits || navState.activeProjectId) return;
-                projectPanel.hidden = true;
-                if (projectPanelBackdrop) projectPanelBackdrop.hidden = true;
-            });
+            // slides home, on a phone or with reduced motion it fades. A sync during the exit waits for that same
+            // motion: a wait armed again on a property that has already ended would run out its whole duration.
+            leaving = true;
+            if (!panelExit) {
+                projectPanel.classList.remove('open');
+                projectPanelBackdrop?.classList.remove('open');
+                const mine = panelExit = Promise.all(['transform', 'opacity'].map((property) => afterMotion(projectPanel, { property }).done)).then(() => {
+                    if (panelExit !== mine || navState.activeProjectId) return;
+                    panelExit = null;
+                    projectPanel.hidden = true;
+                    if (projectPanelBackdrop) projectPanelBackdrop.hidden = true;
+                });
+            }
+            exit = panelExit;
         }
         document.body.classList.toggle('project-panel-open', Boolean(activeProjectId));
     }
@@ -462,6 +471,8 @@ function syncNavigationState() {
     // Project panel's layer, modal only where it covers the room (the phone's card, a finger's docked column, where the
     // sidebar beside it stays live); only the covered room's inert (the whole room restyles) waits for the motion that
     // covers it, the phone's card or the docked panel's arrival. Another Project is a new layer: its room takes the focus.
+    // A leaving Project keeps the room it covered inert until its exit has ended, in whichever sync runs meanwhile (each
+    // waits for that one `exit`): a press where its × stood reaches nothing of Main (#4814, owner 2026-12-08, 1A).
     const covers = roomCoversMain();
     rooms.rememberSelection(mainChat);  // Main beside a docked panel: WebKit's focus handover can clear its range.
     layers.batch(() => {
@@ -476,7 +487,7 @@ function syncNavigationState() {
                 const jump = layers.returnPage();
                 return jump?.destination === `project:${activeProjectId}` ? jump.onClose(reason) : closeProjectPanel();
             }, focus: focusProjectRoom });
-    }, { inertAfter: isStackLayout() ? settled : covers ? arrived : null });
+    }, { inertAfter: leaving ? Promise.all([settled, exit]) : isStackLayout() ? settled : covers ? arrived : null });
     // The layer's inert release is registered first. A delayed read behind the drawer keeps its notice pending.
     Promise.all([settled, exit]).then(() => {
         if (navState.mobileDrawerOpen) return;
@@ -547,6 +558,7 @@ function focusProjectRoom() {
 onLayoutChange((layout) => {
     if (layout === 'docked') navState.mobileDrawerOpen = false;
     shellMotion.cancel();
+    panelExit = null;  // a leaving panel now runs the new layout's motion: the exit waits for that one
     syncNavigationState();
 });
 
@@ -665,6 +677,7 @@ const ctx = {
 getNotifier().attach({
     ws,
     ownerVisibleChat: (chatId) => chatId === 1 || state.projectChatIds.has(chatId),
+    onUnknownRoom: () => refreshProjectsNav(true),  // a frame of a room not learned yet: one state read, then it is heard
 });
 getNotifier().configure({
     showToast,
@@ -755,6 +768,8 @@ document.addEventListener('visibilitychange', () => {
     // Back on screen the live selection is the rooms' own; the copy kept while hidden would undo its later end. A room
     // under the drawer holds none: its copy waits for the drawer to close.
     if (!document.hidden) rooms.forgetShownSelections([mainChat], { keepCovered: true });
+    // Hidden, the page reads no state. Shown again it reads once: a room through its return (its socket `open`), else here.
+    if (!document.hidden && state.activePage !== 'chat') refreshProjectsNav(true);
 });
 
 let projectNavigationGeneration = 0;
@@ -1079,8 +1094,14 @@ async function acknowledgeProjectAfterPaint(project, instance = null, { forcePai
     return promise;
 }
 
-document.getElementById('project-panel-close')?.addEventListener('click', () => layers.back('control'));
-projectPanelBackdrop?.addEventListener('click', () => layers.back('scrim'));
+// Close and the scrim dismiss the Project's own layer and nothing else: pressed again while it leaves, they do nothing.
+document.getElementById('project-panel-close')?.addEventListener('click', () => layers.back('control', 'project'));
+projectPanelBackdrop?.addEventListener('click', () => layers.back('scrim', 'project'));
+// While a closed Project leaves, no press is the Mac window's title bar either: an unclaimed plain press in its band
+// (launcher_window_chrome.py) would drag the window, and a second one zoom or minimize it.
+document.addEventListener('mousedown', (event) => {
+    if (!navState.activeProjectId && projectPanel && !projectPanel.hidden) event.preventDefault();
+});
 
 // The registry's list of every Project (Find a project, Show more: projects_nav.js): one that says it is complete
 // under the profile it names takes that profile's saved text of the Projects it omits (chat_preview.js).
@@ -1490,9 +1511,10 @@ ws.on('projects_changed', (msg) => {
     refreshProjectsNav();
     projectsNav.refresh();
 });
-// The page's state read: every 3 s while a room is on screen (Main or a Project) in a shown page, every 20 s anyway.
+// The page's state read, only while the page is shown: every 3 s while a room is on screen (Main or a Project), every
+// 20 s on any other page; none while hidden, and once when shown again (the visibilitychange listener above).
 setInterval(function pollShownRoomState() { if (state.activePage === 'chat' && !document.hidden) refreshProjectsNav(false); }, 3000);
-setInterval(() => refreshProjectsNav(false), 20000);
+setInterval(() => { if (!document.hidden && state.activePage !== 'chat') refreshProjectsNav(false); }, 20000);
 settingsControls = initSettings({ ...ctx, layers });
 dashboardControls = initDashboard({ ...ctx, layers });
 logsControls = initLogs({ ...ctx, mount: document.getElementById('dashboard-panel-logs'), setControls: dashboardControls.setControls });

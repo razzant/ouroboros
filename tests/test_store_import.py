@@ -573,6 +573,33 @@ def test_started_index_builds_once_and_indexes_old_writer_facts(tmp_path, monkey
         assert published == [store.SCHEMA_VERSION] and store.SCHEMA_VERSION >= store_hot_facts.CUSTODY_START_VERSION
 
 
+@pytest.mark.parametrize("entry", ["boot", "first_touch"])
+def test_producers_by_task_index_builds_with_its_version_and_indexes_any_writers_rows(tmp_path, entry):
+    """The index is an expression over the stored facts: built once with its version (no passive read builds it),
+    it indexes rows any body wrote, an older one's included, with no backfill."""
+    from ouroboros import store_hot_facts
+
+    ensure_current_store(tmp_path, with_children=False)
+    exists = "SELECT 1 FROM sqlite_master WHERE name='subagent_producers_by_task'"
+    with store.open_store(tmp_path, write=True) as txn:
+        assert txn.conn.execute(exists).fetchone(), "a fresh store has it"
+        txn.conn.execute("DROP INDEX subagent_producers_by_task")
+        txn.set_meta("schema_version", store_hot_facts.PRODUCER_TASK_VERSION - 1)
+        txn.conn.execute("INSERT INTO obligations (set_name, id, facts) VALUES "
+                         "('subagent_metric_producers', 'older', '{\"task_id\":\"t\"}')")
+    with store.open_store(tmp_path, write=False) as txn:
+        assert not txn.conn.execute(exists).fetchone()
+    if entry == "boot":
+        ensure_current_store(tmp_path, with_children=False)
+    else:
+        store_import.upgrade_current_schema(tmp_path)
+    with store.open_store(tmp_path, write=False) as txn:
+        assert txn.meta("schema_version") == store.SCHEMA_VERSION >= store_hot_facts.PRODUCER_TASK_VERSION
+        assert [row[0] for row in txn.conn.execute(
+            "SELECT id FROM obligations INDEXED BY subagent_producers_by_task WHERE set_name='subagent_metric_producers' "
+            f"AND {store_hot_facts.PRODUCER_TASK}='t'")] == ["older"]
+
+
 def test_fresh_import_applies_registration_closures_only_to_the_addressed_store(tmp_path):
     from ouroboros import delegate_custody as c, delegate_custody_current as current
 
@@ -654,7 +681,8 @@ def test_the_export_writes_the_whole_document_once_fields_live_in_rows(tmp_path)
         body = json.loads(txn.body_text("done1"))
         assert body["launch_handoffs"] == {} and body["model_waits"] == {}  # the keys keep their place, emptied
         assert txn.handoffs("done1") == {"launch_handoffs": {"op1": claim}, "model_waits": {},
-                                         "retired_model_consumers": {}, "swarm_fanouts": {}}
+                                         "retired_model_consumers": {}, "swarm_fanouts": {},
+                                         "mermaid_repairs": {}}
         assert txn.load("done1")["launch_handoffs"] == {"op1": claim}
         assert "retired_model_consumers" not in txn.load("done1")  # a key the file lacked stays absent
         assert "swarm_fanouts" not in txn.load("done1")

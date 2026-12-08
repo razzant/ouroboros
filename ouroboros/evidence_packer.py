@@ -169,7 +169,7 @@ def _hold_legacy_waves(root: pathlib.Path, rows: dict, tasks, stamps: Dict[str, 
         waiting = None if body is None else _legacy_wave_readers(root, task, body)
         if body is None or waiting is not None:
             rows[task] = (*row[:4], _LEGACY_WAVE)
-            folders = json.loads(stamps[task])[-2:]  # a stamp ends in ``_folders``
+            folders = json.loads(stamps[task])[-4:]  # a stamp ends in ``_folders``
             (deferred if body is None else held)[task] = _hold_snapshot(folders, *(waiting or ([], True)))
     return held, deferred
 
@@ -339,15 +339,20 @@ def _folders(root: pathlib.Path, task_id: str) -> list:
     statted): a manifest or checkpoint written there moves it; the packer's unlinks of blobs never touch either."""
     from ouroboros.artifacts import task_artifact_dir_path
 
+    art = task_artifact_dir_path(root, task_id, create=False)
+    sh = art / "source_handles"
     return [_entry(root, path) for path in (
         root / "observability" / "calls" / task_id,
-        task_artifact_dir_path(root, task_id, create=False).joinpath(*packs.CHECKPOINTS_REL.parts))]
+        art.joinpath(*packs.CHECKPOINTS_REL.parts),
+        sh / "sources.sqlite", sh / "sources.sqlite-wal")]
 
 
 def _entry(root: pathlib.Path, path: pathlib.Path) -> list:
     """PATH's identity under ROOT: ``[name, inode, size, mtime_ns]``, or ``[name, 0]`` when not there or not statted."""
     try:
         stat = path.stat()
+        if path.name.endswith("-wal") and stat.st_size == 0:
+            return [str(path.relative_to(root)), 0]  # an empty WAL left by a checkpoint is no write
         return [str(path.relative_to(root)), stat.st_ino, stat.st_size, stat.st_mtime_ns]
     except OSError:
         return [str(path.relative_to(root)), 0]
@@ -409,6 +414,8 @@ def _is_directory(path: pathlib.Path) -> bool:
 
 def _loose_task_ids(root: pathlib.Path, stop: Optional[Callable[[], bool]] = None, known=frozenset()) -> set:
     """The evidence folders, listed; those of KNOWN tasks are passed by name, unprobed."""
+    from ouroboros import task_source_views as tsv
+
     ids = set()
     for directory, checkpoints in ((root / "observability" / "calls", False),
                                    (root / "task_results" / "artifacts", True)):
@@ -419,7 +426,8 @@ def _loose_task_ids(root: pathlib.Path, stop: Optional[Callable[[], bool]] = Non
                 if stop is not None and stop():
                     return ids
                 if entry.name not in known and entry.is_dir(follow_symlinks=False) and (not checkpoints or
-                        _is_directory(pathlib.Path(entry.path) / "source_handles" / "context_checkpoints")):
+                        _is_directory(pathlib.Path(entry.path) / "source_handles" / "context_checkpoints")
+                        or tsv.has_packable_container(entry.path)):
                     ids.add(entry.name)
     return ids
 
@@ -457,13 +465,16 @@ def _record_swept(root: pathlib.Path, stamps: Dict[str, str]) -> None:
 
 
 def _task_loose(root: pathlib.Path, task_id: str) -> bool:
-    """``_loose_task_ids``' rule for one task: a calls folder, or a checkpoint folder under its artifacts."""
+    """``_loose_task_ids``' rule for one task: a calls folder, a checkpoint folder under its artifacts, or a
+    ``sources.sqlite`` with something to pack."""
+    from ouroboros import task_source_views as tsv
     from ouroboros.artifacts import task_artifact_dir_path
 
+    art = task_artifact_dir_path(root, task_id, create=False)
     try:
         return (_is_directory(root / "observability" / "calls" / task_id) or
-                _is_directory(task_artifact_dir_path(root, task_id, create=False).joinpath(*packs.CHECKPOINTS_REL.parts)))
-    except OSError:
+                _is_directory(art.joinpath(*packs.CHECKPOINTS_REL.parts)) or tsv.has_packable_container(art))
+    except (OSError, sqlite3.Error, ValueError):
         return True  # candidate, not an absence: the pass lists the task, retaining a fault by name
 
 
@@ -851,11 +862,14 @@ class PackSweep:
     task this pass packs and is then read from that task's verified pack, as a terminal task resumed after the
     census reads its packed blobs from the pack. Store-less folders are neither packed nor kept. A sharer whose
     manifests cannot be read now has references no one knows (``unknown``): every loose blob stays for that pass,
-    while packs are still published and checkpoint handles, which no other task names, still leave."""
+    while packs are still published and checkpoint handles, which no other task names, still leave. While the
+    legacy keep-rows are still being backfilled the pass is ``unknown`` too; ``refresh_legacy_backfill``, asked
+    before each portion's candidates, adds their rows once the backfill completes and only ever grows the keep-set."""
     def __init__(self, root: pathlib.Path) -> None:
         self.root = root
         self.keep: set = set()
         self.unknown = False
+        self._manifest_unknown = False
         self.legacy_backfill = False
         self.legacy_rows: dict = {}
         self.legacy_holds: dict = {}
@@ -866,18 +880,34 @@ class PackSweep:
         self.newest_pack: Optional[float] = None  # the index's ordering fact, read once per sweep (None: not yet)
 
     def take_keep(self) -> None:
-        if self.rows is None:
-            self.taking = True  # a failure here is the pass's, never the candidate's that asked (``_pack_portion``)
-            with store.open_store(self.root, write=False) as txn:
-                rows = keep_rows(self.root, txn=txn)
-                self.legacy_rows, self.legacy_backfill = _legacy_keep_rows(txn)
-            self.unknown = self.legacy_backfill
-            self.collect_keep({**rows, **self.legacy_rows})
-            self.taking = False
+        if self.rows is not None:
+            return
+        self.taking = True  # a failure here is the pass's, never the candidate's that asked (``_pack_portion``)
+        self._manifest_unknown = False
+        with store.open_store(self.root, write=False) as txn:
+            rows = keep_rows(self.root, txn=txn)
+            self.legacy_rows, self.legacy_backfill = _legacy_keep_rows(txn)
+        self.unknown = self.legacy_backfill
+        self.collect_keep({**rows, **self.legacy_rows})
+        self.taking = False
 
-    def collect_keep(self, rows: Dict[str, Optional[tuple]]) -> None:
-        keep = set()
-        for task, row in rows.items():
+    def refresh_legacy_backfill(self) -> None:
+        """Additively fold legacy keep-rows once backfill completes while keeping prior holds."""
+        if self.rows is None or not self.legacy_backfill:
+            return
+        with store.open_store(self.root, write=False) as txn:
+            legacy_rows, backfill = _legacy_keep_rows(txn)
+        if backfill:
+            return
+        self.legacy_backfill = False
+        self.legacy_rows = legacy_rows
+        if extra := {t: r for t, r in legacy_rows.items() if t not in self.rows}:
+            self.collect_keep(extra)
+        self.unknown = self._manifest_unknown
+
+    def collect_keep(self, new_rows: Dict[str, Optional[tuple]]) -> None:
+        keep, rows = set(self.keep), dict(self.rows or {})
+        for task, row in new_rows.items():
             if row is None or (_packable(row) and task not in self.legacy_rows):
                 continue
             try:
@@ -901,9 +931,11 @@ class PackSweep:
                 rows[task] = _project_plan_readers(self.root, {task: row}, self.portion)[task]
             if not _packable(rows[task]):
                 self.sharers.add(task)
-                self.unknown = self.unknown or refs is None
+                if refs is None:
+                    self._manifest_unknown = True
                 keep.update(sha for _, sha, _ in refs or ())
         self.keep, self.rows = keep, rows
+        self.unknown = self._manifest_unknown or self.legacy_backfill
 
     def holds(self, task: str) -> bool:
         """Whether the keep-set holds TASK's own references: its blobs wait for the next pass's."""
@@ -1362,6 +1394,8 @@ def _pack_portion(root: pathlib.Path, ids: set, rows: Dict[str, Optional[tuple]]
     report["swept"] += len(waiting)
     if packable and sweep.newest_pack is None:
         sweep.newest_pack = _newest_pack_time(root)
+    if packable:
+        sweep.refresh_legacy_backfill()
     candidates = ordered_candidates(root, packable, rows=rows, measure=stop is None, newest_pack=sweep.newest_pack)
     report["candidates"] += len(candidates)
     for task, raw in candidates:  # each reads its own sidecars by name (``published_generations``), never all

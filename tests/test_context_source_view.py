@@ -357,8 +357,9 @@ def test_repeated_host_copies_keep_legacy_and_new_sources_through_an_authored_fo
     malformed = deepcopy(old_card)
     malformed["content"][0]["text"] += "altered text"
     shown = [*_prefix(), old_card, kept, current, malformed]
-    handles = tmp_path / "task_results" / "artifacts" / task / "source_handles" / "context_checkpoints"
-    existing_handles = set(handles.glob("*.json"))
+    from tests._source_store_helpers import list_retained_sources
+
+    existing_handles = set(list_retained_sources(tmp_path, task))
     passes, registered = [], []
     real_persist = observability.persist_call
 
@@ -401,7 +402,7 @@ def test_repeated_host_copies_keep_legacy_and_new_sources_through_an_authored_fo
             assert (address["read"]["arguments"]["root"], address["read"]["arguments"]["path"]) == (
                 address["root"], address["path"])
             passes.append((receipt.checkpoint_ref, payload))
-    assert len(set(handles.glob("*.json")) - existing_handles) == 2
+    assert len(set(list_retained_sources(tmp_path, task)) - existing_handles) == 2
     assert json.loads(read_actor_source_bytes(tmp_path, task, legacy))["messages"] == legacy_view
 
     # The ordinary fold owns the new note. Its checkpoint keeps the whole exact source chain: the latest card names
