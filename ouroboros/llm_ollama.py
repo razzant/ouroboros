@@ -28,7 +28,7 @@ import httpx
 from ouroboros import llm_ollama_guard as guard
 from ouroboros.deadline_utils import llm_transport_timeout_sec
 from ouroboros.llm_ollama_policy import (
-    load_version, record_window, shown_manifest, thinking_mode_from_show, tools_from_show)
+    load_version, local_chat_model, record_window, shown_manifest, thinking_mode_from_show, tools_from_show)
 from ouroboros.llm_ollama_policy import native_target_key as _identity
 from ouroboros.llm_ollama_wire import (  # noqa: F401 - error classes are this module's public names
     OllamaIntegrityError, OllamaRouteUnsettledError, Reply, image_context, names_go_template, native_error_body, ollama_exposure,
@@ -278,13 +278,16 @@ def _model_record(shown, digest, version, model):
     """One record of the model's facts from ``/api/show`` of ``model``. ``template_source``: the template Ollama chose:
     only a GGUF's Jinja one may refuse a turn order (``llm_ollama_wire.GGUF_TEMPLATE``); a Go template joins turns itself.
     ``digest``: the loaded runner's (``/api/ps``), what the record is fresh for; ``selected``: the manifest ``show``
-    selected, the identity of its ``tools`` statement (``llm_ollama_policy.shown_manifest``)."""
+    selected, the identity of its ``tools`` statement (``llm_ollama_policy.shown_manifest``); ``local_model``: a chat
+    model that runs on this server, loaded or not (``llm_ollama_policy.local_chat_model``), the one statement that makes
+    the route a local engine (``server_window.stated_local_engine``); a record kept before it reads as none."""
     from ouroboros.utils import utc_now_iso
     source = {"template_source": shown["template_source"]} if isinstance((shown or {}).get("template_source"), str) else {}
     return {"protocol": "ollama", "version": version, "source": "/api/version+/api/ps+/api/show",
             **({"thinking_mode": thinking_mode_from_show(shown), "maximum": ollama_model_maximum(shown),
                 "tools": tools_from_show(shown, model), "selected": shown_manifest(shown), "digest": digest,
-                "shown_at": utc_now_iso(), **source} if shown is not None else {})}
+                "local_model": local_chat_model(shown, model), "shown_at": utc_now_iso(), **source}
+               if shown is not None else {})}
 
 
 def _missing_model(doc, target):
@@ -433,7 +436,8 @@ def _load_window(target, requested, *, sizing_only=False, leave=False):
                                "tools_at": updated["shown_at"]} if shown else {})}  # statement its read's date; a
                 # tag Ollama says it lacks (404) leaves the statement due for its next read, the window confirmed
             if recognized and record and (any(record.get(key) != updated.get(key) for key in (
-                    "version", "digest", "maximum", "thinking_mode", "template_source", "tools", "selected"))
+                    "version", "digest", "maximum", "thinking_mode", "template_source", "tools", "selected",
+                    "local_model"))
                            or "tools" in updated and "tools" not in record
                            or bool(shown) != bool(record.get("shown_at")) or shown is not None and not fresh):
                 _remember(target, updated)

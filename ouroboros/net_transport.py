@@ -23,9 +23,19 @@ It also owns how an openai SDK client takes its target: ``openai_client_class`` 
 the routing leaf declared keyless the SDK's keyless form, and a private compatible base URL with
 its own query the form that composes each request path before that query; ``new_openai_client``
 binds a direct OpenAI client to the organization and project its target resolved.
+
+And the cut of a send to the person's own model (``SendCut``, ``cuttable_transport``): the sockets a
+send opened, shut from another thread when that send must stop (``model_concurrency``: a background
+call gives a local engine to the owner's turn). Every client of a route to such a server records them
+(``local_http_client``, the no-proxy clients, ``llm_ollama``), whether or not its server stated itself yet.
 """
 from __future__ import annotations
 
+import contextlib
+import contextvars
+import socket
+import threading
+import time
 from collections.abc import Mapping
 from typing import Any, Dict, Optional, Tuple
 
@@ -260,6 +270,121 @@ def _sdk_pool_limits():
     )
 
 
+_SEND_CUT: contextvars.ContextVar = contextvars.ContextVar("ouroboros_send_cut", default=None)
+
+
+class SendCut:
+    """The sockets one physical send opened, shut from another thread when that send must stop.
+
+    A model on this computer (the built-in server, llama.cpp, Ollama) computes for the connection that asked and
+    stops at its next batch when that connection closes (llama.cpp and Ollama by themselves, the built-in server
+    through ``local_model_server.install_abandoned_request_stop``). A send blocked in its client cannot be stopped through
+    that client from another thread, and closing the client does not reliably reach a request already in flight;
+    a socket shut down (``SHUT_RDWR``) wakes the read blocked on it on every platform. ``cut`` shuts every socket
+    recorded so far and every one recorded after it: a cut that comes before the connection opens stops it there."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._sockets: list = []
+        self.cut_at: Optional[float] = None  # ``time.monotonic()`` of the cut; None while the send may run
+        # The cut shut a connection of this send, so its error is the cut's: a client that records none (one built
+        # without ``cuttable_transport``) runs to its own end and keeps its own errors.
+        self.severed = False
+
+    def record(self, sock: Any) -> None:
+        with self._lock:
+            if self.cut_at is None:
+                self._sockets.append(sock)
+                return
+            self.severed = True
+        _shut(sock)
+
+    def cut(self) -> None:
+        with self._lock:
+            if self.cut_at is None:
+                self.cut_at = time.monotonic()
+            sockets, self._sockets = self._sockets, []
+            self.severed = self.severed or bool(sockets)
+        for sock in sockets:
+            _shut(sock)
+
+
+def _shut(sock: Any) -> None:
+    with contextlib.suppress(OSError, AttributeError):
+        sock.shutdown(socket.SHUT_RDWR)
+
+
+@contextlib.contextmanager
+def send_cut_scope(cut: Optional[SendCut]):
+    """Bind ``cut`` to the sends made in this context: a ``cuttable_transport`` records their sockets in it."""
+    token = _SEND_CUT.set(cut)
+    try:
+        yield cut
+    finally:
+        _SEND_CUT.reset(token)
+
+
+def _record_stream(stream: Any) -> Any:
+    cut = _SEND_CUT.get()
+    sock = stream.get_extra_info("socket") if cut is not None else None
+    if sock is not None:
+        cut.record(sock)
+    return stream
+
+
+class _RecordingBackend:
+    """The pool's own network backend, recording each connection's socket where it opens."""
+
+    def __init__(self, inner: Any):
+        self._inner = inner
+
+    def connect_tcp(self, *args: Any, **kwargs: Any) -> Any:
+        return _record_stream(self._inner.connect_tcp(*args, **kwargs))
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+
+class _RecordingAsyncBackend(_RecordingBackend):
+    async def connect_tcp(self, *args: Any, **kwargs: Any) -> Any:
+        return _record_stream(await self._inner.connect_tcp(*args, **kwargs))
+
+
+def cuttable_transport(async_client: bool = False, *, trust_env: bool = True):
+    """The (Async)HTTPTransport of a client that talks to a model on this computer: every request on a fresh
+    connection (a pooled one would carry no record; a loopback handshake costs nothing beside a model call), each
+    connection's socket recorded in the ``SendCut`` bound where it opens (``send_cut_scope``). The backend sits on
+    httpx's private pool (httpx 0.28, httpcore 1.0: ``_pool._network_backend``); a transport without it is the
+    plain one and its sends cannot be cut, which ``tests/test_model_concurrency.py`` pins."""
+    import httpx
+
+    transport = remote_httpx_transport(async_client, trust_env=trust_env,
+                                       limits=httpx.Limits(max_keepalive_connections=0))
+    pool = getattr(transport, "_pool", None)
+    inner = getattr(pool, "_network_backend", None)
+    if inner is not None:
+        pool._network_backend = (_RecordingAsyncBackend if async_client else _RecordingBackend)(inner)
+    return transport
+
+
+def local_http_client(async_client: bool = False, *, follow_redirects: bool = True, trust_env: bool = True):
+    """The openai SDK's Default(Async)HttpxClient on a ``cuttable_transport``, for a route to the person's own model
+    (the built-in server, ``llm_openai_compatible.local_server_route``); None for an SDK without that class, whose
+    default client then serves uncut. ``follow_redirects=False`` is held by the client itself (openai<2 has no
+    per-request redirect option); ``trust_env`` reaches the transport's TLS context, as ``keepalive_http_client``'s
+    does. With an explicit transport httpx mounts no environment proxy."""
+    import openai
+
+    cls = getattr(openai, "DefaultAsyncHttpxClient" if async_client else "DefaultHttpxClient", None)
+    if cls is None:
+        return None
+    try:
+        return cls(transport=cuttable_transport(async_client, trust_env=trust_env),
+                   **({} if follow_redirects else {"follow_redirects": False}))
+    except TypeError:  # an SDK generation whose Default client rejects a transport: its default construction
+        return None
+
+
 def env_proxies_configured() -> bool:
     """True when any proxy httpx would honor is configured.
 
@@ -477,18 +602,20 @@ def _keyless_client_class(base, async_client: bool):
 
 
 def make_no_proxy_client(target: Dict[str, Any], timeout: Any) -> Tuple[Any, Any]:
-    """Per-call OpenAI client fully isolated from proxy/SSL environment.
+    """Per-call OpenAI client fully isolated from proxy/SSL environment; a route to the person's own model sends on a
+    ``cuttable_transport`` (a forked macOS worker's sends take this client: ``utils.transport_no_proxy``).
 
     ``timeout`` is the caller's explicit per-call bound (an ``httpx.Timeout``
     or a float); no default is applied here.
     """
     import httpx
+    from ouroboros.llm_openai_compatible import local_server_route
 
     http_client = httpx.Client(
         trust_env=False,
         mounts={},
         timeout=timeout,
-        transport=remote_httpx_transport(trust_env=False),
+        transport=(cuttable_transport if local_server_route(target) else remote_httpx_transport)(trust_env=False),
     )
     oa_client = new_openai_client(
         target,
@@ -507,12 +634,13 @@ def make_no_proxy_async_client(target: Dict[str, Any], timeout: Any) -> Tuple[An
     ``timeout`` is the caller's explicit per-call bound, as above.
     """
     import httpx
+    from ouroboros.llm_openai_compatible import local_server_route
 
     http_client = httpx.AsyncClient(
         trust_env=False,
         mounts={},
         timeout=timeout,
-        transport=remote_httpx_transport(async_client=True, trust_env=False),
+        transport=(cuttable_transport if local_server_route(target) else remote_httpx_transport)(True, trust_env=False),
     )
     oa_client = new_openai_client(
         target, async_client=True,

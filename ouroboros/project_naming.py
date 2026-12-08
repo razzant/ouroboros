@@ -403,57 +403,26 @@ def _refresh_root_cost_after_naming(drive_root: Any, task_id: str) -> None:
         log.debug("project naming cost refresh failed for %s", task_id, exc_info=True)
 
 
-def _slot_address(endpoint: str) -> str:
-    """One spelling for a server's loopback names (``localhost``, ``127.0.0.1``, ``::1``; scheme, port and path kept),
-    for the naming slot comparison alone: request-wire evidence keeps each exact address."""
-    from urllib.parse import urlsplit, urlunsplit
-
-    from ouroboros.server_window import host_address
-
-    try:
-        parts = urlsplit(endpoint)
-        host, port = (parts.hostname or "").lower(), parts.port
-    except ValueError:
-        return endpoint
-    if host != "localhost" and str(host_address(host) or "") not in ("127.0.0.1", "::1"):
-        return endpoint
-    return urlunsplit((parts.scheme, f"127.0.0.1:{port}" if port else "127.0.0.1", parts.path, parts.query, ""))
-
-
-def _local_engine_stated(model: str) -> bool:
-    """Whether a local engine stated its own window for this route (capability evidence from ``server_metadata``:
-    llama.cpp, vLLM, Ollama or LM Studio answering for itself), read from the record without a fetch; an owner's window
-    acknowledgement keeps the statement beneath it (``server_window``). A gateway on a private address forwarding to a
-    cloud model states none."""
-    from ouroboros import capability_evidence as ce
-    from ouroboros.llm_routing import resolve_target
-    from ouroboros.server_window import SOURCE_SERVER_METADATA
-
-    target = resolve_target(model)
-    identity = target.get("capability_route") or target
-    evidence = ce.probe(ce.canonical_evidence_root(), provider=target.get("provider", ""),
-                        model=str(identity.get("model") or model), base_url=identity.get("base_url", ""),
-                        allow_fetch=False, target=target, api_key=target.get("api_key", ""))
-    return SOURCE_SERVER_METADATA in (evidence.source, (evidence.server_window or {}).get("source"))
-
-
 def _light_shares_turn_slot(light: Tuple[str, bool], turn_lead: Optional[Dict[str, Any]]) -> bool:
     """Whether the Light naming call on ``light`` would queue on the local model the named turn runs on: one address
-    (``llm_openai_compatible.local_endpoint``, loopback names as one, ``_slot_address``) that is the built-in model's,
-    or a server whose local engine stated its own window (``_local_engine_stated``). A gateway on a private address
-    forwarding to a cloud model shares no model slot, and its name keeps the call.
+    (``llm_openai_compatible.local_endpoint``, loopback names as one, ``server_window.one_loopback_name``) that is the
+    built-in model's, or a server that stated itself a local engine (``server_window.stated_local_engine``, the rule
+    the model queue's own default reads too). A gateway on a private address forwarding to a cloud model shares no
+    model slot, and its name keeps the call.
 
     The turn runs on the model it carries (``turn_lead``, ``route_choice.task_lead``: a Main chat's own choice),
     else on Main's route, which an empty Light slot follows too. A route that cannot be read keeps the call."""
     try:
         from ouroboros.llm_openai_compatible import local_endpoint
+        from ouroboros.llm_routing import resolve_target
         from ouroboros.route_choice import following_route
+        from ouroboros.server_window import one_loopback_name, stated_local_engine
 
         turn = (str(turn_lead["model"]), bool(turn_lead["use_local"])) if turn_lead else following_route("main")
-        slot = _slot_address(local_endpoint(*light))
-        if not slot or slot != _slot_address(local_endpoint(*turn)):
+        slot = one_loopback_name(local_endpoint(*light))
+        if not slot or slot != one_loopback_name(local_endpoint(*turn)):
             return False
-        return light[1] or turn[1] or _local_engine_stated(turn[0]) or _local_engine_stated(light[0])
+        return light[1] or turn[1] or any(stated_local_engine(resolve_target(model)) for model in (turn[0], light[0]))
     except Exception:
         log.debug("the naming slot check failed; the call is kept", exc_info=True)
         return False

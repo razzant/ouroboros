@@ -354,6 +354,27 @@ def test_ollama_states_no_tools_only_for_a_chat_model_that_runs_here(shown, mode
     assert tools_from_show(shown, model) is expected
 
 
+@pytest.mark.parametrize("shown,model,local", [
+    ({"model_info": ARCH, "capabilities": ["completion", "tools"]}, "m:4b", True),
+    ({"model_info": ARCH, "capabilities": ["completion"]}, "m", True),
+    ({"capabilities": ["completion"]}, "m", False),  # no file of its own stated
+    ({"model_info": ARCH, "capabilities": ["embedding"]}, "m", False),
+    ({"model_info": ARCH, "capabilities": ["completion"], "remote_host": "https://ollama.com:443"}, "m", False),
+    ({"model_info": ARCH, "capabilities": ["completion"], "remote_model": "m"}, "m", False),
+    ({"model_info": ARCH, "capabilities": ["completion"]}, "m:cloud", False),
+    ({"model_info": ARCH, "capabilities": ["completion"]}, "m:120b-cloud", False),
+], ids=["chat with tools", "chat only", "no file", "embeddings", "cloud proxy host", "cloud proxy model", "explicit cloud",
+        "explicit cloud tag"])
+def test_the_native_record_says_whether_its_model_runs_on_this_server(shown, model, local):
+    """``llm_ollama._model_record``'s ``local_model``, by the same reading as the tools statement
+    (``llm_ollama_policy.local_chat_model``): what makes a native route a local engine whether its model is loaded or
+    not (``server_window.stated_local_engine``). A record kept without ``/api/show`` (a model Ollama lacks) names none."""
+    from ouroboros import llm_ollama
+
+    assert llm_ollama._model_record(shown, "sha256:d", "0.40.16", model)["local_model"] is local
+    assert "local_model" not in llm_ollama._model_record(None, "sha256:d", "0.40.16", model)
+
+
 def test_the_statement_names_the_manifest_show_selected_never_the_loaded_runner():
     from ouroboros.llm_ollama_policy import shown_manifest
 

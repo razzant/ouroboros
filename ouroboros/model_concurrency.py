@@ -1,8 +1,11 @@
 """Fair physical-call admission shared by the processes of one installation.
 
-The owner's limit (``settings_scales.MODEL_CAP_KEY``: not chosen is no limit for an API route and
-one for the built-in server; <=0 disables) belongs to one model on a resolved
-provider, credential and endpoint, across roles and every process of the installation.
+The owner's limit (``settings_scales.MODEL_CAP_KEY``: not chosen is one for a local engine and no limit
+for any other route; <=0 disables) belongs to one model on a resolved provider, credential and endpoint,
+across roles and every process of the installation. A local engine is the built-in model or the person's
+own server that stated itself one (``server_window.stated_local_engine``): its queue is its server's,
+every model, role and surface it serves, since they share its one computation; an unstated private
+address (a gateway to a cloud model, an unknown proxy) keeps the per-model queue of any other route.
 Routes the managed Claudexor engine serves are not queued here: that one daemon is
 already the shared admission point for its accounts (quota-aware routing and
 rotation), and a host cap would only shrink an install's parallel work to the cap
@@ -28,6 +31,13 @@ A process-local counter avoids contending on that lock
 while this process already fills the cap. Lowering the cap drains existing calls;
 it never replaces the pool or evicts a live holder. A passed deadline refuses, never bypasses.
 
+On a local engine a background call that holds a slot gives it up when a call of a turn the owner
+awaits waits for one (``_Waiter.must_yield``): its connection is shut (``net_transport.SendCut``), the
+engine stops at its next batch, and the send raises ``YieldedToOwnerTurn``; its attempt is recorded
+settled and the same prepared request goes again behind that turn (``llm_attempt._execute_candidate``).
+The event is the owner's call arriving, never a clock or a count. One strict send
+(``transport_custody.single_physical_send``) is never cut, and a reply that arrived is never replaced.
+
 Release/cancellation removes its file; admission sweeps files whose PID is dead.
 No age expires a live call. Empty route directories remain (one per used route),
 with no history/counter file. One host/PID namespace is required; remote work that
@@ -52,7 +62,7 @@ import uuid
 
 from ouroboros.config import runtime_setting
 from ouroboros import platform_layer
-from ouroboros.transport_custody import ProviderNotDispatched
+from ouroboros.transport_custody import ProviderNotDispatched, YieldedToOwnerTurn
 
 _POLL_SEC = 0.05
 _BACKGROUND = 10 ** 18  # a background ticket's ordinal offset: an awaited turn's ticket sorts ahead of it
@@ -78,11 +88,12 @@ class ModelSlotCancelled(ModelSlotUnavailable):
 
 
 def capacity_refusal(usage: object) -> bool:
-    """Whether a turn's latest attempt is this limiter's refusal (no slot, nothing sent), from the
-    per-failure code ``loop_llm_call`` stamps. It words the outcome and keeps the work on its route: the
-    install's own queue is no failure of the model, so it never opens the fallback list
-    (``loop_transport.fallback_chain_allowed``). Silent about the episode's earlier attempts."""
-    return isinstance(usage, dict) and str(usage.get("_last_llm_provider_code") or "") == ModelSlotUnavailable.code
+    """Whether a turn's latest attempt is this limiter's refusal (no slot, nothing sent) or a slot it gave to a turn
+    the owner awaits (``YieldedToOwnerTurn``), from the per-failure code ``loop_llm_call`` stamps. It words the
+    outcome and keeps the work on its route: the install's own queue is no failure of the model, so it never opens
+    the fallback list (``loop_transport.fallback_chain_allowed``). Silent about the episode's earlier attempts."""
+    return isinstance(usage, dict) and str(usage.get("_last_llm_provider_code") or "") in (
+        ModelSlotUnavailable.code, YieldedToOwnerTurn.code)
 
 
 def _owner_awaits() -> bool:
@@ -118,16 +129,25 @@ def _chosen_cap() -> int | None:
     return model_cap_value((saved or {}).get(MODEL_CAP_KEY, runtime_setting(MODEL_CAP_KEY, "")))
 
 
-def _cap(use_local: bool = False) -> int:
+def _cap(engine: bool = False) -> int:
     from ouroboros.settings_scales import MODEL_CAP_LOCAL
 
     cap = _chosen_cap()
-    # Not chosen: a provider's API keeps its own limit; a model on this computer computes only what its slots allow.
-    return (MODEL_CAP_LOCAL if use_local else 0) if cap is None else cap
+    # Not chosen: a provider's API keeps its own limit; a local engine computes only what its slots allow.
+    return (MODEL_CAP_LOCAL if engine else 0) if cap is None else cap
 
 
-def enabled(use_local: bool = False) -> bool:
-    return _cap(use_local) > 0
+def enabled(engine: bool = False) -> bool:
+    return _cap(engine) > 0
+
+
+def _local_engine(use_local: bool, route: dict | None) -> bool:
+    """The built-in model, or a route to a server that stated itself a local engine; read once per slot."""
+    if use_local:
+        return True
+    from ouroboros.server_window import stated_local_engine
+
+    return stated_local_engine(route)
 
 
 @contextlib.contextmanager
@@ -166,7 +186,7 @@ def _local_port(port: int | None = None) -> int:
     return int(local_dispatch_port() if port is None else port)
 
 
-def _route_digest(model: str, use_local: bool, route: dict | None) -> str:
+def _route_digest(model: str, use_local: bool, route: dict | None, engine: bool | None = None) -> str:
     if route is None:
         if use_local:
             route = {"provider": "local"}
@@ -183,8 +203,15 @@ def _route_digest(model: str, use_local: bool, route: dict | None) -> str:
         # (``local_model.local_dispatch_port``, the launcher's), so that server is the one this queue belongs
         # to — never a settings projection or a deployment policy the send itself does not follow.
         endpoint = f"http://127.0.0.1:{_local_port()}/v1"
-    account = {key: str(route.get(key) or "") for key in ("api_key", "user", "password", "credential_profile_id")}
-    identity = [provider, str(route.get("source") or ""), endpoint, account, str(model or "")]
+    if _local_engine(use_local, route) if engine is None else engine:
+        # One queue per local engine: the server's address alone (``/v1`` and the native path one, its loopback
+        # names one), never the model or a credential, so every model, role and surface it serves meets here.
+        from ouroboros.server_window import one_loopback_name, server_root
+
+        identity = ["local_engine", one_loopback_name(server_root(endpoint))]
+    else:
+        account = {key: str(route.get(key) or "") for key in ("api_key", "user", "password", "credential_profile_id")}
+        identity = [provider, str(route.get("source") or ""), endpoint, account, str(model or "")]
     return hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
 
 
@@ -194,17 +221,19 @@ def _queue_root() -> Path:
 
 
 class _Waiter:
-    def __init__(self, model, use_local, deadline_ts, route, cancel_event, check):
+    def __init__(self, model, use_local, deadline_ts, route, cancel_event, check, engine=None):
         self.check = check
         self.cancel_event = cancel_event
         deadlines = [float(deadline) for deadline in (_DEADLINE.get(), deadline_ts) if deadline is not None]
         self.model, self.use_local = str(model or ""), bool(use_local)
+        self.engine = _local_engine(use_local, route) if engine is None else bool(engine)
         self.started = time.monotonic()
         # No clock of its own: only the caller's deadline bounds the wait (None: until a slot, Stop or Pause).
         self.until = self.started + max(0.0, min(deadlines) - time.time()) if deadlines else None
         self.queued, self.noted = False, None
-        self.directory = _queue_root() / _route_digest(model, use_local, route)
+        self.directory = _queue_root() / _route_digest(model, use_local, route, self.engine)
         self.path: Path | None = None
+        self.ordinal: int | None = None
         self.acquired = False
         self.awaited = _owner_awaits()
         key = (os.getpid(), str(self.directory))
@@ -274,7 +303,7 @@ class _Waiter:
 
     def step(self):
         self.remaining()
-        cap = _cap(self.use_local)
+        cap = _cap(self.engine)
         if cap <= 0:
             return True
         with self.local.lock:
@@ -297,6 +326,7 @@ class _Waiter:
                 if self.path is None:
                     sequence = max((number % _BACKGROUND for number, _ in files), default=0) + 1
                     ordinal = sequence if self.awaited else _BACKGROUND + sequence
+                    self.ordinal = ordinal
                     self.path = self.directory / f"{ordinal:020d}-{os.getpid()}-{uuid.uuid4().hex}.ticket"
                     # All facts live in the filename: O_EXCL publishes a complete
                     # record even if the process dies immediately after creation.
@@ -325,20 +355,85 @@ class _Waiter:
                 self.local.active -= 1
                 self.acquired = False
 
+    def must_yield(self) -> bool:
+        """Whether this background holder of a local engine's slot gives it up now: a call of a turn the owner awaits
+        waits on this queue while every slot is held, and this holder is among the latest-started background holders,
+        as many as the slots that call needs (``live slots + waiting awaited calls - cap``, the cap read now, so a
+        lowered one counts too). A read of the names alone (no lock, nothing removed: a dead PID's file is the next
+        admission's to sweep, and it is no holder or waiter here); an awaited holder never yields."""
+        if self.awaited or not self.acquired or self.ordinal is None or not self.engine:
+            return False
+        waiting, background, holders, alive = 0, [], 0, {}
+        try:
+            names = [path.name for path in self.directory.iterdir()]
+        except OSError:
+            return False
+        for name in names:
+            stem, _, suffix = name.rpartition(".")
+            try:
+                ordinal, pid, _identity = stem.split("-")
+                ordinal, pid = int(ordinal), int(pid)
+            except ValueError:
+                continue
+            if suffix not in ("ticket", "slot"):
+                continue
+            if pid not in alive:
+                alive[pid] = platform_layer.pid_is_alive(pid)
+            if not alive[pid]:
+                continue
+            if suffix == "slot":
+                holders += 1
+                if ordinal >= _BACKGROUND:
+                    background.append(ordinal)
+            elif ordinal < _BACKGROUND:
+                waiting += 1
+        if not waiting:
+            return False  # no owner's call waits: the settings document is not read
+        cap = _cap(self.engine)
+        need = holders + waiting - cap
+        return cap > 0 and need > 0 and self.ordinal in sorted(background, reverse=True)[:need]
+
+
+class _YieldWatch:
+    """While a background call holds a slot of a local engine, a thread of its sender reads the queue (``_POLL_SEC``,
+    the step every waiter already polls at) and, when ``must_yield``, cuts the send: its connection closes, the engine
+    stops at its next batch, the waiting call of the owner's turn takes the slot. The event is the owner's call
+    arriving, not a clock: no wait, count or "almost done" decides it."""
+
+    def __init__(self, waiter: _Waiter, cut):
+        self.waiter, self.cut, self.stopped = waiter, cut, threading.Event()
+        self.thread = threading.Thread(target=self._run, name="model-slot-yield", daemon=True)
+        self.thread.start()
+
+    def _run(self):
+        while not self.stopped.wait(_POLL_SEC):
+            try:
+                if self.waiter.must_yield():
+                    self.cut.cut()
+                    return
+            except Exception:  # an unreadable queue cuts nothing; the call keeps its slot
+                pass
+
+    def stop(self):
+        self.stopped.set()
+
 
 @contextlib.contextmanager
 def model_call_slot(model: str, use_local: bool = False, deadline_ts: float | None = None,
-                    *, route: dict | None = None, cancel_event=None, check: Callable | None = None):
+                    *, route: dict | None = None, cancel_event=None, check: Callable | None = None, cut=None):
     """Hold capacity for ONE physical send; cancel/check is polled while waiting.
 
     ``route`` is the adapter's resolved target, never a requested model alias.
     The owning sender must exit this context, even if its caller stops waiting.
+    ``cut`` (``net_transport.SendCut``): a background holder's send to a local engine is cut when a call of a turn the
+    owner awaits needs the slot (``_YieldWatch``).
     """
-    if _managed(route) or not enabled(use_local):
+    engine = not _managed(route) and _local_engine(use_local, route)
+    if _managed(route) or not enabled(engine):
         yield None
         return
-    waiter = _Waiter(model, use_local, deadline_ts, route, cancel_event, check)
-    waited = False
+    waiter = _Waiter(model, use_local, deadline_ts, route, cancel_event, check, engine)
+    waited, watch = False, None
     try:
         try:
             while not waiter.step():
@@ -354,20 +449,25 @@ def model_call_slot(model: str, use_local: bool = False, deadline_ts: float | No
         except OSError as error:
             raise ModelSlotUnavailable("Local model slot storage unavailable") from error
         waiter.note(admitted=True)
+        if cut is not None and engine and not waiter.awaited:
+            watch = _YieldWatch(waiter, cut)
         yield waiter.remaining if waited else None
     finally:
+        if watch is not None:
+            watch.stop()
         waiter.close()
 
 
 @contextlib.asynccontextmanager
 async def model_call_slot_async(model: str, use_local: bool = False, deadline_ts: float | None = None,
-                                *, route: dict | None = None, check: Callable | None = None):
+                                *, route: dict | None = None, check: Callable | None = None, cut=None):
     """Same queue with cancellable async waits, with no orphan acquiring thread."""
-    if _managed(route) or not enabled(use_local):
+    engine = not _managed(route) and _local_engine(use_local, route)
+    if _managed(route) or not enabled(engine):
         yield None
         return
-    waiter = _Waiter(model, use_local, deadline_ts, route, None, check)
-    waited = False
+    waiter = _Waiter(model, use_local, deadline_ts, route, None, check, engine)
+    waited, watch = False, None
     try:
         try:
             while not waiter.step():
@@ -379,8 +479,12 @@ async def model_call_slot_async(model: str, use_local: bool = False, deadline_ts
         except OSError as error:
             raise ModelSlotUnavailable("Local model slot storage unavailable") from error
         waiter.note(admitted=True)
+        if cut is not None and engine and not waiter.awaited:
+            watch = _YieldWatch(waiter, cut)
         yield waiter.remaining if waited else None
     finally:
+        if watch is not None:
+            watch.stop()
         waiter.close()
 
 
@@ -399,30 +503,67 @@ def _after_queue(after_wait: Callable | None, admission: Callable | None) -> Non
         admission()
 
 
+def _yielded(cut, error: Exception) -> Exception:
+    """The error of a send the cut reached as what it is (``YieldedToOwnerTurn``, raised ``from None``: the cut
+    stream's own facts, a stream cut after its first token among them, would read through ``__cause__`` as an unknown
+    outcome); any other error stays its own. The cut send's error type stays on it for diagnostics, and the time its
+    dispatch measured (``_usage_response.stamp_physical_timing``) for its record."""
+    if cut is None or not cut.severed or isinstance(error, YieldedToOwnerTurn):
+        return error
+    yielded = YieldedToOwnerTurn("Gave the model on this computer to a turn the owner awaits; this request goes again "
+                                 "after it (sent, no answer)", cut_error=type(error).__name__)
+    if (timing := getattr(error, "_physical_timing", None)) is not None:
+        yielded._physical_timing = timing
+    return yielded
+
+
 def limit_physical_send(route: dict, send: Callable, *, after_wait: Callable | None = None) -> Callable:
-    """Wrap the actual sender, preserving accounting's late-sender ownership."""
+    """Wrap the actual sender, preserving accounting's late-sender ownership. A send carries a cut
+    (``net_transport.SendCut``) unless it is one strict send (``single_physical_send``): on a local engine a
+    background one gives its slot up when a call of a turn the owner awaits needs it (``_YieldWatch``), and the
+    error its shut connection raises becomes ``YieldedToOwnerTurn``; a reply that arrived is returned as it is, and
+    only an ``Exception`` is read (a cancellation or an exit stays its own)."""
     from ouroboros.llm_attempt import require_physical_dispatch_window
+    from ouroboros.net_transport import SendCut, send_cut_scope
     from ouroboros.physical_attempt_context import queue_wait_admission
+    from ouroboros.transport_custody import single_physical_send_active
 
     model = str(route.get("usage_model") or route.get("resolved_model") or "")
     local = str(route.get("provider") or "") == "local"
 
     def dispatch():
-        with model_call_slot(model, local, route=route, check=require_physical_dispatch_window) as check_queued_send:
+        cut = None if single_physical_send_active() else SendCut()
+        with model_call_slot(model, local, route=route, check=require_physical_dispatch_window, cut=cut) as check_queued_send:
             if check_queued_send and (after_wait or queue_wait_admission()):
                 _after_queue(after_wait, queue_wait_admission())
                 check_queued_send()  # Pause may have arrived during the metadata read.
             require_physical_dispatch_window()
-            return send()
+            with send_cut_scope(cut):
+                try:
+                    return send()
+                except Exception as error:
+                    yielded = _yielded(cut, error)
+                    if yielded is error:
+                        raise
+                    raise yielded from None
 
     async def dispatch_async():
-        async with model_call_slot_async(model, local, route=route, check=require_physical_dispatch_window) as check_queued_send:
+        cut = None if single_physical_send_active() else SendCut()
+        async with model_call_slot_async(model, local, route=route, check=require_physical_dispatch_window,
+                                         cut=cut) as check_queued_send:
             if check_queued_send and (after_wait or queue_wait_admission()):
                 from ouroboros._usage_wait import presend_read_off_loop
                 await presend_read_off_loop(lambda admission=queue_wait_admission(): _after_queue(after_wait, admission))
                 check_queued_send()
             require_physical_dispatch_window()
-            return await send()
+            with send_cut_scope(cut):
+                try:
+                    return await send()
+                except Exception as error:
+                    yielded = _yielded(cut, error)
+                    if yielded is error:
+                        raise
+                    raise yielded from None
 
     return dispatch_async if inspect.iscoroutinefunction(send) else dispatch
 
