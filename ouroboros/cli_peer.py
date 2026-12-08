@@ -1,24 +1,50 @@
 """CLI commands for managing linked Ouroboroses over the local owner HTTP API.
 
 Commands:
-- ``ouroboros link invite [--remote] [--own-url URL] [--label LABEL] [--own-label LABEL] [--note NOTE]
-  [--may-start/--no-may-start] [--json]``
+- ``ouroboros link invite [--remote] [--own-url URL] [--label LABEL | --label-b64 BASE64URL]
+  [--own-label LABEL] [--note NOTE] [--may-start/--no-may-start] [--json]``
 - ``ouroboros link confirm <link_id> [--json]``
 - ``ouroboros link show [<link_id>] [--json]``
 - ``ouroboros link revoke <link_id> [--json]``
+- ``ouroboros link door [--json]``: the TLS letters door's port or socket and certificate pin, read only
 
-Every command is non-interactive, supports ``--json``, calls only the installation's existing owner
-HTTP doors, and returns a non-zero exit code on refusal or transport error.
+Every command is non-interactive, supports ``--json`` (ASCII JSON), and returns a non-zero exit code on
+refusal or transport error. It calls only this installation's recorded main server through
+``cli_local_http`` (an explicit ``--url`` is refused) and writes no file of its own.
 """
 from __future__ import annotations
 
 import argparse
+import base64
+import json
+import re
 import sys
 import urllib.parse
 from typing import Any
 
-from ouroboros import cli
+from ouroboros import cli_local_http
 from ouroboros.cli import CLIError, ConnectionCLIError, StreamInterruptedCLIError
+
+LABEL_B64_MAX_BYTES = 512
+_BASE64URL = re.compile(r"[A-Za-z0-9_-]*={0,2}")
+
+
+def _print_json(data: Any) -> None:
+    """ASCII JSON, so a console or SSH pipe with any encoding carries the same text."""
+    print(json.dumps(data, ensure_ascii=True, indent=2))
+
+
+def _label_from_b64(text: str) -> str:
+    """The UTF-8 label sent as base64url (padding optional), so no shell on the way reads its quotes, ``%``,
+    ``!`` or ``$``. ``ValueError`` when malformed, not UTF-8 or longer than ``LABEL_B64_MAX_BYTES``."""
+    core = text.rstrip("=")
+    refusal = f"--label-b64 must be base64url of at most {LABEL_B64_MAX_BYTES} UTF-8 bytes"
+    if not _BASE64URL.fullmatch(text) or len(core) % 4 == 1 or len(core) > (LABEL_B64_MAX_BYTES * 4 + 2) // 3:
+        raise ValueError(refusal)
+    raw = base64.urlsafe_b64decode(core + "=" * (-len(core) % 4))
+    if len(raw) > LABEL_B64_MAX_BYTES:
+        raise ValueError(refusal)
+    return raw.decode("utf-8")
 
 
 def _emit_error(args: argparse.Namespace, *, code: str, detail: str, status: int = 0,
@@ -32,7 +58,7 @@ def _emit_error(args: argparse.Namespace, *, code: str, detail: str, status: int
         if status:
             body["status"] = status
         body["ok"] = False
-        cli._print_json(body)
+        _print_json(body)
     else:
         suffix = f": {detail}" if detail and detail != code else ""
         print(f"error: {code}{suffix}", file=sys.stderr)
@@ -41,9 +67,12 @@ def _emit_error(args: argparse.Namespace, *, code: str, detail: str, status: int
 
 def _request_json(args: argparse.Namespace, method: str, path: str,
                   body: dict[str, Any] | None = None) -> tuple[Any, dict[str, Any] | None]:
+    if getattr(args, "url", ""):
+        return None, {"code": "invalid_request", "exit_code": 2,
+                      "detail": "link commands reach only this installation's recorded main server; --url is not used"}
     sent_request = False
     try:
-        client = cli._client(args)
+        client = cli_local_http.owner_client()
         sent_request = True
         return client.request(method, path, body), None
     except StreamInterruptedCLIError as exc:
@@ -71,13 +100,19 @@ def _call_json(args: argparse.Namespace, method: str, path: str, body: dict[str,
 
 
 def _link_invite_command(args: argparse.Namespace) -> int:
+    label = args.label
+    if args.label_b64:
+        try:
+            label = _label_from_b64(args.label_b64)
+        except ValueError as exc:
+            return _emit_error(args, code="invalid_request", detail=str(exc), exit_code=2)
     body: dict[str, Any] = {"may_start": bool(args.may_start)}
     if args.remote:
         body["remote"] = True
     elif args.own_url:
         body["own_url"] = args.own_url
-    if args.label:
-        body["label"] = args.label
+    if label:
+        body["label"] = label
     if args.own_label:
         body["own_label"] = args.own_label
     if args.note:
@@ -86,7 +121,7 @@ def _link_invite_command(args: argparse.Namespace) -> int:
     if err:
         return err
     if args.json:
-        cli._print_json(data)
+        _print_json(data)
     else:
         print(f"link_id={data.get('link_id', '')}")
         if data.get("door_dir"):
@@ -102,7 +137,7 @@ def _link_confirm_command(args: argparse.Namespace) -> int:
     if err:
         return err
     if args.json:
-        cli._print_json(data)
+        _print_json(data)
     else:
         print(f"link_id={data.get('link_id', '')} code={data.get('code', '')} "
               f"code_check={data.get('code_check', '')} state={data.get('state', '')}")
@@ -115,7 +150,7 @@ def _link_revoke_command(args: argparse.Namespace) -> int:
     if err:
         return err
     if args.json:
-        cli._print_json(data)
+        _print_json(data)
     else:
         print(f"link_id={data.get('link_id', '')} state={data.get('state', '')} "
               f"revoked_at={data.get('revoked_at', '')}")
@@ -177,7 +212,7 @@ def _link_show_command(args: argparse.Namespace) -> int:
             data = {"link": merged}
             if place_error:
                 data.update(place=None, place_error=place_error)
-            cli._print_json(data)
+            _print_json(data)
         else:
             print(f"link_id={merged.get('link_id', '')} label={merged.get('peer_label', '')} "
                   f"code={merged.get('code', '')} code_check={merged.get('code_check', '')} "
@@ -203,13 +238,25 @@ def _link_show_command(args: argparse.Namespace) -> int:
         )
     links = [entry for place in raw_places if (entry := _place_link_entry(place)) is not None]
     if args.json:
-        cli._print_json({"links": links})
+        _print_json({"links": links})
     else:
         if not links:
             print("(no linked Ouroboros)")
         for item in links:
             print(f"{item['link_id']}  {item['peer_label']}  code={item['code']}  "
                   f"code_check={item['code_check']}  state={item['state']}")
+    return 0
+
+
+def _link_door_command(args: argparse.Namespace) -> int:
+    data, err = _call_json(args, "GET", "/api/peer-links/door")
+    if err:
+        return err
+    if args.json:
+        _print_json(data)
+    else:
+        print(f"transport={data.get('transport', '')} door_port={data.get('door_port', 0)} "
+              f"socket_path={data.get('socket_path', '')} door_cert_sha256={data.get('door_cert_sha256', '')}")
     return 0
 
 
@@ -222,7 +269,10 @@ def add_link_parser(subparsers: argparse._SubParsersAction) -> None:
     invite.add_argument("--remote", action="store_true",
                         help="create a cross-machine (v2) invitation using this installation's letters door")
     invite.add_argument("--own-url", default="", help="explicit local loopback URL for same-computer (v1) invite")
-    invite.add_argument("--label", default="", help="name for the coming Ouroboros here")
+    names = invite.add_mutually_exclusive_group()
+    names.add_argument("--label", default="", help="name for the coming Ouroboros here")
+    names.add_argument("--label-b64", default="", metavar="BASE64URL",
+                       help=f"the same name as base64url of its UTF-8 (at most {LABEL_B64_MAX_BYTES} bytes)")
     invite.add_argument("--own-label", default="", help="name this Ouroboros presents in the invitation")
     invite.add_argument("--note", default="", help="owner rule/description for the linked place")
     invite.add_argument("--may-start", action=argparse.BooleanOptionalAction, default=False,
@@ -244,3 +294,7 @@ def add_link_parser(subparsers: argparse._SubParsersAction) -> None:
     revoke.add_argument("link_id", help="link identifier")
     revoke.add_argument("--json", action="store_true", help="output JSON")
     revoke.set_defaults(func=_link_revoke_command)
+
+    door = sub.add_parser("door", help="show this installation's TLS letters door: port or socket, certificate pin")
+    door.add_argument("--json", action="store_true", help="output JSON")
+    door.set_defaults(func=_link_door_command)

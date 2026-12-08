@@ -268,6 +268,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/claudexor_startup_failure.py" = "D07"
 "ouroboros/claudexor_restart.py" = "D07"  # the owner's Restart Claudexor: what it ends, then the attested stop and start
 "ouroboros/cli.py" = "D18"
+"ouroboros/cli_local_http.py" = "D18"  # the peer CLI's verified loopback client of its own main server
 "ouroboros/cli_peer.py" = "D18"
 "ouroboros/client_surface.py" = "D11"
 "ouroboros/code_import_candidates.py" = "D05"

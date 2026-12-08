@@ -133,16 +133,22 @@ def _retry(check: Callable[[], tuple[bool, str]], deadline_sec: float) -> tuple[
 def verify_windows_loopback_tcp_peer(*, local_port: int, remote_port: int, expected_pid: int, expected_birth: str,
                                      deadline_sec: float = 0.25,
                                      read_rows: Callable[[], list[TcpRow]] | None = None,
-                                     birth_of: Callable[[int], str] | None = None) -> tuple[bool, str]:
+                                     birth_of: Callable[[int], str] | None = None,
+                                     require_sole_listener: bool = True) -> tuple[bool, str]:
     """Whether our connection ``127.0.0.1:local_port -> 127.0.0.1:remote_port`` ends in ``expected_pid``.
 
     Requires every reachable listener on ``remote_port`` to be ``expected_pid``, the server-side
     ESTABLISHED row ``(127.0.0.1:remote_port) <- (127.0.0.1:local_port)`` to be owned by it, and its
     birth to equal ``expected_birth``. Run before any request byte leaves the socket.
+
+    ``require_sole_listener=False`` is the CLI's call to its own main server, whose listener holds
+    ``127.0.0.1`` exclusively: the accepted row's owner and its birth decide alone. Other listeners on
+    the port (``0.0.0.0``) neither pass nor refuse it; a refusal names them for diagnosis.
     """
     reader, birth = read_rows or _all_rows, birth_of or _birth
     if expected_pid <= 0 or not expected_birth:
         return False, "the channel descriptor names no process identity"
+    holder = "the SSH process" if require_sole_listener else f"process {expected_pid}"
 
     def check() -> tuple[bool, str]:
         try:
@@ -150,16 +156,18 @@ def verify_windows_loopback_tcp_peer(*, local_port: int, remote_port: int, expec
         except Exception as exc:  # noqa: BLE001 - an unreadable table of any kind is a refusal
             return False, f"the TCP table could not be read: {exc}"
         owners = listener_owners(rows, remote_port)
-        if owners != {expected_pid}:
+        if require_sole_listener and owners != {expected_pid}:
             return False, f"the channel port is held by {sorted(owners) or 'nobody'}, not the SSH process"
         server = established_owner(rows, local=(_LOOPBACK, remote_port), remote=(_LOOPBACK, local_port))
         if server != expected_pid:
-            return False, "the accepted connection does not belong to the SSH process"
+            seen = "" if require_sole_listener else (f" (accepted by {server or 'no single process'}; "
+                                                     f"listening: {sorted(owners) or 'nobody'})")
+            return False, f"the accepted connection does not belong to {holder}{seen}"
         return True, ""
 
     ok, why = _retry(check, deadline_sec)
     if ok and birth(expected_pid) != expected_birth:
-        return False, "the SSH process was replaced (birth mismatch)"
+        return False, f"{holder} was replaced (birth mismatch)"
     return ok, why
 
 

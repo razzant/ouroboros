@@ -59,6 +59,28 @@ def test_second_listener_on_any_address_is_refused() -> None:
     assert not ok and str(ROGUE) in why
 
 
+def test_without_the_sole_listener_rule_the_accepted_connection_decides() -> None:
+    """``require_sole_listener=False`` (the CLI's call to its own main server): a listener of another process on
+    ``0.0.0.0`` neither passes nor refuses; the owner of the accepted connection and its birth decide."""
+    wildcard = TcpRow(LISTEN, ("0.0.0.0", 50001), ("0.0.0.0", 0), ROGUE)
+    assert _verify(_rows(wildcard), require_sole_listener=False) == (True, "")
+    assert _verify(_rows(wildcard))[0] is False  # the default, the opener's channel check, still refuses it
+    accepted_elsewhere = [TcpRow(LISTEN, ("127.0.0.1", 50001), ("0.0.0.0", 0), SSH), wildcard,
+                          TcpRow(ESTAB, ("127.0.0.1", 50001), ("127.0.0.1", 60001), ROGUE)]
+    ok, why = _verify(accepted_elsewhere, require_sole_listener=False)
+    assert not ok and str(ROGUE) in why
+    assert _verify([TcpRow(LISTEN, ("127.0.0.1", 50001), ("0.0.0.0", 0), SSH)], require_sole_listener=False)[0] is False
+
+    def unreadable() -> list[TcpRow]:
+        raise OSError("table")
+
+    for rows, birth in ((unreadable, BIRTH), (_rows, "win-filetime:1")):
+        assert tcp.verify_windows_loopback_tcp_peer(local_port=60001, remote_port=50001, expected_pid=SSH,
+                                                    expected_birth=BIRTH, deadline_sec=0.0, read_rows=rows,
+                                                    birth_of=lambda pid, born=birth: born,
+                                                    require_sole_listener=False)[0] is False
+
+
 def test_swapped_tuple_does_not_count_as_the_accepted_connection() -> None:
     rows = [TcpRow(LISTEN, ("127.0.0.1", 50001), ("0.0.0.0", 0), SSH),
             TcpRow(ESTAB, ("127.0.0.1", 60001), ("127.0.0.1", 50001), SSH)]  # client side owned by ssh: not ours

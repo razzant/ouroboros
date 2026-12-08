@@ -1200,6 +1200,24 @@ async def api_peer_link_reconnect(request: Request) -> JSONResponse:
     return await _owner_call(request, _reconnect)
 
 
+def _door(request: Request, body: dict) -> dict:
+    from ouroboros import peer_channel
+    from ouroboros.peer_link_store import PeerLinkError
+
+    if body:
+        raise PeerLinkError("unexpected_fields", "door takes no fields")
+    tls = peer_channel.door_status(request_drive_root(request)).get("tls") or {}
+    if not tls.get("listening"):
+        code = str(tls.get("error_code") or "peer_door_not_running")
+        raise PeerLinkError(code, str(tls.get("error") or code), REFUSAL_STATUS.get(code, 503))
+    return {key: tls.get(key) for key in ("transport", "door_port", "socket_path", "door_cert_sha256")}
+
+
+async def api_peer_link_door(request: Request) -> JSONResponse:
+    """Owner-only read of the running TLS letters door: port or socket and certificate pin. Starts nothing."""
+    return await _owner_call(request, _door)
+
+
 async def api_peer_link_read(request: Request) -> JSONResponse:
     """Owner-only local read while an invitation is open; no place or letter history."""
     from ouroboros.peer_links import introduction_view, is_ssh_connect_attempt, read_ssh_connect_attempt
@@ -1322,6 +1340,7 @@ def peer_owner_routes() -> list[Route]:
     return [Route("/api/peer-links/invite", api_peer_link_invite, methods=["POST"]),
             Route("/api/peer-links/accept", api_peer_link_accept, methods=["POST"]),
             Route("/api/peer-links/connect-ssh", api_peer_link_connect_ssh, methods=["POST"]),
+            Route("/api/peer-links/door", api_peer_link_door, methods=["GET"]),
             Route("/api/peer-links/{link_id}", api_peer_link_read, methods=["GET"]),
             Route("/api/peer-links/{link_id}/remote-code", api_peer_link_remote_code, methods=["POST"]),
             Route("/api/peer-links/{link_id}/confirm", api_peer_link_confirm, methods=["POST"]),

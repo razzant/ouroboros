@@ -946,10 +946,13 @@ def test_simultaneous_reconcile_reserves_one_holder(tmp_path, monkeypatch) -> No
 
 @_POSIX_ONLY
 def test_real_ouroboros_cli_link_commands_over_local_http_server(two_node_stand: Dict[str, Any]) -> None:
-    """A1: exercise real ``ouroboros.cli link`` (pretty multi-line JSON) against a live local HTTP server."""
+    """A1: exercise real ``ouroboros.cli link`` (pretty multi-line JSON) against a live local HTTP server, the main
+    server recorded for its data root (the only server ``ouroboros link`` reaches)."""
     import uvicorn
     from starlette.responses import JSONResponse
     from starlette.routing import Route
+
+    from ouroboros import server_process
 
     srv_root = two_node_stand["srv_root"]
     srv_app = Starlette(routes=[Route("/api/health", lambda _r: JSONResponse({"ok": True})), *peer_owner_routes()])
@@ -960,6 +963,7 @@ def test_real_ouroboros_cli_link_commands_over_local_http_server(two_node_stand:
     sock.bind(("127.0.0.1", 0))
     port = int(sock.getsockname()[1])
     sock.listen(16)
+    server_process.record_service_binding(srv_root, "main", "127.0.0.1", port, pid=os.getpid())
     server = uvicorn.Server(uvicorn.Config(srv_app, host="127.0.0.1", port=port, log_level="warning"))
     thread = threading.Thread(target=lambda: server.run(sockets=[sock]), daemon=True)
     thread.start()
@@ -968,12 +972,10 @@ def test_real_ouroboros_cli_link_commands_over_local_http_server(two_node_stand:
         env = {
             **os.environ,
             "OUROBOROS_DATA_DIR": str(srv_root),
-            "OUROBOROS_URL": f"http://127.0.0.1:{port}",
             "PYTHONPATH": str(pathlib.Path(__file__).resolve().parents[1]),
         }
         proc = subprocess.run(
-            [sys.executable, "-m", "ouroboros.cli", "--url", f"http://127.0.0.1:{port}",
-             "link", "invite", "--remote", "--may-start", "--json"],
+            [sys.executable, "-m", "ouroboros.cli", "link", "invite", "--remote", "--may-start", "--json"],
             capture_output=True, text=True, env=env, timeout=15.0,
         )
         assert proc.returncode == 0, (proc.stdout, proc.stderr)

@@ -137,6 +137,7 @@ Files routes (`/api/files/*`, `gateway/files.py::file_browser_routes()`; parity:
 | POST | `/api/peer-links/accept` | |
 | POST | `/api/peer-links/connect-ssh` | |
 | POST | `/api/peer-links/introduce` | invite token |
+| GET | `/api/peer-links/door` | owner, read only |
 | GET | `/api/peer-links/{link_id}` | pairing read |
 | POST | `/api/peer-links/{link_id}/remote-code` | owner |
 | POST | `/api/peer-links/{link_id}/confirm` | |

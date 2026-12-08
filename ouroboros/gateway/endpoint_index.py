@@ -68,6 +68,7 @@ HTTP_ENDPOINTS: tuple[str, ...] = (
     "POST /api/peer-links/accept",
     "POST /api/peer-links/connect-ssh",
     "POST /api/peer-links/introduce",
+    "GET /api/peer-links/door",
     "GET /api/peer-links/{link_id}",
     "POST /api/peer-links/{link_id}/remote-code",
     "POST /api/peer-links/{link_id}/confirm",
@@ -422,6 +423,10 @@ HTTP_SHAPES: dict[str, Shape] = {
                                             note="the accepting side's call {link_id, install_id, url | session, "
                                                  "key_sha256, label?, may_start?, protocol?} under the one-time "
                                                  "invitation token (main port for v1, letters door for v2)"),
+    "GET /api/peer-links/door": Shape(
+        "200:json 400,403,501,503:PeerLinkRefusal",
+        note="owner door, read only: the running TLS letters door {transport, door_port, socket_path, "
+             "door_cert_sha256}; peer_door_not_running when none runs"),
     "GET /api/peer-links/{link_id}": Shape(
         "200:PeerLinkIntroResponse 403,503:PeerLinkRefusal",
         note="owner-only local pairing read with ssh_auto, ssh_alias and transport; no place/channel materialization"),
