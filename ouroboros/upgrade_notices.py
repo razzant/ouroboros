@@ -252,25 +252,18 @@ def subscription_roles_notice(document: Optional[Mapping[str, Any]], settings: M
 
 
 def fileless_coverage_notice(document: Optional[Mapping[str, Any]], environ: Mapping[str, str]) -> str:
-    """The owner-facing sentences that an install without a settings file now runs the work its owner gives it on
-    Outgoing (``light``; owner, 7 Dec 2026), owed once to an older install this moves (owner, 8 Dec 2026): no
-    settings document (``document`` is ``None``; a present one, even empty or unreadable, keeps ``full``), no
-    ``OUROBOROS_SAFETY_MODE`` in ``environ`` (an empty one is none, as ``get_safety_mode`` reads it) and no deployment
-    floor that refuses ``light``.
-    Facts only: they say nothing of its own life's level, which stays where it was. A first state is born with it
-    settled (``BORN_SETTLED_NOTICE_KEYS``): a new install moved nowhere. A save that creates the file before an
-    owner chat is bound ends the facts, and such an install hears nothing; Settings shows the level it saved."""
+    """The line owed once to an older install moved to Outgoing (``light``; owner, 7 and 8 Dec 2026): no settings
+    document (``None``), no ``OUROBOROS_SAFETY_MODE`` in ``environ`` (an empty one is none) and no deployment floor
+    refusing ``light``. One whose owner chat is not bound at a start hears it at the first start that finds one bound;
+    a save that creates the file before that start leaves it untold, on ``light``."""
     from ouroboros.deployment_policy import choice_refusal
 
-    if document is not None or environ.get("OUROBOROS_SAFETY_MODE"):
+    if document is not None or environ.get("OUROBOROS_SAFETY_MODE") or choice_refusal("OUROBOROS_SAFETY_MODE", "light"):
         return ""
-    if choice_refusal("OUROBOROS_SAFETY_MODE", "light"):
-        return ""
-    return ("🛡️ Since this update an install without a settings file runs the work you give it on Outgoing: before a "
-            "step runs, a second model reads messages, posts, skills, connectors and starting work, but no longer the "
-            "selected commands and edits it read on + Commands. This install has no settings file, so the work you "
-            "give it now runs that way. To go back, choose + Commands for “Work you gave it” in "
-            "Settings › Permissions and checks, or start Ouroboros with OUROBOROS_SAFETY_MODE=full.")
+    return ("🛡️ Since this update an install without a settings file runs the work you give it on Outgoing: the Safety "
+            "Supervisor reads outgoing actions first, but no longer the selected commands and edits it read on "
+            "+ Commands. This install has no settings file, so the work you give it now runs that way. To go back, "
+            "choose + Commands for “Work you gave it” in Settings › Permissions and checks.")
 
 
 def model_cap_notice(document: Optional[Mapping[str, Any]], settings: Mapping[str, Any]) -> str:

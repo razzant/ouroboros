@@ -41,8 +41,7 @@ def in_force(document: Optional[Mapping[str, Any]], *, present: bool = True,
         if (raw := environ.get(key) if raw is None else raw) is not None:
             view[key] = deployment_policy.effective_value(key, "true" if config.flag_value(raw) else "false")
     for key, read in (("OUROBOROS_CONTEXT_MODE", config.normalize_context_mode),
-                      ("OUROBOROS_SAFETY_MODE", config.normalize_safety_mode),
-                      ("OUROBOROS_CONSCIOUSNESS_SAFETY_MODE", config.normalize_safety_mode)):
+                      ("OUROBOROS_SAFETY_MODE", config.normalize_safety_mode)):
         if (not isinstance(document, Mapping) or key not in document) and environ.get(key):
             view[key] = deployment_policy.effective_value(key, read(environ[key]))
     return view

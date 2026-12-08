@@ -869,9 +869,6 @@ def test_launcher_points_first_run_onboarding_at_the_live_server():
     assert "def fetch_compatible_models(self" not in source
 
 
-# --- v6.82.0 rev.3-2: the wizard save authors safety "light" for NEW installs ---
-
-
 def _fresh_settings_path(monkeypatch, tmp_path):
     from ouroboros import config as cfg
 
@@ -903,9 +900,9 @@ def test_web_onboarding_host_never_authors_light(monkeypatch, tmp_path):
     _fresh_settings_path(monkeypatch, tmp_path)
     payload = _base_payload()
     payload["OPENAI_API_KEY"] = "sk-openai-1234567890"
-    prepared, error = prepare_onboarding_settings(payload, {"OUROBOROS_SAFETY_MODE": "light"})
+    prepared, error = prepare_onboarding_settings(payload, {"OUROBOROS_SAFETY_MODE": "full"})
     assert error is None
-    assert prepared["OUROBOROS_SAFETY_MODE"] == "light"
+    assert prepared["OUROBOROS_SAFETY_MODE"] == "full"
 
 
 def test_settings_save_refuses_lock_timeout_without_deleting_the_owner_lock(

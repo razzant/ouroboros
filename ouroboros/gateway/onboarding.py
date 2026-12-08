@@ -2,7 +2,7 @@
 
 ``POST /api/onboarding/complete`` is the single ordered settings transaction.
 Separate provider/runtime-mode saves could leave half-configured installs and
-could not atomically include subscription presets or the fresh safety default.
+could not atomically include subscription presets.
 
 1. re-prove FRESH-INSTALL status server-side — a browser boolean is a request,
    never an authority;

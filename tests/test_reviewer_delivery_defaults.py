@@ -472,7 +472,7 @@ def test_a_minted_state_is_still_told_once_what_its_facts_show(monkeypatch, tmp_
 
     sent = []
     monkeypatch.setattr(bus, "send_with_budget", lambda chat, text, **kw: sent.append((kw["system_type"], text)))
-    monkeypatch.setattr(notices, "_raw_settings_document", lambda: {})
+    monkeypatch.setattr(notices, "_raw_settings_document", lambda: None)
     ss = _boot(monkeypatch, tmp_path)
     minted = ss.load_state()
     assert all(minted[key] for key in notices.BORN_SETTLED_NOTICE_KEYS)
@@ -503,11 +503,10 @@ def test_an_install_that_never_ran_under_the_command_ceiling_hears_nothing(notic
 
 
 FILELESS_MOVED = (
-    "🛡️ Since this update an install without a settings file runs the work you give it on Outgoing: before a step "
-    "runs, a second model reads messages, posts, skills, connectors and starting work, but no longer the selected "
-    "commands and edits it read on + Commands. This install has no settings file, so the work you give it now runs "
-    "that way. To go back, choose + Commands for “Work you gave it” in Settings › Permissions and checks, or start "
-    "Ouroboros with OUROBOROS_SAFETY_MODE=full.")
+    "🛡️ Since this update an install without a settings file runs the work you give it on Outgoing: the Safety "
+    "Supervisor reads outgoing actions first, but no longer the selected commands and edits it read on + Commands. "
+    "This install has no settings file, so the work you give it now runs that way. To go back, choose + Commands for "
+    "“Work you gave it” in Settings › Permissions and checks.")
 
 
 @pytest.mark.parametrize("document, variable, floor, owed", [
@@ -521,7 +520,7 @@ FILELESS_MOVED = (
 def test_an_older_install_without_a_settings_file_hears_once_that_its_work_runs_outgoing(
         notice_world, monkeypatch, tmp_path, document, variable, floor, owed):
     """Owner, 8 Dec 2026 (F2, A): an install without a settings file moves to Outgoing like a new one, and its owner
-    hears that once, with the first owner chat after the update. Only where nothing else holds the level: no settings
+    hears that once, at the first start that finds an owner chat. Only where nothing else holds the level: no settings
     document, no ``OUROBOROS_SAFETY_MODE``, no deployment floor that refuses Light."""
     import os
 

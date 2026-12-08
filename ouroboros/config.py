@@ -544,17 +544,15 @@ def prepare_settings_for_persist(settings: dict, *, authored_keys: Sequence[str]
         # saves an own-life level whatever the environment says, and no level is ever copied from the environment.
         for key in ("OUROBOROS_SAFETY_MODE", "OUROBOROS_CONSCIOUSNESS_SAFETY_MODE"):
             factory, named = str(SETTINGS_DEFAULTS[key]), settings.get(key)
-            if key in authored or str(named or factory) != factory:
-                if _disk_setting_present(named):
-                    prepared[key] = named  # this write's own choice: the ratchet below judges it
+            if _disk_setting_present(named) and (key in authored or str(named).strip().lower() != factory):
+                prepared[key] = named  # this write's own choice: the ratchet below judges it
             elif key == "OUROBOROS_SAFETY_MODE" and (
-                    os.environ.get(key) or _deployment_policy.choice_refusal(key, factory)):
-                prepared.pop(key, None)  # the operator's variable or the deployment still decides
+                    key in authored or os.environ.get(key) or _deployment_policy.choice_refusal(key, factory)):
+                prepared.pop(key, None)  # the variable or the deployment decides, or took back the owner's named Full
             else:
                 prepared[key] = factory
         # Each level where this write's own view has it, so a later save that changes nothing writes the same bytes.
-        place = {key: index for index, key in enumerate(settings)}
-        prepared = dict(sorted(prepared.items(), key=lambda item: place.get(item[0], len(place))))
+        prepared = {key: prepared[key] for key in (*settings, *prepared) if key in prepared}
     if GITHUB_LOCAL_REVISION not in authored:
         prepared.pop(GITHUB_LOCAL_REVISION, None)
         if stored and GITHUB_LOCAL_REVISION in stored:

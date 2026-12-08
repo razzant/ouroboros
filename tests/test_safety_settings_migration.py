@@ -106,20 +106,25 @@ def test_explicit_new_key_is_not_overwritten_and_is_disk_authored(install, monke
 
 
 @pytest.mark.parametrize("forwarded", [None, "off"], ids=["no-variable", "owner-variable"])
-@pytest.mark.parametrize("writer", ["save_settings", "owner_field"])
+@pytest.mark.parametrize("writer", ["save_settings", "owner_field", "factory_spelled"])
 def test_the_write_that_creates_the_file_saves_the_new_install_levels(install, monkeypatch, writer, forwarded):
     """Once a file exists an absent owner level reads ``full``, so the first save of anything saves the new install's
     ``light`` beside own life ``full``, and the next starts read what it saved with no upgrade to persist. An
-    operator's ``OUROBOROS_SAFETY_MODE`` keeps deciding: the owner key stays out, and no level is copied from it."""
+    operator's ``OUROBOROS_SAFETY_MODE`` keeps deciding: the owner key stays out, also when a program names the
+    factory level in another spelling, and no level is copied from it or from own life's variable."""
     from ouroboros.gateway.owner_settings import _owner_update_settings, fields_on_saved_document
 
     cfg = install
     if forwarded:
         monkeypatch.setenv("OUROBOROS_SAFETY_MODE", forwarded)
+    monkeypatch.setenv("OUROBOROS_CONSCIOUSNESS_SAFETY_MODE", "light")  # own life is saved Full whatever this says
     if writer == "save_settings":
         cfg.save_settings({"TOTAL_BUDGET": 25.0})
+    elif writer == "factory_spelled":  # the factory level in a program's own spelling is no choice of its own
+        cfg.save_settings({"TOTAL_BUDGET": 25.0, "OUROBOROS_SAFETY_MODE": " Light "})
     else:
         _owner_update_settings(fields_on_saved_document({"TOTAL_BUDGET": 25.0}))
+    monkeypatch.delenv("OUROBOROS_CONSCIOUSNESS_SAFETY_MODE")  # a start projects the saved level over it
     saved = json.loads(cfg.SETTINGS_PATH.read_text(encoding="utf-8"))
     assert (saved.get("OUROBOROS_SAFETY_MODE"), saved["OUROBOROS_CONSCIOUSNESS_SAFETY_MODE"]) == (
         None if forwarded else "light", "full")
@@ -174,21 +179,42 @@ def test_colab_build_write_load_preserves_safety_coverage(install, document, exp
     assert cfg.load_settings()["OUROBOROS_CONSCIOUSNESS_SAFETY_MODE"] == expected
 
 
-@pytest.mark.parametrize("forwarded", [None, "off"], ids=["no-variable", "owner-variable"])
+@pytest.mark.parametrize("decider", [None, "variable", "full", "light"],
+                         ids=["no-variable", "owner-variable", "full-floor", "light-floor"])
 @pytest.mark.parametrize("root", ["own", "foreign"])
-def test_a_first_colab_launch_saves_the_new_install_levels(install, monkeypatch, tmp_path, root, forwarded):
+def test_a_first_colab_launch_saves_the_new_install_levels(install, monkeypatch, tmp_path, request, root, decider):
     """A new Drive document gets what every creating write saves: own life ``full`` and owner work ``light``, unless
-    the notebook's ``OUROBOROS_SAFETY_MODE`` decides it and the key stays out. Another root is written without the
-    prologue, so the builder keeps the rule itself."""
+    the notebook's ``OUROBOROS_SAFETY_MODE`` or a ``full`` floor decides it and the key stays out; under a ``light``
+    floor the pair outlives the next start's locked read. Another root is written without the prologue, so the
+    builder keeps the rule itself, and a rerun leaves the level to the variable again unless Drive saved one since."""
+    from ouroboros import deployment_policy
     from ouroboros.colab_bootstrap import build_colab_settings, write_colab_settings
 
-    if forwarded:
-        monkeypatch.setenv("OUROBOROS_SAFETY_MODE", forwarded)
-    built = build_colab_settings({"OPENAI_API_KEY": "fixture-openai-key"}, drive_document_present=False)
-    path = write_colab_settings(install.DATA_DIR if root == "own" else tmp_path / "drive", built)
-    saved = json.loads(path.read_text(encoding="utf-8"))
-    assert (saved.get("OUROBOROS_SAFETY_MODE"), saved["OUROBOROS_CONSCIOUSNESS_SAFETY_MODE"]) == (
-        None if forwarded else "light", "full")
+    if decider == "variable":
+        monkeypatch.setenv("OUROBOROS_SAFETY_MODE", "off")
+    elif decider:  # a deployment's floor, named as its launch names it
+        policy = tmp_path / "admin" / "deployment-policy.json"
+        policy.parent.mkdir()
+        policy.write_text(json.dumps({"version": 1, "safety": {"min_coverage": decider}}), encoding="utf-8")
+        monkeypatch.setenv(deployment_policy.POLICY_ENV, str(policy))
+    deployment_policy.reset_for_tests()
+    request.addfinalizer(deployment_policy.reset_for_tests)
+    secrets = {"OPENAI_API_KEY": "fixture-openai-key"}
+    root_dir = install.DATA_DIR if root == "own" else tmp_path / "drive"
+    path = write_colab_settings(root_dir, build_colab_settings(secrets, drive_document_present=False))
+    for _ in range(2):  # as written, then after the next start's locked read
+        saved = json.loads(path.read_text(encoding="utf-8"))
+        assert (saved.get("OUROBOROS_SAFETY_MODE"), saved["OUROBOROS_CONSCIOUSNESS_SAFETY_MODE"]) == (
+            "light" if decider in (None, "light") else None, "full")
+        install.load_settings(migrate=True)
+    if decider == "variable":  # a rerun, then one over a level saved on Drive since
+        for choice in (None, "light"):
+            drive = json.loads(path.read_text(encoding="utf-8"))
+            if choice:
+                drive["OUROBOROS_SAFETY_MODE"] = choice
+                path.write_text(json.dumps(drive), encoding="utf-8")
+            write_colab_settings(root_dir, build_colab_settings(secrets, existing=drive, drive_document_present=True))
+            assert json.loads(path.read_text(encoding="utf-8")).get("OUROBOROS_SAFETY_MODE") == choice
 
 
 @pytest.mark.parametrize("old", ["light", "off"])
