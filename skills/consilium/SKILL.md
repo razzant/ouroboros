@@ -8,7 +8,7 @@ description: "Finding out with other minds what is worth doing, and how: softwar
 when_to_use: "Someone asks for a council, a brainstorm or a roast; something basic is to change, even if already ordered; what to do is open, or costly to get wrong; a thing does not hold together; repairs go in circles."
 model_experience:
   what_model_sees: "A few lines of metadata while enabled. On read: one page about leading a council, with one example. No tools, no other files."
-  token_effect: "About 100 tokens in the skill list while enabled; about 2,300 when the page is read."
+  token_effect: "About 100 tokens in the skill list while enabled, about 180 where the list is shown in full; about 2,600 when the page is read."
 ---
 
 # Working out what to do, with other minds

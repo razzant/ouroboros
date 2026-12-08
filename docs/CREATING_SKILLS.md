@@ -3157,7 +3157,7 @@ bundling is uninstalled on update when its copy is unchanged (its grants survive
 and stays as the owner's copy when edited or when another folder uses its name;
 `design_demo` was merged into `ui_design` this way. An owner's edited `ui_design`
 keeps its own text, which may still name `design_demo`.
-`consilium` is the second bundled instruction: one page on leading a council of independent
+`consilium` is a bundled instruction too: one page on leading a council of independent
 minds from first views to a checked result, with no references and no tools; recommended and
 on by default like `ui_design`.
 `unix_computer_use`, `windows_computer_use` and `ui_look` are bundled extensions; `ui_look` adds one
