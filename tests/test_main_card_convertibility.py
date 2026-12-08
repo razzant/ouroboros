@@ -1091,3 +1091,52 @@ def test_round2_review_regressions_sparse_override_live_narration_queue_dm_timeo
     chats1 = pr.reserved_chats
     chats2 = pr.reserved_chats
     assert chats1 is chats2 and pchat in chats1
+
+
+def test_copied_root_receipt_reads_its_attempts_current_ending_not_its_frozen_sending():
+    """#5042 lets a material root receipt copy its publication's axes for sparse pages. Where the stored result of that
+    attempt is read, the copy states the current ending as its carrier does: the confirmed sending replaces the frozen
+    `not confirmed`, and an admitted Continue offer names the successor (the earlier episode's link). Another attempt's
+    receipt, a still-finalizing truth and a receipt without copied details keep what they recorded."""
+    from ouroboros.project_completion_facts import remember_terminal, restate_copied_endings
+
+    published = {
+        "task_id": "finish-fail", "ts": "2026-12-07T20:20:41Z", "type": "task_summary",
+        "summary_kind": "terminal_root_projection", "status": "completed", "outcome_phase": "warn",
+        "outcome_final": True, "outcome_authority": "canonical_task_result_after_finalization", "task_attempt": 2,
+        "review_overrides": {"count": 1},
+        "outcome_axes": {"lifecycle": {"status": "completed"}, "execution": {"status": "ok"},
+                         "objective": {"status": "pass", "reason": "author_finish",
+                                       "warnings": ["answer_delivery_unconfirmed"],
+                                       "warning": "answer_delivery_unconfirmed"}},
+    }
+
+    def receipt(row):
+        return {"text": "", "role": "system", "is_progress": False, "system_type": "task_summary",
+                "summary_kind": row["summary_kind"], "task_id": row["task_id"], "ts": row["ts"],
+                **remember_terminal({}, row)}
+
+    offer = {"state": "admitted", "successor_task_id": "later-episode", "eligible": False}
+    truth = {"outcome_final": True, "outcome_phase": "warn", "continuation_offer": offer,
+             "outcome_axes": {"lifecycle": {"status": "completed"}, "execution": {"status": "ok"},
+                              "objective": {"status": "pass", "reason": "author_finish",
+                                            "warnings": ["answer_sent"], "warning": "answer_sent"}}}
+    same, other = receipt(published), receipt({**published, "task_attempt": 1})
+    clean = {key: value for key, value in published.items() if key != "review_overrides"}
+    bare = receipt({**clean, "outcome_phase": "done", "outcome_axes": {  # R1-04's clean shape: nothing material copied
+        "lifecycle": {"status": "completed"}, "execution": {"status": "ok"},
+        "objective": {"status": "solved", "warnings": ["receipt_absent"]}}})
+    assert same["outcome_axes"]["objective"]["warnings"] == ["answer_delivery_unconfirmed"]  # the frozen copy
+    assert "outcome_axes" not in bare
+    frozen_other = {**other, "outcome_axes": dict(other["outcome_axes"])}
+
+    assert restate_copied_endings([same, other, bare], {"task_id": "finish-fail", "task_attempt": 2}, truth) is truth
+    assert same["outcome_axes"]["objective"]["warnings"] == ["answer_sent"]
+    assert same["continuation_offer"] == offer and same["historical_terminal"]["phase"] == "warn"
+    assert other == frozen_other and "continuation_offer" not in other
+    assert "outcome_axes" not in bare and "continuation_offer" not in bare
+
+    pending = receipt(published)
+    restate_copied_endings([pending], {"task_id": "finish-fail", "task_attempt": 2}, {**truth, "outcome_final": False})
+    assert pending["outcome_axes"]["objective"]["warnings"] == ["answer_delivery_unconfirmed"]
+    assert "continuation_offer" not in pending

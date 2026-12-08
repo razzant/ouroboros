@@ -303,6 +303,197 @@ def test_activity_outcome_rows_and_their_controls_in_a_real_browser(tmp_path, mo
 
 
 @pytest.mark.parametrize("engine", ["chromium", "webkit"])
+def test_activity_row_confirmation_returns_focus_and_only_refreshes_after_action(tmp_path, engine):
+    from playwright.sync_api import expect, sync_playwright
+
+    calls = []
+    schedules = [{"id": "weekly", "name": "Weekly digest", "enabled": True}]
+    services = [{"launch_id": "kept", "name": "Local preview", "state": "running"},
+                {"launch_id": "capture", "name": "Export", "state": "capture_owed"}]
+    reads = {"/api/state": {"bg_consciousness_enabled": False},
+             "/api/tasks?queue_only=1": {"queue": {"running": [], "pending": []}},
+             "/api/schedules": {"tasks": schedules}, "/api/services/kept": {"services": services}}
+
+    def fixture_route(route):
+        request = route.request
+        path = request.url.removeprefix("http://activity.test")
+        if not request.url.startswith("http://activity.test/"):
+            return route.abort()
+        if path == "/fixture":
+            return route.fulfill(content_type="text/html", body=HTML)
+        if not path.startswith("/api/"):
+            asset = WEB / path.split("?", 1)[0].lstrip("/")
+            if asset.is_file() and asset.resolve().is_relative_to(WEB):
+                return route.fulfill(path=asset)
+            return route.fulfill(status=404)
+        calls.append((request.method, path, request.post_data_json))
+        if request.method == "GET" and path in reads:
+            return route.fulfill(json=reads[path])
+        if request.method == "POST" and path == "/api/schedules/weekly/action":
+            schedules[0].update(status="delete_pending", withdrawal={"restorable": True, "work_in_flight": True})
+            return route.fulfill(json={"changed": True, "status": "withdrawn", "audit": "recorded", "ok": True})
+        if request.method == "POST" and path in ("/api/services/kept/kept/stop", "/api/services/kept/capture/stop"):
+            services[:] = [s for s in services if s["launch_id"] != path.split("/")[-2]]
+            return route.fulfill(json={"outcome": "stopped", "outputs": {"state": "captured"}})
+        return route.fulfill(status=404, json={})
+
+    evidence = Path(os.environ.get("OUROBOROS_UI_EVIDENCE_DIR") or tmp_path / "evidence")
+    evidence.mkdir(parents=True, exist_ok=True)
+    with sync_playwright() as pw:
+        browser = getattr(pw, engine).launch(headless=True)
+        try:
+            page = browser.new_page(viewport={"width": 1200, "height": 800})
+            page.route("**/*", fixture_route)
+            page.goto("http://activity.test/fixture")
+            page.wait_for_function("window.ready === true")
+            dialog = page.get_by_role("dialog")
+            cases = (
+                ("weekly", "Delete schedule", "schedule-delete", "/api/schedules/weekly/action"),
+                ("kept", "Stop Local preview", "kept-stop", "/api/services/kept/kept/stop"),
+                ("capture", "Save outputs Export", "kept-stop", "/api/services/kept/capture/stop"),
+            )
+            cancelled = []
+            for index, (row_id, question, act, _endpoint) in enumerate(cases):
+                trigger = page.locator(f'[data-id="{row_id}"][data-act="{act}"]')
+                calls.clear()
+                if index == 1:
+                    trigger.click()
+                else:
+                    trigger.focus()
+                    page.keyboard.press("Enter")
+                expect(dialog).to_have_accessible_name(question)
+                expect(dialog).to_be_visible()
+                if index == 0:
+                    page.screenshot(path=str(evidence / f"activity-confirm-{engine}-open.png"))
+                if index == 1:
+                    dialog.get_by_role("button", name="Cancel").click()
+                else:
+                    page.keyboard.press("Escape")
+                expect(dialog).to_have_count(0)
+                page.wait_for_function("!document.querySelector('#activity [aria-busy=true]')")
+                focused = trigger.evaluate("node => document.activeElement === node")
+                cancelled.append((row_id, focused, list(calls)))
+                page.screenshot(path=str(evidence / f"activity-confirm-{engine}-cancel-{row_id}.png"))
+
+            schedule_focus = None
+            for row_id, question, act, endpoint in cases:
+                calls.clear()
+                trigger = page.locator(f'[data-id="{row_id}"][data-act="{act}"]')
+                trigger.focus()
+                page.keyboard.press("Enter")
+                expect(dialog).to_have_accessible_name(question)
+                dialog.locator("[data-confirm-ok]").click()
+                expect(dialog).to_have_count(0)
+                if row_id == "weekly":
+                    expect(page.locator(".activity-schedule")).to_contain_text("deletion pending")
+                    schedule_focus = trigger.evaluate("node => document.activeElement === node")
+                else:
+                    expect(trigger).to_have_count(0)
+                page.wait_for_function("!document.querySelector('#activity [aria-busy=true]')")
+                assert calls[0][:2] == ("POST", endpoint), calls
+                assert calls[0][2]["reason"], calls
+                if row_id == "weekly":
+                    assert calls[0][2]["action"] == "delete"
+                assert sorted((verb, route) for verb, route, _ in calls[1:]) == [("GET", path) for path in sorted(reads)]
+            page.screenshot(path=str(evidence / f"activity-confirm-{engine}-confirmed.png"))
+            (evidence / f"activity-confirm-{engine}.json").write_text(
+                json.dumps({"cancelled": cancelled, "schedule_focus_after_confirmation": schedule_focus}), encoding="utf-8")
+            assert (cancelled, schedule_focus) == ([(row_id, True, []) for row_id, *_ in cases], True)
+        finally:
+            browser.close()
+
+
+@pytest.mark.parametrize("engine", ["chromium", "webkit"])
+def test_a_refused_confirmation_returns_to_the_control_a_late_read_drew_again(engine):
+    """A return's reads are still out when Delete, Stop or Turn on is pressed. They answer while the question stands and
+    draw that row again: Escape and Cancel give the focus to the same action of the same row, and ask nothing more. A
+    one-off that fires meanwhile goes into the folded Finished group, which Escape opens to give its Delete the focus."""
+    from playwright.sync_api import expect, sync_playwright
+
+    calls, held = [], []
+    state = {"bg_consciousness_enabled": False}
+    schedules = [{"id": "weekly", "name": "Weekly digest", "enabled": True}, {"id": "daily", "name": "Daily digest", "enabled": True}]
+    services = [{"launch_id": "kept", "name": "Local preview", "state": "running"}]
+    reads = {"/api/state": state, "/api/tasks?queue_only=1": {"queue": {"running": [], "pending": []}},
+             "/api/schedules": {"tasks": schedules}, "/api/services/kept": {"services": services}}
+    preview = {"lines": ["It will also wake between your messages."],
+               "places": [{"place_id": "place", "label": "Team room", "state": "active", "people": 2}]}
+    holding = {"on": False}
+
+    def fixture_route(route):
+        path = route.request.url.removeprefix("http://activity.test")
+        if not route.request.url.startswith("http://activity.test/"):
+            return route.abort()
+        if path == "/fixture":
+            return route.fulfill(content_type="text/html", body=HTML)
+        if not path.startswith("/api/"):
+            asset = WEB / path.split("?", 1)[0].lstrip("/")
+            return route.fulfill(path=asset) if asset.is_file() and asset.resolve().is_relative_to(WEB) else route.fulfill(status=404)
+        calls.append((route.request.method, path))
+        if path == "/api/consciousness?switch=on":
+            return route.fulfill(json=preview)
+        if route.request.method != "GET" or path not in reads:
+            return route.fulfill(status=404, json={})
+        if holding["on"]:
+            return held.append((route, path))
+        return route.fulfill(json=reads[path])
+
+    cases = (
+        ('[data-act="schedule-delete"][data-id="weekly"]', "Delete schedule",
+         lambda: schedules[0].update(last_error="It could not start.", assignment_revision="r2")),  # its actions change too
+        ('[data-act="kept-stop"][data-id="kept"]', "Stop Local preview", lambda: services[0].update(address="http://localhost:6006/")),
+        ('[data-act="bg-toggle"]', "Turn on consciousness?", lambda: state.update(bg_consciousness_state={"position": "off"})),
+        ('[data-act="schedule-delete"][data-id="daily"]', "Delete schedule", lambda: schedules[1].update(
+            status="consumed", consumed=True, retained=True, enabled=False, completed_at="2026-09-21T00:00:00Z",
+            trigger={"type": "once", "run_at": "2026-09-20T00:00:00Z"})),
+    )
+    with sync_playwright() as pw:
+        browser = getattr(pw, engine).launch(headless=True)
+        try:
+            page = browser.new_page(viewport={"width": 1200, "height": 800})
+            page.route("**/*", fixture_route)
+            page.goto("http://activity.test/fixture")
+            page.wait_for_function("window.ready === true")
+            dialog = page.get_by_role("dialog")
+            for index, (selector, question, change) in enumerate(cases):
+                trigger = page.locator(selector)
+                before = trigger.element_handle()
+                holding["on"] = True
+                page.evaluate("() => { window.activity.refresh(); }")  # the read a return to the page makes
+                for _ in range(100):
+                    if len(held) == len(reads):
+                        break
+                    page.wait_for_timeout(50)
+                assert sorted(path for _, path in held) == sorted(reads)
+                calls.clear()
+                if index == 1:
+                    trigger.click()
+                else:
+                    trigger.focus()
+                    page.keyboard.press("Enter")
+                expect(dialog).to_have_accessible_name(question)
+                change()
+                holding["on"] = False
+                for route, path in held:
+                    route.fulfill(json=reads[path])
+                held.clear()
+                page.wait_for_function("!document.querySelector('#activity [aria-busy=true]')")
+                assert before.evaluate("node => node.isConnected") is False, f"{selector}: its row was drawn again"
+                if index == 1:
+                    dialog.get_by_role("button", name="Cancel").click()
+                else:
+                    page.keyboard.press("Escape")
+                expect(dialog).to_have_count(0)
+                expect(trigger).to_be_focused()
+                expect(trigger).to_be_enabled()
+                page.evaluate("() => new Promise((done) => setTimeout(done, 50))")
+                assert calls == ([("GET", "/api/consciousness?switch=on")] if "bg-toggle" in selector else []), selector
+            assert page.locator('[data-act="bg-toggle"]').inner_text() == "Turn on"
+        finally:
+            browser.close()
+
+
+@pytest.mark.parametrize("engine", ["chromium", "webkit"])
 def test_resume_withdrawn_by_the_accepted_state_while_an_unrelated_read_is_held(tmp_path, monkeypatch, engine):
     """One accepted state settles a Resume. After the POST and the fresh ``/api/state`` that withdraws the
     control, no Activity door offers Resume again while an unrelated section (schedules) is still reading:
