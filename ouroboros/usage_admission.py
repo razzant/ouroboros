@@ -800,8 +800,10 @@ def review_wave_admission(
     has no API estimate but still checks the root and original-group limits; an empty wave checks nothing.
     Review API seats use the default LLMClient's resolver. A caller using a different client
     supplies its bound resolver. Preflight reads only cached tariffs; the older
-    ``allow_live_fetch`` argument remains accepted for existing callers. ``fetch_tariffs`` lets one
-    binding door on its own thread (the assisted update) read a seat's tariff it does not hold.
+    ``allow_live_fetch`` argument remains accepted for existing callers. ``fetch_tariffs``: a binding door
+    on its own thread (the assisted update, the commit gate) whose wave the reached global limit refuses on
+    an unknown seat price reads each such seat's tariff once, as that seat's reservation would, and decides
+    again (#5062); a funded wave reads none.
     """
     from ouroboros import usage_accounting as ua
 
@@ -840,15 +842,14 @@ def review_wave_admission(
         seat_processing = _per_slot(processing_preferences, len(models))
         seat_local = _per_slot(use_local, len(models))
         base_scope = ua.current_usage_scope() or ua.UsageScope()
-        total = 0.0
 
         # Disclosed values only (the decision reads the unrounded bound): six decimals as before, except that a
         # positive estimate under 1e-6 stays exact, so the formatter can show it as `<$0.000001` instead of 0.
         def disclosed_usd(amount: float) -> float:
             return amount if 0.0 < amount < 1e-6 else round(amount, 6)
-        needs_paid = False
-        slot_bounds, unpriced_seats, cash_seats = [], [], []
-        for index, model in enumerate(models):
+
+        def seat(index: int, model: Any, fetch: bool = False) -> tuple:
+            """``(request, bound)`` of one seat, priced under its own sending scope; ``fetch`` reads its tariff here."""
             seat_scope = base_scope
             if str(seat_categories[index] or ""):
                 seat_scope = replace(
@@ -862,31 +863,41 @@ def review_wave_admission(
                     prompt_tokens_estimate=max(0, int(chars[index] or 0)) // 4,
                     max_completion_tokens=max(0, int(outputs[index] or 0)), task_id=str(task_id or ""),
                 )
-                if fetch_tariffs:  # the one binding door that reads on its own thread
-                    request = replace(request, allow_live_fetch=True)
-                bound = (ua._reservation_cost(request, allow_ordinary_lookup=True) if fetch_tariffs
-                         else ua._reservation_cost(request))
-            needs_paid = needs_paid or ua.paid_admission(request.provider, bound)
-            slot_bounds.append(None if bound is None else disclosed_usd(float(bound)))
-            if bound is None or float(bound) <= 0:
-                cash_seats.append((request.provider, request.model, bound))
-            if bound is None:
-                # Unknown contributes no invented price and remains explicitly counted.
-                unpriced_seats.append((request.provider, request.model))
-                continue
-            total += float(bound)
+                if not fetch:
+                    return request, ua._reservation_cost(request)
+                request = replace(request, allow_live_fetch=True)
+                return request, ua._reservation_cost(request, allow_ordinary_lookup=True)
+
+        def money() -> Dict[str, Any]:
+            return _review_wave_money(
+                drive_root, bound_scope, root_limit=root_limit_usd, root_source=root_limit_source,
+                global_limit=global_limit_usd,
+                needs_paid=any(ua.paid_admission(request.provider, bound) for request, bound in seats),
+                cash_seats=[(request.provider, request.model, bound) for request, bound in seats
+                            if bound is None or float(bound) <= 0])
+
+        seats = [seat(index, model) for index, model in enumerate(models)]
         if remaining_usd_override is not None:
             remaining = float(remaining_usd_override)
             result.update(remaining_usd=remaining, fits=remaining > 1e-9)
         else:
-            result.update(_review_wave_money(drive_root, bound_scope, root_limit=root_limit_usd,
-                                             root_source=root_limit_source, global_limit=global_limit_usd,
-                                             needs_paid=needs_paid, cash_seats=cash_seats))
+            result.update(money())
+            bounds = [bound for _request, bound in seats]
+            if (fetch_tariffs and result["binding_axes"] == ["global"] and None in bounds
+                    and not any(bound is not None and float(bound) > 0 for bound in bounds)):
+                # Refused at the reached limit on an unknown seat price only: each such seat's tariff, read once on
+                # this thread as its reservation's second look would, then decided again.
+                seats = [seat(index, model, fetch=True) if bound is None else (request, bound)
+                         for index, (model, (request, bound)) in enumerate(zip(models, seats))]
+                result.update(money())
             if result["binding_axis"] is None:
                 return result
-        result.update(slot_bounds=slot_bounds, unpriced_slots=len(unpriced_seats))
-        if len(unpriced_seats) < len(models):
-            result["estimated_wave_usd"] = disclosed_usd(total)
+        # Unknown contributes no invented price and remains explicitly counted.
+        bounds = [bound for _request, bound in seats]
+        result.update(slot_bounds=[None if bound is None else disclosed_usd(float(bound)) for bound in bounds],
+                      unpriced_slots=bounds.count(None))
+        if bounds.count(None) < len(models):
+            result["estimated_wave_usd"] = disclosed_usd(sum(float(bound) for bound in bounds if bound is not None))
         return result
     except BillingAuthorityUnavailable as exc:
         from ouroboros._usage_rows import ROOT_CAP_AUTHORITY_CAUSES

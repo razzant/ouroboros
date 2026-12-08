@@ -845,6 +845,31 @@ def test_at_the_limit_an_assisted_update_starts_only_when_every_actor_is_free(da
         assert response.status_code == 409 and said in json.loads(response.body)["error"]
 
 
+@pytest.mark.parametrize("budget, model, admitted, reads", [
+    ("1", "vendor/free-model", True, 1),  # reached, a free seat this worker never priced: read once, admitted
+    ("1", "vendor/paid-model", False, 1),  # reached, a paid seat: read once, refused
+    ("100", "vendor/paid-model", True, 0),  # funded: cached tariffs only, nothing read
+], ids=["reached-free", "reached-paid", "funded"])
+def test_the_commit_gates_wave_reads_an_unknown_seats_tariff_once_before_refusing(data_root, monkeypatch, tariffs,
+                                                                                  budget, model, admitted, reads):
+    """F5 (#5062): a worker's tariff cache is its own, so the commit review of an update the server admitted on a free
+    seat's tariff starts cold there. At the reached limit the binding commit-gate wave reads each unknown seat's tariff
+    once, on its own thread, before refusing; a funded wave reads none."""
+    import threading
+    from types import SimpleNamespace
+    from ouroboros.tools import review_admission, review_helpers
+
+    monkeypatch.setenv("TOTAL_BUDGET", budget)
+    _reach_global_limit(data_root)  # $1 known
+    monkeypatch.setattr(review_helpers, "emit_review_event", lambda _ctx, _event: None)
+    seat = {"surface": "commit_review", "slot_id": "critic", "model": model, "prompt_chars": 400,
+            "max_completion_tokens": 100, "use_local": False, "processing_preference": ""}
+    with ua.usage_scope(ua.UsageScope(drive_root=data_root, task_id="resolver", root_task_id="resolver")):
+        refusal = review_admission.admit_commit_gate_wave(SimpleNamespace(task_id="resolver"), [seat])
+    assert (refusal is None) is admitted, refusal
+    assert [(read[0], read[1]) for read in tariffs.reads] == [(model, threading.current_thread().name)] * reads
+
+
 @pytest.mark.parametrize("member_routes, refused", [
     ((), False),  # review-only late work: the answered root runs nothing again, its unsent review is never sent
     ((SUBSCRIPTION, "small-model (local)"), False),  # every member it lets start is free
