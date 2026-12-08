@@ -2269,6 +2269,44 @@ def test_the_schedule_receipt_names_the_story_a_child_starts_with_from_my_own_me
         assert "memory view: " + line in answer, answer
 
 
+def test_under_a_start_kept_from_before_a_sleep_the_receipt_names_the_level_my_memory_fits_at_now(tmp_path,
+                                                                                                   monkeypatch):
+    """A work back from a cold sleep can hold its start from before it (``start_lease.KeptStart``) while the view this
+    process captured, from which a later redraw begins (``section_floor.own_view``), holds my story otherwise. A
+    default child carries that view's level and the receipt names it as such: the level my memory fits at now, the
+    start I hold kept from before my sleep. The same plan without the kept start says my level."""
+    import dataclasses
+
+    from ouroboros import memory_floor, start_lease
+    from ouroboros.tools import control
+    from tests import _memory_view_synthetic as syn
+    from tests.test_section_floor import _core, _plan
+
+    pages = syn.placed_pages(4, 3_000)
+    snapshot = syn.snapshot(story=pages)
+    (tmp_path / "plan").mkdir()
+    fresh = _plan(dataclasses.replace(_core(tmp_path / "plan", snapshot=snapshot), memory_view_sequence=104), 1_000_000)
+    before = syn.held_plan(snapshot, memory_floor._elements(snapshot).level({("F5", pages[0]["id"])}))
+    shown = fresh.max_projection
+    kept = start_lease.KeptStart(**({field.name: getattr(shown, field.name) for field in dataclasses.fields(shown)}
+                                    | {"memory_facts": before.projection("max").memory_facts, "drawn_from": "before",
+                                       "own": shown, "own_marks_at": 104}))
+    held = memory_floor.story_tokens_held(fresh, "max")
+    assert held > before.projection("max").memory_facts["blocks"]["story_tokens"]  # the start in view holds less
+    for n, (plan, line) in enumerate((
+            (dataclasses.replace(fresh, max_projection=kept),
+             f"my story at the level my memory fits at now, about {held:,} tokens estimated from characters; the "
+             "start I hold was kept from before my sleep (story=true sends it whole, false none)"),
+            (fresh, f"my story at my level, about {held:,} tokens as I hold it, estimated from characters"))):
+        assert memory_floor.story_tokens_held(plan, "max") == held and memory_floor.story_floor_of(plan, "max") == {}
+        ctx, selected, _drive = _scheduler(tmp_path / str(n), monkeypatch, kind="api_model")
+        ctx.context_fit_plan, ctx.active_context_mode = plan, "max"
+        answer = control._schedule_task(ctx, subagent_id=selected, objective="Read", expected_output="Summary")
+        assert "memory view: child default; " + line in answer, answer
+        [event] = [row for row in ctx.pending_events if row["type"] == "schedule_subagent"]
+        assert "story_floor" not in event  # the view this process captured holds my story whole: the child starts so
+
+
 @pytest.mark.parametrize("view,story,carried", [({"story": False, "marks": "everything"}, True, True),
                                                 ({"story": True, "marks": "everything"}, True, True),
                                                 ({"story": False}, False, False), ({"story": True}, True, False)],

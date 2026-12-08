@@ -288,12 +288,14 @@ def _finalize_schedule_emission(ctx: ToolContext, emission: Dict[str, Any]) -> s
     )
     from ouroboros.helper_receipt import build, render
     from ouroboros.memory_floor import story_tokens_held  # D07->D03 is lazy-only
+    from ouroboros.section_floor import kept_view
 
     from ouroboros.tools.control_route_options import child_serving_note
 
     ro_note = child_serving_note(configured)
-    held = story_tokens_held(getattr(ctx, "context_fit_plan", None), getattr(ctx, "active_context_mode", None))
-    facts = _schedule_receipt_facts(emission, route_kind, selected_name, held=held)
+    plan = getattr(ctx, "context_fit_plan", None)
+    held = story_tokens_held(plan, getattr(ctx, "active_context_mode", None))
+    facts = _schedule_receipt_facts(emission, route_kind, selected_name, held=held, kept=kept_view(plan)[1] is not None)
     return (
         f"Subagent request queued {task_ids[0]}: {objective} "
         f"(subagent_id={selected_name}, route={route_kind}, {commitment})"
@@ -306,7 +308,7 @@ def _finalize_schedule_emission(ctx: ToolContext, emission: Dict[str, Any]) -> s
 
 
 def _schedule_receipt_facts(emission: Dict[str, Any], route_kind: str, selected_name: str, *,
-                            held: Optional[int] = None) -> Dict[str, Any]:
+                            held: Optional[int] = None, kept: bool = False) -> Dict[str, Any]:
     """What a scheduled child will receive, as the request and the copies retained before queueing state it
     (``helper_receipt``). The tool profile is the child's predicted AUTHORITY (v6.57.0, 1.6: a prober child hit
     workspace_blocked because neither side knew shell was off); it carries no lane, which is not resolved yet.
@@ -315,7 +317,8 @@ def _schedule_receipt_facts(emission: Dict[str, Any], route_kind: str, selected_
     workspace; a self_worktree or genesis root is provisioned at admission): withholding it forced every wave to
     rediscover its own tree (the submarine waves' 'user_files path blocked' loop). ``held``: my story's tokens as
     the view I hold now draws it (0 none, None unknown; ``memory_floor.story_tokens_held``), which the memory view's
-    line names beside the story the child starts with, as the level its intent carries says (``story_floor``)."""
+    line names beside the story the child starts with, as the level its intent carries says (``story_floor``);
+    ``kept``: the start in my view was kept from before a sleep, so that level is my memory's fit now."""
     from ouroboros.helper_receipt import REQUESTED
     from ouroboros.tool_access import predicted_subagent_profile, summarize_subagent_profile
 
@@ -373,7 +376,7 @@ def _schedule_receipt_facts(emission: Dict[str, Any], route_kind: str, selected_
         facts["knowledge_notes"] = {"named": emission["knowledge_notes"], "session": session}
     contract = (emission.get("owner_task") or {}).get("task_contract") or {}
     facts["memory_view"] = {"view": emission.get("memory_view"), "role": "nanny" if session else "child",
-                            "session_leaf": session, "held": held, "floor": bool(emission.get("story_floor")),
+                            "session_leaf": session, "held": held, "floor": bool(emission.get("story_floor")), "kept": kept,
                             "declared": contract.get("input_sources") == "declared"}
     asked = [str(emission.get(key) or "") for key in ("objective", "expected_output", "context", "constraints")]
     facts["assignment"] = (f"{sum(map(len, asked))} chars given (objective, output, context, constraints)", REQUESTED)
