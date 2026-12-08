@@ -454,20 +454,24 @@ def plain_copy_verdict(row: Dict[str, Any], data_dir: Optional[Any] = None, *, p
             return {"remove": False, "keep_branch": True, "reason": "commits_unprotected"}
         resolved_data = _data_dir(data_dir)
         result: Dict[str, Any] = {}
+        capture_failed = False
         if row.get("task_id"):
             result = load_task_result(resolved_data, row["task_id"], strict=True) or {}
-            if result.get("native_capture_pending") or str(result.get("artifact_status") or "").lower() == "failed":
+            if result.get("native_capture_pending"):
                 return keep
+            capture_failed = str(result.get("artifact_status") or "").lower() == "failed"
             manifest_doc, artifacts = _manifest(path, row, base, data_dir)
             if manifest_doc is None:
                 mp = artifacts / "workspace_patch.json"
                 if mp.is_file() and str(json.loads(mp.read_text(encoding="utf-8")).get("status") or "").lower() == "failed":
-                    return keep
+                    capture_failed = True
         if any(is_nested_repository_entry(path, rel) for rel in work["ignored"]):
             return {**keep, "residual_class": "nested_repository"}
         ignored = list(work["ignored"])
         has_commits = bool(not base or work["tip"] != base)
         unique_paths = [*work["tracked"], *work["untracked"]]
+        if capture_failed and (unique_paths or has_commits):
+            return keep  # the task's own capture failed: its non-ignored work or commits wait for the owner's discard
         if _find_special_file(path, work):
             return {**keep, "residual_class": CAPTURE_UNPROVEN}
         if work.get("held_gitlinks"):
