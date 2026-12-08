@@ -156,11 +156,14 @@ def container_handle_info(root: Any, task_id: str, rel_path: str) -> Optional[Di
 
 
 def container_handle_bytes(root: Any, task_id: str, rel_path: str, *, max_bytes: Optional[int] = None) -> Optional[bytes]:
+    """Verified bytes of an active row the ledger does not retire, read in one open and one snapshot."""
     try:
-        info = tss.get_source_info(root, task_id, rel_path)
-        if info is None or row_retired(retired_keys(root, task_id), rel_path, info["sha256"]):
-            return None
-        return tss.get_source_bytes(root, task_id, rel_path, max_bytes=max_bytes)
+        retired = retired_keys(root, task_id)
+        with tss._ro_conn(root, task_id, None, rel_path, txn=True) as (conn, _db, norm_rel):
+            snap = None if conn is None else tss._read_snapshot_chunks(conn, norm_rel, include_retired=False)
+            if snap is None or row_retired(retired, rel_path, snap[1]):
+                return None
+            return tss._snapshot_bytes(snap, norm_rel, max_bytes=max_bytes)
     except tss.SourceSizeExceeded:
         raise
     except (OSError, sqlite3.Error, ValueError) as exc:
@@ -427,15 +430,9 @@ def confined_container_handle(
         pathlib.Path(root).resolve().relative_to(pathlib.Path(anchor).resolve())
     except ValueError as exc:
         raise PermissionError(f"root escapes anchor: {root}") from exc
-    try:
-        info = tss.get_source_info(root, task_id, rel_path)
-        if info is None or row_retired(retired_keys(root, task_id), rel_path, info["sha256"]):
-            return None
-        if info_only:
-            return {"size": int(info["size"]), "sha256": info["sha256"], "loose": False}
-        return tss.get_source_bytes(root, task_id, rel_path)
-    except (OSError, sqlite3.Error, ValueError) as exc:
-        raise _translate_container_error(exc, rel_path) from exc
+    if info_only:
+        return container_handle_info(root, task_id, rel_path)
+    return container_handle_bytes(root, task_id, rel_path)
 
 
 def container_worked_copies(

@@ -573,7 +573,7 @@ def test_packed_copy_answers_every_reader_while_the_container_is_contended(tmp_p
     def _busy(*_a, **_k):
         raise tss.ContainerLockBusy("container held by a writer")
 
-    for name in ("get_source_info", "get_source_bytes", "list_sources"):
+    for name in ("get_source_info", "get_source_bytes", "list_sources", "_ro_conn"):
         monkeypatch.setattr(tss, name, _busy)
     assert evidence_packs.handle_bytes(data, tid, ref["path"]) == payload
     assert tsv.read_virtual_handle_bytes(vpath) == payload
@@ -1508,6 +1508,13 @@ def test_checkpoint_repair_symlinks_export_guards_schema_and_retired_views(tmp_p
         tss.get_source_info(data, "t-bad-schema", "workspace_residual/v/a.txt")
     with pytest.raises(tss.SourceContainerError, match="schema_version"):
         tss.put_source(data, "t-bad-schema", "workspace_residual/v/b.txt", b"v2", category="workspace_residual", source_id="v2")
+    with contextlib.closing(sqlite3.connect(str(bad_ver_db))) as conn:  # another program's file at the reserved path
+        conn.execute("PRAGMA application_id = 1")
+    for refused_open in (lambda: tss.get_source_info(data, "t-bad-schema", "workspace_residual/v/a.txt"),
+                         lambda: tss.put_source(data, "t-bad-schema", "workspace_residual/v/c.txt", b"v3",
+                                                category="workspace_residual", source_id="v3")):
+        with pytest.raises(tss.SourceContainerError, match="not an Ouroboros source container"):
+            refused_open()
 
     wal_root = tmp_path / "wal_root"
     tss.put_source(wal_root, "t-wal", "workspace_residual/w/a.txt", b"wal", category="workspace_residual", source_id="w")

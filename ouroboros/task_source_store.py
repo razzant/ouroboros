@@ -29,7 +29,7 @@ class SourceContainerError(ValueError):
     """Raised when an existing SQLite file is not a valid Ouroboros source container."""
 
 class SourceContainerBusy(SourceContainerError):
-    """Named by callers that classify container contention; the rollback-journal container itself no longer raises it."""
+    """Named by callers that classify container contention; the rollback-journal container no longer raises it."""
 
 class SourceContainerUnreadable(SourceContainerError):
     """Raised when a container in a directory this process cannot write still holds a WAL log."""
@@ -167,10 +167,9 @@ def _container_lock(db_path: pathlib.Path, *, create_parent: bool = False, timeo
                     continue
                 if need_lock:
                     assert_test_data_path(db_path)  # the first filesystem mutation of every mutating entry
-                    if create_parent:
-                        if not db_path.parent.is_dir():
-                            from ouroboros.task_custody import fence_publication
-                            fence_publication()
+                    if create_parent and not db_path.parent.is_dir():
+                        from ouroboros.task_custody import fence_publication
+                        fence_publication()
                         _mkdir_and_sync_ancestors(db_path.parent)
                     if db_path.parent.is_dir() and not os.access(db_path.parent, os.W_OK | os.X_OK):
                         raise PermissionError(errno.EACCES, f"source container directory not writable: {db_path.parent}")
@@ -224,12 +223,10 @@ def _storage_tier(db_path: pathlib.Path, drive_root: Any = None) -> str:
 
 
 def _verify_container_identity(conn: sqlite3.Connection, db_path: pathlib.Path) -> None:
+    """Refuse a foreign file (another ``application_id``) and a future one (another ``schema_version``)."""
     app_id = conn.execute("PRAGMA application_id").fetchone()
     if not app_id or int(app_id[0]) != _CONTAINER_APP_ID:
         raise SourceContainerError(f"not an Ouroboros source container: {db_path}")
-    tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
-    if not ({"meta", "source", "piece", "span"} <= tables):
-        raise SourceContainerError(f"incomplete Ouroboros source container schema: {db_path}")
     ver = conn.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()
     if ver is None or str(ver[0]).strip() != str(SCHEMA_VERSION):
         got = ver[0] if ver is not None else None
@@ -321,8 +318,10 @@ def _open_read_only(db_path: pathlib.Path, *, tier: str, deadline: Optional[floa
 
 def _connect(
     db_path: pathlib.Path, *, create: bool, readonly: bool = False, drive_root: Any = None, deadline: Optional[float] = None,
+    tier: Optional[str] = None,
 ) -> Optional[sqlite3.Connection]:
-    """Open ``db_path``; return None when absent (or 0-byte) and ``create`` is False.
+    """Open ``db_path``; return None when absent (or 0-byte) and ``create`` is False. A ``create`` caller holds the
+    container lock that created the task folder; ``tier`` is the caller's, when it already has it.
 
     Where this process can write the container's directory the connection is read-write: SQLite rolls back a
     crashed writer's journal itself, the first write open creates the schema of an empty file, and a container whose
@@ -343,10 +342,8 @@ def _connect(
             return None
     if _is_link_or_junction(db_path):
         raise ValueError(f"source container may not be a symlink: {db_path}")
-    tier = _storage_tier(db_path, drive_root)
+    tier = tier or _storage_tier(db_path, drive_root)
     writable = create or (os.access(db_path.parent, os.W_OK | os.X_OK) and os.access(db_path, os.W_OK))
-    if create:
-        _mkdir_and_sync_ancestors(db_path.parent)
     if writable:
         conn = _open_configured(_file_uri(db_path, "rwc" if create else "rw"), db_path, uri=True, readonly=readonly,
                                 tier=tier, timeout_sec=_remaining_timeout(deadline))
@@ -587,7 +584,7 @@ def _ro_conn(
             yield None, db_path, norm_rel
             return
         with _db_lock(db_path, timeout_sec=_remaining_timeout(deadline)):
-            conn = _connect(db_path, create=False, readonly=True, drive_root=drive_root, deadline=deadline)
+            conn = _connect(db_path, create=False, readonly=True, drive_root=drive_root, deadline=deadline, tier=tier)
             if conn is None:
                 yield None, db_path, norm_rel
                 return
@@ -706,14 +703,19 @@ def get_source_bytes(
     with _ro_conn(drive_root, task_id, container_path, rel_path, txn=True, timeout_sec=lock_timeout_sec) as (conn, _db, norm_rel):
         if conn is None or (snap := _read_snapshot_chunks(conn, norm_rel, include_retired=include_retired)) is None:
             return None
-        if max_bytes is not None and snap[0] > max_bytes:
-            raise SourceSizeExceeded(f"{norm_rel}: {snap[0]} > {max_bytes}")
-        buf = bytearray()
-        for chunk in snap[2]:
-            if max_bytes is not None and len(buf) + len(chunk) > max_bytes:
-                raise SourceSizeExceeded(f"{norm_rel}: > {max_bytes}")
-            buf.extend(chunk)
-        return bytes(buf)
+        return _snapshot_bytes(snap, norm_rel, max_bytes=max_bytes)
+
+
+def _snapshot_bytes(snap: Tuple[int, str, Iterator[bytes]], norm_rel: str, *, max_bytes: Optional[int] = None) -> bytes:
+    """The verified bytes of one ``_read_snapshot_chunks`` result; ``SourceSizeExceeded`` past ``max_bytes``."""
+    if max_bytes is not None and snap[0] > max_bytes:
+        raise SourceSizeExceeded(f"{norm_rel}: {snap[0]} > {max_bytes}")
+    buf = bytearray()
+    for chunk in snap[2]:
+        if max_bytes is not None and len(buf) + len(chunk) > max_bytes:
+            raise SourceSizeExceeded(f"{norm_rel}: > {max_bytes}")
+        buf.extend(chunk)
+    return bytes(buf)
 
 
 def retire_source(drive_root: Any, task_id: str, rel_path: Any, *, reason: str, note: str = "", container_path: Any = None) -> bool:
