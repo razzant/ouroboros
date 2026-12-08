@@ -167,6 +167,28 @@ def test_a_read_only_helper_neither_keeps_nor_takes_back_its_sleeping_roots_fold
     assert lane_holders([], [a, a_writer]) == {lane: {"a"}}, "and a queued one takes it back once it is free"
 
 
+def test_two_sleeping_trees_whose_helpers_write_each_others_folders_take_turns_in_either_order():
+    """Astra r3 #1: root A sleeps in F with a helper queued to write G in place, root B sleeps in G with one queued to
+    write F. A tree whose members are only queued takes back its folders and every folder its writing helpers wait for
+    together or not at all, so the first such tree gets F and G and its helper starts; the other waits its turn, in
+    either queue order. A tree whose helper needs a folder another tree is writing takes nothing back meanwhile."""
+    f, g, sleep = "/work/f", "/work/g", {"reason": "sleep", "sleep": {"any_mail": True}}
+    a, b = _in("pa", "a", f, _budget_pause=sleep), _in("pb", "b", g, _budget_pause=sleep)
+
+    def helper(tid, root, writes, tree_folder):
+        return _in("p" + root, tid, writes, role="subagent", root=root,
+                   metadata={"resource_intent": {"kind": "explicit_resource", "root": tree_folder}})
+
+    a_kid, b_kid = helper("a-kid", "a", g, f), helper("b-kid", "b", f, g)
+    for first, second, starts, waits in ((a, b, a_kid, b_kid), (b, a, b_kid, a_kid)):
+        holders = lane_holders([], [first, second, a_kid, b_kid])
+        assert candidate_is_leasable(starts, holders), (starts["id"], holders)
+        assert not candidate_is_leasable(waits, holders), (waits["id"], holders)
+    writing_g = _in("pc", "c", g)
+    holders = lane_holders([_meta(writing_g)], [a, a_kid])
+    assert holders.get(("folder", f)) is None and not candidate_is_leasable(a_kid, holders), "G is busy: A takes nothing"
+
+
 def test_a_child_reads_only_as_its_tools_resolve_by_its_frozen_profile_or_a_missing_constraint():
     """Astra r2 #6: the lane's read-only test is the one execution binds (``tool_access_roots.task_tool_profile``): a
     restored delegated row with no valid constraint, read-only to its tools and to the profile the queue freezes,

@@ -918,7 +918,9 @@ def request_sleep(ctx: Any, chosen: Dict[str, Any], mode: str) -> Dict[str, Any]
         # The tree holds its root's folder lane (``project_lease.lane_folder``), whatever room waits for it: a root's
         # own, a helper's or a retry's root's as the queue lists it. A root that records none keeps no lane: nothing
         # below is read, so a busy store cannot refuse its sleep.
-        own = _own_lane_folder(ctx) if tree_id == str(ctx.task_id) else None
+        from ouroboros.task_results import resolve_ctx_lineage
+
+        own = _own_lane_folder(ctx) if resolve_ctx_lineage(ctx)["is_root_task"] else None  # a root's retry is a root
         retains_lane = own != ""
     if retains_lane:
         from ouroboros.native_task_wait import lane_rows, tree_folder_waits

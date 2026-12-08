@@ -624,6 +624,11 @@ def test_a_store_state_during_the_lane_or_cold_check_never_passes_as_no_dependen
     ctx = sleeper("", contended)
     assert json.loads(_wait_for_task(ctx, "kid-a", sleep_mode="warm"))["reason"] == "sleep_armed"
     assert len(calls) == 1, "a folderless root read only readiness"
+    retry = sleeper("", contended)  # Astra r3 #2: a root's retry is a root, with its own folder (none) and no lane
+    retry.task_id, retry.delegation_role = "parent-r2", "root"  # a hard-timeout retry's markers, as the host writes them
+    retry.timeout_retry_from = retry.original_task_id = "parent"
+    assert json.loads(_wait_for_task(retry, "kid-a", sleep_mode="warm"))["reason"] == "sleep_armed"
+    assert len(calls) == 1, "a folderless root's retry read only readiness too"
     read = len(calls)  # a cold sleep fences no selected child, so its census never asks who answers for one
     assert model_sleep.cold_blockers(_ctx(tmp_path), chosen={"tasks": ["kid-a"], "task_wait": {"task_ids": ["kid-a"]}}) == []
     assert len(calls) == read

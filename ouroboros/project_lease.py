@@ -163,9 +163,10 @@ def lane_holders(running: Iterable[Any], pending: Iterable[Any]) -> Dict[tuple, 
     running top-level row holds its folder's lane, and ``("folder", path, "acting")`` names the trees whose running,
     claimed or chosen row is in that folder now. A queued one keeps its lane while its tree lives: its accepted cold
     custody, or, asleep (a sleep is its wait), a running or claimed member. A tree whose members are only queued
-    takes its lanes back together or not at all, the first queued such tree first: only when no other tree holds any
-    of them, so a tree that released its lanes takes them back only once all are free and no two trees wait on each
-    other. A read-only helper (``_reads_only``) holds and needs no lane, so, running or queued, it neither keeps nor
+    takes back together or not at all its lanes and every folder its queued writing members wait for, the first queued
+    such tree first: only when no other tree holds any of them, so a tree that released its lanes takes them back only
+    once all are free, and no two trees wait on each other (two sleeping trees whose helpers write each other's folders
+    take turns). A read-only helper (``_reads_only``) holds and needs no lane, so, running or queued, it neither keeps nor
     takes back its tree's."""
     from ouroboros.sleep_custody import carrier_receipt
 
@@ -179,17 +180,18 @@ def lane_holders(running: Iterable[Any], pending: Iterable[Any]) -> Dict[tuple, 
     sleepers = [task for task in pending if _lanes(task)
                 and (_asleep(task) or carrier_receipt(task).get("retains_project_lane"))]
     acting = {_tree(item) for item in running if not _reads_only(item)}
-    queued, returning = {}, []  # returning: queued-only trees, in order
+    queued, needs, returning = {}, {}, []  # returning: queued-only trees, in order
     for task in pending if sleepers else ():
         if not _reads_only(task):
             queued.setdefault(_tree(task), set()).add(str(task.get("id") or ""))
+            needs.setdefault(_tree(task), {}).update((("folder", folder), None) for folder in wait_folders(task))
     for task in sleepers:
         tree = _tree(task)
         if carrier_receipt(task).get("retains_project_lane") or tree in acting:
             for lane in _lanes(task):
                 holders.setdefault(lane, set()).add(tree)
         elif queued.get(tree, set()) - {str(task.get("id") or "")}:
-            returning.append((tree, _lanes(task)))
+            returning.append((tree, tuple(dict.fromkeys(_lanes(task) + tuple(needs.get(tree, ()))))))
     for tree, lanes in returning:
         if not any(lane in holders for lane in lanes):
             holders.update((lane, {tree}) for lane in lanes)
