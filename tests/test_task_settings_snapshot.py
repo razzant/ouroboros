@@ -337,6 +337,26 @@ def test_failed_reload_discloses_then_binds_previous_env_and_resets():
     assert "test-key" not in json.dumps(events)
 
 
+def test_a_task_keeps_the_coverage_it_started_with_whatever_the_file_does_meanwhile():
+    """A level the task's environment does not carry comes from the settings its admission captured, never from the
+    live file: a new install's task keeps ``light`` after a first save of ``full``, and a task begun on a file that
+    omits the level keeps ``full`` once that file is gone. Outside a task each reads the document as it is now."""
+    from ouroboros.safety_config import get_safety_mode
+
+    fresh = subagent_runtime.apply_task_start_settings()  # no settings file yet
+    assert "OUROBOROS_SAFETY_MODE" not in fresh.environ
+    save_owner({"OUROBOROS_SAFETY_MODE": "full"})  # saved, not projected into this process
+    with config.task_settings_scope(fresh):
+        assert (get_safety_mode(), get_safety_mode("consciousness")) == ("light", "full")
+    assert get_safety_mode() == "full"
+    config.SETTINGS_PATH.write_text("{}", encoding="utf-8")
+    keyless = subagent_runtime.apply_task_start_settings()
+    config.SETTINGS_PATH.unlink()
+    with config.task_settings_scope(keyless):
+        assert get_safety_mode() == "full"
+    assert get_safety_mode() == "light"
+
+
 def test_carried_presence_turn_decides_on_saved_settings_not_its_birth_environment(monkeypatch):
     # A Presence turn's gate and allowance decide in its carrier before its agent's own task start; a fresh carrier's
     # environment is its birth's (a forkserver child keeps the server's from the forkserver's start).

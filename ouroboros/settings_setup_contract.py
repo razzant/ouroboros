@@ -616,23 +616,6 @@ def build_setup_bootstrap(settings: dict, host_mode: str = "desktop", *, fresh_i
     }
 
 
-def wizard_authors_safety_light() -> bool:
-    """Whether a DESKTOP first-run wizard save may author the ``light`` safety
-    default. True only for a genuinely FRESH install — no settings file on disk yet.
-
-    Key absence alone is deliberately NOT the test: an older install re-entering the
-    wizard (or one whose file is unreadable) would then be silently moved off the
-    fail-closed ``full``. This predicate is HOST-AGNOSTIC by design and its one
-    caller is the onboarding gateway (`gateway/onboarding.py`) — the shared
-    validator must not author it, because web/Docker onboarding posts the same
-    payload through generic `/api/settings`, which is a non-owner path. The persist
-    seam re-proves freshness under the settings lock, so this is the caller-side
-    eligibility check, not the authority."""
-    from ouroboros.config import SETTINGS_PATH
-
-    return not SETTINGS_PATH.exists()
-
-
 def draft_access(data: dict, current_settings: dict) -> Tuple[Any, Dict[str, str], set, str | None]:
     """A setup draft's access as it would be saved: its connection rows and its provider fields, every kept
     secret restored from ``current_settings`` (an untouched field posts back its marker; a row keeps its secret by

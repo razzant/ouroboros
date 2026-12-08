@@ -1452,18 +1452,30 @@ def test_the_preset_save_does_not_stall_on_its_own_lock(onboarding):
     assert elapsed < 1.0, f"the preset save waited {elapsed:.2f}s on a lock it held"
 
 
-def test_a_desktop_shaped_completion_still_authors_light_on_a_fresh_install(onboarding):
+@pytest.mark.parametrize("forwarded", [None, "full", "off"], ids=["plain", "forwarded-full", "forwarded-off"])
+def test_a_desktop_shaped_completion_still_authors_light_on_a_fresh_install(onboarding, monkeypatch, forwarded):
     """D-8 closure proof. The desktop `save_wizard` bridge existed for exactly
     ONE reason: a genuinely fresh install had to author the new-install `light`
     safety coverage, and neither the shared validator nor the generic settings
     endpoint may lower safety. Removing that bridge is only honest if the same
-    completion the desktop window now posts still lands `light`."""
+    completion the desktop window now posts still lands `light` beside own life
+    `full`, which its first write saves as any write that creates the file does.
+    The wizard authors no level: an operator's forwarded `OUROBOROS_SAFETY_MODE`
+    survives Finish in either direction, its key left out of the file."""
+    from ouroboros import config
+
     assert not onboarding.settings_path.exists()   # genuinely fresh
+    monkeypatch.delenv("OUROBOROS_CONSCIOUSNESS_SAFETY_MODE", raising=False)
+    if forwarded:
+        monkeypatch.setenv("OUROBOROS_SAFETY_MODE", forwarded)
 
     response = onboarding.client.post("/api/onboarding/complete", json=dict(WIZARD_PAYLOAD))
 
     assert response.status_code == 200, response.text
-    assert onboarding.saved()["OUROBOROS_SAFETY_MODE"] == "light"
+    saved = onboarding.saved()
+    assert (saved.get("OUROBOROS_SAFETY_MODE"), saved["OUROBOROS_CONSCIOUSNESS_SAFETY_MODE"]) == (
+        None if forwarded else "light", "full")
+    assert (config.get_safety_mode(), config.get_safety_mode("consciousness")) == (forwarded or "light", "full")
 
 
 def test_a_completion_over_an_existing_install_can_never_lower_safety(onboarding):
