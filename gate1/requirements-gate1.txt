@@ -1,0 +1,20 @@
+# Gate 1 runner packages: the TLS/HTTP stack at the versions of the product lock (requirements-runtime.lock,
+# windows-peer-4963 at e0e360f8). Used by the Windows probe Python and by the P13 TLS stack jobs on
+# windows-2025, ubuntu-24.04 and macos-15. uvloop installs everywhere except Windows, as in the lock.
+anyio==4.14.2
+certifi==2026.10.23
+cffi==2.1.1
+click==8.4.2
+colorama==0.4.6 ; sys_platform == 'win32'
+cryptography==51.0.1
+exceptiongroup==1.3.1 ; python_full_version < '3.11'
+h11==0.16.0
+httpcore==1.0.9
+httptools==0.8.0
+httpx==0.28.1
+idna==3.18
+pycparser==3.0 ; implementation_name != 'PyPy'
+sniffio==1.3.1
+typing-extensions==4.16.0
+uvicorn==0.52.1
+uvloop==0.22.1 ; platform_python_implementation != 'PyPy' and sys_platform != 'cygwin' and sys_platform != 'win32'

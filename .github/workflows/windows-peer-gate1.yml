@@ -1,0 +1,241 @@
+# Gate 1 / Gate I0 (PLAN-INBOUND.md §4 P1..P13): real Windows OpenSSH Server facts for inbound MultiBrain links,
+# a Windows Ouroboros hosting links through the system sshd. Lives only on the orphan QA branch
+# qa/windows-peer-gate1; nothing here is product code.
+# Jobs: three Windows runners split the probes (each repeats the setup and P1), a P13 TLS-stack job on
+# windows-2025, ubuntu-24.04 and macos-15, and a last job that packs everything into one artifact
+# windows-peer-gate1 (part-a/, part-b/, part-c/, tls-*/). Tables land in each job's summary.
+name: windows-peer-gate1
+
+on:
+  push:
+    branches: [qa/windows-peer-gate1]
+  workflow_dispatch:
+    inputs:
+      distribution:
+        description: Linux opener distribution (setup-wsl id, WSL1)
+        type: choice
+        options: [Ubuntu-24.04, Ubuntu-22.04]
+        default: Ubuntu-24.04
+      rerun_only:
+        description: Optional comma list (e.g. P5,P15) run on one Windows runner instead of the three parts
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  probes:
+    name: gate1 part ${{ matrix.part }}
+    runs-on: windows-2025
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - part: a
+            only: P2,P3,P4,P5,P2b
+          - part: b
+            only: P6,P7,P8,P10,P11,P12
+          - part: c
+            only: P13,P14,P15,P16,P9
+    env:
+      # A push has no inputs, so the defaults apply.
+      GATE1_DISTRIBUTION: ${{ inputs.distribution || 'Ubuntu-24.04' }}
+      GATE1_ONLY: ${{ inputs.rerun_only || matrix.only }}
+      GATE1_ACTIVE: ${{ inputs.rerun_only == '' || matrix.part == 'a' }}
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@v7
+        if: env.GATE1_ACTIVE == 'true'
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v7
+        if: env.GATE1_ACTIVE == 'true'
+        with:
+          python-version: '3.12'
+
+      # P10's TLS door and client (uvicorn/httpx/cryptography), pinned like requirements-runtime.lock.
+      - id: pip
+        if: env.GATE1_ACTIVE == 'true'
+        continue-on-error: true
+        timeout-minutes: 5
+        shell: pwsh
+        run: python -m pip install --disable-pip-version-check --no-input -r gate1/requirements-gate1.txt
+
+      # The Linux opener (WSL1 shares the Windows loopback). If this fails, the probe records it and the
+      # opener-dependent checks stay NOT_PROVEN.
+      - id: wsl
+        if: env.GATE1_ACTIVE == 'true'
+        uses: Vampire/setup-wsl@v7
+        continue-on-error: true
+        timeout-minutes: 10
+        with:
+          distribution: ${{ env.GATE1_DISTRIBUTION }}
+          wsl-version: '1'
+          set-as-default: 'true'
+          use-cache: 'false'  # leave the shared repository's Actions cache alone
+
+      # P2b: the newest Win32-OpenSSH release (preview or not) next to the in-box 9.5, with its digest recorded.
+      - id: latest
+        if: env.GATE1_ACTIVE == 'true' && contains(env.GATE1_ONLY, 'P2b')
+        continue-on-error: true
+        timeout-minutes: 3
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $rels = gh api 'repos/PowerShell/Win32-OpenSSH/releases?per_page=15' | ConvertFrom-Json
+          $rel = $rels | Where-Object { -not $_.draft -and ($_.assets | Where-Object name -eq 'OpenSSH-Win64.zip') } |
+            Sort-Object { [datetime]$_.published_at } -Descending | Select-Object -First 1
+          if (-not $rel) { throw 'no release with OpenSSH-Win64.zip' }
+          $asset = $rel.assets | Where-Object name -eq 'OpenSSH-Win64.zip' | Select-Object -First 1
+          $dl = Join-Path $env:RUNNER_TEMP 'gate1-openssh-dl'
+          New-Item -ItemType Directory -Force -Path $dl | Out-Null
+          gh release download $rel.tag_name --repo PowerShell/Win32-OpenSSH --pattern OpenSSH-Win64.zip --dir $dl --clobber
+          $zip = Join-Path $dl 'OpenSSH-Win64.zip'
+          $sha = (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLower()
+          $dest = 'C:\gate1\openssh-latest'
+          New-Item -ItemType Directory -Force -Path $dest | Out-Null
+          Expand-Archive -Path $zip -DestinationPath $dest -Force
+          [ordered]@{ repo = 'PowerShell/Win32-OpenSSH'; tag = $rel.tag_name; name = $rel.name;
+                      prerelease = $rel.prerelease; published_at = $rel.published_at; asset = $asset.name;
+                      size = $asset.size; sha256 = $sha; api_digest = $asset.digest } |
+            ConvertTo-Json | Set-Content -Encoding utf8 (Join-Path $dest 'source.json')
+          Write-Output "Win32-OpenSSH $($rel.tag_name) sha256 $sha (API digest: $($asset.digest))"
+
+      # The probes of this part; report.json and every <probe>.json are rewritten as they go, so a timeout keeps
+      # what was learned. The deadline leaves room for the summary and the upload inside the job limit.
+      - id: probe
+        if: env.GATE1_ACTIVE == 'true'
+        continue-on-error: true
+        timeout-minutes: 39
+        shell: pwsh
+        env:
+          GATE1_WSL_OUTCOME: ${{ steps.wsl.outcome }}
+          GATE1_PIP_OUTCOME: ${{ steps.pip.outcome }}
+          GATE1_LATEST_OUTCOME: ${{ steps.latest.outcome }}
+        run: >-
+          python gate1/probe_gate1.py --out gate1-out --distro $env:GATE1_DISTRIBUTION --deadline-minutes 36
+          --only $env:GATE1_ONLY --wsl-setup-outcome "$env:GATE1_WSL_OUTCOME"
+          --pip-outcome "$env:GATE1_PIP_OUTCOME" --latest-openssh-outcome "$env:GATE1_LATEST_OUTCOME"
+
+      - name: Summary table
+        if: always() && env.GATE1_ACTIVE == 'true'
+        shell: pwsh
+        run: python gate1/summarize.py gate1-out
+
+      - name: Upload this part
+        if: always() && env.GATE1_ACTIVE == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: gate1-part-${{ matrix.part }}
+          path: gate1-out/
+          if-no-files-found: warn
+          retention-days: 14
+          overwrite: true  # a re-run of one leg replaces its artifact instead of failing
+
+      # Red = setup was fatal (no SSH probe could run), a probe crashed or timed out, or the step itself failed.
+      # FAIL verdicts of individual checks are findings and stay in the records; they do not turn the job red.
+      - name: Verdict
+        if: env.GATE1_ACTIVE == 'true' && steps.probe.outcome != 'success'
+        shell: pwsh
+        env:
+          GATE1_PROBE_OUTCOME: ${{ steps.probe.outcome }}
+        run: |
+          Write-Output "probe step outcome: $env:GATE1_PROBE_OUTCOME (see the summary table and report.json)"
+          exit 1
+
+  tls:
+    name: gate1 P13 TLS ${{ matrix.os }} py${{ matrix.python }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    if: inputs.rerun_only == '' || contains(inputs.rerun_only, 'tls')
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2025, ubuntu-24.04, macos-15]
+        python: ['3.10', '3.12']
+    env:
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python }}
+
+      - id: pip
+        continue-on-error: true
+        timeout-minutes: 6
+        shell: bash
+        run: python -m pip install --disable-pip-version-check --no-input -r gate1/requirements-gate1.txt
+
+      # PLAN-INBOUND P13: pinned TLS 1.3 door identity, uvicorn on a pre-bound AF_UNIX socket (POSIX) or a duplicated
+      # SO_EXCLUSIVEADDRUSE TCP socket (Windows), httpx sync/async, imposter refused before any HTTP byte.
+      - id: tls
+        continue-on-error: true
+        timeout-minutes: 10
+        shell: bash
+        run: |
+          mkdir -p tls-out
+          python gate1/tls_stack_probe.py --out "tls-out/p13-${{ matrix.os }}-py${{ matrix.python }}.json" 2>&1 | tee "tls-out/p13-${{ matrix.os }}-py${{ matrix.python }}.txt"
+          exit "${PIPESTATUS[0]}"
+
+      - name: Summary table
+        if: always()
+        shell: bash
+        run: python gate1/summarize.py tls-out
+
+      - name: Upload
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: gate1-tls-${{ matrix.os }}-py${{ matrix.python }}
+          path: tls-out/
+          if-no-files-found: warn
+          retention-days: 14
+          overwrite: true
+
+      # Red = the TLS gate did not PASS (exit 1 FAIL, 2 NOT_PROVEN) or pip failed.
+      - name: Verdict
+        if: steps.tls.outcome != 'success' || steps.pip.outcome != 'success'
+        shell: bash
+        run: |
+          echo "pip: ${{ steps.pip.outcome }}, tls_stack_probe: ${{ steps.tls.outcome }} (see the summary table)"
+          exit 1
+
+  artifact:
+    name: gate1 one artifact
+    needs: [probes, tls]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: gate1-*
+          path: windows-peer-gate1
+
+      - name: Combined summary
+        shell: bash
+        run: |
+          shopt -s nullglob
+          dirs=(windows-peer-gate1/*/)
+          if [ "${#dirs[@]}" -gt 0 ]; then python3 gate1/summarize.py "${dirs[@]}"; else echo "no part artifacts"; fi
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows-peer-gate1
+          path: windows-peer-gate1/
+          if-no-files-found: warn
+          retention-days: 30
+          overwrite: true
