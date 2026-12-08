@@ -140,11 +140,13 @@ def _protected_output_source_reason(
 
 
 def _changed_path_covers(rel: str, changed_paths: set[str]) -> bool:
-    clean = str(rel or "").strip().strip("/")
+    """Whether a changed path names ``rel``, a directory holding it, or a file under it. Names compare exactly, as Git
+    lists them: only the directory separator a collapsed directory entry ends with is set aside, never whitespace."""
+    clean = str(rel or "").strip("/")
     if not clean:
         return False
     for item in changed_paths or set():
-        path = str(item or "").strip().strip("/")
+        path = str(item or "").strip("/")
         if path == clean or path.startswith(clean + "/") or clean.startswith(path + "/"):
             return True
     return False

@@ -449,7 +449,9 @@ def _handle_toggle_consciousness(evt: Dict[str, Any], ctx: Any) -> None:
 
 
 def _handle_owner_message_injected(evt: Dict[str, Any], ctx: Any) -> None:
-    """Log owner injections so health checks can detect duplicate processing."""
+    """The quiz, relay and card acknowledgements publish their live state; any other row is a record of owner
+    text reaching a task, appended to ``logs/events.jsonl``. One owner message may lawfully reach several tasks,
+    and no health check reads this record."""
     if evt.get("quiz_ack"):
         from ouroboros.owner_quiz import quiz_states, question_delivery_projection
         from ouroboros.gateway.task_decision import _answer_fields, _send_quiz_state

@@ -60,12 +60,18 @@ class PreparedImage:
     note: str = ""
 
 
+_SIGNATURES = ((b"\x89PNG\r\n\x1a\n", "image/png"), (b"\xff\xd8\xff", "image/jpeg"), (b"GIF87a", "image/gif"),
+               (b"GIF89a", "image/gif"), (b"BM", "image/bmp"), (b"II*\x00", "image/tiff"), (b"MM\x00*", "image/tiff"))
+
+
+def signature_mime(raw: bytes) -> str:
+    """The image type ``raw``'s leading signature names (BMP's two letters alone count here), else ``""``."""
+    return next((mime for magic, mime in _SIGNATURES if raw.startswith(magic)), "")
+
+
 def image_mime(raw: bytes) -> str:
-    for magic, mime in ((b"\x89PNG\r\n\x1a\n", "image/png"), (b"\xff\xd8\xff", "image/jpeg"),
-                        (b"GIF87a", "image/gif"), (b"GIF89a", "image/gif"), (b"BM", "image/bmp"),
-                        (b"II*\x00", "image/tiff"), (b"MM\x00*", "image/tiff")):
-        if raw.startswith(magic):
-            return mime
+    if mime := signature_mime(raw):
+        return mime
     from ouroboros.chat_uploads import detect_media
 
     mime, kind = detect_media(raw, "")

@@ -480,7 +480,7 @@ def _stop_owned_daemon_for_new_pin() -> None:
     (``engine_pin_lines``; the pins alone, against this process's pin, when the engine cannot be asked), and no Main
     message (the mind's runtime facts and Accounts carry it: 07-managed-update-rule). Other version or build changes
     make the attested stop (``_stop_owned_daemon``), so the next generation spawns the pinned engine; the delegated runs
-    that daemon served end with it, and the next generation's startup sweep and resumed parents close them as absent
+    that daemon served end with it, and the next generation's first custody pass and resumed parents close them as absent
     (no invented spend). Its modules are bound at this module's import, and its words never decide: a failure while
     wording the log skips neither the connected-computer check nor a stop the transition owes.
     """

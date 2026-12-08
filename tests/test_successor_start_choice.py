@@ -190,6 +190,126 @@ def test_the_waiting_continue_offers_resume_as_a_check_and_only_the_confirmed_pr
     assert hold_fact(next(item for item in workers.PENDING if item["id"] == successor)) is None
 
 
+def _unconfirmed(tails):
+    """The ids a work's or a roster row's tails name as runs nobody can confirm."""
+    return [run for tail in tails or () if tail["state"] == "unknown" for run in tail["ids"]]
+
+
+def _stop(task_id):
+    """The owner's cascade Stop through the real door, as a work row sends it."""
+    from ouroboros.gateway.router import collect_routes
+    from starlette.applications import Starlette
+    from starlette.testclient import TestClient
+    from supervisor import queue
+
+    with TestClient(Starlette(routes=collect_routes(data_dir=queue.DRIVE_ROOT))) as client:
+        return client.post(f"/api/tasks/{task_id}/cancel", json={"cascade": True})
+
+
+def test_a_listed_continue_says_the_start_it_carries_and_an_ended_one_lists_nothing(tmp_path, monkeypatch):
+    """The released Continue's work is listed for its own queue row, so it says the start its Resume accepted: the
+    fact the Stop confirmation reads and one unconfirmed tail (the start's own tree and the Continue both carry it).
+    The start adds no Stop target, and the Continue's own Stop works. Once that Continue ended too, the start lists
+    nothing in Activity or the roster, and no tree takes a Stop for it."""
+    from ouroboros.live_works import live_works_present
+    from tests._owner_pause_ended_helpers import _snapshot
+
+    queue, _workers, successor = _held_continue(tmp_path, monkeypatch)
+    choice, = _resume("owner", selected=successor)["acceptable_unknown"]
+    assert _resume("owner", [choice], selected=successor)["ok"]
+    [work] = _snapshot(tmp_path)[1]["works"]
+    assert (work["work_id"], work["episode"]["task_id"], work.get("unbound_start")) == (PRED, successor, True), work
+    assert _unconfirmed(work["tails"]) == [LOST], "two trees of the work carry the start: it is said once"
+    assert {control["target"] for control in work["controls"] if control["action"] in {"stop", "stop_earlier"}} == {
+        successor}, "an accepted start is no Stop target: the earlier tree takes none for it"
+
+    assert _stop(successor).status_code == 200
+    _census, ended = _snapshot(tmp_path)
+    assert (ended["works"], ended["works_complete"], ended["works_gaps"]) == ([], True, [])
+    assert queue.persist_queue_snapshot(reason="the roster reads the queue snapshot")
+    roster = live_works_present(tmp_path)
+    assert (roster["works"], roster.get("other_live_work"), roster["incomplete"]) == ([], None, False), roster
+    assert [_stop(task_id).status_code for task_id in (PRED, successor)] == [404, 404]
+
+
+def test_a_held_continue_says_the_start_its_predecessor_accepted_for_itself(tmp_path, monkeypatch):
+    """A Continue still held, with no choice of its own, over a start its predecessor accepted for itself: the start
+    sits on the earlier tree alone, and the listed work says it."""
+    from tests._owner_pause_ended_helpers import _snapshot
+
+    _queue, _workers, successor = _held_continue(tmp_path, monkeypatch, before=_own_earlier_choice)
+    [work] = _snapshot(tmp_path)[1]["works"]
+    assert (work["episode"]["task_id"], work["activity"], work.get("unbound_start")) == (successor, "waiting", True), work
+    assert _unconfirmed(work["tails"]) == [LOST]
+    assert {control["target"] for control in work["controls"] if control["action"] == "stop"} == {successor}
+
+
+def test_the_roster_says_the_carried_start_on_the_waiting_continue_never_on_its_ended_predecessor(tmp_path, monkeypatch):
+    """The mind's roster reads the same custody: the Continue that accepted the start and still waits names it in
+    its own row's tails, and the ended predecessor draws no row for it."""
+    from ouroboros.live_works import live_works_present
+
+    queue, _workers, successor = _held_continue(tmp_path, monkeypatch)
+    choice, = _resume("owner", selected=successor)["acceptable_unknown"]
+    publish, failures = queue.publish_queue_snapshot, iter([True])
+    with monkeypatch.context() as torn:  # the choice is recorded, its release fails: the Continue still waits
+        torn.setattr(queue, "publish_queue_snapshot",
+                     lambda *a, **k: False if next(failures, False) else publish(*a, **k))
+        assert _resume("owner", [choice], selected=successor).get("error") == "snapshot_not_persisted"
+    assert set(_decisions(tmp_path)) == {successor}
+    assert queue.persist_queue_snapshot(reason="the roster reads the queue snapshot")
+    roster = live_works_present(tmp_path)
+    [row] = roster["works"]
+    assert row["task_id"] == successor and row["waiting"], row
+    assert _unconfirmed(row.get("tails")) == [LOST], row
+    assert "other_live_work" not in roster, roster
+
+
+def _snapshot_without_pred(root, monkeypatch):
+    """The works projection of one pass on which the first episode's own record cannot be read (a busy store)."""
+    from ouroboros import task_results
+    from ouroboros.gateway import work_projection
+    from ouroboros.gateway.state import _chat_activities_snapshot_safe
+
+    raw, owners = {}, []
+    _chat_activities_snapshot_safe(root, work_facts=raw, decision_owners=owners)
+    work_projection._RESULTS.clear()
+    real = task_results.load_task_result
+
+    def refused(drive, task_id, *args, **kwargs):
+        if str(task_id) == PRED:
+            raise RuntimeError("store busy")
+        return real(drive, task_id, *args, **kwargs)
+
+    monkeypatch.setattr("ouroboros.task_results.load_task_result", refused)
+    return work_projection.works_snapshot(root, owners, raw)
+
+
+@pytest.mark.parametrize("ended", [False, True], ids=["live_continue", "ended_continue_with_its_own_run"])
+def test_the_start_tree_that_is_the_works_own_id_attaches_without_reading_it(tmp_path, monkeypatch, ended):
+    """The work of a released Continue is keyed by its first episode, the start's tree: that tree is the work, so an
+    unreadable record of it neither defers the work nor leaves an unnamed incompleteness. Ended, the Continue's own
+    open run still lists the work under the first episode's id, with the Stop on the Continue's tree."""
+    from ouroboros.task_results import STATUS_FAILED, write_task_result
+
+    _queue, workers, successor = _held_continue(tmp_path, monkeypatch)
+    choice, = _resume("owner", selected=successor)["acceptable_unknown"]
+    assert _resume("owner", [choice], selected=successor)["ok"]
+    if ended:  # its own run survives the provider failure that ended it
+        assert dc.record_started(tmp_path, dc.RunCustody(run_id="run-own", task_id=successor, root_task_id=successor,
+                                                         route_id="codex", model="m", ledger_root=str(tmp_path)))
+        workers.PENDING[:] = [row for row in workers.PENDING if row["id"] != successor]
+        write_task_result(tmp_path, successor, STATUS_FAILED, result="provider failure")
+    snapshot = _snapshot_without_pred(tmp_path, monkeypatch)
+    [work] = snapshot["works"]
+    assert (work["work_id"], work.get("unbound_start"), work["confirmed"]) == (PRED, True, True), work
+    assert LOST in _unconfirmed(work["tails"]), work["tails"]
+    assert {control["target"] for control in work["controls"] if control["action"] in {"stop", "stop_earlier"}} == {
+        successor}, work["controls"]
+    if not ended:
+        assert (snapshot["works_complete"], snapshot["works_gaps"]) == (True, []), snapshot["works_gaps"]
+
+
 @pytest.mark.parametrize("case", [
     "mode_absent", "agent_mode", "writable_execution", "thread_turn", "project_input", "continue_unrecorded",
     "host_access_missing", "store_unproven", "head_writer", "head_other_tree", "head_other_store", "running_leaf",
