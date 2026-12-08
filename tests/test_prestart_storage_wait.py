@@ -1071,9 +1071,10 @@ def test_a_subscription_main_still_answers_at_the_reached_global_limit(lane, mon
 def test_a_transient_money_hold_in_the_one_question_waits_inside_the_before_start_owner(lane, monkeypatch, model,
                                                                                       starts):
     """F4 (#5062): at the reached limit the inline gate asks the one question inside the turn's before-start retry
-    owner, so one transient typed contention on its deciding read waits like the rest of the unstarted preparation:
-    a subscription turn then starts once with no budget notice, and a paid route still ends ``budget_exhausted``."""
-    from ouroboros.usage_ledger import UsageLockUnavailable
+    owner. A real SQLite hold on the money store makes the question's exact read raise the store's own contention error,
+    which reaches that owner unchanged: the unstarted turn waits as the rest of its preparation does, and once the hold
+    clears a subscription turn starts once with no budget notice while a paid route still ends ``budget_exhausted``."""
+    from ouroboros import usage_admission
     from supervisor import state
     from tests._usage_store_testing import fresh_tariff_reads
 
@@ -1081,20 +1082,18 @@ def test_a_transient_money_hold_in_the_one_question_waits_inside_the_before_star
     monkeypatch.setenv("USE_LOCAL_MAIN", "")
     monkeypatch.setattr(state, "budget_remaining", lambda *_a, **_k: 0.0)
     monkeypatch.setattr("ouroboros.settings_setup_contract.resolve_total_budget_usd", lambda: 0.0)  # the live limit too
+    monkeypatch.setattr(usage_admission, "USAGE_LOCK_TIMEOUT_SEC", SHORT_WAIT_SEC)  # its exact read's own deadline
     fresh_tariff_reads(monkeypatch)  # no catalog answers a tariff
-    hold, held = usage_store.hold, []
+    usage_store.migrate_from_journal(lane.root)
+    _hold(lane, lane.root / usage_store.STORE_REL)
 
-    def busy_once(root, **kwargs):
-        if kwargs.get("remaining_sec") is not None and not held:  # the deciding read meets a hold, once
-            held.append(root)
-            error = UsageLockUnavailable("usage store busy", reason="contention")
-            error.rollback_confirmed = True
-            raise error
-        return hold(root, **kwargs)
+    def on_sleep(count):
+        assert count == 1 and lane.body == []  # the owner's wait, before any body
+        _release(lane)
 
-    monkeypatch.setattr(usage_store, "hold", busy_once)
+    lane.on_sleep = on_sleep
     assert lane.run() is starts
-    assert len(held) == 1 and len(lane.sleeps) == 1  # one wait inside the before-start owner, then one decision
+    assert len(lane.sleeps) == 1  # one wait inside the before-start owner, then one decision
     assert lane.body == ([lane.task] if starts else []) and lane.replies == []
     if starts:
         assert lane.errors == []
