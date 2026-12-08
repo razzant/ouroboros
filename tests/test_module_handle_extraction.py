@@ -348,6 +348,7 @@ LEAVES: dict[str, tuple[str, str, frozenset[str]]] = {
     "ouroboros/delivery_facts.py": ("ouroboros/loop.py", "_loop", frozenset({
         "_arm_delivery_control", "_append_or_merge_user_message", "_publish_delivery_candidate",
         "_emit_round_progress", "_delivery_evidence_state", "_replace_delivery_candidate",
+        "_unaccepted_delivery_binding",  # a repaired kept answer's new display hash (``show_repaired``)
     })),
     "ouroboros/loop_delivery.py": ("ouroboros/loop.py", "_loop", frozenset({
         'TERMINAL_ORIGIN_MODEL_FINAL', '_LoopExitContext',

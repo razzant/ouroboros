@@ -409,7 +409,7 @@ ESCALATE_TOOL_SCHEMA: Dict[str, Any] = {
         "wait_for_answer": {"type": "boolean", "default": False, "description": (
             "Live roots: wait for addressed owner input before another model round. Waiting keeps "
             "this work alive with what it holds — its browser, task-session connections, services "
-            "and, when it holds one, its project's lane — until the answer, the wait bound, a restart or "
+            "and, when it holds one, its folder's lane — until the answer, the wait bound, a restart or "
             "another ending. Default false: the card stays answerable while the work goes on under its stated "
             "assumption.")},
         "max_wait_minutes": {"type": "integer", "description": (
@@ -562,6 +562,13 @@ def _quiz_host_facts(ctx: ToolContext, canonical_root: pathlib.Path, task_id: st
         minutes = max(0, int((utc_now() - last).total_seconds() // 60))
         seen = f"your last message in this chat: {shown(last)} ({minutes} minutes before this question)"
     return f"Asked by task {task_id}, {started}; {seen}."
+
+
+def _questions_unavailable(ctx: ToolContext, what: str) -> str:
+    """The ask's one storage refusal (``owner_quiz.record_asked``'s ``owner_questions_unavailable``, or its record
+    unread before any repair): nothing accepted, sent or waited for; a retry asks again."""
+    return argument_refusal(ctx, "QUIZ_MEMBERSHIP_UNAVAILABLE", [f"{what}; retry when storage is available."],
+                            effect="The question was not accepted or sent; no wait was selected.")
 
 
 def _escalate(
@@ -745,7 +752,7 @@ def _escalate(
                 + (f" ({ignored_bound.strip().rstrip('.')})" if ignored_bound else ""))
 
     # Root task: the owner gets a typed quiz card.
-    from ouroboros.owner_quiz import record_asked
+    from ouroboros.owner_quiz import asked_or_full, record_asked
 
     fingerprint = ""
     if origin is not None or request_id:
@@ -768,6 +775,22 @@ def _escalate(
         from ouroboros.contracts.chat_id_policy import WEB_UI_CHAT_ID
         card_chat_id = WEB_UI_CHAT_ID
     host_facts = _quiz_host_facts(ctx, canonical_root, task_id, card_chat_id)
+    from ouroboros.mermaid_repair import authoring_step, delivered_fields, unshown  # identity keeps the author's words
+    from ouroboros.store import StoreError
+    repairable = unshown([payload.get("question"), payload.get("stake")],  # asked before or no room: never repaired
+                         lambda: asked_or_full(canonical_root, task_id, quiz_id), unreadable=StoreError)
+    if repairable is None:  # unread is not unasked: the ask's own refusal, before any repair or registration
+        return _questions_unavailable(ctx, "Whether this question was already asked could not be read")
+    if repairable:
+        step = f"quiz:{quiz_id}" if fingerprint else authoring_step(ctx, emission=True)
+        try:
+            payload = {**payload, **delivered_fields(ctx, {name: payload[name] for name in ("question", "stake")
+                                                           if payload.get(name)}, step=step)}  # one request for both
+        except Exception as met:  # met before the question: the materials it already kept stay the task's
+            if getattr(met, "effect_not_started", False) and material_refs:
+                met.effect_not_started = ("the materials it retained (" + ", ".join(
+                    str(ref.get("name")) for ref in material_refs) + ") stay registered with this task")
+            raise
     question_text = payload["question"]
     asked = record_asked(
         canonical_root, task_id,
@@ -792,9 +815,7 @@ def _escalate(
             return argument_refusal(ctx, "QUIZ_REQUEST_CONFLICT", [problem],
                                     effect="The original question is unchanged; no new question or wait was selected.")
         if asked["refused"] == "owner_questions_unavailable":
-            return argument_refusal(ctx, "QUIZ_MEMBERSHIP_UNAVAILABLE",
-                ["The current-question address could not be registered; retry when storage is available."],
-                effect="The question was not accepted or sent; no wait was selected.")
+            return _questions_unavailable(ctx, "The current-question address could not be registered")
         if wait_for_answer:
             return ("⚠️ ESCALATE_UNAVAILABLE: the task already has the maximum number "
                     "of open owner questions. No default answer or wait was selected.")
@@ -809,9 +830,9 @@ def _escalate(
         "type": "send_quiz",
         "chat_id": card_chat_id,
         "quiz_id": quiz_id,
-        "question": question_text,
+        "question": asked["question"],  # the stored words, as its card and every retry say them
         "options": payload["options"],
-        "stake": payload["stake"],
+        "stake": asked["stake"],
         "assumption": payload["assumption"],
         "state": "open",
         "task_id": task_id,

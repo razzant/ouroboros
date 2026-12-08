@@ -595,7 +595,7 @@ def _subtree_progressing(task_id: str, now: float, idle_timeout: float) -> bool:
 
 def _has_pending_descendant(task_id: str) -> bool:
     """True if any PENDING (queued, not yet assigned) task is a descendant of task_id. A
-    parent whose children are merely WAITING for worker capacity (saturation / project lease)
+    parent whose children are merely WAITING for worker capacity (saturation / a folder lane)
     is not idle/stuck — spare it (bounded by Stop, deadline, budget and any absolute ceiling) so it can integrate
     them once they run."""
     return bool(task_id) and task_id in _tree_activity().queued
