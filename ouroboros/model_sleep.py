@@ -839,9 +839,11 @@ def _own_lane_folder(ctx: Any) -> str:
 def _cold_sleep_words(ctx: Any, chosen: Dict[str, Any]) -> str:
     """What a cold sleep without accepted custody gives up with its process, said in every arming answer
     (``gives_up``): a root's folder's turn (``_own_lane_folder``), a root's retry included, as its lineage tells a
-    root (``task_results.resolve_ctx_lineage``); a helper whose sleep names nothing and set no clock is closed if its
-    work ends while it sleeps (``supervisor.ended_work_helpers``, the same lineage test), its saved words and files
-    kept."""
+    root (``task_results.resolve_ctx_lineage``), only where its process holds one: a turn on the conversation lane
+    holds no folder lane (``execution_owner``, as the warm rule reads it); a helper whose sleep names nothing and set
+    no clock is closed if its work ends while it sleeps (``supervisor.ended_work_helpers``, the same lineage test), its
+    saved words and files kept."""
+    from ouroboros.task_carrier import LANE_CONVERSATION, execution_owner
     from ouroboros.task_results import resolve_ctx_lineage
 
     lineage = resolve_ctx_lineage(ctx)
@@ -851,7 +853,7 @@ def _cold_sleep_words(ctx: Any, chosen: Dict[str, Any]) -> str:
             return ""
         return ("If your work ends while you sleep, you are closed with it and your saved words and files are kept; "
                 "name your parent's task or set a wake time to be woken instead.")
-    folder = _own_lane_folder(ctx)
+    folder = "" if execution_owner(ctx).get("lane") == LANE_CONVERSATION else _own_lane_folder(ctx)
     return (f"The turn in your folder {folder} goes with this process unless a writing helper of yours still runs: "
             "another work may write there before you wake (commit first, or sleep warm to keep it).") if folder else ""
 

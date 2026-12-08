@@ -278,7 +278,8 @@ def test_the_arming_answer_says_the_sleep_as_the_work_line_does_and_a_cold_root_
     """One wording (#4536): the armed answer says what wakes the sleep in the work line's clauses, a task named by the
     id the mind gave it ("Selected mail wakes you" is gone). A root's cold sleep says its recorded folder's turn goes
     with its process (``gives_up``), a root's retry too: its lineage, not its physical id, makes it a root; a warm
-    sleep, a helper's sleep and a root without a recorded folder say nothing of it."""
+    sleep, a helper's sleep, a root without a recorded folder and a turn on the conversation lane, which holds no
+    folder's turn (Astra r2 Important #2), say nothing of it."""
     from ouroboros import model_sleep
     from ouroboros.tools.control_task_results import _await_messages
 
@@ -303,6 +304,11 @@ def test_the_arming_answer_says_the_sleep_as_the_work_line_does_and_a_cold_root_
                    for mode in ("warm", "cold")), "no recorded folder: nothing to give up"
     ctx.project_id, ctx.workspace_root, ctx.workspace_mode = "room-a", str(tmp_path / "folder"), "external"
     assert folder in note(mode="cold", tasks=["named"]) and folder not in note(mode="warm", tasks=["named"])
+    ctx.task_metadata["_execution_owner"] = {"kind": "direct", "lane": "conversation"}
+    assert folder not in note(mode="cold", tasks=["named"]), "a conversation-lane turn holds no folder's turn"
+    ctx.task_metadata["_execution_owner"] = {"kind": "pooled", "lane": "project"}
+    assert folder in note(mode="cold", tasks=["named"]), "a pooled root's does"
+    del ctx.task_metadata["_execution_owner"]
     closed = "If your work ends while you sleep, you are closed with it"
     ctx.task_id, ctx.root_task_id = "sleeper-2", "sleeper"  # a restored retry of the root: a new physical id
     ctx.task_metadata.update(root_task_id="sleeper", delegation_role="root", original_task_id="sleeper",
