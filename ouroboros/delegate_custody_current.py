@@ -247,7 +247,7 @@ def open_work_custody(root):
     """Activity's open runs and ordinary unbound starts at the same read boundary.
 
     Closed/refused history is not fetched. STARTED removes the request and inserts the run in one commit.
-    An unbound request is not an observed run; only a lookup-only decision in the open set supplies Stop custody.
+    An unbound request is not an observed run and supplies no Stop custody, lookup-only decision or not.
     """
     from ouroboros.delegate_registration_policy import review_owned_source
 
@@ -368,35 +368,6 @@ def _cascade_members(txn, target):
         "JOIN tasks AS t INDEXED BY tasks_parent ON t.parent_task_id=branch.id) SELECT id FROM branch", (target,))}
 
 
-def _cascade_requests(txn, target, members):
-    from ouroboros.store_hot_facts import VERSION, own_document, tree_requests
-
-    if int(txn.meta("schema_version") or VERSION) >= VERSION:
-        tree, role = txn.row(target, "root_task_id", "delegation_role") or (None, None)
-        if not tree or (tree == target and role != "root"):
-            # The derived root defaults to the task itself. An old helper that never
-            # stated a root can still own a request indexed under its actual tree.
-            document, _ = own_document(target, txn.body_text(target))
-            if document:
-                meta = document.get("metadata")
-                tree = document.get("root_task_id") or (meta.get("root_task_id") if isinstance(meta, dict) else None)
-            else:
-                tree = None
-        if isinstance(tree, str) and tree:
-            # A request without a stated root is indexed by its owner. The empty
-            # bucket includes damaged requests whose owner cannot be read.
-            for _, _, facts in tree_requests(txn, tree, "", *members):
-                yield facts
-            return
-    # Without a tree index or lineage, only the open requests themselves can
-    # answer. Never infer absence from an unreadable or missing task result.
-    for row in txn.conn.execute(
-        "SELECT facts FROM obligations WHERE set_name='custody_open' AND "
-        "CASE WHEN json_valid(facts) THEN json_type(facts, '$.resume_decisions')='object' ELSE 1 END"
-    ):
-        yield json_loads(row[0])
-
-
 def _cascade_runs(txn, target, members):
     owners = "task_id IN (SELECT value FROM json_each(?))"
     where, params = _selected(txn,
@@ -421,22 +392,12 @@ def cascade_open_runs(root, target):
 
 
 def cascade_work_open(root, target):
-    """One snapshot across pending → STARTED, for both Stop admission and its physical postcondition."""
+    """One snapshot of the tree's open bound runs, for both Stop admission and its physical postcondition.
+    An accepted start no run answers is a fact on its task, not Stop custody."""
     if not target:
         return False
     with store.open_store(root, write=False) as txn:
-        members = _cascade_members(txn, target)
-        if next(_cascade_runs(txn, target, members), None) is not None:
-            return True
-        for facts in _cascade_requests(txn, target, members):
-            decisions = facts.get("resume_decisions")
-            if isinstance(decisions, dict) and decisions:
-                request = facts.get("request")
-                if not isinstance(request, dict) or not (request.get("task_id") or request.get("root_task_id")):
-                    raise ValueError("accepted delegated start has no task or tree")
-                if request.get("task_id") in members or request.get("root_task_id") == target:
-                    return True
-        return False
+        return next(_cascade_runs(txn, target, _cascade_members(txn, target)), None) is not None
 
 
 def tree_unbound_starts(root, tree: str) -> list:
