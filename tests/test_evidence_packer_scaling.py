@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 import pytest
 
-from ouroboros import evidence_packer as packer, evidence_packs as packs, maintenance, obligations, observability, store, usage_store
+from ouroboros import evidence_packer as packer, evidence_packs as packs, maintenance, obligations, observability, store, task_source_store as tss, usage_store
 from supervisor import terminal_delivery
 from tests.test_evidence_pack_lock_holds import _HookedUnlinks
 from tests.test_evidence_packs import _blob, _handle_path, _result, _task
@@ -263,10 +263,10 @@ def test_a_sharer_resumed_after_the_census_reads_its_shared_blob_from_the_pack(r
         report = packer.run_pass(root)
     assert report["faults"] == 0 and (report["packed"], report["unlinked"], report["kept"]) == (2, 2, 0)
     assert packs.blob_bytes(root, refs[0]) == raw and packs.blob_bytes(root, other[0]) == raw
-    assert len(packs.published_generations(root, "other")) == 1 and _handle_path(root, "other", other_handle).exists()
+    assert len(packs.published_generations(root, "other")) == 1 and (_handle_path(root, "other", other_handle).exists() or tss.get_source_info(root, "other", other_handle["path"]) is not None)
     _result(root, "other")
     assert packer.run_pass(root)["faults"] == 0
-    assert not _handle_path(root, "other", other_handle).exists() and packs.blob_bytes(root, other[0]) == raw
+    assert not _handle_path(root, "other", other_handle).exists() and tss.get_source_info(root, "other", other_handle["path"]) is None and packs.blob_bytes(root, other[0]) == raw
 
 
 def test_a_manifest_the_candidate_writes_during_its_unlink_keeps_it_owed_until_packed(root, monkeypatch):
@@ -374,7 +374,7 @@ def test_production_shaped_backfill_packs_every_terminal_task_beside_live_sharer
         assert pathlib.Path(ref["path"]).exists(), sharer  # kept loose for the live sharer
     for sharer in shared:
         assert not packs.published_generations(root, sharer)
-        assert all(pathlib.Path(ref["path"]).exists() for ref in refs[sharer]) and _handle_path(root, sharer, handles[sharer]).exists()
+        assert all(pathlib.Path(ref["path"]).exists() for ref in refs[sharer]) and (_handle_path(root, sharer, handles[sharer]).exists() or tss.get_source_info(root, sharer, handles[sharer]["path"]) is not None)
 
 
 # ---- the census after the first pass: the rows written terminal since, never the history ------------

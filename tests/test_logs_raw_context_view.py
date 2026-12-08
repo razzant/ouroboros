@@ -121,7 +121,6 @@ def test_the_producers_own_retention_failure_is_one_whole_plain_row(tmp_path):
     """The producer cannot write its receipt (a read-only checkpoint directory, a real OSError): its final event
     keeps every structure inline, declares nothing, and Raw serves that row's own public projection, whole."""
     import os
-    import shutil
 
     from ouroboros.artifacts import task_artifact_dir_path
     from ouroboros.loop_round_limits import _CompactionRoundContext, _run_authored_context_view
@@ -143,25 +142,26 @@ def test_the_producers_own_retention_failure_is_one_whole_plain_row(tmp_path):
 
     # The same view in a separate root names its compaction checkpoint; the store is write-once, so the
     # served root holding those exact bytes is not rewritten, and only the receipt write meets the refusal.
+    from ouroboros.artifacts import read_actor_source_bytes
     dry, _ = view(tmp_path / "dry")
-    checkpoint = json.loads((task_artifact_dir_path(tmp_path / "dry", task_id) / dry["receipt_source"]["path"])
-                            .read_bytes())["receipt"]["checkpoint_ref"]
+    checkpoint = json.loads(read_actor_source_bytes(tmp_path / "dry", task_id, dry["receipt_source"]))["receipt"]["checkpoint_ref"]
     drive = tmp_path / "served"
     folder = task_artifact_dir_path(drive, task_id, create=True) / "source_handles" / "context_checkpoints"
     folder.mkdir(parents=True)
-    shutil.copyfile(task_artifact_dir_path(tmp_path / "dry", task_id) / checkpoint["path"],
-                    task_artifact_dir_path(drive, task_id) / checkpoint["path"])
-    os.chmod(folder, 0o500)
+    (task_artifact_dir_path(drive, task_id) / checkpoint["path"]).write_bytes(
+        read_actor_source_bytes(tmp_path / "dry", task_id, checkpoint))
+    sh_dir = folder.parent
+    os.chmod(sh_dir, 0o500)
     try:
         try:
-            (folder / ".probe").write_bytes(b"")
+            (sh_dir / ".probe").write_bytes(b"")
         except OSError:
             pass
         else:
             pytest.skip("this platform or user writes into a 0500 directory")
         event, notice = view(drive)
     finally:
-        os.chmod(folder, 0o700)
+        os.chmod(sh_dir, 0o700)
     assert event["status"] == "applied" and event["checkpoint_ref"]["sha256"] == checkpoint["sha256"]
     assert '"receipt_source": "unavailable"' in notice, "the model was told the receipt was not retained"
     assert "receipt_source" not in event and "at_source" not in event, "nothing is declared behind a receipt"
@@ -277,10 +277,12 @@ def test_a_receipt_that_does_not_match_leaves_the_stored_event_readable_with_an_
     http = client(tmp_path)
     row = context_row(preview(http))
     if damage == "receipt_bytes":
-        from ouroboros.artifacts import task_artifact_dir_path
+        from ouroboros import task_source_store as tss
 
-        target = task_artifact_dir_path(tmp_path, "view-task", create=False) / source["path"]
-        target.write_bytes(target.read_bytes().replace(b'"u2"', b'"u3"'))
+        rel = str(source["path"])
+        raw = tss.get_source_bytes(tmp_path, "view-task", rel)
+        tss.delete_source(tmp_path, "view-task", rel)
+        tss.put_source(tmp_path, "view-task", rel, raw.replace(b'"u2"', b'"u3"'), category="context_checkpoints", source_id="bad")
     response = read(http, row)
     assert response.status_code == 200, response.text
     page = response.json()
@@ -291,14 +293,15 @@ def test_a_receipt_that_does_not_match_leaves_the_stored_event_readable_with_an_
 
 
 def test_a_missing_receipt_is_an_explicit_gap_over_the_still_readable_stored_event(tmp_path):
-    from ouroboros.artifacts import task_artifact_dir_path
+    from ouroboros import task_source_store as tss
 
     event, source = stored_event(tmp_path)
     http = client(tmp_path)
     row = context_row(preview(http))
-    path = task_artifact_dir_path(tmp_path, "view-task", create=False) / source["path"]
-    kept = path.read_bytes()
-    path.unlink()
+    rel = str(source["path"])
+    kept = tss.get_source_bytes(tmp_path, "view-task", rel)
+    assert isinstance(kept, bytes)
+    tss.delete_source(tmp_path, "view-task", rel)
     response = read(http, row)
     assert response.status_code == 200, response.text
     page = response.json()
@@ -308,17 +311,17 @@ def test_a_missing_receipt_is_an_explicit_gap_over_the_still_readable_stored_eve
     whole = read(http, row, download=1)
     assert whole.content == page["text"].encode() and whole.headers["x-ouroboros-raw-unavailable"].startswith("receipt_unavailable")
     # The receipt back: the complete reconstruction is a different body, so a reader pinned to the first is told so.
-    path.write_bytes(kept)
+    tss.put_source(tmp_path, "view-task", rel, kept, category="context_checkpoints", source_id="receipt")
     complete = read(http, row).json()
     assert complete["unavailable_fields"] == [] and complete["sha256"] != page["sha256"]
     assert complete["source"] == page["source"]
 
 
 def test_a_reconstruction_with_nothing_absent_reads_no_receipt(tmp_path):
-    from ouroboros.artifacts import task_artifact_dir_path
+    from ouroboros import task_source_store as tss
 
     _, source = stored_event(tmp_path, source_refs=["final"], selected_unit_ids=["final"])
-    (task_artifact_dir_path(tmp_path, "view-task", create=False) / source["path"]).unlink()
+    tss.delete_source(tmp_path, "view-task", source["path"])
     http = client(tmp_path)
     page = read(http, context_row(preview(http))).json()
     assert (page["representation"], page["unavailable_fields"], page["unavailable_reason"]) == ("reconstructed", [], "")

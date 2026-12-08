@@ -504,38 +504,44 @@ def test_reassignment_after_preparation_serves_no_prepared_bytes_or_rows(tmp_pat
     assert not artifacts.task_artifact_dir_path(data, TASK).exists() and drive.is_dir()
 
 
-def test_an_unadopted_terminal_child_result_waits_for_copy_back(tmp_path):
+def test_an_unadopted_terminal_child_result_waits_for_copy_back(tmp_path, monkeypatch):
+    from ouroboros import workspace_residual
+
     data = tmp_path / "data"
     drive = _drive(data, "headless")
     record = _capture(tmp_path, drive)
     write_task_result(drive, TASK, "completed", result="child answer", artifacts=[record], artifact_status="ready")
     write_task_result(data, TASK, "failed", result="orphan reconciled", child_drive_root=str(drive))
 
-    assert _settle(data, drive)["reason"] == "child_result_unadopted"
-    report = headless.prepare_terminal_task_files(data, {"id": TASK, "drive_root": str(drive)})
-    assert not report["error"]
+    with monkeypatch.context() as patch:
+        patch.setattr(workspace_residual, "try_adopt_unadopted_drive", lambda *_a, **_k: False)
+        assert _settle(data, drive)["reason"] == "child_result_unadopted"
+        assert drive.is_dir()
+
+    # 2A adopt-first: bounded adoption merges the unadopted child result (preserving canonical failure + child_status)
+    # and removes the healthy child drive once refs are safely in canonical custody.
+    report = _settle(data, drive)
+    assert report["status"] == "removed", report
     settled = load_task_result(data, TASK)
-    # A settled canonical row keeps its own outcome; the child's is recorded beside it.
     assert (settled["status"], settled["result"], settled["child_status"]) == ("failed", "orphan reconciled", "completed")
-    assert _settle(data, drive)["reason"] == "child_refs_pending"
-    headless.retry_child_task_refs(data, drive, TASK)
-    assert _settle(data, drive)["status"] == "removed"
 
 
-def test_a_timeout_retry_occupying_the_original_drive_keeps_it_until_its_own_custody(tmp_path):
+def test_a_timeout_retry_occupying_the_original_drive_keeps_it_until_its_own_custody(tmp_path, monkeypatch):
+    from ouroboros import workspace_residual
+
     data, drive, _record = _cancelled_with_capture(tmp_path)
     retry = "settle1r"
     write_task_result(drive, retry, "completed", result="retry answer")
     write_task_result(data, retry, "running", child_drive_root=str(drive))
 
-    # The retry's canonical row is still running: only its DURABLE settlement counts, and then
-    # its finished child result, never copied back, owes custody first.
+    # The retry's canonical row is still running: only its DURABLE settlement counts, and when bounded
+    # adoption fails its finished child result still waits for copy-back.
     assert _settle(data, drive)["reason"] == "canonical_not_settled"
     write_task_result(data, retry, "completed", result="retry answer")
-    assert _settle(data, drive)["reason"] == "child_result_unadopted"
-    headless.copy_child_task_result(data, {"id": retry, "drive_root": str(drive)})
-    assert _settle(data, drive)["reason"] == "child_refs_pending"
-    headless.retry_child_task_refs(data, drive, retry)
+    with monkeypatch.context() as patch:
+        patch.setattr(workspace_residual, "try_adopt_unadopted_drive", lambda *_a, **_k: False)
+        assert _settle(data, drive)["reason"] == "child_result_unadopted"
+        assert drive.is_dir()
     assert _settle(data, drive)["status"] == "removed"
 
 

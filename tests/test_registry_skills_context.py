@@ -485,9 +485,10 @@ def test_registry_outline_keeps_written_entries_after_a_valid_tilde_fence(tmp_pa
         measure=lambda addressed: view_tokens(addressed.get("registry", part.full_text)),
         window=1000, reserve=0, ratio=1, saving=0, root=str(tmp_path), task_id=ctx.task_id)
     assert [row["section_id"] for row in receipts] == ["registry"]
+    from tests._source_store_helpers import read_retained_source_bytes
+
     shown = section_views([part], receipts)["registry"]
-    retained = tmp_path / "task_results/artifacts" / ctx.task_id / receipts[0]["source_ref"]["path"]
-    assert retained.read_bytes() == part.full_text.encode("utf-8")
+    assert read_retained_source_bytes(tmp_path, ctx.task_id, receipts[0]["source_ref"]) == part.full_text.encode("utf-8")
     [bounds] = re.findall(r"next-source — lines (\d+-\d+)", shown)
     first, last = map(int, bounds.split("-"))
     entry = _run(ctx, receipts[0]["reader"].replace(")", f", start_line={first}, max_lines={last - first + 1})"))

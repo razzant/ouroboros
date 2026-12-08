@@ -645,8 +645,9 @@ def test_the_record_route_serves_only_this_tasks_own_old_acceptance_record(tmp_p
         for path in forged:
             assert get(path).status_code == 404, path
         assert get(ref["path"], name="other.json").status_code == 404, "the name must be the record's own"
-        stored = artifacts.task_artifact_dir_path(tmp_path, "applied") / ref["path"]
-        stored.write_bytes(stored.read_bytes().replace(b"answer A", b"answer B"))
+        from tests._source_store_helpers import corrupt_retained_source, read_retained_source_bytes
+
+        corrupt_retained_source(tmp_path, "applied", ref, read_retained_source_bytes(tmp_path, "applied", ref).replace(b"answer A", b"answer B"))
         assert get(ref["path"]).status_code == 404, "altered bytes fail their digest"
 
 
@@ -682,8 +683,9 @@ def test_an_old_records_debt_pinned_source_still_downloads_and_stays_exact(tmp_p
         projected = review_source_projection(tmp_path, "indebted", ref["sha256"], 0, len(owed))
         assert projected.get("text") == owed and projected["source_ref"] == ref, projected
         assert review_source_projection(tmp_path, "other", ref["sha256"], 0, len(owed))["status"] == "unavailable"
-        stored = artifacts.task_artifact_dir_path(tmp_path, "indebted") / ref["path"]
-        stored.write_bytes(b"another text")
+        from tests._source_store_helpers import corrupt_retained_source
+
+        corrupt_retained_source(tmp_path, "indebted", ref, b"another text")
         assert client.get(f"/api/tasks/indebted/artifacts/{pathlib.PurePosixPath(ref['path']).name}",
                           params={"source": ref["path"]}).status_code == 404, "altered bytes fail their digest"
         assert review_source_projection(tmp_path, "indebted", ref["sha256"], 0, len(owed))["status"] == "unavailable"

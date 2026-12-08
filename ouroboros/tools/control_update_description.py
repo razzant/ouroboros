@@ -109,7 +109,7 @@ def _file_text(ctx: ToolContext, text_file: Any) -> Tuple[str, Dict[str, Any]]:
     _normalize_dispatch_path_args_result(ctx, "read_file", address)
     root, path = normalize_root(address["root"] or "active_workspace"), address["path"]
     try:
-        target = build_resolved_resource_binding(ctx, root=root, operation="read", path=path).target_path
+        target = build_resolved_resource_binding(ctx, root=root, operation="read", path=path, allow_virtual=False).target_path
     except (OSError, RuntimeError, TypeError, ValueError) as exc:
         raise PermissionError(str(exc) or type(exc).__name__) from exc
     if refusal := _read_refusal(ctx, target):
