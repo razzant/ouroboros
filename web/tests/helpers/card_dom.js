@@ -1,8 +1,8 @@
 // A small DOM double for the living-card modules (card_components.js, card_frames.js, chat_cards.js): it parses the
 // markup they and widget_render.js write (tags, attributes, text, entities), keeps live dataset/classList/hidden/
 // disabled views of the attributes, supports the keyed in-place patch (childNodes, cloneNode, insertBefore, a
-// template's content), compound selectors (tag, .class, [attr], [attr="v"], lists) and bubbling events with an
-// AbortSignal. Real engines, layout and frames are checked in the browser lane.
+// template's content, node equality, attribute names), compound selectors (tag, .class, [attr], [attr="v"], lists)
+// and bubbling events with an AbortSignal. Real engines, layout and frames are checked in the browser lane.
 const VOID = new Set(['input', 'img', 'br', 'meta', 'source', 'hr', 'link']);
 const decode = (text) => text.replace(/&(amp|lt|gt|quot|#39);/g, (_all, name) => ({ amp: '&', lt: '<', gt: '>', quot: '"', '#39': "'" })[name]);
 const encode = (text) => String(text).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
@@ -25,6 +25,7 @@ export class TextNode {
     get textContent() { return this.nodeValue; }
     get nextSibling() { const list = this.parentNode?.childNodes || []; return list[list.indexOf(this) + 1] || null; }
     cloneNode() { return new TextNode(this.nodeValue, this.ownerDocument); }
+    isEqualNode(other) { return other?.nodeType === 3 && other.nodeValue === this.nodeValue; }
     remove() { this.parentNode?.removeChild(this); }
     serialize() { return encode(this.nodeValue); }
 }
@@ -76,6 +77,13 @@ export class Element {
     set disabled(value) { if (value) this.attrs.set('disabled', ''); else this.attrs.delete('disabled'); }
     get attributes() { return [...this.attrs].map(([name, value]) => ({ name, value })); }
     getAttribute(name) { return this.attrs.has(name) ? this.attrs.get(name) : null; }
+    getAttributeNames() { return [...this.attrs.keys()]; }
+    // As the engine's: the same tag, attributes and child nodes, one by one (a text node by its words).
+    isEqualNode(other) {
+        const attrs = (node) => JSON.stringify([...node.attrs].sort());
+        return other?.nodeType === 1 && other.tagName === this.tagName && attrs(other) === attrs(this)
+            && other.childNodes.length === this.childNodes.length && this.childNodes.every((node, at) => node.isEqualNode(other.childNodes[at]));
+    }
     setAttribute(name, value) { this.attrs.set(name, String(value)); }
     hasAttribute(name) { return this.attrs.has(name); }
     removeAttribute(name) { this.attrs.delete(name); }

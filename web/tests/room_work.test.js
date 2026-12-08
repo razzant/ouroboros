@@ -10,7 +10,7 @@ import { installDom, restoreDom } from './chat_dom_fixture.js';
 import { createHostStart } from '../modules/host_starting_status.js';
 import { createStateSnapshotSequencer } from '../modules/state_snapshots.js';
 import { applyPayload, currentPayload, setMissTransport } from '../modules/i18n.js';
-import { createTaskEpisodes } from '../modules/task_episodes.js';
+import { createTaskEpisodes, namedFacts } from '../modules/task_episodes.js';
 import { SERVER_CASES, projection, room, work } from './work_fixture.js';
 const work_ = work;  // a test-local name where `work` is a mounted list
 
@@ -500,11 +500,15 @@ test('a row names its card\'s coined name first, then its work\'s own name; a ho
         const messages = node('div', 'chat-messages', page);
         const card = node('div', 'chat-live-block', messages);
         const record = { root: card, groupId: 't-run', suggestedName: 'Compare the cited pages' };
-        let ready = true;
+        let ready = true, workName = 'Source comparison';
+        const pendingSuggestedNames = new Map();
+        let runTitle, workAttempt = 1;
         shade = createRoomWork({ page, statusBadge: badge, messagesDiv: messages, ws: { isConnected: () => true },
-            reading: { cancel() {}, scroll() {} }, works: () => workState([running('t-run', { name: 'Source comparison' })],
-                room('working')), liveCardRecords: new Map([['t-run', record]]), pendingSubmissions: new Map(),
-            hostReady: () => ready });
+            reading: { cancel() {}, scroll() {} }, works: () => reconcileWorkState(emptyWorkState(), {
+                ...projection(1, [running('t-run', { name: workName })], room('working')), supervisor_ready: true,
+                active_chat_activities: [{ activity_id: 't-run', task_attempt: workAttempt, run_title: runTitle }],
+            }, 1), liveCardRecords: new Map([['t-run', record]]), pendingSubmissions: new Map(),
+            hostReady: () => ready, pendingSuggestedNames });
         titleRow.children.find((el) => el.classList.contains('rw-trigger')).click();
         const list = header.children.find((el) => el.classList.contains('rw-shade-anchor')).children[0].querySelector('.rw-list');
         const row = () => list.children.find((el) => el.dataset.id === 't-run');
@@ -523,7 +527,35 @@ test('a row names its card\'s coined name first, then its work\'s own name; a ho
         ready = true;
         shade.update();
         assert.deepEqual([row().dataset.tone, more()], ['live', 1]);
-    } finally { shade?.destroy(); restoreDom(prior); }
+        // A task_named may arrive while the room still has neither a card name nor a named census row.
+        setMissTransport(() => Promise.resolve(null));
+        applyPayload({ language: 'ru', english: false, entries: { 'code:task.title.own_time': { text: 'Своё время' } } });
+        workName = '';
+        // Before the first census name, the notification's own stamped words are still usable.
+        pendingSuggestedNames.set('t-run', namedFacts(undefined, 'Own time', undefined, false, { own_time_title: true }));
+        shade.update();
+        assert.equal(name(), 'Своё время');
+        workName = 'Own time';
+        // Now the unnumbered notification cannot vouch for the origin of census work.name.
+        shade.update();
+        assert.equal(name(), 'Own time');
+        runTitle = { text: 'Own time', task_attempt: 1, own_time_title: true };
+        shade.update();
+        assert.equal(name(), 'Своё время');
+        workAttempt = 2;
+        shade.update();
+        assert.equal(name(), 'Own time', 'another attempt cannot lend its host provenance');
+        runTitle = { text: 'Own time', task_attempt: 2 };  // identical, but authored
+        shade.update();
+        assert.equal(name(), 'Own time');
+        workName = '';
+        runTitle = undefined;
+        shade.update();
+        assert.equal(name(), 'Own time', 'an old early stamp cannot name a resumed attempt as a host title');
+        pendingSuggestedNames.set('t-run', namedFacts(pendingSuggestedNames.get('t-run'), 'Own time'));
+        shade.update();
+        assert.equal(name(), 'Own time');
+    } finally { applyPayload({ language: '', english: true, entries: {} }); shade?.destroy(); restoreDom(prior); }
 });
 
 test('the one mark after the word is the room\'s shape, in the owner\'s hue while the owner\'s move stands, Online\'s own dot at rest', () => {

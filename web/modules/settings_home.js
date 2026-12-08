@@ -42,7 +42,8 @@ import { readStateSnapshot } from './state_snapshots.js';
 import { paintStatusMark, statusMarkHtml } from './status_mark.js';
 import { formatBytes } from './storage_format.js';
 import { availableSubagentsLoadValue } from './subagents_settings.js';
-import { updateVerdict } from './updates.js';
+import { afterChannelSave, channelRowSaved, heldStatusOutranks, overUnreadStatus, shareStatusRead, updateReadTicket } from './update_status.js';
+import { updateRowAnswer, updateVerdict } from './updates.js';
 import { escapeHtmlAttr as escapeHtml } from './utils.js';
 
 export { isDoorId };
@@ -182,13 +183,7 @@ function extensionsWords(skills, tools, pageModules) {
 }
 
 function updateWords(update) {
-    const verdict = updateVerdict(update);
-    const words = { unchecked: NOT_CHECKED, check_failed: 'Could not check', unmanaged: 'Managed updates unavailable' }[verdict.state];
-    const waits = ['available', 'available_unsafe'].includes(verdict.state);
-    // An update that waits says what it brings (`163 new changes`, `7.10.2 → 7.11.0`): the row's name says Updates and
-    // its mark that it waits, so a list's one line keeps the number whole.
-    const headline = String(verdict.headline || '').replace(/\.$/, '');
-    return { text: words ? fmt(words) : waits ? headline.replace(/^Update available:\s*/, '') : headline, owner: waits };
+    return updateRowAnswer(updateVerdict(update));
 }
 
 const START_WORDS = { on: 'Starts at sign-in', off: 'Starts by hand', other_copy: 'Another copy starts at sign-in', disabled_by_os: 'Start at sign-in is off in the system' };
@@ -235,7 +230,8 @@ export function homeAnswers(facts = {}) {
         const owner = consciousnessMark(snapshot).hue === 'owner';
         // A row holds one line: the position's short words when a linked Ouroboros makes the whole longer.
         const position = snapshot.positionShort ? tr(snapshot.positionShort, snapshot.positionShort) : headline.position;
-        return { text: owner || !position ? headline.text : position, owner };
+        const showDetail = owner || !position;
+        return { text: showDetail ? headline.text : position, owner, ...(showDetail && headline.composed ? { composed: true } : {}) };
     });
     say('dashboard:evolution', state, (s) => fmt(s.evolution_enabled === true ? 'On' : s.evolution_enabled === false ? 'Off' : 'State unknown'));
     say('page:circles', places, (p) => (Array.isArray(p.places) ? count(p.places.length, '{n} place', '{n} places') : fmt(NOT_CHECKED)));
@@ -469,6 +465,7 @@ export function mountSettingsHome(root, { open, ctx = {}, store = claudexorStatu
     let busy = '';
     let needsHtml = '';
     let hidden = true;          // off screen until the shell shows it (`refresh`); off screen it starts no read
+    let updateTicket = 0;       // the issue order of the update status `facts.update` holds (updateReadTicket)
     const flights = new Map();  // a source -> its read in flight: `{ controller, again }`
 
     // The card's readiness, by the header's own reducer: a body that states nothing (or a failed read) keeps what the
@@ -568,7 +565,18 @@ export function mountSettingsHome(root, { open, ctx = {}, store = claudexorStatu
         tools: () => refreshStatus({ join: true }),
         skills: (signal) => readSkills({ signal }),
         places: (signal) => fetchJson('/api/places', { cache: 'no-store', signal }),
-        update: (signal) => apiClient.updateStatus({ signal }),
+        // The update status is the version row's and the Updates page's too (update_status.js shareStatusRead): the home's
+        // own answer is ordered like theirs (heldStatusOutranks; a save of the channel counts as a reading), and one the
+        // server could not read leaves the check the home knew (overUnreadStatus). A read that failed outright is no
+        // reading: it leaves what the home holds and outranks no answer asked before it ("Not checked" where none stood).
+        update: async (signal) => {
+            const ticket = updateReadTicket();
+            const status = await apiClient.updateStatus({ signal }).catch(() => null);
+            if (!status || signal?.aborted || heldStatusOutranks(facts.update, updateTicket, status, ticket)) return facts.update;
+            updateTicket = ticket;
+            shareStatusRead(status, ticket, 'home');
+            return overUnreadStatus(facts.update, status);
+        },
         storage: (signal) => fetchJson('/api/storage', { cache: 'no-store', signal }),
         autostart: (signal) => apiClient.desktopAutostart({ signal }),
         // The roster and the windows the engine last observed, as Costs reads them: it starts and refreshes nothing.
@@ -681,6 +689,8 @@ export function mountSettingsHome(root, { open, ctx = {}, store = claudexorStatu
     // with the other sources of its page's row (an entry's write names its row, not its page).
     const onSaved = (event) => {
         const { page, row } = event.detail || {};
+        // A new update channel: nothing the left one said stands here either (afterChannelSave), and no read asked before it.
+        if (channelRowSaved(event.detail)) { facts.update &&= afterChannelSave(facts.update); updateTicket = updateReadTicket(); }
         renew(['settings', ...(rowAt(page ?? [...ROWS, ...HAND_WRITTEN].find((each) => each.id === row)?.page)?.reads || [])]);
     };
     // Where the owner is in Settings. A door leaves Settings before its destination is shown, so its source is not
@@ -694,6 +704,13 @@ export function mountSettingsHome(root, { open, ctx = {}, store = claudexorStatu
         if (left) renew(left.reads);
     };
     const onPlaces = () => renew(['places']);
+    // Another surface's whole read of the update status speaks here as the home's own would (heldStatusOutranks).
+    const onUpdateRead = ({ detail = {} }) => {
+        if (detail.source === 'home' || heldStatusOutranks(facts.update, updateTicket, detail.status, detail.ticket)) return;
+        facts.update = detail.status;
+        updateTicket = detail.ticket;
+        if (!hidden) paint();
+    };
     const onTools = (event) => {
         if (hidden || !root.getClientRects?.().length) return;
         facts.tools = event.detail;
@@ -730,6 +747,7 @@ export function mountSettingsHome(root, { open, ctx = {}, store = claudexorStatu
     searchEl.addEventListener('input', onType);
     globalThis.window?.addEventListener?.('ouro:settings-updated', onSaved);
     globalThis.window?.addEventListener?.(PLACES_CHANGED_EVENT, onPlaces);
+    globalThis.window?.addEventListener?.('ouro:update-status-read', onUpdateRead);
     globalThis.window?.addEventListener?.('ouro:mcp-status-updated', onTools);
     globalThis.window?.addEventListener?.('ouro:settings-page-shown', onWhere);
     const DEVICE_EVENTS = ['click', 'keydown', 'change'];
@@ -767,6 +785,7 @@ export function mountSettingsHome(root, { open, ctx = {}, store = claudexorStatu
             searchEl.removeEventListener('input', onType);
             globalThis.window?.removeEventListener?.('ouro:settings-updated', onSaved);
             globalThis.window?.removeEventListener?.(PLACES_CHANGED_EVENT, onPlaces);
+            globalThis.window?.removeEventListener?.('ouro:update-status-read', onUpdateRead);
             globalThis.window?.removeEventListener?.('ouro:mcp-status-updated', onTools);
             globalThis.window?.removeEventListener?.('ouro:settings-page-shown', onWhere);
             DEVICE_EVENTS.forEach((type) => globalThis.window?.removeEventListener?.(type, onDevice));

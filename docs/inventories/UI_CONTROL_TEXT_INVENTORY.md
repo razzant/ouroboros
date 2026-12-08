@@ -408,3 +408,5 @@ An owner intent that has a door is raised by exactly one module (`ouro:open-proj
 | `ouro:task-continued` | modules/task_continue.js |
 | `ouro:theme-changed` | theme.js |
 | `ouro:update-attempt-dismissed` | modules/update_status.js |
+| `ouro:update-local-restart` | modules/update_status.js |
+| `ouro:update-status-read` | modules/update_status.js |

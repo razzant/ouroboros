@@ -237,17 +237,33 @@ def _broadcast_task_named(msg: dict) -> None:
 
 def name_wake_on_admission(drive_root: Any, task: dict, broadcast: Optional[Callable[[dict], None]] = None) -> None:
     """Publish the wake's cause before its first frame, using the namer's enrichment seam."""
+    from ouroboros.consciousness_authority import WAKE_CAUSE_OWN_CLOCK, wake_cause
     from ouroboros.task_finalization import wake_cause_title
     from ouroboros.task_results import STATUS_RUNNING, load_task_result, write_task_result
 
-    name = wake_cause_title(task.get("metadata") or {})
+    metadata = task.get("metadata") or {}
+    name = wake_cause_title(metadata)
     if not name:
         return
     try:
         task_id = str(task["id"])
         current = load_task_result(drive_root, task_id) or {}
-        write_task_result(drive_root, task_id, current.get("status") or STATUS_RUNNING, suggested_name=name)
-        (broadcast or _broadcast_task_named)({"type": "task_named", "task_id": task_id, "suggested_name": name})
+        if wake_cause(metadata) == WAKE_CAUSE_OWN_CLOCK:
+            def mint_if_unnamed(row, fields):
+                # Re-admission does not prove the origin of an existing title, even "Own time".
+                return None if row.get("title") or row.get("suggested_name") else fields
+
+            stored = write_task_result(drive_root, task_id, current.get("status") or STATUS_RUNNING,
+                                       _field_projector=mint_if_unnamed, suggested_name=name, own_time_title=True)
+            current = stored or load_task_result(drive_root, task_id) or {}
+            name = current.get("title") or current.get("suggested_name")
+            if not name:
+                return
+            provenance = {"own_time_title": True} if current.get("own_time_title") is True and not current.get("title") else {}
+        else:
+            write_task_result(drive_root, task_id, current.get("status") or STATUS_RUNNING, suggested_name=name)
+            provenance = {}
+        (broadcast or _broadcast_task_named)({"type": "task_named", "task_id": task_id, "suggested_name": name, **provenance})
     except Exception:
         log.debug("wake admission title failed for %s", task.get("id"), exc_info=True)
 

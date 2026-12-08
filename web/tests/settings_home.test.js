@@ -24,6 +24,7 @@ import { askOuroboros, beingState, homeAnswers, mountSettingsHome, needRows } fr
 import { registerSettingsPage, settingsPageFor } from '../modules/settings_pages.js';
 import { rowById } from '../modules/settings_rows.js';
 import { createStateSnapshotSequencer, readStateSnapshot } from '../modules/state_snapshots.js';
+import { shareStatusRead, updateReadTicket } from '../modules/update_status.js';
 import { ANSWERS, STARTS, Stub, settle, world } from './helpers/settings_dom.js';
 // The MCP servers page registers its family when it is imported (in the app, extensions.js imports it):
 // the home's Extensions door and its status writer are tested here without the section itself.
@@ -1129,6 +1130,67 @@ test('the Settings shell drops held list reads off screen, keeps a press beside 
     env.window.dispatchEvent({ type: 'pagehide', persisted: false });
 });
 
+test('the Updates row takes the update status the version row or the Updates page read, with no read of its own; an older answer, a failed read and a channel left say nothing', async (t) => {
+    const { env, content } = world(t);
+    const gates = [];
+    env.routes.set('/api/update/status', () => { const gate = deferred(); gates.push(gate); return gate.promise; });
+    const shared = [];
+    env.window.addEventListener('ouro:update-status-read', ({ detail }) => shared.push(`${detail.source}:${detail.status.update_channel}`));
+    const { home, answer } = listHome(t, content);
+    const qa = (facts = {}) => ({ managed: true, update_channel: 'qa', current_version: '7.13.3', available: false, check_ok: null, warnings: [], ...facts });
+    const found = qa({ available: true, safe_to_apply: true, latest_version: '7.14.0', checked_at: '2026-12-06T12:50:00Z', check_ok: true });
+    void home.refresh(['update']);             // the home's own read, asked now and answered last
+    await settle();
+    const own = gates.shift();
+    shareStatusRead(found, updateReadTicket(), 'row');        // the version row's read, asked after it
+    await settle();
+    const seen = { taken: answer('dashboard:updates') };
+    own.resolve(reply(qa({ warnings: ['official_status_requires_check'] })));
+    await settle();
+    seen.olderOwn = answer('dashboard:updates');
+    shareStatusRead(qa({ warnings: ['status_error:fatal: index.lock'] }), updateReadTicket(), 'page');
+    await settle();
+    seen.failedShared = answer('dashboard:updates');
+    void home.refresh(['update']);
+    await settle();
+    gates.shift().resolve(reply(found));
+    await settle();
+    seen.shared = shared.slice();
+    // A new channel saved: nothing the left one said stands, and an answer of it asked before the save is not taken.
+    const late = updateReadTicket();
+    env.window.dispatchEvent(new CustomEvent('ouro:settings-updated', { detail: { source: 'settings-row', page: 'updates', row: 'OUROBOROS_UPDATE_CHANNEL' } }));
+    await settle();
+    seen.saved = answer('dashboard:updates');
+    shareStatusRead(found, late, 'row');
+    await settle();
+    seen.leftAnswer = answer('dashboard:updates');
+    assert.deepEqual(seen, { taken: '7.13.3 → 7.14.0', olderOwn: '7.13.3 → 7.14.0', failedShared: '7.13.3 → 7.14.0',
+        shared: ['row:qa', 'home:qa'], saved: 'Update status is unknown', leftAnswer: 'Update status is unknown' });
+    assert.equal(env.calls.filter((call) => call === '/api/update/status').length, 2, 'only the home\'s own reads went out');
+});
+
+test('the Updates row orders its own answers like the other readers\': a status the server could not read (HTTP 200) leaves the check it knew and says the attempt it read, and an answer still reading an earlier stage takes back no restart', async (t) => {
+    const { env, content } = world(t);
+    const gates = [];
+    env.routes.set('/api/update/status', () => { const gate = deferred(); gates.push(gate); return gate.promise; });
+    const { home, answer } = listHome(t, content);
+    const qa = (facts = {}) => ({ managed: true, update_channel: 'qa', current_version: '7.13.3', latest_version: '', available: false, safe_to_apply: false,
+        check_ok: null, warnings: [], update_tx: { active: false }, update_progress: {}, ...facts });
+    const found = qa({ available: true, safe_to_apply: true, latest_version: '7.14.0', checked_at: '2026-12-06T12:50:00Z' });
+    const unread = (facts = {}) => qa({ warnings: ['status_error:fatal: Unable to create index.lock'], ...facts });
+    const resolution = (tx) => ({ ...found, update_tx: { active: true, attempt_id: 'tx-7', task_id: 'resolve-1', restart_required: false, ...tx },
+        update_progress: { operation_id: 'op-7', active: false, result: 'assisted_started', stage: 'applying', outcome: '', tx_attempt_id: 'tx-7',
+            started_at: '2026-12-06T12:11:00Z', stage_started_at: '2026-12-06T12:11:30Z', current_generation: true } });
+    const read = async (body) => { void home.refresh(['update']); await settle(); gates.shift().resolve(reply(body)); await settle(); return answer('dashboard:updates'); };
+    const seen = { found: await read(found), unread: await read(unread()) };
+    seen.passed = await read(resolution({ phase: 'pending_boot_smoke', pre_restart_smoke: 'passed' }));
+    seen.earlierStage = await read(resolution({ phase: 'committing_assisted' }));
+    seen.unreadAttempt = await read(unread({ update_progress: { operation_id: 'op-8', active: true, stage: 'applying', current_generation: true, tx_attempt_id: 'tx-8',
+        started_at: '2026-12-06T12:31:00Z', stage_started_at: '2026-12-06T12:31:30Z' } }));
+    assert.deepEqual(seen, { found: '7.13.3 → 7.14.0', unread: '7.13.3 → 7.14.0', passed: 'An update is waiting for a restart to finish',
+        earlierStage: 'An update is waiting for a restart to finish', unreadAttempt: 'Applying the update…' });
+});
+
 test('one read of a source at a time: asked again in flight it starts no second request and runs once more after; off screen it is dropped', async (t) => {
     const { env, content } = world(t);
     const signals = [];
@@ -1292,4 +1354,34 @@ test('the row of a page that is left reads its sources again, a setting\'s row a
     assert.equal(count('/api/settings'), afterWidth + 1, 'the first press after resizing still leaves Rules');
     await go('ouro:settings-page-shown', { path: 'models/role/main' });
     assert.equal(count('/api/settings'), afterWidth + 1, 'a level of the same page still reads nothing');
+});
+
+test('the Updates row\'s own read that fails (503) erases nothing and outranks nothing: the reading it held stays, an earlier-asked whole read arriving after it is taken, and with nothing held the row says Not checked', async (t) => {
+    const { env, content } = world(t);
+    const gates = [];
+    env.routes.set('/api/update/status', () => { const gate = deferred(); gates.push(gate); return gate.promise; });
+    const { home, answer } = listHome(t, content);
+    const qa = (facts = {}) => ({ managed: true, update_channel: 'qa', current_version: '7.13.3', available: false, check_ok: null, warnings: [], ...facts });
+    const found = qa({ available: true, safe_to_apply: true, latest_version: '7.14.0', checked_at: '2026-12-06T12:50:00Z', check_ok: true });
+    void home.refresh(['update']);
+    await settle();
+    gates.shift().resolve(reply({ error: 'starting' }, 503));
+    await settle();
+    const seen = { firstFailed: answer('dashboard:updates') };
+    void home.refresh(['update']);
+    await settle();
+    gates.shift().resolve(reply(found));
+    await settle();
+    seen.read = answer('dashboard:updates');
+    const page = updateReadTicket();                  // the Updates page's read, asked before the home's next one
+    void home.refresh(['update']);
+    await settle();
+    gates.shift().resolve(reply({ error: 'starting' }, 503));
+    await settle();
+    seen.ownFailed = answer('dashboard:updates');
+    shareStatusRead(qa({ available: true, safe_to_apply: true, latest_version: '7.14.1', checked_at: '2026-12-06T12:55:00Z', check_ok: true }), page, 'page');
+    await settle();
+    seen.lateWhole = answer('dashboard:updates');
+    assert.deepEqual(seen, { firstFailed: 'Not checked', read: '7.13.3 → 7.14.0', ownFailed: '7.13.3 → 7.14.0', lateWhole: '7.13.3 → 7.14.1' });
+    assert.equal(env.calls.filter((call) => call === '/api/update/status').length, 3);
 });

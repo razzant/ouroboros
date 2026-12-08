@@ -7038,6 +7038,7 @@ html[data-layout="stack"] .logs-card { padding: 0; background: none; box-shadow:
 .costs-period-head { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: var(--space-1) var(--space-3); }
 .costs-period-name { color: var(--text-primary); font-weight: 600; overflow-wrap: anywhere; }
 .costs-period-sum { color: var(--text-secondary); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.costs-period-bar[hidden] { display: none; }
 .costs-period-bar { display: flex; gap: 2px; height: 10px; border-radius: var(--pill-radius); overflow: hidden; }
 .costs-period-bar > i { flex: var(--share) 0 0; min-width: 2px; }
 .costs-period-parts { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr)); gap: var(--space-1) var(--space-5); margin: 0; }
@@ -7193,9 +7194,9 @@ html[data-layout="stack"] .logs-card { padding: 0; background: none; box-shadow:
 
 /* Dashboard Storage (the owner-started count and the free-space tray): shared card, type, spacing
    and tone tokens; only the bar's measured share arrives at runtime (--storage-share). */
-/* The summary's words are the hero's own rows (.dashboard-hero), repainted as one region beside the kept actions. */
+/* The summary's kept words and separate detail region share the hero's grid rows. */
 .storage-summary-text { display: contents; }
-.dashboard-hero > .storage-summary-text > * { grid-column: 1; min-width: 0; margin: 0; }
+.dashboard-hero .storage-summary-text > * { grid-column: 1; min-width: 0; margin: 0; }
 /* The tab's one live region: screen readers hear its phase sentence; sighted owners read the summary. */
 .storage-announce { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
 .storage-total.is-unknown,
@@ -7656,10 +7657,8 @@ html[data-layout="stack"] #page-skills > .app-page-header[data-return] { grid-te
 .dashboard-settings-lead { margin: calc(-1 * var(--space-2)) 0 var(--space-3); color: var(--text-meta); font-size: var(--type-body); line-height: var(--line-body); }
 .dashboard-settings-fold { margin-top: var(--space-3); }
 .costs-limits .settings-row-field > .ui-control { width: 5.25rem; }  /* money: room for a larger limit than a row's short number */
-/* A limit that may be lifted (More limits): the field takes a number, and "No limit" beside it lifts the limit and,
-   chosen, says so. The field's own "No limit" placeholder read as a second switch of the same name beside it, so here
-   the empty field draws none, and a quiet "or" between the two reads the row as one sentence: [ 40 ] s or No limit. */
-.costs-limits .settings-row[data-no-limit] .settings-row-field > .ui-control::placeholder { color: transparent; }
+/* A limit that may be lifted (More limits): the field takes a number without a "No limit" placeholder,
+   and a quiet "or" between the two reads the row as one sentence: [ 40 ] s or No limit. */
 .costs-limits .settings-row[data-no-limit] .settings-row-field::after {
     content: "or";
     margin-inline-start: var(--space-1);
