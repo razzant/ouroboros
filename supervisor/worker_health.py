@@ -590,11 +590,15 @@ def crash_terminal(root: pathlib.Path, task: dict, task_id: str, attempt: int, *
             f"❌ Task failed after {attempt} crash(es) (exit {exitcode}). "
             "Worker process died repeatedly — likely a platform-level issue. "
             "Please try again or use a different approach.")
+    from ouroboros.task_carrier import admitted_opening
+
     landed = [still is None]
 
     def admitted(current: dict, incoming: dict) -> Optional[dict]:
-        landed[0] = bool(still(current))
-        return incoming if landed[0] else None
+        if still is not None:
+            landed[0] = bool(still(current))
+        # A direct owner turn its worker never ran in keeps its admitting row's ref: reading evidence, no Continue field.
+        return admitted_opening(task, current, incoming) if landed[0] else None
 
     try:
         write_task_result(
@@ -605,7 +609,7 @@ def crash_terminal(root: pathlib.Path, task: dict, task_id: str, attempt: int, *
             crash_exitcode=exitcode if isinstance(exitcode, int) else None,
             # The host reconciled a running attempt whose executor ended without its own terminal: a
             # Presence turn reads this as a settled loss (unknown outcome, retained), never a recorded answer.
-            status_reconciled_from=STATUS_RUNNING, _field_projector=admitted if still else None,
+            status_reconciled_from=STATUS_RUNNING, _field_projector=admitted,
             _publication=commit, **cost_fields, **closed)
     except Exception as exc:
         raise TerminalFileRecoveryPending("crash terminal result could not be stored") from exc
@@ -772,8 +776,10 @@ def _recover_crashed_task_without_terminal(job: dict, queue: Any) -> None:
                     log.warning("Signal death of %s: its delegated runs were not released; the sweep re-judges them",
                                 task_id, exc_info=True)
             try:
-                write_task_result(
-                    root, task_id, STATUS_INTERRUPTED,
+                from ouroboros.task_carrier import admitted_opening
+
+                write_task_result(  # a direct turn whose worker died before its own rows keeps its opening ref
+                    root, task_id, STATUS_INTERRUPTED, _field_projector=lambda *row: admitted_opening(task, *row),
                     result=(f"Worker process died mid-task (attempt {attempt}"
                             f"{f', signal {crash_signal}' if crash_signal else ''}). Retrying."),
                     **r_cost_fields(),

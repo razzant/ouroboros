@@ -12,6 +12,7 @@ from functools import partial
 from typing import Any, Callable, Dict, Iterable, List, Optional
 
 from ouroboros.cost_projection import COST_ALIAS_PAIRS, COST_OPENNESS_FIELDS, normalize_task_result_cost_planes
+from ouroboros.task_carrier import admitted_opening
 from ouroboros.task_store import list_documents, patch_document, read_document
 from ouroboros.utils import utc_now_iso
 # Projection owner retains read custody; this historical import remains compatible.
@@ -167,7 +168,7 @@ def initial_card(row: Dict[str, Any]) -> Dict[str, Any]:
         "metadata", "root_task_id", "parent_task_id", "delegation_role", "original_task_id", "timeout_retry_from")}
     fields["root_task_id"] = resolve_task_lineage(row.get("id"), **lineage)["root_task_id"]
     fields["description"] = row.get("description") or row.get("text") or ""
-    return fields
+    return admitted_opening(row, {}, fields)  # my human's direct turn: its opening ref, read by the wake alone
 
 
 def resolve_ctx_lineage(ctx: Any, task_id: str = "") -> Dict[str, Any]:

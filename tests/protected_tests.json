@@ -3040,9 +3040,6 @@
   "tests/test_scratchpad_fold.py::test_every_emitted_reader_opens_the_exact_originals_from_the_canonical_and_a_forked_root": [
    918
   ],
-  "tests/test_semantic_dedup_v6370.py::test_the_default_light_call_reaches_the_engine_with_the_light_role": [
-   2575
-  ],
   "tests/test_server_shutdown.py::test_emergency_cleanup_joins_the_one_owned_stop": [
    1563
   ],
