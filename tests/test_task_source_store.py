@@ -1031,7 +1031,7 @@ def test_store_export_and_confined_regressions(tmp_path, monkeypatch):
     tid_c = "t-conflict"
     tss.put_source(canonical, tid_c, "workspace_residual/copy-a/manifest.json", b'{"schema":1,"files":{}}\n', category="workspace_residual", source_id="c-man")
     tss.put_source(child, tid_c, "workspace_residual/copy-a/blobs/h1-app.py", b"print('hi')\n", category="workspace_residual", source_id="ch-blob")
-    tss.put_source(child, tid_c, "workspace_residual/copy-a/residual_receipt.json", b'{"schema":1,"released_caches":[]}\n', category="workspace_residual", source_id="ch-rec")
+    tss.put_source(child, tid_c, "workspace_residual/copy-a/residual_receipt.json", b'{"schema":1,"released_ignored":[]}\n', category="workspace_residual", source_id="ch-rec")
     ch_man = {"schema": 1, "source_tag": "copy-a", "files": {"app.py": {"type": "file", "blob": "workspace_residual/copy-a/blobs/h1-app.py"}}}
     tss.put_source(child, tid_c, "workspace_residual/copy-a/manifest.json", json.dumps(ch_man).encode("utf-8"), category="workspace_residual", source_id="ch-man")
     assert tse.merge_child_container(canonical, child, tid_c) == 3
