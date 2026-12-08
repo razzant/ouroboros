@@ -43,12 +43,12 @@ from ouroboros.server_window import _positive, ollama_load, ollama_model_maximum
 
 def _client_options(target, no_proxy, timeout):
     from ouroboros.credential_refusal import require_key
-    from ouroboros.net_transport import verify_kwargs
+    from ouroboros.net_transport import model_proxy_required, verify_kwargs
     require_key(target)
     headers = dict(target.get("default_headers") or {})
     if str(target.get("api_key") or "").strip():
         headers["Authorization"] = "Bearer " + target["api_key"]
-    return dict(headers=headers, trust_env=not no_proxy, follow_redirects=False,
+    return dict(headers=headers, trust_env=model_proxy_required() or not no_proxy, follow_redirects=False,
                 timeout=llm_transport_timeout_sec(timeout), **verify_kwargs())
 
 

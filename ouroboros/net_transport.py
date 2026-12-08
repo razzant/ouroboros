@@ -26,6 +26,7 @@ binds a direct OpenAI client to the organization and project its target resolved
 """
 from __future__ import annotations
 
+import os
 from collections.abc import Mapping
 from typing import Any, Dict, Optional, Tuple
 
@@ -481,8 +482,27 @@ def _keyless_client_class(base, async_client: bool):
     return client
 
 
+MODEL_PROXY_REQUIRED_ENV = "OUROBOROS_MODEL_PROXY_REQUIRED"
+
+
+def model_proxy_required() -> bool:
+    """Whether the launcher requires model clients to honor the environment proxy."""
+    return os.environ.get(MODEL_PROXY_REQUIRED_ENV) == "1"
+
+
+def _one_shot_model_transport(*, async_client: bool = False) -> dict[str, Any]:
+    if model_proxy_required():
+        # Explicit transports disable httpx's environment proxy mounts.
+        return {"trust_env": True, **verify_kwargs()}
+    return {
+        "trust_env": False,
+        "mounts": {},
+        "transport": remote_httpx_transport(async_client=async_client, trust_env=False),
+    }
+
+
 def make_no_proxy_client(target: Dict[str, Any], timeout: Any) -> Tuple[Any, Any]:
-    """Per-call OpenAI client fully isolated from proxy/SSL environment.
+    """Per-call OpenAI client isolated from the environment unless the launcher requires a proxy.
 
     ``timeout`` is the caller's explicit per-call bound (an ``httpx.Timeout``
     or a float); no default is applied here.
@@ -490,10 +510,8 @@ def make_no_proxy_client(target: Dict[str, Any], timeout: Any) -> Tuple[Any, Any
     import httpx
 
     http_client = httpx.Client(
-        trust_env=False,
-        mounts={},
         timeout=timeout,
-        transport=remote_httpx_transport(trust_env=False),
+        **_one_shot_model_transport(),
     )
     oa_client = new_openai_client(
         target,
@@ -514,10 +532,8 @@ def make_no_proxy_async_client(target: Dict[str, Any], timeout: Any) -> Tuple[An
     import httpx
 
     http_client = httpx.AsyncClient(
-        trust_env=False,
-        mounts={},
         timeout=timeout,
-        transport=remote_httpx_transport(async_client=True, trust_env=False),
+        **_one_shot_model_transport(async_client=True),
     )
     oa_client = new_openai_client(
         target, async_client=True,

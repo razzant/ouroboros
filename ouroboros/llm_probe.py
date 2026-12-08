@@ -591,9 +591,10 @@ def upstream_transport_reachable(llm: Any, model: str, *, timeout: float, use_lo
         # Metadata carries no cognitive in-flight lease. Reuse the ordinary
         # connection allowance for every HEAD phase, not the LLM read window.
         timeout = min(float(timeout), float(llm._no_proxy_timeout(timeout).connect))
-        from ouroboros.net_transport import verify_kwargs
+        from ouroboros.net_transport import model_proxy_required, verify_kwargs
         from ouroboros.opencode_go import go_client_headers
-        with httpx.Client(trust_env=False, timeout=timeout, follow_redirects=False, **verify_kwargs()) as client:
+        with httpx.Client(trust_env=model_proxy_required(), timeout=timeout,
+                          follow_redirects=False, **verify_kwargs()) as client:
             from ouroboros.llm_ollama import _gate
             known_ollama = _gate(target, before_send=False) is True
             if loopback or known_ollama:
