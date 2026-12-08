@@ -159,13 +159,13 @@ def sleep_text(wake: List[Dict[str, Any]], mark: Any = str) -> str:
     return "Sleeping until " + " or ".join(map(said, wake)) if wake else ""
 
 
-def letter_waits(recipient: Any, writer: str, provenance: str = "") -> str:
+def letter_waits(recipient: Any, writer: str) -> str:
     """A writer's receipt (``tools.core._forward_to_worker``): the sentence saying that this letter waits for its
     recipient's wake, ``""`` when the recipient is not asleep in its own model sleep or the letter wakes it.
 
     Read from the recipient's effective record the writer already loaded, no further read: a warm sleep's selection
     rides its waiting ``owner_wait``, a cold one's its paused ``budget_pause``. A letter wakes a sleep that takes any
-    mail or names the writer, and a typed escalation wakes any (owner words never come this way)."""
+    mail or names the writer (owner words and a descendant's typed escalation never come this way)."""
     from ouroboros.model_detach import is_detach
 
     row = recipient if isinstance(recipient, Mapping) else {}
@@ -175,7 +175,7 @@ def letter_waits(recipient: Any, writer: str, provenance: str = "") -> str:
              pause.get("sleep") if isinstance(pause, Mapping) and pause.get("reason") == "sleep"
              and pause.get("state") == "paused" else None)
     if (not isinstance(sleep, Mapping) or is_detach(sleep) or sleep.get("any_mail") is True
-            or provenance == "descendant_task" or str(writer or "") in named_tasks(sleep)):
+            or str(writer or "") in named_tasks(sleep)):
         return ""
     said = sleep_text(sleep_wake(sleep, {task: task for task in named_tasks(sleep)})).removeprefix("Sleeping until ")
     return (f" Task {row.get('task_id') or ''} is asleep" + (f" until {said}" if said else "")

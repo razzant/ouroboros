@@ -1356,7 +1356,7 @@ def _forward_to_worker(
         drain_ended = False
     receipt = mail_write_receipt(status, drain_ended=drain_ended)["receipt"]
     from ouroboros.model_sleep import letter_waits  # the recipient record this call read: no further read
-    waits = "" if receipt == MAIL_RETAINED_UNREAD else letter_waits(data, current_task_id, provenance)
+    waits = "" if receipt == MAIL_RETAINED_UNREAD else letter_waits(data, current_task_id)
     if receipt == MAIL_RETAINED_UNREAD:
         return (f"Message forwarded to task {tid}: written to its mailbox ({MAIL_RETAINED_UNREAD}); task {tid}'s "
                 "own drain has already ended, so no checkpoint will read it: its result keeps it as unread mail. "
