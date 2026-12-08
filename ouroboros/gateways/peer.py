@@ -13,7 +13,8 @@ that does not name the letter, a dead transport) leaves acceptance unknown: only
 bytes (``letter_bytes``) may be sent again. An answer to a question is itself a letter (``in_reply_to``) whose id
 derives from the question and the answer, so the same answer sent again is the same letter. Same-computer URL links
 stay on loopback addresses (other URLs are refused before the secret leaves); cross-machine channel links send only to
-the derived POSIX Unix-domain socket for the link.
+the derived POSIX Unix-domain socket for the link, a Windows opener's verified end, or a v3 link's pinned TLS end
+(``peer_channel_tls.sender_target``).
 """
 from __future__ import annotations
 
@@ -21,6 +22,7 @@ import hashlib
 import json
 import logging
 import math
+import pathlib
 import re
 import threading
 from typing import Any, Dict, List, Optional, Tuple
@@ -233,7 +235,7 @@ class PeerGateway:
             )
 
     def _resolve_active_channel_socket(self) -> Any:
-        from ouroboros import peer_channel, peer_links
+        from ouroboros import peer_channel, peer_channel_tls, peer_links
 
         bound = getattr(self._channel_tls, "socket_path", "")
         if bound:
@@ -241,6 +243,8 @@ class PeerGateway:
         link = self._link
         now = peer_links.outgoing_link(link.place_id, drive_root=link.drive_root) or peer_links.stopping_link(
             link.place_id, drive_root=link.drive_root)
+        if (target := peer_channel_tls.link_target(now or link)) is not peer_channel_tls.NOT_V3:
+            return target or ""  # a v3 link: only its promoted or local end, pinned
         if peer_channel.IS_WINDOWS:  # the opener's live descriptor, verified again on connect
             return peer_channel.resolve_channel_endpoint(now or link) or ""
         return str(peer_channel.channel_socket_for_link(now or link))
@@ -302,7 +306,7 @@ class PeerGateway:
                 exc.channel_connect_failed = True
                 exc.channel_transport_error = True
                 raise exc
-            target_str = target_sock if peer_channel.IS_WINDOWS else str(target_sock)
+            target_str = str(target_sock) if isinstance(target_sock, pathlib.PurePath) else target_sock
         try:  # read at this request: the secret stays in its file between sends
             headers = {**now.auth_headers(), "Content-Type": "application/json"}
         except PeerLinkError as exc:

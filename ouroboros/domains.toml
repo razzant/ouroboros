@@ -756,6 +756,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/peer_win_endpoint.py" = "D20"  # Windows opener channel descriptor and verified loopback transports
 "ouroboros/peer_win_ssh.py" = "D20"  # Windows opener: contained ssh.exe holder, environment and forward audit
 "ouroboros/peer_tls.py" = "D20"  # the TLS door's one owner-only certificate and the exact-leaf pinned dialers
+"ouroboros/peer_channel_tls.py" = "D20"  # v3 channel: pinned TLS sends and a host's return-port promotion
 "ouroboros/pricing.py" = "D02"
 "ouroboros/command_memory.py" = "D09"
 "ouroboros/process_census.py" = "D09"

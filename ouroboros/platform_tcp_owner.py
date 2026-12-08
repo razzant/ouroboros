@@ -11,6 +11,10 @@ directory (no reparse point) owned by this account before its owner-only DACL is
 A file read from there is trusted only through the handle it is read from: that handle must
 name this account as owner and a DACL that lets no other account in.
 
+A host checks a v3 opener's ``-R`` return port with :func:`port_is_loopback_only`: the
+listener tables of both families (``AF_INET`` and ``AF_INET6``) must show ``127.0.0.1`` on that
+port and no other address but ``::1``; rows only, no process of ``sshd`` is opened.
+
 Every check fails closed: an unreadable table, a missing row, a foreign or second listener,
 or an unreadable birth is a refusal, never a pass. Table and DACL parsing are pure and testable
 on every platform; only ``_read_rows`` and the SID/DACL calls touch Win32, through the declared
@@ -28,7 +32,9 @@ import struct
 import time
 from typing import Any, Callable, Iterable, NamedTuple
 
+_IS_WINDOWS = os.name == "nt"
 _AF_INET = 2
+_AF_INET6 = 23  # Winsock's AF_INET6
 _TCP_TABLE_OWNER_PID_LISTENER = 3
 _TCP_TABLE_OWNER_PID_CONNECTIONS = 4
 _MIB_TCP_STATE_LISTEN = 2
@@ -41,7 +47,7 @@ _ANY = "0.0.0.0"
 
 
 class TcpRow(NamedTuple):
-    """One IPv4 row of the kernel TCP table: state, local and remote (ip, port), owning PID."""
+    """One row of a kernel TCP table (IPv4 or IPv6): state, local and remote (ip, port), owning PID."""
 
     state: int
     laddr: tuple[str, int]
@@ -59,7 +65,7 @@ def _fail_closed(what: str, call: Callable[[], Any]) -> Any:
         raise OSError(f"{what}: {exc}") from exc
 
 
-def _read_table(table_class: int) -> bytes:
+def _read_table(table_class: int, family: int = _AF_INET) -> bytes:
     import ctypes
     import ctypes.wintypes
 
@@ -68,7 +74,7 @@ def _read_table(table_class: int) -> bytes:
     size = ctypes.wintypes.DWORD(0)
     buf = ctypes.create_string_buffer(0)
     for _ in range(8):  # the table may grow between the size probe and the read
-        rc = _iphlpapi.GetExtendedTcpTable(buf, ctypes.byref(size), False, _AF_INET, table_class, 0)
+        rc = _iphlpapi.GetExtendedTcpTable(buf, ctypes.byref(size), False, family, table_class, 0)
         if rc == 0:
             return buf.raw
         if rc != _ERROR_INSUFFICIENT_BUFFER:
@@ -77,15 +83,19 @@ def _read_table(table_class: int) -> bytes:
     raise OSError("GetExtendedTcpTable kept growing")
 
 
-def _read_rows(table_class: int) -> list[TcpRow]:
-    """The IPv4 TCP table of ``table_class`` from ``iphlpapi``; raise ``OSError`` when unreadable."""
-    raw = _fail_closed("the TCP table could not be read", lambda: _read_table(table_class))
+def _read_rows(table_class: int, family: int = _AF_INET) -> list[TcpRow]:
+    """The TCP table of ``table_class`` for ``family`` from ``iphlpapi``; raise ``OSError`` when unreadable."""
+    raw = _fail_closed("the TCP table could not be read", lambda: _read_table(table_class, family))
     (count,) = struct.unpack_from("<I", raw, 0)
     rows = []
-    for index in range(count):  # MIB_TCPROW_OWNER_PID: six DWORDs; ports in network order in the low word
-        state, laddr, lport, raddr, rport, pid = struct.unpack_from("<6I", raw, 4 + index * 24)
-        rows.append(TcpRow(state, (socket.inet_ntoa(struct.pack("<I", laddr)), socket.ntohs(lport & 0xFFFF)),
-                           (socket.inet_ntoa(struct.pack("<I", raddr)), socket.ntohs(rport & 0xFFFF)), pid))
+    for index in range(count):  # ports in network order in the low word of their DWORD
+        if family == _AF_INET6:  # MIB_TCP6ROW_OWNER_PID: 56 bytes, the state after both addresses
+            laddr, _ls, lport, raddr, _rs, rport, state, pid = struct.unpack_from("<16sII16sIIII", raw, 4 + index * 56)
+            local, remote = socket.inet_ntop(socket.AF_INET6, laddr), socket.inet_ntop(socket.AF_INET6, raddr)
+        else:  # MIB_TCPROW_OWNER_PID: six DWORDs
+            state, laddr, lport, raddr, rport, pid = struct.unpack_from("<6I", raw, 4 + index * 24)
+            local, remote = socket.inet_ntoa(struct.pack("<I", laddr)), socket.inet_ntoa(struct.pack("<I", raddr))
+        rows.append(TcpRow(state, (local, socket.ntohs(lport & 0xFFFF)), (remote, socket.ntohs(rport & 0xFFFF)), pid))
     return rows
 
 
@@ -102,6 +112,27 @@ def listener_owners(rows: Iterable[TcpRow], port: int) -> set[int]:
 def loopback_listener_owners(port: int) -> set[int]:
     """PIDs listening where ``127.0.0.1:port`` reaches; raise ``OSError`` when the table is unreadable."""
     return listener_owners(_read_rows(_TCP_TABLE_OWNER_PID_LISTENER), port)
+
+
+def loopback_only(v4_rows: Iterable[TcpRow], v6_rows: Iterable[TcpRow], port: int) -> bool:
+    """Whether ``port`` has an IPv4 listener on ``127.0.0.1``, none on another IPv4 address and none on an IPv6
+    address but ``::1``."""
+    def addresses(rows: Iterable[TcpRow]) -> set[str]:
+        return {row.laddr[0] for row in rows if row.state == _MIB_TCP_STATE_LISTEN and row.laddr[1] == port}
+
+    return addresses(v4_rows) == {_LOOPBACK} and addresses(v6_rows) <= {"::1"}
+
+
+def port_is_loopback_only(port: Any) -> bool:
+    """:func:`loopback_only` over the live listener tables of both families. "Not proven" (``False``) off Windows,
+    for a port outside 1..65535 and whenever a table cannot be read."""
+    if type(port) is not int or not 0 < port < 65536 or not _IS_WINDOWS:
+        return False
+    try:
+        return loopback_only(_read_rows(_TCP_TABLE_OWNER_PID_LISTENER),
+                             _read_rows(_TCP_TABLE_OWNER_PID_LISTENER, _AF_INET6), port)
+    except Exception:  # noqa: BLE001 - an unreadable table proves nothing
+        return False
 
 
 def established_owner(rows: Iterable[TcpRow], *, local: tuple[str, int], remote: tuple[str, int]) -> int | None:

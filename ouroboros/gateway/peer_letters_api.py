@@ -31,7 +31,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 
-from ouroboros.gateway._helpers import request_drive_root, request_json_or, run_sync_to_completion
+from ouroboros.gateway._helpers import request_drive_root, run_sync_to_completion
 from ouroboros.gateway.peer_contracts import (LETTER_ID_PATTERN, REFUSAL_STATUS, LetterRefused, parse_letter,
                                               refusal_body)
 # The cancel source of a linked Ouroboros (``supervisor.cancel_publication`` names it; never my human's Stop).
@@ -71,12 +71,14 @@ def _not_found(letter_id: str) -> JSONResponse:
                         headers=_NO_STORE)
 
 
-def _refuse(root: Any, code: str, message: str = "", *, audited: bool = True, **facts: Any) -> JSONResponse:
+def _refuse(root: Any, code: str, message: str = "", *, audited: bool = True, fields: dict | None = None,
+            **facts: Any) -> JSONResponse:
     if audited:
         from ouroboros.peer_letters import audit
 
         audit(root, "peer_letter_refused", refusal_code=code, **facts)
-    return JSONResponse(refusal_body(code, message), status_code=REFUSAL_STATUS.get(code, 400), headers=_NO_STORE)
+    return JSONResponse({**refusal_body(code, message), **(fields or {})}, status_code=REFUSAL_STATUS.get(code, 400),
+                        headers=_NO_STORE)
 
 
 def _peer(request: Request) -> dict | None:
@@ -1071,18 +1073,49 @@ def _announce_channel(request: Request, caller: dict, body: Any) -> JSONResponse
     return JSONResponse(result, headers=_NO_STORE)
 
 
+CHANNEL_MAX_BYTES = 4096  # {session}, {check} and a v3 proposal are each under 64 bytes
+
+
+async def _propose_return(request: Request, caller: dict, body: dict) -> JSONResponse:
+    """A v3 opener's ``{session, return_port}`` at its host (``peer_channel_tls.propose``), after the link as it stands
+    now; no lock or sync worker is held while the check crosses the return port."""
+    from ouroboros import peer_channel_tls
+    from ouroboros.peer_link_store import PeerLinkError
+
+    root, fields = request_drive_root(request), None
+    try:
+        refusal = await run_sync_to_completion(_link_refusal, request, caller)
+        if refusal is None:
+            return JSONResponse(await peer_channel_tls.propose(root, caller["link_id"], body,
+                                                               run_sync=run_sync_to_completion), headers=_NO_STORE)
+    except (LetterRefused, PeerLinkError) as exc:
+        refusal = exc.code, str(exc)
+        if isinstance(exc, peer_channel_tls.ReturnUnproven):
+            fields = {"return_check": exc.return_check}
+    return await asyncio.to_thread(_refuse, root, *refusal, fields=fields, link_id=caller["link_id"],
+                                   place_id=caller["place_id"])
+
+
 async def api_letters_channel(request: Request) -> JSONResponse:
-    """Dedicated letters-door route ``POST /api/letters/channel`` (R6): never mounted on the main port."""
-    from ouroboros import peer_channel
+    """Dedicated letters-door route ``POST /api/letters/channel`` (R6): never mounted on the main port. A body over
+    ``CHANNEL_MAX_BYTES`` is refused unread; a v3 opener's proposal at its host takes ``_propose_return``."""
+    from ouroboros import peer_channel, peer_channel_tls
     from ouroboros.peer_link_store import PeerLinkError
 
     caller = _peer(request)
     if caller is None:
         return await asyncio.to_thread(_refuse, request_drive_root(request), "link_unknown", "a link key is required")
-    body = await request_json_or(request, None)
+    try:
+        body = await _bounded_json(request, CHANNEL_MAX_BYTES, "a channel body")
+    except ValueError as exc:
+        return await asyncio.to_thread(_refuse, request_drive_root(request), "invalid_request", str(exc),
+                                       link_id=caller["link_id"], place_id=caller["place_id"])
+    if peer_channel_tls.is_proposal(caller, body):
+        return await _propose_return(request, caller, body)
     response = await run_sync_to_completion(_announce_channel, request, caller, body)
     if (response.status_code != 200 or not isinstance(body, dict) or set(body) != {"check"}
-            or request.headers.get(peer_channel.RETURN_CHECK_HEADER) != "1"):
+            or request.headers.get(peer_channel.RETURN_CHECK_HEADER) != "1"
+            or caller.get("admission") == peer_channel_tls.V3_OPENER):  # a v3 opener has no return port to check
         return response
     root, link_id, session = request_drive_root(request), caller["link_id"], body["check"]
     try:
@@ -1277,17 +1310,17 @@ async def api_peer_link_confirm(request: Request) -> JSONResponse:
 INTRODUCE_MAX_BYTES = 16384  # an introduction body is far smaller
 
 
-async def _introduce_body(request: Request) -> Any:
-    """``request_json_or(request, None)`` for a body of at most ``INTRODUCE_MAX_BYTES``; a longer one (declared or
-    streamed) raises ``ValueError`` before any of it is decoded."""
+async def _bounded_json(request: Request, limit: int, what: str) -> Any:
+    """``request_json_or(request, None)`` for a body of at most ``limit`` bytes; a longer one (declared or streamed)
+    raises ``ValueError`` before any of it is decoded."""
     declared = request.headers.get("content-length", "")
-    if declared and (not declared.isdigit() or int(declared) > INTRODUCE_MAX_BYTES):
-        raise ValueError(f"an introduction body is at most {INTRODUCE_MAX_BYTES} bytes")
+    if declared and (not declared.isdigit() or int(declared) > limit):
+        raise ValueError(f"{what} is at most {limit} bytes")
     chunks, size = [], 0
     async for chunk in request.stream():
         size += len(chunk)
-        if size > INTRODUCE_MAX_BYTES:
-            raise ValueError(f"an introduction body is at most {INTRODUCE_MAX_BYTES} bytes")
+        if size > limit:
+            raise ValueError(f"{what} is at most {limit} bytes")
         chunks.append(chunk)
     try:
         value = json.loads(b"".join(chunks))
@@ -1305,7 +1338,7 @@ async def api_peer_link_introduce(request: Request) -> JSONResponse:
 
     root = request_drive_root(request)
     try:
-        body = await _introduce_body(request)
+        body = await _bounded_json(request, INTRODUCE_MAX_BYTES, "an introduction body")
     except ValueError as exc:
         return await asyncio.to_thread(_refuse, root, "invalid_request", str(exc))
     caller = request.scope.get("ouroboros_caller")

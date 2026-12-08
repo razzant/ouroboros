@@ -3,8 +3,10 @@
 On POSIX a cross-machine link speaks only to its own derived Unix-domain socket inside an owner-only (0700)
 door directory (``door.sock``, ``l-<link16>.sock``, ``r-<link16>-<session12>.sock``). A Windows installation
 is an opener only: its channel end is the verified loopback listener of its own ``ssh.exe``, published as an
-owner-only descriptor (``ouroboros/peer_win_endpoint.py``); hosting a v2 invitation stays POSIX-only. Queue
-storage, channel fault classification, and event-driven flushing live in ``ouroboros/peer_channel_queue.py``.
+owner-only descriptor (``ouroboros/peer_win_endpoint.py``); hosting a v2 invitation stays POSIX-only. A v3 link
+sends only pinned TLS 1.3, to the one end ``ouroboros/peer_channel_tls.py`` names (an opener's ``-L`` end, a host's
+promoted ``127.0.0.1:<channel_return_port>``). Queue storage, channel fault classification, and event-driven
+flushing live in ``ouroboros/peer_channel_queue.py``.
 """
 from __future__ import annotations
 
@@ -387,7 +389,12 @@ def verify_opener_endpoint(root: Any, link_id: str) -> Any:
 
 
 def resolve_channel_endpoint(link: Any) -> Any:
-    """The present local end of a channel ``OutgoingLink`` (socket path or Windows endpoint), else ``None``."""
+    """The present local end of a channel ``OutgoingLink`` (socket path, Windows endpoint, or a v3 link's
+    ``peer_channel_tls.PinnedTarget``), else ``None``."""
+    from ouroboros import peer_channel_tls
+
+    if (target := peer_channel_tls.link_target(link)) is not peer_channel_tls.NOT_V3:
+        return target
     if IS_WINDOWS:
         from ouroboros import peer_win_endpoint
 
@@ -446,11 +453,13 @@ def link_target_valid(link: Any) -> tuple[bool, str, str]:
     pre-wire ``channel_unavailable`` (waiting for connection without burning passes); an invalid door dir,
     invalid session/role, symlink, non-socket or foreign owner is refused immediately.
     """
-    from ouroboros import peer_link_store, peer_links
+    from ouroboros import peer_channel_tls, peer_link_store, peer_links
 
     if is_channel_link(link):
         if str(getattr(link, "peer_url", "") or "").strip():
             return False, "peer_channel_refused", "a channel link must not also carry an HTTP URL; nothing was sent"
+        if (verdict := peer_channel_tls.target_valid(link)) is not None:
+            return verdict
         if IS_WINDOWS:  # an opener end is checked as a live descriptor at send time (channel_unavailable)
             if str(getattr(link, "channel_role", "") or "") == ROLE_OPENER:
                 return True, "", ""
@@ -489,8 +498,13 @@ def _make_channel_transport(resolver: Callable[[], str | pathlib.Path]) -> Any:
 
     class _DynamicChannelTransport(httpx.BaseTransport):
         def handle_request(self, request: httpx.Request) -> httpx.Response:
+            from ouroboros import peer_channel_tls
+
             target = resolver()
-            if IS_WINDOWS and target and not isinstance(target, (str, pathlib.Path)):
+            if isinstance(target, peer_channel_tls.PinnedTarget):  # v3: TLS 1.3 to that end, pinned before a byte
+                transport = peer_channel_tls.sync_transport(target)
+                request.url = request.url.copy_with(scheme="https")
+            elif IS_WINDOWS and target and not isinstance(target, (str, pathlib.Path)):
                 from ouroboros import peer_win_endpoint
 
                 transport = peer_win_endpoint.sync_transport(target)
@@ -673,13 +687,18 @@ async def _read_channel_answer(sock_path: Any, headers: dict[str, str], body: di
     """One channel HTTP round trip without an executor, redirects, or response decompression."""
     import httpx
 
-    if IS_WINDOWS and not isinstance(sock_path, (str, pathlib.Path)):
+    from ouroboros import peer_channel_tls
+
+    base_url = CHANNEL_BASE_URL
+    if isinstance(sock_path, peer_channel_tls.PinnedTarget):  # v3: TLS 1.3, pinned before the first byte
+        transport, base_url = await peer_channel_tls.async_transport(sock_path), peer_channel_tls.TLS_BASE_URL
+    elif IS_WINDOWS and not isinstance(sock_path, (str, pathlib.Path)):
         from ouroboros import peer_win_endpoint
 
         transport = await peer_win_endpoint.async_transport(sock_path)
     else:
         transport = httpx.AsyncHTTPTransport(uds=str(sock_path))
-    async with httpx.AsyncClient(transport=transport, base_url=CHANNEL_BASE_URL, timeout=None, trust_env=False) as client:
+    async with httpx.AsyncClient(transport=transport, base_url=base_url, timeout=None, trust_env=False) as client:
         async with client.stream("POST", "/api/letters/channel", json=body, headers=headers) as response:
             if response.headers.get("content-encoding", "identity").lower() != "identity":
                 raise ValueError("unsupported content encoding in channel answer")
@@ -703,23 +722,33 @@ async def _bounded_channel_answer(target: tuple[pathlib.Path, dict[str, str]], b
         raise PeerLinkError("channel_body_unreadable", detail, 503 if check else 502) from exc
 
 
-def _channel_target(root: Any, link_id: str, row: Mapping[str, Any]) -> tuple[Any, dict[str, str]]:
+def _channel_headers(root: Any, link_id: str, row: Mapping[str, Any]) -> dict[str, str]:
     from ouroboros import peer_link_store, peer_links
 
-    if IS_WINDOWS and row.get("channel_role") == ROLE_OPENER:
-        own_sock = verify_opener_endpoint(root, link_id)
-    else:
-        own_sock = verify_channel_socket(root, channel_socket_for_row(root, link_id, row), require_exists=True)
     secret = peer_link_store._read_secret(root, link_id)
     if not secret:
         raise peer_link_store.PeerLinkError("link_unknown", "this link has no key here", 401)
-    headers = {
+    return {
         peer_links.LINK_HEADER: f"{link_id}.{secret}",
         peer_links.INSTALL_HEADER: peer_links._current_install_id(root) or str(row.get("own_install_id") or ""),
         peer_links.PROTOCOL_HEADER: str(peer_links.PROTOCOL),
         "Accept-Encoding": "identity",
     }
-    return own_sock, headers
+
+
+def _channel_target(root: Any, link_id: str, row: Mapping[str, Any]) -> tuple[Any, dict[str, str]]:
+    from ouroboros import peer_channel_tls
+    from ouroboros.peer_link_store import PeerLinkError
+
+    if peer_channel_tls.wants_tls(row):  # v3: only the end peer_channel_tls names, pinned
+        own_sock = peer_channel_tls.sender_target(root, link_id, row)
+        if own_sock is None:
+            raise PeerLinkError("channel_end_missing", "no verified v3 channel end of this link is present", 400)
+    elif IS_WINDOWS and row.get("channel_role") == ROLE_OPENER:
+        own_sock = verify_opener_endpoint(root, link_id)
+    else:
+        own_sock = verify_channel_socket(root, channel_socket_for_row(root, link_id, row), require_exists=True)
+    return own_sock, _channel_headers(root, link_id, row)
 
 
 def channel_return_target(root: Any, link_id: str, session: str) -> tuple[pathlib.Path, dict[str, str]]:
@@ -732,11 +761,13 @@ def channel_return_target(root: Any, link_id: str, session: str) -> tuple[pathli
     return _channel_target(root, link_id, row)
 
 
-async def observe_channel_return(target: tuple[pathlib.Path, dict[str, str]], link_id: str, session: str) -> str:
-    """Send a terminal, read-only check over -R; never opt in to a callback on this leg."""
+async def observe_channel_return(target: tuple[Any, dict[str, str]], link_id: str, session: str) -> str:
+    """Send a terminal, read-only check over -R; never opt in to a callback on this leg (a v3 opener answers the
+    return-check header of its host's proposal check as a plain check). Another certificate is ``mismatch``."""
     import httpx
 
     from ouroboros.peer_link_store import PeerLinkError
+    from ouroboros.peer_tls import PeerCertMismatch
 
     try:
         status, body = await _bounded_channel_answer(target, {"check": session}, check=True,
@@ -744,8 +775,8 @@ async def observe_channel_return(target: tuple[pathlib.Path, dict[str, str]], li
         ack = json.loads(body)
     except PeerLinkError:
         return "unreadable"
-    except (httpx.HTTPError, OSError):
-        return "unavailable"
+    except (httpx.HTTPError, OSError) as exc:
+        return "mismatch" if isinstance(exc.__cause__, PeerCertMismatch) else "unavailable"
     except (ValueError, RecursionError):
         return "mismatch"
     if status == 503:

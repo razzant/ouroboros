@@ -341,10 +341,12 @@ class _AsyncPinnedStream(httpcore.AsyncNetworkStream):
 
 
 class _PinnedBackend(httpcore.NetworkBackend):
-    """Dials only the door's endpoint, whatever host or port the URL names."""
+    """Dials only the door's endpoint, whatever host or port the URL names, through ``inner`` (plain sockets by
+    default; a Windows opener's backend proves its ``ssh.exe`` first)."""
 
-    def __init__(self, endpoint: DoorEndpoint, expected: str) -> None:
-        self._endpoint, self._expected, self._inner = endpoint, expected, httpcore.SyncBackend()
+    def __init__(self, endpoint: DoorEndpoint, expected: str, inner: Any = None) -> None:
+        self._endpoint, self._expected = endpoint, expected
+        self._inner = inner if inner is not None else httpcore.SyncBackend()
 
     def _dial(self, timeout: float | None) -> _PinnedStream:
         if self._endpoint.path:
@@ -368,8 +370,9 @@ class _PinnedBackend(httpcore.NetworkBackend):
 class _AsyncPinnedBackend(httpcore.AsyncNetworkBackend):
     """Asynchronous twin of :class:`_PinnedBackend`."""
 
-    def __init__(self, endpoint: DoorEndpoint, expected: str) -> None:
-        self._endpoint, self._expected, self._inner = endpoint, expected, httpcore.AnyIOBackend()
+    def __init__(self, endpoint: DoorEndpoint, expected: str, inner: Any = None) -> None:
+        self._endpoint, self._expected = endpoint, expected
+        self._inner = inner if inner is not None else httpcore.AnyIOBackend()
 
     async def _dial(self, timeout: float | None) -> _AsyncPinnedStream:
         if self._endpoint.path:
@@ -390,9 +393,9 @@ class _AsyncPinnedBackend(httpcore.AsyncNetworkBackend):
         await self._inner.sleep(seconds)
 
 
-def sync_client(endpoint: Any, expected: str, *, timeout_sec: float) -> Any:
-    """An ``httpx.Client`` on ``https://peer.localhost`` whose every connection is a fresh pinned TLS 1.3 stream to
-    ``endpoint``; no environment proxy, no redirect, no kept-alive connection."""
+def sync_transport(endpoint: Any, expected: str, *, inner: Any = None) -> Any:
+    """An ``httpx.HTTPTransport`` whose every connection is a fresh pinned TLS 1.3 stream to ``endpoint`` (made through
+    ``inner`` when given); its requests name ``https`` (:data:`TLS_BASE_URL`), a plain one is refused unsent."""
     import httpx
 
     from ouroboros.peer_win_endpoint import _swap_pool
@@ -401,13 +404,12 @@ def sync_client(endpoint: Any, expected: str, *, timeout_sec: float) -> Any:
     transport = httpx.HTTPTransport(verify=client_context(), limits=httpx.Limits(max_keepalive_connections=0))
     _swap_pool(transport, httpcore.ConnectionPool, httpcore.ConnectionPool(
         ssl_context=client_context(), max_keepalive_connections=0,
-        network_backend=_PinnedBackend(target, pin))).close()
-    return httpx.Client(base_url=TLS_BASE_URL, transport=transport, trust_env=False, follow_redirects=False,
-                        timeout=httpx.Timeout(timeout_sec))
+        network_backend=_PinnedBackend(target, pin, inner))).close()
+    return transport
 
 
-async def async_client(endpoint: Any, expected: str, *, timeout_sec: float) -> Any:
-    """``httpx.AsyncClient`` twin of :func:`sync_client`."""
+async def async_transport(endpoint: Any, expected: str, *, inner: Any = None) -> Any:
+    """``httpx.AsyncHTTPTransport`` twin of :func:`sync_transport`."""
     import httpx
 
     from ouroboros.peer_win_endpoint import _swap_pool
@@ -417,9 +419,25 @@ async def async_client(endpoint: Any, expected: str, *, timeout_sec: float) -> A
                                          limits=httpx.Limits(max_keepalive_connections=0))
     await _swap_pool(transport, httpcore.AsyncConnectionPool, httpcore.AsyncConnectionPool(
         ssl_context=client_context(), max_keepalive_connections=0,
-        network_backend=_AsyncPinnedBackend(target, pin))).aclose()
-    return httpx.AsyncClient(base_url=TLS_BASE_URL, transport=transport, trust_env=False, follow_redirects=False,
-                             timeout=httpx.Timeout(timeout_sec))
+        network_backend=_AsyncPinnedBackend(target, pin, inner))).aclose()
+    return transport
+
+
+def sync_client(endpoint: Any, expected: str, *, timeout_sec: float) -> Any:
+    """An ``httpx.Client`` on ``https://peer.localhost`` over :func:`sync_transport`; no environment proxy, no
+    redirect, no kept-alive connection."""
+    import httpx
+
+    return httpx.Client(base_url=TLS_BASE_URL, transport=sync_transport(endpoint, expected), trust_env=False,
+                        follow_redirects=False, timeout=httpx.Timeout(timeout_sec))
+
+
+async def async_client(endpoint: Any, expected: str, *, timeout_sec: float) -> Any:
+    """``httpx.AsyncClient`` twin of :func:`sync_client`."""
+    import httpx
+
+    return httpx.AsyncClient(base_url=TLS_BASE_URL, transport=await async_transport(endpoint, expected),
+                             trust_env=False, follow_redirects=False, timeout=httpx.Timeout(timeout_sec))
 
 
 def probe(endpoint: Any, expected: str, *, timeout_sec: float) -> int:

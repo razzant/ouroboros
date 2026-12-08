@@ -574,3 +574,148 @@ def test_r16_b1_a_token_answer_that_names_no_sid_is_unread(monkeypatch: pytest.M
     with pytest.raises(OSError, match="SID") as unread:
         tcp._current_account_sids()
     assert not isinstance(unread.value, tcp.PrivatePathViolation)
+
+
+# ── WP4: is a return port held by 127.0.0.1 alone? (IPv4 and IPv6 listener tables) ─────────────────────────────────
+
+AF_INET, AF_INET6 = 2, 23
+
+
+def _listeners(v4=(), v6=()) -> tuple[list[TcpRow], list[TcpRow]]:
+    return ([TcpRow(LISTEN, (address, port), ("0.0.0.0", 0), SSH) for address, port in v4],
+            [TcpRow(LISTEN, (address, port), ("::", 0), SSH) for address, port in v6])
+
+
+@pytest.mark.parametrize("v4,v6,proven", [
+    ([("127.0.0.1", 41000)], [], True),
+    ([("127.0.0.1", 41000)], [("::1", 41000)], True),
+    ([("127.0.0.1", 41000), ("127.0.0.1", 41000)], [], True),
+    ([("127.0.0.1", 41000), ("0.0.0.0", 41001), ("10.0.0.5", 41001)], [("::", 41001)], True),
+    ([("127.0.0.1", 41000), ("0.0.0.0", 41000)], [], False),
+    ([("127.0.0.1", 41000), ("192.168.1.2", 41000)], [], False),
+    ([("127.0.0.1", 41000), ("127.0.0.2", 41000)], [], False),
+    ([("127.0.0.1", 41000)], [("::", 41000)], False),
+    ([("127.0.0.1", 41000)], [("::ffff:127.0.0.1", 41000)], False),
+    ([("127.0.0.1", 41000)], [("fe80::1", 41000)], False),
+    ([("0.0.0.0", 41000)], [], False),
+    ([], [("::1", 41000)], False),
+    ([], [], False),
+], ids=["loopback", "with-ipv6-loopback", "two-loopback-sockets", "other-ports-ignored", "wildcard-ipv4", "lan-ipv4",
+        "other-127", "wildcard-ipv6", "mapped-ipv6", "link-local-ipv6", "wildcard-only", "ipv6-loopback-only",
+        "nobody"])
+def test_loopback_only_means_127_0_0_1_and_no_other_listener_on_that_port(v4, v6, proven) -> None:
+    assert tcp.loopback_only(*_listeners(v4, v6), 41000) is proven
+
+
+def _v4_table(*listeners) -> bytes:
+    rows = b"".join(struct.pack("<6I", LISTEN, struct.unpack("<I", socket.inet_aton(address))[0], socket.htons(port),
+                                0, 0, pid) for address, port, pid in listeners)
+    return struct.pack("<I", len(listeners)) + rows
+
+
+def _v6_table(*listeners) -> bytes:  # MIB_TCP6ROW_OWNER_PID: 56 bytes, the state after both addresses
+    rows = b"".join(struct.pack("<16sII16sIIII", socket.inet_pton(socket.AF_INET6, address), 0, socket.htons(port),
+                                bytes(16), 0, 0, LISTEN, pid) for address, port, pid in listeners)
+    return struct.pack("<I", len(listeners)) + rows
+
+
+def _tables(monkeypatch: pytest.MonkeyPatch, v4=(), v6=(), *, unreadable=(), windows=True) -> list:
+    read: list = []
+
+    def fake(table_class: int, family: int = AF_INET) -> bytes:
+        read.append((table_class, family))
+        if family in unreadable:
+            raise OSError("GetExtendedTcpTable failed with Win32 error 5")
+        return _v6_table(*v6) if family == AF_INET6 else _v4_table(*v4)
+
+    monkeypatch.setattr(tcp, "_IS_WINDOWS", windows, raising=False)
+    monkeypatch.setattr(tcp, "_read_table", fake)
+    return read
+
+
+def test_ipv6_listener_rows_are_read_from_their_own_layout(monkeypatch: pytest.MonkeyPatch) -> None:
+    _tables(monkeypatch, v6=[("::1", 41000, 77), ("::", 41001, 78), ("::ffff:127.0.0.1", 41002, 79)])
+    rows = tcp._read_rows(tcp._TCP_TABLE_OWNER_PID_LISTENER, family=tcp._AF_INET6)
+    assert rows == [TcpRow(LISTEN, ("::1", 41000), ("::", 0), 77), TcpRow(LISTEN, ("::", 41001), ("::", 0), 78),
+                    TcpRow(LISTEN, ("::ffff:127.0.0.1", 41002), ("::", 0), 79)]
+
+
+def test_a_return_port_is_proven_from_both_listener_tables(monkeypatch: pytest.MonkeyPatch) -> None:
+    read = _tables(monkeypatch, v4=[("127.0.0.1", 41000, SSH)], v6=[("::1", 41000, SSH)])
+    assert tcp.port_is_loopback_only(41000) is True
+    assert sorted(read) == [(tcp._TCP_TABLE_OWNER_PID_LISTENER, AF_INET), (tcp._TCP_TABLE_OWNER_PID_LISTENER, AF_INET6)]
+    _tables(monkeypatch, v4=[("127.0.0.1", 41000, SSH)], v6=[("::", 41000, ROGUE)])
+    assert tcp.port_is_loopback_only(41000) is False
+
+
+@pytest.mark.parametrize("unreadable", [(AF_INET,), (AF_INET6,), (AF_INET, AF_INET6)])
+def test_an_unreadable_listener_table_proves_nothing(monkeypatch: pytest.MonkeyPatch, unreadable: tuple) -> None:
+    _tables(monkeypatch, v4=[("127.0.0.1", 41000, SSH)], unreadable=unreadable)
+    assert tcp.port_is_loopback_only(41000) is False
+
+
+def test_off_windows_no_table_is_read_and_nothing_is_proven(monkeypatch: pytest.MonkeyPatch) -> None:
+    read = _tables(monkeypatch, v4=[("127.0.0.1", 41000, SSH)], windows=False)
+    assert tcp.port_is_loopback_only(41000) is False and read == []
+
+
+@pytest.mark.parametrize("port", [0, -1, 65536, True, "41000", 41000.0, None])
+def test_a_port_outside_1_to_65535_is_never_proven(monkeypatch: pytest.MonkeyPatch, port: Any) -> None:
+    read = _tables(monkeypatch, v4=[("127.0.0.1", 41000, SSH), ("127.0.0.1", 1, SSH)])
+    assert tcp.port_is_loopback_only(port) is False and read == []
+
+
+def _ipv6_listener(address: str, port: int = 0) -> socket.socket:
+    sock = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+    sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+    sock.bind((address, port))
+    sock.listen(1)
+    return sock
+
+
+@_WINDOWS
+def test_live_listener_tables_of_both_families_name_our_listeners() -> None:
+    v4, v6 = tcp.bind_windows_exclusive_loopback(0), _ipv6_listener("::1")
+    try:
+        v4_port, v6_port = v4.getsockname()[1], v6.getsockname()[1]
+        rows4 = tcp._read_rows(tcp._TCP_TABLE_OWNER_PID_LISTENER)
+        rows6 = tcp._read_rows(tcp._TCP_TABLE_OWNER_PID_LISTENER, family=tcp._AF_INET6)
+        assert any(row.laddr == ("127.0.0.1", v4_port) and row.pid == os.getpid() for row in rows4)
+        assert any(row.laddr == ("::1", v6_port) and row.pid == os.getpid() for row in rows6)
+        assert tcp.port_is_loopback_only(v4_port) is True
+    finally:
+        v4.close()
+        v6.close()
+
+
+def _ipv4_wildcard(port: int) -> socket.socket:
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    sock.bind(("0.0.0.0", port))
+    sock.listen(1)
+    return sock
+
+
+@_WINDOWS
+@pytest.mark.parametrize("loopback,squatter", [("exclusive", "::"), ("plain", "0.0.0.0")],
+                         ids=["exclusive-loopback-and-wildcard-ipv6", "plain-loopback-and-wildcard-ipv4"])
+def test_live_a_wildcard_listener_beside_the_loopback_listener_is_not_proven(loopback: str, squatter: str) -> None:
+    """``sshd`` binds ``-R 127.0.0.1:0`` without exclusive use; another listener on the wildcard of either family
+    would receive what a dial of ``localhost`` or ``::1`` reaches, so the port is not proven while it exists."""
+    if loopback == "exclusive":
+        held = tcp.bind_windows_exclusive_loopback(0)
+    else:
+        held = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        held.bind(("127.0.0.1", 0))
+        held.listen(1)
+    port = held.getsockname()[1]
+    try:
+        assert tcp.port_is_loopback_only(port) is True
+        other = _ipv6_listener("::", port) if squatter == "::" else _ipv4_wildcard(port)
+        try:
+            assert tcp.port_is_loopback_only(port) is False
+        finally:
+            other.close()
+        assert tcp.port_is_loopback_only(port) is True
+    finally:
+        held.close()
