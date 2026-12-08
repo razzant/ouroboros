@@ -140,8 +140,9 @@ _DOCUMENT_LABELS = {".md": "text/markdown", ".markdown": "text/markdown",
 
 
 def bmp_header(head: bytes) -> bool:
-    """Whether ``head`` opens a BMP: ``BM`` and a DIB header size a bitmap declares (text may begin with ``BM``)."""
-    return head[:2] == b"BM" and int.from_bytes(head[14:18], "little") in {12, 40, 52, 56, 108, 124}
+    """Whether ``head`` opens a BMP: ``BM`` and a whole DIB header size field that a bitmap declares (text may begin
+    with ``BM``, and a field cut short by the end of the bytes reads as a smaller number)."""
+    return len(head) >= 18 and head[:2] == b"BM" and int.from_bytes(head[14:18], "little") in {12, 40, 52, 56, 108, 124}
 
 
 def _iso_bmff(head: bytes, ext: str) -> Optional[Tuple[str, str]]:

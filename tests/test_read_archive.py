@@ -445,8 +445,9 @@ def test_read_files_pointer_names_a_reader_only_where_its_caller_holds_it(world)
     withholds enable_tools (a native reviewer's shape) gets read_archive with its root and no clause; one whose task
     withholds the readers gets each kind and no call. WebP, a BMP with its bitmap header and TIFF point at view_image;
     an MP4, WebM or Ogg file, whose header does not tell its tracks, is named as that container and pointed at
-    extract_video_frames as a try (it may hold no picture); a sound file is only named; an unknown kind keeps the
-    decoder's own words, and a Latin-1 table that merely begins "BM25" is such an unknown, never a BMP."""
+    extract_video_frames as a try (it may hold no picture); a sound file, an MP4 whose major brand says M4A included,
+    is only named; an unknown kind keeps the decoder's own words, and a Latin-1 table that merely begins "BM25" is such
+    an unknown, never a BMP, a 15-byte one too (a DIB size field cut short is no header; 18 bytes hold it whole)."""
     from ouroboros.contracts.task_constraint import TaskConstraint
     from ouroboros.tool_capabilities import CORE_TOOL_NAMES
 
@@ -460,11 +461,13 @@ def test_read_files_pointer_names_a_reader_only_where_its_caller_holds_it(world)
                           "extract_video_frames"),
              "film.dat": (b"\x1aE\xdf\xa3\x9fB\x82\x84webm\xff\xfe", "a WebM file", "extract_video_frames"),
              "tune.dat": (b"OggS\x00\x02\xff\xfe", "an Ogg media file", "extract_video_frames"),
-             "voice.dat": (b"RIFF\xff\xff\xff\xffWAVEfmt ", "a WAV sound file", "")}
+             "voice.dat": (b"RIFF\xff\xff\xff\xffWAVEfmt ", "a WAV sound file", ""),
+             "song.dat": (b"\x00\x00\x00\x1cftypM4A \x00\x00\x00\x00M4A isom\xff\xfe", "an M4A sound file", "")}
     for name, (data, _kind, _reader) in kinds.items():
         (repo / name).write_bytes(data)
     (repo / "blob.dat").write_bytes(b"\xff\xfe unknown")
     (repo / "bm25.csv").write_bytes("BM25 scores,rang\ncafé,1\n".encode("latin-1"))
+    (repo / "bm25-short.csv").write_bytes("BM25 café 1234(".encode("latin-1"))  # byte 14 is "(", a BMP's 40
     readers = ["read_archive", "extract_pdf_text", "view_image", "extract_video_frames"]
     readonly = {"enable": ["enable_tools"], "readers": ["enable_tools", *readers]}
     for label, withheld in (("author", None), *readonly.items()):
@@ -488,8 +491,8 @@ def test_read_files_pointer_names_a_reader_only_where_its_caller_holds_it(world)
         assert ('enable_tools(tools="read_archive") gives its call schema' in zipped) == (label == "author"), zipped
         assert "(UnicodeDecodeError: 'utf-8' codec can't decode byte 0xff" in registry.execute(
             "read_file", {"path": "blob.dat"})
-        table = registry.execute("read_file", {"path": "bm25.csv"})
-        assert "(UnicodeDecodeError: " in table and "BMP" not in table and "view_image" not in table, (label, table)
+        for table in (registry.execute("read_file", {"path": name}) for name in ("bm25.csv", "bm25-short.csv")):
+            assert "(UnicodeDecodeError: " in table and "BMP" not in table and "view_image" not in table, (label, table)
 
 
 def test_read_archive_is_a_read_only_on_demand_tool_wherever_tools_are_catalogued(world):
