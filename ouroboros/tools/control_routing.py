@@ -931,6 +931,7 @@ def _closing_page(ctx: ToolContext, root: Any, project: Dict[str, Any], note: st
     the delivery of the closure's System notice (``notice``, posted after it). Nothing open writes none; a page the
     store refuses, or memory not yet active, leaves the closure standing and says why."""
     from ouroboros import chat_chain, memory_inventory
+    from ouroboros.tool_call_log import chronicle_lead_metadata
     from ouroboros.tools.chronicle import _activated, _NotActivated, _signed_author, publish_covered_page
 
     room = str(project["chat_id"])
@@ -943,7 +944,8 @@ def _closing_page(ctx: ToolContext, root: Any, project: Dict[str, Any], note: st
             return f" No page: a {role} drafts no project's last page."
         newest = chat_chain.format_address(max(entries, key=lambda entry: entry[2])[0])
         result, covers, _facts, _stamp, _rows = publish_covered_page(
-            root, _activated(root), author, room, note, {"to": newest}, closes_project=str(project["id"]), closure_delivery=notice)
+            root, _activated(root), author, room, note, {"to": newest}, closes_project=str(project["id"]), closure_delivery=notice,
+            **chronicle_lead_metadata())
     except _NotActivated:
         return " No page: my memory is not active yet; the closure stands."
     except Exception as exc:  # a store refusal path or an unreadable room never undoes the closure

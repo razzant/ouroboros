@@ -65,6 +65,10 @@ def test_changed_path_covers_directory_entries():
     assert _changed_path_covers("site", {"site/index.html"})
     assert _changed_path_covers("site/index.html", {"site/"})
     assert not _changed_path_covers("site/index.html", {"other/"})
+    # Names compare exactly: a changed neighbour whose name differs by whitespace is another file.
+    assert _changed_path_covers("seed.txt", {"seed.txt"})
+    assert not _changed_path_covers("seed.txt", {"\tseed.txt", "seed.txt "})
+    assert _changed_path_covers(" seed.txt", {" seed.txt"})
 
 
 def test_normalize_executor_ref_rejects_malformed_backend_paths(tmp_path):
