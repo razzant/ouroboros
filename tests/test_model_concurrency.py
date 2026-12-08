@@ -1051,6 +1051,92 @@ def test_the_cut_reaches_a_send_blocked_on_its_socket_and_one_that_has_not_conne
         server.shutdown()
 
 
+def test_the_cut_reaches_a_send_over_tls(monkeypatch, tmp_path):
+    """An own server on HTTPS: TLS moves the connection's descriptor into a new socket object, so the socket recorded
+    where the connection opened shuts nothing; the one the TLS stream reads is recorded too (``net_transport.
+    _RecordedStream``), and a request blocked on its answer is cut at once, the server seeing its client leave. Sync and
+    async alike, on a throwaway certificate the client trusts for this test only."""
+    import http.server
+    import socket as _socket
+    import ssl
+
+    import httpx
+
+    from ouroboros import net_transport
+    from tests._throwaway_ca import throwaway_ca
+
+    ca_pem, cert_pem, key_pem = throwaway_ca(tmp_path)
+    monkeypatch.setattr(net_transport, "verify_kwargs", lambda: {"verify": ssl.create_default_context(cafile=str(ca_pem))})
+    holding, seen = threading.Event(), []
+
+    class Holding(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_POST(self):
+            self.rfile.read(int(self.headers.get("content-length") or 0))
+            holding.set()
+            started, gone = time.monotonic(), None
+            self.connection.settimeout(0.05)
+            while gone is None and time.monotonic() - started < 10:
+                try:
+                    if self.connection.recv(1) == b"":
+                        gone = time.monotonic() - started
+                except _socket.timeout:
+                    continue
+                except OSError:  # an SSL read of a connection its client shut
+                    gone = time.monotonic() - started
+            seen.append(gone)
+
+        def log_message(self, *args):
+            pass
+
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(str(cert_pem), str(key_pem))
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Holding)
+    server.socket = context.wrap_socket(server.socket, server_side=True)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    url = f"https://127.0.0.1:{server.server_address[1]}/hold"
+    try:
+        def post(cut, outcome):
+            with net_transport.send_cut_scope(cut):
+                try:
+                    with httpx.Client(transport=net_transport.cuttable_transport(), timeout=30) as client:
+                        outcome.append(client.post(url, json={}))
+                except httpx.TransportError as error:
+                    outcome.append(error)
+
+        cut, outcome = net_transport.SendCut(), []
+        thread = threading.Thread(target=post, args=(cut, outcome))
+        thread.start()
+        assert holding.wait(10)
+        cut.cut()
+        thread.join(10)
+        assert outcome and isinstance(outcome[0], httpx.TransportError) and cut.severed
+        _until(lambda: seen, timeout=10)
+        assert seen[0] is not None
+
+        async def cut_later(cut):
+            async def post_async():
+                with net_transport.send_cut_scope(cut):
+                    async with httpx.AsyncClient(transport=net_transport.cuttable_transport(True), timeout=30) as client:
+                        return await client.post(url, json={})
+
+            task = asyncio.ensure_future(post_async())
+            while not holding.is_set():
+                await asyncio.sleep(0.01)
+            cut.cut()
+            with pytest.raises(httpx.TransportError):
+                await asyncio.wait_for(task, 10)
+
+        holding.clear()
+        asyncio.run(cut_later(net_transport.SendCut()))
+        _until(lambda: len(seen) == 2, timeout=10)
+        assert seen[1] is not None
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
 def test_a_reply_that_arrived_stays_and_only_an_exception_becomes_the_yield(monkeypatch, isolated_queue):
     """A send whose reply came back while its connection was shut returns that reply, never a yield; a cut send
     ending with a cancellation or an exit (no ``Exception``) keeps it: those have their own paths."""

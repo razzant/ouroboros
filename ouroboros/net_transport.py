@@ -324,12 +324,36 @@ def send_cut_scope(cut: Optional[SendCut]):
         _SEND_CUT.reset(token)
 
 
-def _record_stream(stream: Any) -> Any:
+def _record_stream(stream: Any, recorded: type) -> Any:
+    """Record ``stream``'s socket in the bound cut and hand it on as ``recorded`` (``_RecordedStream``): its TLS upgrade
+    records the upgraded stream's socket too. With no cut bound the stream passes as it is."""
     cut = _SEND_CUT.get()
-    sock = stream.get_extra_info("socket") if cut is not None else None
+    if cut is None:
+        return stream
+    sock = stream.get_extra_info("socket")
     if sock is not None:
         cut.record(sock)
-    return stream
+    return recorded(stream)
+
+
+class _RecordedStream:
+    """A connection's stream whose TLS upgrade (``start_tls``) records the socket the upgraded stream reads: TLS moves
+    the descriptor into a new socket object (``ssl.SSLContext.wrap_socket``), so the one recorded where the
+    connection opened no longer shuts it. Everything else is the stream's own."""
+
+    def __init__(self, inner: Any):
+        self._inner = inner
+
+    def start_tls(self, *args: Any, **kwargs: Any) -> Any:
+        return _record_stream(self._inner.start_tls(*args, **kwargs), type(self))
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+
+class _RecordedAsyncStream(_RecordedStream):
+    async def start_tls(self, *args: Any, **kwargs: Any) -> Any:
+        return _record_stream(await self._inner.start_tls(*args, **kwargs), type(self))
 
 
 class _RecordingBackend:
@@ -339,7 +363,7 @@ class _RecordingBackend:
         self._inner = inner
 
     def connect_tcp(self, *args: Any, **kwargs: Any) -> Any:
-        return _record_stream(self._inner.connect_tcp(*args, **kwargs))
+        return _record_stream(self._inner.connect_tcp(*args, **kwargs), _RecordedStream)
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._inner, name)
@@ -347,13 +371,14 @@ class _RecordingBackend:
 
 class _RecordingAsyncBackend(_RecordingBackend):
     async def connect_tcp(self, *args: Any, **kwargs: Any) -> Any:
-        return _record_stream(await self._inner.connect_tcp(*args, **kwargs))
+        return _record_stream(await self._inner.connect_tcp(*args, **kwargs), _RecordedAsyncStream)
 
 
 def cuttable_transport(async_client: bool = False, *, trust_env: bool = True):
     """The (Async)HTTPTransport of a client that talks to a model on this computer: every request on a fresh
     connection (a pooled one would carry no record; a loopback handshake costs nothing beside a model call), each
-    connection's socket recorded in the ``SendCut`` bound where it opens (``send_cut_scope``). The backend sits on
+    connection's socket recorded in the ``SendCut`` bound where it opens (``send_cut_scope``) and again where TLS
+    upgrades it (``_RecordedStream``). The backend sits on
     httpx's private pool (httpx 0.28, httpcore 1.0: ``_pool._network_backend``); a transport without it is the
     plain one and its sends cannot be cut, which ``tests/test_model_concurrency.py`` pins."""
     import httpx
