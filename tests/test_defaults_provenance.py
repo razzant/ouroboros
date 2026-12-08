@@ -580,9 +580,10 @@ def test_an_incidental_writer_lands_its_key_not_the_reads_proposals(install, mon
     ("tool-timeout", "OUROBOROS_TOOL_TIMEOUT_SEC", 900),
 ])
 def test_an_incidental_writer_creating_the_document_authors_no_other_choice(install, monkeypatch, writer, key, value):
-    """An environment-configured install has no document: the writer creates one with its key and the
-    optional bounds as they resolve now (a document's presence turns their absence into the legacy
-    finite values), never a default over an environment choice — the running Access is not raised."""
+    """An environment-configured install has no document: the writer creates one with its key, the
+    optional bounds and the new install's Safety levels as they resolve now (a document's presence turns
+    their absence into the legacy finite values and ``full``), never a default over an environment
+    choice — the running Access is not raised."""
     _running_in(monkeypatch, "light")
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-env-key")
     _incidental_write(writer, value)
@@ -590,6 +591,8 @@ def test_an_incidental_writer_creating_the_document_authors_no_other_choice(inst
         **{bound: SETTINGS_DEFAULTS[bound] for bound in ("OUROBOROS_MAX_ROUNDS", "OUROBOROS_TASK_ABS_CEILING_SEC")},
         "OUROBOROS_CONTEXT_MODE": "low",
         "OUROBOROS_CONTEXT_MODE_AUTO_LOW": "false",
+        "OUROBOROS_SAFETY_MODE": "light",
+        "OUROBOROS_CONSCIOUSNESS_SAFETY_MODE": "full",
     }
     assert json.loads(install.read_text(encoding="utf-8")) == {**bounds, key: value}
     settings = cfg.load_settings()

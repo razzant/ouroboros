@@ -2,7 +2,7 @@
 import pytest
 from tests._wizard_walk import walk
 from tests import test_subscription_role_routes_browser as roles
-from tests.settings_browser_helpers import commit_row, open_settings, press_editor_save
+from tests.settings_browser_helpers import open_settings, press_editor_save
 
 pytestmark = [pytest.mark.ui_browser]
 subscription_ui = roles.subscription_ui
@@ -27,19 +27,14 @@ def caret(summary, angle):
 
 
 def test_processing_settings_save_reopen_and_actor_reference(role_ui):
-    """Models: the install's Processing is a row of the fold that saves itself, and Main's own choice is a field of
-    Main's page, saved by its Save through the checker's transaction. (An agent's line that says "Fast (from
-    Models)" is the Agents page's, test_agents_settings_browser.py.)"""
+    """Models: global Processing is retired; Main's own tier is the root for following empty roles (such as
+    Consciousness), saved by its Save through the checker's transaction."""
     ui = role_ui
     roles.configure_mixed(ui)
     page = ui["page"]
     page.goto(ui["url"] + "/#settings")
-    level = open_settings(page, "models", "OUROBOROS_PROCESSING_PREFERENCE")
-    row = level.locator('[data-setting-row="OUROBOROS_PROCESSING_PREFERENCE"]')
-    row.wait_for(state="visible")  # the row the page was opened for: its fold is open
-    assert row.locator("[data-setting-control]").input_value() == ''
-    assert commit_row(page, "OUROBOROS_PROCESSING_PREFERENCE", "fast").startswith("Saved")
-    assert ui['posts'][-1] == ('/api/settings', {'OUROBOROS_PROCESSING_PREFERENCE': 'fast'})
+    models_level = open_settings(page, "models")
+    assert models_level.locator('[data-setting-row="OUROBOROS_PROCESSING_PREFERENCE"]').count() == 0
     main_model = ui['settings']['OUROBOROS_MODEL']
     level = open_settings(page, "models/role/main")
     main = level.locator('[data-model-role="main"]')
@@ -50,9 +45,9 @@ def test_processing_settings_save_reopen_and_actor_reference(role_ui):
     caret(main.locator('summary'), CLOSED)
     main.locator('summary').click()
     caret(main.locator('summary'), OPEN)
-    assert 'Fast (from Models)' in main.locator('summary').text_content()
-    main.locator('[data-model-role-processing]').select_option('standard')
-    assert 'Standard (override)' in main.locator('summary').text_content()
+    assert 'Route default (inherited)' in main.locator('summary').text_content()
+    main.locator('[data-model-role-processing]').select_option('economy')
+    assert 'Flex (override)' in main.locator('summary').text_content()
     roles.capture(page, 'processing-main-role-page')
     before = len(ui['posts'])
     assert press_editor_save(page).startswith('Saved')
@@ -62,16 +57,15 @@ def test_processing_settings_save_reopen_and_actor_reference(role_ui):
     assert path == '/api/owner/safety-model'
     assert body.pop('if_unchanged').keys() == {'OUROBOROS_MODEL', 'USE_LOCAL_MAIN', 'OUROBOROS_MODEL_ACCOUNTS',
                                                'OUROBOROS_MODEL_PROCESSING_PREFERENCES'}
-    assert body == {'settings': {'OUROBOROS_MODEL_PROCESSING_PREFERENCES': {'main': 'standard'}}}
+    assert body == {'settings': {'OUROBOROS_MODEL_PROCESSING_PREFERENCES': {'main': 'economy'}}}
     assert ui['settings']['OUROBOROS_MODEL'] == main_model
     page.reload()
-    level = open_settings(page, "models", "OUROBOROS_PROCESSING_PREFERENCE")
-    expect_value = level.locator('[data-setting-row="OUROBOROS_PROCESSING_PREFERENCE"] [data-setting-control]')
-    page.wait_for_function("() => document.querySelector('#page-settings [data-setting-row=\"OUROBOROS_PROCESSING_PREFERENCE\"] [data-setting-control]')?.value === 'fast'")
-    assert expect_value.input_value() == 'fast'
     level = open_settings(page, "models/role/main")
     level.locator("[data-editor-save]").wait_for(state="visible")
-    assert level.locator('[data-model-role="main"] [data-model-role-processing]').input_value() == 'standard'
+    assert level.locator('[data-model-role="main"] [data-model-role-processing]').input_value() == 'economy'
+    consciousness = open_settings(page, "models/role/consciousness").locator('[data-model-role="consciousness"]')
+    consciousness.locator('summary').wait_for(state="visible")
+    assert 'Flex (from Models)' in consciousness.locator('summary').text_content()
 
 
 def test_onboarding_processing_draft_returns_and_reaches_finish(subscription_ui):
@@ -79,36 +73,34 @@ def test_onboarding_processing_draft_returns_and_reaches_finish(subscription_ui)
     page.goto(ui['url'] + '/onboarding')
     page.wait_for_selector('#quick-start-btn:not([hidden])')
     page.locator('#next-btn').click()
-    page.wait_for_selector('[data-global-processing]')
-    page.locator('[data-global-processing]').select_option('fast')
+    page.wait_for_selector('[data-model-role="main"]')
+    assert page.locator('[data-global-processing]').count() == 0
     main = page.locator('[data-model-role="main"]')
     main.locator('summary').click()
     main.locator('[data-model-role-processing]').select_option('standard')
     page.locator('#next-btn').click()
     page.wait_for_selector('[data-reviewers-note]')
     page.locator('#back-btn').click()
-    page.wait_for_selector('[data-global-processing]')
-    assert page.locator('[data-global-processing]').input_value() == 'fast'
+    page.wait_for_selector('[data-model-role="main"]')
     assert page.locator('[data-model-role="main"] [data-model-role-processing]').input_value() == 'standard'
     walk(page, "models", "summary")
     page.wait_for_selector('.summary-card')
-    assert 'Processing: Standard (override)' in page.locator('.summary-card').text_content()
+    assert 'Processing: Standard' in page.locator('.summary-card').text_content()
     roles.capture(page, 'processing-onboarding-summary')
     with page.expect_response('**/api/onboarding/complete'):
         page.locator('#next-btn').click()
     saved = [body for path, body in ui['posts'] if path == '/api/onboarding/complete'][-1]
-    assert saved['OUROBOROS_PROCESSING_PREFERENCE'] == 'fast'
+    assert 'OUROBOROS_PROCESSING_PREFERENCE' not in saved
     assert saved['OUROBOROS_MODEL_PROCESSING_PREFERENCES']['main'] == 'standard'
 
 
 def test_agent_processing_save_reopen_and_catalog_refresh(role_ui):
     ui = role_ui
     roles.configure_mixed(ui)
-    ui['settings'].update(OUROBOROS_PROCESSING_PREFERENCE='fast',
-                          OUROBOROS_MODEL_PROCESSING_PREFERENCES={'main': 'standard'})
+    ui['settings'].update(OUROBOROS_MODEL_PROCESSING_PREFERENCES={'main': 'standard'})
     actor = roles.open_agent(ui, "native")
     page = ui["page"]
-    assert 'Fast (from Models)' in actor.locator('[data-processing-summary]').text_content()
+    assert "The work's tier, else Route default (inherited)" in actor.locator('[data-processing-summary]').text_content()
     caret(actor.locator('[data-processing-details] > summary'), CLOSED)
     actor.locator('[data-processing-details] > summary').click()
     # The first row is a reviewer: its processing is the processing of its reviews.
@@ -136,5 +128,4 @@ def test_agent_processing_save_reopen_and_catalog_refresh(role_ui):
     assert set(body) == {'OUROBOROS_SUBAGENTS'}
     reopened = roles.open_agent(ui, 'native')
     assert reopened.locator('[data-subagent-field="processing_preference"]').input_value() == 'economy'
-    assert ui['settings']['OUROBOROS_PROCESSING_PREFERENCE'] == 'fast'
     assert ui['settings']['OUROBOROS_MODEL_PROCESSING_PREFERENCES']['main'] == 'standard'

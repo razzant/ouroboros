@@ -225,7 +225,7 @@ def test_models_auto_does_not_borrow_largest_context_or_processing_modes(account
 
     ui = account_catalog_ui
     ui["settings"]["OUROBOROS_MODEL"] = f"claudexor::{SOURCE}=catalog-shared"
-    ui["settings"]["OUROBOROS_PROCESSING_PREFERENCE"] = "fast"
+    ui["settings"]["OUROBOROS_MODEL_PROCESSING_PREFERENCES"] = {"main": "fast"}
     page, row, _, field, account = editor(ui, "Models")
     row.locator("summary").click()
     note = row.locator("[data-model-context-note]")

@@ -964,6 +964,7 @@ def context_facts_line(ctx: Any, *, money: Optional[Dict[str, Any]] = None, meas
     """
     from ouroboros.context_runtime_facts import round_clock_fact
     from ouroboros.context_source_view import superseded_host_fact
+    from ouroboros.event_usage import format_cumulative_token_fact
     from ouroboros.nanny_pacing import nanny_burn_fact
     from ouroboros.transcript_prefix import cache_facts, reasoning_retirement_fact
 
@@ -1020,6 +1021,7 @@ def context_facts_line(ctx: Any, *, money: Optional[Dict[str, Any]] = None, meas
     cost = usage.get("cost")
     parts.append((f"own recorded cost ${float(cost):.2f}" + (" (total not final)" if usage.get("cost_final") is False else ""))
                  if cost is not None else "own cost unknown")
+    parts.extend(filter(None, [format_cumulative_token_fact(usage)]))  # beside the cost, unknown counters left out
     facts = dict(money or {})
     parts.extend(_money_facts(facts))
     parts.extend([f"quota {facts['quota']}"] if facts.get("quota") is not None else [])  # never a standing "unknown"

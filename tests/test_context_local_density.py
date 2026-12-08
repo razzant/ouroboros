@@ -407,7 +407,7 @@ def test_a_max_or_low_start_on_128k_keeps_low_with_every_tool_as_the_development
     plan = start()  # its slot free
     names = plan.start_schema_names(plan.initial_mode)
     assert not counted and plan.cold_sample is None and not _start_witnesses(tmp_path)
-    assert (plan.initial_mode, len(names)) == ("low", len(tools)) and len(tools) > 3 * len(nano)  # 46 and 13 today
+    assert (plan.initial_mode, len(names)) == ("low", len(tools)) and len(tools) > 3 * len(nano)  # 51 and 13 today
     shown, as_there = plan.projection("low"), there.projection("low")
     assert names == there.start_schema_names("low") and shown.calibration_ratio == 1.0
     assert (shown.system_content_json, shown.user_content_json, shown.estimated_tokens) == (

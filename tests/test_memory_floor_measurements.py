@@ -433,6 +433,88 @@ def test_a_lower_mode_names_its_cause_from_the_plans_own_start_facts(tmp_path, m
     assert narrowed.initial_mode == 'low' and mode_cause(narrowed, 'low') == 'memory'
 
 
+def _a_childs_views(sent=3):
+    """A parent's view of twelve placed pages whose first ``sent`` it shows by pointer, and the default child it
+    schedules, holding that level of my story (``story_floor_of``); the pages carry no lead rule, so a cut of the
+    child's own walk is an opening, an emergency. The last record is an account of the first page: the child's view
+    is also given as a selection's capture tells that page by the account."""
+    story = syn.placed_pages(12, 3_000)
+    for page in story:
+        page.pop('lead_rule')
+    story[-1].update(kind='account', selection='selection-001', signer='root', written='2026-09-01',
+                     sources=[{'id': story[0]['id'], 'revision': story[0]['id'], 'revision_known': True}])
+    parent = syn.snapshot(story=story)
+    level = mf._elements(parent).level({('F5', page['id']) for page in story[:sent]})
+    child = dataclasses.replace(syn.snapshot(role='child', story=story),
+                                story_floor=mf.carried_story_floor(mf.story_floor_of(syn.held_plan(parent, level), 'max')))
+    told = dataclasses.replace(child, story=[{**entry, 'told_by': story[-1]['id']} if entry['id'] == story[0]['id']
+                                             else entry for entry in child.story])
+    return parent, child, told
+
+
+def _reduced_forms(plan):
+    """The reduced forms its floor note names, as a plan's start sends them."""
+    text = '\n\n'.join(block['text'] for block in plan.messages_for(plan.initial_mode)[0]['content'])
+    return next(line for line in text.splitlines() if 'Reduced forms — ' in line)
+
+
+def test_a_childs_floor_note_names_its_parents_forms_apart_and_its_floor_fact_keeps_that_count(tmp_path, monkeypatch):
+    """Astra W3-A1: a default child's floor note names the forms its parent sent apart and files none of them as an
+    emergency of its own. Its floor fact counts the lines its view shows (``forms``, by kind as for every view) and
+    keeps the note's own count beside them (``note_forms``): the parent's forms in a bin of their own and, for a child
+    with no cut of its own, no emergency."""
+    _parent, child, _told = _a_childs_views()
+    roomy = scale.build(tmp_path, monkeypatch, window=1_000_000, snap=child)
+    assert ('Reduced forms — sent by my parent: story pointers: 3 lines/3 sources; my telling: none; host facts: none; '
+            'emergency without my telling: none.') in _reduced_forms(roomy)
+    floor = roomy.projection(roomy.initial_mode).memory_facts['floor']  # the fact counts the lines the view shows
+    assert floor['forms']['emergency'] == {'story pointers': {'lines': 3, 'sources': 3}} and 'sent' not in floor['forms']
+    assert floor['note_forms']['sent'] == floor['forms']['emergency'] and floor['note_forms']['emergency'] == {}
+
+
+def test_a_childs_own_cut_reads_the_same_in_its_floor_note_and_its_floor_fact(tmp_path, monkeypatch):
+    """Beside the forms its parent sent, a cut the child's own walk takes (the window's opening of a page here) is an
+    emergency of its own: the floor note of each start, the child's and the one a selection telling a page its parent
+    sent gives, files exactly it under "emergency without my telling", with the same numbers as that start's floor
+    fact keeps beside its visible count (``note_forms``), and the parent's pointers apart."""
+    from ouroboros.memory_form_facts import forms_text
+
+    _parent, child, told = _a_childs_views()
+    starts = {name: scale.build(tmp_path, monkeypatch, window=100_000, snap=view)
+              for name, view in (('now', child), ('with this selection', told))}
+    for name, start in starts.items():
+        floor = start.projection(start.initial_mode).memory_facts['floor']
+        note, own = _reduced_forms(start), forms_text(floor['note_forms'], ('emergency',))
+        assert 'story openings' in own and 'story pointers' not in own, (name, own)
+        assert f'{own}. Read sources' in note and 'sent by my parent: story pointers: ' in note, (name, own, note)
+
+
+def test_an_integrating_views_floor_fact_counts_the_level_its_start_holds_as_before(tmp_path, monkeypatch):
+    """A view no parent's level started (here the integrating parent of the same story, under the same window) keeps
+    its floor fact on the level its start holds, counted whole (``form_counts``) as before, with no ``note_forms``."""
+    parent, _child, _told = _a_childs_views()
+    plain = scale.build(tmp_path, monkeypatch, window=100_000, snap=parent)
+    shown = plain.projection(plain.initial_mode).memory_facts
+    forms = shown['floor']['forms']
+    assert forms['emergency'] and forms == mf.form_counts(parent, mf.kept_level(parent, shown))
+    assert 'note_forms' not in shown['floor']
+
+
+def test_a_childs_floor_fact_counts_the_lines_its_view_shows_beside_its_floor_notes_count(tmp_path, monkeypatch):
+    """Astra W4-A1: where the child's own walk lists pages its parent sent by pointer, its view shows one list holding
+    all of them and no pointer line. The floor fact's ``forms`` counts those visible lines and sources, as for every
+    view (``form_counts`` of the level its start holds); the floor note's count, its parent's forms apart, stands
+    beside it as ``note_forms`` (``floor_forms``, the count the note prints)."""
+    _parent, child, _told = _a_childs_views()
+    start = scale.build(tmp_path, monkeypatch, window=90_000, snap=child)
+    shown = start.projection(start.initial_mode).memory_facts
+    floor, level = shown['floor'], mf.kept_level(child, shown)
+    assert floor['forms'] == mf.form_counts(child, level) and floor['note_forms'] == mf.floor_forms(child, level)[1]
+    assert floor['forms']['emergency'] == {'story lists': {'lines': 1, 'sources': 11}}, floor['forms']
+    assert floor['note_forms']['sent'] == {'story pointers': {'lines': 3, 'sources': 3}}, floor['note_forms']
+    assert floor['note_forms']['emergency'] == {'story lists': {'lines': 1, 'sources': 8}}, floor['note_forms']
+
+
 # ---- pieces of the view: each local form priced once, only the price stays, and a level costs what its text costs ------
 
 

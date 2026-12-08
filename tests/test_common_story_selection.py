@@ -384,9 +384,12 @@ def _assert_folded_page_pointer(root, p12, part, g):
     g2 = _write(root, kind="account", text="A SECOND TELLING", sources=[g])["node_id"]
     _write(root, kind="selection", target_id=g2, replaces=[g], reason="second")
     assert f"told in my story by my account {g2}; memory_read(room_id='1')" in mv.render_room(_snapshot(root))
-    # A nanny carries no story: the page stays whole under its part, no account stands in for it.
+    # A nanny carries no story: no account stands in for the page there. Its standing part reads whole and the page
+    # is one address line under it, as in every view (owner, 6 Dec 2026; test_memory_view_told).
     nanny = mv.render_room(_snapshot(root, {**NANNY, "chat_id": 1}))
-    assert "my accounts tell" not in nanny and "Main heard a long reply." in nanny
+    assert "my accounts tell" not in nanny and "Main began and went on." in nanny
+    assert "Main heard a long reply." not in nanny
+    assert f"under part {part} — " in nanny and f"memory_read(node_id='{p12}')" in nanny
     # Withdrawn: nothing tells the page, so it is under its part again and no line remains.
     _write(root, kind="selection", target_id=g2, replaces=[], shown=False, reason="back")
     _write(root, kind="selection", target_id=g, replaces=[], shown=False, reason="back")
