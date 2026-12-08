@@ -87,7 +87,7 @@ def test_direct_lane_refusals_name_their_submission(tmp_path, monkeypatch):
     spares = isolate_lane_pool(monkeypatch, tmp_path, spares=2)  # one carrier per turn
     finals = []
     monkeypatch.setattr(workers, "send_with_budget", lambda *a, **k: finals.append((a, k)))
-    monkeypatch.setattr(state_mod, "budget_remaining", lambda _state, *, strict: 0)
+    monkeypatch.setattr(state_mod, "budget_remaining", lambda _state, **_k: 0)
     from tests._usage_store_testing import fresh_tariff_reads
 
     fresh_tariff_reads(monkeypatch)  # no catalog answers Main's tariff: unknown, so paid

@@ -21,7 +21,6 @@ from supervisor.events_budget import budget_fence_selected, budget_hold_fact
 from ouroboros.work_stop import archive_source_state, continuation_refusal
 from supervisor.queue import _queue_lock
 from supervisor.task_admission import ADMISSION_RECEIPT_HOLD
-from ouroboros.usage_admission import needs_paid_admission  # noqa: F401 -- the worker's start gate reads it here
 
 
 def _pool():

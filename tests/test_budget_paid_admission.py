@@ -609,7 +609,7 @@ def test_a_queued_childs_paid_admission_is_its_own_routes_not_mains(monkeypatch,
     a paid Main runs at the reached limit and a paid child of a free Main is held before dispatch."""
     from ouroboros.provider_models import provider_for_model
     from ouroboros.subagent_runtime import resolve_configured_actor_dispatch
-    from supervisor.worker_assignment import needs_paid_admission
+    from ouroboros.usage_admission import needs_paid_admission
 
     monkeypatch.setenv("OUROBOROS_MODEL", main)
     monkeypatch.setenv("USE_LOCAL_MAIN", "")

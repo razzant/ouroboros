@@ -1114,9 +1114,9 @@ def global_limit_refuses(work: Any, *, root: Any = None, read: str = "cache") ->
 
 def needs_paid_admission(work: Any, *, root: Any = None) -> bool:
     """The one question for one work (a task row, on its payer root, or a ``task_route`` tuple) on a thread that may
-    read its tariff: the worker's start gate (``agent._prepare_task_start``, through ``supervisor.worker_assignment``),
-    the loop's next round, the assisted update. An answer that cannot be read keeps the money stop (True). The
-    supervisor loop's own doors never call it: they answer off the queue lock and read no network."""
+    read its tariff: the worker's start gate (``start_gate_refuses``), the loop's next round, the assisted update. An
+    answer that cannot be read keeps the money stop (True). The supervisor loop's own doors never call it: they answer
+    off the queue lock and read no network."""
     if root is None and isinstance(work, Mapping):
         root = work.get("budget_drive_root")
     try:
@@ -1125,6 +1125,25 @@ def needs_paid_admission(work: Any, *, root: Any = None) -> bool:
         log.warning("The money of %s could not be read; the money stop holds it",
                     work.get("id") if isinstance(work, Mapping) else work, exc_info=True)
         return True
+
+
+def start_gate_refuses(task: Mapping[str, Any], root: Any, settings: Any) -> bool:
+    """The worker's start gate, which ``agent._prepare_task_start`` asks for a direct turn's fresh input only: whether
+    the spent total budget refuses the turn's opening call on its payer ``root``. The funded read comes first, and only
+    at a known reached limit the one question, its route resolved under ``settings`` (the snapshot the turn starts
+    with) and its tariff read on this thread. Both run in one wait of the unstarted preparation (``retry_presend``):
+    contention waits and the turn starts once, so only a route that needs paid admission reads as a spent budget."""
+    from ouroboros._usage_wait import retry_presend
+    from ouroboros.config import task_settings_scope
+    from supervisor.state import budget_remaining
+
+    def refuses() -> bool:
+        if budget_remaining({}, strict=True, drive_root=pathlib.Path(root)) > 0:
+            return False
+        with task_settings_scope(settings):
+            return needs_paid_admission(task, root=root)
+
+    return retry_presend(refuses, check=False, before_task_start=True)
 
 
 def _task_money_snapshot_in_txn(txn: Any, fields: Dict[str, Any], root_id: str) -> Dict[str, Any]:

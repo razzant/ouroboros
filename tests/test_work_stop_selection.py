@@ -65,7 +65,7 @@ def test_owner_panic_selection_of_a_saved_checkpoint(gateway, monkeypatch, dispa
     from ouroboros.task_results import write_task_result
     from ouroboros.work_stop import panic_hold_id
     from supervisor import budget_resume
-    from supervisor.worker_assignment import needs_paid_admission
+    from ouroboros.usage_admission import needs_paid_admission
     from tests._budget_pause_exact_helpers import _fast_hold, _quiet_external
 
     root = gateway.root
