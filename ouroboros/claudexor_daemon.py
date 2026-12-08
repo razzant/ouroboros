@@ -67,6 +67,7 @@ from ouroboros.claudexor_startup_failure import (
     start_failure_label,
     start_failure_row,
 )
+from ouroboros.claudexor_served_runtime import record_served
 from ouroboros.review_run_isolation import attach_home, run_cap_from_env
 from ouroboros.config import (
     CLAUDEXOR_STARTUP_WAIT_SEC as _SPAWN_WAIT_SEC,
@@ -500,6 +501,7 @@ class OwnedClaudexorDaemon:
             self._proven_engine_version = str(gateway.engine_version or "")
             engine = handshake.get("engine") if isinstance(handshake.get("engine"), dict) else {}
             self._engine_build_sha = str(engine.get("sha") or "")
+            record_served(handshake)  # the build that served this data, for every process (normal mode only)
             # Reachable-recovering is still "running" (the handshake proves identity and
             # liveness); admission is the attaching caller's later question on this same gateway.
             if sink is not None:
@@ -1322,6 +1324,7 @@ def read_owned_gateway(*, timeout_sec: Optional[float] = None) -> Any:
             engine_ready(gateway)
         if home is None:
             get_owned_daemon()._remember_stop_targets(endpoint)
+            record_served(body)
     except Exception:
         gateway.close()
         raise
@@ -1458,6 +1461,7 @@ def ensure_owned_gateway(*, admission_wait_sec: Optional[float] = None,
     if home is not None:  # the proven version feeds request-shape floors; host engine settings stay untouched
         daemon._proven_engine_version = str(gateway.engine_version or "")
         return gateway
+    record_served(body)  # admitted: the build that served this data, past any recovery-only wait
     daemon.reconcile_rotation(gateway)
     return gateway
 
