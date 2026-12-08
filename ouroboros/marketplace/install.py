@@ -14,7 +14,7 @@ import re
 import shutil
 import uuid
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from ouroboros.force_remove import force_rmtree
 from ouroboros.marketplace.adapter import AdapterResult, adapt_openclaw_skill
@@ -90,6 +90,7 @@ class InstallResult:
     provenance: Dict[str, Any] = field(default_factory=dict)
     error_code: str = ""
     candidate: Dict[str, str] = field(default_factory=dict)
+    pending_update: Optional[Dict[str, Any]] = None  # the update a landing kept ({} for none), for its settlement
 
 
 @dataclass
@@ -295,15 +296,17 @@ def _has_repairable_clawhub_partial(drive_root: pathlib.Path, skill_name: str, t
     if not ((_deps_state_path(drive_root, skill_name)).is_file() or (target / ".ouroboros_env").exists()
             or (target / ".clawhub.json").is_file()):
         return False
-    from ouroboros.skill_install_record import read_install_record
+    from ouroboros.skill_install_record import read_install_record, update_backup_path
 
+    record = read_install_record(drive_root, skill_name) or {}
+    if record.get("pending_update") or update_backup_path(drive_root, skill_name).exists():
+        return False  # a kept update and its edits are its settlement's, never a partial install's to repair
     durable = read_provenance(drive_root, skill_name) or {}
     wanted = {"source": "clawhub", "slug": slug, "sanitized_name": skill_name, "version": version}
     sidecar = read_json_dict(target / ".clawhub.json") or {}
     for marks in (sidecar, durable):
         if any(str(marks.get(key) or "") not in ("", str(value or "")) for key, value in wanted.items()):
             return False
-    record = read_install_record(drive_root, skill_name) or {}
     origin = _pinned_registry_origin(record, durable)
     if origin is None or (origin and not _same_registry(origin, route_url)):
         return False
@@ -718,7 +721,8 @@ def install_skill(
         repair_partial_existing = _has_repairable_clawhub_partial(
             drive_root, adapter_result.sanitized_name, target_dir, slug=cleaned_slug, route_url=route_url,
             version=target_version, sha256=archive.sha256, digest=expected_digest)
-    from ouroboros.skill_install_record import keep_previous_payload, retain_update_snapshot, restore_update_snapshot
+    from ouroboros.skill_install_record import (
+        keep_previous_payload, restore_update_snapshot, retain_update_snapshot, update_backup_path)
 
     landed_record: Dict[str, Any] = {}
     rollback_snapshot = None
@@ -739,6 +743,15 @@ def install_skill(
             return fail("ClawHub now offers different bytes; look at the release again.",
                         sanitized_name=adapter_result.sanitized_name, error_code="candidate_changed",
                         error_status=409, candidate=landed_record["release"], **package)
+        if overwrite and not retain_update and not starter and update_backup_path(
+                drive_root, adapter_result.sanitized_name).exists() and (
+                refused := _settle_kept_update(drive_root, adapter_result.sanitized_name)):
+            staged.cleanup()
+            return refused  # an explicit replacement first ends the kept update of this name, as an update does
+        if not starter and target_dir.exists() and not (overwrite or repair_partial_existing):
+            staged.cleanup()  # an occupied folder is declined before its snapshot touches the folder or its state
+            return fail(f"Could not land skill into data plane: Target {target_dir} already exists — use "
+                        "overwrite=True to replace", sanitized_name=adapter_result.sanitized_name, **package)
         rollback_snapshot = snapshot_payload_state(drive_root, adapter_result.sanitized_name, target_dir,
                                                    include_state_provenance=True)
         if starter:
@@ -810,27 +823,18 @@ def install_skill(
         review_status, review_findings, review_error = _run_skill_review(
             drive_root, repo_dir, adapter_result.sanitized_name
         )
+    # The review lent the lane: a later landing's packages, provenance, retention and rollback are not this one's.
+    own = not auto_review or _still_landed(drive_root, adapter_result.sanitized_name, landed_record)
     if auto_specs:
-        from ouroboros.skill_dependencies import ensure_skill_dependencies
-
         # Deferred review/acceptance owns package preparation when auto_review=False.
         # After a review attempt, the dependency owner gates current bytes; its admission
         # includes qualified Advisory acceptance and Cyber authority despite review errors.
         deps_status = "pending_review"
-        reviewed = _load_clawhub_payload(target_dir, drive_root) if auto_review else None
-        if reviewed is not None and not reviewed.load_error:
-            deps_status, deps_error = ensure_skill_dependencies(drive_root, reviewed, progress=_progress)
-            if deps_status == "not_admitted":
-                deps_status = "pending_review"
-            elif deps_status == "installed":
-                deps_fingerprint = read_deps_state(drive_root, adapter_result.sanitized_name)
-                provenance["dependency_fingerprint"] = deps_fingerprint
-                write_provenance(drive_root, adapter_result.sanitized_name, provenance)
-            elif deps_status == "failed":
-                log.error("isolated dependency install failed for %s: %s", adapter_result.sanitized_name, deps_error)
-                restore()
+        if auto_review and own:
+            deps_status, deps_error, deps_fingerprint = _packages_after_review(
+                drive_root, adapter_result.sanitized_name, target_dir, landed_record, provenance, restore, _progress)
     if deps_status != "failed" and not landed_record.get("pending_update"):
-        if retain_update:
+        if retain_update and own:
             keep_previous_payload(rollback_snapshot.backup_dir, adapter_result.sanitized_name)
         else:
             discard_payload_snapshot(rollback_snapshot)
@@ -849,6 +853,7 @@ def install_skill(
         deps_fingerprint=deps_fingerprint,
         error=deps_error if deps_status == "failed" else "",
         provenance=provenance,
+        pending_update=landed_record.get("pending_update") or {},
     )
 
 
@@ -893,12 +898,63 @@ def _record_landed(drive_root: pathlib.Path, name: str, target_dir: pathlib.Path
     if starter and not own_publication(drive_root, target_dir, record):
         return "name_taken"
     try:
-        write_install_record(drive_root, name, record)
+        record["installed_at"] = write_install_record(drive_root, name, record)["installed_at"]  # names this landing
     except Exception as exc:
         return "landing_pending" if starter else f"Could not record the install of the landed skill: {exc}"
     if starter:
         drop_starter_publication(drive_root, target_dir)
     return ""
+
+
+def _still_landed(drive_root: pathlib.Path, name: str, landed: Dict[str, Any]) -> bool:
+    """Whether the record still names this landing (source, release, time) and the update it kept: equal empty
+    update markers alone do not make a later landing this one's."""
+    from ouroboros.skill_install_record import landing_of, read_install_record
+
+    installed = read_install_record(drive_root, name) or {}
+    return bool(installed) and landing_of(installed) == landing_of(landed) and (
+        installed.get("pending_update") == landed.get("pending_update"))
+
+
+def _packages_after_review(drive_root: pathlib.Path, name: str, target_dir: pathlib.Path, landed: Dict[str, Any],
+                           provenance: Dict[str, Any], restore: Callable[[], None],
+                           progress: Callable[[str], None]) -> Tuple[str, str, Dict[str, Any]]:
+    """Packages for the files this landing's review saw, unless its kept update sets them aside; a failure ends
+    that update (a separately admitted repair stays) or rolls the landing back. (status, error, fingerprint)."""
+    from ouroboros.skill_dependencies import ensure_skill_dependencies
+    from ouroboros.skill_install_record import pending_files_set_aside, settle_pending_update
+
+    reviewed = _load_clawhub_payload(target_dir, drive_root)
+    if reviewed is None or reviewed.load_error or pending_files_set_aside(drive_root, name, reviewed):
+        return "pending_review", "", {}
+    status, error = ensure_skill_dependencies(drive_root, reviewed, progress=progress)
+    if status == "installed":
+        provenance["dependency_fingerprint"] = fingerprint = read_deps_state(drive_root, name)
+        write_provenance(drive_root, name, provenance)
+        return status, error, fingerprint
+    if status == "failed":
+        log.error("isolated dependency install failed for %s: %s", name, error)
+        if landed.get("pending_update"):  # its settlement keeps a separately admitted repair
+            settle_pending_update(drive_root, name, landing_failed=True, expected_update=landed["pending_update"])
+        else:
+            restore()
+    return ("pending_review" if status == "not_admitted" else status), error, {}
+
+
+def _settle_kept_update(drive_root: pathlib.Path, name: str) -> Optional[InstallResult]:
+    """An explicit replacement first ends the kept update of ``name`` (``settle_before_replacement``); the refusal."""
+    from ouroboros.extension_registry_state import _lifecycle_lock_for, realtime_load_refusal
+    from ouroboros.skill_install_record import settle_pending_update
+
+    with _lifecycle_lock_for(name):
+        if refusal := realtime_load_refusal(name):
+            return InstallResult(False, name, error="A live call is using this skill; retry after it ends.",
+                                 error_code=refusal, error_status=409)
+        settlement = settle_pending_update(drive_root, name, force=True)
+    if settlement.get("status") == "restore_failed":
+        return InstallResult(False, name, error="The previous update could not be restored; its evidence was kept.",
+                             error_code="restore_failed", error_status=409)
+    return None
 
 
 def _registry_install_provenance(adapter_result: AdapterResult, summary: ClawHubSkillSummary,
@@ -1094,15 +1150,8 @@ def update_skill(
     from ouroboros.skill_install_record import read_install_record, settle_pending_update
     from ouroboros.extension_registry_state import _lifecycle_lock_for, realtime_load_refusal
 
-    with _lifecycle_lock_for(sanitized_name):
-        if refusal := realtime_load_refusal(sanitized_name):
-            return InstallResult(False, sanitized_name,
-                                 error="A live call is using this skill; retry after it ends.",
-                                 error_code=refusal, error_status=409)
-        settlement = settle_pending_update(drive_root, sanitized_name, force=True)
-    if settlement.get("status") == "restore_failed":
-        return InstallResult(False, sanitized_name, error="The previous update could not be restored; its evidence was kept.",
-                             error_code="restore_failed", error_status=409)
+    if refused := _settle_kept_update(drive_root, sanitized_name):
+        return refused
 
     previous = read_install_record(drive_root, sanitized_name) or {}
     pinned = _pinned_registry_origin(previous, record)
@@ -1150,7 +1199,7 @@ def update_skill(
         registry_url=registry_url,
     )
     if auto_review:
-        settle_pending_update(drive_root, sanitized_name)
+        settle_pending_update(drive_root, sanitized_name, expected_update=result.pending_update)
     if was_live and (
         not getattr(result, "ok", False)
         or skill_review_gate(getattr(result, "review_status", ""))["executable_review"]
