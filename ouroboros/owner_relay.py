@@ -652,9 +652,9 @@ def retained_relay(entry: dict, delivered: set | None = None) -> dict:
 
 def inject_relay(ctx, entry: dict, messages: list) -> list:
     """Only exact owner rows enter the owner corpus, carried from the teller (no reply owed); the note has its
-    own voice. My human's direct Reply to this work (``work_reply``) is owed and held with that fact, so the tree
-    hears it as context (``owner_mailbox.member_carriage``). A ``host_carried`` entry takes the carried mode
-    (``inject_carried``). Returns the addresses of carried rows shown under ``reached this work``; ``[]`` otherwise."""
+    own voice. My human's direct Reply to this work (``work_reply``) is owed here, held with that fact; the tree hears it
+    as any row that reached this work (``owner_mailbox.member_carriage``). A ``host_carried`` entry takes the carried
+    mode (``inject_carried``). Returns the addresses of carried rows shown under ``reached this work``; ``[]`` otherwise."""
     from ouroboros import loop
     from ouroboros.answer_facts import card_reference_view, mark_press_arrival, row_source
     from ouroboros.owner_words import OWNER_PRESS, answered_card_reply, answered_card_source, owner_place_accounts, reply_target
@@ -1326,7 +1326,7 @@ def _rows_to_carry(ctx, root) -> list:
         if isinstance(value, dict):
             fact = value.get("carried") if isinstance(value.get("carried"), dict) else {}
             canonical = _carrier_ref(value, canonical=key)
-            if (carriage := member_carriage(fact, str(ctx.task_id))) is None:
+            if (carriage := member_carriage(fact)) is None:
                 passive.update({canonical, key, ("row_sha256", owner_row_identity(value)["row_sha256"])})
                 continue  # a watching root cannot turn another work's context into its own tree's mail
             source, quiet = (str(key), _uncarried(value), carriage[0]), carriage[1]
@@ -1461,17 +1461,15 @@ def carry_to_members(ctx, *, delivered: bool) -> None:
     memo.update(members=set(live), failed=failed)
 
 
-def carry_at_receipt(drive_root, work_id: str, quotes: list, *, went_to: str = "", tree: str = "",
-                     passive=None) -> Any:
+def carry_at_receipt(drive_root, work_id: str, quotes: list, *, went_to: str = "", tree: str = "") -> Any:
     """The host carries my human's rows a work just received down its tree at receipt (inv. 26), outside every
     focus's turn and seat: each live member of the tree, never the work itself, gets each row in its mail now
     (``_carry_to_member``, teller the tree's root: the bytes its drain's catch-up would write, a sleeping member woken
-    as by any relay), and each open session of the tree a frame (``delegate_interactions.place_at_receipt``).
+    as by any relay), and each open session of the same tree a frame (``delegate_interactions.place_at_receipt``).
     ``quotes``: each row's quote as the work holds the row; ``went_to``: where a context row went; ``tree``: the
-    logical root whose members hear the rows (default: the work); ``passive``: the fact of rows the work alone
-    answers, heard below it as context (``owner_mailbox.member_carriage``): they wake no one and take no frame, a
-    passive copy not being a delivery. Returns the placement thread, or None. Never raises: what fails here, the
-    work's drain and its starters' round tops carry."""
+    logical root whose members and open sessions hear the rows (default: the work). Returns the placement thread, or
+    None. Never raises: what fails here, the work's drain and its starters' round tops carry."""
+    from ouroboros.delegate_interactions import place_at_receipt
     from ouroboros.owner_words import _chat_ref
     from ouroboros.task_status import FINAL_STATUSES, find_child_tasks
     from supervisor.queue_timeouts import _task_drive_for_task
@@ -1479,7 +1477,7 @@ def carry_at_receipt(drive_root, work_id: str, quotes: list, *, went_to: str = "
     log, tree = logging.getLogger(__name__), tree or work_id
     rows = [({address, ("row_sha256", owner_row_identity(quote["owner_row"])["row_sha256"]),
               _chat_ref(quote["owner_row"]) if quote["owner_row"].get("client_message_id") else ""} - {""},
-             address, quote, went_to, "", passive or {})
+             address, quote, went_to, "", {})
             for quote in quotes for address in [quote["source"]["address"]]]
     try:
         census = find_child_tasks(drive_root, root_task_id=tree, exclude_task_id=work_id, materialize_artifacts=False)
@@ -1494,8 +1492,7 @@ def carry_at_receipt(drive_root, work_id: str, quotes: list, *, went_to: str = "
                                  tree)
             except Exception:
                 log.warning("Carriage at receipt to %s of %s failed; the next drain writes it", tid, tree, exc_info=True)
-    from ouroboros.delegate_interactions import place_at_receipt
-    return place_at_receipt(drive_root, work_id, rows) if rows and not passive else None
+    return place_at_receipt(drive_root, tree, rows) if rows else None
 
 
 def captured_selection(drive_root, row: dict, reply=None) -> dict:
@@ -1528,13 +1525,13 @@ def _delivery_source(root, client_message_id: str, *, source_ref=None, rooms=Non
         return None
 
 
-def carry_row_at_receipt(drive_root, work_id: str, chat_id: int, client_message_id: str, reply=None, *, source_ref=None) -> Any:
-    """``carry_at_receipt`` of the accepted chat row the room delivered to ``work_id`` (``server_owner_routing``),
-    quoted as the work's drain will hold it (``retain_owner_message``: beside its source root). ``reply``: the
-    reference as delivery carried it, holding the source of a selected passage as acceptance captured it, so the
-    members' copies name that source whole even when history cannot be read now."""
+def carry_held_at_receipt(drive_root, work_id: str, row, *, reply=None, tree: str = "") -> Any:
+    """``carry_at_receipt`` of my human's quotable ``row`` (or a callable reading it) quoted as the work that received it
+    will hold it (``retain_owner_message``: beside its source root), with a replied passage's source (``captured_selection``;
+    ``reply``: the reference as delivery carried it, holding that source as acceptance captured it, so members name it
+    whole when history cannot be read). Unquotable or unreadable now: logged; the delivery stands, its drain carries it."""
     try:
-        row = _delivery_source(drive_root, client_message_id, source_ref=source_ref, rooms={chat_id})
+        row = row() if callable(row) else row
         if not quotable_owner_row(row, drive_root):
             return None
         held = {**row, "_owner_source_root": str(Path(drive_root).resolve(strict=False))}
@@ -1542,10 +1539,15 @@ def carry_row_at_receipt(drive_root, work_id: str, chat_id: int, client_message_
             held["_owner_reply_target"] = selection
         quote = owner_quote(drive_root, held, address=owner_row_address(row))
     except Exception:
-        logging.getLogger(__name__).warning("Carriage at receipt: row %s of room %s unreadable", client_message_id,
-                                            chat_id, exc_info=True)
+        logging.getLogger(__name__).warning("Carriage at receipt: an owner row for %s unreadable", work_id, exc_info=True)
         return None
-    return carry_at_receipt(drive_root, work_id, [quote])
+    return carry_at_receipt(drive_root, work_id, [quote], tree=tree)
+
+
+def carry_row_at_receipt(drive_root, work_id: str, chat_id: int, client_message_id: str, reply=None, *, source_ref=None) -> Any:
+    """``carry_held_at_receipt`` of the accepted chat row the room delivered to ``work_id`` (``server_owner_routing``)."""
+    return carry_held_at_receipt(drive_root, work_id, lambda: _delivery_source(
+        drive_root, client_message_id, source_ref=source_ref, rooms={chat_id}), reply=reply)
 
 
 def carry_relay_at_receipt(root, target: str, entry: dict) -> Any:

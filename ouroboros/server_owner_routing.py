@@ -1116,19 +1116,18 @@ def _route_owner_message(bridge: Any, ctx: Any, incoming: Dict[str, Any]) -> Non
     roots = addressable_roots(ctx)
     delivery, work_fallback = None, False
     if addressed:
-        from ouroboros.work_reply import (
-            carry_reply_context,
-            carry_reply_to_members,
-            route_work_reply,
-            work_reply_fallback,
-        )
+        from ouroboros.work_reply import carry_reply_context, route_work_reply, work_reply_fallback
 
         delivery = route_work_reply(ctx, reply, origin_ref, incoming.get("accepted_source_row"))
         work_fallback = delivery.outcome == "fallback"
         if delivery.outcome == "delivered":
-            # The addressed work's own running helpers hear it now as passive context (its drain's catch-up writes
-            # the same bytes); a physical retry's helpers live under the logical root. No other work is woken.
-            carry_reply_to_members(ctx.DRIVE_ROOT, delivery)
+            # The addressed work answers; its tree hears the Reply now as any row that reached the work: each live
+            # member's mail (the work's drain catch-up writes the same bytes) and each open session of the tree, under
+            # the logical root a retry's helpers and their sessions record. No other work is woken.
+            from ouroboros.owner_relay import carry_held_at_receipt
+
+            carry_held_at_receipt(ctx.DRIVE_ROOT, delivery.target, delivery.quote["owner_row"], reply=reply,
+                                  tree=delivery.logical)
         if work_fallback:
             task_metadata["work_reply_fallback"] = work_reply_fallback(delivery)
         else:
@@ -1165,10 +1164,10 @@ def _route_owner_message(bridge: Any, ctx: Any, incoming: Dict[str, Any]) -> Non
         carry_reply_context(ctx, roots, ingress_chat, delivery,
                             exclude=(routed_to_task,) if work_fallback and routed_to_task else ())
     if routed_to_task:
-        # A direct Reply has one recipient: the addressed work answers it. Its tree hears it as passive context carried
-        # at receipt (``work_reply.carry_reply_to_members``) and reconciled by its own drain
-        # (``owner_mailbox.member_carriage``), so no member is woken here; an ordinary room delivery still carries its
-        # accepted row at receipt below: my human's words alone, never an agent's note (inv. 26).
+        # A direct Reply has one recipient: the addressed work answers it. Its tree heard it at receipt above, as any
+        # row that reached the work, reconciled by the work's own drain (``owner_mailbox.member_carriage``); an
+        # ordinary room delivery carries its accepted row at receipt below: my human's words alone, never an agent's
+        # note (inv. 26).
         if (not origin_suppressed and not note and delivery_status == "delivered"
                 and (not addressed or work_fallback)):
             from ouroboros.owner_relay import carry_row_at_receipt

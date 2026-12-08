@@ -1523,8 +1523,8 @@ def place_rows_into_runs(ctx: ToolContext) -> List[str]:
     content the run's own START row does not attest (``start_owner_evidence``: the version the START's own host blocks
     printed; never its prose) and whose last frame has not ended it (``_place_into_run``); words that START showed whole
     are named there, not repeated (``_start_gave``).
-    A row carried only as passive context (``owner_mailbox.member_carriage``: my human's direct Reply to this work)
-    takes no frame here, as at receipt: a session reads its words in its work order or with its next continuation.
+    A row carried only as passive context (``owner_mailbox.member_carriage``: a row its source room answered while
+    this work could not) takes no frame here: a session reads its words in its work order or with its next continuation.
     ``delivered``, ``accepted``, ``rejected`` and ``unsupported`` end a row for that run (``unsupported``: no live
     input, so the row rides the next continuation); ``delivery_unknown`` and a frame never answered replay its bytes
     under the same id; ``not_active`` or ``not_found`` on a run the census still holds open takes a new frame.

@@ -1075,17 +1075,17 @@ def _absent(ctx: Any) -> str:
 
 
 def governing_words_for_schedule(ctx: Any, *, session: bool = False) -> Dict[str, Any]:
-    """``{FIELD: rows}`` or ``{ABSENT_FIELD: marker}`` for the helper this run is about to schedule: the rows
-    addressed to the tree, by value (``_tree_words``). My human's direct Reply to this work stands among them as the
-    host carries it to the members (``member_carriage``), context that went to the work answering it (``in_context_row``
-    of ``owner_mailbox``), and so does the passive copy a helper holds from its own tree (``passive_carriage``), with
-    the same writer's kind: a helper born now holds the row as one running does, never as an order. The room, the
-    origins and the marked rows are read at its own start. ``session`` (the helper compiles an external work order):
-    the rows ``_live_words`` reads at this handoff (the bound room's rows, the Project's origin rows and the marked
-    rows) ride beside them under ``ROOM_FIELD``, by value (an empty list when none), so that work order stays a
-    function of the helper's record; a store that cannot be read gives the rows that could be, and its gap is logged.
-    The schedule text the run holds rides beside them under ``SCHEDULE_FIELD``, by value: the helper's assignment
-    never drops its tree's conditions."""
+    """``{FIELD: rows}`` or ``{ABSENT_FIELD: marker}`` for the helper this run is about to schedule: the rows addressed to
+    the tree, by value (``_tree_words``), my human's direct Reply to this work among them as the host carries it to the
+    members (``member_carriage``: a row that reached the work). A helper's passive copy of a Reply from its own tree,
+    written before such a Reply reached the tree as any row (``passive_carriage``), stands as that helper holds it:
+    context that went to the work answering it (``in_context_row`` of ``owner_mailbox``), with the same writer's kind,
+    never an order. The room, the origins and the marked rows are read at its own start. ``session`` (the helper
+    compiles an external work order): the rows ``_live_words`` reads at this handoff (the bound room's rows, the
+    Project's origin rows and the marked rows) ride beside them under ``ROOM_FIELD``, by value (an empty list when none),
+    so that work order stays a function of the helper's record; a store that cannot be read gives the rows that could
+    be, and its gap is logged. The schedule text the run holds rides beside them under ``SCHEDULE_FIELD``, by value:
+    the helper's assignment never drops its tree's conditions."""
     from ouroboros.owner_mailbox import in_context_row, passive_carriage
 
     passive, held = passive_carriage(ctx), getattr(ctx, "_held_owner_messages", None)
