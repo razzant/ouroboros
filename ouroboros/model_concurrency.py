@@ -23,7 +23,8 @@ is never sent elsewhere for waiting (``loop_transport.fallback_chain_allowed``);
 waits it says so through the note its loop bound (``slot_wait_notes``).
 
 ``state/model_concurrency/<route digest>/`` contains zero-byte ``*.ticket`` and
-``*.slot`` files: their names carry enqueue ordinal, PID and a random identity.
+``*.slot`` files (``*.held``: a background holder of a local engine that cannot give way, one strict send):
+their names carry enqueue ordinal, PID and a random identity.
 Under a short portable ``queue.lock``, the first live ticket may become a slot
 only below the current cap. A call of a turn the owner awaits sorts ahead of every
 background ticket that has not started (a background ordinal carries an offset);
@@ -63,7 +64,7 @@ import uuid
 
 from ouroboros.config import runtime_setting
 from ouroboros import platform_layer
-from ouroboros.transport_custody import ProviderNotDispatched, YieldedToOwnerTurn
+from ouroboros.transport_custody import ProviderNotDispatched, YieldedToOwnerTurn, single_physical_send_active
 
 _POLL_SEC = 0.05
 _BACKGROUND = 10 ** 18  # a background ticket's ordinal offset: an awaited turn's ticket sorts ahead of it
@@ -237,6 +238,9 @@ class _Waiter:
         self.ordinal: int | None = None
         self.acquired = False
         self.awaited = _owner_awaits()
+        # A background holder of a local engine under one strict send is never cut: it holds ``.held``, a holder
+        # admission counts and no call of the owner's turn picks to give way (``must_yield``).
+        self.held = self.engine and not self.awaited and single_physical_send_active()
         key = (os.getpid(), str(self.directory))
         with _LOCK:
             self.local = _LOCAL.setdefault(key, _LocalRoute())
@@ -286,7 +290,7 @@ class _Waiter:
         files = []
         alive = {}
         for path in self.directory.iterdir():
-            if path.suffix not in {".ticket", ".slot"}:
+            if path.suffix not in {".ticket", ".slot", ".held"}:
                 continue
             try:
                 ordinal, pid, _identity = path.stem.split("-")
@@ -334,11 +338,11 @@ class _Waiter:
                     self.path.touch(exist_ok=False)
                     files.append((ordinal, self.path))
                 tickets = sorted(path.name for _, path in files if path.suffix == ".ticket")
-                holders = sum(path.suffix == ".slot" for _, path in files)
+                holders = sum(path.suffix in (".slot", ".held") for _, path in files)
                 if holders >= cap or tickets[0] != self.path.name:
                     self.queued = True  # a full queue, not a busy lock: the work may say it waits
                     return False
-                slot = self.path.with_suffix(".slot")
+                slot = self.path.with_suffix(".held" if self.held else ".slot")
                 self.path.rename(slot)
                 self.path = slot
                 self.local.active += 1
@@ -358,10 +362,11 @@ class _Waiter:
 
     def must_yield(self) -> bool:
         """Whether this background holder of a local engine's slot gives it up now: a call of a turn the owner awaits
-        waits on this queue while every slot is held, and this holder is among the latest-started background holders,
-        as many as the slots that call needs (``live slots + waiting awaited calls - cap``, the cap read now, so a
-        lowered one counts too). A read of the names alone (no lock, nothing removed: a dead PID's file is the next
-        admission's to sweep, and it is no holder or waiter here); an awaited holder never yields."""
+        waits on this queue while every slot is held, and this holder is among the latest-started background holders
+        that can give way (``.slot``; a ``.held`` one holds a slot and is never picked), as many as the slots that call
+        needs (``live holders + waiting awaited calls - cap``, the cap read now, so a lowered one counts too). A read
+        of the names alone (no lock, nothing removed: a dead PID's file is the next admission's to sweep, and it is no
+        holder or waiter here); an awaited holder never yields."""
         if self.awaited or not self.acquired or self.ordinal is None or not self.engine:
             return False
         waiting, background, holders, alive = 0, [], 0, {}
@@ -376,15 +381,15 @@ class _Waiter:
                 ordinal, pid = int(ordinal), int(pid)
             except ValueError:
                 continue
-            if suffix not in ("ticket", "slot"):
+            if suffix not in ("ticket", "slot", "held"):
                 continue
             if pid not in alive:
                 alive[pid] = platform_layer.pid_is_alive(pid)
             if not alive[pid]:
                 continue
-            if suffix == "slot":
+            if suffix != "ticket":
                 holders += 1
-                if ordinal >= _BACKGROUND:
+                if suffix == "slot" and ordinal >= _BACKGROUND:
                     background.append(ordinal)
             elif ordinal < _BACKGROUND:
                 waiting += 1

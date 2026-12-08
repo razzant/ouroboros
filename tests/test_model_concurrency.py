@@ -907,6 +907,45 @@ def test_with_every_slot_held_only_the_latest_started_background_holders_yield(m
     assert not errors
 
 
+def test_only_a_holder_that_can_give_way_is_asked_to(monkeypatch, isolated_queue):
+    """Two background holders at a limit of two: an earlier one whose send can be cut, and a later one under one strict
+    send (``transport_custody.single_physical_send``), which is never cut and holds ``.held``. A call of a turn the
+    owner awaits arrives: the one that can give way yields, never the held one, which admission still counts as a
+    holder (the owner's call waits until a slot frees). A ``.held`` left by a process that ended is swept by the next
+    admission as a slot is."""
+    from ouroboros.transport_custody import single_physical_send
+
+    monkeypatch.setenv("OUROBOROS_MODEL_MAX_CONCURRENCY", "2")
+    monkeypatch.setattr(mc, "_owner_awaits", lambda: threading.current_thread().name.startswith("owner"))
+    armed, entered, release, errors = _FakeCut(), queue.Queue(), threading.Event(), []
+
+    def strict(name):
+        with single_physical_send(lambda _reservation: None):
+            _hold(name, None, entered, release, errors)  # as ``limit_physical_send``: no cut under one strict send
+
+    threads = [threading.Thread(target=_hold, args=("background-armed", armed, entered, release, errors),
+                                name="background-armed"),
+               threading.Thread(target=strict, args=("background-strict",), name="background-strict")]
+    for thread in threads:
+        thread.start()
+        entered.get(timeout=30)
+    threads.append(threading.Thread(target=_hold, args=("owner", None, entered, release, errors), name="owner"))
+    threads[-1].start()
+    assert armed.done.wait(10), "the holder that can give way was not asked to"
+    assert entered.empty() and len(_records(isolated_queue, "ticket")) == 1  # the held slot still counts
+    assert len(_records(isolated_queue, "slot")) == len(_records(isolated_queue, "held")) == 1
+    release.set()
+    for thread in threads:
+        thread.join(30)
+    assert not errors and not _records(isolated_queue, "held")
+    [directory] = (isolated_queue / "state" / "model_concurrency").iterdir()
+    gone = directory / f"{mc._BACKGROUND + 1:020d}-999999-left.held"
+    gone.touch()
+    monkeypatch.setattr(mc.platform_layer, "pid_is_alive", lambda pid: pid != 999999)
+    with mc.model_call_slot("model", route=ENGINE):
+        assert not gone.exists()
+
+
 def _cut_background(monkeypatch, after_cut, route=ENGINE):
     """A background send on ``route`` blocked on its own connection's read, and a send of a turn the owner awaits on
     the same queue: the holder's connection is shut and ``after_cut`` (the woken read's return) ends its send.
