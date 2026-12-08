@@ -878,6 +878,27 @@ def test_a_light_model_ollama_forwards_to_the_cloud_keeps_its_naming_call(tmp_pa
         assert stored["model_coined_name"] == "Weekly totals"
 
 
+@pytest.mark.parametrize("light_kind, shared", [("same Ollama without /v1", True), ("cloud model there", False)])
+def test_the_naming_check_and_the_model_queue_read_one_identity(monkeypatch, light_kind, shared):
+    """Review r6 (Astra, with М1): naming and the model queue decide "shares the slot" by one identity, the queue's own
+    key of a local engine (``model_concurrency.engine_address``). One Ollama spelled with and without ``/v1`` is one
+    queue, so the naming call waits there and is skipped; a Light model the same Ollama forwards to the cloud is in no
+    engine's queue, so its call is kept. The queue says the same of both pairs."""
+    from ouroboros import llm_routing, model_concurrency as mc, project_naming
+
+    local = {"provider": "openai-compatible", "api_key": "", "keyless": True,
+             "ollama_record": {"protocol": "ollama", "local_model": True}}
+    turn = {**local, "base_url": "http://127.0.0.1:11434/v1", "resolved_model": "main",
+            "usage_model": "openai-compatible::main"}
+    light = ({**local, "base_url": "http://localhost:11434", "resolved_model": "light",
+              "usage_model": "openai-compatible::light"} if light_kind == "same Ollama without /v1" else
+             {**turn, "resolved_model": "light", "usage_model": "openai-compatible::light",
+              "ollama_record": {"protocol": "ollama", "local_model": False}})
+    monkeypatch.setattr(llm_routing, "resolve_target", lambda model: turn if model == "main" else light)
+    assert project_naming._light_shares_turn_slot(("light", False), {"model": "main", "use_local": False}) is shared
+    assert (mc._route_digest("light", False, light) == mc._route_digest("main", False, turn)) is shared
+
+
 def test_a_standing_name_stays_and_no_thread_starts(tmp_path, monkeypatch):
     from ouroboros import project_naming
     from ouroboros import task_results as results

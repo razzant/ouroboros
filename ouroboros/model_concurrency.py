@@ -267,15 +267,19 @@ def _route_digest(model: str, use_local: bool, route: dict | None, engine: bool 
         # to — never a settings projection or a deployment policy the send itself does not follow.
         endpoint = f"http://127.0.0.1:{_local_port()}/v1"
     if _local_engine(use_local, route) if engine is None else engine:
-        # One queue per local engine: the server's address alone (``/v1`` and the native path one, its loopback
-        # names one), never the model or a credential, so every model, role and surface it serves meets here.
-        from ouroboros.server_window import one_loopback_name, server_root
-
-        identity = ["local_engine", one_loopback_name(server_root(endpoint))]
+        identity = ["local_engine", engine_address(endpoint)]  # every model, role and surface the engine serves
     else:
         account = {key: str(route.get(key) or "") for key in ("api_key", "user", "password", "credential_profile_id")}
         identity = [provider, str(route.get("source") or ""), endpoint, account, str(model or "")]
     return hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
+
+
+def engine_address(endpoint: str) -> str:
+    """A local engine's queue key: its server's address alone (``/v1`` and the native path one, its loopback names one),
+    never the model or a credential. The naming check reads the same key (``project_naming``)."""
+    from ouroboros.server_window import one_loopback_name, server_root
+
+    return one_loopback_name(server_root(str(endpoint or "").strip().rstrip("/")))
 
 
 def _queue_root() -> Path:

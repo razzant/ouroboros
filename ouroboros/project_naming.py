@@ -404,27 +404,27 @@ def _refresh_root_cost_after_naming(drive_root: Any, task_id: str) -> None:
 
 
 def _light_shares_turn_slot(light: Tuple[str, bool], turn_lead: Optional[Dict[str, Any]]) -> bool:
-    """Whether the Light naming call on ``light`` would queue on the local model the named turn runs on: one address
-    (``llm_openai_compatible.local_endpoint``, loopback names as one, ``server_window.one_loopback_name``) that is the
-    built-in model's (whatever connection reaches it, one computation), or a server where the turn's model and the
-    Light model each stated itself a local engine (``model_concurrency.stated_local_engine``, the model queue's own
-    rule). A cloud model the same Ollama forwards and a gateway on a private address forwarding to a cloud model share
-    no model slot, and their name keeps the call.
+    """Whether the Light naming call on ``light`` would wait behind the turn on the local model it runs on, by the model
+    queue's own identity: both are the person's own model (``llm_openai_compatible.local_server_route``) at one engine
+    address (``model_concurrency.engine_address``: loopback names and ``/v1`` as one), and that address is the built-in
+    model's (whatever connection reaches it, one computation) or each of the two models stated itself a local engine
+    there (``model_concurrency.stated_local_engine``). A cloud model the same Ollama forwards and a gateway on a private
+    address forwarding to a cloud model share no model slot, and their name keeps the call.
 
     The turn runs on the model it carries (``turn_lead``, ``route_choice.task_lead``: a Main chat's own choice),
     else on Main's route, which an empty Light slot follows too. A route that cannot be read keeps the call."""
     try:
-        from ouroboros.llm_openai_compatible import local_endpoint
+        from ouroboros.llm_openai_compatible import local_server_route
         from ouroboros.llm_routing import resolve_target
-        from ouroboros.model_concurrency import stated_local_engine
+        from ouroboros.model_concurrency import built_in_route, engine_address, stated_local_engine
         from ouroboros.route_choice import following_route
-        from ouroboros.server_window import one_loopback_name
 
         turn = (str(turn_lead["model"]), bool(turn_lead["use_local"])) if turn_lead else following_route("main")
-        slot = one_loopback_name(local_endpoint(*light))
-        if not slot or slot != one_loopback_name(local_endpoint(*turn)):
+        routes = [built_in_route() if use_local else resolve_target(model) for model, use_local in (light, turn)]
+        address = engine_address(routes[0].get("base_url"))
+        if not all(map(local_server_route, routes)) or not address or address != engine_address(routes[1].get("base_url")):
             return False
-        return light[1] or turn[1] or all(stated_local_engine(resolve_target(model)) for model in (turn[0], light[0]))
+        return light[1] or turn[1] or all(stated_local_engine(route) for route in routes)
     except Exception:
         log.debug("the naming slot check failed; the call is kept", exc_info=True)
         return False
