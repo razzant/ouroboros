@@ -212,15 +212,6 @@ def _no_dearer(row: tuple, ceiling: tuple) -> bool:
     return True
 
 
-def _rates_at(row: tuple, prompt_tokens: int) -> tuple:
-    """The rates ``row`` bills a prompt of ``prompt_tokens`` at: its last input-length tier reached, else its base."""
-    rates = row
-    for minimum, tier in getattr(row, "tiers", ()):
-        if prompt_tokens >= int(minimum):
-            rates = tier
-    return rates
-
-
 def processing_pool(endpoints: Mapping[str, tuple], mode: str, *, prompt_tokens: int = 0,
                     pinned: bool = False) -> List[tuple]:
     """The endpoint tariffs (``get_pricing`` rows of one model) a call asked at host tier ``mode`` may be billed by.
@@ -243,7 +234,7 @@ def processing_pool(endpoints: Mapping[str, tuple], mode: str, *, prompt_tokens:
     flex = [row for row in rows if tier(row) == "economy"] if mode == "economy" else []
     if flex:
         return flex + [row for row in rows if tier(row) not in (None, "economy") and any(
-            _no_dearer(row, ceiling) or _no_dearer(_rates_at(row, prompt), _rates_at(ceiling, prompt))
+            _no_dearer(row, ceiling) or _no_dearer(pricing_at_prompt(row, prompt), pricing_at_prompt(ceiling, prompt))
             for ceiling in flex)] + unknown
     return [row for row in rows if tier(row) in _POOL_TIERS[mode]] + unknown
 
@@ -310,8 +301,11 @@ def wrapup_screen_bound(model: str, native_tier: str, output_limit: int, *,
     cache_writes = normalize_model_identity(model).startswith("anthropic/")
     highest_output = 0.
     for row in pool:
-        if getattr(row, "source", {}).get("unpriced"):
+        source = getattr(row, "source", {})
+        if source.get("unpriced"):
             return float("inf") if mode == "economy" else None
+        if source.get("conditional_charges"):
+            return float("inf")
         for rates in (row, *(tier for _, tier in getattr(row, "tiers", ()))):
             input_rates = (rates[0], rates[1], rates[2], getattr(rates, "cache_write_1h", None)) if cache_writes else rates[:1]
             if any(rate != 0 for rate in input_rates) or rates[3] is None:
@@ -334,7 +328,8 @@ def endpoint_processing(catalog: PriceRows | PartialEndpointCatalog, only: Optio
     endpoints = catalog.rows if partial else catalog
     if only:
         endpoints = {tag: row for tag, row in endpoints.items() if tag in only}
-    listed = [{"tag": source["endpoint_tag"], **{key: source[key] for key in ("service_tier", "price") if key in source},
+    listed = [{"tag": source["endpoint_tag"],
+               **{key: source[key] for key in ("service_tier", "price", "conditional_charges") if key in source},
                **({"mode": source["processing"]} if source.get("processing") else {})}
               for source in (getattr(row, "source", {}) for row in endpoints.values()) if source.get("endpoint_tag")]
     seen = {row["mode"] for row in listed if "mode" in row}

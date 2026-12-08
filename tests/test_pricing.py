@@ -673,16 +673,16 @@ def test_empty_mode_uses_the_published_price_for_each_cache_tier():
 
 @pytest.mark.parametrize("charge", [
     {"request": "0.01"}, {"internal_reasoning": "0.00002"},
-    {"web_search": "0.01"}, {"image": "0.02"}, {"future_billable_unit": "0.03"},
-    {"overrides": [{"min_prompt_tokens": 2000, "image": "0.02"}]},
+    {"future_billable_unit": "0.03"},
+    {"image": "-0.01"},  # negative meter is never free
     {"overrides": [{"min_prompt_tokens": 2000, "request": "0.01"}]},
     {"overrides": [{"min_prompt_tokens": 2000, "internal_reasoning": "0.00002"}]},  # a tier's own reasoning rate
     {"request": "free?"}, {"request": "inf"},  # an unreadable or non-finite fee is no free one
     {"overrides": [{"min_prompt_tokens": 2000, "internal_reasoning": "n/a"}]},
 ])
 def test_a_charge_token_rates_cannot_carry_keeps_the_bound_unknown(endpoint_catalog, charge):
-    """A fee or reasoning at its own rate, on the base or any input-length tier, would make the token bound a small
-    false price, and the endpoint shows no price. Its published rates still prove it outside Flex's pool."""
+    """An unconditional fee, distinct reasoning rate, negative or unknown meter keeps the bound unknown,
+    while published base rates still prove it outside Flex's pool."""
     rows, _ = endpoint_catalog
     rows[3]["pricing"].update(charge)
     source = get_pricing(provider="openrouter", model="vendor/tier-model")["other/region"].source
@@ -692,6 +692,81 @@ def test_a_charge_token_rates_cannot_carry_keeps_the_bound_unknown(endpoint_cata
     rows[3]["pricing"].update(prompt="0.0000005", completion="0.000003")  # now Flex may land on it: unknown
     _forget_prices()
     assert estimate_cost_optional("vendor/tier-model", 1000, 500, processing_mode="economy") is None
+
+
+@pytest.mark.parametrize("charge,expected_meters", [
+    ({"web_search": "0.01"}, ["web_search"]),
+    ({"image": "0.02", "audio": "0.001"}, ["audio", "image"]),
+    ({"overrides": [{"min_prompt_tokens": 2000, "image_token": "0.000003"}]}, ["image_token"]),
+])
+def test_conditional_opt_in_meters_price_text_calls_and_record_conditional_charges(endpoint_catalog, charge, expected_meters):
+    """Opt-in add-on and media meters leave text-only tariffs priced (unified across catalog, endpoints and reservations)
+    and publish ``conditional_charges`` so send-time modality/add-on guards and Vision UI fail closed."""
+    from ouroboros.llm_pricing import openrouter_catalog_price, openrouter_price_row
+    from ouroboros.pricing import endpoint_processing, wrapup_screen_bound
+
+    rows, _ = endpoint_catalog
+    rows[3]["pricing"].update(charge)
+    catalog = get_pricing(provider="openrouter", model="vendor/tier-model")
+    source = catalog["other/region"].source
+    assert "unpriced" not in source
+    assert source["conditional_charges"] == expected_meters
+    assert source["price"] == openrouter_catalog_price({"id": "other/region", "pricing": rows[3]["pricing"]})
+    assert estimate_cost_optional("vendor/tier-model", 1000, 500, processing_mode="standard") is not None
+    listed = {ep["tag"]: ep for ep in endpoint_processing(catalog)["endpoints"]}
+    assert listed["other/region"]["conditional_charges"] == expected_meters
+    # Model-level row rejects unconditional fees on the same classifier and keeps conditional_charges.
+    assert openrouter_price_row({"id": "vendor/m", "pricing": {"prompt": "0.000003", "completion": "0.000015", "request": "0.01"}}) is None
+    row = openrouter_price_row({"id": "vendor/m", "pricing": {"prompt": "0.000003", "completion": "0.000015", **charge}})
+    assert row is not None and row.source["conditional_charges"] == expected_meters
+    # Free-input ($0) output-priced row with conditional meters sends wrapup_screen_bound to candidate inspection (inf).
+    for ep in rows:
+        ep["pricing"] = {"prompt": "0", "completion": "0.00001", **charge}
+    _forget_prices()
+    assert wrapup_screen_bound("vendor/tier-model", "default", 1000, routing_pinned=False) == float("inf")
+
+
+def test_flex_pool_uses_exclusive_prompt_threshold_and_free_discount_is_not_paid_extra(endpoint_catalog):
+    """``processing_pool`` uses ``pricing_at_prompt`` (exclusive ``>``), and ``discount`` is metadata on $0/$0 models."""
+    from ouroboros.llm_pricing import classify_openrouter_tariff
+    from ouroboros.pricing import processing_pool
+
+    assert classify_openrouter_tariff({"prompt": "0", "completion": "0", "discount": "0.2"}) == ("", ())
+    assert classify_openrouter_tariff({"prompt": "0", "completion": "0", "image": "0.01"})[0] == "unpriced"
+
+    flex = PricingSchedule((1.5, None, None, 7.5), ((200_000, PricingSchedule((3.0, None, None, 15.0))),),
+                           source={"processing": "economy"})
+    std = PricingSchedule((3.0, None, None, 15.0), ((200_000, PricingSchedule((2.0, None, None, 10.0))),),
+                          source={"processing": "standard"})
+    # At exact threshold 200_000 (exclusive >), neither row enters its >200k band: std ($3/$15) > flex ($1.5/$7.5).
+    assert processing_pool({"flex": flex, "std": std}, "economy", prompt_tokens=200_000) == [flex]
+    # At 200_001, std drops to $2/$10 <= flex's $3/$15 band and enters the Flex pool.
+    assert processing_pool({"flex": flex, "std": std}, "economy", prompt_tokens=200_001) == [flex, std]
+
+
+@pytest.mark.parametrize("payload,expected_unknown", [
+    ({"model": "google/gemini-4-neon", "messages": [{"role": "user", "content": "hello"}]}, False),
+    ({"model": "google/gemini-4-neon", "messages": [{"role": "user", "content": [{"type": "text", "text": "hi"}]}]}, False),
+    ({"model": "google/gemini-4-neon", "web_search_options": {}}, True),
+    ({"model": "google/gemini-4-neon", "extra_body": {"web_search_options": {}}}, True),
+    ({"model": "google/gemini-4-neon", "extra_body": {"tools": [{"type": "openrouter:web_search"}]}}, True),
+    ({"model": "google/gemini-4-neon", "modalities": ["text"]}, False),
+    ({"model": "google/gemini-4-neon", "modalities": ["text", "image"]}, True),
+    ({"model": "google/gemini-4-neon", "extra_body": {"image_config": {"aspect_ratio": "1:1"}}}, True),
+    ({"model": "google/gemini-4-neon", "audio": {"voice": "alloy"}}, True),
+    ({"model": "google/gemini-4-neon", "messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "https://x/a.png"}}]}]}, True),
+    ({"model": "google/gemini-4-neon", "messages": [{"role": "tool", "content": [{"type": "tool_result", "content": [{"type": "image", "source": {}}]}]}]}, True),
+    ({"model": "google/gemini-4-neon", "messages": [{"role": "tool", "content": [{"type": "tool_result", "content": [{"type": "text", "text": "ok"}]}]}]}, False),
+])
+def test_send_time_pricing_fields_fail_closed_on_addons_and_nontext_modalities(payload, expected_unknown):
+    from ouroboros.transport_custody import attempt_pricing_fields
+
+    target = {"provider": "openrouter", "base_url": "https://openrouter.ai/api/v1"}
+    fields = attempt_pricing_fields(target, {**payload, "service_tier": "flex"})
+    if expected_unknown:
+        assert fields == {"force_unknown_reservation": True, "unpriced_add_on": True}
+    else:
+        assert "force_unknown_reservation" not in fields and "unpriced_add_on" not in fields
 
 
 @pytest.mark.parametrize("pricing", [

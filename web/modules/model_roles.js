@@ -342,7 +342,9 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
             if (own?.current) index = indexOf(own);
         }
         const said = describeRoute(sourceId(row) ? general : index, route);
-        return { index, route, account, said, ...routeTiers({ index, route, account, detail: tierStore.detail(route), sourceLabel: said.sourceLabel }) };
+        return { index, route, account, said, ...routeTiers({
+            index, route, account, detail: tierStore.detail(route), sourceLabel: said.sourceLabel, media: row.slot.slot === 'vision',
+        }) };
     }
     // What a question about Main's Ultrafast is asked for: the row's route and account, with the store and the
     // account's fingerprint where its read names them.

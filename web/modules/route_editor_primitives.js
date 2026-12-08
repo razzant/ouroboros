@@ -530,12 +530,21 @@ export function modelPriceWords(item, options = {}) {
     return priceWords(item?.price, options) || (condition ? tx(condition) : '');
 }
 
+const MEDIA_CONDITIONAL_METERS = new Set([
+    'image', 'image_token', 'image_output', 'audio', 'audio_output', 'input_audio_cache', 'video',
+]);
+
+export function hasMediaConditionalCharge(row) {
+    return Array.isArray(row?.conditional_charges) && row.conditional_charges.some((k) => MEDIA_CONDITIONAL_METERS.has(k));
+}
+
 /** A catalog item as a route that does not pay its stated price sees it: on a Fast or Flex tier (`tiered`) neither
  *  its figures nor its condition; for a role whose every call carries an image (`media`: Vision), no text-only
- *  condition. Any other item is returned as it is. */
+ *  condition and no text-only tariff that carries an extra media charge. Any other item is returned as it is. */
 export function withoutPrice(item, { tiered = false, media = false } = {}) {
-    if (!item || !(tiered || (media && item.price_condition))) return item;
-    return { ...item, ...(tiered ? { price: null } : {}), price_condition: '' };
+    const mediaUnpriced = media && hasMediaConditionalCharge(item);
+    if (!item || !(tiered || mediaUnpriced || (media && item.price_condition))) return item;
+    return { ...item, ...((tiered || mediaUnpriced) ? { price: null } : {}), price_condition: '' };
 }
 
 // A dollar figure as the catalog states it, to four decimals and in cents at least: $4, $2.50, $0.075.
