@@ -578,22 +578,28 @@ def test_a_live_engine_below_a_forward_pin_still_stages_it(world, monkeypatch):
     assert world.ensures == [1] and world.fetched == ["claudexor-6.6.3.tar.gz"]
 
 
-def test_the_owners_wake_still_prepares_the_pruned_lower_pin_while_a_newer_engine_serves(world, monkeypatch):
-    """'Check accounts' (``/api/claudexor/wake``) prepares this version's pinned runtime as before: its CLI installs
-    remote engines. The automatic attach above does not; only this explicit press does."""
+@pytest.mark.parametrize("home_kind", ["owned", "attached"])
+def test_the_wake_never_prepares_a_lower_pin_beside_a_newer_engine(world, monkeypatch, home_kind):
+    """'Check accounts' (``/api/claudexor/wake``) is the base's wake again (Astra rvd1 blockers 2 and 3): through the
+    real ``ensure_owned_gateway`` it attaches to the kept 6.6.4 serving above the pin, owned or attach-only, and
+    prepares nothing: opening Accounts never downloads a lower pin; the remote installer's own press prepares it."""
     import asyncio
 
+    from ouroboros import harness_program_facts
     from ouroboros.gateway import claudexor_accounts as accounts
 
-    gateway = SimpleNamespace(engine_version=KEPT_VERSION, close=lambda: None)
-    monkeypatch.setattr(owned, "ensure_owned_gateway", lambda **_kw: gateway)
+    _serving(world, monkeypatch, KEPT_VERSION, KEPT_BUILD)
+    if home_kind == "attached":
+        monkeypatch.setenv("OUROBOROS_CLAUDEXOR_ATTACH_HOME", str(world.config_dir))
+        monkeypatch.setattr(owned, "attached_endpoint", lambda _home: world.endpoint)
     monkeypatch.setattr(owned, "get_owned_daemon", lambda **_kw: world.daemon)
+    monkeypatch.setattr(world.daemon, "reconcile_rotation", lambda _gateway: None)
+    monkeypatch.setattr(gateway_mod, "ClaudexorGateway", _Gateway)
+    monkeypatch.setattr(_Gateway, "answers", [_body()])
+    monkeypatch.setattr(harness_program_facts, "engine_ready", lambda _gateway: None)
     monkeypatch.setattr(accounts, "_status_payload", lambda **_kw: {"daemon": {"state": "running"}})
-    asyncio.run(accounts.api_claudexor_wake(object()))
-    assert world.ensures == [1] and world.fetched == ["claudexor-6.6.3.tar.gz"], "the press asks for the pin"
-    gateway.engine_version = PIN_VERSION
-    asyncio.run(accounts.api_claudexor_wake(object()))
-    assert world.ensures == [1], "the pin's own engine serving: nothing to prepare beside it"
+    assert asyncio.run(accounts.api_claudexor_wake(object())).status_code == 200
+    assert world.ensures == [] and world.fetched == [] and world.spawned == []
 
 
 def _stopping(world, monkeypatch, version, build):
@@ -797,22 +803,108 @@ def test_the_minds_engine_pin_fact_comes_from_files_in_a_process_that_never_hand
     assert mind()["engine_pin"] is None
 
 
-def test_the_remote_installers_refusal_names_the_true_cause_below_the_record(world, monkeypatch):
-    import json as _json
+# ---- The remote installer's own press prepares its CLI (Check and Install of a remote engine) -------------------------
 
-    from ouroboros import claudexor_runtime, remote_engines
+def _remote(world, monkeypatch):
+    """One saved remote engine; this Mac's CLI runs are recorded (``run_tracked``) and answer Claudexor's JSON for each
+    subcommand, as the real ``preflight`` and ``install_engine`` read it."""
+    from ouroboros import remote_engines
     from ouroboros.gateway import engine_connections as ec
+    from tests.test_remote_placement import _RUNTIME, _SERVER_FACTS, _empty
 
-    monkeypatch.setenv(remote_engines.ENGINE_CONNECTIONS_KEY, _json.dumps([{"name": "vps", "ssh_host": "build.invalid"}]))
-    monkeypatch.setattr(claudexor_runtime.ClaudexorRuntimeManager, "resolve_cli_command", lambda self, **kw: [])
-    monkeypatch.setattr(ec, "_SHOWN", {})
-    monkeypatch.setattr(ec, "_UNKNOWN_INSTALLS", {})
-    monkeypatch.setattr(remote_engines, "run_tracked", lambda *a, **kw: pytest.fail("an unavailable command runs nothing"))
-    below = ec.preflight("vps")
-    assert below["ok"] is False and below["code"] == "engine_install_unavailable"
-    assert below["message"].startswith("The Claudexor installer of this version (6.6.3) is not prepared on this "
-                                       "computer: Claudexor 6.6.4, newer, served this computer's engine data")
-    assert "Check accounts (starts the agent daemon)" in below["message"] and "pins 6.6.4 or newer" in below["message"]
-    (world.config_dir / served.SERVED_ENGINE_FILE).unlink()
-    today = ec.preflight("vps")["message"]
-    assert today.startswith("The Claudexor installer is not ready on this computer.") and "6.6.4" not in today
+    monkeypatch.setenv(remote_engines.ENGINE_CONNECTIONS_KEY, json.dumps([{"name": "vps", "ssh_host": "build.invalid"}]))
+    for name, value in (("_SHOWN", {}), ("_UNKNOWN_INSTALLS", {}), ("_INSTALLING", set())):
+        monkeypatch.setattr(ec, name, value)
+    answers = {"preflight": _empty(), "install": json.dumps({
+        "ok": True, "outcome": "installed", "destination": "build.invalid", "server": _SERVER_FACTS, "runtime": _RUNTIME})}
+    ran = []
+
+    def run_tracked(argv, **_kw):
+        ran.append(list(argv))
+        return SimpleNamespace(code=0, stdout=answers[argv[argv.index("remote") + 1]].encode("utf-8"))
+
+    monkeypatch.setattr(remote_engines, "run_tracked", run_tracked)
+    monkeypatch.setattr(remote_engines, "check", lambda name, **_kw: {"name": name, "ok": False,
+                                                                      "code": "remote_engine_not_running"})
+    return ec, ran
+
+
+def _deliverable_pin(world, monkeypatch):
+    """The pin's archive arrives (the fixture archive copied where a download lands) and its probe names the pin."""
+    import shutil
+
+    from ouroboros import claudexor_runtime as runtime
+
+    def fetch(_pin, destination, **_kw):
+        world.fetched.append(pathlib.Path(destination).name)
+        pathlib.Path(destination).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(world.data.parent / "claudexor-6.6.3.tar.gz", destination)
+        return pathlib.Path(destination)
+
+    real_run = subprocess.run
+
+    def probe(argv, **kwargs):  # the pin's tree, staged or promoted, answers the pin's identity
+        if argv[-1] == "--probe" and argv[1] not in world.probes:
+            answer = {"version": PIN_VERSION, "buildSha": world.pin.build_sha}
+            return subprocess.CompletedProcess(argv, 0, json.dumps(answer), "")
+        return real_run(argv, **kwargs)
+
+    monkeypatch.setattr(runtime, "fetch_runtime_archive", fetch)
+    monkeypatch.setattr(subprocess, "run", probe)
+
+
+def test_a_remote_check_prepares_the_missing_pinned_cli_and_runs_it(world, monkeypatch):
+    """The kept 6.6.4 serves above the pin and the pin's tree was pruned (Astra rvd1 blocker 2, Neon F3 option B): the
+    owner's Check of a remote engine prepares this version's pinned CLI itself (one ``ensure``) and runs exactly that
+    CLI; the Install that follows finds it present and prepares nothing."""
+    from tests.test_remote_placement import _DIGEST
+
+    _serving(world, monkeypatch, KEPT_VERSION, KEPT_BUILD)
+    ec, ran = _remote(world, monkeypatch)
+    _deliverable_pin(world, monkeypatch)
+    cli = [str(world.node), str(world.cx / world.pin.install_name / "dist" / "claudexor.js")]
+    seen = ec.preflight("vps")
+    assert seen["ok"] is True and seen["state"] == "empty" and seen["digest"] == _DIGEST
+    assert world.ensures == [1] and world.fetched == ["claudexor-6.6.3.tar.gz"]
+    assert ran == [[*cli, "remote", "preflight", "build.invalid", "--json"]], "the prepared CLI, and only it, ran"
+    done = ec.install_engine("vps", _DIGEST)
+    assert done["ok"] is True and done["outcome"] == "installed"
+    assert world.ensures == [1], "a CLI already present is not prepared again"
+    assert ran[-1] == [*cli, "remote", "install", "build.invalid", "--digest", _DIGEST, "--json"]
+    assert world.spawned == [], "preparing the installer starts no engine"
+
+
+@pytest.mark.parametrize("record", [True, False], ids=["below the record", "no record"])
+def test_a_preparation_that_fails_is_the_presss_refusal_and_runs_nothing(world, monkeypatch, record):
+    """Offline (both fetchers refuse): Check, and an Install whose CLI is gone, are refused typed with what failed and
+    the ways that remain; nothing runs on the server. Below the recorded release an update is one of them."""
+    from tests.test_remote_placement import _DIGEST
+
+    if not record:
+        (world.config_dir / served.SERVED_ENGINE_FILE).unlink()
+    ec, ran = _remote(world, monkeypatch)
+    refused = ec.preflight("vps")
+    assert refused["ok"] is False and refused["code"] == "engine_install_unavailable" and world.ensures == [1]
+    message = refused["message"]
+    assert message.startswith("The Claudexor installer could not be prepared on this computer: runtime_download_failed: "
+                              "fixture: nothing is downloaded. Nothing was run on the server. You can install "
+                              "Claudexor separately on the server"), message
+    assert ("update Ouroboros to a version that pins Claudexor 6.6.4 or newer" in message) is record
+    assert "Check accounts" not in message and "Accounts and keys" not in message
+    monkeypatch.setattr(ec, "_SHOWN", {"vps": ("build.invalid", _DIGEST)})  # an install press for a shown check
+    install = ec.install_engine("vps", _DIGEST)
+    assert install["ok"] is False and install["code"] == "engine_install_unavailable" and world.ensures == [1, 1]
+    assert ran == [] and ec._UNKNOWN_INSTALLS == {}, "nothing ran, so nothing is unknown either"
+
+
+@pytest.mark.parametrize("isolation", ["attach_only", "review_cap"])
+def test_an_isolated_review_prepares_no_installer(world, monkeypatch, isolation):
+    if isolation == "attach_only":
+        monkeypatch.setenv("OUROBOROS_CLAUDEXOR_ATTACH_HOME", str(world.config_dir))
+    else:
+        monkeypatch.setenv("OUROBOROS_REVIEW_RUN_CAP_USD", "2")
+    ec, ran = _remote(world, monkeypatch)
+    refused = ec.preflight("vps")
+    assert refused["code"] == "engine_install_unavailable" and "an isolated review prepares no engine" in refused[
+        "message"]
+    assert world.ensures == [] and world.fetched == [] and ran == []

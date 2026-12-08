@@ -24,8 +24,7 @@ protocol major starts that build's kept tree ``state/cx/<version>-<sha12>`` when
 its metadata, its preserved Node, its own ``--probe`` and that probe's heap arguments), with no ``ensure`` and no
 download; anything else is the pin. The record never refuses a spawn: it only adds a candidate, and the engine stays
 the judge (a restored backup or a hand-repaired home can leave the record above the real floor). ``kept_cli_command``
-is the same tree's CLI, found from files alone, for that build's graceful stop, and ``prepare_pin_beside`` keeps the
-owner's explicit wake preparing the pinned runtime (its CLI installs remote engines) while a newer engine serves.
+is the same tree's CLI, found from files alone, for that build's graceful stop.
 
 ``engine_standing`` is the passive answer the surfaces read after the pin went back (Accounts through
 ``accounts_view``, the mind's runtime facts, the Restart Claudexor preview, the remote installer's refusal): the
@@ -278,23 +277,6 @@ def fallback_start_row(selected: SelectedRuntime) -> Dict[str, Any]:
             "reason": "below_served_engine"}
 
 
-def prepare_pin_beside(serving_version: str) -> None:
-    """The owner's explicit wake (``/api/claudexor/wake``, 'Check accounts') keeps preparing this version's pinned
-    runtime, exactly as an attach used to, when the serving engine is above that pin: the pin's CLI installs remote
-    engines (``gateway.engine_connections``), and the automatic attach no longer prepares a lower pin. A failure is
-    logged; the live engine stays."""
-    from ouroboros.claudexor_runtime import ClaudexorRuntimeError, get_runtime_manager, release_below
-
-    manager = get_runtime_manager()
-    pin = manager.pin
-    if pin is None or not release_below(pin.version, str(serving_version or "")):
-        return
-    try:
-        manager.ensure()
-    except ClaudexorRuntimeError as exc:
-        log.warning("managed runtime ensure failed while the owned daemon remains live: %s", exc)
-
-
 def engine_standing() -> Dict[str, Any]:
     """Where this computer's engine stands against this checkout's pin, from files alone: ``record`` (the served record
     or None), ``pin`` (its release, ``""`` without one), ``relation`` of the pin to the record (``at_or_above``;
@@ -342,5 +324,4 @@ def accounts_view(runtime: Dict[str, Any], *, running: bool) -> Tuple[Dict[str, 
 
 
 __all__ = ["SERVED_ENGINE_FILE", "SelectedRuntime", "accounts_view", "engine_standing", "fallback_start_row",
-           "kept_cli_command", "prepare_pin_beside", "read_served", "record_served", "select_daemon_runtime",
-           "served_path"]
+           "kept_cli_command", "read_served", "record_served", "select_daemon_runtime", "served_path"]
