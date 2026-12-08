@@ -175,13 +175,14 @@ def owned_daemon_provisioned(*, strict: bool = False) -> bool:
     This is the D30 cutover predicate: default daemon discovery prefers the
     owned home exactly from the moment this is True, and the moment is an
     owner action (first login/connect), never a silent boot-time switch.
-    ``strict``: a descriptor that cannot be examined (not merely absent)
-    raises its ``OSError``, unknown rather than unprovisioned.
+    ``strict``: a descriptor that cannot be examined (not merely absent; a
+    file standing where its directory belongs is damage) raises its
+    ``OSError``, unknown rather than unprovisioned.
     """
     try:
         return S_ISREG(owned_descriptor_path().stat().st_mode)
     except OSError as exc:
-        if strict and not isinstance(exc, (FileNotFoundError, NotADirectoryError)):
+        if strict and not isinstance(exc, FileNotFoundError):
             raise
         return False
 

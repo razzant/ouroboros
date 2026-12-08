@@ -318,9 +318,10 @@ def test_remote_impact_carries_the_engine_apart_from_connected_computers(scene, 
 
 
 def test_an_inspection_tells_a_fresh_home_from_one_that_could_not_be_examined(tmp_path, monkeypatch):
-    """Astra B3, at the production seams: the real provisioning helper over a descriptor whose stat fails says the
-    effect could not be checked, never "no engine data"; a fresh home stays quiet; the HTTP endpoint says a named
-    target whose rev-parse fails. Each answer is lines only: Restore and the tool go on."""
+    """Astra B3 and rv6 R2, at the production seams: the real provisioning helper over a descriptor whose stat fails
+    (denied, or a file standing where its directory belongs) says the effect could not be checked, never "no engine
+    data"; a fresh home stays quiet; the HTTP endpoint says a named target whose rev-parse fails. Each answer is lines
+    only: Restore and the tool go on."""
     from types import SimpleNamespace
 
     from ouroboros import config, remote_engines
@@ -343,16 +344,20 @@ def test_an_inspection_tells_a_fresh_home_from_one_that_could_not_be_examined(tm
     descriptor = claudexor_daemon.owned_descriptor_path()
     real_stat = pathlib.Path.stat
 
-    def denied(self, *args, **kwargs):
-        if self == descriptor:
-            raise PermissionError("the descriptor could not be examined")
-        return real_stat(self, *args, **kwargs)
+    def failing(error):
+        def stat(self, *args, **kwargs):
+            if self == descriptor:
+                raise error
+            return real_stat(self, *args, **kwargs)
+        return stat
 
-    with monkeypatch.context() as patch:
-        patch.setattr(pathlib.Path, "stat", denied)
-        impact = update_impact.engine_impact(repo, older)
-    assert impact["lines"][0].startswith("The engine effect of this change could not be checked: this computer's "
-                                         "engine could not be read.") and "could not be examined" in impact["error"]
+    for error in (PermissionError("the descriptor could not be examined"),
+                  NotADirectoryError("a file stands where the descriptor's directory belongs")):
+        with monkeypatch.context() as patch:
+            patch.setattr(pathlib.Path, "stat", failing(error))
+            impact = update_impact.engine_impact(repo, older)
+        assert impact["lines"][0].startswith("The engine effect of this change could not be checked: this computer's "
+                                             "engine could not be read.") and str(error) in impact["error"]
     assert not descriptor.exists()
     descriptor.parent.mkdir(parents=True, exist_ok=True)
     descriptor.write_text("{}", encoding="utf-8")  # provisioned now; still no pin to compare, so no handshake
