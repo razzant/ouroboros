@@ -17,8 +17,11 @@ _HELD = ("each telling in place of what it tells at the form their mode and wind
          "address; this task's own view was captured before this write; memory_read(story=true) shows my story as it "
          "stands now; an integrating start whose gate prices a shortest telling shows it in its facts.")
 CLOSE = "Later integrating starts hold my story with this write's effect, " + _HELD
-# A selection another one displaced before its readback never acts again (the latest selection of an account acts).
-SUPERSEDED = "Later integrating starts hold my story with the acting selection's effect, not this one's, " + _HELD
+# The latest selection of an account acts, and another can land after any read: one its readback found acting holds
+# its effect while it acts; one found superseded, or not read back, claims no effect of its own.
+ACTING = "Later integrating starts hold my story with this write's effect while this selection acts, " + _HELD
+UNCONFIRMED = ("Later integrating starts hold my story with the effect of the account's selection acting at their "
+               "capture, " + _HELD)
 
 
 UNMARKED = ("written without a verified lead mark: the host could not verify that the request that wrote it carried "
@@ -176,13 +179,15 @@ def selection_lines(store: Any, selection: Mapping[str, Any], back: Mapping[str,
 def selection_receipt(store: Any, selection: Mapping[str, Any],
                       readback: Callable[[], Tuple[str, Mapping[str, Any]]]) -> Tuple[str, str]:
     """``(effect, receipt)`` of a saved selection: ``readback`` (the tool's one typed readback and its receipt text)
-    and the formatting of both run inside the receipt's guard, so a saved selection never answers as an error; one
-    the readback found superseded closes on the acting selection's effect (``SUPERSEDED``), never its own."""
-    held = {"receipt": f"Selection saved as {selection.get('id')}; its readback could not be read.", "close": CLOSE}
+    and the formatting of both run inside the receipt's guard, so a saved selection never answers as an error. Only
+    one the readback found acting closes on this write's effect, while it acts (``ACTING``); one found superseded or
+    not read back closes on the account's selection acting at each later capture (``UNCONFIRMED``)."""
+    held = {"receipt": f"Selection saved as {selection.get('id')}; its readback could not be read.",
+            "close": UNCONFIRMED}
 
     def build() -> List[str]:
         held["receipt"], back = readback()
-        held["close"] = SUPERSEDED if back["state"] == "superseded" else CLOSE
+        held["close"] = ACTING if back["state"] == "acting" else UNCONFIRMED
         return selection_lines(store, selection, back)
     return fold_receipt(selection, build, lambda: held["close"]), held["receipt"]
 

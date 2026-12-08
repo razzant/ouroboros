@@ -22,7 +22,7 @@ import pytest
 
 from ouroboros import chat_chain, dialogue_store, memory_view as mv
 from ouroboros.chronicle_store import ChronicleStore
-from ouroboros.memory_fold_receipt import CLOSE, UNMARKED
+from ouroboros.memory_fold_receipt import ACTING, CLOSE, UNMARKED
 from ouroboros.tool_capabilities import tool_result_limit
 from ouroboros.tools.chronicle import (
     _chronicle_write, _memory_mark, _memory_read, check_quotes, host_stamp, page_covers,
@@ -456,11 +456,11 @@ def test_part_correction_and_decision_go_through_the_store_rules(tmp_path):
     assert shown["effect"] == "\n".join([f"account {account['node_id']}: no selection before this one; this one "
                                          "has it shown; it tells 2 records by room: 5 (2); this selection names 1 of "
                                          "them directly", "the account's own words: 4 tokens; its 1 source's own words: "
-                                         "8 tokens", CLOSE])
+                                         "8 tokens", ACTING])
     hidden = write(ctx, kind="selection", target_id=account["node_id"], replaces=[], shown=False, reason="back")
     assert hidden["effect"] == "\n".join([f"account {account['node_id']}: the one before had it shown; "
                                           "this one has it not shown; it tells 0 records by room: none; this selection "
-                                          "names 0 of them directly", CLOSE])
+                                          "names 0 of them directly", ACTING])
     first = write(ctx, kind="correction", target_id="legacy-b01-r5", text="It was 26.09, not 25.09.")
     assert first["ok"] and first["revision"] == first["node_id"]
     again = json.loads(_chronicle_write(ctx, kind="correction", target_id="legacy-b01-r5", text="second"))
@@ -1280,7 +1280,7 @@ def test_writer_receipts_read_no_whole_story_and_survive_a_migrating_store(tmp_p
     shown = write(ctx, kind="selection", target_id=account["node_id"], replaces=[part["node_id"]], reason="tells it")
     assert shown["ok"] and shown["shown"] is True
     assert captures == []  # no writer captured the whole story around its write
-    assert all(result["effect"].endswith(CLOSE) for result in (part, shown))
+    assert part["effect"].endswith(CLOSE) and shown["effect"].endswith(ACTING)
 
 
 @pytest.mark.parametrize("choice, comment", [(0, ""), (0, "  after the frost  "), (None, "  my own answer  ")])

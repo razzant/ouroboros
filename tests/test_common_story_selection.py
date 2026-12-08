@@ -16,7 +16,7 @@ import pytest
 
 from ouroboros import chat_chain, memory_floor as mf, memory_view as mv
 from ouroboros.chronicle_store import ChronicleStore, body_sha256
-from ouroboros.memory_fold_receipt import CLOSE, SUPERSEDED
+from ouroboros.memory_fold_receipt import ACTING, UNCONFIRMED
 from ouroboros.memory_reader import read_memory
 from ouroboros.tools import chronicle as tools
 from ouroboros.tools.chronicle import _memory_read
@@ -93,7 +93,7 @@ def test_post_write_receipt_failure_keeps_the_successful_selection(tmp_path, mon
     assert result["ok"] is True and "Selection saved" in result["receipt"]
     assert "Do not repeat the write" in result["receipt"]
     assert result["effect"] == "\n".join([f"saved: selection {result['node_id']}; what the account tells now could not "
-                                          "be read back (OSError)", CLOSE])
+                                          "be read back (OSError)", UNCONFIRMED])
     store = ChronicleStore(tmp_path)
     assert store.interpret([store.get(account)])[0]["selection"]["id"] == result["node_id"]
 
@@ -107,33 +107,62 @@ def test_a_saved_selection_whose_readback_fails_untyped_answers_saved_not_an_err
     result = _write(tmp_path, kind="selection", target_id=account, replaces=[a1], reason="chosen")
     assert result["ok"] is True and result["receipt"] == f"Selection saved as {result['node_id']}; its readback could not be read."
     assert result["effect"] == "\n".join([f"saved: selection {result['node_id']}; the rest of this receipt could not be "
-                                          "read back (OperationalError)", CLOSE])
+                                          "read back (OperationalError)", UNCONFIRMED])
 
 
 def test_receipt_does_not_attribute_a_later_selection_to_this_write(tmp_path, monkeypatch):
+    from ouroboros import chronicle_store as cs
+
     _rooms_map, _alpha, _beta, a1, _b1, _h1 = _rooms(tmp_path)
     account = _write(tmp_path, kind="account", text=G_TEXT, sources=[a1])["node_id"]
-    original = tools._selection_receipt
+    original, real_read, words = tools._selection_receipt, cs._read_snapshot, "Alpha asked again and I counted."
     later = []
+
+    def withdraw(store):  # another focus withdraws the account; the latest selection acts
+        assert store.select_account(account, replaces=[], author=shared.MIND, reason="withdrawn", shown=False).ok
 
     def racing(root, store, selection):
         later.append(store.select_account(account, replaces=[], author=shared.MIND, reason="later choice").record["id"])
         return original(root, store, selection)
+
+    def timed_out(root, store, selection):  # withdrawn before the readback, whose capture then times out
+        withdraw(store)
+        monkeypatch.setattr(cs, "_read_snapshot", lambda *_a: (_ for _ in ()).throw(TimeoutError("capture")))
+        try:
+            return original(root, store, selection)
+        finally:
+            monkeypatch.setattr(cs, "_read_snapshot", real_read)
+
+    def withdrawn_after(root, store, selection):  # read back acting, withdrawn before the tool returns
+        read = original(root, store, selection)
+        withdraw(store)
+        return read
 
     monkeypatch.setattr(tools, "_selection_receipt", racing)
     result = _write(tmp_path, kind="selection", target_id=account, replaces=[a1], reason="first choice")
     assert result["ok"] is True and later[0] != result["node_id"]
     assert "another selection is now acting" in result["receipt"]
     assert "leave my story" not in result["receipt"]
-    # Superseded, it never acts again: its close names the acting selection's effect, never this write's, and my story
-    # still holds the page this write would have replaced (the acting selection replaces nothing).
-    assert result["effect"] == "\n".join([f"superseded: selection {later[0]} acts now, not this one", SUPERSEDED])
-    assert "this write's effect" not in result["effect"] and "Alpha asked again and I counted." in _story(tmp_path)
-    # Acting, it closes on its own effect, and my story holds it: the account tells the page in its place.
+    # Superseded, it never acts again: its close claims no effect of its own, and my story still holds the page this
+    # write would have replaced (the acting selection replaces nothing).
+    assert result["effect"] == "\n".join([f"superseded: selection {later[0]} acts now, not this one", UNCONFIRMED])
+    assert "this write's effect" not in result["effect"] and words in _story(tmp_path)
+    # Not read back (its capture timed out) while a withdrawal acts: no claim of its own either.
+    monkeypatch.setattr(tools, "_selection_receipt", timed_out)
+    unread = _write(tmp_path, kind="selection", target_id=account, replaces=[a1], reason="chosen, not read back")
+    assert unread["effect"] == "\n".join([f"saved: selection {unread['node_id']}; what the account tells now could not "
+                                          "be read back (TimeoutError)", UNCONFIRMED])
+    assert "this write's effect" not in unread["effect"] and words in _story(tmp_path)
+    # Acting, it closes on its own effect while it acts, and my story holds it: the account tells the page in its place.
     monkeypatch.setattr(tools, "_selection_receipt", original)
     acting = _write(tmp_path, kind="selection", target_id=account, replaces=[a1], reason="chosen again")
-    assert acting["effect"].endswith("\n" + CLOSE) and "with this write's effect" in CLOSE
-    assert SUPERSEDED not in acting["effect"] and "Alpha asked again and I counted." not in _story(tmp_path)
+    assert acting["effect"].endswith("\n" + ACTING) and "with this write's effect while this selection acts" in ACTING
+    assert UNCONFIRMED not in acting["effect"] and words not in _story(tmp_path)
+    # Withdrawn after its readback: my story holds the withdrawal, and the close claimed this write's effect only
+    # while this selection acts.
+    monkeypatch.setattr(tools, "_selection_receipt", withdrawn_after)
+    raced = _write(tmp_path, kind="selection", target_id=account, replaces=[a1], reason="chosen once more")
+    assert raced["effect"].endswith("\n" + ACTING) and words in _story(tmp_path)
 
 
 def test_receipt_reads_teller_relations_and_claims_no_displacement_another_accounts_choice_made(tmp_path, monkeypatch):
@@ -182,7 +211,7 @@ def test_withdrawing_one_teller_does_not_claim_a_page_hidden_by_another_returns(
     assert "Alpha asked again and I counted." not in _story(tmp_path)
     assert result["effect"] == "\n".join([f"account {later}: the one before had it shown; this one has it "
                                           "not shown; it tells 0 records by room: none; this selection names 0 of them "
-                                          "directly", CLOSE])
+                                          "directly", ACTING])
     assert "the account tells 0 records" in result["receipt"]
     assert "the records it told return there" not in str(result)
 
