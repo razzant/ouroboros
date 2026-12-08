@@ -135,12 +135,28 @@ def test_the_output_is_masked_and_the_page_escapes_it(tmp_path):
     assert html.escape(failure.details) in failure.page, "Copy details copies exactly the masked details"
 
 
+def test_a_configured_value_the_server_echoed_is_masked_and_a_readable_error_stays(tmp_path, monkeypatch):
+    """The diagnostic copy's mask: a value saved in Settings with no shape any rule knows is masked on the page and in
+    what Copy details copies; the readable error around it, and an ordinary line, stay as written."""
+    import ouroboros.redaction as redaction
+
+    configured = "harmless4sentinel2value"  # a fake saved setting's value: no prefix, no key=value around it
+    monkeypatch.setattr(redaction, "configured_secret_values", lambda *a, **k: (configured,))
+    output = f"RuntimeError: the provider refused the key {configured} for this route\nOSError: port 8765 in use\n"
+    failure = StartupFailure.of(_start(tmp_path, output.encode()), True, "1.2.3", tmp_path)
+    assert configured not in failure.details and configured not in failure.page
+    first, second = failure.output.splitlines()
+    assert first.startswith("RuntimeError: the provider refused the key ") and first.endswith(" for this route")
+    assert second == "OSError: port 8765 in use"
+    assert html.escape(failure.details) in failure.page, "Copy details copies exactly the masked details"
+
+
 @pytest.mark.parametrize("broken", ["call", "import"])
 def test_a_failing_mask_shows_no_output_and_keeps_the_exit_code_and_paths(tmp_path, monkeypatch, broken):
     import ouroboros.redaction as redaction
 
     if broken == "call":
-        monkeypatch.setattr(redaction, "redact_projection", lambda value: 1 / 0)
+        monkeypatch.setattr(redaction, "redact_call_projection", lambda value, **kwargs: 1 / 0)
     else:
         monkeypatch.setitem(sys.modules, "ouroboros.redaction", None)  # the import itself fails
     failure = StartupFailure.of(_start(tmp_path, f"{SECRET}\n".encode()), True, "1.2.3", tmp_path)

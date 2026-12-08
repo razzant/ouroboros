@@ -9,11 +9,12 @@ stops a server: it words the facts the launcher hands over, after a bounded wait
 Only what this start's own pipe carried is shown. ``agent_stdout.log`` is shared by every start, capped and rotated,
 so its end can be an earlier start's (and a fresh install has no such file before its first start); the copy
 (``process_logging.copy_capped_output``) keeps the last bytes it read from this start's pipe instead
-(``StartOutput.tail``), exact by construction and kept even when a full disk refused them. The excerpt passes
-``redaction.redact_projection`` (secret shapes; it cannot judge prose fit to publish) and is escaped where the page
-shows it; when reading or masking fails no excerpt is shown, and the exit code and paths stay. "Copy details" copies
-that same text in the page itself: the details field selected and the engine's copy command, as the interface's own
-copy does in the desktop shell; a refusal leaves the field selected and says so.
+(``StartOutput.tail``), exact by construction and kept even when a full disk refused them. That tail passes the
+diagnostic copy's mask, ``redaction.redact_call_projection`` (configured Settings values, private-key blocks, secret
+shapes; it cannot judge prose fit to publish), before its last lines are cut, and is escaped where the page shows it;
+when reading or masking fails no excerpt is shown, and the exit code and paths stay. "Copy details" copies that same
+text in the page itself: the details field selected and the engine's copy command, as the interface's own copy does in
+the desktop shell; a refusal leaves the field selected and says so.
 """
 
 from __future__ import annotations
@@ -84,7 +85,9 @@ class StartOutput:
     tail: bytearray
 
     def last_lines(self) -> str:
-        """The masked end of this start's output; "" when it wrote nothing, or reading or masking failed."""
+        """The masked end of this start's output; "" when it wrote nothing, or reading or masking failed. The whole
+        kept tail is masked before its last lines are cut, so a value or key block that cut would split is masked
+        whole."""
         try:
             from ouroboros.process_logging import OUTPUT_TAIL_BYTES
 
@@ -92,13 +95,14 @@ class StartOutput:
             data = bytes(self.tail)
             if len(data) >= OUTPUT_TAIL_BYTES:  # the kept tail was cut: its first line is a part of one
                 data = data.partition(b"\n")[2]
-            lines = data.decode("utf-8", errors="replace").rstrip().splitlines()[-EXCERPT_LINES:]
-            text = "\n".join(line.rstrip() for line in lines).strip("\n")
+            text = data.decode("utf-8", errors="replace")
             if not text.strip():
                 return ""
-            from ouroboros.redaction import redact_projection
+            from ouroboros.redaction import redact_call_projection
 
-            return str(redact_projection(text).value)
+            masked = str(redact_call_projection(text).value)
+            lines = masked.rstrip().splitlines()[-EXCERPT_LINES:]
+            return "\n".join(line.rstrip() for line in lines).strip("\n")
         except Exception:
             log.warning("The Startup Failed window shows no output: it could not be read or masked", exc_info=True)
             return ""
