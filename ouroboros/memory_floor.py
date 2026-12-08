@@ -791,15 +791,17 @@ def inherited_level(snapshot: Optional[mv.MemoryViewSnapshot]) -> mv.FloorLevel:
 
 def story_tokens_held(plan: Any, mode: Optional[str]) -> Optional[int]:
     """My story's tokens as the view I hold now in ``mode`` draws it (that projection's receipt, ``view_receipt``): 0
-    where my view holds no story, None where no captured view of mine says. What a schedule receipt names beside a
-    default child's story (owner 6.12.2026, 1A), never an estimate of the child's own start."""
+    where my view holds no story, None where no captured view of mine gives a level (none says, or its capture read no
+    chronicle sequence: ``story_floor_of`` carries none). What a schedule receipt names beside a default child's story
+    (owner 6.12.2026, 1A), never an estimate of the child's own start."""
     core = getattr(plan, "core", None)
     if core is None or str(mode or "") not in MODES:
         return None
     if not core.memory_view_json:
         return 0
-    tokens = ((own_view(plan).projection(mode).memory_facts or {}).get("blocks") or {}).get("story_tokens")
-    return tokens if type(tokens) is int else None
+    plan = own_view(plan)
+    tokens = ((plan.projection(mode).memory_facts or {}).get("blocks") or {}).get("story_tokens")
+    return tokens if type(tokens) is int and (not tokens or type(plan.core.memory_view_sequence) is int) else None
 
 
 def level_with(snapshot: mv.MemoryViewSnapshot, kept: mv.FloorLevel, addresses: Iterable[str], *,

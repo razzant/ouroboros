@@ -2230,22 +2230,30 @@ def test_a_default_api_child_carries_the_level_i_hold_my_story_at_and_nothing_el
 
 
 def test_the_schedule_receipt_names_the_story_a_child_starts_with_from_my_own_measure(tmp_path, monkeypatch):
-    """The receipt names the story a scheduled child starts with from the request and my own view's measure alone,
-    never a simulation of its start: a default child starts with my story at my level, the tokens my view holds it
-    at and how memory_view changes it; unknown stays unknown where no captured view of mine says (never zero); a
-    storyless view of mine sends it whole; memory_view's story says whole or none; a declared child and a session
-    row's nanny hold none."""
+    """The receipt names the story a scheduled child starts with from the request, the level its intent carries and my
+    own view's measure, never a simulation of its start: a default child starts with my story at my level where its
+    intent carries it or I hold my story whole, with the tokens my view holds it at and how memory_view changes it; it
+    starts whole where no view of mine gives a level (none captured, or no chronicle sequence read: never "at my
+    level") and where my view holds no story; memory_view's story says whole or none, and a memory_view the view refuses
+    leaves the default; a declared child and a session row's nanny hold none."""
     from ouroboros import memory_floor, memory_view
     from ouroboros.tools import control
     from tests import _memory_view_synthetic as syn
 
     story = syn.placed_pages(30, 3_000)
     parent = syn.snapshot(story=story)
-    plan = syn.held_plan(parent, memory_floor._elements(parent).level({("F5l", page["id"]) for page in story[:20]}))
+    level = memory_floor._elements(parent).level({("F5l", page["id"]) for page in story[:20]})
+    plan, whole = syn.held_plan(parent, level), syn.held_plan(parent, memory_view.FULL_VIEW)
     held, tail = memory_floor.story_tokens_held(plan, "max"), "(story=true sends it whole, false none)"
     storyless = syn.held_plan(syn.snapshot(role="nanny", story=story), memory_view.FULL_VIEW)
+    unplaced = "child default; my story whole, as its start fits it: no view of mine gives a level to start it from"
     cases = [("api_model", plan, {}, f"child default; my story at my level, {held:,} tokens as I hold it {tail}"),
-             ("api_model", None, {}, f"child default; my story at my level, its size in my view unknown {tail}"),
+             ("api_model", whole, {}, f"child default; my story at my level, "
+                                      f"{memory_floor.story_tokens_held(whole, 'max'):,} tokens as I hold it {tail}"),
+             ("api_model", None, {}, f"{unplaced} (story=false sends none)"),
+             ("api_model", syn.held_plan(parent, level, sequence=None), {}, f"{unplaced} (story=false sends none)"),
+             ("api_model", plan, {"memory_view": {"story": False, "marks": "everything"}},
+              f"child default; my story at my level, {held:,} tokens as I hold it {tail}"),
              ("api_model", storyless, {}, "child default; my story whole, as its start fits it: I hold none to start "
                                           "it from (story=false sends none)"),
              ("api_model", plan, {"memory_view": {"story": True}},
@@ -2259,6 +2267,40 @@ def test_the_schedule_receipt_names_the_story_a_child_starts_with_from_my_own_me
         ctx.context_fit_plan, ctx.active_context_mode = view, "max"
         answer = control._schedule_task(ctx, subagent_id=selected, objective="Read", expected_output="Summary", **ask)
         assert "memory view: " + line in answer, answer
+
+
+@pytest.mark.parametrize("view,story,carried", [({"story": False, "marks": "everything"}, True, True),
+                                                ({"story": True, "marks": "everything"}, True, True),
+                                                ({"story": False}, False, False), ({"story": True}, True, False)],
+                         ids=["refused-false", "refused-true", "false", "true"])
+def test_a_memory_view_the_view_refuses_leaves_the_child_its_default_start_at_my_level(tmp_path, monkeypatch, view,
+                                                                                         story, carried):
+    """A memory_view the child's view refuses is refused whole and leaves the child its role default, the story
+    included (``memory_view.view_spec_for_task``): the schedule carries my level as for a default child, the child's
+    own capture holds it, and the receipt says my level. A story the view takes carries none: true starts it whole,
+    false leaves it out, and the capture shows what it names."""
+    from ouroboros import context, memory_floor
+    from ouroboros.tools import control
+    from tests import _memory_inventory_shared as shared
+    from tests import _memory_view_synthetic as syn
+
+    pages = syn.placed_pages(30, 3_000)
+    parent = syn.snapshot(story=pages)
+    plan = syn.held_plan(parent, memory_floor._elements(parent).level({("F5l", page["id"]) for page in pages[:20]}))
+    ctx, selected, _drive = _scheduler(tmp_path, monkeypatch, kind="api_model")
+    ctx.context_fit_plan, ctx.active_context_mode = plan, "max"
+    answer = control._schedule_task(ctx, subagent_id=selected, objective="Read", expected_output="Summary",
+                                    memory_view=view)
+    [event] = [row for row in ctx.pending_events if row["type"] == "schedule_subagent"]
+    assert event.get("story_floor", {}) == (memory_floor.story_floor_of(plan, "max") if carried else {})
+    shared.world(tmp_path / "world")
+    child = {"id": event["task_id"], "chat_id": 1,
+             **{key: event[key] for key in ("delegation_role", "memory_view", "story_floor") if key in event}}
+    spec, snapshot, _json = context._capture_memory_view(child, tmp_path / "world", None)
+    assert spec.role == "child" and spec.story is story
+    assert snapshot.story_floor == event.get("story_floor", {})
+    level = f"my story at my level, {memory_floor.story_tokens_held(plan, 'max'):,} tokens as I hold it"
+    assert (level in answer) is carried, answer
 
 
 @pytest.mark.parametrize("view,named", [({"marks": "everything"}, True), ({"knowledge": True}, False)],

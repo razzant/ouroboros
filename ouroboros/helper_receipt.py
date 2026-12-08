@@ -101,10 +101,11 @@ def _memory_text(view: Any, role: str) -> str:
 
 
 def story_text(facts: Mapping[str, Any]) -> str:
-    """The story a scheduled helper starts with, from the request and my own view's measure alone (``held``: my
-    story's tokens as I hold it now, 0 when I hold none, None unknown), never a simulation of its start (owner
+    """The story a scheduled helper starts with, from the request, the level its intent carries (``floor``, decided
+    once: ``control_scheduling._story_floor_intent``) and my own view's measure (``held``: my story's tokens as I hold
+    it now, 0 when I hold none, None where no view of mine gives a level), never a simulation of its start (owner
     6.12.2026, 1A): a ``story`` the view knows says whole or none, a nanny and a declared start hold none, and a
-    default child starts at my level."""
+    default child starts at my level where its intent carries it or my view holds my story whole, else whole."""
     from ouroboros.memory_view import _explicit_problem
 
     view, held = facts.get("view"), facts.get("held")
@@ -113,11 +114,11 @@ def story_text(facts: Mapping[str, Any]) -> str:
         return "no story"
     if asked is True:
         return "my story whole, as its start fits it"
-    if held is None:
-        return "my story at my level, its size in my view unknown (story=true sends it whole, false none)"
-    if not held:
-        return "my story whole, as its start fits it: I hold none to start it from (story=false sends none)"
-    return f"my story at my level, {held:,} tokens as I hold it (story=true sends it whole, false none)"
+    if not facts.get("floor") and not held:  # no level carried: I hold none, or no view of mine gives one
+        reason = "I hold none to start it from" if held == 0 else "no view of mine gives a level to start it from"
+        return f"my story whole, as its start fits it: {reason} (story=false sends none)"
+    size = f"{held:,} tokens as I hold it" if held else "its size in my view unknown"
+    return f"my story at my level, {size} (story=true sends it whole, false none)"
 
 
 def owner_words_text(task: Mapping[str, Any], *, session: bool) -> str:
@@ -167,8 +168,8 @@ def build(facts: Mapping[str, Any]) -> Receipt:
     gaps), ``access`` (``(subject, text, applied)`` grants; ``applied`` None is not known
     yet, False says nothing about it), ``inputs`` (prepared rows; None: nothing selected), ``inputs_outside``
     (how many of them lie outside a session's folder), ``inputs_when``, ``inputs_note``, ``lineage`` (automatic
-    copies: ``(count, bytes)``), ``memory_view`` (``view``, ``role``, ``session_leaf``; at scheduling also ``held``
-    and ``declared``, which its story names: ``story_text``), ``owner_words`` (the record's fields, or a measured line)
+    copies: ``(count, bytes)``), ``memory_view`` (``view``, ``role``, ``session_leaf``; at scheduling also ``held``,
+    ``floor`` and ``declared``, which its story names: ``story_text``), ``owner_words`` (the record's fields, or a measured line)
     and ``assignment`` (``(text, stage)``: what was measured)."""
     differences: List[str] = []
     if ignored := facts.get("access_ignored"):
