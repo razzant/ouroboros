@@ -369,7 +369,11 @@ def _extract_video_frames(ctx: ToolContext, path: str = "", timestamps: str = ""
     raw_times = raw_times[:count]
     from ouroboros.tool_access import resource_root_path
 
-    frames_root = (resource_root_path(ctx, "artifact_store") / "video_frames").resolve(strict=False)
+    # A native review episode cuts into its own scratch, removed when it ends (``review_native_episode``): the reviewed
+    # task's store holds that task's deliverables. Every other caller keeps its frames as its task's derived output.
+    scratch = (getattr(ctx, "task_metadata", None) or {}).get("native_episode_scratch")
+    frames_root = ((pathlib.Path(scratch) if scratch else resource_root_path(ctx, "artifact_store"))
+                   / "video_frames").resolve(strict=False)
     frames_root.mkdir(parents=True, exist_ok=True)
     # One new directory per call: repeating a video and its timestamps never
     # overwrites the frames an earlier call returned.
@@ -561,8 +565,8 @@ def get_tools() -> List[ToolEntry]:
                 "name": "extract_video_frames",
                 "description": (
                     "Extract still frames from a local video file using ffmpeg when available. "
-                    "Each call writes its frames into a new directory under artifact_store/video_frames (earlier "
-                    "extractions are kept) and returns their paths for view_image. "
+                    "Each call writes its frames into a new directory under artifact_store/video_frames (a review "
+                    "episode's: its own scratch; earlier extractions are kept) and returns their paths for view_image. "
                     "PREFER this + view_image for any question about a video's VISUAL content (what is shown, "
                     "colors, counts, text on screen) — a clean extracted frame beats a browser screenshot of a "
                     "compressed player, and transcripts carry no visuals at all. "

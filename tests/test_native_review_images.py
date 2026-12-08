@@ -417,8 +417,8 @@ def test_a_change_review_seat_holds_the_text_readers_on_any_route(tmp_path, monk
                         {"content": _VERDICT}])
     assert native.NativeToolRoundReviewExecutor(_assignment(repo, llm), llm=llm).execute().raw_text == _VERDICT
     offered = {tool["function"]["name"] for tool in llm.calls[0]["tools"]}
-    assert {"read_file", "view_image", "extract_pdf_text", "read_archive"} <= offered
-    assert not offered & {"ocr_pdf", "enable_tools", "extract_video_frames"}
+    assert {"read_file", "view_image", "extract_pdf_text", "read_archive", "extract_video_frames"} <= offered
+    assert not offered & {"ocr_pdf", "enable_tools"}
     replies = _tool_replies(llm.calls[1])
     assert "Spec text" in replies["pdf"]
     assert replies["alias"].startswith("⚠️") and replies["load"].startswith("⚠️"), replies
@@ -519,3 +519,51 @@ def test_a_view_the_author_declares_reaches_a_native_reviewer_from_its_retained_
     result = executor.execute()
     assert _receipt(result)["delivered"], _receipt(result)
     assert base64.b64decode(_parts(llm.calls[1])[0]["image_url"]["url"].split(",", 1)[1]) == view.getvalue()
+
+
+def test_a_native_seat_cuts_frames_into_its_own_scratch_never_the_reviewed_tasks_store(tmp_path, monkeypatch):
+    """K14 amendment (the frame cutter joins the native set): in a result review's episode configuration (its data
+    root the reviewed task's), the seat's frames land in the episode's own scratch, view_image opens one there, the
+    reviewed task's deliverables list none of them, and the scratch is gone when the episode ends. An author's call,
+    with no episode scratch on its context, still keeps its frames under artifact_store/video_frames."""
+    from ouroboros.artifacts import collect_task_artifact_records
+    from ouroboros.tool_access import resource_root_path
+    from ouroboros.tools import media
+    from ouroboros.tools.review_result import produced_material
+
+    data = tmp_path / "data"
+    (tmp_path / "repo").mkdir()
+    store_task_artifact_bytes(data, "t-native", "clip.mp4", b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00" + b"\x00" * 64)
+    author = ToolContext(repo_dir=tmp_path / "repo", drive_root=data, budget_drive_root=str(data), task_id="t-native")
+    clip = next(row["retained"] for row in produced_material(author)["files"] if row["path"].endswith("clip.mp4"))
+    still = io.BytesIO()
+    Image.new("RGB", (64, 36), (30, 90, 200)).save(still, format="JPEG")
+
+    def ffmpeg(cmd, **_kwargs):  # an installed ffmpeg's effect: the one still frame it was asked for
+        pathlib.Path(cmd[-1]).write_bytes(still.getvalue())
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(media, "_resolve_ffmpeg", lambda: "/fake/ffmpeg")
+    monkeypatch.setattr("ouroboros.tools.shell._tracked_subprocess_run", ffmpeg)
+
+    class FrameReviewer(_ScriptedLLM):
+        def chat(self, **kwargs):
+            if len(self.calls) == 1:  # look at the frame the first round cut, at the path its reply names
+                self.script[0] = {"tool_calls": [_tool_call(
+                    "view_image", {"path": _tool_replies(kwargs)["cut"].splitlines()[1]}, "look")]}
+            return super().chat(**kwargs)
+
+    llm = FrameReviewer([{"tool_calls": [_tool_call("extract_video_frames", {"path": clip, "timestamps": "0"}, "cut")]},
+                         None, {"content": _VERDICT}])
+    executor, _ = _executor(tmp_path, clip, llm=llm, data=data)
+    result = executor.execute()
+    shot = pathlib.Path(_tool_replies(llm.calls[1])["cut"].splitlines()[1])
+    scratch = shot.parent.parent.parent
+    assert shot.parent.parent.name == "video_frames" and scratch.name.startswith("ouro-native-review-"), shot
+    assert _receipt(result)["delivered"] and _receipt(result)["source_sha256"] == hashlib.sha256(still.getvalue()).hexdigest()
+    assert not scratch.exists(), "the episode removes its own scratch, frames included"
+    assert not [row for row in collect_task_artifact_records(data, "t-native") if "video_frames" in json.dumps(row)]
+    assert scratch.resolve() not in vision._allowed_file_roots(author), "only an episode's own context admits it"
+    authored = pathlib.Path(media._extract_video_frames(author, clip, timestamps="0").splitlines()[1])
+    assert authored.parent.parent == (resource_root_path(author, "artifact_store") / "video_frames").resolve()
+    assert [row for row in collect_task_artifact_records(data, "t-native") if "video_frames" in json.dumps(row)]

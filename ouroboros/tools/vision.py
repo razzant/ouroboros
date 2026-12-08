@@ -375,7 +375,8 @@ def _allowed_file_roots(ctx: Any = None, *, include_user_files: bool = True) -> 
     ``profile_readable_root_paths``, instead of a hand-maintained private list
     that drifted: view_image could not see subagent_projects/deliverables while
     verify could — the wave3 r8/r9 copy-shuffle. The existing image-specific
-    roots also participate in independent admission, before home confinement.
+    roots also participate in independent admission, before home confinement, as
+    does a native review episode's own scratch (``native_episode_scratch``).
     ``view_image`` stays image-only with a fail-closed MIME
     sniff + size cap, and a path admitted only through the user_files home root
     still clears the user_files secret/runtime guards
@@ -393,6 +394,8 @@ def _allowed_file_roots(ctx: Any = None, *, include_user_files: bool = True) -> 
     # still apply after admission; these roots do not bypass those checks.
     roots = [_base / "uploads", _base / "state" / "skills"]
     if ctx is not None:
+        if scratch := (getattr(ctx, "task_metadata", None) or {}).get("native_episode_scratch"):
+            roots.append(pathlib.Path(scratch).resolve())  # a native review episode's own frames (removed at its end)
         try:
             from ouroboros.tools.registry import active_repo_dir_for
             roots.append(pathlib.Path(active_repo_dir_for(ctx)).expanduser().resolve())

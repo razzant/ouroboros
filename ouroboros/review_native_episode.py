@@ -180,16 +180,16 @@ def native_or_packet_attempt_rail(slot: Any, two_send_surface: bool) -> Any:
 
 _INSPECTION_TOOL_NAMES = (
     "read_file", "list_files", "search_code", "query_code", "query_data",
-    "vcs_read", "compact_context", "view_image", "extract_pdf_text", "read_archive",
+    "vcs_read", "compact_context", "view_image", "extract_pdf_text", "read_archive", "extract_video_frames",
 )
 
 _NATIVE_REVIEW_INSTRUCTIONS = (
     "You are an independent Ouroboros reviewer running a bounded read-only "
     "inspection episode. Retrieve the evidence yourself with the tools you are "
     "given over the bound repository and admitted retained evidence. You cannot "
-    "modify anything and have no shell. None of your tools draws a page, a slide or a web page, cuts a film's "
-    "frames or plays sound: what a person would see or hear there and you could not is \"not seen\", never judged "
-    "from source, file names or bytes. Read LARGE files in bounded chunks "
+    "modify anything and have no shell. None of your tools draws a page, a slide or a web page or plays sound: "
+    "what a person would see or hear there and you could not is \"not seen\", never judged from source, file "
+    "names or bytes. Read LARGE files in bounded chunks "
     "(read_file supports start_line/max_lines and start_char for long lines) instead of requesting a whole large "
     "document at once. The full required review surface may need several working views. "
     "compact_context(inspect=true) reports the observed view, complete units, window "
@@ -290,7 +290,8 @@ def native_material(surface: str, output_contract: str) -> list:
         native_paged_prompt(pointer, output_contract))), _FOCUS_GUIDANCE, _CONTINUE_READING, *_INSPECTION_TOOL_NAMES]
 
 
-def inspection_registry(root: str, drive_root: Any, task_id: str = "") -> tuple[Any, Any, List[Dict[str, Any]]]:
+def inspection_registry(root: str, drive_root: Any, task_id: str = "", *,
+                        scratch: Any = "") -> tuple[Any, Any, List[Dict[str, Any]]]:
     """A fresh read-only registry with ``root`` as its active subject and the
     installed repository as ``system_repo`` for canonical governance reads.
 
@@ -308,7 +309,10 @@ def inspection_registry(root: str, drive_root: Any, task_id: str = "") -> tuple[
     ``policy["native_data_root"]`` (a stored paged source or skill index
     resolves there; deep self-review exposes the runtime root while its
     memory whitelist arrives inline) — the read-only constraint applies to
-    it exactly as to the repository.
+    it exactly as to the repository. ``scratch``, the episode's own folder
+    (removed when it ends), is recorded as ``native_episode_scratch``: the
+    frame cutter writes there and view_image reads there, so a seat's frames
+    never enter the reviewed task's store, whose files are its deliverables.
     """
     import pathlib as _pathlib
 
@@ -341,6 +345,8 @@ def inspection_registry(root: str, drive_root: Any, task_id: str = "") -> tuple[
                              "budget_drive_root": str(scope.drive_root or drive_root)}
         ctx.task_lifecycle_bound = True
     ctx.task_metadata["native_data_root"] = str(drive_root)
+    if scratch:
+        ctx.task_metadata["native_episode_scratch"] = str(scratch)
     registry.set_context(ctx)
     schemas = [schema for schema in (registry.get_schema_by_name(name) for name in _INSPECTION_TOOL_NAMES) if schema]
     if not schemas:
@@ -401,6 +407,7 @@ class NativeToolRoundReviewExecutor(ReviewSlotExecutor):
         self._tool_receipts: List[Dict[str, Any]] = []
         self._pending_staged_reads: list = []
         self._inspection_ctx: Any = None  # the registry's context: the reader stamps `last_read_view` on it
+        self._episode_scratch = ""  # this episode's own folder, removed when it ends
         self._tool_calls_total = 0
         self._rounds_used = 0
         self._episode_deltas: List[Dict[str, Any]] = []
@@ -703,7 +710,7 @@ class NativeToolRoundReviewExecutor(ReviewSlotExecutor):
         paths READ as ``active_workspace``; subject, governance, writes and path class are unchanged.
         """
         registry, self._inspection_ctx, schemas = inspection_registry(
-            root, drive_root, str(self.assignment.request.task_id or "review"))
+            root, drive_root, str(self.assignment.request.task_id or "review"), scratch=self._episode_scratch)
         if candidate := str((self.assignment.request.policy or {}).get("native_candidate_root") or ""):
             self._inspection_ctx.task_metadata["parent_workspace"] = {"root": candidate, "mode": "", "source": "system_repo"}
         return registry, schemas
@@ -766,6 +773,7 @@ class NativeToolRoundReviewExecutor(ReviewSlotExecutor):
 
         try:
             end_reason = "registry_unavailable"
+            self._episode_scratch = scratch  # where its frame cutter writes, whatever the data root
             registry, schemas, messages, transcript_chars = self._open_episode(root, data_root or scratch)
             end_reason = "running"
             logical_deadline = getattr(self, "_logical_deadline_monotonic", None)

@@ -83,6 +83,34 @@ def test_extract_video_frames_accepts_space_separated_timestamps(tmp_path, monke
     assert {pathlib.Path(cmd[-1]).parent.parent for cmd in calls} == {(out_root / "video_frames").resolve()}
 
 
+def test_frames_go_to_a_native_review_episodes_own_scratch_and_nowhere_else(tmp_path, monkeypatch):
+    """K14: the frame cutter's destination is a fact of its context: a native review episode's own scratch
+    (``native_episode_scratch``, removed when the episode ends) when the context carries one, else the task's
+    artifact_store/video_frames, as for every author and child."""
+    import pathlib
+
+    from ouroboros.tools.registry import ToolContext
+
+    video = tmp_path / "clip.mp4"
+    video.write_bytes(b"fake-video")
+
+    def fake_run(cmd, **_kwargs):
+        pathlib.Path(cmd[-1]).write_bytes(b"jpg")
+        return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(media, "_resolve_ffmpeg", lambda: "/fake/ffmpeg")
+    monkeypatch.setattr(media, "_resolve_local_file", lambda c, p, **k: (video, ""))
+    monkeypatch.setattr("ouroboros.tool_access.resource_root_path", lambda ctx, root: tmp_path / "store")
+    monkeypatch.setattr("ouroboros.tools.shell._tracked_subprocess_run", fake_run)
+    scratch = tmp_path / "episode"
+    reviewer = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id="t",
+                           task_metadata={"native_episode_scratch": str(scratch)})
+    author = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id="t")
+    for ctx, root in ((reviewer, scratch), (author, tmp_path / "store")):
+        frame = pathlib.Path(media._extract_video_frames(ctx, "clip.mp4", timestamps="0").splitlines()[1])
+        assert frame.parent.parent == (root / "video_frames").resolve(), frame
+
+
 def test_extract_json_array_handles_nested():
     text = 'x"captionTracks":[{"baseUrl":"u","name":{"runs":[{"text":"English"}]}}]y'
     arr = media._extract_json_array(text, "captionTracks")
