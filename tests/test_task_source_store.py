@@ -319,6 +319,64 @@ def test_read_file_virtual_zero_extraction_on_container_and_xz(tmp_path, monkeyp
     assert not loose.exists()
 
 
+def test_packed_copy_answers_every_reader_while_the_container_is_contended(tmp_path, monkeypatch):
+    from ouroboros import evidence_packer, task_source_views as tsv
+    from ouroboros.tools import core_file_tools
+
+    data, repo, tid = tmp_path / "data", tmp_path / "repo", "task-contended"
+    repo.mkdir()
+    payload = b'{"packed_token": "XZ_ANSWERS"}\n'
+    ref = artifacts.store_actor_source_bytes(data, tid, category="context_checkpoints", source_id="cp-c", data=payload, extension="json")
+    swp = evidence_packer.PackSweep(data)
+    swp.unknown = False
+    monkeypatch.setattr(evidence_packer, "plan_reader_proof", lambda *_a, **_k: None)
+    evidence_packs.pack_task(data, tid, sweep=swp)
+    if tss.get_source_info(data, tid, ref["path"]) is not None:
+        assert tss.delete_source(data, tid, ref["path"])
+    assert evidence_packs._locate(data, task_id=tid, rel_path=ref["path"]) is not None
+    tss.put_source(data, tid, ref["path"], payload, category=tss.CHECKPOINT_CATEGORY, source_id="cp-c")
+    art_dir = artifacts.task_artifacts_dir(data, tid, create=False)
+    vpath = art_dir / ref["path"]
+
+    with monkeypatch.context() as mp:  # only the payload read is contended: search still finds the packed copy
+        mp.setattr(tss, "get_source_bytes", lambda *_a, **_k: (_ for _ in ()).throw(tss.ContainerLockBusy("busy")))
+        matches, *_rest = tsv.search_virtual_sources(art_dir, "XZ_ANSWERS", regex=False)
+        assert [m.path for m in matches] == [vpath]
+
+    def _busy(*_a, **_k):
+        raise tss.ContainerLockBusy("container held by a writer")
+
+    for name in ("get_source_info", "get_source_bytes", "list_sources"):
+        monkeypatch.setattr(tss, name, _busy)
+    assert evidence_packs.handle_bytes(data, tid, ref["path"]) == payload
+    assert tsv.read_virtual_handle_bytes(vpath) == payload
+    ctx = ToolContext(repo_dir=repo, drive_root=data, task_id=tid)
+    monkeypatch.setenv("OUROBOROS_DATA_DIR", str(data))
+    assert "XZ_ANSWERS" in core_file_tools._read_file(ctx, path=ref["path"], root="artifact_store")
+    assert evidence_packs.has_packed_handle(data, tid, ref["path"]) is True
+    assert tsv.has_virtual_source(vpath) is True
+    restored = evidence_packs.materialize_handle(data, tid, ref["path"])
+    assert restored == vpath and restored.read_bytes() == payload
+    restored.unlink()
+
+    absent = "source_handles/context_checkpoints/absent-" + "0" * 64 + ".json"
+    with pytest.raises(evidence_packs.EvidenceUnavailable):
+        evidence_packs.has_packed_handle(data, tid, absent)
+    with pytest.raises(evidence_packs.EvidenceUnavailable):
+        evidence_packs.materialize_handle(data, tid, absent)
+    with pytest.raises(evidence_packs.EvidenceUnavailable):
+        tsv.read_virtual_handle_bytes(art_dir / absent)
+    with pytest.raises(evidence_packs.EvidenceUnavailable):
+        tsv.virtual_entries_at(art_dir / "source_handles" / "context_checkpoints")
+    with contextlib.suppress(FileNotFoundError):
+        (art_dir / "source_handles" / "context_checkpoints").rmdir()  # an emptied loose folder the packer may leave
+    with pytest.raises(core_file_tools._ListingFailure, match="unavailable"):
+        core_file_tools._list_dir(art_dir, "source_handles/context_checkpoints")
+    (art_dir / "loose_note.txt").write_text("loose", encoding="utf-8")
+    listed = core_file_tools._list_dir(art_dir, ".")
+    assert "loose_note.txt" in listed and listed[-1].startswith("...(source container entries unavailable")
+
+
 def test_corrupt_shared_chunk_repair_and_streaming_memory(tmp_path):
     import hashlib
     import tracemalloc

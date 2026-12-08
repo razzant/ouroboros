@@ -308,7 +308,11 @@ def store_checkpoint_if_absent(
 
 
 def virtual_entries_at(directory: pathlib.Path, *, include_packs: bool = True) -> List[Tuple[str, bool]]:
-    """Sorted ``(name, is_dir)`` entries from ``sources.sqlite`` and (optionally) ``.xz`` packs at ``directory``."""
+    """Sorted ``(name, is_dir)`` entries from ``sources.sqlite`` and (optionally) ``.xz`` packs at ``directory``.
+
+    A container that cannot be enumerated raises its typed ``EvidenceUnavailable``/``EvidenceCorrupt``: a listing
+    never presents a partial union as complete.
+    """
     parsed = _artifact_path_parts(directory)
     if not parsed:
         return []
@@ -323,15 +327,20 @@ def virtual_entries_at(directory: pathlib.Path, *, include_packs: bool = True) -
         is_dir = len(parts) > len(prefix) + 1
         entries[name] = entries.get(name, False) or is_dir
 
-    with contextlib.suppress(OSError, sqlite3.Error, ValueError):
+    failure: Optional[BaseException] = None
+    try:
         retired = retired_keys(root, task_id)
         for row in tss.list_sources(root, task_id, include_retired=False):
             if not row_retired(retired, row["path"], row["sha256"]):
                 _add_rel(row["path"])
+    except (OSError, sqlite3.Error, ValueError) as exc:
+        failure = _translate_container_error(exc, "listing")
     if include_packs:
         with contextlib.suppress(OSError, ValueError):
             for name in _packed_checkpoint_names(root, task_id):
                 _add_rel(f"source_handles/context_checkpoints/{name}")
+    if failure is not None:
+        raise failure
     return sorted(entries.items(), key=lambda item: item[0])
 
 
@@ -386,7 +395,7 @@ def read_virtual_handle_bytes(target: pathlib.Path, *, max_bytes: Optional[int] 
     if not rest:
         return None
     rel = pathlib.PurePosixPath(*rest).as_posix()
-    raw = container_handle_bytes(root, task_id, rel, max_bytes=max_bytes)
+    raw, c_err = try_container_lookup(container_handle_bytes, root, task_id, rel, max_bytes=max_bytes)
     if raw is not None:
         return raw
     if len(rest) == 3 and rest[:2] == packs.CHECKPOINTS_REL.parts:
@@ -398,6 +407,8 @@ def read_virtual_handle_bytes(target: pathlib.Path, *, max_bytes: Optional[int] 
                 if int(info["size"]) > max_bytes:
                     raise tss.SourceSizeExceeded(f"{rel}: {info['size']} > {max_bytes}")
             return packs.handle_bytes(root, task_id, rel)
+    if c_err is not None:
+        raise c_err
     return None
 
 
@@ -666,13 +677,15 @@ def search_container_sources(
             virtual_path = task_dir / rel
             if root.name != tss.SOURCE_CONTAINER_NAME and not (virtual_path == root or virtual_path.is_relative_to(root)):
                 continue
-            if seen_handles is not None:
-                seen_handles.add(str(virtual_path))
-            if skip_existing and virtual_path.exists():
-                continue
-            if not matches_include(virtual_path.name, include) or not _call_path_allowed(path_allowed, virtual_path, int(row.get("size") or 0)):
+            if (skip_existing and virtual_path.exists()) or (
+                not matches_include(virtual_path.name, include) or not _call_path_allowed(path_allowed, virtual_path, int(row.get("size") or 0))
+            ):
+                if seen_handles is not None:  # an intentional skip: the pack copy is skipped too
+                    seen_handles.add(str(virtual_path))
                 continue
             if int(row.get("size") or 0) > MAX_FILE_SIZE_BYTES:
+                if seen_handles is not None:
+                    seen_handles.add(str(virtual_path))
                 if dropped is not None:
                     dropped["oversized"] = int(dropped.get("oversized") or 0) + 1
                 continue
@@ -680,6 +693,8 @@ def search_container_sources(
                 rem = max(0.0, deadline - time.monotonic()) if deadline is not None else 30.0
                 raw = tss.get_source_bytes(None, task_dir.name, rel, container_path=db_path, max_bytes=MAX_FILE_SIZE_BYTES, lock_timeout_sec=rem)
             except tss.SourceSizeExceeded:
+                if seen_handles is not None:
+                    seen_handles.add(str(virtual_path))
                 if dropped is not None:
                     dropped["oversized"] = int(dropped.get("oversized") or 0) + 1
                 continue
@@ -695,6 +710,8 @@ def search_container_sources(
                 continue
             if raw is None:
                 continue
+            if seen_handles is not None:  # read: the pack copy of this path is not searched again
+                seen_handles.add(str(virtual_path))
             files_searched += 1
             if _scan_virtual_bytes(virtual_path, raw, pattern, max_results, matches):
                 truncated = True
@@ -793,16 +810,23 @@ def has_virtual_source(path: pathlib.Path) -> bool:
         return False
     root, task_id, rest = parsed
     if not rest:
-        return bool(virtual_entries_at(path))
-    rel = pathlib.PurePosixPath(*rest).as_posix()
-    try:
-        if container_handle_info(root, task_id, rel) is not None:
+        try:
+            return bool(virtual_entries_at(path))
+        except (OSError, ValueError):
             return True
-    except (OSError, sqlite3.Error, ValueError):
-        return False
+    rel = pathlib.PurePosixPath(*rest).as_posix()
+    c_info, c_err = try_container_lookup(container_handle_info, root, task_id, rel)
+    if c_info is not None:
+        return True
     if rest[:2] == ("source_handles", "context_checkpoints") and len(rest) == 3:
-        return rest[2] in _packed_checkpoint_names(root, task_id)
-    return bool(virtual_entries_at(path))
+        with contextlib.suppress(OSError, ValueError):
+            if rest[2] in _packed_checkpoint_names(root, task_id):
+                return True
+        return c_err is not None  # an unreadable container may hold it: let the reader report what it could not read
+    try:
+        return bool(virtual_entries_at(path))
+    except (OSError, ValueError):
+        return True
 
 
 def merge_virtual_search(rg_result: Any, search_root: pathlib.Path, query: str, *, regex: bool, include: str = "", max_results: int = 200, path_allowed: Any = None, deadline: Optional[float] = None, dropped: Optional[Dict[str, int]] = None) -> Any:

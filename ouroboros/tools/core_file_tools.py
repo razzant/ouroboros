@@ -365,7 +365,10 @@ def _list_dir(root: pathlib.Path, rel: str, max_entries: int = 500) -> List[str]
         raise _ListingFailure(f"Path escapes root: {rel}") from None
     from ouroboros.task_source_views import virtual_entries_at
     if not work_domain.is_dir(target):  # allow listing virtual sources.sqlite / packed checkpoint handles
-        virtual = () if work or work_domain.exists(target) else virtual_entries_at(target)
+        try:
+            virtual = () if work or work_domain.exists(target) else virtual_entries_at(target)
+        except (OSError, ValueError) as exc:  # the source container could not be enumerated: say so, never "not found"
+            raise _ListingFailure(f"Source container entries unavailable for {rel}: {exc}") from exc
         if virtual:
             prefix = safe_relpath(rel).strip("/")
             head = "" if prefix in ("", ".") else f"{prefix}/"
@@ -378,7 +381,11 @@ def _list_dir(root: pathlib.Path, rel: str, max_entries: int = 500) -> List[str]
     kinds = dict(work_domain.entries(target)) if work else {}  # a work folder has no packed handles to read
     entries = [target / name for name in kinds] if work else list(target.iterdir())  # packed/container handles beside loose
     present = {entry.name for entry in entries}
-    v_entries = () if work else virtual_entries_at(target)
+    v_gap = ""
+    try:
+        v_entries = () if work else virtual_entries_at(target)
+    except (OSError, ValueError) as exc:  # loose entries still list; the unread container is a named gap
+        v_entries, v_gap = (), f"...(source container entries unavailable: {exc})"
     v_dirs = {name for name, is_dir in v_entries if is_dir and name not in present}
     entries += [target / name for name, _is_dir in v_entries if name not in present]
     for entry in sorted(entries):
@@ -387,6 +394,8 @@ def _list_dir(root: pathlib.Path, rel: str, max_entries: int = 500) -> List[str]
             break
         is_d = kinds.get(entry.name) == "dir" if work else (entry.name in v_dirs or entry.is_dir())
         items.append(entry.relative_to(root).as_posix() + ("/" if is_d else ""))
+    if v_gap:
+        items.append(v_gap)
     return items
 
 

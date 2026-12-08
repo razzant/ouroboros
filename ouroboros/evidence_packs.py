@@ -1065,10 +1065,14 @@ def has_packed_handle(root: Any, task_id: str, rel_path: str) -> bool:
     from ouroboros import task_source_views as tsv
 
     rel = pathlib.PurePosixPath(str(rel_path))
-    return rel.parts[:2] == CHECKPOINTS_REL.parts and (
-        tsv.container_handle_info(root, str(task_id), rel.as_posix()) is not None
-        or _locate(pathlib.Path(root), task_id=str(task_id), rel_path=rel.as_posix()) is not None
-    )
+    if rel.parts[:2] != CHECKPOINTS_REL.parts:
+        return False
+    c_info, c_err = tsv.try_container_lookup(tsv.container_handle_info, root, str(task_id), rel.as_posix())
+    if c_info is not None or _locate(pathlib.Path(root), task_id=str(task_id), rel_path=rel.as_posix()) is not None:
+        return True
+    if c_err is not None:
+        raise c_err
+    return False
 
 
 def materialize_handle(root: Any, task_id: str, rel_path: str) -> Optional[pathlib.Path]:
@@ -1081,11 +1085,15 @@ def materialize_handle(root: Any, task_id: str, rel_path: str) -> Optional[pathl
     if target.exists() or rel.parts[:2] != CHECKPOINTS_REL.parts:
         return target if target.exists() else None
     raw = sha = None
-    if (c_info := tsv.container_handle_info(root, str(task_id), rel.as_posix())) is not None:
-        raw, sha = tsv.container_handle_bytes(root, str(task_id), rel.as_posix()), c_info["sha256"]
-    elif (located := _locate(pathlib.Path(root), task_id=str(task_id), rel_path=rel.as_posix(), seek=True)) is not None:
+    c_info, c_err = tsv.try_container_lookup(tsv.container_handle_info, root, str(task_id), rel.as_posix())
+    if c_info is not None:
+        raw, c_err = tsv.try_container_lookup(tsv.container_handle_bytes, root, str(task_id), rel.as_posix())
+        sha = c_info["sha256"]
+    if raw is None and (located := _locate(pathlib.Path(root), task_id=str(task_id), rel_path=rel.as_posix(), seek=True)) is not None:
         raw, sha = member_bytes(*located), located[1]["sha256"]
     if raw is None or sha is None:
+        if c_err is not None:
+            raise c_err
         return None
     if _restore_handle(target, raw, sha) and worked_copy(rel.parts[1], rel.name):
         owe_written_back(root, task_id)
