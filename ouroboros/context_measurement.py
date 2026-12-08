@@ -158,7 +158,7 @@ def cold_start_witness(root: Any, route_fp: str, model: str, view_kind: str, loc
     calibration (``context_timing.calibration``), never read there as work done again (``context_health``)."""
     route, forms, usable = local or ({}, None, None)
     # The owner's Nano: the rule of a send's ``owner_nano`` profile (``loop_model_call._main_context_profile``) and of
-    # ``context_fit._wire_room``, ``context_input_selection.rescued_start``, ``memory_counterfactual.counterfactual_starts``.
+    # ``context_fit._wire_room``, ``context_input_selection.rescued_start``.
     if (str((route or {}).get("provider") or "") != "local" or view_kind == "own_wake"
             or forms.preferred != "nano" or forms.core.held_note_resume is not None):
         return None
@@ -490,7 +490,8 @@ def sends_local_copy(provider: str, base_url: str) -> bool:
 
 
 class UncapturedStartToolShape(RuntimeError):
-    """A paired preview requires a tool price input the task never observed."""
+    """A fresh start walk (``context_input_selection.start_view``) requires a tool price input the task never
+    observed."""
 
 
 def start_schema_observer(schemas):
@@ -518,7 +519,8 @@ def start_schema_observer(schemas):
 
 @dataclass(frozen=True)
 class StartToolPrice:
-    """Evidence for the paired memory preview, not a reusable catalog or a grant."""
+    """Evidence of the tool inputs a start priced, for its names (``ContextFitPlan.start_schema_names``) and a fresh
+    start walk of its frame (``context_input_selection.start_view``); not a reusable catalog or a grant."""
 
     route: tuple[str, str, str]
     frames: tuple[tuple[bool, tuple[tuple[str, ...], tuple[str, ...]]], ...]
@@ -535,7 +537,8 @@ class StartToolPrice:
 
 
 def counterfactual_start_shape(plan):
-    """Price a hypothetical memory with the observed tool inputs, without consulting current tool availability."""
+    """Price a fresh start of this plan's frame with the observed tool inputs, without consulting current tool
+    availability."""
     from ouroboros.provider_models import tool_schema_limit
 
     schemas = json.loads(plan.start_tool_schemas_json)

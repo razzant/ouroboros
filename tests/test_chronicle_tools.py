@@ -1088,8 +1088,8 @@ def _github_row(conversation, thread, minute, text, **extra):
 
 def test_a_conversation_page_seals_every_room_of_its_conversation_each_in_its_own_room(tmp_path):
     """S3: ``covers={'to': row, 'conversation': true}`` takes the open rows up to that row of every room of its
-    conversation (three issue threads of one repository), each sealed in its own room, and its reader and an
-    account's preview name each room with the exact reader of its covered rows, the middle thread's too; a later page
+    conversation (three issue threads of one repository), each sealed in its own room, and its reader names each room
+    with the exact reader of its covered rows, the middle thread's too; a later page
     over one of them is ``already_sealed``; another repository and a later row stay open; without ``conversation`` a
     page seals its one room and reads as before; a conversation page lives in a room it seals."""
     from ouroboros import memory_inventory as mi
@@ -1136,9 +1136,6 @@ def test_a_conversation_page_seals_every_room_of_its_conversation_each_in_its_ow
     old["room"]["sealed_by"][0].pop("room_id")  # a capture from before the publisher was recorded
     legacy = held(mv.snapshot_from_json(json.dumps(old)))
     assert "room_id" not in legacy and legacy["publishing_room_gap"] and legacy["read"] == source["read"]
-    account = write(ctx, kind="account", text="The repository, read.", sources=[page["node_id"]], room_id=i3)["node_id"]
-    preview = _memory_read(ctx, proposed_selection={"target_id": account, "replaces": [page["node_id"]]}, room_id=i3)
-    assert all(f"rows: {reader}" in preview for reader in readers.values()), preview  # one reader per covered room
     again = write(ctx, kind="page", room_id=i1, text="dup", covers={"from": addr(rows[0]), "to": addr(rows[0])})
     assert again["ok"] is False and again["reason"] == "already_sealed"
     single = write(ctx, kind="page", room_id=other, text="The other repository.", covers={"to": addr(rows[3])})

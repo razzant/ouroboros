@@ -1,11 +1,8 @@
-"""Choosing what an account tells (#2522): the proposal read, kept quotes, my changes of what it tells, the room's line.
+"""Choosing what an account tells (#2522): its receipt, kept quotes, my changes of what it tells, the room's line.
 
-A selection takes the replaced records' words out of my story and their room's page. Before the choice,
-``memory_read(proposed_selection=…)`` shows what it would change, rendered by the view's own capture and read
-without a single write; the story and page it shows are the ones the real selection then makes. One captured
-state answers the whole read, every record it would tell or stop telling stands whole whatever the comparison matched, and a
-later page continues only the same document. The write itself answers with the teller relations counted after it,
-never a claim about display. An account keeps the verified quotes I choose, as a page does. A signed correction or rejection of a record it tells stays beside it
+A selection takes the replaced records' words out of my story and their room's page. The write answers with the
+teller relations counted after it, never a claim about display. An account keeps the verified quotes I choose, as a
+page does. A signed correction or rejection of a record it tells stays beside it
 unless a version its sources cite holds that record (then it is inside that version or reported as a later change).
 The room whose records it tells names the account in one line. Every rule runs on the shared fixture through the
 real writer, store and view; no model, network or record of the owner's chronicle enters here.
@@ -17,49 +14,21 @@ import re
 
 import pytest
 
-from ouroboros import chat_chain, memory_counterfactual as mc, memory_floor as mf, memory_view as mv
+from ouroboros import chat_chain, memory_floor as mf, memory_view as mv
 from ouroboros.chronicle_store import ChronicleStore, body_sha256
 from ouroboros.memory_fold_receipt import CLOSE
 from ouroboros.memory_reader import read_memory
 from ouroboros.tools import chronicle as tools
 from ouroboros.tools.chronicle import _memory_read
-from ouroboros.utils import sha256_text
 from tests import _memory_inventory_shared as shared
-from tests.test_chronicle_tools import snapshot as tree
 from tests.test_common_story import G_TEXT, NANNY, _block, _ctx, _journal, _page, _part, _rooms, _snapshot, _story, _write
 
 PAGE = mv.ViewSpec("integrator", room_id="1", room_lanes=False, origin_words=False, other_conversations=False, marks="none",
-                   knowledge=False)  # the room page the proposal read compares
+                   knowledge=False)  # the room page a selection changes
 
 
 def _addr(root, pos):
     return chat_chain.format_address({p: a for a, _r, p in chat_chain.iter_rows(root)}[pos])
-
-
-TELLS = "## What the account would tell, each record whole as it acts now\n"
-
-
-def _continuation(page):
-    """``(start, fingerprint)`` a page's continuation line names."""
-    cont = page.split("\n", 2)[1]
-    return int(cont.split("next_start=")[1].split(" ")[0]), re.search(r"fingerprint='([0-9a-f]{16})'\)$", cont).group(1)
-
-
-def _header_fingerprint(page):
-    """The fingerprint a page's first line names, whether or not the page continues."""
-    return re.search(r"; fingerprint='([0-9a-f]{16})'\]$", page.split("\n", 1)[0]).group(1)
-
-
-def _proposal(root, room="1", **proposal):
-    """The whole proposal read, page by page: ``(first page, document after its two head lines)``."""
-    pages, bound = [], {}
-    while True:
-        text = _memory_read(_ctx(root), proposed_selection=proposal, room_id=room, **bound)
-        assert text.startswith(f"[proposed selection of account {proposal['target_id']}: "), text[:300]
-        pages.append(text)
-        if text.split("\n", 2)[1].endswith("complete"):
-            return pages, "".join(page.split("\n", 2)[2] for page in pages)
-        bound = dict(zip(("start", "fingerprint"), _continuation(text)))
 
 
 def _page_view(root, spec=PAGE):
@@ -71,233 +40,6 @@ def _main_part(root, b1):
     p12 = _page(root, "1", 12, 12, text="Main heard a long reply.")
     assert ChronicleStore(root).correct(p12, "MEMBER FIX BEFORE ANY ACCOUNT", shared.MIND).ok
     return p12, _part(root, "1", [b1, p12], text="Main began and went on.")
-
-
-# --- the proposal read --------------------------------------------------------------------------------
-
-def test_the_proposal_shows_the_story_and_page_the_real_selection_then_makes_and_writes_nothing(tmp_path):
-    rooms, alpha, beta, a1, b1, h1 = _rooms(tmp_path)
-    p12, part = _main_part(tmp_path, b1)
-    g = _write(tmp_path, kind="account", text=G_TEXT, sources=[a1, part])["node_id"]
-    story_now, page_now = _story(tmp_path), _page_view(tmp_path)
-    files = tree(tmp_path)
-    pages, read = _proposal(tmp_path, target_id=g, replaces=[a1, part])
-    assert tree(tmp_path) == files  # no record, no index byte, no file: a read
-    head = pages[0].split("\n", 3)
-    assert head[0] == (f"[proposed selection of account {g}: replaces 2, shown=True; a read, nothing written; "
-                       f"fingerprint='{sha256_text(read)[:16]}']")  # the digest of the document, not of its head
-    assert read.startswith(f"the proposal: replaces 2: {a1}, {part}; shown=True. Nothing is written;")
-    assert "acting selection now: none, so the account is not in my story" in read
-    assert ("the account itself enters my story; other entries leaving it: 2; returning to it: 0; the account would "
-            "tell 4 records in all (an account's own "
-            f"and a part's folded members included); their rooms: 1 (3), {alpha} (1)") in read
-    # The real selection then makes exactly the compared lines, story and room page alike.
-    chosen = _write(tmp_path, kind="selection", target_id=g, replaces=[a1, part], reason="told through it")["node_id"]
-    story_then, page_then = _story(tmp_path).replace(chosen, "proposed"), _page_view(tmp_path)
-    assert story_then != story_now and page_then != page_now
-    assert "\n".join(tools._diff(story_now, story_then)) in read
-    assert "\n".join(tools._diff(page_now, page_then)) in read
-    assert f"my story, full view before any physical floor: {len(story_now):,} -> {len(story_then):,} chars" in read
-    # What it would tell: every record whole, those whose words leave my story marked, the folded members too.
-    composition = read.split(TELLS, 1)[1]
-    for record, words in ((a1, "Alpha asked again and I counted."), (part, "Main began and went on.")):
-        assert f"[{'page' if record == a1 else 'part'} {record}; " in composition and f"\n{words}\n" in composition
-    assert composition.count("(its words leave my story with this selection)") == 2
-    assert "\n  Main started and the owner asked me to go on." not in composition  # not indented: memory_read's form
-    assert "Main started and the owner asked me to go on." in composition and "MEMBER FIX BEFORE ANY ACCOUNT" in composition
-    assert f"; folded into {part}; " in composition and f"memory_read(node_id='{p12}')" in composition
-    assert f"rows: memory_read(room_id='1', rows=true, from='{_addr(tmp_path, 12)}', to='{_addr(tmp_path, 12)}')" in composition
-    # Read again now that it acts: nothing would change.
-    _pages, again = _proposal(tmp_path, target_id=g, replaces=[a1, part])
-    assert f"acting selection now: {chosen} (shown=True, replaces 2)" in again
-    assert "itself stays in my story; other entries leaving it: 0; returning to it: 0" in again
-    story_diff = again.split("('-' leaves, '+' arrives)\n", 1)[1].split("\n\n## ", 1)[0].split("\n")
-    assert [line[0] for line in story_diff[1:] if line[:1] in "-+"] == ["-", "+"]  # a new selection is a new record
-    assert story_diff[2].endswith(f"shown by selection {chosen}") and story_diff[3].endswith("shown by selection proposed")
-    assert again.count("(unchanged)") == 1  # the room page
-
-
-def test_a_proposal_to_supersede_or_withdraw_shows_what_returns_and_what_lies_beneath(tmp_path):
-    rooms, alpha, beta, a1, b1, h1 = _rooms(tmp_path)
-    g1 = _write(tmp_path, kind="account", text=G_TEXT, sources=[a1, b1])["node_id"]
-    _write(tmp_path, kind="selection", target_id=g1, replaces=[a1, b1], reason="first telling")
-    g2 = _write(tmp_path, kind="account", text="A SHORTER SECOND TELLING", sources=[g1])["node_id"]
-    _pages, read = _proposal(tmp_path, target_id=g2, replaces=[g1])
-    # The older account leaves; beneath it, the originals it told stand whole, already out of my story.
-    assert f"-  {G_TEXT}" in read and "+  A SHORTER SECOND TELLING" in read
-    composition = read.split(TELLS, 1)[1]
-    assert composition.count("(its words leave my story") == 1  # g1's block; a1 and b1 left with the first telling
-    assert "Alpha asked again and I counted." in composition and "Main started and the owner asked me to go on." in composition
-    assert f"; told in my story by account {g1}; " in composition
-    # Withdrawing the first telling instead: its words leave, what it told returns, and it would tell nothing.
-    _pages, back = _proposal(tmp_path, target_id=g1, replaces=[a1, b1], shown=False)
-    assert "itself leaves my story; other entries leaving it: 0; returning to it: 2;" in back
-    assert "+  Alpha asked again and I counted." in back
-    assert "nothing: shown with no replaces, or withdrawn" in back
-
-
-def test_a_proposal_meets_the_writes_own_refusals_and_bad_arguments_write_nothing(tmp_path):
-    rooms, alpha, beta, a1, b1, h1 = _rooms(tmp_path)
-    g = _write(tmp_path, kind="account", text=G_TEXT, sources=[a1])["node_id"]
-    files, ctx = tree(tmp_path), _ctx(tmp_path)
-    for proposal, reason in (({"target_id": "nope"}, "target_missing"), ({"target_id": a1}, "invalid"),
-                             ({"target_id": g, "replaces": [g]}, "invalid"),
-                             ({"target_id": g, "replaces": [a1, a1]}, "invalid"),
-                             ({"target_id": g, "replaces": ["nope"]}, "target_missing")):
-        out = json.loads(_memory_read(ctx, proposed_selection=proposal))
-        assert out["ok"] is False and out["reason"] == reason, (proposal, out)
-        assert out["reason"] == _write(tmp_path, kind="selection", reason="r", **proposal)["reason"]  # the write's own
-    for bad in ({"target": g}, {"target_id": g, "shown": "yes"}, {"target_id": g, "replaces": a1}, g, {"target_id": " "}):
-        assert _memory_read(ctx, proposed_selection=bad).startswith("⚠️ TOOL_ARG_ERROR: proposed_selection is")
-    assert "choose one mode" in _memory_read(ctx, proposed_selection={"target_id": g}, node_id=g)
-    assert "is not a room address" in _memory_read(ctx, proposed_selection={"target_id": g}, room_id="Main")
-    assert tree(tmp_path) == files
-
-
-def test_a_tight_tool_result_pages_the_proposal_and_its_pages_join_into_the_whole(tmp_path, monkeypatch):
-    rooms, alpha, beta, a1, b1, h1 = _rooms(tmp_path)
-    p12, part = _main_part(tmp_path, b1)
-    g = _write(tmp_path, kind="account", text=G_TEXT, sources=[a1, part])["node_id"]
-    _pages, whole = _proposal(tmp_path, target_id=g, replaces=[a1, part])
-    monkeypatch.setattr(tools, "tool_result_limit", lambda _name: 1_200)
-    pages, joined = _proposal(tmp_path, target_id=g, replaces=[a1, part])
-    assert len(pages) > 3 and all(len(page) <= 1_200 for page in pages) and joined == whole
-    start, fingerprint = _continuation(pages[1])
-    assert pages[1].split("\n")[1].endswith(f"memory_read(proposed_selection=<same>, room_id='1', start={start}, "
-                                            f"fingerprint='{fingerprint}')")
-    assert fingerprint == _continuation(pages[0])[1]  # one document, named on every page
-    assert {_header_fingerprint(page) for page in pages} == {fingerprint}  # and by every page's first line
-
-
-TWELVE = "\n".join(f"Line {n} of what Main heard, kept word for word." for n in range(1, 13))
-
-
-def test_a_record_whose_lines_my_account_repeats_still_reads_whole_in_the_proposal(tmp_path):
-    shared.world(tmp_path, legacy=False)  # no legacy story between them: the account enters where the page leaves
-    long = _page(tmp_path, "1", 12, 12, text=TWELVE)
-    g = _write(tmp_path, kind="account", text=TWELVE + "\nAnd one line of my own.", sources=[long])["node_id"]
-    _pages, read = _proposal(tmp_path, target_id=g, replaces=[long])
-    comparison, composition = read.split(TELLS, 1)
-    # The comparison matches the repeated lines as unchanged, so its interior lines are not in it at all...
-    assert not any(line in comparison for line in TWELVE.split("\n")[1:-1])
-    # ...and the page still reads whole, once, under its own header.
-    assert f"[page {long}; room 1; " in composition
-    assert f"\n{TWELVE}\n(its words leave my story with this selection)\nmemory_read(node_id='{long}')" in composition
-    assert composition.count("Line 7 of what Main heard") == 1
-
-
-BACK = "## What it tells now and would stop telling, each record whole as it acts now\n"
-
-
-def test_a_withdrawal_or_narrowing_reads_each_returning_record_whole_though_its_lines_match(tmp_path):
-    shared.world(tmp_path, legacy=False)
-    long = _page(tmp_path, "1", 12, 12, text=TWELVE)
-    other = _page(tmp_path, "1", 19, 19, text="Main heard one more thing.")
-    g = _write(tmp_path, kind="account", text=TWELVE + "\nAnd one line of my own.", sources=[long, other])["node_id"]
-    _write(tmp_path, kind="selection", target_id=g, replaces=[long, other], reason="told through it")
-    _pages, read = _proposal(tmp_path, target_id=g, replaces=[long, other], shown=False)  # withdrawn: both return
-    comparison, rest = read.split(TELLS, 1)
-    tells, returning = rest.split(BACK, 1)
-    assert not any(line in comparison for line in TWELVE.split("\n")[1:-1])  # the comparison cannot show them...
-    assert "nothing: shown with no replaces, or withdrawn" in tells and "[page " not in tells
-    assert "it would stop telling 2 it tells now (rooms: 1 (2))" in comparison
-    for record in (long, other):  # ...so each reads whole, once, under its own header
-        assert f"[page {record}; room 1; " in returning
-    assert f"\n{TWELVE}\n(its words return to my story with this selection)\nmemory_read(node_id='{long}')" in returning
-    assert returning.count("Line 7 of what Main heard") == 1 and "Main heard one more thing." in returning
-    _pages, read = _proposal(tmp_path, target_id=g, replaces=[other])  # narrowed: only the long page returns
-    tells, returning = read.split(TELLS, 1)[1].split(BACK, 1)
-    assert f"[page {other}; " in tells and f"[page {other}; " not in returning
-    assert f"\n{TWELVE}\n(its words return to my story with this selection)\n" in returning
-    assert returning.count("Line 7 of what Main heard") == 1
-
-
-def test_a_correction_published_while_the_proposal_reads_is_not_mixed_into_it(tmp_path, monkeypatch):
-    rooms, alpha, beta, a1, b1, h1 = _rooms(tmp_path)
-    g = _write(tmp_path, kind="account", text=G_TEXT, sources=[a1, b1])["node_id"]
-    _pages, before = _proposal(tmp_path, target_id=g, replaces=[a1, b1])
-    real, fixes = mv.capture_memory_view, []
-
-    def racing(*args, **kwargs):  # another focus corrects A1 between the two views this read renders
-        view = real(*args, **kwargs)
-        if not fixes:
-            fixes.append(ChronicleStore(tmp_path).correct(a1, "A CORRECTION PUBLISHED MID-READ", shared.MIND).record["id"])
-        return view
-
-    monkeypatch.setattr(mv, "capture_memory_view", racing)
-    _pages, raced = _proposal(tmp_path, target_id=g, replaces=[a1, b1])
-    assert fixes and raced == before  # one state: header, words and comparison all as before the correction
-    monkeypatch.setattr(mv, "capture_memory_view", real)
-    _pages, after = _proposal(tmp_path, target_id=g, replaces=[a1, b1])
-    told = after.split(TELLS, 1)[1]
-    header = next(line for line in told.split("\n") if line.startswith(f"[page {a1};"))
-    assert f"revision {fixes[0]} (corrected by mind" in header and "A CORRECTION PUBLISHED MID-READ" in told
-
-
-def test_a_later_page_of_a_proposal_whose_state_changed_is_refused_never_joined(tmp_path, monkeypatch):
-    rooms, alpha, beta, a1, b1, h1 = _rooms(tmp_path)
-    g = _write(tmp_path, kind="account", text=G_TEXT, sources=[a1, b1])["node_id"]
-    proposal, ctx = {"target_id": g, "replaces": [a1, b1]}, _ctx(tmp_path)
-    monkeypatch.setattr(tools, "tool_result_limit", lambda _name: 1_200)
-    first = _memory_read(ctx, proposed_selection=proposal, room_id="1")
-    start, fingerprint = _continuation(first)
-    same = _memory_read(ctx, proposed_selection=proposal, room_id="1", start=start, fingerprint=fingerprint)
-    assert same.split("\n", 2)[1].startswith(f"chars {start}–")  # the same document continues
-    unbound = json.loads(_memory_read(ctx, proposed_selection=proposal, room_id="1", start=start))
-    assert unbound["reason"] == "position_mismatch"  # a later page names its document
-    chosen = _write(tmp_path, kind="selection", reason="chosen between pages", **proposal)
-    files, current = tree(tmp_path), _continuation(_memory_read(ctx, proposed_selection=proposal, room_id="1"))[1]
-    assert current != fingerprint
-    for bound in ({"fingerprint": fingerprint}, {"start": start, "fingerprint": fingerprint},
-                  {"start": start, "fingerprint": "0" * 16}):
-        out = json.loads(_memory_read(ctx, proposed_selection=proposal, room_id="1", **bound))
-        assert out["ok"] is False and out["reason"] == "position_mismatch", (bound, out)
-        # It names no fingerprint to continue with: the new document is read from its start, never joined.
-        assert out["detail"].endswith("Read it again from start=0") and current not in out["detail"]
-    assert tree(tmp_path) == files
-    # From its start, the read is of the state the selection made: nothing more would change.
-    _pages, again = _proposal(tmp_path, **proposal)
-    assert f"acting selection now: {chosen['node_id']} (shown=True, replaces 2)" in again
-    assert _memory_read(ctx, node_id=g, fingerprint=fingerprint).startswith(
-        "⚠️ TOOL_ARG_ERROR: fingerprint continues a row window, a proposed_selection read")
-
-
-def test_a_complete_first_proposal_still_names_the_fingerprint_an_explicit_later_range_needs(tmp_path, monkeypatch):
-    rooms, alpha, beta, a1, b1, h1 = _rooms(tmp_path)
-    g = _write(tmp_path, kind="account", text=G_TEXT, sources=[a1, b1])["node_id"]
-    proposal, ctx = {"target_id": g, "replaces": [a1, b1]}, _ctx(tmp_path)
-    first = _memory_read(ctx, proposed_selection=proposal, room_id="1")
-    head, cont, document = first.split("\n", 2)
-    assert cont == f"chars 0–{len(document)} of {len(document)}; complete"  # the window names no recipe: nothing continues
-    fingerprint = _header_fingerprint(first)  # the first line does, as the document's own digest
-    assert fingerprint == sha256_text(document)[:16]
-    assert head == (f"[proposed selection of account {g}: replaces 2, shown=True; a read, nothing written; "
-                    f"fingerprint='{fingerprint}']")
-    start = len(document) // 2  # an explicit range, asked for without any continuation
-    later = _memory_read(ctx, proposed_selection=proposal, room_id="1", start=start, fingerprint=fingerprint)
-    assert later.split("\n", 2)[1:] == [f"chars {start}–{len(document)} of {len(document)}; complete", document[start:]]
-    assert _header_fingerprint(later) == fingerprint
-    monkeypatch.setattr(tools, "tool_result_limit", lambda _name: 1_200)  # a tight reader pages the same document
-    assert _continuation(_memory_read(ctx, proposed_selection=proposal, room_id="1"))[1] == fingerprint
-
-
-def test_a_fingerprint_a_complete_proposal_named_is_refused_once_the_state_changed(tmp_path):
-    rooms, alpha, beta, a1, b1, h1 = _rooms(tmp_path)
-    g = _write(tmp_path, kind="account", text=G_TEXT, sources=[a1, b1])["node_id"]
-    proposal, ctx = {"target_id": g, "replaces": [a1, b1]}, _ctx(tmp_path)
-    first = _memory_read(ctx, proposed_selection=proposal, room_id="1")
-    assert first.split("\n", 2)[1].endswith("complete")
-    stale = _header_fingerprint(first)
-    _write(tmp_path, kind="selection", reason="chosen after a complete read", **proposal)
-    files, current = tree(tmp_path), _memory_read(ctx, proposed_selection=proposal, room_id="1")
-    assert _header_fingerprint(current) != stale  # the document it describes is now another one
-    for bound in ({"fingerprint": stale}, {"start": 40, "fingerprint": stale}):
-        out = json.loads(_memory_read(ctx, proposed_selection=proposal, room_id="1", **bound))
-        assert out["ok"] is False and out["reason"] == "position_mismatch", (bound, out)
-        assert out["detail"].endswith("Read it again from start=0") and _header_fingerprint(current) not in out["detail"]
-    assert tree(tmp_path) == files
-    fresh = _memory_read(ctx, proposed_selection=proposal, room_id="1", start=40, fingerprint=_header_fingerprint(current))
-    assert fresh.split("\n", 2)[1].startswith("chars 40–")  # the current fingerprint reads on
 
 
 # --- the selection's receipt -----------------------------------------------------------------------------
@@ -319,8 +61,8 @@ def test_the_selection_answers_with_a_counted_receipt_of_what_it_tells_never_the
     assert chosen["receipt"] == (
         "counted from the chronicle as read after this write: teller relations only, never display or what this write "
         "displaced (a later choice by any account changes them; what my story and a room's page show is read there, "
-        "memory_read(story=true) and memory_read(room_id=…); memory_read(proposed_selection=…) compares the views "
-        "before a choice); the account tells 4 records, 2 named by this selection and 2 through accounts it tells and "
+        "memory_read(story=true) and memory_read(room_id=…)); the account tells 4 records, 2 named by this selection "
+        "and 2 through accounts it tells and "
         f"parts' members (rooms: {rooms_of(**{'1': 3, alpha: 1})}); 3 at a version its sources cite and 1 at none, "
         f"with my 1 signed change to those beside it. Each record with its words and teller: {readers}; composition, "
         f"source versions and selections: memory_read(node_id='{g}')")
@@ -691,183 +433,3 @@ def test_an_edge_whose_cited_revision_the_journal_lost_cites_nothing_so_later_co
     assert f"that revision of {a1} is not in this chronicle" in block  # the source line names the loss, not the words
     assert f"- correction by me of page {a1} (room {alpha}, " in block and "  A1 FIX AFTER THE LOSS" in block
 
-
-def test_the_proposal_fits_the_next_start_now_and_with_it_in_this_tasks_frame_and_the_real_start_agrees(
-        tmp_path, monkeypatch):
-    """The proposal read refits my story now and with the selection as the next start of this task's one captured
-    frame (``memory_counterfactual.counterfactual_starts``): a long Main page an account would tell keeps Max out now and lets
-    it in with the selection. The read writes nothing, and the production start fit agrees with both arms: the
-    captured view starts in Low, temporarily, for the window, and after the real selection a fresh capture in the
-    same frame starts Max with the whole books."""
-    from ouroboros import artifacts
-    from tests import _memory_scale_fixture as scale
-
-    rooms, alpha, beta, a1, b1, h1 = _rooms(tmp_path)
-    long = _page(tmp_path, "1", 12, 12, text="Main heard a long reply. " + "It went on and on. " * 1800)
-    g = _write(tmp_path, kind="account", text="Main heard a long reply; one sentence holds it.", sources=[long])["node_id"]
-    captured = mv.capture_memory_view(tmp_path, {"id": "scale-fit", "chat_id": 1, "_is_direct_chat": True},
-                                      mv.view_spec_for_task({"id": "scale-fit", "chat_id": 1}, tmp_path))
-    def room(window):  # the production start's Max room in this frame: the memory allowance and my story
-        fact = scale.build(tmp_path, monkeypatch, window=window, snap=captured).projection("max").memory_facts["max_room"]
-        return fact["allowance"], fact["story"]
-    story, (low, high) = room(1_000_000)[1], (100_000, 1_000_000)
-    while high - low > 50:  # the smallest window whose start allowance holds the story less 1,500 tokens
-        middle = (low + high) // 2
-        low, high = (low, middle) if room(middle)[0] >= story - 1_500 else (middle, high)
-    found = high
-    plan = scale.build(tmp_path, monkeypatch, window=found, snap=captured)
-    fits, starts = [], mc.counterfactual_starts
-    monkeypatch.setattr(mc, "counterfactual_starts", lambda *a, **kw: (fits.append(starts(*a, **kw)), fits[-1])[1])
-    _pages, read = _proposal_with(tmp_path, plan, target_id=g, replaces=[long])
-    monkeypatch.setattr(mc, "counterfactual_starts", starts)
-    assert [re.search(rf"- {name}: starts ([^;]+);", read)[1] for name in ("now", "with this selection")] == [
-        "Low, temporarily, for the window", "Max"]
-    assert "- now: starts Low, temporarily, for the window; Max room lost, cause memory: window " in read
-    assert plan.initial_mode == "low"  # the production start of the captured view is the "now" arm: chapter maps
-    assert "This task started in Low, temporarily, for the window (its start projection, a separate fact" in read
-    # The account's own line first, then the next start: what differs in the floor note's words before each arm's mode.
-    differ = read.index("reduced forms and what holds the room where they differ, now -> with this selection")
-    assert read.index("the account itself enters my story") < read.index("## The next start") < differ < read.index(
-        "- now: starts ") and "floor steps" not in read
-    # What holds the room is each start's own fact across the mode switch and its reverse: a kind the selection changes
-    # prints both real values (a kind an arm lacks holds 0 there), a kind it leaves alone prints no row.
-    now, then = (fits[0]["arms"][name]["holding"] for name in ("now", "with this selection"))
-    for text, was, will in ((read, now, then), ("\n".join(mc.counterfactual_lines(
-            {**fits[0], "arms": dict(reversed(fits[0]["arms"].items()))})), then, now)):
-        rows = [line for line in text.splitlines() if line.startswith("- Holding the room (tokens), ")]
-        assert (f"- Holding the room (tokens), pages without part: {was['pages without part']:,} -> "
-                f"{will['pages without part']:,}") in rows and not any("none" in row for row in rows)
-        same = [kind for kind in now if now[kind] == then.get(kind)]
-        assert same and not any(row.startswith(f"- Holding the room (tokens), {kind}:") for row in rows for kind in same)
-    assert then["pages without part"] < now["pages without part"]
-    files, views, capture = tree(tmp_path), [], mv.capture_memory_view
-    monkeypatch.setattr(artifacts, "store_actor_source_bytes", lambda *a, **kw: pytest.fail("the read wrote"))
-    monkeypatch.setattr(mv, "capture_memory_view", lambda *a, **kw: (views.append(a[2]), capture(*a, **kw))[1])
-    pages, _read = _proposal_with(tmp_path, plan, target_id=g, replaces=[long])
-    assert len(views) == 2 * len(pages)  # its own room and spec: the fit reuses the read's two captures per page
-    assert tree(tmp_path) == files  # no record, no index byte, no artifact, no receipt
-    monkeypatch.undo()
-    _write(tmp_path, kind="selection", target_id=g, replaces=[long], reason="one sentence holds it")
-    after = mv.capture_memory_view(tmp_path, {"id": "scale-fit", "chat_id": 1, "_is_direct_chat": True}, captured.spec)
-    assert scale.build(tmp_path, monkeypatch, window=found, snap=after).initial_mode == "max"
-
-
-def test_a_proposal_with_an_unreadable_memory_capture_never_reports_that_its_empty_story_starts_max(tmp_path, monkeypatch):
-    """The proposal consumer passes capture validity through reprojected, not just its empty story. Only the failed
-    arm becomes unmeasured; a successful arm still uses the captured production fitter, without another read or write."""
-    from dataclasses import replace
-
-    from tests import _memory_scale_fixture as scale
-
-    rooms, alpha, beta, a1, b1, h1 = _rooms(tmp_path)
-    account = _write(tmp_path, kind="account", text=G_TEXT, sources=[a1])["node_id"]
-    captured = mv.capture_memory_view(tmp_path, {"id": "scale-fit", "chat_id": 1, "_is_direct_chat": True},
-                                      mv.view_spec_for_task({"id": "scale-fit", "chat_id": 1}, tmp_path))
-    plan = scale.build(tmp_path, monkeypatch, window=1_000_000, snap=captured)
-    capture, calls = mv.capture_memory_view, []
-
-    def fail_proposed(*args, **kwargs):
-        fresh = capture(*args, **kwargs)
-        calls.append(fresh)
-        return replace(fresh, story=[], legacy_blocks=[], store_status={"state": "journal_unreadable"}) if len(calls) % 2 == 0 else fresh
-
-    monkeypatch.setattr(mv, "capture_memory_view", fail_proposed)
-    before = tree(tmp_path)
-    pages, read = _proposal_with(tmp_path, plan, target_id=account, replaces=[a1])
-    assert len(calls) == 2 * len(pages)
-    assert "- now: starts Max;" in read
-    assert "- with this selection: not measured (memory capture unavailable: journal_unreadable); its mode is unknown" in read
-    assert "- with this selection: starts" not in read
-    assert tree(tmp_path) == before
-
-
-def _proposal_with(root, plan, **proposal):
-    """``_proposal`` read by a task whose context holds ``plan``: its captured frame."""
-    pages, bound = [], {}
-    while True:
-        ctx = _ctx(root)
-        ctx.context_fit_plan = plan
-        text = _memory_read(ctx, proposed_selection=proposal, room_id="1", **bound)
-        pages.append(text)
-        if text.split("\n", 2)[1].endswith("complete"):
-            return pages, "".join(page.split("\n", 2)[2] for page in pages)
-        bound = dict(zip(("start", "fingerprint"), _continuation(text)))
-
-
-@pytest.mark.parametrize("surface", ["chat_completions", "responses"])
-def test_selection_preview_prices_the_captured_capped_tool_shape(tmp_path, monkeypatch, surface):
-    from dataclasses import replace
-    from types import SimpleNamespace
-
-    from ouroboros import context_fit as cf, openai_chat_custom, tool_policy
-    from ouroboros.model_wait import task_model_wait_scope
-    from ouroboros.response_limits import bind_context_route
-    from ouroboros.tools.registry import ToolRegistry
-    from ouroboros.tools.tool_discovery import mark_text_schemas
-    from tests import _memory_scale_fixture as scale
-    from tests.test_context_start_bound import evidence
-    from tests.test_openai_chat_dispatch_review import _long_tool
-    from tests.test_route_tool_schema_limit import OPENAI_MAIN, _catalog, _names
-
-    _, _, _, page, _, _ = _rooms(tmp_path)
-    account = _write(tmp_path, kind="account", text=G_TEXT, sources=[page])["node_id"]
-    task = {"id": "capped", "type": "task", "chat_id": 1, "text": "Continue"}
-    snap = mv.capture_memory_view(tmp_path, task, mv.view_spec_for_task(task, tmp_path))
-    route = {"provider": "openai", "model": OPENAI_MAIN, "use_local": False}
-    bind_context_route(route, {"OPENAI_API_KEY": "synthetic-key", "OPENAI_API_SURFACE": surface})
-    catalog = _catalog(129)
-    tools = ToolRegistry(repo_dir=tmp_path, drive_root=tmp_path)
-    tools._ctx._schema_reference_registry = tools
-    catalog[0] = _long_tool(_names(catalog)[0])
-    catalog[_names(catalog).index("enable_tools")] = tools.get_schema_by_name("enable_tools")
-    monkeypatch.setattr(tools, "callable_rows", lambda *_a, **_kw: [{"name": name} for name in _names(catalog)])
-    seen, read_notes, estimate, reference = [], [], cf.estimate_context_prompt_tokens, openai_chat_custom._field_reference
-
-    def observe(rows, tools=None, **kwargs):
-        notices = tuple(r["content"] for r in rows if "at most 128 tool schemas" in str(r.get("content")))
-        if notices:
-            seen.append((tuple(_names(tools)), notices, kwargs["api_surface"]))
-        return estimate(rows, tools, **kwargs)
-
-    def observe_reference(*args):
-        text = reference(*args)
-        if text:
-            read_notes.append(text)
-        return text
-
-    monkeypatch.setattr(cf, "estimate_context_prompt_tokens", observe)
-    monkeypatch.setattr(openai_chat_custom, "_field_reference", observe_reference)
-    with task_model_wait_scope(task=task, drive_root=tmp_path, event_queue=None, worker_slot_held=False) as wait:
-        wait.tool_context = tools._ctx
-        plan = cf.build_context_fit_plan(SimpleNamespace(drive_root=tmp_path), scale.core(tmp_path, snap), task,
-            preferred_mode="max", tool_schemas=mark_text_schemas(tools, catalog), tool_registry=tools,
-            reasoning_effort="high", route_resolver=lambda *_a, **_kw: (route, evidence(1_000_000)))
-    priced, = set(seen)
-    assert len(priced[0]) == 128 and priced[2] == surface and plan.initial_mode == "max"
-    if surface == "chat_completions":
-        assert read_notes and all('"schema_only":true' in note for note in read_notes)
-    else:
-        assert not read_notes
-    expected_notes = set(read_notes)
-
-    def unavailable(*_a, **_kw):
-        pytest.fail("the preview queried current tool availability or rebuilt the cap notice")
-
-    monkeypatch.setattr(tool_policy, "route_tool_limit_notice", unavailable)
-    monkeypatch.setattr(tools, "callable_rows", unavailable)
-    before = tree(tmp_path)
-    seen.clear()
-    read_notes.clear()
-    _, read = _proposal_with(tmp_path, plan, target_id=account, replaces=[page])
-    assert set(seen) == {priced} and set(read_notes) == expected_notes
-    assert "- now: starts Max;" in read and "- with this selection: starts Max;" in read
-    assert tree(tmp_path) == before
-
-    seen.clear()
-    _, missing = _proposal_with(tmp_path, replace(plan, model="openai::unmeasured-rebind"),
-                                target_id=account, replaces=[page])
-    assert not seen and "- now: not measured (the tool ceiling frame for this route and mode was not captured)" in missing
-    if expected_notes:
-        without_read = replace(plan, start_tool_price=replace(plan.start_tool_price, references=()))
-        _, missing = _proposal_with(tmp_path, without_read, target_id=account, replaces=[page])
-        assert "- now: not measured (the tool schema reference price was not captured)" in missing
