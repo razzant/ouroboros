@@ -50,7 +50,6 @@ _MOVED_OWNERS = {
     "_sensitive_output_component_reason": shell_outputs,
     "_snapshot_declared_outputs": shell_outputs,
     "_get_changed_files": shell_effects,
-    "_get_diff_stat": shell_effects,
     "_record_scratch_fingerprints": shell_effects,
     "_resolve_git_root": shell_effects,
     "_resolve_scratch_abs": shell_effects,

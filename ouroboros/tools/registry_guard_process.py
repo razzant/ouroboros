@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import pathlib
+import unicodedata
 from ouroboros import work_domain
 
 from ouroboros.runtime_mode_policy import (
@@ -44,13 +45,16 @@ def _registry():
 
 
 def _light_repo_snapshot(repo_dir: pathlib.Path) -> Optional[Dict[str, Any]]:
-    """Worktree tripwire for light-mode shell writes, not rollback machinery."""
+    """Worktree tripwire for light-mode shell writes, not rollback machinery. Git's NUL-delimited status records name
+    each path as the file is named, both sides of a rename included; the raw status bytes, both diffs and each listed
+    file's size and mtime form the digest, so a rewrite of an already-dirty file changes it too."""
     from ouroboros.git_observation import host_git_env
+    from ouroboros.tools.review_file_pack import parse_changed_paths_from_porcelain_z
     try:
         repo = work_domain.settle(repo_dir)
         status = work_domain.run(
-            ["git", "status", "--porcelain=v1", "--untracked-files=all"],
-            cwd=str(repo), capture_output=True, text=True, timeout=5, env=host_git_env(),
+            ["git", "status", "--porcelain=v1", "-z", "--untracked-files=all"],
+            cwd=str(repo), capture_output=True, timeout=5, env=host_git_env(),
         )
         if status.returncode != 0:
             return None
@@ -62,18 +66,18 @@ def _light_repo_snapshot(repo_dir: pathlib.Path) -> Optional[Dict[str, Any]]:
             ["git", "diff", "--cached", "--binary", "--no-ext-diff"],
             cwd=str(repo), capture_output=True, text=True, timeout=10, env=host_git_env(),
         )
-        paths = _registry().parse_porcelain_paths(status.stdout)
+        paths = sorted(set(parse_changed_paths_from_porcelain_z(status.stdout, include_sources_for_renames=True)))
         digest = hashlib.sha256()
-        digest.update((status.stdout or "").encode("utf-8", errors="replace"))
+        digest.update(status.stdout or b"")
         digest.update((unstaged.stdout if unstaged.returncode == 0 else "").encode("utf-8", errors="replace"))
         digest.update((staged.stdout if staged.returncode == 0 else "").encode("utf-8", errors="replace"))
         for rel in paths:
             try:
-                target = work_domain.settle(repo / _registry().safe_relpath(rel))
+                target = work_domain.settle(repo / rel)
                 target.relative_to(repo)
-                if work_domain.is_file(target) and rel in (status.stdout or ""):
+                if work_domain.is_file(target):
                     stat = work_domain.lstat(target)
-                    digest.update(f"{rel}\0{stat.st_size}\0{stat.st_mtime_ns}".encode("utf-8"))
+                    digest.update(f"{rel}\0{stat.st_size}\0{stat.st_mtime_ns}".encode("utf-8", errors="surrogateescape"))
             except Exception:
                 continue
         return {"digest": digest.hexdigest(), "paths": paths}
@@ -81,12 +85,26 @@ def _light_repo_snapshot(repo_dir: pathlib.Path) -> Optional[Dict[str, Any]]:
         return None
 
 
+def _printed_path(path: str) -> str:
+    """``path`` as the note prints it: its own spelling, with only a control character or a byte that is not UTF-8
+    (a ``surrogateescape`` code point) escaped."""
+    shown = []
+    for char in path:
+        if 0xDC80 <= ord(char) <= 0xDCFF:
+            shown.append(f"\\x{ord(char) - 0xDC00:02x}")
+        elif unicodedata.category(char) == "Cc":
+            shown.append(char.encode("unicode_escape").decode("ascii"))
+        else:
+            shown.append(char)
+    return "".join(shown)
+
+
 def _format_light_repo_write_note(before: Dict[str, Any], after: Dict[str, Any], tool_name: str = "run_command") -> str:
     """The light-lane tripwire NOTE, appended after the command payload (#447 В12)."""
     before_paths = set(before.get("paths") or [])
     after_paths = set(after.get("paths") or [])
     touched = sorted(after_paths | before_paths)
-    listed = ", ".join(touched[:30]) if touched else "(status changed; no paths parsed)"
+    listed = ", ".join(_printed_path(path) for path in touched[:30]) if touched else "(status changed; no paths parsed)"
     if len(touched) > 30:
         listed += f", ... (+{len(touched) - 30} more)"
     return (

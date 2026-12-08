@@ -56,7 +56,7 @@ def test_host_observations_never_write_the_index(tmp_path, monkeypatch, changed,
         assert all(row[0] == 0 for row in results)
         output = "".join(row[1] for row in results)
     elif reader == "shell":
-        output = "".join(shell_effects._get_changed_files(repo)) + shell_effects._get_diff_stat(repo)
+        output = "".join(shell_effects._get_changed_files(repo))
     elif reader == "attribution":
         output = mutation_attribution._run_git(repo, "status", "--porcelain")
     elif reader == "review":
@@ -234,6 +234,37 @@ def test_vcs_names_keep_binary_mode_and_rename_changes(tmp_path, monkeypatch, co
     output = _vcs_read(ctx, action="diff", root="system_repo", name_only=True, **options)
     assert output.split("\n\nVCS target:", 1)[0] == expected
     assert _index(repo) == before
+
+
+def test_the_shell_reads_git_names_as_the_files_are_named(tmp_path):
+    """Git's line formats C-quote a non-ASCII, quote or space name and print a rename as one ``old -> new`` field; the
+    shell's changed-files list and its scratch check read Git's NUL-delimited records, so each name is the file's own:
+    a changed file is recognized, a tracked one is refused as scratch and an untracked one is admitted."""
+    from ouroboros.tools import shell_effects
+    from ouroboros.tools.registry import ToolContext
+    from ouroboros.tools.shell_outputs import _changed_path_covers
+
+    repo = _repo(tmp_path)
+    report = "отчёт.txt"
+    names = [report, "my report.txt", *(['quote"name.txt'] if os.name != "nt" else [])]  # Windows refuses the quote
+    for name in [*names, "old name.txt"]:
+        (repo / name).write_text("committed\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-qm", "names")
+    for name in names:
+        (repo / name).write_text("changed\n", encoding="utf-8")
+    _git(repo, "mv", "old name.txt", "новое имя.txt")
+    (repo / "черновик.txt").write_text("untracked\n", encoding="utf-8")
+
+    changed = shell_effects._get_changed_files(repo)
+    assert sorted(changed) == sorted([*names, "новое имя.txt", "old name.txt", "черновик.txt"]), changed
+    assert _changed_path_covers(report, set(changed))
+    ctx = ToolContext(repo_dir=repo, drive_root=tmp_path / "data", task_id="git-names")
+
+    def scratch(name):
+        return shell_effects._scratch_safety_reason(ctx, shell_effects._resolve_scratch_abs([name], repo), repo, repo)
+
+    assert "git-tracked" in scratch(report) and scratch("черновик.txt") == ""
 
 
 @pytest.mark.parametrize("command", [("reset", "--hard", "HEAD"), ("commit", "--allow-empty", "-qm", "writer"),

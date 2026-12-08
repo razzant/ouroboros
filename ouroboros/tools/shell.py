@@ -74,7 +74,6 @@ from ouroboros.tools.shell_process import (  # noqa: F401
 )
 from ouroboros.tools.shell_effects import (  # noqa: F401
     _get_changed_files,
-    _get_diff_stat,
     _record_scratch_fingerprints,
     _resolve_git_root,
     _resolve_scratch_abs,

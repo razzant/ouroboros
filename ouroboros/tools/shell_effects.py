@@ -1,6 +1,6 @@
 """What a command did to its working tree, and which of it was throwaway.
 
-Owns the git-worktree discovery and status/diff projections, the bounded
+Owns the git-worktree discovery and its changed-paths projection, the bounded
 shallow listing and tree fingerprints used to notice a filesystem effect in a
 non-git cwd, the effect gate behind the user_files artifact nudge, and the declared ``scratch`` lifecycle
 (confinement and git-untracked preconditions plus the sha fingerprints that let
@@ -180,10 +180,11 @@ def _scratch_safety_reason(ctx: ToolContext, scratch_abs: list[pathlib.Path], wo
     base = work_domain.settle(work_dir) if work_dir else None
     tracked: set[str] = set()
     try:
-        res = work_domain.run(["git", "ls-files"], cwd=str(repo_root), capture_output=True, text=True, timeout=20)
-        if res.returncode == 0:
+        res = work_domain.run(["git", "ls-files", "-z"], cwd=str(repo_root), capture_output=True, timeout=20)
+        if res.returncode == 0:  # NUL-delimited names as Git stores them, decoded as the status parser does
             root = work_domain.settle(repo_root)
-            tracked = {str(work_domain.settle(root / line.strip())) for line in (res.stdout or "").splitlines() if line.strip()}
+            tracked = {str(work_domain.settle(root / name.decode("utf-8", errors="surrogateescape")))
+                       for name in (res.stdout or b"").split(b"\0") if name}
         elif work_domain.is_work(repo_root):
             return "scratch could not establish the work repository's tracked files; nothing was started"
     except Exception:
@@ -235,33 +236,23 @@ def _record_scratch_fingerprints(ctx: ToolContext, scratch_abs: list[pathlib.Pat
 
 
 def _get_changed_files(repo_dir: pathlib.Path) -> list:
-    """Return changed files after an edit."""
+    """The paths ``git status`` lists as changed, each as Git names it: NUL-delimited records carry no C-quoting, and
+    a rename's or copy's source rides beside its destination, so a deletion Git pairs into a rename still reads as a
+    change. Untracked files follow the repository's own ``status.showUntrackedFiles``. [] when the read fails or times
+    out."""
+    from ouroboros.tools.review_file_pack import parse_changed_paths_from_porcelain_z  # D05->D06 stays lazy-only
+
     try:
         res = work_domain.run(
-            ["git", "status", "--porcelain"],
-            cwd=str(repo_dir), capture_output=True, text=True, timeout=5,
-            env=host_git_env(),
-        )
-        if res.returncode == 0 and res.stdout.strip():
-            return [line[3:].strip() for line in res.stdout.splitlines() if len(line) > 3 and line.strip()]
-    except Exception:
-        pass
-    return []
-
-
-def _get_diff_stat(repo_dir: pathlib.Path) -> str:
-    """Return git diff --stat output."""
-    try:
-        res = work_domain.run(
-            ["git", "diff", "--stat"],
-            cwd=str(repo_dir), capture_output=True, text=True, timeout=5,
+            ["git", "status", "--porcelain=v1", "-z"],
+            cwd=str(repo_dir), capture_output=True, timeout=5,
             env=host_git_env(),
         )
         if res.returncode == 0:
-            return res.stdout.strip()
+            return parse_changed_paths_from_porcelain_z(res.stdout, include_sources_for_renames=True)
     except Exception:
         pass
-    return ""
+    return []
 
 
 def _pre_spawn_refusal(ctx, text: str, *, tool: str = "run_command") -> str:
