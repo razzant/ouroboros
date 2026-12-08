@@ -337,7 +337,11 @@ def test_what_a_chain_proved_is_carried_by_value_so_later_generations_read_no_fu
     with _record_reads(q) as reads:
         q.queue.check_scheduled_tasks()
         q.queue.check_scheduled_tasks()
-    [next_task] = q.pending
+    # Its own occurrence, beside the old-template one republished from its receipt: its folder was recorded when it
+    # was written, so it starts rather than waiting on an unknown folder.
+    assert not _rows(q)[row["id"]].get("hold"), _rows(q)[row["id"]]["hold"]
+    [next_task] = [item for item in q.pending
+                   if (item["metadata"].get("schedule_occurrence") or {}).get("schedule_id") == row["id"]]
     _assert_carrier(next_task, True)
     assert reads == []
 

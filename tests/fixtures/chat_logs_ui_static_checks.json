@@ -777,7 +777,7 @@
     "id": "test_skill_review_click_guard_prevents_duplicate_posts",
     "path": "web/modules/skills.js",
     "kind": "contains",
-    "value": "if (reviewingSkills.has(name)) return null;"
+    "value": "if (reviewingSkills.has(key)) return null;"
   },
   {
     "id": "test_skill_review_click_guard_prevents_duplicate_posts",
@@ -789,7 +789,13 @@
     "id": "test_skill_review_click_guard_prevents_duplicate_posts",
     "path": "web/modules/skills.js",
     "kind": "contains",
-    "value": "reviewingSkills.add(name);"
+    "value": "reviewingSkills.add(key);"
+  },
+  {
+    "id": "test_skill_review_click_guard_prevents_duplicate_posts",
+    "path": "web/modules/skills.js",
+    "kind": "contains",
+    "value": "const key = skillReviewRequestKey(name, body.review_reference?.content_hash || shownSkill(name)?.content_hash);"
   },
   {
     "id": "test_one_shot_swarm_pill_is_gone",
