@@ -584,10 +584,12 @@ def prune_review_checkouts(data_root: Any, live_task_ids: Any, *, views_since: O
                 holds.note("run_open" if over is False else "task_live", home.name)
                 return True
             receipt = _receipt(data_root, task_id, operation) if operation else {}
+            # A local Git seat's own residual capture is the fallback; a remote seat's work exists only on its host.
+            local_git = (marker.get("source") or {}).get("kind") == "git_tree" and not marker.get("remote")
             if (over or receipt.get("status") == "capture_failed") and operation and receipt.get("status") not in _RECEIPTED:
                 _capture_locked(data_root, task_id, operation, release=False)  # the run ended unobserved
                 receipt = _receipt(data_root, task_id, operation)  # only a durable receipt counts
-                if not receipt:  # nothing was saved (a full volume): the copy waits for a later pass
+                if not receipt and not (over and local_git):  # nothing was saved (a full volume): a later pass
                     report["capture_failed"] += 1
                     holds.note("capture_failed", home.name)
                     return True
@@ -609,7 +611,7 @@ def prune_review_checkouts(data_root: Any, live_task_ids: Any, *, views_since: O
                     return True
                 report["released"] += 1
                 return False
-            if over and receipt.get("status") != "capture_failed":
+            if over and local_git and receipt.get("status") not in _RECEIPTED:
                 if _last_use(area) >= cutoff:
                     report["kept"] += 1
                     holds.note("younger_than_retention", home.name)
