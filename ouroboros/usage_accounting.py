@@ -677,8 +677,7 @@ def reserve_attempt(request: AttemptRequest) -> AttemptReservation:
     _check_dispatch_fences(scope, root)
     acquire = send_acquisition(lambda: _check_dispatch_fences(scope, root))
     # Pricing I/O stays outside the monetary transaction.
-    bound = _reservation_cost(request)
-    pricing_known, attempt_id = bound is not None, uuid.uuid4().hex
+    bound, attempt_id = _reservation_cost(request), uuid.uuid4().hex
 
     def reserve():
         nonlocal scope
@@ -707,11 +706,11 @@ def reserve_attempt(request: AttemptRequest) -> AttemptReservation:
                         "model": str(request.model or ""),
                         "provider": str(request.provider or "unknown"),
                         "reservation_upper_bound_usd": bound,
-                        "pricing_known": pricing_known,
+                        "pricing_known": bound is not None,
                         "reservation_basis": (
                             "opaque_unknown"
                             if request.force_unknown_reservation and bound is None
-                            else ("unknown_pricing" if not pricing_known
+                            else ("unknown_pricing" if bound is None
                             else ("explicit_upper_bound" if request.max_budget_usd is not None else "linear_pricing")
                             )
                         ),
@@ -768,7 +767,16 @@ def reserve_attempt(request: AttemptRequest) -> AttemptReservation:
                     },
                 )
 
-    retry_presend(reserve, check=False)
+    try:
+        retry_presend(reserve, check=False)
+    except BudgetExceeded as refused:
+        # The reached limit refused an unknown ordinary-pool price: one second look, its tariff read outside the
+        # money transaction (``allow_ordinary_lookup``), decided again; nothing changes while there is room (#5062).
+        if refused.limit_scope != "global" or bound is not None or not (
+                request.estimate_ordinary_pool and request.allow_live_fetch):
+            raise
+        bound = _reservation_cost(request, allow_ordinary_lookup=True)
+        retry_presend(reserve, check=False)
     bucket = _ATTEMPT_COLLECTOR.get()
     if bucket is not None:
         bucket.append(attempt_id)

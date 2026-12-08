@@ -59,13 +59,17 @@ def _server_web_allowed_by_task(ctx: Any) -> bool:
 
 
 def _next_round_pays(ctx: Any) -> bool:
-    """A reached global limit stops this loop only when its next round needs paid admission
-    (``usage_accounting.paid_admission`` on the round's route); a $0 subscription or local round
-    continues, and every send still meets its reservation, which refuses a paid one."""
-    from ouroboros.provider_models import provider_for_model
-    from ouroboros.usage_accounting import paid_admission
+    """Whether the reached global limit stops this loop: owner 2A's one question (``usage_admission``) for the next
+    round's own route, tier and server search against the LIVE limit on the task's payer root, so a limit raised
+    mid-task lets it go on, read on the worker's thread; its every send still meets its reservation."""
+    from ouroboros import task_pacing
+    from ouroboros.usage_admission import needs_paid_admission
 
-    return paid_admission(provider_for_model(ctx.active_model, use_local=bool(ctx.active_use_local)), None)
+    tool_ctx = getattr(getattr(ctx, "tools", None), "_ctx", None)
+    return needs_paid_admission((str(ctx.active_model or ""), bool(ctx.active_use_local),
+                                 str(task_pacing.wrapup_model_options(ctx).get("processing_preference") or ""),
+                                 bool(getattr(ctx, "tool_schemas", None)) and _server_web_allowed_by_task(tool_ctx)),
+                                root=getattr(tool_ctx, "budget_drive_root", None) or getattr(ctx, "drive_root", None))
 
 
 def _strict_tree_settled_usd(tree_info: Any, ctx: Any, tool_ctx: Any) -> float:
@@ -975,11 +979,10 @@ def authored_completion_budget_exhausted(ctx: Any, budget_remaining: float | Non
     """Only actual money exhaustion owns a no-spend stop; prospective reserves do not. A reached global
     limit owns it only on a route whose next round needs paid admission (``_next_round_pays``, the round
     gate's own rule); the root cap binds every route."""
-    if _next_round_pays(ctx):
-        global_remaining = _wrapup_global_remaining()
-        if ((budget_remaining is not None and budget_remaining <= 0)
-                or (global_remaining is not None and global_remaining <= 0)):
-            return True
+    global_remaining = _wrapup_global_remaining()
+    if ((budget_remaining is not None and budget_remaining <= 0)
+            or (global_remaining is not None and global_remaining <= 0)) and _next_round_pays(ctx):
+        return True  # the paid question is asked only once the limit is known reached: a funded loop reads no tariff
     tree = _loop()._loop_tree_accounting(refresh=True, max_age_sec=0.0)
     # The same snapshot's limit is the cap the next call is admitted against — a mid-run
     # work-cap amendment raises it past the start-cached number. The authored early-stop

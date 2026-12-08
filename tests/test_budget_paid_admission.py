@@ -790,3 +790,22 @@ def test_at_the_limit_the_owners_resume_of_an_answered_roots_unsent_late_review_
     outcome = queue.resume_budget_paused_task("answered")
     assert outcome.get("ok") is True and outcome.get("late_phase") == "resumed", outcome
     assert not owner_pause.fence_closed(owner_pause.read_fence(tmp_path, "answered")) and sent == []
+
+
+@pytest.mark.parametrize("model, admitted", [("vendor/free-model", True), ("vendor/paid-model", False)])
+def test_the_reservation_prices_an_unknown_ordinary_bound_once_more_at_a_reached_limit(data_root, tariffs, model,
+                                                                                       admitted):
+    """R6: a fresh worker holds no endpoint list and the ordinary pool's reservation reads none, so its bound is
+    unknown; refused at the reached limit, it reads the tariff once outside the money transaction and decides again.
+    With room nothing is read."""
+    request = _paid(data_root, model=model, provider="openrouter", reservation_usd=None, estimate_ordinary_pool=True,
+                    prompt_tokens_estimate=1000, max_completion_tokens=100)
+    ua.release_attempt(ua.reserve_attempt(request))  # room: no second look, no read
+    assert tariffs.reads == []
+    _reach_global_limit(data_root)
+    if admitted:
+        assert _row(data_root, ua.reserve_attempt(request))["reservation_upper_bound_usd"] == 0.0
+    else:
+        with pytest.raises(ua.BudgetExceeded):
+            ua.reserve_attempt(request)
+    assert [read[0] for read in tariffs.reads] == [model]
