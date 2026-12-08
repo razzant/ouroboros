@@ -567,3 +567,76 @@ def test_a_native_seat_cuts_frames_into_its_own_scratch_never_the_reviewed_tasks
     authored = pathlib.Path(media._extract_video_frames(author, clip, timestamps="0").splitlines()[1])
     assert authored.parent.parent == (resource_root_path(author, "artifact_store") / "video_frames").resolve()
     assert [row for row in collect_task_artifact_records(data, "t-native") if "video_frames" in json.dumps(row)]
+
+
+@pytest.mark.parametrize("settles", ["while_the_episode_runs", "during_its_removal"])
+def test_an_abandoned_frame_call_leaves_no_scratch_behind_its_episode(tmp_path, monkeypatch, settles):
+    """Astra r2: a frame call abandoned at its bound can still write after the episode's removal listed the scratch
+    and before its last rmdir. A worker that settles after its episode ended removes that scratch itself; one that
+    settles while the episode still runs leaves the scratch, and its frame, to the episode's own removal."""
+    import os
+
+    from ouroboros import model_wait
+    from ouroboros.tools import media
+
+    started, resume, settled, roots, futures = threading.Event(), threading.Event(), threading.Event(), [], []
+    resolve, wait, remove = media._resolve_local_file, model_wait.future_result, os.rmdir
+    test_thread = threading.current_thread()
+
+    def resolving(ctx, *args, **kwargs):  # the worker is inside the cut, before its frame folder, until released
+        roots.append(pathlib.Path(ctx.task_metadata["native_episode_scratch"]))
+        started.set()
+        assert resume.wait(20)
+        return resolve(ctx, *args, **kwargs)
+
+    def bound(future, timeout):  # the cut outlives its bound: the episode walks away from its running worker
+        if futures or threading.current_thread() is not test_thread:
+            return wait(future, timeout)
+        futures.append(future)
+        assert started.wait(20)
+        raise TimeoutError("fixture bound")
+
+    def release():  # added after the episode's own callback, so it fires once that one has run
+        futures[0].add_done_callback(lambda _: settled.set())
+        resume.set()
+        assert settled.wait(20)
+
+    def rmdir(path, *args, **kwargs):  # the removal has listed the scratch; the worker writes before this rmdir
+        if settles == "during_its_removal" and roots and pathlib.Path(path) == roots[0] and not resume.is_set():
+            release()
+        return remove(path, *args, **kwargs)
+
+    def ffmpeg(cmd, **_kwargs):
+        pathlib.Path(cmd[-1]).write_bytes(b"frame")
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    seen = []
+
+    class Reviewer(_ScriptedLLM):
+        def chat(self, **kwargs):
+            if len(self.calls) == 1 and settles == "while_the_episode_runs":
+                release()
+                seen.extend(roots[0].glob("video_frames/*/*.jpg"))
+            return super().chat(**kwargs)
+
+    monkeypatch.setattr(media, "_resolve_ffmpeg", lambda: "/fake/ffmpeg")
+    monkeypatch.setattr(media, "_resolve_local_file", resolving)
+    monkeypatch.setattr("ouroboros.tools.shell._tracked_subprocess_run", ffmpeg)
+    monkeypatch.setattr(model_wait, "future_result", bound)
+    monkeypatch.setattr(os, "rmdir", rmdir)
+    clip = tmp_path / "repo" / "clip.mp4"
+    clip.parent.mkdir()
+    clip.write_bytes(b"clip")
+    llm = Reviewer([{"tool_calls": [_tool_call("extract_video_frames", {"path": str(clip), "timestamps": "0"}, "cut")]},
+                    {"content": _VERDICT}])
+    executor, _ = _executor(tmp_path, clip, llm=llm)
+    try:
+        result = executor.execute()
+    finally:
+        resume.set()
+        if futures:
+            futures[0].result(timeout=20)
+    assert result.usage["native_source_gap"] == "native_tool_abandoned" and settled.is_set()
+    if settles == "while_the_episode_runs":
+        assert len(seen) == 1, "a worker settling while its episode runs leaves the scratch and its frame"
+    assert not roots[0].exists(), "a finished episode leaves no scratch, a late frame included"

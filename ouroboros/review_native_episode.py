@@ -412,6 +412,7 @@ class NativeToolRoundReviewExecutor(ReviewSlotExecutor):
         self._round_messages: list[dict] = []
         self._last_persisted_round = 0
         self._tool_abandoned = False  # a loose worker retires this episode's read attribution
+        self._episode_ended = False  # set as the episode removes its scratch (``_execute_bounded``'s late removal)
         self._images = NativeReviewImages()
 
     def _source_root(self) -> Optional[pathlib.Path]:
@@ -924,6 +925,7 @@ class NativeToolRoundReviewExecutor(ReviewSlotExecutor):
                 episode.setdefault(key, value)
             # Only the host's own scratch is removed; an opted-in data root
             # belongs to the caller and survives a failed episode untouched.
+            self._episode_ended = True
             shutil.rmtree(scratch, ignore_errors=True)
             if (not final_answer or episode.get("native_incomplete")) and any(
                 m.get("role") == "assistant" for m in messages
@@ -1114,6 +1116,11 @@ class NativeToolRoundReviewExecutor(ReviewSlotExecutor):
                 # re-raises the exact object it settled with inside the bound.
                 if future.done() and future.exception() is exc:
                     raise
+                # The loose worker may still write into the episode's scratch (a frame), even while the episode's
+                # own removal runs: settling after the episode ended, it removes that scratch; earlier, it leaves it.
+                if scratch := (getattr(context, "task_metadata", None) or {}).get("native_episode_scratch"):
+                    future.add_done_callback(
+                        lambda _: shutil.rmtree(scratch, ignore_errors=True) if self._episode_ended else None)
                 raise _ToolAbandoned(tool_timeout_text(name, timeout)) from None
             finally:
                 release()
