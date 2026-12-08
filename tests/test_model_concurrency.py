@@ -1268,6 +1268,47 @@ def test_one_strict_send_is_never_cut_and_a_send_no_cut_reached_keeps_its_error(
         far.close()
 
 
+def test_a_cut_after_the_connection_closed_severs_nothing_and_an_answer_stays_its_own():
+    """Review r6 (Б2): ``SendCut.severed`` says the cut shut a live connection of this send. One its client already
+    closed (a refusal or an answer read whole) is no cut, recorded before the cut or after it, and the send's error
+    stays its own. Whatever the cut reached, an answer the server gave (a status it sent back, a stream's error frame,
+    complete wire judged unusable) is never rewritten as the yield; a broken connection is."""
+    import socket
+
+    import httpx
+    import openai
+
+    from ouroboros import net_transport
+    from ouroboros.llm_stream import ProviderStreamError, RejectedProviderStream
+    from ouroboros.transport_custody import YieldedToOwnerTurn
+
+    request = httpx.Request("POST", "http://127.0.0.1:11434/api/chat")
+    refusal = httpx.HTTPStatusError("400", request=request, response=httpx.Response(400, request=request))
+    closed = net_transport.SendCut()
+    for when in ("before", "after"):
+        near, far = socket.socketpair()
+        near.close()
+        far.close()
+        if when == "after":
+            closed.cut()
+        closed.record(near)
+    closed.cut()
+    assert not closed.severed and mc._yielded(closed, refusal) is refusal
+    live, (near, far) = net_transport.SendCut(), socket.socketpair()
+    try:
+        live.record(near)
+        live.cut()
+        assert live.severed
+        answers = (refusal, openai.BadRequestError("400", response=httpx.Response(400, request=request), body=None),
+                   ProviderStreamError({"error": {"code": 400, "message": "too long"}}),
+                   ProviderStreamError({"error": {"message": "overloaded"}}), RejectedProviderStream("no usable body"))
+        assert [mc._yielded(live, answer) is answer for answer in answers] == [True] * len(answers)
+        assert isinstance(mc._yielded(live, httpx.ReadError("shut", request=request)), YieldedToOwnerTurn)
+    finally:
+        near.close()
+        far.close()
+
+
 def test_an_async_background_send_yields_and_an_outside_cancellation_stays_one(monkeypatch, isolated_queue):
     """``dispatch_async``: the same cut wakes an event-loop read on the shut connection and the send raises the yield;
     a task cancelled from outside while it holds the slot ends cancelled, never as a yield."""

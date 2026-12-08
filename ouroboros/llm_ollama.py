@@ -39,6 +39,7 @@ from ouroboros.local_role_order import (
     OLLAMA, alternating_sent, alternating_sent_async, note_accepted, note_props, ordinary_accepted, role_order_refused,
     template_caution,
 )
+from ouroboros.net_transport import send_cut_scope
 from ouroboros.server_window import _positive, ollama_load, ollama_model_maximum, private_host, server_root
 
 
@@ -616,9 +617,10 @@ def _loaded_window(ps, target):
     return (_positive(load.get("context_length")) or None) if load else 0
 
 
-def _read_window(client, target):
+def _read_window(client, target):  # beside a send's chat (a refusal, an answer): it holds no engine, so no cut binds it
     try:
-        response = client.get(_url(target, "/api/ps"), timeout=2.0)
+        with send_cut_scope(None):
+            response = client.get(_url(target, "/api/ps"), timeout=2.0)
         return _loaded_window(_document(response, "GET", "/api/ps"), target)
     except (httpx.HTTPError, ValueError):
         return None
@@ -626,7 +628,8 @@ def _read_window(client, target):
 
 async def _read_window_async(client, target):
     try:
-        response = await client.get(_url(target, "/api/ps"), timeout=2.0)
+        with send_cut_scope(None):
+            response = await client.get(_url(target, "/api/ps"), timeout=2.0)
         return _loaded_window(_document(response, "GET", "/api/ps"), target)
     except (httpx.HTTPError, ValueError):
         return None
@@ -741,8 +744,9 @@ def limit_compatible_send(target, send, resolve=None):
         verdict, prepared[0] = prepared[0], None
         return verdict if verdict is not None and prepared_generation == presend_wait_generation() else None
 
-    def decide(verdict=None):
-        _admitted(target, verdict if verdict is not None else _read_verdict(target, resolve))
+    def decide(verdict=None):  # a read beside the send's chat: it holds no engine, so the send's cut never reaches it
+        with send_cut_scope(None):
+            _admitted(target, verdict if verdict is not None else _read_verdict(target, resolve))
 
     def after_wait():
         prepared[0] = None  # the wait outlived the read made before it

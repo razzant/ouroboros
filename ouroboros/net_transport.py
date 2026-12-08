@@ -287,31 +287,40 @@ class SendCut:
         self._lock = threading.Lock()
         self._sockets: list = []
         self.cut_at: Optional[float] = None  # ``time.monotonic()`` of the cut; None while the send may run
-        # The cut shut a connection of this send, so its error is the cut's: a client that records none (one built
-        # without ``cuttable_transport``) runs to its own end and keeps its own errors.
-        self.severed = False
+        self._severed = False
+
+    @property
+    def severed(self) -> bool:
+        """The cut shut a connection of this send that was still open, so its error is the cut's. A client that records
+        none (one built without ``cuttable_transport``), or whose connections it closed itself (a refusal or an answer
+        read whole), runs to its own end and keeps its own errors. Read under the lock the shut runs under, so the read
+        a shut woke sees it."""
+        with self._lock:
+            return self._severed
 
     def record(self, sock: Any) -> None:
         with self._lock:
             if self.cut_at is None:
                 self._sockets.append(sock)
-                return
-            self.severed = True
-        _shut(sock)
+            else:
+                self._severed = _shut(sock) or self._severed
 
     def cut(self) -> None:
         with self._lock:
             if self.cut_at is None:
                 self.cut_at = time.monotonic()
             sockets, self._sockets = self._sockets, []
-            self.severed = self.severed or bool(sockets)
-        for sock in sockets:
-            _shut(sock)
+            for sock in sockets:
+                self._severed = _shut(sock) or self._severed
 
 
-def _shut(sock: Any) -> None:
-    with contextlib.suppress(OSError, AttributeError):
+def _shut(sock: Any) -> bool:
+    """Shut ``sock`` both ways; whether that ran (a socket its client already closed refuses it)."""
+    try:
         sock.shutdown(socket.SHUT_RDWR)
+    except (OSError, AttributeError):
+        return False
+    return True
 
 
 @contextlib.contextmanager

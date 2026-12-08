@@ -39,7 +39,7 @@ engine stops at its next batch, and the send raises ``YieldedToOwnerTurn``; its 
 settled and the same prepared request goes again behind that turn (``llm_attempt._execute_candidate``), read again
 as after a wait in line (``limit_physical_send``).
 The event is the owner's call arriving, never a clock or a count. One strict send
-(``transport_custody.single_physical_send``) is never cut, and a reply that arrived is never replaced.
+(``transport_custody.single_physical_send``) is never cut, and an answer the server gave is never replaced.
 
 Release/cancellation removes its file; admission sweeps files whose PID is dead.
 No age expires a live call. Empty route directories remain (one per used route),
@@ -530,12 +530,23 @@ def _after_queue(after_wait: Callable | None, admission: Callable | None) -> Non
         admission()
 
 
+def _answered(error: Exception) -> bool:
+    """``error`` carries an answer the server gave: a status it sent back (``httpx.HTTPStatusError``,
+    ``openai.APIStatusError``, a stream's error frame, a refusal typed from one, ``llm_ollama._http_error``) or
+    complete wire judged unusable (``stream_rejected``). A broken connection carries neither."""
+    status = getattr(error, "status_code", None)
+    if status is None:
+        status = getattr(getattr(error, "response", None), "status_code", None)
+    return type(status) is int or getattr(error, "stream_rejected", False) is True
+
+
 def _yielded(cut, error: Exception) -> Exception:
     """The error of a send the cut reached as what it is (``YieldedToOwnerTurn``, raised ``from None``: the cut
     stream's own facts, a stream cut after its first token among them, would read through ``__cause__`` as an unknown
-    outcome); any other error stays its own. The cut send's error type stays on it for diagnostics, and the time its
-    dispatch measured (``_usage_response.stamp_physical_timing``) for its record."""
-    if cut is None or not cut.severed or isinstance(error, YieldedToOwnerTurn):
+    outcome); any other error stays its own, and so does an answer the server gave, whenever the cut came
+    (``_answered``). The cut send's error type stays on it for diagnostics, and the time its dispatch measured
+    (``_usage_response.stamp_physical_timing``) for its record."""
+    if cut is None or not cut.severed or isinstance(error, YieldedToOwnerTurn) or _answered(error):
         return error
     yielded = YieldedToOwnerTurn("Gave the model on this computer to a turn the owner awaits; this request goes again "
                                  "after it (sent, no answer)", cut_error=type(error).__name__)
@@ -548,7 +559,7 @@ def limit_physical_send(route: dict, send: Callable, *, after_wait: Callable | N
     """Wrap the actual sender, preserving accounting's late-sender ownership. A send carries a cut
     (``net_transport.SendCut``) unless it is one strict send (``single_physical_send``): on a local engine a
     background one gives its slot up when a call of a turn the owner awaits needs it (``_YieldWatch``), and the
-    error its shut connection raises becomes ``YieldedToOwnerTurn``; a reply that arrived is returned as it is, and
+    error its shut connection raises becomes ``YieldedToOwnerTurn``; an answer the server gave stays as it is, and
     only an ``Exception`` is read (a cancellation or an exit stays its own). The wrapper is the one the executor calls
     again for the same prepared request after such a yield (``llm_attempt._execute_candidate``): that request predates
     the turn it gave way to, so each later send of it passes what a send that waited in line passes, the sender's own

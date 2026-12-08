@@ -376,6 +376,105 @@ def test_a_compatible_send_that_gave_way_reads_its_route_again_before_its_cut(mo
             answer = llm_attempt._execute_candidate(request, llm_ollama.limit_compatible_send(target, send, None), None)
     assert answer == {"answer": "ok"} and len(sent) == len(reads) == 2
     assert reads[1] is None, "the read after the yield ran inside the send's cut"
+    assert reads[0] is None, "the read before the first send ran inside its cut"  # review r6 (Б2)
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_the_reads_around_a_native_chat_take_no_part_in_its_cut(install_http, asynchronous):
+    """Review r6 (Б2): ``/api/ps`` read around a refusal or after an answer (``llm_ollama._read_window``) occupies no
+    engine, so the cut bound to the send that makes it records none of its connections."""
+    from ouroboros import llm_ollama
+
+    fake, seen = OllamaHTTP(), []
+    install_http(lambda request: seen.append(net_transport._SEND_CUT.get()) or fake(request))
+    with net_transport.send_cut_scope(net_transport.SendCut()):
+        if asynchronous:
+            async def read():
+                async with httpx.AsyncClient() as client:
+                    return await llm_ollama._read_window_async(client, dict(TARGET))
+
+            loaded = asyncio.run(read())
+        else:
+            with httpx.Client() as client:
+                loaded = llm_ollama._read_window(client, dict(TARGET))
+    assert loaded == 80_000 and seen == [None]
+
+
+def test_a_refusal_the_server_gave_stays_its_own_when_the_owners_call_arrives_while_its_send_reads_beside_it(
+        tmp_path, monkeypatch, scope):
+    """Review r6 (Б2), end to end on a loopback native Ollama: a background send's chat is refused (HTTP 400, its
+    prompt over the context) and a call of a turn the owner awaits arrives while that send reads ``/api/ps`` beside it.
+    The read occupies no engine and the refused connection is already closed, so the cut severs nothing: the refusal
+    reaches its caller as it was, and Ollama saw one chat."""
+    from ouroboros import capability_evidence as ce, llm_ollama
+
+    monkeypatch.setattr(ce, "canonical_evidence_root", lambda: tmp_path / "capability-evidence")
+    awaited = contextvars.ContextVar("owner_awaits", default=False)
+    monkeypatch.setattr(mc, "_owner_awaits", lambda: awaited.get())
+    monkeypatch.setenv("OUROBOROS_MODEL_MAX_CONCURRENCY", "")
+    fake, chats, reading, arrived, outcome = _LocalOllama(), [], threading.Event(), threading.Event(), {}
+    fake.loaded = True
+    cut = net_transport.SendCut.cut
+    monkeypatch.setattr(net_transport.SendCut, "cut", lambda self: (cut(self), arrived.set()))
+
+    class Refusing(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def _answer(self):
+            body = self.rfile.read(int(self.headers.get("content-length") or 0))
+            if self.path == "/api/chat":
+                chats.append(body)
+                reply = httpx.Response(400, json={"error": "prompt length 91855 exceeds context length 80128"})
+            else:
+                if self.path == "/api/ps" and chats and not reading.is_set():  # the read beside the refusal
+                    reading.set()
+                    arrived.wait(20)  # the owner's call arrives (the background send's cut) while it is open
+                reply = fake(httpx.Request(self.command, f"http://127.0.0.1{self.path}", content=body))
+            self.send_response(reply.status_code)
+            self.send_header("content-type", "application/json")
+            self.send_header("content-length", str(len(reply.content)))
+            self.end_headers()
+            self.wfile.write(reply.content)
+
+        do_GET = do_POST = _answer
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Refusing)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    base_url = f"http://127.0.0.1:{server.server_address[1]}/v1"
+
+    def background():
+        target = {**TARGET, "base_url": base_url}
+        try:
+            with ua.usage_scope(scope):
+                assert llm_ollama.is_ollama(target, True, before_send=True)
+                outcome["background"] = llm_ollama.chat_ollama(
+                    target, [{"role": "user", "content": "a long read"}], None, "high", 64, "auto", no_proxy=True,
+                    window=0)
+        except BaseException as error:  # the test reads it
+            outcome["background"] = error
+
+    def owner():
+        awaited.set(True)
+        route = {**TARGET, "base_url": base_url, "ollama_record": {"protocol": "ollama", "local_model": True}}
+        with mc.model_call_slot(route["usage_model"], False, route=route):
+            outcome["owner"] = "its slot"
+
+    try:
+        background_thread = threading.Thread(target=background, name="background")
+        background_thread.start()
+        assert reading.wait(30)
+        owner_thread = threading.Thread(target=owner, name="owner")
+        owner_thread.start()
+        owner_thread.join(30)
+        background_thread.join(30)
+    finally:
+        server.shutdown()
+    refusal = outcome["background"]
+    assert isinstance(refusal, httpx.HTTPStatusError) and refusal.response.status_code == 400, refusal
+    assert arrived.is_set() and outcome["owner"] == "its slot" and len(chats) == 1
 
 
 def _native_ollama():
