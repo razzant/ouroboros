@@ -60,8 +60,9 @@ def test_the_selection_answers_with_a_counted_receipt_of_what_it_tells_never_the
         f"{rooms_of(**{'1': 3, alpha: 1})}; this selection names 2 of them directly\n")
     assert chosen["receipt"] == (
         "counted from the chronicle as read after this write: teller relations only, never display or what this write "
-        "displaced (a later choice by any account changes them; what my story and a room's page show is read there, "
-        "memory_read(story=true) and memory_read(room_id=…)); the account tells 4 records, 2 named by this selection "
+        "displaced (a later choice by any account changes them; what my story and a room hold after it is read there: "
+        "memory_read(story=true) lists my story's entries, memory_read(room_id=…) a room's records with their words "
+        "and teller); the account tells 4 records, 2 named by this selection "
         "and 2 through accounts it tells and "
         f"parts' members (rooms: {rooms_of(**{'1': 3, alpha: 1})}); 3 at a version its sources cite and 1 at none, "
         f"with my 1 signed change to those beside it. Each record with its words and teller: {readers}; composition, "
@@ -330,6 +331,7 @@ def test_the_room_names_the_account_that_tells_its_records_through_nesting_and_n
     assert line in room and "Alpha asked again" not in room
     listed = _memory_read(_ctx(tmp_path), room_id=alpha)
     assert f"[page {a1}; room {alpha}; " in listed and f"; told in my story by account {g}; " in listed
+    assert "Alpha asked again and I counted." in listed  # the room's records with their words, as the line says
     # A tight window leaves the line as it is: it is no rung of the floor, already one address.
     level = mv.FloorLevel(addressed=tuple((step, tuple(ident for s, ident, _w, _s in mf.floor_elements(snapshot) if s == step))
                                           for step in mf.LADDER))

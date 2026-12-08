@@ -570,8 +570,9 @@ def _selection_receipt(root: Path, store: ChronicleStore, selection: Dict[str, A
     where = ", ".join(f"{room} ({n})" for room, n in sorted(Counter(facts["rooms"].values()).items())) or "none"
     readers = ", ".join(f"memory_read(room_id='{room}')" for room in sorted({*facts["rooms"].values()}))
     return ("counted from the chronicle as read after this write: teller relations only, never display or what this "
-            "write displaced (a later choice by any account changes them; what my story and a room's page show is read "
-            "there, memory_read(story=true) and memory_read(room_id=…)); the account tells "
+            "write displaced (a later choice by any account changes them; what my story and a room hold after it is "
+            "read there: memory_read(story=true) lists my story's entries, memory_read(room_id=…) a room's records "
+            "with their words and teller); the account tells "
             f"{len(now)} record{'' if len(now) == 1 else 's'}, {named} named "
             f"by this selection and {len(now) - named} through accounts it tells and parts' members (rooms: {where}); "
             f"{len(now) - len(facts['uncited'])} at a version its sources cite and {len(facts['uncited'])} at none, with my "
