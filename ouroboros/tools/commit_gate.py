@@ -798,8 +798,8 @@ def preflight_reviewer_error(selector: str) -> str:
     return ""
 
 
-def commit_preflight_choice_error(selector: str, *, skipped: bool, continuation: bool,
-                                 ctx: Any = None, goal: str = "", scope: str = "", review_rebuttal: str = "") -> str:
+def commit_preflight_choice_error(selector: str, *, skipped: bool, continuation: bool, ctx: Any = None,
+                                 goal: str = "", scope: str = "", review_rebuttal: str = "", frames: Any = None) -> str:
     """A commit's preflight is a named row, an explicit skip, or neither; an author
     continuation dispatches no critic, so it names no row either ("" = the choice stands)."""
     if not selector:
@@ -812,8 +812,8 @@ def commit_preflight_choice_error(selector: str, *, skipped: bool, continuation:
     if error and ctx is not None:
         from ouroboros.tools.review_change_custody import pending_preflight_for_call
 
-        if pending_preflight_for_call(ctx, goal=goal, scope=scope, review_rebuttal=review_rebuttal) is not None:
-            return ""  # collect its original seat; never admit a replacement
+        if pending_preflight_for_call(ctx, goal=goal, scope=scope, review_rebuttal=review_rebuttal, frames=frames) is not None:
+            return ""  # collect its original seat (the round of the look it was sent as, its ``frames`` included); never admit a replacement
     return error
 
 

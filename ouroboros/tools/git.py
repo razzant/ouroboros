@@ -1033,8 +1033,8 @@ def _commit_request_refusals(ctx: ToolContext, *, root: str, preflight_reviewer:
         return None, _COMMIT_ROOT_REFUSAL
     wake_on = set_aside_wrong_step_fields(ctx, continuation, wake_on)  # never a refusal (06.11)
     selector = "" if collecting and not (skipped or continuation) else preflight_reviewer
-    error = _commit_preflight_choice_error(selector, skipped=skipped, continuation=continuation,
-                                         ctx=ctx, goal=goal, scope=scope, review_rebuttal=review_rebuttal)
+    error = _commit_preflight_choice_error(selector, skipped=skipped, continuation=continuation, ctx=ctx, goal=goal, scope=scope,
+                                         review_rebuttal=review_rebuttal, frames=getattr(ctx, "_commit_review_frames", None))
     if collecting and not error:
         bind_commit_wake(ctx, None, None)
         return None, ""
