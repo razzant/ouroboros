@@ -266,6 +266,8 @@ def payload_for(target, messages, tools, reasoning_effort, max_tokens, tool_choi
                "truncate": False, "shift": False, "options": {"num_predict": logical["max_tokens"]}}
     if window:
         payload["options"]["num_ctx"] = window
+    if target.get("ollama_keep_alive"):  # the owner's choice; each chat starts Ollama's unload timer anew
+        payload["keep_alive"] = target["ollama_keep_alive"]
     if temperature is not None:
         payload["options"]["temperature"] = temperature
     mode = target.get("ollama_thinking_mode")
