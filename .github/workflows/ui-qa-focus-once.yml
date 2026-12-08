@@ -1,0 +1,130 @@
+name: One-use G42 UI follow-up
+
+# QA overlay only: the pushed commit's single parent is the product and it adds exactly this file,
+# devtools/qa_focus.py and devtools/qa_extra/test_activity_stage.py. Every check runs on the product.
+on:
+  push:
+    branches: ['qa/ui-g42-focus-20261208']
+
+permissions:
+  contents: read
+
+jobs:
+  focus:
+    if: >-
+      github.repository == 'razzant/ouroboros' && github.ref == 'refs/heads/qa/ui-g42-focus-20261208' &&
+      github.event.created && !github.event.deleted && github.run_attempt == '1'
+    runs-on: macos-latest
+    timeout-minutes: 60
+    env:
+      QA_PRODUCT: 33aeb9c6fa6b23381728547f932c5bd8e41013da
+      QA_TREE: e96c773bdd0e969356ca0561f704e7c4b8249baf
+      QA_SIZE_BASE: b681ced4068a3bc2c73d7ef3dc948e2cfaeb1b00
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 8
+          persist-credentials: false
+
+      - id: bind
+        name: Bind the product and step onto it
+        run: |
+          export GIT_NO_REPLACE_OBJECTS=1
+          for value in "$QA_PRODUCT" "$QA_TREE" "$QA_SIZE_BASE"; do
+            printf '%s\n' "$value" | grep -Eqx '[0-9a-f]{40}' || { echo "unbound value: $value"; exit 1; }
+          done
+          test "$(uname -s):$(uname -m)" = Darwin:arm64
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-list --parents -n 1 HEAD)" = "$GITHUB_SHA $QA_PRODUCT"
+          test "$(git rev-parse "$QA_PRODUCT^{tree}")" = "$QA_TREE"
+          git merge-base --is-ancestor "$QA_SIZE_BASE" "$QA_PRODUCT"
+          expected=$(printf 'A\t%s\n' .github/workflows/ui-qa-focus-once.yml \
+            devtools/qa_extra/test_activity_stage.py devtools/qa_focus.py)
+          test "$(git diff --no-renames --name-status "$QA_PRODUCT" HEAD | LC_ALL=C sort)" = "$expected"
+          echo 'f0e457467ea1533e2cef48af08f59d8086c8b1014676a6e50fa4e36a99230d10  devtools/qa_extra/test_activity_stage.py' |
+            shasum -a 256 -c -
+          mkdir -m 700 "$RUNNER_TEMP/focus" "$RUNNER_TEMP/focus-out" "$RUNNER_TEMP/focus-private"
+          cp devtools/qa_focus.py devtools/qa_extra/test_activity_stage.py "$RUNNER_TEMP/focus/"
+          git checkout --quiet --detach "$QA_PRODUCT"
+          test -z "$(git status --porcelain --untracked-files=all)"
+          {
+            echo "PLAYWRIGHT_BROWSERS_PATH=$RUNNER_TEMP/qa-browsers"
+            echo "PLAYWRIGHT_NODEJS_PATH=$RUNNER_TEMP/qa-node/bin/node"
+          } >> "$GITHUB_ENV"
+
+      - uses: ./.github/actions/setup-python-env
+        with:
+          interpreter: shipped
+          install-project: 'false'
+
+      - id: engines
+        name: Pinned Node and the two engines
+        timeout-minutes: 35
+        run: |
+          python -I -S scripts/download_node_standalone.py --destination "$RUNNER_TEMP/qa-node"
+          "$PLAYWRIGHT_NODEJS_PATH" --version
+          python -m playwright install chromium webkit
+
+      - name: Costs and consciousness text order (Node)
+        if: ${{ !cancelled() && steps.engines.outcome == 'success' }}
+        run: |
+          tap="$RUNNER_TEMP/focus-private/node.tap"
+          summary="$RUNNER_TEMP/focus-out/node.txt"
+          cmd=("$PLAYWRIGHT_NODEJS_PATH" --test --test-concurrency=1
+            "--test-name-pattern=^(on the Costs page a language change says the room|a language change says an open focus wake)"
+            --test-reporter=tap --test-reporter-destination="$tap"
+            web/tests/cost_project_days.test.js web/tests/consciousness_dashboard.test.js)
+          rc=0
+          python -I -S scripts/safe_test.py --temp-parent /tmp --timeout 330 \
+            --evidence-dir "$RUNNER_TEMP/focus-private/node" -- "${cmd[@]}" \
+            > "$RUNNER_TEMP/focus-private/node.log" 2>&1 || rc=$?
+          code=$rc
+          python -I -B "$RUNNER_TEMP/focus/qa_focus.py" receipt node "$rc" "$RUNNER_TEMP/focus-out" \
+            "$RUNNER_TEMP/focus-private/node" "${cmd[@]}" || code=1
+          # Only the two named passing lines and the exit leave the runner.
+          : > "$summary"
+          grep -E '^ *ok [0-9]+ - on the Costs page a language change says the room' "$tap" >> "$summary" || code=1
+          grep -E "^ *ok [0-9]+ - a language change says an open focus wake's head again around its place and sender: the same nodes, whichever side the name stands\$" \
+            "$tap" >> "$summary" || code=1
+          for key in fail cancelled skipped todo; do grep -qx "# $key 0" "$tap" || code=1; done
+          grep -Eqx '# pass [1-9][0-9]*' "$tap" || code=1
+          echo "node_exit=$rc check=$code" >> "$summary"
+          cat "$summary" "$RUNNER_TEMP/focus-out/node.receipt.json"
+          exit "$code"
+
+      - name: Activity in both engines, six Python cases, size lane
+        if: ${{ !cancelled() && steps.engines.outcome == 'success' }}
+        run: |
+          py=$(command -v python)
+          code=0
+          for mode in chromium webkit python size; do
+            extra=("QA_MODE=$mode")
+            case "$mode" in
+              chromium|webkit) extra+=(OUROBOROS_RUN_UI_SMOKE=1 "OUROBOROS_UI_BROWSER_ENGINE=$mode") ;;
+              size) extra+=("OURO_SIZE_RATCHET_BASE_REF=$QA_SIZE_BASE") ;;
+            esac
+            cmd=("$py" -B "$RUNNER_TEMP/focus/qa_focus.py" "$mode" "$RUNNER_TEMP/focus-out")
+            rc=0
+            # No event name: the explicit base is measured as in a local run, not skipped as a push.
+            env -u GITHUB_EVENT_NAME "${extra[@]}" "$py" -I -S scripts/safe_test.py --temp-parent /tmp --timeout 600 \
+              --evidence-dir "$RUNNER_TEMP/focus-private/$mode" -- "${cmd[@]}" \
+              > "$RUNNER_TEMP/focus-private/$mode.log" 2>&1 || rc=$?
+            [ "$rc" = 0 ] || { code=1; echo "$mode: exit $rc"; }
+            "$py" -I -B "$RUNNER_TEMP/focus/qa_focus.py" receipt "$mode" "$rc" "$RUNNER_TEMP/focus-out" \
+              "$RUNNER_TEMP/focus-private/$mode" "${cmd[@]}" || { code=1; echo "$mode: receipt not affirmed"; }
+            cat "$RUNNER_TEMP/focus-out/$mode.receipt.json"
+            cat "$RUNNER_TEMP/focus-out/$mode.json" || { code=1; echo "$mode: not run"; }
+          done
+          exit "$code"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: ${{ !cancelled() && steps.bind.outcome == 'success' }}
+        with:
+          name: g42-focus-${{ github.sha }}
+          path: ${{ runner.temp }}/focus-out/
+          if-no-files-found: error
+          retention-days: 7
