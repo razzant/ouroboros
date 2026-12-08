@@ -427,7 +427,7 @@ docker compose -f packaging/docker/compose.yaml run --rm --service-ports \
   -v "/path/to/your/folder:/work/workspace" image
 ```
 
-The folder appears in Files as `workspace`. `--rm` removes only this session's container; memory stays in the recipe's named volumes. The page is published on this machine only (`127.0.0.1:8765`); to reach it from another machine, use an SSH tunnel (`ssh -L 127.0.0.1:8765:127.0.0.1:8765 <host>`) or set your own `OUROBOROS_NETWORK_PASSWORD` and publish the port as [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) (Exposure) describes.
+The folder appears in Files as `workspace` (a volume from an earlier version may keep the Files folder it saved, `/app`; the agent sees the folder at `/work/workspace` either way). `--rm` removes only this session's container; memory stays in the recipe's named volumes. The page is published on this machine only (`127.0.0.1:8765`); to reach it from another machine, use an SSH tunnel (`ssh -L 127.0.0.1:8765:127.0.0.1:8765 <host>`) or set your own `OUROBOROS_NETWORK_PASSWORD` and publish the port as [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) (Exposure) describes.
 
 Docker runs the web runtime, not the native desktop shell. Its Python is the same standalone build as the desktop packages (CPython 3.12.15, SQLite 3.53.1). The image bundles WebKit for the locked
 Playwright version and the pinned Chromium, and needs Docker's default BuildKit builder. It runs as root, where Chromium's sandbox cannot start, so browser tools refuse Chromium unless the administrator opts out (`OUROBOROS_CHROMIUM_SANDBOX=off`, [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md)). Persistent volumes, the managed image whose body updates

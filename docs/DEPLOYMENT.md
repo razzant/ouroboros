@@ -260,7 +260,9 @@ published port without it exposes the whole owner surface. The recipes publish o
 unpublished. Packaging adds no stronger boundary of its own. To publish on another
 address, pass a password of your own and replace `192.168.1.20` with the server's own
 address: the shell refuses this command while the variable is unset or empty, and
-without `--service-ports` only its own `-p` applies.
+without `--service-ports` only its own `-p` applies. Like every one-off below, it
+replaces a running instance of the service, so stop that first (Ctrl-C, or
+`docker compose -f packaging/docker/compose.yaml --profile image stop`).
 
 ```bash
 OUROBOROS_NETWORK_PASSWORD="${OUROBOROS_NETWORK_PASSWORD:?set your own password}" \
@@ -476,7 +478,9 @@ a Compose override file passed as a second `-f`, with absolute paths (relative p
 in an override resolve against the first file's directory). A Settings save during such
 a session keeps the certificate path, so a later start without the mount fails provider
 calls until Extra certificate bundle is cleared in Settings → Host computer → Advanced
-or the mount is back; a lasting service therefore takes the override file.
+or the mount is back; a different bundle saved earlier likewise wins over the flag until
+it is cleared or pointed at the mounted file. A lasting service therefore takes the
+override file.
 
 On a desktop install the same key lives in Settings → Host computer → Advanced. It covers the
 provider calls (model requests, model catalogs, Provider Test, pricing and

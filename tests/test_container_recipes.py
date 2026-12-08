@@ -109,23 +109,27 @@ def test_the_compose_carrier_is_the_one_executable_recipe():
 
 
 _DOORS = ("README.md", "Dockerfile", "docs/DEPLOYMENT.md", "site/index.html", "docs/index.html")
-# In a command position only (a line start after spaces, `#` or `$`; or after `&&`, `;`, `|`): prose naming it is quiet.
-_DOCKER_RUN = re.compile(r"(?:^[ \t]*(?:[#$][ \t]*)*|(?:&&|;|\|)[ \t]*)docker[ \t]+(?:container[ \t]+)?run\b", re.M)
+# A `docker run` followed by a flag is a command wherever it stands (after sudo or an assignment too); prose naming
+# `docker run` is followed by a backtick or a word, and stays quiet.
+_DOCKER_RUN = re.compile(r"\bdocker[ \t]+(?:container[ \t]+)?run[ \t]+-")
 _REFUSES_UNSET = re.compile(r'OUROBOROS_NETWORK_PASSWORD="\$\{OUROBOROS_NETWORK_PASSWORD:\?')
 _PASSES_ON = re.compile(r"(?:-e|--env)[ =]OUROBOROS_NETWORK_PASSWORD(?=\s|$)")
 
 
 def _publications(text: str) -> list:
-    """(port mapping, protected) for each -p/--publish on a docker line, continuations joined. A mapping has a `:`
-    and ends in digits (quotes stripped), so compose's own `-p NAME` is none. Protected: the command refuses to start
-    without the person's own password (`:?`) and passes it on with a valueless `-e`; a printed one is every reader's."""
+    """(published port, protected) for each -p/--publish on a docker line, continuations joined, quotes stripped.
+    Before a compose subcommand `-p` names a project; after `run`/`up`/`create` (and on a plain docker line) it
+    publishes, a bare container port included (Docker then maps it on every interface). Protected: the command refuses
+    to start without the person's own password (`:?`) and passes it on with a valueless `-e`; a printed one is every
+    reader's."""
     found = []
     for line in text.replace("\\\n", " ").splitlines():
         if "docker " in line:
             protected = bool(_REFUSES_UNSET.search(line) and _PASSES_ON.search(line))
-            values = (raw.strip("'\"") for raw in re.findall(r"(?:^|\s)(?:-p|--publish)[ =](\S+)", line))
-            found += [(value, protected) for value in values
-                      if ":" in value and re.search(r"\d(?:/(?:tcp|udp|sctp))?$", value)]
+            head, *tail = re.split(r"\s(?:run|up|create)\s", line, maxsplit=1)
+            scope = tail[0] if tail and "compose" in head else line
+            values = (raw.strip("'\"") for raw in re.findall(r"(?:^|\s)(?:-p|--publish)[ =](\S+)", scope))
+            found += [(value, protected) for value in values if re.search(r"\d(?:/(?:tcp|udp|sctp))?$", value)]
     return found
 
 
@@ -140,6 +144,10 @@ def test_every_door_prints_the_recipe_and_publishes_on_loopback_or_behind_a_pass
     printed = ("OUROBOROS_NETWORK_PASSWORD='shared' docker compose -p lab2 -f packaging/docker/compose.yaml run "
                "-e OUROBOROS_NETWORK_PASSWORD -p \"127.0.0.1:8765:8765\" -p 192.168.1.20:8765:8765 image")
     assert _publications(printed) == [("127.0.0.1:8765:8765", False), ("192.168.1.20:8765:8765", False)]
+    # A bare container port publishes on every interface; an assignment or sudo before a plain launch hides nothing.
+    assert _publications("docker compose -f packaging/docker/compose.yaml run --rm -p 8765 image") == [("8765", False)]
+    assert all(_DOCKER_RUN.search(cmd) for cmd in ("sudo docker run --rm ouroboros-web",
+                                                   'X="${X:?}" docker run --rm -p 8765:8765 ouroboros-web'))
     doors = {door: html.unescape((REPO / door).read_text(encoding="utf-8")) for door in _DOORS}
     for door, text in doors.items():
         assert not _DOCKER_RUN.search(text), door
