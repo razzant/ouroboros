@@ -250,14 +250,16 @@ def test_an_answer_its_asker_does_not_read_now_or_without_a_stored_row_is_carrie
     stub, joined = _asker_tree(tmp_path, monkeypatch)
     if case == "task_not_reading":
         task["_owner_hold"] = True
-    returned, deliver = [], qa._deliver_answer_unlocked
+    returned, raised, deliver = [], [], qa._deliver_answer_unlocked
     monkeypatch.setattr(qa, "_deliver_answer_unlocked", lambda *a, **k: returned.append(deliver(*a, **k)) or returned[-1])
     if case == "carriage_raises":
         def broken(*_a, **_k):
+            raised.append(case)
             raise OSError("the tree could not be read")
         monkeypatch.setattr(owner_relay, "carry_at_receipt", broken)
     assert answer(app).status_code == 200
     joined()
+    assert raised == ([case] if case == "carriage_raises" else []), "the carriage was attempted, and failed, once"
     assert returned == [(False, "awaiting_recipient_read")]
     assert [entry["msg_id"] for entry in drain_owner_entries(tmp_path, "asker")] == ["quiz_answer:asker:q"]
     owed = debt(tmp_path)
@@ -273,6 +275,39 @@ def test_an_answer_its_asker_does_not_read_now_or_without_a_stored_row_is_carrie
     assert entry["host_carried"]["went_to"] == "" and debt(tmp_path).get("read_at")
 
 
+@pytest.mark.parametrize("paused", [True, False], ids=["paused", "not_paused"])
+def test_an_asker_on_its_own_drive_is_judged_by_the_pause_written_on_the_canonical_root(
+        tmp_path, monkeypatch, custody, paused):
+    """A root that runs on its own execution drive keeps its mail there, while my human's Pause is written on the
+    canonical data root, before any queue latch. The answer door reads the Pause where it is written: a paused asker
+    gets its letter in its own store, owed until it reads, and its tree hears nothing, no session framed. The same root
+    not paused reads now, and its tree hears the answer at receipt."""
+    from ouroboros import owner_pause
+    from ouroboros.owner_mailbox import drain_owner_entries
+    from ouroboros.task_results import write_task_result
+    from supervisor.queue_timeouts import _task_drive_for_task
+
+    app, bridge, q, task = runtime(tmp_path, monkeypatch)
+    execution = tmp_path / "execution"
+    execution.mkdir()
+    task.update(drive_root=str(execution), budget_drive_root=str(tmp_path))
+    monkeypatch.setattr(q, "DRIVE_ROOT", tmp_path)
+    monkeypatch.setattr(q, "_task_drive_for_task", _task_drive_for_task)
+    write_task_result(execution, "asker", "running", chat_id=1)
+    stub, joined = _asker_tree(tmp_path, monkeypatch)
+    if paused:  # Pause's own first step: the canonical fence; its queue latch has not landed
+        fence, created = owner_pause.install_fence(tmp_path, "asker", request_id="owner-pause")
+        assert created and owner_pause.fence_closed(fence)
+    assert not q.BUDGET_ROOT_FENCES and td._mail_holder("asker")[1] == ("task_not_reading" if paused else "")
+    assert answer(app).status_code == 200
+    joined()
+    assert [entry["msg_id"] for entry in drain_owner_entries(execution, "asker")] == ["quiz_answer:asker:q"]
+    owed = debt(tmp_path)
+    assert (owed["state"], owed["recipient_task_id"], bool(owed["mailbox_at"])) == ("owed", "asker", True)
+    assert len(_helper_mail(tmp_path)) == (0 if paused else 1)
+    assert sorted(post["run_id"] for post in stub.posts) == ([] if paused else ["run-asker", "run-helper"])
+
+
 ANSWERS = {"press": {"option_index": 1}, "words": {"comment": "use duckdb"},
            "press_and_words": {"option_index": 1, "comment": "exact answer"}}
 
@@ -284,13 +319,15 @@ def test_a_member_of_the_askers_tree_reads_an_answer_carried_at_receipt_as_its_s
     for byte, the frame its open session receives on the wire. Each shows the question; a press, with or without words,
     names the asking task as its label's author; free words name no asking task; and the card's assumption line is the
     frame's own "You continued…": a member's copy is rendered with no reader, so what an answer frame tells a reader
-    other than its asker stays as it was before this carriage (a question of its own)."""
+    other than its asker stays as it was before this carriage (a question of its own). The helper's Safety check lists
+    the answer as carried owner input with the card it answers."""
     import json
     import queue as queues
 
     from ouroboros.loop_round_limits import _drain_incoming_messages
     from ouroboros.owner_quiz import ANSWER_WORDS_ABOVE
     from ouroboros.owner_relay import owner_row_address
+    from ouroboros.owner_words import safety_sources
     from tests._delegate_start_shared import _ctx
 
     app, bridge, q, task = runtime(tmp_path, monkeypatch)
@@ -320,6 +357,9 @@ def test_a_member_of_the_askers_tree_reads_an_answer_carried_at_receipt_as_its_s
         "Question was: Which database?", act,
         "You continued under the assumption: sqlite — judge yourself whether work has moved past the answered fork."])
     assert "\n".join(str(message["content"]) for message in messages) == frame
+    [source] = [item for item in safety_sources(helper) if item.get("msg_id") == owner_row_address(row)]
+    assert source["carried"] is True and source["reply_to"]["address"] == "quiz q of task asker", "Safety: the card"
+    assert "Which database?" in source["reply_to"]["text"]
 
 
 def test_a_secret_outcome_is_never_carried_down_its_askers_tree(tmp_path, monkeypatch, custody):

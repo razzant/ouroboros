@@ -678,7 +678,7 @@ def _deliver_answer_unlocked(
                 _update_delivery(root, asker, quiz_id, {"mailbox_at": utc_now_iso()})
                 written = True
         if written:  # outside the admission lock: a paused, held or queued reader's tree hears it at its drain
-            if not reason:
+            if ordinary and not reason:  # a secret outcome is the host's metadata: never carried
                 _carry_at_receipt(root, recipient, current, block)
             return False, "awaiting_recipient_read"
         # Not admitted: the reader ended, or lives on in another store, while this attempt copied the files (they stay
