@@ -490,7 +490,9 @@ def test_a_blocked_assignment_tick_does_not_reconcile_either_lane(lane, monkeypa
     monkeypatch.setattr(lifecycle, "reconcile_worker_capacity", lambda *_a: reconciled.append("capacity"))
     if blocked_at == "task_money":
         workers.PENDING.append({"id": "money-probe", "type": "task", "depth": 0})
-        monkeypatch.setattr(worker_assignment, "needs_paid_admission", lambda _task: True)
+        # The tick's off-Q answer: the row needs paid admission at the reached limit.
+        monkeypatch.setattr("ouroboros.usage_admission.global_limit_refusals",
+                            lambda works, **_k: dict.fromkeys(works, True))
 
         def unavailable_cost(*_args, **_kwargs):
             blocked()

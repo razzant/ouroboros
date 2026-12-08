@@ -321,6 +321,7 @@ def test_unreadable_authority_parks_the_same_thought_and_only_a_strict_reread_re
     assert "_budget_pause" in parked and "_budget_pause_resume" not in parked
     patch_document(tmp_path, "tech", lambda current: {**current, "billing_group": {**BINDING, "billing_group_id": "tech"}})
     monkeypatch.setattr(state, "budget_remaining", lambda *_a, **_k: 0.0)  # real exhaustion still binds
+    monkeypatch.setattr("ouroboros.usage_admission.global_limit_refusals", lambda works, **_k: dict.fromkeys(works, True))  # its route pays
     assert queue.resume_budget_paused_task("tech")["error"] == "budget_still_exhausted"
     monkeypatch.setattr(state, "budget_remaining", lambda *_a, **_k: 5.0)
     granted = queue.resume_budget_paused_task("tech")

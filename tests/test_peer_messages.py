@@ -310,10 +310,10 @@ def test_claim_2_peer_cannot_be_confirmed_as_owner_and_wakes_follow_place_rules(
 
         # 4. A cost ledger that cannot be read: whether the total budget is spent is unknown, so the same letter is
         # asked for again (503 retry), never heard and never a start.
-        def unreadable(_root):
+        def unreadable(*_args, **_kwargs):
             raise UsageLedgerCorrupt("the usage ledger cannot be read")
 
-        monkeypatch.setattr("ouroboros.usage_admission.global_limit_reached", unreadable)
+        monkeypatch.setattr("ouroboros.usage_admission.global_limit_refusals", unreadable)
         r4 = client.post("/api/letters", json=_msg(letter_id="wake-ledger-1", text="Ledger unreadable"),
                          headers=pair.headers())
         assert r4.status_code == 503, r4.text

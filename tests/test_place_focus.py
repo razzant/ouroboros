@@ -482,18 +482,23 @@ def test_new_host_payload_captures_before_attention(focus, monkeypatch, state, f
 
 
 def _spend(monkeypatch, model, spent, local=""):
-    """The focus's route (the consciousness slot) and the door's read of the total budget: True spent, False room,
-    None a ledger that cannot be read."""
+    """The focus's route (the consciousness slot) and the total budget the door's one question reads
+    (``usage_admission.global_limit_refuses``): True spent (the live limit reached: a zero allowance), False room,
+    None a ledger that cannot be read. The tariff catalog is a fresh process's, counted, never the network
+    (``vendor/free-model`` bills $0 at every length)."""
     from ouroboros.usage_ledger import UsageLedgerCorrupt
+    from tests._usage_store_testing import FREE_TARIFFS, fresh_tariff_reads
 
-    def reached(_root):
-        if spent is None:
-            raise UsageLedgerCorrupt("the usage ledger cannot be read")
-        return spent
+    def unreadable(*_args, **_kwargs):
+        raise UsageLedgerCorrupt("the usage ledger cannot be read")
 
     monkeypatch.setenv("OUROBOROS_MODEL_CONSCIOUSNESS", model)
     monkeypatch.setenv("USE_LOCAL_CONSCIOUSNESS", local)
-    monkeypatch.setattr("ouroboros.usage_admission.global_limit_reached", reached)
+    if spent is None:
+        monkeypatch.setattr("ouroboros.usage_admission.global_limit_refusals", unreadable)
+    elif spent:
+        monkeypatch.setattr("ouroboros.settings_setup_contract.resolve_total_budget_usd", lambda: 0.0)
+    return fresh_tariff_reads(monkeypatch, FREE_TARIFFS)
 
 
 def _place_attention(root):
@@ -506,10 +511,11 @@ def _place_attention(root):
 
 
 @pytest.mark.parametrize("model,local,spent,expected", [
-    ("openai/gpt-5.2", "", True, "heard"),  # an API focus at a spent budget: heard, final
+    ("openai/gpt-5.2", "", True, "heard"),  # an API focus at a spent budget (no tariff answers): heard, final
+    ("vendor/free-model", "", True, "message"),  # a $0 tariff, read once at the door: it starts at the limit
     ("claudexor::codex=gpt-6-astra", "", True, "message"),  # a subscription focus still starts
     ("local-model", "true", True, "message"),  # so does one on the local lane
-    ("openai/gpt-5.2", "", False, "message"),  # room left: the paid focus starts as before
+    ("openai/gpt-5.2", "", False, "message"),  # room left: the paid focus starts as before, no tariff read
     ("openai/gpt-5.2", "", None, "retry"),  # unknown is no answer: a typed retry, never heard, never a start
 ])
 @pytest.mark.usefixtures("lone_host_world")  # its Host serves alone over the focus root
@@ -522,7 +528,7 @@ def test_a_spent_total_budget_hears_a_paid_wake_and_starts_a_free_one(focus, mon
     from ouroboros.presence_runner import presence_turn_task_id
     from ouroboros.task_results import load_task_result
     root, _place, admission, event = focus
-    _spend(monkeypatch, model, spent, local)
+    tariffs = _spend(monkeypatch, model, spent, local)
     async def authenticated(*_args):
         return "bridge", {}
     monkeypatch.setattr(host_service, "_authenticated", authenticated)
@@ -548,6 +554,8 @@ def test_a_spent_total_budget_hears_a_paid_wake_and_starts_a_free_one(focus, mon
     else:
         assert answers[0].status_code == 200 and answers[0].json()["outcome"] == "message", answers[0].text
         assert len(calls) == 1 and attention[event.source_event_id] is None
+    # The door reads a tariff only at a spent budget, only for a route a catalog prices, once a process.
+    assert [read[0] for read in tariffs.reads] == ([model] if spent and "/" in model and "::" not in model else [])
 
 
 @pytest.mark.usefixtures("lone_host_world")  # its Host serves alone over the focus root

@@ -367,11 +367,16 @@ def test_smart_update_routes_conflicting_plan_to_assisted(monkeypatch):
 
 
 def test_assisted_update_refuses_before_mutation_when_budget_is_exhausted(monkeypatch):
+    from tests._usage_store_testing import fresh_tariff_reads
+
+    fresh_tariff_reads(monkeypatch)  # #5062: a door at the spent limit reads this test's own empty catalog
+
     import supervisor.git_ops as git_ops
     import supervisor.state as state
 
     monkeypatch.setattr(state, "load_state", lambda: {})
     monkeypatch.setattr(state, "budget_remaining", lambda *_args, **_kwargs: 0.0)
+    monkeypatch.setattr("ouroboros.settings_setup_contract.resolve_total_budget_usd", lambda: 0.0)  # the live limit too
     monkeypatch.setattr(control, "_respawn_workers_after_failed_update", lambda: None)
     monkeypatch.setattr(
         git_ops,
@@ -461,9 +466,9 @@ def test_assisted_update_admits_and_prices_the_selected_review_seat(monkeypatch,
     from ouroboros.review_execution import ReviewRouteKind
     from ouroboros.review_substrate import ReviewSlot
     from ouroboros.tools.review_admission import managed_update_wave_estimate
-    from supervisor import state, worker_assignment
+    from supervisor import state
 
-    monkeypatch.setattr(worker_assignment, "needs_paid_admission", lambda task: False)
+    monkeypatch.setattr("ouroboros.usage_admission.needs_paid_admission", lambda *_a, **_k: False)
     monkeypatch.setattr(state, "DRIVE_ROOT", tmp_path)
     monkeypatch.setattr(state, "TOTAL_BUDGET_LIMIT", 0.0)
     monkeypatch.setenv("OUROBOROS_OR_PROVIDER", "")
@@ -484,6 +489,28 @@ def test_assisted_update_admits_and_prices_the_selected_review_seat(monkeypatch,
     event = managed_update_wave_estimate(0.0)
     assert event["estimated_wave_usd"] == estimate
     assert event["unpriced_slots"] == int(estimate is None) and event["session_slots"] == 1
+
+
+@pytest.mark.parametrize(("seat", "pays"), [("vendor/free-model", False), ("vendor/paid-model", True)])
+def test_assisted_update_reads_a_cold_seat_tariff_on_its_request_thread(monkeypatch, tmp_path, seat, pays):
+    """#5062: at a reached limit the assisted update reads, on its own request thread, the tariff of an API reviewer
+    seat this process does not hold: an all-$0 seat is admitted, a positive one refuses; nothing else reads one."""
+    import threading
+    from ouroboros import reviewer_slot_config
+    from ouroboros.review_substrate import ReviewSlot
+    from supervisor import state
+    from tests._usage_store_testing import FREE_TARIFFS, fresh_tariff_reads
+
+    tariffs = fresh_tariff_reads(monkeypatch, FREE_TARIFFS)
+    monkeypatch.setattr(state, "DRIVE_ROOT", tmp_path)
+    monkeypatch.setattr(state, "TOTAL_BUDGET_LIMIT", 0.0)  # the wave's own global axis: reached
+    monkeypatch.setattr("ouroboros.settings_setup_contract.resolve_total_budget_usd", lambda: 0.0)  # the live limit
+    monkeypatch.setenv("OUROBOROS_MODEL", "claudexor::codex=gpt-6-astra")  # Main, its resolver, runs free
+    monkeypatch.setenv("OUROBOROS_OR_PROVIDER", "")
+    monkeypatch.setattr(reviewer_slot_config, "review_pool_slots",
+                        lambda: [ReviewSlot("critic", seat, use_local=False, processing_preference="")])
+    assert control._assisted_update_pays() is pays
+    assert [(model, thread) for model, thread, _q in tariffs.reads] == [(seat, threading.current_thread().name)]
 
 
 @pytest.mark.parametrize(("pool", "wave"), [

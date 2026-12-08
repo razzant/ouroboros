@@ -177,8 +177,12 @@ def test_known_money_below_two_dollars_admits_and_only_exhaustion_refuses(tmp_pa
     from supervisor import queue
     from supervisor import state as supervisor_state
 
+    from tests._usage_store_testing import fresh_tariff_reads
+
     pending, notices, ctx = _owner_campaign(tmp_path, monkeypatch)
     monkeypatch.setattr(supervisor_state, "TOTAL_BUDGET_LIMIT", 5.0)
+    monkeypatch.setenv("TOTAL_BUDGET", "5")  # the live limit the one question reads, the same $5
+    tariffs = fresh_tariff_reads(monkeypatch)  # no catalog answers Main's tariff: unknown, so paid
     _settle(tmp_path, "earlier-work", 3.50)
     assert supervisor_state.budget_remaining({}, strict=True) == pytest.approx(1.50)
     _admit_and_finish_cycle(tmp_path, pending, ctx, "completed_without_commit")  # costs $0.10
@@ -191,7 +195,10 @@ def test_known_money_below_two_dollars_admits_and_only_exhaustion_refuses(tmp_pa
     assert (snapshot["status"], snapshot["campaign"]["status"], snapshot["enabled"]) == ("budget_blocked", "active", True)
     assert notices == []
 
+    assert tariffs.settled() and all(thread == "pricing-warm" for _model, thread, _q in tariffs.reads)  # off the tick
+
     monkeypatch.setattr(supervisor_state, "TOTAL_BUDGET_LIMIT", 6.0)
+    monkeypatch.setenv("TOTAL_BUDGET", "6")
     queue.enqueue_evolution_task_if_needed()
     assert [row["metadata"]["evolution_transaction"]["cycle"] for row in pending] == [2]
 

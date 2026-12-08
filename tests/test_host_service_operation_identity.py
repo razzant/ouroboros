@@ -27,6 +27,7 @@ def direct_budget_refusal(tmp_path, monkeypatch):
     [spare] = isolate_lane_pool(monkeypatch, tmp_path, event_q=SimpleQueue())
     monkeypatch.setattr(state, "load_state", lambda: {})
     monkeypatch.setattr(state, "budget_remaining", lambda _state, *, strict: 0)
+    monkeypatch.setattr("supervisor.worker_assignment.needs_paid_admission", lambda _task: True)  # the gate's answer
     return SimpleNamespace(agent=agent, spare=spare)
 
 

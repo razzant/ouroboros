@@ -3,8 +3,8 @@
 Readers that decide whether money may be committed, kept beside each other
 because each must see the same axes the reservation itself checks
 (``usage_accounting.reserve_attempt``): the review wave's whole-wave fit, the
-reached global limit a door weighs before it opens new paid work
-(``global_limit_reached``) and the whole-work BILLING GROUP (owner Batch4 2A).
+one question every door asks before it opens new work at a reached global limit
+(``global_limit_refusals``) and the whole-work BILLING GROUP (owner Batch4 2A).
 
 The group is the one piece of monetary continuity across an owner's Continue:
 a new root admitted by Continue keeps its own genuine task/root/parent ids,
@@ -45,8 +45,9 @@ from ouroboros.usage_ledger import (
 import logging
 import math
 import pathlib
+import time
 from dataclasses import replace
-from typing import Any, Callable, Dict, Optional, Sequence
+from typing import Any, Callable, Dict, Mapping, Optional, Sequence, Tuple
 from ouroboros.task_store import patch_document
 
 log = logging.getLogger(__name__)
@@ -569,12 +570,15 @@ def _per_slot(value: Any, count: int) -> list:
     return [value] * count
 
 
-def projected_pricing_request(model, preference, resolve_target_for_model, *, review=False, use_local=None, **sizes):
+def projected_pricing_request(model, preference, resolve_target_for_model, *, review=False, use_local=None,
+                              server_web=False, **sizes):
     """Price the adapter's projected carrier on its resolved connection, before a physical request exists.
 
     ``use_local`` is the seat's own locality: True prices the local lane's own request (``llm_local``), False the
     remote route; None (no seat fact) leaves a review route the resolver reads as local unpriced. The projected
-    carrier bounds the adapter's routing without a transcript; a review projection reads only cached tariffs."""
+    carrier bounds the adapter's routing without a transcript; a review projection reads only cached tariffs.
+    ``server_web``: a loop round whose task allows the network, which an OpenRouter sender gives its configured
+    server web search (``llm_openai_compatible._openrouter_main_web_search_tool``), an add-on no tariff bounds."""
     from ouroboros.llm_attempt import ConnectionUnavailable
     from ouroboros.llm_routing import (
         _resolver_route, apply_processing_preference, attempt_pricing_fields, openrouter_chat_routing,
@@ -600,9 +604,13 @@ def projected_pricing_request(model, preference, resolve_target_for_model, *, re
     target = {**target, "processing_preference": tier}
     payload = {"model": target.get("resolved_model")}
     if provider == "openrouter":
+        from ouroboros.llm_openai_compatible import _OpenAICompatibleLaneMixin
+
         routing = openrouter_chat_routing(target, messages=None)
         if routing:
             payload["extra_body"] = {"provider": routing}
+        if server_web and (tool := _OpenAICompatibleLaneMixin._openrouter_main_web_search_tool()):
+            payload["tools"] = [tool]
     apply_processing_preference(target, payload)
     submitted = submitted_processing_mode(target, payload)
     if review and tier and not submitted:
@@ -645,7 +653,7 @@ def review_slot_wave_fields(slots: Sequence) -> dict:
             "session_slots": len(slots) - len(api)}
 
 
-def _review_wave_money(drive_root, scope, *, root_limit, root_source, global_limit, needs_paid, unpriced_seats):
+def _review_wave_money(drive_root, scope, *, root_limit, root_source, global_limit, needs_paid, cash_seats):
     """One bounded money observation of every wave fence; pricing and lineage lookup run before it."""
     from ouroboros import usage_accounting as ua
     from ouroboros import usage_store
@@ -706,14 +714,15 @@ def _review_wave_money(drive_root, scope, *, root_limit, root_source, global_lim
                         or group_limit is not None and view.exceeds_limit(group_limit, billing_group_id=group))
         global_detail, global_room = observed(view.summary(), global_limit, None, "global_")
 
-        # Whether THIS wave can draw the global wallet — evaluated once and only when the wallet is reached.
+        # Whether THIS wave can draw the global wallet — evaluated once and only when the wallet is reached. A $0 or
+        # unknown seat's own settled model cash decides as it does at its reservation (``_paid_at_limit``).
         paid_wave: Optional[bool] = None
 
         def wave_needs_paid_admission() -> bool:
             nonlocal paid_wave
             if paid_wave is None:
-                paid_wave = bool(needs_paid or any(ua._paid_at_limit(view, provider, None, model)
-                                                    for provider, model in unpriced_seats))
+                paid_wave = bool(needs_paid or any(ua._paid_at_limit(view, provider, bound, model)
+                                                    for provider, model, bound in cash_seats))
             return paid_wave
 
         global_reached = global_limit is not None and view.exceeds_limit(global_limit)
@@ -766,6 +775,7 @@ def review_wave_admission(
     resolve_target_for_model: Optional[Callable[[str], Optional[dict]]] = None,
     use_local: Optional[bool] | Sequence[Optional[bool]] = None,
     session_slots: int = 0,
+    fetch_tariffs: bool = False,
 ) -> Dict[str, Any]:
     """Read-only wave admission on the reservation's own known-spend rule.
 
@@ -789,7 +799,8 @@ def review_wave_admission(
     has no API estimate but still checks the root and original-group limits; an empty wave checks nothing.
     Review API seats use the default LLMClient's resolver. A caller using a different client
     supplies its bound resolver. Preflight reads only cached tariffs; the older
-    ``allow_live_fetch`` argument remains accepted for existing callers.
+    ``allow_live_fetch`` argument remains accepted for existing callers. ``fetch_tariffs`` lets one
+    binding door on its own thread (the assisted update) read a seat's tariff it does not hold.
     """
     from ouroboros import usage_accounting as ua
 
@@ -835,7 +846,7 @@ def review_wave_admission(
         def disclosed_usd(amount: float) -> float:
             return amount if 0.0 < amount < 1e-6 else round(amount, 6)
         needs_paid = False
-        slot_bounds, unpriced_seats = [], []
+        slot_bounds, unpriced_seats, cash_seats = [], [], []
         for index, model in enumerate(models):
             seat_scope = base_scope
             if str(seat_categories[index] or ""):
@@ -850,9 +861,14 @@ def review_wave_admission(
                     prompt_tokens_estimate=max(0, int(chars[index] or 0)) // 4,
                     max_completion_tokens=max(0, int(outputs[index] or 0)), task_id=str(task_id or ""),
                 )
-                bound = ua._reservation_cost(request)
+                if fetch_tariffs:  # the one binding door that reads on its own thread
+                    request = replace(request, allow_live_fetch=True)
+                bound = (ua._reservation_cost(request, allow_ordinary_lookup=True) if fetch_tariffs
+                         else ua._reservation_cost(request))
             needs_paid = needs_paid or ua.paid_admission(request.provider, bound)
             slot_bounds.append(None if bound is None else disclosed_usd(float(bound)))
+            if bound is None or float(bound) <= 0:
+                cash_seats.append((request.provider, request.model, bound))
             if bound is None:
                 # Unknown contributes no invented price and remains explicitly counted.
                 unpriced_seats.append((request.provider, request.model))
@@ -864,7 +880,7 @@ def review_wave_admission(
         else:
             result.update(_review_wave_money(drive_root, bound_scope, root_limit=root_limit_usd,
                                              root_source=root_limit_source, global_limit=global_limit_usd,
-                                             needs_paid=needs_paid, unpriced_seats=unpriced_seats))
+                                             needs_paid=needs_paid, cash_seats=cash_seats))
             if result["binding_axis"] is None:
                 return result
         result.update(slot_bounds=slot_bounds, unpriced_slots=len(unpriced_seats))
@@ -929,28 +945,182 @@ def current_usage_projection(
 
 
 def global_limit_reached(drive_root: pathlib.Path | str | None = None) -> bool:
-    """Whether KNOWN spend on this root's ledger has reached the live GLOBAL limit (none set: never), the fact a
-    door weighs ``usage_accounting.paid_admission`` against before it opens new work. It is the reservation's own
-    predicate (``exceeds_limit`` under ``resolve_total_budget_usd``) in any process, never a supervisor global.
-    The display read may only admit: a reached limit, or no answer within its wait, is decided on the exact read,
-    which reads the live limit inside its own transaction as the reservation does, so a limit raised meanwhile counts.
+    """Whether KNOWN spend on this root's ledger has reached the live GLOBAL limit (none set: never). It is the
+    reservation's own predicate (``exceeds_limit`` under ``resolve_total_budget_usd``) in any process, never a
+    supervisor global: a quick display read may only admit, then the deciding read (``_deciding_read``) decides.
     An unreadable ledger raises: unknown is neither room nor a spent budget, and the caller says so."""
-    from ouroboros import usage_accounting as ua, usage_store
+    from ouroboros import usage_accounting as ua
+
+    root = ua._drive_root(drive_root)
+    return _limit_may_be_reached(root) and _deciding_read(root, lambda _txn, reached: reached)
+
+
+def _limit_may_be_reached(root: pathlib.Path) -> bool:
+    """The quick display read of the live GLOBAL limit. It may only admit: False is known spend below the limit, or no
+    limit; a reached limit, or no answer within the display wait, is left to the deciding read."""
+    from ouroboros import usage_store
     from ouroboros.settings_setup_contract import resolve_total_budget_usd
 
     configured = resolve_total_budget_usd()
     if configured is None:
         return False
-    root = ua._drive_root(drive_root)
     try:
         with usage_store.read(root, allow_stale=True) as txn:
-            if not txn.exceeds_limit(max(0.0, configured)):
-                return False
+            return txn.exceeds_limit(max(0.0, configured))
     except UsageLockUnavailable:
-        pass  # no answer within the display wait: the exact read below decides
-    with usage_store.read(root) as txn:
-        configured = resolve_total_budget_usd()  # the live limit at the deciding read
-        return configured is not None and txn.exceeds_limit(max(0.0, configured))
+        return True
+
+
+def _deciding_read(root: pathlib.Path, decide: Callable[[Any, bool], Any]) -> Any:
+    """One exact snapshot decides with the live limit, as the reservation does: ``decide(txn, reached)``. The limit is
+    read before the snapshot is pinned and again inside it; a change (an owner's save between the two) pins again
+    within this read's one deadline, so a limit is never paired with spend from another moment. A limit that keeps
+    moving past that deadline is ``UsageLockUnavailable``, each door's typed retry (#5062, D2)."""
+    from ouroboros import usage_store
+    from ouroboros.settings_setup_contract import resolve_total_budget_usd
+
+    deadline = time.monotonic() + USAGE_LOCK_TIMEOUT_SEC
+    while time.monotonic() < deadline:
+        before = resolve_total_budget_usd()
+        with usage_store.hold(root, write=False, remaining_sec=lambda: max(0.0, deadline - time.monotonic())) as txn:
+            configured = resolve_total_budget_usd()
+            if configured == before:
+                return decide(txn, configured is not None and txn.exceeds_limit(max(0.0, configured)))
+    raise UsageLockUnavailable("the total budget changed while the deciding read was pinned", reason="contention")
+
+
+def _display_read(root: pathlib.Path, decide: Callable[[Any, bool], Any]) -> Any:
+    """A display's one read of the same facts (the short display wait, then ``UsageLockUnavailable``)."""
+    from ouroboros import usage_store
+    from ouroboros.settings_setup_contract import resolve_total_budget_usd
+
+    configured = resolve_total_budget_usd()
+    with usage_store.read(root, allow_stale=True) as txn:
+        return decide(txn, configured is not None and txn.exceeds_limit(max(0.0, configured)))
+
+
+# ---- the one paid-at-limit question every door asks (owner 2A, 04.11; #5062) ------------------------------------
+
+READS = ("fetch", "warm", "cache")  # what a caller may do for a tariff its process does not hold fresh
+_READING = object()  # a ``warm`` read of the tariff is in flight
+TARIFF_READING = "tariff_reading"  # a loop door's typed answer while that read is in flight: asked again next tick
+
+
+def task_route(task: Mapping[str, Any]) -> Tuple[str, bool, str, bool]:
+    """The route a task's next call opens on, as its worker resolves it: ``(model, use_local, processing preference,
+    server web search)``. A delegated child's frozen row selects it (``subagent_runtime.configured_actor_route``),
+    never Main; a late report's author names its own (``route_choice.bind_task_route``); the tier is the work's
+    own for that destination; server web search is what its contract allows a loop round (an OpenRouter send then
+    carries the add-on). A continuation saved on another route is answered by its first reservation."""
+    from types import SimpleNamespace
+    from ouroboros import route_choice
+    from ouroboros.extension_late_result import return_processing_preference
+    from ouroboros.loop_budget import _server_web_allowed_by_task
+    from ouroboros.model_slots import route_binding, task_model_binding, task_processing_preference
+    from ouroboros.provider_models import provider_for_model
+
+    metadata = dict(task.get("metadata") or {}) if isinstance(task.get("metadata"), Mapping) else {}
+    actor = task.get("configured_subagent")
+    if str(task.get("delegation_role") or "").lower() == "subagent" and isinstance(actor, dict):
+        from ouroboros.subagent_runtime import configured_actor_route, validate_subagent_snapshot
+        from ouroboros.supervisor_route import validate_cognitive_route
+
+        model, local = configured_actor_route(validate_subagent_snapshot(actor),
+                                              validate_cognitive_route(task.get("parent_cognitive_route")))
+        metadata = {**metadata, "model": model, "use_local_model": local}
+    ctx = SimpleNamespace(task_metadata=metadata, primary_route=None)
+    route_choice.bind_task_route(ctx, metadata, presence=bool(task.get("_presence_turn")),
+                                 admission_author=task.get("admission_author"))
+    model, local, _choice = route_choice.open_route(ctx, None)
+    local = provider_for_model(model, use_local=local) == "local"
+    work = {**task, "task_metadata": metadata}
+    role = task_model_binding(work)[0]
+    late = return_processing_preference(SimpleNamespace(tools=SimpleNamespace(_ctx=ctx)))
+    tier = late if late is not None else task_processing_preference(
+        work, model_role=role, route=lambda: route_binding(model, local, role))
+    contract = task.get("task_contract") or metadata.get("task_contract") or {}
+    return model, local, tier, _server_web_allowed_by_task(SimpleNamespace(task_contract=contract))
+
+
+def _route_evidence(route: Tuple[str, bool, str, bool], read: str) -> tuple:
+    """``(request, bound)`` of the route's projected first call on its resolved connection: the bound is the
+    reservation's for every size at once (``pricing.zero_tariff`` over its own rows), 0.0 for a zero tariff, ``inf``
+    for a known paid one, None unknown, ``_READING`` while a ``warm`` read is in flight. A route that does not bind its
+    connection raises: it pays, never passing as an unbilled subscription."""
+    from ouroboros import pricing
+    from ouroboros._usage_cache_splits import reservation_cache_write
+    from ouroboros.llm_routing import resolve_target
+
+    model, local, tier, server_web = route
+    target = None if local else resolve_target(model)
+    request = projected_pricing_request(model, tier, lambda _route: target, use_local=local, server_web=server_web)
+    if not local and request.model != target.get("usage_model"):
+        raise ValueError(f"the route {model!r} does not bind its connection")
+    if request.force_unknown_reservation or request.provider_reported_cost_only:  # ``_reservation_cost``'s unknowns
+        return request, None
+    shape = {"provider": request.provider,
+             "processing_mode": "ordinary" if request.estimate_ordinary_pool else request.submitted_processing_mode}
+    zero = pricing.zero_tariff(request.model, routing_pinned=request.provider_routing_pinned, allow_live_fetch=read == "fetch",
+                               cache_ttl=reservation_cache_write(request), **shape)
+    if zero is None and read == "warm" and pricing.tariff_read_pending(request.model, warm=True, **shape):
+        return request, _READING
+    return request, None if zero is None else 0.0 if zero else math.inf
+
+
+def global_limit_refusals(works: Mapping[Any, Any], *, root: Any = None, read: str = "cache") -> Dict[Any, Optional[bool]]:
+    """Owner 2A at a door, for each work (a task row, or a ``task_route`` tuple) by its key: True when the reached
+    GLOBAL limit refuses its next call (the call needs paid admission, ``usage_accounting._paid_at_limit``), False
+    when it runs (room left, or the call is free by the reservation's own evidence), None when its tariff is still
+    being read (``read="warm"``: a supervisor-loop door skips that work this tick).
+
+    One deciding view: a quick display read first (room: no tariff is read at all); then the tariffs, outside the
+    ledger; then one exact read (``_deciding_read``) decides the limit and each route's settled model cash together.
+    ``read`` is what the caller may do for a tariff this process does not hold fresh: ``fetch`` reads it on this
+    thread (joining a read in flight), ``warm`` starts one background read, ``cache`` (a display) reads nothing and
+    decides on one display read. An unreadable ledger raises; each door keeps its own typed outcome for it."""
+    from ouroboros import usage_accounting as ua
+
+    if read not in READS:
+        raise ValueError(f"unknown tariff read: {read!r}")
+    root = ua._drive_root(root)
+    if read != "cache" and not _limit_may_be_reached(root):
+        return dict.fromkeys(works, False)
+    evidence: Dict[Any, Any] = {}
+    routes: Dict[tuple, tuple] = {}  # each distinct route is priced once
+    for key, work in works.items():
+        try:
+            route = work if isinstance(work, tuple) else task_route(work)
+            evidence[key] = routes[route] = routes.get(route) or _route_evidence(route, read)
+        except Exception:
+            log.warning("The route of %s is unresolved; at the reached limit it pays", key, exc_info=True)
+            evidence[key] = None
+
+    def decide(txn: Any, reached: bool) -> Dict[Any, Optional[bool]]:
+        return {key: reached and (True if evidence[key] is None else None if evidence[key][1] is _READING
+                                  else ua._paid_at_limit(txn, evidence[key][0].provider, evidence[key][1],
+                                                         evidence[key][0].model)) for key in works}
+
+    return (_display_read if read == "cache" else _deciding_read)(root, decide)
+
+
+def global_limit_refuses(work: Any, *, root: Any = None, read: str = "cache") -> Optional[bool]:
+    """``global_limit_refusals`` for one work: a task row (its route resolved here) or a ``task_route`` tuple."""
+    return global_limit_refusals({"": work}, root=root, read=read)[""]
+
+
+def needs_paid_admission(work: Any, *, root: Any = None) -> bool:
+    """The one question for one work (a task row, on its payer root, or a ``task_route`` tuple) on a thread that may
+    read its tariff: the worker's start gate (``agent._prepare_task_start``, through ``supervisor.worker_assignment``),
+    the loop's next round, the assisted update. An answer that cannot be read keeps the money stop (True). The
+    supervisor loop's own doors never call it: they answer off the queue lock and read no network."""
+    if root is None and isinstance(work, Mapping):
+        root = work.get("budget_drive_root")
+    try:
+        return global_limit_refuses(work, root=root, read="fetch") is not False
+    except Exception:
+        log.warning("The money of %s could not be read; the money stop holds it",
+                    work.get("id") if isinstance(work, Mapping) else work, exc_info=True)
+        return True
 
 
 def _task_money_snapshot_in_txn(txn: Any, fields: Dict[str, Any], root_id: str) -> Dict[str, Any]:

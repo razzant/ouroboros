@@ -194,21 +194,21 @@ def decide_attention(root: Path, admission, event, task: Mapping | None = None, 
 
 def allowance_attention(root: Path, task: Mapping | None = None) -> tuple[str, dict]:
     """A wake's own money questions. With ``task``, the built focus this wake would start, the total budget comes
-    first: spent while that focus's route needs paid admission (``worker_assignment.needs_paid_admission``, the
-    rule the queue and the own wake ask) is heard, final; a ledger that cannot be read is a retry, never heard and
-    never a start. Without ``task`` no total-budget question is asked. Then the allowance: focus while it is
-    available, else retry at its reset."""
+    first: owner 2A's one question (``usage_admission.global_limit_refuses``, the rule every door and the
+    reservation ask), read on this request's thread, which may read its tariff and joins a read already in flight.
+    Refused (spent, and its next call needs paid admission) is heard, final; a ledger that cannot be read is a retry,
+    never heard and never a start. Without ``task`` no total-budget question is asked. Then the allowance: focus
+    while it is available, else retry at its reset."""
     if task is not None:
-        from ouroboros.usage_admission import global_limit_reached
-        from supervisor.worker_assignment import needs_paid_admission
+        from ouroboros.usage_admission import global_limit_refuses
 
         try:
-            spent = global_limit_reached(root)
+            refused = global_limit_refuses(task, root=root, read="fetch")
         except Exception as exc:  # noqa: BLE001 - every unreadable ledger is the one typed retry
             logging.getLogger(__name__).warning("The total budget could not be read for a new focus at a place's "
                                                 "door (%s: %s)", type(exc).__name__, exc)
             return "retry", {"reason": COST_ACCOUNTING_UNAVAILABLE, "retry_after": 60}
-        if spent and needs_paid_admission(task):
+        if refused:
             return "silent", {"reason": BUDGET_EXHAUSTED}
     allowance = presence_admission.focus_allowance(root)
     if allowance.get("status") != "available":

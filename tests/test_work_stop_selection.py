@@ -91,7 +91,12 @@ def test_owner_panic_selection_of_a_saved_checkpoint(gateway, monkeypatch, dispa
     eb.hold_budget_row(sibling, reason=eb.HOLD_OWNER_RESTART)
     q.PENDING.extend((selected, sibling))
     saved_sibling = copy.deepcopy(sibling)
-    assert needs_paid_admission(selected)
+    with monkeypatch.context() as spent:  # at a reached limit its route needs paid admission (no catalog answers)
+        spent.setattr("ouroboros.settings_setup_contract.resolve_total_budget_usd", lambda: 0.0)
+        from tests._usage_store_testing import fresh_tariff_reads
+
+        fresh_tariff_reads(spent)  # this test's own empty caches, never another test's rows or the network
+        assert needs_paid_admission(selected)
     token = panic_hold_id(selected)
     assert token
     reads = []
@@ -136,6 +141,8 @@ def test_owner_panic_selection_of_a_saved_checkpoint(gateway, monkeypatch, dispa
 
     # Worker assignment runs its own paid gate; the owner's grant is not a reservation.
     monkeypatch.setattr(state, "budget_remaining", lambda *_a, **_kw: 5.0 if dispatch_room else 0.0)
+    monkeypatch.setattr("ouroboros.usage_admission.global_limit_refusals",  # the tick's off-Q answer: its route pays
+                        lambda works, **_k: dict.fromkeys(works, not dispatch_room))
     sent = []
     _idle_worker(workers, sent)
     workers.assign_tasks()

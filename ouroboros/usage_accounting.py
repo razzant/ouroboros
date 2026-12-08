@@ -617,19 +617,21 @@ _SUBSCRIPTION_OR_LOCAL = frozenset({"claudexor", "local"})  # the owned subscrip
 
 def paid_admission(provider: Any, bound: Any, *, billed: bool = False) -> bool:
     """Whether one attempt needs PAID admission, the only kind a reached GLOBAL limit refuses
-    (owner 2A, 04.11; BIBLE P8). A known price decides: positive pays, a known $0 does not. An
-    unknown price pays on every API provider; on the subscription engine or the local lane it does
-    not, unless that route's own receipts already carried cash (``billed``: refused from the next
-    call). The ledger keeps an unknown price unknown either way."""
-    if bound is not None:
-        return float(bound) > 0
-    return billed or str(provider or "").strip().lower() not in _SUBSCRIPTION_OR_LOCAL
+    (owner 2A, 04.11; BIBLE P8). A known positive price pays. A known $0 does not, nor does an
+    unknown price on the subscription engine or the local lane (on every API provider it pays),
+    unless that route's own receipts already carried cash (``billed``: refused from the next call,
+    so a tariff that turns paid overshoots by one call). The ledger keeps an unknown price unknown."""
+    if billed or bound is not None and float(bound) > 0:
+        return True
+    return bound is None and str(provider or "").strip().lower() not in _SUBSCRIPTION_OR_LOCAL
 
 
 def _paid_at_limit(view: Any, provider: Any, bound: Any, model: Any) -> bool:
-    """``paid_admission`` inside the money transaction; a route's evidence is its model summary's settled cash."""
-    unpriced_free = bound is None and str(provider or "").strip().lower() in _SUBSCRIPTION_OR_LOCAL
-    return paid_admission(provider, bound, billed=unpriced_free and view.bucket("model", str(model or "")).cash[0] > 0)
+    """``paid_admission`` inside the money transaction; a route's evidence is its model summary's settled cash, read
+    where it can decide: a known $0, or an unknown price on the subscription engine or the local lane."""
+    free = (bound is None and str(provider or "").strip().lower() in _SUBSCRIPTION_OR_LOCAL
+            or bound is not None and float(bound) <= 0)
+    return paid_admission(provider, bound, billed=free and view.bucket("model", str(model or "")).cash[0] > 0)
 
 
 def _check_dispatch_fences(scope: UsageScope, root: pathlib.Path) -> None:
