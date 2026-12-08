@@ -15,7 +15,7 @@ wire_env, sleeps = stream.wire_env, stream.sleeps
 
 def test_api_history_selects_original_identity_and_observed_call_accounts(tmp_path):
     from ouroboros import store
-    from ouroboros.swarm_receipt_sources import _usage
+    from ouroboros.swarm_receipt_sources import _measurements, _usage
     from ouroboros.usage_store import hold
 
     task = {"id": "root", "configured_subagent": {"selected_subagent_id": "worker",
@@ -33,7 +33,8 @@ def test_api_history_selects_original_identity_and_observed_call_accounts(tmp_pa
     assert row["dispatched"] == row["answer_received"] == 1
     assert row["usable_verdict"] == 0  # execution text does not claim a review verdict
     with store.open_store(tmp_path, write=False) as txn:
-        observed = list(txn.set_rows(metrics.set_name("swarm_actors", "root")).values())
+        observed = _measurements(txn, ["root"])
+    assert [event["producer_id"] for event in observed] == ["call:call-one"]  # the fallback model's call is not this row's
     usage, _ = _usage(tmp_path, "root", observed)
     assert usage[0]["actor_id"] == "task:root"
     assert usage[0]["requested_profile"] == "chosen"

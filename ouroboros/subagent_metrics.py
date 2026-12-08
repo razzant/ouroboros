@@ -132,10 +132,9 @@ def _projection(root, events):
         if event.get("row_id"):
             address = _group(event)
             put(address, fold(values.get(address), event, previous))
-        put((PRODUCERS, producer), event)
+        put((PRODUCERS, producer), event)  # the one home: the tree receipt reads it by task
         if event.get("task_id"):
             tasks.add(event["task_id"])
-            put((set_name("swarm_actors", event["task_id"]), producer), event)
     return updates, observed, tasks
 
 

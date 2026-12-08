@@ -212,6 +212,54 @@ def test_sleep_selection_and_actual_wake_produce_only_observed_edges(tmp_path, m
     assert not any(e["from"] == "task:child" for e in swarm_receipt_sources._wait_edges(actors, waits))
 
 
+def test_tree_receipt_reads_measurement_producers_by_task_through_their_index(tmp_path):
+    """One home for a measurement: the receipt reads the producers of the tree's tasks (call, run and review, with
+    their account bindings) by task and first write through the index, never a scan; a body SQLite cannot read
+    as JSON still counts; no per-task copy is written and another tree's producer stays out."""
+    import math
+    from ouroboros import maintenance, store, subagent_metrics as metrics, swarm_receipt_sources as sources
+    from ouroboros.usage_store import hold
+
+    write_task_result(tmp_path, "root", "completed")
+    write_task_result(tmp_path, "child", "completed", root_task_id="root", parent_task_id="root")
+    write_task_result(tmp_path, "other", "completed")
+    with hold(tmp_path) as txn:
+        txn.write({"attempt_id": "attempt", "kind": "external_unmetered", "state": "settled", "task_id": "child",
+                   "root_task_id": "root", "cost_usd": None, "provider": "test"})
+    base = {"row_id": "worker", "row_identity": {"kind": "api_model", "target_id": "test/model"}, "purpose": "execution",
+            "ts": "2026-10-22T00:00:00Z", "dispatched": True, "terminal": True, "answer_received": True}
+    for producer, task, fields in (
+            ("review:seat", "root", {"kind": "review", "terminal": True, "usage_ref": {"ledger_attempt_ids": ["seat"]}}),
+            ("call:c", "child", {"kind": "api_call", "requested_profile": "chosen",
+                                 "observed_route": {"credentialProfileId": "served"},
+                                 "usage_ref": {"ledger_attempt_ids": ["attempt"], "observed_attempt_id": "attempt"}}),
+            ("run:r", "child", {"kind": "delegated_run", "start": "2026-10-22T00:00:01Z", "end": "2026-10-22T00:00:05Z",
+                                "terminal": True, "account": {"profile_id": "subscription"}}),
+            ("run:elsewhere", "other", {"kind": "delegated_run", "terminal": True})):
+        metrics.publish(tmp_path, {**base, "producer_id": producer, "task_id": task,
+                                   "actor": {"id": producer, "task_id": task, **fields}})
+    maintenance.run_job(tmp_path, "subagent_metrics")
+    statements = []
+    with store.open_store(tmp_path, write=True) as txn:
+        txn.put_row(metrics.PRODUCERS, "run:nan", {**base, "producer_id": "run:nan", "task_id": "root", "duration_sec": math.nan,
+                    "actor": {"id": "run:nan", "task_id": "root", "kind": "delegated_run", "terminal": False}})
+        assert not [name for name in txn.set_names() if name.startswith("swarm_actors-")]
+        txn.conn.set_trace_callback(statements.append)
+        measured = sources._measurements(txn, ["child", "root"])
+        txn.conn.set_trace_callback(None)
+        plans = [" ".join(row[3] for row in txn.conn.execute("EXPLAIN QUERY PLAN " + sql)) for sql in statements]
+    assert len(plans) == 2 and all("subagent_producers_by_task" in plan for plan in plans), plans
+    assert [event["producer_id"] for event in measured] == ["call:c", "run:r", "review:seat", "run:nan"]
+    inputs = sources.tree_inputs(tmp_path, "root")
+    actors = {actor["id"]: actor for actor in inputs["actors"]}
+    assert {"review:seat", "run:r", "run:nan"} <= set(actors) and not {"call:c", "run:elsewhere"} & set(actors)
+    assert actors["run:r"]["account"] == {"profile_id": "subscription"}
+    assert actors["run:r"]["start"] == "2026-10-22T00:00:01Z"
+    [attempt] = inputs["usage"]
+    assert (attempt["actor_id"], attempt["requested_profile"], attempt["observed_route"]) == (
+        "task:child", "chosen", {"credentialProfileId": "served"})
+
+
 def test_ordinary_task_writes_do_not_scan_tree_until_receipt_exists(tmp_path, monkeypatch):
     monkeypatch.setattr("ouroboros.swarm_receipt_sources.tree_inputs", lambda *a, **kw: pytest.fail("tree scan"))
     write_task_result(tmp_path, "root", "running")
