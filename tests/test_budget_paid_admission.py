@@ -833,3 +833,25 @@ def test_the_reservation_prices_an_unknown_ordinary_bound_once_more_at_a_reached
         with pytest.raises(ua.BudgetExceeded):
             ua.reserve_attempt(request)
     assert [read[0] for read in tariffs.reads] == [model]
+
+
+@pytest.mark.parametrize("nontext, admitted", [(False, True), (True, False)], ids=["text-only", "non-text"])
+def test_the_second_look_keeps_the_media_gate(data_root, tariffs, nontext, admitted):
+    """#5144 x R6: the reservation's one second look prices with the request's own non-text fact, so a $0 text tariff
+    stating a conditional media meter is admitted at the reached limit for a text-only call, while a call carrying
+    non-text input stays unknown after its read and, on an API route, pays (R3): refused."""
+    from ouroboros.pricing import PricingSchedule
+
+    tariffs.lists["vendor/free-vision"] = {"vendor": PricingSchedule((0.0, None, None, 0.0), source={
+        "endpoint_tag": "vendor", "service_tier": None, "processing": "standard", "conditional_charges": ["image"]})}
+    request = _paid(data_root, model="vendor/free-vision", provider="openrouter", reservation_usd=None,
+                    estimate_ordinary_pool=True, prompt_tokens_estimate=1000, max_completion_tokens=100,
+                    has_nontext_input=nontext)
+    _reach_global_limit(data_root)
+    if admitted:
+        assert _row(data_root, ua.reserve_attempt(request))["reservation_upper_bound_usd"] == 0.0
+    else:
+        with pytest.raises(ua.BudgetExceeded) as refused:
+            ua.reserve_attempt(request)
+        assert refused.value.limit_scope == "global"
+    assert [read[0] for read in tariffs.reads] == ["vendor/free-vision"]  # the second look read it, once
