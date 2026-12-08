@@ -439,6 +439,66 @@ def test_read_file_names_the_archive_reader_and_read_archive_keeps_read_file_adm
         '⚠️ ARCHIVE_UNAVAILABLE: "note.pdf" is not a ZIP archive (it looks like a PDF)')
 
 
+def test_read_files_pointer_names_a_reader_only_where_its_caller_holds_it(world):
+    """K14: the kind comes from the first bytes (``archive_reader.byte_kind``), never the name, and a reader is named
+    only where the caller may call it (``arg_feedback.repair_call_available``). The ordinary author keeps its calls,
+    and each reader outside the core tools carries the enable_tools clause in words true on every route (it gives the
+    call schema; a text gateway keeps its tools fixed), view_image, a core tool, none; a read-only actor whose task
+    withholds enable_tools (a native reviewer's shape) gets read_archive with its root and no clause; one whose task
+    withholds the readers gets each kind and no call. WebP, a BMP with its bitmap header and TIFF point at view_image;
+    an MP4, WebM or Ogg file, whose header does not tell its tracks, is named as that container and pointed at
+    extract_video_frames as a try (it may hold no picture); a sound file, an MP4 whose major brand says M4A included,
+    is only named; an unknown kind keeps the decoder's own words, and a Latin-1 table that merely begins "BM25" is such
+    an unknown, never a BMP, a 15-byte one too (a DIB size field cut short is no header; 18 bytes hold it whole)."""
+    from ouroboros.contracts.task_constraint import TaskConstraint
+    from ouroboros.tool_capabilities import CORE_TOOL_NAMES
+
+    repo, registry, ctx = world
+    _zip(repo / "bundle.dat", [("a.txt", "a")])  # the name says nothing: the bytes do
+    kinds = {"note.bin": (b"%PDF-1.4\n\xff\xfe binary", "a PDF", "extract_pdf_text"),
+             "shot.png": (b"RIFF\xff\xff\xff\xffWEBPVP8 ", "a WebP image", "view_image"),  # WebP bytes, PNG name
+             "scan.dat": (b"BM\xff\xff" + b"\x00" * 10 + (40).to_bytes(4, "little"), "a BMP image", "view_image"),
+             "page.dat": (b"II*\x00\xff\xfe", "a TIFF image", "view_image"),
+             "clip.dat": (b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isomiso2\xff\xfe", "an MP4 file",
+                          "extract_video_frames"),
+             "film.dat": (b"\x1aE\xdf\xa3\x9fB\x82\x84webm\xff\xfe", "a WebM file", "extract_video_frames"),
+             "tune.dat": (b"OggS\x00\x02\xff\xfe", "an Ogg media file", "extract_video_frames"),
+             "voice.dat": (b"RIFF\xff\xff\xff\xffWAVEfmt ", "a WAV sound file", ""),
+             "song.dat": (b"\x00\x00\x00\x1cftypM4A \x00\x00\x00\x00M4A isom\xff\xfe", "an M4A sound file", "")}
+    for name, (data, _kind, _reader) in kinds.items():
+        (repo / name).write_bytes(data)
+    (repo / "blob.dat").write_bytes(b"\xff\xfe unknown")
+    (repo / "bm25.csv").write_bytes("BM25 scores,rang\ncafé,1\n".encode("latin-1"))
+    (repo / "bm25-short.csv").write_bytes("BM25 café 1234(".encode("latin-1"))  # byte 14 is "(", a BMP's 40
+    readers = ["read_archive", "extract_pdf_text", "view_image", "extract_video_frames"]
+    readonly = {"enable": ["enable_tools"], "readers": ["enable_tools", *readers]}
+    for label, withheld in (("author", None), *readonly.items()):
+        if withheld is not None:
+            registry.set_context(ToolContext(repo_dir=repo, drive_root=ctx.drive_root, task_id=f"ro-{label}",
+                                             task_constraint=TaskConstraint(mode="local_readonly_subagent"),
+                                             task_contract={"disabled_tools": withheld}))
+        for name, (_data, kind, reader) in kinds.items():
+            said = registry.execute("read_file", {"path": name})
+            head = f"⚠️ READ_FILE_ERROR: active_workspace:{name} is not UTF-8 text (it is {kind})"
+            if reader and label != "readers":
+                assert said.startswith(f"{head}; {reader}(path="), (label, said)
+                loads = f'(enable_tools(tools="{reader}") gives its call schema).'
+                assert said.endswith(loads) == (label == "author" and reader not in CORE_TOOL_NAMES), (label, said)
+                tried = "can try to cut still frames from it if it carries pictures" in said
+                assert "loads it" not in said and tried == (reader == "extract_video_frames"), (label, said)
+            else:
+                assert said == head + ".", (label, said)
+        zipped = registry.execute("read_file", {"path": "bundle.dat"})
+        assert ('read_archive(root="active_workspace", path="bundle.dat") lists it' in zipped) == (label != "readers")
+        # read_archive stands among the core tools (Low and Max), so its call carries no clause, as view_image's.
+        assert ('enable_tools(tools="read_archive") gives its call schema' in zipped) == (
+            label == "author" and "read_archive" not in CORE_TOOL_NAMES), zipped
+        assert "(UnicodeDecodeError: 'utf-8' codec can't decode byte 0xff" in registry.execute(
+            "read_file", {"path": "blob.dat"})
+        for table in (registry.execute("read_file", {"path": name}) for name in ("bm25.csv", "bm25-short.csv")):
+            assert "(UnicodeDecodeError: " in table and "BMP" not in table and "view_image" not in table, (label, table)
+
+
 def test_read_archive_is_a_read_only_tool_wherever_tools_are_catalogued(world):
     from ouroboros import tool_capabilities as caps
     from ouroboros.consciousness_authority import disabled_tools_for
