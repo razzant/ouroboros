@@ -404,19 +404,57 @@ def test_the_fact_reads_the_real_usage_fold_estimates_counted_unpriced_not():
     priced, estimated, unpriced = {"cost": 0.25}, {"cost": 0.5, "cost_estimated": True}, {}
     usage, fact = run([(1, priced, [_delegate_call()]), (2, estimated, []), (3, unpriced, [])])
     assert usage["cost"] == pytest.approx(0.75) and usage["cost_final"] is False
-    assert ("own recorded cost $0.50 subtotal, not final (estimates included; unpriced calls not counted) "
-            "since the last delegate_start/schedule_subagent call (round 1)") in fact
+    assert ("own recorded cost $0.50 subtotal, not final (estimates included; unpriced calls not counted), tokens "
+            "Σprompt 20, Σoutput 10 since the last delegate_start/schedule_subagent call (round 1)") in fact
     # an estimate alone is a recorded, non-final cost, never unknown and never final
     _usage, fact = run([(1, {"cost": 0.4, "cost_final": False}, [])])
     assert "own recorded cost $0.40 subtotal, not final" in fact and "unknown" not in fact
     # provider-priced only: final, no qualifier
     usage, fact = run([(1, priced, [_delegate_call()]), (2, priced, [])])
     assert "cost_final" not in usage
-    assert "own recorded cost $0.25 since the last delegate_start" in fact and "not final" not in fact
+    assert "own recorded cost $0.25, tokens Σprompt 10, Σoutput 5 since the last delegate_start" in fact
+    assert "not final" not in fact
     # unpriced only: no cost to sum, unknown rather than $0.00
     usage, fact = run([(1, unpriced, [_delegate_call()]), (2, unpriced, [])])
     assert "cost" not in usage and usage["cost_final"] is False
     assert "own recorded cost unknown (no provider price recorded)" in fact and "$0.00" not in fact
+
+
+def test_tokens_grow_from_the_start_anchor_and_a_count_from_task_start_is_left_to_the_row():
+    """Tokens ride the dollar anchor: a delegate_start/schedule_subagent call takes it from the fold's cumulative
+    ``reported_tokens`` and a supervision verb keeps it, so beside an unknown subscription cost the segment states
+    their growth since that call. Before any start it states no count (the facts row carries the task's cumulative
+    one); a counter a later call left unreported makes its growth unknown, left out rather than 0; an anchor
+    restored from an older checkpoint holds no tokens and claims no growth."""
+    from ouroboros.llm_pricing import add_usage
+    from ouroboros.loop import _note_nanny_delegate_activity
+    from ouroboros.nanny_pacing import nanny_burn_fact
+
+    usage: dict = {}
+    ctx = _nanny_ctx(_accumulated_usage=usage)
+    add_usage(usage, {"prompt_tokens": 100_000, "cached_tokens": 80_000, "completion_tokens": 2_500})
+    _note_nanny_delegate_activity(ctx, 1, usage, [])
+    assert nanny_burn_fact(ctx) == ("nanny: no delegate_start/schedule_subagent call yet; since task start 1 own "
+                                    "rounds, own recorded cost unknown (no provider price recorded)")
+    add_usage(usage, {"prompt_tokens": 40_000, "cached_tokens": 30_000, "completion_tokens": 1_000})
+    _note_nanny_delegate_activity(ctx, 2, usage, [_delegate_call()])
+    add_usage(usage, {"prompt_tokens": 50_000, "cached_tokens": 45_000, "completion_tokens": 700})
+    _note_nanny_delegate_activity(ctx, 3, usage, [_delegate_call("delegate_wait")])
+    add_usage(usage, {"prompt_tokens": 60_000, "cached_tokens": 54_000, "completion_tokens": 300})
+    _note_nanny_delegate_activity(ctx, 4, usage, [])
+    assert nanny_burn_fact(ctx) == (
+        "nanny: 1 own rounds since the last delegate verb call (round 3); own recorded cost unknown (no provider "
+        "price recorded), tokens Σprompt 110,000 (cached 99,000, 90%; uncached 11,000), Σoutput 1,000 since the last "
+        "delegate_start/schedule_subagent call (round 2); these anchors are requests, not confirmed runs")
+    add_usage(usage, {"prompt_tokens": 10_000, "completion_tokens": 100})  # this call reports no cache count
+    _note_nanny_delegate_activity(ctx, 5, usage, [])
+    assert (", tokens Σprompt 120,000, Σoutput 1,100 since the last delegate_start/schedule_subagent call (round 2); "
+            in nanny_burn_fact(ctx))
+    ctx._nanny_delegate_baseline = {"round": 5, "cost": None, "cost_round": 5}  # as an older checkpoint restores it
+    assert nanny_burn_fact(ctx) == (
+        "nanny: 0 own rounds since the last delegate verb call (round 5); own recorded cost unknown (no provider "
+        "price recorded) since the last delegate_start/schedule_subagent call (round 5); these anchors are "
+        "requests, not confirmed runs")
 
 
 def test_an_expensive_no_tool_round_still_counts(tmp_path):

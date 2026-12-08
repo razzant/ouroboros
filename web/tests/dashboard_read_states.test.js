@@ -631,8 +631,9 @@ test('Logs reports partial history without losing live rows or deduplication, th
 
 test('Logs reads oldest to newest, gives every event one anatomy, and shows the kinds chosen or, at rest, All', async (t) => {
     const { mount, routes, ws } = setup(t);
-    const live = { type: 'test_live_event', ts: '2026-09-09T12:00:00Z', message: 'live' };
-    const earlier = { type: 'test_earlier_event', ts: '2026-09-09T11:59:00Z', message: 'earlier' };
+    // Local wall clocks (an ISO text without a zone is local time): the tooltip's day and clock in every time zone.
+    const live = { type: 'test_live_event', ts: new Date('2026-09-09T12:00:00').toISOString(), message: 'live' };
+    const earlier = { type: 'test_earlier_event', ts: new Date('2026-09-09T11:59:00').toISOString(), message: 'earlier' };
     for (const name of ['events', 'tools', 'progress', 'supervisor']) routes.set(logUrl(name), response({ entries: [] }));
     let finishEvents;
     routes.set(logUrl('events'), () => new Promise((resolve) => { finishEvents = resolve; }));
@@ -662,7 +663,7 @@ test('Logs reads oldest to newest, gives every event one anatomy, and shows the 
     const time = head.querySelector('.log-ts');
     assert.match(time.textContent, /^(Yesterday, |[A-Z][a-z]{2} \d+, (\d{4}, )?)?\d\d:\d\d$/, 'Main\'s clock (a year off this one)');
     assert.equal(time.getAttribute('datetime'), earlier.ts, 'the exact moment stays with it');
-    assert.match(time.getAttribute('title'), /^Sep 9, 2026 at \d\d:59:00$/, 'and is its tooltip, to the second, as a Main message\'s');
+    assert.match(time.getAttribute('title'), /^Sep 9, 2026 at 11:59:00$/, 'and is its tooltip, to the second, as a Main message\'s');
     assert.equal(head.querySelector('.log-name').textContent, 'Test earlier event');
     assert.equal(head.querySelector('.log-words').textContent, 'earlier');
     assert.equal(first.querySelectorAll('details').length, 0, 'one fold: no Record or Timeline fold inside it');

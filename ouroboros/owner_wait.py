@@ -301,7 +301,7 @@ def continuation_state(ctx: Any, messages: list, trace: dict, usage: dict,
             "_presence_selection_seq", "_presence_released", "_presence_delivered", "_presence_covered",
             "_swarm_handoff_attempt", "_task_acceptance_sealed_fence_token", "_task_acceptance_sealed_fence_generation",
             "_owner_reply_revision", "_answered_reply_rows", "_owner_message_sent", "_main_message_sent", "_main_message_sent_latest", "_pre_delivery_noticed",
-            "_red_check_noticed", "_subagent_handoff_shown",
+            "_red_check_noticed", "_subagent_handoff_shown", "_delivery_repair", "_display_checked", "_display_repaired",
         ) if getattr(ctx, key, None) is not None},
         # The block keeps its stored name; the task-acceptance flags it once carried are gone
         # (a pre-fold continuation still has them: ``restore_continuation_state`` ignores them).
@@ -342,9 +342,9 @@ def _resume_point(round_idx: int, pending: list[str], *, selected: bool, budget_
 def pause_resume_point(limit_ctx: Any, ctx: Any, *, delivery_candidate: bool = False) -> dict:
     """Capture the phase once, whether the pause keeps its stack or releases it."""
     from ouroboros.budget_pause import pending_tool_call_ids
-
+    from ouroboros.loop_output_exhaustion import pause_round
     return _resume_point(
-        int(limit_ctx.round_idx), pending_tool_call_ids(limit_ctx.messages),
+        pause_round(limit_ctx), pending_tool_call_ids(limit_ctx.messages),
         selected=bool(delivery_candidate or getattr(limit_ctx, "resume_candidate", False)),
         budget_tail=getattr(limit_ctx, "budget_tail", "tool"),
         abandoned=list(getattr(ctx, "_abandoned_model_attempts", None) or []),
@@ -762,7 +762,8 @@ def park_owner_pause_warm(limit_ctx: Any, ctx: Any, *, fence: dict, detached: li
     # once, including capacity reacquisition. Reviewer owners keep their own clocks.
     model_sleep.begin(ctx)
     try:
-        checkpoint = checkpoint_owner_wait(ctx, messages, trace, usage_for_state, int(limit_ctx.round_idx),
+        from ouroboros.loop_output_exhaustion import pause_round
+        checkpoint = checkpoint_owner_wait(ctx, messages, trace, usage_for_state, pause_round(limit_ctx),
                                            list(limit_ctx.tool_schemas or []),
                                            set(limit_ctx.owner_msg_seen or ()), pause=pause)
         checkpoint["sleep_started_at"] = ctx._model_sleep_started
@@ -1243,7 +1244,7 @@ def restore_continuation_state(tools: Any, state: dict, messages: list, trace: d
     Only frozen working recovery can bind another exposure source task, granting no other authority.
     Python handles (browser, executors, services) are not restored and stay invalidated."""
     from ouroboros.continuation_tools import restore_schema_choices
-    from ouroboros.loop_delivery import FRESH_ANSWER_CONTROLS, DeliveryCandidate
+    from ouroboros.loop_delivery import FRESH_ANSWER_CONTROLS, DeliveryCandidate, owed_repair
     from ouroboros.primary_route_observation import ROUND_REFUSALS_KEY  # a round's refusal record: this process's only
     from ouroboros.context_view_facts import FRESH_FACTS_KEY  # so is a facts row's freshness: a cold return keeps the row
     from ouroboros.model_wait import adopt_handoff_clock, budget_paused_seconds
@@ -1343,6 +1344,7 @@ def restore_continuation_state(tools: Any, state: dict, messages: list, trace: d
     candidate = state.get("delivery_candidate")
     ctx._delivery_candidate = DeliveryCandidate(**{key: value for key, value in candidate.items()
         if key != "repair_attempted"}) if candidate else None
+    ctx._delivery_repair = owed_repair(state, ctx._delivery_candidate)  # only its writer's own row, for these bytes
     if (value := ctx._delivery_candidate) is not None:
         if schedule_report:
             value.quiet = True  # a pre-upgrade report, selected or not, stays a record on every place state

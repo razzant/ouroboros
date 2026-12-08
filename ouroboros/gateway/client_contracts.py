@@ -175,7 +175,6 @@ class SetupInitialState(TypedDict):
     localRoutingMode: str
     modelAccounts: Dict[str, Any]
     modelContextWindows: Dict[str, Any]
-    processingPreference: str
     modelProcessingPreferences: Dict[str, Any]  # Role tiers; only `.main` may also be `ultrafast`.
     automaticModels: List[str]  # model-slot stateKeys neither the document nor an operator's variable sets
     localFallbackOnly: bool  # fallbackModel is the local-only choice's label: name it in propose_models while unedited

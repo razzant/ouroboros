@@ -14,7 +14,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { bindChatSearchKeys, createChatSearch } from '../modules/chat_search.js';
-import { candidateBox, findIn, foldText, searchKey, snippetOf, wordStream } from '../modules/chat_search_words.js';
+import { candidateBox, findIn, foldText, searchKey, snippetOf, wordPieces, wordStream } from '../modules/chat_search_words.js';
 import { CASE_FOLDING, CASE_FOLDING_ENTRIES, UNICODE_VERSION } from '../modules/unicode_case_folding.js';
 import { installDomDouble } from './dom_double.js';
 
@@ -483,6 +483,34 @@ test('words are found across inline nodes, line breaks and white space; never ac
         'every occurrence, in order and without overlaps');
     assert.deepEqual(located([[a, 'pattern a.b*c, never aXbbc']], 'A.B*C'), [['a', 8, 'a', 13]], 'literal, never a pattern');
     assert.deepEqual(located([[a, 'a*b*c']], 'abc'), [], 'literal code keeps its marks');
+});
+
+// A landed row reads a diagram as one separator however the page shows it: drawn, still holding its source, or, when it
+// could not be drawn, as its code under a note (chat_markdown.js `degradeMermaid`). Its candidate's inert box never draws
+// one, so a match placed in the candidate's words lands on the same words in the row (#4927).
+test('a diagram shown as its code because it could not be drawn is one separator, as a drawn one is', (t) => {
+    const env = installDomDouble();
+    t.after(() => env.restore());
+    const { el, doc } = env;
+    const text = (value) => Object.assign(doc.createTextNode(value), { nodeType: 3, data: value });
+    const source = 'flowchart LR\n  plan --> ship';
+    const row = (diagram) => el('div', { className: 'chat-bubble assistant' }, el('div', { className: 'message' },
+        el('p', {}, text('Before the plan.')), diagram, el('p', {}, text('After it.'))));
+    const shown = {
+        drawn: el('div', { className: 'md-mermaid is-rendered' }, el('svg', {}, text('plan ship'))),
+        waiting: el('div', { className: 'md-mermaid' }, text(source)),
+        failed: el('div', { className: 'md-code-block md-mermaid-error' },
+            el('div', { className: 'md-diagram-error-note' }, text('Diagram could not be rendered.')),
+            el('span', { className: 'md-code-language' }, text('mermaid')),
+            el('button', { className: 'btn btn-ghost btn-sm md-code-copy' }, text('Copy')),
+            el('pre', { className: 'scroll-fade-x' }, el('code', { className: 'language-mermaid' }, text(source)))),
+    };
+    for (const [how, diagram] of Object.entries(shown)) {
+        const pieces = wordPieces(row(diagram));
+        assert.equal(wordStream(pieces).text, 'Before the plan. After it.', how);
+        assert.equal(pieces.filter(([node]) => node && diagram.contains(node)).length, 0, `${how}: none of its words`);
+        assert.equal(findIn(wordStream(pieces), searchKey('plan --> ship')).length, 0, how);
+    }
 });
 
 test('Unicode 17 full case folding: Straße holds STRASSE, sigmas, ligatures and supplementary letters; é is never e', () => {

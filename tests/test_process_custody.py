@@ -79,6 +79,9 @@ _SPAWN_ALLOWLIST = {
     # One work-domain effect's docker CLI: published through shell_process.tracked_start, its container group
     # under the executor's foreground record (execution_domain.attached_launch), waited and settled before return.
     "ouroboros/work_domain.py",
+    # One Mermaid check of a text a task sends: ONE waited Node child published through shell_process.tracked_start
+    # (the generation's stop and Panic reach it), killed at its deadline, retire_tracked before its folder goes.
+    "ouroboros/mermaid_check.py",
     "ouroboros/local_model.py",           # custody record added at spawn
     # ControlMaster uses spawn_supervised; short-lived mux/oneshot ssh helpers use new process group + _ACTIVE_SUBPROCS panic/stop sweep.
     "ouroboros/peer_ssh.py",
@@ -208,6 +211,7 @@ _PROCESS_KINDS = {
     "ouroboros/skill_publish_scanner.py::_run_detect": "publish scanner",
     "ouroboros/extension_process_runner.py::_child_process": "tracked command",
     "ouroboros/marketplace/isolated_deps.py::_run": "tracked command",
+    "ouroboros/mermaid_check.py::run": "tracked command",  # one waited Node check, in the turn that sends the text
     "ouroboros/remote_engines.py::run_tracked": "tracked command",  # one waited SSH step on the tunnel's session
     "ouroboros/remote_engines.py::_open_tunnel": "remote SSH master",
     "ouroboros/tools/shell_process.py::_tracked_subprocess_run": "tracked command",

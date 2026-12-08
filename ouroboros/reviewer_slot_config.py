@@ -142,7 +142,7 @@ def _validate_concrete_session_target(route: RouteSpec, where: str) -> None:
         )
 
 
-def _catalog_row_slot(row: Any, settings: Any, *, where: str = "") -> ConfiguredReviewerSlot:
+def _catalog_row_slot(row: Any, settings: Any, *, where: str = "", allow_env_fallback: bool = False) -> ConfiguredReviewerSlot:
     """ONE catalog row as the frozen reviewer row every review surface runs.
 
     ``slot_id`` IS the row's stored id; model, route, pin, effort, processing and
@@ -154,7 +154,7 @@ def _catalog_row_slot(row: Any, settings: Any, *, where: str = "") -> Configured
     where = where or f"row {row.subagent_id!r}"
     route = seat_route(row.subagent_id, row.route, settings)
     processing = resolve_processing_preference(
-        override=row.processing_preference or None, settings=dict(settings or {}))
+        override=row.processing_preference or None, settings=dict(settings or {}), allow_env_fallback=allow_env_fallback)
     if route.is_session:
         _validate_concrete_session_target(route, where)
         return ConfiguredReviewerSlot(
@@ -198,14 +198,14 @@ def _parse_catalog(settings: Any) -> Any:
     return with_computers(parse_configured_subagents(raw), settings)  # names rows; a seat is placed per row
 
 
-def _pool_rows(settings: Any) -> List[ConfiguredReviewerSlot]:
+def _pool_rows(settings: Any, *, allow_env_fallback: bool = False) -> List[ConfiguredReviewerSlot]:
     """The pool under ``settings``: enabled rows the owner marked review-eligible,
     in catalog order. The catalog's global switch is deliberately not consulted."""
     config = _parse_catalog(settings)
     if config is None:
         return []
     return [
-        _catalog_row_slot(row, settings, where=f"items[{index}]")
+        _catalog_row_slot(row, settings, where=f"items[{index}]", allow_env_fallback=allow_env_fallback)
         for index, row in enumerate(config.items)
         if row.enabled and row.review_eligible
     ]
@@ -215,7 +215,7 @@ def review_pool_rows(snapshot: Any = None) -> List[ConfiguredReviewerSlot]:
     """The owner's marked rows as frozen reviewer rows (not yet delivery slots): catalog
     order, ``slot_id == subagent_id``, ``[]`` for an empty pool (the Main seat the surfaces
     then run is not a catalog row). ``snapshot`` as in :func:`review_pool_slots`."""
-    return _pool_rows(_catalog_settings(snapshot))
+    return _pool_rows(_catalog_settings(snapshot), allow_env_fallback=snapshot is None)
 
 
 def catalog_review_row(snapshot: Any, selector: str) -> ConfiguredReviewerSlot:
@@ -237,7 +237,7 @@ def catalog_review_row(snapshot: Any, selector: str) -> ConfiguredReviewerSlot:
         raise ValueError(f"{SUBAGENTS_SETTING}: {code}: {detail}")
     if not row.enabled:
         raise ValueError(f"{SUBAGENTS_SETTING}: row {selector!r} is switched off (enabled: false)")
-    return _catalog_row_slot(row, settings)
+    return _catalog_row_slot(row, settings, allow_env_fallback=snapshot is None)
 
 
 def main_review_row(snapshot: Any = None) -> ConfiguredReviewerSlot:
@@ -589,7 +589,7 @@ def review_pool_slots(
     # once, together, so the decision, the roster fingerprint and the ordered-weaker
     # baseline of one build agree (the parent task keeps the range it started with).
     rng = live_effort_range()
-    rows = _pool_rows(_catalog_settings(snapshot)) or [main_review_row(snapshot)]
+    rows = _pool_rows(_catalog_settings(snapshot), allow_env_fallback=snapshot is None) or [main_review_row(snapshot)]
     return [
         _delivery_slot(row, role_hint=role_hint, default_effort=default_effort, rng=rng, **slot_fields)
         for row in rows

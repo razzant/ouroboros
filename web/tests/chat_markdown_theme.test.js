@@ -14,6 +14,9 @@ const TOKENS = {
 };
 
 const dashed = (key) => `data-${key.replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`)}`;
+const ENTITIES = { lt: '<', gt: '>', amp: '&', quot: '"', nbsp: '\u00a0' };
+const decoded = (html) => html.replace(/&(#x[\da-f]+|#\d+|\w+);/gi, (whole, name) => (name[0] !== '#' ? ENTITIES[name] ?? whole
+    : String.fromCodePoint(/x/i.test(name[1]) ? parseInt(name.slice(2), 16) : Number(name.slice(1)))));
 
 class El {
     constructor(tag = 'div') {
@@ -52,6 +55,17 @@ class El {
         return this.childNodes.length ? this.childNodes.map((c) => c.textContent).join('') : this._text;
     }
     set textContent(value) { this._text = String(value); this.childNodes.forEach((c) => { c.parentNode = null; c.isConnected = false; }); this.childNodes = []; }
+    get innerHTML() {
+        return this.textContent.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/\u00a0/g, '&nbsp;');
+    }
+    set innerHTML(value) {
+        const svg = /^<svg id="([^"]*)">([\s\S]*)<\/svg>$/.exec(value); // the naming fake's own drawings only
+        if (!svg) { this.textContent = decoded(String(value)); return; }
+        const drawing = new El('svg');
+        drawing.setAttribute('id', svg[1]);
+        drawing.textContent = decoded(svg[2]);
+        this.replaceChildren(drawing);
+    }
 
     setAttribute(key, value) { this.attrs[key] = String(value); }
     getAttribute(key) { return this.attrs[key] ?? null; }
@@ -141,19 +155,47 @@ function installDom({ theme = 'dark' } = {}) {
 }
 
 function installMermaid({ gate = null } = {}) {
-    const api = { inits: [], runs: [] };
+    const api = { inits: [], renders: [] };
     api.initialize = (config) => api.inits.push(config.themeVariables.primaryColor);
-    api.run = async ({ nodes }) => {
-        api.runs.push(nodes[0].textContent);
+    api.render = async (id, text, container) => {
+        api.renders.push(text);
         // The palette is fixed when the render STARTS (mermaid was initialized
         // with those themeVariables); a switch during the await cannot change
         // the ink of the SVG already being drawn. That is the whole race.
         const painted = globalThis.document.documentElement.dataset.theme;
         if (gate) await gate.promise;
-        nodes.forEach((node) => {
-            node.dataset.paintedWith = painted;
-            node.textContent = '<svg/>';
+        container.dataset.paintedWith = painted;
+        return { svg: '<svg/>' };
+    };
+    globalThis.mermaid = api;
+    return api;
+}
+
+// How Mermaid 11.16.1 names and places a drawing, which the page cannot see: render puts <svg id=name> in its container,
+// draws into the page's FIRST element of that name (getDiagramElement) and returns its own container's svg, one call
+// at a time; run names each drawing mermaid-<Date.now()>, here one tick: two passes in one millisecond.
+function installMermaidNames() {
+    const api = { names: [] };
+    let queue = Promise.resolve();
+    const named = (node, id) => (node.attrs.id === id ? node : node.childNodes.reduce((hit, c) => hit || named(c, id), null));
+    api.initialize = () => {};
+    api.render = (id, text, container) => {
+        const drawing = queue.then(async () => {
+            api.names.push(id);
+            const own = new El('svg');
+            own.setAttribute('id', id);
+            container.replaceChildren(own);
+            await new Promise((resolve) => setImmediate(resolve));
+            const ink = new El('g');
+            ink.textContent = text;
+            named(globalThis.document.body, id).append(ink);
+            return { svg: `<svg id="${id}">${own.innerHTML}</svg>` };
         });
+        queue = drawing.catch(() => {});
+        return drawing;
+    };
+    api.run = async ({ nodes }) => {
+        for (const node of nodes) node.innerHTML = (await api.render('mermaid-1796519358258', node.textContent, node)).svg;
     };
     globalThis.mermaid = api;
     return api;
@@ -225,10 +267,27 @@ test('a mounted diagram redraws from its parked source, in the new ink', async (
         assert.equal(repainted.dataset.paintedWith, 'light');
         // Redrawn from the parked source, not from anything left in the document:
         // the node it replaced held an SVG, not the graph.
-        assert.deepEqual(mermaid.runs, ['graph TD; A-->B', 'graph TD; A-->B']);
+        assert.deepEqual(mermaid.renders, ['graph TD; A-->B', 'graph TD; A-->B']);
         assert.equal(repainted.dataset.mermaidSource, 'graph TD; A-->B');
         assert.deepEqual(mermaid.inits, ['#25222c', '#f3e8ec']);
         dispose();
+    } finally { dom.restore(); }
+});
+
+test('diagrams drawn at once each keep their own drawing under their own name', async () => {
+    const dom = installDom();
+    const mermaid = installMermaidNames();
+    const { enhanceChatMarkdown } = await import(`../modules/chat_markdown.js?names=${Date.now()}`);
+    try {
+        // Two messages enhanced in one pass (history, a stream beside it): each drawing waits for the one before it.
+        const first = mountRoot(dom, mermaidFence('graph TD; M1-->A'));
+        const second = mountRoot(dom, mermaidFence('graph TD; M2-->B'));
+        const disposers = [enhanceChatMarkdown(first), enhanceChatMarkdown(second)];
+        await flush(40);
+        assert.deepEqual([first, second].map((root) => root.childNodes[0].textContent),
+            ['graph TD; M1-->A', 'graph TD; M2-->B'], 'each diagram shows its own drawing; none is left empty');
+        assert.equal(new Set(mermaid.names).size, 2, `each drawing is named once: ${mermaid.names}`);
+        disposers.forEach((dispose) => dispose());
     } finally { dom.restore(); }
 });
 
@@ -273,7 +332,7 @@ test('a palette switch mid-render keeps selected Mermaid source until its replac
         const root = mountRoot(dom, raw);
         const dispose = enhanceChatMarkdown(root);
         await flush(2);
-        assert.equal(mermaid.runs.length, 1, 'the first render is still in flight');
+        assert.equal(mermaid.renders.length, 1, 'the first render is still in flight');
         dom.setTheme('light');
         dom.announce();
         await flush(2);
@@ -346,12 +405,12 @@ test('a disposed message stops following the theme and releases its charts', asy
         dispose();
         assert.equal(dom.subscribers(), 0, 'a removed bubble must not be retained by the theme bus');
         assert.equal(built[0].destroyed, true);
-        const renders = mermaid.runs.length;
+        const renders = mermaid.renders.length;
         const updates = built[0].updates.length;
         dom.setTheme('light');
         dom.announce();
         await flush();
-        assert.equal(mermaid.runs.length, renders);
+        assert.equal(mermaid.renders.length, renders);
         assert.equal(built[0].updates.length, updates);
     } finally { dom.restore(); }
 });
@@ -372,7 +431,7 @@ test('a theme switch during the initial library download still mounts the diagra
         await flush();
         assert.equal(root.childNodes[0].dataset.paintedWith, 'light');
         assert.equal(root.childNodes[0].dataset.mermaidSource, 'graph TD; A-->B');
-        assert.deepEqual(mermaid.runs, ['graph TD; A-->B'], 'only the current epoch renders');
+        assert.deepEqual(mermaid.renders, ['graph TD; A-->B'], 'only the current epoch renders');
         dispose();
     } finally { dom.restore(); }
 });
@@ -397,4 +456,44 @@ test('local theme redraws do not reuse the incoming-content writer', async () =>
         assert.equal(root.childNodes[0].dataset.paintedWith, 'light');
         dispose();
     } finally { dom.restore(); }
+});
+
+// The chat's Mermaid blocks of `sources` once drawn, with a library that names Mermaid's own error diagram as such.
+async function drawnMermaid(tag, ...sources) {
+    const dom = installDom();
+    try {
+        const mermaid = installMermaid();
+        const render = mermaid.render;
+        mermaid.render = async (id, text, container) => ({
+            ...await render(id, text, container), diagramType: /^error\s*$/.test(text) ? 'error' : 'flowchart-v2',
+        });
+        const { enhanceChatMarkdown } = await import(`../modules/chat_markdown.js?${tag}=${Date.now()}`);
+        const root = mountRoot(dom, ...sources.map((source) => mermaidFence(source)));
+        const dispose = enhanceChatMarkdown(root);
+        await flush();
+        return { nodes: [...root.childNodes], done: () => { dispose(); dom.restore(); } };
+    } catch (error) {
+        dom.restore();
+        throw error;
+    }
+}
+
+const asCode = (node) => /(?:^|\s)md-mermaid-error(?:\s|$)/.test(node.className)
+    && /(?:^|\s)md-code-block(?:\s|$)/.test(node.className);
+
+test("Mermaid's own error picture is never mounted: the source reads as code", async () => {
+    const { nodes: [error], done } = await drawnMermaid('error-picture', 'error\n');
+    try {
+        assert.ok(asCode(error) && error.textContent.includes('error'), "Mermaid's error picture is never mounted");
+    } finally { done(); }
+});
+
+test('a source at the shared limit is drawn as the server judged it; one character more reads as code', async () => {
+    // A fence's rendered code ends with one newline more than the server's token; the limit counts the same source.
+    const within = 'flowchart LR\n  A --> B\n%% '.padEnd(32768, 'x');
+    const { nodes: [drawn, past], done } = await drawnMermaid('shared-limit', `${within}\n`, `${within}x\n`);
+    try {
+        assert.equal(drawn.textContent, '<svg/>', 'a source of exactly the limit is drawn, as the server judged it');
+        assert.ok(asCode(past) && past.textContent.includes(`${within}x`), 'one character more reads as code');
+    } finally { done(); }
 });

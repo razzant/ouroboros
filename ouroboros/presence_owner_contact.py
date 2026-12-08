@@ -253,12 +253,20 @@ def _main_contact_recorded(root, event: dict) -> bool:
         return False
 
 
+def _frozen_contacts(row) -> dict:
+    """The task's frozen Main requests as ``send_main_message`` freezes them; an unavailable row or a map it cannot
+    read raises. Whether words already stand reads them the same way (``mermaid_repair.unshown``)."""
+    if not row:
+        raise ValueError("the source task is unavailable")
+    return dict(row.get("owner_contacts") or {})
+
+
 def send_main_message(ctx, text: str, origin: dict, request_id: str = "") -> str:
     """Freeze one request on the task, then owe it to the existing message outbox."""
     from ouroboros.contracts.chat_id_policy import WEB_UI_CHAT_ID
     from ouroboros.loop_messages import owner_reply_scope
     from ouroboros.project_dialogue import MAIN_NOTICE_TYPE
-    from ouroboros.task_store import patch_document
+    from ouroboros.task_store import patch_document, read_document
     from ouroboros.tool_access import canonical_data_root
     from ouroboros.tools.owner_delivery import deliver_owner_event, stamp_lineage
     from ouroboros.utils import utc_now_iso
@@ -268,10 +276,16 @@ def send_main_message(ctx, text: str, origin: dict, request_id: str = "") -> str
     rejoined = retrying_refusal = False
     reply_scope = owner_reply_scope(ctx)
     key, fingerprint = contact_identity(ctx.task_id, "message", {"text": text}, request_id)
-    event = {"type": "send_message", "chat_id": WEB_UI_CHAT_ID, "task_id": ctx.task_id,
-             "text": text, "format": "markdown", "is_progress": False,
+    from ouroboros.mermaid_repair import delivered_text, unshown  # the request keeps the author's words, its event the shown
+    from ouroboros.terminal_outbox import answer_stands
+    did = f"presence-owner:{ctx.task_id}:{key}"
+    fresh = unshown([text], lambda: bool(_frozen_contacts(read_document(root, ctx.task_id)).get(key))
+                    or answer_stands(root, did, {}))  # frozen, or not owed anew by its first registration
+    event = {"type": "send_message", "chat_id": WEB_UI_CHAT_ID, "task_id": ctx.task_id,  # a frozen key rejoins below
+             "text": delivered_text(ctx, text, field="message", step=f"main:{key}") if fresh else text,
+             "format": "markdown", "is_progress": False,
              "system_type": MAIN_NOTICE_TYPE, "ts": utc_now_iso(),
-             "delivery_id": f"presence-owner:{ctx.task_id}:{key}",
+             "delivery_id": did,
              "progress_meta": {"presence_contact": origin}}
     # The owner-contact event is frozen and registered before its live/deferred
     # delivery. Stamp origin before either durable copy is written.
@@ -279,9 +293,7 @@ def send_main_message(ctx, text: str, origin: dict, request_id: str = "") -> str
 
     def freeze(row):
         nonlocal event, rejoined, reply_scope, retrying_refusal
-        if not row:
-            raise ValueError("the source task is unavailable")
-        contacts = dict(row.get("owner_contacts") or {})
+        contacts = _frozen_contacts(row)
         prior = contacts.get(key)
         if prior:
             if prior.get("fingerprint") != fingerprint:

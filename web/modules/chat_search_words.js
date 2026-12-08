@@ -6,8 +6,8 @@
 // view, a links row, a question card's question, stake, offered answers and the owner's settled answer, a file's shown
 // name and caption) into an inert document, which loads, runs and fetches nothing; `wordPieces` reads those words from
 // that box or from the landed row in the feed alike. A link's hidden destination, an image's address, a code block's
-// language and controls are not words (an address the text itself shows is); a diagram or a chart is one opaque
-// separator, never its source;
+// language and controls are not words (an address the text itself shows is); a diagram or a chart, drawn or shown as
+// its code because it could not be drawn, is one opaque separator, never its source;
 // a formula is its characters as KaTeX draws them, in reading order (its MathML, with a root's sign), never its TeX
 // source. One flow serves the candidate's confirmation,
 // its snippet and the landed row's ranges: white space as one space, NFC per grapheme (`wordStream`), then Unicode 17
@@ -42,8 +42,10 @@ const CHROME = '.sender, .msg-time, .chat-message-actions, .chat-quote, .md-code
 const FILE_NAME = '.chat-file-name, .chat-media-title, .chat-quiz-option-label, .chat-quiz-option-detail';
 const FILE_NAME_HOSTS = '.chat-file-card, .chat-media-player, .chat-quiz-option';
 const GROUP_ITEMS = '.chat-gallery-item, .chat-file-item';
-// Drawn, not written: a diagram and a chart separate the words around them and hold none.
-const OPAQUE = '.md-mermaid, .md-chart';
+// Drawn, not written: a diagram and a chart separate the words around them and hold none. A diagram the page could not
+// draw shows its code instead (chat_markdown.js `degradeMermaid`) and holds none either: a candidate's inert box never
+// draws, so the landed row and its candidate read the same words.
+const OPAQUE = '.md-mermaid, .md-mermaid-error, .md-chart';
 // Elements whose edges separate words as the stored text's line breaks do (a link button and display math stand
 // apart too).
 const EDGES = new Set(['BR', 'P', 'DIV', 'LI', 'UL', 'OL', 'PRE', 'BLOCKQUOTE', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6',
