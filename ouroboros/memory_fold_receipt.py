@@ -1,9 +1,10 @@
 """What a fold returns to its writer (the gate's telling by kind at a start: ``context_view_facts.start_facts``).
 
 A fold's receipt prints only what the committed record holds or a typed fact the store returned: the outcome, what
-the record covers, its own words beside its members' or sources' own words, and where the effect is read. It does
-not describe the writer's view. It reads chronicle records by id, one lookup each; it stores nothing and calls no
-model. Measures only: no threshold, no verdict, no advice.
+the record covers, its own words beside its members' or sources' own words, then what later integrating starts hold
+of my story and where the effect is read. It measures nothing of the writer's view, which was captured at its start.
+It reads chronicle records by id, one lookup each; it stores nothing and calls no model. Measures only: no threshold,
+no verdict, no advice.
 """
 from __future__ import annotations
 
@@ -12,8 +13,10 @@ from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Tuple
 
 from ouroboros import memory_floor as floor, memory_view as mv
 
-CLOSE = ("Originals remain readable by address; this task's view is unchanged by it; memory_read(story=true) shows my "
-         "story as it stands now; an integrating start whose gate prices a shortest telling shows it in its facts.")
+CLOSE = ("Later integrating starts hold my story with this write's effect, each telling in place of what it tells at "
+         "the form their mode and window allow; originals remain readable by address; this task's own view was captured "
+         "at its start; memory_read(story=true) shows my story as it stands now; an integrating start whose gate prices "
+         "a shortest telling shows it in its facts.")
 
 
 UNMARKED = ("written without a verified lead mark: the host could not verify that the request that wrote it carried "
