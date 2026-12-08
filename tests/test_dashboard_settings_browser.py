@@ -478,6 +478,49 @@ def test_costs_shows_subscriptions_from_the_passive_view_alone_and_its_doors_ope
     page.wait_for_selector("#dashboard-panel-costs.active")
 
 
+# Each subscription door of Costs: its address, whether its sign is the outward one, and that the sign is one drawn glyph
+# no reader hears.
+DOOR_SIGNS = """() => [...document.querySelectorAll('#page-costs .costs-subscriptions [data-costs-account]')].map((door) => {
+    const signs = door.querySelectorAll('.ui-door-sign');
+    return [door.dataset.costsAccount, signs.length, signs[0]?.hasAttribute('data-out'), signs[0]?.getAttribute('aria-hidden'), signs[0]?.querySelectorAll('svg').length]; })"""
+
+
+def test_the_account_doors_of_costs_wear_the_sign_of_where_they_lead_from_the_list_that_shows_them(ui):
+    """Every door of the Subscriptions card opens a page of Settings. From the Dashboard that leaves the section (↗);
+    under Settings it opens another of Settings' pages (the chevron), and its press stays in Settings. The rows the page
+    kept from the other list wear the right sign as soon as the page is shown, before their next read is answered, and
+    are the same buttons."""
+    page, _ = _open(ui, tab="costs")
+    general = page.locator('#page-costs .costs-subscriptions [data-costs-account="accounts"]')
+    general.wait_for()
+    signs = lambda out: [[path, 1, out, "true", 1] for path in ("accounts/codex", "accounts")]
+    assert page.evaluate(DOOR_SIGNS) == signs(True), "under the Dashboard each door leaves the section"
+    page.evaluate("() => { window.__doors = [...document.querySelectorAll('#page-costs [data-costs-account]')]; }")
+    same = "() => window.__doors.every((door, at) => door === document.querySelectorAll('#page-costs [data-costs-account]')[at])"
+    # From here the passive read stays out: what the doors wear is painted from what they held.
+    held = []
+    page.route("**/api/claudexor/status?view=quota", lambda route: held.append(route))
+    open_settings(page, "costs")
+    page.locator('#page-settings [data-settings-page="costs"] > .dashboard-body').wait_for(state="visible")
+    assert page.evaluate(DOOR_SIGNS) == signs(False), "under Settings each is a move inside Settings: the chevron, with no new read answered"
+    assert page.evaluate(same), "the same buttons"
+    # The press proves the sign: another page of Settings, whose Back names Settings.
+    _serve(page, "accounts")
+    general.click()
+    page.locator('#page-settings [data-settings-page="accounts"]').first.wait_for(state="visible")
+    back = page.locator("#page-settings > .app-page-header [data-shell-back]")
+    back.wait_for()
+    assert [page.evaluate("() => document.querySelector('.page.active').id"), back.get_attribute("aria-label")] == ["page-settings", "Back to Settings › Costs"]
+    back.click()
+    page.locator('#page-settings [data-settings-page="costs"] > .dashboard-body').wait_for(state="visible")
+    assert page.evaluate(DOOR_SIGNS) == signs(False)
+    # The Dashboard takes the page back: the outward sign again, at once.
+    _nav(page, "dashboard", 1087)
+    page.wait_for_selector("#dashboard-panel-costs.active #page-costs")
+    assert page.evaluate(DOOR_SIGNS) == signs(True), "under the Dashboard again each leaves the section"
+    assert page.evaluate(same) and held, "the same buttons, and no read was answered meanwhile"
+
+
 def test_leaving_costs_by_one_columns_back_ends_its_pending_read_and_opening_it_again_reads_anew(ui):
     """On a phone Back from Costs shows the Dashboard's list and no tab or page event says Costs was left. The quota read
     Costs has out is released then, as when another tab is chosen, and opening Costs again reads anew."""
