@@ -313,17 +313,26 @@ class PresendReadCancelled(asyncio.CancelledError):
         self.attempt_id = attempt_id
 
 
-async def presend_read_off_loop(read):
-    """Join a preparatory read; only this gate can prove its next sender was never called."""
+@contextlib.contextmanager
+def presend_gate():
+    """Around an await that precedes the bound generation sender (a preparatory read, a wait in line for its slot):
+    a cancellation there proves that sender was never called, so it rises as ``PresendReadCancelled`` naming the
+    dispatched attempt, still a cancellation for its caller."""
     from ouroboros.usage_accounting import last_physical_attempt_capture
 
     capture = last_physical_attempt_capture()
     try:
-        return await presend_off_loop(read)
+        yield
     except asyncio.CancelledError as exc:
-        if capture is None or capture.state != "dispatched":
+        if isinstance(exc, PresendReadCancelled) or capture is None or capture.state != "dispatched":
             raise
         raise PresendReadCancelled(capture.attempt_id, *exc.args) from exc
+
+
+async def presend_read_off_loop(read):
+    """Join a preparatory read; only such a gate can prove its next sender was never called."""
+    with presend_gate():
+        return await presend_off_loop(read)
 
 
 async def postresponse_off_loop(function, *args, retain_on_cancel):

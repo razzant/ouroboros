@@ -546,7 +546,10 @@ def model_call_slot(model: str, use_local: bool = False, deadline_ts: float | No
 async def model_call_slot_async(model: str, use_local: bool = False, deadline_ts: float | None = None,
                                 *, route: dict | None = None, check: Callable | None = None, cut=None,
                                 waited: bool = False):
-    """Same queue with cancellable async waits, with no orphan acquiring thread."""
+    """Same queue with cancellable async waits, with no orphan acquiring thread. A cancellation in line comes before its
+    send began, so the dispatched attempt ends unsent (``_usage_wait.presend_gate``), as the sync wait's does."""
+    from ouroboros._usage_wait import presend_gate
+
     engine = not _managed(route) and _local_engine(use_local, route)
     if _managed(route) or not enabled(engine):
         yield check if waited else None
@@ -555,10 +558,11 @@ async def model_call_slot_async(model: str, use_local: bool = False, deadline_ts
     watch = None
     try:
         try:
-            while not waiter.step():
-                waited = True
-                waiter.note()
-                await asyncio.sleep(min(_POLL_SEC, waiter.remaining()))
+            with presend_gate():
+                while not waiter.step():
+                    waited = True
+                    waiter.note()
+                    await asyncio.sleep(min(_POLL_SEC, waiter.remaining()))
         except ModelSlotUnavailable:
             raise
         except OSError as error:

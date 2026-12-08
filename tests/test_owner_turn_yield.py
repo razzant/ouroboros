@@ -460,6 +460,71 @@ def test_a_built_in_send_that_gave_way_is_not_sent_again_once_its_async_caller_l
         ("released", "before_dispatch_failed:ModelSlotCancelled")]
 
 
+@pytest.mark.parametrize("where", ["in line", "sending"])
+def test_an_async_repeat_cancelled_in_line_ends_unsent_and_gives_its_claim_back(monkeypatch, scope, where):
+    """#5181 item 3 (review r6b, Astra): an async background request gave the built-in model to a call the owner awaits
+    and its repeat waits in line behind that call, the repeat's attempt already dispatched. A cancellation there, before
+    its send begins, ends that attempt as not sent (``_usage_wait.PresendReadCancelled``): released, its claim given
+    back, no ticket left, and the caller sees a cancellation. Cancelled once its send began, the attempt keeps the record
+    it had (unresolved: the send may have reached the engine)."""
+    monkeypatch.setenv("OUROBOROS_MODEL_MAX_CONCURRENCY", "")  # the built-in model: one request at a time
+    route = mc.built_in_route(30303)
+    request = ua.AttemptRequest(model="local-model", provider="local", reservation_usd=0)
+
+    async def until(predicate):
+        for _ in range(2000):
+            if predicate():
+                return
+            await asyncio.sleep(0.01)
+        raise AssertionError("timed out")
+
+    async def run():
+        first, yielded, second, calls = asyncio.Event(), asyncio.Event(), asyncio.Event(), []
+
+        async def send():
+            calls.append(len(calls) + 1)
+            if len(calls) == 1:  # the background send computes until a call the owner awaits arrives
+                first.set()
+                await yielded.wait()
+                raise YieldedToOwnerTurn("gave way", cut_error="ReadError")
+            second.set()
+            await asyncio.Event().wait()  # the repeat's send, never answered
+
+        with ua.usage_scope(scope), ua.physical_attempt_limit(1):
+            work = asyncio.create_task(
+                llm_attempt._execute_candidate_async(request, mc.limit_physical_send(route, send), None))
+            await until(first.is_set)
+            with mc.owner_action_calls():
+                owner = mc._Waiter("local-model", True, None, route, None, None)
+            try:
+                assert not owner.step()  # the owner's call waits behind the background send, which gives way
+                yielded.set()
+                await until(owner.step)
+                if where == "in line":
+                    await until(lambda: any(owner.directory.glob("*.ticket")))  # the repeat waits behind the call
+                else:
+                    owner.close()
+                    await until(second.is_set)  # the repeat's send began
+                work.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await work
+            finally:
+                owner.close()
+            live = [path.suffix for path in owner.directory.iterdir() if path.suffix in (".ticket", ".slot", ".held")]
+            return calls, work.cancelled(), ua._PHYSICAL_LIMIT.get().used, live
+
+    calls, cancelled, used, live = asyncio.run(run())
+    yielded_row, repeat = attempt_rows_in_start_order(scope.drive_root)
+    assert (yielded_row["state"], yielded_row["settle_reason"]) == ("settled", "yielded_to_owner_turn")
+    assert cancelled and not live
+    if where == "in line":
+        assert calls == [1], "the repeat was sent after its caller left"
+        assert (repeat["state"], repeat.get("reason"), used) == (
+            "released", "before_dispatch_failed:PresendReadCancelled", 0)
+    else:
+        assert calls == [1, 2] and (repeat["state"], used) == ("unresolved", 1)
+
+
 
 class _LocalOllama(OllamaHTTP):
     """``tests._ollama.OllamaHTTP`` whose model is a file of its own (``model_info`` names its ``architecture``: a
