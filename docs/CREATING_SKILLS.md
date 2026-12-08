@@ -1547,8 +1547,10 @@ without creating a task document or retained context-source blob for the heard e
 A matching event is heard the same way, final, once the total budget is spent and the focus it would start needs
 paid admission (a known positive or unknown API price, or a route whose own receipts showed a charge: reason
 `budget_exhausted` in the local history; a focus whose next call can still run free, a known $0 tariff included,
-still starts, and raising the budget later wakes nothing); a cost ledger that cannot be read returns
-`cost_accounting_unavailable` with `disposition: retry` and `retry_after` instead, never a heard answer.
+still starts, priced here by its text tariff, so a call that then sends an attached image to a model whose tariff
+charges media separately is refused at that call; raising the budget later wakes nothing); a cost ledger that
+cannot be read returns `cost_accounting_unavailable` with `disposition: retry` and `retry_after` instead, never a
+heard answer.
 A connector that saw `GET /identity.presence_attention_version: 1` sends `attention_version: 1`
 on `POST /presence/turn` or as a query parameter on `GET /presence/work/{work_ref}`. A successful
 view adds `attention: {decision}`: `heard` (saved), `handed_off` (accepted by running work, not
