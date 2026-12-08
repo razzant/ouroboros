@@ -211,3 +211,35 @@ def test_a_decision_reaches_another_process_only_through_a_controller_proven_ali
         identity = {**_ROWS[owner], "session": "this-server"}
         monkeypatch.setattr(task_results, "load_task_result", lambda *_a, identity=identity, **_k: stored(identity))
         assert (review_operation.review_operation_controller("root", "t-1", "w1") is not None) is routed, owner
+
+
+@pytest.mark.parametrize("stamp,reads", [("this-server", "local"), ("earlier-server", "dead"), ("", "unknown")],
+                         ids=["own_session", "earlier_holder", "no_session"])
+def test_an_attempt_stamped_by_this_pid_under_another_session_reads_as_an_earlier_holder_gone(monkeypatch, stamp, reads):
+    """15a: the attempt's owner is this pid; only its custody session tells this process from the one before an exec
+    or restart, and an earlier session's stamp reads dead, as a seat row's own controller does."""
+    from types import SimpleNamespace
+
+    from ouroboros import process_custody
+    from ouroboros.review_operation import attempt_owner_controller
+
+    monkeypatch.setattr(review_operation, "_SELF", {os.getpid(): {"pid": os.getpid(), "birth": _HERE,
+                                                                  "kernel_birth": _KERNEL}})
+    monkeypatch.setattr(process_custody, "current_custody_session_id", lambda: "this-server")
+    owner = attempt_owner_controller(SimpleNamespace(review_owner_pid=os.getpid(), review_owner_session_id=stamp))
+    assert controller_state(owner) == reads
+    assert attempt_owner_controller(SimpleNamespace(review_owner_pid=0, review_owner_session_id=stamp)) is None
+
+
+@pytest.mark.parametrize("task_id,settles", [("ended-task", True), ("api_skill_review", False)])
+def test_a_real_ended_tasks_wave_with_no_owner_pid_does_not_wait_while_a_pseudo_owners_stays_held(
+        processes, tmp_path, monkeypatch, task_id, settles):
+    """15b: no pid names no process that could still settle the wave of a real ended task; the Skills API's literal
+    task id is no task, so its wave with no pid stays held (unknown), never presumed dead."""
+    from ouroboros import review_pause
+
+    monkeypatch.setattr(review_pause, "_left_roster_settled", lambda _record: False)
+    monkeypatch.setattr(review_pause, "ended_left_review", lambda _record: "ended")
+    for controller in (None, {}, {"pid": 0, "session": "s"}):
+        status = review_pause.settle_left_review(tmp_path, {"left_review": {"task_id": task_id}, "controller": controller})
+        assert status == ("ended" if settles else "waiting"), controller

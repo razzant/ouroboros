@@ -1,9 +1,10 @@
 """Causal owner-death reconciliation for process-local review workers. The write that records a proven death settles
 the dead owner's attempt rows with what is proven (``_settle_lost_rows``, each seat's producer outcome read by
 ``durable_outcome``), and the ledger record the wave opened at its reservation (``review_change_custody.opened_reservation``)
-closes from those rows through the left-wave reducer (``review_pause``), which owns the seat projection. This module
-reads ``review_operation`` and ``review_pause``; only the pure collection asks it back, at call time, whether an attempt's
-owner still holds an unreached seat (``reservation_stands``)."""
+closes from those rows through the left-wave reducer (``review_pause``), which owns the seat projection. The same owner
+reading tells which held paid waves nobody can collect any more: the late-review replay hands each to that reducer
+(``settle_uncollected_reviews``). This module reads ``review_operation`` and ``review_pause``; only the pure collection
+asks it back, at call time, whether an attempt's owner still holds an unreached seat (``reservation_stands``)."""
 
 from __future__ import annotations
 
@@ -267,6 +268,86 @@ def _reconcile_review_owners(
             review_state._save_state_unlocked(root, state)
     _close_opened_records(root, reconciled)
     return {"reconciled": reconciled, "expired": expired}
+
+
+def settle_uncollected_reviews(drive_root: Any, owed_rows: Dict[str, Any], *, stop: Any = None) -> Dict[str, int]:
+    """The late-review duty no row names (``late_review_marks.replay_owed_late_reviews`` passes the rows it read): every
+    paid wave the canonical review state still holds, with a retry key, that no owed ``left_review`` row names (by
+    surface, attempt task, retry key and attempt number, never by mark id) and whose author can no longer collect it
+    (``_uncollected_reason``) goes to its producer, ``review_pause.settle_left_review``, as the duty its author never
+    wrote (``left="uncollected"``, its owner process as controller). Nothing is written for it here: the wave's own
+    mark, or its typed closure, ends the derivation. A commit attempt kept on a separate task drive is not read here.
+    Stop is asked between waves; ``{settled, waiting, failed}`` counts."""
+    from ouroboros import review_pause
+    from ouroboros.chronicle_store import ChronicleStore  # D06->D15 is lazy-only
+    from ouroboros.review_continuation import continued_operations
+    from ouroboros.review_operation import attempt_owner_controller
+    from ouroboros.review_state import load_state
+
+    report = {"settled": 0, "waiting": 0, "failed": 0}
+    named = {(str(duty.get("surface") or ""), review_pause._left_task_id(duty), str(duty.get("retry_key") or ""),
+              int(duty.get("attempt") or 0)) for duty in (row.get("left_review") for row in owed_rows.values())
+             if isinstance(duty, dict) and duty.get("task_id")}
+    try:
+        attempts = load_state(pathlib.Path(drive_root)).get_active_attempts()
+    except Exception:
+        log.warning("held review attempts are unreadable; their late reviews wait", exc_info=True)
+        return report
+    for attempt in attempts:
+        if stop is not None and stop():
+            break
+        surface = next((name for name, tools in review_pause._LEFT_TOOLS.items() if attempt.tool_name in tools), "")
+        wave = (surface, str(attempt.task_id or ""), str(attempt.review_retry_key or ""))
+        if (not attempt.paid or not all(wave) or {(*wave, int(attempt.attempt or 0)), (*wave, 0)} & named):
+            continue
+        owner = attempt_owner_controller(attempt)
+        reason = _uncollected_reason(drive_root, attempt, owner)
+        if not reason:
+            continue
+        record = {"surface": surface, "task_id": wave[1], "attempt": int(attempt.attempt or 0),
+                  "record_id": str(attempt.review_record_id or ""), "retry_key": wave[2], "tool_name": attempt.tool_name,
+                  "left": "uncollected", "reason": reason, "bought": str(attempt.started_ts or attempt.ts or ""),
+                  "unknown_seats": 0, "drive_root": str(drive_root), "canonical_root": str(drive_root)}
+        try:
+            continued = continued_operations(review_pause._left_record(record))
+            record.update({"continued": continued} if continued else {})
+            if ChronicleStore(drive_root).get(review_pause._left_mark_id({**record, "attempt": 0})) is not None:
+                record["attempt"] = 0  # a duty that named no attempt number already placed this wave's mark
+            status = review_pause.settle_left_review(drive_root, {"left_review": record, "controller": owner})
+        except Exception:
+            log.warning("held review %s of task %s keeps its custody", wave[2], wave[1], exc_info=True)
+            status = "failed"
+        report["settled" if status in ("saved", "unchanged", "collected") else "failed" if status == "failed" else "waiting"] += 1
+    return report
+
+
+def _uncollected_reason(drive_root: Any, attempt: Any, owner: Any) -> str:
+    """Why the author of a held paid wave can no longer collect it, else ``""``: the two pseudo-owners only once their
+    owner process is proven gone, whatever task row bears their name (``buyer_ended``); a real task once its terminal
+    status is recorded and every recorded Continue of it ended (``task_ended``); any other wave with no task row once its
+    owner process is proven gone (``buyer_ended``). An unknown owner, an unreadable row and a living task keep it held."""
+    from ouroboros.late_review_marks import ended_task_row  # D06->D15 is lazy-only
+    from ouroboros.owner_continue import continued_by_binding
+    from ouroboros.review_checking_prune import _PSEUDO_SEAT_OWNERS
+    from ouroboros.review_operation import controller_state
+    from ouroboros.task_results import load_task_result
+
+    task_id = str(attempt.task_id or "")
+    gone = isinstance(owner, dict) and controller_state(owner) == "dead"
+    if task_id in _PSEUDO_SEAT_OWNERS:
+        return "buyer_ended" if gone else ""
+    row, seen = ended_task_row(drive_root, task_id), {task_id}
+    while row is not None and (successor := str(continued_by_binding(row).get("successor_task_id") or "")) not in seen | {""}:
+        seen.add(successor)
+        row = ended_task_row(drive_root, successor)
+    if row is not None:
+        return "task_ended"
+    if len(seen) > 1 or not gone:
+        return ""  # a Continue of it lives (or reads unknown), or its owner may still collect it
+    try:
+        return "" if load_task_result(drive_root, task_id, strict=True) else "buyer_ended"
+    except Exception:
+        return ""
 
 
 def reconcile_review_custody_on_process_start(drive_root: pathlib.Path) -> Dict[str, Any]:

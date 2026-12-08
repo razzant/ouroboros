@@ -254,7 +254,9 @@ def test_an_unreadable_frozen_mark_does_not_recompose_or_lose_its_pending_public
 
 
 @pytest.mark.parametrize(("room_state", "merged"), [("unreadable", False), ("unproven", True)])
-def test_room_read_failure_keeps_the_mark_owed_but_proven_absence_discharges_it(world, monkeypatch, merged, room_state):
+def test_a_room_read_failure_and_a_proven_absence_both_keep_the_mark_owed(world, monkeypatch, merged, room_state):
+    """An unreadable room is a failure a later pass retries; a room proven absent is never guessed into another
+    room: its publication stays owed as a frozen row, and a later pass neither rewrites nor places it."""
     from ouroboros import late_review_marks as late, review_operation, store
 
     record = _record(world.root, "merge-task")
@@ -282,10 +284,12 @@ def test_room_read_failure_keeps_the_mark_owed_but_proven_absence_discharges_it(
         outcome = late.replay_owed_late_reviews(world.root)
     assert receptive._late_marks(world.root) == []
     if room_state == "unproven":
-        assert outcome == {"settled": 1, "waiting": 0, "retired": 0, "failed": 0}
-        assert owed() is None
-        assert late.replay_owed_late_reviews(world.root)["settled"] == 0
-        assert receptive._late_marks(world.root) == []
+        assert outcome == {"settled": 0, "waiting": 1, "retired": 0, "failed": 0}
+        assert owed()["status"] == "not_activated" and "left_review" not in owed()
+        with monkeypatch.context() as fault:
+            fault.setattr(late, "owning_room", room)
+            assert late.replay_owed_late_reviews(world.root)["settled"] == 0
+        assert owed()["status"] == "not_activated" and receptive._late_marks(world.root) == []
         return
 
     assert outcome == {"settled": 0, "waiting": 0, "retired": 0, "failed": 1}

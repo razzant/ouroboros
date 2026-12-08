@@ -137,7 +137,7 @@ def controller_state(identity: Any, *, observer: dict | None = None) -> str:
 def attempt_owner_controller(attempt: Any) -> Optional[dict]:
     """The process that reserved ``attempt`` (``review_owner_custody.stamp_paid_review_owner``) as the controller of a seat
     row that stamped none of its own: another pid reads dead only once provably gone, else unknown; this process by its
-    session is ``local``; another session on this pid is an earlier holder, gone (``None``: the row's own reading)."""
+    session is ``local``; another session on this pid is an earlier holder, gone (its stamp reads dead); no pid: ``None``."""
     pid = int(getattr(attempt, "review_owner_pid", 0) or 0)
     if pid <= 0:
         return None
@@ -146,7 +146,7 @@ def attempt_owner_controller(attempt: Any) -> Optional[dict]:
         return {"pid": pid, "session": session}
     own = controller_identity()
     if session and own["session"]:
-        return dict(own) if session == own["session"] else None
+        return {**own, "session": session}
     return {"pid": pid, "session": session}
 
 

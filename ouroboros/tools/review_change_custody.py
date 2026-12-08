@@ -7,8 +7,9 @@ without a replacement send. The deterministic checkout token preserves that oper
 across restart; another task's wave has its own path.
 
 The same custody reconciles exact held rows (``repair_settled_attempt``, ``repair_held_attempts``),
-projects already-collected feedback without replacing it (#2779), and recovers an evicted free
-author outcome from the bound ledger record (``commit_reference_source``, #2830).
+projects already-collected feedback without replacing it (#2779), closes a final wave that formed no
+panel record as infrastructure (``close_recordless_attempt``), and recovers an evicted free author
+outcome from the bound ledger record (``commit_reference_source``, #2830).
 """
 
 from __future__ import annotations
@@ -660,6 +661,39 @@ def settle_collected_attempt(root, attempt, seats, record, *, ledger=None):
         if gap:
             raise LookupError(gap)
         update_state(root, mutate, lock_timeout_sec=0)
+
+
+def close_recordless_attempt(root, attempt, seats, details, *, ledger=None):
+    """``settle_collected_attempt``'s sibling for a final wave that formed no panel record (no record id, or its record
+    file positively absent): the row closes as infrastructure (``failed``/``infra``/``infra_failure``, ``paid`` kept,
+    ``details`` saying it records no verdict of its own and where its answers are), never as a returned outcome a
+    commit could continue from (``reviewed``/``review_only``) and never ``late_wait``; no ledger record is written. Each
+    of ``seats`` (collected, or closed lost by its caller) merges (``_merge_seat``). Under the review-state lock, and
+    only while the row is still the row that was read: a row a writer changed meanwhile is left for the next pass."""
+    from dataclasses import replace
+    from ouroboros.review_state import ReviewStateMutation, _utc_now, update_state
+    from ouroboros.review_state_records import _attempt_identity_tuple
+
+    def mutate(state):
+        index = next((at for at, row in enumerate(state.attempts)
+                      if _attempt_identity_tuple(row) == _attempt_identity_tuple(attempt)), None)
+        if index is None:
+            raise LookupError("the paid attempt disappeared before its closure was saved")
+        if state.attempts[index] != attempt:
+            return ReviewStateMutation(None, changed=False)
+        stamp = _utc_now()
+        state.attempts[index] = replace(_settled_row(attempt, seats, {"record_id": attempt.review_record_id}),
+                                        status="failed", phase="infra", block_reason="infra_failure", block_details=details,
+                                        late_result_pending=False, updated_ts=stamp, finished_ts=attempt.finished_ts or stamp)
+        return ReviewStateMutation(None, changed=True)
+    if ledger is None or pathlib.Path(root) == pathlib.Path(ledger):
+        update_state(pathlib.Path(root), mutate)
+        return
+    from ouroboros.review_state_custody import existing_attempt_write
+    with existing_attempt_write(ledger, root) as gap:
+        if gap:
+            raise LookupError(gap)
+        update_state(pathlib.Path(root), mutate, lock_timeout_sec=0)
 
 
 def settled_record(ledger, attempt, record=None, *, rows_closed=True, all_seats=False):
