@@ -759,6 +759,8 @@ export function mountSettingsHome(root, { open, ctx = {}, store = claudexorStatu
     globalThis.window?.addEventListener?.('ouro:settings-page-shown', onWhere);
     const DEVICE_EVENTS = ['click', 'keydown', 'change'];
     DEVICE_EVENTS.forEach((type) => globalThis.window?.addEventListener?.(type, onDevice));
+    // Another dictionary says each row again from the facts and the pages' answers the home holds: no read is made for it.
+    globalThis.window?.addEventListener?.('ouro:language-changed', paintRows);
     paint();
     return {
         // The row of the page that is open: of the open levels (top first), the first whose page the list has a row for.
@@ -797,6 +799,7 @@ export function mountSettingsHome(root, { open, ctx = {}, store = claudexorStatu
             globalThis.window?.removeEventListener?.('ouro:mcp-status-updated', onTools);
             globalThis.window?.removeEventListener?.('ouro:settings-page-shown', onWhere);
             DEVICE_EVENTS.forEach((type) => globalThis.window?.removeEventListener?.(type, onDevice));
+            globalThis.window?.removeEventListener?.('ouro:language-changed', paintRows);
         },
     };
 }

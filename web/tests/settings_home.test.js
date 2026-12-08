@@ -19,6 +19,7 @@ import { createHostModules } from '../modules/host_modules.js';
 import { createHostStart } from '../modules/host_starting_status.js';
 import { modelCatalog } from '../modules/model_catalog_store.js';
 import { initDashboard } from '../modules/dashboard.js';
+import { applyPayload, setMissTransport } from '../modules/i18n.js';
 import { hostLivePage, mountLivePage, settingsShows } from '../modules/live_pages.js';
 import { initSettings } from '../modules/settings.js';
 import { bindSettingRows, readSettings, settingsRow, writeEntry } from '../modules/settings_controls.js';
@@ -26,6 +27,7 @@ import { askOuroboros, beingState, homeAnswers, mountSettingsHome, needRows } fr
 import { registerSettingsPage, settingsPageFor } from '../modules/settings_pages.js';
 import { rowById } from '../modules/settings_rows.js';
 import { createStateSnapshotSequencer, readStateSnapshot } from '../modules/state_snapshots.js';
+import { initStorage } from '../modules/storage.js';
 import { shareStatusRead, updateReadTicket } from '../modules/update_status.js';
 import { updateReadingForDashboard, updateVerdict } from '../modules/updates.js';
 import { ANSWERS, STARTS, Stub, settle, world } from './helpers/settings_dom.js';
@@ -1492,6 +1494,51 @@ test('a row\'s answer is rewritten in place: a selection over the part that did 
     dashboard.setTabAnswer('costs', { text: '$15 of $10' });
     assert.deepEqual([words.textContent, words.firstChild === leaf, words.childNodes.length], ['$15 of $10', true, 1], 'the new answer, in the node the reader holds');
     assert.deepEqual(selected(), ['of $10', true, true], 'the same words, the same node, the same direction');
+});
+
+test('another dictionary says the open page\'s answer again on its Settings row, the words its page says, with no read made for it; a home put away hears it no longer', async (t) => {
+    // The home read an older count; Storage, open beside the list, read a newer one, which is what its row says. A
+    // dictionary revision is neither a visit nor a new answer: the row is said again from the answer the home holds.
+    const { env, content, state } = world(t);
+    Object.assign(state, { activePage: 'settings', dashboardActiveSubtab: 'activity', settingsPath: 'storage' });
+    const counted = (bytes) => reply({ count: { bytes, finished_at: '2026-12-05T12:00:00Z', places: [] } });
+    env.routes.set('/api/storage', counted(20));
+    const { home, answer } = listHome(t, content);
+    await home.refresh();
+    await settle();
+    const dashboard = initDashboard({ state });
+    env.routes.set('/api/storage', counted(23));
+    const storage = initStorage({ state, mount: dashboard.page.querySelector('#dashboard-panel-storage'), onTabAnswer: (reading) => dashboard.setTabAnswer('storage', reading) });
+    const level = new Stub('section');
+    hostLivePage('storage', level);
+    const quietly = (payload) => {
+        const kept = globalThis.document;
+        globalThis.document = undefined;  // the stub tests the event's consumers, not the overlay's own walk of a browser's document
+        try { applyPayload(payload); } finally { globalThis.document = kept; }
+    };
+    const language = (payload) => { quietly(payload); env.window.dispatchEvent(new CustomEvent('ouro:language-changed')); };
+    setMissTransport(() => Promise.resolve(null));
+    t.after(() => {  // with the globals they were mounted with, which the fixture has given back by then
+        const kept = { window: globalThis.window, document: globalThis.document };
+        Object.assign(globalThis, { window: env.window, document: env.document });
+        try { storage.destroy(); dashboard.destroy(); } finally { Object.assign(globalThis, kept); }
+        quietly({ language: 'en', english: true });
+    });
+    settingsShows('storage', 'opened');
+    await settle();
+    const total = level.querySelector('.storage-total');
+    const reads = () => env.calls.filter((call) => call === '/api/storage').length;
+    assert.deepEqual([answer('storage'), total.textContent], ['23 bytes', '23 bytes'], 'open under Settings: the row says the page\'s count');
+    const before = reads();
+    const ru = { language: 'ru', english: false, entries: { '{count} bytes': { text: '{count} байта' } } };
+    language(ru);
+    assert.deepEqual([answer('storage'), total.textContent, reads() - before], ['23 байта', '23 байта', 0], 'the row and the page say the same words, and nothing was read');
+    language({ ...ru, entries: { '{count} bytes': { text: 'байт: {count}' } } });
+    assert.deepEqual([answer('storage'), total.textContent, reads() - before], ['байт: 23', 'байт: 23', 0], 'and again at the next revision');
+    // Put away, the home hears no dictionary.
+    home.dispose();
+    language({ language: 'en', english: true });
+    assert.deepEqual([answer('storage'), total.textContent], ['байт: 23', '23 bytes'], 'a disposed home paints nothing');
 });
 
 test('the Updates row keeps the restart its page owes or asked for while Settings shows another page, as the Dashboard\'s closed row does; any other answer of a page that left gives way to the home\'s own', async (t) => {
