@@ -305,7 +305,7 @@ ouroboros/ — agent core and shared runtime (§6)
   subagent_dispatch_notes.py — executor-note exports (`agent.py`/`agent_dispatch.py`)
   subagent_messages.py, subagents.py, subagent_history.py, subagent_metrics.py, subagent_metric_events.py — child messages, dispatch, dated measurements (no admission policy) (§6)
   subagent_worktrees.py, worktree_removal.py — private-copy primitive (`copies.noindex/` under worktree root), `state/private_copies/` custody records, `refs/ouroboros/delegated*/` pins, GC (PERSISTENCE), removal retries (§6 Delegated subagents)
-  workspace_residual.py, workspace_residual_git.py, workspace_residual_seat.py, private_copy_read.py, copy_environments.py — residual auto-capture & cache release; host-isolated residual/seat Git helpers; review-seat custody verification; passive reads; `<copy>.env` folders (§6 Headless finalization)
+  workspace_residual.py, workspace_residual_git.py, workspace_residual_seat.py, private_copy_read.py, copy_environments.py — residual auto-capture & release of Git-ignored content; host-isolated residual/seat Git helpers; review-seat custody verification; passive reads; `<copy>.env` folders (§6 Headless finalization)
   task_source_store.py, task_source_views.py, task_source_export.py — per-task chunked SQLite container (`sources.sqlite`), CDC deduplication, virtual search/read/list, confinement & switch/merge export (§6 Artifacts)
   genesis_project.py — standalone genesis project (never age-pruned) (§6)
   force_remove.py, unindexed.py — permission-granting `force_rmtree`; `.noindex` names
