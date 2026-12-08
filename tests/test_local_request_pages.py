@@ -631,3 +631,71 @@ def test_a_max_asked_back_on_the_built_in_model_is_counted_once_as_its_one_notic
                 copy.deepcopy(canonical), None, 4_096, "auto", None, "", held=True,
                 base_url="http://127.0.0.1:1/v1", paged=True)
         assert counted == [paged] and ("pieces" in target["wire_layout"]["notice"]) is paged
+
+
+def test_a_turn_keeps_the_one_notice_it_sent_and_the_next_turn_pages_again():
+    """AGY Neon pc2-aud Z1, at the seam: an admitted one notice of a local server holds its turn's form
+    (``note_sent_form``); a paged send, a cloud send and another turn mark nothing and keep their pages."""
+    from types import SimpleNamespace
+
+    from ouroboros import usage_accounting as ua
+    from ouroboros.local_request_pages import note_sent_form, pages_allowed
+
+    def sent(round_id, notice):
+        return SimpleNamespace(sealed_layout={} if notice is None else {"local_notice": notice},
+                               physical_context=SimpleNamespace(round_id=round_id))
+
+    def allowed(round_id):
+        with ua.bind_physical_attempt_context(replace(_nano(200_000), round_id=round_id)):
+            return pages_allowed(False)
+
+    note_sent_form(sent("exec_z1a:round:1", {"message": 1, "pieces": [[1, 0, 10]]}))  # pages went: nothing to hold
+    note_sent_form(sent("exec_z1b:round:1", None))  # a cloud send carries no local notice
+    note_sent_form(sent("", {"message": 1, "part": "lead"}))  # a helper's send names no turn
+    assert allowed("exec_z1a:round:2") and allowed("exec_z1b:round:2")
+    note_sent_form(sent("exec_z1a:round:2", {"message": 1, "part": "lead"}))  # its one notice went
+    assert not allowed("exec_z1a:round:3") and allowed("exec_z1c:round:1") and allowed("exec_z1b:round:3")
+
+
+def test_a_joined_send_predicate_still_names_a_max_asked_back(monkeypatch):
+    """AGY Neon pc2-aud Z2: where a call joins its own candidate check to the round's fit predicate, the joined check
+    still names the Max asked back (``start_room``), so that send takes no pages either."""
+    from ouroboros import loop_llm_call
+
+    seen = []
+
+    def bind(_context, *, candidate_predicate=None):
+        seen.append(candidate_predicate)
+        raise RuntimeError("bound")
+
+    def fit(_request):
+        return True
+    fit.start_room = lambda: 10_000
+
+    monkeypatch.setattr(loop_llm_call, "bind_physical_attempt_context", bind)
+    with pytest.raises(RuntimeError, match="bound"):
+        loop_llm_call._send_main_candidate(None, {}, model="m", use_local=True, deadline_ts=None,
+                                           physical_context=None, candidate_predicate=lambda _r: True,
+                                           physical_fit_predicate=fit)
+    assert seen and seen[0].start_room is fit.start_room and seen[0](object()) is True
+
+
+def test_ollama_prices_its_pages_with_the_catalogue_it_will_carry(monkeypatch):
+    """AGY Neon pc2-aud Z3: a ``none`` choice and a withheld catalogue send no tools, so the paged copy's check prices
+    none; an ``auto`` catalogue that goes is priced with it."""
+    from ouroboros import llm_attempt, llm_ollama_wire
+
+    priced = []
+    monkeypatch.setattr(llm_attempt, "pages_fit", lambda _target, payload, **_kw: priced.append(payload["tools"]) or True)
+    monkeypatch.setattr(llm_attempt, "bound_reply_allowance", lambda _target, payload: payload)
+    room, pages = _room()
+    canonical = [_system(room, pages), {"role": "user", "content": SAID}, MANIFEST]
+    tools = [{"type": "function", "function": {"name": "read_file", "description": "Read a file.",
+                                               "parameters": {"type": "object", "properties": {}}}}]
+    for choice, optional, takes, carried in (("auto", False, True, True), ("none", False, True, False),
+                                              ("auto", True, False, False)):
+        target = {"provider": "openai-compatible", "resolved_model": "m", "ollama_tools": takes,
+                  "ollama_record": {"template_source": llm_ollama_wire.GGUF_TEMPLATE}}
+        llm_ollama_wire.payload_for(target, copy.deepcopy(canonical), tools, None, 512, choice, None, stream=False,
+                                    response_format=None, window=80_000, tools_optional=optional)
+        assert bool(priced[-1]) is carried

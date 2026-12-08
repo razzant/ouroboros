@@ -29,6 +29,23 @@ OPEN_LABEL = "### Open conversation (continued)\n"
 # any memory is changed; its retry, an automatic pass, takes no pages (``pages_allowed``).
 ONE_NOTICE_STEP = "one_notice"
 _PAGED: deque = deque(maxlen=64)  # the raw digests of the last paged candidates this process prepared
+_ONE_NOTICE_TURNS: deque = deque(maxlen=64)  # the turns a local server's one notice went in (``note_sent_form``)
+
+
+def _turn(context: Any) -> str:
+    """The turn a physical attempt belongs to: its round's id less the round (``exec_<id>:round:<n>``), else ""."""
+    return str(getattr(context, "round_id", "") or "").rpartition(":round:")[0]
+
+
+def note_sent_form(request: Any) -> None:
+    """Remember the turn of a request to a local server that goes as its one notice, once the send seam admitted it
+    (``llm_attempt._candidate_before_dispatch``): the rest of that turn keeps the form (``pages_allowed``), so a later
+    round never leaves the cache the one notice filled for pages its input fits again (after a size recovery's pass,
+    a fold, a recount). A turn changes form at most once, from pages to the one notice; the next turn pages again."""
+    notice = (getattr(request, "sealed_layout", None) or {}).get("local_notice")
+    turn = _turn(getattr(request, "physical_context", None))
+    if isinstance(notice, Mapping) and "pieces" not in notice and turn and turn not in _ONE_NOTICE_TURNS:
+        _ONE_NOTICE_TURNS.append(turn)
 
 
 def note_paged(digest: str) -> None:
@@ -50,7 +67,8 @@ def pages_allowed(strict: bool) -> bool:
     from a temporary Low (the call's predicate names its work's room, ``loop_routes._FirstContactHint.start_room``):
     that send's seam keeps the work's room beside the whole reply (``max_unfit``) by the final copy's count, which
     the paged choice cannot know before the copy is built, and its view changes from Low's, so the cache has little
-    to give it; it goes as its one notice, as it did before the pages, and the frames never keep it out. A single
+    to give it; it goes as its one notice, as it did before the pages, and the frames never keep it out. Nor does a
+    turn that already sent its one notice (``note_sent_form``). A single
     send (a letter, a resume, a timeout's repeat) takes the form its gates give the same view, as its original did:
     the one notice of a Main copy already ends in several user rows (the clock's among them), so no template that
     refuses the pages takes it either, and a letter's refusal has its own plain request (``loop_llm_call``)."""
@@ -59,7 +77,8 @@ def pages_allowed(strict: bool) -> bool:
     context = current_physical_attempt_context()
     asked = getattr(current_physical_attempt_predicate(), "start_room", None)
     return not (strict or getattr(context, "automatic_pass_used", False) or (
-        callable(asked) and getattr(context, "rendered_mode", "") == "max" and asked() is not None))
+        callable(asked) and getattr(context, "rendered_mode", "") == "max" and asked() is not None)
+        or (turn := _turn(context)) and turn in _ONE_NOTICE_TURNS)
 
 
 def paged_route_system(target: Dict[str, Any], messages: List[Dict[str, Any]], tools: Any,

@@ -263,8 +263,10 @@ def payload_for(target, messages, tools, reasoning_effort, max_tokens, tool_choi
     from ouroboros.openai_chat_dispatch import sanitize_function_tools
     source, start = messages, len(image_urls or ())
     messages, rows = native_copy(target, source, image_urls, alternating, paged=True)
+    sent = tools if tools and tool_choice != "none" and not (
+        tools_optional and target.get("ollama_tools") is False) else []
     if "pieces" in ((target.get("wire_layout") or {}).get("notice") or {}) and not pages_fit(
-            target, {"messages": messages, "tools": tools or [], "max_tokens": max_tokens}):
+            target, {"messages": messages, "tools": sent, "max_tokens": max_tokens}):  # the catalogue it will carry
         if image_urls is not None:
             del image_urls[start:]  # the one notice's copy collects its images again
         messages, rows = native_copy(target, source, image_urls, alternating)

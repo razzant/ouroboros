@@ -996,6 +996,9 @@ def _candidate_before_dispatch(candidate: Dict[str, Any], request: AttemptReques
         except PhysicalAttemptPreconditionFailed as exc:
             exc.candidate_manifest_ref = persisted["manifest_ref"]
             raise
+        from ouroboros.local_request_pages import note_sent_form
+
+        note_sent_form(request)  # an admitted local one notice: the rest of its turn keeps that form
         if prepare is not None:
             prepare(reservation, canonical_bytes=raw, sha256=request.candidate_raw_sha256,
                     size_bytes=request.candidate_raw_size_bytes)
