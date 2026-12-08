@@ -12,11 +12,10 @@ from __future__ import annotations
 
 import logging
 import re
-from collections import OrderedDict, deque
-from itertools import chain
+from collections import OrderedDict
 from contextlib import nullcontext
 from threading import Lock
-from typing import Any, Dict, Iterator, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from ouroboros._usage_response import _bounded_response_metadata_label, preserve_round_finish, sdk_choice_has_finish_reason
 from ouroboros.deadline_utils import physical_dispatch_timeout
@@ -24,8 +23,8 @@ from ouroboros.model_concurrency import limit_physical_send, measurement_slot
 
 from ouroboros.context_budget import LocalContextTooLargeError  # the typed overflow lives with the overflow vocabulary
 from ouroboros.llm_messages import (
-    ALTERNATING_TURNS_KEY, DISPLAY_KEY, alternating_turns, normalize_replayed_tool_call_arguments,
-    project_local_system_prefix, strip_empty_sdk_fields,
+    ALTERNATING_TURNS_KEY, DISPLAY_KEY, STABLE_PREFIX_BLOCKS_KEY, alternating_turns,
+    normalize_replayed_tool_call_arguments, project_local_system_prefix, strip_empty_sdk_fields, system_spans,
 )
 from ouroboros.local_role_order import (
     COUNT, alternating_route, exchange_refused, fact_key, note_accepted, note_render, ordinary_accepted,
@@ -33,7 +32,7 @@ from ouroboros.local_role_order import (
 )
 from ouroboros.llm_stream import LATER_OUTPUT_LIMIT_USAGE_KEY
 from ouroboros.local_model_server import TEMPLATE_REFUSED
-from ouroboros.local_reply_grammar import LINE_END, code_indent, named_tool_choice, read_gemma4_reply
+from ouroboros.local_reply_grammar import inline_code, named_tool_choice, read_gemma4_reply
 from ouroboros.llm_attempt import (
     _attempt_request,
     _candidate_before_dispatch,
@@ -250,126 +249,10 @@ def split_message_reasoning(message: Dict[str, Any]) -> None:
             message["reasoning"] = reasoning
 
 
-_FENCE = re.compile(r" {0,3}(`{3,}|~{3,})")  # a fence's marker: up to three spaces before it, never a tab (CommonMark)
-_BACKTICKS = re.compile(r"`+")
-_THINK_TAG = re.compile(r"<(/?)think>", re.IGNORECASE)
-
-
-def _inline_code(text: str, start: int, end: int, ranges: List[Tuple[int, int]]) -> None:
-    """Add to ``ranges`` the inline code of the paragraph ``text[start:end]``: each run of backticks to the next run of
-    the same length, across its lines, as the chat shows it (``web/modules/chat_markdown.js`` ``INLINE_CODE``); a run
-    with no such partner is literal text. Linear, as ``_code_spans`` pairs a line's."""
-    runs = list(_BACKTICKS.finditer(text, start, end))
-    later: Dict[int, deque] = {}
-    for index, run in enumerate(runs):
-        later.setdefault(run.end() - run.start(), deque()).append(index)
-    index = 0
-    while index < len(runs):
-        partners = later[runs[index].end() - runs[index].start()]
-        while partners and partners[0] <= index:
-            partners.popleft()
-        if partners:
-            close = partners.popleft()
-            ranges.append((runs[index].start(), runs[close].end()))
-            index = close + 1
-        else:
-            index += 1
-
-
-def code_ranges(text: str) -> List[Tuple[int, int]]:
-    """``(start, end)`` of the Markdown code in a reply, in order and in linear time: the one model the call reader's
-    scans share (where the thought ends, which think tags are the model's, where a call opens a line).
-
-    A fenced block runs from its marker line, three or more backticks (no backtick after them on that line) or tildes
-    behind at most three spaces, to a closing line of at least as many of the same behind at most three spaces, or to
-    the end of ``text`` where none closes it. Outside fences, a line indented four spaces or by a tab is a code line
-    (``local_reply_grammar.code_indent``). The other lines up to a blank one form a paragraph, whose inline code runs
-    between matching backtick runs, across its lines (``_inline_code``). Lines end as the chat's do
-    (``local_reply_grammar.LINE_END``). ``_code_spans`` stays the plain answer's."""
-    ranges: List[Tuple[int, int]] = []
-    fence, fence_start, offset, paragraph = "", 0, 0, -1
-    for line_end in chain(LINE_END.finditer(text), (None,)):
-        end = line_end.start() if line_end else len(text)
-        line = text[offset:end]
-        marker = _FENCE.match(line)
-        if fence:
-            if marker and marker.group(1)[0] == fence[0] and len(marker.group(1)) >= len(fence) \
-                    and not line[marker.end():].strip():
-                ranges.append((fence_start, end))
-                fence = ""
-        else:
-            opens = marker is not None and not (marker.group(1)[0] == "`" and "`" in line[marker.end():])
-            code_line = bool(line.strip()) and code_indent(line)
-            if opens or code_line or not line.strip():
-                if paragraph >= 0:
-                    _inline_code(text, paragraph, offset, ranges)
-                    paragraph = -1
-                if opens:
-                    fence, fence_start = marker.group(1), offset
-                elif code_line:
-                    ranges.append((offset, end))
-            elif paragraph < 0:
-                paragraph = offset
-        offset = line_end.end() if line_end else end
-    if paragraph >= 0:
-        _inline_code(text, paragraph, len(text), ranges)
-    if fence:
-        ranges.append((fence_start, len(text)))
-    return ranges
-
-
-def outside_code(text: str, pattern: "re.Pattern[str]") -> Iterator[Tuple["re.Match[str]", int, int]]:
-    """``(match, first, last)`` for the matches of ``pattern`` in ``text`` that start outside its Markdown code
-    (``code_ranges``), in order: ``first`` and ``last`` bound the visible characters of the line the match starts on
-    (``local_reply_grammar.LINE_END`` ends a line), found once per line, so one pass serves any number of matches on a
-    line."""
-    ranges: Optional[List[Tuple[int, int]]] = None
-    at, line_start, line_end, following, first, last = 0, 0, -1, 0, 0, 0
-    for match in pattern.finditer(text):
-        if ranges is None:
-            ranges = code_ranges(text)
-        while at < len(ranges) and ranges[at][1] <= match.start():
-            at += 1
-        if at < len(ranges) and ranges[at][0] <= match.start():
-            continue
-        if line_end < match.start():
-            while line_end < match.start():
-                line_start, ending = following, LINE_END.search(text, following)
-                line_end, following = (ending.start(), ending.end()) if ending else (len(text), len(text))
-            line = text[line_start:line_end]
-            first, last = line_start + len(line) - len(line.lstrip()), line_start + len(line.rstrip())
-        yield match, first, last
-
-
-def leading_thought(text: str) -> Optional[Tuple[str, int]]:
-    """``(reasoning, start)`` of a reply whose thought comes first and is closed, the visible reply being
-    ``text[start:]`` as written, or None where no thought closes; for the reader of a reply's calls.
-
-    The two shapes of ``_split_leading_reasoning``, found on the raw text with every tag in Markdown code stepped over
-    (``code_ranges``). A reply whose first visible character opens ``<think>`` outside code wrote its own thought: the
-    first ``</think>`` closes it. Any other thought is one the template opened: a ``</think>`` alone on its line closes
-    it, and only if no opening tag comes first. So a closing tag in a fence the thought never closed, in inline code or
-    on a code-indented line closes nothing, an opening tag indented as code opens nothing, and a thought may start
-    with any words, ``<tool_call>`` among them."""
-    lead, own = len(text) - len(text.lstrip()), None
-    for tag, first, last in outside_code(text, _THINK_TAG):
-        if own is not None:
-            if tag.group(1):
-                return text[own.end():tag.start()].strip(), tag.end()
-        elif not tag.group(1):
-            if tag.start() != lead:
-                return None
-            own = tag
-        elif first == tag.start() and last == tag.end():
-            return text[:first].strip(), tag.end()
-    return None
-
-
 def _code_spans(text: str) -> List[Tuple[int, int]]:
-    """``(start, end)`` of closed fenced blocks and one-line inline code spans, in order and in linear time.
+    """``(start, end)`` of closed fenced blocks and one-line inline code spans, in order.
 
-    An inline span opens at a backtick run and closes at the next run of the same length on its line; a run without
-    such a partner is literal text."""
+    Inline code is ``local_reply_grammar.inline_code``'s, line by line."""
     spans: List[Tuple[int, int]] = []
     fence, fence_start, offset = "", 0, 0
     for line in text.splitlines(keepends=True):
@@ -382,23 +265,12 @@ def _code_spans(text: str) -> List[Tuple[int, int]]:
         elif opener:
             fence, fence_start = opener.group(1), offset
         else:
-            runs = list(re.finditer(r"`+", line))
-            later: Dict[int, deque] = {}
-            for index, run in enumerate(runs):
-                later.setdefault(len(run.group(0)), deque()).append(index)
-            index = 0
-            while index < len(runs):
-                partners = later[len(runs[index].group(0))]
-                while partners and partners[0] <= index:
-                    partners.popleft()
-                if partners:
-                    close = partners.popleft()
-                    spans.append((offset + runs[index].start(), offset + runs[close].end()))
-                    index = close + 1
-                else:
-                    index += 1
+            spans.extend(inline_code(text, offset, offset + len(line)))
         offset += len(line)
     return spans
+
+
+_PART_JOIN = "\n\n"  # the blank line a message's text parts are joined with for the built-in model
 
 
 class _LocalLaneMixin:
@@ -417,7 +289,9 @@ class _LocalLaneMixin:
         listening elsewhere stays uncertain rather than describing another server.
         ``alternating``: the folded copy whose turns a strict template accepts
         (``llm_messages.alternating_turns``); None asks the route's record (``local_role_order``)."""
-        messages, moved, notice = project_local_system_prefix(self._normalize_system_message_placement(messages))  # before the count
+        normalized = self._normalize_system_message_placement(messages)
+        messages, moved, notice = project_local_system_prefix(normalized)  # before the count
+        spans = system_spans(messages[0] if messages else None, _PART_JOIN)  # before the copy strips the roles
         clean_messages = normalize_replayed_tool_call_arguments(
             self._strip_openrouter_roundtrip_metadata(
                 self._copy_messages_with_cache_policy(
@@ -451,7 +325,7 @@ class _LocalLaneMixin:
                 if (notice and index == notice["message"] and notice.get("part") == "own" and len(texts) > 1
                         and len(texts[0]) == notice["chars"] + 2):
                     texts[0] = texts[0][:-2]  # the notice's own part: the join below puts its blank line
-                msg["content"] = "\n\n".join(texts)
+                msg["content"] = _PART_JOIN.join(texts)
         clean_tools = None
         if tools:
             clean_tools = [{k: v for k, v in t.items() if k != "cache_control"} for t in tools]
@@ -471,6 +345,10 @@ class _LocalLaneMixin:
         if base_url:
             target["local_dispatch_base_url"] = str(base_url)
         layout = {"local_stable_prefix": True, "moved_blocks": moved, "notice": notice} if moved else {}
+        if spans:  # where the join above put each system block; C's head, if any, the range after the stable ones
+            layout["system_spans"] = spans
+            if notice is not None:
+                notice["stable_blocks"] = int(normalized[0][STABLE_PREFIX_BLOCKS_KEY])
         if alternating_route(target, "local") if alternating is None else alternating:
             kwargs["messages"], layout[ALTERNATING_TURNS_KEY] = alternating_turns(clean_messages)
         if layout:
