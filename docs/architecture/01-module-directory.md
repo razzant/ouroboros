@@ -293,7 +293,7 @@ ouroboros/ — agent core and shared runtime (§6)
   delegate_activity.py, delegate_feed.py — typed activity/cursor; body feed (§6 Delegated activity)
   delegate_containment.py — engine-derived isolation facts (§6 Access disclosure)
   delegate_progress.py — current run views, streamed activity (§6 Delegated subagents)
-  nanny_pacing.py — round/cost anchors (no reset on coordination) (§6 Supervision)
+  nanny_pacing.py — round/cost/token anchors (no reset on coordination) (§6 Supervision)
   delegate_interactions.py, delegate_shared.py — live nanny input (`waiting_on_user`, validated `_delegate_answer`, capability-gated `_delegate_message`); `_owned_run` control (§6 Delegated subagents)
   route_spec.py — neutral route/effort normalization
   configured_subagents.py, subagent_runtime.py — `OUROBOROS_SUBAGENTS` SSOT; task-start snapshots, exact `subagent_id` selection (§6 Delegated subagents)
@@ -347,6 +347,7 @@ ouroboros/ — agent core and shared runtime (§6)
   reviewer_window.py — sizing-only per-route windows (unknown keeps disclosed assumption) (§6 Prompt size, density and windows)
   triad_review.py — JSON-array extraction, quorum, `REVIEW_JSON_ARRAY_CONTRACT` (clean `[]`), `review_output_shape(surface)`
   review_evidence.py — same-execution evidence (visibility only), task/checkout review record
+  review_frames.py — the author's frames: frozen once with the subject, delivered by each seat's own road (§6 Commit review evidence)
   review_status_projection.py, review_overrides.py — status projection over `review_state` (via review_evidence.py); owner-visible trace of FAIL/no verdict (skills left on included) (§6 Own-body candidates)
   onboarding_wizard.py, subscription_install_presets.py — desktop/web onboarding; all-or-nothing sibling install compilers (§2)
   settings_setup_contract.py — setup SSOT, `resolve_total_budget_usd` (`TOTAL_BUDGET`; §2; §7)

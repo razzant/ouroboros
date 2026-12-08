@@ -45,6 +45,7 @@ from ouroboros.delegate_custody_usage import (
     ReviewAttemptCosts, observe_failed_review_send, observe_session_usage, run_names, session_model_delta,
 )
 from ouroboros.delegate_start_instructions import READONLY_SOURCE_SCOPE
+from ouroboros.review_frames import frames_for_send, send_with_frames
 from ouroboros.triad_review import (
     TWO_PART_SESSION_OUTPUT_SCHEMA,
     default_output_contract,
@@ -153,9 +154,6 @@ class ReviewSessionWaitingOnUser(RuntimeError):
     deliberate non-goal (owner: no host-wait for a review lane; see docs/ARCHITECTURE.md).
     """
 
-_DELIVERY_RANK = {"api_chat": 0, "native_tool_rounds": 1, "agent_session": 2}
-
-
 def slot_delivery(slot: Any) -> str:
     """The delivery a slot runs on — `api_chat` (packet), `native_tool_rounds`
     (an api row bound to a configured subagent) or `agent_session` — the same
@@ -163,13 +161,6 @@ def slot_delivery(slot: Any) -> str:
     if getattr(slot, "route", None) is ReviewRouteKind.AGENT_SESSION:
         return "agent_session"
     return "native_tool_rounds" if getattr(slot, "retrieves", False) else "api_chat"
-
-
-def panel_delivery_class(slots: Any) -> str:
-    """A panel's delivery CLASS is its slowest delivery: session over native
-    over packet, and an empty panel is a packet panel. TELEMETRY classification
-    only (owner R52) — it labels the timing row and paces nothing."""
-    return max((slot_delivery(slot) for slot in slots or ()), key=_DELIVERY_RANK.__getitem__, default="api_chat")
 
 
 # Policy keys a retrieving executor consumes itself (`review_native_episode`,
@@ -408,7 +399,6 @@ class ApiChatReviewExecutor(ReviewSlotExecutor):
         request, slot = self.assignment.request, self.assignment.slot
         if self._chat_kwargs is None:
             self._chat_kwargs = {
-                "messages": self.messages,
                 "model": slot.model,
                 "chat_conversation_id": self.assignment.call_id,
                 "model_role": slot.model_role,
@@ -436,9 +426,14 @@ class ApiChatReviewExecutor(ReviewSlotExecutor):
         )
         self._chat_kwargs.update(caller_deadline_arguments(getattr(request, "deadline_at", ""),
                                 getattr(self, "_logical_deadline_monotonic", None), reserve_sec=get_finalization_grace_sec()))
+        # The author's frames join this physical send only; the prompt record keeps the text messages.
+        self._chat_kwargs["messages"] = frames_for_send(self)
         return self._chat_kwargs
 
     def execute(self) -> ReviewAttemptResult:
+        return send_with_frames(self, self._send)
+
+    def _send(self) -> ReviewAttemptResult:
         chat_kwargs = self._kwargs()
         chat = getattr(self.llm, "chat", None)
         async_chat = getattr(self.llm, "chat_async", None)
@@ -463,7 +458,7 @@ class ApiChatReviewExecutor(ReviewSlotExecutor):
                 # cannot double-charge a route that already marked dispatch.
                 capture = getattr(exc, "physical_attempt_capture", None)
                 if str(getattr(capture, "state", "") or "") in POSITIVE_PHYSICAL_ATTEMPT_STATES:
-                    invoke_late_review_paid_stamp(self.assignment.dispatch_stamp)
+                    self._stamp_failed = invoke_late_review_paid_stamp(self.assignment.dispatch_stamp)
                 self.attempt_costs.failed(observe_failed_review_send(self.usage_observer, exc))
                 raise
         # Null/non-object provider messages follow the caller's empty-response rail.
