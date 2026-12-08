@@ -314,16 +314,21 @@ def test_extract_video_frames_unavailable_hints_cv2_workaround(monkeypatch):
 
 
 def test_no_ffmpeg_names_the_run_script_workaround_only_to_a_caller_that_holds_run_script(tmp_path, monkeypatch):
-    """K14: a read-only child holds extract_video_frames and no run_script, so its notice names no door."""
+    """K14: a read-only child holds extract_video_frames and no run_script, so its notice names no door; a caller
+    that holds run_script but not view_image is given the workaround without the viewer."""
     from ouroboros.contracts.task_constraint import TaskConstraint
     from ouroboros.tools.registry import ToolContext
 
     monkeypatch.setattr(media, "_resolve_ffmpeg", lambda: None)
     author = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id="author")
+    blind = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id="blind",
+                        task_contract={"disabled_tools": ["view_image"]})
     child = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id="child",
                         task_constraint=TaskConstraint(mode="local_readonly_subagent"))
-    assert "cv2.VideoCapture" in media._extract_video_frames(author, "clip.mp4")
-    assert "via run_script" in media._extract_video_frames(author, "clip.mp4")
+    said = media._extract_video_frames(author, "clip.mp4")
+    assert "cv2.VideoCapture" in said and said.endswith("via run_script, then inspect the saved frames with view_image.")
+    without_viewer = media._extract_video_frames(blind, "clip.mp4")
+    assert without_viewer.endswith("via run_script.") and "view_image" not in without_viewer, without_viewer
     assert media._extract_video_frames(child, "clip.mp4") == (
         "⚠️ EXTRACT_VIDEO_FRAMES_UNAVAILABLE: no ffmpeg found (venv/bundled bin, imageio-ffmpeg, or PATH).")
 

@@ -439,12 +439,13 @@ def test_read_file_names_the_archive_reader_and_read_archive_keeps_read_file_adm
 
 def test_read_files_pointer_names_a_reader_only_where_its_caller_holds_it(world):
     """K14: the kind comes from the first bytes (``archive_reader.byte_kind``), never the name, and a reader is named
-    only where the caller may call it (``arg_feedback.repair_call_available``). The ordinary author keeps its calls and
-    the enable_tools clause; a read-only actor whose task withholds enable_tools (a native reviewer's shape) gets
-    read_archive with its root and no clause; one whose task withholds the readers gets each kind and no call. WebP,
-    BMP and TIFF point at view_image, a film at extract_video_frames; a sound file is only named; an unknown kind keeps
-    the decoder's own words."""
+    only where the caller may call it (``arg_feedback.repair_call_available``). The ordinary author keeps its calls,
+    and each reader outside the core tools carries the enable_tools clause (view_image, a core tool, none); a read-only
+    actor whose task withholds enable_tools (a native reviewer's shape) gets read_archive with its root and no clause;
+    one whose task withholds the readers gets each kind and no call. WebP, BMP and TIFF point at view_image, a film at
+    extract_video_frames; a sound file is only named; an unknown kind keeps the decoder's own words."""
     from ouroboros.contracts.task_constraint import TaskConstraint
+    from ouroboros.tool_capabilities import CORE_TOOL_NAMES
 
     repo, registry, ctx = world
     _zip(repo / "bundle.dat", [("a.txt", "a")])  # the name says nothing: the bytes do
@@ -470,6 +471,8 @@ def test_read_files_pointer_names_a_reader_only_where_its_caller_holds_it(world)
             head = f"⚠️ READ_FILE_ERROR: active_workspace:{name} is not UTF-8 text (it is {kind})"
             if reader and label != "readers":
                 assert said.startswith(f"{head}; {reader}(path="), (label, said)
+                loads = f'(enable_tools(tools="{reader}") loads it).'
+                assert said.endswith(loads) == (label == "author" and reader not in CORE_TOOL_NAMES), (label, said)
             else:
                 assert said == head + ".", (label, said)
         zipped = registry.execute("read_file", {"path": "bundle.dat"})

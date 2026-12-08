@@ -158,10 +158,13 @@ def _ocr_pdf(ctx: ToolContext, path: str = "", max_pages: int = 0, pages: str = 
     """Extract the embedded TEXT layer of selected PDF pages (shared by ocr_pdf and
     extract_pdf_text). This is not OCR: a page without a text layer is a named gap whose
     content was not read, and a selection with no text at all is the typed
-    OCR_PDF_SCANNED_UNAVAILABLE notice; neither names another tool, since nothing in the
-    product renders a page. Every page the result does not deliver is named; a partly
-    delivered page can resume with ``pages`` and ``start_char``. Reuses the view_image
-    local-file trust boundary."""
+    OCR_PDF_SCANNED_UNAVAILABLE notice. Nothing in the product renders a page: only a caller
+    that may call run_script and view_image (``arg_feedback.repair_call_available``) is told
+    that a page it draws itself can be looked at. Every page the result does not deliver is
+    named; a partly delivered page can resume with ``pages`` and ``start_char``. Reuses the
+    view_image local-file trust boundary."""
+    from ouroboros.tools.arg_feedback import repair_call_available
+
     fp, err = _resolve_local_file(ctx, path, max_bytes=_OCR_PDF_MAX_BYTES)
     if err:
         return err
@@ -221,13 +224,15 @@ def _ocr_pdf(ctx: ToolContext, path: str = "", max_pages: int = 0, pages: str = 
     def counted(numbers: List[int]) -> str:
         return f"{len(numbers)} page(s) {_page_spans(numbers)}"
 
+    drawn = ("; a page you draw to an image with your own tools can be looked at with view_image" if empty
+             and repair_call_available(ctx, "run_script") and repair_call_available(ctx, "view_image") else "")
     gaps: List[str] = []
     if cut_in:
         gaps.append(f"page {cut_in}: text cut at the {_OCR_PDF_MAX_CHARS}-char cap; the rest of this page is not delivered; "
                     f"continue with pages=\"{cut_in}\", start_char={next_char}")
     if empty and delivered:
         gaps.append(f"{counted(empty)}: no text layer (scanned/image-only?); this tool reads only that layer (no OCR), "
-                    "so their content was not read")
+                    f"so their content was not read{drawn}")
     gaps += [f"{counted(numbers)}: extraction failed ({kind})" for kind, numbers in failed.items()]
     if unread := selected[attempted:]:
         why = " and ".join(([f"max_pages={cap}"] if len(selected) > cap else [])
@@ -244,7 +249,7 @@ def _ocr_pdf(ctx: ToolContext, path: str = "", max_pages: int = 0, pages: str = 
     if empty:
         return (f"⚠️ OCR_PDF_SCANNED_UNAVAILABLE: no extractable text layer on {counted(empty)} of {total} "
                 "(likely scanned/image-only). This tool reads the embedded text layer only; it does not OCR, "
-                "so their content was not read." + tail)
+                f"so their content was not read{drawn}." + tail)
     return (f"⚠️ OCR_PDF_UNAVAILABLE: text extraction failed on each of the {counted(selected[:attempted])} "
             f"attempted (of {total}); no text was delivered." + tail)
 
@@ -344,7 +349,8 @@ def _resolve_ffmpeg() -> str | None:
 
 def _extract_video_frames(ctx: ToolContext, path: str = "", timestamps: str = "", max_frames: int = 5) -> str:
     """Extract selected video frames with ffmpeg when available; without it, the typed notice names the
-    run_script workaround only to a caller that may call run_script (``arg_feedback.repair_call_available``)."""
+    run_script workaround, and view_image after it, only to a caller that may call each
+    (``arg_feedback.repair_call_available``)."""
     from ouroboros.tools.arg_feedback import repair_call_available
 
     ffmpeg = _resolve_ffmpeg()
@@ -352,8 +358,9 @@ def _extract_video_frames(ctx: ToolContext, path: str = "", timestamps: str = ""
         return (
             "⚠️ EXTRACT_VIDEO_FRAMES_UNAVAILABLE: no ffmpeg found (venv/bundled bin, imageio-ffmpeg, or PATH)."
             + (" Workaround: extract frames yourself with python+cv2 (`cv2.VideoCapture` + `cv2.imwrite`) via "
-               "run_script, then inspect the saved frames with view_image." if repair_call_available(ctx, "run_script")
-               else "")
+               "run_script" + (", then inspect the saved frames with view_image."
+                               if repair_call_available(ctx, "view_image") else ".")
+               if repair_call_available(ctx, "run_script") else "")
         )
     fp, err = _resolve_local_file(ctx, path, max_bytes=_VIDEO_MAX_BYTES)
     if err:

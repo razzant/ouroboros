@@ -1,11 +1,12 @@
-"""What a tool says about an argument it did not obey (DEVELOPMENT "LLM-first affordances").
+"""What a tool says of an argument it did not obey, and which calls it may name (DEVELOPMENT "LLM-first affordances").
 
 Models may fill optional keys (OpenAI's Responses API tries strict mode when a
 function tool leaves `strict` unset, so the OpenRouter lane sends `strict: false`). A value
 that asks for nothing takes the omitted path and the result says so in one line; a
 value that asks for something the call cannot serve is refused ONCE, typed, naming
 the field, the value received and the repair — a refusal that only restates the
-rule is retried unchanged.
+rule is retried unchanged. A reply names a repair call only where this caller may make it
+(``repair_call_available``), read_file's refusal of a file that is not UTF-8 text included (``not_text_refusal``).
 """
 
 from __future__ import annotations
@@ -96,11 +97,13 @@ def argument_refusal(
 
 
 def repair_call_available(ctx: Any, tool: str) -> bool:
-    """Whether a refusal may name ``tool`` as the call that works for this caller: not withheld by the task
-    contract's ``disabled_tools`` (dispatch refuses it even where a consciousness schema still shows it), in a
-    subagent profile's set, and granted by a Presence ceiling with no host-bound arguments (a bound call is not
-    the call the text would name). For a caller outside those profiles it answers True for any tool that is not
-    withheld, which is true only of core tools (``tool_capabilities.CORE_TOOL_NAMES``): name only those."""
+    """Whether a tool's reply (a refusal's repair, a notice's workaround, a reader pointer) may name ``tool`` as the
+    call that works for this caller: not withheld by the task contract's ``disabled_tools`` (dispatch refuses it even
+    where a consciousness schema still shows it), in a subagent profile's set, and granted by a Presence ceiling with
+    no host-bound arguments (a bound call is not the call the text would name). For a caller outside those profiles it
+    answers True for any tool that is not withheld; one outside the core tools (``tool_capabilities.CORE_TOOL_NAMES``)
+    is loaded on demand, so a reply naming it says that ``enable_tools`` loads it where that call is the caller's too
+    (``not_text_refusal``)."""
     from ouroboros.contracts.task_contract import canonical_tool_name
     from ouroboros.presence_authority import presence_ceiling_from_context
     from ouroboros.tool_access_roots import active_tool_profile
@@ -122,23 +125,25 @@ def not_text_refusal(ctx: Any, shown: str, root: str, path: str, target: Any, ex
                      selectors: str = "") -> str:
     """read_file's published refusal of a file that is not UTF-8 text (``shown``, as read_file names it): what its first
     bytes say it is (``archive_reader.byte_kind``) and, only where this caller may call it, the reader that opens that
-    kind; the ZIP call keeps the read's ``root``, ``path`` and a skill payload's ``selectors``, and says that
-    ``enable_tools`` loads it only where that is the caller's too."""
+    kind; the ZIP call keeps the read's ``root``, ``path`` and a skill payload's ``selectors``. A reader outside the
+    core tools also says that ``enable_tools`` loads it, only where that is the caller's too."""
     from ouroboros import work_domain
     from ouroboros.archive_reader import byte_kind
+    from ouroboros.tool_capabilities import CORE_TOOL_NAMES
 
     try:  # a work file through the confined intake, as its text read was (``work_domain.read_bytes``)
         kind, media = byte_kind(work_domain.read_bytes(target, limit=64))
     except OSError:
         kind = media = ""
     where = json.dumps(str(target))
-    loads = ' (enable_tools(tools="read_archive") loads it)' if repair_call_available(ctx, "enable_tools") else ""
     readers = {"a ZIP archive": ("read_archive", f"read_archive(root={json.dumps(root)}, path={json.dumps(path)}"
-                                                 f"{selectors}) lists it and reads one member's text{loads}"),
+                                                 f"{selectors}) lists it and reads one member's text"),
                "a PDF": ("extract_pdf_text", f"extract_pdf_text(path={where}) reads its text layer"),
                "image": ("view_image", f"view_image(path={where}) shows it"),
                "video": ("extract_video_frames", f"extract_video_frames(path={where}) cuts still frames from it")}
     tool, call = readers.get(kind) or readers.get(media) or ("", "")
+    if tool and tool not in CORE_TOOL_NAMES and repair_call_available(ctx, "enable_tools"):
+        call += f' (enable_tools(tools="{tool}") loads it)'  # an on-demand reader
     named = f"; {call}" if tool and repair_call_available(ctx, tool) else ""
     return _publish_tool_result(ctx, ToolResult(status="error", code="LEGACY_TOOL_ERROR", text=(
         f"⚠️ READ_FILE_ERROR: {shown} is not UTF-8 text"
