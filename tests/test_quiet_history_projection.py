@@ -254,9 +254,9 @@ def test_a_late_pass_gives_the_ending_row_the_current_outcome_beside_its_recorde
     reads = []
     lookup = late_review_marks.late_current_outcome
 
-    def counted(root, stored):
+    def counted(root, stored, **kwargs):
         reads.append(stored["task_id"])
-        return lookup(root, stored)
+        return lookup(root, stored, **kwargs)  # the page's one room resolver rides the same reading
 
     monkeypatch.setattr(late_review_marks, "late_current_outcome", counted)
     response = json.loads(_assemble_history_response(tmp_path, 1, 50, 200))

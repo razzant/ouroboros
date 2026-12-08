@@ -1,8 +1,9 @@
 """Causal owner-death reconciliation for process-local review workers. The write that records a proven death settles
 the dead owner's attempt rows with what is proven (``_settle_lost_rows``, each seat's producer outcome read by
 ``durable_outcome``), and the ledger record the wave opened at its reservation (``review_change_custody.opened_reservation``)
-closes from those rows through the left-wave reducer (``review_pause``), which owns the seat projection. Imports run one
-way: this module reads ``review_operation`` and ``review_pause``; neither imports it."""
+closes from those rows through the left-wave reducer (``review_pause``), which owns the seat projection. This module
+reads ``review_operation`` and ``review_pause``; only the pure collection asks it back, at call time, whether an attempt's
+owner still holds an unreached seat (``reservation_stands``)."""
 
 from __future__ import annotations
 
@@ -36,6 +37,24 @@ _UNSENT = "its process ended before this wave's write-ahead paid stamp: no seat 
 
 
 _DURABLY_TERMINAL = frozenset({"settled", "late_settled", "not_dispatched"})
+
+
+def reservation_stands(attempt: Any, operation: str, retry_key: str) -> bool:
+    """Whether ``attempt`` proves that its own reserved ``operation``, with nothing durable yet, is not lost. Its owner may
+    still reach it: another process until proven gone; this one, which knows its workers, until paid and then only while
+    it runs the wave. A dead owner's opened wave without the write-ahead paid stamp sent nothing: its row stands for the $0
+    close below. No attempt, no recorded owner or a foreign operation proves nothing."""
+    from ouroboros.review_operation import attempt_owner_controller, controller_state
+    from ouroboros.review_state_custody import _attempt_review_roster_rows, _local_wave_live
+
+    if int(getattr(attempt, "review_owner_pid", 0) or 0) <= 0 or operation not in {
+            str(row.get("operation_id") or "") for row in _attempt_review_roster_rows(attempt)}:
+        return False
+    owner = attempt_owner_controller(attempt)
+    life = controller_state(owner) if owner else "dead"
+    if not attempt.paid:
+        return life != "dead" or attempt.tool_name in OPENED_SURFACES.values()
+    return _local_wave_live(retry_key) if life == "local" else life != "dead"
 
 
 def read_seat_outcome(ledger: pathlib.Path, attempt: Any, row: Dict[str, Any]) -> Tuple[Dict[str, Any] | None, str]:

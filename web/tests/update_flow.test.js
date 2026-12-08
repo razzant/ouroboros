@@ -3,12 +3,12 @@ import test from 'node:test';
 import { readFileSync } from 'node:fs';
 
 import { apiClient, updateStrategyForPlan } from '../modules/api_client.js';
-import { updateAttemptView, updatePillDetail, updatePillText, verifiedUpdatePlan } from '../modules/update_status.js';
+import { bindUpdateRefreshEvents, updateAttemptView, updatePillDetail, updatePillText, verifiedUpdatePlan } from '../modules/update_status.js';
 import {
     applyFailureText,
     updateVerdict,
-    bindUpdateRefreshEvents,
     restartStatusCanSettle,
+    statusReadFailed,
 } from '../modules/updates.js';
 
 
@@ -353,23 +353,20 @@ function restartPanel(t) {
         assert.ok(from >= 0 && to > from, start);
         return src.slice(from, to);
     };
-    const body = [
-        section('function statusReadFailed(data)', '\n\nfunction '),
-        section('const RESTART_BOOT_PHASES', '// The live `log` frames').replaceAll('export function', 'function'),
-        section('    async function reconcileRestartStatus(', '    let statusRefreshPromise'),
-    ].join('\n');
+    const body = section('    async function reconcileRestartStatus(', '    let statusRefreshPromise');
     const waiting = [];
     const commands = [];
     const apiClient = new Proxy({}, { get: (target, name) => (name === 'updateStatus'
         ? () => new Promise((resolve, reject) => waiting.push({ resolve, reject }))
         : (...args) => commands.push([name, args])) });
     const ws = new FakeWS();
-    const panel = Function('apiClient', 'ws', `'use strict'; let phase = 'restarting', latestStatus = null,
+    const panel = Function('apiClient', 'ws', 'statusReadFailed', 'restartStatusCanSettle', `'use strict'; let phase = 'restarting', latestStatus = null,
         unrefreshedReceipt = null, restartNeeded = true, restartReconcileInFlight = false,
         restartReconcileQueued = false, restartReconcileAfterBootNotice = false;
-        const render = () => {}; const setPhase = (next) => { phase = next; }; const retainUnreadLetter = (data) => data;
+        const render = () => {}; const setPhase = (next) => { phase = next; }; const retainUnreadLetter = (data) => data; const tookRead = () => {};
+        let latestTicket = 0; const updateReadTicket = () => 0;
         ${body}
-        return { reconcileRestartStatus, phase: () => phase };`)(apiClient, ws);
+        return { reconcileRestartStatus, phase: () => phase };`)(apiClient, ws, statusReadFailed, restartStatusCanSettle);
     const binding = bindUpdateRefreshEvents({ ws, getPhase: panel.phase, reconcileRestart: panel.reconcileRestartStatus,
         loadStatus: () => { throw new Error('an ordinary read during restarting'); } });
     binding.beginRestarting();

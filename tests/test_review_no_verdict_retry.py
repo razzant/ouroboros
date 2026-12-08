@@ -269,16 +269,24 @@ def test_a_seat_fenced_by_pause_before_launch_is_a_free_refusal(skill):
 
 def test_the_reservation_is_stamped_paid_only_by_a_send_even_one_after_its_author_left(tmp_path):
     """A first send after the wave's caller returned (a wait-only exit) stamps the reserved row it
-    belongs to: the roster and the settled status stay, and no second row appears."""
+    belongs to: the roster and the settled status stay, and no second row appears. The reservation also
+    opens the wave's record, its seat unsent (``opened_reservation``)."""
+    from ouroboros.review_body_fact import BodyFact
     from ouroboros.review_state import load_state
-    from ouroboros.tools import review_change_custody as custody
+    from ouroboros.reviewer_slot_config import ComposedPanel
+    from ouroboros.tools import review_change, review_change_custody as custody
+    from ouroboros.tools.review_subject import FrozenSubject, ReviewSubjectSpec
 
     root = tmp_path / "project"
     root.mkdir()
     ctx = SimpleNamespace(drive_root=tmp_path / "data", task_id="task-late", workspace_root=root)
-    wave = SimpleNamespace(rejoin=None, root=root, retry_key="review:late-round", label="late", root_task_id="",
-                           frozen=SimpleNamespace(diff_sha="diff"), rebuttal_sha="", contract_fp="contract",
-                           record_id="rl-late", request=SimpleNamespace(surface="change"))
+    wave = review_change._Wave(
+        request=review_change.ReviewChangeRequest(subject="index", surface="change"),
+        frozen=FrozenSubject(spec=ReviewSubjectSpec(root_kind="active_workspace", root=str(root), kind="index"),
+                             diff_text="", diff_sha="diff", tree_sha="tree", parent_sha="parent"),
+        panel=ComposedPanel((), False, {}), root=root, fact=BodyFact("unknown", "unknown"), layer="core", rules={},
+        enforcement="advisory", contract_fp="contract", rebuttal_sha="", retry_key="review:late-round",
+        reuse_key="late-reuse", root_task_id="", record_id="rl-late", label="late")
     holder = custody.install_paid_stamp(ctx, wave)
     ctx._review_reserved_roster = {"multi_model_review": [
         {"slot_id": "t1", "operation_id": "op-t1", "operation_state": "in_flight", "late_result_pending": True}]}
@@ -286,6 +294,9 @@ def test_the_reservation_is_stamped_paid_only_by_a_send_even_one_after_its_autho
     [row] = load_state(ctx.drive_root).attempts
     assert (row.attempt, row.status, row.paid, row.late_result_pending) == (holder["attempt"], "reviewing", False, True)
     assert row.review_owner_pid, "the reserved seats are owned by this process before any send"
+    opened = review_ledger.load_record(review_ledger.ledger_root(ctx), "rl-late")
+    assert (opened["revision"], opened["state"]) == (0, "pending")
+    assert [(seat["operation_id"], seat["operation_state"]) for seat in opened["rows"]] == [("op-t1", "pending_dispatch")]
     pending = [{"slot_id": "t1", "operation_id": "op-t1", "operation_state": "pending_dispatch",
                 "late_result_pending": True}]
     assert custody.settle_attempt(ctx, wave, {"attempt": holder}, {"state": "pending"}, {"triad_raw": pending})

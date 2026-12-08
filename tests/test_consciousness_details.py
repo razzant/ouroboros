@@ -108,6 +108,26 @@ def test_explained_outcomes_label_future_and_overdue_attempts(monkeypatch, outco
     assert result["status"] not in {"due", "sleeping"}
 
 
+@pytest.mark.parametrize(("outcome", "status", "head"), [
+    ("skipped:owner_chat_unknown", "owner_chat_unknown", "The owner chat could not be read"),
+    ("skipped:allowance_unknown", "allowance_unknown", "The usage ledger could not be read"),
+])
+def test_an_unread_skip_keeps_its_error_a_value_beside_the_template(monkeypatch, outcome, status, head):
+    monkeypatch.setattr(view, "time", SimpleNamespace(time=lambda: NOW))
+    monkeypatch.setattr(view, "_DISPLAY_ZONE", dt.timezone.utc)
+    why, at = "Teapot ledger offline", "2027-01-15T13:00:00Z"
+    clock = view._clock_of(at)
+    facts = {"last_wake_outcome": outcome, "last_error": why, "next_wake_at": at}
+    shown = view.describe_consciousness_state(facts, True)
+    assert (shown["status"], shown["detail"]) == (status, f"{head} ({why}); retry at {clock}.")
+    notice = shown["detail_notice"]
+    assert notice["template"] == f"{head} ({{reason}}); retry at {{time}}." and why not in notice["template"]
+    assert notice["values"] == {"reason": why, "time": clock}
+    bare = view.describe_consciousness_state({**facts, "last_error": ""}, True)
+    assert bare["detail"] == f"{head} (unknown error); retry at {clock}."
+    assert "reason" not in bare["detail_notice"]["values"]
+
+
 @pytest.mark.parametrize("phase", ["missing", "constructed", "ready", "failed"])
 @pytest.mark.parametrize("enabled", [None, False, True])
 def test_stored_control_and_unconstructed_clock_are_visible(monkeypatch, tmp_path, phase, enabled):
@@ -155,6 +175,9 @@ def test_recent_wake_coverage_names_the_selection_cap_even_with_pruned_documents
     assert len(reads) == 1 and len(panel["recent_wakes"]) == bool(selected_count)
     expected = ("The latest 50 wakes" if selected_count == 50 else "Wakes") + " that reached a model call in the last 48 h"
     assert panel["recent_wakes_coverage"] == expected
+    notice = panel["recent_wakes_coverage_notice"]
+    assert notice["values"] == ({"count": "50"} if selected_count == 50 else {})
+    assert notice["template"].format(**notice["values"]) == expected
 
 
 @pytest.mark.parametrize("own,places", [(50, 0), (0, 50), (49, 1)])

@@ -46,6 +46,7 @@ from ouroboros.llm_attempt import PROVIDER_POLICY_REFUSAL, _is_provider_policy_r
 from ouroboros.observability import mark_last_answer, new_call_id, new_execution_id, persist_call
 from ouroboros.pricing import emit_llm_usage_event, infer_model_category, normalize_usage_cost as _normalize_usage_cost
 from ouroboros.llm_routing import _resolver_route
+from ouroboros.qwencloud import qwencloud_refusal
 from ouroboros.send_clock import main_send_scope
 from ouroboros.task_pacing import main_loop_wire_options, task_chat_conversation_id
 from ouroboros.task_custody import canonical_owner_root
@@ -739,6 +740,10 @@ def classify_llm_exception(exc: Exception, safe_error: str = "") -> LlmErrorClas
     if size_family and provider_code.lower() in _STRUCTURED_CONTEXT_OVERFLOW_CODES:
         return LlmErrorClassification("context_overflow", False, status_code, provider_code, basis="typed",
                                       said=(size_refusal(answer, status_code, [provider_code]) or (*[""] * 2, *answer.innermost()))[2:])
+    if getattr(exc, "qwencloud_attempt", False):  # this send's own target was QwenCloud's (ouroboros.qwencloud)
+        vendor, vendor_code = qwencloud_refusal(status_code, values)
+        if vendor:  # its token-rate quota waits like any rate limit; its billing refusals are final
+            return LlmErrorClassification("provider_transient" if vendor == "rate" else "quota_exhausted", vendor == "rate", status_code, vendor_code)
     provider_kind = _provider_code_kind(provider_code)
     # Named codes and numeric auth/quota codes are typed authority. Only a
     # numeric code that maps to generic bad_request defers to the semantic body
