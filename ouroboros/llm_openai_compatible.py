@@ -43,6 +43,7 @@ from ouroboros.openrouter_attribution import apply_chat_compression_policy, disa
 from ouroboros.provider_models import (
     normalize_deepseek_reasoning_effort,
     normalize_minimax_reasoning_effort,
+    normalize_openrouter_reasoning_effort,
     normalize_zai_reasoning_effort,
 )
 from ouroboros.request_wire_recovery import (
@@ -483,6 +484,9 @@ class _OpenAICompatibleLaneMixin:
             if redundant_reasoning_text(message):
                 message.pop("reasoning")
         effort = normalize_reasoning_effort(reasoning_effort)
+        public_openrouter = provider == "openrouter" and is_public_openrouter_api(target.get("base_url"))
+        wire_effort = normalize_openrouter_reasoning_effort(effort) if public_openrouter else effort
+        _stage_effort_clamp_disclosure(effort, wire_effort, resolved_model)
         raw_return_reasoning = runtime_setting("OUROBOROS_RETURN_REASONING")
         return_reasoning = (
             True if raw_return_reasoning is None
@@ -491,7 +495,7 @@ class _OpenAICompatibleLaneMixin:
         cache_model = resolved_model.strip().lstrip("~")
         allow_message_cache = supports_message_cache_control(resolved_model)
         extra_body: Dict[str, Any] = {
-            "reasoning": {"effort": effort, "exclude": not return_reasoning},
+            "reasoning": {"effort": wire_effort, "exclude": not return_reasoning},
         }
         cache_identity = self._explicit_cache_affinity_identity(
             str(target.get("usage_model") or resolved_model),
@@ -547,7 +551,7 @@ class _OpenAICompatibleLaneMixin:
         # The public /models catalogue doesn't describe another API namespace,
         # even when both use OpenRouter's dialect and the same model id.
         dropped: List[str] = []
-        if provider == "openrouter" and is_public_openrouter_api(target.get("base_url")):
+        if public_openrouter:
             # A no-proxy worker uses only its already-warm public cache. The ordinary
             # path may also adopt the recorded public catalogue. Unknown means no stripping.
             supported = None
@@ -815,8 +819,8 @@ class _OpenAICompatibleLaneMixin:
         usage["cost_final"] = bool(
             usage.get("cost") is not None and not usage.get("cost_estimated")
         )
-        # Merge the tier note staged at build (DeepSeek/MiniMax/Z.ai projections); normal
-        # dispatch adaptation is disclosed through usage.request_wire.
+        # Merge the tier note staged at build (DeepSeek/MiniMax/Z.ai/QwenCloud/public-OpenRouter projections);
+        # normal dispatch adaptation is disclosed through usage.request_wire.
         _clamp_note = self._pop_effort_clamp_disclosure()
         if _clamp_note:
             usage["reasoning_effort_clamped"] = _clamp_note
