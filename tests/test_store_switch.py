@@ -1233,6 +1233,51 @@ def test_managed_rollback_skips_a_task_folder_it_cannot_enter_and_exports_the_re
     assert [item["task_id"] for item in skipped] == ["t-shut"], rows
 
 
+@pytest.mark.parametrize("destination_free", [390_000, 5_000])
+def test_rollback_space_check_reads_the_volume_the_export_writes_to(target_repo, tmp_path, monkeypatch, destination_free):
+    """``task_results`` linked to another volume: little room at the data root does not refuse the rollback when the
+    destination has room; too little room at the destination still refuses it, naming the bytes."""
+    from collections import namedtuple
+
+    from ouroboros import artifacts
+    from tests.test_task_download_confinement import _junction_or_link
+
+    repo, old, new = target_repo
+    git(repo, "checkout", "-q", "--detach", new)
+    root, elsewhere = tmp_path / "data", tmp_path / "roomy-volume"
+    root.mkdir()
+    elsewhere.mkdir()
+    _junction_or_link(root / "task_results", elsewhere)
+    root = _bound_root(tmp_path)
+    raw = b"A" * 20_000
+    ref = artifacts.store_actor_source_bytes(root, "t-linked", category="context_checkpoints", source_id="c0", data=raw,
+                                             extension="txt")
+    usage = namedtuple("usage", "total used free")
+    destination = elsewhere.resolve()
+
+    def disk_usage(path):
+        at = pathlib.Path(path).resolve()
+        free = destination_free if at == destination or destination in at.parents else 1_000
+        return usage(400_000, 400_000 - free, free)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(store_switch.shutil, "disk_usage", disk_usage)
+        mp.setattr(store_switch, "switch_needs", lambda *_a: {"facts": False, "money": False, "handles": False,
+                                                              "threads": False, "dialogue": False})
+        mp.setattr(store_switch, "lacks_wake_chain_reader", lambda *_a: False)
+        mp.setattr(store_switch, "lacks_bindings_reader", lambda *_a: False)
+        mp.setattr(store_switch, "lacks_source_container_reader", lambda *_a: True)
+        ok, message, _deferred = store_switch.switch_or_reset(root, repo, target_sha=old, target_ref="older", reason="t",
+                                                              door="ui_rollback", reset=lambda: (True, "ok"))
+    loose = root / "task_results" / "artifacts" / "t-linked" / ref["path"]
+    if destination_free > len(raw):
+        assert ok, message
+        assert loose.read_bytes() == raw
+    else:
+        assert not ok and f"free space {destination_free}" in message and f"{len(raw)} bytes" in message, message
+        assert not loose.exists()
+
+
 def test_an_unknown_probe_neither_refuses_nor_skips_the_working_trees_own_check(target_repo, tmp_path, monkeypatch):
     """An "unknown" probe at the door exports nothing before the reset and refuses nothing; once the reset left a
     working tree without the reader, the containers are written back best effort. An unreadable HEAD at the restart

@@ -304,15 +304,25 @@ def _export_drive_roots(root: pathlib.Path) -> List[pathlib.Path]:
 
 def _export_source_containers(root: pathlib.Path, *, check_space: bool = False) -> Dict[str, Any]:
     drive_roots = _export_drive_roots(root)
-    if check_space:
-        need_bytes = task_source_export.container_pending_restore_bytes(
-            drive_roots, categories=(task_source_export.CHECKPOINT_CATEGORY,))
-        try:
-            free = shutil.disk_usage(root).free
-        except OSError:
-            free = need_bytes
-        if free < need_bytes:
-            raise OSError(f"free space {free} below container restore {need_bytes} bytes")
+    if check_space:  # each drive's bytes are charged to the volume its task_results/artifacts really is on
+        volumes: Dict[Any, List[Any]] = {}
+        for drive in drive_roots:
+            need_bytes = task_source_export.container_pending_restore_bytes(
+                [drive], categories=(task_source_export.CHECKPOINT_CATEGORY,))
+            where = pathlib.Path(drive) / "task_results" / "artifacts"
+            where = where if where.is_dir() else pathlib.Path(drive)
+            try:
+                volume: Any = where.stat().st_dev
+            except OSError:
+                volume = str(where)
+            volumes.setdefault(volume, [where, 0])[1] += need_bytes
+        for where, need_bytes in volumes.values():
+            try:
+                free = shutil.disk_usage(where).free
+            except OSError:
+                free = need_bytes
+            if free < need_bytes:
+                raise OSError(f"free space {free} below container restore {need_bytes} bytes")
     report = {"packs": 0, "handles": 0, "bytes": 0}
     task_source_export.materialize_containers_for_older_body(drive_roots, report)
     _record_skipped(pathlib.Path(root), "export", report.get("skipped_containers") or ())
