@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import queue
 from unittest.mock import MagicMock, patch
 
@@ -48,6 +49,106 @@ def test_provider_is_inferred_without_openrouter_fallback():
             "openai::future-model", 1_000, 500, provider=None,
         ) is None
     fetch.assert_not_called()
+
+
+def test_manual_pricing_prices_a_catalog_less_route():
+    from ouroboros.pricing import price_source
+
+    table = json.dumps({"qwen4-35b-a3b": {"input": 0.06, "cache_read": 0.018, "output": 0.36}})
+    with patch("ouroboros.pricing.runtime_setting", return_value=table):
+        cost = estimate_cost_optional(
+            "openai-compatible::qwen4-35b-a3b", 1_000_000, 1_000_000, provider="openai-compatible",
+        )
+        cached = estimate_cost_optional(
+            "openai-compatible::qwen4-35b-a3b", 1_000_000, 0, provider="openai-compatible",
+            cache_usage={"cached_tokens": 500_000},
+        )
+        assert price_source("openai-compatible", None, "qwen4-35b-a3b") == "manual"
+    assert cost is not None and abs(cost - (0.06 + 0.36)) < 1e-9
+    # 500k regular input at 0.06 + 500k cached reads at 0.018, USD per 1M.
+    assert cached is not None and abs(cached - (0.03 + 0.009)) < 1e-9
+
+
+def test_manual_pricing_reads_an_explicit_settings_dict_and_full_route_keys():
+    from ouroboros.pricing import price_source
+
+    table = {"openai-compatible::qwen4-35b-a3b": {"input": 0.06, "cache_read": 0.018, "output": 0.36}}
+    settings = {"OUROBOROS_MANUAL_PRICING": table}
+    assert price_source("openai-compatible", settings, "qwen4-35b-a3b",
+                        full_route="openai-compatible::qwen4-35b-a3b") == "manual"
+    assert price_source("openai-compatible", settings, "qwen4-35b-a3b") == "unknown"
+
+
+def test_manual_pricing_absent_or_malformed_stays_unknown():
+    from ouroboros.pricing import price_source
+
+    for value in ("", "not json", "[]", '{"other": {"input": 1}}',
+                  '{"qwen4-35b-a3b": {}}', '{"qwen4-35b-a3b": {"input": 1}}',
+                  '{"qwen4-35b-a3b": {"input": -1, "cache_read": 0, "output": 1}}',
+                  '{"qwen4-35b-a3b": {"input": true, "cache_read": 0, "output": 1}}',
+                  '{"qwen4-35b-a3b": {"input": "inf", "cache_read": 0, "output": 1}}',
+                  '{"qwen4-35b-a3b": {"input": 1, "cache_read": 0, "output": 1, "cache_write": "bad"}}'):
+        with patch("ouroboros.pricing.runtime_setting", return_value=value):
+            assert estimate_cost_optional(
+                "openai-compatible::qwen4-35b-a3b", 1_000, 500, provider="openai-compatible",
+            ) is None
+            assert price_source("openai-compatible", None, "qwen4-35b-a3b") == "unknown"
+
+
+def test_manual_pricing_never_bleeds_onto_catalog_routes():
+    table = json.dumps({"qwen4-35b-a3b": {"input": 0.06, "cache_read": 0.018, "output": 0.36}})
+    with patch("ouroboros.pricing.runtime_setting", return_value=table):
+        with patch("ouroboros.llm.fetch_openrouter_pricing", return_value={}), \
+                patch("ouroboros.llm_pricing.is_public_openrouter_route", return_value=True):
+            assert estimate_cost_optional("qwen/qwen4-35b-a3b", 1_000_000, 1_000_000) is None
+        with patch("ouroboros.llm.fetch_cloudru_pricing", return_value={}):
+            assert estimate_cost_optional("cloudru::qwen4-35b-a3b", 1_000, 500, provider="cloudru") is None
+        assert estimate_cost_optional("claudexor::qwen4-35b-a3b", 1_000, 500, provider="claudexor") is None
+        # DeepSeek keeps its own pinned catalog; a bare manual tariff never prices it.
+        assert estimate_cost_optional("deepseek::qwen4-35b-a3b", 1_000, 500, provider="deepseek") is None
+
+
+def test_manual_pricing_matches_full_route_and_slash_keys_on_resolved_targets():
+    from ouroboros.pricing import _manual_pricing
+    from ouroboros.transport_custody import provider_reported_cost_only
+
+    # The runtime resolves a route to the slash form (usage_model / AttemptRequest.model); a tariff keyed with
+    # ``provider::model`` or the bare name must price that same route, and a connection suffix stays distinct.
+    target = {"provider": "openai-compatible", "usage_model": "openai-compatible/qwen4-35b-a3b",
+              "resolved_model": "qwen4-35b-a3b", "base_url": "http://127.0.0.1:9999/v1"}
+    for key in ("openai-compatible::qwen4-35b-a3b", "openai-compatible/qwen4-35b-a3b", "qwen4-35b-a3b"):
+        table = json.dumps({key: {"input": 0.06, "cache_read": 0.018, "output": 0.36}})
+        with patch("ouroboros.pricing.runtime_setting", return_value=table):
+            assert _manual_pricing("openai-compatible/qwen4-35b-a3b") is not None
+            assert provider_reported_cost_only(target) is False
+    # A connection-specific key does not match a different connection's target.
+    table = json.dumps({"openai-compatible@other::qwen4-35b-a3b": {"input": 0.06, "cache_read": 0.018, "output": 0.36}})
+    with patch("ouroboros.pricing.runtime_setting", return_value=table):
+        assert provider_reported_cost_only(target) is True
+
+
+def test_relocated_openrouter_keeps_isolation_under_a_manual_tariff():
+    from ouroboros.transport_custody import provider_reported_cost_only
+
+    # A relocated OpenRouter route never yields to a manual tariff at the custody layer: it stays
+    # provider-reported-cost-only, so no public catalog ratio and no service_tier injection reach a private relay.
+    table = json.dumps({"qwen/qwen-2.5-72b": {"input": 0.06, "cache_read": 0.018, "output": 0.36}})
+    target = {"provider": "openrouter", "usage_model": "qwen/qwen-2.5-72b",
+              "base_url": "http://127.0.0.1:9999/v1"}
+    with patch("ouroboros.pricing.runtime_setting", return_value=table):
+        assert provider_reported_cost_only(target) is True
+
+
+def test_provider_reported_cost_only_yields_to_a_manual_tariff():
+    from ouroboros.transport_custody import provider_reported_cost_only
+
+    target = {"provider": "openai-compatible", "usage_model": "openai-compatible/qwen4-35b-a3b",
+              "resolved_model": "qwen4-35b-a3b", "base_url": "http://127.0.0.1:9999/v1"}
+    table = json.dumps({"qwen4-35b-a3b": {"input": 0.06, "cache_read": 0.018, "output": 0.36}})
+    with patch("ouroboros.pricing.runtime_setting", return_value=table):
+        assert provider_reported_cost_only(target) is False
+        assert provider_reported_cost_only({**target, "usage_model": "openai-compatible/other-model",
+                                            "resolved_model": "other-model"}) is True
 
 
 def test_live_catalog_prices_exact_new_openrouter_model():

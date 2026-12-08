@@ -63,7 +63,7 @@ Non-trivial changes patch cases, solve their class or build speculative framewor
 
 ### Pricing and admission
 
-Never add static model-price tables, prefix tariffs or numeric fallbacks—they go stale silently. Keep `cost=None` and `cost_final=false` until a live exact-route source answers; unknown price is neither free nor an admission veto, while known budget limits bind (`pricing.py`, `llm_pricing.py`, `tests/test_pricing.py`, `tests/test_budget_limits.py`; ARCHITECTURE §6 "Budget tracking").
+Never add static model-price tables, prefix tariffs or numeric fallbacks—they go stale silently. Keep `cost=None` and `cost_final=false` until a live exact-route source answers; the one owner-set exception is `OUROBOROS_MANUAL_PRICING` (a tariff the owner wrote for a route no catalog prices, `pricing._manual_pricing` — consulted only where the catalog is empty, never for catalog or subscription routes). Unknown price is neither free nor an admission veto, while known budget limits bind (`pricing.py`, `llm_pricing.py`, `tests/test_pricing.py`, `tests/test_budget_limits.py`; ARCHITECTURE §6 "Budget tracking").
 
 ### Anti-pattern: content-derived identity for host-minted records
 

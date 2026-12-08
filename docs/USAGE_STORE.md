@@ -527,7 +527,9 @@ text-token estimates, never text tariffs for media usage. A sealed OpenRouter re
 with an `unpriced_add_on` requires a reported total even after reconciliation.
 `provider_reported_cost_only` attempts (non-public namespaces, compatible or
 relocated endpoints) get no tariff reservation or estimate, and Costs splits no
-such total by public ratios. Older unflagged rows are neither guessed nor repriced.
+such total by public ratios — except where the owner set a valid `OUROBOROS_MANUAL_PRICING`
+tariff for the route: that route has a price source, so it is no longer
+provider-reported-only (`transport_custody._manual_tariff_priced`). Older unflagged rows are neither guessed nor repriced.
 
 On the exact OpenCode Go Chat route, only a valid `usage.cost` supplies a price.
 `usage.opencode.estimated` marks an estimate; list price, plan allowance and

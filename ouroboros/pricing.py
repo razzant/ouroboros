@@ -8,6 +8,7 @@ usage event emission. Missing pricing is data, not a model-admission gate.
 from __future__ import annotations
 
 import json
+import math
 import queue
 import threading
 import time
@@ -489,6 +490,64 @@ def route_processing(value: str, read_settings: Any) -> Dict[str, Any]:
     return {"value": value, "processing": endpoint_processing(_read_endpoint_catalog(value), only)}
 
 
+def _manual_pricing(model: str, settings: Optional[Mapping[str, Any]] = None) -> Optional[tuple]:
+    """The owner's own tariff for a route no provider catalog prices (``OUROBOROS_MANUAL_PRICING``: a JSON object
+    keyed by model identity or full route, each entry ``{"input", "cache_read", "output"}`` and optional
+    ``cache_write``, USD per 1M tokens). Read from an explicit ``settings`` mapping when given, else the ambient
+    runtime settings. A tariff prices only when every required rate (``input``, ``cache_read``, ``output``) is a
+    finite, non-negative, non-boolean number; ``cache_write`` stays unknown when absent and invalidates the entry
+    when present but malformed. Any absent, malformed or partial entry prices nothing: unknown stays unknown,
+    never zero."""
+    raw = str(model or "").strip()
+    if not raw:
+        return None
+    if settings is not None:
+        table: Any = settings.get("OUROBOROS_MANUAL_PRICING")
+    else:
+        try:
+            table = json.loads(runtime_setting("OUROBOROS_MANUAL_PRICING", "") or "{}")
+        except (TypeError, ValueError):
+            return None
+    if isinstance(table, str):
+        try:
+            table = json.loads(table or "{}")
+        except (TypeError, ValueError):
+            return None
+    if not isinstance(table, Mapping):
+        return None
+    # Match the full route, its normalized identity, or the bare model name. Table keys are normalized the same
+    # way, so ``provider::model``, ``provider/model`` and a bare name all price one route; a connection suffix
+    # stays distinct (``normalize_model_identity`` keeps it).
+    identity = normalize_model_identity(raw)
+    wanted = {raw, identity}
+    for sep in ("::", "/"):
+        if sep in identity:
+            wanted.add(identity.split(sep, 1)[-1].strip())
+    entry = next((value for key, value in table.items()
+                  if isinstance(value, Mapping)
+                  and (normalize_model_identity(str(key)) in wanted or str(key).strip() in wanted)), None)
+    if not isinstance(entry, Mapping):
+        return None
+
+    def rate(key: str) -> Optional[float]:
+        value = entry.get(key)
+        if value is None or isinstance(value, bool):
+            return None
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            return None
+        return number if math.isfinite(number) and number >= 0 else None
+
+    rates = (rate("input"), rate("cache_read"), rate("output"))
+    if any(value is None for value in rates):
+        return None
+    write = rate("cache_write")
+    if "cache_write" in entry and write is None:
+        return None
+    return (rates[0], rates[1], write, rates[2])
+
+
 def estimate_cost_optional(model: str, prompt_tokens: Optional[int], completion_tokens: Optional[int], *,
                            cache_usage: Optional[Dict[str, Any]] = None,
                            allow_live_fetch: bool = True,
@@ -563,11 +622,24 @@ def _billed_rows(model: str, route: str, processing_mode: str, allow_live_fetch:
         from ouroboros.llm_pricing import is_public_openrouter_route
 
         if not is_public_openrouter_route(raw_model):
-            return None  # even the model-level reference tariff belongs only to the public API
+            # A relocated OpenRouter route keeps its isolation: the public catalog never prices it, and an
+            # owner-set manual tariff is the only price it can take.
+            manual = _manual_pricing(raw_model)
+            if not manual:
+                return None  # even the model-level reference tariff belongs only to the public API
+            return [manual], lambda _prompt: [manual], False
     if not processing_mode:
         fresh = {"require_fresh": True} if require_fresh else {}  # the estimate's read keeps its call shape
         pricing = get_pricing(provider=route, allow_live_fetch=allow_live_fetch, **fresh).get(
             normalize_model_identity(raw_model))
+        if not pricing and route not in ("claudexor", "cloudru", "deepseek"):
+            from ouroboros.llm_pricing import is_public_openrouter_route
+
+            # The owner's own tariff is the only manual table, and only where no catalog prices the route:
+            # never for subscription routes, catalog providers (DeepSeek keeps its pinned catalog), or public
+            # OpenRouter routes with a cold cache. A relocated OpenRouter route already priced above stays priced.
+            if route != "openrouter" or not is_public_openrouter_route(raw_model):
+                pricing = pricing or _manual_pricing(raw_model)
         if not pricing:
             return None
         if route == "openrouter" and has_nontext_input:
@@ -974,9 +1046,10 @@ def emit_llm_usage_event(
 
 
 def price_source(provider: Any, settings: Optional[Mapping[str, Any]] = None, model: str = "", *,
-                 search: bool = False) -> str:
+                 search: bool = False, full_route: str = "") -> str:
     """How a route's price is known: ``local`` (no charge), ``subscription`` (the plan's time, not money),
-    ``catalog`` (its provider's live catalog, ``get_pricing``), ``unknown`` (a call adds nothing to known spend), or
+    ``catalog`` (its provider's live catalog, ``get_pricing``), ``manual`` (the owner's own tariff in
+    ``OUROBOROS_MANUAL_PRICING``, for a route no catalog prices), ``unknown`` (a call adds nothing to known spend), or
     only under a condition its published entry for ``model`` (or its ``search``) sets (DeepSeek,
     ``pricing_catalog.price_condition``): ``off_peak_usd`` (a call wholly off-peak, on a key billed in USD) or
     ``usd`` (a search on a key billed in USD)."""
@@ -999,7 +1072,13 @@ def price_source(provider: Any, settings: Optional[Mapping[str, Any]] = None, mo
         keyed = (provider_has_credentials_in_settings("cloudru", dict(settings)) if settings is not None
                  else model_has_credentials("cloudru::"))
         return "catalog" if rate > 0 and keyed else "unknown"
-    return "catalog" if kind in CATALOG_PROVIDERS else "unknown"
+    if kind in CATALOG_PROVIDERS:
+        return "catalog"
+    if search:
+        return "unknown"
+    if _manual_pricing(model, settings) or (full_route and _manual_pricing(full_route, settings)):
+        return "manual"
+    return "unknown"
 
 
 # The Models roles in their order, with the label Settings gives each.
@@ -1058,7 +1137,7 @@ def spend_coverage(settings: Mapping[str, Any], subagents: Any = None) -> Tuple[
         if not model:
             return "catalog"
         route = parse_model_route(model, use_local=local)
-        said = price_source(route.kind, settings, route.model)
+        said = price_source(route.kind, settings, route.model, full_route=model)
         if said == "catalog" and (private_base(model) or (
                 role == "vision" and route.kind == "openrouter" and openrouter_has_conditional_media(route.model))):
             return "unknown"

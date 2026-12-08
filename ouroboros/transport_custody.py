@@ -654,17 +654,35 @@ def processing_transport_modes(target: Mapping[str, Any]) -> tuple[str, ...] | N
     return None
 
 
+def _manual_tariff_priced(target: Mapping[str, Any]) -> bool:
+    """Whether the owner set an explicit manual tariff (``pricing._manual_pricing``) for this target's route: an
+    owner-set tariff is the route's own price source, so the call settles from it instead of staying unknown.
+    ``usage_model`` is read first: it carries the resolved route form (``provider/model``) the tariff table is
+    matched against; a bare ``resolved_model`` would drop the route prefix."""
+    from ouroboros.pricing import _manual_pricing
+    from ouroboros.opencode_go import is_go_chat_route
+
+    # OpenCode Go Chat is priced only by its reported ``usage.cost``; a manual tariff never overrides it.
+    if is_go_chat_route(target.get("provider"), target.get("base_url")):
+        return False
+    route = str(target.get("usage_model") or target.get("resolved_model") or "")
+    return bool(route and _manual_pricing(route))
+
+
 def provider_reported_cost_only(target: Mapping[str, Any]) -> bool:
-    """A compatible endpoint does not share the public provider's tariff or prompt cache."""
+    """A compatible endpoint does not share the public provider's tariff or prompt cache — unless the owner set a
+    manual tariff for this exact route, which prices the call itself (``_manual_tariff_priced``). A relocated
+    OpenRouter route keeps its isolation: it never yields to a manual tariff here."""
     provider = target.get("provider")
     if provider == "openrouter":
         return not is_public_openrouter_api(target.get("base_url"))
+    if provider == "openai-compatible":
+        return not _manual_tariff_priced(target)
     public_base = {
         "openai": "https://api.openai.com/v1",
         "anthropic": "https://api.anthropic.com/v1", "cloudru": "https://foundation-models.api.cloud.ru/v1",
     }.get(provider)
-    return provider == "openai-compatible" or (
-        public_base is not None and str(target.get("base_url") or "").rstrip("/") != public_base)
+    return public_base is not None and str(target.get("base_url") or "").rstrip("/") != public_base
 
 
 # The OpenRouter ``provider`` fields the host itself sends as filters (``openrouter_chat_routing``:

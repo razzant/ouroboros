@@ -163,6 +163,10 @@ SETTINGS_DEFAULTS = {**UPDATE_SETTINGS_DEFAULTS,
     "OUROBOROS_RUB_USD_RATE": "",
     # Live-pricing (OpenRouter + cloud.ru catalog) refetch interval; prices/FX drift.
     "OUROBOROS_PRICING_TTL_SEC": 21600,
+    # Owner-set tariffs for routes whose provider publishes no catalog (JSON object keyed by model
+    # identity or full route: {"input", "cache_read", "output", optional "cache_write"}, USD per 1M
+    # tokens). Accounting prices only; unknown stays unknown, never zero.
+    "OUROBOROS_MANUAL_PRICING": "",
     # Optional main-loop round limit: a positive int or "unlimited" (legacy: settings_scales).
     "OUROBOROS_MAX_ROUNDS": "unlimited",
     # Same-model attempt budget for TRANSIENT provider failure classes

@@ -746,7 +746,7 @@ def _coerce_setting_value(key: str, value, *, fallback: Any = None):
     default = SETTINGS_DEFAULTS.get(key)
     if key in (MODEL_ACCOUNTS_KEY, MODEL_CONTEXT_WINDOWS_KEY, MODEL_PROCESSING_PREFERENCES_KEY):
         return normalize_model_role_options(key, value)[1]
-    if key == "OUROBOROS_SUBAGENT_COMPUTERS" and isinstance(value, dict):
+    if key in ("OUROBOROS_SUBAGENT_COMPUTERS", "OUROBOROS_MANUAL_PRICING") and isinstance(value, dict):
         return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     if key in _CLOSED_CHOICES:
         choice = _CLOSED_CHOICES[key](value)
