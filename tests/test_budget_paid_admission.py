@@ -451,6 +451,30 @@ def test_the_server_search_add_on_leaves_a_free_route_unknown(data_root, monkeyp
     assert len(tariffs.reads) == 1
 
 
+def test_a_door_prices_its_text_projection_and_reads_a_non_text_fact_as_the_reservation(data_root, monkeypatch,
+                                                                                        tariffs):
+    """#5144 at the door (#5062): a $0 text tariff stating a conditional media meter runs at the reached limit on the
+    doors' own projection, which carries no message content (a task row holds its images as a field or file
+    references, so an image turn is priced by its text tariff and its media call meets the reservation's gate); a
+    projection that carries non-text input reads that same gate: unknown, so refused."""
+    from dataclasses import replace
+    from ouroboros import usage_admission
+    from ouroboros.pricing import PricingSchedule
+
+    tariffs.lists["vendor/free-vision"] = {"vendor": PricingSchedule((0.0, None, None, 0.0), source={
+        "endpoint_tag": "vendor", "service_tier": None, "processing": "standard", "conditional_charges": ["image"]})}
+    monkeypatch.setenv("TOTAL_BUDGET", "1")
+    monkeypatch.setenv("OUROBOROS_MODEL", "vendor/free-vision")
+    _reach_global_limit(data_root)
+    image_turn = {"metadata": {}, "attachment_images": [{"relpath": "attachments/a.png", "is_image": True}]}
+    assert usage_admission.global_limit_refuses(image_turn, root=data_root, read="fetch") is False
+    projected = usage_admission.projected_pricing_request
+    monkeypatch.setattr(usage_admission, "projected_pricing_request",
+                        lambda *args, **kwargs: replace(projected(*args, **kwargs), has_nontext_input=True))
+    assert usage_admission.global_limit_refuses(image_turn, root=data_root, read="fetch") is True
+    assert len(tariffs.reads) == 1
+
+
 @pytest.mark.parametrize("budget", ["100", "0"], ids=["room", "no-limit"])
 def test_with_room_or_no_limit_no_door_reads_a_tariff(data_root, monkeypatch, tariffs, budget):
     from ouroboros.usage_admission import global_limit_refuses
