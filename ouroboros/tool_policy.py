@@ -2,7 +2,8 @@
 
 Low and Max share one standing built-in seed (``STANDARD_STANDING_SEED``) plus any
 install-pinned MCP servers (``schemas_at_start``) and ``OUROBOROS_STANDING_TOOLS``
-entries. All other permitted built-ins, live extension skills and unpinned MCP
+entries, and ``delegate_start`` where the work can start an external coding session
+(``agent_sessions_configured``). All other permitted built-ins, live extension skills and unpinned MCP
 servers stay callable from round one through ``call_tool`` while the Block B map
 (``tool_connections``) keeps them visible and ``enable_tools`` returns full
 schemas in text without changing the request's ``tools`` array.
@@ -37,8 +38,41 @@ NANO_STANDING_SET = frozenset(NANO_STANDING_SEED) | frozenset({SCHEDULE_DOOR})
 STANDARD_STANDING_SET = frozenset(STANDARD_STANDING_SEED) | frozenset({SCHEDULE_DOOR})
 NANO_RESIDENT_SCHEMA_NAMES = NANO_STANDING_SET
 NANO_RESIDENT_SCHEMA_TOKENS = 8_600
-# The measured 51-tool seed (38,786 tokens on Main's registry) with the earlier headroom of about 1%.
-STANDARD_STANDING_SCHEMA_TOKENS = 39_300
+# What a Low/Max request carries in tools[] from its first round, on the heavier install class: the 51-tool seed
+# with delegate_start where the work can start an external coding session (41,920 tokens on Main's registry; the
+# seed alone 38,786), with the earlier headroom of about 1%. Standing more is a reviewed decision that raises it.
+STANDARD_STANDING_SCHEMA_TOKENS = 42_500
+# Stands in Low and Max where the work can start an external coding session itself (owner 6 Dec 2026, "2a. A");
+# everywhere else it stays on demand: mapped in Block B, callable through call_tool, its schema shown by enable_tools.
+SESSION_STANDING_TOOL = "delegate_start"
+_SESSIONS_READ: tuple[Any, bool] = (None, True)  # (the work's task-start settings snapshot, its answer)
+
+
+def agent_sessions_configured() -> bool:
+    """Whether this work can start an external coding session itself: the subagent catalog its task-start settings
+    hold (Settings → Agents, read by ``subagent_runtime.runtime_subagent_settings``) configures an agent-session route,
+    whether its switches are on or off. Answered once for the settings snapshot the work binds and kept with it, so
+    its ``tools[]`` and Block B stay the same from round to round; a catalog saved later reaches the next work. A
+    catalog that cannot be read or parsed is unknown, not none: the tool stands and its own result names why a start
+    cannot run."""
+    global _SESSIONS_READ
+    from ouroboros.settings_integrity import _TASK_SETTINGS
+
+    work = _TASK_SETTINGS.get()
+    if work is not None and _SESSIONS_READ[0] is work:
+        return _SESSIONS_READ[1]
+    try:
+        from ouroboros.configured_subagents import SOURCE_INVALID, resolve_configured_subagents
+        from ouroboros.subagent_runtime import runtime_subagent_settings
+
+        resolution = resolve_configured_subagents(runtime_subagent_settings())
+        answer = resolution.source == SOURCE_INVALID or any(
+            row.route.is_session for row in getattr(resolution.config, "items", ()))
+    except Exception:  # subagent_catalog_unknown, or any other catalog that could not be read
+        answer = True
+    if work is not None:
+        _SESSIONS_READ = (work, answer)
+    return answer
 
 
 def parse_standing_tools(raw: Any) -> tuple[str, ...]:
@@ -275,7 +309,8 @@ def select_tool_schemas(
     In Nano, ``standing=True`` selects ``NANO_STANDING_SET`` plus ``schema_names``; ``standing=False`` keeps
     only ``NANO_SCHEMA_META_NAMES`` plus ``schema_names`` (a live call's own base).
     In Low/Max, ``standing=True`` with ``call_tool`` available selects ``STANDARD_STANDING_SET`` plus
-    ``OUROBOROS_STANDING_TOOLS`` pins, pinned MCP servers and ``schema_names``; when ``call_tool`` is absent
+    ``OUROBOROS_STANDING_TOOLS`` pins, pinned MCP servers, ``delegate_start`` where the work can start an external
+    coding session (``agent_sessions_configured``) and ``schema_names``; when ``call_tool`` is absent
     (e.g. a frozen Presence ceiling, disabled door, or voice ``standing=False``), all permitted schemas stay."""
     available = {schema["function"]["name"] for schema in canonical_schemas}
     requested = _schema_names(
@@ -290,6 +325,8 @@ def select_tool_schemas(
     elif standing and TOOL_GATEWAY_NAME in available:
         pins = pinned_standing_names(canonical_schemas, configured=standing_pins)
         selected = set(requested) | STANDARD_STANDING_SET | pins
+        if SESSION_STANDING_TOOL in available and agent_sessions_configured():
+            selected.add(SESSION_STANDING_TOOL)
         originals = tuple(schema for schema in canonical_schemas
                           if schema["function"]["name"] in selected
                           or tool_namespace(schema["function"]["name"]).startswith("mcp_"))

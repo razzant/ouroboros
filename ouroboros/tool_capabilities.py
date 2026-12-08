@@ -37,7 +37,8 @@ GATEWAY_TOOL_NAMES: frozenset[str] = frozenset({TOOL_GATEWAY_NAME, MCP_GATEWAY_T
 
 # Unified standing built-in residency seeds (SSOT re-exported by ``ouroboros.tool_policy``).
 # Every new built-in defaults to on-demand automatically unless added here by explicit review.
-# Nano holds the 13-tool floor; Low and Max share the 51-tool standing seed (Nano 13 + 38).
+# Nano holds the 13-tool floor; Low and Max share the 51-tool standing seed (Nano 13 + 38), and stand
+# delegate_start too where the work can start an external coding session (tool_policy.agent_sessions_configured).
 NANO_STANDING_SEED: tuple[str, ...] = (
     "finish_task",
     "compact_context",
