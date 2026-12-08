@@ -832,9 +832,9 @@ def _fits(request, loaded):
 
 def _native_send(target, send, no_proxy, requested, window, previous_load, request):
     """The physical sender of one prepared request, ``send(load)`` in its model's queue (``limit_physical_send``),
-    ``load`` the Auto load it goes out under. A queue wait reads the route again and any change holds the request, but
-    the one its own attempt made: cold when prepared, the model that attempt loaded before it gave way to the owner's
-    turn (``YieldedToOwnerTurn``) goes again under that load, re-confirmed as the same manifest, if the request fits."""
+    ``load`` the Auto load it goes out under. A queue wait reads the route again and any change holds the request but
+    the one its own attempt made: cold when prepared, the model that attempt loaded before it gave way
+    (``YieldedToOwnerTurn``) goes again under that load if it fits and the same manifest is named again."""
     from ouroboros.model_concurrency import limit_physical_send
     thinking, withheld = target.get("ollama_thinking_mode"), "tools_withheld" in (target.get("wire_layout") or {})
     manifest, state = target.get("ollama_selected", ""), {"load": previous_load, "sent": False}
@@ -842,8 +842,8 @@ def _native_send(target, send, no_proxy, requested, window, previous_load, reque
     def confirm():  # the tools statement can change only a request it withheld from; a failed re-read is no change
         with httpx.Client(**_client_options(target, no_proxy, 2.0)) as client:
             selected, loaded = _drive(_load_window(target, requested, leave=withheld), _metadata_reader(client, target))
-        own = (state["sent"] and state["load"] == 0 and loaded and target.get("ollama_selected", "") == manifest
-               and _fits(request, loaded))
+        named = target.get("ollama_selected", "")  # what the re-read names; "" names no manifest
+        own = state["sent"] and state["load"] == 0 and loaded and named == manifest != "" and _fits(request, loaded)
         if (selected != window or target.get("ollama_thinking_mode") != thinking
                 or withheld and target.get("ollama_tools") is True
                 or not window and state["load"] != loaded and not own):

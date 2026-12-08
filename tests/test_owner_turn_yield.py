@@ -272,17 +272,18 @@ def test_on_a_loopback_engine_the_owners_call_cuts_a_background_send_that_goes_a
 
 
 class _LocalOllama(OllamaHTTP):
-    """``tests._ollama.OllamaHTTP`` whose model is a file of its own (``model_info`` names its architecture: a local
-    engine) in the manifest ``manifest`` names, not loaded until a chat loads it."""
+    """``tests._ollama.OllamaHTTP`` whose model is a file of its own (``model_info`` names its ``architecture``: a
+    local engine) in the manifest ``manifest`` names (``""``: none named), not loaded until a chat loads it."""
 
     def __init__(self, window=80_000):
         super().__init__(window=window, loaded=False)
-        self.manifest = "sha256:local"
+        self.manifest, self.architecture = "sha256:local", "qwen35"
 
     def __call__(self, request):
         if request.url.path == "/api/show":
             return httpx.Response(200, json={
-                "model_info": {"general.architecture": "qwen35", "qwen35.context_length": 131072},
+                "model_info": {"general.architecture": self.architecture,
+                               f"{self.architecture}.context_length": 131072},
                 "capabilities": ["completion"], "manifests": [{"digest": self.manifest, "selected": True}]})
         return super().__call__(request)
 
@@ -358,15 +359,19 @@ def test_the_settings_test_of_an_own_server_is_the_owners_own_action_and_a_backg
 
 
 @pytest.mark.parametrize("case", ["its own load", "a load made while it waited unsent", "a load it does not fit",
-                                  "another manifest"])
+                                  "another manifest", "a tag that names no manifest"])
 def test_after_a_wait_a_cold_request_goes_only_under_the_load_its_own_attempt_made(install_http, monkeypatch, case):
     """``llm_ollama._native_send``, Auto, prepared cold: its first attempt loads the model and gives way; after the
     wait the same request goes under that load. Any other change still holds it, as before: a load another call made
-    while its first attempt waited unsent, a load the prepared request does not fit, another manifest under the tag."""
+    while its first attempt waited unsent, a load the prepared request does not fit, another manifest under the tag.
+    Review r6 (Astra): "the same manifest" needs one Ollama named; a tag that names none, whose re-read now finds
+    another architecture, is not the model its attempt loaded (two unnamed manifests are no identity)."""
     from ouroboros.llm_ollama_wire import OllamaRouteUnsettledError
 
     server = install_http(_LocalOllama(window=64 if case == "a load it does not fit" else 80_000))
     unsent = case == "a load made while it waited unsent"
+    if case == "a tag that names no manifest":
+        server.manifest = ""
 
     def reply(_body):
         if len(server.posts) == 1 and not unsent:
@@ -378,6 +383,8 @@ def test_after_a_wait_a_cold_request_goes_only_under_the_load_its_own_attempt_ma
             if server.posts or unsent:  # a wait in the queue, then its re-read
                 server.loaded = True  # another call loaded it meanwhile, or this request's own first attempt did
                 server.manifest = "sha256:another" if case == "another manifest" else server.manifest
+                if case == "a tag that names no manifest":
+                    server.architecture = "different-arch"  # the tag now names another model, no manifest either
                 after_wait()
             return send()
         return dispatch
