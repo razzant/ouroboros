@@ -744,17 +744,17 @@ def sweep_abandoned_preflight_trees(repo: pathlib.Path, *, min_age_sec: float = 
                     continue
                 if not (entry / SCRATCH_CONTAINER_MARKER).is_file():
                     continue
-                retained = ""
-                if markers := retention_markers(entry):
-                    retained = _reaped_runner_failure_text(markers)
-                    if not retained or now - st.st_mtime < _RETAINED_PREFLIGHT_MIN_AGE_SEC:
-                        continue
                 owner_file = entry / PREFLIGHT_OWNER_MARKER
                 if not owner_file.is_file() or owner_file.is_symlink():
                     continue
                 owner = json.loads(owner_file.read_text(encoding="utf-8"))
                 if maintenance_jobs.runner_alive({"runner": owner}) is not False:
                     continue
+                retained = ""  # walked only once the owner is proven gone: a live or unrecorded tree costs no walk
+                if markers := retention_markers(entry):
+                    retained = _reaped_runner_failure_text(markers)
+                    if not retained or now - st.st_mtime < _RETAINED_PREFLIGHT_MIN_AGE_SEC:
+                        continue
                 wt = entry / SCRATCH_WORKSPACE / "repo"
                 if not (wt.exists() or wt.is_symlink()):
                     wt = entry / "repo"

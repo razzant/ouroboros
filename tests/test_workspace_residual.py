@@ -240,7 +240,10 @@ def test_locked_worktree_removal_and_real_gate_root_preflight_sweep(tmp_path, mo
     for c in (dead_container, live_container, retained_container, manual_container):
         os.utime(c, (old, old))
 
+    walked, walk = [], test_environment.retention_markers
+    monkeypatch.setattr(test_environment, "retention_markers", lambda root: walked.append(root) or walk(root))
     assert wr.sweep_abandoned_preflight_trees(repo, min_age_sec=3600.0) == 1
+    assert retained_container in walked and live_container not in walked  # a live owner's tree is never walked
     assert not dead_container.exists()
     assert live_container.is_dir()
     assert retained_container.is_dir()
