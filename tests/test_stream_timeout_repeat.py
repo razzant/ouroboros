@@ -456,6 +456,7 @@ def test_child_hands_its_parent_the_decision_with_saved_work_and_no_tool_or_summ
     assert trace["forced_finalization"]["source"] == "timeout_repeat_spent_no_resend"
     assert text == "Draft finding: source A disagrees with B."  # saved work, never the partial stream
     assert (usage["execution_status"], usage["reason_code"]) == ("infra_failed", "provider_unavailable")
+    assert usage["terminal_provider_cause"] == "server_timeout"
     ids = [row["attempt_id"] for row in attempts(wire_env)]
     notice = usage["terminal_host_notice"]
     assert len(ids) == 2 and [row["state"] for row in attempts(wire_env)] == ["unresolved", "unresolved"]  # cost kept unknown
@@ -486,6 +487,7 @@ def test_new_child_without_saved_work_fails_with_host_words_and_the_typed_notice
     text, usage, trace, _notes = child_loop(wire_env, llm)
     assert len(llm.sent) == 2 and trace["forced_finalization"]["source"] == "provider_outcome_unknown_no_resend"
     assert "Partial finding" not in text and usage["terminal_origin"] == "host_notice"
+    assert usage["terminal_provider_cause"] == "provider_outcome_unknown"  # the repeat, not the first timeout
     notice = usage["terminal_host_notice"]
     assert "the repeat has no confirmed provider outcome" in notice and "failed as" not in notice
     assert events(child_drive(wire_env), "network_wait") == []  # no wait episode, no new generation after it

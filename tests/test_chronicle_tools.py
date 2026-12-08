@@ -22,7 +22,7 @@ import pytest
 
 from ouroboros import chat_chain, dialogue_store, memory_view as mv
 from ouroboros.chronicle_store import ChronicleStore
-from ouroboros.memory_fold_receipt import CLOSE
+from ouroboros.memory_fold_receipt import CLOSE, UNMARKED
 from ouroboros.tool_capabilities import tool_result_limit
 from ouroboros.tools.chronicle import (
     _chronicle_write, _memory_mark, _memory_read, check_quotes, host_stamp, page_covers,
@@ -166,7 +166,8 @@ def test_task_page_takes_task_rows_and_bound_owner_words_and_leaves_an_interleav
     assert second["ok"] and second["rows"] == 2  # promote annotation binds the owner's words
     # A page's receipt: what it covers by room and the works among its rows, its own words beside its rows' own words.
     assert second["effect"] == "\n".join(["this page covers rows by room: 1 (2); 0 notes; 1 work among its rows",
-                                          "the page's own words: 8 tokens; its 2 rows' own words: 12 tokens", CLOSE])
+                                          "the page's own words: 8 tokens; its 2 rows' own words: 12 tokens",
+                                          UNMARKED, CLOSE])  # written outside a sealed request: no lead mark
     sealed = ChronicleStore(tmp_path).sealed_row_refs("1")
     assert sha(unbound) not in sealed and sha(ask_a) in sealed and sha(ask_b) in sealed
     # A range over rows the task pages hold is refused with their ids, never their text.
@@ -443,8 +444,8 @@ def test_part_correction_and_decision_go_through_the_store_rules(tmp_path):
     assert part["ok"] and part["room_id"] == "5"
     # The receipt names what the part folds, by room, and its own words beside its member's.
     assert part["effect"] == "\n".join(["this part folds 1 record by room: 5 (1)",
-                                        "the part's own words: 8 tokens; its 1 member's own words: 4 tokens",
-                                        CLOSE])
+                                        "the part's own words: 8 tokens; its 1 member's own words: 4 tokens; their "
+                                        "lead sentences alone: 0 tokens; 1 of 1 carry no lead mark", UNMARKED, CLOSE])
     refused = json.loads(_chronicle_write(ctx, kind="part", text="again", member_ids=["legacy-b00-r5"],
                                           expected_sequence=part["room_head"]))
     assert refused["reason"] == "already_folded" and "effect" not in refused
@@ -1412,7 +1413,8 @@ def test_a_parts_withdrawal_and_a_helpers_rejected_draft_part_name_the_members_t
     store = ChronicleStore(tmp_path)
     mine = write(ctx, kind="part", text="Two matters.", member_ids=pages[:2], expected_sequence=store.room_head("1"))
     assert mine["effect"].split("\n")[:2] == ["this part folds 2 records by room: 1 (2)",
-                                               "the part's own words: 4 tokens; its 2 members' own words: 8 tokens"]
+                                               "the part's own words: 4 tokens; its 2 members' own words: 8 tokens; "
+                                               "their lead sentences alone: 0 tokens; 2 of 2 carry no lead mark"]
     out = write(ctx, kind="decision", target_id=mine["node_id"], accepted=False, reason="unfold")["effect"]
     assert out.split("\n")[0] == (f"withdrawn: the part {mine['node_id']} by root, task root0001 (it was final) is "
                                    "withdrawn; its 2 members are released")
@@ -1423,18 +1425,62 @@ def test_a_parts_withdrawal_and_a_helpers_rejected_draft_part_name_the_members_t
                                    "released")
 
 
+def test_a_parts_receipt_states_its_members_lead_sentences_and_how_many_carry_no_lead_mark(tmp_path):
+    """From the committed members alone, the record's own two facts for each (``_own_size``): their lead sentences
+    alone in tokens, and how many carry no ``metadata.lead_rule`` (no lead sentence can stand for them). The count is
+    always printed, "0 of K" included; nothing says how any view drew a member."""
+    from ouroboros import memory_floor as floor, tool_call_log as calls
+
+    rows = chat(tmp_path, [{"chat_id": 1, "direction": "in", "ts": ts(n), "text": f"Matter {n}.", "client_message_id": f"c{n}"}
+                           for n in range(1, 7)])
+    ctx, texts, pages = ctx_for(tmp_path), [], []
+    for n, row in enumerate(rows):
+        texts.append(f"Matter {n} was settled on the second try. The first try lost the rows and the cache.")
+        with calls.invocation_scope({} if n == 2 else {"chronicle_lead_rule": 1}):  # the third page is unmarked
+            pages.append(write(ctx, kind="page", text=texts[-1], covers={"from": addr(row), "to": addr(row)})["node_id"])
+    lead = floor.view_tokens(mv.first_sentence(texts[0]))
+    assert lead < floor.view_tokens(texts[0])
+    store = ChronicleStore(tmp_path)
+    mixed = write(ctx, kind="part", text="Four matters.", member_ids=pages[:4], expected_sequence=store.room_head("1"))
+    assert mixed["effect"].split("\n")[1].endswith(f"; their lead sentences alone: {3 * lead:,} tokens; 1 of 4 carry no lead mark")
+    marked = write(ctx, kind="part", text="Two matters.", member_ids=pages[4:], expected_sequence=store.room_head("1"))
+    assert marked["effect"].split("\n")[1].endswith(f"; their lead sentences alone: {2 * lead:,} tokens; 0 of 2 carry no lead mark")
+    assert not any(word in mixed["effect"] + marked["effect"] for word in ("stood as", "stands as"))
+    # A corrected member's lead is its own opening, never the signed correction beside it (as the view draws it).
+    row = chat(tmp_path, [{"chat_id": 1, "direction": "in", "ts": ts(9), "text": "Gauge.", "client_message_id": "c9"}])[0]
+    with calls.invocation_scope({"chronicle_lead_rule": 1}):
+        opening = write(ctx, kind="page", text="Recalibrated the gauge", covers={"from": addr(row), "to": addr(row)})
+    assert write(ctx, kind="correction", target_id=opening["node_id"], text="The reference weight was verified later.")["ok"]
+    fixed = write(ctx, kind="part", text="The gauge.", member_ids=[opening["node_id"]], expected_sequence=store.room_head("1"))
+    assert fixed["effect"].split("\n")[1].endswith(f"their lead sentences alone: "
+                                                   f"{floor.view_tokens('Recalibrated the gauge'):,} tokens; 0 of 1 carry no lead mark")
+
+
 def test_a_member_whose_lookup_fails_prints_size_not_read_never_zero(tmp_path, monkeypatch):
+    from ouroboros import memory_floor as floor, tool_call_log as calls
+    from ouroboros.memory_fold_receipt import part_lines
+
     rows = _room_rows(tmp_path)
     ctx = ctx_for(tmp_path)
-    pages = [write(ctx, kind="page", text="Source words here.", covers={"from": addr(r), "to": addr(r)})["node_id"]
-             for r in rows]
+    with calls.invocation_scope({"chronicle_lead_rule": 1}):  # marked: each has a lead sentence a lost read would hide
+        pages = [write(ctx, kind="page", text="Source words here.", covers={"from": addr(r), "to": addr(r)})["node_id"]
+                 for r in rows]
     real = ChronicleStore.get
     monkeypatch.setattr(ChronicleStore, "get", lambda self, ident: None if ident == pages[0] else real(self, ident))
     effect = write(ctx, kind="account", text="About both.", sources=pages)["effect"]
     assert effect.split("\n")[1] == "the account's own words: 4 tokens; its 2 sources' own words: 5 tokens, 1 size not read"
+    # A part's lead clause covers the members read and names the one not read; when none is read, no count at all.
+    store = ChronicleStore(tmp_path)
+    part = write(ctx, kind="part", text="Both.", member_ids=pages, expected_sequence=store.room_head("1"))
+    lead = floor.view_tokens("Source words here.")
+    assert part["effect"].split("\n")[1].endswith(f"its 2 members' own words: 5 tokens, 1 size not read; their lead "
+                                                  f"sentences alone: {lead:,} tokens, 1 size not read; 0 of 1 read "
+                                                  "carry no lead mark")
     monkeypatch.setattr(ChronicleStore, "get", lambda self, ident: None if ident in pages else real(self, ident))
     effect = write(ctx, kind="account", text="Again.", sources=pages)["effect"]
     assert effect.split("\n")[1].endswith("its 2 sources' own words: size not read")
+    assert part_lines(store, store.get(part["node_id"]))[1].endswith(
+        "its 2 members' own words: size not read; their lead sentences alone: size not read")
 
 
 def test_a_row_read_whole_that_has_no_words_is_zero_tokens_and_only_a_bodiless_row_is_unread():
@@ -1487,9 +1533,10 @@ def test_member_reads_look_records_up_by_id_and_never_capture_the_whole_index(tm
     assert captures == []
 
 
-@pytest.mark.parametrize("kind", ["page", "part", "account", "decision"])
-def test_a_receipt_read_that_fails_after_the_commit_answers_saved_with_the_record(tmp_path, monkeypatch, kind):
-    from ouroboros import memory_fold_receipt as fr
+@pytest.mark.parametrize("kind, marked", [("page", False), ("page", True), ("part", False), ("part", True),
+                                          ("account", False), ("decision", False)])
+def test_a_receipt_read_that_fails_after_the_commit_answers_saved_with_the_record(tmp_path, monkeypatch, kind, marked):
+    from ouroboros import memory_fold_receipt as fr, tool_call_log as calls
 
     rows = _room_rows(tmp_path)
     ctx = ctx_for(tmp_path)
@@ -1505,8 +1552,10 @@ def test_a_receipt_read_that_fails_after_the_commit_answers_saved_with_the_recor
             "part": dict(text="One.", member_ids=[page], room_id="1", expected_sequence=head),
             "account": dict(text="About it.", sources=[page]),
             "decision": dict(target_id=page, accepted=False, reason="back")}[kind]
-    reply = write(ctx, kind=kind, **args)
+    with calls.invocation_scope({"chronicle_lead_rule": 1} if marked else {}):
+        reply = write(ctx, kind=kind, **args)
+    fact = [UNMARKED] if kind in ("page", "part") and not marked else []  # the committed record's own fact survives
     assert reply["ok"] and reply["effect"] == "\n".join([f"saved: {kind} {reply['node_id']}; the rest of this receipt "
-                                                          "could not be read back (OSError)", CLOSE])
+                                                          "could not be read back (OSError)", *fact, CLOSE])
     monkeypatch.undo()
     assert ChronicleStore(tmp_path).get(reply["node_id"])["kind"] == kind

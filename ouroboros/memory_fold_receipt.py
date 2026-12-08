@@ -16,16 +16,29 @@ CLOSE = ("Originals remain readable by address; this task's view is unchanged by
          "story as it stands now; an integrating start whose gate prices a shortest telling shows it in its facts.")
 
 
+UNMARKED = ("written without a verified lead mark: the host could not verify that the request that wrote it carried "
+            "the lead instruction (in the tool's schema, or in its entry of my connections map), so this record stays "
+            "whole where a marked one would stand as its first sentence, and its opening can stand for it only as an "
+            "emergency form")
+
+
+def unmarked_fact(record: Mapping[str, Any]) -> List[str]:
+    """A page's, part's or note's fact line when it carries no ``metadata.lead_rule`` (``chronicle_lead``); else none."""
+    meta = record.get("metadata") if isinstance(record.get("metadata"), dict) else {}
+    return [UNMARKED] if record.get("kind") in ("page", "part", "note") and "lead_rule" not in meta else []
+
+
 def fold_receipt(saved: Optional[Mapping[str, Any]], build: Callable[[], List[str]]) -> str:
-    """The receipt of a saved write: ``build``'s lines (every read the receipt needs happens inside it), then where the
-    effect is read. A receipt that cannot be read back still answers saved, with the record's id."""
+    """The receipt of a saved write: ``build``'s lines (every read the receipt needs happens inside it), the committed
+    record's unmarked fact, then where the effect is read. A receipt that cannot be read back still answers saved, with
+    the record's id."""
     try:
         lines = build()
     except Exception as exc:  # the write is saved: its receipt says so, never an error
         saved = saved or {}
         lines = [f"saved: {saved.get('kind') or 'record'} {saved.get('id')}; the rest of this receipt could not be read "
                  f"back ({type(exc).__name__})"]
-    return "\n".join([*lines, CLOSE])
+    return "\n".join([*lines, *unmarked_fact(saved or {}), CLOSE])
 
 
 def _n(count: int, noun: str) -> str:
@@ -36,21 +49,28 @@ def by_room(counts: Mapping[str, int]) -> str:
     return ", ".join(f"{room} ({n})" for room, n in sorted(counts.items())) or "none"
 
 
-def _read(store: Any, refs: Iterable[Tuple[str, Optional[str]]]) -> Dict[str, Tuple[Optional[str], Optional[int]]]:
-    """Each record's room and own words in tokens (at the cited revision where one is named), read by id, one lookup
-    each (never a capture of the whole index), its words as the record reader takes them (``memory_reader._words``:
-    the text as corrected, else a decision's or selection's reason); ``(None, None)`` for a record not found."""
+def _read(store: Any, refs: Iterable[Tuple[str, Optional[str]]]) -> Dict[str, Tuple[Any, ...]]:
+    """Each record's room, own words in tokens (at the cited revision where one is named) and lead sentence alone in
+    tokens (None without a ``metadata.lead_rule``: no lead sentence can stand for it), read by id, one lookup each
+    (never a capture of the whole index), its words as the record reader takes them (``memory_reader._words``: the
+    text as corrected, else a decision's or selection's reason), its lead from its own original words, never a
+    correction beside them (as the view draws it, ``memory_view._page_label``); ``(None, None, None)`` if not found."""
     from ouroboros.memory_reader import _words
 
-    out: Dict[str, Tuple[Optional[str], Optional[int]]] = {}
+    out: Dict[str, Tuple[Any, ...]] = {}
     for ident, revision in refs:
         record = store.get(ident)
-        out[ident] = ((str(record.get("room_id")), floor.view_tokens(_words(
-            store.interpret([record], revision=revision, sources=False)[0]))) if record else (None, None))
+        if record is None:
+            out[ident] = (None, None, None)
+            continue
+        read = store.interpret([record], revision=revision, sources=False)[0]
+        marked = "lead_rule" in (record.get("metadata") if isinstance(record.get("metadata"), dict) else {})
+        out[ident] = (str(record.get("room_id")), floor.view_tokens(_words(read)),
+                      floor.view_tokens(mv.first_sentence(str(read.get("text") or ""))) if marked else None)
     return out
 
 
-def _own_size(record: Mapping[str, Any], noun: str = "", read: Optional[Mapping[str, Tuple[Any, Optional[int]]]] = None) -> str:
+def _own_size(record: Mapping[str, Any], noun: str = "", read: Optional[Mapping[str, Tuple[Any, ...]]] = None) -> str:
     """The record's own words in tokens (as corrected, where corrections changed its text), its lead sentence alone
     where its writer was shown the rule, and its members' or sources' own words ("size not read" for a failed lookup)."""
     text = str(record.get("current_text") or record.get("text") or "")
@@ -60,7 +80,7 @@ def _own_size(record: Mapping[str, Any], noun: str = "", read: Optional[Mapping[
     if "lead_rule" in meta and text.strip():
         parts.append(f"its lead sentence alone {floor.view_tokens(mv.first_sentence(text)):,} tokens")
     if read is not None:
-        sizes = [tokens for _room, tokens in read.values()]
+        sizes = [tokens for _room, tokens, *_lead in read.values()]
         missing = sum(tokens is None for tokens in sizes)
         whose = _n(len(sizes), noun) + ("'s" if len(sizes) == 1 else "'")
         parts.append(f"its {whose} own words: " + (
@@ -96,10 +116,18 @@ def page_lines(record: Mapping[str, Any], rows: Iterable[Any], *, root: Any) -> 
 
 
 def part_lines(store: Any, record: Mapping[str, Any], action: str = "this part folds") -> List[str]:
-    """A part: its committed members by their rooms, its size beside theirs."""
+    """A part: its committed members by their rooms, its size beside theirs, their lead sentences alone and how many of
+    the members read carry no lead mark (the record's own two facts, ``_own_size``, for each member); a member not read
+    is named as such, never a zero."""
     read = _read(store, [(str(m), None) for m in record["covers"]["member_ids"]])
-    rooms = Counter(room or "room not read" for room, _t in read.values())
-    return [f"{action} {_n(len(read), 'record')} by room: {by_room(rooms)}", _own_size(record, "member", read)]
+    rooms = Counter(room or "room not read" for room, _t, _lead in read.values())
+    leads = [lead for room, _t, lead in read.values() if room is not None]
+    unread = len(read) - len(leads)
+    return [f"{action} {_n(len(read), 'record')} by room: {by_room(rooms)}", _own_size(record, "member", read)
+            + "; their lead sentences alone: " + (
+                f"{sum(lead or 0 for lead in leads):,} tokens" + (f", {unread} size not read" if unread else "")
+                + f"; {sum(lead is None for lead in leads)} of {len(leads)}{' read' * bool(unread)} carry no lead mark"
+                if leads else "size not read")]
 
 
 def account_lines(store: Any, record: Mapping[str, Any]) -> List[str]:

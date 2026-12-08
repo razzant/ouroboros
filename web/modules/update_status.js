@@ -293,6 +293,47 @@ const PILL_STAGES = {
     restart_requested: 'Restart requested…',
 };
 
+// ONE relative-time vocabulary for this panel: the same four buckets carry the
+// "checked …" age on the action row and the "written …" age on the letter, so
+// two ages on one card can never disagree about what "3 h ago" means.
+export function relativeAge(iso) {
+    if (!iso) return '';
+    const then = Date.parse(iso);
+    if (Number.isNaN(then)) return '';
+    const minutes = Math.max(0, Math.round((Date.now() - then) / 60000));
+    if (minutes < 2) return 'just now';
+    if (minutes < 90) return `${minutes} min ago`;
+    const hours = Math.round(minutes / 60);
+    if (hours < 36) return `${hours} h ago`;
+    return new Date(then).toISOString().slice(0, 10);
+}
+
+export function progressVerdict(data, base) {
+    const progress = data.update_progress;
+    if (!progress?.operation_id || progress.current_generation === false) return null;
+    if (progress.active || progress.result === 'restart_requested') {
+        return {
+            ...base, state: progress.result === 'restart_requested' ? 'restarting' : 'updating',
+            tone: 'neutral',
+            headline: UPDATE_STAGE_LABELS[progress.stage] || 'Updating…',
+            hint: progress.stage_started_at ? `Stage started ${relativeAge(progress.stage_started_at)}.` : '',
+            action: { id: 'update', label: 'Updating…', disabled: true },
+        };
+    }
+    if (progress.result === 'restart_required') {
+        return { ...base, state: 'restart_required', tone: 'warn',
+            headline: 'The update needs a restart that could not be requested automatically.',
+            hint: progress.error || 'Restart Ouroboros to finish.',
+            action: { id: 'restart', label: 'Restart now' } };
+    }
+    if (progress.result === 'failed' && progress.restart_required) {
+        return { ...base, state: 'restart_needed', tone: 'error',
+            headline: 'The update did not complete.', hint: progress.error || 'Restart Ouroboros before trying again.',
+            action: { id: 'restart', label: 'Restart now' } };
+    }
+    return null; // Retained conclusions do not hide the next explicitly requested action.
+}
+
 // Only the server concludes an attempt; a reconnect, a version or a SHA never does. A word for the pill is the
 // outcome's claim to wear it: a confirmed success has none (owner 1B), so its record stays in the panel alone.
 const OUTCOMES = {
@@ -505,6 +546,23 @@ const DISMISSED_KEY = 'ouroboros.update-attempt-dismissed';
 // new selection, wherever the save happened (Settings page or the Dashboard's own card).
 const CHANNEL_ROW = 'OUROBOROS_UPDATE_CHANNEL';
 
+// What an install holds of itself, whichever selection it reads: who updates it, the running attempt and its record,
+// the running code and its checkout.
+const INSTALL_FACTS = ['managed', 'managed_by_deployment', 'update_progress', 'update_tx', 'after_update',
+    'lastObservedAttempt', 'boot_deferred', 'current_version', 'current_sha', 'running_sha', 'official_repo_url',
+    'dirty', 'dirty_count'];
+
+/** What of a status stands from an accepted save of that row until the new selection's own read, here and on the
+ * Updates page (updates.js): the install's own facts and its description writer's request, never the left selection's
+ * channel, check, offer, warnings or words (its failure or `managed_updates_unavailable` among them). Naming no
+ * channel, it keys no check to the left selection's (api_client.updateCheck coalesces by selection). */
+export function afterChannelSave(status) {
+    const kept = {};
+    for (const key of INSTALL_FACTS) if (status && key in status) kept[key] = status[key];
+    if (status?.letter) kept.letter = { request: status.letter.request };
+    return kept;
+}
+
 export function dismissedUpdateAttempt() {
     try {
         return globalThis.localStorage?.getItem(DISMISSED_KEY) || '';
@@ -534,7 +592,7 @@ export function checkFailureReason(answer, error = null) {
 
 // `checked_at` is minted once per completed check (the update contract), so on one channel a strictly newer stamp
 // is a genuinely new observation while an equal one is the same check; words that do not parse name nothing newer.
-function newerStamp(at, than) {
+export function newerStamp(at, than) {
     const left = String(at || '');
     const right = String(than || '');
     if (!left || !right || left === right) return false;
@@ -542,6 +600,9 @@ function newerStamp(at, than) {
     const b = Date.parse(right);
     return Number.isNaN(a) || Number.isNaN(b) ? left > right : a > b;
 }
+// A failed check ends at a check completed since: a stamp newer than the last good one it left, or the first where none
+// stood. The version row's outcome (retireOutcome) and the Updates page's record (updates.js render) end by this one rule.
+export const checkedSince = (checkedAt, lastGood) => newerStamp(checkedAt, lastGood) || (!lastGood && Boolean(checkedAt));
 
 // One attempt record's own moment: its start, its latest stage or its conclusion. Each stamp it carries is the
 // server's ISO-8601 UTC, so the latest of them is the record's own as-of moment.
@@ -551,19 +612,176 @@ function attemptMoment(progress) {
         .map((stamp) => String(stamp || '')).filter(Boolean).sort().pop() || '';
 }
 
+// How far one attempt record has gone: running, ended by its executor (`active: false` with its result) or concluded
+// (an outcome). The executor ends an attempt without a new stamp, so of one moment the further step is the later.
+const attemptStep = (record) => (record.outcome ? 2 : !record.active && record.result ? 1 : 0);
+
 /** Whether an arriving attempt record is the newer observation of the running attempt: another operation that
- * started later, or this operation at its own later stage or conclusion. A record the row cannot place in that
- * order (no identity, no comparable stamp) is not newer, so the attempt the row already read keeps the row. */
-function newerAttempt(incoming, held) {
+ * started later, or this operation at its own later stage or conclusion, or at the same moment a further step. A
+ * record the row cannot place in that order (no identity, no comparable stamp) is not newer, so the attempt the row
+ * already read keeps the row. */
+export function newerAttempt(incoming, held) {
     const arriving = incoming && typeof incoming === 'object' ? incoming : {};
     const row = held && typeof held === 'object' ? held : {};
     const arrivingId = String(arriving.operation_id || '');
     if (!arrivingId) return false;
     const rowId = String(row.operation_id || '');
     if (!rowId) return true;
-    return arrivingId === rowId
-        ? newerStamp(attemptMoment(arriving), attemptMoment(row))
-        : newerStamp(arriving.started_at, row.started_at);
+    if (arrivingId !== rowId) return newerStamp(arriving.started_at, row.started_at);
+    const [at, than] = [attemptMoment(arriving), attemptMoment(row)];
+    return newerStamp(at, than) || (at === than && attemptStep(arriving) > attemptStep(row));
+}
+
+/** Whether the installation reading the closed Dashboard row holds outranks an arriving one, which then changes
+ * nothing. A held attempt outranks any attempt it is newer than, the same record whose transaction had gone less far
+ * (`step`), and a reading that cannot place itself after it (no attempt, or none with the start the held one has: a
+ * snapshot taken before it, or an unreadable record) unless that reading shows its transaction (shown while its
+ * attempt record shows nothing). The server reads concurrently and stamps no read, so where nothing recorded orders
+ * two readings (the held one has no attempt or an unreadable one, the arriving one shows a transaction with no
+ * record, or one record is read twice and a transaction's step is not said in both) the one this page asked for
+ * later speaks (`ticket`; one without it, not asked by a reader, is the later). */
+export function installOutranks(held, arriving) {
+    const kept = held?.progress;
+    const came = arriving?.progress;
+    const askedLater = arriving?.ticket > 0 && held?.ticket > arriving.ticket;
+    if (!kept?.operation_id || (kept.outcome === 'unknown' && !attemptMoment(kept))) return askedLater;
+    if (!came?.operation_id || (kept.started_at && !came.started_at)) {
+        return askedLater || !arriving.show || Boolean(progressVerdict({ update_progress: came }, {}));
+    }
+    if (newerAttempt(kept, came) || newerAttempt(came, kept)) return newerAttempt(kept, came);
+    return held.step && arriving.step && held.step !== arriving.step ? held.step > arriving.step : askedLater;
+}
+
+export function restartPhase(phase) {
+    return ['restarting', 'restart_required', 'restart_needed'].includes(phase);
+}
+
+// One order of issue for every update status request of this page, the header's and the open page's alike.
+let readsIssued = 0;
+export const updateReadTicket = () => (readsIssued += 1);
+
+// How far the attempt's own transaction has gone, which no stamp says: a reviewed resolution at work (its phases move
+// among themselves, update_merge requeues one, so they are one step), its check before the restart running, passed, or
+// re-phased for recovery (update_merge.mark_update_tx_gate_blocked takes the earlier phase off the marker). The server
+// moves one transaction (`attempt_id`) only forward through these, so of two readings of one attempt record the
+// further step is the later; 0 where the transaction is not this attempt's or says none of them (an older shape).
+function txStep(tx) {
+    if (['gate_blocked', COMPLETION_RECORDED_PHASE].includes(tx?.phase)) return 4;
+    if (assistedUpdatePhase(tx?.phase)) return 1;
+    return ({ pending: 2, passed: 3 })[tx?.phase === RESTART_READY_PHASE && tx.pre_restart_smoke] || 0;
+}
+
+/** Whether a held status reads the same attempt record as an arriving one (one operation, one moment) with its bound
+ * transaction already at its check before the restart while the arriving one reads an earlier stage of it (txStep): the
+ * arriving answer, however late it was asked, read the past. A transaction re-phased for recovery is not held against
+ * an earlier stage: the next start reruns that recovery and the work may be seen again. */
+export function furtherStage(held, arriving) {
+    const [kept, came] = [held?.update_progress, arriving?.update_progress];
+    const [ahead, behind] = [held, arriving].map((status) => txStep(boundUpdateTx(status?.update_progress, status?.update_tx)));
+    return Boolean(kept?.operation_id) && kept.operation_id === came?.operation_id && attemptMoment(kept) === attemptMoment(came)
+        && attemptStep(kept) === attemptStep(came) && behind > 0 && ahead > behind && ahead < 4;
+}
+/** Whether the attempt record one status names is ahead of the one another names, whichever was asked first: another
+ * operation that started later, or the same one at a later stage or conclusion (newerAttempt). The server keeps one
+ * record and only moves it on, so the reading behind read the past, and what it says of the installed version is as
+ * old. A status that names no attempt, or one whose record has no start (unreadable state), is placed by no record;
+ * and a record the server could not save (`retention_unconfirmed`) can be gone after a restart, so it proves nothing
+ * against a reading that no longer names it. */
+function attemptAhead(ahead, behind) {
+    const [newer, older] = [ahead?.update_progress, behind?.update_progress];
+    return Boolean(older?.operation_id) && !newer?.retention_unconfirmed && newerAttempt(newer, older);
+}
+// Whether two statuses say the same of the attempt: its record and its transaction, read alike.
+const sameAttempt = (one, other) => ['update_progress', 'update_tx']
+    .every((key) => JSON.stringify(one?.[key] ?? null) === JSON.stringify(other?.[key] ?? null));
+// Whether one reading reads an update applied since the other: its attempt concluded `applied`, which the other reads
+// before that conclusion, as an older attempt or as none (a reading that carries no attempt record says nothing here).
+const appliedSince = (one, other) => one?.update_progress?.outcome === 'applied' && other?.update_progress !== undefined
+    && newerAttempt(one.update_progress, other.update_progress);
+/** Whether two readings describe one installed revision, the only one whose checks a stamp orders: the checkout
+ * HEAD's SHA where both name one (a version string can be the same on two development commits), else the version.
+ * A reading that names neither is taken as the same; an update applied between the two makes them two, whatever
+ * HEAD each read (the checkout can have moved before the earlier one was read). */
+export function sameHead(one, other) {
+    if (appliedSince(one, other) || appliedSince(other, one)) return false;
+    const [sha, otherSha] = [one?.current_sha, other?.current_sha].map((each) => String(each || ''));
+    if (sha && otherSha) return sha === otherSha;
+    const [version, otherVersion] = [one?.current_version, other?.current_version].map((each) => String(each || ''));
+    return !version || !otherVersion || version === otherVersion;
+}
+/** Whether a reading a surface holds (asked as `heldTicket`) outranks an arriving one, which then changes nothing there:
+ * it was asked earlier, the held one read the attempt further (attemptAhead, furtherStage), or the two say the same of
+ * the attempt and the held one holds the newer check of the same channel and installed revision. A check's stamp orders
+ * checks, never the installation: a reading asked later that says anything else of the attempt or names another HEAD
+ * speaks under any stamp (a check whose facts the server could not cache leaves every later read the older stamp). */
+export function heldStatusOutranks(held, heldTicket, arriving, ticket) {
+    if (!(ticket > heldTicket) || attemptAhead(held, arriving) || furtherStage(held, arriving)) return true;
+    const sameChannel = !held?.update_channel || held.update_channel === arriving?.update_channel;
+    return sameChannel && sameHead(held, arriving) && newerStamp(held?.checked_at, arriving?.checked_at) && sameAttempt(held, arriving);
+}
+
+export function statusReadFailed(data) {
+    return Array.isArray(data?.warnings)
+        && data.warnings.some((warning) => String(warning).startsWith('status_error:'));
+}
+
+// What only a completed check establishes, with what it read of the checkout's own content.
+const CHECK_FACTS = ['available', 'safe_to_apply', 'behind', 'ahead', 'checked_at', 'checked_target_sha',
+    'from_cache', 'latest_sha', 'latest_short_sha', 'latest_version', 'latest_message',
+    'local_changes', 'local_changes_base', 'local_changes_reason'];
+/** A status the server could not read (a passive 200 with `status_error`: its `git status` failed) still read the
+ * attempt, the running version and the letter, and nothing of the channel's check or the checkout. Over a reading held
+ * of that channel and installed revision (sameHead) it leaves all the reading said of them, a check that failed
+ * included: the version row and the Settings home keep the last known fact, and the open page says the failure itself
+ * (updates.js loadStatus). Of another revision the held check says nothing. */
+export function overUnreadStatus(held, status) {
+    if (!held || !statusReadFailed(status) || !sameHead(held, status)
+        || (held.update_channel && status.update_channel && held.update_channel !== status.update_channel)) return status;
+    const kept = {};
+    for (const key of [...CHECK_FACTS, 'check_ok', 'dirty']) if (key in held) kept[key] = held[key];
+    return { ...status, ...kept };
+}
+
+// One status read that arrived whole, whoever asked (the version row, the Updates page, the Settings home): the others
+// hear it as `ouro:update-status-read` (`{ status, ticket, source }`) instead of a read of their own, and each keeps or
+// takes it by heldStatusOutranks. A read that failed, or a status the server could not read, is no one else's news.
+export function shareStatusRead(status, ticket, source) {
+    if (status && typeof status === 'object' && !statusReadFailed(status)) {
+        globalThis.window?.dispatchEvent?.(new CustomEvent('ouro:update-status-read', { detail: { status, ticket, source } }));
+    }
+}
+// The Updates page's own restart, which no status read has to repeat: the one its Apply, Replace or Restore was answered
+// it owes (`restart_required`, `restart_needed`), then the one it asked for (`restarting`), while its verdict says so
+// (the Dashboard row's `localRestart`). It is no reading of the server: it has no ticket and enters no reader's status.
+// The version row's capsule says it in an attempt's place and stays the door to the page that holds Restart now: an
+// owed restart over whatever the row read, never an update on offer or an older stage beside it; the wait for one it
+// asked (`wait`) only where the row read no attempt of its own.
+export function shareLocalRestart(verdict, phase) {
+    const local = restartPhase(phase) && restartPhase(verdict?.state), wait = verdict?.state === 'restarting';
+    globalThis.window?.dispatchEvent?.(new CustomEvent('ouro:update-local-restart', { detail: local ? {
+        pill: wait ? PILL_STAGES.restart_requested : 'Restart needed', says: wait ? 'stage' : 'restart', wait,
+        headline: verdict.headline, text: wait ? '' : verdict.hint, tone: 'neutral', terminal: false } : null }));
+}
+// Whether an accepted save (`ouro:settings-updated`'s detail) is of the update channel's row.
+export const channelRowSaved = (detail = {}) => detail.source === 'settings-row'
+    && (detail.row === CHANNEL_ROW || (Array.isArray(detail.keys) && detail.keys.includes(CHANNEL_ROW)));
+
+// A transaction is not an offer, and a page that only began reading (or could not read) observed neither.
+export function dashboardInstallFacts(status, verdict, phase, ticket = 0) {
+    const { update_progress: progress, update_tx: tx } = status;
+    const localRestart = restartPhase(phase) && restartPhase(verdict.state);
+    const progressView = progressVerdict(status, {});
+    const show = (tx?.active && verdict.state === 'resolving') || progressView?.state === verdict.state;
+    const read = (progress !== undefined || tx !== undefined)
+        && !localRestart && !['loading', 'checking', 'preflighting'].includes(verdict.state);
+    return { localRestart, install: read ? { progress, show: Boolean(show), ticket, step: txStep(boundUpdateTx(progress, tx)) } : null };
+}
+
+export function sameDashboardInstall(a, b) {
+    return a?.show === b?.show && Boolean(a) === Boolean(b) && a?.ticket === b?.ticket && a?.step === b?.step
+        && a?.progress?.operation_id === b?.progress?.operation_id
+        && attemptMoment(a?.progress) === attemptMoment(b?.progress)
+        && a?.progress?.current_generation === b?.progress?.current_generation;
 }
 
 /** What a finished check says in the version row. Only this check's own positive result counts: `current` (Up to
@@ -593,12 +811,91 @@ export function updatesOffered(status) {
 const unofferedWords = (status) => (status?.managed_by_deployment ? 'Managed by your organization'
     : 'Managed updates are unavailable for this checkout.');
 
+// The live `log` frames of a task's own lifecycle: its start (agent.py), its end and a pause after it parked
+// (events_task_done.py, events_budget.py), a Pause requested, settled, released or resumed (supervisor/owner_pause_control.py,
+// budget_resume.py) and a Stop requested (cancel_intents.py), from any window, before dispatch included.
+const REQUEST_CUES = new Set(['task_started', 'task_done', 'budget_scope_paused', 'owner_pause_requested',
+    'owner_pause_settled', 'owner_pause_released', 'owner_pause_resumed', 'cancel_intent']);
+
+// Updates is mounted for the SPA lifetime. update_status_ready is transient and can come from the old generation: it
+// counts only after the socket reopened, for the answers applied while that socket stays open (a new one may be another
+// boot). A read that proved nothing (reconcileRestart resolves true) is read again, status only, with ws.js's growing
+// post-open pause, until one answers or the phase or restart episode ends; a cue's read replaces the pending one.
+export function bindUpdateRefreshEvents({ ws, getPhase, reconcileRestart, loadStatus, getRequestTaskIds = () => [] }) {
+    let restartReconnected = false, bootNoticed = false, reread = null, rereadDelay = 2000;
+    let continuedTaskId = ''; // Event correlation only; the status response owns liveness.
+    const disposers = [() => clearTimeout(reread)];
+    const listen = (event, handler) => {
+        const dispose = ws?.on?.(event, handler);
+        if (typeof dispose === 'function') disposers.push(dispose);
+    };
+    const reconcile = (afterBootNotice) => {
+        clearTimeout(reread);
+        bootNoticed ||= afterBootNotice;
+        Promise.resolve(reconcileRestart({ afterBootNotice: bootNoticed })).then((unread) => {
+            if (unread !== true) return void (rereadDelay = 2000);
+            if (!restartReconnected || getPhase() !== 'restarting') return;
+            clearTimeout(reread);
+            reread = setTimeout(() => getPhase() === 'restarting' && reconcile(false), rereadDelay);
+            rereadDelay = Math.min(Math.round(rereadDelay * 1.5), 30000);
+        }, () => {});
+    };
+
+    listen('open', (event = {}) => {
+        if (event.previouslyConnected !== true) return;
+        if (getPhase() === 'restarting') {
+            restartReconnected = true;
+            bootNoticed = false;
+            reconcile(false);
+        } else {
+            loadStatus({ fetchRemote: false, preservePhase: ['preflighting', 'updating', 'restart_required', 'restart_needed'].includes(getPhase()) });
+        }
+    });
+    listen('update_progress_changed', () => {
+        if (getPhase() === 'restarting') {
+            if (restartReconnected) reconcile(false);
+        } else {
+            loadStatus({ fetchRemote: false, preservePhase: true });
+        }
+    });
+    // The description task's own lifecycle frames cue one coalesced passive status read (its save sends
+    // update_progress_changed); a host retry's run under its own id with the request as root. The words follow that
+    // read, so a running task reads as running until it actually parks, and a Pause or Stop shows as the host has it.
+    listen('log', (msg) => {
+        const evt = msg?.data;
+        const ids = getRequestTaskIds();
+        // Continue may be pressed in another window or through another owner interface.
+        // Its existing host log reaches every socket; the status reader resolves the new author.
+        if (!evt || evt._historical || !ids.length || getPhase() === 'restarting') return;
+        const matches = (id) => Boolean(id && (ids.includes(id) || id === continuedTaskId));
+        const continued = evt.type === 'owner_continue_admitted' && matches(evt.predecessor_task_id);
+        const lifecycle = REQUEST_CUES.has(evt.type)
+            && (matches(evt.task_id) || (matches(evt.root_task_id) && !evt.parent_task_id));
+        if (continued && typeof evt.task_id === 'string') continuedTaskId = evt.task_id;
+        if (continued || lifecycle) loadStatus({ fetchRemote: false, preservePhase: true });
+    });
+    listen('update_status_ready', () => {
+        const phase = getPhase();
+        if (phase === 'restarting') {
+            if (restartReconnected) reconcile(true);
+            return;
+        }
+        if (phase === '' || phase === 'loading') loadStatus({ fetchRemote: false });
+    });
+
+    return {
+        beginRestarting() { clearTimeout(reread); restartReconnected = bootNoticed = false; rereadDelay = 2000; },
+        dispose() { restartReconnected = false; disposers.splice(0).forEach((dispose) => dispose()); },
+    };
+}
+
 // How long Up to date stands in the capsule's place before the row is at rest again.
 export const UP_TO_DATE_MS = 4000;
 
 export function initUpdateStatus({ showPage, openDashboardTab, ws, readStatus = () => apiClient.updateStatus(),
-    checkNow = (selection) => apiClient.updateCheck(selection), upToDateMs = UP_TO_DATE_MS } = {}) {
+    checkNow = (selection) => apiClient.updateCheck(selection), upToDateMs = UP_TO_DATE_MS, onStatus = null } = {}) {
     let latest = null;
+    let latestTicket = 0; // the issue order of the request whose attempt facts `latest` holds (updateReadTicket)
     // The row's one ordered status, read on two axes that carry their own proof of being newer: the channel's check,
     // stamped once by the server (`checked_at`) so a strictly newer stamp is a newer observation and an equal one the
     // same check, and the running attempt, ordered by its own record (a later start for another operation, a later
@@ -616,9 +913,6 @@ export function initUpdateStatus({ showPage, openDashboardTab, ws, readStatus = 
     // (a consumed offer, dirty state) at an equal stamp.
     const TIP_FACTS = ['available', 'safe_to_apply', 'behind', 'ahead', 'checked_at', 'checked_target_sha',
         'from_cache', 'latest_sha', 'latest_short_sha', 'latest_version', 'latest_message'];
-    const CHECK_FACTS = ['available', 'safe_to_apply', 'behind', 'ahead', 'checked_at', 'checked_target_sha',
-        'from_cache', 'latest_sha', 'latest_short_sha', 'latest_version', 'latest_message',
-        'local_changes', 'local_changes_base', 'local_changes_reason'];
     const CHECKOUT_FACTS = ['dirty', 'local_changes', 'local_changes_base', 'local_changes_reason'];
     // The attempt axis: one live reading whose halves always travel together.
     const ATTEMPT_FACTS = ['update_progress', 'update_tx'];
@@ -631,8 +925,8 @@ export function initUpdateStatus({ showPage, openDashboardTab, ws, readStatus = 
     // never outranks the row's own unstamped reading either.
     function checkoutObservations(status, passive = false) {
         const held = latest || {};
-        const heldWins = passive ? newerStamp(held.checked_at, status.checked_at)
-            : (held.checked_at ? !newerStamp(status.checked_at, held.checked_at) : !status.checked_at);
+        const heldWins = sameHead(held, status) && (passive ? newerStamp(held.checked_at, status.checked_at)
+            : (held.checked_at ? !newerStamp(status.checked_at, held.checked_at) : !status.checked_at));
         const kept = {};
         for (const key of CHECKOUT_FACTS) {
             const value = heldWins && key in held ? held[key] : status[key];
@@ -644,6 +938,7 @@ export function initUpdateStatus({ showPage, openDashboardTab, ws, readStatus = 
     let ownedNotice = null;
     let closeButton = null;
     let hideable = '';  // the terminal attempt the close button hides now; '' while it is not offered
+    let localRestart = null;  // the Updates page's own restart, said in an attempt's place (shareLocalRestart)
     // The capsule and its close button: one notice whose end sits where the notice does (a hide on another page is
     // no ending). Both stand on the version's line, the close beside the capsule (style.css).
     function ensurePill() {
@@ -735,9 +1030,11 @@ export function initUpdateStatus({ showPage, openDashboardTab, ws, readStatus = 
     // or a rejection) for the selection the row has left is not the row's on either axis.
     let channelEpoch = 0;
     // An accepted channel save names the row, never the value it saved, so which selection this row holds is unknown
-    // until its own read names the channel again: while it is, the version is the plain text it was before the first
-    // read — never a control whose press would key a selection the row cannot vouch for.
+    // until a whole read asked after the save (its own or another surface's) names the channel again: while it is, the
+    // version is the plain text it was before the first read — never a control whose press would key a selection the
+    // row cannot vouch for.
     let channelUnknown = false;
+    let channelLeft = '';  // the channel that save left, while it is unknown: a read naming it was asked before the save
     function mountCheck() {
         if (!row) return;
         checker = Object.assign(document.createElement('button'), { type: 'button', id: 'nav-version-check',
@@ -823,14 +1120,19 @@ export function initUpdateStatus({ showPage, openDashboardTab, ws, readStatus = 
     // while its own selection's check is in flight starts nothing (api_client coalesces the same selection, and this
     // control waits for the check it started), nor does one while the version is plain text. The press names the
     // selection it believes current, so a coalesced answer is never another selection's.
-    function applyCheckAnswer(status, error) {
+    function applyCheckAnswer(status, error, ticket) {
         if (!status) return;  // the request never reached Ouroboros: every fact the row holds still stands
         // This answer owns the row's check axis: a passive read that began before it never paints over it.
         checkAnswered += 1;
+        // Of another installed revision than the row holds (sameHead) the answer speaks only if asked after that reading,
+        // and then it is the reading an earlier-asked one of the HEAD before meets (heldStatusOutranks): it says nothing.
+        const otherHead = !sameHead(latest, status);
+        if (otherHead && !(ticket > latestTicket)) return false;
         // The attempt and its transaction travel together, and an answer that cannot show itself newer than the
         // attempt the row read leaves both standing: a reply delayed in transit must not erase a stage, a reviewed
         // resolution or a needed restart that a later read already read.
         const newer = newerAttempt(status.update_progress, latest?.update_progress);
+        if (newer || otherHead) latestTicket = ticket;
         const carried = {};
         for (const key of ATTEMPT_FACTS) {
             const value = newer ? status[key] : latest?.[key];
@@ -842,13 +1144,13 @@ export function initUpdateStatus({ showPage, openDashboardTab, ws, readStatus = 
         if (!error && status.check_ok === true && typeof status.available === 'boolean'
             && !newerStamp(latest?.checked_at, status.checked_at)) {
             const held = latest || {};
-            const same = Boolean(held.checked_at) && held.checked_at === status.checked_at;
+            const same = Boolean(held.checked_at) && held.checked_at === status.checked_at && sameHead(held, status);
             const heldTip = {};
             if (same) for (const key of TIP_FACTS) if (key in held) heldTip[key] = held[key];
             latest = { ...status, ...heldTip, ...checkoutObservations(status), ...carried };
             return;
         }
-        // A partial, failed or outrun answer keeps the last good check's facts standing and takes only the answer's
+        // A partial, failed or outrun answer keeps the last good check of its revision (sameHead) standing and takes only the answer's
         // own live evidence: its attempt, its needed restart, the running version — reported independently of the
         // check, and never creating one of its facts from an incomplete reading. Its own checkout sample is an
         // observation like any other, reconciled on the stamp axis after the kept facts: a delayed failed POST never
@@ -856,7 +1158,7 @@ export function initUpdateStatus({ showPage, openDashboardTab, ws, readStatus = 
         const answer = { ...status };
         for (const key of CHECK_FACTS) delete answer[key];
         const keep = {};
-        for (const key of CHECK_FACTS) if (key in (latest || {})) keep[key] = latest[key];
+        if (sameHead(latest, status)) for (const key of CHECK_FACTS) if (key in (latest || {})) keep[key] = latest[key];
         latest = { ...answer, ...keep, ...checkoutObservations(status), ...carried };
     }
 
@@ -869,8 +1171,7 @@ export function initUpdateStatus({ showPage, openDashboardTab, ws, readStatus = 
         const channel = String(status?.update_channel || '');
         if (channel && outcome.channel && channel !== outcome.channel) { outcome = null; return; }
         if (outcome.kind !== 'failed') return;
-        const firstEver = !outcome.lastGood && Boolean(status?.checked_at);
-        if (newerStamp(status?.checked_at, outcome.lastGood) || firstEver) outcome = null;
+        if (checkedSince(status?.checked_at, outcome.lastGood)) outcome = null;
     }
 
     async function press() {
@@ -887,6 +1188,7 @@ export function initUpdateStatus({ showPage, openDashboardTab, ws, readStatus = 
         renderCheck();
         let status = null;
         let error = null;
+        const ticket = updateReadTicket();
         try {
             status = await checkNow(selection);
         } catch (err) {
@@ -910,8 +1212,9 @@ export function initUpdateStatus({ showPage, openDashboardTab, ws, readStatus = 
         const foreign = Boolean(selection) && Boolean(answeredChannel) && answeredChannel !== selection;
         const holdsSelection = epoch === channelEpoch && String(latest?.update_channel || '') === selection;
         const ours = holdsSelection && !foreign;
-        if (ours) applyCheckAnswer(status, error);
-        outcome = ours ? checkOutcome(status, error) : null;
+        const took = ours && applyCheckAnswer(status, error, ticket) !== false;
+        if (took && !error && status.check_ok === true) shareStatusRead(latest, ticket, 'row');
+        outcome = took ? checkOutcome(status, error) : null;
         if (outcome) {
             outcome.channel = String(status?.update_channel || selection || '');
             if (outcome.kind === 'failed' && !outcome.lastGood) outcome.lastGood = lastGood;
@@ -932,10 +1235,15 @@ export function initUpdateStatus({ showPage, openDashboardTab, ws, readStatus = 
 
     function renderPill() {
         const status = latest;
+        // A failed check of the row's channel, even one that never reached Ouroboros, ends its "not checked".
+        if (status) onStatus?.(status, { ticket: latestTicket, checkFailed: outcome?.kind === 'failed' });
         const pill = ensurePill();
         const pillHeld = document.activeElement === pill;
         const closeHeld = Boolean(closeButton) && !closeButton.hidden && document.activeElement === closeButton;
-        const attempt = updateAttemptView(status?.update_progress, status?.update_tx);
+        // The page's own restart stands in the attempt's place: owed, over whatever the row read; the wait for the one
+        // it asked, only where the row read no attempt.
+        const read = updateAttemptView(status?.update_progress, status?.update_tx);
+        const attempt = localRestart && !(localRestart.wait && read) ? localRestart : read;
         // A stage always shows; a concluded attempt shows only if its outcome has a word for the pill (a success has
         // none) and this browser has not hidden it. What is hidden is the notice: the record stays in the panel.
         const shown = Boolean(attempt?.pill) && !(attempt.terminal && attempt.id === dismissedUpdateAttempt());
@@ -987,17 +1295,20 @@ export function initUpdateStatus({ showPage, openDashboardTab, ws, readStatus = 
     // A passive read's answer owns the row's live facts (its attempt record, its checkout observations — it
     // fetched them now) but cannot revert a settled check: where the row holds the newer stamped tip the read's
     // older tip facts stay out; an answer that cannot show itself newer never replaces what the row read. A read
-    // that names a different channel than the one the row's facts belong to is the new channel's own first
-    // reading: none of the old channel's stamped tip or checkout observations survive into it.
+    // that names a different channel or installed revision (sameHead) than the one the row's facts belong to is that
+    // one's own first reading: none of the stamped tip or checkout observations the row held survive into it.
     function mergeRead(status) {
         const held = latest || {};
         if (held.update_channel && status.update_channel && held.update_channel !== status.update_channel) {
             return { ...status };
         }
-        const merged = { ...status, ...checkoutObservations(status, true) };
-        for (const key of TIP_FACTS) {
-            if (key in held && (newerStamp(held.checked_at, status.checked_at) || !(key in status))) {
-                merged[key] = held[key];
+        const merged = { ...status };
+        if (sameHead(held, status)) {
+            Object.assign(merged, checkoutObservations(status, true));
+            for (const key of TIP_FACTS) {
+                if (key in held && (newerStamp(held.checked_at, status.checked_at) || !(key in status))) {
+                    merged[key] = held[key];
+                }
             }
         }
         if (!('update_channel' in status) && 'update_channel' in held) merged.update_channel = held.update_channel;
@@ -1022,15 +1333,27 @@ export function initUpdateStatus({ showPage, openDashboardTab, ws, readStatus = 
                 // overlap, only when a check genuinely answered or the selection genuinely changed.
                 const answered = checkAnswered;
                 const epoch = channelEpoch;
+                const ticket = updateReadTicket();
                 const status = await safe(readStatus);
                 if (readAgain || disposed) continue; // superseded: never render an older answer
                 if (answered !== checkAnswered || epoch !== channelEpoch) { readAgain = true; continue; }
-                if (status) {
-                    latest = mergeRead(status); // a failed read hides nothing already known
+                // The row's own reads are ordered like another surface's: one asked before a reading taken since says
+                // nothing, nor does one that read an older attempt record than the row holds (attemptAhead); the same
+                // record read further along stays, and a status the server could not read changes no check the row
+                // knows (overUnreadStatus); a read that failed outright hides nothing either.
+                const taken = Boolean(status) && ticket > latestTicket && !attemptAhead(latest, status);
+                if (taken) {
+                    const kept = furtherStage(latest, status)
+                        ? Object.fromEntries(ATTEMPT_FACTS.map((key) => [key, latest[key]])) : null;
+                    latest = { ...mergeRead(overUnreadStatus(latest, status)), ...kept };
+                    if (!kept) latestTicket = ticket;
                     channelUnknown = false; // any readable status names the channel this install holds now
                     retireOutcome(latest);
                 }
                 renderPill();
+                // The other surfaces hear it: a channel named here first (another window's save read here first) is the
+                // open page's too, and its pending answers leave a selection it had read (updates.js channelSaved).
+                shareStatusRead(taken && latest, ticket, 'row');
             }
         })().finally(() => { reading = null; });
         return reading;
@@ -1048,22 +1371,18 @@ export function initUpdateStatus({ showPage, openDashboardTab, ws, readStatus = 
     });
     const onDismissed = () => renderPill();
     // A channel saved while an old offer stands: the accepted save is settings_controls.js's `ouro:settings-updated`
-    // naming this row (both entries of the setting — the Settings page and the Dashboard's own card — emit it). The
-    // old selection's check facts, offers and answers — visible and ARIA alike — are invalidated for every outcome
-    // kind; the new selection owns nothing until its own check runs, and answers still in flight for the old
-    // selection (a response or a rejection) stop being the row's through the epoch. The save names the row, never
-    // the accepted value: which selection this row holds is unknown until its own read names it, so a stale channel
-    // neither keys the next press nor blocks the one after the read.
+    // naming this row (both entries of the setting — the Settings page and the Dashboard's own card — emit it). All the
+    // old selection said (its check facts, offers, failures, warnings and answers — visible, ARIA and on the Dashboard's
+    // row alike) is invalidated for every outcome kind and only the install's own facts stand (afterChannelSave); the
+    // new selection owns nothing until its own check runs, and answers still in flight for the old selection (a
+    // response or a rejection) stop being the row's through the epoch. The save names the row, never the accepted
+    // value: which selection this row holds is unknown until its own read names it, so a stale channel neither keys
+    // the next press nor blocks the one after the read.
     const onSettingsUpdated = (event) => {
-        const detail = event?.detail || {};
-        if (detail.source !== 'settings-row') return;
-        const keys = Array.isArray(detail.keys) ? detail.keys : [];
-        if (detail.row !== CHANNEL_ROW && !keys.includes(CHANNEL_ROW)) return;
+        if (!channelRowSaved(event?.detail)) return;
         channelEpoch += 1;
-        const carried = { ...(latest || {}) };
-        for (const key of CHECK_FACTS) delete carried[key];
-        delete carried.update_channel;  // the accepted selection is this row's only once its own read names it
-        latest = carried;
+        channelLeft = channelUnknown ? '' : String(latest?.update_channel || '');
+        latest = afterChannelSave(latest);
         channelUnknown = true;
         outcome = null;
         clearTimeout(outcomeTimer);
@@ -1073,9 +1392,32 @@ export function initUpdateStatus({ showPage, openDashboardTab, ws, readStatus = 
     const onPageShown = (event) => {
         if (event?.detail?.page === 'chat') refresh();
     };
+    // Another surface's whole read, a read of the row's own out or not and whichever channel it names (another window's
+    // save read there first): the newer one speaks here as it would have had the row asked it (a failed check of its
+    // own ends at a check recorded since, retireOutcome). After a channel saved here one naming another channel than the
+    // save left names the selection the row holds, whether or not the row's own read answered (the page's and the
+    // Settings home's reads asked before the save are not shared, as the row's own epoch leaves its own).
+    const onStatusRead = ({ detail = {} }) => {
+        const { status, ticket, source } = detail;
+        if (source === 'row' || (channelUnknown && channelLeft && status?.update_channel === channelLeft)
+            || heldStatusOutranks(latest, latestTicket, status, ticket)) return;
+        latest = mergeRead(status);
+        latestTicket = ticket;
+        channelUnknown = false;
+        retireOutcome(latest);
+        renderPill();
+    };
+    // The page's own restart, said while the page holds it and gone when it lets go (shareLocalRestart).
+    const onLocalRestart = ({ detail }) => {
+        if (detail?.headline === localRestart?.headline && detail?.text === localRestart?.text) return;
+        localRestart = detail || null;
+        renderPill();
+    };
     window.addEventListener('ouro:update-attempt-dismissed', onDismissed);
     window.addEventListener('ouro:settings-updated', onSettingsUpdated);
     window.addEventListener('ouro:page-shown', onPageShown);
+    window.addEventListener('ouro:update-status-read', onStatusRead);
+    window.addEventListener('ouro:update-local-restart', onLocalRestart);
     mountCheck();
     // One synchronous paint of the row's starting state: mountCheck has moved the version into the control, and
     // until a status read says this install offers the check, the version is plain text — never a visible control
@@ -1092,6 +1434,8 @@ export function initUpdateStatus({ showPage, openDashboardTab, ws, readStatus = 
             window.removeEventListener('ouro:update-attempt-dismissed', onDismissed);
             window.removeEventListener('ouro:settings-updated', onSettingsUpdated);
             window.removeEventListener('ouro:page-shown', onPageShown);
+            window.removeEventListener('ouro:update-status-read', onStatusRead);
+            window.removeEventListener('ouro:update-local-restart', onLocalRestart);
             clearTimeout(outcomeTimer);
             ownedNotice?.remove();
             if (checker) {  // the version stays, as plain text where the page put it

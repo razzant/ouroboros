@@ -603,7 +603,7 @@
     "id": "test_costs_uses_css_classes_not_inline",
     "path": "web/modules/costs.js",
     "kind": "contains",
-    "value": "cell('cost-cell-name', shown"
+    "value": "['cost-cell-name', 'cost-cell-right', 'cost-cell-right']"
   },
   {
     "id": "test_costs_uses_css_classes_not_inline",
@@ -621,7 +621,7 @@
     "id": "test_costs_uses_css_classes_not_inline",
     "path": "web/modules/costs.js",
     "kind": "contains",
-    "value": "td.textContent = text"
+    "value": "const named = write(name, row.name);"
   },
   {
     "id": "test_costs_uses_css_classes_not_inline",
@@ -777,7 +777,7 @@
     "id": "test_skill_review_click_guard_prevents_duplicate_posts",
     "path": "web/modules/skills.js",
     "kind": "contains",
-    "value": "if (reviewingSkills.has(name)) return null;"
+    "value": "if (reviewingSkills.has(key)) return null;"
   },
   {
     "id": "test_skill_review_click_guard_prevents_duplicate_posts",
@@ -789,7 +789,13 @@
     "id": "test_skill_review_click_guard_prevents_duplicate_posts",
     "path": "web/modules/skills.js",
     "kind": "contains",
-    "value": "reviewingSkills.add(name);"
+    "value": "reviewingSkills.add(key);"
+  },
+  {
+    "id": "test_skill_review_click_guard_prevents_duplicate_posts",
+    "path": "web/modules/skills.js",
+    "kind": "contains",
+    "value": "const key = skillReviewRequestKey(name, body.review_reference?.content_hash || shownSkill(name)?.content_hash);"
   },
   {
     "id": "test_one_shot_swarm_pill_is_gone",
@@ -991,15 +997,15 @@
   },
   {
     "id": "test_chat_drag_drop_stages_attachments",
-    "path": "web/modules/chat_media.js",
+    "path": "web/modules/window_file_drop.js",
     "kind": "contains",
-    "value": "page.addEventListener('drop'"
+    "value": "room?.stage(event.dataTransfer?.files || [])"
   },
   {
     "id": "test_chat_drag_drop_stages_attachments",
     "path": "web/style.css",
     "kind": "contains",
-    "value": "#chat-input-area.drag-active .chat-input-wrap"
+    "value": ":is(#chat-input-area, .chat-input-area).drag-active .chat-field"
   },
   {
     "id": "test_chat_input_no_long_pill_padding",

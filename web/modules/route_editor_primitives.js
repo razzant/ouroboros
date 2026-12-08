@@ -9,6 +9,7 @@ import { API_PROVIDER_LABELS, META_PART_SEPARATOR, apiRouteParts, harnessPresent
 import { escapeHtmlAttr as escapeHtml } from './utils.js';
 import { fmt, tr, translateString, tx } from './i18n.js';
 import { modelChooserHtml, updateModelChooserOptions } from './model_chooser.js';
+import { isQwenCloudRow, qwenCloudRefusal } from './qwencloud_preset.js';
 
 export const ROUTE_KIND_API_MODEL = 'api_model';
 export const ROUTE_KIND_AGENT_SESSION = 'agent_session';
@@ -191,8 +192,8 @@ export function apiProviderLabel(id, providerProfiles = {}, connections = []) {
     return name ? `${base} · ${name}` : base;
 }
 
-export function namedConnectionConfigured(row) {
-    if (row.kind === 'openai-compatible') return Boolean(row.base_url?.trim());
+export function namedConnectionConfigured(row) {  // a QwenCloud key: its key at a pay-as-you-go address (provider_connections._qwencloud_refusal)
+    if (row.kind === 'openai-compatible') return isQwenCloudRow(row) ? !qwenCloudRefusal({ baseUrl: row.base_url, apiKey: row.api_key }) : Boolean(row.base_url?.trim());
     if (row.kind === 'gigachat') return Boolean(row.credentials?.trim() || (row.user?.trim() && row.password?.trim()));
     return Boolean(row.api_key?.trim());
 }
@@ -220,11 +221,7 @@ export function apiConnections(settings = {}, providerProfiles = {}) {
         });
     }
     const present = (key) => String(settings?.[key] ?? '').trim() !== '';
-    let rows = settings.OUROBOROS_CONNECTIONS || [];
-    if (typeof rows === 'string') {
-        try { rows = JSON.parse(rows); } catch { rows = []; }
-    }
-    rows = Array.isArray(rows) ? rows : [];
+    const rows = savedConnectionRows(settings);
     return API_PROVIDER_ORDER.flatMap((id) => [{ id, kind: id, name: '', builtin: true,
         enabled: !rows.some((row) => row?.kind === id && row.name === 'default' && row.enabled === false),
         configured: API_PROVIDER_CREDENTIALS[id].some((group) => group.every(present)), source: '',
@@ -232,6 +229,18 @@ export function apiConnections(settings = {}, providerProfiles = {}) {
         .map((row) => ({ id: `${id}@${row.name}`, kind: id, name: row.name, builtin: false,
             enabled: row.enabled !== false, configured: namedConnectionConfigured(row), source: '',
             label: `${apiProviderLabel(id, providerProfiles)} · ${row.label || row.name}` }))]);
+}
+
+/** The document's own `OUROBOROS_CONNECTIONS` rows, saved as a list or its JSON text; [] for anything else. A QwenCloud
+ *  key's kind and name are read without surrounding blanks, as provider_connections.find_row / connection_routes read
+ *  them, so its id here is the server's (`_meta.connections`); every other row is as saved. */
+function savedConnectionRows(settings = {}) {
+    let rows = settings?.OUROBOROS_CONNECTIONS || [];
+    if (typeof rows === 'string') {
+        try { rows = JSON.parse(rows); } catch { rows = []; }
+    }
+    return (Array.isArray(rows) ? rows : []).map((row) => (isQwenCloudRow(row)
+        ? { ...row, kind: String(row.kind).trim(), name: String(row.name ?? '').trim() } : row));
 }
 
 /** The sources the owner can send to: one per enabled connection that holds its credential. */
@@ -270,9 +279,13 @@ export function connectionDefaults(modelDefaults, profile, settings = {}, provid
 
 /** The setup contract's profile of a draft's access (settings_setup_contract.derive_provider_profile): OpenRouter, then
  *  a compatible endpoint, several direct kinds, the one direct kind, a local model alone, else OpenRouter's shipped
- *  defaults. Its defaults are what `connectionDefaults` places. */
+ *  defaults. Its defaults are what `connectionDefaults` places. A QwenCloud key counts only when no other key serves,
+ *  as provider_models.exclusive_direct_kind counts it: beside a direct provider it leaves that provider's defaults. */
 export function setupProviderProfile(settings = {}, providerProfiles = {}, hasLocalModel = false) {
-    const kinds = [...new Set(configuredApiProviders(settings, providerProfiles).map((entry) => entry.id.split('@')[0]))];
+    const qwen = new Set(savedConnectionRows(settings).filter(isQwenCloudRow).map((row) => `openai-compatible@${row.name}`));
+    const served = configuredApiProviders(settings, providerProfiles).map((entry) => entry.id);
+    const counted = served.filter((id) => !qwen.has(id));
+    const kinds = [...new Set((counted.length ? counted : served).map((id) => id.split('@')[0]))];
     if (kinds.includes('openrouter')) return 'openrouter';
     if (kinds.includes('openai-compatible')) return 'openai-compatible';
     if (kinds.length > 1) return 'direct-multi';

@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from datetime import datetime, timezone
 import json
+import logging
 from pathlib import Path
 
 from ouroboros import presence_admission
@@ -20,9 +21,15 @@ CHANGE_ACTOR_UNKNOWN = "change_actor_unknown"
 # (``places_migration.wake_import_declarations_pending``); the pending wake list is not final, so the
 # no-match decision repeats instead of settling. Its backoff matches the transport's unknown-reset one.
 WAKE_IMPORT_PENDING = presence_admission.WakeImportPending.code
+# A heard reason: the total budget is spent and the focus a wake would start needs paid admission, which the
+# limit refuses (BIBLE P8). Final, like Paused or Off: raising the budget later wakes nothing.
+BUDGET_EXHAUSTED = "budget_exhausted"
+# A retry reason: the cost ledger cannot be read now, so whether the total budget is spent is unknown (the word the
+# own wake's refusal uses, ``supervisor.worker_chat_lane``).
+COST_ACCOUNTING_UNAVAILABLE = "cost_accounting_unavailable"
 # Every reason a heard settlement records (``settle_heard``): one vocabulary for the room's words
 # (``web/modules/place_history.js``). Connector answers project these to neutral facts, not reasons.
-HEARD_REASONS = ("disconnected", "paused", "silent", "off", "own_account", "reaction_context_only",
+HEARD_REASONS = ("disconnected", "paused", "silent", "off", BUDGET_EXHAUSTED, "own_account", "reaction_context_only",
                  CHANGE_ACTOR_UNKNOWN, "no_wake_match", HANDED_TO_AUTHOR, HANDED_TO_WORK, "advises", "heard")
 # ``/identity.presence_attention_version``; a connector that saw it sends ``attention_version`` (CREATING_SKILLS).
 ATTENTION_VERSION = 1
@@ -145,11 +152,14 @@ def unattributed_change(event) -> bool:
     return observed_change(event.message) and not str(actor.get("platform_actor_id") or actor.get("id") or "").strip()
 
 
-def decide_attention(root: Path, admission, event, *, active_only: bool = False, call: bool = False) -> tuple[str, dict]:
+def decide_attention(root: Path, admission, event, task: Mapping | None = None, *, active_only: bool = False,
+                     call: bool = False) -> tuple[str, dict]:
     """Return silent / retry / focus, consulting current owner choices each time. A ``call`` is speech: a bot's event
     needs the explicit ``from_bot`` item at its door and again where its turn rereads choices before it starts, while
     ordinary text wakes on a bot as on a person. ``active_only``: the door takes only a place Active in this read
-    (a Silent place still wakes text)."""
+    (a Silent place still wakes text). ``task``: the built focus a waking decision would start; with it a wake also
+    asks whether the total budget is spent for that focus's route (``allowance_attention``), without it no
+    total-budget question is asked."""
     records = place_records(root)
     place = records.places.get(admission.place.place_id)
     if place is None:
@@ -179,11 +189,27 @@ def decide_attention(root: Path, admission, event, *, active_only: bool = False,
         if wake_import_declarations_pending(root, records, place, facts, require_bot_opt_in=call):
             return "retry", {"reason": WAKE_IMPORT_PENDING, "retry_after": presence_admission.WakeImportPending.retry_after}
         return "silent", {"reason": "no_wake_match"}
-    return allowance_attention(root)
+    return allowance_attention(root, task)
 
 
-def allowance_attention(root: Path) -> tuple[str, dict]:
-    """A wake's own question: focus while the allowance is available, else retry at its reset."""
+def allowance_attention(root: Path, task: Mapping | None = None) -> tuple[str, dict]:
+    """A wake's own money questions. With ``task``, the built focus this wake would start, the total budget comes
+    first: spent while that focus's route needs paid admission (``worker_assignment.needs_paid_admission``, the
+    rule the queue and the own wake ask) is heard, final; a ledger that cannot be read is a retry, never heard and
+    never a start. Without ``task`` no total-budget question is asked. Then the allowance: focus while it is
+    available, else retry at its reset."""
+    if task is not None:
+        from ouroboros.usage_admission import global_limit_reached
+        from supervisor.worker_assignment import needs_paid_admission
+
+        try:
+            spent = global_limit_reached(root)
+        except Exception as exc:  # noqa: BLE001 - every unreadable ledger is the one typed retry
+            logging.getLogger(__name__).warning("The total budget could not be read for a new focus at a place's "
+                                                "door (%s: %s)", type(exc).__name__, exc)
+            return "retry", {"reason": COST_ACCOUNTING_UNAVAILABLE, "retry_after": 60}
+        if spent and needs_paid_admission(task):
+            return "silent", {"reason": BUDGET_EXHAUSTED}
     allowance = presence_admission.focus_allowance(root)
     if allowance.get("status") != "available":
         retry_after = 60  # transport backoff when there is no known allowance reset
@@ -194,6 +220,19 @@ def allowance_attention(root: Path) -> tuple[str, dict]:
             pass
         return "retry", {**allowance, "retry_after": retry_after}
     return "focus", allowance
+
+
+def budget_asked_at_door(task: Mapping) -> bool:
+    """A fresh place turn whose door and carrier asked the total budget for its built focus before its RUNNING write
+    (``allowance_attention``), so its first reservation is its fence and the direct lane's prestart money gate need not
+    ask again. A call asks no total-budget question there (its realtime route checks its own money), and a turn the
+    owner resumed after a budget pause, or any other continuation, retry or reissue (``owner_wait.fresh_input``), met
+    neither question: each keeps that gate."""
+    from ouroboros.owner_wait import fresh_input
+
+    metadata = task.get("metadata") if isinstance(task.get("metadata"), Mapping) else {}
+    return bool(task.get("_presence_turn") and fresh_input(task) and not task.get("budget_resumed_at")
+                and metadata.get("execution_transport") is None)
 
 
 def settle_heard(root: Path, task: dict, event, reason: str = "heard", *, captured_task_id: str | None = None,
@@ -240,13 +279,14 @@ def _followup_in_scope(event) -> bool:
 def author_hears(decision: str, details: dict, event) -> bool | None:
     """How a live author of this conversation may hear an arrival: True as a wake, False as
     background context, None not at all — the same rules for a person and for a bot. Neither needs the wake
-    allowance; Paused, Off and a disconnected place stay heard-only. A reaction is never a wake, nor a change
+    allowance or room in the total budget (a spent one stops new paid work, never running work hearing its own
+    conversation); Paused, Off and a disconnected place stay heard-only. A reaction is never a wake, nor a change
     whose initiator is unknown; an untagged follow-up in its own thread, topic or direct message is, and other
     room chatter stays background."""
     if decision == "retry" and details.get("reason") == WAKE_IMPORT_PENDING:
         # Only the ongoing exchange already has a reason to hear this. A background offer would settle the retry.
         return True if _followup_in_scope(event) else None
-    if decision in {"focus", "retry"}:
+    if decision in {"focus", "retry"} or details.get("reason") == BUDGET_EXHAUSTED:
         return True
     if details.get("reason") in {"reaction_context_only", CHANGE_ACTOR_UNKNOWN}:
         return False if details.get("background") else None
