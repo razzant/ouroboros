@@ -242,12 +242,14 @@ def _replied(tmp_path, root, chat=1, *, expected_destination=None):
     return row, address, ref
 
 
-def test_a_direct_reply_reaches_a_helper_born_after_it_as_the_same_context_as_one_running(tmp_path):
+def test_a_direct_reply_reaches_a_helper_born_after_it_as_a_row_of_its_tree_as_one_running_hears_it(tmp_path):
     """The root has read my human's Reply and has not drained again: a helper it schedules now is born holding the Reply
-    by value in the standing a helper running when it arrived gets by mail (``went to root``): its words, source, time,
-    reference, file and the message it replies to, as context and never an order. No second copy is mailed to it, a
-    helper of its own is born with the same standing, and an ordinary row beside it stays an order for all of them."""
-    from ouroboros.owner_relay import owner_row_identity, task_words_text
+    by value as a row of its tree, as the root's own words are (``ctx``), the standing a helper running when it arrived
+    is mailed it under (``reached this work``): its words, source, time, reference, the message it replies to and its
+    file, staged for it. No second copy is mailed to it, a helper of its own is born holding it the same way, and
+    Safety lists it as their work's. Beside it, a row the source room answered while the root was paused stays context:
+    a helper running is mailed it as such, and one born after it is handed nothing of it."""
+    from ouroboros.owner_relay import ROUTED_BY_HEAD, owner_row_identity, task_words_text
 
     root = _root(tmp_path)
     _e, _s, early_payload = _schedule(root)
@@ -258,52 +260,66 @@ def test_a_direct_reply_reaches_a_helper_born_after_it_as_the_same_context_as_on
     assert not _holds(early_payload["metadata"][ow.FIELD], REPLIED), "born before it: the mail brings it"
     for handed in (event["origin_metadata"][ow.FIELD], stored[ow.FIELD], late_payload["metadata"][ow.FIELD]):
         assert [(item["text"], item["carrier"]) for item in handed if item["source"] != ow.REPLY_TARGET] == [
-            (ASKED, "ctx"), (LATER, "ctx"), (REPLIED, "went to root")], "ordinary words stay as they were"
+            (ASKED, "ctx"), (LATER, "ctx"), (REPLIED, "ctx")], "the Reply stands as the root's own words do"
     field = late_payload["metadata"][ow.FIELD]
     at = [item["text"] for item in field].index(REPLIED)
     assert (field[at + 1]["source"], field[at + 1]["text"]) == (ow.REPLY_TARGET, "Which regions?"), "its target stays beside it"
     assert field[at]["reply_citation"]["excerpt"] == {"text": "regions", "start_utf16": 6}
     birth = task_words_text(tmp_path, late_payload, stage=True)
-    stamp = f"[{row['ts']} · owner · owner_mailbox of task root · went to root · chat 1 / reply-1]\n{REPLIED}\n"
+    stamp = f"[{row['ts']} · owner · owner_mailbox of task root · chat 1 / reply-1]\n{REPLIED}\n"
     assert birth.count(stamp) == 1 and birth.count(REPLIED) == 1 and birth.count("Which regions?") == 1
     assert "[Ouroboros: the message my human replied to, not my human's words" in birth
     assert "Sender-selected passage of" in birth and '"regions"' in birth, "the passage it selected, with its source"
-    assert "regions.txt (text/plain, 16 bytes, not given to this work: " in birth and "read_file(" not in birth, "named, not copied"
-    _drain(root)  # its next drain: the helper running when the Reply came is mailed it, the one born after it never is
+    assert "regions.txt (" in birth and "not given to this work" not in birth and "read_file(" in birth, "its file, staged"
+    _drain(root)  # its next drain: the helper running when the Reply came holds it, the one born after it is not mailed
     assert not [item for item in _mail(late) if address in item["msg_id"]]
     [entry] = [item for item in _mail(early) if address in item["msg_id"]]
-    carried = entry["host_carried"]
-    assert (carried["went_to"], carried["context_only"]) == ("root", True) and not entry.get("work_reply")
+    assert (entry["msg_id"], entry["host_carried"]["went_to"]) == (f"relay:carry:{address}:{early.task_id}", "")
+    assert not {"context_only", "handled_by_source_room"} & set(entry["host_carried"])
+    assert not entry.get("work_reply"), "only the root owes the answer"
     messages, controls = _drain(early, [{"role": "user", "content": early_payload["text"]}])
-    assert "owner_carried_addressed" not in controls
-    assert [str(item["content"]) for item in messages[1:]][0].startswith(f"{_carried_line(row, address, 'went to root')}\n{REPLIED}\n")
-    seen = {(item["carrier"], item["ref"], item["row_sha256"], item["text"]) for helper in (early, late)
-            for item in ow.work_words(helper)[0] if item["text"] == REPLIED}
-    assert seen == {("went to root", "chat 1 / reply-1", owner_row_identity(row)["row_sha256"], REPLIED)}, "one context"
-    assert all(REPLIED not in str(ow.safety_sources(helper)) for helper in (early, late)), "no permission of theirs"
+    assert controls["owner_carried_addressed"] == [address]
+    assert [str(item["content"]) for item in messages[1:]][0].startswith(f"{_carried_line(row, address)}\n{REPLIED}\n")
+    seen = {helper.task_id: [(item["carrier"], item["ref"], item["row_sha256"]) for item in ow.work_words(helper)[0]
+                             if item["text"] == REPLIED] for helper in (early, late)}
+    digest = owner_row_identity(row)["row_sha256"]
+    assert seen == {early.task_id: [("held", "chat 1 / reply-1", digest)], late.task_id: [("ctx", "chat 1 / reply-1", digest)]}, \
+        "one row of the tree each: mailed to the one, inherited by the other"
+    assert all(REPLIED in str(ow.safety_sources(helper)) for helper in (early, late)), "their work's own words"
     _e, _s, grand_payload = _schedule(late, objective="Check one village")
     grand = _child(tmp_path, grand_payload)
-    assert [item["carrier"] for item in grand_payload["metadata"][ow.FIELD] if item["text"] == REPLIED] == ["went to root"]
+    assert [item["carrier"] for item in grand_payload["metadata"][ow.FIELD] if item["text"] == REPLIED] == ["ctx"]
     _drain(late)
     _drain(root)
-    assert not [item for item in _mail(grand) if address in item["msg_id"]], "a grandchild is mailed no order from it"
+    assert not [item for item in _mail(grand) if address in item["msg_id"]], "born holding it: mailed nothing"
+    # Beside it: a row the source room answered while the root was paused stays context for the whole tree.
+    answered = {"chat_id": 1, "direction": "in", "ts": "2026-10-04T06:45:00+00:00", "text": "Said while it was paused",
+                "client_message_id": "answered-1"}
+    dialogue_store.append(tmp_path, "chat", answered)
+    handled = format_address(row_address(answered))
+    write_relay(tmp_path, root.task_id, relay_id=f"handled:work-reply:{handled}", note="", chat_id=1, teller_task_id="",
+                quotes=[owner_quote(tmp_path, answered, address=handled)], canonical_root=tmp_path,
+                host_carried={"went_to": ROUTED_BY_HEAD, "handled_by_source_room": True})
     ordinary, ordinary_address = _late_row(tmp_path)  # control: an ordinary row stays an order
     _drain(root)
     _e, _s, third_payload = _schedule(root, objective="Check a third region")
-    assert [(item["text"], item["carrier"].startswith("went to")) for item in third_payload["metadata"][ow.FIELD]
-            if item["source"] != ow.REPLY_TARGET] == [(ASKED, False), (LATER, False), (REPLIED, True), (LATEST, False)]
+    assert [(item["text"], item["carrier"]) for item in third_payload["metadata"][ow.FIELD]
+            if item["source"] != ow.REPLY_TARGET] == [(ASKED, "ctx"), (LATER, "ctx"), (REPLIED, "ctx"), (LATEST, "ctx")]
     for helper in (early, late):
         [entry] = [item for item in _mail(helper) if ordinary_address in item["msg_id"]]
         assert entry["msg_id"] == f"relay:carry:{ordinary_address}:{helper.task_id}"
         assert entry["host_carried"]["went_to"] == "" and "context_only" not in entry["host_carried"], "addressed, not passive"
+        [context] = [item for item in _mail(helper) if handled in item["msg_id"]]
+        assert (context["msg_id"], context["host_carried"]) == (f"relay:carry-context:{handled}:{helper.task_id}",
+                                                                {"went_to": ROUTED_BY_HEAD, "handled_by_source_room": True})
 
 
 @pytest.mark.parametrize("room", [False, True], ids=["main", "project-room"])
-def test_a_direct_reply_is_one_context_row_in_each_first_input_of_a_helper_in_main_and_in_the_room_it_was_said_in(tmp_path, room):
+def test_a_direct_reply_is_one_row_of_the_tree_in_each_first_input_of_a_helper_in_main_and_in_the_room_it_was_said_in(tmp_path, room):
     """The same Reply, said in Main or in the Project room the root works in, stands once in the first words of a helper
-    born after it, native or an external session's work order, declared or not, as the row the root's tree hears
-    (``went to root``) with its words, file and the message it replies to; the room's own copy of it never stands beside
-    it as an ordinary room message with no addressee, and the ordinary row beside it keeps its standing."""
+    born after it, native or an external session's work order, declared or not, as a row of the root's tree (``held``,
+    the standing the ordinary row beside it has) with its words, file and the message it replies to; the room's own
+    copy of it never stands beside it as an ordinary room message with no addressee."""
     from ouroboros.context_input_selection import owner_row_standing
     from ouroboros.owner_relay import task_words_text
     from ouroboros.projects_registry import bind_task_to_project, create_project
@@ -326,22 +342,77 @@ def test_a_direct_reply_is_one_context_row_in_each_first_input_of_a_helper_in_ma
     order = compile_external_work_order({**payload, "metadata": {**payload["metadata"], ow.ROOM_FIELD: facts[ow.ROOM_FIELD]}})
     assert bool(facts[ow.ROOM_FIELD]) is room, "the room's rows are read where the root works in one"
     for text in (birth, order):
-        assert text.count(f"· went to root · chat {chat} / reply-1]\n{REPLIED}\n") == 1 and text.count(REPLIED) == 1
+        assert text.count(f"· owner_mailbox of task root · chat {chat} / reply-1]\n{REPLIED}\n") == 1
+        assert text.count(REPLIED) == 1 and "went to root" not in text
         assert text.count("Which regions?") == 1 and text.count("regions.txt (") == 1 and "room_message" not in text
         assert text.count("Sender-selected passage of") == 1 and '"regions"' in text
         assert text.count(LATEST) == 1 and f"· owner_mailbox of task root · chat {chat} / msg-2]\n{LATEST}" in text
-    assert "not given to this work" in order and ("read_file(" in birth) is room, \
-        "its file stays named; a room's own rows are copied at a birth as before, so its copy is"
+    assert "not given to this work" not in birth and "read_file(" in birth, "its file is given to the helper at its birth"
     standing = {item["ref"]: owner_row_standing(item) for item in sources["rows"]}
-    assert (standing[f"chat {chat} / reply-1"], standing[f"chat {chat} / msg-2"]) == ("context", "tree")
+    assert (standing[f"chat {chat} / reply-1"], standing[f"chat {chat} / msg-2"]) == ("tree", "tree")
 
 
-def test_a_helper_that_heard_the_reply_from_its_own_tree_hands_its_helper_the_same_context_as_a_late_born_one(tmp_path):
-    """The root has read my human's Reply and has not drained again. A helper running when it came holds the passive copy
-    its root's tree mailed it (the host's ``from`` and ``went_to`` name the root); the helper it schedules now is born
-    holding that row by value exactly as a late-born helper's helper is (``went to root``, its words, source, time,
-    citation, the message it replies to, files named and never copied), at its first input as at its actual birth, is
-    mailed no second copy by the root's next drain and takes no frame or wake from it. The ordinary words stay orders."""
+def _old_passive_copies(tmp_path, monkeypatch, root, *members):
+    """My human's Reply read by ``root`` while its tree heard it as the code before this change carried it: the root's
+    drain carried nothing of it down at once, and each of ``members`` was mailed the passive copy that code wrote (a
+    ``carry-context`` entry at the root's name, ``context_only``, the root as teller). Returns ``(row, address, ref)``."""
+    from ouroboros import owner_relay
+
+    with monkeypatch.context() as before:
+        before.setattr(owner_relay, "carry_to_members", lambda *_a, **_k: None)
+        row, address, ref = _replied(tmp_path, root)
+    [quote] = [item[2] for item in owner_relay._rows_to_carry(root, tmp_path) if item[1] == address]
+    for member in members:
+        write_relay(member.drive_root, member.task_id, relay_id=f"carry-context:{address}", note="", quotes=[quote],
+                    chat_id=1, teller_task_id="root", canonical_root=tmp_path,
+                    host_carried={"went_to": "root", "context_only": True})
+    return row, address, ref
+
+
+def test_a_helper_holding_an_old_passive_copy_of_the_reply_hands_its_helper_that_copy_as_it_holds_it(tmp_path, monkeypatch):
+    """A copy written before this change (``passive_carriage`` keeps it): a helper running when my human's Reply came
+    holds the passive copy its root's tree mailed it then (the host's ``from`` and ``went_to`` name the root); the
+    helper it schedules now is born holding that row by value as it holds it (``went to root``, its words, source,
+    time, citation, the message it replies to, files named and never copied), at its first input as at its actual
+    birth, and is mailed nothing for it by the root's next drain, its birth row counting as held. The ordinary words
+    stay orders."""
+    from ouroboros.owner_relay import task_words_text
+
+    root = _root(tmp_path)
+    _e, _s, early_payload = _schedule(root)
+    early = _child(tmp_path, early_payload)
+    row, address, ref = _old_passive_copies(tmp_path, monkeypatch, root, early)
+    _drain(early, [{"role": "user", "content": early_payload["text"]}])
+    carried = held_owner_messages(early)[address]["carried"]
+    assert (carried["went_to"], carried["from"], carried["context_only"]) == ("root", "root", True), "the old passive copy"
+    _e, _s, from_early = _schedule(early, objective="Check one village")
+    handed = from_early["metadata"][ow.FIELD]
+    assert [(item["text"], item["carrier"]) for item in handed if item["source"] != ow.REPLY_TARGET] == [
+        (ASKED, "ctx"), (LATER, "ctx"), (REPLIED, "went to root")], "the ordinary words are untouched"
+    [reply] = [item for item in handed if item["text"] == REPLIED]
+    [target] = [item for item in handed if item["source"] == ow.REPLY_TARGET]
+    assert (reply["source"], reply["ts"], reply["ref"], reply["task_id"]) == ("owner_mailbox", row["ts"], "chat 1 / reply-1", "root")
+    assert reply["reply_citation"]["excerpt"] == {"text": "regions", "start_utf16": 6} and target["text"] == "Which regions?"
+    assert reply["attachments"][0]["sha256"] == ref["sha256"] and reply["attachments"][0]["staged"].startswith("not given to this work")
+    birth = task_words_text(tmp_path, from_early, stage=True)
+    stamp = f"[{row['ts']} · owner · owner_mailbox of task root · went to root · chat 1 / reply-1]\n{REPLIED}\n"
+    assert birth.count(stamp) == 1 and birth.count(REPLIED) == 1 and birth.count("Which regions?") == 1
+    assert "Sender-selected passage of" in birth and "regions.txt (" in birth and "read_file(" not in birth
+    kid = _child(tmp_path, from_early)
+    assert not _mail(kid) and REPLIED not in str(ow.safety_sources(kid)), "no wake, no permission"
+    _drain(root)  # the root's next drain mails the Reply to the helper again (see the next test), not to the kid
+    assert not _mail(kid)
+    messages, controls = _drain(kid, [{"role": "user", "content": from_early["text"]}])
+    assert len(messages) == 1 and "owner_carried_addressed" not in controls
+
+
+def test_a_helper_that_heard_the_reply_from_its_own_tree_hands_its_helper_the_row_as_a_late_born_one_gets_it(tmp_path):
+    """The root has read my human's Reply and drained: a helper running when it came holds the copy its root's tree
+    mailed it as a row that reached its work (``went_to`` empty, the root its teller); the helper it schedules now is born
+    holding that row by value as a late-born helper's helper is, a row of the tree (``held`` as mailed to its parent,
+    ``ctx`` as inherited from the root: never ``went to``), with the same words, source, time, citation, the message it
+    replies to and its file, staged, at its first input as at its actual birth; Safety lists it as their work's, and the
+    root's next drain mails it nothing more."""
     from ouroboros.owner_relay import task_words_text
 
     root = _root(tmp_path)
@@ -352,34 +423,103 @@ def test_a_helper_that_heard_the_reply_from_its_own_tree_hands_its_helper_the_sa
     late = _child(tmp_path, late_payload)
     _drain(early, [{"role": "user", "content": early_payload["text"]}])
     carried = held_owner_messages(early)[address]["carried"]
-    assert (carried["went_to"], carried["from"], carried["context_only"]) == ("root", "root", True), "the real passive copy"
+    assert (carried["went_to"], carried["from"], "context_only" in carried) == ("", "root", False), "a row of its tree"
     _e, _s, from_early = _schedule(early, objective="Check one village")
     _e, _s, from_late = _schedule(late, objective="Check one lake")
     handed = from_early["metadata"][ow.FIELD]
 
-    def read(rows):  # the quoted message's own carrier and task name which carrier supplied it: no reader or stamp uses them
-        return [{key: value for key, value in item.items() if not (item["source"] == ow.REPLY_TARGET and key in ("carrier", "task_id"))}
+    def read(rows):  # which carrier supplied a row, through whose mail, and the writer's kind only the root's own
+        # record of the row holds (``mail_kind``: a copy a helper holds by mail carries none, as any carried row): no
+        # standing of it
+        return [{key: value for key, value in item.items() if key not in ("carrier", "task_id", "mail_kind")}
                 for item in rows]
 
-    assert read(handed) == read(from_late["metadata"][ow.FIELD]), "by value, the same as a late-born helper's helper is handed"
-    assert [(item["text"], item["carrier"]) for item in handed if item["source"] != ow.REPLY_TARGET] == [
-        (ASKED, "ctx"), (LATER, "ctx"), (REPLIED, "went to root")], "the ordinary words are untouched"
+    assert read(handed) == read(from_late["metadata"][ow.FIELD]), "by value, the same row as a late-born helper's helper's"
+    assert [item.get("mail_kind") for helper in (from_early, from_late) for item in helper["metadata"][ow.FIELD]
+            if item["text"] == REPLIED] == [None, "owner_text"]
+    assert [(item["text"], item["carrier"]) for helper in (from_early, from_late) for item in helper["metadata"][ow.FIELD]
+            if item["text"] == REPLIED] == [(REPLIED, "held"), (REPLIED, "ctx")], "a row of the tree, never went to"
     [reply] = [item for item in handed if item["text"] == REPLIED]
-    [target] = [item for item in handed if item["source"] == ow.REPLY_TARGET]
-    assert (reply["source"], reply["ts"], reply["ref"], reply["task_id"]) == ("owner_mailbox", row["ts"], "chat 1 / reply-1", "root")
-    assert reply["reply_citation"]["excerpt"] == {"text": "regions", "start_utf16": 6} and target["text"] == "Which regions?"
-    assert reply["attachments"][0]["sha256"] == ref["sha256"] and reply["attachments"][0]["staged"].startswith("not given to this work")
+    assert (reply["source"], reply["ts"], reply["ref"]) == ("owner_mailbox", row["ts"], "chat 1 / reply-1")
+    assert reply["reply_citation"]["excerpt"] == {"text": "regions", "start_utf16": 6}
+    assert reply["attachments"][0]["sha256"] == ref["sha256"] and "staged" not in reply["attachments"][0]
     birth = task_words_text(tmp_path, from_early, stage=True)
-    assert birth == task_words_text(tmp_path, from_late, stage=True), "the first prompt of both, as it is actually rendered"
-    stamp = f"[{row['ts']} · owner · owner_mailbox of task root · went to root · chat 1 / reply-1]\n{REPLIED}\n"
+    stamp = f"[{row['ts']} · owner · owner_mailbox of task {early.task_id} · chat 1 / reply-1]\n{REPLIED}\n"
     assert birth.count(stamp) == 1 and birth.count(REPLIED) == 1 and birth.count("Which regions?") == 1
-    assert "Sender-selected passage of" in birth and "regions.txt (" in birth and "read_file(" not in birth
+    assert "Sender-selected passage of" in birth and "regions.txt (" in birth and "read_file(" in birth
+    late_birth = task_words_text(tmp_path, from_late, stage=True)
+    assert late_birth.count(f"[{row['ts']} · owner · owner_mailbox of task root · chat 1 / reply-1]\n{REPLIED}\n") == 1
+    assert "went to" not in birth and "went to" not in late_birth and "read_file(" in late_birth
     kid = _child(tmp_path, from_early)
-    assert not _mail(kid) and REPLIED not in str(ow.safety_sources(kid)), "no frame, no wake, no permission"
-    _drain(root)  # the root's next drain, whenever it comes, adds nothing for a helper born holding the row
-    assert not _mail(kid)
-    messages, controls = _drain(kid, [{"role": "user", "content": from_early["text"]}])
-    assert len(messages) == 1 and "owner_carried_addressed" not in controls
+    assert not _mail(kid) and REPLIED in str(ow.safety_sources(kid)), "born holding it, as its work's own words"
+    _drain(root)
+    assert not _mail(kid), "born holding the row: nothing more is mailed"
+
+
+def test_a_tree_running_across_the_update_at_its_roots_first_drain_after_it(tmp_path, monkeypatch):
+    """In-flight trees at the update, pinned as observed. The code before this change carried my human's Reply down the
+    root's tree as passive context (``carry-context``, ``went to root``, ``context_only``) and handed it so to a helper
+    born after it. At the root's first drain after the change: (i) a helper holding only that old mail is mailed the
+    Reply once more as a row that reached its work (``carry``) and woken, whether it read the old copy or not; its next
+    drain shows it the words again under ``reached this work`` (one that had not read the old copy reads that first,
+    as context, in the same drain), and the row it holds now stands addressed; (ii) a helper born holding the old
+    context row by value is mailed nothing and keeps it as context, its birth row's identity counting as held; (iii)
+    a child that a helper still holding an old copy schedules after the change is born holding the row as that context
+    (``passive_carriage``) and is mailed nothing either."""
+    from ouroboros.model_sleep import wake_reason
+    from ouroboros.owner_mailbox import in_context_row
+    from ouroboros.owner_relay import owner_row_identity
+    from ouroboros.tools import control_scheduling
+
+    root = _root(tmp_path)
+    _e, _s, read_payload = _schedule(root, objective="Read the old copy")
+    _e, _s, unread_payload = _schedule(root, objective="Leave the old copy unread")
+    read_one, unread_one = _child(tmp_path, read_payload), _child(tmp_path, unread_payload)
+    row, address, _ref = _old_passive_copies(tmp_path, monkeypatch, root, read_one, unread_one)
+    read_messages, _controls = _drain(read_one, [{"role": "user", "content": read_payload["text"]}])
+    assert held_owner_messages(read_one)[address]["carried"]["context_only"] is True
+    # (ii) born before the update from the root, holding the context row the schedule of that code handed
+    digest = owner_row_identity(row)["row_sha256"]
+    tree, data_root, _accounts = ow._tree_words(root, also={address})
+    old_field = [in_context_row(item, "root", address, root._held_owner_messages, data_root)
+                 if item.get("row_sha256") == digest else item for item in tree]
+    with monkeypatch.context() as before:
+        before.setattr(control_scheduling, "governing_words_for_schedule", lambda _ctx, session=False: {ow.FIELD: old_field})
+        _e, _s, born_payload = _schedule(root, objective="Born holding the old context row")
+    born = _child(tmp_path, born_payload)
+    # (iii) after the update, scheduled by the helper still holding its old copy
+    _e, _s, kid_payload = _schedule(read_one, objective="Scheduled after the update")
+    kid = _child(tmp_path, kid_payload)
+    for member in (read_one, unread_one, born, kid):
+        member.task_attempt = 1
+    assert not wake_reason(unread_one, {"senders": ["someone-else"]}), "the old passive copy woke no one"
+    for payload in (born_payload, kid_payload):
+        [handed] = [item for item in payload["metadata"][ow.FIELD] if item["text"] == REPLIED]
+        assert (handed["carrier"], handed["task_id"]) == ("went to root", "root")
+    _drain(root)  # the root's first drain after the update
+    for helper in (read_one, unread_one):
+        assert [entry["msg_id"] for entry in _mail(helper)] == [
+            f"relay:carry-context:{address}:{helper.task_id}", f"relay:carry:{address}:{helper.task_id}"]
+        assert wake_reason(helper, {"senders": ["someone-else"]}) == "control:relay_entry"
+    for member in (born, kid):
+        assert not _mail(member) and not wake_reason(member, {"senders": ["someone-else"]})
+        [kept] = [item for item in ow.work_words(member)[0] if item["text"] == REPLIED]
+        assert kept["carrier"] == "went to root" and REPLIED not in str(ow.safety_sources(member))
+    _drain(root)
+    assert not _mail(born) and not _mail(kid) and len(_mail(read_one)) == 2, "a later drain changes nothing"
+    shown = len(read_messages)
+    _messages, controls = _drain(read_one, read_messages)
+    assert controls["owner_carried_addressed"] == [address]
+    assert [str(item["content"]) for item in read_messages[shown:]][0].startswith(f"{_carried_line(row, address)}\n{REPLIED}\n")
+    unread_messages, controls = _drain(unread_one, [{"role": "user", "content": unread_payload["text"]}])
+    assert controls["owner_carried_addressed"] == [address]
+    said = "\n".join(str(item["content"]) for item in unread_messages[1:])
+    assert said.count(REPLIED) == 2 and said.index(_carried_line(row, address, "went to root")) < said.index(
+        _carried_line(row, address)), "the old copy first, as context, then the Reply as a row that reached its work"
+    for helper in (read_one, unread_one):
+        carried = held_owner_messages(helper)[address]["carried"]
+        assert carried["went_to"] == "" and "context_only" not in carried
+        assert REPLIED in str(ow.safety_sources(helper))
 
 
 def test_another_roots_observer_of_the_reply_hands_its_helper_nothing_of_it(tmp_path):
@@ -404,18 +544,22 @@ def test_another_roots_observer_of_the_reply_hands_its_helper_nothing_of_it(tmp_
     assert REPLIED not in task_words_text(tmp_path, payload, stage=True)
 
 
-def _carried_mail(tmp_path, task_id, row, address, *, went_to=""):
+def _carried_mail(tmp_path, task_id, row, address, *, went_to="", **passive):
     return write_relay(tmp_path, task_id, relay_id=f"{'carry-context' if went_to else 'carry'}:{address}", note="",
                        quotes=[owner_quote(tmp_path, row, address=address)], chat_id=1, teller_task_id="root",
-                       canonical_root=tmp_path, host_carried={"went_to": went_to})
+                       canonical_root=tmp_path, host_carried={"went_to": went_to, **passive})
 
 
-@pytest.mark.parametrize("standing", ["addressed", "context"])
+@pytest.mark.parametrize("standing", ["addressed", "reply", "context", "answered"])
 def test_a_closing_helper_holds_its_final_once_for_an_addressed_row_and_not_for_a_context_row(tmp_path, monkeypatch, standing):
     """The delivery close reads a carried row: addressed, the final is held once and one round reads it, with the
-    corpus, its hash and the seal untouched; context, nothing holds. A sealed close leaves the row unread mail."""
+    corpus, its hash and the seal untouched; so it is for my human's Reply to the helper's work, which the work's own
+    drain mails to its tree as any row that reached it. Context (a row that went to another work, or one the source
+    room answered), nothing holds. A sealed close leaves the row unread mail."""
     import threading
     from ouroboros.loop_messages import owner_source_sha256
+    from ouroboros.owner_relay import ROUTED_BY_HEAD
+    from ouroboros.task_results import write_task_result
     from tests.test_completion_hold_observation import holds, runner, sha
     monkeypatch.setenv("OUROBOROS_TASK_REVIEW_MODE", "off")
     turn = runner(tmp_path, monkeypatch, task_id="helper")
@@ -424,17 +568,32 @@ def test_a_closing_helper_holds_its_final_once_for_an_addressed_row_and_not_for_
     turn.registry._ctx.owner_message_admission_lock = threading.Lock()
     turn.registry._ctx.owner_message_admission_agent = SimpleNamespace(_busy=True, _current_task_id="helper",
                                                                         _accepting_owner_messages=True)
-    row, address = _late_row(tmp_path)
+    if standing == "reply":  # my human's Reply on the root's card, delivered to the root, whose drain mails its tree
+        row = {"chat_id": 1, "direction": "in", "source": "web", "ts": "2026-10-04T06:10:00+00:00", "text": REPLIED,
+               "client_message_id": "reply-2", "reply_to": {"address": "task:root", "work_task_id": "root"}}
+        dialogue_store.append(tmp_path, "chat", row)
+        address = format_address(row_address(row))
+        write_task_result(tmp_path, "helper", "running", chat_id=1, delegation_role="subagent", parent_task_id="root",
+                          root_task_id="root")
+        write_relay(tmp_path, "root", relay_id=f"work-reply:{address}", note="", chat_id=1, teller_task_id="",
+                    quotes=[owner_quote(tmp_path, row, address=address)], canonical_root=tmp_path, work_reply=True)
+    else:
+        row, address = _late_row(tmp_path)
+    fact = {"context": {"went_to": "sibling"},
+            "answered": {"went_to": ROUTED_BY_HEAD, "handled_by_source_room": True}}.get(standing, {})
     hashes = []
 
     def first():
         hashes.append(owner_source_sha256(turn.registry._ctx))
-        _carried_mail(tmp_path, "helper", row, address, went_to="" if standing == "addressed" else "sibling")
+        if standing == "reply":  # the real producer: the root reads its Reply and carries it (``member_carriage``)
+            _drain(_root(tmp_path))
+        else:
+            _carried_mail(tmp_path, "helper", row, address, **fact)
         return {"role": "assistant", "content": "Initial draft"}
 
     text, _usage, _trace = turn.run([first, {"role": "assistant", "content": "Draft after reading"}])
     assert owner_source_sha256(turn.registry._ctx) == hashes[0]  # the acknowledgement hash never moved
-    if standing == "addressed":
+    if standing in ("addressed", "reply"):
         assert text == "Draft after reading" and len(turn.calls) == 2
         [row_held] = holds(tmp_path)
         assert (row_held["reason"], row_held["subreason"], row_held["answer_sha256"]) == (
