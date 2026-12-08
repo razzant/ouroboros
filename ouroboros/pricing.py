@@ -345,10 +345,17 @@ def openrouter_has_conditional_media(model: str) -> bool:
     return _model_catalog_has_conditional_media(raw)
 
 
+def _unpriced_for(row: Any, has_nontext_input: bool) -> bool:
+    """Whether an endpoint row's token rates cannot price this request: the tariff charges what they cannot carry
+    (``unpriced``, a media-metered "Price unknown" row included), or it states a conditional media meter that a
+    request carrying non-text input may incur. The estimate and the zero test read only this."""
+    return bool(getattr(row, "source", {}).get("unpriced")) or (has_nontext_input and _row_has_conditional_media(row))
+
+
 def _endpoint_cost(row: tuple, prompt_tokens: int, completion_tokens: int,
                    cache_usage: Optional[Dict[str, Any]], *, has_nontext_input: bool = False) -> Optional[float]:
-    """One endpoint's whole cost for this call, or None when its token rates cannot price it."""
-    if getattr(row, "source", {}).get("unpriced") or (has_nontext_input and _row_has_conditional_media(row)):
+    """One endpoint's whole cost for this call, or None when its token rates cannot price it (``_unpriced_for``)."""
+    if _unpriced_for(row, has_nontext_input):
         return None
     return _cost_from_pricing(row, prompt_tokens, completion_tokens, cache_usage, exact_cache_tiers=True)
 
@@ -584,22 +591,26 @@ def _billed_rows(model: str, route: str, processing_mode: str, allow_live_fetch:
 
 
 def zero_tariff(model: str, *, provider: Optional[str] = None, processing_mode: str = "",
-                routing_pinned: Optional[bool] = None, cache_ttl: str = "",
+                routing_pinned: Optional[bool] = None, cache_ttl: str = "", has_nontext_input: bool = False,
                 allow_live_fetch: bool = False) -> Optional[bool]:
     """Whether every call the estimate could bound for a request of this shape costs exactly $0, whatever its size.
 
     True only when, at every prompt length and every change of pool membership (each tier threshold and the length
-    just past it: the Flex pool's selector is inclusive, the charge exclusive), every row the request may be billed
-    by (``_billed_rows``) is priced and bills $0 for input and output and, with ``cache_ttl``, the cache read and the
+    just past it: OpenRouter's ``min_prompt_tokens`` is exclusive for the pool's selector and the charge alike,
+    ``pricing_at_prompt``, so a band begins one token past its threshold), every row the request may be billed by
+    (``_billed_rows``) is priced and bills $0 for input and output and, with ``cache_ttl``, the cache read and the
     write at that lifetime (the classes the reservation charges this model,
     ``_usage_cache_splits.reservation_cache_write``). False once any of them is positive; None when the catalog is
-    missing, partial, unbound or past its TTL, or a class the request bills is unpriced. A cache rate the request
-    never incurs does not block a zero. ``local`` is True. ``allow_live_fetch`` reads a catalog this process does not
-    hold fresh (joining a read in flight); without it only fresh cached rows answer."""
+    missing, partial, unbound or past its TTL, or a class the request bills is unpriced. ``has_nontext_input`` meets
+    the estimate's own gate (``_billed_rows``, ``_unpriced_for``): a conditional media meter such a request may incur
+    leaves it unknown, while a text-only request is decided by its text meters. A cache rate the request never incurs
+    does not block a zero. ``local`` is True. ``allow_live_fetch`` reads a catalog this process does not hold fresh
+    (joining a read in flight); without it only fresh cached rows answer."""
     route = _route(model, provider)
     if route == "local":
         return True
-    billed = _billed_rows(model, route, processing_mode, allow_live_fetch, routing_pinned, require_fresh=True)
+    billed = _billed_rows(model, route, processing_mode, allow_live_fetch, routing_pinned, require_fresh=True,
+                          has_nontext_input=has_nontext_input)
     if billed is None:
         return None
     rows, pool, endpoint = billed
@@ -608,14 +619,16 @@ def zero_tariff(model: str, *, provider: Optional[str] = None, processing_mode: 
     verdicts: set = set()
     for length in sorted(lengths):
         priced = pool(length)
-        verdicts |= {_zero_rates(row, length, cache_ttl, endpoint) for row in priced} if priced else {None}
+        verdicts |= ({_zero_rates(row, length, cache_ttl, endpoint, has_nontext_input) for row in priced}
+                     if priced else {None})
     return False if False in verdicts else None if None in verdicts else True
 
 
-def _zero_rates(row: tuple, prompt_tokens: int, cache_ttl: str, endpoint: bool) -> Optional[bool]:
+def _zero_rates(row: tuple, prompt_tokens: int, cache_ttl: str, endpoint: bool,
+                has_nontext_input: bool = False) -> Optional[bool]:
     """Whether ``row`` bills a prompt of this length $0 in every class the request is charged (``zero_tariff``): False
     for a positive rate, None for an unpriced or unknown one, as ``_endpoint_cost`` and ``_cost_addends`` read it."""
-    if endpoint and getattr(row, "source", {}).get("unpriced"):
+    if endpoint and _unpriced_for(row, has_nontext_input):
         return None
     rates = pricing_at_prompt(row, prompt_tokens)
     if len(rates) != 4:

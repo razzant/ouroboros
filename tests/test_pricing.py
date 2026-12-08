@@ -746,19 +746,64 @@ def test_zero_tariff_reads_every_row_the_estimate_may_bill(rows, mode, expected)
                        routing_pinned=False) is expected
 
 
-def test_zero_tariff_counts_the_flex_pools_inclusive_boundary():
-    """Astra's boundary: Flex always $0; a Standard endpoint paid at base, $0 from a 64-token band, paid again from a
-    65-token band. At 64 tokens the inclusive pool selector admits Standard while the exclusive charge still bills its
-    paid base, so the request is not free, and the estimate agrees."""
+def test_zero_tariff_follows_the_exclusive_boundary_the_pool_and_the_charge_share():
+    """#5144: the Flex pool selects by the charge's own rates (``pricing_at_prompt``; OpenRouter's ``min_prompt_tokens``
+    is exclusive, so a band begins one token past its threshold). Astra's case (Flex always $0; a Standard endpoint paid
+    at base, $0 in its band past 64 tokens, paid again past 65) is free at every length now: Standard joins the pool
+    only at 65 tokens, where it bills $0. A paid band that begins one token past a threshold is found, and the
+    estimate draws the same line."""
     from ouroboros.pricing import zero_tariff
 
     standard = _tariff((1.0, None, None, 1.0), tiers=((64, (0.0, 0.0, 0.0, 0.0)), (65, (1.0, None, None, 1.0))))
     _hold_endpoints("vendor/boundary", {"flex": _tariff((0.0, 0.0, 0.0, 0.0), "economy"), "standard": standard})
-    assert zero_tariff("vendor/boundary", provider="openrouter", processing_mode="flex", routing_pinned=False) is False
-    assert estimate_cost_optional("vendor/boundary", 64, 10, processing_mode="flex", routing_pinned=False,
-                                  allow_live_fetch=False) > 0
-    assert estimate_cost_optional("vendor/boundary", 10, 10, processing_mode="flex", routing_pinned=False,
-                                  allow_live_fetch=False) == 0.0
+    flex = {"processing_mode": "flex", "routing_pinned": False}
+    assert zero_tariff("vendor/boundary", provider="openrouter", **flex) is True
+    assert {estimate_cost_optional("vendor/boundary", prompt, 10, allow_live_fetch=False, **flex)
+            for prompt in (10, 64, 65, 66)} == {0.0}
+    _hold_endpoints("vendor/late-paid", {"a": _tariff(_FREE, tiers=((64, (1.0, None, None, 1.0)),))})
+    standard_only = {"processing_mode": "default", "routing_pinned": False}
+    assert estimate_cost_optional("vendor/late-paid", 64, 10, allow_live_fetch=False, **standard_only) == 0.0
+    assert estimate_cost_optional("vendor/late-paid", 65, 10, allow_live_fetch=False, **standard_only) > 0
+    assert zero_tariff("vendor/late-paid", provider="openrouter", **standard_only) is False
+
+
+def test_zero_tariff_meets_the_reservations_media_gate(endpoint_catalog):
+    """#5144's media rules reach the zero test through the estimate's own selection (#5062), so the door and the
+    reservation read one evidence: a $0 text tariff stating a conditional media meter stays free for a text-only
+    request and is unknown for one carrying non-text input (the reservation's bound agrees both ways); a media-metered
+    tariff the classifier calls "Price unknown" is unknown whatever the request, in the endpoint list and in the model
+    catalog, where it also leaves a free endpoint list unknown for non-text input."""
+    import time
+    import ouroboros.pricing as pricing
+    from ouroboros import usage_accounting as ua
+    from ouroboros.llm_pricing import openrouter_pricing_rows
+    from ouroboros.pricing import zero_tariff
+
+    shape = {"provider": "openrouter", "processing_mode": "default", "routing_pinned": False}
+    _hold_endpoints("vendor/free-vision", {"a": _tariff(_FREE, conditional_charges=["image"])})
+    assert zero_tariff("vendor/free-vision", **shape) is True
+    assert zero_tariff("vendor/free-vision", has_nontext_input=True, **shape) is None
+    for nontext, bound in ((False, 0.0), (True, None)):
+        request = ua.AttemptRequest(model="vendor/free-vision", provider="openrouter", task_id="t",
+                                    prompt_tokens_estimate=1000, max_completion_tokens=100,
+                                    submitted_processing_mode="default", provider_routing_pinned=False,
+                                    has_nontext_input=nontext, allow_live_fetch=False)
+        assert ua._reservation_cost(request) == bound
+    rows, _ = endpoint_catalog
+    for row in rows:
+        row["pricing"] = {"prompt": "0", "completion": "0", "image": "0.02"}
+    listed = get_pricing(provider="openrouter", model="vendor/tier-model")
+    assert listed and all(row.source.get("unpriced") for row in listed.values())
+    assert zero_tariff("vendor/tier-model", **shape) is None
+    catalog = openrouter_pricing_rows([
+        {"id": "vendor/free-img", "pricing": {"prompt": "0", "completion": "0", "image": "0.02"}},
+        {"id": "vendor/free-text", "pricing": {"prompt": "0", "completion": "0"}}])
+    pricing._cached_pricing["openrouter"], pricing._pricing_fetched_at["openrouter"] = catalog, time.time()
+    assert zero_tariff("vendor/free-img", provider="openrouter") is None
+    assert zero_tariff("vendor/free-text", provider="openrouter") is True
+    _hold_endpoints("vendor/free-img", {"a": _tariff(_FREE)})
+    assert zero_tariff("vendor/free-img", **shape) is True
+    assert zero_tariff("vendor/free-img", has_nontext_input=True, **shape) is None
 
 
 def test_zero_tariff_without_a_complete_fresh_catalog_is_unknown(monkeypatch):
