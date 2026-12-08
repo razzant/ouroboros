@@ -478,7 +478,9 @@ def bind_contribution_input(context, kwargs, canonical, slot=None):
     origins = tuple(schema_notes.get(id(schema), (None, None))[1] for schema in tools[:_CONTRIBUTION_ROWS])
     projected = getattr(slot, '_context_image_projections', {})
     image_forms = tuple(_image_forms(row, projected) for row in tail)
-    return replace(context, contribution_input=(tail, tools, len(rows), notes, origins, image_forms))
+    from ouroboros.chronicle_lead import carries_lead_fact  # rows before the tail that carry it: the seal reads them back
+    earlier = tuple(row for row in rows[:-_CONTRIBUTION_ROWS] if carries_lead_fact(row))
+    return replace(context, contribution_input=(tail, tools, len(rows), notes, origins, image_forms, earlier))
 
 
 def _noted_rows(slot, bound, observations):
@@ -775,7 +777,7 @@ def verified_contributions(candidate, captured, *, notice=None, joined=None):
     template's copy made (``AttemptRequest.sealed_layout["joined_turns"]``), where no row is located even when the bytes match."""
     from collections import Counter
 
-    rows, tools, total, notes, origins, image_forms = captured
+    rows, tools, total, notes, origins, image_forms = captured[:6]
     physical, inspected, omitted, opened = _indexed_contributions(candidate, notice, frozenset(joined or ()))
     keys = [_carry(row) if isinstance(row, dict) else None for row in rows]
     counts = Counter(key for key in keys if key is not None)

@@ -576,11 +576,11 @@ def test_a_shared_block_cut_in_two_inside_its_connections_map_is_read_back_and_p
 
 def _reply(tmp_path, monkeypatch, name, args, *, mode="nano", helper=True, partial=False, handler=None):
     """One call of a focus's round through the real executor, answered by the real registry bound as the loop binds
-    it (``bind_resident_schemas``, text gateway), stamped as the loop stamps its row (``loop_tool_execution``):
-    ``(assistant_row, tool_row, exec_result)``. ``partial``: the row shows a cut view of the reply."""
+    it (``bind_resident_schemas``, text gateway), its row appended and stamped by the loop's own
+    ``process_tool_results`` from the view its measured fit delivers (``project_results``):
+    ``(assistant_row, tool_row, exec_result)``. ``partial``: that view is a cut one."""
+    from ouroboros.loop_tool_execution import process_tool_results
     from ouroboros.tool_policy import initial_tool_schemas
-    from ouroboros.tool_result_delivery import typed_result_facts
-    from ouroboros.tool_result_record import TOOL_RESULT_RECORD_KEY, make_tool_result_record
     from ouroboros.tools.tool_discovery import bind_resident_schemas
     from tests.test_tool_residency_policy import _make_registry
 
@@ -591,11 +591,13 @@ def _reply(tmp_path, monkeypatch, name, args, *, mode="nano", helper=True, parti
     result, _logs = _call(_Registry(tmp_path, handler or registry.execute_result), tmp_path, call_id="c1",
                           name=name, args=args)
     text = str(result["result"])
-    shown = text[:len(text) // 2] if partial else text
+    view = {"result": text[:len(text) // 2] if partial else text, "result_partial": partial}
     call = {"role": "assistant", "content": "", "tool_calls": [
         {"id": "c1", "type": "function", "function": {"name": name, "arguments": json.dumps(args)}}]}
-    row = {"role": "tool", "tool_call_id": "c1", "content": shown, TOOL_RESULT_RECORD_KEY: make_tool_result_record(
-        result, shown, facts=typed_result_facts(result, whole=not partial))}
+    appended = [call]
+    process_tool_results([result], appended, {"tool_calls": []}, lambda *_a, **_k: None,
+                         project_results=lambda *_a, **_k: [view])
+    [row] = appended[1:]
     return call, row, result
 
 
@@ -616,6 +618,8 @@ def test_a_schema_reply_the_host_rendered_whole_proves_delivery_to_a_helper_and_
     assert _seal(tmp_path / "names", monkeypatch, rows, witnesses, tools=tools, bound=True)[0] is None
     asked, answered, result = _reply(tmp_path, monkeypatch, *call, helper=focus == "helper")
     assert lead.LEAD_RULE in answered["content"] and result["tool_result"].meta[lead.LEAD_FACT] == 1
+    if call is _GATEWAY_NOTE:  # the producer's source line joins the shown text before the record hashes it
+        assert "\nPRODUCER_RESULT_SOURCE_" in answered["content"], answered["content"][-300:]
     rule = _seal(tmp_path / "reply", monkeypatch, [*rows, asked, answered], witnesses, tools=tools, bound=True)[0]
     assert rule == lead.LEAD_RULE_VERSION
     # Unbound rows prove nothing: the fact is re-read at each seal, never carried by the record alone.
@@ -678,6 +682,28 @@ def test_a_reply_that_is_not_the_hosts_whole_recorded_rendering_proves_nothing(t
             asked["tool_calls"][0]["id"] = answered["tool_call_id"] = "c2"
     tail = [] if case == "compacted" else [asked, answered]
     assert _seal(tmp_path / "sealed", monkeypatch, [*rows, *tail], witnesses, tools=tools, bound=True)[0] is None
+
+
+@pytest.mark.parametrize("later,case", [(255, "whole"), (300, "whole"), (300, "compacted"), (300, "partial")])
+def test_a_schema_reply_still_in_the_request_proves_however_many_rows_follow_it(tmp_path, monkeypatch, later, case):
+    """The seal verifies, beside the bound diagnostic tail (its last 256 rows), every row of the complete request that
+    carries the fact: a whole reply 255 or 300 rows back proves; compacted away, or shown cut, it does not."""
+    rows, witnesses, tools = _focus(tmp_path, mode="nano", helper=True)
+    asked, answered, _result = _reply(tmp_path, monkeypatch, *_ENABLE, partial=case == "partial")
+    after = [{"role": ("assistant", "user")[i % 2], "content": f"later row {i}"} for i in range(later)]
+    sent = [*rows, *([] if case == "compacted" else [asked, answered]), *after]
+    expected = lead.LEAD_RULE_VERSION if case == "whole" else None
+    assert _seal(tmp_path / "sealed", monkeypatch, sent, witnesses, tools=tools, bound=True)[0] == expected
+
+
+@pytest.mark.parametrize("broken", ["_in_connections", "_in_schema_reply"])
+def test_one_unreadable_proof_never_silences_the_other(monkeypatch, broken):
+    """Block B and the schema reply each fail closed on their own: an unreadable one leaves the other to prove."""
+    other = "_in_schema_reply" if broken == "_in_connections" else "_in_connections"
+    monkeypatch.setattr(lead, broken, lambda *_a: (_ for _ in ()).throw(TypeError("unreadable")))
+    for proves, expected in ((True, lead.LEAD_RULE_VERSION), (False, None)):
+        monkeypatch.setattr(lead, other, lambda *_a, proves=proves: proves)
+        assert lead.delivered_lead_rule({"messages": []}, (), ()) == expected
 
 
 @pytest.mark.parametrize("rows", [
