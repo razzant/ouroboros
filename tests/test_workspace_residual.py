@@ -554,12 +554,7 @@ def test_backslash_branch_seat_retirement_and_custody_safety(tmp_path, monkeypat
     monkeypatch.undo()
     assert not offer["refusal"] and not tmp_calls
 
-    # 4. finalize_body_candidate_capture refuses newly arrived untracked file after unique_work.
-    (p / "late.txt").write_text("arrived late\n", encoding="utf-8")
-    assert wr.finalize_body_candidate_capture(data, {"path": str(p), "task_id": "t-kb", "candidate_id": "c1"},
-                                             {"caches": []}, {"tip": _git(p, "rev-parse", "HEAD").strip(), "tracked": [], "loose": [], "excluded": []}) is False
-
-    # 5. Retire loose duplicate worked copy ALSO retires sources.sqlite row.
+    # 4. Retire loose duplicate worked copy ALSO retires sources.sqlite row.
     ref_dup = artifacts.store_actor_source_bytes(data, "t-dup", category="context_checkpoints", source_id=f"owner-wait-{'c' * 32}",
                                                  data=b'{"dup":1}', extension="json")
     art_dup = artifacts.task_artifacts_dir(data, "t-dup")

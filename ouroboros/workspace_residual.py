@@ -380,6 +380,12 @@ def _has_installation_secrets(payload: bytes, secret_values: Any) -> bool:
     return scan.found
 
 
+def _cache_receipt_bytes(path: pathlib.Path, caches: List[str]) -> bytes:
+    receipt = {"schema": 1, "policy": "fork_2a_rebuildable_caches", "path": str(path),
+               "released_caches": [{"path": rel, "size": (path / rel).lstat().st_size if (path / rel).is_file() else 0} for rel in caches]}
+    return (utils.json_dumps_utf8(receipt, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+
+
 def capture_workspace_to_container(
     data_root: pathlib.Path, task_id: str, path: pathlib.Path, work: Dict[str, Any], caches: List[str],
     *, source_tag: str, record_receipt: bool = True, commit_base: str = "", git: Optional[Mapping[str, Any]] = None,
@@ -438,9 +444,7 @@ def capture_workspace_to_container(
         r_bytes: Optional[bytes] = None
         receipt_rel = ""
         if record_receipt and caches:
-            receipt = {"schema": 1, "policy": "fork_2a_rebuildable_caches", "path": str(path),
-                       "released_caches": [{"path": rel, "size": (path / rel).lstat().st_size if (path / rel).is_file() else 0} for rel in caches]}
-            r_bytes = (utils.json_dumps_utf8(receipt, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+            r_bytes = _cache_receipt_bytes(path, caches)
             receipt_rel = f"{RESIDUAL_CATEGORY}/{source_tag}/residual_receipt.json"
         if (
             any(_has_installation_secrets(buf, secret_values) for buf in (patch_bytes, staged_bytes, working_bytes, commits_bytes, m_bytes, r_bytes or b""))
@@ -562,36 +566,19 @@ def plain_copy_verdict(row: Dict[str, Any], data_dir: Optional[Any] = None, *, p
         return keep
 
 
-def finalize_body_candidate_capture(data_dir: Any, row: Dict[str, Any], verdict: Dict[str, Any], now: Dict[str, Any]) -> bool:
-    """Persist unique work & disclosed cache receipts for a removing body-candidate verdict; fail closed."""
-    tracked = list(now.get("tracked") or ())
-    loose = list(now.get("loose") or ())
+def record_body_candidate_caches(data_dir: Any, row: Dict[str, Any], verdict: Dict[str, Any]) -> None:
+    """Best effort: name the rebuildable caches a removed body candidate takes with it (its pin holds its work)."""
     caches = list(verdict.get("caches") or ())
+    if not caches:
+        return
     try:
         path = pathlib.Path(str(row["path"]))
-        if not path.is_dir():
-            return not (tracked or loose or caches)
-        raw = safe_checkout_work(path)
-        excluded = list(now.get("excluded") or ())
-        if (
-            raw.get("tip") != now.get("tip")
-            or set(raw.get("tracked") or ()) != set(tracked)
-            or (set(raw.get("untracked") or ()) | set(raw.get("ignored") or ())) != (set(loose) | set(excluded))
-            or not (set(caches) <= (set(raw.get("untracked") or ()) | set(raw.get("ignored") or ())))
-        ):
-            return False
-        if not (tracked or loose or caches):
-            return True
-        capture_workspace_to_container(
-            pathlib.Path(data_dir), str(row.get("task_id") or ""), path,
-            {"tip": raw.get("tip"), "tracked": tracked, "untracked": loose, "ignored": list(raw.get("ignored") or ()),
-             "_expected_untracked": list(raw.get("untracked") or ())},
-            caches, source_tag=f"body-{str(row.get('candidate_id') or 'cand')[:12]}",
-        )
-        return True
+        tag = f"body-{str(row.get('candidate_id') or 'cand')[:12]}"
+        tid, c_path = _container_target(pathlib.Path(data_dir), str(row.get("task_id") or ""), f"{path}:{tag}")
+        _put_verified_bytes(pathlib.Path(data_dir), tid, f"{RESIDUAL_CATEGORY}/{tag}/residual_receipt.json", _cache_receipt_bytes(path, caches),
+                            source_id=f"{tag}-receipt", c_path=c_path, totals=[0, 0, 0])
     except Exception:
-        log.debug("Body candidate container capture failed for %s", row.get("path"), exc_info=True)
-        return False
+        log.warning("Body candidate cache receipt not recorded for %s", row.get("path"), exc_info=True)
 
 
 def kept_as_before(row: Dict[str, Any], data_dir: Optional[Any] = None) -> bool:

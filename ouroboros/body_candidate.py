@@ -1309,9 +1309,10 @@ def verdict_holds(row: Dict[str, Any], verdict: Dict[str, Any], *, data_dir: Opt
     if verdict.get("reason") == "preserved_on_pin":
         if not verdict.get("signature") or _work_signature(row, now) != verdict["signature"]:
             return False
-    from ouroboros.workspace_residual import finalize_body_candidate_capture
+    from ouroboros.workspace_residual import record_body_candidate_caches
 
-    return finalize_body_candidate_capture(_wt._data_dir(data_dir), row, verdict, now)
+    record_body_candidate_caches(_wt._data_dir(data_dir), row, verdict)
+    return True
 
 
 def _retained_scratch(row: Dict[str, Any], *, classify: bool = False, data_dir=None, record_witness: bool = True) -> bool:
