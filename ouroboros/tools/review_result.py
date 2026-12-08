@@ -1102,10 +1102,13 @@ def _unread_review(ctx: Any, hold: Any, llm_trace: Dict[str, Any], subject: Any,
 
 def _decided(ctx: Any, content: str) -> bool:
     """The author's own reasoned finish of exactly this answer in this delivery (``finish_task`` with a rationale),
-    taken after what it had received: a held delivery clears it, and another answer never inherits it."""
+    taken after what it had received: a held delivery clears it, and another answer never inherits it (its own words
+    shown with a diagram repaired are still this answer, ``delivery_facts.selection_names``)."""
+    from ouroboros.delivery_facts import selection_names
+
     chosen = getattr(ctx, "_completion_selected", None) or {}
-    return chosen.get("action") == "finish" and bool(str(chosen.get("rationale") or "").strip()) and (
-        chosen.get("answer") == content or chosen.get("answer_sha256") == hashlib.sha256(content.encode("utf-8")).hexdigest())
+    return chosen.get("action") == "finish" and bool(str(chosen.get("rationale") or "").strip()) and selection_names(
+        ctx, chosen, content)
 
 
 def _revised(ctx: Any, hold: Any, llm_trace: Dict[str, Any], subject: Any, record: Dict[str, Any], *,
