@@ -883,7 +883,11 @@ WINDOW_DRAG = """async ([x, y, how, name]) => {
             sidebar: shows(document.querySelector('#primary-sidebar')),
             feed: room ? shows(room.querySelector('#chat-messages, .chat-messages')) : null,
             scrim: getComputedStyle(document.querySelector('#project-panel-backdrop')).opacity }; };
-    const settled = () => new Promise((resolve) => setTimeout(resolve, 400));  // the fade and the field's colour have run
+    // The fade and the field's colour have run: 400 ms on a machine that draws on time. A slow one draws them late, so
+    // the transitions themselves are waited for (a few seconds at most), and the picture is of where they end.
+    const settled = async () => { await new Promise((resolve) => setTimeout(resolve, 400));
+        for (const until = performance.now() + 5000; performance.now() < until && document.getAnimations().some(
+            (motion) => motion instanceof CSSTransition && motion.playState !== 'finished');) await new Promise(requestAnimationFrame); };
     const taken = [fire('dragenter'), fire('dragover')];
     await settled();
     const held = picture();
@@ -906,13 +910,18 @@ def _window_drag(page, selector, how="drop", name=None):
     return page.evaluate(WINDOW_DRAG, [*(selector if isinstance(selector, list) else page.evaluate(MIDDLE, selector)), how, name])
 
 
-def _desk(shell_ui, *, width=1440, height=844, touch=False, sidebar=None, **transport):
+def _desk(shell_ui, *, width=1440, height=844, touch=False, sidebar=None, dictionary=None, **transport):
     """Main on screen in a window of this size; `sidebar` is a sidebar width the owner saved (a wide one leaves a
-    narrow room)."""
+    narrow room). `dictionary` is another interface language as the gateway answers it: the page reads it at boot and
+    again at every socket open (app.js), so words laid over the page afterwards would be taken back by a later read."""
     page = shell_ui["new_page"](viewport={"width": width, "height": height}, has_touch=touch)
     Transport(page, history={1: _addressed(1, "Main"), 42: _addressed(42, "Project")}, **transport)
+    if dictionary:
+        page.route(lambda url: urlparse(url).path == "/api/ui/i18n", lambda route: route.fulfill(json=dictionary))
     page.goto(shell_ui["url"])
     page.wait_for_selector("#chat-messages .chat-message-reply")
+    if dictionary:
+        page.wait_for_function("language => document.documentElement.lang === language", arg=dictionary["language"])
     if sidebar:
         page.evaluate("width => document.documentElement.style.setProperty('--sidebar-width', width)", sidebar)
     return page
@@ -923,6 +932,9 @@ def _dock_project(page, width):
     page.evaluate("p => window.dispatchEvent(new CustomEvent('ouro:open-project', {detail: {project: p}}))", PROJECT)
     page.wait_for_selector("#project-panel.open .chat-message-reply")
     page.wait_for_timeout(600)
+    # A slow machine draws the panel's slide and its scrim's fade late: both are measured where they end.
+    page.wait_for_function("""() => ['#project-panel', '#project-panel-backdrop'].every((selector) =>
+        !document.querySelector(selector).getAnimations().some((motion) => motion.playState !== 'finished'))""")
     return page.evaluate("() => document.querySelector('#project-panel .chat-instance-panel:not([hidden])').id")
 
 
@@ -1029,8 +1041,8 @@ def _names(held, edge=None):
 # sentence much longer than the English one, and compact words that name Main.
 GERMAN = {"sentence": "Dateien an einer beliebigen Stelle im Fenster ablegen, um sie dem Hauptchat anzuhängen",
           "compact": "An Hauptchat anhängen", "name": "Hauptchat"}
-TRANSLATE = """(words) => import('/static/modules/i18n.js').then((i18n) => i18n.applyPayload({ language: 'de', english: false,
-    entries: { 'code:chat.file_drop_main_anywhere': { text: words.sentence }, 'code:chat.file_drop_main_compact': { text: words.compact } } }))"""
+GERMAN_DICTIONARY = {"language": "de", "english": False, "entries": {
+    "code:chat.file_drop_main_anywhere": {"text": GERMAN["sentence"]}, "code:chat.file_drop_main_compact": {"text": GERMAN["compact"]}}}
 SNAPSHOT_SIDEBAR, SNAPSHOT_PANEL = "426px", "559px"  # widths an owner saved: a wide sidebar, a Project wider than Main's strip
 
 
@@ -1050,13 +1062,11 @@ def test_the_field_names_its_room_where_the_sentence_does_not_fit(shell_ui, scen
     pages = []
     try:
         for room, window, panel in (("narrow", narrow, SNAPSHOT_PANEL), ("wide", {}, "600px")):
-            page = _desk(shell_ui, projects=[PROJECT] if docked else (), **window)
+            page = _desk(shell_ui, projects=[PROJECT] if docked else (), dictionary=GERMAN_DICTIONARY if translated else None, **window)
             pages.append(page)
             if scene.endswith("-rtl"):
                 page.evaluate("() => { document.documentElement.dir = 'rtl'; }")
-            if translated:
-                page.evaluate(TRANSLATE, GERMAN)
-            else:
+            if not translated:
                 page.fill("#chat-input", "A draft")
             place = "#chat-messages"
             if docked:
