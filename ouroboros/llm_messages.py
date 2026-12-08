@@ -70,6 +70,25 @@ HOST_ONLY_MESSAGE_KEYS = frozenset({
     DISPLAY_KEY,
 })
 DELIVERY_MESSAGE_KEYS = frozenset({"_call_frame_source", "_call_frame_digest"})
+# What a string-only role's text blocks are folded with in a send copy (``_copy_messages_with_cache_policy``).
+STRING_ROLE_JOIN = ""
+
+
+def system_spans(message: Any, separator: str) -> List[list]:
+    """Where a sender that folds a leading system message's blocks into one string with ``separator`` puts each:
+    ``[start, end]``, then the role its assembler gave the block where it gave one (``BLOCK_ROLE_KEY``), the record
+    the readers of the sent copy locate a block by (``wire_layout["system_spans"]``, ``context_assembly_trace``).
+    Read before the copy strips the roles; ``[]`` unless every block is a text block the fold takes whole."""
+    blocks = message.get("content") if isinstance(message, dict) and message.get("role") == "system" else None
+    if not isinstance(blocks, list) or not blocks or not all(
+            isinstance(block, dict) and str(block.get("type") or "text") == "text"
+            and isinstance(block.get("text"), str) for block in blocks):
+        return []
+    spans, start = [], 0
+    for block in blocks:
+        spans.append([start, start + len(block["text"]), *([block[BLOCK_ROLE_KEY]] if BLOCK_ROLE_KEY in block else [])])
+        start = spans[-1][1] + len(separator)
+    return spans
 
 
 def project_wire_messages(messages, *, delivery_marks=False):
@@ -795,7 +814,7 @@ class _MessageShapingMixin:
                 # String-only roles: text blocks fold into one string, so host
                 # metadata and block markers never reach the wire either; a row's
                 # seal mark renders after the fold (only that row becomes one block).
-                msg["content"] = "".join(
+                msg["content"] = STRING_ROLE_JOIN.join(
                     block.get("text", "") if isinstance(block, dict) else str(block)
                     for block in msg["content"]
                 )

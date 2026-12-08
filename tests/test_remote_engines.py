@@ -1448,11 +1448,12 @@ def test_an_owed_start_is_looked_for_again_after_its_tunnel_died_and_stopped_onc
     assert len(_posts(host)) == posts  # never re-sent
 
 
-def test_the_boot_pass_reaches_no_remote_engine_and_the_first_periodic_pass_does(host, tmp_path):
-    """The boot's reconcile pass never waits on SSH (``server_maintenance._startup_custody_sweep``): every remote
-    engine's work, an owed stop included, is left to the periodic sweep, off the loop, whose first pass follows
-    readiness and attaches as needed. The boot reads and marks nothing remote, so that first pass still looks for an
-    unknown start at once and delivers the owed stop."""
+def test_the_boot_pass_reaches_no_remote_engine_and_the_first_periodic_pass_does(host, tmp_path, monkeypatch):
+    """A boot never waits on SSH: its custody sweep (``server_maintenance._startup_custody_sweep``) runs no delegated
+    reconcile, so every remote engine's work, an owed stop included, is left to the periodic sweep, off the loop, whose
+    first pass follows readiness and attaches as needed. The boot reads and marks nothing remote, so that first pass
+    still looks for an unknown start at once and delivers the owed stop."""
+    from ouroboros import process_custody, server_maintenance
     from ouroboros.delegate_custody_reconcile import reconcile_orphaned_runs
 
     data = tmp_path / "custody"
@@ -1465,9 +1466,10 @@ def test_the_boot_pass_reaches_no_remote_engine_and_the_first_periodic_pass_does
     remote_engines.retire("vps")  # a boot: no tunnel is open
     host.state["run_states"] = {"run-boot": "running"}
     ssh, calls = len(host.ssh_calls()), len(host.state["calls"])
-    assert reconcile_orphaned_runs(data, running_task_ids=set(), gateway_factory=_OWNED_GATEWAY,
-                                   observe_pending=lambda: True, replay_pending=lambda: True,
-                                   remote_engines=False) == []
+    monkeypatch.setattr(server_maintenance, "DATA_DIR", data)
+    monkeypatch.setattr(server_maintenance, "_installed_skill_names", lambda: None)
+    monkeypatch.setattr(process_custody, "reap_orphaned_processes", lambda *a, **kw: [])
+    server_maintenance._startup_custody_sweep()
     assert len(host.ssh_calls()) == ssh and len(host.state["calls"]) == calls  # no SSH, no engine request
     assert remote_stops.owed(current.run(data, "run-boot")) and remote_stops.owed(_pending(data, "inv-boot-start")[0])
     outcomes = reconcile_orphaned_runs(data, running_task_ids=set(), gateway_factory=_OWNED_GATEWAY,

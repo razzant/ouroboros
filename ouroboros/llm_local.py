@@ -23,8 +23,8 @@ from ouroboros.model_concurrency import limit_physical_send, measurement_slot
 
 from ouroboros.context_budget import LocalContextTooLargeError  # the typed overflow lives with the overflow vocabulary
 from ouroboros.llm_messages import (
-    ALTERNATING_TURNS_KEY, DISPLAY_KEY, alternating_turns, normalize_replayed_tool_call_arguments,
-    project_local_system_prefix, strip_empty_sdk_fields,
+    ALTERNATING_TURNS_KEY, DISPLAY_KEY, STABLE_PREFIX_BLOCKS_KEY, alternating_turns,
+    normalize_replayed_tool_call_arguments, project_local_system_prefix, strip_empty_sdk_fields, system_spans,
 )
 from ouroboros.local_role_order import (
     COUNT, alternating_route, exchange_refused, fact_key, note_accepted, note_render, ordinary_accepted,
@@ -271,6 +271,9 @@ def _code_spans(text: str) -> List[Tuple[int, int]]:
     return spans
 
 
+_PART_JOIN = "\n\n"  # the blank line a message's text parts are joined with for the built-in model
+
+
 class _LocalLaneMixin:
     """The local chat request."""
 
@@ -316,8 +319,11 @@ class _LocalLaneMixin:
         clean_tools = [{k: v for k, v in t.items() if k != "cache_control"} for t in tools] if tools else None
 
         def projected(layered: bool):
-            projected, moved, notice = project_local_system_prefix(
-                self._normalize_system_message_placement(messages), layered=layered)  # before the count
+            projected, moved, notice = project_local_system_prefix(normalized, layered=layered)  # before the count
+            # Ranges before the copy strips the roles, only for the shape the join below takes whole: every block typed text.
+            head = projected[0].get("content") if projected and isinstance(projected[0], dict) else None
+            whole = isinstance(head, list) and all(isinstance(b, dict) and b.get("type") == "text" for b in head)
+            spans = system_spans(projected[0], _PART_JOIN) if whole else []
             clean = normalize_replayed_tool_call_arguments(self._strip_openrouter_roundtrip_metadata(
                 self._copy_messages_with_cache_policy(
                     projected, allow_message_cache_control=False, flatten_tool_content_blocks=True)))
@@ -335,13 +341,15 @@ class _LocalLaneMixin:
                     if (notice and index == notice["message"] and notice.get("part") == "own" and len(texts) > 1
                             and len(texts[0]) == notice["chars"] + 2):
                         texts[0] = texts[0][:-2]  # the notice's own part: the join below puts its blank line
-                    msg["content"] = "\n\n".join(texts)
-            return clean, moved, notice
+                    msg["content"] = _PART_JOIN.join(texts)
+            return clean, moved, notice, spans
 
-        clean_messages, moved, notice = projected(paged and pages_allowed(strict))
+        normalized = self._normalize_system_message_placement(messages)
+        declared = (normalized[0] if normalized and isinstance(normalized[0], dict) else {}).get(STABLE_PREFIX_BLOCKS_KEY)
+        clean_messages, moved, notice, spans = projected(paged and pages_allowed(strict))
         if "pieces" in (notice or {}) and not pages_fit(  # the whole ceiling beside it: its exact count has no slack
                 target, {"messages": clean_messages, "tools": clean_tools or [], "max_tokens": local_max}, whole=True):
-            clean_messages, moved, notice = projected(False)
+            clean_messages, moved, notice, spans = projected(False)
         kwargs: Dict[str, Any] = {"model": LOCAL_WIRE_MODEL, "messages": clean_messages, "max_tokens": local_max}
         if clean_tools:
             kwargs["tools"] = clean_tools
@@ -351,6 +359,10 @@ class _LocalLaneMixin:
         if "pieces" in (notice or {}):
             kwargs.setdefault("extra_body", {})[TURN_START_FIELD] = notice["message"]
         layout = {"local_stable_prefix": True, "moved_blocks": moved, "notice": notice} if moved else {}
+        if spans:  # where the join put each system block; C's head, if any, the range after the stable ones
+            layout["system_spans"] = spans
+            if notice is not None:
+                notice["stable_blocks"] = int(declared)
         if strict:
             kwargs["messages"], layout[ALTERNATING_TURNS_KEY] = alternating_turns(clean_messages)
         if layout:

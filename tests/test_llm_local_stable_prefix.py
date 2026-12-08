@@ -195,16 +195,19 @@ def test_two_turns_keep_the_leading_system_byte_identical_on_every_local_lane(tm
             notice = dict(_assert_local_layout(rows, wire, said))
             notices.append(notice)
             layout = {"local_stable_prefix": True, "moved_blocks": 1, "notice": notice}
-            if lane == "llama.cpp /v1":  # one system string, where each block lies in it and the marks they carried
-                blocks = split_local_system_prefix(rows)[0][0]["content"]
-                kept = [block["text"] for block in blocks]
-                notice["stable_blocks"] = rows[0][STABLE_PREFIX_BLOCKS_KEY]  # C's head is the range after them
-                layout["system_spans"] = spans = usage["wire_layout"].get("system_spans") or []
+            # one system string on every lane, where each block lies in it (and on /v1 the marks they carried)
+            blocks = split_local_system_prefix(rows)[0][0]["content"]
+            kept = [block["text"] for block in blocks]
+            notice["stable_blocks"] = rows[0][STABLE_PREFIX_BLOCKS_KEY]  # C's head is the range after them
+            layout["system_spans"] = spans = usage["wire_layout"].get("system_spans") or []
+            if lane == "llama.cpp /v1":
                 layout["system_cache_marks"] = sum("cache_control" in block for block in blocks)
-                assert wire[0]["content"] == "\n\n".join(kept) and len(kept) > 1 and layout["system_cache_marks"], lane
-                assert [wire[0]["content"][start:end] for start, end, _role in spans] == kept, lane
-                assert [role for *_edges, role in spans] == [block[BLOCK_ROLE_KEY] for block in blocks], lane
-                assert spans[-1][2] == "C", lane  # the head kept in the string is still C's
+                assert layout["system_cache_marks"], lane
+            joined = "\n" if lane == "Ollama /api/chat" else "\n\n"
+            assert wire[0]["content"] == joined.join(kept) and len(kept) > 1, lane
+            assert [wire[0]["content"][start:end] for start, end, _role in spans] == kept, lane
+            assert [role for *_edges, role in spans] == [block[BLOCK_ROLE_KEY] for block in blocks], lane
+            assert spans[-1][2] == "C", lane  # the head kept in the string is still C's
             assert usage["wire_layout"] == layout, lane
         assert pairs[0][0][-1] != pairs[1][0][-1], lane  # the turn's message moved, it did not vanish
         if lane != "built-in":  # a window that keeps the reply's floor beside the frames: both turns go paged
@@ -534,6 +537,44 @@ def test_the_persons_own_server_is_sent_one_string_when_nothing_moves():
                                      "system_cache_first_1h": 0}
 
 
+@pytest.mark.parametrize("separator", ["", "\n", "\n\n"])  # GigaChat and DeepSeek, native Ollama, the blank line
+def test_each_block_s_range_is_where_its_senders_fold_puts_it(separator):
+    """``system_spans`` is the arithmetic of every fold of a leading system message: a block's range in the string its
+    sender's own separator joins, its role beside it where its assembler gave one; nothing where a block is not text
+    the fold takes whole, or the message is not a system message's list of blocks."""
+    from ouroboros.llm_messages import system_spans
+
+    blocks = [{"type": "text", "text": "governance", BLOCK_ROLE_KEY: "A"},
+              {"type": "text", "text": "story", BLOCK_ROLE_KEY: "B"},
+              {"type": "text", "text": ""}, {"type": "text", "text": "room", BLOCK_ROLE_KEY: "C"}]
+    spans = system_spans({"role": "system", "content": blocks}, separator)
+    joined = separator.join(block["text"] for block in blocks)
+    assert [joined[start:end] for start, end, *_role in spans] == [block["text"] for block in blocks]
+    assert [span[2:] for span in spans] == [["A"], ["B"], [], ["C"]]
+    for other in ({"role": "system", "content": [*blocks, {"type": "image_url", "image_url": {"url": "data:,"}}]},
+                  {"role": "system", "content": [*blocks, "loose text"]}, {"role": "system", "content": "one"},
+                  {"role": "system", "content": []}, {"role": "user", "content": blocks}, None):
+        assert system_spans(other, separator) == []
+
+
+def test_the_built_in_model_records_no_ranges_for_a_system_part_its_join_drops(monkeypatch):
+    """The built-in model's join takes only parts typed text: a system message with a typeless part records no ranges
+    (they would count text the join leaves out), and its request is the one sent with the recorder silent."""
+    from ouroboros import llm_local
+
+    rows = [{"role": "system", "content": [{"type": "text", "text": "governance", BLOCK_ROLE_KEY: "A"},
+                                           {"text": "story", BLOCK_ROLE_KEY: "B"}]}, {"role": "user", "content": "Hi"}]
+    build = LLMClient.__new__(LLMClient)._build_local_candidate
+    target, payload = build(copy.deepcopy(rows), None, 512, "auto")
+    assert "system_spans" not in (target.get("wire_layout") or {}) and payload["messages"][0]["content"] == "governance"
+    monkeypatch.setattr(llm_local, "system_spans", lambda *_args: [])
+    assert build(copy.deepcopy(rows), None, 512, "auto")[1] == payload
+    typed = copy.deepcopy(rows)
+    typed[0]["content"][1]["type"] = "text"
+    monkeypatch.undo()
+    assert build(typed, None, 512, "auto")[0]["wire_layout"]["system_spans"] == [[0, 10, "A"], [12, 17, "B"]]
+
+
 @pytest.mark.parametrize("provider,base_url,local", [
     ("deepseek", "", False),
     ("openai-compatible", "https://compat.invalid/v1", False),  # a public gateway: sent the canonical bytes
@@ -751,7 +792,7 @@ def test_a_reused_target_keeps_no_earlier_builds_shape(lane):
     """Each send copy stamps its own shape on the per-call target (``wire_layout``). Built again where nothing moves, a
     reused target keeps none of an earlier build's, so the attempt it records names no notice
     (``llm_attempt._attempt_request``): the OpenAI-family split, a person's own server on /v1 and native Ollama. The
-    attempt carries where /v1's one system string holds its blocks only from the build that folded them."""
+    attempt carries where /v1's or Ollama's one system string holds its blocks only from the build that folded them."""
     from ouroboros.llm_attempt import _attempt_request
     from ouroboros.llm_messages import project_declared_system_prefix
     from ouroboros.llm_ollama import _prepare
@@ -775,7 +816,7 @@ def test_a_reused_target_keeps_no_earlier_builds_shape(lane):
             request = _prepare(target, copy.deepcopy(rows), None, "high", 64, "auto", None, False, None)[1]
         sealed = request.sealed_layout or {}
         assert ("wire_layout" in target, "local_notice" in sealed) == (moved, moved)
-        assert sealed.get("system_spans") == ([[0, 10]] if moved and lane == "/v1" else None)
+        assert sealed.get("system_spans") == ([[0, 10]] if moved and lane != "OpenAI split" else None)
 
 
 def test_a_target_moved_from_a_local_server_to_a_public_gateway_keeps_no_local_shape():

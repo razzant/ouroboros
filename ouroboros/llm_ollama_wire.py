@@ -60,6 +60,9 @@ class OllamaUnsupportedRequest(OllamaIntegrityError, ProviderNotDispatched):
     code, kind = "ollama_unsupported_request", "bad_request"
 
 
+TEXT_JOIN = "\n"  # what a native row's text parts are joined with (``_content_rows``); a tool result's go without one
+
+
 def _content_rows(role, content, image_urls, notice_part=False, paired=False):
     """``notice_part``: the host put a local notice as this content's own leading part (its insertion fact).
     ``paired``: the copy a strict template accepts (``llm_messages.alternating_turns`` then bridges its rows), where
@@ -100,7 +103,7 @@ def _content_rows(role, content, image_urls, notice_part=False, paired=False):
             # that image's row, so it adds no row of its own and the other parts keep their rows and order.
             return [{**parts[1], "content": parts[0]["content"]}, *parts[2:]]
         return parts
-    separator = "" if role == "tool" else "\n"
+    separator = "" if role == "tool" else TEXT_JOIN
     return [{"role": role, "content": separator.join(part["content"] for part in parts)}]
 
 
@@ -214,17 +217,25 @@ def native_copy(target, messages, image_urls=None, alternating=None, paged=False
     ``alternating``), each image paired with the text before it and the turns alternating, the fact beside
     (``local_role_order``). ``paged``: the paged form (``local_request_pages``) where neither that order nor a Go
     template (which takes no checkpoint at a message's start) stands against it."""
-    from ouroboros.llm_messages import ALTERNATING_TURNS_KEY, alternating_turns, project_local_system_prefix
+    from ouroboros.llm_messages import (
+        ALTERNATING_TURNS_KEY, STABLE_PREFIX_BLOCKS_KEY, alternating_turns, project_local_system_prefix, system_spans,
+    )
     from ouroboros.local_request_pages import pages_allowed
     from ouroboros.local_role_order import alternating_route
 
     go = names_go_template(target)
     strict = alternating if alternating is not None else not go and alternating_route(target, "ollama/chat")
+    declared = (messages[0] if messages and isinstance(messages[0], dict) else {}).get(STABLE_PREFIX_BLOCKS_KEY)
     # a local server: its cache resumes at message boundaries
     messages, moved, notice = project_local_system_prefix(messages, layered=paged and not go and pages_allowed(strict))
     target.pop("wire_layout", None)  # a reused target keeps no earlier build's notice
-    if moved:  # the per-call target carries the shape into usage (``llm_ollama._result``)
-        target["wire_layout"] = {"local_stable_prefix": True, "moved_blocks": moved, "notice": notice}
+    layout = {"local_stable_prefix": True, "moved_blocks": moved, "notice": notice} if moved else {}
+    if spans := system_spans(messages[0] if messages else None, TEXT_JOIN):  # its system row, before roles go
+        layout["system_spans"] = spans
+        if notice is not None:  # C's head, if any, is the range after the stable blocks
+            notice["stable_blocks"] = int(declared)
+    if layout:  # the per-call target carries the shape into usage (``llm_ollama._result``)
+        target["wire_layout"] = layout
     rows = native_messages(messages, image_urls, notice=notice, paired=strict)
     if strict:
         rows, fact = alternating_turns(rows)

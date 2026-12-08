@@ -220,3 +220,50 @@ def test_prepared_child_sql_contention_releases_q_and_keeps_exact_marker(env, mo
     assert env.pending_ids() == []
     assert task_lifecycle.BUDGET_ROOT_FENCES["other-root"]["status"] == "paused"
     claim.release()
+
+
+def test_a_writing_child_inside_a_repository_is_stored_unprepared_naming_its_root(env, monkeypatch):
+    """A writing child whose folder lies inside a Git repository, not at its root, never crosses admission on either
+    surface: its stored refusal says its working folder was not prepared (``subagent_workspace_unprepared``, the word
+    a delegated child's refusal carries) and keeps the sentence naming the root; nothing is copied or queued. The root
+    itself is admitted; a stale base and a disabled surface are refused without that code."""
+    from tests.test_workspace_preparation import spy_provisions
+
+    monkeypatch.setattr(task_tree_ledger, "DATA_DIR", env.data)
+    calls = spy_provisions(monkeypatch)
+    (env.source / "sub").mkdir()
+    for surface in ("external_workspace", "self_worktree"):
+        assert env.dispatch_returns(env.request(f"inside-{surface}", surface=surface, source=env.source / "sub"))
+    assert env.dispatch_returns(env.request("at-root", surface="external_workspace"))
+    assert env.dispatch_returns(env.request("stale", surface="external_workspace", base_sha="0" * 40))
+    assert env.gen.wait_idle(_WAIT_SEC)
+    monkeypatch.setenv("OUROBOROS_ALLOW_MUTATIVE_SUBAGENTS", "0")
+    assert env.dispatch_returns(env.request("disabled", surface="external_workspace"))
+    assert env.gen.wait_idle(_WAIT_SEC)
+    for surface in ("external_workspace", "self_worktree"):
+        row = env.row(f"inside-{surface}")
+        assert (row["status"], row["admission_outcome"]) == ("failed", "never_admitted"), row
+        assert row["reason_code"] == "subagent_workspace_unprepared"
+        assert f"workspace_root must be the git worktree root: {env.source.resolve()}" in row["result"]
+    for tid, words in (("stale", "base_sha is stale"), ("disabled", "are disabled here")):
+        row = env.row(tid)
+        assert row["status"] == "failed" and words in row["result"], row
+        assert row.get("reason_code") != "subagent_workspace_unprepared"
+    assert env.row("at-root")["status"] == "scheduled"
+    assert env.pending_ids() == ["at-root"] and calls == []
+
+
+def test_a_delegation_constraint_that_refuses_a_child_at_its_first_check_stores_its_code(env, monkeypatch):
+    """A delegation constraint that refuses a child when its request is first checked stores the code its own detail
+    names, as the recheck at final admission does."""
+    monkeypatch.setattr(task_tree_ledger, "DATA_DIR", env.data)
+    recorded = task_tree_ledger.tree_ledger_append(
+        "root", "delegation_constraint", "no more children at this boundary", task_id="parent",
+        payload={"directive": "halt_fanout", "rationale": "no more children at this boundary", "advisory": False})
+    assert recorded.startswith("OK"), recorded
+    assert env.dispatch_returns(env.readonly("halted", root="root"))
+    assert env.gen.wait_idle(_WAIT_SEC)
+    row = env.row("halted")
+    assert row["status"] == "failed" and row["reason_code"] == "delegation_constraint_halt_fanout", row
+    assert row["result"].startswith("Subagent rejected: delegation_constraint_halt_fanout: ")
+    assert env.pending_ids() == []
