@@ -820,7 +820,9 @@ def store_actor_source_bytes(
         store_checkpoint_if_absent(drive_root, task_id, relative.as_posix(), bytes(data), source_id=source_id, fence=fence_publication)
         return ref
     target = task_artifact_dir_path(drive_root, task_id, create=True).joinpath(*relative.parts)
-    # WRITE-ONCE. Identical loose/pack handles skip rewrite to avoid Windows sharing violations.
+    # WRITE-ONCE. The name carries the digest, so an existing file (loose or a pack member) with
+    # these bytes IS this handle: rewriting would republish identical content while racing another
+    # writer for the path (a Windows os.replace over a file a reader holds open is a sharing violation).
     try:
         already_stored = not target.is_symlink() and target.read_bytes() == bytes(data)
     except OSError:

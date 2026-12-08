@@ -168,7 +168,8 @@ def container_loose_checkpoints(
         name = parts[2]
         if name in seen or (worked_copy_fn(CHECKPOINT_CATEGORY, name) is not None) != saved_states:
             continue
-        out.append({"sha256": row["sha256"], "kind": "checkpoint", "size": int(row["size"]), "path": row["path"], "source": db_path, "container": True})
+        out.append({"sha256": row["sha256"], "kind": "checkpoint", "size": int(row["size"]), "path": row["path"],
+                    "source": db_path, "container": True})
     return out
 
 
@@ -262,7 +263,8 @@ def store_checkpoint_if_absent(
             return  # the container row already holds these bytes; reads verify every piece
     fence()
     if file_path is not None:
-        tss.put_source_file(drive_root, task_id, rel_path, file_path, category=CHECKPOINT_CATEGORY, source_id=source_id, digest=in_sha, size=in_size)
+        tss.put_source_file(drive_root, task_id, rel_path, file_path, category=CHECKPOINT_CATEGORY, source_id=source_id,
+                            digest=in_sha, size=in_size)
     else:
         tss.put_source(drive_root, task_id, rel_path, b"" if data is None else data, category=CHECKPOINT_CATEGORY, source_id=source_id)
 
@@ -309,7 +311,9 @@ def tree_virtual_dir_entries(folder: pathlib.Path) -> Dict[str, str]:
     return {name: ("dir" if is_dir else "file") for name, is_dir in virtual_entries_at(folder, include_packs=False)}
 
 
-def merge_virtual_tree_entries(folder: pathlib.Path, kinds: Dict[pathlib.Path, str], batch: List[pathlib.Path], scanned: int, max_scan: int) -> bool:
+def merge_virtual_tree_entries(
+    folder: pathlib.Path, kinds: Dict[pathlib.Path, str], batch: List[pathlib.Path], scanned: int, max_scan: int,
+) -> bool:
     for vn, vk in tree_virtual_dir_entries(folder).items():
         vp = folder / vn
         if vp not in kinds:
@@ -452,7 +456,8 @@ def _confined_snapshot_handle(anchor: Any, root: pathlib.Path, task_id: str, rel
                             or (wal_before is not None and wal_after is not None and wal_live == directory.identity(held=wal_handle)
                                 and _fstat_key(wal_before) == _fstat_key(wal_after))
                         )
-                        if _wal_identity_or_none(directory, journal_name) is not None or not db_same or _fstat_key(st_before) != _fstat_key(st_after) or not wal_same:
+                        journal_live = _wal_identity_or_none(directory, journal_name) is not None
+                        if journal_live or not db_same or _fstat_key(st_before) != _fstat_key(st_after) or not wal_same:
                             if attempt == 5:
                                 raise EvidenceUnavailable(f"evidence_unavailable: container busy: {rel_path}", reason="busy")
                             time.sleep(0.01 * (attempt + 1))
@@ -494,7 +499,8 @@ def container_worked_copies(
         kind = None if ("context_checkpoints", name) in seen_names else worked_copy_fn("context_checkpoints", name)
         if not kind:
             continue
-        info = ContainerEntryStat(size=int(row["size"]), mtime_ns=_parse_iso_ns(row["stored_at"]), rel_path=row["path"], sha256=row["sha256"], container_path=db_path)
+        info = ContainerEntryStat(size=int(row["size"]), mtime_ns=_parse_iso_ns(row["stored_at"]), rel_path=row["path"],
+                                  sha256=row["sha256"], container_path=db_path)
         out.append((pathlib.Path(folder) / pathlib.PurePosixPath(row["path"]), kind, info))
     return out
 
@@ -603,7 +609,8 @@ def _scan_virtual_bytes(virtual_path: pathlib.Path, raw: bytes, pattern: "re.Pat
         if not found:
             continue
         shown = (line.rstrip() if len(line) <= MATCH_WINDOW_CHARS
-                 else match_window(line, found.start(), found.end(), count=sum(1 for _ in pattern.finditer(line)), read_line=lineno if decodable else 0))
+                 else match_window(line, found.start(), found.end(), count=sum(1 for _ in pattern.finditer(line)),
+                                   read_line=lineno if decodable else 0))
         matches.append(RgMatch(path=virtual_path, line=lineno, text=shown))
         if len(matches) >= max_results:
             return True
@@ -640,7 +647,8 @@ def search_container_sources(
             rows = tss.list_sources(None, task_dir.name, include_retired=False, container_path=db_path, lock_timeout_sec=rem)
         except (OSError, sqlite3.Error, ValueError) as exc:
             if (
-                (isinstance(exc, (tss.ContainerLockBusy, tss.SourceContainerBusy)) or (isinstance(exc, sqlite3.OperationalError) and store.busy(exc)))
+                (isinstance(exc, (tss.ContainerLockBusy, tss.SourceContainerBusy))
+                 or (isinstance(exc, sqlite3.OperationalError) and store.busy(exc)))
                 and deadline is not None and time.monotonic() + 0.005 >= deadline
             ):
                 deadline_hit = True
@@ -665,7 +673,8 @@ def search_container_sources(
             if root.name != tss.SOURCE_CONTAINER_NAME and not (virtual_path == root or virtual_path.is_relative_to(root)):
                 continue
             if (skip_existing and virtual_path.exists()) or (
-                not matches_include(virtual_path.name, include) or not _call_path_allowed(path_allowed, virtual_path, int(row.get("size") or 0))
+                not matches_include(virtual_path.name, include)
+                or not _call_path_allowed(path_allowed, virtual_path, int(row.get("size") or 0))
             ):
                 if seen_handles is not None:  # an intentional skip: the pack copy is skipped too
                     seen_handles.add(str(virtual_path))
@@ -678,7 +687,8 @@ def search_container_sources(
                 continue
             try:
                 rem = max(0.0, deadline - time.monotonic()) if deadline is not None else 30.0
-                raw = tss.get_source_bytes(None, task_dir.name, rel, container_path=db_path, max_bytes=MAX_FILE_SIZE_BYTES, lock_timeout_sec=rem)
+                raw = tss.get_source_bytes(None, task_dir.name, rel, container_path=db_path, max_bytes=MAX_FILE_SIZE_BYTES,
+                                           lock_timeout_sec=rem)
             except tss.SourceSizeExceeded:
                 if seen_handles is not None:
                     seen_handles.add(str(virtual_path))
@@ -687,7 +697,8 @@ def search_container_sources(
                 continue
             except (OSError, sqlite3.Error, ValueError) as exc:
                 if (
-                    (isinstance(exc, (tss.ContainerLockBusy, tss.SourceContainerBusy)) or (isinstance(exc, sqlite3.OperationalError) and store.busy(exc)))
+                    (isinstance(exc, (tss.ContainerLockBusy, tss.SourceContainerBusy))
+                     or (isinstance(exc, sqlite3.OperationalError) and store.busy(exc)))
                     and deadline is not None and time.monotonic() + 0.005 >= deadline
                 ):
                     deadline_hit = True
@@ -733,7 +744,10 @@ def _pack_search_targets(search_root: pathlib.Path, *, deadline: Optional[float]
     return targets
 
 
-def _search_pack_archives(search_root: pathlib.Path, pattern: "re.Pattern[str]", *, include: str, max_results: int, path_allowed: Any, deadline: Optional[float], dropped: Optional[Dict[str, int]], matches: List[Any], files_searched: int, seen_handles: set) -> Tuple[bool, bool, bool, int]:
+def _search_pack_archives(
+    search_root: pathlib.Path, pattern: "re.Pattern[str]", *, include: str, max_results: int, path_allowed: Any,
+    deadline: Optional[float], dropped: Optional[Dict[str, int]], matches: List[Any], files_searched: int, seen_handles: set,
+) -> Tuple[bool, bool, bool, int]:
     from ouroboros import evidence_packs as packs
     from ouroboros.code_search_rg import MAX_FILE_SIZE_BYTES, MAX_SEARCH_FILES_SCANNED, matches_include
 
@@ -782,11 +796,17 @@ def search_virtual_sources(
 ) -> Tuple[List[Any], bool, bool, bool, int]:
     """Search virtual sources (``sources.sqlite`` + packed checkpoints) without extracting files to disk."""
     seen_handles: set = set()
-    matches, truncated, file_capped, deadline_hit, files_searched = search_container_sources(search_root, query, regex=regex, include=include, max_results=max_results, path_allowed=path_allowed, deadline=deadline, dropped=dropped, skip_existing=skip_existing, seen_handles=seen_handles)
+    matches, truncated, file_capped, deadline_hit, files_searched = search_container_sources(
+        search_root, query, regex=regex, include=include, max_results=max_results, path_allowed=path_allowed,
+        deadline=deadline, dropped=dropped, skip_existing=skip_existing, seen_handles=seen_handles,
+    )
     if truncated or file_capped or deadline_hit or len(matches) >= max_results:
         return matches, truncated, file_capped, deadline_hit, files_searched
     pattern = re.compile(query if regex else re.escape(query))
-    truncated, file_capped, deadline_hit, files_searched = _search_pack_archives(search_root, pattern, include=include, max_results=max_results, path_allowed=path_allowed, deadline=deadline, dropped=dropped, matches=matches, files_searched=files_searched, seen_handles=seen_handles)
+    truncated, file_capped, deadline_hit, files_searched = _search_pack_archives(
+        search_root, pattern, include=include, max_results=max_results, path_allowed=path_allowed, deadline=deadline,
+        dropped=dropped, matches=matches, files_searched=files_searched, seen_handles=seen_handles,
+    )
     return matches, truncated, file_capped, deadline_hit, files_searched
 
 
@@ -816,22 +836,35 @@ def has_virtual_source(path: pathlib.Path) -> bool:
         return True
 
 
-def merge_virtual_search(rg_result: Any, search_root: pathlib.Path, query: str, *, regex: bool, include: str = "", max_results: int = 200, path_allowed: Any = None, deadline: Optional[float] = None, dropped: Optional[Dict[str, int]] = None) -> Any:
+def merge_virtual_search(
+    rg_result: Any, search_root: pathlib.Path, query: str, *, regex: bool, include: str = "", max_results: int = 200,
+    path_allowed: Any = None, deadline: Optional[float] = None, dropped: Optional[Dict[str, int]] = None,
+) -> Any:
     """Append virtual source search hits into an ``RgSearchResult`` without disk extraction."""
     from ouroboros.code_search_rg import RgSearchResult
 
     if rg_result.truncated or len(rg_result.matches) >= max_results:
         return rg_result
     remaining = max(0, max_results - len(rg_result.matches))
-    v_matches, v_trunc, v_capped, v_dead, v_files = search_virtual_sources(search_root, query, regex=regex, include=include, max_results=remaining, path_allowed=path_allowed, deadline=deadline, dropped=dropped, skip_existing=True)
+    v_matches, v_trunc, v_capped, v_dead, v_files = search_virtual_sources(
+        search_root, query, regex=regex, include=include, max_results=remaining, path_allowed=path_allowed,
+        deadline=deadline, dropped=dropped, skip_existing=True,
+    )
     selected = (rg_result.files_selected or 0) + v_files if rg_result.files_selected is not None or v_files else None
-    return RgSearchResult([*rg_result.matches, *v_matches], rg_result.truncated or v_trunc, rg_result.file_capped or v_capped, rg_result.deadline_hit or v_dead, selected,
-                          python_regex_files=v_files if regex else 0)
+    return RgSearchResult([*rg_result.matches, *v_matches], rg_result.truncated or v_trunc, rg_result.file_capped or v_capped,
+                          rg_result.deadline_hit or v_dead, selected, python_regex_files=v_files if regex else 0)
 
 
-def append_fallback_virtual_matches(matches: List[str], search_root: pathlib.Path, root_path: pathlib.Path, display_fn: Callable[[str], str], query: str, *, regex: bool, include: str, max_results: int, path_allowed: Any, deadline: Optional[float], dropped: Optional[Dict[str, int]]) -> Tuple[int, bool, bool, bool]:
+def append_fallback_virtual_matches(
+    matches: List[str], search_root: pathlib.Path, root_path: pathlib.Path, display_fn: Callable[[str], str], query: str,
+    *, regex: bool, include: str, max_results: int, path_allowed: Any, deadline: Optional[float],
+    dropped: Optional[Dict[str, int]],
+) -> Tuple[int, bool, bool, bool]:
     """Append formatted virtual hits to fallback ``search_code`` output; return ``(files, trunc, capped, dead)``."""
-    v_matches, v_trunc, v_capped, v_dead, v_files = search_virtual_sources(search_root, query, regex=regex, include=include, max_results=max(0, max_results - len(matches)), path_allowed=path_allowed, deadline=deadline, dropped=dropped, skip_existing=True)
+    v_matches, v_trunc, v_capped, v_dead, v_files = search_virtual_sources(
+        search_root, query, regex=regex, include=include, max_results=max(0, max_results - len(matches)),
+        path_allowed=path_allowed, deadline=deadline, dropped=dropped, skip_existing=True,
+    )
     for m in v_matches:
         matches.append(f"{display_fn(m.path.relative_to(root_path).as_posix())}:{m.line}: {m.text}")
     return v_files, v_trunc, v_capped, v_dead
