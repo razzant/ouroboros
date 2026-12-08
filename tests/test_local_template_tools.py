@@ -446,6 +446,32 @@ def test_a_tag_pulled_again_is_read_before_anything_is_withheld(install_http, mo
     assert len(server.shows) == reads + 2 and ce._read(root)["native_protocols"][identity]["tools"] is True
 
 
+def test_a_tag_that_now_selects_a_cloud_model_is_no_local_engine_for_the_send_that_read_it(
+        install_http, monkeypatch, data_root):  # noqa: F811
+    """The tag of a loaded local model now selects a cloud manifest (``remote_host``, ``remote_model``) while
+    ``/api/ps`` still names the old runner. The send's own ``/api/show`` says so, and its record stops naming the route
+    a local engine at once (``server_window.stated_local_engine``): that very send takes no default queue and arms no
+    cut (``model_concurrency``), and the saved record says the same to the next one."""
+    from ouroboros import model_concurrency as mc
+    from ouroboros.server_window import stated_local_engine
+
+    engines, local_engine = [], mc._local_engine
+    monkeypatch.setattr(mc, "_local_engine", lambda use_local, route: engines.append(local_engine(use_local, route))
+                        or engines[-1])
+    server = install_http(_Ollama(["completion"]))
+    target = _compatible_target(monkeypatch, OLLAMA)
+    _send(tools_optional=True)
+    assert engines == [True] and stated_local_engine(dict(target))
+    server.shown.update(remote_host="https://ollama.com:443", remote_model="mock-model",
+                        manifests=[{"digest": "sha256:cloud", "selected": True}])
+    reads, engines[:] = len(server.shows), []
+    _send(tools_optional=True)
+    record = next(iter(ce._read(ce.canonical_evidence_root())["native_protocols"].values()))
+    assert len(server.shows) == reads + 1 and (record["digest"], record["selected"], record["local_model"]) == (
+        "sha256:test-model", "sha256:cloud", False)  # this send's own read; /api/ps names the old runner still
+    assert engines == [False] and not stated_local_engine(dict(target))
+
+
 def test_a_sleep_keeps_no_start_on_a_server_whose_send_decides_its_catalogue(install_http, monkeypatch,
                                                                            data_root):  # noqa: F811
     """Review r7 (Astra): the work's model took tools and its answered request carried the catalogue. While the work

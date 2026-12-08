@@ -438,6 +438,7 @@ def _load_window(target, requested, *, sizing_only=False, leave=False):
             if extra and recognized:  # read for the tools: the record keeps its window and its freshness, the
                 updated = {**{key: value for key, value in record.items() if key not in ("tools", "selected")},
                            **({"tools": updated.get("tools"), "selected": updated.get("selected", ""),
+                               "local_model": updated.get("local_model"),  # a cloud proxy now: no local engine
                                "tools_at": updated["shown_at"]} if shown else {})}  # statement its read's date; a
                 # tag Ollama says it lacks (404) leaves the statement due for its next read, the window confirmed
             if recognized and record and (any(record.get(key) != updated.get(key) for key in (
