@@ -377,6 +377,54 @@ def test_packed_copy_answers_every_reader_while_the_container_is_contended(tmp_p
     assert "loose_note.txt" in listed and listed[-1].startswith("...(source container entries unavailable")
 
 
+def test_anchored_read_reads_the_container_in_place(tmp_path, monkeypatch):
+    import errno
+    import os
+    import tempfile
+
+    from ouroboros import store, task_source_views as tsv
+
+    data, tid = tmp_path / "data", "task-anchored"
+    small = b'{"row":"three"}\n'
+    ref = artifacts.store_actor_source_bytes(data, tid, category="context_checkpoints", source_id="cp-a", data=small, extension="json")
+    tss.put_source(data, tid, "workspace_residual/big.bin", os.urandom(3 << 20), category="workspace_residual", source_id="big")
+    snapshots: list = []
+    real_snapshot = tsv._confined_snapshot_handle
+    monkeypatch.setattr(tsv, "_confined_snapshot_handle", lambda *a, **k: (snapshots.append(a), real_snapshot(*a, **k))[1])
+
+    def _enospc(*_a, **_k):
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    with monkeypatch.context() as mp:  # a full temp volume does not matter: nothing is copied
+        for name in ("TemporaryDirectory", "mkstemp", "mkdtemp", "NamedTemporaryFile"):
+            mp.setattr(tempfile, name, _enospc)
+        assert evidence_packs.handle_bytes(data, tid, ref["path"], anchor=data) == small
+        assert evidence_packs.handle_info(data, tid, ref["path"], anchor=data)["sha256"] == ref["sha256"]
+    writer = sqlite3.connect(str(tss.container_path_for_task(data, tid)), isolation_level=None)
+    try:  # a writer holding its transaction (and the rollback journal) does not turn the read into "busy"
+        writer.execute("BEGIN IMMEDIATE")
+        writer.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('probe', '1')")
+        assert evidence_packs.handle_bytes(data, tid, ref["path"], anchor=data) == small
+    finally:
+        writer.execute("ROLLBACK")
+        writer.close()
+    assert snapshots == []
+    outside = tmp_path / "other_anchor"
+    outside.mkdir()
+    with pytest.raises(PermissionError, match="escapes"):
+        tsv.confined_container_handle(outside, data, tid, ref["path"])
+
+    if os.name != "nt" and os.geteuid() != 0:  # read-only directory on a lock-less volume: the snapshot path answers
+        sh_dir = tss.container_path_for_task(data, tid).parent
+        monkeypatch.setattr(evidence_packs, "index_tier", lambda _r: store.TIER_NAME)
+        sh_dir.chmod(0o555)
+        try:
+            assert tsv.confined_container_handle(data, data, tid, ref["path"]) == small
+        finally:
+            sh_dir.chmod(0o755)
+        assert len(snapshots) == 1
+
+
 def test_corrupt_shared_chunk_repair_and_streaming_memory(tmp_path):
     import hashlib
     import tracemalloc

@@ -426,7 +426,34 @@ def _wal_identity_or_none(directory: Any, name: str) -> Any:
 def confined_container_handle(
     anchor: Any, root: pathlib.Path, task_id: str, rel_path: str, *, info_only: bool = False,
 ) -> Any:
-    """Read/inspect ``rel_path`` in ``sources.sqlite`` via ``confined_files`` without dropping POSIX locks or copying torn WAL."""
+    """Read/inspect ``rel_path`` in the ``sources.sqlite`` of ``root``, which must lie inside ``anchor``.
+
+    The container is read in place through the ordinary read-only path: nothing is copied or written. Only when
+    that path is refused because the container's directory gives no writable lock (a read-only directory on a
+    lock-less volume) is a verified snapshot of the container read instead.
+    """
+    try:
+        pathlib.Path(root).resolve().relative_to(pathlib.Path(anchor).resolve())
+    except ValueError as exc:
+        raise PermissionError(f"root escapes anchor: {root}") from exc
+    try:
+        info = tss.get_source_info(root, task_id, rel_path)
+        if info is None or row_retired(retired_keys(root, task_id), rel_path, info["sha256"]):
+            return None
+        if info_only:
+            return {"size": int(info["size"]), "sha256": info["sha256"], "loose": False}
+        return tss.get_source_bytes(root, task_id, rel_path)
+    except PermissionError as exc:
+        db_dir = tss.container_path_for_task(root, task_id).parent
+        if exc.errno != errno.EACCES or os.access(db_dir, os.W_OK | os.X_OK):
+            raise _translate_container_error(exc, rel_path) from exc
+    except (OSError, sqlite3.Error, ValueError) as exc:
+        raise _translate_container_error(exc, rel_path) from exc
+    return _confined_snapshot_handle(anchor, root, task_id, rel_path, info_only=info_only)
+
+
+def _confined_snapshot_handle(anchor: Any, root: pathlib.Path, task_id: str, rel_path: str, *, info_only: bool = False) -> Any:
+    """Query a verified copy of a container whose directory cannot hold a lock, through ``confined_files``."""
     from ouroboros.confined_files import confined_directory
     from ouroboros.evidence_packs import EvidenceUnavailable
 
