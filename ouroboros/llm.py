@@ -262,7 +262,7 @@ class LLMClient(
         self._client_api_key: Optional[str] = None
         self._async_client = None
         self._async_client_api_key: Optional[str] = None
-        self._local_clients: Dict[bool, Tuple[int, Any]] = {}
+        self._local_clients: Dict[Tuple[int, bool], Any] = {}  # the built-in server's clients: port, one strict send
         self._remote_clients: Dict[Tuple[str, str, str, Tuple[Tuple[str, str], ...]], Any] = {}
         self._async_remote_clients: Dict[Tuple[str, str, str, Tuple[Tuple[str, str], ...]], Any] = {}
         self._gigachat_clients: Dict[Tuple[str, str, str, str, str, bool], Any] = {}
@@ -430,9 +430,12 @@ class LLMClient(
         no_proxy = no_proxy or transport_no_proxy()
         if use_local:
             turn_state_for_route(model_turn_state, "local")
+            from ouroboros._usage_wait import _CANCEL
             from ouroboros.usage_accounting import adopt_physical_attempt_capture, last_physical_attempt_capture
+            left = threading.Event()  # this caller stopped awaiting: its worker starts no further send for it
 
             def local_call():
+                _CANCEL.set(left)  # in the worker's own context copy, read as ``presend_off_loop``'s (``caller_left``)
                 adopt_physical_attempt_capture(None)
                 role = work_role or model_role  # whose work the send serves (``work_role``)
                 local_kwargs = {"timeout": timeout, **({"model_role": role} if role else {})}
@@ -447,6 +450,7 @@ class LLMClient(
                 try:
                     result, capture = await asyncio.to_thread(local_call)
                 except BaseException as exc:
+                    left.set()  # a cancellation leaves the worker running: it repeats no send (``_execute_candidate``)
                     adopt_physical_attempt_capture(getattr(exc, "physical_attempt_capture", None))
                     raise
                 adopt_physical_attempt_capture(capture)

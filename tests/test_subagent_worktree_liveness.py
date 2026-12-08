@@ -467,7 +467,7 @@ def test_a_deep_survivor_retries_once_in_each_new_process(world, monkeypatch, ki
     held.write_text("held by another process")
     monkeypatch.setattr(sw, "_force_rmtree", lambda _: None)
     monkeypatch.setattr("supervisor.queue.task_settlement_liveness", lambda _: False)
-    monkeypatch.setattr("ouroboros.copy_capture_proof.plain_copy_verdict",  # this test's subject is the survivor
+    monkeypatch.setattr("ouroboros.workspace_residual.plain_copy_verdict",  # this test's subject is the survivor
                         lambda *_a, **_k: {"remove": True, "keep_branch": False, "reason": "no_unique_work"})
     if kind == "snapshot":
         assert sw.prune_execution_snapshots(set(), worktree_root=root, data_dir=data)["removed"] == []

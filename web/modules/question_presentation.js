@@ -241,16 +241,26 @@ export function normalizeQuiz(msg) {
 }
 
 /**
- * A question's stake as its card draws it (`node` a `.chat-quiz-stake`): `At stake:` and the asker's words through
- * `mount` (the chat's Markdown), the label in its own `.chat-quiz-stake-label` so a reader of the card's words
- * (chat_search_words.js) can tell the card's label from what the asker wrote. The card and a search candidate draw it
- * here alike.
+ * A question's stake as its card draws it (`node` a `.chat-quiz-stake`): `At stake:` in its own
+ * `.chat-quiz-stake-label`, so a reader of the card's words (chat_search_words.js) can tell the card's label from what
+ * the asker wrote, and the asker's words, through `mount` (the chat's Markdown) as written: a diagram, list or heading
+ * may open them as anywhere else, and the label leads their first paragraph, else stands above their first block. The
+ * card and a search candidate draw it here alike.
  */
 export function mountQuizStake(node, stake, mount = null) {
-    const label = tr('quiz.at_stake', 'At stake:');
-    if (mount) mount(node, `${label} ${stake}`);
-    else node.textContent = `${label} ${stake}`;
-    labelLead(node, label, 'chat-quiz-stake-label');
+    const words = tr('quiz.at_stake', 'At stake:');
+    if (!mount) {
+        node.textContent = `${words} ${stake}`;
+        labelLead(node, words, 'chat-quiz-stake-label');
+        return;
+    }
+    mount(node, stake);
+    const label = (node.ownerDocument || document).createElement('span');
+    label.className = 'chat-quiz-stake-label';
+    label.textContent = words;
+    let first = node.firstChild;
+    while (first?.nodeType === 3 && !first.data.trim()) first = first.nextSibling;
+    (first?.nodeName === 'P' ? first : node).prepend(label, ' ');
 }
 
 /** The card's `label` leading `node`'s words moves into a span of its own (`className`), the words after it staying. */

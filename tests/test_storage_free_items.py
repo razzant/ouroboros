@@ -90,6 +90,7 @@ def test_an_excluded_or_saved_work_item_is_not_offered_to_the_ordinary_action(co
     root, _repo, wtroot = copies
     (wtroot / "dlg_lost-task_0123456789abcdef").mkdir(parents=True)
     held, live = _copy(copies, "held"), _copy(copies, "live")
+    seed_result(root, "held", {**document("held", "completed"), "artifact_status": "failed"})
     (Path(held.path) / "work.txt").write_text("unsaved\n", encoding="utf-8")
     owner = _owner({"held": False, "live": True, "lost-task": False})
     _preview(owner, root, root.parent)

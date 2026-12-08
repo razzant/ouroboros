@@ -52,6 +52,7 @@ import shlex
 import subprocess
 import threading
 import time
+from stat import S_ISREG
 from typing import Any, Dict, Literal, Optional
 
 from ouroboros.claudexor_startup_failure import (
@@ -168,16 +169,21 @@ def _descriptor_identity() -> Optional[tuple]:
     return (stat.st_ino, stat.st_mtime_ns, stat.st_size)
 
 
-def owned_daemon_provisioned() -> bool:
+def owned_daemon_provisioned(*, strict: bool = False) -> bool:
     """Has the owner ever provisioned the owned daemon? (descriptor exists)
 
     This is the D30 cutover predicate: default daemon discovery prefers the
     owned home exactly from the moment this is True, and the moment is an
     owner action (first login/connect), never a silent boot-time switch.
+    ``strict``: a descriptor that cannot be examined (not merely absent; a
+    file standing where its directory belongs is damage) raises its
+    ``OSError``, unknown rather than unprovisioned.
     """
     try:
-        return owned_descriptor_path().is_file()
-    except OSError:
+        return S_ISREG(owned_descriptor_path().stat().st_mode)
+    except OSError as exc:
+        if strict and not isinstance(exc, FileNotFoundError):
+            raise
         return False
 
 
@@ -1301,7 +1307,8 @@ def owned_engine_version() -> str:
 
 def read_owned_gateway(*, timeout_sec: Optional[float] = None) -> Any:
     """Connect to the owned engine for metadata, without starting or repairing it (owned-only
-    discovery; callers own close(); an attach-only selection records no stop target)."""
+    discovery; callers own close(); an attach-only selection records no stop target). The
+    gateway's ``serving_mode`` is the handshake's: ``recovery_only`` answers, admitting no work yet."""
     from ouroboros.gateways.claudexor import ClaudexorGateway, discover_daemon_at
 
     home = attach_home()
@@ -1309,7 +1316,8 @@ def read_owned_gateway(*, timeout_sec: Optional[float] = None) -> Any:
     gateway = ClaudexorGateway(endpoint)
     try:
         body = gateway.handshake(**({"timeout_sec": timeout_sec} if timeout_sec is not None else {}))
-        if _handshake_serving_mode(body) != "recovery_only":
+        gateway.serving_mode = _handshake_serving_mode(body)
+        if gateway.serving_mode != "recovery_only":
             from ouroboros.harness_program_facts import engine_ready
             engine_ready(gateway)
         if home is None:

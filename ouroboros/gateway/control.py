@@ -325,10 +325,11 @@ def _body_refusal() -> dict:
     return {"error": refusal, "code": MANAGED_BY_DEPLOYMENT} if refusal else {}
 
 
-def rollback_through_door(target: str, *, door: str, request_restart: Callable[[], bool]) -> tuple[int, dict]:
-    """UI and ``vcs_rollback`` (P4-S): lock, resolve, interrupt writers; restore now or defer
-    the store switch until restart exit. Index lock refusal (409 ``restore_not_applied``)
-    does not restart; the aborted-update path decides task readmission."""
+def rollback_through_door(target: str, *, door: str, request_restart: Callable[[], bool],
+                          label: str = "") -> tuple[int, dict]:
+    """UI and ``vcs_rollback`` (P4-S): lock, resolve, interrupt writers; restore now or defer the store switch until
+    restart exit, named by ``label`` (what the person or the mind chose; ``target`` is the commit it previewed). Index
+    lock refusal (409 ``restore_not_applied``) does not restart; the aborted-update path decides task readmission."""
     from supervisor.git_ops import DRIVE_ROOT, REPO_DIR, git_capture, rollback_to_version
     from supervisor.git_ops_reset import IndexLockRefusal, refusal_parts
     from ouroboros.store_switch import HistoryHandoff, reset_profile_refusal, switch_or_reset
@@ -355,8 +356,8 @@ def rollback_through_door(target: str, *, door: str, request_restart: Callable[[
         handoff = HistoryHandoff()
         try:
             ok, msg, deferred = switch_or_reset(
-                DRIVE_ROOT, REPO_DIR, target_sha=target_sha.strip(), target_ref=target, reason=reason, door=door,
-                reset=lambda: rollback_to_version(target_sha, reason=reason), handoff=handoff)
+                DRIVE_ROOT, REPO_DIR, target_sha=target_sha.strip(), target_ref=label or target, reason=reason,
+                door=door, reset=lambda: rollback_to_version(target_sha, reason=reason), handoff=handoff)
         except IndexLockRefusal as exc:
             if not exc.before_tree_effects:
                 raise
@@ -381,25 +382,19 @@ def rollback_through_door(target: str, *, door: str, request_restart: Callable[[
         _release_repo_mutation_lock(lock_fh)
 
 
-def _git_rollback_fenced(request: Request, target: str) -> JSONResponse:
-    """Run the complete restore transaction off the gateway event loop."""
+async def api_git_rollback(request: Request) -> JSONResponse:
+    """Roll back to a commit or tag, then restart: the complete restore transaction runs off the gateway event loop
+    on ``target``, named by ``label`` (what the person chose, the release a row shows)."""
     try:
-        status, payload = rollback_through_door(target, door="ui_rollback", request_restart=lambda: _request_restart(request))
+        body = await request.json()
+        target, label = body.get("target", "").strip(), str(body.get("label") or "").strip()
+        if not target:
+            return json_error("missing target", 400)
+        status, payload = await asyncio.to_thread(rollback_through_door, target, door="ui_rollback", label=label,
+                                                  request_restart=lambda: _request_restart(request))
         return JSONResponse(payload, status_code=status)
     except Exception as exc:
         return json_exception(exc)
-
-
-async def api_git_rollback(request: Request) -> JSONResponse:
-    """Roll back to a specific commit or tag, then restart."""
-    try:
-        body = await request.json()
-        target = body.get("target", "").strip()
-    except Exception as exc:
-        return json_exception(exc)
-    if not target:
-        return json_error("missing target", 400)
-    return await asyncio.to_thread(_git_rollback_fenced, request, target)
 
 
 async def api_git_promote(request: Request) -> JSONResponse:

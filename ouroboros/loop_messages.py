@@ -28,6 +28,7 @@ from ouroboros.utils import sanitize_tool_result_for_log
 
 
 log = logging.getLogger("ouroboros.loop")
+_BINDING = (HOST_CONTEXT_KIND_KEY, HOST_TEXT_SHA_KEY)  # a host row's type and its text's binding
 
 # Closed set of typed source-acknowledgement refusals (never model prose).
 ACK_OWNER_INPUT_UNREAD = "owner_input_unread"
@@ -100,10 +101,11 @@ def _extract_plain_text_from_content(content: Any) -> str:
 
 
 def _append_or_merge_user_message(
-    messages: List[Dict[str, Any]], text: str, *, slot: Any = None, kind: str = "",
+    messages: List[Dict[str, Any]], text: str, *, slot: Any = None, kind: str = "", bound: str = "",
 ) -> None:
-    """Append a user message, merging only when its tail is known unsent (``kind``: typed, never merged)."""
-    _append_or_merge_user_content(messages, text, slot=slot, kind=kind)
+    """Append a user message, merging only when its tail is known unsent (``kind``: typed, never merged; ``bound``:
+    host state that merges as untyped text does and otherwise stands as its typed row, bound to its text)."""
+    _append_or_merge_user_content(messages, text, slot=slot, kind=kind, bound=bound)
 
 
 def transcript_growth_signature(messages: List[Dict[str, Any]]) -> Tuple[int, int]:
@@ -122,6 +124,7 @@ def _evict_stale_image_blocks(messages, *, incoming=0, owner_mode="max"):
 
 def _append_or_merge_user_content(
     messages: List[Dict[str, Any]], content: Any, *, slot: Any = None, kind: str = "", stamp: Any = None,
+    bound: str = "",
 ) -> None:
     """Append user content without flattening multipart blocks.
 
@@ -130,8 +133,15 @@ def _append_or_merge_user_content(
     proves the tail absent; an unknown or sent tail stays intact. ``kind`` types
     the row at delivery (``context_budget.OWNER_WORDS_KIND``): a typed row is its
     own row, and nothing merges into a typed tail, so provenance never has to be
-    recovered from text. ``stamp`` (else ``slot``) receives the eviction's origin.
+    recovered from text. ``stamp`` (else ``slot``) receives the eviction's origin. ``bound``: a host row whose
+    merge is decided as for untyped content; a row of its own is typed and bound to its text (``bound_host_row``),
+    and later text merges into it as into an untyped tail, which it then is again.
     """
+    from ouroboros.context_budget import QUOTE_HANDLES_KIND
+
+    tail = messages[-1] if messages else {}
+    plain = set(tail) <= {"role", "content"} or (  # the one bound kind that merges (``loop_round_limits``)
+        tail.get(HOST_CONTEXT_KIND_KEY) == QUOTE_HANDLES_KIND and set(tail) <= {"role", "content", *_BINDING})
     from ouroboros.transcript_prefix import sanction_rewrite, unsent_in_previous_send
 
     if isinstance(content, list) and any(
@@ -139,11 +149,10 @@ def _append_or_merge_user_content(
         owner_mode = getattr(getattr(stamp or slot, "context_fit_plan", None), "preferred_mode", "max")
         if _evict_stale_image_blocks([*messages, {"content": content}], owner_mode=owner_mode) and (stamp or slot) is not None:
             sanction_rewrite(stamp or slot, "image_eviction")
-    if kind or not (messages and messages[-1].get("role") == "user"
-                    and unsent_in_previous_send(slot, messages[-1])
-                    and set(messages[-1]) <= {"role", "content"}):
+    if kind or not (messages and tail.get("role") == "user" and unsent_in_previous_send(slot, tail) and plain):
         # Typed words, unknown or sent content and any typed tail stay intact (slot-less producers too).
-        messages.append({"role": "user", **({HOST_CONTEXT_KIND_KEY: kind} if kind else {}), "content": content})
+        messages.append(bound_host_row(bound, content) if bound and isinstance(content, str) else
+                        {"role": "user", **({HOST_CONTEXT_KIND_KEY: kind} if kind else {}), "content": content})
         return
     prior = messages[-1].get("content")
     if isinstance(prior, list):
@@ -157,7 +166,7 @@ def _append_or_merge_user_content(
     from ouroboros.context_assembly_trace import move_contributions
 
     prior_row = messages[-1]
-    messages[-1] = {**prior_row, "content": merged}
+    messages[-1] = {**{key: value for key, value in prior_row.items() if key not in _BINDING}, "content": merged}
     move_contributions(slot, prior_row, messages[-1])
 
 
@@ -875,6 +884,70 @@ def _visible_round_text(content: Any, *, strip: bool = True) -> str:
                           and str(b.get("type") or "") not in ("thinking", "reasoning", "redacted_thinking")
                           and b.get("thought") is not True)
     return (content.strip() if strip else content) if isinstance(content, str) else ""
+
+
+def shown_round(author: Any, content: Any, msg: Dict[str, Any], *, replay: bool = False) -> Tuple[Any, Dict[str, Any]]:
+    """``(content, msg)`` for ``_emit_round_progress`` at a model round's first showing: its visible words with a
+    rejected Mermaid diagram repaired once, keyed by the call that wrote them (``mermaid_repair``; ``replay`` only
+    reads its row). ``msg`` and the transcript keep the words as written; a later showing passes them unchanged."""
+    from ouroboros.llm_messages import DISPLAY_KEY
+    from ouroboros.mermaid_repair import delivered_text
+
+    display = msg.get(DISPLAY_KEY)
+    visible = _visible_round_text((display.get("text") or "") if isinstance(display, dict) else content)
+    shown = delivered_text(author, visible, field="progress", replay=replay) if visible else visible
+    return (content, msg) if shown == visible else (shown, {"content": shown})
+
+
+def _round_words(ctx: Any, content: Any, msg: Dict[str, Any], *, replay: bool = False) -> Optional[tuple]:
+    """``shown_round``'s words, or None when their repair's row or shown words can be neither read nor recorded
+    (``mermaid_repair.UNREADABLE``): a round's progress is an optional showing, so no undetermined words are shown, the
+    transcript keeps them as written and the round goes on. A first showing still meets a control that closed
+    meanwhile first (``mermaid_repair.controls_met``); money and authority refusals are never this."""
+    from ouroboros import mermaid_repair
+
+    try:
+        return shown_round(ctx, content, msg, replay=replay)
+    except mermaid_repair.UNREADABLE:
+        log.warning("A round's words are not shown: their Mermaid repair's row is unreadable", exc_info=True)
+        if not replay:
+            mermaid_repair.controls_met(ctx)
+        return None
+
+
+def show_round(limit: Any, content: Any, msg: Dict[str, Any], emit_progress, *, transport_wait: Any = None,
+               emit: Any = None, batch: Any = None) -> Optional[tuple]:
+    """Show a round's words once (``emit``, default ``_emit_round_progress``) as ``shown_round`` gives them, after the
+    caller saved its boundary, then run its ``batch`` (``loop._dispatch_tool_batch``). While a control or refusal the
+    optional repair met holds, nothing shows: the batch closes NOT STARTED, then a Pause parks (after it, or at an
+    interim round's boundary) and the rest propagate. A held or warm park's Resume, or a launch lock an interim round
+    waited for, returns here: the words show as the repair's row left them and the next round goes on. A terminal rail
+    that ends that wait returns its result for the loop, nothing shown. Words no write or read could place are not
+    shown, and the batch runs through its own checks (``_round_words``)."""
+    from ouroboros.budget_pause import BudgetPauseRequested
+    from ouroboros.loop_delivery import _merge_finalization_trace
+    from ouroboros.loop_round_limits import _handle_model_wait_control
+    from ouroboros.model_wait import ModelWaitInterrupted, pause_control_kind
+    from ouroboros.usage_accounting import BillingAuthorityUnavailable, BudgetExceeded, ControlAuthorityUnavailable
+
+    emit = emit or _emit_round_progress
+    try:
+        shown = _round_words(limit.tools._ctx, content, msg)
+    except (ModelWaitInterrupted, BudgetPauseRequested, BudgetExceeded, BillingAuthorityUnavailable,
+            ControlAuthorityUnavailable) as met:
+        if batch is not None:
+            batch(ended_by=met)  # a Pause parks after the closed batch (``post_batch``); the rest propagate
+        elif not (isinstance(met, ModelWaitInterrupted) and pause_control_kind(met)):
+            raise
+        elif ended := _handle_model_wait_control(limit, met, transport_episode=transport_wait):
+            return (*ended[:2], _merge_finalization_trace(limit.llm_trace, ended[2]))
+        if (shown := _round_words(limit.tools._ctx, content, msg, replay=True)) is not None:
+            emit(*shown, emit_progress, limit.llm_trace)
+        return
+    if shown is not None:
+        emit(*shown, emit_progress, limit.llm_trace)
+    if batch is not None:
+        batch()
 
 
 def _emit_round_progress(content: Any, msg: Dict[str, Any], emit_progress, llm_trace: Dict[str, Any]) -> None:

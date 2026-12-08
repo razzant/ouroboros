@@ -484,8 +484,10 @@ def test_update_focus_retains_the_direct_page_and_refuses_one_past_its_bound(tmp
     direct = _chat_history(ctx)
     assert type(direct) is str and direct.startswith("Showing 100 of ")
     assert pj._update_focus(ctx, "Reading the newest conversation", {"reader": "chat_history"}).startswith("OK: focus[root]")
+    from tests._source_store_helpers import read_retained_source_bytes
+
     handle = read_result(normal, "root")["focus"]["source_handle"]
-    assert (normal / "task_results" / "artifacts" / "root" / handle["path"]).read_bytes() == direct.encode("utf-8")
+    assert read_retained_source_bytes(normal, "root", handle) == direct.encode("utf-8")
 
     large, ctx = running_root("large")
     _dialogue.seed(large, live={"chat": [{"ts": _stamp(index), "chat_id": 1, "direction": "out",

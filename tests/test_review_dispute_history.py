@@ -1277,8 +1277,9 @@ def test_a_rejoin_names_only_what_its_dispatched_seats_were_given_and_keeps_its_
     mixed = wave("mixed", [_raw("ran", "m")], rows=[_plan("ran", "m"), _plan("never-sent", "n", parts=("change", "coupling"))])
     paid = rejoin("mixed", mixed)
     assert [b["seat_id"] for b in paid["paid_briefs"]] == ["ran"] and paid["status"] == "complete"
+    from ouroboros import task_source_store as tss
     prompt = next(s for s in ledger.load_record(tmp_path, mixed)["rows"][0]["source_refs"] if s["role"] == "prompt")
-    (tmp_path / "task_results" / "artifacts" / "mixed" / prompt["ref"]["path"]).unlink()
+    tss.delete_source(tmp_path, "mixed", prompt["ref"]["path"])
     gone = rejoin("mixed", mixed)
     assert gone["status"] == "source_unavailable" and not gone.get("paid_briefs")
     assert any(g["source"].get("seat_id") == "ran" for g in gone["gaps"])
@@ -1302,8 +1303,8 @@ def test_a_rejoin_counts_the_ledgers_dispatch_fact_and_the_whole_brief_a_paged_l
     "complete" on the landing's digest alone. Either transport's landing resolves to the same stored brief."""
     from types import SimpleNamespace
 
-    from ouroboros import review_ledger as ledger
-    from ouroboros.artifacts import store_actor_source_bytes, task_artifact_dir_path
+    from ouroboros import review_ledger as ledger, task_source_store as tss
+    from ouroboros.artifacts import store_actor_source_bytes
     from ouroboros.review_history import prepare_history
     from ouroboros.tools.review_brief_coupling import COMPLETE_BRIEF_SOURCE, paged_review_text
     from tests.test_review_ledger import _facts, _plan, _raw
@@ -1340,13 +1341,14 @@ def test_a_rejoin_counts_the_ledgers_dispatch_fact_and_the_whole_brief_a_paged_l
     assert brief["complete_brief"]["sha256"] == page["sha256"] != hashlib.sha256(landing.encode("utf-8")).hexdigest()
     assert brief["complete_brief"]["path"] == page["path"] and brief["complete_brief"]["size"] == len(whole.encode())
     retained = tmp_path / "state" / "headless_tasks" / "paged" / "data"  # the task's own drive keeps the page
-    kept = task_artifact_dir_path(retained, "paged", create=True) / page["path"]
-    kept.parent.mkdir(parents=True, exist_ok=True)
-    (task_artifact_dir_path(tmp_path, "paged") / page["path"]).replace(kept)
+    raw_page = tss.get_source_bytes(tmp_path, "paged", page["path"])
+    assert isinstance(raw_page, bytes)
+    tss.put_source(retained, "paged", page["path"], raw_page, category="context_checkpoints", source_id=COMPLETE_BRIEF_SOURCE)
+    tss.delete_source(tmp_path, "paged", page["path"])
     moved = rejoin()
     assert moved["paid_briefs"][0]["complete_brief"]["sha256"] == page["sha256"]
     assert [g["source"].get("seat_id") for g in moved["gaps"]] == ["older"]
-    kept.unlink()  # gone everywhere now; the landing stays byte-exact
+    tss.delete_source(retained, "paged", page["path"])  # gone everywhere now; the landing stays byte-exact
     gone = rejoin()
     assert gone["status"] == "source_unavailable" and [b["seat_id"] for b in gone.get("paid_briefs") or []] == ["running"]
     assert sorted(g["source"].get("seat_id") for g in gone["gaps"] if g["source"].get("seat_id")) == ["older", "ran"]
@@ -1666,8 +1668,9 @@ def test_a_seat_reads_other_checkouts_rounds_whole_when_its_own_window_holds_the
                                  review_history=[])
     text, manifest = brief["system"], brief.get("manifest") or {}
     if manifest.get("brief_delivery") == "paged":  # the complete brief as the seat reads it (stored under drive_root)
-        text = (drive / "task_results" / "artifacts" / "public-task" / manifest["brief_source"]["path"]).read_text(
-            encoding="utf-8")
+        from ouroboros.artifacts import read_actor_source_bytes
+
+        text = read_actor_source_bytes(drive, "public-task", manifest["brief_source"]).decode("utf-8")
     assert "THERE FINDING" in text, len(text)  # the decision, verbatim in the index, in every reading
     if route == "agent_session":  # the diff paged only where the history this seat receives takes it past the ceiling
         assert manifest["diff_delivery"] == ("paged" if window in ("fits", "sizing") else "inline"), window
@@ -1928,9 +1931,10 @@ def test_every_letter_a_brief_names_has_a_reader_its_seat_can_call(staged_body, 
     else:
         assert brief["manifest"]["native_data_root"] == str(drive)
         blocks = [json.loads(block.split("\n```", 1)[0]) for block in rounds.split("```json\n")[1:]]
-        [read] = [letter["read"] for block in blocks for letter in block.get("letters") or []]
-        assert read["tool"] == "read_file" and (drive / "task_results" / "artifacts" / "public-task" / read[
-            "arguments"]["path"]).read_text(encoding="utf-8") == "THE OTHER CHECKOUT'S LETTER"
+        from ouroboros import task_source_store as tss
+        [letter] = [lt for block in blocks for lt in block.get("letters") or []]
+        read = letter["read"]
+        assert read["tool"] == "read_file" and (tss.get_source_bytes(drive, "public-task", read["arguments"]["path"]) or b"").decode("utf-8") == "THE OTHER CHECKOUT'S LETTER"
 
 
 def test_every_shown_source_shape_gets_the_seats_reader_and_equal_bytes_read_by_the_address_that_opens(tmp_path):

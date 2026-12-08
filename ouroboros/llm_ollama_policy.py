@@ -34,25 +34,30 @@ def thinking_mode_from_show(shown):
     return "named"
 
 
-def tools_from_show(shown, model):
-    """What Ollama's ``/api/show`` for ``model`` (the exact requested tag) states of tools: ``True`` when its
-    ``capabilities`` list ``tools``; ``False`` for a chat model that runs on this server and lists no ``tools``, the
-    one statement a send may withhold its catalogue by (``llm_ollama_wire.payload_for``; Ollama itself refuses a
-    request with tools to such a model); ``None`` (unknown) for no list, an empty or malformed one, a model without
-    ``completion`` (embeddings), and a model whose chat does not run here: a cloud proxy or an answer that states no
-    file of its own (``server_window.ollama_chat_model``, the readiness check's facts), and an explicit cloud
-    reference, which Ollama forwards to its cloud for ``show`` and ``chat`` alike (its own ``:cloud`` and
-    ``:<tag>-cloud`` tags)."""
+def local_chat_model(shown, model):
+    """Whether Ollama's ``/api/show`` for ``model`` (the exact requested tag) is about a chat model that runs on this
+    server: one with a file of its own (``server_window.ollama_chat_model``, the readiness check's facts: no cloud
+    proxy, an architecture, ``completion``), asked by no explicit cloud reference, which Ollama forwards to its cloud
+    for ``show`` and ``chat`` alike (its own ``:cloud`` and ``:<tag>-cloud`` tags)."""
     from ouroboros.server_window import ollama_chat_model
 
+    tag = str(model or "").rpartition(":")[2] if ":" in str(model or "") else ""
+    return ollama_chat_model(shown) and tag != "cloud" and not tag.endswith("-cloud")
+
+
+def tools_from_show(shown, model):
+    """What Ollama's ``/api/show`` for ``model`` (the exact requested tag) states of tools: ``True`` when its
+    ``capabilities`` list ``tools``; ``False`` for a chat model that runs on this server (``local_chat_model``) and
+    lists no ``tools``, the one statement a send may withhold its catalogue by (``llm_ollama_wire.payload_for``; Ollama
+    itself refuses a request with tools to such a model); ``None`` (unknown) for no list, an empty or malformed one, a
+    model without ``completion`` (embeddings), and a model whose chat does not run here."""
     capabilities = shown.get("capabilities") if isinstance(shown, dict) else None
     if not isinstance(capabilities, list) or not capabilities or not all(isinstance(item, str) and item
                                                                          for item in capabilities):
         return None
-    tag = str(model or "").rpartition(":")[2] if ":" in str(model or "") else ""
     if "tools" in capabilities:
         return True
-    return False if ollama_chat_model(shown) and tag != "cloud" and not tag.endswith("-cloud") else None
+    return False if local_chat_model(shown, model) else None
 
 
 def shown_manifest(shown):

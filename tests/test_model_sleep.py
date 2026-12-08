@@ -79,8 +79,8 @@ def test_an_unnamed_mode_sleeps_and_a_named_in_slot_wait_is_unchanged(tmp_path):
     assert armed["reason"] == "sleep_armed" and ctx._model_sleep["wake_at"] and ctx._model_sleep["any_mail"]
     assert ctx._model_sleep["mode"] == armed["mode"] in {"cold", "warm"}
     ctx._model_sleep, ctx._owner_wait_requested = None, ""
-    assert json.loads(_await_messages(ctx, senders=["peer"]))["reason"] == "sleep_armed"
-    assert ctx._model_sleep["senders"] == ["peer"] and not ctx._model_sleep["any_mail"]
+    assert json.loads(_await_messages(ctx, senders=["peer"]))["reason"] == "sleep_armed"  # an older call's list
+    assert ctx._model_sleep["tasks"] == ["peer"] and "senders" not in ctx._model_sleep and not ctx._model_sleep["any_mail"]
     ctx._model_sleep, ctx._owner_wait_requested = None, ""
     bare = json.loads(_await_messages(ctx))
     assert bare["reason"] == "sleep_armed" and ctx._model_sleep["any_mail"] and not ctx._model_sleep["wake_at"]
@@ -143,10 +143,11 @@ def test_selectors_are_validated_and_a_ready_source_answers_at_once(tmp_path):
     assert "not both" in _await_messages(ctx, mode="warm", wake_at="2099-01-01T00:00:00+00:00", wake_after_sec=5)
     chosen = model_sleep.selectors(ctx, senders=["peer-a"], wake_after_sec=60)
     assert chosen["any_mail"] is False and chosen["wake_at"]
-    # Already-terminal selected task: answered at once, nothing armed.
+    # Already-terminal selected task with nothing else to wait on: answered at once, told, nothing armed.
     _result(tmp_path, "child-1", "completed")
     ready = json.loads(_await_messages(ctx, mode="warm", tasks=["child-1"]))
-    assert ready == {"reason": "ready", "woke_by": "task:child-1:completed", "slept": False, "mode": "warm"}
+    assert ready == {"reason": "ready", "woke_by": "task:child-1:completed", "slept": False, "mode": "warm",
+                     "ended": [{"task_id": "child-1", "status": "completed"}]}
     assert not getattr(ctx, "_model_sleep", None)
     # A passed wake time and pending owner words also answer at once.
     past = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(seconds=5)).isoformat()
@@ -169,13 +170,155 @@ def test_a_warm_sleep_wakes_only_on_its_selected_source_and_never_loses_one_land
     assert armed["reason"] == "sleep_armed" and ctx._owner_wait_requested.startswith("sleep:")
     checkpoint = checkpoint_owner_wait(ctx, [{"role": "user", "content": "x"}], {}, {}, 1, [], set())
     assert checkpoint["reason"] == "sleep" and checkpoint["quiz_id"] == ""
-    assert checkpoint["sleep"]["senders"] == ["peer-a"]
+    assert checkpoint["sleep"]["tasks"] == ["peer-a"]
     _mail(tmp_path, "sleeper", "noise", sender="peer-b")          # unselected: stays unread, no wake
     _mail(tmp_path, "sleeper", "tests done", sender="peer-a")     # lands before the park
     assert direct_owner_wait(ctx, checkpoint) == "mail:peer-a"
     from ouroboros.owner_mailbox import OwnerMailboxPeek
 
     assert OwnerMailboxPeek().pending(tmp_path, "sleeper", set(), 1), "nothing was acknowledged by the wake"
+
+
+def test_one_list_a_named_tasks_letter_end_or_host_notice_wakes_and_an_unnamed_tasks_letter_waits(tmp_path):
+    """#4536: a sleep names a task once, in ``tasks``: its letter, its end or the host's notice about it wakes the
+    sleep, and a letter from a task it did not name stays unread (owner 6B). An older call's ``senders`` is read into
+    the same list, each id checked once; an old saved row that named a task only as a sender now wakes on its end too."""
+    from ouroboros import model_sleep
+    from ouroboros.owner_mailbox import write_task_message
+    from ouroboros.tools.control_task_results import _await_messages
+
+    for task_id in ("sleeper", "named", "other"):
+        _result(tmp_path, task_id)
+    ctx = _ctx(tmp_path)
+    assert "tasks: task ghost is unknown" in _await_messages(ctx, mode="warm", senders=["ghost"])
+    armed = json.loads(_await_tool(ctx, mode="warm", tasks=["named"], senders=["named"]))  # the real registry path
+    sleep = ctx._model_sleep
+    assert armed["reason"] == "sleep_armed" and (sleep["tasks"], sleep["any_mail"]) == (["named"], False)
+    assert "senders" not in sleep and "ended" not in armed and armed["senders"].startswith("read as tasks")
+    old = {"mode": "warm", "senders": ["named"], "any_mail": False}  # saved before one list
+    _mail(tmp_path, "sleeper", "noise", sender="other")
+    write_task_message(tmp_path, "the host's word about it", "sleeper", source_task_id="named", provenance="system")
+    assert model_sleep.wake_reason(ctx, sleep) == model_sleep.wake_reason(ctx, old) == "", "only its own letter wakes"
+    _mail(tmp_path, "sleeper", "news", sender="named")
+    assert model_sleep.wake_reason(ctx, sleep) == model_sleep.wake_reason(ctx, old) == "mail:named"
+    noticed, ended = _ctx(tmp_path, task_id="noticed"), _ctx(tmp_path, task_id="ended")
+    write_task_message(tmp_path, "a subtask is silent", "noticed", source_task_id="sub", provenance="system",
+                       work_attention={"kind": "silence", "task_id": "sub", "episode_id": "e1",
+                                       "waiting_for_task_id": "named"})
+    for row in (sleep, old):
+        assert model_sleep.wake_reason(noticed, row) == "work_attention:sub"
+        assert model_sleep.wake_reason(ended, row) == ""
+    _result(tmp_path, "named", "completed")
+    for row in (sleep, old):
+        assert model_sleep.wake_reason(ended, row) == "task:named:completed", row
+
+
+def test_a_named_task_already_ended_is_told_and_the_sleep_arms_on_what_can_still_happen(tmp_path):
+    """#4536, the council's amendment: arming tells a named task that already ended (id and status) and leaves it out
+    of the saved sleep, which arms on what can still happen; with nothing else named left (a wake time beside them is
+    only a net) its end answers at once, as before. Its unread letter still answers at once. A native task wait keeps
+    its own all/any rule."""
+    from ouroboros import model_sleep
+    from ouroboros.tools.control_task_results import _await_messages
+
+    for task_id, status in (("sleeper", "running"), ("done", "completed"), ("lost", "failed"), ("live", "running"),
+                            ("still", "running")):
+        _result(tmp_path, task_id, status)
+    ctx = _ctx(tmp_path)
+    told = [{"task_id": "done", "status": "completed"}, {"task_id": "lost", "status": "failed"}]
+
+    def arm(**selected):
+        ctx._model_sleep, ctx._owner_wait_requested = None, ""
+        return json.loads(_await_messages(ctx, mode="warm", **selected))
+
+    armed = arm(tasks=["done", "live", "lost"])
+    assert armed["reason"] == "sleep_armed" and armed["ended"] == told and "read their results" in armed["note"]
+    assert ctx._model_sleep["tasks"] == ["live"] and ctx._model_sleep["any_mail"] is False
+    assert model_sleep.wake_reason(ctx, ctx._model_sleep) == "", "an end it was told never wakes the sleep"
+    _result(tmp_path, "live", "completed")
+    assert model_sleep.wake_reason(ctx, ctx._model_sleep) == "task:live:completed", "an end while asleep wakes it"
+    timed = arm(tasks=["done"], wake_after_sec=600)  # a clock beside the named tasks is a net, not something left
+    assert timed == {"reason": "ready", "woke_by": "task:done:completed", "slept": False, "mode": "warm",
+                     "ended": told[:1]} and not ctx._model_sleep
+    timed = arm(tasks=["done", "still"], wake_after_sec=600)
+    assert timed["reason"] == "sleep_armed" and timed["ended"] == told[:1]
+    assert ctx._model_sleep["tasks"] == ["still"] and ctx._model_sleep["wake_at"] and not ctx._model_sleep["any_mail"]
+    assert arm(tasks=["done", "lost"]) == {"reason": "ready", "woke_by": "task:done:completed", "slept": False,
+                                           "mode": "warm", "ended": told}, "nothing left: the end answers at once"
+    assert not ctx._model_sleep
+    _mail(tmp_path, "sleeper", "last words", sender="done")
+    lettered = arm(tasks=["done", "still"])
+    assert (lettered["reason"], lettered["woke_by"], lettered["ended"]) == ("ready", "mail:done", told[:1])
+    waiter = _ctx(tmp_path, task_id="waiter")  # an empty mailbox: a task wait wakes on any mail
+    native = {"tasks": ["lost", "still"], "any_mail": True, "task_wait": {"mode": "all_terminal", "task_ids": []}}
+    armed = model_sleep.request_sleep(waiter, native, model_sleep.MODE_WARM)
+    assert armed["reason"] == "sleep_armed" and "ended" not in armed and waiter._model_sleep["tasks"] == ["lost", "still"]
+
+
+def test_every_named_task_ended_by_its_effective_result_answers_at_once_while_its_index_says_it_runs(tmp_path):
+    """#4536: when every named task has ended, the effective result that said so answers the sleep at once, also while
+    the indexed status still reads the canonical row (a child's settled replica over a row that says it runs): an answer
+    never lists a task as ended while the sleep it arms still waits on it (Astra B8, Fable F6)."""
+    from ouroboros.tools.control_task_results import _await_messages
+
+    child_drive = tmp_path / "state" / "headless_tasks" / "forked" / "data"
+    child_drive.mkdir(parents=True)
+    _result(tmp_path, "sleeper")
+    _result(tmp_path, "forked", "running", child_drive_root=str(child_drive))
+    _result(child_drive, "forked", "completed", result="settled in its own drive")
+    ctx = _ctx(tmp_path)
+    answer = json.loads(_await_messages(ctx, mode="warm", tasks=["forked"]))
+    assert answer == {"reason": "ready", "woke_by": "task:forked:completed", "slept": False, "mode": "warm",
+                      "ended": [{"task_id": "forked", "status": "completed"}]}, answer
+    assert not getattr(ctx, "_model_sleep", None)
+
+
+def test_the_arming_answer_says_the_sleep_as_the_work_line_does_and_a_cold_root_gives_its_folders_turn_up(
+        tmp_path, monkeypatch):
+    """One wording (#4536): the armed answer says what wakes the sleep in the work line's clauses, a task named by the
+    id the mind gave it ("Selected mail wakes you" is gone). A root's cold sleep says its recorded folder's turn goes
+    with its process (``gives_up``), a root's retry too: its lineage, not its physical id, makes it a root; a warm
+    sleep, a helper's sleep, a root without a recorded folder and a turn on the conversation lane, which holds no
+    folder's turn (Astra r2 Important #2), say nothing of it."""
+    from ouroboros import model_sleep
+    from ouroboros.tools.control_task_results import _await_messages
+
+    for task_id in ("sleeper", "named", "other"):
+        _result(tmp_path, task_id)
+    ctx = _ctx(tmp_path)
+    monkeypatch.setattr(model_sleep, "cold_blockers", lambda _ctx, **_kw: [])
+
+    def note(**selected):
+        ctx._model_sleep, ctx._owner_wait_requested = None, ""
+        armed = json.loads(_await_messages(ctx, **selected))
+        assert armed["reason"] == "sleep_armed", armed
+        return armed["note"] + armed.get("gives_up", "")
+
+    later = "2099-01-01T00:00:00+00:00"
+    assert f"Sleeping until “named” writes or finishes or {later}; owner input" in note(mode="warm", tasks=["named"],
+                                                                                         wake_at=later)
+    assert "Sleeping until one of 2 tasks writes or finishes; owner input" in note(mode="warm", tasks=["named", "other"])
+    assert "Sleeping until a message arrives; owner input" in note(mode="warm")
+    folder = f"The turn in your folder {tmp_path / 'folder'} goes with this process"
+    assert not any(folder in note(mode=mode, tasks=["named"]) or "Selected mail" in note(mode=mode, tasks=["named"])
+                   for mode in ("warm", "cold")), "no recorded folder: nothing to give up"
+    ctx.project_id, ctx.workspace_root, ctx.workspace_mode = "room-a", str(tmp_path / "folder"), "external"
+    assert folder in note(mode="cold", tasks=["named"]) and folder not in note(mode="warm", tasks=["named"])
+    ctx.task_metadata["_execution_owner"] = {"kind": "direct", "lane": "conversation"}
+    assert folder not in note(mode="cold", tasks=["named"]), "a conversation-lane turn holds no folder's turn"
+    ctx.task_metadata["_execution_owner"] = {"kind": "pooled", "lane": "project"}
+    assert folder in note(mode="cold", tasks=["named"]), "a pooled root's does"
+    del ctx.task_metadata["_execution_owner"]
+    closed = "If your work ends while you sleep, you are closed with it"
+    ctx.task_id, ctx.root_task_id = "sleeper-2", "sleeper"  # a restored retry of the root: a new physical id
+    ctx.task_metadata.update(root_task_id="sleeper", delegation_role="root", original_task_id="sleeper",
+                             timeout_retry_from="sleeper")
+    _result(tmp_path, "sleeper-2")
+    retried = note(mode="cold")
+    assert folder in retried and closed not in retried, "a root's retry is a root"
+    ctx.task_metadata = {"root_task_id": "sleeper", "parent_task_id": "sleeper", "delegation_role": "subagent"}
+    assert folder not in note(mode="cold", tasks=["named"]), "a helper's tree holds its root's folder"
+    assert closed in note(mode="cold") and folder not in note(mode="cold"), "a helper that named nothing"
 
 
 def test_a_named_warm_sleep_saves_its_timeout_sec_and_that_time_wakes_the_park(tmp_path):
@@ -195,6 +338,30 @@ def test_a_named_warm_sleep_saves_its_timeout_sec_and_that_time_wakes_the_park(t
     assert saved["sleep"]["wake_at"] == saved["wait_deadline_at"] == wake_at
     assert saved["sleep"]["tasks"] == ["child"] and saved["sleep"]["mode"] == "warm"
     assert direct_owner_wait(ctx, checkpoint) == "timeout", "the selected child still runs: only the time wakes it"
+
+
+def test_a_cold_wake_says_when_it_was_ready_granted_and_started_and_a_missing_time_stays_unsaid():
+    """A cold return names when its wake became ready, was granted and the work started; the wait for a turn after
+    readiness is said apart from the sleep. A time it does not know is not said, never invented; a warm wake passes
+    none and reads as before."""
+    from ouroboros import model_sleep
+
+    at = 1_790_000_000.0
+    iso = [datetime.datetime.fromtimestamp(at + delta, datetime.timezone.utc).isoformat(timespec="seconds")
+           for delta in (0, 2, 300)]
+    whole = model_sleep.wake_notice({"mode": "cold"}, "mail:peer", 3600.0, ready_at=at, granted_at=at + 2,
+                                    started_at=at + 300)["content"]
+    assert (f"You slept 3600s (cold) and were woken by mail from peer. The wake became ready at {iso[0]} and was granted "
+            f"at {iso[1]}. Your work started at {iso[2]}: you waited 300s for your turn after the wake was ready. Mail you "
+            "did not select") in whole
+    unready = model_sleep.wake_notice({"mode": "cold"}, "", 60.0, by={"actor": "owner"}, ready_at=None,
+                                      granted_at=at + 2, started_at=at + 300)["content"]
+    assert f"The wake was granted at {iso[1]}. Your work started at {iso[2]}. Mail" in unready
+    assert "became ready" not in unready and "your turn" not in unready
+    warm = model_sleep.wake_notice({"mode": "warm"}, "timeout", 5.0)["content"]
+    assert warm.startswith("[SYSTEM NOTICE]\nYou slept 5s (warm) and were woken by the wake time you chose. Mail you did")
+    assert model_sleep.wake_notice({"mode": "cold"}, "timeout", 5.0, ready_at=0, granted_at="soon")["content"] == (
+        model_sleep.wake_notice({"mode": "cold"}, "timeout", 5.0)["content"]), "nothing known: nothing said"
 
 
 def test_an_owner_pause_or_stop_control_is_never_filtered(tmp_path):
@@ -312,7 +479,7 @@ def test_a_cold_sleep_parks_exactly_and_only_its_own_readiness_wakes_it(tmp_path
     monkeypatch.setattr(state, "budget_remaining", lambda _st, **_k: 5.0)
     _result(tmp_path, "peer-a")
     row = _cold_park(tmp_path, monkeypatch, workers, senders=["peer-a"])
-    assert row["reason"] == "sleep" and row["sleep"]["senders"] == ["peer-a"] and "sleep_seen" in row
+    assert row["reason"] == "sleep" and row["sleep"]["tasks"] == ["peer-a"] and "sleep_seen" in row
     parked = workers.PENDING[0]
     assert parked["_budget_pause"]["reason"] == "sleep" and parked["_budget_pause"]["scope"] == "task"
     assert wake_ready_sleepers(queue) == [], "nothing selected has happened yet"
@@ -685,23 +852,25 @@ def test_cold_clock_is_recorded_after_read_failure_but_owner_pause_still_vetoes(
 
 
 @pytest.mark.parametrize("status,expected", [("running", ""), ("completed", "task:selected:completed")])
-def test_selected_status_poll_never_reads_task_bodies(tmp_path, monkeypatch, status, expected):
+def test_a_live_selected_id_costs_its_status_column_and_a_final_one_its_effective_result(tmp_path, monkeypatch,
+                                                                                          status, expected):
+    """One indexed status read answers for every named id; only an id that column calls final is confirmed through
+    its effective result, the one body read a poll takes (#4536 D4): a live id never reads its evidence."""
     import sqlite3
     from contextlib import contextmanager
-    from ouroboros import model_sleep, owner_wait, task_store
+    from ouroboros import model_sleep, owner_wait, task_status, task_store
     from supervisor.sleep_wake import _readiness
 
     _result(tmp_path, "selected", status, result="large evidence" * 10000)
     _result(tmp_path, "other", "running")
-    original = task_store.open_store
-    reads = []
+    original, effective = task_store.open_store, task_status.load_effective_task_result
+    reads, confirmed = [], []
 
     @contextmanager
     def observed(*args, **kwargs):
         with original(*args, **kwargs) as txn:
             def authorize(action, table, column, _db, _trigger):
                 if action == sqlite3.SQLITE_READ:
-                    assert table != "task_bodies", "readiness needs status, never evidence"
                     reads.append((table, column))
                 return sqlite3.SQLITE_OK
             txn.conn.set_authorizer(authorize)
@@ -711,12 +880,41 @@ def test_selected_status_poll_never_reads_task_bodies(tmp_path, monkeypatch, sta
                 txn.conn.set_authorizer(lambda *_args: sqlite3.SQLITE_OK)
 
     monkeypatch.setattr(task_store, "open_store", observed)
+    monkeypatch.setattr(task_status, "load_effective_task_result",
+                        lambda root, task_id, **kw: confirmed.append(task_id) or effective(root, task_id, **kw))
     chosen = {"tasks": ["other", "selected"]}
     ctx = _ctx(tmp_path)
     assert model_sleep.wake_reason(ctx, chosen) == expected
     assert owner_wait._sleep_wake(ctx, {"sleep": chosen}) == expected
     assert _readiness(SimpleNamespace(DRIVE_ROOT=tmp_path), {"id": "sleeper"}, {"sleep": chosen}) == expected
     assert ("tasks", "status") in reads
+    assert confirmed == (["selected"] * 3 if expected else []), "a live id is never read past its status column"
+    assert any(table == "task_bodies" for table, _column in reads) is bool(expected)
+
+
+def test_a_named_tasks_end_waits_for_its_files_and_an_interrupted_one_follows_its_retry(tmp_path):
+    """#4536 D4 (#3747): a named task has ended once its effective result settled, as wait_task reads it. A child
+    whose files are still being captured reads running though its column says completed: no reader wakes on the
+    bare column; once captured, each does. An interrupted predecessor follows its retry, live or ended."""
+    from ouroboros import model_sleep, owner_wait, task_store
+    from supervisor.sleep_wake import _readiness
+
+    ctx, workspace = _ctx(tmp_path), str(tmp_path / "workspace")
+
+    def readers(chosen):  # the warm poll, the cold pass and the arming check read one rule
+        return {model_sleep.wake_reason(ctx, chosen), owner_wait._sleep_wake(ctx, {"sleep": chosen}),
+                _readiness(SimpleNamespace(DRIVE_ROOT=tmp_path), {"id": "sleeper"}, {"sleep": chosen})}
+
+    _result(tmp_path, "child", "completed", workspace_root=workspace, artifact_status="finalizing")
+    assert task_store.task_versions(tmp_path, ["child"])["child"][1] == "completed", "the column alone says ended"
+    assert readers({"tasks": ["child"]}) == {""}, "its files are still being captured"
+    _result(tmp_path, "child", "completed", workspace_root=workspace, artifact_status="ready")
+    assert readers({"tasks": ["child"]}) == {"task:child:completed"}
+    _result(tmp_path, "old", "interrupted", superseded_by="new", retry_task_id="new")
+    _result(tmp_path, "new", "running", supersedes_task_id="old", original_task_id="old", timeout_retry_from="old")
+    assert readers({"tasks": ["old"]}) == {""}, "its retry still runs"
+    _result(tmp_path, "new", "completed", supersedes_task_id="old", original_task_id="old", timeout_retry_from="old")
+    assert readers({"tasks": ["old"]}) == {"task:old:completed"}, "the end its retry reached"
 
 
 def test_busy_sleep_poll_logs_one_traceback_then_counts_and_resets(tmp_path, monkeypatch, caplog):
@@ -937,7 +1135,16 @@ def test_a_second_cold_sleep_after_a_consumed_explicit_resume_wakes_once_and_res
     assert round_after_wake == limit_ctx.round_idx
     assert [m["content"] for m in woken_messages if m.get("tool_call_id") == "call_step"] == ["completed_once"]
     assert len([m for m in woken_messages if m.get("tool_call_id") == "call_b"]) == 1
-    assert ("the wake time you chose" if source == "time" else "mail from peer-a") in woken_messages[-1]["content"]
+    notice = woken_messages[-1]["content"]
+    assert ("the wake time you chose" if source == "time" else "mail from peer-a") in notice
+    # The times the return passed through (readiness observed, the grant, the work's start), from the pause row itself;
+    # the sleep is measured to readiness and the turn after it said apart.
+    row, iso = budget_pause.budget_pause_row(tmp_path, "sleeper"), lambda at: datetime.datetime.fromtimestamp(
+        at, datetime.timezone.utc).isoformat(timespec="seconds")
+    ready, granted, started = row["sleep_ready"]["observed_at"], row["grant"]["granted_at_ts"], row["grant"]["consumed_at"]
+    assert f"You slept {max(0.0, ready - row['paused_at']):.0f}s (cold)" in notice, notice
+    assert (f"The wake became ready at {iso(ready)} and was granted at {iso(granted)}. Your work started at {iso(started)}: "
+            f"you waited {started - ready:.0f}s for your turn after the wake was ready.") in notice, notice
     with pytest.raises(ValueError):
         budget_pause.load_budget_pause(ctx, handoff)
 

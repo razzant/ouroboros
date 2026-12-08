@@ -233,10 +233,15 @@ def test_packed_source_is_checked_before_materialization(tmp_path, monkeypatch):
     locator = _focus_ref()
     base = task_artifact_dir_path(tmp_path, locator["task_id"])
     assert not (base / locator["path"]).exists()
-    monkeypatch.setattr(evidence_packs, "packed_handle_names", lambda *_: [Path(locator["path"]).name])
-    monkeypatch.setattr(evidence_packs, "materialize_handle", lambda *_: pytest.fail("must decide before restoring"))
+    from ouroboros.task_source_views import search_virtual_sources
+
+    evidence_packs.packs_dir(tmp_path).mkdir(parents=True)
+    name = Path(locator["path"]).name
+    monkeypatch.setattr(evidence_packs, "packed_handle_packs", lambda *_a, **_k: {name: "observability/packs/x.xz"})
+    monkeypatch.setattr(evidence_packs, "handle_info", lambda *_a, **_k: {"size": 3, "sha256": "0" * 64, "loose": False})
+    monkeypatch.setattr(evidence_packs, "handle_bytes", lambda *_a, **_k: pytest.fail("must decide before reading"))
     check = _runtime_data_read_check(_actor(tmp_path, "child"), root="artifact_store")
-    evidence_packs.materialize_tree(base, path_allowed=lambda path: not check(path))
+    assert search_virtual_sources(base, "x", regex=False, path_allowed=lambda path: not check(path))[0] == []
 
 
 def test_selection_reader_uses_receiver_scope_and_narrowed_profile(tmp_path, monkeypatch):

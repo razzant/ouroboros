@@ -104,7 +104,7 @@ function mainPage(t, { fetchImpl, observedQuestion = () => null, ...options } = 
         insert(bubble);
         return bubble;
     };
-    const calls = { sync: [], connect: [], inserted: [], stamps: [], mounted: [], authority: [], revealed: [], reading: 0 };
+    const calls = { sync: [], connect: [], inserted: [], stamps: [], mounted: [], authority: [], revealed: [], addressed: [], reading: 0 };
     // The reading owner's rest (chat_reading_position.js): its tasks run on `rest()`; a node is unseen outside 60..560.
     const rests = new Set();
     const reading = { claim: () => { calls.reading += 1; }, stick: true,
@@ -114,7 +114,7 @@ function mainPage(t, { fetchImpl, observedQuestion = () => null, ...options } = 
     // The question owner's surface the navigator uses (chat_decision.js), recorded.
     const owner = { syncCurrentQuestions: (...args) => calls.sync.push(args), setConnected: value => calls.connect.push(value),
         appendQuestionPointer: (row, authority) => { calls.mounted.push(row); calls.authority.push(authority); card(row); return true; },
-        observedQuestion };
+        addressQuestion: (taskId, quizId) => calls.addressed.push([taskId, quizId]), observedQuestion };
     waiting = createMainWaiting({ page, messagesDiv: feed, toolbar,
         insertMessageNode: node => { calls.inserted.push(node); return insert(node); },
         stampNodeTimestamp: (node, raw, opts) => { calls.stamps.push(raw); return stampNodeTimestamp(node, raw, opts); },
@@ -1095,4 +1095,21 @@ test('Main paints the selected wake name, never a stale stamp, and keeps the nei
         assert.equal(find(main.actionNode('literal'), node => node.dataset.resumeRun === '1'), resume);
         assert.equal(resume.disabled, false);
     }
+});
+
+test('a question the pill lands on, mounted before or by the press, asks its owner for its row; an action does not', async t => {
+    // chat_decision.addressQuestion reads the detail only for a copy that names no row yet (web/tests/chat_decision.test.js).
+    const main = mainPage(t);
+    main.filler('2020-01-01T08:00:00Z');
+    main.card(question('loaded', { ts: '2020-01-01T09:00:00Z' }));
+    main.filler('2020-01-01T12:00:00Z');
+    main.feed.scrollTop = 2 * ROW;
+    const later = question('later', { ts: '2020-01-01T10:00:00Z' });
+    main.waiting.snapshot(census({ questions: [question('loaded', { ts: '2020-01-01T09:00:00Z' }), later],
+        actions: [action('paused')] }));
+    await main.press();
+    await main.press();
+    await main.press();
+    assert.deepEqual(main.calls.mounted, [later], 'the off-window copy mounts on its press');
+    assert.deepEqual(main.calls.addressed, [['task-1', 'loaded'], ['task-1', 'later']]);
 });

@@ -49,7 +49,7 @@ from contextvars import ContextVar
 from functools import partial
 from typing import Any, Callable, Dict, List, NamedTuple, Optional, Sequence, Tuple
 
-from ouroboros import evidence_packs, store, store_bindings, store_import, usage_store
+from ouroboros import confined_files as cf, evidence_packs, store, store_bindings, store_import, task_source_export, task_source_store, usage_store  # noqa: F401
 from ouroboros.git_selection import selected_git
 from ouroboros.store import EXPORTING, GENERATION_KEY, PUBLISHED, RETIRED, supervisor_row, utc_stamp as _stamp
 from ouroboros.usage_ledger import LEDGER_REL, UsageAccountingError
@@ -62,6 +62,7 @@ RECEIPT_REL = pathlib.Path("state/switch_receipt.json")
 PROGRESS_REL = pathlib.Path("state/switch_progress.json")
 DOORS = ("ui_rollback", "vcs_rollback", "boot_smoke_rollback", "update_replace")
 _NOTICE_PHASES = ("refused", "switch_failed", "switch_not_performed")
+_HANDOFF_STRICT_CONTAINERS: ContextVar[bool] = ContextVar("handoff_strict_containers", default=True)
 Owner = Callable[[Dict[str, Any]], Tuple[bool, str]]
 
 
@@ -205,11 +206,32 @@ def _write_receipt(root: pathlib.Path, receipt: Dict[str, Any]) -> None:
         pass  # a retired or absent store: the file is the receipt
 
 
+_MISSING_OBJ_MARKERS = (
+    "does not exist in",
+    "Not a valid object name",
+    "exists on disk, but not in",
+    "Invalid object name",
+)
+
+
+def _target_file_bytes_probe(repo_dir: Any, sha: str, rel: str) -> Tuple[str, Optional[bytes]]:
+    """Return ``('present', bytes) | ('absent', None) | ('unknown', None)`` for ``sha:rel``."""
+    try:
+        result = subprocess.run([selected_git(), "cat-file", "-p", f"{sha}:{rel}"], cwd=str(repo_dir), capture_output=True,
+                                env={**os.environ, "LC_ALL": "C", "LANG": "C"}, timeout=30)
+    except (subprocess.TimeoutExpired, OSError):
+        return "unknown", None
+    if result.returncode == 0:
+        return "present", result.stdout
+    err = result.stderr.decode("utf-8", "replace")
+    if any(marker in err for marker in _MISSING_OBJ_MARKERS):
+        return "absent", None
+    return "unknown", None
+
+
 def target_file_bytes(repo_dir: Any, sha: str, rel: str) -> Optional[bytes]:
     """The bytes of ``rel`` in the target commit, ``None`` when the target lacks it."""
-    result = subprocess.run([selected_git(), "cat-file", "-p", f"{sha}:{rel}"], cwd=str(repo_dir), capture_output=True,
-                            env={**os.environ, "LC_ALL": "C", "LANG": "C"})
-    return result.stdout if result.returncode == 0 else None
+    return _target_file_bytes_probe(repo_dir, sha, rel)[1]
 
 
 def switch_needs(repo_dir: Any, target_sha: str) -> Dict[str, bool]:
@@ -238,6 +260,73 @@ def lacks_bindings_reader(repo_dir: Any, target_sha: str) -> bool:
     refuse every recovery point before it); a failed export of bindings refuses the switch at every door, as a
     store that cannot be handed off does, and an install that never had one writes nothing and proceeds."""
     return target_file_bytes(repo_dir, target_sha, "ouroboros/store_bindings.py") is None
+
+
+def _source_container_reader_state(repo_dir: Any, target_sha: str) -> str:
+    return _target_file_bytes_probe(repo_dir, target_sha, "ouroboros/task_source_store.py")[0]
+
+
+def lacks_source_container_reader(repo_dir: Any, target_sha: str) -> bool:
+    """Whether ``target_sha`` lacks ``task_source_store.py`` (false on git probe timeout/unknown)."""
+    return _source_container_reader_state(repo_dir, target_sha) == "absent"
+
+
+def _seam_needs_container_export(repo_dir: Any, target_sha: str, needs: Dict[str, bool]) -> bool:
+    """The seam's reading of the probe: "absent", or "unknown" for a target already lacking another store (a target
+    that old has no container reader either); an "unknown" probe alone exports nothing and refuses nothing."""
+    state = _source_container_reader_state(repo_dir, target_sha)
+    return state == "absent" or (state == "unknown" and any(needs.values()))
+
+
+def _checkout_lacks_reader(repo_dir: Any, head: str) -> bool:
+    """Whether the checked-out tree cannot read containers: the probe of ``head``, and the working tree's own file
+    when the probe cannot tell or HEAD is unreadable."""
+    state = _source_container_reader_state(repo_dir, head) if head else "unknown"
+    if state != "unknown":
+        return state == "absent"
+    try:
+        return not (pathlib.Path(repo_dir) / "ouroboros" / "task_source_store.py").is_file()
+    except OSError:
+        return False
+
+
+def _record_skipped(root: pathlib.Path, step: str, skipped: Sequence[Dict[str, str]]) -> None:
+    """Containers passed over by an export or a seal: a loud log line and a ``supervisor_row``, never a refusal."""
+    if skipped:
+        log.critical("Source containers skipped by the %s for the older body (their bytes stay on disk): %s", step, skipped)
+        supervisor_row(root, "source_containers_export_failed", {"step": step, "skipped_containers": list(skipped)})
+
+
+def _export_drive_roots(root: pathlib.Path) -> List[pathlib.Path]:
+    """The root and every own child drive (``store_import.descendant_drives``, the walk the hand-off uses)."""
+    return [pathlib.Path(root), *store_import.descendant_drives(root)]
+
+
+def _export_source_containers(root: pathlib.Path, *, check_space: bool = False) -> Dict[str, Any]:
+    drive_roots = _export_drive_roots(root)
+    if check_space:  # each drive's bytes are charged to the volume its task_results/artifacts really is on
+        volumes: Dict[Any, List[Any]] = {}
+        for drive in drive_roots:
+            need_bytes = task_source_export.container_pending_restore_bytes(
+                [drive], categories=(task_source_export.CHECKPOINT_CATEGORY,))
+            where = pathlib.Path(drive) / "task_results" / "artifacts"
+            where = where if where.is_dir() else pathlib.Path(drive)
+            try:
+                volume: Any = where.stat().st_dev
+            except OSError:
+                volume = str(where)
+            volumes.setdefault(volume, [where, 0])[1] += need_bytes
+        for where, need_bytes in volumes.values():
+            try:
+                free = shutil.disk_usage(where).free
+            except OSError:
+                free = need_bytes
+            if free < need_bytes:
+                raise OSError(f"free space {free} below container restore {need_bytes} bytes")
+    report = {"packs": 0, "handles": 0, "bytes": 0}
+    task_source_export.materialize_containers_for_older_body(drive_roots, report)
+    _record_skipped(pathlib.Path(root), "export", report.get("skipped_containers") or ())
+    return {"status": "restored", **report}
 
 
 def _bindings_refused(door: str, exc: BaseException) -> UnappliedSwitch:
@@ -345,8 +434,20 @@ def switch_or_reset(root: Any, repo_dir: Any, *, target_sha: str, target_ref: st
         except Exception as exc:
             log.warning("Task bindings not exported; the %s switch is refused", door, exc_info=True)
             return _bindings_refused(door, exc)
+    needs_container_export = lacks_source_container_reader(repo_dir, target_sha)
+    if needs_container_export:
+        try:
+            _export_source_containers(root, check_space=True)
+        except (OSError, sqlite3.Error, ValueError, evidence_packs.EvidenceCorrupt) as exc:
+            _abandon_bindings(root, bindings_out)
+            return UnappliedSwitch(False, f"switch refused: source containers could not be restored ({type(exc).__name__}: {exc})", False)
     handoff = handoff if handoff is not None else current_history_handoff()
-    if refusal := handoff.prepare(root) or _hand_off_stores(root):
+    strict_tok = _HANDOFF_STRICT_CONTAINERS.set(needs_container_export)
+    try:
+        handoff_refusal = handoff.prepare(root) or _hand_off_stores(root)
+    finally:
+        _HANDOFF_STRICT_CONTAINERS.reset(strict_tok)
+    if refusal := handoff_refusal:
         handoff.resume_inline(restored=True)  # the checkout never ran
         _abandon_bindings(root, bindings_out)
         return UnappliedSwitch(False, f"switch refused: a store could not be handed off ({refusal})", False)
@@ -360,6 +461,8 @@ def switch_or_reset(root: Any, repo_dir: Any, *, target_sha: str, target_ref: st
         raise
     ok, message = outcome
     handoff.checkout_confirmed = ok
+    if ok and repo_dir and not needs_container_export and _checkout_lacks_reader(repo_dir, ""):  # the probe could not tell
+        _export_containers_for_checkout(root, target_sha)
     if not ok and getattr(outcome, "before_tree_effects", False):
         handoff.resume_inline(restored=True)
         _abandon_bindings(root, bindings_out)
@@ -428,29 +531,33 @@ def _export_wake_transitions(root: pathlib.Path) -> Dict[str, Any]:
         return {"status": "failed", "error": f"{type(exc).__name__}: {exc}"}
 
 
-def _hand_off_stores(root: pathlib.Path) -> str:
+def _hand_off_stores(root: pathlib.Path, *, strict_containers: Optional[bool] = None) -> str:
     """Return the root and its retained drives to compatible journal and Project lock formats."""
     try:
         from ouroboros import dialogue_store, evidence_packer, project_registry_recovery, store_journal
 
+        strict = _HANDOFF_STRICT_CONTAINERS.get() if strict_containers is None else bool(strict_containers)
         for drive in (root, *store_import.descendant_drives(root)):
             project_registry_recovery.hand_off(drive)
             store.hand_off(drive)
             dialogue_store.hand_off(drive)
+            if strict:  # a body without the container reader gets no WAL file; a newer body reads WAL as is
+                _record_skipped(root, "seal", task_source_export.seal_all_containers(drive, strict=True))
             store_journal.prepare_evidence_index(drive, handoff=True)  # a rebuildable cache: never refuses
             if drive != root:
                 evidence_packer.enroll_observed_child(drive, canonical=root)
         usage_store.hand_off(root)
-    except (OSError, sqlite3.OperationalError, store.StoreError, UsageAccountingError) as exc:
+    except (OSError, sqlite3.Error, store.StoreError, UsageAccountingError, ValueError) as exc:
         return f"{type(exc).__name__}: {exc}"
     return ""
 
 
 def next_engine_pin(repo_dir: Any, target_sha: str):
-    """The engine pin the next generation selects, read from the target as a bound candidate."""
+    """The engine pin the next generation selects, read from the target as a bound candidate (none without a target:
+    an empty revision would read the index); a live dialog reads it through ``update_impact._pin_at``, same parser."""
     from ouroboros.claudexor_runtime import _PIN_FILENAME, load_runtime_pin
 
-    raw = target_file_bytes(repo_dir, target_sha, "ouroboros/" + _PIN_FILENAME)
+    raw = target_file_bytes(repo_dir, target_sha, "ouroboros/" + _PIN_FILENAME) if target_sha else None
     return None if raw is None else load_runtime_pin(data=raw)
 
 
@@ -500,8 +607,11 @@ def _unbound(recorded: str, intent: Dict[str, Any], what: str) -> Optional[Tuple
 
 def rev_parse(repo_dir: Any, ref: str) -> str:
     """The commit ``ref`` names in ``repo_dir``, ``""`` when it names none."""
-    result = subprocess.run([selected_git(), "rev-parse", "--verify", f"{ref}^{{commit}}"], cwd=str(repo_dir),
-                            capture_output=True, text=True, env={**os.environ, "LC_ALL": "C", "LANG": "C"})
+    try:
+        result = subprocess.run([selected_git(), "rev-parse", "--verify", f"{ref}^{{commit}}"], cwd=str(repo_dir),
+                                capture_output=True, text=True, env={**os.environ, "LC_ALL": "C", "LANG": "C"}, timeout=30)
+    except subprocess.TimeoutExpired:
+        return ""
     return result.stdout.strip() if result.returncode == 0 else ""
 
 
@@ -552,7 +662,9 @@ def _nothing_to_export(root: pathlib.Path) -> bool:
     return not (root / usage_store.STORE_REL).exists() and not (root / LEDGER_REL).exists()
 
 
-def _preflight(root: pathlib.Path, needs: Dict[str, bool], receipt: Dict[str, Any], roots: Sequence[pathlib.Path]) -> str:
+def _preflight(
+    root: pathlib.Path, needs: Dict[str, bool], receipt: Dict[str, Any], roots: Sequence[pathlib.Path],
+) -> str:
     """The exporters' own refusals, then the free space the export needs: the handles' raw bytes
     the restore writes, the money journal (bounded by the store file) and the largest single
     result file (one atomic temp file at a time). A real ENOSPC still arrives as ``OSError``."""
@@ -574,6 +686,29 @@ def _preflight(root: pathlib.Path, needs: Dict[str, bool], receipt: Dict[str, An
             return refusal
         money = root / usage_store.STORE_REL
         required["money"] = money.stat().st_size if money.exists() else 0
+    free = shutil.disk_usage(root).free
+    if free < sum(required.values()):
+        return f"free space {free} below the {sum(required.values())} bytes the export needs ({required})"
+    return ""
+
+
+def _preflight_container_export(
+    root: pathlib.Path, needs: Dict[str, bool], roots: Sequence[pathlib.Path], repo_dir: Any, target_sha: str,
+) -> str:
+    """Free-space check when switching below ``sources.sqlite`` support. With ``handles`` owed,
+    ``_preflight`` already sized the containers of the root and its drives (``evidence_packs.pending_restore_bytes``)."""
+    if needs["handles"] or not (repo_dir and target_sha and _seam_needs_container_export(repo_dir, target_sha, needs)):
+        return ""
+    handles_bytes = task_source_export.container_pending_restore_bytes(
+        _export_drive_roots(root), categories=(task_source_export.CHECKPOINT_CATEGORY,))
+    if handles_bytes <= 0:
+        return ""
+    money = root / usage_store.STORE_REL
+    required = {
+        "handles": handles_bytes,
+        "largest_result": _largest_result_bytes(roots) if needs["facts"] else 0,
+        "money": money.stat().st_size if needs["money"] and money.exists() else 0,
+    }
     free = shutil.disk_usage(root).free
     if free < sum(required.values()):
         return f"free space {free} below the {sum(required.values())} bytes the export needs ({required})"
@@ -664,7 +799,8 @@ def run_switch_seam(root: Any, *, repo_dir: Any, owner: Optional[Owner] = None, 
     _progress(root, "preflight", needs=needs, attempt=receipt["attempts"])
     try:
         refusal = refusal or _preflight(root, needs, receipt, roots)
-    except (OSError, store.StoreError, UsageAccountingError) as exc:
+        refusal = refusal or _preflight_container_export(root, needs, roots, repo_dir, intent["target_sha"])
+    except (OSError, store.StoreError, UsageAccountingError, sqlite3.Error, ValueError, evidence_packs.EvidenceCorrupt) as exc:
         refusal = f"{type(exc).__name__}: {exc}"
     if refusal:
         return _refuse(root, intent, receipt, refusal)
@@ -707,7 +843,11 @@ def run_switch_seam(root: Any, *, repo_dir: Any, owner: Optional[Owner] = None, 
             _progress(root, "bindings")
             steps["bindings"] = store_bindings.export_for_older_body(root, door=intent["door"])
             _write_receipt(root, receipt)
-    except (OSError, store.StoreError, UsageAccountingError) as exc:
+        needs_container_export = _seam_needs_container_export(repo_dir, intent["target_sha"], needs)
+        if needs_container_export:
+            steps["source_containers"] = _export_source_containers(root)
+            _write_receipt(root, receipt)
+    except (OSError, store.StoreError, UsageAccountingError, sqlite3.Error, ValueError, evidence_packs.EvidenceCorrupt) as exc:
         receipt["export"] = {"status": "failed", "error": f"{type(exc).__name__}: {exc}", "at": utc_now_iso()}
         _write_receipt(root, receipt)
         _progress(root, "failed", error=receipt["export"]["error"], attempt=receipt["attempts"])
@@ -717,7 +857,11 @@ def run_switch_seam(root: Any, *, repo_dir: Any, owner: Optional[Owner] = None, 
         with store.open_store(drive, write=True, service=True) as txn:
             txn.set_meta("export", receipt["export"])
     _write_receipt(root, receipt)
-    refusal = _hand_off_stores(root)  # the older body also gets no WAL file (``switch_or_reset``)
+    strict_tok = _HANDOFF_STRICT_CONTAINERS.set(needs_container_export)
+    try:
+        refusal = _hand_off_stores(root)  # the older body also gets no WAL file (``switch_or_reset``)
+    finally:
+        _HANDOFF_STRICT_CONTAINERS.reset(strict_tok)
     if refusal:
         return _refuse(root, intent, receipt, f"store hand-off: {refusal}")
     after_switch = _prepare_remote_switch(root, repo_dir, intent["target_sha"], intent["door"])
@@ -799,6 +943,8 @@ def start(root: Any, *, repo_dir: Any, request_restart: Callable[[], Any]) -> Di
     """Open the import window and hand ROOT to its one import owner (a thread): the pending
     switch, then the import, off the ready path. Returns ``{"status": "importing"}``; the
     outcome is ``wait_ready``'s."""
+    from ouroboros import saved_state_retirement as _saved_state_retirement  # noqa: F401
+
     root = pathlib.Path(root)
     boot = _Boot()
     store.begin_import(root)  # before the thread exists: no door finds the root idle in between
@@ -909,41 +1055,71 @@ def restart_preflight(root: Any, repo_dir: Any) -> str:
     """At a restart REQUEST, while this body still serves and before any teardown (S10a): a checkout already moved
     outside the doors to a tree without the bindings reader gets the verified export (and its fence) now. A failure
     refuses the restart, the export having lifted its own fence: this body keeps serving, Restore stays reachable,
-    and the returned refusal tells the owner why. "" lets the restart go on (the exit branch reuses the export)."""
+    and the returned refusal tells the owner why. A tree without the source container reader gets the containers
+    written back as loose files, best effort: a failure is recorded loudly and the restart goes on (the older body
+    starts without those sources; they stay in the containers for the next roll-forward). "" lets the restart go on
+    (the exit branch reuses the export)."""
     try:
         head = "" if read_switch_intent(root) or not repo_dir else rev_parse(repo_dir, "HEAD")  # a door's intent: the seam
     except Exception:
         return ""  # unknown here: the restart exit's own branch decides and records it
-    if not head or not lacks_bindings_reader(repo_dir, head):
+    if not head:
         return ""
-    try:
-        log.info("Task bindings for the checked-out older tree %s: %s", head[:12],
-                 store_bindings.export_for_older_body(root, door="checkout").get("status"))
-    except Exception as exc:
-        log.critical("Task bindings not exported for the checked-out older tree %s; the restart is refused", head[:12],
-                     exc_info=True)
-        supervisor_row(root, "bindings_export_failed", {"head": head, "error": f"{type(exc).__name__}: {exc}"})
-        return (f"Restart refused: the task bindings could not be written for the checked-out older version {head[:12]} "
-                f"({type(exc).__name__}: {exc}); this version keeps running; use Restore on the Updates page.")
+    if lacks_bindings_reader(repo_dir, head):
+        try:
+            log.info("Task bindings for the checked-out older tree %s: %s", head[:12],
+                     store_bindings.export_for_older_body(root, door="checkout").get("status"))
+        except Exception as exc:
+            log.critical("Task bindings not exported for the checked-out older tree %s; the restart is refused", head[:12],
+                         exc_info=True)
+            supervisor_row(root, "bindings_export_failed", {"head": head, "error": f"{type(exc).__name__}: {exc}"})
+            return (f"Restart refused: the task bindings could not be written for the checked-out older version {head[:12]} "
+                    f"({type(exc).__name__}: {exc}); this version keeps running; use Restore on the Updates page.")
+    if _checkout_lacks_reader(repo_dir, head):
+        _export_containers_for_checkout(root, head)
     return ""
 
 
-def _export_for_checkout(root: pathlib.Path, repo_dir: Any, head: str) -> Dict[str, Any]:
+def _export_containers_for_checkout(root: Any, head: str, blockers: Sequence[str] = ()) -> Dict[str, Any]:
+    """Best effort: the containers written back as loose files for the checked-out older tree ``head``. The outcome
+    is a record (log line and ``supervisor_row``), never a refusal; ``blockers`` still alive are logged beside it."""
+    root = pathlib.Path(root)
+    if blockers:
+        log.warning("Source container export for the checked-out older tree %s runs while %s", head[:12], ", ".join(blockers))
+    try:
+        out = _export_source_containers(root)
+    except Exception as exc:
+        err = f"{type(exc).__name__}: {exc}"
+        log.critical("Source containers not exported for the checked-out older tree %s; it starts without them",
+                     head[:12], exc_info=True)
+        supervisor_row(root, "source_containers_export_failed", {"head": head, "error": err, "blockers": list(blockers)})
+        return {"status": "failed", "error": err}
+    log.info("Source containers for the checked-out older tree %s: %s", head[:12], out)
+    return out
+
+
+def _export_for_checkout(root: pathlib.Path, repo_dir: Any, head: str, *, blockers: Sequence[str] = ()) -> Dict[str, Any]:
     """A checkout moved outside the doors to a tree without the bindings reader: this still-running body writes the
     file before the older one starts (unless the restart request's preflight already did, ``restart_preflight``). A
     failure here, the last line of defence, cannot hold that start (the exit is under way): it is recorded loudly,
-    the bindings stay whole in this store, and the next return merges what the older body wrote."""
-    if not lacks_bindings_reader(repo_dir, head):
-        return {"status": "no_intent"}
-    if done := store_bindings.completed_export(root):
-        return {"status": "no_intent", "bindings": done}
-    wait_ready(root)
-    try:
-        return {"status": "no_intent", "bindings": store_bindings.export_for_older_body(root, door="checkout")}
-    except Exception as exc:
-        log.critical("Task bindings not exported for the checked-out older tree %s", head[:12], exc_info=True)
-        supervisor_row(root, "bindings_export_failed", {"head": head, "error": f"{type(exc).__name__}: {exc}"})
-        return {"status": "no_intent", "bindings_failed": f"{type(exc).__name__}: {exc}"}
+    the bindings stay whole in this store, and the next return merges what the older body wrote. A tree without the
+    source container reader gets the same best-effort write-back of the containers (``_export_containers_for_checkout``)."""
+    out: Dict[str, Any] = {"status": "no_intent"}
+    if head and lacks_bindings_reader(repo_dir, head):
+        if done := store_bindings.completed_export(root):
+            out["bindings"] = done
+        else:
+            wait_ready(root)
+            try:
+                out["bindings"] = store_bindings.export_for_older_body(root, door="checkout")
+            except Exception as exc:
+                log.critical("Task bindings not exported for the checked-out older tree %s", head[:12], exc_info=True)
+                supervisor_row(root, "bindings_export_failed", {"head": head, "error": f"{type(exc).__name__}: {exc}"})
+                out["bindings_failed"] = f"{type(exc).__name__}: {exc}"
+    if _checkout_lacks_reader(repo_dir, head):
+        wait_ready(root)
+        out["source_containers"] = _export_containers_for_checkout(root, head, blockers)
+    return out
 
 
 def switch_at_restart(root: Any, repo_dir: Any, cleanup: Any, *, restart_drained: bool = False) -> Dict[str, Any]:
@@ -982,7 +1158,8 @@ def switch_at_restart(root: Any, repo_dir: Any, cleanup: Any, *, restart_drained
         head = rev_parse(repo_dir, "HEAD")
         needs = switch_needs(repo_dir, head) if head else {}
         if not any(needs.get(name) for name in _DEFERRING):
-            return _export_for_checkout(root, repo_dir, head) if head else {"status": "no_intent"}
+            # an unreadable HEAD still gets the working tree's own reader check
+            return _export_for_checkout(root, repo_dir, head, blockers=blockers) if repo_dir else {"status": "no_intent"}
         # T2: the checked-out tree already lacks the store, the dialogue store or its reader of a
         # thread held by reference (the agent's vcs_revert, a manual checkout) and no door recorded
         # the switch: the export runs before this exit with HEAD as the target; nothing resets twice.

@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from ouroboros import context_fit as cf, memory_counterfactual as mc, memory_floor as mf, memory_view as mv
+from ouroboros import context_fit as cf, memory_floor as mf, memory_view as mv
 from ouroboros import memory_view_conversations as conversations
 from ouroboros.section_floor import HostSection
 from ouroboros.context_timing import measured_sections, section_spans
@@ -383,88 +383,6 @@ def test_the_slack_alone_never_outlines_the_knowledge_index(tmp_path, monkeypatc
     assert [row["section_id"] for row in hosts] == outlined
 
 
-def _files(root):
-    return sorted((str(path.relative_to(root)), path.stat().st_size) for path in root.rglob('*') if path.is_file())
-
-
-def test_a_pairwise_start_fit_is_the_production_start_fit_and_writes_nothing(tmp_path, monkeypatch):
-    """``memory_counterfactual.counterfactual_starts`` refits a memory in this plan's one captured frame by the start's own
-    fitter: fed the very view this task captured, it chooses the start's mode, Max room and host steps; each host
-    step is priced at the digest address its capture would publish, and nothing reaches the artifact store."""
-    from ouroboros import artifacts
-    from ouroboros.context_fit import _governance_blocks
-    from ouroboros.section_floor import predicted_section, retain_section
-
-    for window in (92000, 84000, 76000, 68000):  # a frame tight enough that the start addresses a host section
-        plan = scale.build(tmp_path, monkeypatch, window=window)
-        shown = plan.projection(plan.initial_mode).memory_facts
-        if shown.get('host_sections_addressed'):
-            break
-    assert shown.get('host_sections_addressed'), 'no fixture window made the start address a host section'
-    captured = mv.snapshot_from_json(plan.core.memory_view_json)
-    files = _files(tmp_path)
-    monkeypatch.setattr(artifacts, 'store_actor_source_bytes', lambda *a, **kw: pytest.fail('a pairwise fit wrote'))
-    fit = mc.counterfactual_starts(plan, {'as captured': captured})
-    assert _files(tmp_path) == files
-    arm = fit['arms']['as captured']
-    assert fit['measured'] and arm['mode'] == plan.initial_mode and arm['max_room'] == shown['max_room']
-    assert arm['host'] == [(row['section_id'], row['tokens_saved']) for row in shown['host_sections_addressed']]
-    sections = {part.section_id: part for part in (*plan.core.semi_stable_sections, *plan.core.dynamic_head_sections,
-                                                    *plan.core.dynamic_sections,
-                                                    *_governance_blocks(None, plan.core, mode='low')[0])}
-    assert 'body_map' in {row['section_id'] for row in shown['host_sections_addressed']}  # the Map at its parts too
-    for row in shown['host_sections_addressed']:  # the same address, hence the same pointer cost
-        assert predicted_section(sections[row['section_id']])['reader'] == row['reader']
-    # Both arms: one captured frame, only the memory view differs; nothing is fetched or captured again.
-    from ouroboros import context as context_module, tool_policy
-
-    calls, fit_projections = [], cf._view_projections
-    monkeypatch.setattr(tool_policy, 'initial_tool_schemas', lambda *a, **kw: pytest.fail('schemas refetched'))
-    monkeypatch.setattr(context_module, '_capture_context_core', lambda *a, **kw: pytest.fail('core recaptured'))
-    monkeypatch.setattr(cf, '_view_projections', lambda *a, **kw: (calls.append((a, kw)), fit_projections(*a, **kw))[1])
-    other = dataclasses.replace(captured, story=captured.story[:-1])  # a different story, the same everything else
-    mc.counterfactual_starts(plan, {'now': captured, 'proposed': other})
-    (core_a, governance_a, user_a), kw_a = calls[0][0], calls[0][1]
-    (core_b, governance_b, user_b), kw_b = calls[1][0], calls[1][1]
-    assert core_a.memory_view_json != core_b.memory_view_json and governance_a is governance_b and user_a == user_b
-    assert dataclasses.replace(core_a, memory_view_json='') == dataclasses.replace(core_b, memory_view_json='') == (
-        dataclasses.replace(plan.core, memory_view_json=''))  # runtime, knowledge, marks text, assignment, books
-    assert kw_a == kw_b and kw_a['tool_schemas'] == json.loads(plan.start_tool_schemas_json) == scale.tools()
-    assert (kw_a['provider'], kw_a['reasoning_effort']) == (plan.provider, plan.start_reasoning_effort)  # its shape
-    assert mv.snapshot_from_json(core_b.memory_view_json).marks == captured.marks
-    monkeypatch.undo()
-    retained = retain_section(sections[shown['host_sections_addressed'][0]['section_id']], root=str(tmp_path),
-                              task_id='scale-fit')
-    assert {**retained, 'predicted': True} == predicted_section(sections[retained['section_id']])
-    text = '\n'.join(mc.counterfactual_lines(fit))
-    # Review round 1 (Astra 11): a lost room names its cause by its own numbers, and the arm keeps the tool schemas and
-    # the need without them beside the need with no memory.
-    room = shown['max_room']
-    said = 'held' if room['cause'] == 'held' else f"lost, cause {mf.lowered_cause(room)}"
-    assert f"- as captured: starts {plan.initial_mode.capitalize()}; Max room {said}: window " in text and 'crowded' not in text
-    assert (f"; with no memory {room['zero_need']:,}; tool schemas {room['schemas']:,}; without them "
-            f"{room['floor_need']:,}; my story ") in text
-    assert f"This task started in {plan.initial_mode} (its start projection, a separate fact" in text
-    # The start is named by its own cause, never by the mode chosen now: a Low start resumed under the owner's Max stays
-    # Low; a Max start the window took to Low (a cause recorded) is Low, temporarily, for the window (21.11); a Max start
-    # whose route named no window says so, a held one does not (Astra 6).
-    for start, said in ((('low', ''), 'low'), (('low', 'memory'), 'Low, temporarily, for the window'),
-                        (('max', 'unmeasured'), 'Max, window not measured at the start'), (('max', ''), 'max')):
-        frame = mc.counterfactual_starts(dataclasses.replace(plan, start=start, preferred_mode='max'), {'as captured': captured})
-        assert f"This task started in {said} (its start projection" in '\n'.join(mc.counterfactual_lines(frame))
-    # Without the inputs the frame needs, the fit is named as not measured, never guessed.
-    for missing, bare in (('the tool schemas its start priced', dataclasses.replace(plan, start_tool_schemas_json=None)),
-                          ('its window record', dataclasses.replace(plan, window_record=None)),
-                          ('the captured context core and memory view', dataclasses.replace(plan, core=None))):
-        assert mc.counterfactual_starts(bare, {'as captured': captured}) == {'measured': False, 'missing': [missing]}
-    monkeypatch.setattr(cf, '_view_projections', lambda *a, **kw: {}['broken'])
-    unknown = mc.counterfactual_starts(plan, {'as captured': captured})
-    assert unknown['arms'] == {'as captured': {'unmeasured': 'KeyError'}}
-    assert mc.counterfactual_lines(unknown)[-1] == '- as captured: not measured (KeyError); its mode is unknown'
-    assert mc.counterfactual_lines({'measured': False, 'missing': ['x']})[-1] == (
-        'not measured: this task\'s plan does not hold x.')
-
-
 def test_a_lower_mode_names_its_cause_from_the_plans_own_start_facts(tmp_path, monkeypatch):
     """``context_measurement.mode_cause`` reads why a candidate renders below the owner's mode from the plan alone:
     a start the window lowered because memory crowded its Max room is ``memory``; a Max start renders no cause; a
@@ -494,8 +412,8 @@ def test_a_lower_mode_names_its_cause_from_the_plans_own_start_facts(tmp_path, m
     physical = cf._physical_context_for_fit(disposition)
     assert (physical.preferred_mode, physical.rendered_mode, physical.mode_cause) == ('max', 'low', 'memory')
     # The start is its own fact (``ContextFitPlan.start``): a route rebind that lowers a Max start for a smaller
-    # window (``initial_mode`` follows that selection) is a lower mode taken after the start, and the next-start
-    # read says the task started in Max; a Low start narrowed again keeps its start's cause.
+    # window (``initial_mode`` follows that selection) is a lower mode taken after the start; a Low start narrowed
+    # again keeps its start's cause.
     assert held.start == ('max', '') and crowded.start == ('low', 'memory')
     # Owner shape: the rebind keeps Max down to about 141K and Low holds only a few thousand tokens below it, now that
     # the Map's parts save little (whole books beside chapter maps once gave Low a wide band); walk down to it.
@@ -509,75 +427,10 @@ def test_a_lower_mode_names_its_cause_from_the_plans_own_start_facts(tmp_path, m
     assert rebound.initial_mode == 'low' and rebound.start == held.start
     assert (rebound.projection('low').memory_facts.get('floor') or {}).get('mode_switch')  # the rebind's own switch
     assert mode_cause(rebound, 'low') == 'after_start'
-    fit = mc.counterfactual_starts(rebound, {'as captured': mv.snapshot_from_json(rebound.core.memory_view_json)})
-    assert fit['frame']['started'] == 'max'
     narrowed = crowded.reproject_for_route(
         window_tokens=crowded.window_tokens, known_window=True, ratio=1.0, output_reserve=crowded.output_reserve_tokens,
         tool_schemas=scale.tools(), start_mode='low', refused_tokens=2_000, current_messages=crowded.messages_for('low'))
     assert narrowed.initial_mode == 'low' and mode_cause(narrowed, 'low') == 'memory'
-
-
-def test_the_next_start_read_compares_the_arms_reduced_forms_in_the_floor_notes_words(tmp_path, monkeypatch):
-    """Before the per-arm lines, the read names every reduced form, then every holding kind, whose value differs between
-    the two arms, as the start's own fit counts them (``form_counts``; ``holding_room`` whether or not its note shows
-    it, a kind an arm lacks holding 0 there), or that they are the same; an arm refused or unmeasured is said as before
-    and nothing is compared. The raw step codes are gone, and the comparison is taken from the two fits the read
-    already makes, never another."""
-    from ouroboros.memory_form_facts import forms_text
-
-    crowded = scale.build(tmp_path, monkeypatch, window=200_000)  # the story stands as one count line
-    captured = mv.snapshot_from_json(crowded.core.memory_view_json)
-    account = next(entry['id'] for entry in captured.story if entry['kind'] == 'account')
-    three = [entry['id'] for entry in captured.story if entry['kind'] == 'page'][:3]
-    told = dataclasses.replace(captured, story=[{**entry, 'told_by': account} if entry['id'] in three else entry
-                                                for entry in captured.story])  # as a selection's capture tells them
-    fits, real = [], mc.start_view
-    monkeypatch.setattr(mc, 'start_view', lambda *a, **kw: (fits.append(1), real(*a, **kw))[1])
-    fit = mc.counterfactual_starts(crowded, {'now': captured, 'with this selection': told})
-    assert len(fits) == 2  # one fit per arm, as before
-    listed = fit['arms']['now']['forms']['emergency']['story lists']
-    assert listed['lines'] == 1
-    text = '\n'.join(mc.counterfactual_lines(fit))
-    change = (f"- emergency without my telling, story lists: 1 lines/{listed['sources']} sources -> "
-              f"1 lines/{listed['sources'] - 3} sources")
-    assert change in text and text.index(change) < text.index('- now: starts ')
-    assert ("reduced forms and what holds the room where they differ, now -> with this selection, as my floor note "
-            "counts them:") in text
-    assert f"; reduced forms — {forms_text(fit['arms']['now']['forms'], ('host', 'emergency'))}" in text
-    assert 'floor steps' not in text and 'F5a' not in text and 'same in both arms' not in text
-    assert not any(word in text for word in ('moved', 'stand as', 'stands as', 'may rise', 'because'))
-    rows = [line for line in text.splitlines() if line.startswith('- ') and ': starts ' not in line]
-    was, now = (fit['arms'][name]['holding'] for name in ('now', 'with this selection'))
-    held = [line for line in rows if line.startswith('- Holding the room (tokens), ')]
-    # A holding row for exactly the kinds whose tokens differ (the consumer's Low -> Max read pins rows by value).
-    assert len(held) == sum(was.get(kind, 0) != now.get(kind, 0) for kind in {**was, **now})
-    assert rows[len(rows) - len(held):] == held
-    # The renderer's order alone, on this fit with one arm's holding emptied: every reduced-form row, then the holding rows.
-    emptied = {**fit, 'arms': {**fit['arms'], 'with this selection': {**fit['arms']['with this selection'], 'holding': {}}}}
-    rows = [line for line in mc.counterfactual_lines(emptied) if line.startswith('- ') and ': starts ' not in line]
-    held = [line for line in rows if line.startswith('- Holding the room (tokens), ')]
-    assert held and rows[:len(rows) - len(held)] and rows[len(rows) - len(held):] == held and all(' -> 0' in r for r in held)
-    # A roomy frame where nothing steps down but sizes change: the real holding rows, never the "same" line.
-    roomy = scale.build(tmp_path, monkeypatch, window=1_000_000)
-    whole = mv.snapshot_from_json(roomy.core.memory_view_json)
-    fewer = dataclasses.replace(whole, story=whole.story[:-1])
-    fit = mc.counterfactual_starts(roomy, {'now': whole, 'with this selection': fewer})
-    was, now = (fit['arms'][name]['holding'] for name in ('now', 'with this selection'))
-    changed = [kind for kind in {**was, **now} if was.get(kind, 0) != now.get(kind, 0)]
-    text = '\n'.join(mc.counterfactual_lines(fit))
-    assert changed and all(f"- Holding the room (tokens), {kind}: {was.get(kind, 0):,} -> {now.get(kind, 0):,}"
-                           in text for kind in changed)
-    assert 'same in both arms' not in text and ' -> 1 lines' not in text and text.count('; no reduced forms') == 2
-    # Two equal arms: the one "same" line, no row.
-    text = '\n'.join(mc.counterfactual_lines(mc.counterfactual_starts(roomy, {'now': whole,
-                                                                         'with this selection': whole})))
-    assert ('the reduced forms and what holds the room are the same in both arms (now -> with this selection).'
-            in text and 'Holding the room' not in text)
-    # An arm whose memory was not captured is said as before; nothing is compared with it.
-    lost = dataclasses.replace(told, story=[], legacy_blocks=[], store_status={'state': 'journal_unreadable'})
-    text = '\n'.join(mc.counterfactual_lines(mc.counterfactual_starts(crowded, {'now': captured, 'with this selection': lost})))
-    assert ('- with this selection: not measured (memory capture unavailable: journal_unreadable); its mode is unknown'
-            in text and 'where they differ' not in text and 'same in both arms' not in text)
 
 
 def _a_childs_views(sent=3):
@@ -605,58 +458,53 @@ def _reduced_forms(plan):
     return next(line for line in text.splitlines() if 'Reduced forms — ' in line)
 
 
-def test_a_childs_next_start_read_names_its_parents_forms_apart_as_its_floor_note_does(tmp_path, monkeypatch):
+def test_a_childs_floor_note_names_its_parents_forms_apart_and_its_floor_fact_keeps_that_count(tmp_path, monkeypatch):
     """Astra W3-A1: a default child's floor note names the forms its parent sent apart and files none of them as an
-    emergency of its own, and the next-start read compares its arms "as my floor note counts them". A child with no cut
-    of its own reads no emergency in its note and none in either arm; a selection telling a page its parent sent by an
-    account changes what its parent sent, in the note's words, never an emergency the selection would seem to remove."""
-    _parent, child, told = _a_childs_views()
+    emergency of its own. Its floor fact counts the lines its view shows (``forms``, by kind as for every view) and
+    keeps the note's own count beside them (``note_forms``): the parent's forms in a bin of their own and, for a child
+    with no cut of its own, no emergency."""
+    _parent, child, _told = _a_childs_views()
     roomy = scale.build(tmp_path, monkeypatch, window=1_000_000, snap=child)
     assert ('Reduced forms — sent by my parent: story pointers: 3 lines/3 sources; my telling: none; host facts: none; '
             'emergency without my telling: none.') in _reduced_forms(roomy)
-    fit = mc.counterfactual_starts(roomy, {'now': child, 'with this selection': told})
-    text = '\n'.join(mc.counterfactual_lines(fit))
-    assert [arm['forms']['emergency'] for arm in fit['arms'].values()] == [{}, {}], text
-    assert 'emergency without my telling' not in text, text
-    assert '- sent by my parent, story pointers: 3 lines/3 sources -> 2 lines/2 sources' in text, text
-    assert '- now: starts Max' in text and '; reduced forms — sent by my parent: story pointers: 3 lines/3 sources' in text
     floor = roomy.projection(roomy.initial_mode).memory_facts['floor']  # the fact counts the lines the view shows
     assert floor['forms']['emergency'] == {'story pointers': {'lines': 3, 'sources': 3}} and 'sent' not in floor['forms']
     assert floor['note_forms']['sent'] == floor['forms']['emergency'] and floor['note_forms']['emergency'] == {}
 
 
-def test_a_childs_own_cut_reads_the_same_in_its_floor_note_and_the_next_start_read(tmp_path, monkeypatch):
+def test_a_childs_own_cut_reads_the_same_in_its_floor_note_and_its_floor_fact(tmp_path, monkeypatch):
     """Beside the forms its parent sent, a cut the child's own walk takes (the window's opening of a page here) is an
-    emergency of its own: the floor note of each arm's start and that arm of the next-start read file exactly it under
-    "emergency without my telling", with the same numbers, and the parent's pointers apart."""
+    emergency of its own: the floor note of each start, the child's and the one a selection telling a page its parent
+    sent gives, files exactly it under "emergency without my telling", with the same numbers as that start's floor
+    fact keeps beside its visible count (``note_forms``), and the parent's pointers apart."""
     from ouroboros.memory_form_facts import forms_text
 
     _parent, child, told = _a_childs_views()
     starts = {name: scale.build(tmp_path, monkeypatch, window=100_000, snap=view)
               for name, view in (('now', child), ('with this selection', told))}
-    fit = mc.counterfactual_starts(starts['now'], {'now': child, 'with this selection': told})
-    for name, arm in fit['arms'].items():
-        note, own = _reduced_forms(starts[name]), forms_text(arm['forms'], ('emergency',))
+    for name, start in starts.items():
+        floor = start.projection(start.initial_mode).memory_facts['floor']
+        note, own = _reduced_forms(start), forms_text(floor['note_forms'], ('emergency',))
         assert 'story openings' in own and 'story pointers' not in own, (name, own)
         assert f'{own}. Read sources' in note and 'sent by my parent: story pointers: ' in note, (name, own, note)
 
 
-def test_an_integrating_views_next_start_read_counts_the_level_its_start_holds_as_before(tmp_path, monkeypatch):
+def test_an_integrating_views_floor_fact_counts_the_level_its_start_holds_as_before(tmp_path, monkeypatch):
     """A view no parent's level started (here the integrating parent of the same story, under the same window) keeps
-    the next-start read and its floor fact on the level its start holds, counted whole (``form_counts``) as before."""
+    its floor fact on the level its start holds, counted whole (``form_counts``) as before, with no ``note_forms``."""
     parent, _child, _told = _a_childs_views()
     plain = scale.build(tmp_path, monkeypatch, window=100_000, snap=parent)
     shown = plain.projection(plain.initial_mode).memory_facts
-    arm = mc.counterfactual_starts(plain, {'now': parent})['arms']['now']
-    assert arm['forms']['emergency'] and arm['forms'] == mf.form_counts(parent, mf.kept_level(parent, shown))
-    assert shown['floor']['forms'] == arm['forms'] and 'note_forms' not in shown['floor']
+    forms = shown['floor']['forms']
+    assert forms['emergency'] and forms == mf.form_counts(parent, mf.kept_level(parent, shown))
+    assert 'note_forms' not in shown['floor']
 
 
 def test_a_childs_floor_fact_counts_the_lines_its_view_shows_beside_its_floor_notes_count(tmp_path, monkeypatch):
     """Astra W4-A1: where the child's own walk lists pages its parent sent by pointer, its view shows one list holding
     all of them and no pointer line. The floor fact's ``forms`` counts those visible lines and sources, as for every
     view (``form_counts`` of the level its start holds); the floor note's count, its parent's forms apart, stands
-    beside it as ``note_forms``, and that is what the next-start read compares."""
+    beside it as ``note_forms`` (``floor_forms``, the count the note prints)."""
     _parent, child, _told = _a_childs_views()
     start = scale.build(tmp_path, monkeypatch, window=90_000, snap=child)
     shown = start.projection(start.initial_mode).memory_facts
@@ -665,60 +513,6 @@ def test_a_childs_floor_fact_counts_the_lines_its_view_shows_beside_its_floor_no
     assert floor['forms']['emergency'] == {'story lists': {'lines': 1, 'sources': 11}}, floor['forms']
     assert floor['note_forms']['sent'] == {'story pointers': {'lines': 3, 'sources': 3}}, floor['note_forms']
     assert floor['note_forms']['emergency'] == {'story lists': {'lines': 1, 'sources': 8}}, floor['note_forms']
-    assert mc.counterfactual_starts(start, {'now': child})['arms']['now']['forms'] == floor['note_forms']
-
-
-@pytest.mark.parametrize("old_effort,new_effort", [("high", "none"), ("none", "high")])
-def test_counterfactual_start_uses_the_rebound_provider_and_effort_together(tmp_path, monkeypatch,
-                                                                        old_effort, new_effort):
-    from ouroboros import capability_evidence as ce, context, loop, memory_view as mv
-    from ouroboros.tools.registry import ToolRegistry
-
-    plan = dataclasses.replace(scale.build(tmp_path, monkeypatch, window=1_000_000),
-                               provider="openrouter", start_reasoning_effort=old_effort)
-    tools = ToolRegistry(repo_dir=tmp_path, drive_root=tmp_path)
-    tools._ctx.task_id, tools._ctx.active_effort = "pair", old_effort
-    monkeypatch.setattr(context, "_context_fit_route", lambda *_a, **_kw: (
-        {"model": "openai::gpt-6-sol", "provider": "openai"},
-        ce.CapabilityEvidence(1_000_000, "confirmed", "metadata", "new-route")))
-    rebound, _ = loop._rebind_context_fit_plan(plan, tools, plan.messages_for("max"),
-        model="openai::gpt-6-sol", use_local=False, tool_schemas=scale.tools(), reasoning_effort=new_effort)
-    captured = mv.snapshot_from_json(rebound.core.memory_view_json)
-    actual = mc.counterfactual_starts(rebound, {"same memory": captured})
-    expected = mc.counterfactual_starts(dataclasses.replace(rebound, start_reasoning_effort=new_effort),
-                                       {"same memory": captured})
-    print("COUNTERFACTUAL_PAIR", old_effort, new_effort, rebound.provider, rebound.start_reasoning_effort,
-          actual["arms"]["same memory"]["max_room"], expected["arms"]["same memory"]["max_room"])
-    assert (rebound.provider, rebound.start_reasoning_effort) == ("openai", new_effort)
-    assert actual == expected
-    assert rebound.start == plan.start
-
-
-def test_a_pairwise_start_fit_reaches_the_starts_own_rescued_input(tmp_path, monkeypatch):
-    """A large owner-Nano assignment no view of the window holds whole starts on its retained exact input pointer
-    (``context_input_selection.rescued_start``): fed the very view it captured, the pairwise next-start fit applies
-    that captured rescue as production does and chooses the same start; it neither reads nor writes for it. Without a
-    captured rescue the next start's input is unknown: not measured, never a refusal."""
-    from ouroboros import artifacts
-
-    big = dataclasses.replace(scale.core(tmp_path), user_content_json=json.dumps("Large assignment line. " * 90_000))
-    plan = scale.build(tmp_path, monkeypatch, window=140_000, mode='nano', captured=big)
-    shown = plan.projection('nano')
-    assert plan.initial_mode == 'nano' and shown.user_content_json and plan.projection('max').user_content_json is None
-    captured = mv.snapshot_from_json(plan.core.memory_view_json)
-    files = _files(tmp_path)
-    monkeypatch.setattr(artifacts, 'store_actor_source_bytes', lambda *a, **kw: pytest.fail('a pairwise fit wrote'))
-    arm = mc.counterfactual_starts(plan, {'as captured': captured})['arms']['as captured']
-    assert _files(tmp_path) == files
-    assert (arm['mode'], arm['input']) == ('nano', 'rescued')
-    assert arm['forms'] == shown.memory_facts['floor']['forms']  # the floor note's reduced forms, not its step codes
-    assert arm['host'] == [(row['section_id'], row['tokens_saved'])
-                           for row in shown.memory_facts.get('host_sections_addressed', ())]
-    assert '- as captured: starts Nano on the input this start rescued' in '\n'.join(
-        mc.counterfactual_lines(mc.counterfactual_starts(plan, {'as captured': captured})))
-    bare = dataclasses.replace(plan, nano_projection=dataclasses.replace(shown, user_content_json=None))
-    assert mc.counterfactual_starts(bare, {'as captured': captured})['arms']['as captured'] == {
-        'unmeasured': 'the whole input does not fit and this start captured no rescue of it'}
 
 
 # ---- pieces of the view: each local form priced once, only the price stays, and a level costs what its text costs ------

@@ -73,7 +73,9 @@ def init(repo_dir: pathlib.Path, drive_root: pathlib.Path,
     BRANCH_DEV = branch_dev
     BRANCH_STABLE = branch_stable
 
+    from ouroboros.project_lease import note_serving_body
     from supervisor import queue
+    note_serving_body(repo_dir)  # once, outside Q: whether body work edits this checkout in place (its folder lane)
     queue.init(drive_root)
     queue.init_queue_refs(PENDING, RUNNING, QUEUE_SEQ_COUNTER_REF)
 

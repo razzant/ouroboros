@@ -43,6 +43,36 @@ def test_isolation_keeps_the_platform_default_text_encoding(tmp_path):
     assert "PYTHONUTF8" not in gate and "PYTHONIOENCODING" not in gate
 
 
+def test_gate_runs_share_the_hosts_package_cache_and_browser_folder_while_isolation_stays_private(tmp_path, monkeypatch):
+    """A gate reuses one uv cache and one browser folder (the host's settings, else the data root's own
+    ``package-downloads/uv`` and ``playwright-browsers``); plain ``isolated_environment`` stays disposable."""
+    from ouroboros.workspace_preflight import package_downloads_root
+
+    data = tmp_path / "live-data"
+    monkeypatch.setenv("OUROBOROS_DATA_DIR", str(data))
+    monkeypatch.delenv("UV_CACHE_DIR", raising=False)
+    monkeypatch.delenv("PLAYWRIGHT_BROWSERS_PATH", raising=False)
+    plain = isolated_environment(tmp_path / "plain", REPO, source={"UV_CACHE_DIR": "/host/uv"})
+    assert plain["UV_CACHE_DIR"] == str((tmp_path / "plain").resolve() / "cache" / "uv")
+    assert "PLAYWRIGHT_BROWSERS_PATH" not in plain
+    first, second = (_preflight_env(tmp_path / name, tmp_path / "repo", create=False) for name in ("run-1", "run-2"))
+    for gate in (first, second):
+        assert gate["UV_CACHE_DIR"] == str(package_downloads_root(data) / "uv")
+        assert gate["PLAYWRIGHT_BROWSERS_PATH"] == str(data / "playwright-browsers")
+    assert first["PIP_CACHE_DIR"] != second["PIP_CACHE_DIR"], "every other writable path stays per run"
+    assert not (data / "package-downloads").exists() and not (data / "playwright-browsers").exists()
+    monkeypatch.setenv("UV_CACHE_DIR", str(tmp_path / "host-uv"))  # not a directory yet: no valid host cache
+    monkeypatch.setenv("PLAYWRIGHT_BROWSERS_PATH", "0")  # Playwright's bundled-browsers convention passes through
+    gate = _preflight_env(tmp_path / "run-3", tmp_path / "repo", create=False)
+    assert (gate["UV_CACHE_DIR"], gate["PLAYWRIGHT_BROWSERS_PATH"]) == (str(package_downloads_root(data) / "uv"), "0")
+    (tmp_path / "host-uv").mkdir()
+    (tmp_path / "host-browsers").mkdir()
+    monkeypatch.setenv("PLAYWRIGHT_BROWSERS_PATH", str(tmp_path / "host-browsers"))
+    gate = _preflight_env(tmp_path / "run-4", tmp_path / "repo", create=False)
+    assert (gate["UV_CACHE_DIR"], gate["PLAYWRIGHT_BROWSERS_PATH"]) == (str(tmp_path / "host-uv"),
+                                                                        str(tmp_path / "host-browsers"))
+
+
 def test_chromium_download_staging_uses_disposable_temp(tmp_path):
     env = isolated_environment(tmp_path, REPO, source={"MAC_CHROMIUM_TMPDIR": "/owner-temp"})
     assert env["MAC_CHROMIUM_TMPDIR"] == env["TMPDIR"]

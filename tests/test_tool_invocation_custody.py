@@ -71,7 +71,7 @@ def test_backend_receipt_owns_custody_after_local_handler_unwinds(tmp_path, monk
     _docker(monkeypatch, backend=backend, timeout=timeout)
     monkeypatch.setattr(executor, 'kill_process_tree', lambda proc: proc.kill())
     result = registry.execute_result('run_command', {'cmd': ['backend-writer']})
-    assert result.code != 'TOOL_ERROR', result
+    assert (result.code == 'TOOL_TIMEOUT') if timeout else (result.code != 'TOOL_ERROR'), result  # the command's own deadline
     assert not load_task_result(tmp_path, 'root').get('launch_handoffs')
     _assert_consumers(tmp_path, registry, queue, workers, backend != 'completed')
     records = executor._owned_process_records(tmp_path, 'foreground')

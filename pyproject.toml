@@ -153,7 +153,12 @@ include = ["ouroboros*", "supervisor*", "web*"]
 
 [tool.setuptools.package-data]
 ouroboros = [
+    "claudexor_runtime_pin.json",
     "domains.toml",
+    "mermaid_env/*.json",
+    "mermaid_env/*.mjs",
+    "mermaid_env/*.tar.gz",
+    "mermaid_env/*-LICENSE",
     "unpack_evidence.README.md",
 ]
 web = [

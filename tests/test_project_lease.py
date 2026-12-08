@@ -1,7 +1,8 @@
-"""Multi-project lease + registry + chat-id policy (v6.32.0)."""
+"""Folder lanes + registry + chat-id policy (v6.32.0; a lane is a shared folder only since #4538)."""
 
 from __future__ import annotations
 import pathlib
+import subprocess
 
 import pytest
 
@@ -12,7 +13,14 @@ from ouroboros.contracts.chat_id_policy import (
     is_project_chat_id,
     project_chat_id,
 )
-from ouroboros.project_lease import candidate_is_leasable, running_project_ids
+from ouroboros.project_lease import (
+    candidate_is_leasable,
+    folder_projects,
+    lane_folder,
+    lane_holders,
+    lane_wait,
+    wait_folders,
+)
 
 
 def _task(project_id="", role="", tid="t1"):
@@ -29,105 +37,352 @@ def _meta(task):
     return {"task": task, "worker_id": 0, "last_heartbeat_at": 1.0}
 
 
-def test_running_project_ids_counts_top_level_scoped_tasks_only():
-    # Mix the PRODUCTION meta shape (workers.py RUNNING values) with bare task
-    # dicts — running_project_ids must unwrap meta and still count both.
-    running = [
-        _meta(_task("alpha")),               # production shape
-        _task("beta"),                       # bare task dict
-        _meta(_task("", tid="plain")),       # unscoped: no lane
-        _meta(_task("gamma", role="subagent")),  # swarm member: no lease of its own
-        {**_meta(_task("delta")), "lane": "conversation"},  # a room's reply turn answers beside its work
-        "garbage",
-        None,
-    ]
-    assert running_project_ids(running) == {"alpha", "beta"}
-
-
-def test_running_project_ids_unwraps_production_meta_shape():
-    """Regression for the inert-lease bug: RUNNING.values() are meta dicts."""
-    running = {"t1": _meta(_task("racer"))}.values()
-    ids = running_project_ids(running)
-    assert ids == {"racer"}
-    assert candidate_is_leasable(_task("racer", tid="t2"), ids) is False
-
-
-def test_candidate_is_leasable_matrix():
-    leased = {"alpha"}
-    # Unscoped tasks never serialize.
-    assert candidate_is_leasable(_task(""), leased) is True
-    # A second writer for a leased project waits.
-    assert candidate_is_leasable(_task("alpha"), leased) is False
-    # A different project proceeds in parallel.
-    assert candidate_is_leasable(_task("beta"), leased) is True
-    # The leased project's OWN subagents must not deadlock the swarm.
-    assert candidate_is_leasable(_task("alpha", role="subagent"), leased) is True
-
-
-def test_the_lane_is_its_trees_while_a_sleeping_root_waits_on_live_members():
-    """A sleep is its actor's wait: its tree keeps the lane its live children write under (``lane_holders``)."""
-    from ouroboros.project_lease import lane_holders
-
-    sleep = {"reason": "sleep", "sleep": {}}
-    root = {**_task("alpha", tid="root"), "root_task_id": "root", "_budget_pause": sleep}
-    kid = {**_task("alpha", role="subagent", tid="kid"), "root_task_id": "root"}
-    foreign = {**_task("alpha", tid="foreign"), "root_task_id": "foreign"}
-    foreign_kid = {**_task("alpha", role="subagent", tid="f-kid"), "root_task_id": "foreign"}
-    holders = lane_holders([_meta(kid)], [root, foreign, foreign_kid])
-    assert holders == {"alpha": {"root"}}, "a running child keeps its sleeping root's lane"
-    assert candidate_is_leasable(kid, set(), holders=holders), "its own tree's lane admits it"
-    assert not candidate_is_leasable(foreign, set(), holders=holders)
-    assert not candidate_is_leasable(foreign_kid, set(), holders=holders), "another tree's child waits too"
-    woken = {**{k: v for k, v in root.items() if k != "_budget_pause"}, "_budget_pause_resume": {"pause": sleep}}
-    assert lane_holders([], [woken, kid]) == {"alpha": {"root"}}, "woken, not yet started: a queued child keeps it"
-    assert lane_holders([], [root, foreign]) == {}, "nothing of its tree alive: the sleep alone keeps nothing"
-    assert candidate_is_leasable(foreign, set(), holders={}) and candidate_is_leasable(foreign_kid, set(), holders={})
-    assert lane_holders([_meta(kid)], [{**root, "_budget_pause": {"reason": "owner"}}]) == {}, "a Pause keeps its rule"
-    assert lane_holders([_meta(foreign)], []) == {"alpha": {"foreign"}}
-    assert lane_holders([{**_meta(foreign), "lane": "conversation"}], []) == {}
-    # A released tree takes its lane back only once it is free, never beside another tree: no two trees wait
-    # on each other. Of two sleeping trees whose members are all queued, the first queued keeps it.
-    taken = lane_holders([_meta(foreign)], [root, kid])
-    assert taken == {"alpha": {"foreign"}} and not candidate_is_leasable(kid, set(), holders=taken)
-    other = {**_task("alpha", tid="other"), "root_task_id": "other", "_budget_pause": sleep}
-    other_kid = {**_task("alpha", role="subagent", tid="o-kid"), "root_task_id": "other"}
-    first = lane_holders([], [root, kid, other, other_kid])
-    assert first == {"alpha": {"root"}} and candidate_is_leasable(kid, set(), holders=first)
-    assert not candidate_is_leasable(other_kid, set(), holders=first)
-
-
 def _in(project, tid, folder="", *, role="", root="", **fields):
-    """A queue row of ``project`` working in the recorded external ``folder``."""
-    task = {**_task(project, role=role, tid=tid), "root_task_id": root or tid, **fields}
+    """A queue row of ``project`` working in the recorded external ``folder``. A subagent here writes, in ``folder``
+    or in its own copy, as the acting constraint its admission gave it says; a reader is built apart (its tools
+    resolve read-only, ``project_lease._reads_only``)."""
+    task = {**_task(project, role=role, tid=tid), "root_task_id": root or tid}
+    if role == "subagent":
+        task["task_constraint"] = _acting(folder)
+    task.update(fields)
     if folder:
         task.update(workspace_root=folder, workspace_mode="external")
     return task
 
 
-def test_one_recorded_folder_is_one_lane_whichever_room_starts_work_in_it():
-    """Owner 15.11.2026: independent pooled work in one external folder waits its turn across rooms."""
-    from ouroboros.project_lease import folder_projects, lane_holders, lane_wait
+def _acting(folder=""):
+    """The constraint admission gives a writing child: in place in ``folder``, else in its own copy."""
+    return ({"mode": "acting_subagent", "surface": "external_workspace", "write_root": folder} if folder
+            else {"mode": "acting_subagent", "surface": "self_worktree"})
 
+
+def test_a_running_top_level_row_holds_its_folders_lane_whatever_its_room_or_scope():
+    """Owner 08.12.2026 (#4538): works wait for each other only over a shared folder, so the Project no longer
+    matters. The production RUNNING meta shape and a bare task dict both hold; a Project's work with no folder, a
+    helper and a room's conversation turn hold none."""
+    shared, other = "/work/shared", "/work/other"
+    running = [
+        _meta(_in("alpha", "a1", shared)),  # production shape
+        _in("", "plain", other),  # a bare dict, unscoped: its folder is its lane all the same
+        _meta(_in("beta", "b1")),  # a Project's work with no folder: no lane
+        _meta(_in("alpha", "kid", shared, role="subagent", root="z1")),  # swarm member: its tree holds the lane
+        {**_meta(_in("delta", "turn", "/work/turn")), "lane": "conversation"},  # answers beside the room's work
+        "garbage",
+        None,
+    ]
+    assert lane_holders(running, []) == {("folder", shared): {"a1"}, ("folder", shared, "acting"): {"a1"},
+                                         ("folder", other): {"plain"}, ("folder", other, "acting"): {"plain"}}
+
+
+def test_the_production_running_shape_keeps_a_second_writer_out_of_its_folder():
+    """Regression for the inert-lease bug: RUNNING.values() are meta dicts."""
+    holders = lane_holders({"t1": _meta(_in("racer", "t1", "/work/racer"))}.values(), [])
+    assert holders[("folder", "/work/racer")] == {"t1"}
+    assert candidate_is_leasable(_in("racer", "t2", "/work/racer"), holders) is False
+
+
+def test_works_wait_for_each_other_only_over_a_shared_folder():
+    """#4538 both ways at the lane's own seam: two folderless roots of one Project both start; a second root in one
+    recorded folder waits and its wait names the first; another folder runs beside it. The holder's own helpers
+    never deadlock its swarm; another tree's queued helper waits for the folder its tree works in, its own recorded
+    one or, in a copy, the one its admission inherited (Neon's catch: the Project's lane used to hide it)."""
+    shared = "/work/shared"
+    folderless = lane_holders([_meta(_in("alpha", "a1"))], [])
+    assert folderless == {} and candidate_is_leasable(_in("alpha", "a2"), folderless), "no shared folder: both start"
+    writer, second = _in("alpha", "w1", shared), _in("alpha", "w2", shared)
+    holders = lane_holders([_meta(writer)], [second])
+    assert not candidate_is_leasable(second, holders), "one recorded folder: the second waits"
+    assert lane_wait(second, holders, folder_projects([writer, second])) == {
+        "lane": "folder", "task_id": "w1", "project_id": "alpha", "folder": shared}
+    assert candidate_is_leasable(_in("alpha", "w3", "/work/other"), holders), "another folder runs beside it"
+
+    def copy_kid(tid, root):
+        return {**_task("beta", role="subagent", tid=tid), "root_task_id": root, "workspace_root": f"/copies/{tid}",
+                "workspace_mode": "self_worktree", "task_constraint": _acting(),
+                "metadata": {"resource_intent": {"kind": "explicit_resource", "root": shared}}}
+
+    for own in (_in("alpha", "w1-kid", shared, role="subagent", root="w1"), copy_kid("w1-copy", "w1")):
+        assert candidate_is_leasable(own, holders), own["id"]
+    for foreign in (_in("beta", "f-kid", shared, role="subagent", root="f1"), copy_kid("f-copy", "f1")):
+        assert not candidate_is_leasable(foreign, holders), foreign["id"]
+        assert lane_wait(foreign, holders, {}) == {}, "a helper waits with its tree and names nobody"
+
+
+def test_a_read_only_helper_waits_for_no_folder_and_a_writing_one_waits_for_its_trees():
+    """A read-only helper writes nothing, so no folder keeps it waiting, the one it reads included: two trees whose
+    helpers read each other's folders both start (no deadlock between their waiting roots), as does a reader in its
+    tree's folder that another tree now holds and one on an in-place checkout. A writing helper of another tree, in
+    place or in a copy of the held folder, still waits for it; one of the holding tree starts (Neon's catch)."""
+    from ouroboros import project_lease
+
+    readonly = {"mode": "local_readonly_subagent", "allow_enable": False, "allow_review": False}
+
+    def kid(tid, tree, folder, mode, constraint, intent=None):
+        return {"id": tid, "type": "task", "root_task_id": tree, "parent_task_id": tree, "delegation_role": "subagent",
+                "workspace_root": folder, "workspace_mode": mode, "task_constraint": constraint,
+                "metadata": {"resource_intent": intent or {"kind": "explicit_resource", "root": folder}}}
+
+    f, g = "/work/project-f", "/work/project-g"
+    holders = lane_holders([_meta(_in("pf", "x", f)), _meta(_in("pg", "y", g))], [])
+    for reader in (kid("x-reader", "x", g, "read_only", readonly), kid("y-reader", "y", f, "read_only", readonly)):
+        assert wait_folders(reader) == () and candidate_is_leasable(reader, holders), reader["id"]
+    inherits = kid("x-inherits", "x", f, "external", readonly)  # x's root slept cold and z took its folder
+    assert candidate_is_leasable(inherits, lane_holders([_meta(_in("pz", "z", f))], [])), "it reads beside z"
+    body = kid("x-body", "x", "", "", readonly, {"kind": "system_repo"})
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(project_lease, "_SERVING_BODY", ["/srv/body"])
+        assert candidate_is_leasable(body, lane_holders([_meta({**_in("", "b1"), "metadata": {
+            "resource_intent": {"kind": "system_repo"}}})], [])), "an in-place reader waits for no checkout"
+    writer = {"mode": "acting_subagent", "surface": "external_workspace", "write_root": g}
+    copier = {"mode": "acting_subagent", "surface": "self_worktree"}
+    for foreign in (kid("x-writes-g", "x", g, "external_workspace", writer),
+                    kid("x-copies-g", "x", "/copies/x-copy", "self_worktree", copier, {"kind": "explicit_resource",
+                                                                                       "root": g})):
+        assert wait_folders(foreign) == (g,) and not candidate_is_leasable(foreign, holders), foreign["id"]
+        assert lane_wait(foreign, holders, {}) == {}, "a helper waits with its tree and names nobody"
+    assert candidate_is_leasable(kid("y-writes-g", "y", g, "external_workspace", writer), holders), "its own tree's"
+
+
+def test_a_read_only_helper_neither_keeps_nor_takes_back_its_sleeping_roots_folder():
+    """Astra r2 #4: a read-only helper holds and needs no lane, so, running or queued, it neither keeps nor takes back
+    its sleeping root's folder. Two cold roots in F while B's helper writes F in place: A's reader starts, and A's
+    returning root waits for B before and after it does. A writing helper still keeps its root's lane as before."""
+    shared, sleep = "/work/shared", {"reason": "sleep", "sleep": {"any_mail": True}}
+    lane = ("folder", shared)
+    a, b = _in("pa", "a", shared, _budget_pause=sleep), _in("pb", "b", shared, _budget_pause=sleep)
+    back = {**{k: v for k, v in a.items() if k != "_budget_pause"}, "_budget_pause_resume": {"pause": sleep}}
+    writer = _in("pb", "b-writer", shared, role="subagent", root="b")
+    reader = _in("pa", "a-reader", shared, role="subagent", root="a", task_constraint={
+        "mode": "local_readonly_subagent", "allow_enable": False, "allow_review": False})
+    before = lane_holders([_meta(writer)], [back, b, reader])
+    assert before == {lane: {"b"}} and not candidate_is_leasable(back, before), "B keeps F: A's root waits"
+    assert candidate_is_leasable(reader, before), "the reader waits for no folder"
+    after = lane_holders([_meta(writer), _meta(reader)], [back, b])
+    assert after == {lane: {"b"}} and not candidate_is_leasable(back, after), "A's running reader keeps A nothing"
+    assert lane_holders([_meta(reader)], [a]) == {}, "a reader alone keeps its sleeping root nothing"
+    assert lane_holders([], [a, reader]) == {}, "nor does a queued one take it back"
+    third, a_writer = _in("pc", "c", shared), _in("pa", "a-writer", shared, role="subagent", root="a")
+    kept = lane_holders([_meta(a_writer)], [a, third])
+    assert kept == {lane: {"a"}} and not candidate_is_leasable(third, kept), "a writing helper keeps it as before"
+    assert lane_holders([], [a, a_writer]) == {lane: {"a"}}, "and a queued one takes it back once it is free"
+
+
+def test_a_child_reads_only_as_its_tools_resolve_by_its_frozen_profile_or_a_missing_constraint():
+    """Astra r2 #6: the lane's read-only test is the one execution binds (``tool_access_roots.task_tool_profile``): a
+    restored delegated row with no valid constraint, read-only to its tools and to the profile the queue freezes,
+    starts beside a foreign holder of its input folder whether or not its profile was frozen yet, and a row bound
+    read-only reads only whatever its constraint asks. An admitted acting child of another tree still waits."""
+    from ouroboros.tool_access_roots import freeze_tool_profile, task_tool_profile
+
+    shared = "/work/selected"
+    holders = lane_holders([_meta(_in("pz", "holder", shared))], [])
+    restored = {"id": "child", "type": "task", "root_task_id": "other", "parent_task_id": "other",
+                "delegation_role": "subagent", "workspace_root": shared, "workspace_mode": "read_only",
+                "metadata": {"resource_intent": {"kind": "explicit_resource", "root": shared}}}
+    assert candidate_is_leasable(restored, holders), "it reads its input folder beside the holder"
+    frozen = dict(restored)
+    assert freeze_tool_profile(frozen) == "local_readonly_subagent", "as the restore's admission binds it"
+    assert candidate_is_leasable(frozen, holders)
+    assert task_tool_profile(restored) == "local_readonly_subagent" and "tool_profile" not in restored, "read only"
+    copier = {**restored, "workspace_root": "/copies/child", "workspace_mode": "self_worktree",
+              "task_constraint": _acting()}
+    assert not candidate_is_leasable(copier, holders), "an admitted acting child waits"
+    assert freeze_tool_profile(dict(copier)) == "acting_subagent" and wait_folders(copier) == (shared,)
+    assert candidate_is_leasable({**copier, "tool_profile": "local_readonly_subagent"}, holders), "bound read-only"
+
+
+def test_a_writing_child_in_place_waits_for_its_folder_and_its_trees_each_held_by_another_tree():
+    """Astra r2 #7: a writing helper waits for every shared folder it writes, each by the same rule (a tree already
+    holding it waits only for those acting in it): a child writing a subfolder in place still waits for a foreign
+    holder of its tree's folder, and one writing a foreign holder's folder in place waits for it; free folders, or
+    folders its own tree holds, admit it. A copy-only or read-only helper keeps its wait."""
+    tree, sub, other = "/work/tree", "/work/tree/sub", "/work/other"
+
+    def child(tid, write_root, mode="external_workspace", constraint=None):
+        return {"id": tid, "type": "task", "root_task_id": "t", "parent_task_id": "t", "delegation_role": "subagent",
+                "workspace_root": write_root, "workspace_mode": mode,
+                "task_constraint": _acting(write_root) if constraint is None else constraint,
+                "metadata": {"resource_intent": {"kind": "explicit_resource", "root": tree}}}
+
+    in_sub, in_other = child("in-sub", sub), child("in-other", other)
+    copy_only = child("copy", "/copies/copy", "self_worktree", _acting())
+    reader = child("reader", sub, "external", {"mode": "local_readonly_subagent"})
+    foreign_tree = lane_holders([_meta(_in("pf", "f", tree))], [])
+    assert not candidate_is_leasable(in_sub, foreign_tree), "its tree's folder is held by another tree"
+    assert not candidate_is_leasable(copy_only, foreign_tree) and candidate_is_leasable(reader, foreign_tree)
+    foreign_other = lane_holders([_meta(_in("pf", "f", other))], [])
+    assert not candidate_is_leasable(in_other, foreign_other), "the folder it writes in place is held"
+    assert candidate_is_leasable(copy_only, foreign_other) and candidate_is_leasable(in_sub, foreign_other)
+    own = lane_holders([_meta(_in("pt", "t", tree))], [])
+    for row in (in_sub, in_other, copy_only, reader):
+        assert candidate_is_leasable(row, own) and candidate_is_leasable(row, {}), row["id"]
+    beside = {("folder", tree): {"t", "f"}}  # its tree already holds the folder beside another, cold, holder
+    assert candidate_is_leasable(in_sub, beside), "holding it, it waits only for those acting in it"
+    assert not candidate_is_leasable(in_sub, {**beside, ("folder", tree, "acting"): {"f"}})
+    assert wait_folders(in_sub) == (sub, tree) and wait_folders(in_other) == (other, tree)
+    assert wait_folders(copy_only) == (tree,) and wait_folders(reader) == ()
+
+
+def test_a_grandchild_writing_its_trees_folder_in_place_from_a_childs_copy_waits_for_its_foreign_holder(
+        tmp_path, monkeypatch):
+    """Astra r2 #7 through the real scheduling tool and the supervisor's admission: an acting child in its private
+    copy P schedules a grandchild that writes the tree's folder F in place. The admitted row's intent root is P and its
+    write root F, so it waits for F first: a foreign holder of F keeps it queued; F free or its own tree's admits it."""
+    from ouroboros import config
+    from ouroboros.contracts.task_constraint import TaskConstraint
+    from ouroboros.projects_registry import create_project
+    from ouroboros.task_results import write_task_result
+    from ouroboros.tools.control import _schedule_task
+    from ouroboros.tools.registry import ToolContext
+    from supervisor import events
+    from tests._shared import configure_test_subagent
+    from tests.test_subagent_optional_role import _supervisor
+    from tests.test_subagent_role_texts import _env
+
+    repo, drive, _state = _env(tmp_path)
+    folder, private = tmp_path / "shared", tmp_path / "copy"
+    folder.mkdir()
+    private.mkdir()
+    create_project(drive, "room", working_dir=str(folder))
+    chosen = configure_test_subagent(monkeypatch)
+    monkeypatch.setattr(config, "get_allow_mutative_subagents", lambda *_a, **_k: True)
+    monkeypatch.setenv("OUROBOROS_MAX_SUBAGENT_DEPTH", "5")
+    write_task_result(drive, "parent", "running", root_task_id="tree", parent_task_id="tree",
+                      delegation_role="subagent", project_id="room")
+    parent = ToolContext(repo_dir=repo, drive_root=drive, task_id="parent", task_depth=1, current_chat_id=7,
+                         project_id="room", workspace_root=private, workspace_mode="self_worktree",
+                         task_constraint=TaskConstraint(mode="acting_subagent", surface="self_worktree",
+                                                        write_root=str(private)),
+                         task_metadata={"root_task_id": "tree", "parent_task_id": "tree",
+                                        "delegation_role": "subagent", "project_id": "room"})
+    answer = _schedule_task(parent, subagent_id=chosen, objective="Update the Project files",
+                            expected_output="An updated file", memory_mode="empty",
+                            write_surface="external_workspace", write_root=str(folder))
+    assert len(parent.pending_events) == 1, answer
+    host = _supervisor(drive)
+    host.REPO_DIR = repo
+    events._handle_schedule_task(parent.pending_events[0], host)
+    assert len(host.PENDING) == 1, (answer, host.sent)
+    grandchild = host.PENDING[0]
+    assert grandchild["workspace_root"] == grandchild["task_constraint"]["write_root"] == str(folder)
+    assert grandchild["metadata"]["resource_intent"]["root"] == str(private)
+    root = {"id": "tree", "root_task_id": "tree", "project_id": "room", "workspace_root": str(folder),
+            "workspace_mode": "external"}
+    asleep = {**root, "_budget_pause": {"reason": "sleep", "sleep": {"any_mail": True}}}
+    writer = {"id": "writer", "project_id": "room", "workspace_root": str(folder), "workspace_mode": "external"}
+    assert not candidate_is_leasable(grandchild, lane_holders([writer], [asleep, grandchild])), "F's holder keeps it"
+    assert candidate_is_leasable(grandchild, lane_holders([root], [grandchild])), "its own tree holds F"
+    assert candidate_is_leasable(grandchild, lane_holders([], [grandchild])), "F free"
+    assert wait_folders(grandchild) == (str(folder), str(private))
+
+
+@pytest.mark.parametrize("mode", ["external", "read_only", "self_worktree", "External"])
+def test_a_top_level_rows_lane_is_the_root_its_tools_bind_whatever_the_mode_string(mode):
+    """The lane folder is read from the row only (#4538), and it is the root a top-level row's tools bind to:
+    ``ToolContext.is_workspace_mode`` binds any non-empty mode beside a root, and ``/api/tasks`` takes a free mode
+    string, so two such roots in one folder still take turns. No mode, no folder; a writing subagent's own copy or
+    focus is its own, its in-place folder is the shared one (its tree's folder is the one it also waits for), and a
+    child with no valid constraint reads only, as its tools resolve it."""
+    row = {**_in("p", "r1"), "workspace_root": "/work/shared", "workspace_mode": mode}
+    assert lane_folder(row) == "/work/shared"
+    holders = lane_holders([_meta(row)], [])
+    assert not candidate_is_leasable({**row, "id": "r2", "root_task_id": "r2"}, holders), "a second root waits"
+    assert lane_folder({**row, "workspace_mode": ""}) == ""
+    helper = {**row, "id": "k1", "root_task_id": "other", "delegation_role": "subagent"}
+    assert wait_folders({**helper, "task_constraint": _acting("/work/shared")}) == (
+        ("/work/shared",) if mode == "external" else ())
+    assert wait_folders(helper) == (), "no valid constraint: it reads only"
+
+
+def test_explicit_system_repo_roots_wait_for_the_checkout_only_where_body_work_edits_it_in_place(tmp_path, monkeypatch):
+    """On an install with no Git body (a wheel or an image) two roots admitted with an explicit ``system_repo``
+    intent write one serving checkout, so the second waits and names the first; on a Git install each authors a
+    task-owned candidate and both start. The fact is read once per process; an unknown probe is not in place."""
+    from ouroboros import body_candidate, project_lease
+
+    def body_root(tid, role="", root=""):  # a helper here writes a copy of the checkout
+        return {**_task("", role=role, tid=tid), "root_task_id": root or tid,
+                "metadata": {"resource_intent": {"kind": "system_repo"}},
+                **({"task_constraint": _acting()} if role == "subagent" else {})}
+
+    first, second = body_root("b1"), body_root("b2")
+    git_body, wheel_body = tmp_path / "git-body", tmp_path / "wheel-body"
+    git_body.mkdir()
+    wheel_body.mkdir()
+    subprocess.run(["git", "init", "-q", str(git_body)], check=True)
+    assert project_lease.note_serving_body(git_body) == ""
+    holders = lane_holders([_meta(first)], [second])
+    assert holders == {} and candidate_is_leasable(second, holders), "a Git install: both start"
+
+    monkeypatch.setattr(project_lease, "_SERVING_BODY", [None])
+    in_place = project_lease.note_serving_body(wheel_body)
+    assert in_place == str(wheel_body.resolve()) and project_lease.note_serving_body(git_body) == in_place
+    holders = lane_holders([_meta(first)], [second])
+    assert not candidate_is_leasable(second, holders), "in place: the second waits"
+    assert lane_wait(second, holders, folder_projects([first, second])) == {
+        "lane": "folder", "task_id": "b1", "project_id": "", "folder": in_place}
+    assert lane_folder(_task("", tid="unstated")) == "", "no explicit intent, no lane: a disclosed residual"
+    assert candidate_is_leasable(body_root("b1-kid", "subagent", "b1"), holders), "its own tree's helper starts"
+    assert not candidate_is_leasable(body_root("b2-kid", "subagent", "b2"), holders), "another tree's helper waits"
+
+    monkeypatch.setattr(project_lease, "_SERVING_BODY", [None])
+    monkeypatch.setattr(body_candidate, "_serving_worktree", lambda _repo: (_ for _ in ()).throw(OSError("probe")))
+    assert project_lease.note_serving_body(wheel_body) == "" and lane_holders([_meta(first)], [second]) == {}
+
+
+def test_the_lane_is_its_trees_while_a_sleeping_root_waits_on_live_members():
+    """A sleep is its actor's wait: its tree keeps the lane of the folder its live children write in
+    (``lane_holders``); another tree's root or child in that folder waits."""
+    shared, sleep = "/work/shared", {"reason": "sleep", "sleep": {}}
+    lane, acting = ("folder", shared), ("folder", shared, "acting")
+    root = _in("alpha", "root", shared, _budget_pause=sleep)
+    kid = _in("alpha", "kid", shared, role="subagent", root="root")
+    foreign = _in("alpha", "foreign", shared)
+    foreign_kid = _in("alpha", "f-kid", shared, role="subagent", root="foreign")
+    holders = lane_holders([_meta(kid)], [root, foreign, foreign_kid])
+    assert holders == {lane: {"root"}}, "a running child keeps its sleeping root's lane"
+    assert candidate_is_leasable(kid, holders), "its own tree's lane admits it"
+    assert not candidate_is_leasable(foreign, holders)
+    assert not candidate_is_leasable(foreign_kid, holders), "another tree's child waits too"
+    woken = {**{k: v for k, v in root.items() if k != "_budget_pause"}, "_budget_pause_resume": {"pause": sleep}}
+    assert lane_holders([], [woken, kid]) == {lane: {"root"}}, "woken, not yet started: a queued child keeps it"
+    assert lane_holders([], [root, foreign]) == {}, "nothing of its tree alive: the sleep alone keeps nothing"
+    assert candidate_is_leasable(foreign, {}) and candidate_is_leasable(foreign_kid, {})
+    assert lane_holders([_meta(kid)], [{**root, "_budget_pause": {"reason": "owner"}}]) == {}, "a Pause keeps its rule"
+    assert lane_holders([_meta(foreign)], []) == {lane: {"foreign"}, acting: {"foreign"}}
+    assert lane_holders([{**_meta(foreign), "lane": "conversation"}], []) == {}
+    # A released tree takes its lane back only once it is free, never beside another tree: no two trees wait
+    # on each other. Of two sleeping trees whose members are all queued, the first queued keeps it.
+    taken = lane_holders([_meta(foreign)], [root, kid])
+    assert taken == {lane: {"foreign"}, acting: {"foreign"}} and not candidate_is_leasable(kid, taken)
+    other = _in("alpha", "other", shared, _budget_pause=sleep)
+    other_kid = _in("alpha", "o-kid", shared, role="subagent", root="other")
+    first = lane_holders([], [root, kid, other, other_kid])
+    assert first == {lane: {"root"}} and candidate_is_leasable(kid, first)
+    assert not candidate_is_leasable(other_kid, first)
+
+
+def test_one_recorded_folder_is_one_lane_whichever_room_starts_work_in_it():
+    """Owner 15.11.2026: independent pooled work in one external folder waits its turn across rooms, and since
+    #4538 whatever its scope."""
     shared = "/work/shared"
     writer = _in("p", "p1", shared)
     newcomer, elsewhere = _in("q", "q1", shared), _in("q", "q2", "/work/other")
     running = [_meta(writer)]
-    holders, leased = lane_holders(running, [newcomer, elsewhere]), running_project_ids(running)
-    assert holders == {"p": {"p1"}, ("folder", shared): {"p1"}, ("folder", shared, "acting"): {"p1"}}
-    assert not candidate_is_leasable(newcomer, leased, holders=holders), "another room's work in the folder waits"
-    assert candidate_is_leasable(elsewhere, leased, holders=holders), "another folder runs beside it"
-    # The previous exclusions stay: a helper, unscoped work and a room's conversation turn neither hold nor wait.
-    assert candidate_is_leasable(_in("q", "kid", shared, role="subagent", root="q9"), leased, holders=holders)
-    assert candidate_is_leasable(_in("", "plain", shared), leased, holders=holders)
-    assert lane_holders([{**_meta(_in("p", "turn", shared)), "lane": "conversation"}], []) == {}
+    holders = lane_holders(running, [newcomer, elsewhere])
+    assert holders == {("folder", shared): {"p1"}, ("folder", shared, "acting"): {"p1"}}
+    assert not candidate_is_leasable(newcomer, holders), "another room's work in the folder waits"
+    assert candidate_is_leasable(elsewhere, holders), "another folder runs beside it"
+    assert not candidate_is_leasable(_in("", "plain", shared), holders), "unscoped work in the folder waits too"
+    assert not candidate_is_leasable(_in("q", "kid", shared, role="subagent", root="q9"), holders), "so does a helper"
+    assert lane_holders([{**_meta(_in("p", "turn", shared)), "lane": "conversation"}], []) == {}, "a turn holds none"
     # The chooser's next pick sees the first one at once: a selected row joins what holds lanes.
     picked = [{"task": newcomer}]
-    assert not candidate_is_leasable(_in("r", "r1", shared), running_project_ids(picked),
-                                     holders=lane_holders(picked, [])), "the first selected row holds the folder"
+    assert not candidate_is_leasable(_in("r", "r1", shared), lane_holders(picked, [])), "the first selected row holds"
     # A pending move counts the folder its readmission selects, never the one it still records.
     moving = _in("r", "r2", "/work/old", _placement_folder=shared)
-    assert not candidate_is_leasable(moving, leased, holders=holders)
-    assert candidate_is_leasable({**moving, "_placement_folder": ""}, leased, holders=holders)
+    assert not candidate_is_leasable(moving, holders)
+    assert candidate_is_leasable({**moving, "_placement_folder": ""}, holders)
     # The wait names the holder and its room; a free folder names nobody. Nothing is written on the row.
     before = dict(newcomer)
     assert lane_wait(newcomer, holders, folder_projects(running + [newcomer])) == {
@@ -136,25 +391,26 @@ def test_one_recorded_folder_is_one_lane_whichever_room_starts_work_in_it():
     assert lane_wait(newcomer, lane_holders([], [newcomer]), folder_projects([newcomer])) == {} and newcomer == before
 
 
-def test_a_queued_root_names_the_tree_keeping_its_projects_lane_first_and_nothing_else_ever():
-    """Owner 21.11.2026 («5A»): the queue stays as it is, and a waiting root says behind which work it stands now.
-    The Project's lane is the nearer cause; the folder's names a holder of another Project. Never a helper, unscoped
-    work or the row's own tree (``project_lease.lane_wait``, pure: it changes no row)."""
-    from ouroboros.project_lease import folder_projects, lane_holders, lane_wait
-
+def test_a_queued_root_names_the_tree_keeping_its_folder_and_nothing_else_ever():
+    """Owner 21.11.2026 («5A»), for folders only since #4538: a waiting root says behind which work it stands now,
+    whatever its own scope, and a sibling of the same Project with no shared folder waits for nothing. Never a
+    helper, the row's own tree or a conversation turn (``project_lease.lane_wait``, pure: it changes no row)."""
     shared = "/work/shared"
     writer, sibling = _in("p", "p1", shared), _in("p", "p2", shared)
     running = [_meta(writer)]
     holders = lane_holders(running, [sibling])
-    assert not candidate_is_leasable(sibling, running_project_ids(running), holders=holders)
+    assert not candidate_is_leasable(sibling, holders)
     rows = running + [sibling]
-    behind_p1 = {"lane": "project", "task_id": "p1", "project_id": "p"}
-    assert lane_wait(sibling, holders, folder_projects(rows)) == behind_p1, "its Project's lane first"
-    assert lane_wait(_in("p", "p3"), holders, folder_projects(rows)) == behind_p1
-    assert lane_wait(_in("p", "p3"), {"p": {"zz", "aa", "p3"}}, {})["task_id"] == "aa", "the first in sorted order"
+    behind_p1 = {"lane": "folder", "task_id": "p1", "project_id": "p", "folder": shared}
+    assert lane_wait(sibling, holders, folder_projects(rows)) == behind_p1
+    assert lane_wait(_in("", "u1", shared), holders, folder_projects(rows)) == behind_p1, "whatever the row's scope"
+    assert lane_wait(sibling, holders, {}) == {**behind_p1, "project_id": ""}, "a holder whose room is unknown"
+    assert lane_wait(_in("p", "p3"), holders, folder_projects(rows)) == {}, "no shared folder: nothing to wait for"
+    assert candidate_is_leasable(_in("p", "p3"), holders)
+    assert lane_wait(_in("p", "p4", shared), {("folder", shared): {"zz", "aa"}}, {})["task_id"] == "aa", \
+        "the first in sorted order"
     assert lane_wait(sibling, lane_holders([], [sibling]), folder_projects([sibling])) == {}, "the holder left: nobody"
-    for row in (_in("p", "kid", shared, role="subagent", root="q9"), _in("", "plain", shared),
-                _in("p", "p1-retry", root="p1")):
+    for row in (_in("p", "kid", shared, role="subagent", root="q9"), _in("p", "p1-retry", shared, root="p1")):
         assert lane_wait(row, holders, folder_projects(rows)) == {}, row["id"]
     turn = [{**_meta(writer), "lane": "conversation"}]
     assert lane_wait(sibling, lane_holders(turn, [sibling]), folder_projects(turn + [sibling])) == {}, \
@@ -164,8 +420,6 @@ def test_a_queued_root_names_the_tree_keeping_its_projects_lane_first_and_nothin
 
 def test_earlier_holders_of_one_folder_never_lock_each_other_and_a_newcomer_waits_for_all():
     """Two trees that already held one folder (cold: asleep beside a live helper) take turns; a new one waits."""
-    from ouroboros.project_lease import lane_holders
-
     shared, sleep = "/work/shared", {"reason": "sleep", "sleep": {}}
 
     def woken(row):
@@ -176,40 +430,38 @@ def test_earlier_holders_of_one_folder_never_lock_each_other_and_a_newcomer_wait
     newcomer = _in("r", "t3", shared)
     holders = lane_holders(helpers, [first, second, newcomer])
     assert holders[("folder", shared)] == {"t1", "t2"} and ("folder", shared, "acting") not in holders
-    assert not candidate_is_leasable(newcomer, set(), holders=holders), "a newcomer waits for every holder"
+    assert not candidate_is_leasable(newcomer, holders), "a newcomer waits for every holder"
     back = woken(first)
     holders = lane_holders(helpers, [back, second, newcomer])
-    assert candidate_is_leasable(back, set(), holders=holders), "a returning holder never waits for one only cold"
+    assert candidate_is_leasable(back, holders), "a returning holder never waits for one only cold"
     acting = helpers + [_meta(back)]
     holders = lane_holders(acting, [woken(second), newcomer])
-    assert not candidate_is_leasable(woken(second), running_project_ids(acting), holders=holders), \
-        "the other holder's return waits while the first acts in the folder"
-    assert not candidate_is_leasable(newcomer, running_project_ids(acting), holders=holders)
+    assert not candidate_is_leasable(woken(second), holders), "the other holder's return waits while the first acts"
+    assert not candidate_is_leasable(newcomer, holders)
 
 
-def test_a_tree_with_only_queued_members_takes_its_lanes_back_together_or_not_at_all(monkeypatch):
-    """A sleeping root whose members are only queued keeps its Project's and its folder's lanes together: never a free
-    folder while another tree holds its Project, which would stop another room's work it cannot start itself.
-    Accepted cold custody keeps every lane it held, as before."""
+def test_a_tree_with_only_queued_members_takes_its_folder_back_only_once_it_is_free(monkeypatch):
+    """A sleeping root whose members are only queued keeps no lane while another tree holds its folder, and takes it
+    back once the folder is free, the first queued tree first, so no two trees wait on each other. Accepted cold
+    custody keeps the lane it held, as before."""
     from ouroboros import sleep_custody
-    from ouroboros.project_lease import lane_holders
 
     shared, sleep = "/work/shared", {"reason": "sleep", "sleep": {}}
+    lane = ("folder", shared)
     asleep = _in("p", "t1", shared, _budget_pause=sleep)
-    its_kid = _in("p", "t1-kid", role="subagent", root="t1")
-    project_writer, newcomer = _meta(_in("p", "x1")), _in("r", "n1", shared)
-    held = lane_holders([project_writer], [asleep, its_kid, newcomer])
-    assert held == {"p": {"x1"}}, "its Project is another tree's: it keeps no lane at all"
-    assert candidate_is_leasable(newcomer, {"p"}, holders=held), "the free folder starts another room's work"
-    assert not candidate_is_leasable(its_kid, {"p"}, holders=held), "its own queued member still waits for the Project"
+    its_kid = _in("p", "t1-kid", shared, role="subagent", root="t1")
+    writer, newcomer = _meta(_in("r", "x1", shared)), _in("r", "n1", shared)
+    held = lane_holders([writer], [asleep, its_kid, newcomer])
+    assert held == {lane: {"x1"}, lane + ("acting",): {"x1"}}, "another tree holds its folder: it keeps none"
+    assert not candidate_is_leasable(its_kid, held) and not candidate_is_leasable(newcomer, held)
     free = lane_holders([], [asleep, its_kid, newcomer])
-    assert free == {"p": {"t1"}, ("folder", shared): {"t1"}}, "with both free it takes both back"
-    assert not candidate_is_leasable(newcomer, set(), holders=free) and candidate_is_leasable(its_kid, set(), holders=free)
+    assert free == {lane: {"t1"}}, "with its folder free it takes it back"
+    assert not candidate_is_leasable(newcomer, free) and candidate_is_leasable(its_kid, free)
     real = sleep_custody.carrier_receipt
     monkeypatch.setattr(sleep_custody, "carrier_receipt", lambda task: {"retains_project_lane": True}
                         if task.get("id") == "t1" else real(task))
-    kept = lane_holders([project_writer], [asleep, newcomer])
-    assert kept["p"] == {"x1", "t1"} and kept[("folder", shared)] == {"t1"}, "accepted custody keeps what it held"
+    kept = lane_holders([writer], [asleep, newcomer])
+    assert kept[lane] == {"x1", "t1"}, "accepted custody keeps what it held"
 
 
 def test_project_chat_id_policy():

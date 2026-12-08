@@ -128,8 +128,8 @@ def test_the_pooled_refusal_says_at_least_when_memory_was_not_measured(tmp_path,
 
 
 def test_an_unmeasured_refusal_never_prints_its_memory_as_a_number(tmp_path, monkeypatch):
-    """The exception's own message (logged, and stored as a counterfactual arm) names an unpriced memory as not
-    measured, never as 0; a measured refusal still prints its number."""
+    """The exception's own message (logged) names an unpriced memory as not measured, never as 0; a measured refusal
+    still prints its number."""
     with pytest.raises(fit.MinimumViewUnfit) as raised:
         build_minimum_view(tmp_path / "fixed", monkeypatch, "fixed")
     assert raised.value.memory_measured is False

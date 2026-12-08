@@ -5,7 +5,7 @@ import json
 
 import pytest
 
-from ouroboros import context_fit, loop_round_limits
+from ouroboros import context_fit, local_request_pages, loop_round_limits
 from tests._first_contact import ANSWER, _episode, _run
 from tests.system_e2e.harness import ScriptedStubModel, StubHttpError
 
@@ -38,7 +38,8 @@ class Numberless(ScriptedStubModel):
             refused = turn == 0 or turn > 0 and not self.holds(self.main, raw)
             self.main.append({"raw": raw, "status": 400 if refused else 200, "map": "## Body map\\n" in text, "parts": "## Body map (parts and addresses)" in text,
                               "tellings": text.count("settled mock topic"), "pages": text.count("The whole page of topic"),
-                              "owner": text.count(OWNER_WORDS), "facts": text.count("[CONTEXT_FACTS]")})
+                              "owner": text.count(OWNER_WORDS), "facts": text.count("[CONTEXT_FACTS]"),
+                              "paged": "[SYSTEM NOTICE continues: this turn]" in text})
             if refused:
                 raise StubHttpError(400, "refused")
         result = super()._completion(body)
@@ -105,12 +106,30 @@ def test_the_retry_pays_its_own_facts_row_out_of_memory(tmp_path, monkeypatch, p
     def holds(main, raw):  # the accepted size less its return-after-fold eighth, and the estimators' own rounding
         return raw <= main[0]["raw"] - main[0]["raw"] // 8 + 64
 
+    # The stub listens on loopback, the person's own server: its copy is the one notice here (the paged form's own
+    # first retry is ``test_a_refused_paged_copy_is_retried_as_its_one_notice_before_memory_folds``).
+    monkeypatch.setattr(local_request_pages, "pages_allowed", lambda _strict: False)
     server, _usage = _live(tmp_path, monkeypatch, pages=PAGES, accepted=1, holds=holds)
     main = server.main
     assert [row["status"] for row in main[:3]] == [200, 400, 200 if priced else 400], main
     assert (len(main) == 3) is priced
     assert main[2]["tellings"] == ROOMS * PAGES and main[2]["map"] and 0 < main[2]["pages"] < ROOMS * PAGES
     assert main[2]["facts"] > main[1]["facts"] and all(row["owner"] for row in main)
+
+
+def test_a_refused_paged_copy_is_retried_as_its_one_notice_before_memory_folds(tmp_path, monkeypatch):
+    """A size refusal of a paged copy (``local_request_pages``) is retried first as the same view in the one notice,
+    memory untouched: its frames are never paid by memory; a provider that still refuses it then gets the memory
+    passes' smaller copy, one notice too, as before."""
+    def holds(main, raw):
+        return raw <= main[0]["raw"] - main[0]["raw"] // 8 + 64
+
+    server, _usage = _live(tmp_path, monkeypatch, pages=PAGES, accepted=1, holds=holds)
+    main = server.main
+    assert [row["status"] for row in main] == [200, 400, 400, 200], main
+    assert [row["paged"] for row in main] == [True, True, False, False]
+    assert main[2]["tellings"] == main[1]["tellings"] == ROOMS * PAGES and main[2]["pages"] == main[1]["pages"]
+    assert 0 < main[3]["pages"] < ROOMS * PAGES and all(row["owner"] for row in main)
 
 
 def test_a_request_nothing_can_shorten_enough_is_never_sent_twice_unchanged(tmp_path, monkeypatch):

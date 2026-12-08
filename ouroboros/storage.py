@@ -176,6 +176,16 @@ class StorageCounting(TypedDict):
     done: List[StoragePart]  # `name` is the place id
 
 
+class StorageWriteAmplification(TypedDict):
+    """What context checkpoint writes cost on disk since ``state/storage_write_amp.json`` began
+    (``task_source_store.record_write_amp``): logical bytes written, bytes newly stored, their ratio."""
+
+    logical_bytes: int
+    stored_bytes: int
+    ratio: float  # stored / logical
+    writes: int
+
+
 class StorageError(TypedDict):
     at: str
     message: str
@@ -194,6 +204,7 @@ class StorageResponse(TypedDict):
     retention_days: int
     free: "StorageFree"
     removers: Dict[str, List["StorageRemover"]]  # place id -> its removers, read on every answer (``storage_removers``)
+    write_amplification: NotRequired[Optional[StorageWriteAmplification]]  # None: nothing recorded or unreadable
     started: NotRequired[bool]
     reason: NotRequired[str]  # why a free run did not start: preview_outdated | busy | unknown_group | unknown_item | not_offered | nothing_selected | selection_conflict | loss_not_accepted.
 
@@ -684,6 +695,22 @@ def with_growth(latest: Dict[str, Any], previous: Optional[Dict[str, Any]]) -> S
 
 # ---- the server half ------------------------------------------------------------------------
 
+def _write_amplification(data_root: Any) -> Optional[StorageWriteAmplification]:
+    """The recorded checkpoint write amplification, one small file read and no walk; ``None`` when nothing
+    was recorded or the record cannot be read as numbers (an unknown is never reported as zero)."""
+    from ouroboros.task_source_store import read_write_amp
+
+    try:
+        recorded = read_write_amp(data_root)
+        if recorded is None or recorded["logical_bytes"] <= 0:
+            return None
+        logical, stored = int(recorded["logical_bytes"]), int(recorded["stored_bytes"])
+        return {"logical_bytes": logical, "stored_bytes": stored, "ratio": round(stored / logical, 4),
+                "writes": int(recorded["writes"])}
+    except (OSError, TypeError, ValueError, KeyError):
+        return None
+
+
 class StorageCounter:
     """The server's count owner (module docstring): one child at a time, progress streamed from
     its stdout, the saved file read when its identity changes, Stop and the exit census."""
@@ -728,6 +755,7 @@ class StorageCounter:
             "counting": counting, "error": error, "volume": _volume(data_root),
             "retention_days": _retention_days(), "free": (free or storage_free.free).projection(data_root),
             "removers": storage_removers.place_removers(data_root, recent=True),  # 1 s polls share one engine read
+            "write_amplification": _write_amplification(data_root),
         }
         if not (latest and count_token and count_token == latest["finished_at"]):
             response["count"] = latest

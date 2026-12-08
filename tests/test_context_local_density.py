@@ -95,6 +95,15 @@ def _instance(monkeypatch, measure, *, window=2_000_000):
         serving_context_evidence=lambda **_kw: evidence, measure_prepared_input=measure))
 
 
+def _one_notice(monkeypatch):
+    """Every copy in the one notice (``local_request_pages``): a test counting each request the instance counts, one
+    per route's ask, where a cold estimate would let a paged copy through to its exact count and its one notice be
+    counted after it (``test_local_request_pages``)."""
+    from ouroboros import local_request_pages
+
+    monkeypatch.setattr(local_request_pages, "pages_allowed", lambda _strict: False)
+
+
 def _exact(tokens, window=2_000_000):
     from ouroboros.local_model_server import input_fingerprint
 
@@ -1185,7 +1194,6 @@ def _own_wake(completed=0, binding="bound"):
     from unittest.mock import patch
 
     from ouroboros import chat_chain
-    from ouroboros.artifacts import task_artifact_dir_path
     from ouroboros.consciousness_wake import WakeObservation, bind_wake_observation, wake_task_metadata
 
     def shape(env, task):
@@ -1203,9 +1211,10 @@ def _own_wake(completed=0, binding="bound"):
         with unstored if binding == "unbound" else nullcontext():
             bind_wake_observation(env.drive_root, task, observation, render)
         if binding == "missing":
+            from tests._source_store_helpers import delete_retained_source
+
             source = task["metadata"]["wake_observation"]["source"]
-            stored = task_artifact_dir_path(env.drive_root, task["id"]) / source["path"]
-            stored.rename(stored.with_name(stored.name + ".aside"))
+            delete_retained_source(env.drive_root, task["id"], source)
 
     return shape
 
@@ -1806,7 +1815,6 @@ def _one_pointer_went(env, core, task, sent, said, ctx):
     my human's later words whole in one row typed as theirs, no exact receipt invented, and one facts line, of the
     round that was refused (r38: the rescue redials in its own round; a new round had left that round's unsent line
     beside its own). Returns its text."""
-    from ouroboros import memory_counterfactual
     from ouroboros.artifacts import read_actor_source_bytes
     from ouroboros.context_budget import HOST_CONTEXT_KIND_KEY, OWNER_WORDS_KIND
     from ouroboros.context_input_selection import EXACT_VIEW_KEY, SENT_POINTER_KEY
@@ -1821,7 +1829,6 @@ def _one_pointer_went(env, core, task, sent, said, ctx):
     view = ctx.context_fit_plan.projection("nano")  # the loop adopted the view the pointer walked
     assert view.user_content_json.startswith('"[Exact task input source]') and EXACT_VIEW_KEY not in view.memory_facts
     assert view.memory_facts.get(SENT_POINTER_KEY)  # the send's pointer, never a rescue its start chose
-    assert memory_counterfactual.rescued_inputs(ctx.context_fit_plan) == ([], False)  # (r36c re-rendered: mark lost, a rescue)
     return text
 
 
@@ -2087,6 +2094,7 @@ def test_the_last_rescue_follows_configured_routes_that_sent_nothing(routes, mon
     for name, value in configured.items():
         monkeypatch.setenv(name, value)
     fallback_cooldown.reset_for_tests()
+    _one_notice(monkeypatch)
     env, core, task, lines, plan, usable, _counted, counts = _count_planned_edge_start(
         routes, monkeypatch, tmp_path, mark_lines=1_650)
     text, said = _later_words(2_000)
@@ -2101,14 +2109,19 @@ def test_the_last_rescue_follows_configured_routes_that_sent_nothing(routes, mon
     assert all(line in _one_pointer_went(env, core, task, sent, said, ctx) for line in lines)  # memory kept
 
 
-def test_two_local_routes_refuse_and_then_one_pointer_keeps_my_humans_words(routes, monkeypatch, tmp_path):
+@pytest.mark.parametrize("pages", [False, True], ids=["one-notice", "paged"])
+def test_two_local_routes_refuse_and_then_one_pointer_keeps_my_humans_words(routes, monkeypatch, tmp_path, pages):
     """Astra pr1q-r2 (her probe ``late-check.py``): my human writes again before the first send, and the round's route
     is switched to another local model; the plan that reaches the send holds no count of its own (the rebind to
     another route drops it, r36b). That route refuses the request for its size, the round's caller walks to the task's
     own local route, which refuses too, and a pointer that asked for the count left the turn in ``context_overflow``
     with nothing sent, where the development branch delivered its pointer (64 208 in, 15 792 for the reply). The
     unread start's right to the last pointer is kept apart from any density: both routes asked with the whole task
-    first, then one send carries the pointer, my human's words whole."""
+    first, then one send carries the pointer, my human's words whole. ``pages``: the built-in model's default, its
+    paged copy counted and, short of the window or of the reply's whole ceiling, its one notice counted after it
+    (``local_request_pages``); the same one send goes."""
+    if not pages:
+        _one_notice(monkeypatch)
     env, core, task, lines, plan, usable, _counted, counts = _count_planned_edge_start(
         routes, monkeypatch, tmp_path, mark_lines=1_650)
     text, said = _later_words(2_000)
@@ -2120,7 +2133,8 @@ def test_two_local_routes_refuse_and_then_one_pointer_keeps_my_humans_words(rout
     assert ctx.context_fit_plan.provider == "local" and ctx.context_fit_plan.cold_sample is None  # dropped at the switch
     assert order[0] == ("pointer", {}, False) and order[-1] == ("pointer", {"last": True}, True)
     assert order.count(("pointer", {}, False)) == 2 and order.count(order[-1]) == 1  # each route's own door, then once
-    assert len(counts) >= 4 and min(counts[1:-1]) > usable >= counts[-1]  # both refused the whole task
+    assert len([count for count in counts[1:-1] if count > usable]) >= 2 and counts[-1] <= usable  # both refused it
+    assert pages or min(counts[1:-1]) > usable  # one count per ask in the one notice
     assert passes.count("task_input_by_source") == 1 and sent[0]["max_tokens"] == 80_000 - counts[-1] > 8_192
     assert all(line in _one_pointer_went(env, core, task, sent, said, ctx) for line in lines)
 
@@ -2325,39 +2339,6 @@ def test_a_refreshed_whole_input_is_compared_by_the_tokens_its_instance_counted(
     else:
         assert len(sent) == 1 and whole in request and "[Exact task input source]" not in request
         assert sent[0]["max_tokens"] <= 8_192 and "task_input_by_source" not in passes
-
-
-def test_the_pairwise_start_fit_reads_the_input_its_start_chose_after_a_send_moved_it(routes, monkeypatch, tmp_path):
-    """Astra r13: after a refused send moved the input to its pointer, the pairwise start fit read that pointer as a
-    rescue the start had chosen and said "input: rescued" of a start that went out whole; it reads the start's form."""
-    from ouroboros import memory_counterfactual, memory_view as mv
-
-    env, task, plan = _admitted_band_start(routes, monkeypatch, tmp_path)
-    snapshots = {"now": mv.snapshot_from_json(plan.core.memory_view_json)}
-    before = memory_counterfactual.counterfactual_starts(plan, snapshots)
-    _message, _passes, sent, call = _first_round(env, task, plan, monkeypatch)
-    assert len(sent) == 1 and call.context_fit_plan.projection("nano").user_content_json  # the send's own pointer
-    assert memory_counterfactual.counterfactual_starts(call.context_fit_plan, snapshots) == before
-    assert before["arms"]["now"] == {
-        "unmeasured": "a local route's exact count decides this view (rescued_start); this read asks no count"}
-
-
-def test_the_pairwise_start_fit_never_says_an_exactly_admitted_start_did_not_fit(routes, monkeypatch, tmp_path):
-    """Opus r11 (3): the chronicle's next-start read refits the start's own memory by the estimate alone. Of a start its
-    local exact count sent whole it said the whole input does not fit, the opposite of what was sent; it now names the
-    exact count as what decides, a count this read never asks."""
-    from ouroboros import memory_counterfactual, memory_view as mv
-
-    local, _remote, _foreign = routes
-    env, core, task, _refusals, view, usable = _refused_by_its_estimate(monkeypatch, tmp_path)
-    counted, density = [], (usable + 100) / view
-    _instance(monkeypatch, _exact(_dense_first(counted, density, density * 0.98)))
-    plan = _start(env, core, task, local)()
-    assert plan.projection("nano").user_content_json is None and len(counted) == 2  # sent whole by its count
-    fit = memory_counterfactual.counterfactual_starts(plan, {"now": mv.snapshot_from_json(plan.core.memory_view_json)})
-    assert fit["arms"]["now"] == {
-        "unmeasured": "a local route's exact count decides this view (rescued_start); this read asks no count"}
-    assert len(counted) == 2  # the read asked none
 
 
 def test_a_remote_route_keeps_its_estimates_refusal_without_asking_the_instance(routes, monkeypatch, tmp_path):

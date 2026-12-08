@@ -2,7 +2,7 @@
 
 Owner Main/room turns, consciousness wakes, Presence bodies and the auto-resume
 turn execute in worker processes like any task, but they are admitted by routing
-(never through PENDING), hold no project lease and sit outside the owner's cap
+(never through PENDING), hold no folder lane and sit outside the owner's cap
 (``OUROBOROS_MAX_WORKERS``), the memory admission of project processes and the
 readiness-exhaustion fence. Their slots live in the same ``WORKERS``
 table as project workers with ``lane="conversation"``, so health, custody, Panic

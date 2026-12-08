@@ -69,8 +69,10 @@ def test_sealed_observations_survive_copyback_and_recovery_without_global_attrib
     assert any(row["tool"] == "send_photo" for row in observations["delivery_results"])
     assert observations["delivery_receipt_coverage"] == "not_observed_by_tool_trace"
     assert "not action attribution" in observations["skill_state_scope"]
+    from tests._source_store_helpers import read_retained_source_bytes, retained_source_exists
+
     ref = observations["source_ref"]
-    raw = (task_artifact_dir_path(canonical, "observation") / ref["path"]).read_bytes()
+    raw = read_retained_source_bytes(canonical, "observation", ref)
     assert hashlib.sha256(raw).hexdigest() == ref["sha256"]
     assert len(json.loads(raw)["delivery_results"]) == 41
     expected = "ready" if user_file else "not_applicable"
@@ -85,12 +87,12 @@ def test_sealed_observations_survive_copyback_and_recovery_without_global_attrib
             assert response.status_code == 200 and response.content == raw
     download()  # canonical custody exists before any child artifact copy-back
     if source_root != canonical:
-        assert not (task_artifact_dir_path(source_root, "observation") / ref["path"]).exists()
+        assert not retained_source_exists(source_root, "observation", ref)
         copied = copy_child_task_result(canonical, {"id": "observation", "drive_root": str(source_root)})
         remove_store_tree(source_root)
     else:
         copied = stored
-    assert (task_artifact_dir_path(canonical, "observation") / ref["path"]).read_bytes() == raw
+    assert read_retained_source_bytes(canonical, "observation", ref) == raw
     for materialize in (False, True):
         effective = load_effective_task_result(canonical, "observation", materialize_artifacts=materialize)
         assert effective["artifact_bundle"]["status"] == expected
@@ -123,6 +125,42 @@ def test_full_source_failure_is_disclosed_without_inventing_a_ref(tmp_path, monk
     assert result["delivery_results"][0]["result_partial"] is True
     assert result["delivery_results"][0]["is_error"] is True
     assert result["delivery_counts"]["send_photo"]["reported_ok"] == 0
+
+
+def test_container_write_the_volume_refuses_is_an_os_error_and_degrades_the_completion_source(tmp_path, monkeypatch):
+    import sqlite3
+
+    from ouroboros import artifacts
+    from ouroboros import task_source_store as tss
+
+    monkeypatch.setattr("ouroboros.skill_readiness.acceptance_skill_lifecycle", lambda *_a, **_k: [])
+    first = b'{"kept": "' + b"a" * 2000 + b'"}'
+    kept = artifacts.store_actor_source_bytes(tmp_path, "full", category="context_checkpoints", source_id="kept",
+                                              data=first, extension="json")
+    opened = tss._open_verified_rw
+
+    def full_volume(*args, **kwargs):
+        conn = opened(*args, **kwargs)
+        if conn is not None:  # the container may not grow by one page: SQLite answers SQLITE_FULL, as on a full disk
+            conn.execute(f"PRAGMA max_page_count = {conn.execute('PRAGMA page_count').fetchone()[0]}")
+        return conn
+
+    monkeypatch.setattr(tss, "_open_verified_rw", full_volume)
+    big = ",".join(hashlib.sha256(str(i).encode()).hexdigest() for i in range(4000)).encode()
+    with pytest.raises(OSError) as refused:
+        artifacts.store_actor_source_bytes(tmp_path, "full", category="context_checkpoints", source_id="big",
+                                           data=big, extension="json")
+    assert isinstance(refused.value.__cause__, sqlite3.OperationalError)
+    from ouroboros.delivery_facts import DISPLACED_ANSWER_KEY
+
+    trace = {"tool_calls": [], DISPLACED_ANSWER_KEY: [big.decode()]}
+    result = build_completion_observations(tmp_path, {"id": "full"}, trace, final_text="short final")
+    assert result["source_status"] == "unavailable" and "source_ref" not in result
+    monkeypatch.setattr(tss, "_open_verified_rw", opened)
+    again = artifacts.store_actor_source_bytes(tmp_path, "full", category="context_checkpoints", source_id="big",
+                                               data=big, extension="json")
+    assert artifacts.read_actor_source_bytes(tmp_path, "full", again) == big
+    assert artifacts.read_actor_source_bytes(tmp_path, "full", kept) == first
 
 
 def test_empty_and_legacy_observations_remain_unknown_without_an_extra_artifact(tmp_path, monkeypatch):

@@ -976,7 +976,7 @@ def _code_search(ctx: ToolContext, query: str, path: str = ".",
     try:
         binding = _direct_resource_binding(
             ctx, _resolved_binding, root=normalized, operation="search", path=path,
-            bucket=bucket, skill_name=skill_name,
+            bucket=bucket, skill_name=skill_name, allow_virtual=True,
         )
     except UserFilesPathBlockedError as exc:
         return f"⚠️ USER_FILES_PATH_BLOCKED: {exc}"
@@ -1009,15 +1009,15 @@ def _code_search(ctx: ToolContext, query: str, path: str = ".",
     # An admitted, absent path is an ordinary discovery miss: a typed warning
     # (parity with list_files/read_file), never a denial or an invalid query.
     from ouroboros import work_domain
-    from ouroboros.evidence_packs import materialize_tree
+    from ouroboros.task_source_views import append_fallback_virtual_matches, has_virtual_source, logical_virtual_path, merge_virtual_search
 
     # A work root is searched by held descriptors only (``work_domain``): no service process opens its paths, so the
     # ripgrep path is the service's own roots' and a link is named, never followed.
     work = work_domain.is_work(search_root)
     search_kind = work_domain.kind(search_root) if work else ""
-    if not work:
-        materialize_tree(search_root, path_allowed=lambda target: not runtime_check(target))
-    if not (search_kind not in ("", "missing") if work else search_root.exists()):
+    vroot = search_root if work else logical_virtual_path(ctx, binding, search_root)  # where saved sources are looked up
+    virtual = (not work) and has_virtual_source(vroot)
+    if not (search_kind not in ("", "missing") if work else (search_root.exists() or virtual)):
         return f"⚠️ SEARCH_NOT_FOUND: path not found: {display_search_path}"
     protected_root_read_block = block_reason_for_path(
         ctx, search_root, "read_bytes", binding
@@ -1035,7 +1035,7 @@ def _code_search(ctx: ToolContext, query: str, path: str = ".",
         search_drops[reason] = search_drops.get(reason, 0) + 1
         return False
 
-    def _path_allowed_for_rg(fp: pathlib.Path) -> bool:
+    def _path_allowed_for_rg(fp: pathlib.Path, *, virtual: bool = False, size: int | None = None) -> bool:
         # Resolve, then CONFINE to the resource root: a path whose resolved target
         # escapes it (e.g. an in-root symlink to outside) is rejected — no leak.
         try:
@@ -1052,7 +1052,7 @@ def _code_search(ctx: ToolContext, query: str, path: str = ".",
             return _drop("runtime_data_policy")
         if block_reason_for_path(ctx, fp, "read_bytes", binding):
             return _drop("protected_artifact")
-        skip = _search_skip_reason(fp)
+        skip = _search_skip_reason(fp, virtual=virtual, size=size)
         if skip:
             return _drop(skip)
         return True
@@ -1061,29 +1061,24 @@ def _code_search(ctx: ToolContext, query: str, path: str = ".",
     _search_t0 = _time.monotonic()  # start the wall-clock budget BEFORE rg, so a
     # subsequent fallback degradation shares ONE budget (not a fresh 2nd one).
     try:
-        from ouroboros.code_search_rg import format_search_result, search_with_rg
+        from ouroboros.code_search_rg import RgSearchResult, format_search_result, search_with_rg
 
-        if not work and search_root.is_dir():
-            rg_result = search_with_rg(
-                search_root, query, regex=bool(regex), include=include,
-                max_results=max_results, path_allowed=_path_allowed_for_rg,
-            )
-            return format_search_result(
-                display_path=display_search_path, root_name=normalized,
-                root_path=root_path, query=query, regex=bool(regex),
-                max_results=max_results, result=rg_result, dropped=search_drops,
-            )
+        if not work and (search_root.is_dir() or (virtual and not search_root.is_file())):
+            rg_res = (search_with_rg(search_root, query, regex=bool(regex), include=include, max_results=max_results, path_allowed=_path_allowed_for_rg)
+                      if search_root.is_dir() else RgSearchResult([], False, False, False, 0))
+            rg_res = merge_virtual_search(rg_res, search_root, query, regex=bool(regex), include=include, max_results=max_results,
+                                          path_allowed=_path_allowed_for_rg, deadline=_search_t0 + _search_wall_clock_sec(), dropped=search_drops,
+                                          logical_root=vroot)
+            return format_search_result(display_path=display_search_path, root_name=normalized, root_path=root_path,
+                                        query=query, regex=bool(regex), max_results=max_results, result=rg_res, dropped=search_drops)
     except (FileNotFoundError, RuntimeError, subprocess.SubprocessError, OSError) as e:
-        # Degrade to the policy-aware Python scanner for rg absent/failed/timeout
-        # AND OSError (wrong-arch/non-executable bundled rg -> 'Exec format
-        # error'). MemoryError etc. still propagate rather than silently degrade.
         logging.getLogger(__name__).debug("search_code: ripgrep unavailable, using fallback: %s", e)
 
     try:
-        if regex:
-            pattern = re.compile(query)
-        else:
-            pattern = re.compile(re.escape(query))
+        # Degrade to the policy-aware Python scanner for rg absent/failed/timeout
+        # AND OSError (wrong-arch/non-executable bundled rg -> 'Exec format
+        # error'). MemoryError etc. still propagate rather than silently degrade.
+        pattern = re.compile(query if regex else re.escape(query))
     except re.error as e:
         return f"⚠️ SEARCH_ERROR: invalid regex: {e}"
 
@@ -1186,6 +1181,13 @@ def _code_search(ctx: ToolContext, query: str, path: str = ".",
                 break
         if truncated or files_capped or deadline_hit:
             break
+    if not work and not truncated and not files_capped and not deadline_hit:  # so the saved sources' three facts are the answer's
+        vf, truncated, files_capped, deadline_hit = append_fallback_virtual_matches(
+            matches, search_root, root_path, lambda r: _root_display_path(normalized, r), query,
+            regex=bool(regex), include=include, max_results=max_results,
+            path_allowed=_path_allowed_for_rg, deadline=_search_deadline, dropped=search_drops, logical_root=vroot,
+        )
+        files_searched += vf
 
     # A deadline cutoff means even a "no matches" may be INCOMPLETE (parity with the rg
     # path's deadline signal) — never let a timed-out fallback read as authoritative empty.
@@ -1229,7 +1231,7 @@ def _forward_to_worker(
     Descendants receive ancestor/relayed context; contributions inside one tree
     (parent, sibling, any task sharing the root) retain their relation. Listed
     roots and inline Presence receive independent task context. Receipts prove
-    persistence, not a read, in the recipient's drive."""
+    persistence, not a read, in the recipient's drive, and say when its own sleep will not wake on it (``letter_waits``)."""
     from ouroboros.owner_mailbox import (
         PEER_RELATION_LABELS, PROVENANCE_INDEPENDENT_TASK, PROVENANCE_PEER_TASK, TASK_MESSAGE_MAX_CHARS,
         write_task_message,
@@ -1355,6 +1357,8 @@ def _forward_to_worker(
     except Exception:
         drain_ended = False
     receipt = mail_write_receipt(status, drain_ended=drain_ended)["receipt"]
+    from ouroboros.model_sleep import letter_waits  # the recipient record this call read: no further read
+    waits = "" if receipt == MAIL_RETAINED_UNREAD else letter_waits(data, current_task_id)
     if receipt == MAIL_RETAINED_UNREAD:
         return (f"Message forwarded to task {tid}: written to its mailbox ({MAIL_RETAINED_UNREAD}); task {tid}'s "
                 "own drain has already ended, so no checkpoint will read it: its result keeps it as unread mail. "
@@ -1377,18 +1381,18 @@ def _forward_to_worker(
                    if listed_root is not None else "")
         return (f"Message forwarded to task {tid}: written to its mailbox{as_from} ({MAIL_QUEUED}). "
                 "Read status is unconfirmed. If the task ends before reading the message, its result keeps it "
-                f"as unread mail.{observed} Files cannot be attached to messages between tasks.")
+                f"as unread mail.{observed}{waits} Files cannot be attached to messages between tasks.")
     if provenance == PROVENANCE_PEER_TASK:
         # A Presence turn may already be over: persistence is proven, a read is not.
         read_note = ("This proves persistence, not that its model read it; if the turn continues, "
                      "its checkpoint can read it." if observed else "it reads it at its next checkpoint.")
         return (f"Message forwarded to task {tid}: written to its mailbox as a message from a peer task "
                 f"({as_peer}; never owner text or an ancestor's steering){'.' if observed else ';'} "
-                f"{read_note}{observed} Files cannot be attached to messages between tasks.")
+                f"{read_note}{observed}{waits} Files cannot be attached to messages between tasks.")
     if listed_root is not None:
         return (f"Message forwarded to task {tid}: written to its mailbox as a message from this task "
-                "(never owner text); it reads it at its next checkpoint. Files cannot be attached to messages between tasks.")
-    return f"Message forwarded to task {tid}"
+                f"(never owner text); it reads it at its next checkpoint.{waits} Files cannot be attached to messages between tasks.")
+    return f"Message forwarded to task {tid}" + (f".{waits}" if waits else "")
 
 
 def get_tools() -> List[ToolEntry]:

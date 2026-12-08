@@ -289,6 +289,7 @@ export function createChatInstance({
         removeMessageNode: (node) => withStableViewport(() => { releaseMessageNode(node); return true; },
             { excludeAnchorNode: node }),
         focusAfterRemoval: () => input?.focus?.({ preventScroll: true }),
+        stampReply: (bubble, row) => replies.stamp(bubble, row),
     });
 
     // Sent attachment messages not yet confirmed saved: "Send again" with one id, kept by this tab across a reload.
@@ -508,7 +509,7 @@ export function createChatInstance({
         activity: (record) => currentActivity(record), follow: portals.follow,
         expand: (record) => { setLiveCardExpanded(record, true); hydrateShownDetails(record); revealChildDetails(record); }, meta: renderLiveCardMeta });
     const rowMenu = createChatRowMenu({ feed: messagesDiv, replies, cardOf: (id) => liveCardRecords.get(id),
-        readControls: cardOffer, afterAction: reread });
+        readControls: cardOffer, afterAction: reread, addressRow: chatDecision.addressRow });
 
     let childHoldRead = false;
     async function refreshChildProjectHolds() {

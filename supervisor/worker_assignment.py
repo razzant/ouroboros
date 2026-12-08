@@ -675,12 +675,12 @@ def _price_queue_at_limit(remaining: float) -> bool:
 
 
 def _candidate_ineligible(queue, candidate, remaining, running, *, selected=(), refused=(), holders=None,
-                          leased=None, unresolved_invalid_id_set=(), own_claim: str = "", stat: bool = True) -> bool:
+                          unresolved_invalid_id_set=(), own_claim: str = "", stat: bool = True) -> bool:
     """The chooser's memory gates over one queued row, cheapest first, then the few stat reads a row they admitted
     pays (``stat``; the store gates are ``dispatch_choice``'s, read outside Q); also the launch's revalidation under Q
     (``own_claim``: the revalidating launch's own token, the one claim that does not exclude the row). Side-effect free
-    except that a moved room's binding refreshes the row's lease identity and a foreign root is named once, off Q."""
-    from ouroboros.project_lease import candidate_is_leasable, lane_holders, running_project_ids
+    except that a moved room's binding refreshes the row's room and folder and a foreign root is named once, off Q."""
+    from ouroboros.project_lease import candidate_is_leasable, lane_holders
     from ouroboros.project_placement import refresh_pending_placement
     from ouroboros.config import get_max_active_subagents_per_root
     from supervisor.conversation_lane import resumes_on_lane
@@ -727,10 +727,9 @@ def _candidate_ineligible(queue, candidate, remaining, running, *, selected=(), 
             return True
     if stat and not refresh_pending_placement(_pool().DRIVE_ROOT, candidate, lane=True):  # a moved room's binding first
         return True
-    if not resumes_on_lane(candidate):  # my human's returned turn holds no project lease (its lane's carrier takes it)
+    if not resumes_on_lane(candidate):  # my human's returned turn takes no folder lane (its lane's carrier takes it)
         holders = holders if holders is not None else lane_holders(running, _pool().PENDING)
-        if not candidate_is_leasable(candidate, leased if leased is not None else running_project_ids(running),
-                                     holders=holders):
+        if not candidate_is_leasable(candidate, holders):
             return True
     if not stat:
         return False
@@ -747,7 +746,7 @@ def _assign_returned_turns(queue, remaining, unresolved_invalid_id_set) -> bool:
 
     The one predicate of queued work (``dispatch_choice.choose`` over this lane's rows: holds, money, Stop,
     placement, the launch's store gates, C2 and its repair), the launch and its revalidation, without what binds the
-    project pool alone: its fence, the owner's cap and the project lease. A dispatchable turn left without an idle
+    project pool alone: its fence, the owner's cap and the folder lane. A dispatchable turn left without an idle
     carrier is the lane's to start one for. False: the chooser blocked. The caller holds no lock."""
     from supervisor.conversation_lane import note_returns_waiting, ready_idle_carrier, resumes_on_lane
     from supervisor.dispatch_choice import choose

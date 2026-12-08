@@ -60,10 +60,11 @@ def test_burst_materializes_only_residual_demand_and_never_demand_plus_spare(ass
     assert len(assigning.created) == cap - 1
 
 
-def test_sole_busy_parent_can_grow_child_but_same_project_roots_do_not(assigning, monkeypatch):
+def test_sole_busy_parent_can_grow_child_but_roots_in_its_folder_do_not(assigning, monkeypatch):
     monkeypatch.setenv("OUROBOROS_MAX_WORKERS", str(3))
-    assigning.meta["task"].update(project_id="project", root_task_id="owner")
-    workers.PENDING.append(task("held-root", project_id="project"))
+    shared = {"workspace_root": "/work/shared", "workspace_mode": "external"}  # one folder: its lane (#4538)
+    assigning.meta["task"].update(project_id="project", root_task_id="owner", **shared)
+    workers.PENDING.append(task("held-root", project_id="project", **shared))
     workers.assign_tasks()
     assert not assigning.created
     workers.PENDING.append(task("child", project_id="project", root_task_id="owner",
@@ -76,15 +77,17 @@ def test_sole_busy_parent_can_grow_child_but_same_project_roots_do_not(assigning
     assert len(workers.WORKERS) == 2
 
 
-def test_forecast_projects_project_leases_and_root_child_limit(assigning, monkeypatch):
+def test_forecast_projects_folder_lanes_and_root_child_limit(assigning, monkeypatch):
     from ouroboros import config
     monkeypatch.setenv("OUROBOROS_MAX_WORKERS", str(10))
     monkeypatch.setattr(config, "get_max_active_subagents_per_root", lambda: 1)
-    workers.PENDING.extend([task("a", project_id="p"), task("b", project_id="p"),
+    shared = {"workspace_root": "/work/shared", "workspace_mode": "external"}
+    workers.PENDING.extend([task("a", project_id="p", **shared), task("b", project_id="p", **shared),
         task("c", delegation_role="subagent", root_task_id="owner", parent_task_id="owner", depth=1),
-        task("d", delegation_role="subagent", root_task_id="owner", parent_task_id="owner", depth=1)])
+        task("d", delegation_role="subagent", root_task_id="owner", parent_task_id="owner", depth=1),
+        task("e", project_id="p"), task("f", project_id="p")])
     workers.assign_tasks()
-    assert len(assigning.created) == 2  # one project root and one eligible child
+    assert len(assigning.created) == 4  # one root of the shared folder, both folderless roots, one eligible child
     assert set(workers.RUNNING) == {"owner"}
 
 

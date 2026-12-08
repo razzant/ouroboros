@@ -9,10 +9,10 @@ import { showToast } from './toast.js';
 import { isStoreMigrating } from './api_client.js';
 import { ownerRowRoom } from './chat_history_replay.js';
 import { authorOf, createRelayQuote, createReplyQuote, derivedQuoteRaw, normalizeReplyRef, quoteSignatureOf, releaseQuoteFades, replyQuoteSignature,
-    replySnippet } from './chat_reply_quote.js';
+    replyLine, replySnippet } from './chat_reply_quote.js';
 import { createRelayDecks } from './chat_relay_deck.js';
 import { fullText } from './text_fit.js';
-import { bindBubbleActions } from './message_actions.js';
+import { askedWords, bindBubbleActions } from './message_actions.js';
 import { revealTimelineNode } from './chat_render_batch.js';
 import { afterMotion } from './motion.js';
 import { readBand } from './project_read_state.js';
@@ -341,14 +341,13 @@ export function createChatReplies({ chatId, feed, input, composerArea = null, ke
     }
 
     /**
-     * Reply to one row. A still-open question card answers in its own field (the existing answer door, never a
-     * second path); anything else stages the strip, the composer field's first line.
+     * Reply to one row: stages the strip, the composer field's first line. A question card is a row like any other:
+     * its Reply asks something about the question from the composer, while the card's own field and buttons stay its
+     * answer, untouched.
      */
     function start(raw) {
         const ref = normalizeReplyRef(raw);
         if (!ref?.address) return;
-        const door = rowOf(ref.address)?.querySelector('.chat-quiz-comment:not(:disabled):not([readonly])');
-        if (door) { door.focus(); return; }
         // Keep the current Send's identity for the same normalized ref, including its metadata.
         if (JSON.stringify(staged) !== JSON.stringify(ref)) {
             staged = ref;
@@ -384,10 +383,11 @@ export function createChatReplies({ chatId, feed, input, composerArea = null, ke
     const keyHost = textRow.parentElement || input;
     keyHost?.addEventListener('keydown', onKeydown);
 
-    /** What a Reply on this bubble quotes (its own address, author, words and time), or null without an address. */
+    /** What a Reply on this bubble quotes (its own address, author, words and time), or null without an address, or
+     * while its question card still shows the stand-in line in place of the question (`data-text-unread`). */
     function bubbleRef(bubble) {
         const address = bubble?.dataset?.rowAddress || '';
-        if (!address) return null;
+        if (!address || bubble.querySelector?.('.chat-quiz-card[data-text-unread]')) return null;
         if (bubble.hasAttribute('data-work-reply-row')) {
             const role = bubble.dataset.workReplyRow === 'assistant' ? 'assistant' : 'system';
             const body = bubble.querySelector('.chat-live-line-body')?.textContent || '';
@@ -403,14 +403,14 @@ export function createChatReplies({ chatId, feed, input, composerArea = null, ke
         if (caption) bubble = bubble.closest('.chat-bubble');
         // A card display is still its sender's bubble: only its passages are off (`data-reply-excerpt-disabled`).
         const role = ROLE_NAMES.find((name) => bubble.classList.contains(name)) || '';
-        const words = caption?.textContent || bubble.querySelector(':scope > .message')?.textContent
-            || bubble.querySelector('.chat-quiz-question')?.textContent || bubble.dataset.rowWords || '';
+        const words = askedWords(caption) || askedWords(bubble.querySelector(':scope > .message'))
+            || askedWords(bubble.querySelector('.chat-quiz-question')) || bubble.dataset.rowWords || '';
         const sender = bubble.querySelector(':scope > .sender, :scope > .chat-bubble-voice > .sender');
         // A System row speaks as System whatever sender line it wears ("Task Summary") or label an older frame stamped.
         return { address, chat_id: chatId, role,
             author_label: role === 'system' ? authorOf('system')
                 : caption?.dataset.sourceAuthor || bubble.dataset.replyAuthor || sender?.textContent || '',
-            kind: bubble.querySelector('.chat-quiz-card') ? 'question' : 'message', snippet: replySnippet(words),
+            kind: bubble.querySelector('.chat-quiz-card') ? 'question' : 'message', snippet: replyLine(words),
             ts: caption ? caption.dataset.sourceTs || '' : bubble.dataset.ts ? new Date(Number(bubble.dataset.ts)).toISOString() : '',
             task_id: bubble.dataset.taskId || '' };
     }

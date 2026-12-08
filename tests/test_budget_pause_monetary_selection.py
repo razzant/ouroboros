@@ -409,7 +409,7 @@ def _cold_sleep_park(monkeypatch, limit_ctx, **selected):
     monkeypatch.setattr(model_sleep, "cold_blockers", lambda _ctx, **_kw: [])
     ctx._model_sleep = {"sleep_id": "s1", "mode": "cold", **model_sleep.selectors(ctx, **selected)}
     shown = model_sleep.unshown_holds(ctx, {task_id: load_effective_task_result(ctx.budget_drive_root, task_id)
-                                            for task_id in ctx._model_sleep["tasks"] + ctx._model_sleep["senders"]})
+                                            for task_id in model_sleep.named_tasks(ctx._model_sleep)})
     model_sleep.acknowledge_hold_delivery(ctx, json.dumps({"held": shown}))
     with pytest.raises(budget_pause.BudgetPauseRequested) as raised:
         budget_pause.enter_cold_sleep(limit_ctx)
