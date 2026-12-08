@@ -922,9 +922,11 @@ def _verify_and_record(
             ) + f"\n\n{shown}"
         verdict = "PASS" if passed else "FAIL"
         exp_note = f" expected={expected_s!r}" if expected_s else ""
+        c_src = str(receipt.get("criterion_source") or "")
         src_note = (
-            "; criterion_source=agent_defined"
-            if passed and receipt.get("criterion_source") == "agent_defined" else ""
+            "; criterion_source=agent_defined (self-authored check)"
+            if c_src == "agent_defined"
+            else (f"; criterion_source={c_src}" if c_src else "")
         )
         mask_note = f"\n\n{exit_masking_note(_mask_reasons)}" if _masked and rc == 0 else ""
         return _publish_verification(ctx, (

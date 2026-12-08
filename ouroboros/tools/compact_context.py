@@ -959,6 +959,11 @@ def _compact_context(ctx, keep_last_n: int | None = None, *, inspect: bool = Fal
             f"fold_last_n and {'keep_unit_ids' if keep_unit_ids is not None else 'keep_last_n'} both select: "
             "fold_last_n folds the newest tool units, the others name what stays raw; use one.")
             + " Current context is unchanged."))
+    if keep_last_n is not None and (isinstance(keep_last_n, bool) or not isinstance(keep_last_n, int)
+                                    or keep_last_n < 0 or keep_last_n > 20):
+        return _publish_tool_result(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR", text=(
+            "keep_last_n is a whole number from 0 to 20 (0 folds all eligible non-standing tool units). "
+            "Current context is unchanged.")))
     rows, literal = observed["messages"], bool(keep_unit_ids)  # an explicit non-empty list is the mind's whole choice
     units = context_units(rows, scope="dialogue")
     whole, named_at = standing_rows(rows), {unit.start for unit in units if unit.unit_id in named}
@@ -980,9 +985,12 @@ def _compact_context(ctx, keep_last_n: int | None = None, *, inspect: bool = Fal
         # keep_last_n counts completed tool units; everything from the N-th most recent
         # tool unit onward (prose rows between and after them included) stays raw. Earlier
         # capsules (notes and host sources) stay wherever they sit unless named.
-        count = max(2, min(keep_last_n, 20))
-        tool_units = [unit for unit in units if unit_kind(rows, unit) == "tool"]
-        anchor = tool_units[-count].start if len(tool_units) >= count else 0
+        # keep_last_n == 0 keeps no recent tool units raw (anchor = len(rows)).
+        if keep_last_n == 0:
+            anchor = len(rows)
+        else:
+            tool_units = [unit for unit in units if unit_kind(rows, unit) == "tool"]
+            anchor = tool_units[-keep_last_n].start if len(tool_units) >= keep_last_n else 0
         keep_unit_ids = [unit.unit_id for unit in units if unit.unit_id not in named
                          and (unit.start >= anchor or unit_kind(rows, unit) == "capsule")]
     elif keep_unit_ids is None and named:
@@ -1072,7 +1080,7 @@ def get_tools() -> List[ToolEntry]:
                             "description": "With working_note, declare attachment decisions/reasons transferred to named current plan decisions by inspected source/spec identity; completeness is not inferred; stale ones stay whole."},
                         "keep_last_n": {
                             "type": "integer",
-                            "description": "With working_note, no keep_unit_ids: recent completed tool units kept raw (2-20).",
+                            "description": "With working_note, no keep_unit_ids: recent tool units kept raw (0-20; 0 folds all eligible).",
                         },
                         "fold_last_n": {"type": "integer", "minimum": 1, "description": "With nonblank working_note, alone: fold the newest N completed tool units and everything after the first."},
                     },

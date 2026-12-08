@@ -271,8 +271,7 @@ def _literal_argv_notes(cmd: List[str]) -> str:
 from ouroboros.tools.shell_effects import _pre_spawn_refusal  # the leaf owns it; the process leaf refuses through it too
 
 
-@process_environment_tool
-def _run_shell(
+def _run_shell_impl(
     ctx: ToolContext,
     cmd,
     cwd: str = "",
@@ -549,6 +548,24 @@ def _run_shell(
 
 
 @process_environment_tool
+def _run_shell(
+    ctx: ToolContext,
+    cmd,
+    cwd: str = "",
+    outputs: List[str] | None = None,
+    scratch: List[str] | None = None,
+    _resolved_binding: ResolvedResourceBinding | None = None,
+    **kwargs,
+) -> str:
+    return _run_shell_impl(
+        ctx, cmd, cwd=cwd, outputs=outputs, scratch=scratch, _resolved_binding=_resolved_binding, **kwargs,
+    )
+
+
+_RUN_SHELL_WRAPPED = _run_shell
+
+
+@process_environment_tool
 def _run_script(
     ctx: ToolContext,
     script: str,
@@ -663,7 +680,8 @@ def _run_script(
                     return script_refusal_with_source(ctx, _pre_spawn_refusal(ctx, f"⚠️ RUN_SCRIPT_BLOCKED: executor-backed run_script could not map temp script path: {type(exc).__name__}: {exc}", tool="run_script"))
         argv = [interp, script_arg, *[str(item) for item in (args or [])]]
         shell_entered = True
-        result = _run_shell(
+        runner = _run_shell_impl if _run_shell is _RUN_SHELL_WRAPPED else _run_shell
+        result = runner(
             ctx, argv, cwd=cwd, outputs=outputs, scratch=scratch,
             _resolved_binding=binding, timeout_sec=timeout_sec, timeout=timeout,
             env_from_settings=kwargs.get("env_from_settings"), _tool="run_script",

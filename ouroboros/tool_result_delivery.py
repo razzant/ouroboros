@@ -86,7 +86,7 @@ def compact_verification(fact: Any) -> Dict[str, Any]:
     evaluated match (absent when no comparison ran) and the claim it supports (#1585)."""
     if not isinstance(fact, Mapping):
         return {}
-    return {key: fact[key] for key in ("status", "contract_kind", "expected_match", "matched", "criterion_id")
+    return {key: fact[key] for key in ("status", "contract_kind", "expected_match", "matched", "criterion_id", "criterion_source")
             if key in fact}
 
 
