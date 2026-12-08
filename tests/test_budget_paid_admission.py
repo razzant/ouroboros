@@ -274,6 +274,11 @@ def test_a_doors_read_of_the_global_limit_is_the_reservations(data_root, monkeyp
     assert global_limit_reached(data_root) is True
     with pytest.raises(ua.BudgetExceeded):
         ua.reserve_attempt(paid)
+    from ouroboros import settings_setup_contract
+    resolve, limits = settings_setup_contract.resolve_total_budget_usd, iter([1.0, 5.0])
+    monkeypatch.setattr(settings_setup_contract, "resolve_total_budget_usd", lambda: next(limits))
+    assert global_limit_reached(data_root) is False  # raised while the door read: the deciding read counts the new limit
+    monkeypatch.setattr(settings_setup_contract, "resolve_total_budget_usd", resolve)
     monkeypatch.setenv("TOTAL_BUDGET", "0")  # a non-positive budget is the owner's "no global limit"
     assert global_limit_reached(data_root) is False
     monkeypatch.setenv("TOTAL_BUDGET", "1")
