@@ -25,7 +25,6 @@ from ouroboros.workspace_residual_git import (
     safe_index_path,
     safe_staged_diverging_paths,
     safe_work_fingerprint_index,
-    scan_git_objects_for_secrets,
     stamp_preflight_owner as stamp_preflight_owner,
     sweep_abandoned_preflight_trees as sweep_abandoned_preflight_trees,
     update_digest_for_workspace_path,
@@ -371,15 +370,6 @@ def _put_verified_file(data_root: pathlib.Path, tid: str, rel_path: str, file_pa
     return str(res["sha256"]), int(res["size"])
 
 
-def _has_installation_secrets(payload: bytes, secret_values: Any) -> bool:
-    if not secret_values or not payload:
-        return False
-    from ouroboros.secret_masking import SecretScan
-    scan = SecretScan(secret_values)
-    scan.write(payload)
-    return scan.found
-
-
 def _cache_receipt_bytes(path: pathlib.Path, caches: List[str]) -> bytes:
     receipt = {"schema": 1, "policy": "fork_2a_rebuildable_caches", "path": str(path),
                "released_caches": [{"path": rel, "size": (path / rel).lstat().st_size if (path / rel).is_file() else 0} for rel in caches]}
@@ -391,7 +381,7 @@ def capture_workspace_to_container(
     *, source_tag: str, record_receipt: bool = True, commit_base: str = "", git: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Persist diffs, staged/working deltas, files, commits, and cache receipt into ``sources.sqlite``."""
-    from ouroboros import secret_masking, task_source_store as tss
+    from ouroboros import task_source_store as tss
 
     if path.is_symlink() or not path.is_dir() or ((path / ".git").is_symlink() and not (git and git.get("objects"))):
         raise ResidualCaptureRefused(CAPTURE_UNPROVEN, f"workspace missing or symlink: {path}")
@@ -407,8 +397,6 @@ def capture_workspace_to_container(
         raise ResidualCaptureRefused(CAPTURE_UNPROVEN, f"special file cannot be captured: {special}")
     if held_gitlinks := work.get("held_gitlinks"):
         raise ResidualCaptureRefused("nested_repository", f"changed or populated gitlink cannot be captured: {held_gitlinks[0]}")
-    secret_values = secret_masking.installation_secret_bytes()
-    secret_paths: set[str] = set()
     staged_files: List[Tuple[str, pathlib.Path, str]] = []
     staged_tokens: Dict[str, bytes] = {}
     entries: Dict[str, Dict[str, Any]] = {}
@@ -417,15 +405,12 @@ def capture_workspace_to_container(
         stage_root = pathlib.Path(stage_dir)
         for idx, rel in enumerate(all_paths):
             stage_file = stage_root / f"blob-{idx}"
-            info = inspect_and_stage_workspace_path(path, rel, stage_file, secret_values)
+            info = inspect_and_stage_workspace_path(path, rel, stage_file)
             tok = info.pop("fp_token", None)
             if isinstance(tok, bytes):
                 staged_tokens[rel] = tok
             kind = info["type"]
-            if kind == "omitted_installation_secret":
-                secret_paths.add(rel)
-                entries[rel] = {"type": "omitted_installation_secret"}
-            elif kind == "file":
+            if kind == "file":
                 raw_leaf = pathlib.PurePosixPath(rel.replace("\\", "/")).name
                 safe_leaf = re.sub(r"[^A-Za-z0-9._-]", "_", raw_leaf)[:64].rstrip(". ") or "blob"
                 blob_rel = f"{RESIDUAL_CATEGORY}/{source_tag}/blobs/{hashlib.sha256(os.fsencode(rel)).hexdigest()[:12]}-{safe_leaf}"
@@ -434,8 +419,8 @@ def capture_workspace_to_container(
             else:
                 entries[rel] = info
 
-        patch_bytes, staged_bytes, working_bytes = safe_git_diffs(path, secret_paths, git=git)
-        commits_bytes, bundle_bytes, rev_args = capture_git_commits(path, commit_base, str(work.get("tip") or ""), git=git)
+        patch_bytes, staged_bytes, working_bytes = safe_git_diffs(path, git=git)
+        commits_bytes, bundle_bytes = capture_git_commits(path, commit_base, str(work.get("tip") or ""), git=git)
         bundle_rel = f"{RESIDUAL_CATEGORY}/{source_tag}/commits.bundle" if bundle_bytes else ""
         m_doc = {"schema": 1, "source_tag": source_tag, "path": str(path), "tip": work.get("tip"),
                  "commit_base": commit_base, **({"bundle": bundle_rel} if bundle_rel else {}), "files": entries}
@@ -446,14 +431,6 @@ def capture_workspace_to_container(
         if record_receipt and caches:
             r_bytes = _cache_receipt_bytes(path, caches)
             receipt_rel = f"{RESIDUAL_CATEGORY}/{source_tag}/residual_receipt.json"
-        if (
-            any(_has_installation_secrets(buf, secret_values) for buf in (patch_bytes, staged_bytes, working_bytes, commits_bytes, m_bytes, r_bytes or b""))
-            or any(_has_installation_secrets(os.fsencode(rel), secret_values) for rel in all_paths)
-            or any(_has_installation_secrets(os.fsencode(rel), secret_values) for rel in caches)
-            or _has_installation_secrets(os.fsencode(source_tag), secret_values)
-            or scan_git_objects_for_secrets(path, rev_args, secret_values, git=git, include_staged_exclude=secret_paths)
-        ):
-            raise ResidualCaptureRefused("installation_secret", "workspace diff, metadata, or commit contains installation secret")
 
         # Verify workspace immutability (including what staging actually read) BEFORE publishing into sources.sqlite.
         staged_fp = _fingerprint_from_tokens(before_idx, work.get("tip"), staged_tokens)

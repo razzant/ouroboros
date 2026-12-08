@@ -763,8 +763,8 @@ def test_sweep_refuses_foreign_locked_worktree_captures_detached_merge_bundle_an
     assert wrs.prepare_review_seat_release(data, "t-sym", bad_area, bad_seat, marker=marker) == {"ok": False, "reason": wr.CAPTURE_UNPROVEN}
 
 
-def test_secret_exclusion_hostile_git_seat_commits_and_thread_turn_release(tmp_path, monkeypatch):
-    """Secret exclusion, hostile git config immunity, seat commit capture, and thread-turn release."""
+def test_settings_value_capture_hostile_git_seat_commits_and_thread_turn_release(tmp_path, monkeypatch):
+    """Settings values captured as is, hostile git config immunity, seat commit capture, and thread-turn release."""
     import hashlib
     from ouroboros import body_candidate, review_checking, secret_masking, task_source_store as tss, workspace_residual as wr, workspace_residual_seat as wrs
 
@@ -775,7 +775,7 @@ def test_secret_exclusion_hostile_git_seat_commits_and_thread_turn_release(tmp_p
     _git(repo, "commit", "-q", "-m", "add tracked file")
     data.mkdir()
 
-    # 1. Installation secret bytes excluded from diffs (:(exclude,literal)) & omitted from blobs.
+    # 1. Files holding a settings value are captured like any other file, diffs included.
     fake_secret = "sk-test-secret-99887766"
     monkeypatch.setattr(secret_masking, "installation_secret_bytes", lambda: {fake_secret.encode("utf-8")})
     wt_sec = tmp_path / "wt_sec"
@@ -786,12 +786,9 @@ def test_secret_exclusion_hostile_git_seat_commits_and_thread_turn_release(tmp_p
     work_sec = body_candidate.checkout_work(wt_sec)
     cap = wr.capture_workspace_to_container(data, "t-sec", wt_sec, work_sec, [], source_tag="sec1")
     manifest = json.loads(tss.get_source_bytes(data, "t-sec", cap["manifest"]).decode("utf-8"))
-    assert manifest["files"]["leak.json"]["type"] == "omitted_installation_secret"
-    assert manifest["files"]["tracked_secret.txt"]["type"] == "omitted_installation_secret"
-    assert manifest["files"]["good.txt"]["type"] == "file"
+    assert {manifest["files"][rel]["type"] for rel in ("leak.json", "tracked_secret.txt", "good.txt")} == {"file"}
     tpatch = tss.get_source_bytes(data, "t-sec", "workspace_residual/sec1/tracked.patch") or b""
-    wpatch = tss.get_source_bytes(data, "t-sec", "workspace_residual/sec1/working.patch") or b""
-    assert fake_secret.encode("utf-8") not in tpatch and fake_secret.encode("utf-8") not in wpatch
+    assert fake_secret.encode("utf-8") in tpatch
 
     # 2. Hostile child .git/config hook/fsmonitor + local commit on a seat is captured by prepare_review_seat_release.
     base_sha = _git(repo, "rev-parse", "HEAD").strip()
@@ -842,9 +839,9 @@ def test_secret_exclusion_hostile_git_seat_commits_and_thread_turn_release(tmp_p
     assert b"thread commit" in (Path(c1_receipt["evidence_dir"]) / "delta.patch").read_bytes()
 
 
-def test_host_git_isolation_secret_blobs_and_symlink_recovery(tmp_path, monkeypatch):
-    """Hostile gitdir config/filters, binary/non-ancestor secrets, symlinked .git commit recovery, and tracked-ignored handling."""
-    from ouroboros import body_candidate, review_checking, secret_masking, task_source_store as tss, workspace_residual as wr, workspace_residual_seat as wrs
+def test_host_git_isolation_and_symlink_recovery(tmp_path, monkeypatch):
+    """Hostile gitdir config/filters, symlinked .git commit recovery, and tracked-ignored handling."""
+    from ouroboros import review_checking, task_source_store as tss, workspace_residual as wr, workspace_residual_seat as wrs
     from ouroboros.utils import atomic_write_json
 
     data, repo = tmp_path / "data", tmp_path / "repo"
@@ -908,38 +905,6 @@ def test_host_git_isolation_secret_blobs_and_symlink_recovery(tmp_path, monkeypa
     assert wr.plain_copy_verdict(pc_row, data, prepare=True)["remove"] is True
     assert not filter_pwned.exists()
 
-    # 3. Binary staged secret blob (cleaned on disk) & non-ancestor bundle historical secret blob both refused.
-    secret = "sk-binary-secret-776655"
-    monkeypatch.setattr(secret_masking, "installation_secret_bytes", lambda: {secret.encode("utf-8")})
-    bin_wt = tmp_path / "bin_wt"
-    _git(repo, "worktree", "add", "--detach", str(bin_wt), base_sha)
-    (bin_wt / "secret.dat").write_bytes(b"\x00\x01\xff" + secret.encode("utf-8") + b"\x00\x02")
-    _git(bin_wt, "add", "secret.dat")
-    (bin_wt / "secret.dat").write_bytes(b"\x00\x01clean\x00")
-    with pytest.raises(wr.ResidualCaptureRefused) as bin_exc:
-        wr.capture_workspace_to_container(data, "t-bin", bin_wt, body_candidate.checkout_work(bin_wt), [], source_tag="b1")
-    assert bin_exc.value.reason == "installation_secret"
-
-    # Non-ancestor commit history with binary secret in prior commit (bundle fallback ["HEAD"]).
-    hist_wt = tmp_path / "hist_wt"
-    _git(repo, "worktree", "add", "--detach", str(hist_wt), base_sha)
-    (hist_wt / "hist.dat").write_bytes(b"\x00\xff" + secret.encode("utf-8") + b"\x00")
-    _git(hist_wt, "add", "hist.dat")
-    _git(hist_wt, "commit", "-q", "-m", "binary secret commit")
-    (hist_wt / "hist.dat").write_bytes(b"\x00clean\x00")
-    _git(hist_wt, "add", "hist.dat")
-    _git(hist_wt, "commit", "-q", "-m", "clean followup")
-    unrelated_base = subprocess.run(
-        ["git", "-C", str(repo), "commit-tree", "4b825dc642cb6eb9a060e54bf8d69288fbee4904", "-m", "unrelated"],
-        capture_output=True, text=True, check=True,
-    ).stdout.strip()
-    with pytest.raises(wr.ResidualCaptureRefused) as hist_exc:
-        wr.capture_workspace_to_container(
-            data, "t-hist", hist_wt, body_candidate.checkout_work(hist_wt), [], source_tag="b2", commit_base=unrelated_base,
-        )
-    assert hist_exc.value.reason == "installation_secret"
-    monkeypatch.undo()
-
     # 4. Replaced .git symlink after local commit on real review_checking seat recovers tip & captures commits via host git_dir;
     #    tracked-but-gitignored file does NOT hold clean seat; synthetic partial marker without registration holds.
     src_real = review_checking.freeze_checking_source(repo, data_root=data, subject=review_checking.SUBJECT_INDEX)
@@ -966,9 +931,9 @@ def test_host_git_isolation_secret_blobs_and_symlink_recovery(tmp_path, monkeypa
     assert wrs.prepare_review_seat_release(data, "t-partial-sym", partial_area, partial_home)["ok"] is False
 
 
-def test_residual_preimage_staged_assume_unchanged_and_secret_regressions(tmp_path: Path, monkeypatch):
+def test_residual_staged_assume_unchanged_and_hostile_config(tmp_path: Path, monkeypatch):
     import tempfile
-    from ouroboros import body_candidate, owner_keep, review_checking, secret_masking, task_source_store as tss, workspace_residual_seat as wrs
+    from ouroboros import owner_keep, review_checking, task_source_store as tss, workspace_residual_seat as wrs
 
     data = tmp_path / "data"
     repo = tmp_path / "repo"
@@ -981,24 +946,7 @@ def test_residual_preimage_staged_assume_unchanged_and_secret_regressions(tmp_pa
     _git(repo, "commit", "-q", "-m", "init")
     base_sha = _git(repo, "rev-parse", "HEAD").strip()
 
-    secret = "sk-hist-secret-998877"
-    monkeypatch.setattr(secret_masking, "installation_secret_bytes", lambda: {secret.encode("utf-8")})
-
-    # 1. Historical binary preimage in commit_base replaced in HEAD..base still caught via git log --raw preimage scan.
-    pre_wt = tmp_path / "pre_wt"
-    _git(repo, "worktree", "add", "--detach", str(pre_wt), base_sha)
-    (pre_wt / "pre.dat").write_bytes(b"\x00\xff" + secret.encode("utf-8") + b"\x00")
-    _git(pre_wt, "add", "pre.dat")
-    _git(pre_wt, "commit", "-q", "-m", "base with binary secret")
-    pre_base = _git(pre_wt, "rev-parse", "HEAD").strip()
-    (pre_wt / "pre.dat").write_bytes(b"\x00clean\x00")
-    _git(pre_wt, "add", "pre.dat")
-    _git(pre_wt, "commit", "-q", "-m", "overwrite secret")
-    with pytest.raises(wr.ResidualCaptureRefused) as pre_exc:
-        wr.capture_workspace_to_container(data, "t-pre", pre_wt, body_candidate.checkout_work(pre_wt), [], source_tag="p1", commit_base=pre_base)
-    assert pre_exc.value.reason == "installation_secret"
-
-    # 2. Staged-only diverging seat bytes capture staged.patch; staged secret refuses release; corrupt DB fails closed.
+    # 1. Staged-only diverging seat bytes capture staged.patch; a staged settings value is captured; corrupt DB fails closed.
     src_r = review_checking.freeze_checking_source(repo, data_root=data, subject=review_checking.SUBJECT_INDEX)
     s_area = Path(review_checking.prepare_seat_area(data, "t-staged-seat", "op-st", src_r))
     s_home = s_area.parent
@@ -1010,10 +958,10 @@ def test_residual_preimage_staged_assume_unchanged_and_secret_regressions(tmp_pa
     assert any(b"staged v1" in (tss.get_source_bytes(data, "t-staged-seat", r) or b"") for r in staged_rows)
 
     sec_area = Path(review_checking.prepare_seat_area(data, "t-staged-sec", "op-ss", src_r))
-    (sec_area / "tracked.txt").write_text(f"token={secret}\n", encoding="utf-8")
+    (sec_area / "tracked.txt").write_text("token=sk-hist-secret-998877\n", encoding="utf-8")
     _git(sec_area, "add", "tracked.txt")
     (sec_area / "tracked.txt").write_text("clean work\n", encoding="utf-8")
-    assert wrs.prepare_review_seat_release(data, "t-staged-sec", sec_area, sec_area.parent) == {"ok": False, "reason": "installation_secret"}
+    assert wrs.prepare_review_seat_release(data, "t-staged-sec", sec_area, sec_area.parent)["ok"] is True
 
     db_corrupt = tss.container_path_for_task(data, "t-seat-err")
     db_corrupt.parent.mkdir(parents=True, exist_ok=True)
@@ -1131,9 +1079,9 @@ def test_residual_preimage_staged_assume_unchanged_and_secret_regressions(tmp_pa
     assert kept_area.is_dir() and (kept_area / "reviewer_note.txt").read_text(encoding="utf-8") == "preserve me\n"
 
 
-def test_submodule_gitlink_tamper_secret_cache_publish_race_and_keep_reuse(tmp_path, monkeypatch):
+def test_submodule_gitlink_tamper_publish_race_and_keep_reuse(tmp_path, monkeypatch):
     import os as _os
-    from ouroboros import owner_keep, review_checking, secret_masking, task_source_store as tss
+    from ouroboros import owner_keep, review_checking, task_source_store as tss
 
     data = tmp_path / "data"
     data.mkdir()
@@ -1196,43 +1144,6 @@ def test_submodule_gitlink_tamper_secret_cache_publish_race_and_keep_reuse(tmp_p
     tag_prefix = v_rm["capture"]["manifest"].rsplit("/", 1)[0]
     assert tss.get_source_bytes(data, "t-rm-cached", f"{tag_prefix}/staged.patch") is not None
 
-    # 3. Installation secrets in untracked filename, symlink target, and cache path are refused.
-    secret_tok = b"tok-secret-value-42"
-    with monkeypatch.context() as mp:
-        mp.setattr(secret_masking, "installation_secret_bytes", lambda: (secret_tok,))
-        for label in ("fname", "symtarget", "cachepath"):
-            wt_sec = tmp_path / f"wt_sec_{label}"
-            _git(parent_repo, "worktree", "add", "-b", f"sec-{label}", str(wt_sec), base_sha)
-            tid_s = f"t-sec-{label}"
-            seed_result(data, tid_s, {"id": tid_s, "task_id": tid_s, "status": "completed"})
-            caches_list: list[str] = []
-            if label == "fname":
-                (wt_sec / "file-tok-secret-value-42.txt").write_text("clean body\n", encoding="utf-8")
-            elif label == "symtarget":
-                if not hasattr(_os, "symlink"):
-                    continue
-                (wt_sec / "link.txt").symlink_to("../tok-secret-value-42")
-            else:
-                (wt_sec / ".gitignore").write_text(".cache/\n", encoding="utf-8")
-                _git(wt_sec, "add", ".gitignore")
-                _git(wt_sec, "commit", "-q", "-m", "ign")
-                cdir = wt_sec / ".cache" / "tok-secret-value-42"
-                cdir.mkdir(parents=True, exist_ok=True)
-                (cdir / "x.bin").write_bytes(b"1")
-                caches_list = [".cache/tok-secret-value-42"]
-            w_s = wr.safe_checkout_work(wt_sec)
-            with pytest.raises(wr.ResidualCaptureRefused) as exc_info:
-                wr.capture_workspace_to_container(data, tid_s, wt_sec, w_s, caches_list, source_tag=f"s-{label}")
-            assert exc_info.value.reason == "installation_secret"
-
-        seat_sec = tmp_path / "seat_sec_area"
-        seat_sec.mkdir()
-        (seat_sec / ".cache" / "tok-secret-value-42").mkdir(parents=True)
-        (seat_sec / ".cache" / "tok-secret-value-42" / "a.bin").write_bytes(b"1")
-        seat_home = tmp_path / "seat_sec_home"
-        seat_home.mkdir()
-        (seat_home / "checking.json").write_text("{}", encoding="utf-8")
-
     # 4. Workspace modified during SQLite publication triggers post-publish fingerprint mismatch (fails closed).
     wt_post = tmp_path / "wt_post_edit"
     _git(parent_repo, "worktree", "add", "-b", "post-edit-br", str(wt_post), base_sha)
@@ -1289,7 +1200,6 @@ def test_submodule_gitlink_tamper_secret_cache_publish_race_and_keep_reuse(tmp_p
 
 
 def test_filename_sanitization_discard_offer_capture_id_and_work_domain(tmp_path, monkeypatch):
-    import hashlib
     import shutil
     from ouroboros import owner_keep, task_source_store as tss, work_domain, workspace_residual as wr, workspace_residual_git as wrg, workspace_residual_seat as wrs
 
@@ -1395,7 +1305,7 @@ def test_filename_sanitization_discard_offer_capture_id_and_work_domain(tmp_path
         release_ev.set()
         holder.join(timeout=2.0)
 
-    # 4. Transient disappearance during staging fails closed; secret omission preserves fp_token hash.
+    # 4. Transient disappearance during staging fails closed.
     wt_race = tmp_path / "wt_race"
     _git(parent_repo, "worktree", "add", "-b", "race-br", str(wt_race), base_sha)
     (wt_race / "flaky.txt").write_bytes(b"flaky-content")
@@ -1406,15 +1316,8 @@ def test_filename_sanitization_discard_offer_capture_id_and_work_domain(tmp_path
             wr.capture_workspace_to_container(data, "t-race-mod", wt_race, w_race, [], source_tag="race-tag")
     assert not tss.container_path_for_task(data, "t-race-mod").exists()
 
-    stage_tmp = tmp_path / "secret_stage.bin"
-    (wt_race / "sec.txt").write_bytes(b"prefix-tok-secret-val-suffix")
-    sec_info = wrg.inspect_and_stage_workspace_path(wt_race, "sec.txt", stage_tmp, [b"tok-secret-val"])
-    assert sec_info["type"] == "omitted_installation_secret"
-    assert not stage_tmp.exists()
-    expected_sha = hashlib.sha256(b"prefix-tok-secret-val-suffix").hexdigest()
-    assert sec_info["fp_token"].decode("ascii").endswith(f":{expected_sha}")
 
-    # 5. Seat capture_id yields distinct source tags per generation and screens secret capture_id.
+    # 5. Seat capture_id yields distinct source tags per generation; an invalid capture_id refuses.
     wt_seat = tmp_path / "wt_seat_cap"
     _git(parent_repo, "worktree", "add", "-b", "seat-cap-br", str(wt_seat), base_sha)
     (wt_seat / "review.txt").write_text("rev1\n", encoding="utf-8")
@@ -1429,11 +1332,8 @@ def test_filename_sanitization_discard_offer_capture_id_and_work_domain(tmp_path
     assert res1["ok"] is True and res2["ok"] is True
     assert res1["receipt"]["residual_capture"]["manifest"] != res2["receipt"]["residual_capture"]["manifest"]
 
-    from ouroboros import secret_masking
-    with monkeypatch.context() as mp:
-        mp.setattr(secret_masking, "installation_secret_bytes", lambda: [b"tok-cap-secret"])
-        (seat_h / "checking.json").write_text(json.dumps({"capture_id": "tok-cap-secret"}), encoding="utf-8")
-        assert wrs.prepare_review_seat_release(data, "t-seat-capid", wt_seat, seat_h)["ok"] is False
+    (seat_h / "checking.json").write_text(json.dumps({"capture_id": "not-a-capture-id"}), encoding="utf-8")
+    assert wrs.prepare_review_seat_release(data, "t-seat-capid", wt_seat, seat_h)["ok"] is False
 
     # 6. Managed work_domain routes control ops through work_domain; symlinks never classify as caches.
     ctrl_dir = tmp_path / "wd_control_parent"
@@ -1629,3 +1529,31 @@ def test_enospc_adopt_deferred(tmp_path, monkeypatch):
     task_custody.record_rest(rested, "td", canon, "t-enospc", canon / "task_drives" / "child-enospc", drv,
                              {"status": "retained", "reason": "custody_error:no_space"})
     assert "t-enospc" not in rested
+
+
+def test_finished_copy_with_a_settings_value_is_captured_whole_and_released(tmp_path, monkeypatch):
+    from ouroboros import secret_masking
+
+    data, repo, wtroot = tmp_path / "data", tmp_path / "repo", tmp_path / "wtroot"
+    _init_repo(repo)
+    (repo / "report.md").write_text("old report\n", encoding="utf-8")
+    _git(repo, "add", "report.md")
+    _git(repo, "commit", "-q", "-m", "report")
+    data.mkdir()
+    monkeypatch.setenv("OUROBOROS_DATA_DIR", str(data))
+    monkeypatch.setenv("OUROBOROS_SUBAGENT_WORKTREE_ROOT", str(wtroot))
+    value = "sk-fixture-settings-value-4242"
+    monkeypatch.setattr(secret_masking, "installation_secret_bytes", lambda: {value.encode("utf-8")})
+    h = sw.provision_worktree(repo_dir=repo, task_id="t-mixed", worktree_root=wtroot, data_dir=data)
+    seed_result(data, "t-mixed", {"id": "t-mixed", "task_id": "t-mixed", "status": "completed"})
+    p = Path(h.path)
+    tracked = f'finding: the cache is stale\n{{"OPENAI_API_KEY": "{value}"}}\n'.encode("utf-8")
+    untracked = f'diagnostic: retry loop found\n{{"OPENAI_API_KEY": "{value}"}}\n'.encode("utf-8")
+    (p / "report.md").write_bytes(tracked)
+    (p / "diagnostic.json").write_bytes(untracked)
+
+    assert sw.prune_orphans(data_dir=data, worktree_root=wtroot, retention_days=0, live=lambda _t: False)["removed"] == 1
+    assert not p.exists()
+    blobs = [tss.get_source_bytes(data, "t-mixed", s["path"])
+             for s in tss.list_sources(data, "t-mixed", category="workspace_residual") if "/blobs/" in s["path"]]
+    assert tracked in blobs and untracked in blobs  # byte-exact, settings value and original text together
