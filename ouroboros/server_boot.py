@@ -239,10 +239,13 @@ async def serve_host_service(root: pathlib.Path, boot: Any) -> None:
 
 async def serve_peer_door(root: pathlib.Path, boot: Any, *, supervisor_ready_event: Any = None,
                           repo_dir: Any = None) -> None:
-    """Start the dedicated peer letters door on the ASGI loop (failure logs and leaves main server up)."""
+    """Start the dedicated peer letters door on the ASGI loop, and arm its TLS door (failure logs and leaves main
+    server up)."""
+    from ouroboros.peer_door import arm_tls_door
     from ouroboros.peer_door import serve_peer_door as _serve_peer_door
 
     await _serve_peer_door(root, boot, supervisor_ready_event=supervisor_ready_event, repo_dir=repo_dir)
+    await arm_tls_door(root, boot, supervisor_ready_event=supervisor_ready_event, repo_dir=repo_dir)
 
 
 async def stop_embedded_services(boot: Any) -> None:
@@ -265,10 +268,13 @@ async def stop_embedded_services(boot: Any) -> None:
             # Text only: a record that kept the traceback would keep the stopped door's session alive with it.
             log.warning("the peer letters door failed while stopping: %s", f"{type(exc).__name__}: {exc}")
     finally:  # a Windows door (a loopback TCP port) is settled however the wait ended: held while ssh.exe may live
-        listener = getattr(boot, "peer_door_listener", None)
-        if listener is not None and (stopped or peer_door.IS_WINDOWS):
-            with suppress(Exception):
-                peer_door.settle_door_listener(listener, alive)
+        try:
+            await peer_door.stop_tls_door(boot, alive)  # its socket leaves the door folder before the plain one
+        finally:
+            listener = getattr(boot, "peer_door_listener", None)
+            if listener is not None and (stopped or peer_door.IS_WINDOWS):
+                with suppress(Exception):
+                    peer_door.settle_door_listener(listener, alive)
     await _stop_embedded_server(boot, "host_service")
     if (listener := getattr(boot, "host_service_listener", None)) is not None:
         with suppress(Exception):

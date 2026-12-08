@@ -1256,21 +1256,47 @@ async def api_peer_link_confirm(request: Request) -> JSONResponse:
     return await _owner_call(request, _confirm)
 
 
+INTRODUCE_MAX_BYTES = 16384  # an introduction body is far smaller
+
+
+async def _introduce_body(request: Request) -> Any:
+    """``request_json_or(request, None)`` for a body of at most ``INTRODUCE_MAX_BYTES``; a longer one (declared or
+    streamed) raises ``ValueError`` before any of it is decoded."""
+    declared = request.headers.get("content-length", "")
+    if declared and (not declared.isdigit() or int(declared) > INTRODUCE_MAX_BYTES):
+        raise ValueError(f"an introduction body is at most {INTRODUCE_MAX_BYTES} bytes")
+    chunks, size = [], 0
+    async for chunk in request.stream():
+        size += len(chunk)
+        if size > INTRODUCE_MAX_BYTES:
+            raise ValueError(f"an introduction body is at most {INTRODUCE_MAX_BYTES} bytes")
+        chunks.append(chunk)
+    try:
+        value = json.loads(b"".join(chunks))
+    except (ValueError, RecursionError):
+        return None
+    return value if isinstance(value, dict) else None
+
+
 async def api_peer_link_introduce(request: Request) -> JSONResponse:
     """The accepting side's call under a one-time invitation: the token in ``X-Ouroboros-Invite`` is the whole
-    authority, checked and claimed by ``peer_links.introduce``."""
+    authority, checked and claimed by ``peer_links.introduce`` for the door it arrived at."""
     from ouroboros.peer_link_store import PeerLinkError
     from ouroboros.peer_links import introduce
     from ouroboros.places import PlaceError
 
     root = request_drive_root(request)
-    body = await request_json_or(request, None)
+    try:
+        body = await _introduce_body(request)
+    except ValueError as exc:
+        return await asyncio.to_thread(_refuse, root, "invalid_request", str(exc))
     caller = request.scope.get("ouroboros_caller")
-    expected_remote = bool(caller.get("door_only")) if isinstance(caller, dict) and "door_only" in caller else None
+    caller = caller if isinstance(caller, dict) else {}
+    expected_remote = bool(caller["door_only"]) if "door_only" in caller else None
     try:
         answer = await run_sync_to_completion(
             introduce, root, request.headers.get("x-ouroboros-invite", ""), body,
-            expected_remote=expected_remote,
+            expected_remote=expected_remote, door=str(caller.get("door") or ""),
         )
     except PeerLinkError as exc:
         return await asyncio.to_thread(_refuse, root, exc.code, str(exc))

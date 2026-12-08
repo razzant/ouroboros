@@ -16,6 +16,16 @@ every ``ssh.exe`` whose ``-R`` delivers here: each tunnel ``ssh.exe`` inherits i
 whatever ends this process. Here, too, uvicorn serves a duplicate and closes only that; the original stays bound
 until every owned ``ssh.exe`` is confirmed stopped (after an unconfirmed or failed stop this module holds it,
 beyond the server session that opened it, until a later confirmed stop or process exit).
+
+The v3 TLS door (``ensure_tls_door_running``) serves the same routes over TLS 1.3 with the installation's one
+certificate (``peer_tls``): ``door-tls.sock`` beside ``door.sock`` on POSIX, an exclusive ``127.0.0.1`` listener on
+Windows that takes a fresh port at every start while its ``door_cert_sha256`` stays. It starts lazily, when this
+installation hosts or holds a v3 link, and stops with the other embedded services. Every dialler pins the
+certificate before it sends a byte; the Windows TLS listener therefore closes as soon as its door ends. While this
+installation does not host (``tls_hosting``) the Windows TLS door admits only its own ``ssh.exe``, as the plain door;
+while it hosts, every request authenticates by its link key or invitation token, and connections arriving through
+``sshd`` are not attributed to a process. Each door stamps its tag (``server_auth.PEER_DOORS``) and admits only the
+link shapes listed for it.
 """
 from __future__ import annotations
 
@@ -65,14 +75,26 @@ def _tcp_door_refusal(scope: Scope) -> str:
 
 
 class PeerDoorAuthGate:
-    """Peer-only ASGI gate for the dedicated letters door: never has an owner branch."""
+    """Peer-only ASGI gate for the dedicated letters door: never has an owner branch. ``door`` is its tag (by
+    default the plain door of this platform); ``hosting``, when given, is a blocking ``() -> bool``: while it holds, a
+    TCP door authenticates every request without the own-``ssh.exe`` check (an unreadable answer is not hosting)."""
 
     def __init__(self, app: ASGIApp, *, drive_root: pathlib.Path, tcp_mode: bool = False,
-                 client_verifier: Any = None) -> None:
+                 client_verifier: Any = None, door: str = "", hosting: Any = None) -> None:
         self.app = app
         self._drive_root = pathlib.Path(drive_root)
         self._tcp_mode = bool(tcp_mode)
         self._client_verifier = client_verifier  # Windows: (client_port) -> (ok, why), blocking
+        self._door = door or ("win_plain" if tcp_mode else "uds_plain")
+        self._hosting = hosting
+
+    async def _hosting_now(self) -> bool:
+        if self._hosting is None:
+            return False
+        try:
+            return bool(await asyncio.to_thread(self._hosting))
+        except Exception:  # noqa: BLE001 - not known to host: the own-ssh.exe rule stays
+            return False
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] not in {"http", "websocket"}:
@@ -80,7 +102,7 @@ class PeerDoorAuthGate:
             return
         if self._tcp_mode:
             why = _tcp_door_refusal(scope)
-            if not why and self._client_verifier is not None:
+            if not why and self._client_verifier is not None and not await self._hosting_now():
                 client = scope.get("client") or ("", 0)
                 ok, detail = await asyncio.to_thread(self._client_verifier, int(client[1] or 0))
                 why = "" if ok else f"the client is not an SSH channel of this installation ({detail})"
@@ -98,6 +120,7 @@ class PeerDoorAuthGate:
             root=self._drive_root,
             require_direct=self._tcp_mode,
             door_only=True,
+            door=self._door,
         )
 
 
@@ -108,8 +131,10 @@ def create_peer_door_app(
     repo_dir: Any = None,
     tcp_mode: bool = False,
     client_verifier: Any = None,
+    door: str = "",
+    hosting: Any = None,
 ) -> PeerDoorAuthGate:
-    """Build the dedicated letters-door ASGI application for ``drive_root``."""
+    """Build the dedicated letters-door ASGI application for ``drive_root`` (``door``, ``hosting``: the gate's)."""
     root = pathlib.Path(drive_root)
     starlette_app = Starlette(routes=peer_door_routes())
     starlette_app.state.drive_root = root
@@ -117,7 +142,8 @@ def create_peer_door_app(
         starlette_app.state.supervisor_ready_event = supervisor_ready_event
     if repo_dir is not None:
         starlette_app.state.repo_dir = pathlib.Path(repo_dir)
-    return PeerDoorAuthGate(starlette_app, drive_root=root, tcp_mode=tcp_mode, client_verifier=client_verifier)
+    return PeerDoorAuthGate(starlette_app, drive_root=root, tcp_mode=tcp_mode, client_verifier=client_verifier,
+                            door=door, hosting=hosting)
 
 
 @contextlib.contextmanager
@@ -193,10 +219,10 @@ def lend_door_listener(port: int) -> Any:
 
 
 @contextlib.contextmanager
-def _bound_socket(door_dir: pathlib.Path):
+def _bound_socket(door_dir: pathlib.Path, name: str = peer_channel.DOOR_SOCKET_NAME):
     from ouroboros.peer_link_store import PeerLinkError
 
-    sock_path = door_dir / peer_channel.DOOR_SOCKET_NAME
+    sock_path = door_dir / name
     uid = os.getuid()
     try:
         st = os.lstat(sock_path)
@@ -349,3 +375,243 @@ def _close_after_ssh_settled(boot: Any) -> None:
         log.warning("Peer letters door: SSH channel stop failed; keeping the door port bound", exc_info=True)
     if settle_door_listener(boot.peer_door_listener, alive):
         log.warning("Peer letters door: SSH processes %s are not confirmed stopped; keeping the door port bound", alive)
+
+
+# ── the v3 TLS door ────────────────────────────────────────────────────────────────────────────────────────────────
+
+DOOR_TLS_SOCKET_NAME = "door-tls.sock"
+_TLS_DOORS: dict[str, Any] = {}  # canonical root -> its server's _TlsDoor (armed at boot, removed at stop)
+_HOSTING: set[str] = set()  # roots whose owner switched hosting on, in memory while the server runs
+_TLS_DOORS_LOCK = threading.Lock()
+
+
+def set_tls_hosting(root: Any, on: bool) -> None:
+    """The owner's hosting switch for ``root`` (in memory: it ends with the server)."""
+    key = peer_channel._canonical_root(root)
+    with _TLS_DOORS_LOCK:
+        (_HOSTING.add if on else _HOSTING.discard)(key)
+
+
+def _v3_rows(root: Any, shapes: set) -> bool:
+    """Whether ``root`` holds an unrevoked link of one of ``shapes`` or, for a receiver shape, a live unused v3
+    invitation (which creates one). An unreadable registry holds none."""
+    from ouroboros.peer_link_store import PeerLinkError, _live, read_registry
+    from ouroboros.server_auth import peer_admission
+
+    try:
+        document = read_registry(root)
+    except (PeerLinkError, OSError, ValueError):
+        return False
+    if any(isinstance(row, dict) and not row.get("revoked_at") and peer_admission(row) in shapes
+           for row in document["links"].values()):
+        return True
+    return (3, "channel", "receiver") in shapes and any(
+        _live(row) and row.get("invite_version") == 3 and not row.get("used_at")
+        for row in document["invites"].values())
+
+
+def tls_hosting(root: Any) -> bool:
+    """Whether ``root`` hosts: the owner's switch, an unrevoked receiver v3 link or a live v3 invitation. Only then
+    does the Windows TLS door admit connections that arrive through ``sshd``, each request authenticating itself."""
+    with _TLS_DOORS_LOCK:
+        if peer_channel._canonical_root(root) in _HOSTING:
+            return True
+    return _v3_rows(root, {(3, "channel", "receiver")})
+
+
+def tls_door_wanted(root: Any) -> bool:
+    """Whether ``root`` needs its TLS door: it hosts, or an unrevoked v3 link of either role exists."""
+    return tls_hosting(root) or _v3_rows(root, {(3, "channel", "opener")})
+
+
+def _bind_tls_listener() -> socket.socket:
+    """A listening exclusive ``127.0.0.1`` socket on a port the system picks (Windows)."""
+    from ouroboros.platform_layer import windows_tcp_owner
+
+    return windows_tcp_owner.bind_windows_exclusive_loopback(0)
+
+
+@contextlib.contextmanager
+def _held_tls_listener(root: Any, *, avoid: int):
+    """The Windows TLS listener on a fresh port: never the main port, nor ``avoid`` (the previous start's port);
+    lendable like the plain door's (``lend_door_listener``) and closed with this context."""
+    from ouroboros.peer_link_store import PeerLinkError
+
+    unwanted = {int(avoid or 0), int(main_server_port(root) or 0)} - {0}
+    sock = _bind_tls_listener()
+    if int(sock.getsockname()[1]) in unwanted:
+        first = sock
+        try:
+            sock = _bind_tls_listener()  # while the first one still holds the unwanted port
+        finally:
+            first.close()
+    port = int(sock.getsockname()[1])
+    try:
+        if port in unwanted:
+            raise PeerLinkError("peer_door_bind_failed", "the TLS letters door found no fresh port", 503)
+        with _DOOR_SOCKETS_LOCK:
+            _DOOR_SOCKETS[port] = sock
+        yield sock
+    finally:
+        with _DOOR_SOCKETS_LOCK:
+            if _DOOR_SOCKETS.get(port) is sock:
+                del _DOOR_SOCKETS[port]
+            with contextlib.suppress(OSError):
+                sock.close()
+
+
+class _TlsDoor:
+    """One installation's TLS letters door on its server's event loop: started from any thread when first needed,
+    once at a time (``_start_lock``); the loop thread only ever takes the short ``_state_lock``."""
+
+    def __init__(self, root: Any, loop: asyncio.AbstractEventLoop, *, supervisor_ready_event: Any = None,
+                 repo_dir: Any = None) -> None:
+        self.root, self.key, self._loop = pathlib.Path(root), peer_channel._canonical_root(root), loop
+        self._ready_event, self._repo_dir = supervisor_ready_event, repo_dir
+        self._start_lock, self._state_lock = threading.Lock(), threading.Lock()
+        self.server: Any = None
+        self._future: Any = None
+        self._listener: Any = None
+        self._status: dict | None = None
+        self._generation, self._last_port, self._stopped = 0, 0, False
+
+    def ensure_running(self) -> dict:
+        from ouroboros.peer_link_store import PeerLinkError
+
+        with self._start_lock:
+            with self._state_lock:
+                if self._stopped:
+                    raise PeerLinkError("peer_door_not_running", "the TLS letters door is stopping", 503)
+                future, generation = self._future, self._generation
+                if self._status is not None and not future.done():
+                    return dict(self._status)
+            if future is not None:
+                self._ended(generation)  # it ended and its callback has not run yet
+            return self._start()
+
+    def _start(self) -> dict:
+        from ouroboros import peer_tls
+        from ouroboros.peer_link_store import PeerLinkError
+        from ouroboros.server_process import _embedded_uvicorn_server
+
+        identity = peer_tls.ensure_identity(self.root)
+        context = peer_tls.server_context(identity)
+        listener = contextlib.ExitStack()
+        try:
+            if IS_WINDOWS:
+                from ouroboros import peer_win_ssh
+
+                sock = listener.enter_context(_held_tls_listener(self.root, avoid=self._last_port))
+                port = int(sock.getsockname()[1])
+                serve = sock.dup()  # uvicorn closes what it served; the listener stays with this door
+                listener.callback(serve.close)
+                where, door, verifier = {"door_port": port}, "win_tls", peer_win_ssh.door_client_verifier(port)
+            else:
+                door_dir = peer_channel.ensure_door_dir(self.root, create=True)
+                serve, _dir, path = listener.enter_context(_bound_socket(door_dir, DOOR_TLS_SOCKET_NAME))
+                where, door, verifier = {"socket_path": str(path)}, "uds_tls", None
+            app = create_peer_door_app(self.root, supervisor_ready_event=self._ready_event, repo_dir=self._repo_dir,
+                                       tcp_mode=IS_WINDOWS, client_verifier=verifier, door=door,
+                                       hosting=lambda: tls_hosting(self.root))
+            config = uvicorn.Config(app, log_level="warning", log_config=None, proxy_headers=False,
+                                    ssl_context_factory=lambda _config, _default: context)
+            server = _embedded_uvicorn_server(config)
+        except PeerLinkError:
+            listener.close()
+            raise
+        except Exception as exc:  # noqa: BLE001 - a typed refusal; nothing listens
+            listener.close()
+            raise PeerLinkError("peer_door_bind_failed", f"the TLS letters door could not start: {exc}", 503) from exc
+        status = {"listening": True, "door_port": where.get("door_port", 0),
+                  "socket_path": where.get("socket_path", ""), "door_cert_sha256": identity.cert_sha256,
+                  "transport": door, "error_code": "", "error": ""}
+        serving = server.serve(sockets=[serve])
+        with self._state_lock:
+            try:
+                if self._stopped:
+                    raise PeerLinkError("peer_door_not_running", "the TLS letters door is stopping", 503)
+                future = asyncio.run_coroutine_threadsafe(serving, self._loop)
+            except BaseException:
+                serving.close()
+                listener.close()
+                raise
+            self._generation += 1
+            generation = self._generation
+            self.server, self._future, self._listener, self._status = server, future, listener, status
+            self._last_port = status["door_port"] or self._last_port
+            peer_channel.register_tls_door_status(self.root, **status)  # it listens already (listen(64) at bind)
+        future.add_done_callback(lambda _done, ended=generation: self._ended(ended))
+        log.info("Peer TLS letters door listening on %s", where)
+        return dict(status)
+
+    def _ended(self, generation: int) -> None:
+        """Its server ended: an unexpected end closes the listener here, before the status says so (a stop takes the
+        listener to settle it)."""
+        with self._state_lock:
+            if generation != self._generation or self._future is None:
+                return
+            listener = self._listener
+            self.server = self._future = self._listener = self._status = None
+            if listener is not None:
+                with contextlib.suppress(Exception):
+                    listener.close()
+            peer_channel.unregister_tls_door_status(self.root)
+
+    def stop(self) -> tuple[Any, Any]:
+        """Stop for good: the serve future to wait for and the listener to settle."""
+        with self._state_lock:
+            self._stopped = True
+            if self.server is not None:
+                self.server.should_exit = True
+            listener, self._listener = self._listener, None
+            return self._future, listener
+
+
+async def arm_tls_door(root: Any, boot: Any, *, supervisor_ready_event: Any = None, repo_dir: Any = None) -> None:
+    """Let ``root``'s TLS door start on this loop when first needed (``ensure_tls_door_running``), and start it now
+    if this installation hosts or holds a v3 link. A refusal is logged and published; the server boots on."""
+    if not peer_channel.is_channel_supported():
+        return
+    door = _TlsDoor(root, asyncio.get_running_loop(), supervisor_ready_event=supervisor_ready_event,
+                    repo_dir=repo_dir)
+    with _TLS_DOORS_LOCK:
+        _TLS_DOORS[door.key] = door
+    boot.peer_tls_door = door
+    try:
+        if await asyncio.to_thread(tls_door_wanted, root):
+            await asyncio.to_thread(door.ensure_running)
+    except Exception as exc:  # noqa: BLE001 - the main server and the plain door stay up
+        code = getattr(exc, "code", "") or "peer_door_bind_failed"
+        peer_channel.register_tls_door_status(root, listening=False, error_code=code, error=str(exc))
+        log.warning("Peer TLS letters door did not start (%s): %s", code, exc)
+
+
+def ensure_tls_door_running(root: Any) -> dict:
+    """The TLS door status of ``root`` (``door_port`` or ``socket_path``, ``door_cert_sha256``), started now if it
+    is not running. Blocking; call it off the server's loop. ``peer_door_not_running`` where no server armed it."""
+    from ouroboros.peer_link_store import PeerLinkError
+
+    with _TLS_DOORS_LOCK:
+        door = _TLS_DOORS.get(peer_channel._canonical_root(root))
+    if door is None:
+        raise PeerLinkError("peer_door_not_running", "the TLS letters door is not available on this installation", 503)
+    return door.ensure_running()
+
+
+async def stop_tls_door(boot: Any, alive: Any) -> None:
+    """Stop ``boot``'s TLS door with the other embedded services; its listener is settled as the plain door's,
+    with the same SSH stop answer ``alive`` (``settle_door_listener``)."""
+    door = getattr(boot, "peer_tls_door", None)
+    if door is None:
+        return
+    with _TLS_DOORS_LOCK:
+        if _TLS_DOORS.get(door.key) is door:
+            del _TLS_DOORS[door.key]
+    future, listener = door.stop()
+    if future is not None:
+        with contextlib.suppress(Exception):
+            await asyncio.wait_for(asyncio.wrap_future(future), timeout=5)
+    if listener is not None:
+        with contextlib.suppress(Exception):
+            settle_door_listener(listener, alive)
+    peer_channel.unregister_tls_door_status(door.root)

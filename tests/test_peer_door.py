@@ -71,12 +71,27 @@ def _serve_door_in_thread(root: pathlib.Path):
 
 # ── T1: Letters door surface, auth isolation, and main-port separation ───────
 
+def _b_link(pair, *, channel: bool) -> None:
+    """B's link row as the door (the v2 channel receiver row) or the main port (a url row) admits it: a link key
+    counts only at a door its link uses (``server_auth.peer_admission``)."""
+    def change(document: dict) -> None:
+        row = document["links"][pair.link_id]
+        if channel:
+            row.update(transport="channel", channel_role="receiver", channel_session="000000000001")
+        else:
+            for key in ("transport", "channel_role", "channel_session"):
+                row.pop(key, None)
+
+    peer_link_store.update_registry(pair.root_b, change)
+
+
 def test_t1_door_refuses_owner_routes_without_network_password(tmp_path, monkeypatch):
     """Without any network password configured, the letters door refuses every owner/UI/WS route,
     refuses valid link keys on non-letter routes, never treats owner password/cookie as owner,
     and requires an invitation token on /api/peer-links/introduce."""
     monkeypatch.delenv("OUROBOROS_NETWORK_PASSWORD", raising=False)
     pair = introduce(tmp_path, monkeypatch)
+    _b_link(pair, channel=True)
     door_app = peer_door.create_peer_door_app(pair.root_b)
 
     async def _as_b(scope, receive, send):
@@ -169,7 +184,8 @@ def test_t1_main_port_never_routes_letters_channel(tmp_path, monkeypatch):
 
 def test_t1_get_and_head_letter_id_channel_allowed_on_both_listeners(tmp_path, monkeypatch):
     """C14: Only POST /api/letters/channel is door-only; GET and HEAD for letter_id=='channel'
-    work on both the main port and the dedicated letters door (404 absent, 200 present)."""
+    work on both the main port and the dedicated letters door (404 absent, 200 present), each for a link that
+    uses it."""
     pair = introduce(tmp_path, monkeypatch)
     ready_queue(monkeypatch, pair.root_b)
     door_app = peer_door.create_peer_door_app(pair.root_b)
@@ -182,13 +198,15 @@ def test_t1_get_and_head_letter_id_channel_allowed_on_both_listeners(tmp_path, m
         _as_b, base_url="http://peer.localhost", client=None
     ) as door_client:
         # Before letter "channel" exists: GET and HEAD return 404 letter_not_found on both listeners.
-        for client in (main_client, door_client):
+        for client, channel in ((main_client, False), (door_client, True)):
+            _b_link(pair, channel=channel)
             g_absent = client.get("/api/letters/channel", headers=pair.headers())
             assert g_absent.status_code == 404 and g_absent.json()["refusal_code"] == "letter_not_found"
             h_absent = client.head("/api/letters/channel", headers=pair.headers())
             assert h_absent.status_code == 404
 
         # Create a real work letter whose letter_id is literally "channel".
+        _b_link(pair, channel=False)
         created = main_client.post(
             "/api/letters",
             json={"letter_id": "channel", "text": "Count files", "protocol": 1},
@@ -197,11 +215,13 @@ def test_t1_get_and_head_letter_id_channel_allowed_on_both_listeners(tmp_path, m
         assert created.status_code == 200, created.text
 
         # GET and HEAD return 200 on both main port and dedicated door; POST stays 403 on main port.
-        for client in (main_client, door_client):
+        for client, channel in ((main_client, False), (door_client, True)):
+            _b_link(pair, channel=channel)
             g_present = client.get("/api/letters/channel", headers=pair.headers())
             assert g_present.status_code == 200 and g_present.json()["letter_id"] == "channel"
             h_present = client.head("/api/letters/channel", headers=pair.headers())
             assert h_present.status_code == 200
+        _b_link(pair, channel=False)
         post_main = main_client.post("/api/letters/channel", json={"session": "000000000001"}, headers=pair.headers())
         assert post_main.status_code == 403 and post_main.json()["refusal_code"] == "peer_route_forbidden"
 
@@ -210,6 +230,7 @@ def test_t1_door_defers_assignment_while_supervisor_not_ready(tmp_path, monkeypa
     """C12: The letters door shares supervisor_ready_event with the main app so work assignments
     are deferred 503 unconfirmed during startup recovery even after workers exist."""
     pair = introduce(tmp_path, monkeypatch)
+    _b_link(pair, channel=True)
     ready_queue(monkeypatch, pair.root_b)
     ready_ev = threading.Event()  # unset: startup recovery still running
     door_app = peer_door.create_peer_door_app(pair.root_b, supervisor_ready_event=ready_ev, repo_dir=pair.repo)

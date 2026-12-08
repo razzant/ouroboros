@@ -27,7 +27,7 @@ import threading
 import time
 import weakref
 from http.cookies import SimpleCookie
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qs, urlencode
 
 from starlette.requests import Request
@@ -520,6 +520,39 @@ def is_peer_letter_route(method: str, path: str, *, door_only: bool = False) -> 
     return bool(_PEER_PATH.fullmatch(path))
 
 
+# Which door a peer request came through (``scope[PEER_DOOR_KEY]``): the main port, the plain letters door (POSIX
+# socket or Windows loopback port) or the v3 TLS door. A link is admitted only at the doors its row uses, by its
+# (invitation version, transport, channel role); rows written before versions existed are a url link (1) or, as a
+# channel without door certificates, a v2 one. Any other shape is admitted nowhere.
+PEER_DOOR_KEY = "ouroboros_peer_door"
+PEER_DOORS = ("main", "uds_plain", "uds_tls", "win_plain", "win_tls")
+_ADMISSION = {(1, "url", ""): frozenset({"main"}),
+              (2, "channel", "opener"): frozenset({"uds_plain", "win_plain"}),
+              (2, "channel", "receiver"): frozenset({"uds_plain"}),
+              (3, "channel", "opener"): frozenset({"uds_tls", "win_tls"}),
+              (3, "channel", "receiver"): frozenset({"uds_tls", "win_tls"})}
+
+
+def peer_admission(row: Any) -> tuple[int, str, str] | None:
+    """The (version, transport, role) of a link row, or of the receiver row an invitation would create; ``None`` when
+    no door admits that shape."""
+    if not isinstance(row, dict):
+        return None
+    transport, role = row.get("transport") or "url", row.get("channel_role") or ""
+    version = row.get("invite_version")
+    certs = bool(row.get("peer_door_cert_sha256") or row.get("own_door_cert_sha256"))
+    if version is None:
+        version = 1 if transport == "url" else 0 if certs else 2
+    elif type(version) is not int or (certs and version != 3):
+        return None
+    shape = (version, str(transport), str(role))
+    return shape if shape in _ADMISSION else None
+
+
+def peer_door_admits(admission: Any, door: str) -> bool:
+    return isinstance(admission, tuple) and door in _ADMISSION.get(admission, ())
+
+
 def _peer_refusal(code: str, status: int, detail: str = "") -> JSONResponse:
     return JSONResponse({"error": code, "refusal_code": code, **({"detail": detail} if detail else {})},
                         status_code=status, headers=_NO_STORE)
@@ -534,17 +567,21 @@ async def authenticate_peer_scope(
     root: pathlib.Path,
     require_direct: bool,
     door_only: bool,
+    door: str = "",
 ) -> bool:
-    """Shared peer authentication gate for both the main port and the dedicated letters door.
+    """Shared peer authentication gate for both the main port and the dedicated letters doors.
 
     When ``door_only`` is True (dedicated Unix-socket letters door), there is NO owner branch: every
     request without a valid link key or invitation token, every WebSocket, and every non-letter path
     is refused regardless of network password or owner cookies. When ``door_only`` is False (main port),
     requests carrying neither peer header return False for the normal owner flow, and peer headers
-    require a direct local connection (``require_direct``).
+    require a direct local connection (``require_direct``). ``door`` (one of ``PEER_DOORS``; by default the main
+    port or the plain door) is stamped on the scope, and a link key counts only at a door its link uses.
     """
     from ouroboros import peer_link_store, peer_links
 
+    door = door or ("main" if not door_only else "win_plain" if require_direct else "uds_plain")
+    scope[PEER_DOOR_KEY] = door
     headers = _headers_map(scope)
     presented, invite = headers.get("x-ouroboros-link"), headers.get("x-ouroboros-invite")
     path = (scope.get("path") or "/").rstrip("/") or "/"
@@ -572,7 +609,7 @@ async def authenticate_peer_scope(
         if path != _INVITE_PATH or method != "POST":
             await _peer_refusal("peer_route_forbidden", 403)(scope, receive, send)
             return True
-        scope["ouroboros_caller"] = {"kind": "invite", "door_only": bool(door_only)}
+        scope["ouroboros_caller"] = {"kind": "invite", "door_only": bool(door_only), "door": door}
         await app(scope, receive, send)
         return True
     try:
@@ -586,13 +623,15 @@ async def authenticate_peer_scope(
                                     path=path)
         await _peer_refusal(exc.code, exc.status)(scope, receive, send)
         return True
-    if not is_peer_letter_route(method, path, door_only=door_only):
+    admitted = peer_door_admits(caller.get("admission"), door)
+    if not admitted or not is_peer_letter_route(method, path, door_only=door_only):
         if method not in {"GET", "HEAD"}:  # a refused read leaves no row, as above
             from ouroboros.peer_letters import audit
 
             await asyncio.to_thread(audit, root, "peer_letter_refused", refusal_code="peer_route_forbidden",
                                     link_id=caller["link_id"], place_id=caller["place_id"], path=path)
-        await _peer_refusal("peer_route_forbidden", 403)(scope, receive, send)
+        await _peer_refusal("peer_route_forbidden", 403, "" if admitted else "this link does not use this door")(
+            scope, receive, send)
         return True
     scope["ouroboros_caller"] = caller
     await app(scope, receive, send)
@@ -617,7 +656,7 @@ class NetworkAuthGate:
         """Delegate peer-header requests to ``authenticate_peer_scope`` on a direct local connection."""
         return await authenticate_peer_scope(
             scope, receive, send, app=self.app, root=self._drive_root(),
-            require_direct=True, door_only=False,
+            require_direct=True, door_only=False, door="main",
         )
 
     def __init__(self, app: ASGIApp, *, served_ui: ServedUI | None = None):

@@ -36,6 +36,8 @@ REFUSAL_STATUS = {
     "invite_unknown": 401, "invite_transport_mismatch": 400,
     "channel_session_stale": 409, "invalid_session": 400, "peer_channel_refused": 400, "channel_end_missing": 400,
     "peer_door_unsupported": 501, "peer_door_not_running": 503, "peer_door_dir_invalid": 503,
+    "peer_cert_mismatch": 502, "peer_door_tls_invalid": 503, "remote_shell_unsupported": 422,
+    "gateway_ports_exposed": 409,
 }
 
 # What GET reads of an accepted letter; a refused one was never recorded, so its refusal is the POST's answer.

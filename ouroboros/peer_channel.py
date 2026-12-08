@@ -46,6 +46,7 @@ RETURN_CHECK_HEADER = "X-Ouroboros-Channel-Return"
 UNRECOGNIZED_REFUSAL = "peer_refusal_unrecognized"  # a channel refusal whose code is none this side knows
 _DOOR_STATUS_LOCK = threading.Lock()
 _DOOR_STATUS: dict[str, tuple[int, dict[str, Any]]] = {}
+_TLS_DOOR_STATUS: dict[str, tuple[int, dict[str, Any]]] = {}
 _CONNECT_ERRNOS = frozenset({errno.ENOENT, errno.ECONNREFUSED, errno.EACCES})
 
 
@@ -285,16 +286,46 @@ def unregister_door_status(root: Any) -> None:
         _DOOR_STATUS = {k: v for k, v in _DOOR_STATUS.items() if k != key}
 
 
+def register_tls_door_status(root: Any, *, listening: bool, door_port: int = 0, socket_path: str = "",
+                             door_cert_sha256: str = "", transport: str = "", error_code: str = "",
+                             error: str = "") -> None:
+    """Publish the v3 TLS door: ``door_port`` (Windows, on 127.0.0.1) or ``socket_path`` (POSIX), with the
+    ``door_cert_sha256`` a dialler pins."""
+    global _TLS_DOOR_STATUS
+    row = {"listening": bool(listening), "door_port": int(door_port or 0), "socket_path": str(socket_path or ""),
+           "door_cert_sha256": str(door_cert_sha256 or ""), "transport": str(transport or ""),
+           "error_code": str(error_code or ""), "error": str(error or "")}
+    with _DOOR_STATUS_LOCK:
+        _TLS_DOOR_STATUS = {**_TLS_DOOR_STATUS, _canonical_root(root): (os.getpid(), row)}
+
+
+def unregister_tls_door_status(root: Any) -> None:
+    global _TLS_DOOR_STATUS
+    key = _canonical_root(root)
+    with _DOOR_STATUS_LOCK:
+        _TLS_DOOR_STATUS = {k: v for k, v in _TLS_DOOR_STATUS.items() if k != key}
+
+
+def tls_door_status(root: Any) -> dict[str, Any]:
+    registration = _TLS_DOOR_STATUS.get(_canonical_root(root))
+    if registration is not None and registration[0] == os.getpid():
+        return dict(registration[1])
+    return {"listening": False, "door_port": 0, "socket_path": "", "door_cert_sha256": "", "transport": "",
+            "error_code": "peer_door_not_running", "error": "the TLS letters door is not running on this installation"}
+
+
 def door_status(root: Any) -> dict[str, Any]:
-    """Current in-process status; a failed local registration is distinct from no registration."""
+    """Current in-process status (``tls``: the v3 TLS door's); a failed local registration is distinct from no
+    registration."""
     # A fork can inherit the server's map and locks, but not permission to act as the server.
     registration = _DOOR_STATUS.get(_canonical_root(root))
     if registration is not None and registration[0] == os.getpid():
-        return {**registration[1], "registered": True}
+        return {**registration[1], "registered": True, "tls": tls_door_status(root)}
     code = "peer_door_unsupported" if not is_channel_supported() else "peer_door_not_running"
     msg = (DOOR_UNSUPPORTED if code == "peer_door_unsupported"
            else "the letters door is not running on this installation")
-    return {"registered": False, "listening": False, "door_dir": "", "socket_path": "", "error_code": code, "error": msg}
+    return {"registered": False, "listening": False, "door_dir": "", "socket_path": "", "error_code": code,
+            "error": msg, "tls": tls_door_status(root)}
 
 
 def require_door_running(root: Any) -> tuple[str, str]:
