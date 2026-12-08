@@ -125,6 +125,7 @@ export function initSettings(ctx = {}) {
         const at = path && !options.row && beside() ? levels.findIndex((level) => level.path === path) : -1;
         if (at >= 0) {
             if (levels.length > at + 1) closeLevels(at + 1);
+            else landLivePages(levels[at].el, null);  // it names no row: an earlier door's row, still on its way, is withdrawn
             return true;
         }
         if (path === 'page:skills'

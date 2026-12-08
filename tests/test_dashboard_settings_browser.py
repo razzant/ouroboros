@@ -1018,6 +1018,51 @@ def test_a_door_still_lands_on_its_row_or_at_the_top_when_its_page_arrives_after
     assert focused() != "setting-TOTAL_BUDGET", "a landing never comes late"
 
 
+@pytest.mark.parametrize("again", [False, True], ids=["the-door-alone", "the-chosen-row-pressed-again"])
+def test_the_chosen_row_pressed_again_withdraws_the_row_a_door_named_while_its_page_is_on_its_way(ui, again):
+    """The Dashboard shows Costs with a skill's frame running, and a door opens Settings › Costs on a folded row. While
+    the frame stops, Settings' list stands with Costs chosen and its page still on its way. Left alone, the door's row
+    is opened and under the focus when the page arrives. The chosen row pressed meanwhile names no row and is the later
+    word: the page arrives with the fold closed and at its top, the focus stays on the row, and what is typed next
+    reaches no field, so nothing is saved."""
+    page, saves = _open(ui, width=1087, height=600)
+    page.route("**/api/widgets", lambda route: route.fulfill(content_type="application/json", body=json.dumps(SLOW_STOP)))
+    # The frame says when its own stop is in place: a frame stopped before that would stop at once, and nothing would wait.
+    page.route("**/api/extensions/slowstop/module/widget.js*", lambda route: route.fulfill(
+        content_type="application/javascript", body=SLOW_STOP_SOURCE + "document.documentElement.dataset.stopReady = '1';"))
+    page.route("**/api/ui/preferences", lambda route: route.fulfill(content_type="application/json", body=json.dumps(
+        {"widget_start_mode": {}})) if route.request.method == "GET" else route.fallback())
+    _nav(page, "dashboard", 1087)
+    page.click('[data-dashboard-tab="costs"]')
+    page.wait_for_function(f"() => {{ const at = ({FRAME})(); return at.place === 'page-dashboard' && at.running; }}")
+    page.frame_locator("#page-costs iframe").locator('html[data-stop-ready="1"]').wait_for(state="attached")
+    field = "setting-OUROBOROS_MAX_ROUNDS"
+    was = page.evaluate("(id) => document.getElementById(id).value", field)
+    _record_reads(page)
+    # The door, and in the same task the row's own press: the list is on screen at once, the body still under the Dashboard.
+    waits = page.evaluate("""async ([home, again]) => { await window.__ouroSettings.open('costs', { row: 'OUROBOROS_MAX_ROUNDS' });
+        const row = document.querySelector(`${home} [data-settings-open="costs"]`);
+        if (again) { row.focus(); row.click(); }
+        return [document.querySelector('.page.active').id, document.querySelector('#page-costs').closest('.page').id,
+            row.getAttribute('aria-current'), row.getClientRects().length > 0, document.activeElement === row]; }""", [HOME, again])
+    assert waits == ["page-settings", "page-dashboard", "page", True, again], "Settings' list shows Costs chosen while the body waits for its frame to stop"
+    page.wait_for_function(f"() => {{ const at = ({FRAME})(); return at.place === 'page-settings' && at.running; }}")
+    page.evaluate(SETTLED)
+    at = page.evaluate("""(id) => ({ focus: document.activeElement?.id || document.activeElement?.dataset.settingsOpen || '',
+        fold: document.getElementById(id).closest('details').open, top: document.querySelector('#page-costs').scrollTop })""", field)
+    if not again:
+        assert [at["focus"], at["fold"]] == [field, True], "the door's own row is opened and under the focus when its page has arrived"
+        assert page.evaluate(f"() => ({SEEN})(document.activeElement)"), "and on screen"
+        return
+    assert at == {"focus": "costs", "fold": False, "top": 0}, "the later press named no row: the page arrived as the row opens it"
+    page.keyboard.type("7")
+    page.keyboard.press("Tab")
+    page.evaluate(SETTLED)
+    assert page.evaluate("(id) => document.getElementById(id).value", field) == was, "what was typed reached no field"
+    assert page.evaluate("() => window.__reads.filter((read) => read.method === 'POST' && new URL(read.url, location.href).pathname === '/api/settings').length") == 0 \
+        and saves == [], "nothing is saved"
+
+
 @pytest.mark.parametrize("width,height", [(390, 844), (844, 390), (820, 1180), (1180, 820)])
 def test_on_a_phone_and_a_tablet_either_way_up_settings_shows_the_page_as_one_level_with_back_where_the_list_gives_way(ui, width, height):
     page, _ = _open(ui, width=width, height=height, touch=True)
