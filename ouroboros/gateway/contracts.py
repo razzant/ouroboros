@@ -35,7 +35,7 @@ from ouroboros.gateway.work_contracts import (  # noqa: F401 -- public re-export
     WorkStateFields,
 )
 from ouroboros.gateway.project_folder_contracts import FsDirsEntry, FsDirsResponse  # noqa: F401 -- public re-exports
-from ouroboros.gateway.history_contracts import AgentNoteFields, ChatHistoryResponse, CompletionLineFields, PeerLetterCardFact, PresenceContact, RequestedExecutorRoute, WorkTitleField  # noqa: F401 -- public re-exports
+from ouroboros.gateway.history_contracts import ActivityRunTitle, AgentNoteFields, ChatHistoryResponse, CompletionLineFields, PeerLetterCardFact, PresenceContact, RequestedExecutorRoute, WorkTitleField  # noqa: F401 -- public re-exports
 from ouroboros.gateway.health_contracts import BootDocument, BootJob, BootStep, HealthResponse  # noqa: F401 -- public re-exports
 from ouroboros.gateway.attachment_contracts import (  # noqa: F401 -- public re-exports
     AttachmentManifestEntry, ChatAttachmentInbound, ChatAttachmentView, QuizAnswerFile,
@@ -663,13 +663,13 @@ class ProjectDeleteResponse(TypedDict):
 
 
 class TaskNamedOutbound(WorkTitleField):
-    """Name a card by task ID, even before it mounts. ``title`` carries a Continue's
-    adoption; ``model_coined`` confirms a namer saved this name independently of the closing sentence."""
+    """A card's name by ``task_id``, even before it mounts; ``title`` carries a Continue's adoption."""
 
     type: Literal["task_named"]
     task_id: str
     suggested_name: str
-    model_coined: NotRequired[Literal[True]]
+    model_coined: NotRequired[Literal[True]]  # its namer saved this very name, independently of the closing sentence
+    own_time_title: NotRequired[Literal[True]]  # stamped only on the host's default, never inferred from the words
 
 
 class ErrorResponse(TypedDict):
@@ -741,6 +741,7 @@ class ActiveDirectTurn(WorkLeadFields):
 
 
 class ActiveChatActivity(ActiveDirectTurn):  # global root census (kind also presence); phase and control facts keep their own authority
+    run_title: NotRequired[ActivityRunTitle]
     last_line: NotRequired[str]  # visible model narration, never host notes or display reasoning; empty when not recorded
     last_line_at: NotRequired[str]
     tool_calls: NotRequired[int]
@@ -1531,7 +1532,7 @@ __all__ = [
     "TaskNamedOutbound",
     "ErrorResponse", "StatusResponse", "HealthResponse", "StateResponse",
     "BootStep", "BootJob", "BootDocument",
-    "ActiveDirectTurn", "ActiveChatActivity",
+    "ActiveDirectTurn", "ActivityRunTitle", "ActiveChatActivity",
     "EvolutionStateSnapshot",
     "SettingsNetworkMeta",
     "AvailableSubagentsSettingsMeta",

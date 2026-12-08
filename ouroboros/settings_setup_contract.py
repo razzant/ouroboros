@@ -813,6 +813,8 @@ def validate_setup_payload(data: dict, current_settings: dict) -> Tuple[dict, st
     prepared.update(keys)
     if _COMPATIBLE_CONSENT in data:
         canonical_builtin_consent(prepared, data)  # a consent the body names is saved as the id of its endpoint
+    if _string(current_settings.get("OPENAI_COMPATIBLE_BASE_URL")) and not _string(prepared.get("OPENAI_COMPATIBLE_BASE_URL")):
+        prepared["OPENAI_COMPATIBLE_OLLAMA_KEEP_ALIVE"] = ""  # goes with the address it was chosen for, as Settings' Remove
     from ouroboros.provider_connections import seed_new_api_surfaces
 
     seed_new_api_surfaces(prepared, current_settings)  # a key new to this install starts on Responses

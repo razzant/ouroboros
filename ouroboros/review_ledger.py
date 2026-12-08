@@ -1389,10 +1389,11 @@ def settle_pending_payload(prior: Dict[str, Any], fresh: Dict[str, Any]) -> Dict
         if not row.get("outcome"):
             merged.pop("outcome", None)
         rows.append(merged)
-    settled["rows"], gate_reason = rows, str((fresh.get("verdict") or {}).get("reason") or "")
-    still_open = any(seat_open(r) for r in counted_roster(rows, settled.get("surface")) if not r.get("additional"))
-    verdict = reduce_verdict(rows, gate_blocked=gate_reason.startswith("gate_block"), pending=still_open,
-                             gate_reason=gate_reason.removeprefix("gate_block:"), dispatch_refusal=settled.get("dispatch_refusal"))
+    settled["rows"], surface, gate_reason = rows, settled.get("surface"), str((fresh.get("verdict") or {}).get("reason") or "")
+    counted_open = any(seat_open(r) for r in counted_roster(rows, surface) if not r.get("additional"))
+    still_open = counted_open or (surface == "commit_gate" and prior.get("state") != STATE_SETTLED and any(map(seat_open, rows)))
+    verdict = reduce_verdict(rows, gate_blocked=gate_reason.startswith("gate_block"), gate_reason=gate_reason.removeprefix("gate_block:"),
+                             pending=counted_open, dispatch_refusal=settled.get("dispatch_refusal"))
     for name in (*HEAVY_VERDICT_FIELDS, "degraded_reasons", "wave_failures"):
         values = [*((prior.get("verdict") or {}).get(name) or []), *((fresh.get("verdict") or {}).get(name) or [])]
         verdict[name] = _merge_evidence(values)
@@ -1442,7 +1443,7 @@ def seat_open(seat: Dict[str, Any]) -> bool:
     return str(seat.get("status") or "") == "pending" or str(seat.get("operation_state") or "") in _OPEN_SEAT_STATES
 
 
-def counted_roster(rows: List[Dict[str, Any]], surface: Any) -> List[Dict[str, Any]]:  # seats not "additional" hold a record
+def counted_roster(rows: List[Dict[str, Any]], surface: Any) -> List[Dict[str, Any]]:  # seats not "additional" hold a record; a commit gate's pending one also waits for advisers, its verdict never does
     return rows if surface == "commit_gate" or any(not s.get("additional") for s in rows) else [{**s, "additional": False} for s in rows]
 
 
@@ -1463,7 +1464,7 @@ def settle_from_collected(drive_root: Any, record_id: str, raws: Iterable[Dict[s
         settled_mixed = open_additional_seats(prior)
         if prior.get("state") != STATE_PENDING and not settled_mixed:
             raise RecordUnchanged()
-        task_id, policy = str(prior.get("task_id") or ""), ((prior.get("brief") or {}).get("checklist") or {}).get("severity_policy")
+        surface, task_id, policy = prior.get("surface"), str(prior.get("task_id") or ""), ((prior.get("brief") or {}).get("checklist") or {}).get("severity_policy")
         wave = str(prior.get("review_wave_id") or (prior.get("fingerprints") or {}).get("retry_key") or "")
         rows, applied, closed_verdicts = [], [], {}
         for row in prior.get("rows") or []:
@@ -1490,7 +1491,7 @@ def settle_from_collected(drive_root: Any, record_id: str, raws: Iterable[Dict[s
                     seat.update(_settled_sources(row, seat))
             seat.pop("raw_text", None)
             rows.append(seat)
-        still_open = any(seat_open(r) for r in counted_roster(rows, prior.get("surface")) if not r.get("additional"))
+        still_open = any(seat_open(r) for r in counted_roster(rows, surface) if surface == "commit_gate" or not r.get("additional"))
         if not applied and (still_open or settled_mixed):
             raise RecordUnchanged()
         before = dict(prior.get("verdict") or {})
@@ -1499,7 +1500,7 @@ def settle_from_collected(drive_root: Any, record_id: str, raws: Iterable[Dict[s
             verdict = {**before, "per_row": {**dict(before.get("per_row") or {}), **closed_verdicts},
                        "additional_findings": _merge_evidence(before.get("additional_findings") or [], found["additional_findings"])}
         else:
-            verdict = reduce_verdict(rows, dispatch_refusal=prior.get("dispatch_refusal"), pending=still_open)
+            verdict = reduce_verdict(rows, dispatch_refusal=prior.get("dispatch_refusal"), pending=any(seat_open(r) for r in counted_roster(rows, surface) if not r.get("additional")))
             verdict.update({key: _merge_evidence(before.get(key) or [], found[key]) for key in HEAVY_VERDICT_FIELDS}, **{key: list(before.get(key) or []) for key in ("degraded_reasons", "wave_failures")})
         return {**prior, "rows": rows, "verdict": verdict, "state": STATE_SETTLED if settled_mixed or not still_open else STATE_PENDING,
                 "cost": record_cost(rows), "panel": {**dict(prior.get("panel") or {}), "not_reached": panel_not_reached(rows, lost_is_terminal=not still_open)}}

@@ -165,6 +165,16 @@ test('a replayed row keeps every terminal fact it froze, the current outcome\'s 
         quiet_effective: true, wake_summary: 'Filed the report.', suggested_name: 'Look at the export report',
         schedule_name: 'Daily check', place_origin: origin });
     assert.equal(historicalTerminalFacts({ ...row, current_outcome: undefined }).phase, 'warn', 'no current outcome: the durable phase');
+    const stamped = { ...row.historical_terminal, task_attempt: 1, suggested_name: 'Own time', own_time_title: true };
+    const renamed = { task_attempt: 1, historical_terminal: stamped, suggested_name: 'Own time' };
+    for (const extra of [{}, { own_time_title: false }]) {
+        const facts = historicalTerminalFacts({ ...renamed, ...extra });
+        assert.equal(facts.suggested_name, 'Own time');
+        assert.equal(Object.hasOwn(facts, 'own_time_title'), false, 'the replacement did not earn the clock stamp');
+    }
+    assert.equal(historicalTerminalFacts({ ...renamed, own_time_title: true }).own_time_title, true);
+    assert.equal(historicalTerminalFacts({ ...renamed, task_attempt: 2, suggested_name: 'New attempt' }).own_time_title, true,
+        'an unrelated attempt did not replace the frozen title');
 });
 
 function settledRootCard(taskId, { isSubagent = false } = {}) {
