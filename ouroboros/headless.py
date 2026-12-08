@@ -43,6 +43,7 @@ from ouroboros.workspace_patch_capture import (  # noqa: F401
 )
 
 log = logging.getLogger(__name__)
+_ADOPT_PER_PASS_LIMIT = 50  # unadopted child results one prune pass adopts before holding the rest (30 s deadline too)
 
 
 class _RefPublicationChanged(Exception):
@@ -291,7 +292,7 @@ def _prune_drives(base: pathlib.Path, parent: pathlib.Path, *, drive_of: Any, no
 
     days = _resolve_retention_days(retention_days)
     cutoff = age_cutoff(days, now)
-    adopt_budget: Dict[str, Any] = {"attempts": 0, "limit": 10, "deadline": time.monotonic() + 30.0}
+    adopt_budget: Dict[str, Any] = {"attempts": 0, "limit": _ADOPT_PER_PASS_LIMIT, "deadline": time.monotonic() + 30.0}
     report: Dict[str, Any] = {"retention_days": days, "scanned": 0, "pruned": [], "skipped": [], "errors": [],
                               "deferred": [], "cursor": after, "rested": False, "arrivals": []}
     if not base.is_dir():
@@ -537,17 +538,20 @@ def adopt_child_drive(
                 raise CustodyBusy(f"adoption of {task_id} stopped")
             canonical_existing = load_task_result(parent_drive_root, task_id) or {}
             if cancellation_blocks_child_result(canonical_existing):
-                return canonical_existing
+                return canonical_existing  # cancelled while this publisher waited: the child's authority is declined
             effective_task = task if task is not None else {**(load_task_result(child_drive, task_id) or {}), **canonical_existing, "id": task_id}
             return _copy_child_task_result_locked(parent_drive_root, effective_task, task_id, canonical_existing, child_drive, stop=stop)
 
 
 def copy_child_task_result(parent_drive_root: pathlib.Path, task: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-    """Copy a child-drive task result back to the parent data root under the task's custody lock."""
+    """Copy a child-drive task result back to the parent data root under the task's custody lock
+    (``task_custody.task_custody_lock``) from the child read to the row write, so a settlement never moves
+    the drive under a copy in flight; a settled (gone) drive publishes nothing; a busy lock is ``CustodyBusy``."""
     task_id = str(task.get("id") or "")
     if not task_id:
         return None
     canonical_existing = load_task_result(parent_drive_root, task_id) or {}
+    # Cancellation is authoritative before any child-root read or artifact copy.
     if cancellation_blocks_child_result(canonical_existing):
         return canonical_existing
     child_drive = _child_drive_from_task(task)

@@ -1079,7 +1079,8 @@ def scan_data_paths(root: pathlib.Path = REPO) -> frozenset[str]:
 # ``state/child_ref_promotion_cursor.json``, ``task_results/artifacts/*/source_handles/*``,
 # ``task_results/artifacts/*/source_handles/sources.sqlite``, ``task_results/artifacts/*/source_handles/sources.sqlite-wal``,
 # ``task_results/artifacts/residual-*/source_handles/sources.sqlite``), all documented in PERSISTENCE.md.
-EXPECTED_SCAN_PATHS = 550
+# 550 -> 551: gate runs share ``package-downloads/uv`` (``preflight_runner._shared_qa_caches``), its existing row.
+EXPECTED_SCAN_PATHS = 551
 
 # Scanned paths that must always be present — guards the scanner itself
 # against a silent regression that would shrink coverage while keeping counts

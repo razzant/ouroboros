@@ -618,8 +618,21 @@ def owner_attachment_manifest(
 
 
 def promote_owner_attachments(parent: Any, child: Any, task_id: str, state: Dict[str, Any]) -> None:
-    """Keep accepted follow-up inputs and source refs after mailbox GC; retry retains failed refs."""
-    from ouroboros.artifacts import copy_artifact_file, materialize_inherited_attachment_manifest, read_actor_source_bytes, store_actor_source_bytes, task_artifact_dir_path
+    """Keep accepted follow-up inputs and their exact source refs after mailbox GC.
+
+    The initial task contract stays separate from later owner messages. Failed
+    promotion retains the mailbox through existing child-ref custody, so retry
+    can read every source again even after its transcript acknowledgement. A
+    context checkpoint the child keeps only inside its ``sources.sqlite`` is read
+    from there and stored again under the same name and digest.
+    """
+    from ouroboros.artifacts import (
+        copy_artifact_file,
+        materialize_inherited_attachment_manifest,
+        read_actor_source_bytes,
+        store_actor_source_bytes,
+        task_artifact_dir_path,
+    )
     from ouroboros.task_custody import PublicationClosed
 
     refs: List[Dict[str, Any]] = []
@@ -631,7 +644,8 @@ def promote_owner_attachments(parent: Any, child: Any, task_id: str, state: Dict
         if error:
             raise OSError(error)
         for ref in refs:
-            raw_path, expected_sha = (str(ref.get("path") or ""), str(ref.get("sha256") or "")) if isinstance(ref, dict) else ("", "")
+            raw_path, expected_sha = ((str(ref.get("path") or ""), str(ref.get("sha256") or ""))
+                                      if isinstance(ref, dict) else ("", ""))
             if not raw_path or not expected_sha:
                 raise ValueError("attachment manifest ref missing path or sha256")
             rel = pathlib.PurePosixPath(raw_path)
@@ -639,11 +653,18 @@ def promote_owner_attachments(parent: Any, child: Any, task_id: str, state: Dict
             if len(rel.parts) == 3 and rel.parts[:2] == ("source_handles", "context_checkpoints") and not src.exists():
                 source_id, ext = rel.name.rsplit(f"-{expected_sha}.", 1)
                 raw = read_actor_source_bytes(child, task_id, ref, retained=False)
-                stored = store_actor_source_bytes(parent, task_id, category=rel.parts[1], source_id=source_id, data=raw, extension=ext)
+                stored = store_actor_source_bytes(parent, task_id, category=rel.parts[1], source_id=source_id,
+                                                  data=raw, extension=ext)
                 if stored["sha256"] != expected_sha or stored["path"] != ref["path"]:
                     raise ValueError("immutable attachment manifest retention changed source identity")
             else:
-                copy_artifact_file(src, task_artifact_dir_path(parent, task_id) / ref["path"], expected=ref)
+                # The reader verified the exact body and confined its path.
+                # Keep that body byte-identical: existing references survive.
+                copy_artifact_file(
+                    src,
+                    task_artifact_dir_path(parent, task_id) / ref["path"],
+                    expected=ref,
+                )
             state["promoted_source_handle_count"] += 1
     except PublicationClosed:
         raise

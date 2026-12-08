@@ -875,7 +875,17 @@ def _rotate_promotion_ids(task_ids: List[str], cursor: str) -> List[str]:
 def retry_pending_child_ref_promotions(
     parent_drive_root: pathlib.Path, *, stop: Any = None, max_seconds: Optional[float] = None,
 ) -> Dict[str, Any]:
-    """Retry only newly ledgered pending refs within a bounded wall-clock slice and round-robin cursor."""
+    """Retry only newly ledgered pending refs, never the stale child result. A member whose
+    deterministic refusal was observed with unchanged inputs is left without reading its result
+    (``source_retention.RetentionMemo``, durable in the ``child_ref_promotion`` job row: a
+    restart neither forgets nor rewalks it). ``stop()`` closes the run, asked before every item
+    and again at each publication's commit: a closed run leaves the rest ``deferred``.
+
+    One run spends at most ``max_seconds`` (default ``OUROBOROS_CHILD_REF_PROMOTION_SLICE_SEC``, 120 s;
+    0 or less is unbounded) and always attempts its first member. Members are taken in task-id order
+    after the cursor in ``state/child_ref_promotion_cursor.json`` (wrapping): a run cut by its slice
+    defers the rest and records the last member it attempted, so the next run starts after it; a run
+    that reached every member removes the cursor."""
     import time as _time
     from ouroboros.obligations import members
     from ouroboros.task_custody import own_child_drives
