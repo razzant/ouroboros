@@ -173,6 +173,7 @@ def test_transient_source_io_retries_without_a_file_metadata_change(tmp_path, mo
         first = len(attempts)
         assert observability.retry_pending_child_ref_promotions(parent)["retried"] == [task]
         assert len(attempts) > first
+    assert observability.retry_pending_child_ref_promotions(parent)["completed"] == [task]
 
 
 @pytest.mark.parametrize("backing", ["loose", "container"])
@@ -431,6 +432,7 @@ def test_transient_artifact_copy_error_is_never_a_stable_failure(tmp_path, monke
         first = len(attempts)
         assert observability.retry_pending_child_ref_promotions(parent)["retried"] == [task]
         assert len(attempts) > first
+    assert observability.retry_pending_child_ref_promotions(parent)["completed"] == [task]
 
 
 def test_repair_between_failed_artifact_read_and_memo_cannot_be_cached(tmp_path, monkeypatch):
