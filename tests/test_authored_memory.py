@@ -544,13 +544,12 @@ def test_the_chooser_reads_the_whole_authored_backlog_and_the_exact_initial_text
     assert "Sealed final outcome: not recorded for this run." in prompt
 
 
-def test_the_chooser_reads_the_sealed_outcome_bounded_with_its_cut_named(tmp_path, monkeypatch):
+def test_the_chooser_reads_the_sealed_outcome_whole(tmp_path, monkeypatch):
     from ouroboros.task_finalization import build_sealed_final_package
 
     answer = "Final answer " + "y" * 9000 + " SEALED-TAIL"
     prompt = _chooser_prompt(tmp_path, monkeypatch, {"id": "t", "text": "x"}, build_sealed_final_package({}, answer))
-    assert answer[:4000] in prompt and "SEALED-TAIL" not in prompt
-    assert f"OMISSION NOTE: truncated at 4000 chars; original length {len(answer)}" in prompt
+    assert answer in prompt and "OMISSION NOTE" not in prompt  # whole: no host cut
 
 
 def test_a_missing_backlog_is_named_and_an_unreadable_one_stays_unknown(tmp_path, monkeypatch):

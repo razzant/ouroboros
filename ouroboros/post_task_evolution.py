@@ -27,7 +27,6 @@ from typing import Any, Dict, Optional
 
 from ouroboros.consciousness_authority import consciousness_origin_metadata, task_disabled_tools
 from ouroboros.evolution_fingerprint import _PLAN_REVIEW_SUFFIX
-from ouroboros.config import runtime_setting
 
 log = logging.getLogger(__name__)
 
@@ -114,6 +113,30 @@ def _loose_json(text: str) -> Optional[Dict[str, Any]]:
         return obj if isinstance(obj, dict) else None
     except Exception:
         return None
+
+
+def _typed_decision(text: str) -> Dict[str, Any]:
+    """The chooser's reply as a typed decision: the JSON object found in the text (leniently), its
+    types read strictly. ``promote`` is a JSON boolean; ``promote: true`` names a non-empty string
+    ``objective``; ``requires_plan_review``, when present, is a boolean (absent: True, so the
+    advisory->reviewed boundary holds). Anything else raises, which the post-task stage records as
+    ``promotion_failed``; ``promote: false`` is an abstention."""
+    obj = _loose_json(text)
+    if obj is None:
+        raise ValueError("the post-task chooser's reply holds no JSON object")
+    promote, objective, review = obj.get("promote"), obj.get("objective"), obj.get("requires_plan_review", True)
+    if not isinstance(promote, bool):
+        raise ValueError(f"the post-task chooser's 'promote' is not a JSON boolean: {promote!r}")
+    if promote and not (isinstance(objective, str) and objective.strip()):
+        raise ValueError("the post-task chooser promoted without a non-empty string 'objective'")
+    if not isinstance(review, bool):
+        raise ValueError(f"the post-task chooser's 'requires_plan_review' is not a JSON boolean: {review!r}")
+    return {
+        "promote": promote,
+        "objective": objective.strip() if isinstance(objective, str) else "",
+        "requires_plan_review": review,
+        "backlog_id": str(obj.get("backlog_id") or "").strip(),
+    }
 
 
 _DECISION_PROMPT = """You decide whether Ouroboros should run ONE reviewed self-improvement (evolution) cycle now, based on the task it just finished, its improvement backlog and past attempts.
@@ -260,10 +283,8 @@ def _task_facts(task: Dict[str, Any], sealed_final: Optional[Dict[str, Any]]) ->
     The initial text rides whole; a request the route cannot hold fails the stage visibly.
     A split Project root's globalized view deliberately omits it, and this tool-less
     chooser has no reader to reach it, so the prompt says it is unavailable here.
-    The sealed outcome is bounded, not whole: ``task_finalization.sealed_final_prompt_section``
-    cuts each recorded text (final answer, internal text, host notice) at
-    ``_SEALED_FINAL_TEXT_PROMPT_CHARS`` (4000) under an OMISSION NOTE, and the artifact
-    manifest names its omitted count.
+    The sealed outcome rides whole too (``task_finalization.sealed_final_prompt_section``):
+    only its artifact manifest is bounded, and it names its omitted count.
     """
     from ouroboros.task_finalization import sealed_final_prompt_section
 
@@ -277,12 +298,11 @@ def _task_facts(task: Dict[str, Any], sealed_final: Optional[Dict[str, Any]]) ->
 def _decide_promotion(env: Any, task: Dict[str, Any], sealed_final: Optional[Dict[str, Any]],
                       llm_client: Any) -> Optional[Dict[str, Any]]:
     from ouroboros.improvement_backlog import authored_backlog_text
-    from ouroboros.utils import truncate_review_artifact
 
     drive_root = pathlib.Path(str(env.drive_root))
     try:
         from ouroboros.evolution_checkpoints import build_solve_capability_digest
-        capability = truncate_review_artifact(build_solve_capability_digest(drive_root), 2000)
+        capability = build_solve_capability_digest(drive_root, whole_objectives=True)
     except Exception:
         capability = ""
     # BUG3 Layer A: give the chooser the past attempt outcomes (without them a CLOSED
@@ -298,17 +318,19 @@ def _decide_promotion(env: Any, task: Dict[str, Any], sealed_final: Optional[Dic
         capability=capability or "(no evolution-cycle history yet)",
         closed=closed or "(none)", active_objective=active_objective or "(no active campaign)",
     )
-    # Failures raise to the post-task stage: only an abstention returns None.
-    from ouroboros.config import SETTINGS_DEFAULTS
+    # Failures raise to the post-task stage: an abstention is the chooser's ``promote: false``.
     from ouroboros.llm import LLMClient
     from ouroboros.llm_observability import chat_observed
+    from ouroboros.route_choice import following_route
+    from ouroboros.route_spec import api_model_named_effort
+    from ouroboros.settings_scales import choose_effort
 
     client = llm_client or LLMClient()
-    # Main-slot chooser (plan 5C): picking the next evolution objective is a
-    # high-leverage cognitive decision, not a cheap-lane formatting call.
-    chooser_model = str(
-        runtime_setting("OUROBOROS_MODEL", "") or SETTINGS_DEFAULTS["OUROBOROS_MODEL"]
-    ).strip()
+    # Picking the next evolution objective is a high-leverage cognitive decision: Main's route as a
+    # following route (its model and local flag), at the evolution role's effort (the range's top unless
+    # the owner's range or the model name says otherwise) and the client's own output budget.
+    chooser_model, use_local = following_route("main")
+    effort, _source = choose_effort(model_named=api_model_named_effort(chooser_model), default_top=True)
     resp, usage = chat_observed(
         client,
         drive_root=drive_root,
@@ -317,8 +339,8 @@ def _decide_promotion(env: Any, task: Dict[str, Any], sealed_final: Optional[Dic
         model_role="main",
         messages=[{"role": "user", "content": prompt}],
         model=chooser_model,
-        reasoning_effort="medium",
-        max_tokens=8192,
+        use_local=use_local,
+        reasoning_effort=effort,
     )
     if usage:
         try:
@@ -327,16 +349,7 @@ def _decide_promotion(env: Any, task: Dict[str, Any], sealed_final: Optional[Dic
             update_budget_from_usage(usage)
         except Exception:
             pass
-    obj = _loose_json((resp.get("content") or "").strip())
-    if not obj:
-        return None
-    return {
-        "promote": bool(obj.get("promote")),
-        "objective": str(obj.get("objective") or "").strip(),
-        # Default to requiring plan review (preserve the advisory->reviewed boundary).
-        "requires_plan_review": bool(obj.get("requires_plan_review", True)),
-        "backlog_id": str(obj.get("backlog_id") or "").strip(),
-    }
+    return _typed_decision((resp.get("content") or "").strip())
 
 
 def _write_request(drive_root: pathlib.Path, decision: Dict[str, Any], task: Dict[str, Any]) -> None:

@@ -32,7 +32,7 @@ OpenRouter/Anthropic-compatible calls send `max_tokens`; direct OpenAI sends `ma
 | Main task loop (`context_budget` reserve; proven ceiling) | 65,536; 131,072 |
 | `LLMClient.vision_query()` and VLM tools (`analyze_screenshot`, `vlm_query`) | 32,768 |
 | Light memory drafts (`consolidator.LIGHT_ANSWER_CEILING_TOKENS`) | 16,384 |
-| Post-task evolution promotion decision (`post_task_evolution`) | 8,192 |
+| Post-task evolution promotion decision (`post_task_evolution`; no `max_tokens`, the client default) | 65,536 |
 | Skill publish PR body generation | 8,192 |
 | Project naming LIGHT one-shot (`project_naming.llm_project_name`) | 256 |
 | Provider Test (`llm_probe`; direct OpenAI's tool call 4,096) | 16 |

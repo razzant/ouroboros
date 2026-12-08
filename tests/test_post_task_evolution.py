@@ -746,32 +746,85 @@ def test_task_facts_without_initial_text_names_no_reader():
     assert pte._task_facts({"id": "t", "text": "Do X"}, None).startswith("Initial text of the run (exact):\nDo X")
 
 
-def test_promotion_chooser_uses_main_model_slot(tmp_path, monkeypatch):
-    """Plan 5C owner decision: the promotion chooser runs on the MAIN model
-    slot (medium effort, 8192 output budget), not the light/low/2048 lane.
-    Pins the upgrade against future cost-optimization regressions."""
+def _chooser_call(tmp_path, monkeypatch, reply=None, task=None, sealed=None):
+    """One real chooser decision with its model call recorded; ``reply`` is the model's answer text."""
     calls = {}
 
     def fake_chat_observed(_client, **kwargs):
         calls.update(kwargs)
-        return {"content": json.dumps({"promote": False, "objective": ""})}, {}
+        return {"content": json.dumps({"promote": False, "objective": ""}) if reply is None else reply}, {}
 
     import ouroboros.llm_observability as obs
     monkeypatch.setattr(obs, "chat_observed", fake_chat_observed)
-    monkeypatch.setenv("OUROBOROS_MODEL", "test-provider/main-model")
-
+    monkeypatch.setattr(pte, "_active_campaign_objective", lambda: "")
     env = types.SimpleNamespace(drive_root=str(tmp_path))
-    pte._decide_promotion(env, {"id": "t1"}, None, object())
+    return pte._decide_promotion(env, task or {"id": "t1"}, sealed, object()), calls
 
-    assert calls.get("model") == "test-provider/main-model"
-    assert calls.get("reasoning_effort") == "medium"
-    assert calls.get("max_tokens") == 8192
 
-    # Empty env falls back to the SETTINGS_DEFAULTS main-slot value.
-    calls.clear()
-    monkeypatch.setenv("OUROBOROS_MODEL", "")
-    pte._decide_promotion(env, {"id": "t2"}, None, object())
-    assert calls.get("model") == config.SETTINGS_DEFAULTS["OUROBOROS_MODEL"]
+def test_promotion_chooser_decides_on_mains_route_at_the_evolution_effort(tmp_path, monkeypatch):
+    """Picking the next evolution objective is a high-leverage decision made on Main's terms: Main's
+    following route (its model and local flag), the evolution role's effort (the range's top unless
+    the owner's range or the model name says otherwise) and the client's own output budget."""
+    monkeypatch.setenv("OUROBOROS_MODEL", "test-provider/main-model")
+    monkeypatch.setenv("USE_LOCAL_MAIN", "false")
+    monkeypatch.setenv("OUROBOROS_EFFORT_MIN", "low")
+    monkeypatch.setenv("OUROBOROS_EFFORT_MAX", "xhigh")
+    calls = _chooser_call(tmp_path, monkeypatch)[1]
+    assert (calls["model"], calls["use_local"], calls["reasoning_effort"]) == ("test-provider/main-model", False, "xhigh")
+    assert calls["model_role"] == "main" and "max_tokens" not in calls  # the client's default budget applies
+
+    monkeypatch.setenv("OUROBOROS_EFFORT_MAX", "medium")  # the owner's lower top is honoured
+    assert _chooser_call(tmp_path, monkeypatch)[1]["reasoning_effort"] == "medium"
+    monkeypatch.setenv("OUROBOROS_EFFORT_MAX", "xhigh")
+    monkeypatch.setenv("OUROBOROS_MODEL", "claudexor::agy=gemini-3.1-pro-low")  # a level the model name carries wins
+    assert _chooser_call(tmp_path, monkeypatch)[1]["reasoning_effort"] == "low"
+
+    monkeypatch.setenv("OUROBOROS_MODEL", "test-provider/main-model")
+    monkeypatch.setenv("USE_LOCAL_MAIN", "true")  # an owner-selected local Main runs the chooser locally
+    assert _chooser_call(tmp_path, monkeypatch)[1]["use_local"] is True
+    monkeypatch.setenv("USE_LOCAL_MAIN", "false")
+    monkeypatch.setenv("OUROBOROS_MODEL", "")  # an empty slot is the shipped Main model
+    assert _chooser_call(tmp_path, monkeypatch)[1]["model"] == config.SETTINGS_DEFAULTS["OUROBOROS_MODEL"]
+
+
+def test_promotion_chooser_reads_its_inputs_whole(tmp_path, monkeypatch):
+    """A sealed final over 4,000 characters, a capability history over 2,000 and each objective in it over
+    110 reach the chooser whole; a request the route cannot hold fails the stage visibly instead."""
+    from ouroboros.task_finalization import build_sealed_final_package
+
+    objectives = [f"Objective {n} " + "z" * 300 + f" TAIL-{n}" for n in range(8)]
+    (tmp_path / "state").mkdir(parents=True)
+    (tmp_path / "state" / "evolution_checkpoints.jsonl").write_text("".join(
+        json.dumps({"task_id": f"evo-{n}", "kind": "cycle_outcome", "cycle_outcome": "absorbed",
+                    "campaign_objective": objective}) + "\n" for n, objective in enumerate(objectives)), encoding="utf-8")
+    answer = "Final answer " + "y" * 9000 + " SEALED-TAIL"
+    calls = _chooser_call(tmp_path, monkeypatch, task={"id": "t1", "text": "x"},
+                          sealed=build_sealed_final_package({}, answer))[1]
+    prompt = calls["messages"][0]["content"]
+    capability = prompt.split("[SOLVE-CAPABILITY HISTORY", 1)[1].split("[PAST ATTEMPTS", 1)[0]
+    assert len(capability) > 2000 and all(f"- ABSORBED: {objective}\n" in capability for objective in objectives)
+    assert answer in prompt and "OMISSION NOTE" not in prompt and "truncated" not in prompt
+
+
+@pytest.mark.parametrize("reply, expected", [
+    ('Decision: {"promote": false, "objective": ""} - nothing now.',
+     {"promote": False, "objective": "", "requires_plan_review": True, "backlog_id": ""}),
+    ('{"promote": true, "objective": " Sharpen X ", "requires_plan_review": false, "backlog_id": "b1"}',
+     {"promote": True, "objective": "Sharpen X", "requires_plan_review": False, "backlog_id": "b1"}),
+    ('{"promote": "false", "objective": "Sharpen X"}', ValueError),  # a string is not a JSON boolean
+    ("Nothing here is worth a reviewed cycle.", ValueError),
+    ('["promote", false]', ValueError),  # not an object
+    ('{"promote": true, "objective": "   "}', ValueError),  # a promotion names its objective
+    ('{"promote": true, "objective": "Sharpen X", "requires_plan_review": "no"}', ValueError),
+])
+def test_promotion_chooser_reads_only_a_typed_decision(tmp_path, monkeypatch, reply, expected):
+    """The object is found in surrounding text, then read strictly: anything but a typed decision raises,
+    so the post-task stage records ``promotion_failed`` instead of an abstention (or a yes)."""
+    if expected is ValueError:
+        with pytest.raises(ValueError):
+            _chooser_call(tmp_path, monkeypatch, reply)
+    else:
+        assert _chooser_call(tmp_path, monkeypatch, reply)[0] == expected
 
 
 @pytest.mark.parametrize("missing", ["evolution_owner_stopped", "evolution_mode_enabled", "owner_chat_id"])

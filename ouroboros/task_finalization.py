@@ -39,7 +39,6 @@ log = logging.getLogger(__name__)
 
 # Prompt bounds: the overflow count is disclosed instead of silently dropped.
 _SEALED_MANIFEST_MAX_FILES = 200
-_SEALED_FINAL_TEXT_PROMPT_CHARS = 4000
 _COMPLETION_SKILL_PREVIEW_ROWS = 20
 
 # Closed producer vocabulary. Missing remains a valid legacy state and must
@@ -933,13 +932,11 @@ def build_sealed_final_package(result_row: Any, final_text: str) -> Dict[str, An
 
 
 def sealed_final_prompt_section(sealed_final: Dict[str, Any] | None) -> str:
-    """Render the sealed package as mandatory ground truth for synthesis prompts."""
+    """Render the sealed package as mandatory ground truth for synthesis prompts: every recorded
+    text whole; only the artifact manifest is bounded (``_SEALED_MANIFEST_MAX_FILES``, its omitted count named)."""
     if not isinstance(sealed_final, dict) or not sealed_final:
         return ""
-    final_text = truncate_review_artifact(
-        str(sealed_final.get("final_result_text") or ""),
-        limit=_SEALED_FINAL_TEXT_PROMPT_CHARS,
-    ).strip() or "(empty final message)"
+    final_text = str(sealed_final.get("final_result_text") or "").strip() or "(empty final message)"
     rows = [
         f"- {path_for_prose(str(item.get('name')))} ({item.get('size_bytes')} bytes)"
         + (f" [{item.get('status')}]" if item.get("status") not in ("", "ready", None) else "")
@@ -952,9 +949,7 @@ def sealed_final_prompt_section(sealed_final: Dict[str, Any] | None) -> str:
     manifest_text = "\n".join(rows) if rows else "(no files in the artifact store)"
     observations = json_dumps_utf8(sealed_final.get("completion_observations") or {"status": "unavailable"},
                                    ensure_ascii=False, default=str)
-    host_notice = truncate_review_artifact(
-        str(sealed_final.get("terminal_host_notice") or ""), limit=_SEALED_FINAL_TEXT_PROMPT_CHARS,
-    )
+    host_notice = str(sealed_final.get("terminal_host_notice") or "")
     introduction = (
         "Below are the final answer submitted for delivery and a host-built\n"
         "manifest of this task's durable artifact store (plain filesystem facts).\n"
@@ -971,12 +966,11 @@ def sealed_final_prompt_section(sealed_final: Dict[str, Any] | None) -> str:
             if sealed_final.get("owner_message_sent") is True else
             "(none: the run finished silently; no model words were submitted)")
         if raw := str(sealed_final.get("internal_terminal_text") or ""):
-            internal_text = "Internal run result (retained, never sent to the owner):\n" + truncate_review_artifact(
-                raw, limit=_SEALED_FINAL_TEXT_PROMPT_CHARS) + "\n"
+            internal_text = "Internal run result (retained, never sent to the owner):\n" + raw + "\n"
     if partial := sealed_final.get("intermediate_result_text"):
         introduction = "The work stopped before it submitted a final answer. The host retained its intermediate output.\n"
         heading, final_text = "Final result text:\n", "(none submitted)"
-        internal_text = "Retained intermediate output:\n" + truncate_review_artifact(partial, limit=_SEALED_FINAL_TEXT_PROMPT_CHARS) + "\n"
+        internal_text = "Retained intermediate output:\n" + str(partial) + "\n"
     if isinstance(presence, dict):
         introduction = (
             "The recorded automatic-reply body was prepared for the Presence adapter;\n"
@@ -990,9 +984,7 @@ def sealed_final_prompt_section(sealed_final: Dict[str, Any] | None) -> str:
             final_text = "(automatic reply record unavailable)"
         raw = str(sealed_final.get("internal_terminal_text") or "")
         if raw and raw != str(sealed_final.get("final_result_text") or ""):
-            internal_text = "Internal terminal text (separate from the automatic reply):\n" + truncate_review_artifact(
-                raw, limit=_SEALED_FINAL_TEXT_PROMPT_CHARS,
-            ) + "\n"
+            internal_text = "Internal terminal text (separate from the automatic reply):\n" + raw + "\n"
     return (
         "## Sealed final outcome (host-attested ground truth)\n"
         + introduction +
