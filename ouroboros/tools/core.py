@@ -1009,13 +1009,14 @@ def _code_search(ctx: ToolContext, query: str, path: str = ".",
     # An admitted, absent path is an ordinary discovery miss: a typed warning
     # (parity with list_files/read_file), never a denial or an invalid query.
     from ouroboros import work_domain
-    from ouroboros.task_source_views import append_fallback_virtual_matches, has_virtual_source, merge_virtual_search
+    from ouroboros.task_source_views import append_fallback_virtual_matches, has_virtual_source, logical_virtual_path, merge_virtual_search
 
     # A work root is searched by held descriptors only (``work_domain``): no service process opens its paths, so the
     # ripgrep path is the service's own roots' and a link is named, never followed.
     work = work_domain.is_work(search_root)
     search_kind = work_domain.kind(search_root) if work else ""
-    virtual = (not work) and has_virtual_source(search_root)
+    vroot = search_root if work else logical_virtual_path(ctx, binding, search_root)  # where saved sources are looked up
+    virtual = (not work) and has_virtual_source(vroot)
     if not (search_kind not in ("", "missing") if work else (search_root.exists() or virtual)):
         return f"⚠️ SEARCH_NOT_FOUND: path not found: {display_search_path}"
     protected_root_read_block = block_reason_for_path(
@@ -1066,7 +1067,8 @@ def _code_search(ctx: ToolContext, query: str, path: str = ".",
             rg_res = (search_with_rg(search_root, query, regex=bool(regex), include=include, max_results=max_results, path_allowed=_path_allowed_for_rg)
                       if search_root.is_dir() else RgSearchResult([], False, False, False, 0))
             rg_res = merge_virtual_search(rg_res, search_root, query, regex=bool(regex), include=include, max_results=max_results,
-                                          path_allowed=_path_allowed_for_rg, deadline=_search_t0 + _search_wall_clock_sec(), dropped=search_drops)
+                                          path_allowed=_path_allowed_for_rg, deadline=_search_t0 + _search_wall_clock_sec(), dropped=search_drops,
+                                          logical_root=vroot)
             return format_search_result(display_path=display_search_path, root_name=normalized, root_path=root_path,
                                         query=query, regex=bool(regex), max_results=max_results, result=rg_res, dropped=search_drops)
     except (FileNotFoundError, RuntimeError, subprocess.SubprocessError, OSError) as e:
@@ -1183,7 +1185,7 @@ def _code_search(ctx: ToolContext, query: str, path: str = ".",
         vf, vt, vc, vd = append_fallback_virtual_matches(
             matches, search_root, root_path, lambda r: _root_display_path(normalized, r), query,
             regex=bool(regex), include=include, max_results=max_results,
-            path_allowed=_path_allowed_for_rg, deadline=_search_deadline, dropped=search_drops,
+            path_allowed=_path_allowed_for_rg, deadline=_search_deadline, dropped=search_drops, logical_root=vroot,
         )
         files_searched += vf
         truncated, files_capped, deadline_hit = truncated or vt, files_capped or vc, deadline_hit or vd

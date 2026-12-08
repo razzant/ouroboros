@@ -108,7 +108,7 @@ def test_artifacts_store_and_stream_route_checkpoints_into_container(tmp_path):
 
 
 @pytest.mark.parametrize("linked", ["task_results", "task_folder"])
-def test_symlinked_layout_writes_reads_lists_and_searches_container(tmp_path, linked):
+def test_symlinked_layout_writes_reads_lists_and_searches_container(tmp_path, monkeypatch, linked):
     from ouroboros import task_source_views as tsv
     from tests.test_task_download_confinement import _junction_or_link
 
@@ -128,6 +128,24 @@ def test_symlinked_layout_writes_reads_lists_and_searches_container(tmp_path, li
     task_dir = data / "task_results" / "artifacts" / tid
     matches, *_rest = tsv.search_virtual_sources(task_dir, "linked needle", regex=False)
     assert [m.path for m in matches] == [task_dir / ref["path"]]
+    # The mind's own file tools, through their public dispatch, find the checkpoint that exists only in the container.
+    from ouroboros.tools.registry import ToolRegistry
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    monkeypatch.setenv("OUROBOROS_DATA_DIR", str(data))
+    registry = ToolRegistry(repo_dir=repo, drive_root=data)
+    registry.set_context(ToolContext(repo_dir=repo, drive_root=data, task_id=tid))
+    assert not (task_dir / ref["path"]).exists()
+    read = registry.execute("read_file", {"root": "artifact_store", "path": ref["path"]})
+    assert "linked needle" in read, read
+    listed = registry.execute("list_files", {"root": "artifact_store", "path": str(Path(ref["path"]).parent)})
+    assert Path(ref["path"]).name in listed, listed
+    tree = registry.execute("list_files", {"root": "artifact_store", "path": ".", "depth": 5})
+    assert ref["path"] in tree, tree
+    found = registry.execute("search_code", {"root": "artifact_store", "path": ".", "query": "linked needle"})
+    assert f"{ref['path']}:1:" in found, found
+    assert not (task_dir / ref["path"]).exists()
     streamed = artifacts.stream_actor_source(data, tid, category="tool_results", source_id="tool-linked", extension="txt",
                                              fill=lambda sink: sink.write(b"tool output"))
     assert (task_dir / streamed["path"]).read_bytes() == b"tool output"
